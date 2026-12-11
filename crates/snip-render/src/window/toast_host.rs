@@ -326,13 +326,16 @@ fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
-/// A toast placed, painted and presented while its window stays hidden ([`Toast::stage`]),
-/// for the moment it is wanted: then [`StagedToast::show`] only shows the window. Dropped
-/// unshown, its window goes back to its slot, hidden.
+/// A toast painted and presented while its window stays hidden ([`Toast::stage`]), for the
+/// moment it is wanted: then [`StagedToast::show`] only names, places and shows the window.
+/// Dropped unshown, its window goes back to its slot, hidden.
 pub struct StagedToast {
     toast: Toast,
     area: Rect,
     says: ToastSays,
+    /// Where its window goes and at what opacity, when it shows.
+    window: Rect,
+    opacity: f32,
 }
 
 impl StagedToast {
@@ -341,9 +344,27 @@ impl StagedToast {
         self.area == area && self.says == says
     }
 
-    /// Shows it: the motion and the hold count from now, as [`Toast::show`]'s.
+    /// Shows it: its window's calls, all at once (name, opacity, place at the top of the
+    /// topmost windows, shown), then as [`Toast::show`]'s, the motion and the hold counting
+    /// from now.
     pub fn show(self) -> Toast {
-        self.toast.reveal()
+        let t = Instant::now();
+        let StagedToast {
+            toast,
+            says,
+            window,
+            opacity,
+            ..
+        } = self;
+        let mut name_buf = Vec::new();
+        let name = name_of(says, &mut name_buf);
+        if let Some(host) = toast.host.as_ref() {
+            // A window waiting in its slot is at opacity 0 ([`Host::hide`], made at 0).
+            let opacity = (transient::alpha(opacity) != 0).then_some(opacity);
+            host.put(window, opacity, name, true);
+            transient::shown(host.hwnd());
+        }
+        toast.shown(t)
     }
 }
 
@@ -468,16 +489,17 @@ impl Toast {
             }
             gone = old.leaving();
         }
-        let mut toast = Toast::hidden(renderer, slot, placed, scale, says, t)?;
+        let (mut toast, ..) = Toast::hidden(renderer, slot, placed, scale, says, t, true)?;
         toast.gone = gone;
         Ok(toast.reveal())
     }
 
-    /// Everything [`Toast::show`] does for a toast saying `says` for `area`, except showing
-    /// its window: placed, painted and presented while hidden, so that the moment it is
-    /// wanted only [`StagedToast::show`] is left (the clipboard's answer, which the UI thread
-    /// otherwise only waits for). Not for a toast that would take the place of one still
-    /// showing: that one goes through [`Toast::show`].
+    /// What [`Toast::show`] does for a toast saying `says` for `area` without a window call:
+    /// its window's buffers fitted, its first frame painted and presented while hidden, so
+    /// that the moment it is wanted only [`StagedToast::show`] is left. It makes no window
+    /// call (they hold the window manager's lock, which the clipboard's thread waits for),
+    /// unless the slot has no window or the theme changed. Not for a toast that would take
+    /// the place of one still showing: that one goes through [`Toast::show`].
     pub fn stage(
         renderer: &Renderer,
         slot: &HostSlot,
@@ -486,8 +508,15 @@ impl Toast {
     ) -> Result<StagedToast, WinError> {
         let t = Instant::now();
         let (placed, scale) = toast_place(renderer, area, says)?;
-        let toast = Toast::hidden(renderer, slot, placed, scale, says, t)?;
-        Ok(StagedToast { toast, area, says })
+        let (toast, window, opacity) =
+            Toast::hidden(renderer, slot, placed, scale, says, t, false)?;
+        Ok(StagedToast {
+            toast,
+            area,
+            says,
+            window,
+            opacity,
+        })
     }
 
     /// How long the last show's steps took ([`ShowSteps`]).
@@ -495,8 +524,11 @@ impl Toast {
         self.steps
     }
 
-    /// The toast at `placed` and `scale` saying `says`, its window placed, painted and
-    /// presented but still hidden; `started` is when its show began.
+    /// The toast at `placed` and `scale` saying `says`, its first frame painted and presented
+    /// in its hidden window, with the rectangle and opacity its window shows at; `started` is
+    /// when its show began. The window is named, placed and given its opacity too when
+    /// `put` ([`Host::place`]), else only fitted ([`Host::fit`]).
+    #[allow(clippy::too_many_arguments)]
     fn hidden(
         renderer: &Renderer,
         slot: &HostSlot,
@@ -504,7 +536,8 @@ impl Toast {
         scale: u32,
         says: ToastSays,
         started: Instant,
-    ) -> Result<Toast, WinError> {
+        put: bool,
+    ) -> Result<(Toast, Rect, f32), WinError> {
         let message = ToastMessage {
             kind: says.kind(),
             text: says.text(),
@@ -531,13 +564,13 @@ impl Toast {
         let mut host = Host::take_or_new(slot, renderer, |r| {
             Host::new(r, CLASS, name, Some(wndproc), placed, true)
         })?;
+        let window = placed.translate(0, at.y - placed.top);
         // On error, dropping `host` destroys the window.
-        let surface = host.place(
-            placed.translate(0, at.y - placed.top),
-            first.opacity,
-            name,
-            dark,
-        )?;
+        let surface = if put {
+            host.place(window, first.opacity, name, dark)?
+        } else {
+            host.fit(window, dark)?
+        };
         let place_ms = ms_since(started);
         let mut toast = Toast {
             gone: None,
@@ -577,15 +610,20 @@ impl Toast {
         }
         toast.paint()?;
         toast.steps.paint_ms = ms_since(t);
-        Ok(toast)
+        Ok((toast, window, first.opacity))
     }
 
-    /// Shows the window [`Toast::hidden`] made ready.
-    fn reveal(mut self) -> Toast {
+    /// Shows the window [`Toast::hidden`] placed.
+    fn reveal(self) -> Toast {
         let t = Instant::now();
         if let Some(hwnd) = self.host.as_ref().map(Host::hwnd) {
             transient::show(hwnd);
         }
+        self.shown(t)
+    }
+
+    /// The window shows since a show that began at `t`.
+    fn shown(mut self, t: Instant) -> Toast {
         // Once more at the first frame now that it shows: a flip-model swap chain may show
         // nothing presented while its window was hidden. Not now: a second present in a
         // row would wait for the display to take the first.
@@ -1190,59 +1228,186 @@ mod tests {
         }
     }
 
-    /// A staged toast is placed and painted with its window still hidden, for the area and
-    /// text it was staged for only; dropped unshown, its window goes back to the slot,
-    /// hidden. `SNIP_TEST_TOAST_ROUNDS=<n>` (by hand, release, hardware) prints the medians
-    /// of its steps over `n` stagings, the part of a show the clipboard's answer no longer
-    /// waits for.
+    /// A staged toast is painted with its window still hidden and not yet placed or named
+    /// (no window call), for the area and text it was staged for only; dropped unshown, its
+    /// window goes back to the slot, hidden.
     #[test]
-    fn a_staged_toast_is_ready_and_hidden_until_shown() {
-        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
-        let rounds: usize = std::env::var("SNIP_TEST_TOAST_ROUNDS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1);
-        let backend = if rounds > 1 {
-            crate::Backend::Hardware
-        } else {
-            crate::Backend::Software
-        };
-        let renderer = Renderer::new(backend).unwrap();
+    fn a_staged_toast_is_painted_hidden_and_makes_no_window_call() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
+        let renderer = Renderer::new(crate::Backend::Software).unwrap();
         let slot = HostSlot::default();
         let (work, _) = transient::primary_work_area().unwrap();
         Toast::prepare(&renderer, &slot).unwrap();
-        let mut place = Vec::new();
-        let mut paint = Vec::new();
+        let hwnd = slot.borrow().as_ref().map(Host::hwnd).unwrap();
+        let rect = || {
+            let mut r = windows::Win32::Foundation::RECT::default();
+            // SAFETY: our own window; `r` is a live local.
+            unsafe { GetWindowRect(hwnd, &mut r) }.unwrap();
+            r
+        };
+        // Somewhere else than the toast goes, as after a toast on another monitor.
+        let away = work.translate(0, 40);
+        slot.borrow().as_ref().unwrap().put(away, None, NAME, false);
+        let before = rect();
+        let staged = Toast::stage(&renderer, &slot, work, ToastSays::Copied).unwrap();
+        assert!(slot.borrow().is_none(), "the staged toast holds the window");
+        assert_eq!(rect(), before, "staging moves no window");
+        // SAFETY: plain query of our own window.
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+        assert!(staged.is_for(work, ToastSays::Copied));
+        assert!(!staged.is_for(work, ToastSays::CopiedAndSaved));
+        assert!(!staged.is_for(work.translate(1, 0), ToastSays::Copied));
+        assert_eq!(staged.toast.show_steps().show_ms, 0.0);
+        let window = staged.window;
+        assert_eq!(window.left, staged.toast.origin.x);
+        drop(staged);
+        assert!(slot.borrow().is_some(), "back in the slot");
+        // SAFETY: as above.
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+    }
+
+    /// By hand (release, hardware, `SNIP_TEST_STAGE_ROUNDS=<n>`): how much a staging slows
+    /// another thread's window calls, standing in for the clipboard's thread (whose calls
+    /// take the window manager's lock as these do; the clipboard itself is never touched):
+    /// that thread renames and raises a hidden window of its own in a loop for as long as
+    /// one staging runs, with the window calls in the staging (`put`, as on 2026-12-11) or
+    /// without them (`fit`), and alone (`idle`, a fixed 1.5 ms). Prints the medians of its
+    /// time per round of calls and of the staging's own time.
+    #[test]
+    #[ignore = "by hand: timing; run with --ignored"]
+    fn staging_and_another_thread_s_window_calls() {
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        use std::sync::{Arc, Barrier};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, SetWindowTextW,
+        };
+        let rounds: usize = std::env::var("SNIP_TEST_STAGE_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        snip_win::set_dpi_awareness().unwrap();
+        let renderer = Renderer::new(crate::Backend::Hardware).unwrap();
+        let slot = HostSlot::default();
+        let (work, _) = transient::primary_work_area().unwrap();
+        Toast::prepare(&renderer, &slot).unwrap();
+        // 0 idle, 1 put, 2 fit; 3 ends the other thread.
+        let mode = Arc::new(AtomicU8::new(0));
+        let running = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(2));
+        let done = Arc::new(Barrier::new(2));
+        let other = {
+            let (running, start, done, mode) = (
+                Arc::clone(&running),
+                Arc::clone(&start),
+                Arc::clone(&done),
+                Arc::clone(&mode),
+            );
+            std::thread::spawn(move || {
+                let rect = Rect {
+                    left: 0,
+                    top: 0,
+                    right: 200,
+                    bottom: 40,
+                };
+                let hwnd = transient::create_window(
+                    w!("SnipTestOtherThread"),
+                    w!("other"),
+                    Some(wndproc),
+                    rect,
+                    0.0,
+                )
+                .unwrap();
+                let mut per_call = Vec::new();
+                loop {
+                    start.wait();
+                    if mode.load(Ordering::SeqCst) == 3 {
+                        break;
+                    }
+                    let t = Instant::now();
+                    let mut n = 0u32;
+                    while running.load(Ordering::SeqCst) || n == 0 {
+                        // SAFETY: our own hidden window, on this thread; plain values.
+                        unsafe {
+                            let _ = SetWindowTextW(hwnd, w!("other"));
+                            let _ = SetWindowPos(
+                                hwnd,
+                                Some(HWND_TOPMOST),
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        }
+                        n += 1;
+                    }
+                    per_call.push(t.elapsed().as_secs_f64() * 1e6 / f64::from(n));
+                    done.wait();
+                }
+                per_call
+            })
+        };
+        let mut staging = [Vec::new(), Vec::new(), Vec::new()];
         for _ in 0..rounds {
-            let staged = Toast::stage(&renderer, &slot, work, ToastSays::Copied).unwrap();
-            assert!(slot.borrow().is_none(), "the staged toast holds the window");
-            let hwnd = staged.toast.host.as_ref().map(Host::hwnd).unwrap();
-            // SAFETY: plain query of our own window.
-            assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
-            assert!(staged.is_for(work, ToastSays::Copied));
-            assert!(!staged.is_for(work, ToastSays::CopiedAndSaved));
-            assert!(!staged.is_for(work.translate(1, 0), ToastSays::Copied));
-            let steps = staged.toast.show_steps();
-            assert_eq!(steps.show_ms, 0.0);
-            place.push(steps.place_ms);
-            paint.push(steps.paint_ms);
-            drop(staged);
-            assert!(slot.borrow().is_some(), "back in the slot");
-            // SAFETY: as above.
-            assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
-            if rounds > 1 {
-                // Presents a frame apart, as captures are: none waits for the one before.
-                std::thread::sleep(ms(30));
+            for m in [0u8, 1, 2] {
+                mode.store(m, Ordering::SeqCst);
+                running.store(true, Ordering::SeqCst);
+                start.wait();
+                let t = Instant::now();
+                let made = match m {
+                    0 => {
+                        while t.elapsed() < Duration::from_micros(1500) {}
+                        None
+                    }
+                    put => {
+                        let (placed, scale) =
+                            toast_place(&renderer, work, ToastSays::Copied).unwrap();
+                        Some(
+                            Toast::hidden(
+                                &renderer,
+                                &slot,
+                                placed,
+                                scale,
+                                ToastSays::Copied,
+                                t,
+                                put == 1,
+                            )
+                            .unwrap(),
+                        )
+                    }
+                };
+                staging[usize::from(m)].push(t.elapsed().as_secs_f64() * 1000.0);
+                running.store(false, Ordering::SeqCst);
+                done.wait();
+                drop(made);
+                std::thread::sleep(Duration::from_millis(30));
             }
         }
-        let median = |v: &mut Vec<f64>| {
+        mode.store(3, Ordering::SeqCst);
+        start.wait();
+        let per_call = other.join().unwrap();
+        let median = |mut v: Vec<f64>| {
             v.sort_by(f64::total_cmp);
             v[v.len() / 2]
         };
+        let of = |m: usize| {
+            per_call
+                .iter()
+                .skip(m)
+                .step_by(3)
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        let [idle, put, fit] = staging;
         eprintln!(
-            "toast staged rounds={rounds} place_ms={:.3} paint_ms={:.3}",
-            median(&mut place),
-            median(&mut paint)
+            "other thread us per round of calls: idle={:.1} put={:.1} fit={:.1}; staging ms: \
+             put={:.3} fit={:.3} (idle {:.3}) rounds={rounds}",
+            median(of(0)),
+            median(of(1)),
+            median(of(2)),
+            median(put),
+            median(fit),
+            median(idle),
         );
     }
 
