@@ -14,8 +14,8 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SW_HIDE, SetTimer, Show
 use super::logging::{log_fade, log_highlight};
 use super::{
     Activation, Cancel, Closing, DIM_TIME, EXIT_TIME, EXTRACT_TIMER, Exit, FADE_TIMER, Go,
-    HINT_TIMER, LOUPE_TIMER, OverlayResult, SHELL_TIMER, Session, SessionMode, Stage, State,
-    TOOLTIP_TIMER, Taker, WATCH_TIMER,
+    HINT_TIMER, LOUPE_TIMER, Overlay, OverlayResult, SHELL_TIMER, Session, SessionMode, Stage,
+    State, TOOLTIP_TIMER, Taker, WATCH_TIMER,
 };
 use crate::frame_pacing::FramePacing;
 
@@ -35,6 +35,17 @@ const RECORD_BAR_REVEAL_DELAY_MS: u32 = 195;
 /// The longest the clearing of the marks at the exit's end waits for the graphics card
 /// ([`State::clear_marks`]).
 const CLEAR_WAIT: Duration = Duration::from_millis(4);
+
+impl Overlay {
+    /// The result of a confirm whose fade keeps the foreground is delivered (on the
+    /// clipboard, or a pin shown): the fading windows go non-activating and a helper
+    /// thread gives the foreground back to the program the overlay opened over
+    /// ([`super::hand_back`]), while the fade plays. Nothing when no such fade runs, it
+    /// was done already, or `SNIP_KEEP_FG=1`.
+    pub fn hand_back_now(&mut self) {
+        self.state.borrow_mut().hand_back_now();
+    }
+}
 
 impl State {
     /// The user closed the overlay with `result`: see [`State::close_as`].
@@ -330,6 +341,7 @@ impl State {
             self.renderer.set_gpu_priority(before);
         }
         // A hand-back not done yet would take the foreground from what comes next.
+        self.hand_back_due = false;
         super::hand_back::windows_hidden();
         self.stop_fade_timer();
         // On multi-monitor setups, add `WS_EX_NOACTIVATE` to every window before hiding so
@@ -409,28 +421,28 @@ impl State {
         session.pacing = Some(FramePacing::default());
         // For cancels and recording handoffs (`restore_now`), make every overlay window
         // click-through and non-activating immediately at 0 ms and restore foreground to the
-        // window underneath. Screenshot/colour/text copy fades (`!restore_now`) do the same,
-        // but `SetForegroundWindow` runs on a helper thread ([`super::hand_back`]), off the
-        // UI thread and the clipboard's way: the program underneath gets the keys, and
-        // Windows its notification, while the fade plays. With `SNIP_KEEP_FG=1` they set only
+        // window underneath. Screenshot/colour/text copy fades (`!restore_now`) set only
         // `WS_EX_TRANSPARENT` (clicks pass straight through and activate the clicked app
-        // natively) and clear `shown_over`, so `ShowWindow(SW_HIDE)` returns the foreground
-        // when the fade ends.
+        // natively): nothing more happens before the result is on the clipboard. Then Core
+        // calls [`Overlay::hand_back_now`], which gives the foreground back from a helper
+        // thread while the fade plays (handed back at confirm, the switch cost the clipboard
+        // about 4 ms). With `SNIP_KEEP_FG=1`, `shown_over` is cleared instead, so
+        // `ShowWindow(SW_HIDE)` returns the foreground when the fade ends.
         if restore_now {
             for w in &self.windows {
                 super::set_ex_style(w.hwnd, true, true);
             }
             self.restore_foreground_if_ours(&mut session);
-        } else if !self.keep_foreground {
-            for w in &self.windows {
-                super::set_ex_style(w.hwnd, true, true);
-            }
-            self.hand_back_if_ours(&session);
         } else {
             for w in &self.windows {
                 super::set_ex_style(w.hwnd, false, true);
             }
-            session.shown_over = 0;
+            if self.keep_foreground {
+                session.shown_over = 0;
+            } else {
+                // `shown_over` stays: the hide gives the foreground back if no hand-back did.
+                self.hand_back_due = true;
+            }
         }
         let now = Instant::now();
         let from = super::session_dim_opacity(&session, now);
@@ -482,6 +494,20 @@ impl State {
         if current == 0 || ours.contains(&current) {
             (self.hand_back)(target, ours);
         }
+    }
+
+    /// [`Overlay::hand_back_now`].
+    fn hand_back_now(&mut self) {
+        if !std::mem::take(&mut self.hand_back_due) {
+            return;
+        }
+        let Some(exit) = &self.exit else {
+            return;
+        };
+        for w in &self.windows {
+            super::set_ex_style(w.hwnd, true, true);
+        }
+        self.hand_back_if_ours(&exit.session);
     }
 
     /// Paints the exit's frame on each window whose display can take it now.
