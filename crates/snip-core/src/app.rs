@@ -5011,6 +5011,9 @@ impl App {
         skip_hidden_scan: bool,
     ) {
         let confirmed = Instant::now();
+        // Taken first: a return below must not leave them set for the next capture.
+        let pin = self.pin_delivery.take();
+        let instant = std::mem::take(&mut self.instant_delivery);
         // Confirmed before a pointer-free picture came in (a quick Enter in Full screen
         // mode, a fast drag): Snipping Tool never has the pointer in a capture, so the
         // read-back waits for it, no longer than the freeze would have.
@@ -5072,7 +5075,6 @@ impl App {
             },
         };
         drop(frozen);
-        let pin = self.pin_delivery.take();
         // A plain rectangle on its way to the clipboard: the clipboard's block is written
         // straight from the read back, ahead of the picture.
         // A small one is copied on this thread at once, with nothing to wake or tap.
@@ -5125,7 +5127,7 @@ impl App {
             skip_hidden_scan,
             started: confirmed,
             pin,
-            instant: std::mem::take(&mut self.instant_delivery),
+            instant,
             clip,
         });
         // With the graphics card idle (PrtScn, no overlay) the copy may be done already.
