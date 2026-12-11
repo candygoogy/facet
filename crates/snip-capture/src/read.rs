@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use snip_geometry::{Bitmap, Rect, Region, Size, luma_bgra};
-use snip_win::{CopyJob, Taken, copy_off_thread};
+use snip_win::{CopyJob, Taken, background_off_thread, copy_off_thread};
 
 use crate::freeze::{Mapped, MappedRows, Staged};
 use crate::{CaptureError, Frozen};
@@ -281,8 +281,8 @@ impl LumaGrid {
 /// Asynchronous 1-byte/px luma readback from [`Frozen`] for magnetic edges
 /// ([`start_luma_read`]). Reuses a caller-supplied byte buffer so repeated sessions avoid
 /// page-faulting a fresh 8.3 MB allocation. A large one (from [`OFF_THREAD_MIN`] bytes of
-/// BGRA) is converted on the copy thread ([`snip_win::copy_off_thread`]): the thread that
-/// renders only maps and unmaps the staging textures. Dropping it while the copy thread
+/// BGRA) is converted off this thread ([`snip_win::background_off_thread`], never ahead of a
+/// capture's read back): the thread that renders only maps and unmaps the staging textures. Dropping it while the copy thread
 /// converts stops that pass and waits for it (at most one band of rows) before unmapping.
 pub struct LumaReadback {
     bounds: Rect,
@@ -424,7 +424,7 @@ impl LumaReadback {
             self.mapped.iter().map(|(p, m)| (*p, m.rows())).collect();
         let bounds = self.bounds;
         let mut out = std::mem::take(&mut self.out);
-        self.copy = Some(copy_off_thread(
+        self.copy = Some(background_off_thread(
             move |stop: &AtomicBool| {
                 let size = bounds.size();
                 let len = (size.w as usize).saturating_mul(size.h as usize);
