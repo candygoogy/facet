@@ -1207,7 +1207,7 @@ impl PinManager {
             return;
         };
         cover.ahead = true;
-        self.each_covered(|s| {
+        self.each_covered(|_, s| {
             if let Some(Err(e)) = s.chrome.borrow().as_ref().map(|c| c.layer.prepare_cover()) {
                 s.failed("its frame's fade", &e);
             }
@@ -1225,7 +1225,7 @@ impl PinManager {
         if let Some(c) = self.cover.as_mut() {
             c.back = false;
         }
-        self.each_covered(|s| window::fade_cover(s, true));
+        self.each_covered(|hwnd, s| window::fade_cover(hwnd, s, true));
     }
 
     /// The overlay closed and fades out: the chromes it holds fade back in over it. Once.
@@ -1233,15 +1233,27 @@ impl PinManager {
         if self.cover.as_ref().is_none_or(|c| c.back) {
             return;
         }
-        self.each_covered(|s| window::fade_cover(s, false));
+        self.each_covered(|hwnd, s| window::fade_cover(hwnd, s, false));
         if let Some(c) = self.cover.as_mut() {
             c.back = true;
         }
     }
 
     /// The overlay's windows are gone (or never showed): each chrome it held is its pin's
-    /// again, directly above it, fading back in if it does not yet.
+    /// again, directly above it, fading back in if it does not yet, and each pin takes the
+    /// pointer again: a hover or press the overlay cut short ends unless the pointer is
+    /// still over the pin.
     pub fn uncover(&mut self) {
+        let mut at = windows::Win32::Foundation::POINT::default();
+        // SAFETY: `at` is a live local; a failed read leaves the pointer unknown.
+        let pointer = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) }
+            .is_ok()
+            .then_some(Point { x: at.x, y: at.y });
+        self.uncover_at(pointer);
+    }
+
+    /// [`PinManager::uncover`] with the pointer at `pointer` (on the virtual desktop).
+    fn uncover_at(&mut self, pointer: Option<Point>) {
         self.reveal();
         let Some(cover) = self.cover.take() else {
             return;
@@ -1253,7 +1265,7 @@ impl PinManager {
             .chain(self.spare.as_ref())
         {
             if cover.pins.contains(&p.hwnd) {
-                window::uncover(p.hwnd, &p.state);
+                window::uncover(p.hwnd, &p.state, pointer);
             }
         }
     }
@@ -1265,7 +1277,7 @@ impl PinManager {
     }
 
     /// Calls `f` on each pin window whose chrome the overlay holds, the spare's included.
-    fn each_covered(&self, f: impl Fn(&window::PinState)) {
+    fn each_covered(&self, f: impl Fn(HWND, &window::PinState)) {
         let Some(cover) = &self.cover else { return };
         for w in self
             .pins
@@ -1274,7 +1286,7 @@ impl PinManager {
             .chain(self.spare.as_ref())
         {
             if cover.pins.contains(&w.hwnd) && w.state.covered.get() {
-                f(&w.state);
+                f(w.hwnd, &w.state);
             }
         }
     }
@@ -1387,5 +1399,77 @@ mod tests {
         assert!(!is_chrome_window(desktop));
         // SAFETY: our window, on this thread.
         unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(chrome) }.unwrap();
+    }
+
+    /// The pointer was over a pin, pressing it, as a capture's overlay covered it, so the pin
+    /// never heard it leave: when the overlay gives the chrome back, the hover ends as a
+    /// leave does with the pointer elsewhere, and the press with it, so the pin is neither
+    /// left lifted nor dragged by the next move; with the pointer still over it, it stays
+    /// hovered.
+    #[test]
+    fn the_give_back_ends_a_hover_and_press_the_overlay_cut_short() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SendMessageW, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        };
+        snip_win::set_dpi_awareness().unwrap();
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let mut pins = PinManager::new(PinOptions {
+            show: false,
+            animate: Some(false),
+        });
+        let mut picture = Bitmap::new(Size { w: 40, h: 30 });
+        picture.bgra.fill(0xff);
+        let id = pins
+            .pin_bitmap(&renderer, &picture, Point { x: 300, y: 200 })
+            .unwrap();
+        let pin = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
+        let send = |msg: u32, x: i32, y: i32| {
+            let lp = LPARAM(((y as u16 as isize) << 16) | x as u16 as isize);
+            // SAFETY: our window, on this thread: a direct call.
+            unsafe { SendMessageW(pin, msg, Some(WPARAM(0)), Some(lp)) };
+        };
+        // SAFETY: a hidden window of a system class, on this thread.
+        let overlay = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let owners = [(overlay.0 as isize, pins.rect(id).unwrap())];
+        let leaves = |pins: &mut PinManager| {
+            pins.take_events()
+                .iter()
+                .filter(|e| **e == PinEvent::HoverLeave(id))
+                .count()
+        };
+
+        send(WM_MOUSEMOVE, 5, 5);
+        send(WM_LBUTTONDOWN, 5, 5);
+        pins.cover(&owners);
+        pins.uncover_at(Some(Point { x: 900, y: 900 }));
+        assert_eq!(leaves(&mut pins), 1, "the hover ends at the give-back");
+        let at = pins.rect(id);
+        send(WM_MOUSEMOVE, 200, 150);
+        assert_eq!(pins.rect(id), at, "the press ended: the move drags nothing");
+
+        // Still over the pin: it stays hovered.
+        pins.cover(&owners);
+        pins.uncover_at(Some(Point { x: 310, y: 210 }));
+        assert_eq!(leaves(&mut pins), 0);
+        // SAFETY: our window, on this thread.
+        unsafe { DestroyWindow(overlay) }.unwrap();
     }
 }

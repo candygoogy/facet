@@ -26,6 +26,7 @@ use snip_win::WinError;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::time::Duration;
 use tracing::warn;
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
@@ -34,8 +35,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_UP,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DeferWindowPos,
@@ -71,8 +72,17 @@ const TIMER_HINT: usize = 2;
 const TIMER_TIP: usize = 4;
 /// Timer id: a hidden pin's fade has played; its windows can go out of sight.
 const TIMER_HIDDEN: usize = 5;
+/// Timer id: the chrome's fade back in after a capture's overlay has played; the chrome can
+/// let go of it ([`PinChrome::settle_cover`]).
+const TIMER_COVER: usize = 6;
 /// Every timer a pin window sets.
-const TIMERS: [usize; 4] = [TIMER_CLOSED, TIMER_HINT, TIMER_TIP, TIMER_HIDDEN];
+const TIMERS: [usize; 5] = [
+    TIMER_CLOSED,
+    TIMER_HINT,
+    TIMER_TIP,
+    TIMER_HIDDEN,
+    TIMER_COVER,
+];
 /// The window class of a click-through pin's badge ([`sync_badge`]).
 const BADGE_CLASS: PCWSTR = w!("snip.pinbadge");
 /// The badge's window hands its mouse message (`wParam`, with its `lParam`) to the pin's.
@@ -508,20 +518,37 @@ pub(super) fn cover(s: &PinState, owner: HWND) {
     }
 }
 
-/// The chrome fades out (`covered`) or back in ([`PinChrome::cover`]), from the next commit,
-/// committed here.
-pub(super) fn fade_cover(s: &PinState, covered: bool) {
+/// The chrome of the pin `hwnd` fades out (`covered`) or back in ([`PinChrome::cover`]),
+/// from the next commit, committed here; back in, it lets go of the fade once that has
+/// played ([`PinChrome::settle_cover`], at [`TIMER_COVER`]).
+pub(super) fn fade_cover(hwnd: HWND, s: &PinState, covered: bool) {
     let faded = s.chrome.borrow().as_ref().map(|c| c.layer.cover(covered));
-    match faded {
-        Some(Ok(())) => s.commit("its frame under the overlay"),
+    commit_cover(hwnd, s, faded);
+}
+
+/// Commits what [`fade_cover`] or [`PinChrome::settle_cover`] did; a fade back in still
+/// playing is settled at [`TIMER_COVER`], a frame after its end.
+fn commit_cover(hwnd: HWND, s: &PinState, done: Option<Result<Option<Duration>, WinError>>) {
+    match done {
+        Some(Ok(left)) => {
+            if let Some(left) = left {
+                let ms =
+                    u32::try_from(left.as_millis()).map_or(u32::MAX, |ms| ms.saturating_add(17));
+                // SAFETY: our window, on this thread; no callback, so WM_TIMER is posted to
+                // it. Set again, it is replaced.
+                unsafe { SetTimer(Some(hwnd), TIMER_COVER, ms, None) };
+            }
+            s.commit("its frame under the overlay");
+        }
         Some(Err(e)) => s.failed("its frame under the overlay", &e),
         None => {}
     }
 }
 
 /// The overlay has gone: the chrome's window is the pin's again, put back directly above it
-/// in the Z order (where the overlay had taken it), with the badge's window over it as before.
-pub(super) fn uncover(hwnd: HWND, s: &PinState) {
+/// in the Z order (where the overlay had taken it), with the badge's window over it as before,
+/// and the pin takes the pointer, at `pointer`, again ([`regain_pointer`]).
+pub(super) fn uncover(hwnd: HWND, s: &PinState, pointer: Option<Point>) {
     if !s.covered.replace(false) {
         return;
     }
@@ -564,6 +591,7 @@ pub(super) fn uncover(hwnd: HWND, s: &PinState) {
     }
     drop(chrome);
     sync_badge(hwnd, s);
+    regain_pointer(hwnd, s, pointer);
 }
 
 /// Whether `msg` asks the window to close the way Windows closes windows: Alt+F4 (which
@@ -1387,14 +1415,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
         WM_MOUSEMOVE => {
             if !s.hovered.get() && !s.closing.get() {
                 s.hovered.set(true);
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                // SAFETY: `tme` is a live local, filled in.
-                let _ = unsafe { TrackMouseEvent(&mut tme) };
+                track_leave(hwnd);
                 s.note(PinEvent::HoverEnter(id));
                 sync_chrome(s);
                 s.commit("its chrome");
@@ -1422,13 +1443,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         WM_MOUSELEAVE => {
-            cancel_hint(hwnd, s, true);
-            s.button_hot.set(false);
-            if s.hovered.replace(false) {
-                s.note(PinEvent::HoverLeave(id));
-                sync_chrome(s);
-                s.commit("its chrome");
-            }
+            leave(hwnd, s);
             Some(LRESULT(0))
         }
         WM_LBUTTONDBLCLK => {
@@ -1579,6 +1594,13 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             }
             Some(LRESULT(0))
         }
+        WM_TIMER if wp.0 == TIMER_COVER => {
+            // SAFETY: our window's timer, on this thread.
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_COVER) };
+            let settled = s.chrome.borrow().as_ref().map(|c| c.layer.settle_cover());
+            commit_cover(hwnd, s, settled);
+            Some(LRESULT(0))
+        }
         WM_TIMER if wp.0 == TIMER_CLOSED => {
             // SAFETY: our window's timer, on this thread.
             let _ = unsafe { KillTimer(Some(hwnd), TIMER_CLOSED) };
@@ -1587,6 +1609,59 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         _ => None,
+    }
+}
+
+/// Asks Windows for a `WM_MOUSELEAVE` once the pointer leaves the window.
+fn track_leave(hwnd: HWND) {
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    // SAFETY: `tme` is a live local, filled in.
+    let _ = unsafe { TrackMouseEvent(&mut tme) };
+}
+
+/// The pointer has left the pin: a hint goes, and a hovered pin's glow, button and lift
+/// fade out as they leave.
+fn leave(hwnd: HWND, s: &PinState) {
+    cancel_hint(hwnd, s, true);
+    s.button_hot.set(false);
+    if s.hovered.replace(false) {
+        s.note(PinEvent::HoverLeave(s.id.get()));
+        sync_chrome(s);
+        s.commit("its chrome");
+    }
+}
+
+/// Something came between the pointer, now at `pointer` (on the virtual desktop; `None`
+/// when it cannot be read), and the pin: a capture's overlay, whose windows took the
+/// mouse. A press or drag cannot have outlived it: it ends, put down. A hover whose leave
+/// never came (the pointer was over the pin as the overlay covered it) ends now as a leave
+/// does, unless the pointer is over the pin, where the next leave is asked for again.
+pub(super) fn regain_pointer(hwnd: HWND, s: &PinState, pointer: Option<Point>) {
+    if s.grab.get().is_some() || s.button_down.get() || s.badge_down.get() {
+        // SAFETY: plain query; our window only gives up a capture it holds.
+        if unsafe { GetCapture() } == hwnd {
+            // SAFETY: releasing the mouse is harmless when this window does not hold it.
+            let _ = unsafe { ReleaseCapture() };
+        }
+        end_drag(hwnd, s);
+        s.badge_down.set(false);
+        if s.button_down.replace(false) {
+            sync_chrome(s);
+            s.commit("its chrome");
+        }
+    }
+    if !s.hovered.get() {
+        return;
+    }
+    if pointer.is_some_and(|p| window_rect(hwnd).contains(p)) {
+        track_leave(hwnd);
+    } else {
+        leave(hwnd, s);
     }
 }
 
