@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::core::Interface;
 
-use crate::easing::{CubicCurve, accelerate_curve, open_curve};
+use crate::easing::{CubicCurve, accelerate_curve, linear_curve, open_curve};
 use crate::pin_chrome::decelerate_curve;
 use crate::renderer::{
     Renderer, SurfaceLayer, Target, begin_time, composition_device, is_loss, set_opacity, win,
@@ -282,14 +282,15 @@ impl PinLayer {
     }
 
     /// The close: from `opacity` to nothing and from its size to [`CLOSE_SCALE`] about the
-    /// centre of a window of `window` pixels, over [`motion::FAST_MS`] on accelerate, played
-    /// by the compositor from the next commit. Nothing needs painting meanwhile. A pin
-    /// hidden with the others leaves the same way.
+    /// centre of a window of `window` pixels, over [`motion::FAST_MS`] ([`close_curves`]:
+    /// the opacity evenly, the shrink on accelerate), played by the compositor from the next
+    /// commit. Nothing needs painting meanwhile. A pin hidden with the others leaves the same
+    /// way.
     pub fn fade_out(&self, window: Size, opacity: f32) -> Result<(), WinError> {
-        let unit = accelerate_curve(motion::FAST_MS as f64 / 1000.0);
+        let (fade, shrink) = close_curves();
         self.play_whole(
             window,
-            &unit,
+            (&fade, &shrink),
             (opacity.clamp(0.0, 1.0), 0.0),
             (1.0, CLOSE_SCALE),
         )
@@ -303,7 +304,7 @@ impl PinLayer {
         let unit = decelerate_curve(motion::FAST_MS as f64 / 1000.0);
         self.play_whole(
             window,
-            &unit,
+            (&unit, &unit),
             (0.0, opacity.clamp(0.0, 1.0)),
             (CLOSE_SCALE, 1.0),
         )
@@ -340,15 +341,16 @@ impl PinLayer {
 
     /// The whole pin (the picture's root and the frame's) from `opacity.0` to `opacity.1`
     /// (the frame's whole from nothing or to nothing alongside, its parts keeping their own
-    /// opacities under it) and from `scale.0` to `scale.1` about the centre of a window of
-    /// `window` pixels, along `unit` (0 to 1).
+    /// opacities under it) along `units.0` (0 to 1), and from `scale.0` to `scale.1` about
+    /// the centre of a window of `window` pixels along `units.1`.
     fn play_whole(
         &self,
         window: Size,
-        unit: &CubicCurve,
+        units: (&CubicCurve, &CubicCurve),
         opacity: (f32, f32),
         scale: (f32, f32),
     ) -> windows::core::Result<()> {
+        let (unit, scale_unit) = units;
         let fade = unit.lerp(opacity.0, opacity.1);
         // The frame's whole goes from or to 1: its parts keep their own opacities under it.
         let frame_fade = if opacity.1 >= opacity.0 {
@@ -356,7 +358,7 @@ impl PinLayer {
         } else {
             unit.lerp(1.0, 0.0)
         };
-        let shrink = unit.lerp(scale.0, scale.1);
+        let shrink = scale_unit.lerp(scale.0, scale.1);
         let transform = match self.shrink.take() {
             Some(s) => s,
             // SAFETY: a plain call on a live device.
@@ -498,6 +500,14 @@ fn fade_curve() -> &'static CubicCurve {
     CURVE.get_or_init(|| decelerate_curve(motion::FASTER_MS as f64 / 1000.0))
 }
 
+/// The close's curves over [`motion::FAST_MS`], each 0 to 1: the opacity evenly, the
+/// shrink on accelerate (the rule of `controls/motion.rs`: an opacity leaves evenly, only
+/// what moves or shrinks leaves on accelerate).
+fn close_curves() -> (CubicCurve, CubicCurve) {
+    let seconds = motion::FAST_MS as f64 / 1000.0;
+    (linear_curve(seconds), accelerate_curve(seconds))
+}
+
 /// `unit` (0 to 1) mapped onto `from` to `to` ([`CubicCurve::lerp`]) as a DirectComposition
 /// animation of `device` starting at the compositor's current time, without making the
 /// mapped curve.
@@ -585,5 +595,20 @@ mod tests {
         near(frame_opacities(0.6), (0.0, 0.6));
         near(frame_opacities(0.2), (0.0, RING_FLOOR));
         near(frame_opacities(0.0), (0.0, RING_FLOOR));
+    }
+
+    /// A closing or hidden pin fades evenly (half gone halfway) while it shrinks on
+    /// accelerate (barely begun halfway), both over the same 167 ms.
+    #[test]
+    fn a_closing_pin_fades_evenly_and_shrinks_on_accelerate() {
+        let (fade, shrink) = close_curves();
+        let half = motion::FAST_MS as f64 / 2000.0;
+        assert_eq!(fade.duration, shrink.duration);
+        assert!((fade.at(half) - 0.5).abs() < 0.01, "{}", fade.at(half));
+        assert!(shrink.at(half) < 0.15, "{}", shrink.at(half));
+        assert_eq!(
+            (fade.at(fade.duration), shrink.at(shrink.duration)),
+            (1.0, 1.0)
+        );
     }
 }

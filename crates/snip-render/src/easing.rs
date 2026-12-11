@@ -223,6 +223,23 @@ pub fn accelerate_curve(seconds: f64) -> CubicCurve {
     )
 }
 
+/// From 0 to 1 evenly over `seconds`, for the compositor: how an opacity leaves (the rule
+/// of `controls/motion.rs`: evenly, so it does not hang near full and then drop).
+pub(crate) fn linear_curve(seconds: f64) -> CubicCurve {
+    let seconds = seconds.max(1e-3);
+    CubicCurve {
+        pieces: vec![CubicPiece {
+            begin: 0.0,
+            constant: 0.0,
+            linear: (1.0 / seconds) as f32,
+            quadratic: 0.0,
+            cubic: 0.0,
+        }],
+        duration: seconds,
+        end: 1.0,
+    }
+}
+
 /// The easing curve `cubic-bezier(p)` over `seconds` as `pieces` Hermite pieces. The pieces
 /// split the Bézier's own parameter evenly, so they are short in time where the curve turns
 /// fast. `p`'s x coordinates must lie in 0..=1 and not both be 0 (the slope at the ends must

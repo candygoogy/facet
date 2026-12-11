@@ -53,7 +53,7 @@ use crate::controls::paint::{
     ShadowDip, glyph, label_rect, paint_label, paint_label_panel, shadow_layers,
 };
 use crate::controls::{Tooltip, hint_beside, hint_text_width, on_accent, paint_tooltip_with};
-use crate::easing::{CubicCurve, CubicPiece, accelerate_curve, decelerate, open_curve};
+use crate::easing::{CubicCurve, CubicPiece, decelerate, linear_curve, open_curve};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle};
 use crate::pin_layer::{PinLayer, compositor_animation};
 use crate::renderer::{Renderer, SurfaceLayer, win};
@@ -819,14 +819,14 @@ pub(crate) fn label_at(
     Point { x, y: y - shadow }
 }
 
-/// How a fade eases.
+/// How a fade eases. An opacity never leaves on accelerate (the rule of
+/// `controls/motion.rs`: it would hang near full, then drop); only the close's shrink does
+/// ([`PinLayer::fade_out`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ease {
     /// Fluent's decelerate: what enters.
     In,
-    /// Fluent's accelerate: what leaves.
-    Out,
-    /// Even: tooltips and hints.
+    /// Even: what leaves, tooltips and hints.
     Linear,
 }
 
@@ -897,7 +897,6 @@ impl Fade {
         let seconds = ms as f64 / 1000.0 * f64::from((to - from).abs());
         let unit = match ease {
             Ease::In => decelerate_curve(seconds),
-            Ease::Out => accelerate_curve(seconds),
             Ease::Linear => linear_curve(seconds),
         };
         self.play(device, unit.lerp(from, to))
@@ -949,22 +948,6 @@ pub(crate) fn decelerate_curve(seconds: f64) -> CubicCurve {
         .collect();
     CubicCurve {
         pieces,
-        duration: seconds,
-        end: 1.0,
-    }
-}
-
-/// From 0 to 1 evenly over `seconds`.
-fn linear_curve(seconds: f64) -> CubicCurve {
-    let seconds = seconds.max(1e-3);
-    CubicCurve {
-        pieces: vec![CubicPiece {
-            begin: 0.0,
-            constant: 0.0,
-            linear: (1.0 / seconds) as f32,
-            quadratic: 0.0,
-            cubic: 0.0,
-        }],
         duration: seconds,
         end: 1.0,
     }
@@ -1545,14 +1528,22 @@ impl PinChrome {
     /// Shows the ring's glow (`lit`: while the pin is hovered, has the focus or is dragged;
     /// never in High Contrast) or not, and the close button (`button`: while the pin is
     /// hovered) or not, fading between; while it is hovered its deeper shadow comes
-    /// [`HOVER_LIFT`] of the way in, so the pin rises a little under the pointer.
+    /// [`HOVER_LIFT`] of the way in, so the pin rises a little under the pointer. The
+    /// button's hover and press looks fade out with it, as they are (they lie under its
+    /// fade), and start dark when it comes back from nothing.
     pub fn show(&self, lit: bool, button: bool) -> Result<(), WinError> {
         let look = self.look.get();
         let fade = |f: &Fade, on: bool| {
             if on {
                 f.to(&self.device, 1.0, motion::FASTER_MS, Ease::In, look.animate)
             } else {
-                f.to(&self.device, 0.0, motion::FAST_MS, Ease::Out, look.animate)
+                f.to(
+                    &self.device,
+                    0.0,
+                    motion::FAST_MS,
+                    Ease::Linear,
+                    look.animate,
+                )
             }
         };
         fade(&self.glow_fade, lit && !look.high_contrast)?;
@@ -1560,17 +1551,18 @@ impl PinChrome {
             self.lift_shadow()?;
         }
         let room = pin_close_button(self.pin.get(), self.scale.get(), self.small.get()).is_some();
-        fade(&self.button, button && room)?;
-        if !button {
+        let shown = button && room;
+        if shown && self.button.now() < 1e-3 {
+            // Unseen under the button's fade, which is at nothing.
             self.hot.set_now(0.0)?;
             self.pressed.set_now(0.0)?;
         }
-        Ok(())
+        fade(&self.button, shown)
     }
 
     /// The pin is picked up (`up`: a drag has begun) or put down: the deeper shadow fades in
-    /// over [`motion::FAST_MS`] on decelerate, or back (to the hover's lift, or out) on
-    /// accelerate.
+    /// over [`motion::FAST_MS`] on decelerate, or back (to the hover's lift, or out)
+    /// evenly.
     pub fn lifted(&self, up: bool) -> Result<(), WinError> {
         self.lifted.set(up);
         self.lift_shadow()
@@ -1578,7 +1570,7 @@ impl PinChrome {
 
     /// The deeper shadow to where the pin's state puts it: whole while dragged,
     /// [`HOVER_LIFT`] while hovered, else none; rising over [`motion::FAST_MS`] on
-    /// decelerate, settling on accelerate.
+    /// decelerate, settling evenly.
     fn lift_shadow(&self) -> Result<(), WinError> {
         let animate = self.look.get().animate;
         let to = if self.lifted.get() {
@@ -1591,7 +1583,7 @@ impl PinChrome {
         let ease = if to > self.up_fade.now() {
             Ease::In
         } else {
-            Ease::Out
+            Ease::Linear
         };
         self.up_fade
             .to(&self.device, to, motion::FAST_MS, ease, animate)
@@ -1691,8 +1683,12 @@ impl PinChrome {
     }
 
     /// The close button is under the pointer (`hot`) and held (`pressed`): its looks blend
-    /// over [`motion::FASTER_MS`].
+    /// over [`motion::FASTER_MS`]. While the button leaves or is gone they stay as they are
+    /// and fade with it ([`PinChrome::show`]).
     pub fn button_state(&self, hot: bool, pressed: bool) -> Result<(), WinError> {
+        if self.button.target.get() == 0.0 {
+            return Ok(());
+        }
         let animate = self.look.get().animate;
         let target = |on: bool| if on { 1.0 } else { 0.0 };
         self.hot.to(
@@ -1727,19 +1723,19 @@ impl PinChrome {
     }
 
     /// The pin closes: the button, label and hint fade out with it, over
-    /// [`motion::FAST_MS`] on accelerate, as the frame does ([`PinLayer::fade_out`]); at
+    /// [`motion::FAST_MS`] evenly, as the frame does ([`PinLayer::fade_out`]); at
     /// once with animations off.
     pub fn close(&self) -> Result<(), WinError> {
         let animate = self.look.get().animate;
         for f in [&self.button, &self.label, &self.hint] {
-            f.to(&self.device, 0.0, motion::FAST_MS, Ease::Out, animate)?;
+            f.to(&self.device, 0.0, motion::FAST_MS, Ease::Linear, animate)?;
         }
         Ok(())
     }
 
     /// A capture's overlay comes over the pin (`covered`): the whole chrome, which the
-    /// overlay's frozen picture leaves out, fades out over [`motion::FAST_MS`] on
-    /// accelerate, as when the pin closes; or the overlay goes: it fades back in over the
+    /// overlay's frozen picture leaves out, fades out over [`motion::FAST_MS`] evenly,
+    /// as when the pin closes; or the overlay goes: it fades back in over the
     /// same on decelerate. From where it is, should it turn halfway; at once with
     /// animations off. Shown from the next commit.
     pub fn cover(&self, covered: bool) -> Result<(), WinError> {
@@ -1752,7 +1748,7 @@ impl PinChrome {
             return Ok(());
         };
         if covered {
-            fade.to(&self.device, 0.0, motion::FAST_MS, Ease::Out, animate)
+            fade.to(&self.device, 0.0, motion::FAST_MS, Ease::Linear, animate)
         } else {
             fade.to(&self.device, 1.0, motion::FAST_MS, Ease::In, animate)
         }
@@ -2218,6 +2214,70 @@ impl PinChrome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hidden window for the compositor's tests, never shown; destroyed with the thread.
+    fn hidden_window() -> isize {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        // SAFETY: a plain popup of the predefined STATIC class, without WS_VISIBLE.
+        unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap()
+        .0 as isize
+    }
+
+    /// The pointer leaves the pin through its lit close button: the red look fades out with
+    /// the button instead of going at once, and a button coming back from nothing starts
+    /// dark.
+    #[test]
+    fn the_close_buttons_hover_look_fades_with_it() {
+        let renderer = Renderer::new(crate::Backend::Software).unwrap();
+        let layer = renderer.for_pin_window(hidden_window()).unwrap();
+        let look = ChromeLook {
+            dark: false,
+            accent: [255, 0, 0, 255],
+            on_accent: [255, 255, 255, 255],
+            high_contrast: false,
+            animate: false,
+        };
+        let chrome = renderer
+            .pin_chrome(&layer, hidden_window(), 100, look)
+            .unwrap();
+        chrome.pin.set(Size { w: 400, h: 300 });
+        chrome.show(true, true).unwrap();
+        chrome.button_state(true, false).unwrap();
+        assert_eq!(chrome.hot.now(), 1.0);
+        chrome.look.set(ChromeLook {
+            animate: true,
+            ..look
+        });
+        chrome.show(true, false).unwrap();
+        chrome.button_state(false, false).unwrap();
+        assert!(
+            chrome.button.curve.borrow().is_some(),
+            "the button fades out"
+        );
+        assert_eq!((chrome.hot.now(), chrome.hot.target.get()), (1.0, 1.0));
+        chrome.look.set(look);
+        chrome.show(true, false).unwrap();
+        chrome.show(true, true).unwrap();
+        assert_eq!(chrome.hot.target.get(), 0.0, "back from nothing, dark");
+    }
 
     /// The close button of a pin of `pin` at `scale_percent`, small as it would be from the
     /// start.
