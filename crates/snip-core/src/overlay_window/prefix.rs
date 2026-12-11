@@ -1,7 +1,6 @@
 //! The Win+Shift prefix's warm-up of the first frame ([`crate::prefix_warm`] says when), and
 //! the raise of the hidden windows to the top of the Z order ahead of the show.
 
-use std::sync::OnceLock;
 use std::time::Instant;
 
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -13,17 +12,6 @@ use snip_geometry::Mode;
 use snip_render::{capture_bar, warm_marks};
 
 use super::{Overlay, State, SystemLook};
-
-/// The environment variable that, set to `0` (`off`, `false`), leaves the hidden windows where
-/// they are at the prefix ([`Overlay::raise_ahead`]): for the screen session's A/B of the
-/// open's time. Read once; removed after it.
-const RAISE_VAR: &str = "SNIP_PREFIX_RAISE";
-
-/// Whether the prefix raises the hidden windows ([`RAISE_VAR`]).
-pub(crate) fn raise_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::warm::switch_on(std::env::var(RAISE_VAR).ok().as_deref()))
-}
 
 /// Flags of a Z-order move that neither shows, moves, sizes nor activates.
 const Z_ONLY: windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS =

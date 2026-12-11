@@ -2282,10 +2282,8 @@ impl App {
             }
         }
         // The overlay's hidden windows to the top now, so its show moves nothing in the Z
-        // order (not with `SNIP_PREFIX_RAISE=0`); first, so the pins' chromes lent next ride
-        // above them.
+        // order; first, so the pins' chromes lent next ride above them.
         if ready
-            && crate::overlay_window::prefix_raise_enabled()
             && let Some(o) = self
                 .overlay
                 .as_mut()

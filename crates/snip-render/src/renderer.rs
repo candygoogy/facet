@@ -39,10 +39,10 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD,
-    DCOMPOSITION_OPACITY_MODE_MULTIPLY, DCompositionCreateDevice, DCompositionCreateDevice2,
-    IDCompositionAnimation, IDCompositionClip, IDCompositionDevice, IDCompositionEffect,
-    IDCompositionEffectGroup, IDCompositionScaleTransform, IDCompositionSurface,
-    IDCompositionTarget, IDCompositionVirtualSurface, IDCompositionVisual, IDCompositionVisual2,
+    DCOMPOSITION_OPACITY_MODE_MULTIPLY, DCompositionCreateDevice2, IDCompositionAnimation,
+    IDCompositionClip, IDCompositionDevice, IDCompositionEffect, IDCompositionEffectGroup,
+    IDCompositionScaleTransform, IDCompositionSurface, IDCompositionTarget,
+    IDCompositionVirtualSurface, IDCompositionVisual, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_PIXEL_GEOMETRY_FLAT,
@@ -1409,14 +1409,6 @@ fn client_size(hwnd: HWND) -> Result<Size, WinError> {
 /// so a visual casts to `IDCompositionVisual2` and takes the multiply opacity mode (a device
 /// from `DCompositionCreateDevice` refuses the cast). Nothing else changes.
 pub(crate) fn composition_device(dxgi: &IDXGIDevice) -> Result<IDCompositionDevice, WinError> {
-    // `SNIP_DCOMP_MULTIPLY=0`, read once: the version 1 device as before (no multiply mode),
-    // to compare the fades side by side.
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *OFF.get_or_init(|| std::env::var_os("SNIP_DCOMP_MULTIPLY").is_some_and(|v| v == "0")) {
-        // SAFETY: a live DXGI device; the call only makes the composition device.
-        return unsafe { DCompositionCreateDevice(dxgi) }
-            .map_err(win("render: DCompositionCreateDevice"));
-    }
     // SAFETY: a live DXGI device; the call only makes the composition device.
     unsafe { DCompositionCreateDevice2(dxgi) }.map_err(win("render: DCompositionCreateDevice2"))
 }

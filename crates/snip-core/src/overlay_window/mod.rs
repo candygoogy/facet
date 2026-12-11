@@ -107,7 +107,6 @@ mod toolbar_keys;
 mod tooltips;
 mod zones;
 use access_keys::{AccessKeys, is_alt};
-pub(crate) use prefix::raise_enabled as prefix_raise_enabled;
 pub(crate) use zones::ZoneProvider;
 use zones::{WM_OVERLAY_ZONES, ZoneHover};
 
@@ -316,16 +315,15 @@ pub const FG_THREAD_VAR: &str = "SNIP_FG_THREAD";
 /// user's screen check.
 pub const FOCUS_BY_ACTIVATION_VAR: &str = "SNIP_FOCUS_BY_ACTIVATION";
 
-/// During the entrance, a pointer that moves as the overlay opens is followed on the
-/// compositor's clock from the show on ([`State::watch_from_show`]), not only after a first
-/// move message, whose turn of the loop handles the activation and the overlay's own posted
-/// work first; and that work (`WM_ACTIVATE`, the bars' warm-up, zones coming in) first
-/// paints a frame that waits
-/// ([`State::entrance_pointer_first`]). The user's real use of 2026-12-11: the first frame
-/// of such a pointer came 9 to 23 ms after the show, 3 to 4.7 ms of it in those messages.
-/// This environment variable set to `0` (`off`, `false`) keeps the order before; read once,
-/// as the overlay is made. Removed after the user's screen check.
-pub const ENTRANCE_POINTER_VAR: &str = "SNIP_ENTRANCE_POINTER";
+// During the entrance, a pointer that moves as the overlay opens is followed on the
+// compositor's clock from the show on ([`State::watch_from_show`]), not only after a first
+// move message, whose turn of the loop handles the activation and the overlay's own posted
+// work first; and that work (`WM_ACTIVATE`, the bars' warm-up, zones coming in) first
+// paints a frame that waits
+// ([`State::entrance_pointer_first`]). The user's real use of 2026-12-11: the first frame
+// of such a pointer came 9 to 23 ms after the show, 3 to 4.7 ms of it in those messages;
+// on the screen (`xtask smooth`, `entrance moving`, 2026-12-11) 3 of 3 runs without a late
+// frame, against 2 of 3 before.
 
 /// The highlight's flight in Window mode and over Rectangle mode's zones paints each frame
 /// [`HOVER_LATCH_MARGIN`] before the compositor's next one ([`State::hover_latches`]). This
@@ -1986,9 +1984,6 @@ struct State {
     fg_thread: bool,
     /// The helper's switch done, the activation gives the focus ([`FOCUS_BY_ACTIVATION_VAR`]).
     focus_by_activation: bool,
-    /// The entrance follows the pointer from the show, ahead of the activation's work
-    /// ([`ENTRANCE_POINTER_VAR`]).
-    entrance_pointer: bool,
     /// The highlight's flight is late latched ([`HOVER_LATCH_VAR`]).
     hover_latch: bool,
     /// The window with the keyboard focus on this thread (`GetFocus`; tests replace it).
@@ -2302,9 +2297,6 @@ impl Overlay {
             fg_thread: crate::warm::switch_on(std::env::var(FG_THREAD_VAR).ok().as_deref()),
             focus_by_activation: crate::warm::switch_on(
                 std::env::var(FOCUS_BY_ACTIVATION_VAR).ok().as_deref(),
-            ),
-            entrance_pointer: crate::warm::switch_on(
-                std::env::var(ENTRANCE_POINTER_VAR).ok().as_deref(),
             ),
             hover_latch: crate::warm::switch_on(std::env::var(HOVER_LATCH_VAR).ok().as_deref()),
             focus_now,
@@ -6243,21 +6235,20 @@ impl State {
     /// watch began with the first move message, whose turn handled the activation and the
     /// overlay's posted work before the frame. A still pointer ends the watch after
     /// [`crate::pointer_watch::STILL_FOR`] with nothing painted; it begins with no move
-    /// ([`PointerWatch::moved`]), so no hover frame is late latched for it. Off with
-    /// [`ENTRANCE_POINTER_VAR`].
+    /// ([`PointerWatch::moved`]), so no hover frame is late latched for it.
     fn watch_from_show(&mut self, cursor: Option<Point>, now: Instant) {
         let Some(p) = cursor else { return };
         let entering = self
             .session
             .as_ref()
             .is_some_and(|s| matches!(s.stage, Stage::Entering { .. }));
-        if self.entrance_pointer && entering && self.hover_watch.is_none() && self.hovering() {
+        if entering && self.hover_watch.is_none() && self.hovering() {
             self.hover_watch = Some(PointerWatch::after(Some(p), p, now));
         }
     }
 
     /// Before the activation (`WM_ACTIVATE`) or the overlay's own posted work (the bars'
-    /// warm-up, zones coming in) during the entrance ([`ENTRANCE_POINTER_VAR`]): a watched
+    /// warm-up, zones coming in) during the entrance: a watched
     /// pointer is read now and a move shows at once where its window can take a frame
     /// ([`State::watch_pointer`]), and a frame a window waits for (the highlight's flight)
     /// is painted if its display can take it, so the work runs after that frame instead of
@@ -6268,7 +6259,7 @@ impl State {
             .session
             .as_ref()
             .is_some_and(|s| matches!(s.stage, Stage::Entering { .. }));
-        if !self.entrance_pointer || !entering || self.frame_driven() {
+        if !entering || self.frame_driven() {
             return;
         }
         if self.watching() {
