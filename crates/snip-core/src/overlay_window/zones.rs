@@ -21,6 +21,9 @@
 //! A press before anything is lit takes the zone under it on a click when the selection
 //! then stands (Quick markup), unseen; a drag never shows one. `"always"` lights the zone
 //! under every move.
+//!
+//! Space mutes zones for the rest of the capture (the lit one leaves with its usual fade),
+//! and Space again brings them back, lit where the pointer has settled; not remembered.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -183,6 +186,8 @@ pub(super) struct ZoneHover {
     /// A press with nothing lit, where a click leaves a standing selection: the zone under
     /// it, never shown; a release before the press is a drag takes it.
     unseen: Option<Rect>,
+    /// Space muted zones for this capture ([`State::toggle_zones_mute`]).
+    muted: bool,
     /// Where the pointer was as the overlay opened, until it first leaves it: with
     /// [`ZonesLight::Settled`] nothing lights before that. `None` once it has moved (or
     /// when not known).
@@ -333,8 +338,14 @@ fn zones_hint_shows(s: &Session) -> bool {
 
 impl State {
     /// Whether zones may show in this session as it is now: the setting is on, a provider
-    /// is there, Rectangle mode on the Snip or Record side with nothing selected.
+    /// is there, Rectangle mode on the Snip or Record side with nothing selected, and Space
+    /// has not muted them.
     pub(super) fn zones_on(&self, s: &Session) -> bool {
+        !s.zones.muted && self.zones_allowed(s)
+    }
+
+    /// [`State::zones_on`], muted or not.
+    fn zones_allowed(&self, s: &Session) -> bool {
         self.rectangle_zones != RectangleZones::Off
             && self.zone_source.is_some()
             && s.zones.began
@@ -389,6 +400,23 @@ impl State {
             src.request_windows();
         }
         self.zones_came();
+    }
+
+    /// Space with no control focused and no menu open: where zones may show, mutes them for
+    /// the rest of this capture (the lit zone leaves with its usual fade, the breadcrumb
+    /// and the hint with it), or brings them back (lit at once where the pointer has
+    /// settled). True when it did either.
+    pub(super) fn toggle_zones_mute(&mut self) -> bool {
+        let Some(s) = &self.session else { return false };
+        if s.press.is_some() || !self.zones_allowed(s) {
+            return false;
+        }
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        s.zones.muted = !s.zones.muted;
+        self.refresh_zone();
+        true
     }
 
     /// The session ends: the provider drops what it gathered.

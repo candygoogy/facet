@@ -7735,6 +7735,9 @@ impl State {
                 } else if let (MenuKey::Enter, Some(region), true) = (key, region, s.is_snip()) {
                     let drawing = capture_drawing(s);
                     self.finish(OverlayResult::Copy(region, drawing));
+                } else if key == MenuKey::Space {
+                    // Rectangle mode's zones go quiet for this capture, or come back.
+                    self.toggle_zones_mute();
                 }
             }
             v if v == VK_DOWN.0 && alt => {

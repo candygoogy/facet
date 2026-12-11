@@ -331,6 +331,19 @@ fn zone_goes_while_ctrl_places_by_hand() {
     assert_eq!(lit(&overlay), Some(button()));
 }
 
+#[test]
+fn zone_space_mutes_zones_for_the_capture_and_space_again_brings_them_back() {
+    let overlay = overlay_with_zones(false, RectangleZones::Parts);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), Some(button()));
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert_eq!(lit(&overlay), None, "muted");
+    overlay.state.borrow_mut().on_move(at(400, 400), false);
+    assert_eq!(lit(&overlay), None, "still muted on a move");
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert_eq!(lit(&overlay), Some(pane()), "back where the pointer is");
+}
+
 /// The hint beside the pointer: its text and its semibold run's text.
 fn hint(overlay: &Overlay) -> Option<(String, Option<String>)> {
     let state = overlay.state.borrow();
