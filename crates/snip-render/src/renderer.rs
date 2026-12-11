@@ -71,7 +71,10 @@ use crate::backdrop::{
     DIM_DARK_CENTER, DIM_LIGHT_CENTER, VIGNETTE_SIZE, dim_edge, vignette_bitmap,
 };
 use crate::easing::CubicCurve;
+
+mod dot;
 use crate::painter::{FormatCache, InkCache, Painter, Scratch, SharedFormats};
+pub use dot::{Dot, DotOpacity, pulse_opacity};
 
 /// Maps a `windows` error to a [`WinError`] with `context`.
 pub(crate) fn win(context: &'static str) -> impl FnOnce(windows::core::Error) -> WinError {
@@ -778,9 +781,10 @@ impl Renderer {
                     .and_then(|()| comp.Commit())
                     .map_err(win("render: DirectComposition setup"))?;
                 Composition {
-                    _device: comp,
+                    device: comp,
                     _target: target,
-                    _visual: visual,
+                    visual,
+                    dot: None,
                 }
             };
             return self.swap_chain_target(swap, size, true, flags, true, Some(composition));
@@ -855,7 +859,7 @@ impl Renderer {
                 flags,
                 waitable,
                 sequential: transparent,
-                _composition: composition,
+                composition,
             }),
         )
     }
@@ -1752,11 +1756,14 @@ impl Image {
     }
 }
 
-/// The DirectComposition objects of a transparent window, kept alive with it.
+/// The DirectComposition objects of a transparent window, kept alive with it, and the dot
+/// shown over its content ([`Target::show_dot`]), made at its first use.
 struct Composition {
-    _device: IDCompositionDevice,
+    device: IDCompositionDevice,
     _target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
+    /// The root visual, whose content is the swap chain.
+    visual: IDCompositionVisual,
+    dot: Option<dot::DotLayer>,
 }
 
 struct Window {
@@ -1771,7 +1778,7 @@ struct Window {
     waitable: Option<HANDLE>,
     /// Flip-sequential, so parts of a frame can be presented.
     sequential: bool,
-    _composition: Option<Composition>,
+    composition: Option<Composition>,
 }
 
 impl Drop for Window {

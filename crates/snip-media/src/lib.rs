@@ -22,7 +22,7 @@ mod trim;
 mod verify;
 
 pub use convert::hdr_to_sdr;
-pub use device::{GraphicsDevice, MediaError, PrewarmedRecorder, SourceFrame};
+pub use device::{GraphicsDevice, MediaError, PrewarmedRecorder, SourceFrame, warm_encoder};
 pub use encoder::{
     AUDIO_CHANNELS, AUDIO_RATE, EncoderKind, FRAME_TIMING, FrameTiming, VideoWriter,
 };

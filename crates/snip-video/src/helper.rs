@@ -20,7 +20,7 @@ use snip_ipc::{
 };
 use snip_media::{
     Armed, GraphicsDevice, MediaError, PrewarmedRecorder, Recorder, RecorderHooks, Summary,
-    TICKS_PER_SECOND, TOO_SHORT, Ticks,
+    TICKS_PER_SECOND, TOO_SHORT, Ticks, warm_encoder,
 };
 use snip_render::window::transient;
 use snip_render::{Backend, GameHudOutcome, RecordBarState, Renderer};
@@ -496,6 +496,14 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
         }
     };
     link::init(core_pipe);
+    // A recording helper warms the recorder's device on its own thread first, so it is
+    // made at the same time as the UI renderer's below; the encoder warms once the renderer
+    // is there, so loading its DLLs does not hold up the helper's ready time.
+    let (ui_ready, ui_ready_rx) = mpsc::channel::<()>();
+    let prewarm = match launch {
+        Launch::Record => spawn_prewarm_thread(Some(ui_ready_rx)),
+        Launch::Clip(_) => None,
+    };
     let renderer = match GraphicsDevice::new()
         .map_err(|e| e.to_string())
         .and_then(|g| Renderer::with_device(g.device()).map_err(|e| e.to_string()))
@@ -512,6 +520,7 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
             }
         }
     };
+    drop(ui_ready);
     info!(
         ready_ms = main_started.elapsed().as_millis() as u64,
         process_ms = process_age_ms(),
@@ -527,9 +536,9 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
         let answer = app.open_clip(path);
         info!(?answer, "clip launch");
     } else {
-        // Pre-warm an isolated (MfRuntime, GraphicsDevice) during the 3-4 s `ahead` window
-        // while Core waits for the user to click Start, shaving ~200-250 ms off `prepare_ms`.
-        app.spawn_prewarm();
+        // The isolated (MfRuntime, GraphicsDevice) and the encoder warming since the start,
+        // during the 3-4 s `ahead` window while Core waits for the user to click Start.
+        app.prewarmed = prewarm;
     }
     // Deferred past `open_clip` so clip cold open does not contend with the leftover sweep.
     sweep_leftovers();
@@ -539,6 +548,48 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
     drop(guard);
     0
 }
+
+/// A thread that makes the recorder's isolated `(MfRuntime, GraphicsDevice)`, hands it over
+/// at once (the receiver returned; `None` without a thread), then warms the encoder on the
+/// same device ([`warm_encoder`]) once `ui_ready` says the UI renderer is made (or is
+/// dropped; at most [`PREWARM_UI_WAIT`] later). A prepare that comes meanwhile does not
+/// wait for the warm-up.
+fn spawn_prewarm_thread(
+    ui_ready: Option<Receiver<()>>,
+) -> Option<Receiver<Result<PrewarmedRecorder, MediaError>>> {
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("facet-rec-prewarm".into())
+        .spawn(move || {
+            let t0 = Instant::now();
+            let r = PrewarmedRecorder::new();
+            info!(
+                ms = t0.elapsed().as_millis() as u64,
+                ok = r.is_ok(),
+                "recorder device pre-warmed"
+            );
+            let device = r.as_ref().ok().map(|p| p.device().device().clone());
+            let _ = tx.send(r);
+            let Some(device) = device else {
+                return;
+            };
+            if let Some(ui) = ui_ready {
+                let _ = ui.recv_timeout(PREWARM_UI_WAIT);
+            }
+            let t = Instant::now();
+            let warm = GraphicsDevice::on(&device).and_then(|g| warm_encoder(&g));
+            info!(
+                ms = t.elapsed().as_millis() as u64,
+                hardware = warm.as_ref().is_ok_and(|h| *h),
+                error = warm.as_ref().err().map(ToString::to_string),
+                "recorder encoder warmed"
+            );
+        });
+    spawned.ok().map(|_| rx)
+}
+
+/// How long the pre-warm waits for the UI renderer before it warms the encoder anyway.
+const PREWARM_UI_WAIT: Duration = Duration::from_secs(1);
 
 struct App {
     renderer: Rc<Renderer>,
@@ -664,27 +715,12 @@ impl App {
     }
 
     /// Spawns a background pre-warm thread to create an isolated `(MfRuntime, GraphicsDevice)`
-    /// ahead of the next recording if one is not already warming/ready.
+    /// and warm the encoder ahead of the next recording if one is not already warming/ready.
     fn spawn_prewarm(&mut self) {
         if self.prewarmed.is_some() || self.quitting.waiting() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("facet-rec-prewarm".into())
-            .spawn(move || {
-                let t0 = Instant::now();
-                let r = PrewarmedRecorder::new();
-                info!(
-                    ms = t0.elapsed().as_millis() as u64,
-                    ok = r.is_ok(),
-                    "recorder device pre-warmed"
-                );
-                let _ = tx.send(r);
-            });
-        if spawned.is_ok() {
-            self.prewarmed = Some(rx);
-        }
+        self.prewarmed = spawn_prewarm_thread(None);
     }
 
     fn run(&mut self) {

@@ -164,6 +164,7 @@ fn light_mode_record_bar_keeps_blend_alpha_alongside_media_converter_and_encoder
             animate: true,
             handover: None,
             mic_level: 0.0,
+            dot_layer: false,
         };
         let mut p = target.begin().expect("target.begin");
         p.clear([0, 0, 0, 0]);

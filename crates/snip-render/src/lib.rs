@@ -85,7 +85,8 @@ pub use controls::{
     RecordBarView, StartBarState, border_opacity, border_rect, countdown_frame, countdown_leave,
     countdown_rect, countdown_zero, format_elapsed, meter_follow, mic_cell, mic_share,
     paint_border, paint_countdown, paint_mic_cell, paint_record_bar, paint_time_slot,
-    paused_word_share, record_bar, size_text, start_bar, start_size, time_slot_repaint_ms,
+    paused_word_share, record_bar, record_dot, size_text, start_bar, start_size,
+    time_slot_repaint_ms,
 };
 pub use controls::{
     BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE,
@@ -142,8 +143,8 @@ pub use pin_chrome::{
 };
 pub use pin_layer::PinLayer;
 pub use renderer::{
-    Backend, CompositorClock, Image, Layers, MarksSet, PictureLayer, ReadBack, Renderer,
-    SwapSample, Target,
+    Backend, CompositorClock, Dot, DotOpacity, Image, Layers, MarksSet, PictureLayer, ReadBack,
+    Renderer, SwapSample, Target, pulse_opacity,
 };
 
 /// Counts this thread's heap allocations, for unit tests that check a frame's work makes

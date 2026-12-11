@@ -183,6 +183,16 @@ impl PrewarmedRecorder {
     }
 }
 
+/// Warms the recorder's encoder ahead of a recording: a writer as the recording's, on
+/// `device` and into memory, made and let go at once, so the sink writer, the MP4 sink, the
+/// AAC encoder and the graphics card's H.264 encoder with its driver are loaded and set up
+/// when the recording's own writer is made. Nothing is written to disk. Whether the writer
+/// loaded the hardware encoder (false on a PC without one, which records with the software
+/// one). Call on a worker thread, never on a single-threaded UI COM thread.
+pub fn warm_encoder(device: &GraphicsDevice) -> Result<bool, MediaError> {
+    crate::encoder::warm_writer(device)
+}
+
 /// One frame from a source: BGRA8 sRGB at the video size.
 #[derive(Debug, Clone)]
 pub struct SourceFrame {
@@ -224,5 +234,56 @@ mod tests {
         // SAFETY: plain getter on a live device.
         let flags = unsafe { pre.device().device().GetCreationFlags() };
         assert!(flags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 != 0);
+    }
+
+    /// The warm-up loads the graphics card's H.264 encoder whenever Media Foundation lists
+    /// one (none on a headless runner: then nothing fails, the software one is warmed).
+    #[test]
+    fn the_warm_up_loads_the_hardware_encoder_when_there_is_one() {
+        let (warm, listed) = std::thread::spawn(|| {
+            let pre = PrewarmedRecorder::new().expect("PrewarmedRecorder::new");
+            let warm = warm_encoder(pre.device()).expect("warm_encoder");
+            (warm, hardware_h264_encoders())
+        })
+        .join()
+        .expect("warm-up thread panicked");
+        assert_eq!(warm, listed > 0, "{listed} hardware encoders listed");
+    }
+
+    /// How many hardware H.264 encoders for NV12 input Media Foundation lists (started).
+    fn hardware_h264_encoders() -> u32 {
+        use windows::Win32::Media::MediaFoundation::{
+            IMFActivate, MFMediaType_Video, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
+            MFT_ENUM_FLAG_SORTANDFILTER, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
+            MFVideoFormat_NV12,
+        };
+        use windows::Win32::System::Com::CoTaskMemFree;
+        let info = |subtype| MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: subtype,
+        };
+        let (input, output) = (info(MFVideoFormat_NV12), info(MFVideoFormat_H264));
+        let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count = 0u32;
+        // SAFETY: the type infos are live locals and both out pointers valid for the call;
+        // the block MFTEnumEx gives and its `count` objects are released here, once.
+        unsafe {
+            let listed = MFTEnumEx(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                Some(&input),
+                Some(&output),
+                &mut list,
+                &mut count,
+            );
+            if listed.is_err() || list.is_null() {
+                return 0;
+            }
+            for a in std::slice::from_raw_parts_mut(list, count as usize) {
+                drop(a.take());
+            }
+            CoTaskMemFree(Some(list.cast()));
+        }
+        count
     }
 }

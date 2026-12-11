@@ -19,7 +19,9 @@
 //! The bar is painted whole whenever it changes (a hover, a press, a switch, a pause, a
 //! window move) and whenever its time slot (`time_slot_repaint_ms`) or microphone level
 //! mark ([`MicMeter`]) ticks, avoiding partial-present (`Present1` dirty-rect) blanking on
-//! flip-sequential composition swap chains. Its tooltips show in a [`Layer`] of their own
+//! flip-sequential composition swap chains. The recording dot is a DirectComposition layer
+//! over the swap chain ([`record_dot`]), pulsed by the compositor: a still recording paints
+//! once a second, for the clock. Its tooltips show in a [`Layer`] of their own
 //! after Windows' hover time; the greyed microphone's (its reason) comes from this module's
 //! own hit test, since `Bar::hover` skips it.
 
@@ -35,7 +37,7 @@ use snip_render::{
     Appear, BAR, Backdrop, Bar, BarAnimations, ControlId, ControlState, Handover, MicMeter,
     Presence, RecMic, RecordBarState, RecordBarView, Renderer, StartBarState, Surface, TIP,
     TOOLBAR_SLIDE_DIP, Tooltip, decelerate, paint_record_bar, paint_tooltip_with,
-    paused_word_share, record_bar_with_slot, record_slot_px, slot_fit_key, start_bar,
+    paused_word_share, record_bar_with_slot, record_dot, record_slot_px, slot_fit_key, start_bar,
     start_slot_px, time_slot_repaint_ms, tooltip_for,
 };
 use snip_win::{WinError, announce};
@@ -577,6 +579,10 @@ pub struct ControlBar {
     morph_reveal: Option<MorphReveal>,
     /// Consecutive vblanks deferred while waiting for the visible swap chain's waitable.
     deferred: u8,
+    /// The recording dot shows in a layer of its own over the window's swap chain, which
+    /// the compositor pulses by itself ([`record_dot`]); false once a window could not, and
+    /// the dot is painted with the bar again, its pulse at [`snip_render::PULSE_FRAME_MS`].
+    dot_layer: bool,
 }
 
 /// Shows `hwnd`, at the top of the topmost windows, or directly under `under`.
@@ -685,6 +691,7 @@ impl ControlBar {
             settled: false,
             morph_reveal: None,
             deferred: 0,
+            dot_layer: true,
         })
     }
 
@@ -1715,7 +1722,7 @@ impl ControlBar {
             .handover
             .as_ref()
             .map(|(start, _)| Handover { start, share: 0.0 });
-        let view = RecordBarView {
+        let mut view = RecordBarView {
             bar: &self.bar,
             state: &self.state,
             since_ms,
@@ -1730,13 +1737,28 @@ impl ControlBar {
             animate: self.animate && !self.counting,
             handover,
             mic_level: self.meter.reach(now, self.animate),
+            dot_layer: false,
         };
-        let wait = time_slot_repaint_ms(&view);
-        let drawn = meter_step(view.mic_level, self.scale_percent);
         let Some(target) = self.wins[front].host.target_mut() else {
             self.broken = true;
             return Ok(true);
         };
+        if self.dot_layer {
+            // The dot in its layer first: shown from this commit, at worst a compositor frame
+            // before the present that leaves it out of the bar.
+            let dot = record_dot(&view, self.since);
+            match target.show_dot(dot.as_ref()) {
+                Ok(true) => view.dot_layer = dot.is_some(),
+                Ok(false) => self.dot_layer = false,
+                Err(e) => {
+                    tracing::warn!("record bar: the dot is painted with the bar: {e}");
+                    let _ = target.show_dot(None);
+                    self.dot_layer = false;
+                }
+            }
+        }
+        let wait = time_slot_repaint_ms(&view);
+        let drawn = meter_step(view.mic_level, self.scale_percent);
         let painted = target.begin().and_then(|mut p| {
             p.clear([0, 0, 0, 0]);
             paint_record_bar(&mut p, &view);
@@ -2839,16 +2861,85 @@ mod tests {
             );
         };
 
-        // 4. Drive multiple 33 ms `slot_due` ticks across both buffers of the 2-buffer swap
-        //    chain; every buffer must keep all controls outside RecTime painted (never blank).
+        // 4. Drive multiple `slot_due` ticks (the clock's seconds: the dot pulses in a layer
+        //    of its own) across both buffers of the 2-buffer swap chain; every buffer must
+        //    keep all controls outside RecTime painted (never blank).
         for tick in 1..=6u64 {
-            let ms = 3_300 + tick * 35;
+            let ms = 3_000 + tick * 1_000;
             let t = at(ms);
             assert!(!bar.stale, "tick {tick} runs on the slot_due path");
             assert!(bar.needs_frame(t), "tick {tick} wakes on slot_due");
             assert!(bar.frame(&renderer, t, ms - 3_000, 0.0).is_ok());
             assert_controls_painted(&mut bar, &format!("slot tick {tick}"));
         }
+    }
+
+    /// While the recording runs and nothing changes, the bar paints and presents only when
+    /// its clock ticks: the dot's pulse runs in its own layer, on the compositor's clock.
+    /// Nothing shows: the window stays hidden.
+    #[test]
+    fn a_running_recording_repaints_the_bar_only_when_the_clock_ticks() {
+        use snip_render::{Backend, DotOpacity};
+        let Ok(renderer) = Renderer::new(Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let zone = Rect {
+            left: 100,
+            top: 100,
+            right: 1380,
+            bottom: 820,
+        };
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let state = RecordBarState {
+            paused: false,
+            elapsed_ms: 0,
+            system_sound: true,
+            mic: rec_mic(MicState::Off),
+        };
+        let look = Look {
+            dark: true,
+            accent: [215, 120, 0, 255],
+            animate: true,
+        };
+        let Ok(mut bar) = ControlBar::new(&renderer, zone, area, 100, state, look) else {
+            panic!("no record bar");
+        };
+        bar.show_window = |_, _| {};
+        let t0 = Instant::now();
+        bar.show(t0);
+        // The entrance, then three seconds of a still recording, looked at every 4 ms.
+        let mut woken = Vec::new();
+        for ms in (0..=3_000u64).step_by(4) {
+            let t = t0 + Duration::from_millis(ms);
+            if !bar.needs_frame(t) {
+                continue;
+            }
+            assert!(bar.frame(&renderer, t, ms, 0.0).is_ok());
+            if ms > 600 {
+                woken.push(ms);
+            }
+        }
+        assert_eq!(woken, [1_000, 2_000, 3_000], "frames after the entrance");
+        assert!(bar.dot_layer, "the dot has its own layer");
+        let since = bar.since;
+        let shown = bar
+            .front_mut()
+            .host
+            .target_mut()
+            .and_then(|t| t.dot_shown());
+        assert!(
+            matches!(shown, Some(DotOpacity::Pulse { since: s, .. }) if s == since),
+            "the dot pulses from the recording's start: {shown:?}"
+        );
+        // Between two ticks it sleeps until the next one.
+        let t = t0 + Duration::from_millis(3_400);
+        assert!(!bar.needs_frame(t));
+        assert_eq!(bar.next_due(), Some(t0 + Duration::from_millis(4_000)));
     }
 
     /// The frame that first shows a tooltip asks for one more paint on the next frame (so

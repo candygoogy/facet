@@ -19,7 +19,7 @@
 //! and tooltips. Labels are Snipping Tool's. While the record bar records with the
 //! microphone on, the microphone's switched-on mark follows how loud it is ([`MicMeter`]).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use snip_geometry::design::motion as table;
 use snip_geometry::video::{even_size, recording_zone};
@@ -37,6 +37,7 @@ use super::{Bar, Control, ControlId, ControlState, Menu, Motion};
 use crate::controls::preview::Surface;
 use crate::easing::decelerate;
 use crate::painter::{ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, measure_width};
+use crate::renderer::{Dot, DotOpacity, pulse_opacity};
 
 /// The microphone switch's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -126,7 +127,6 @@ const HALO_DIP: f32 = 3.0;
 const HALO_ALPHA: f32 = 0.22;
 /// The dot's pulse, the bar's one looping motion: the table's pulse, opacity 1 to
 /// [`table::PULSE_LOW`] and back over [`table::PULSE_MS`], easing in and out.
-const PULSE_MS: f32 = table::PULSE_MS as f32;
 const PULSE_LOW: f32 = table::PULSE_LOW;
 /// While paused: the mark (`F8AE`, a filled pause) and the word that takes
 /// turns with the time, each shown 1 s, cross-fading over the table's fast 167 ms.
@@ -567,6 +567,10 @@ pub struct RecordBarView<'a> {
     /// How far the switched-on microphone's mark reaches out with the level, 0.0 (at rest)
     /// to 1.0 ([`MicMeter::reach`]).
     pub mic_level: f32,
+    /// The recording dot shows in a layer of its own ([`record_dot`],
+    /// [`crate::Target::show_dot`]), which pulses it by itself: the painting leaves it out,
+    /// and the time slot needs no frames for the pulse.
+    pub dot_layer: bool,
 }
 
 /// The Start bar a record bar takes over from where it was ([`start_bar`], the same place
@@ -621,6 +625,7 @@ pub(crate) fn paint_record_bar_insides(
         animate: false,
         handover: None,
         mic_level: 0.0,
+        dot_layer: false,
     };
     paint_insides(p, &view);
 }
@@ -723,6 +728,7 @@ pub(crate) fn paint_start_to_record_morph(
         animate: false,
         handover: None,
         mic_level: 0.0,
+        dot_layer: false,
     };
     let from_look = Insides {
         dark,
@@ -1102,8 +1108,9 @@ impl MicMeter {
 
 /// In how many milliseconds the time slot of `view` next looks different: the display's
 /// next frame during a cross-fade ([`NEXT_FRAME_MS`]), the next frame of the dot's pulse
-/// ([`PULSE_FRAME_MS`]), or the next second of the clock or of "Paused" taking turns with
-/// it.
+/// ([`PULSE_FRAME_MS`]) unless the dot has a layer of its own that pulses it
+/// ([`RecordBarView::dot_layer`]), or the next second of the clock or of "Paused" taking
+/// turns with it.
 pub fn time_slot_repaint_ms(view: &RecordBarView<'_>) -> u64 {
     if view.handover.is_some_and(|h| h.share < 1.0) {
         return NEXT_FRAME_MS;
@@ -1119,10 +1126,68 @@ pub fn time_slot_repaint_ms(view: &RecordBarView<'_>) -> u64 {
         }
         return PAUSED_TURN_MS - into_turn;
     }
-    if view.animate {
+    if view.animate && !view.dot_layer {
         return PULSE_FRAME_MS;
     }
     1_000 - view.state.elapsed_ms % 1_000
+}
+
+/// The recording dot of `view` as a layer of its own shows it ([`crate::Target::show_dot`]):
+/// where it is, its colours, and how opaque, pulsing from `pulse_from` (the moment
+/// `view.since_ms` counts from) while the recording runs with "Animation effects" on, held
+/// otherwise; as [`paint_record_bar`] paints it. `None` when no dot shows (paused, or the
+/// Start bar still being taken over).
+pub fn record_dot(view: &RecordBarView<'_>, pulse_from: Instant) -> Option<Dot> {
+    if view.handover.is_some_and(|h| h.share < 1.0) {
+        return None;
+    }
+    let slot = time_slot(view.bar)?;
+    let change = change_share(view);
+    let paused = view.state.paused;
+    let dot = if paused { 1.0 - change } else { change };
+    if dot <= 0.0 {
+        return None;
+    }
+    let pulsing = view.animate && !paused;
+    let opacity = if pulsing && dot >= 1.0 {
+        DotOpacity::Pulse {
+            since: pulse_from,
+            period: Duration::from_millis(table::PULSE_MS),
+            low: PULSE_LOW,
+        }
+    } else if pulsing {
+        DotOpacity::Held(dot * pulse_at(view.since_ms))
+    } else {
+        DotOpacity::Held(dot)
+    };
+    let t = theme(view.dark);
+    let px = |dip: f32| dip_to_px(dip, view.bar.scale_percent) as f32;
+    let mark = slot_mark_rect(slot, view.bar.scale_percent);
+    Some(Dot {
+        centre: dot_centre(slot, mark),
+        radius: px(DOT_DIP / 2.0),
+        colour: t.critical,
+        halo_radius: px(DOT_DIP / 2.0 + HALO_DIP),
+        halo_colour: fade(t.critical, HALO_ALPHA),
+        opacity,
+    })
+}
+
+/// The dot's pulse `since_ms` into it, 1.0 to [`PULSE_LOW`] and back.
+fn pulse_at(since_ms: u64) -> f32 {
+    pulse_opacity(
+        Duration::from_millis(since_ms),
+        Duration::from_millis(table::PULSE_MS),
+        PULSE_LOW,
+    )
+}
+
+/// Where the dot's centre is in the time `slot` with its mark's column `mark`.
+fn dot_centre(slot: RectF, mark: RectF) -> snip_geometry::PointF {
+    snip_geometry::PointF {
+        x: (mark.left + mark.right) / 2.0,
+        y: ((slot.top + slot.bottom) / 2.0).round(),
+    }
 }
 
 /// The time slot's rectangle in `bar`.
@@ -1194,17 +1259,14 @@ fn paint_time(p: &mut Painter<'_>, view: &RecordBarView<'_>, slot: RectF, change
     } else {
         (change, 1.0 - change)
     };
-    if dot > 0.0 {
+    // With a layer of its own ([`record_dot`]) the dot is not painted here.
+    if dot > 0.0 && !view.dot_layer {
         let pulse = if view.animate && !paused {
-            let turn = (view.since_ms as f32 % PULSE_MS) / PULSE_MS;
-            1.0 - (1.0 - PULSE_LOW) * (0.5 - 0.5 * (turn * std::f32::consts::TAU).cos())
+            pulse_at(view.since_ms)
         } else {
             1.0
         };
-        let centre = snip_geometry::PointF {
-            x: (mark.left + mark.right) / 2.0,
-            y: ((slot.top + slot.bottom) / 2.0).round(),
-        };
+        let centre = dot_centre(slot, mark);
         let a = dot * pulse;
         let halo = px(DOT_DIP / 2.0 + HALO_DIP);
         p.fill_ellipse(centre, halo, halo, fade(t.critical, a * HALO_ALPHA));

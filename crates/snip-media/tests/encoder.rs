@@ -195,6 +195,22 @@ fn two_seconds_round_trip_and_remux() {
 }
 
 #[test]
+#[ignore = "media: needs the GPU encoder; run with --ignored"]
+fn the_writer_loads_the_hardware_encoder_after_the_warm_up() {
+    // On the pre-warm's own device, after the warm-up, as the prepare does.
+    let pre = PrewarmedRecorder::new().unwrap();
+    assert!(
+        warm_encoder(pre.device()).unwrap(),
+        "no hardware encoder to warm"
+    );
+    let clip = Clip::new("warm");
+    let writer = VideoWriter::create(&clip.0, SIZE, FPS, pre.device()).unwrap();
+    assert_eq!(writer.kind(), EncoderKind::Hardware);
+    drop(writer);
+    drop(pre);
+}
+
+#[test]
 #[ignore = "media: needs the GPU video processor and takes over 2 s; run with --ignored"]
 fn software_encoder_when_hardware_is_unavailable() {
     let device = GraphicsDevice::new().unwrap();

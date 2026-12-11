@@ -10,12 +10,12 @@ use snip_geometry::design::motion::FAST_MS;
 use snip_geometry::{Bitmap, Mode, Point, Rect, Size};
 use snip_render::{
     BORDER_DIP, Backdrop, Backend, BarAnimations, COUNTDOWN_DISC_DIP, COUNTDOWN_SECONDS, ControlId,
-    ControlState, Handover, Motion, RecMic, RecordBarState, RecordBarView, Renderer, StartBarState,
-    Surface, assert_picture, border_rect, capture_bar, countdown_frame, countdown_zero, decelerate,
-    format_elapsed, glide_slot_px, mic_cell, paint_bar, paint_bar_with, paint_border,
-    paint_countdown, paint_mic_cell, paint_record_bar, paint_time_slot, record_bar,
-    record_bar_with_slot, record_slot_px, slot_fit_key, slot_glide_share, start_bar, start_size,
-    start_slot_px, time_slot_repaint_ms, tooltip_for,
+    ControlState, DotOpacity, Handover, Motion, RecMic, RecordBarState, RecordBarView, Renderer,
+    StartBarState, Surface, assert_picture, border_rect, capture_bar, countdown_frame,
+    countdown_zero, decelerate, format_elapsed, glide_slot_px, mic_cell, paint_bar, paint_bar_with,
+    paint_border, paint_countdown, paint_mic_cell, paint_record_bar, paint_time_slot, record_bar,
+    record_bar_with_slot, record_dot, record_slot_px, slot_fit_key, slot_glide_share, start_bar,
+    start_size, start_slot_px, time_slot_repaint_ms, tooltip_for,
 };
 
 const ACCENT: [u8; 4] = [0xd4, 0x78, 0x00, 0xff];
@@ -465,6 +465,7 @@ fn record_bar_sheet(dark: bool) -> Bitmap {
                 animate: true,
                 handover: None,
                 mic_level: 0.0,
+                dot_layer: false,
             };
             paint_record_bar(p, &view);
         }
@@ -522,6 +523,7 @@ fn handover_sheet(dark: bool) -> Bitmap {
                     animate: false,
                     handover,
                     mic_level: 0.0,
+                    dot_layer: false,
                 };
                 paint_record_bar(p, &view);
             };
@@ -604,6 +606,7 @@ fn mic_level_sheet(dark: bool) -> Bitmap {
                     animate: true,
                     handover: None,
                     mic_level: level,
+                    dot_layer: false,
                 };
                 paint_record_bar(p, &view);
                 top += row_h(scale);
@@ -773,6 +776,7 @@ fn time_slot_paint_touches_only_the_slot() {
             animate: true,
             handover: None,
             mic_level: 0.0,
+            dot_layer: false,
         }
     }
     let settled = Motion::SETTLED;
@@ -848,6 +852,21 @@ fn time_slot_paint_touches_only_the_slot() {
         ..view(s7, 400)
     };
     assert_eq!(time_slot_repaint_ms(&still), 1_000);
+    // With the dot in a layer of its own, which pulses it, only the clock: the next second.
+    let layered = RecordBarView {
+        dot_layer: true,
+        ..view(s7, 400)
+    };
+    assert_eq!(time_slot_repaint_ms(&layered), 1_000);
+    let from = std::time::Instant::now();
+    assert!(matches!(
+        record_dot(&layered, from).map(|d| d.opacity),
+        Some(DotOpacity::Pulse { since, .. }) if since == from
+    ));
+    assert_eq!(
+        record_dot(&still, from).map(|d| d.opacity),
+        Some(DotOpacity::Held(1.0))
+    );
     // Paused: the next turn of "Paused", or the display's next frame (0) while they
     // cross-fade.
     let paused = state(true, RecMic::Off);
@@ -859,6 +878,7 @@ fn time_slot_paint_touches_only_the_slot() {
         time_slot_repaint_ms(&slot_view(&bar, &paused, &settled, 1_050)),
         0
     );
+    assert!(record_dot(&slot_view(&bar, &paused, &settled, 500), from).is_none());
 }
 
 /// On a resume, "Paused" fades out with the change from where it stood: the slot starts as
@@ -883,6 +903,7 @@ fn resume_fades_the_paused_word_out() {
         animate: false,
         handover: None,
         mic_level: 0.0,
+        dot_layer: false,
     };
     let r = Renderer::new(Backend::Software).unwrap();
     let slot = |v: &RecordBarView<'_>| {
