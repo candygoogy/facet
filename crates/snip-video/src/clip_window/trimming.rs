@@ -689,8 +689,9 @@ impl State {
 
     // ---------- The trim strip's frames ----------
 
-    /// The strip's frames, decoded and downscaled off the UI thread on an isolated D3D11
-    /// device (`strip_thumbnails`), then uploaded once onto the UI renderer.
+    /// The strip's frames, decoded and downscaled off the UI thread on the kept isolated
+    /// D3D11 device (`media_device`, `strip_thumbnails`), then uploaded once onto the UI
+    /// renderer.
     pub(super) fn request_strip(&mut self) {
         if self.thumbs.len() == STRIP_CELLS || self.strip_opening {
             return;
@@ -704,10 +705,19 @@ impl State {
         let cancelled = Arc::clone(&cancel);
         let closing = Arc::clone(&self.closing);
         let spawned = self.spawn("facet-clip-strip", move || {
-            let r = strip_thumbnails(&path, &wanted, height, &|| {
-                cancelled.load(Ordering::Acquire) || closing.load(Ordering::Acquire)
-            })
-            .map_err(|e| e.to_string());
+            let t0 = Instant::now();
+            let r = media_device()
+                .and_then(|media| {
+                    strip_thumbnails(&path, media.device(), &wanted, height, &|| {
+                        cancelled.load(Ordering::Acquire) || closing.load(Ordering::Acquire)
+                    })
+                })
+                .map_err(|e| e.to_string());
+            info!(
+                ms = t0.elapsed().as_millis() as u64,
+                ok = r.is_ok(),
+                "clip: trim strip decoded"
+            );
             Done::StripLoaded(r, generation, path)
         });
         if spawned {

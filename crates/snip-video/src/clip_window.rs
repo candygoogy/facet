@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Point, PointF, Rect, RectF, Size, dip_to_px};
 use snip_media::{
-    MediaError, Player, TICKS_PER_SECOND, TOO_SHORT, TrimRange, clip_is_fragmented, remux_unless,
-    strip_thumbnails, time_of, trim, trimmed_name,
+    MediaError, Player, TICKS_PER_SECOND, TOO_SHORT, TrimRange, clip_is_fragmented, media_device,
+    remux_unless, strip_thumbnails, time_of, trim, trimmed_name,
 };
 use snip_output::unique_path;
 use snip_render::window::transient::work_area_for;
@@ -708,7 +708,9 @@ pub fn client_for(video: Size, work: Size, scale: u32) -> Size {
     }
 }
 
-/// The player for the clip at `path` on `device`: a fragmented clip is remuxed first
+/// The player for the clip at `path`, decoding on the kept media device ([`media_device`]:
+/// the one the recording just ended on, so a Stop makes none) and shown on `device`: a
+/// fragmented clip is remuxed first
 /// (`remuxing` is called as it starts), so it seeks exactly; should the remux fail, the clip
 /// plays as it is. The remux stops, leaving the clip as it was and no temporary, once
 /// `cancelled` says so (the window closed, or the helper ends). The caller holds a
@@ -734,7 +736,18 @@ pub fn load_clip(
             Err(e) => warn!("clip: the remux failed ({e}); it plays as it is"),
         }
     }
-    Player::open_isolated(path, device)
+    let t0 = Instant::now();
+    let media = media_device()
+        .inspect_err(|e| warn!("clip: no media device ({e}); the player decodes on the window's"))
+        .ok();
+    let device_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let player = Player::open_isolated(path, media.as_ref().map(|m| m.device()), device);
+    info!(
+        device_ms,
+        open_ms = t0.elapsed().as_secs_f64() * 1000.0 - device_ms,
+        "clip: player open phases"
+    );
+    player
 }
 
 /// Where a player taken down by a graphics reset was.
