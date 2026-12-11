@@ -1068,3 +1068,71 @@ fn a_pins_chrome_stays_above_the_overlay_until_it_goes() {
     unsafe { DestroyWindow(overlay) }.unwrap();
     assert!(!pins.take_failed());
 }
+
+/// A new pin's chrome is directly above it in the Z order from the start, under the closing
+/// overlay of the capture it was made from too. The pin's own show moves the pin alone, above
+/// the chrome made before it: left there, the picture covered the close button, the hint and
+/// the badge's inner part until the pin was next activated.
+#[test]
+fn a_new_pins_chrome_is_directly_above_it() {
+    use snip_geometry::Region;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, GW_HWNDPREV, GetWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SetWindowPos,
+    };
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = manager();
+    // SAFETY: a plain query of our windows.
+    let above = |h: HWND| unsafe { GetWindow(h, GW_HWNDPREV) }.ok();
+    let windows = |pins: &PinManager, id| {
+        (
+            HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void),
+            HWND(pins.chrome_hwnd(id).unwrap() as *mut core::ffi::c_void),
+        )
+    };
+
+    // From a capture: the spare window, made before the overlay showed, goes under it.
+    pins.prepare_spare(&renderer);
+    let overlay = overlay_window();
+    // SAFETY: our window; plain values. A hidden window stays hidden.
+    unsafe {
+        SetWindowPos(
+            overlay,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    }
+    .unwrap();
+    let image = renderer.image(&pattern(40, 30)).unwrap();
+    let id = pins
+        .pin(
+            &renderer,
+            &[(&image, Point { x: 10, y: 10 })],
+            None,
+            &Region::Rect(rect(10, 10, 40, 30)),
+            &[overlay.0 as isize],
+        )
+        .unwrap();
+    let (pin, chrome) = windows(&pins, id);
+    assert_eq!(above(pin), Some(chrome), "under the overlay");
+    assert_eq!(above(chrome), Some(overlay), "both under the overlay");
+
+    // On top of every topmost window (the editor's and the clipboard's pins): from a
+    // window made for it, then from the spare.
+    for spare in [false, true] {
+        if spare {
+            pins.prepare_spare(&renderer);
+        }
+        let at = Point { x: 100, y: 100 };
+        let id = pins.pin_bitmap(&renderer, &pattern(40, 30), at).unwrap();
+        let (pin, chrome) = windows(&pins, id);
+        assert_eq!(above(pin), Some(chrome), "on top, spare: {spare}");
+    }
+    // SAFETY: our window, on this thread.
+    unsafe { DestroyWindow(overlay) }.unwrap();
+}
