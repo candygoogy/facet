@@ -27,6 +27,8 @@ use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Instant;
 
+use crate::mp4box::{Malformed, Reader, children, header_timescale, only};
+
 /// Why the pass did not finish the file.
 #[derive(Debug)]
 pub(crate) enum InPlace {
@@ -42,6 +44,12 @@ pub(crate) enum InPlace {
         error: std::io::Error,
         committed: bool,
     },
+}
+
+impl From<Malformed> for InPlace {
+    fn from(m: Malformed) -> InPlace {
+        InPlace::Refused(m.0)
+    }
 }
 
 impl std::fmt::Display for InPlace {
@@ -406,107 +414,6 @@ fn read_box(f: &File, t: Top) -> Result<Vec<u8>, InPlace> {
     Ok(b)
 }
 
-// --- Boxes in memory -------------------------------------------------------------------
-
-/// A box inside another: its type, whole bytes and contents.
-struct Child<'a> {
-    kind: [u8; 4],
-    whole: &'a [u8],
-    body: &'a [u8],
-}
-
-fn children(b: &[u8]) -> Result<Vec<Child<'_>>, InPlace> {
-    let mut out = Vec::new();
-    let mut at = 0usize;
-    while at < b.len() {
-        let mut r = Reader::new(&b[at..]);
-        let size = r.u32()?;
-        let kind = r.kind()?;
-        let (size, header) = match size {
-            0 => return refuse("a box that runs to the end of its parent"),
-            1 => (usize::try_from(r.u64()?).unwrap_or(usize::MAX), 16),
-            s => (s as usize, 8),
-        };
-        if size < header || size > b.len() - at {
-            return refuse(format!(
-                "a {} box past the end of its parent",
-                String::from_utf8_lossy(&kind)
-            ));
-        }
-        out.push(Child {
-            kind,
-            whole: &b[at..at + size],
-            body: &b[at + header..at + size],
-        });
-        at += size;
-    }
-    Ok(out)
-}
-
-/// The only child of `kind` in `kids`.
-fn only<'a>(kids: &[Child<'a>], kind: &[u8; 4]) -> Result<&'a [u8], InPlace> {
-    let mut found = kids.iter().filter(|c| c.kind == *kind);
-    match (found.next(), found.next()) {
-        (Some(c), None) => Ok(c.whole),
-        _ => refuse(format!(
-            "not exactly one {} box",
-            String::from_utf8_lossy(kind)
-        )),
-    }
-}
-
-/// Big-endian reads from a slice; running off its end refuses the file.
-struct Reader<'a> {
-    b: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn new(b: &'a [u8]) -> Reader<'a> {
-        Reader { b, at: 0 }
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8], InPlace> {
-        let s = self
-            .b
-            .get(self.at..self.at.saturating_add(n))
-            .ok_or_else(|| InPlace::Refused("a box shorter than its fields".into()))?;
-        self.at += n;
-        Ok(s)
-    }
-
-    fn u8(&mut self) -> Result<u8, InPlace> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u32(&mut self) -> Result<u32, InPlace> {
-        let s = self.take(4)?;
-        Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
-    }
-
-    fn u64(&mut self) -> Result<u64, InPlace> {
-        let s = self.take(8)?;
-        Ok(u64::from_be_bytes([
-            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-        ]))
-    }
-
-    fn kind(&mut self) -> Result<[u8; 4], InPlace> {
-        let s = self.take(4)?;
-        Ok([s[0], s[1], s[2], s[3]])
-    }
-
-    /// Version and flags of a full box.
-    fn full(&mut self) -> Result<(u8, u32), InPlace> {
-        let v = self.u32()?;
-        Ok(((v >> 24) as u8, v & 0x00ff_ffff))
-    }
-
-    fn rest(&self) -> usize {
-        self.b.len() - self.at
-    }
-}
-
 // --- The fragmented `moov` ---------------------------------------------------------------
 
 /// `trex`: a track's defaults for its fragments.
@@ -592,24 +499,6 @@ impl<'a> MoovHead<'a> {
             tracks,
         })
     }
-}
-
-/// The timescale of an `mvhd` or `mdhd` body: at `v0` bytes in for version 0, `v1` for 1.
-fn header_timescale(body: &[u8], v0: usize, v1: usize) -> Result<u32, InPlace> {
-    let mut r = Reader::new(body);
-    let (version, _) = r.full()?;
-    let at = match version {
-        0 => v0,
-        1 => v1,
-        _ => return refuse("an unknown header version"),
-    };
-    let mut r = Reader::new(body);
-    r.take(at)?;
-    let ts = r.u32()?;
-    if ts == 0 {
-        return refuse("a zero timescale");
-    }
-    Ok(ts)
 }
 
 impl<'a> TrackHead<'a> {
@@ -1178,7 +1067,7 @@ pub fn plain_tables(path: &Path) -> Result<Vec<TableTrack>, crate::MediaError> {
         .find(|t| t.kind == *b"moov")
         .ok_or_else(|| err(InPlace::Refused("no moov".into())))?;
     let bytes = read_box(&f, *moov).map_err(err)?;
-    let kids = children(&bytes[moov.header_len()..]).map_err(err)?;
+    let kids = children(&bytes[moov.header_len()..]).map_err(|m| err(m.into()))?;
     let mut out = Vec::new();
     for trak in kids.iter().filter(|c| c.kind == *b"trak") {
         out.push(table_track(trak.body).map_err(err)?);
@@ -1197,7 +1086,7 @@ fn table_track(body: &[u8]) -> Result<TableTrack, InPlace> {
     };
     let minf = children(&only(&mdia, b"minf")?[8..])?;
     let stbl = children(&only(&minf, b"stbl")?[8..])?;
-    let entries = |kind: &[u8; 4], width: usize| -> Result<Vec<Vec<u64>>, InPlace> {
+    let entries = |kind: &[u8; 4], width: usize| -> Result<Vec<Vec<u64>>, Malformed> {
         let Some(c) = stbl.iter().find(|c| c.kind == *kind) else {
             return Ok(Vec::new());
         };
@@ -1384,7 +1273,7 @@ mod tests {
         b.extend_from_slice(&16u32.to_be_bytes());
         b.extend_from_slice(b"free");
         b.extend_from_slice(&[0; 4]);
-        assert!(matches!(children(&b), Err(InPlace::Refused(_))));
+        assert!(matches!(children(&b), Err(Malformed(_))));
         b.extend_from_slice(&[0; 4]);
         assert_eq!(children(&b).unwrap().len(), 1);
     }

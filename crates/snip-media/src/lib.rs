@@ -11,6 +11,7 @@ mod encoder;
 mod finish;
 mod gif_export;
 pub mod marks;
+mod mp4box;
 mod player;
 mod recorder;
 mod remux;

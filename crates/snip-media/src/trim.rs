@@ -32,6 +32,7 @@ use windows::core::{GUID, HSTRING, Interface};
 
 use crate::MediaError;
 use crate::encoder::{MfRuntime, attributes, loaded_hardware_encoder, mf, video_type};
+use crate::mp4box::{Malformed, Reader, children, first, header_timescale};
 use crate::remux::temporary_path;
 use crate::timeline::{
     TICKS_PER_SECOND, TOO_SHORT, Ticks, TrimRange, bitrate_bps, fps_from_ratio, frame_count,
@@ -238,6 +239,8 @@ fn mp4_reader_might_have_keyframe_at<R: Read + Seek>(
     frame: u64,
 ) -> Option<bool> {
     const MAX_BOXES: usize = 256;
+    /// The largest `moov` read for the check; a larger one fails open.
+    const MAX_MOOV: u64 = 64 << 20;
     r.seek(SeekFrom::Start(0)).ok()?;
     let mut moov: Option<(u64, u64)> = None;
     let mut pos = 0u64;
@@ -257,64 +260,60 @@ fn mp4_reader_might_have_keyframe_at<R: Read + Seek>(
         pos = end;
     }
     let (moov_body, moov_end) = moov?;
-    if find_child_box(r, moov_body, moov_end, *b"mvex").is_some() {
+    if moov_end - moov_body > MAX_MOOV {
+        return None;
+    }
+    let mut moov = vec![0u8; (moov_end - moov_body) as usize];
+    r.seek(SeekFrom::Start(moov_body)).ok()?;
+    r.read_exact(&mut moov).ok()?;
+    let kids = children(&moov).ok()?;
+    if first(&kids, b"mvex").is_some() {
         return Some(true);
     }
-    let mut pos = moov_body;
-    for _ in 0..MAX_BOXES {
-        if pos >= moov_end {
-            break;
-        }
-        r.seek(SeekFrom::Start(pos)).ok()?;
-        let (_, kind, body, end) = read_box_header(r, moov_end)?;
-        if kind == *b"trak"
-            && let Some(hit) = check_video_trak(r, body, end, frame)
-        {
-            return Some(hit);
-        }
-        pos = end;
-    }
-    None
+    kids.iter()
+        .filter(|c| c.kind == *b"trak")
+        .find_map(|trak| check_video_trak(trak.body, frame))
 }
 
-fn check_video_trak<R: Read + Seek>(
-    r: &mut R,
-    trak_body: u64,
-    trak_end: u64,
-    frame: u64,
-) -> Option<bool> {
-    let (mdia_body, mdia_end) = find_child_box(r, trak_body, trak_end, *b"mdia")?;
-    let (hdlr_body, hdlr_end) = find_child_box(r, mdia_body, mdia_end, *b"hdlr")?;
-    if hdlr_end.saturating_sub(hdlr_body) < 12 {
+/// The entries of a sample table box (`stts`, `stss`): version and flags, a count, then the
+/// entries; `None` when the box is short or holds over 100,000 entries.
+fn sample_table<'a, T>(
+    body: &'a [u8],
+    entry: impl Fn(&mut Reader<'a>) -> Result<T, Malformed>,
+) -> Option<Vec<T>> {
+    const MAX_ENTRIES: usize = 100_000;
+    let mut r = Reader::new(body);
+    r.full().ok()?;
+    let count = r.u32().ok()? as usize;
+    if count > MAX_ENTRIES {
         return None;
     }
-    r.seek(SeekFrom::Start(hdlr_body + 8)).ok()?;
-    let mut handler = [0u8; 4];
-    r.read_exact(&mut handler).ok()?;
-    if handler != *b"vide" {
+    (0..count).map(|_| entry(&mut r).ok()).collect()
+}
+
+fn check_video_trak(trak: &[u8], frame: u64) -> Option<bool> {
+    let trak = children(trak).ok()?;
+    let mdia = children(first(&trak, b"mdia")?).ok()?;
+    let mut hdlr = Reader::new(first(&mdia, b"hdlr")?);
+    hdlr.full().ok()?;
+    hdlr.u32().ok()?;
+    if hdlr.kind().ok()? != *b"vide" {
         return None;
     }
+    let timescale = header_timescale(first(&mdia, b"mdhd")?, 12, 20).ok()?;
 
-    // Parse mdhd timescale.
-    let (mdhd_body, mdhd_end) = find_child_box(r, mdia_body, mdia_end, *b"mdhd")?;
-    let timescale = parse_mdhd_timescale(r, mdhd_body, mdhd_end)?;
-    if timescale == 0 {
-        return Some(true);
-    }
-
-    let (minf_body, minf_end) = find_child_box(r, mdia_body, mdia_end, *b"minf")?;
-    let (stbl_body, stbl_end) = find_child_box(r, minf_body, minf_end, *b"stbl")?;
-    if find_child_box(r, stbl_body, stbl_end, *b"ctts").is_some() {
+    let minf = children(first(&mdia, b"minf")?).ok()?;
+    let stbl = children(first(&minf, b"stbl")?).ok()?;
+    if first(&stbl, b"ctts").is_some() {
         // Composition time offsets (B-frames): fail open to `try_stream_copy`.
         return Some(true);
     }
-    let Some((stss_body, stss_end)) = find_child_box(r, stbl_body, stbl_end, *b"stss") else {
+    let Some(stss) = first(&stbl, b"stss") else {
         // No `stss` box means every sample is a sync sample in ISO BMFF.
         return Some(true);
     };
-    let (stts_body, stts_end) = find_child_box(r, stbl_body, stbl_end, *b"stts")?;
-    let stts = parse_stts(r, stts_body, stts_end)?;
-    let stss = parse_stss(r, stss_body, stss_end)?;
+    let stts = sample_table(first(&stbl, b"stts")?, |r| Ok((r.u32()?, r.u32()?)))?;
+    let stss = sample_table(stss, Reader::u32)?;
     if stts.is_empty() || stss.is_empty() {
         return Some(true);
     }
@@ -383,93 +382,6 @@ fn check_video_trak<R: Read + Seek>(
         sample_1based = run_end;
     }
     Some(false)
-}
-
-fn find_child_box<R: Read + Seek>(
-    r: &mut R,
-    start: u64,
-    end: u64,
-    wanted: [u8; 4],
-) -> Option<(u64, u64)> {
-    const MAX_BOXES: usize = 256;
-    let mut pos = start;
-    for _ in 0..MAX_BOXES {
-        if pos >= end {
-            break;
-        }
-        r.seek(SeekFrom::Start(pos)).ok()?;
-        let (_, kind, body, next) = read_box_header(r, end)?;
-        if kind == wanted {
-            return Some((body, next));
-        }
-        pos = next;
-    }
-    None
-}
-
-fn parse_mdhd_timescale<R: Read + Seek>(r: &mut R, body: u64, end: u64) -> Option<u32> {
-    if end.saturating_sub(body) < 24 {
-        return None;
-    }
-    r.seek(SeekFrom::Start(body)).ok()?;
-    let mut ver = [0u8; 4];
-    r.read_exact(&mut ver).ok()?;
-    let offset = match ver[0] {
-        0 => 8u64,
-        1 => 16u64,
-        _ => return None,
-    };
-    if body + 4 + offset + 4 > end {
-        return None;
-    }
-    r.seek(SeekFrom::Start(body + 4 + offset)).ok()?;
-    let mut ts = [0u8; 4];
-    r.read_exact(&mut ts).ok()?;
-    Some(u32::from_be_bytes(ts))
-}
-
-fn parse_stss<R: Read + Seek>(r: &mut R, body: u64, end: u64) -> Option<Vec<u32>> {
-    const MAX_ENTRIES: usize = 100_000;
-    if end.saturating_sub(body) < 8 {
-        return None;
-    }
-    r.seek(SeekFrom::Start(body + 4)).ok()?;
-    let mut cnt = [0u8; 4];
-    r.read_exact(&mut cnt).ok()?;
-    let count = u32::from_be_bytes(cnt) as usize;
-    if count > MAX_ENTRIES || body + 8 + (count as u64) * 4 > end {
-        return None;
-    }
-    let mut raw = vec![0u8; count * 4];
-    r.read_exact(&mut raw).ok()?;
-    let mut out = Vec::with_capacity(count);
-    for &c in raw.as_chunks::<4>().0 {
-        out.push(u32::from_be_bytes(c));
-    }
-    Some(out)
-}
-
-fn parse_stts<R: Read + Seek>(r: &mut R, body: u64, end: u64) -> Option<Vec<(u32, u32)>> {
-    const MAX_ENTRIES: usize = 100_000;
-    if end.saturating_sub(body) < 8 {
-        return None;
-    }
-    r.seek(SeekFrom::Start(body + 4)).ok()?;
-    let mut cnt = [0u8; 4];
-    r.read_exact(&mut cnt).ok()?;
-    let count = u32::from_be_bytes(cnt) as usize;
-    if count > MAX_ENTRIES || body + 8 + (count as u64) * 8 > end {
-        return None;
-    }
-    let mut raw = vec![0u8; count * 8];
-    r.read_exact(&mut raw).ok()?;
-    let mut out = Vec::with_capacity(count);
-    for &c in raw.as_chunks::<8>().0 {
-        let n = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
-        let d = u32::from_be_bytes([c[4], c[5], c[6], c[7]]);
-        out.push((n, d));
-    }
-    Some(out)
 }
 
 /// Lossless compressed H.264 stream-copy fast-path when `range.first` lands directly on a
