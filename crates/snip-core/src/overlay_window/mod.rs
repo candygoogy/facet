@@ -2763,6 +2763,24 @@ impl Overlay {
             .collect()
     }
 
+    /// Makes the windows for `layout` now when a show over it would make them first (another
+    /// layout, a device lost since, windows missing: [`State::needs_windows`]), so what is
+    /// lent to them ahead of the show ([`Overlay::windows_for`]) is lent to the windows that
+    /// show. Nothing while the overlay is open.
+    pub(crate) fn ready_windows(&mut self, layout: &Layout) -> Result<(), WinError> {
+        let ptr = self.state_ptr();
+        let mut state = self.state.borrow_mut();
+        let (stale, missing) = state.windows_unfit(layout);
+        if state.session.is_some() || !(stale || missing) {
+            return Ok(());
+        }
+        info!(
+            stale,
+            missing, "overlay: windows made again ahead of the show, for what is lent to them"
+        );
+        state.rebuild(layout.clone(), ptr)
+    }
+
     /// Whether the overlay fades out after closing (see [`Overlay::end_exit`]).
     pub fn is_fading(&self) -> bool {
         self.state.try_borrow().is_ok_and(|s| s.exit.is_some())

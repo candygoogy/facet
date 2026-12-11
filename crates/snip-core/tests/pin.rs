@@ -1032,6 +1032,12 @@ fn a_pins_chrome_stays_above_the_overlay_until_it_goes() {
     assert!(!pins.is_covered());
     assert_eq!(owner(chrome), Some(pin));
     assert_eq!(above(pin), Some(chrome));
+    // The overlay's windows could not be made for the capture (nothing to lend to): the
+    // chromes lent ahead are their pins' again.
+    pins.lend_ahead(&owners);
+    pins.cover(&[]);
+    assert!(!pins.is_covered());
+    assert_eq!(owner(chrome), Some(pin));
     // SAFETY: our window, on this thread.
     unsafe { DestroyWindow(overlay) }.unwrap();
     assert!(!pins.take_failed());

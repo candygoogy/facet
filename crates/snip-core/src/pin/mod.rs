@@ -1148,9 +1148,14 @@ impl PinManager {
     /// so each chrome's window is lent to the overlay window of the monitor under its pin's
     /// middle (the first one otherwise), to stay above it and fade out there
     /// ([`PinManager::fade_covered`]) rather than vanish as the overlay shows. Call it right
-    /// before the overlay's windows show: a window call per pin, none without pins.
+    /// before the overlay's windows show: a window call per pin, none without pins. Without
+    /// `owners` nothing is lent, and chromes lent ahead ([`PinManager::lend_ahead`]) are
+    /// their pins' again.
     pub fn cover(&mut self, owners: &[(isize, Rect)]) {
         let Some(&(first, _)) = owners.first() else {
+            if self.lent_ahead() {
+                self.uncover();
+            }
             return;
         };
         let cover = self.cover.get_or_insert_with(|| Cover {

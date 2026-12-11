@@ -4550,6 +4550,14 @@ impl App {
             None
         });
         offer_video(overlay, &self.settings, start);
+        // Windows the show would make again (a new monitor layout or device) are made now, so
+        // the pins, the toast and the card are lent to the windows that show.
+        let lends = (self.pins.count() > 0 && crate::pin::cover_on())
+            || self.toast.is_some()
+            || self.preview.as_ref().is_some_and(Preview::is_open);
+        if lends && let Err(e) = overlay.ready_windows(frozen.layout()) {
+            warn!("capture: the overlay's windows are not made ahead: {e}");
+        }
         // The frozen picture leaves the pins' chromes out: lent to the overlay's windows, they
         // stay above them as they show, then fade out instead of vanishing.
         if self.pins.count() > 0 && crate::pin::cover_on() {
