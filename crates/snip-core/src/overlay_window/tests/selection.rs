@@ -208,10 +208,10 @@ fn a_freeform_shape_selected_while_the_dim_rises_paints_its_dim_as_it_rises() {
         o.state.borrow().windows[0].fade.is_some()
     }));
     assert_eq!(paints(&overlay), before_exit);
-    assert_eq!(
+    assert!(matches!(
         overlay.state.borrow().windows[0].stack.marks_set(),
-        MarksSet::Fading
-    );
+        MarksSet::Fading { to: 0.0, .. }
+    ));
     end_fades(&mut overlay);
     assert!(!overlay.is_fading());
 }

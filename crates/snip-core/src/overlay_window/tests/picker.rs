@@ -743,9 +743,11 @@ fn color_copied_exit_from_picker_starts_exit_fade_from_zero() {
             exit.from, 0.0,
             "exiting from Color Picker must not flash dim back up"
         );
-        assert_eq!(
-            state.windows[0].stack.marks_set(),
-            snip_render::MarksSet::Fading,
+        assert!(
+            matches!(
+                state.windows[0].stack.marks_set(),
+                snip_render::MarksSet::Fading { to: 0.0, .. }
+            ),
             "picker bar still fades out cleanly"
         );
     }

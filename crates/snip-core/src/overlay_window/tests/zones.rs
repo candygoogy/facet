@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use snip_capture::Wake;
 use snip_geometry::{Zone, ZoneKind, ZoneTree};
+use snip_render::MarksSet;
 use snip_settings::{RectangleZones, ZonesLight};
 
 use super::super::zones::{
@@ -789,4 +790,109 @@ fn zones_bench_hover_per_move() {
             m[20], m[4], m[36]
         );
     }
+}
+
+/// [`overlay_with_zones`] with parts and Windows' animations on, the button lit with its
+/// line held on the compositor's highlight layer and the entrance's fades over.
+fn button_lit_on_the_compositor() -> Overlay {
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
+    let mut overlay = zones_shown(
+        overlay,
+        layout,
+        false,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Always,
+    );
+    // The marks unveiled and the entrance over.
+    let unveiled = run_until(&mut overlay, Duration::from_secs(1), |o| {
+        o.state.borrow().windows[0].stack.marks_set() == MarksSet::Held(1.0)
+    });
+    assert!(unveiled, "the marks came");
+    end_fades(&mut overlay);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    settle_frames(&mut overlay);
+    let shown = overlay.state.borrow().windows[0].highlight_shown;
+    let Some((at, came_in)) = shown else {
+        panic!("not held on the compositor");
+    };
+    assert_eq!(at, button());
+    // Its entrance over: in full.
+    run_until(&mut overlay, Duration::from_secs(1), |_| {
+        Instant::now() >= came_in + snip_render::MARKS_FADE
+    });
+    overlay
+}
+
+/// How the highlight layer's opacity was last set.
+fn highlight_set(overlay: &Overlay) -> MarksSet {
+    overlay.state.borrow().windows[0].stack.highlight_set()
+}
+
+/// A layer goes as marks that go ([`snip_render::MARKS_FADE`], linear), to nothing.
+#[track_caller]
+fn leaves_as_a_line(set: MarksSet) {
+    let MarksSet::Fading { to, seconds } = set else {
+        panic!("held, not fading: {set:?}");
+    };
+    assert_eq!(to, 0.0);
+    assert!(
+        seconds > 0.0 && seconds <= snip_render::MARKS_FADE.as_secs_f64() + 1e-6,
+        "{seconds} s"
+    );
+}
+
+#[test]
+fn zone_line_leaves_as_a_line_at_the_exit_not_on_the_dim_s_long_tail() {
+    let mut overlay = button_lit_on_the_compositor();
+    click_at(&mut overlay, ON_BUTTON);
+    let fading = run_until(&mut overlay, Duration::from_secs(1), |o| {
+        o.state.borrow().windows[0].fade.is_some()
+    });
+    assert!(fading, "the exit's fade runs");
+    // The dim fades over the exit's 350 ms; the line held on the compositor, and the marks,
+    // go as marks go.
+    leaves_as_a_line(highlight_set(&overlay));
+    leaves_as_a_line(overlay.state.borrow().windows[0].stack.marks_set());
+    assert_eq!(copied(&mut overlay), Some(Region::Rect(button())));
+}
+
+#[test]
+fn zone_space_takes_the_line_away_with_the_light_on_the_compositor() {
+    let mut overlay = button_lit_on_the_compositor();
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    let gone = run_until(&mut overlay, Duration::from_secs(1), |o| {
+        o.state.borrow().windows[0].highlight_shown.is_none()
+    });
+    assert!(gone, "the line's layer let go");
+    // The line fades out where it is on the compositor, from the moment the light's cover
+    // starts fading in over it; the marks paint no copy of the line.
+    leaves_as_a_line(highlight_set(&overlay));
+    let state = overlay.state.borrow();
+    let s = state.session.as_ref().unwrap();
+    let leave = s
+        .marks_motion
+        .compositor_leave()
+        .expect("left on the compositor");
+    let at_once = s.marks_motion.motion(leave.since);
+    let light = at_once.light_fade.expect("the light goes");
+    assert_eq!(
+        (leave.rect, light.rect, light.since),
+        (button(), button(), leave.since)
+    );
+    assert_eq!(at_once.ghost, None);
+}
+
+/// A window that forgets what its layers show (a theme's change, the pointer-free picture)
+/// still knows its highlight layer shows a line: the line goes as it always does when the
+/// pointer leaves before the next frame, never left on screen.
+#[test]
+fn zone_line_forgotten_by_a_repaint_still_leaves_when_the_pointer_does() {
+    let mut overlay = button_lit_on_the_compositor();
+    overlay.state.borrow_mut().windows[0].forget_marks();
+    overlay.state.borrow_mut().on_move(at(1000, 650), false);
+    settle_frames(&mut overlay);
+    assert_eq!(lit(&overlay), None);
+    assert_eq!(overlay.state.borrow().windows[0].highlight_shown, None);
+    leaves_as_a_line(highlight_set(&overlay));
 }
