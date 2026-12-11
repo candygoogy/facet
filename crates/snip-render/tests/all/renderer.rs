@@ -71,6 +71,53 @@ fn a_drawing_marked_is_waited_for_once_and_the_next_painting_drops_its_mark() {
     );
 }
 
+/// A window's target ends one event query made with it, again for each mark and wait
+/// (making the device's first query on the first visible frame cost ~0.6 ms): every frame's
+/// mark is still waited for, and a wait for all the work after it still ends.
+#[test]
+fn a_window_targets_marks_are_waited_for_frame_after_frame() {
+    use snip_render::{DIM_DARK_CENTER, PictureLayer};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    use windows::core::w;
+    let r = Renderer::new(Backend::Software).unwrap();
+    // SAFETY: a plain hidden popup of the predefined STATIC class, destroyed below.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            w!("STATIC"),
+            w!("snip-render test"),
+            WS_POPUP,
+            0,
+            0,
+            64,
+            32,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .unwrap();
+    let (picture, mut marks, layers) = r
+        .for_layered_window(hwnd.0 as isize, DIM_DARK_CENTER, PictureLayer::Surface)
+        .unwrap();
+    let limit = Duration::from_secs(10);
+    for i in 0..3u8 {
+        let mut p = marks.begin().unwrap();
+        p.fill_rect(rectf(0.0, 0.0, 64.0, 32.0), [i, 0, 0, 255]);
+        p.finish().unwrap();
+        assert!(marks.mark_drawn(), "frame {i}");
+        marks.present().unwrap();
+        assert_eq!(marks.wait_for_drawn(limit), Some(true), "frame {i}");
+        assert!(marks.wait_for_gpu(limit), "frame {i}");
+    }
+    drop((picture, marks, layers));
+    // SAFETY: the window was created above on this thread.
+    unsafe { DestroyWindow(hwnd) }.unwrap();
+}
+
 /// Rect, line, ellipses, a polyline and the text "Aa" at fixed places, on white.
 fn paint_primitives(p: &mut Painter<'_>) {
     p.clear(WHITE);

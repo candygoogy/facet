@@ -1051,8 +1051,12 @@ impl Renderer {
             ctx.CreateSolidColorBrush(&Default::default(), None)
                 .map_err(win("render: CreateSolidColorBrush"))?
         };
+        let dev = self.dev();
+        // A window's target marks and waits for its frames' drawing on the card: its event
+        // query is made now, off any frame's way (the device's first costs ~0.6 ms).
+        let fence = window.as_ref().and_then(|_| event_query(&dev.d3d));
         Ok(Target {
-            dev: self.dev(),
+            dev,
             res: TargetResources {
                 factory: self.factory.clone(),
                 brush,
@@ -1069,11 +1073,25 @@ impl Renderer {
             window,
             surface: None,
             signals_taken: 0,
+            fence,
             drawn: None,
             size,
             pending: None,
         })
     }
+}
+
+/// A new event query on `device` (`D3D11_QUERY_EVENT`), not yet ended; `None` when it
+/// could not be made.
+fn event_query(device: &ID3D11Device) -> Option<ID3D11Query> {
+    let desc = D3D11_QUERY_DESC {
+        Query: D3D11_QUERY_EVENT,
+        MiscFlags: 0,
+    };
+    let mut query = None;
+    // SAFETY: a plain call on a live device; `query` receives the new query.
+    unsafe { device.CreateQuery(&desc, Some(&mut query)) }.ok()?;
+    query
 }
 
 /// Device-independent round-cap and flat-cap stroke styles shared by all targets on a
@@ -2210,6 +2228,11 @@ pub struct Target {
     pub(crate) pending: Option<WinError>,
     /// How many frame signals [`Target::frame_ready`] has taken.
     signals_taken: u64,
+    /// The event query a window's target ends for [`Target::mark_drawn`] and
+    /// [`Target::wait_for_gpu`], made with the target and used again for each mark: making
+    /// the device's first query costs ~0.6 ms, each later one ~0.01 ms, on the first
+    /// visible frame's way.
+    fence: Option<ID3D11Query>,
     /// The mark [`Target::mark_drawn`] left after this painting's drawing, until
     /// [`Target::wait_for_drawn`] takes it or the next painting begins.
     drawn: Option<ID3D11Query>,
@@ -2438,21 +2461,16 @@ impl Target {
     }
 
     /// An event query ended on the device's immediate context: done once the card has done
-    /// all the work submitted before it. `None` when it could not be made.
+    /// all the work submitted before it. The target's own ([`Target::fence`]), ended again,
+    /// when it has one; else a new one. `None` when it could not be made.
     fn end_event(&self) -> Option<ID3D11Query> {
-        let desc = D3D11_QUERY_DESC {
-            Query: D3D11_QUERY_EVENT,
-            MiscFlags: 0,
+        let query = match &self.fence {
+            Some(q) => q.clone(),
+            None => event_query(&self.dev.d3d)?,
         };
-        // SAFETY: plain calls on a live device.
-        unsafe {
-            let ctx = self.dev.d3d.GetImmediateContext().ok()?;
-            let mut query = None;
-            self.dev.d3d.CreateQuery(&desc, Some(&mut query)).ok()?;
-            let query = query?;
-            ctx.End(&query);
-            Some(query)
-        }
+        // SAFETY: plain calls on a live device; the query is of that device.
+        unsafe { self.dev.d3d.GetImmediateContext().ok()?.End(&query) };
+        Some(query)
     }
 
     /// Waits until `until` for the event query `query` ([`Target::end_event`]). True when
