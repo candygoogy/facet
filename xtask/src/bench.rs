@@ -16,6 +16,12 @@
 //! foreground right before each S: with injected keys alone the bench's opens were never
 //! activated inside the show, while most real opens are. The report counts which path each
 //! open took (`activation in_show= in_take_foreground=`).
+//! `--trigger uri` opens the overlay with `facet.exe --uri ms-screenclip:...` (what Windows
+//! runs for PrtScn's link; no Default apps setting needed) instead of Win+Shift+S: no
+//! prefix, so with `--pause-s 15` or more each open is a cold one. `key_to_overlay_ms` then
+//! counts from the launch; `shown_ms` is Core's own time from the request. Each run prints
+//! `warm_sessions`, `cold_sessions` and `cold_warm_ms`. Facet's logs of the run stay in
+//! `<dir>\data\logs`.
 //!
 //! The numbers count only when the user starts it from their own terminal: the harness
 //! writes the priority header line and marks the results `provisional` unless it runs at
@@ -28,14 +34,14 @@ use crate::e2e;
 
 const USAGE: &str = "usage: cargo xtask bench [--runs N] [--idle-minutes M] \
                      [--tool snip|snipping-tool] [--unfocused] [--gap-seconds N|--pause-s N] \
-                     [--prefix-lead-ms N] [--grant-foreground] [--region full] [--out <file>] \
-                     [--dir <folder>]";
+                     [--prefix-lead-ms N] [--grant-foreground] [--trigger keys|uri] \
+                     [--region full] [--out <file>] [--dir <folder>]";
 
 /// `cargo xtask bench ...`.
 pub fn bench(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), String> {
     let mut extra: Vec<OsString> = Vec::new();
     let (mut out, mut dir, mut snipping_tool, mut gap) = (None, None, false, 0u32);
-    let (mut full, mut lead, mut grant) = (false, 5u32, false);
+    let (mut full, mut lead, mut grant, mut uri) = (false, 5u32, false, false);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         if flag == "--unfocused" || flag == "--grant-foreground" {
@@ -74,6 +80,14 @@ pub fn bench(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), Strin
                 };
                 extra.extend([flag.into(), value.into()]);
             }
+            "--trigger" => {
+                uri = match value.as_str() {
+                    "keys" => false,
+                    "uri" => true,
+                    _ => return Err(USAGE.to_owned()),
+                };
+                extra.extend([flag.into(), value.into()]);
+            }
             "--out" => out = Some(PathBuf::from(value)),
             "--dir" => dir = Some(PathBuf::from(value)),
             _ => return Err(USAGE.to_owned()),
@@ -95,7 +109,10 @@ pub fn bench(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), Strin
             String::new()
         };
         let grant = if grant { "-grant" } else { "" };
-        xtask::results_dir().join(format!("stage-1-bench{tool}{region}{gap}{lead}{grant}.txt"))
+        let trigger = if uri { "-uri" } else { "" };
+        xtask::results_dir().join(format!(
+            "stage-1-bench{tool}{region}{gap}{lead}{grant}{trigger}.txt"
+        ))
     });
     extra.extend(["--out".into(), out.into_os_string()]);
     let dir = dir.unwrap_or_else(|| PathBuf::from(format!("{}-bench", e2e::DEFAULT_DIR)));
