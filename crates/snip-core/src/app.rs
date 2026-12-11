@@ -6900,6 +6900,7 @@ fn log_freeze_notes(frozen: &Frozen) {
             session_ms = ms(t.session),
             first_frame_ms = ms(t.first_frame),
             copy_ms = ms(t.copy),
+            hdr = t.hdr,
             graphics_capture_ms = ms(t.graphics_capture),
             screen_copy_ms = ms(t.screen_copy),
             total_ms = snip_capture::ms(t.total),
@@ -6911,7 +6912,8 @@ fn log_freeze_notes(frozen: &Frozen) {
 /// Logs where one monitor's freeze for the overlay spent its time, beside its
 /// `overlay freeze` line (logged by the overlay as it shows): with `warm`, the Desktop
 /// Duplication session was made ahead and `session_ms` is absent; `first_frame_ms` is the
-/// wait for its first frame with a desktop image, `copy_ms` the copy out of it.
+/// wait for its first frame with a desktop image, `copy_ms` the copy out of it (with `hdr`,
+/// the conversion of its half-float picture).
 fn log_freeze_timing(monitor: usize, t: FreezeTiming) {
     let ms = |d: Option<Duration>| d.map(snip_capture::ms);
     info!(
@@ -6921,6 +6923,7 @@ fn log_freeze_timing(monitor: usize, t: FreezeTiming) {
         session_ms = ms(t.session),
         first_frame_ms = ms(t.first_frame),
         copy_ms = ms(t.copy),
+        hdr = t.hdr,
         graphics_capture_ms = ms(t.graphics_capture),
         screen_copy_ms = ms(t.screen_copy),
         total_ms = snip_capture::ms(t.total),
