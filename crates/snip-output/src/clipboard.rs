@@ -969,7 +969,9 @@ impl DibBlock {
             );
         }
         let mut block = DibBlock::new(b.size)?;
-        write_dibv5_pixels(b, block.pixels_mut());
+        if !write_dibv5_pixels(b, block.pixels_mut()) {
+            return Err(WinError::new("copy_image: the bitmap was not written", E_FAIL.0).into());
+        }
         Ok(block)
     }
 
@@ -1007,7 +1009,7 @@ impl Drop for DibBlock {
 #[cfg(test)]
 fn write_dibv5(b: &Bitmap, out: &mut [u8]) {
     write_dibv5_header(b.size, out);
-    write_dibv5_pixels(b, &mut out[V5_HEADER..]);
+    assert!(write_dibv5_pixels(b, &mut out[V5_HEADER..]));
 }
 
 /// The BITMAPV5HEADER of a CF_DIBV5 of `size`, at the start of `out`.
@@ -1054,18 +1056,42 @@ fn write_dibv5_header(size: Size, out: &mut [u8]) {
     }
 }
 
-/// The pixel rows of `b` as a CF_DIBV5 has them: bottom-up, straight alpha.
-fn write_dibv5_pixels(b: &Bitmap, pixels: &mut [u8]) {
+/// From this many bytes on, [`write_dibv5_pixels`] shares the rows with the copy helpers.
+const SPLIT_MIN: usize = 1 << 20;
+/// Rows each of its tasks writes.
+const SPLIT_ROWS: usize = 64;
+
+/// The pixel rows of `b` as a CF_DIBV5 has them: bottom-up, straight alpha. A large picture
+/// is shared with the copy helpers ([`snip_win::split`]): the copy into the block's fresh
+/// memory is bound by its page faults, which they take in parallel. `false` if a part of it
+/// failed (a panic), leaving rows unwritten.
+fn write_dibv5_pixels(b: &Bitmap, pixels: &mut [u8]) -> bool {
     let stride = b.size.w as usize * 4;
     if stride == 0 {
-        return;
+        return true;
     }
-    for (dst, src) in pixels
-        .chunks_exact_mut(stride)
-        .zip(b.bgra.chunks_exact(stride).rev())
-    {
-        copy_row_straight(src, dst);
+    let rows = |dst: &mut [u8], first: usize| {
+        for (dst, src) in dst
+            .chunks_exact_mut(stride)
+            .zip(b.bgra.chunks_exact(stride).rev().skip(first))
+        {
+            copy_row_straight(src, dst);
+        }
+    };
+    if b.bgra.len() < SPLIT_MIN {
+        rows(pixels, 0);
+        return true;
     }
+    // Each band is taken by one task only; the lock is never contended.
+    let bands: Vec<Mutex<&mut [u8]>> = pixels
+        .chunks_mut(stride * SPLIT_ROWS)
+        .map(Mutex::new)
+        .collect();
+    snip_win::split(bands.len(), &|i| {
+        if let Ok(mut band) = bands[i].lock() {
+            rows(&mut band, i * SPLIT_ROWS);
+        }
+    })
 }
 
 /// Copies one premultiplied BGRA row into `dst` as straight-alpha BGRA in a single pass for
@@ -1329,6 +1355,11 @@ mod tests {
         for b in [&opaque, &partly] {
             assert_eq!(dibv5(b), dibv5_reference(b));
         }
+        // Over `SPLIT_MIN`: written in bands by several threads, the same bytes.
+        let mut large = crate::encode::tests::pattern(700, 400);
+        large.bgra[4 * 700 * 399..4 * 700 * 399 + 4].copy_from_slice(&[10, 20, 30, 128]);
+        assert!(large.bgra.len() >= SPLIT_MIN);
+        assert!(dibv5(&large) == dibv5_reference(&large));
     }
 
     #[test]

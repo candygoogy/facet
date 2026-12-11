@@ -9,10 +9,11 @@
 //! the picture is copied.
 
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use snip_geometry::{Bitmap, Rect, Region, Size, luma_bgra};
-use snip_win::{CopyJob, Taken, Wake, background_off_thread, copy_off_thread};
+use snip_win::{CopyJob, Taken, Wake, background_off_thread, copy_off_thread, split};
 
 use crate::freeze::{Mapped, MappedRows, Staged};
 use crate::{CaptureError, Frozen};
@@ -173,7 +174,7 @@ impl Readback {
         if let Some(tap) = self.tap.take() {
             tap.done(false);
         }
-        let picture = assemble(self.bounds, &self.region, &parts, None, &never);
+        let picture = assemble(self.bounds, &self.region, &parts);
         self.mapped.clear();
         picture.map(Some).ok_or(CaptureError::Unsupported)
     }
@@ -192,7 +193,7 @@ impl Readback {
                     .iter()
                     .map(|(part, rows)| (*part, unsafe { rows.data() }, rows.pitch()))
                     .collect();
-                assemble(bounds, &region, &parts, tap, &|| {
+                assemble_split(bounds, &region, &parts, tap, &|| {
                     stop.load(Ordering::Acquire)
                 })
             },
@@ -227,68 +228,137 @@ fn never() -> bool {
 /// A monitor's part of the selection, its mapped rows and their pitch.
 type Part<'a> = (Rect, &'a [u8], usize);
 
-/// The picture of `parts` (each a monitor's part of `bounds`), after `tap`, if any, has had
-/// the same pixels; `None` once `stop` turns true.
-fn assemble(
-    bounds: Rect,
-    region: &Region,
-    parts: &[Part<'_>],
-    tap: Option<Box<dyn Tap>>,
-    stop: &dyn Fn() -> bool,
-) -> Option<Picture> {
-    if let Some(mut tap) = tap {
-        let written = tap
-            .rows(bounds.size())
-            .is_some_and(|rows| write_bottom_up(bounds, parts, rows, stop).is_some());
-        tap.done(written);
-    }
+/// The picture of `parts` (each a monitor's part of `bounds`), on this thread.
+fn assemble(bounds: Rect, region: &Region, parts: &[Part<'_>]) -> Option<Picture> {
     let mut out: Option<Bitmap> = None;
     let mut lit = false;
     for &(part, data, pitch) in parts {
         if out.is_none() && part == bounds {
-            let (bitmap, l) = paste_direct(bounds, data, pitch, stop)?;
+            let (bitmap, l) = paste_direct(bounds, data, pitch, &never)?;
             out = Some(bitmap);
             lit |= l;
         } else {
             let dst = out.get_or_insert_with(|| Bitmap::new(bounds.size()));
-            lit |= paste(dst, bounds, part, data, pitch, stop)?;
+            lit |= paste(dst, bounds, part, data, pitch, &never)?;
         }
-    }
-    if stop() {
-        return None;
     }
     Some(finish(bounds, region, out, lit))
 }
 
-/// Writes `parts` into `out` as the picture of `bounds` bottom-up, a DIB's rows, opaque as
-/// [`paste`] makes them; what no part covers is zero. Rows are written in the order they lie
-/// in `out`, which faults its fresh pages in fastest. `None` once `stop` says so (looked at
-/// every [`BAND`] rows) or when `out` is too short.
-fn write_bottom_up(
+/// Memory several threads write disjoint rows of.
+#[derive(Clone, Copy)]
+struct Rows(*mut u8);
+
+// SAFETY: a plain address; [`assemble_split`] has each row written by one task only, and
+// reads none of it before every task has ended.
+unsafe impl Send for Rows {}
+// SAFETY: as above.
+unsafe impl Sync for Rows {}
+
+/// [`assemble`] shared among the copy thread and the helper threads ([`snip_win::split`]):
+/// the tap's rows first, band by band, then the picture's. A copy into fresh memory is
+/// bound by its page faults, which the threads take in parallel. The tap is told as soon as
+/// its last band is written, while the picture's bands are still being copied.
+fn assemble_split(
     bounds: Rect,
+    region: &Region,
     parts: &[Part<'_>],
-    out: &mut [u8],
-    stop: &dyn Fn() -> bool,
-) -> Option<()> {
-    let (w, h) = (bounds.width() as usize, bounds.height() as usize);
+    tap: Option<Box<dyn Tap>>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Picture> {
+    let size = bounds.size();
+    let (w, h) = (size.w as usize, size.h as usize);
     let row = w * 4;
-    let out = out.get_mut(..row.checked_mul(h)?)?;
-    if row == 0 {
-        return Some(());
-    }
+    let total = row.checked_mul(h)?;
     let covered: usize = parts
         .iter()
         .map(|(p, ..)| p.width() as usize * p.height() as usize)
         .sum();
     let gaps = covered < w * h;
-    for (i, dst) in out.chunks_exact_mut(row).enumerate() {
-        if i % BAND == 0 && stop() {
-            return None;
+    // The tap's rows, if it has room for them.
+    let mut tap = tap;
+    let tap_rows = tap
+        .as_mut()
+        .and_then(|t| t.rows(size))
+        .filter(|rows| rows.len() >= total)
+        .map(|rows| Rows(rows.as_mut_ptr()));
+    let tap = Mutex::new(tap);
+    let mut bgra: Vec<u8> = Vec::with_capacity(total);
+    let out = Rows(bgra.as_mut_ptr());
+    let bands = h.div_ceil(BAND);
+    let tap_bands = if tap_rows.is_some() { bands } else { 0 };
+    let tap_left = AtomicUsize::new(tap_bands);
+    let colour = AtomicU32::new(0);
+    let stopped = AtomicBool::new(false);
+    let all = split(tap_bands + bands, &|i| {
+        if stopped.load(Ordering::Relaxed) || stop() {
+            stopped.store(true, Ordering::Relaxed);
+            return;
         }
+        let (target, band, bottom_up) = match tap_rows {
+            Some(rows) if i < tap_bands => (rows, i, true),
+            _ => (out, i - tap_bands, false),
+        };
+        let ys = band * BAND..((band + 1) * BAND).min(h);
+        // SAFETY: band `band` of `target` is written by this task alone, inside the
+        // `total` bytes both targets hold; nothing reads them before `split` returns.
+        let c = unsafe { write_rows(bounds, parts, target, ys, bottom_up, gaps) };
+        if bottom_up {
+            if tap_left.fetch_sub(1, Ordering::AcqRel) == 1
+                && let Some(tap) = tap.lock().ok().and_then(|mut t| t.take())
+            {
+                tap.done(true);
+            }
+        } else {
+            colour.fetch_or(c, Ordering::Relaxed);
+        }
+    });
+    // Not written after all (stopped, a task failed, or no room).
+    if let Some(tap) = tap.into_inner().ok().flatten() {
+        tap.done(false);
+    }
+    if !all || stopped.load(Ordering::Relaxed) {
+        return None;
+    }
+    // SAFETY: every band of `bgra`'s `total` bytes was written (`all`, not stopped).
+    unsafe { bgra.set_len(total) };
+    const ALPHA: u32 = 0xff00_0000;
+    Some(finish(
+        bounds,
+        region,
+        Some(Bitmap { size, bgra }),
+        colour.load(Ordering::Relaxed) & !ALPHA != 0,
+    ))
+}
+
+/// Writes rows `ys` of the picture of `bounds` (counted from its top) from `parts` into
+/// `out`, which holds the whole picture, opaque as [`paste`] makes them; `bottom_up` as a
+/// DIB has them. With `gaps`, what no part covers is written as zero. Rows are written in
+/// the order they lie in `out`, which faults fresh pages in fastest. The bitwise OR of the
+/// pixels copied.
+///
+/// # Safety
+/// `out` holds `4 * w * h` writable bytes, and no one else uses these rows meanwhile.
+unsafe fn write_rows(
+    bounds: Rect,
+    parts: &[Part<'_>],
+    out: Rows,
+    ys: std::ops::Range<usize>,
+    bottom_up: bool,
+    gaps: bool,
+) -> u32 {
+    let (w, h) = (bounds.width() as usize, bounds.height() as usize);
+    let row = w * 4;
+    let mut colour = 0u32;
+    let mut one = |y: usize| {
+        let at = if bottom_up { h - 1 - y } else { y } * row;
+        // SAFETY: row `y` lies inside the `4 * w * h` bytes (the caller's promise), and only
+        // this call writes it.
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.0.add(at).cast(), row) };
         if gaps {
-            dst.fill(0);
+            dst.fill(MaybeUninit::new(0));
         }
-        let y = bounds.bottom - 1 - i as i32;
+        let y = bounds.top + y as i32;
         for &(part, data, pitch) in parts {
             if y < part.top || y >= part.bottom {
                 continue;
@@ -300,18 +370,23 @@ fn write_bottom_up(
                 continue;
             };
             let len = part.width() as usize * 4;
-            let at = sy * pitch;
-            let (Some(src), Some(dst)) = (data.get(at..at + len), dst.get_mut(x * 4..x * 4 + len))
-            else {
+            let from = sy * pitch;
+            let Some(dst) = dst.get_mut(x * 4..x * 4 + len) else {
                 continue;
             };
-            // SAFETY: `[u8]` and `[MaybeUninit<u8>]` have the same layout, and
-            // `copy_opaque_row` only writes initialised bytes into it.
-            let dst = unsafe { &mut *(std::ptr::from_mut(dst) as *mut [MaybeUninit<u8>]) };
-            copy_opaque_row(dst, src);
+            match data.get(from..from + len) {
+                Some(src) => colour |= copy_opaque_row(dst, src),
+                // Never left unwritten (a mapping shorter than its rows: not seen).
+                None => dst.fill(MaybeUninit::new(0)),
+            }
         }
+    };
+    if bottom_up {
+        ys.rev().for_each(&mut one);
+    } else {
+        ys.for_each(&mut one);
     }
-    Some(())
+    colour
 }
 
 /// The picture of `region` from the pixels copied into `out` (`lit`: one of them is not
