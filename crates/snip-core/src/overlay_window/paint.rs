@@ -28,17 +28,6 @@ use super::misclick::bar_away;
 /// ([`snip_render::Layers::fade_dim_begun`]).
 const ENTRANCE_HEAD_START_FRAMES: u32 = 1;
 
-/// The environment variable that turns off the light's fade with the line, in Window mode
-/// and Rectangle mode's zones (`0`, `off` or `false`): the light then opens and closes at
-/// once, as before ([`snip_render::LightFade`]). Read once.
-const ZONE_FADE_VAR: &str = "SNIP_ZONE_FADE";
-
-/// Whether the light comes in and goes with the line's fade ([`ZONE_FADE_VAR`]).
-pub(super) fn zone_fade() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::warm::switch_on(std::env::var(ZONE_FADE_VAR).ok().as_deref()))
-}
-
 /// The longest the commit that brings the marks waits, on one turn, for their first
 /// frame's drawing on the graphics card ([`frame_drawn`]).
 pub(super) const UNVEIL_WAIT: Duration = Duration::from_millis(4);

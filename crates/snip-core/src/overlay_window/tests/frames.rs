@@ -1019,7 +1019,7 @@ fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
     assert!(state.hover_latches());
 }
 
-/// The light comes in and goes with the line's fade on the compositor (`SNIP_ZONE_FADE`):
+/// The light comes in and goes with the line's fade on the compositor:
 /// the move that shows a new highlight commits it in its own call, as with the switch off,
 /// the dim's hole open under a cover the compositor fades; the move that shows none keeps
 /// the hole open under the cover until the fade's end closes it.
