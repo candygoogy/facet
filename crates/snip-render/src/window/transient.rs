@@ -336,12 +336,28 @@ impl FrameClock {
     }
 }
 
+/// The clock's first wait is made ahead, with no request ([`warm_frame_clock`]).
+static WARM_CLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Starts the frame clock ahead of the first frame that needs it, its thread waiting once
+/// for the compositor's clock without signalling: the first tick after a cold start took
+/// 10-23 ms against at most a frame once started (headless, 2026-12-11), long enough to
+/// hold up a window's first frames. Does nothing once the clock runs.
+pub fn warm_frame_clock() {
+    WARM_CLOCK.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = FrameClock::get();
+}
+
 /// The clock's thread: one compositor tick per request, for the life of the process.
 fn clock_thread(request: isize, tick: isize) {
     let (request, tick) = (HANDLE(request as *mut _), HANDLE(tick as *mut _));
     // Waking late would make the frame late; the thread does next to nothing.
     // SAFETY: the pseudo-handle of this thread.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    if WARM_CLOCK.load(std::sync::atomic::Ordering::Relaxed) {
+        // SAFETY: no handles; a plain timeout. Its tick is no one's.
+        let _ = unsafe { DCompositionWaitForCompositorClock(None, CLOCK_LIMIT_MS) };
+    }
     loop {
         // SAFETY: events made for this thread, never closed.
         if unsafe { WaitForSingleObject(request, INFINITE) } != WAIT_OBJECT_0 {
