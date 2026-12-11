@@ -5,23 +5,21 @@ use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Layout, Mode, Point, Rect, RectF, Region, Selection};
+use snip_render::marks_leave;
 use snip_render::{
     Bar, Changed, Chip, ChipsView, ControlId, DrawingView, Entrance, Footprint, Highlights,
     LensView, MarkupView, Motion, OverlayView, Target, TextView, Tooltip, changed_parts, dim_bands,
     dim_for_theme, footprint, paint_marks, paint_marks_parts, paint_picture, size_label_at,
 };
-use snip_render::{
-    HighlightEntrance, appear_curves, appear_out_px, highlight_areas, line_leave, marks_leave,
-    paint_highlight,
-};
 use snip_win::WinError;
 
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use super::extractor::{
     extraction_moving, extractor_view, notice_view, scan_glow_view, toast_view,
 };
 use super::fade::{entrance_curve, exit_curve, over_opacity};
+use super::line::{LineDiag, LineLook, LineTo};
 use super::loupe;
 use super::misclick::bar_away;
 
@@ -490,6 +488,27 @@ impl State {
             .marks
             .line
             .filter(|_| !motion.marks.line_on_compositor);
+        let line_diag = LineDiag {
+            hover: diag_hover,
+            marks: diag_marks,
+            reason: None,
+        };
+        // Tests: the lines the marks draw in this frame, the one shown and one still leaving.
+        #[cfg(test)]
+        let marks_lines = (
+            (!exiting
+                && !picking
+                && !motion.marks.line_on_compositor
+                && selection.region().is_none()
+                && selection.dragging_rect().is_none()
+                && selection.drawing_points().is_none())
+            .then(|| selection.hover_rect())
+            .flatten(),
+            motion.marks.ghost.and_then(|(g, o)| match g {
+                snip_render::MarksGhost::Line(r) if o > 0.0 => Some(r),
+                _ => None,
+            }),
+        );
         let mut highlight_failed = false;
         let scale = s.bar.scale_percent;
         for (index, w) in self.windows.iter_mut().enumerate() {
@@ -766,6 +785,10 @@ impl State {
                                     marks_presented.unwrap_or(returned),
                                 ));
                         layer.presented = Some(shows);
+                        #[cfg(test)]
+                        {
+                            w.marks_lines = marks_lines;
+                        }
                         layer.shown_key = Some(key);
                         w.drawing_dirty.clear();
                         self.paints += 1;
@@ -888,115 +911,29 @@ impl State {
             // actually committing (deferred frames above left `commit_pending` untouched).
             let mut commit = std::mem::take(&mut w.commit_pending);
             // The highlight layer follows the marks just presented (or already shown), in
-            // the same commit: it brings the line in when the marks leave it out, and goes
-            // when they take it back.
-            let wanted = if exiting {
-                w.highlight_shown
+            // the same commit: it brings the line in when the marks leave it out, lets it
+            // leave there when it goes with nothing else to show, and lets go of it when the
+            // marks take it back. At the exit it keeps what it shows until the fade.
+            let to = if exiting {
+                LineTo::Keep
             } else {
-                compositor_line.filter(|(r, _)| r.intersect(&origin).is_some())
+                match compositor_line.filter(|(r, _)| r.intersect(&origin).is_some()) {
+                    Some((rect, came_in)) => LineTo::Show { rect, came_in },
+                    None => leaving_line.map_or(LineTo::TakenBack, LineTo::Leave),
+                }
             };
-            // A line shown whose look is unknown, staying: painted again as it is, at the
-            // opacity and scale the compositor has it at.
-            if std::mem::take(&mut w.highlight_repaint)
-                && w.highlight_shown == wanted
-                && let Some((r, _)) = wanted
-            {
-                super::logging::diag_zone(
-                    "repaint",
-                    if exiting { "exit" } else { "forgotten" },
-                    "highlight",
-                    Some(origin),
-                    Some(r),
-                    Some(r),
-                    diag_hover,
-                    diag_marks,
-                );
-                let local = r.translate(-origin.left, -origin.top);
-                let size = w.marks.target.size();
-                if let Err(e) =
-                    paint_highlight_layer(&self.renderer, w, local, size, (scale, dim, s.dark))
-                {
-                    warn!("overlay: the highlight layer failed, the marks draw the line: {e}");
-                    highlight_failed = true;
-                    w.stack.hide_highlight()?;
-                    w.highlight_shown = None;
-                }
+            let look = LineLook {
+                scale,
+                dim,
+                dark: s.dark,
+            };
+            let done = w.put_line(&self.renderer, to, look, line_diag)?;
+            if done.changed {
                 commit = true;
+                // The highlight changed on screen, though the marks may not.
+                highlight_painted |= !done.failed;
             }
-            if w.highlight_shown != wanted {
-                let leaves =
-                    leaving_line.filter(|l| w.highlight_shown == Some((l.rect, l.came_in)));
-                let (event, reason) = match (w.highlight_shown, wanted) {
-                    (None, _) => ("show", "hover"),
-                    (Some(_), Some(_)) => ("move", "hover"),
-                    (Some(_), None) if leaves.is_some() => ("fade_out", "leave"),
-                    (Some(_), None) => ("hide", "taken_back"),
-                };
-                super::logging::diag_zone(
-                    event,
-                    reason,
-                    "highlight",
-                    Some(origin),
-                    w.highlight_shown.map(|(r, _)| r),
-                    wanted.map(|(r, _)| r),
-                    diag_hover,
-                    diag_marks,
-                );
-                match wanted {
-                    Some((r, since)) => {
-                        let local = r.translate(-origin.left, -origin.top);
-                        let size = w.marks.target.size();
-                        match paint_highlight_layer(
-                            &self.renderer,
-                            w,
-                            local,
-                            size,
-                            (scale, dim, s.dark),
-                        ) {
-                            Ok(()) => {
-                                let (opacity, scale_x, scale_y) =
-                                    appear_curves(local, appear_out_px(scale));
-                                let entrance = HighlightEntrance {
-                                    centre: (
-                                        (local.left + local.right) as f32 / 2.0,
-                                        (local.top + local.bottom) as f32 / 2.0,
-                                    ),
-                                    opacity,
-                                    scale_x,
-                                    scale_y,
-                                    elapsed: Instant::now().saturating_duration_since(since),
-                                };
-                                w.stack.show_highlight(Some(&entrance))?;
-                                w.highlight_shown = wanted;
-                                // The highlight changed on screen, though the marks may not.
-                                highlight_painted = true;
-                            }
-                            Err(e) => {
-                                // The marks draw the line instead, from the next frame.
-                                warn!(
-                                    "overlay: the highlight layer failed, the marks draw the line: {e}"
-                                );
-                                highlight_failed = true;
-                                w.stack.hide_highlight()?;
-                                w.highlight_shown = None;
-                            }
-                        }
-                    }
-                    None => {
-                        // The line it shows went: it fades out where it is, on the clock of
-                        // the light's cover; taken back by the marks, it goes at once.
-                        match leaving_line
-                            .filter(|l| w.highlight_shown == Some((l.rect, l.came_in)))
-                        {
-                            Some(l) => w.stack.fade_highlight(&l.curve(), l.since.elapsed())?,
-                            None => w.stack.hide_highlight()?,
-                        }
-                        w.highlight_shown = None;
-                        highlight_painted = true;
-                    }
-                }
-                commit = true;
-            }
+            highlight_failed |= done.failed;
             // The dim moves with the marks' frame just presented: committed right after it.
             if bands_due {
                 w.stack.set_bands(bands.as_ref())?;
@@ -1085,10 +1022,6 @@ impl State {
                     } else {
                         w.stack.fade_marks(&marks_leave())?;
                     }
-                    if let Some((_, came_in)) = w.highlight_shown {
-                        let leave = line_leave(came_in, Instant::now());
-                        w.stack.fade_highlight(&leave, Duration::ZERO)?;
-                    }
                     super::logging::diag_zone(
                         "exit",
                         if painted_dim {
@@ -1096,13 +1029,19 @@ impl State {
                         } else {
                             "marks_leave"
                         },
-                        "highlight+marks",
+                        "marks",
                         Some(origin),
-                        w.highlight_shown.map(|(r, _)| r),
+                        None,
                         None,
                         diag_hover,
                         diag_marks,
                     );
+                    let look = LineLook {
+                        scale,
+                        dim,
+                        dark: s.dark,
+                    };
+                    w.put_line(&self.renderer, LineTo::Exit, look, line_diag)?;
                 } else {
                     // The entrance: begun a frame back, so the dim's first visible step
                     // comes with the capture bar's first frame.
@@ -1526,41 +1465,4 @@ fn trace_kind(press: Press) -> TraceKind {
         Press::Markup => TraceKind::Markup,
         Press::Controls | Press::Swallowed | Press::Chip(_) => TraceKind::Other,
     }
-}
-
-/// Paints the line over `window` (window pixels) at its final look into `w`'s highlight
-/// layer, made the first time, in the parts it covers alone; the layer keeps no memory for
-/// the rest. `look` is the bar's scale, the dim and the theme.
-fn paint_highlight_layer(
-    renderer: &snip_render::Renderer,
-    w: &mut Window,
-    window: Rect,
-    size: snip_geometry::Size,
-    look: (u32, f32, bool),
-) -> Result<(), WinError> {
-    let (scale, dim, dark) = look;
-    if w.highlight.is_none() {
-        w.highlight = Some(renderer.highlight_target(&w.stack)?);
-    }
-    let Some(target) = w.highlight.as_mut() else {
-        return Ok(());
-    };
-    let bounds = Rect {
-        left: 0,
-        top: 0,
-        right: size.w as i32,
-        bottom: size.h as i32,
-    };
-    let areas: Vec<Rect> = highlight_areas(window, scale)
-        .into_iter()
-        .filter_map(|a| a.intersect(&bounds))
-        .filter(|a| !a.is_empty())
-        .collect();
-    for a in &areas {
-        let mut p = target.begin_area(*a)?;
-        p.clear([0, 0, 0, 0]);
-        paint_highlight(&mut p, window, scale, dim, dark);
-        p.finish()?;
-    }
-    target.trim_surface(&areas)
 }

@@ -85,6 +85,7 @@ mod fade;
 mod hand_back;
 mod hug;
 mod keyboard;
+mod line;
 mod logging;
 mod loupe;
 mod misclick;
@@ -691,17 +692,16 @@ struct Window {
     /// When the compositor's fade of the dim (the entrance's, or the exit's) started on this
     /// window; `None` while none runs.
     fade: Option<Instant>,
-    /// The highlight layer's target ([`snip_render::Renderer::highlight_target`]), made the
-    /// first time a line comes in: painted once at its final look, the compositor fades it in
-    /// and closes it in by itself ([`snip_render::SelectionAnimations::set_compositor`]);
-    /// anything else the selection shows takes the line back into the marks where it got to.
-    highlight: Option<Target>,
-    /// The line the highlight layer shows now (the window, in virtual-screen pixels, and
-    /// when it began coming in); `None` while the layer shows nothing.
-    highlight_shown: Option<(Rect, Instant)>,
-    /// The line shown is painted again at the next frame, as it is (a theme's change, a
-    /// new picture): its look is unknown, never where it is.
-    highlight_repaint: bool,
+    /// The highlight layer and the line it holds: painted once at its final look, the
+    /// compositor fades it in and closes it in by itself
+    /// ([`snip_render::SelectionAnimations::set_compositor`]); anything else the selection
+    /// shows takes the line back into the marks where it got to. Changed only through
+    /// [`Window::put_line`].
+    line: line::HighlightLine,
+    /// Tests: the lines the marks layer's last frame draws, the one shown and one still
+    /// leaving ([`State::paint_windows`]).
+    #[cfg(test)]
+    marks_lines: (Option<Rect>, Option<snip_geometry::RectF>),
     /// The marks are held at 0 until a frame is presented while the window is shown: its
     /// layer may still hold an earlier capture's last frame, and a frame presented while
     /// the window is hidden is never shown (flip model).
@@ -807,7 +807,7 @@ impl Window {
     fn forget_marks(&mut self) {
         // The highlight layer's line is painted again too (a theme's change), still known to
         // be shown: whatever comes next takes it away as it always does.
-        self.highlight_repaint = self.highlight_shown.is_some();
+        self.line.forget();
         self.marks.presented = None;
         self.marks.shown_key = None;
         self.drawing_dirty.clear();
@@ -3600,9 +3600,9 @@ impl State {
                 backdrop: Backdrop::new(DIM_DARK_CENTER),
                 stale: false,
                 fade: None,
-                highlight: None,
-                highlight_shown: None,
-                highlight_repaint: false,
+                line: line::HighlightLine::new(),
+                #[cfg(test)]
+                marks_lines: (None, None),
                 veiled: false,
                 unveil_tries: 0,
                 unveil_waited: Duration::ZERO,
