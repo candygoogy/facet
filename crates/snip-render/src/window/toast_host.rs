@@ -13,7 +13,8 @@
 //! A newer toast on the same monitor takes the place of one still showing
 //! ([`Toast::show`] with the old one): the window stays where it is, at the opacity it
 //! has, with no second entrance; the content cross-fades over 83 ms on decelerate and the
-//! hold starts again ([`replaced`]), PrtScn's too. A capture that opens the overlay takes
+//! hold starts again ([`replaced`]), PrtScn's too. One on another monitor leaves as it
+//! would at its hold's end, while the newer one enters in a window of its own. A capture that opens the overlay takes
 //! the window above its own and has the toast leave there quickly ([`Toast::cover`]).
 //!
 //! Its life is a pure function of the time since it showed ([`toast_frame`]), or since a
@@ -296,6 +297,8 @@ pub struct Toast {
     replacing: Option<Replaced>,
     /// Leaving before its hold's end ([`Toast::cover`]).
     cut: Option<Cut>,
+    /// The toast this one replaced on another monitor, leaving meanwhile ([`Toast::show`]).
+    gone: Option<Box<Toast>>,
     animate: bool,
     /// When each frame of the entrance came ([`Toast::entrance_frames`]); `None` with
     /// Windows' "Animation effects" off.
@@ -406,7 +409,8 @@ impl Toast {
     ///
     /// `old`, a toast still showing, gives up its place: on the same monitor the new one
     /// takes its window where it is, at its opacity, without a second entrance (see the
-    /// module's documentation); elsewhere it goes at once.
+    /// module's documentation); elsewhere it leaves as at its hold's end ([`Toast::leaving`]),
+    /// the new one entering in another window.
     pub fn show(
         renderer: &Renderer,
         slot: &HostSlot,
@@ -415,13 +419,13 @@ impl Toast {
         old: Option<Toast>,
     ) -> Result<Toast, WinError> {
         let (placed, scale) = toast_place(renderer, area, says)?;
+        let mut gone = None;
         if let Some(mut old) = old {
             if old.takes(placed, scale, Instant::now()) {
                 old.take_place(placed, scale, says)?;
                 return Ok(old);
             }
-            // Gone at once, before the new one shows.
-            drop(old);
+            gone = old.leaving();
         }
         let message = ToastMessage {
             kind: says.kind(),
@@ -458,6 +462,7 @@ impl Toast {
         )?;
         let hwnd = host.hwnd();
         let mut toast = Toast {
+            gone,
             host: Some(host),
             slot: Rc::clone(slot),
             broken: false,
@@ -542,6 +547,21 @@ impl Toast {
             host.lend(owner);
         }
         self.leave_now(true);
+        if let Some(g) = self.gone.as_mut() {
+            g.cover(owners);
+        }
+    }
+
+    /// A newer toast shows elsewhere: this one leaves from where it is as at its hold's end
+    /// (unless it leaves already), kept by the newer one until it is gone. `None` when it
+    /// goes at once (gone already, or no "Animation effects").
+    fn leaving(mut self) -> Option<Box<Toast>> {
+        // Its own toast it replaced goes now: one leave at a time.
+        self.gone = None;
+        if self.cut.is_none() {
+            self.leave_now(false);
+        }
+        (self.host.is_some() && self.frame_at(Instant::now()).is_some()).then(|| Box::new(self))
     }
 
     /// Starts leaving now from the frame last shown, over [`crate::QUICK_LEAVE`] (`quick`) or the
@@ -637,8 +657,16 @@ impl Toast {
     /// without one, then wait a short while); `None` while it holds or once it is closed.
     /// Wait on them with the message queue, then call [`Toast::on_frame`].
     pub fn frame_waits(&self) -> Option<Vec<HANDLE>> {
-        self.host.as_ref()?;
-        let due = match self.frame_at(Instant::now()) {
+        let gone = self.gone.as_ref().is_some_and(|g| g.frame_due());
+        (self.frame_due() || gone).then(transient::request_frame)
+    }
+
+    /// Whether this toast's own window needs a frame ([`Toast::frame_waits`]).
+    fn frame_due(&self) -> bool {
+        if self.host.is_none() {
+            return false;
+        }
+        match self.frame_at(Instant::now()) {
             // Gone: the next turn closes the window.
             None => true,
             // Moving, cross-fading, or at rest but not yet shown at rest.
@@ -648,8 +676,7 @@ impl Toast {
                     || self.replacing.is_some()
                     || Placement::of(&f, self.origin.y, self.scale) != self.placed
             }
-        };
-        due.then(transient::request_frame)
+        }
     }
 
     /// Makes the next frame when `signalled` is the frame clock's handle from
@@ -658,6 +685,12 @@ impl Toast {
     /// frame its entrance comes to rest: [`Toast::entrance_frames`] then holds all of the
     /// entrance's frames, for the owner's log.
     pub fn on_frame(&mut self, signalled: Option<HANDLE>) -> bool {
+        if let Some(g) = self.gone.as_mut() {
+            g.on_frame(signalled);
+            if !g.is_open() {
+                self.gone = None;
+            }
+        }
         let Some(hwnd) = self.host.as_ref().map(Host::hwnd) else {
             return false;
         };
@@ -1021,6 +1054,76 @@ mod tests {
         let half = cut_frame(own, t0 + M.leave / 2, true).unwrap();
         assert!((half.opacity - 0.3).abs() < 0.01, "{}", half.opacity);
         assert_eq!(cut_frame(own, t0 + M.leave, true), None);
+    }
+
+    /// A toast at rest on a hidden window, never shown (with no "Animation effects" when
+    /// `animate` is false).
+    fn hidden_toast(renderer: &Renderer, animate: bool) -> Toast {
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: 300,
+            bottom: 48,
+        };
+        let host = Host::new(renderer, CLASS, NAME, Some(wndproc), rect, true).unwrap();
+        let now = Instant::now();
+        Toast {
+            host: Some(host),
+            slot: HostSlot::default(),
+            broken: false,
+            layout: toast_layout(rect, 100),
+            message: ToastMessage {
+                kind: ToastKind::Done,
+                text: "Copied",
+            },
+            hold: HOLD,
+            dark: false,
+            surface: Surface::Solid,
+            origin: Point { x: 0, y: 0 },
+            scale: 100,
+            placed: Placement { alpha: 255, y: 0 },
+            placed_at: now,
+            stale: false,
+            deferred: 0,
+            enter: Phase::enter(&M, now.checked_sub(Duration::from_secs(1)).unwrap()),
+            leave_at: now + HOLD,
+            replacing: None,
+            cut: None,
+            gone: None,
+            animate,
+            entrance: None,
+            entered: true,
+        }
+    }
+
+    /// A toast replaced by one on another monitor leaves as at its hold's end, from where it
+    /// is, kept by the newer one until it is gone; without "Animation effects" it goes at once.
+    #[test]
+    fn a_toast_replaced_on_another_monitor_leaves_as_usual() {
+        let renderer = Renderer::new(crate::Backend::Software).unwrap();
+        let gone = hidden_toast(&renderer, true).leaving().expect("it leaves");
+        let cut = gone.cut.expect("from now");
+        assert!(!cut.quick, "its own leave");
+        assert_eq!(cut.from_opacity, 1.0);
+        let mut newer = hidden_toast(&renderer, true);
+        assert!(newer.frame_waits().is_none(), "at rest");
+        newer.gone = Some(gone);
+        assert!(
+            newer.frame_waits().is_some(),
+            "the old one's leave needs frames"
+        );
+        newer.on_frame(None);
+        assert!(newer.gone.is_some(), "still leaving");
+        if let Some(g) = newer.gone.as_mut() {
+            g.cut = Some(Cut {
+                start: cut.start.checked_sub(M.leave).unwrap(),
+                ..cut
+            });
+        }
+        newer.on_frame(None);
+        assert!(newer.gone.is_none(), "gone after its leave");
+        assert!(newer.is_open());
+        assert!(hidden_toast(&renderer, false).leaving().is_none());
     }
 
     #[test]
