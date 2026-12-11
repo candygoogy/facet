@@ -547,6 +547,23 @@ impl Mailbox {
         let _ = self.deliver(event);
     }
 
+    /// Wakes the UI thread with no event, from any thread: the loop then looks again at what
+    /// it waits for (a read back's copy, [`App::run`]).
+    fn waker(&self) -> snip_win::Wake {
+        let hwnd = self.hwnd;
+        Arc::new(move || {
+            // SAFETY: posting to a window handle is safe even when the window is gone.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(hwnd as *mut _)),
+                    WM_SNIP_WAKE,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        })
+    }
+
     /// [`Mailbox::send`]; false when the App is gone and the event was dropped.
     fn deliver(&self, event: Event) -> bool {
         if self.tx.send(event).is_err() {
@@ -1634,6 +1651,8 @@ struct ClipFeed {
 struct ClipTap {
     block: Option<snip_output::DibBlock>,
     slot: Arc<Mutex<Option<snip_output::DibBlock>>>,
+    /// Wakes the UI thread to hand the block over.
+    wake: snip_win::Wake,
 }
 
 impl snip_capture::Tap for ClipTap {
@@ -1649,7 +1668,15 @@ impl snip_capture::Tap for ClipTap {
     fn done(self: Box<Self>, written: bool) {
         if written && let Some(block) = self.block {
             *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(block);
+            (self.wake)();
         }
+    }
+}
+
+impl Reading {
+    /// The copy thread is copying its picture and wakes the UI thread when done.
+    fn copying(&self) -> bool {
+        matches!(&self.coming, Coming::Read(rb) if rb.copying())
     }
 }
 
@@ -1689,11 +1716,23 @@ fn is_high_freq_pointer_msg(msg: u32) -> bool {
 enum ReadPoll {
     Yield,
     Sleep(Duration),
+    /// Wait for a message, at most this many milliseconds: the copy thread's wake ends it.
+    Wait(u32),
 }
 
-fn read_poll_mode(reading_elapsed: Option<Duration>) -> ReadPoll {
+/// How long the loop waits for the copy thread's wake at most: it always comes, so this only
+/// bounds a turn of the loop (and lets [`READ_LIMIT`] be looked at).
+const COPY_WAIT_MS: u32 = 20;
+
+/// `copying`: the copy thread copies the picture and wakes the loop when done (and when the
+/// clipboard's block is written), so past the first [`FAST_READ_POLL_WINDOW`] the loop sleeps
+/// until then. Within it the loop yields, which notices a short copy a little sooner than a
+/// wake does (measured); the graphics card's own copy has no event to wait on at all.
+fn read_poll_mode(reading_elapsed: Option<Duration>, copying: bool) -> ReadPoll {
     if reading_elapsed.is_some_and(|e| e < FAST_READ_POLL_WINDOW) {
         ReadPoll::Yield
+    } else if copying {
+        ReadPoll::Wait(COPY_WAIT_MS)
     } else {
         ReadPoll::Sleep(READ_POLL)
     }
@@ -2735,7 +2774,8 @@ impl App {
     /// their displays to take the next frame (see [`App::animation_turn`]); otherwise it
     /// only waits for messages. A capture's picture is taken from the graphics card on the
     /// first turn it is ready ([`App::poll_reading`]); with nothing animating, the loop looks
-    /// again every [`READ_POLL`] meanwhile. So does a scan's on the overlay
+    /// again every [`READ_POLL`] meanwhile, or sleeps until the copy thread wakes it once
+    /// that copies the picture ([`read_poll_mode`]). So does a scan's on the overlay
     /// ([`Overlay::poll_text`]). Its toast and card show on turns of their own,
     /// once the copy has answered, over the overlay's exit fade ([`next_show`]).
     pub fn run(&mut self) {
@@ -2769,9 +2809,23 @@ impl App {
                 if !self.pump() {
                     break;
                 }
-                match read_poll_mode(self.reading.as_ref().map(|r| r.started.elapsed())) {
+                // Only the capture's copy wakes the loop; the others are looked at again.
+                let copying = self.reading.as_ref().is_some_and(Reading::copying)
+                    && !text_reading
+                    && self.pin_flattens.is_empty();
+                let elapsed = self.reading.as_ref().map(|r| r.started.elapsed());
+                match read_poll_mode(elapsed, copying) {
                     ReadPoll::Yield => std::thread::yield_now(),
                     ReadPoll::Sleep(d) => std::thread::sleep(d),
+                    ReadPoll::Wait(ms) => {
+                        let waiting = crate::turn_watch::wait_begins();
+                        // SAFETY: no handles; a plain wait for messages with a time limit. A
+                        // wake posted since the last look is still queued and ends it at once.
+                        let _ = unsafe {
+                            MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                        };
+                        crate::turn_watch::wait_ends(waiting);
+                    }
                 }
                 continue;
             }
@@ -4930,6 +4984,7 @@ impl App {
                 rb.tap(Box::new(ClipTap {
                     block: None,
                     slot: Arc::clone(&slot),
+                    wake: self.mailbox.waker(),
                 }));
                 Some(ClipFeed {
                     slot,
@@ -4939,6 +4994,10 @@ impl App {
             }
             _ => None,
         };
+        // The loop sleeps while the copy thread copies, until it is done (`App::run`).
+        if let Coming::Read(rb) = &mut coming {
+            rb.wake_with(self.mailbox.waker());
+        }
         let id = self.next_capture;
         self.next_capture += 1;
         self.stage = Stage::Reading(id);
@@ -9577,18 +9636,27 @@ enabled = false
 
     #[test]
     fn read_poll_mode_yields_during_fast_window_then_sleeps() {
-        assert_eq!(read_poll_mode(None), ReadPoll::Sleep(READ_POLL));
-        assert_eq!(read_poll_mode(Some(Duration::ZERO)), ReadPoll::Yield);
+        // While the copy thread copies, past the first 2 ms the loop sleeps until it wakes it.
+        assert_eq!(read_poll_mode(Some(Duration::ZERO), true), ReadPoll::Yield);
+        for elapsed in [
+            None,
+            Some(FAST_READ_POLL_WINDOW),
+            Some(Duration::from_millis(10)),
+        ] {
+            assert_eq!(read_poll_mode(elapsed, true), ReadPoll::Wait(COPY_WAIT_MS));
+        }
+        assert_eq!(read_poll_mode(None, false), ReadPoll::Sleep(READ_POLL));
+        assert_eq!(read_poll_mode(Some(Duration::ZERO), false), ReadPoll::Yield);
         assert_eq!(
-            read_poll_mode(Some(Duration::from_micros(500))),
+            read_poll_mode(Some(Duration::from_micros(500)), false),
             ReadPoll::Yield
         );
         assert_eq!(
-            read_poll_mode(Some(FAST_READ_POLL_WINDOW)),
+            read_poll_mode(Some(FAST_READ_POLL_WINDOW), false),
             ReadPoll::Sleep(READ_POLL)
         );
         assert_eq!(
-            read_poll_mode(Some(Duration::from_millis(10))),
+            read_poll_mode(Some(Duration::from_millis(10)), false),
             ReadPoll::Sleep(READ_POLL)
         );
     }

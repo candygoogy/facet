@@ -12,7 +12,7 @@ use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use snip_geometry::{Bitmap, Rect, Region, Size, luma_bgra};
-use snip_win::{CopyJob, Taken, background_off_thread, copy_off_thread};
+use snip_win::{CopyJob, Taken, Wake, background_off_thread, copy_off_thread};
 
 use crate::freeze::{Mapped, MappedRows, Staged};
 use crate::{CaptureError, Frozen};
@@ -67,6 +67,8 @@ pub struct Readback {
     copy: Option<CopyJob<Option<Picture>>>,
     /// Gets the pixels first ([`Readback::tap`]).
     tap: Option<Box<dyn Tap>>,
+    /// Called once the copy thread is done ([`Readback::wake_with`]).
+    wake: Option<Wake>,
 }
 
 /// Has the graphics card copy the pixels under `region` out of `frozen`, and returns without
@@ -93,10 +95,17 @@ pub fn start_read(frozen: &Frozen, region: &Region) -> Result<Readback, CaptureE
         mapped: Vec::new(),
         copy: None,
         tap: None,
+        wake: None,
     })
 }
 
 impl Readback {
+    /// Has `wake` called on the copy thread once it has copied the picture (or given up), so
+    /// the thread waiting for it can sleep until then instead of looking again and again.
+    pub fn wake_with(&mut self, wake: Wake) {
+        self.wake = Some(wake);
+    }
+
     /// Has `tap` get the pixels too, written straight from the mapped textures before the
     /// picture is copied. Only for a rectangle: a freeform's tap is told `done(false)` at
     /// once (its picture is cut to the shape afterwards).
@@ -187,7 +196,7 @@ impl Readback {
                     stop.load(Ordering::Acquire)
                 })
             },
-            None,
+            self.wake.clone(),
         ));
         // The job may be done already (it ran here when the copy thread could not).
         self.step(false)

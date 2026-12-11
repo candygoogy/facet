@@ -147,6 +147,23 @@ fn a_large_selection_is_copied_on_the_copy_thread() {
     };
     let (picture, copying) = read(&frozen);
     assert!(copying, "copied on the copy thread");
+    // Told when the copy thread is done: nothing has to look again and again.
+    let (woke_tx, woke_rx) = std::sync::mpsc::channel();
+    let woke_tx = std::sync::Mutex::new(woke_tx);
+    let mut woken = start_read(&frozen, &region).unwrap();
+    woken.wake_with(std::sync::Arc::new(move || {
+        let _ = woke_tx.lock().map(|t| t.send(()));
+    }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !woken.copying() {
+        assert!(woken.poll().unwrap().is_none(), "came back before the copy");
+        assert!(Instant::now() < deadline, "never handed to the copy thread");
+    }
+    assert!(
+        woke_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "not woken"
+    );
+    assert_eq!(woken.poll().unwrap().as_ref(), Some(&picture));
     let b = &picture.bitmap;
     assert_eq!((b.size.w, b.size.h), (1600, 768));
     assert_eq!(b.pixel(1000, 700), Some([232, 188, 50, 255]));
