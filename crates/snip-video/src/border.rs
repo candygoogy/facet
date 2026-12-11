@@ -3,7 +3,9 @@
 //! recording), at half its opacity while not recording: during the countdown and while
 //! paused (half means not recording). It fades in with the
 //! countdown's "3", goes to full at 0 as a resume does, and fades out after Stop over
-//! 167 ms. A [`Layer`]: click-through and never in the video.
+//! 167 ms. A [`Layer`]: click-through and never in the video. The change between half and
+//! full plays on the compositor ([`Layer::fade_content`]): the recording process paints
+//! and presents nothing for it.
 
 use std::time::Instant;
 
@@ -56,8 +58,11 @@ pub struct Border {
     scale_percent: u32,
     fade: Fade,
     paused: bool,
-    /// When the last pause or resume was.
-    paused_since: Option<Instant>,
+    /// Whether the compositor was last given half (`true`) or full; `None`: neither yet.
+    played: Option<bool>,
+    /// Whether the next change between half and full blends (a pause or a resume) rather
+    /// than going at once (the countdown's start).
+    blend: bool,
     animate: bool,
     /// Out while the recorded window is minimised: it fades out and back in as it does
     /// at the start and the end.
@@ -84,7 +89,8 @@ impl Border {
             scale_percent,
             fade: Fade::new(animate),
             paused: false,
-            paused_since: None,
+            played: None,
+            blend: false,
             animate,
             here: Fade::shown_at_once(animate),
             stale: true,
@@ -111,16 +117,14 @@ impl Border {
     /// [`Border::set_paused`] (false) at 0 blends it to full.
     pub fn set_counting(&mut self) {
         self.paused = true;
-        self.paused_since = None;
-        self.stale = true;
+        self.blend = false;
     }
 
-    /// Paused or recording, from `now`: half or full opacity, blended.
-    pub fn set_paused(&mut self, paused: bool, now: Instant) {
+    /// Paused or recording: half or full opacity, blended from the next frame.
+    pub fn set_paused(&mut self, paused: bool) {
         if paused != self.paused {
             self.paused = paused;
-            self.paused_since = Some(now);
-            self.stale = true;
+            self.blend = true;
         }
     }
 
@@ -160,14 +164,7 @@ impl Border {
         self.stale
             || self.moved
             || fade_due(self.layer.shown(), &[&self.fade, &self.here], now)
-            || self.blending(now)
-    }
-
-    fn blending(&self, now: Instant) -> bool {
-        self.animate
-            && self.paused_since.is_some_and(|t| {
-                now.saturating_duration_since(t).as_millis() < u128::from(BORDER_FADE_MS)
-            })
+            || self.played != Some(self.paused)
     }
 
     /// Whether it has faded out.
@@ -177,6 +174,20 @@ impl Border {
 
     /// One frame at `now`, in the accent `accent` (`[b, g, r, a]`).
     pub fn frame(&mut self, now: Instant, accent: [u8; 4]) -> Result<(), WinError> {
+        if self.played != Some(self.paused) {
+            // Half or full, from where it is: the whole way (half to full) over 250 ms on
+            // decelerate, a part of it in its share; at once at the countdown's start and
+            // with "Animation effects" off.
+            let to = border_opacity(self.paused, None, false);
+            let from = self.layer.content_opacity(now);
+            let ms = if self.animate && self.blend {
+                (BORDER_FADE_MS as f32 * (to - from).abs() / 0.5).round() as u64
+            } else {
+                0
+            };
+            self.layer.fade_content(to, ms, now)?;
+            self.played = Some(self.paused);
+        }
         let opacity = self.fade.opacity(now) * self.here.opacity(now);
         if opacity <= 0.0 && (self.fade.gone(now) || self.here.gone(now)) {
             self.layer.hide();
@@ -187,18 +198,13 @@ impl Border {
             self.moved = false;
             self.layer.place(self.place.window)?;
         }
-        if self.stale || self.blending(now) || !self.layer.shown() {
+        if self.stale || !self.layer.shown() {
+            // Painted at full; the compositor holds it at half while paused.
             self.stale = false;
-            let since = self
-                .paused_since
-                .map(|t| now.saturating_duration_since(t).as_millis() as u64);
-            let k = border_opacity(self.paused, since, self.animate);
-            let mut a = accent;
-            a[3] = (f32::from(accent[3]) * k).round() as u8;
             let (ring, scale) = (self.place.ring, self.scale_percent);
             if !self
                 .layer
-                .paint_if_ready(|p| paint_border(p, ring, scale, a))?
+                .paint_if_ready(|p| paint_border(p, ring, scale, accent))?
             {
                 self.stale = true;
                 return Ok(());
@@ -255,6 +261,58 @@ mod tests {
         assert!(border.frame(t0, [215, 120, 0, 255]).is_ok());
         assert!(!border.stale);
         assert!(!border.needs_frame(t0));
+    }
+
+    /// Half during the countdown at once; at 0 and at each pause and resume one frame hands
+    /// the change to the compositor, which plays it on the curve the frames painted before
+    /// (`border_opacity`): nothing is painted for it and no frame follows. Hidden window.
+    #[test]
+    fn a_pause_blends_the_border_on_the_compositor_without_painting() {
+        use std::time::Duration;
+        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let zone = Rect {
+            left: 100,
+            top: 200,
+            right: 740,
+            bottom: 560,
+        };
+        let Ok(mut border) = Border::new(&renderer, zone, MONITOR, 100, true) else {
+            panic!("no border");
+        };
+        border.layer.show_window = |_| {};
+        let accent = [215, 120, 0, 255];
+        let t0 = Instant::now();
+        border.set_counting();
+        border.show(t0);
+        let settle = |border: &mut Border, at: Instant| {
+            while border.needs_frame(at) {
+                assert!(border.frame(at, accent).is_ok());
+            }
+        };
+        let t1 = t0 + Duration::from_millis(400);
+        settle(&mut border, t1);
+        assert_eq!(border.layer.content_opacity(t1), 0.5);
+        for (paused, t) in [(false, t1), (true, t1 + Duration::from_secs(1))] {
+            border.set_paused(paused);
+            let paints = border.layer.paints;
+            assert!(border.needs_frame(t));
+            assert!(border.frame(t, accent).is_ok());
+            assert_eq!(
+                border.layer.paints, paints,
+                "nothing painted for the change"
+            );
+            assert!(!border.needs_frame(t + Duration::from_millis(4)));
+            for ms in [0, 20, 60, 125, 250, 400] {
+                let k = border.layer.content_opacity(t + Duration::from_millis(ms));
+                let want = border_opacity(paused, Some(ms), true);
+                assert!(
+                    (k - want).abs() < 0.02,
+                    "{paused} at {ms} ms: {k} for {want}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -83,7 +83,7 @@ pub(super) struct GifUi {
     bar: Option<Bar>,
     /// The too-long dialog's controls, placed.
     dialog: Option<Bar>,
-    shown: Presence,
+    shown: SlideFlyout,
     dialog_shown: Presence,
     /// Button, radio-card and chip blends inside the panel and the too-long dialog.
     panel_anims: BarAnimations,
@@ -127,7 +127,7 @@ impl GifUi {
             panel: None,
             bar: None,
             dialog: None,
-            shown: Presence::new(FLYOUT, animate),
+            shown: SlideFlyout::new(animate),
             dialog_shown: Presence::new(FLYOUT, animate),
             panel_anims: BarAnimations::new(animate),
             dialog_anims: BarAnimations::new(animate),
@@ -1052,12 +1052,12 @@ impl State {
         let (Some(bar), Some(view)) = (self.gif.bar.as_ref(), self.gif_view(now)) else {
             return;
         };
-        let reveal = reveal_of(&self.gif.shown, now);
+        let reveal = reveal_of(self.gif.shown.presence(), now);
         if reveal.is_some_and(|r| r <= 0.0) {
             return;
         }
         let mut m = self.gif.panel_anims.motion(now);
-        set_flyout_motion(&mut m, &self.gif.shown, now);
+        self.gif.shown.set_motion(&mut m, now);
         let look = ClipLook {
             motion: &m,
             backdrop: &self.gif.backdrop,
@@ -1257,7 +1257,10 @@ mod tests {
         assert!(g.dialog_shown.running(next), "the dialog still leaves");
         assert!(!g.dialog_shown.shown());
         assert!(g.shown.shown());
-        assert!(GifUi::amount(&g.shown, next) > 0.0, "the panel shows");
+        assert!(
+            GifUi::amount(g.shown.presence(), next) > 0.0,
+            "the panel shows"
+        );
     }
 
     /// A second width chosen mid-fade: the size more visible on screen stays as the ghost at

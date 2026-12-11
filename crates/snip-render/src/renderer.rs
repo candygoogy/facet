@@ -74,6 +74,7 @@ use crate::backdrop::{
 };
 use crate::easing::CubicCurve;
 
+mod content_fade;
 mod dot;
 use crate::painter::{FormatCache, InkCache, Painter, Scratch, SharedFormats};
 pub use dot::{Dot, DotOpacity, pulse_opacity};
@@ -856,6 +857,7 @@ impl Renderer {
                     _target: target,
                     visual,
                     dot: None,
+                    fade: None,
                 }
             };
             return self.swap_chain_target(swap, size, true, flags, true, Some(composition));
@@ -2147,6 +2149,8 @@ struct Composition {
     /// The root visual, whose content is the swap chain.
     visual: IDCompositionVisual,
     dot: Option<dot::DotLayer>,
+    /// The opacity played on `visual` ([`Target::fade_content`]), once one is.
+    fade: Option<content_fade::ContentFade>,
 }
 
 struct Window {

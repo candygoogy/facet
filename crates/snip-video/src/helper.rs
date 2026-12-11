@@ -1657,7 +1657,7 @@ impl App {
             c.zero(now);
         }
         if let Some(b) = &mut self.border {
-            b.set_paused(false, now);
+            b.set_paused(false);
         }
         self.bar_ready();
         // From the first frame after its window is made: its entrance is never cut short.
@@ -1699,7 +1699,7 @@ impl App {
 
     fn paused_look(&mut self, paused: bool, now: Instant) {
         if let Some(b) = &mut self.border {
-            b.set_paused(paused, now);
+            b.set_paused(paused);
         }
         let state = self.bar_state();
         if let Some(b) = &mut self.bar {
