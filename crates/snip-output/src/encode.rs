@@ -222,9 +222,9 @@ fn with_band_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
 }
 
 /// `b` as a PNG for the clipboard (and for the captures Core keeps for older notifications):
-/// as [`encode_png`] but with fdeflate's fast compression after the Up filter, several times
-/// quicker for a larger file. Converts and encodes a band of rows at a time (no full-size copy of
-/// the picture) and asks `stop` before each band: `None` as soon as it returns true, and
+/// as [`encode_png`] but with fdeflate's fast compression after the Paeth filter, several
+/// times quicker for a larger file. Converts and encodes a band of rows at a time (no
+/// full-size copy of the picture) and asks `stop` before each band: `None` as soon as it returns true, and
 /// when `b` is not valid.
 ///
 /// It starts as RGB, since the colour type goes in the header before any pixel; at the first
@@ -262,14 +262,13 @@ impl From<std::io::Error> for Halt {
 }
 
 /// Shared banded PNG encoder for [`encode_png`] (`fast` false: the crate's default zlib
-/// level and adaptive filter) and [`encode_png_fast`] (`fast`: fdeflate after the Up filter).
+/// level and adaptive filter) and [`encode_png_fast`] (`fast`: fdeflate after the Paeth filter).
 ///
-/// Why Up for the fast one (perf3, 2026-12-11, headless bench over plain UI, text, photo,
-/// mixed and transparent pictures): fdeflate after Up was quicker than after the adaptive
-/// filter on every picture (median 19 % less time, 6 to 30 %), as it skips trying five
-/// filters per row, for files 4 to 170 % larger (the clipboard's only; saved files keep the
-/// default). zlib level 1 is quicker still on text but five times slower on photos, so a
-/// picture with a little photo in it would lose.
+/// Why Paeth for the fast one (perf3, 2026-12-11, headless bench over plain UI, text, photo,
+/// mixed and transparent pictures): fdeflate after Paeth alone was no slower than after the
+/// adaptive filter on every picture (median 7 % less time, 0 to 23 %), as it skips trying
+/// five filters per row, for files 1 to 13 % larger. Up was quicker still but made files up to
+/// 2.7 times as large; zlib level 1 is quicker on text but five times slower on photos.
 fn encode_png_with(
     b: &Bitmap,
     fast: bool,
@@ -292,7 +291,7 @@ fn encode_png_with(
     encoder.set_depth(png::BitDepth::Eight);
     if fast {
         encoder.set_deflate_compression(png::DeflateCompression::FdeflateUltraFast);
-        encoder.set_filter(png::Filter::Up);
+        encoder.set_filter(png::Filter::Paeth);
     }
     let mut writer = encoder.write_header()?;
     let mut stream = writer.stream_writer_with_size(CHUNK_BYTES)?;
@@ -613,10 +612,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// The clipboard's PNG filters every row with Up (one filter, no per-row search): its
-    /// zlib stream, inflated, starts each row with filter type 2.
+    /// The clipboard's PNG filters every row with Paeth (one filter, no per-row search): its
+    /// zlib stream, inflated, starts each row with filter type 4.
     #[test]
-    fn a_fast_png_filters_every_row_with_up() {
+    fn a_fast_png_filters_every_row_with_paeth() {
         use std::io::Read;
         let b = pattern(64, BAND_ROWS as u32 * 2 + 3);
         let png = encode_png_fast(&b, || false).unwrap();
@@ -635,8 +634,8 @@ pub(crate) mod tests {
         let row = 1 + 64 * 4;
         assert_eq!(raw.len(), row * b.size.h as usize);
         assert!(
-            raw.chunks(row).all(|r| r[0] == 2),
-            "a row not filtered with Up"
+            raw.chunks(row).all(|r| r[0] == 4),
+            "a row not filtered with Paeth"
         );
     }
 
