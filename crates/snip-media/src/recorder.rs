@@ -63,6 +63,9 @@ const STOP_SETTLE: Ticks = TICKS_PER_SECOND / 10;
 /// At Stop, a source that has given no packet for this long is taken as idle (system sound
 /// gives none while nothing plays): its sound is all in.
 const STOP_QUIET: Ticks = TICKS_PER_SECOND / 20;
+/// At Stop, the longest the sound thread waits for the hurried capture threads' first drain
+/// before it starts looking whether the last packets are in.
+const HURRY_SPIN: Duration = Duration::from_millis(2);
 /// How often the sound thread looks whether the last packets are in at Stop.
 const STOP_POLL: Ticks = TICKS_PER_SECOND / 200;
 /// How long the frame thread waits at Stop for the sound thread's last block. Re-opening a
@@ -396,6 +399,12 @@ fn sound_thread(
         // earlier stop (the frame thread's) still counts.
         let waited_from = Instant::now();
         capture.hurry();
+        // The capture threads wake at once and drain in microseconds: wait for that without
+        // a timed wait (a timer tick could be longer than the whole drain).
+        let spin_until = Instant::now() + HURRY_SPIN;
+        while !capture.settled() && Instant::now() < spin_until {
+            std::thread::yield_now();
+        }
         loop {
             let wait = at + STOP_SETTLE - audio::now();
             if wait <= 0 || capture.caught_up(at, STOP_QUIET) {

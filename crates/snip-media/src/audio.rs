@@ -503,6 +503,13 @@ impl AudioCapture {
         }
     }
 
+    /// Whether every open source has handed over what it held at [`AudioCapture::hurry`].
+    pub fn settled(&self) -> bool {
+        self.lanes
+            .iter()
+            .all(|l| l.stream.as_ref().is_none_or(|s| s.settled()))
+    }
+
     /// Whether a wanted source was silent for a reason other than Off (drives "Your video
     /// was saved without sound"). A device change counts only once the source has stayed
     /// silent for [`GRACE`], or while it is still silent (asked at Stop).
@@ -1598,8 +1605,10 @@ mod tests {
         assert_eq!(script.hurried.load(Ordering::SeqCst), 1);
         // Nothing came for a second, but the hurried thread has not drained yet.
         script.unsettled.store(true, Ordering::SeqCst);
+        assert!(!a.settled());
         assert!(!a.caught_up(at(48_000), quiet));
         script.unsettled.store(false, Ordering::SeqCst);
+        assert!(a.settled());
         assert!(a.caught_up(at(48_000), quiet));
         // A source re-opened after the hurry is hurried too.
         script.changed.store(true, Ordering::SeqCst);
