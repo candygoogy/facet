@@ -137,6 +137,10 @@ const ESC: u16 = 0x1B;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Entrance,
+    /// The overlay opened in Window mode while the pointer moves, at an office mouse's
+    /// rate, from one of the pattern's windows into the next: the highlight changes window
+    /// during the entrance, as in real use.
+    EntranceMoving,
     HoverBar,
     ModeMenu,
     NewSmall,
@@ -174,6 +178,7 @@ impl Kind {
     fn label(self) -> &'static str {
         match self {
             Kind::Entrance => "entrance",
+            Kind::EntranceMoving => "entrance moving",
             Kind::HoverBar => "hover bar",
             Kind::ModeMenu => "mode menu",
             Kind::NewSmall => "new rect small",
@@ -206,7 +211,7 @@ impl Kind {
     fn mode(self) -> Mode {
         match self {
             Kind::Freeform => Mode::Freeform,
-            Kind::WindowSweep => Mode::Window,
+            Kind::WindowSweep | Kind::EntranceMoving => Mode::Window,
             _ => Mode::Rectangle,
         }
     }
@@ -389,6 +394,11 @@ fn all_scenarios() -> Vec<Scenario> {
     v.push(one(Kind::PinZoom));
     both(&mut v, Kind::EditorPen);
     both(&mut v, Kind::Freeform);
+    v.push(Scenario {
+        kind: Kind::EntranceMoving,
+        speed: 0.0,
+        rate: OFFICE_RATE,
+    });
     both(&mut v, Kind::WindowSweep);
     v
 }
@@ -1254,6 +1264,40 @@ impl Run<'_> {
                 ctx.ready_to_trigger()?;
                 self.begin(out, job(ctx, geo, None))?;
                 sys::press_win_shift_s(clock).ok_or("the key press was refused")?;
+                self.end(out, 900)?;
+                if !visible(pid, OVERLAY) {
+                    out.notes.push("the overlay was not seen open".to_owned());
+                }
+            }
+            Kind::EntranceMoving => {
+                if geo.parts.len() < 2 {
+                    return Err(format!(
+                        "pattern.exe --windows shows {} extra windows",
+                        geo.parts.len()
+                    ));
+                }
+                wait_idle(pid, false);
+                let (first, next) = (geo.parts[0], geo.parts[1]);
+                let row = (first.top.max(next.top) + first.bottom.min(next.bottom)) / 2;
+                // 40 DIPs inside the first window's right edge, on at 400 DIPs a second
+                // for 320 DIPs: the key comes 30 ms after the pointer sets off, and the
+                // pointer crosses into the next window about 60 ms into the entrance (341 ms)
+                // and moves on through the rest of it. snip's log line `overlay animation
+                // phase="entrance"` tells how its frames came.
+                let a = (first.right - geo.px(40.0), row);
+                let b = (a.0 + geo.px(320.0), row);
+                let speed = f64::from(geo.px(400.0));
+                place(a, 100);
+                ctx.ready_to_trigger()?;
+                self.begin(out, job(ctx, geo, None))?;
+                let (moved, pressed) = std::thread::scope(|s| {
+                    let mover = s.spawn(|| play(clock, a, &[Step::Move(b, speed)], sc.rate));
+                    std::thread::sleep(Duration::from_millis(30));
+                    let pressed = sys::press_win_shift_s(clock);
+                    (mover.join(), pressed)
+                });
+                moved.map_err(|_| "the pointer's moves failed".to_owned())?;
+                pressed.ok_or("the key press was refused")?;
                 self.end(out, 900)?;
                 if !visible(pid, OVERLAY) {
                     out.notes.push("the overlay was not seen open".to_owned());
@@ -2854,7 +2898,12 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), names.len(), "{names:?}");
-        assert_eq!(all.len(), 50);
+        assert_eq!(all.len(), 51);
+        // The entrance with a moving pointer: Window mode, an office mouse's rate.
+        let moving = chosen(&["entrance-moving".to_owned()], false);
+        assert_eq!(moving.len(), 1);
+        assert_eq!(moving[0].kind.mode(), Mode::Window);
+        assert_eq!(moving[0].rate, OFFICE_RATE);
         let newer = chosen(
             &[
                 "zones".to_owned(),
