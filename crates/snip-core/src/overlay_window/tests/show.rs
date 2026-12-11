@@ -133,6 +133,11 @@ fn a_show_records_its_steps() {
         "the first visible frame presented: {s:?}"
     );
     assert!(parts <= s.total_ms + 1e-6, "{s:?}");
+    // The paint's own parts, within it: the marks' frame was painted.
+    let p = s.parts;
+    assert!(p.draw_ms > 0.0, "{s:?}");
+    let paint_parts = p.entrance_ms + p.begin_ms + p.draw_ms + p.finish_ms + p.commit_ms;
+    assert!(paint_parts <= s.paint_ms + 1e-6, "{s:?}");
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
 }

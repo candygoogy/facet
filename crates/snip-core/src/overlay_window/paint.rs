@@ -673,10 +673,12 @@ impl State {
                         // A signal left from an earlier frame must not start the next one
                         // early.
                         layer.target.frame_ready();
+                        let beginning = Instant::now();
                         let mut p = layer.target.begin()?;
                         if let Some(t) = &mut traced {
                             t.marks_begun_qpc = Some(vblank_guard::qpc_now());
                         }
+                        let drawing = Instant::now();
                         p.translate(
                             -origin.left as f32,
                             -origin.top as f32,
@@ -685,7 +687,15 @@ impl State {
                                 Changed::Parts(parts) => paint_marks_parts(p, image, &view, parts),
                             },
                         );
+                        let finishing = Instant::now();
                         p.finish()?;
+                        // The frame that brings the marks: where its paint went, for the log.
+                        if unveiling {
+                            let parts = &mut self.first_parts;
+                            parts.add(|p| &mut p.begin_ms, drawing - beginning);
+                            parts.add(|p| &mut p.draw_ms, finishing - drawing);
+                            parts.add(|p| &mut p.finish_ms, finishing.elapsed());
+                        }
                         // The frame that brings the marks waits for its drawing alone, not
                         // for what its present queues ([`Target::mark_drawn`]).
                         if unveiling && matches!(changed, Changed::Whole) {
@@ -995,6 +1005,9 @@ impl State {
                 let committing = Instant::now();
                 w.stack.commit()?;
                 commit_took = committing.elapsed();
+                if unveiling {
+                    self.first_parts.add(|p| &mut p.commit_ms, commit_took);
+                }
                 if let Some((_, _, times)) = &mut drag_frame {
                     times.commit = commit_took;
                 }
