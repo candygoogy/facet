@@ -4076,6 +4076,7 @@ impl State {
                 // A line coming in is the compositor's to bring in and hold: a still
                 // pointer asks for no frame meanwhile ([`Window::highlight`]).
                 m.set_compositor(true);
+                m.set_light_fade(paint::zone_fade());
                 m
             },
             marks_lead,
