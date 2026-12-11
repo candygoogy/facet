@@ -1,7 +1,9 @@
 //! The windows an overlay window owns for a while: pins' chromes, lent to it while it is
-//! over them ([`crate::pin::PinManager::cover`]). Destroying a window destroys the windows it
-//! owns, so the overlay lets go of them first ([`release_owned`]); their pins take them back.
-//! Only those: the thread's IME window, which Windows hands from owner to owner, is left be.
+//! over them ([`crate::pin::PinManager::cover`]), and the toast and the corner card, lent as
+//! they leave ([`crate::preview_window::Preview::cover`]). Destroying a window destroys the
+//! windows it owns, so the overlay lets go of them first ([`release_owned`] with [`is_lent`]);
+//! their pins take them back, the others hide owned by none. Only those: the thread's IME
+//! window, which Windows hands from owner to owner, is left be.
 
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -9,6 +11,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumThreadWindows, GW_OWNER, GWLP_HWNDPARENT, GetWindow, SetWindowLongPtrW,
 };
 use windows::core::BOOL;
+
+/// Whether `hwnd` is one of the windows lent to an overlay window: a pin's chrome, or a
+/// transient window ([`snip_render::window::transient::is_lent`]).
+pub(super) fn is_lent(hwnd: HWND) -> bool {
+    crate::pin::is_chrome_window(hwnd) || snip_render::window::transient::is_lent(hwnd)
+}
 
 /// Lets go of every window of this thread that `owner` owns and `lent` says was lent to it:
 /// each is owned by none until its own code takes it back, and outlives `owner`'s

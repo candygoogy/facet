@@ -4249,10 +4249,12 @@ impl App {
         } else {
             None
         };
-        // The toast would sit over the capture bar, which takes the same place. Plain PrtScn
-        // opens no overlay ([`instant_region`]): the toast stays, left out of the capture,
-        // and the new one takes its place ([`App::show_toast`]). An open tray menu goes at once.
-        if start != Start::FullScreenNow {
+        // The toast would sit over the capture bar, which takes the same place: it leaves
+        // over the overlay as that shows (below), or goes now with `SNIP_TRANSIENT_COVER=0`.
+        // Plain PrtScn opens no overlay ([`instant_region`]): the toast stays, left out of the
+        // capture, and the new one takes its place ([`App::show_toast`]). An open tray menu
+        // goes at once.
+        if start != Start::FullScreenNow && !crate::preview_window::cover_on() {
             self.toast = None;
         }
         self.tray_menu = None;
@@ -4270,6 +4272,7 @@ impl App {
                 .ok()
                 .filter(|ms| ms.contains(&monitor))
                 .unwrap_or_else(|| vec![monitor]);
+            self.toast = None;
             info!(
                 ?monitor,
                 "capture: full-screen game in front; starting quiet recording at once"
@@ -4429,6 +4432,24 @@ impl App {
         // stay above them as they show, then fade out instead of vanishing.
         if self.pins.count() > 0 && crate::pin::cover_on() {
             self.pins.cover(&overlay.windows_for(frozen.layout()));
+        }
+        // So are the toast and the corner card: lent the same way, they leave there (the
+        // toast over 83 ms as the capture bar takes its place, the card over 167 ms), the
+        // card for good, so a cancelled capture does not bring it back.
+        if crate::preview_window::cover_on()
+            && (self.toast.is_some() || self.preview.as_ref().is_some_and(Preview::is_open))
+        {
+            let started = Instant::now();
+            let owners = overlay.windows_for(frozen.layout());
+            let toast = self.toast.as_mut().map(|t| t.cover(&owners)).is_some();
+            let card = self.preview.as_ref().map(|p| p.cover(&owners)).is_some();
+            info!(
+                toast,
+                card,
+                lent = !owners.is_empty(),
+                cover_us = started.elapsed().as_micros() as u64,
+                "capture: the toast and the card leave over the overlay"
+            );
         }
         let shown = if start == Start::TextExtractor {
             let options = ExtractorOptions {

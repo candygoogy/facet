@@ -13,8 +13,8 @@
 //! A newer toast on the same monitor takes the place of one still showing
 //! ([`Toast::show`] with the old one): the window stays where it is, at the opacity it
 //! has, with no second entrance; the content cross-fades over 83 ms on decelerate and the
-//! hold starts again ([`replaced`]), PrtScn's too. A capture that opens the overlay drops
-//! the old one instead, at once.
+//! hold starts again ([`replaced`]), PrtScn's too. A capture that opens the overlay takes
+//! the window above its own and has the toast leave there quickly ([`Toast::cover`]).
 //!
 //! Its life is a pure function of the time since it showed ([`toast_frame`]), or since a
 //! newer toast took its place ([`toast_frame_at`]). Its content is painted when it shows
@@ -41,8 +41,8 @@ use crate::painter::Painter;
 use crate::renderer::Renderer;
 use crate::{
     PREVIEW_BLEND, Surface, ToastKind, ToastLayout, ToastMessage, ToastSays, ToastView,
-    paint_toast, paint_toast_surface, replace_progress, toast_layout, toast_message_width,
-    toast_rect, toast_text_width,
+    paint_toast, paint_toast_surface, quick_leave, replace_progress, toast_layout,
+    toast_message_width, toast_rect, toast_text_width,
 };
 
 /// How long the toast of something done stays at rest between its entrance and its leave:
@@ -194,6 +194,39 @@ pub(crate) fn resumed(
     (enter, leave_at + late)
 }
 
+/// A leave started before the hold's end, from where the toast was ([`Toast::cover`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Cut {
+    /// When it began.
+    pub(crate) start: Instant,
+    /// The opacity and offset (DIPs) of the frame last shown.
+    pub(crate) from_opacity: f32,
+    pub(crate) offset: f32,
+    /// Over [`crate::QUICK_LEAVE`] on decelerate (something takes the toast's place at once)
+    /// rather than the toast's own even leave over [`TOAST_MOTION`]'s `leave`.
+    pub(crate) quick: bool,
+}
+
+/// The frame of a toast going as `cut` says, `now`; `None` once gone, and at once with
+/// `animate` false. It fades without moving.
+pub(crate) fn cut_frame(cut: Cut, now: Instant, animate: bool) -> Option<Frame> {
+    if !animate {
+        return None;
+    }
+    let elapsed = now.saturating_duration_since(cut.start);
+    let left = if cut.quick {
+        quick_leave(elapsed, true)?
+    } else {
+        let t = elapsed.as_secs_f32() / TOAST_MOTION.leave.as_secs_f32();
+        (t < 1.0).then_some(1.0 - t)?
+    };
+    Some(Frame {
+        opacity: cut.from_opacity * left,
+        offset: cut.offset,
+        done: false,
+    })
+}
+
 /// The old toast's content while a newer one's cross-fades over it.
 struct Replaced {
     /// Its layout, in the window as it is now.
@@ -261,6 +294,8 @@ pub struct Toast {
     leave_at: Instant,
     /// The old toast's content while this one cross-fades over it.
     replacing: Option<Replaced>,
+    /// Leaving before its hold's end ([`Toast::cover`]).
+    cut: Option<Cut>,
     animate: bool,
     /// When each frame of the entrance came ([`Toast::entrance_frames`]); `None` with
     /// Windows' "Animation effects" off.
@@ -443,6 +478,7 @@ impl Toast {
             enter: Phase::enter(&TOAST_MOTION, now),
             leave_at: now + hold,
             replacing: None,
+            cut: None,
             animate,
             entrance: animate.then(|| Vec::with_capacity(ENTRANCE_FRAMES)),
             entered: false,
@@ -472,10 +508,56 @@ impl Toast {
         let width = self.layout.toast.right - self.layout.toast.left;
         let centre = 2 * self.origin.x + width;
         self.host.is_some()
+            && self.cut.is_none()
             && scale == self.scale
             && placed.top == self.origin.y
             && (placed.left + placed.right - centre).abs() <= 1
-            && toast_frame_at(self.enter, self.leave_at, now, self.animate).is_some()
+            && self.frame_at(now).is_some()
+    }
+
+    /// The toast's frame `now`: its own life, or a leave cut short ([`Cut`]); `None` once
+    /// gone.
+    fn frame_at(&self, now: Instant) -> Option<Frame> {
+        match self.cut {
+            Some(cut) => cut_frame(cut, now, self.animate),
+            None => toast_frame_at(self.enter, self.leave_at, now, self.animate),
+        }
+    }
+
+    /// A capture's overlay is about to show over the toast, whose frozen picture leaves it
+    /// out: the window is lent to the overlay window of its monitor among `owners` (each
+    /// with its monitor's bounds; [`transient::Host::lend`]) to stay above it, and the
+    /// toast leaves there over [`crate::QUICK_LEAVE`] on decelerate from where it is, as the
+    /// capture bar takes its place. It takes no input anyway. With Windows' "Animation
+    /// effects" off it goes at once.
+    pub fn cover(&mut self, owners: &[(isize, Rect)]) {
+        let Some(host) = self.host.as_ref() else {
+            return;
+        };
+        if !self.animate {
+            self.close();
+            return;
+        }
+        if let Some(owner) = transient::owner_for(owners, self.origin) {
+            host.lend(owner);
+        }
+        self.leave_now(true);
+    }
+
+    /// Starts leaving now from the frame last shown, over [`crate::QUICK_LEAVE`] (`quick`) or the
+    /// toast's own leave; closes at once when it is gone already.
+    fn leave_now(&mut self, quick: bool) {
+        let now = Instant::now();
+        let Some(f) = self.frame_at(self.placed_at) else {
+            self.close();
+            return;
+        };
+        self.cut = Some(Cut {
+            start: now,
+            from_opacity: f32::from(self.placed.alpha) / 255.0,
+            offset: f.offset,
+            quick,
+        });
     }
 
     /// Takes the toast's window for a newer one saying `says` at `placed` (see
@@ -539,7 +621,10 @@ impl Toast {
     /// ([`hold_wait_ms`]), with no message to wake it (a toast taken over the Start menu
     /// once stayed until the next capture, the loop asleep).
     pub fn hold_ends_at(&self) -> Option<Instant> {
-        self.host.as_ref().map(|_| self.leave_at)
+        self.host
+            .as_ref()
+            .filter(|_| self.cut.is_none())
+            .map(|_| self.leave_at)
     }
 
     /// Whether the window is still there.
@@ -553,7 +638,7 @@ impl Toast {
     /// Wait on them with the message queue, then call [`Toast::on_frame`].
     pub fn frame_waits(&self) -> Option<Vec<HANDLE>> {
         self.host.as_ref()?;
-        let due = match toast_frame_at(self.enter, self.leave_at, Instant::now(), self.animate) {
+        let due = match self.frame_at(Instant::now()) {
             // Gone: the next turn closes the window.
             None => true,
             // Moving, cross-fading, or at rest but not yet shown at rest.
@@ -580,7 +665,7 @@ impl Toast {
             return false;
         }
         let now = Instant::now();
-        let Some(f) = toast_frame_at(self.enter, self.leave_at, now, self.animate) else {
+        let Some(f) = self.frame_at(now) else {
             info!("transient: toast gone");
             self.close();
             return false;
@@ -908,6 +993,34 @@ mod tests {
         assert_eq!(at(Duration::ZERO), Some(REST));
         assert_eq!(at(HOLD - ms(1)), Some(REST));
         assert_eq!(at(HOLD), None);
+    }
+
+    /// Under a capture's overlay the toast leaves over 83 ms on decelerate from where it was,
+    /// without moving: mostly gone in its first half; at once without "Animation effects".
+    #[test]
+    fn a_covered_toast_leaves_quickly_from_where_it_was() {
+        let t0 = Instant::now();
+        let cut = Cut {
+            start: t0,
+            from_opacity: 0.6,
+            offset: -3.0,
+            quick: true,
+        };
+        let first = cut_frame(cut, t0, true).unwrap();
+        assert_eq!((first.opacity, first.offset), (0.6, -3.0));
+        let half = cut_frame(cut, t0 + crate::QUICK_LEAVE / 2, true).unwrap();
+        assert!(half.opacity < 0.3 * 0.6, "{}", half.opacity);
+        assert_eq!(half.offset, -3.0);
+        assert_eq!(cut_frame(cut, t0 + crate::QUICK_LEAVE, true), None);
+        assert_eq!(cut_frame(cut, t0, false), None);
+        // Its own leave, evenly over 167 ms.
+        let own = Cut {
+            quick: false,
+            ..cut
+        };
+        let half = cut_frame(own, t0 + M.leave / 2, true).unwrap();
+        assert!((half.opacity - 0.3).abs() < 0.01, "{}", half.opacity);
+        assert_eq!(cut_frame(own, t0 + M.leave, true), None);
     }
 
     #[test]

@@ -13,6 +13,10 @@
 //! and press (its buttons blend over 83 ms, [`PreviewLooks`]), each time at the next frame;
 //! its motion only fades and moves the window ([`transient::Placement`]).
 //!
+//! A capture's overlay about to show over the card takes its window above its own and has
+//! the card leave there ([`Preview::cover`]): the overlay's frozen picture leaves it out, so
+//! it would vanish under the overlay's first frame.
+//!
 //! A newer card takes the place of one still showing ([`Preview::show`] with the old one):
 //! the window stays where it is (its bottom edge, should its height change), at the opacity
 //! it has, with no second entrance; once the new picture is made the content cross-fades
@@ -66,6 +70,25 @@ use windows::core::{PCWSTR, w};
 use crate::frame_pacing::{FramePacing, log_entrance};
 use crate::win_input::client_point;
 use snip_render::window::transient::{self, CARD_MOTION, Frame, Host, HostSlot, Phase, Placement};
+
+/// The environment variable that, set to `0` (`off`, `false`), leaves the corner card and the
+/// toast under a capture's overlay, vanishing as it shows and dropped (the toast at once,
+/// the card once the capture is read) as before ([`Preview::cover`],
+/// [`snip_render::window::Toast::cover`]): for the screen session's comparison of the
+/// overlay's entrance. Read once; removed after.
+pub(crate) const COVER_VAR: &str = "SNIP_TRANSIENT_COVER";
+
+/// Whether a capture's overlay holds the card and the toast as they leave ([`COVER_VAR`]).
+pub(crate) fn cover_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::warm::switch_on(std::env::var(COVER_VAR).ok().as_deref());
+        if !on {
+            warn!("preview: the overlay leaves the card and the toast under it ({COVER_VAR})");
+        }
+        on
+    })
+}
 
 /// Timer id: the end of the stay.
 const TIMER_STAY: usize = 2;
@@ -635,6 +658,27 @@ impl Preview {
     /// Whether the window is still there.
     pub fn is_open(&self) -> bool {
         self.shared.hwnd.get().is_some()
+    }
+
+    /// A capture's overlay is about to show over the card, whose frozen picture leaves it
+    /// out: the window is lent to the overlay window of its monitor among `owners` (each
+    /// with its monitor's bounds; [`Host::lend`]) to stay above it, and the card ends as a
+    /// click on its close button does: `Dismissed` at once, then its own leave with the
+    /// pointer going through it ([`clicked`]), so nothing brings it back should the capture
+    /// be cancelled. Nothing when it has ended already.
+    pub(crate) fn cover(&self, owners: &[(isize, Rect)]) {
+        if self.shared.done.get() {
+            return;
+        }
+        if let Ok(inner) = self.shared.inner.try_borrow()
+            && let (Some(host), Some(owner)) = (
+                inner.host.as_ref(),
+                transient::owner_for(owners, inner.origin),
+            )
+        {
+            host.lend(owner);
+        }
+        clicked(&self.shared, PreviewAction::Dismissed);
     }
 
     /// While the card moves, waits for its picture or has something to repaint, the
@@ -1522,23 +1566,31 @@ mod tests {
         assert!(got.borrow().is_empty(), "the old card reports nothing");
     }
 
-    /// A card on a hidden window of its class, never shown, with no swap chain (it paints
-    /// nothing), its actions collected; at rest, or with `animate` false as with Windows'
-    /// "Animation effects" off. Destroy the window after.
-    fn hidden_card(animate: bool) -> (Rc<Shared>, Rc<RefCell<Vec<PreviewAction>>>) {
+    /// A card on a hidden window of its class, never shown, its actions collected; at rest,
+    /// or with `animate` false as with Windows' "Animation effects" off. With `renderer` the
+    /// window is a host's (made by it, going back to the card's slot when it ends); without,
+    /// it has no swap chain (it paints nothing): destroy the window after.
+    fn hidden_card(
+        animate: bool,
+        renderer: Option<&Renderer>,
+    ) -> (Rc<Shared>, Rc<RefCell<Vec<PreviewAction>>>) {
         let rect = Rect {
             left: 0,
             top: 0,
             right: 360,
             bottom: 300,
         };
-        let hwnd = transient::create_window(CLASS, NAME, Some(wndproc), rect, 0.0).unwrap();
+        let host = renderer.map(|r| Host::new(r, CLASS, NAME, Some(wndproc), rect, false).unwrap());
+        let hwnd = match &host {
+            Some(h) => h.hwnd(),
+            None => transient::create_window(CLASS, NAME, Some(wndproc), rect, 0.0).unwrap(),
+        };
         let note = PreviewNote::None;
         let got = Rc::new(RefCell::new(Vec::new()));
         let sink = Rc::clone(&got);
         let shared = Rc::new(Shared {
             inner: RefCell::new(Inner {
-                host: None,
+                host,
                 broken: false,
                 thumb: None,
                 coming: None,
@@ -1620,7 +1672,7 @@ mod tests {
     #[test]
     fn a_click_reports_at_once_then_the_card_plays_its_leave() {
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
-        let (shared, got) = hidden_card(true);
+        let (shared, got) = hidden_card(true, None);
         let hwnd = shared.hwnd.get().unwrap();
         let preview = Preview {
             shared: Rc::clone(&shared),
@@ -1652,7 +1704,7 @@ mod tests {
         // SAFETY: our window, on this thread.
         unsafe { DestroyWindow(hwnd) }.unwrap();
 
-        let (shared, got) = hidden_card(false);
+        let (shared, got) = hidden_card(false, None);
         let hwnd = shared.hwnd.get().unwrap();
         clicked(&shared, PreviewAction::Dismissed);
         assert_eq!(*got.borrow(), vec![PreviewAction::Dismissed]);
@@ -1662,13 +1714,81 @@ mod tests {
         unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 
+    /// A capture's overlay about to show over the card holds its window above its own (its
+    /// frozen picture leaves the card out) while the card leaves for good: `Dismissed` at
+    /// once, the pointer going through it, nothing more at the leave's end, and the window
+    /// given back as it hides.
+    #[test]
+    fn a_capture_s_overlay_holds_the_card_while_it_leaves_for_good() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GW_OWNER, GetWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let (shared, got) = hidden_card(true, Some(&renderer));
+        let hwnd = shared.hwnd.get().unwrap();
+        // SAFETY: a hidden window of a system class, on this thread.
+        let overlay = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        // SAFETY: a plain query of our window; an unowned one gives an error.
+        let owner = |h: HWND| unsafe { GetWindow(h, GW_OWNER) }.ok();
+        let preview = Preview {
+            shared: Rc::clone(&shared),
+        };
+        let bounds = Rect {
+            left: -10,
+            top: -10,
+            right: 1000,
+            bottom: 1000,
+        };
+        preview.cover(&[(overlay.0 as isize, bounds)]);
+        assert_eq!(*got.borrow(), vec![PreviewAction::Dismissed]);
+        assert_eq!(owner(hwnd), Some(overlay));
+        assert!(transient::is_lent(hwnd));
+        assert!(goes_through(hwnd));
+        assert!(matches!(shared.inner.borrow().phase, Phase::Leaving { .. }));
+        preview.cover(&[(overlay.0 as isize, bounds)]);
+        assert_eq!(got.borrow().len(), 1, "covered once");
+
+        began(&shared, CARD_MOTION.leave);
+        preview.on_frame(None, Some(&renderer));
+        assert!(!preview.is_open());
+        assert_eq!(
+            *got.borrow(),
+            vec![PreviewAction::Dismissed],
+            "nothing more"
+        );
+        assert_eq!(owner(hwnd), None, "given back as it hides");
+        assert!(!transient::is_lent(hwnd));
+        assert!(!goes_through(hwnd));
+        assert!(shared.slot.borrow().is_some(), "waits for the next card");
+        drop(preview);
+        shared.slot.borrow_mut().take();
+        // SAFETY: our window, on this thread.
+        unsafe { DestroyWindow(overlay) }.unwrap();
+    }
+
     /// The picture made on the worker thread, coming in once the card shows, fades in over
     /// [`PREVIEW_BLEND`] rather than appearing in one frame.
     #[test]
     fn a_late_picture_fades_in() {
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
         let renderer = Renderer::new(Backend::Software).unwrap();
-        let (shared, _) = hidden_card(true);
+        let (shared, _) = hidden_card(true, None);
         let hwnd = shared.hwnd.get().unwrap();
         let (tx, rx) = mpsc::sync_channel(1);
         let mut small = Bitmap::new(Size { w: 32, h: 18 });

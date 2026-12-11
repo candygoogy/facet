@@ -3597,8 +3597,8 @@ impl State {
             drop(marks);
             drop(picture);
             self.uia.forget(hwnd);
-            // Pins' chromes it holds would go with it.
-            owned::release_owned(hwnd, crate::pin::is_chrome_window);
+            // Pins' chromes, the toast and the card it holds would go with it.
+            owned::release_owned(hwnd, owned::is_lent);
             // SAFETY: our own window, on its own thread; the state pointer is cleared first so
             // no message reaches the state while it is destroyed.
             unsafe {
