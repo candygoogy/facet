@@ -70,13 +70,13 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_HWNDPARENT,
-    GetWindowLongPtrW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
-    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WNDCLASSEXW, WNDPROC,
-    WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetWindowLongPtrW, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LWA_ALPHA, LoadCursorW,
+    MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
+    WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use windows::core::{BOOL, Interface, PCWSTR};
@@ -508,6 +508,18 @@ pub struct Host {
     backdrop: bool,
     /// Owned by a capture's overlay window ([`Host::lend`]) until it hides.
     lent: Cell<bool>,
+    /// The window's name, without its terminating zero: it is renamed only to another
+    /// ([`Host::put`]; a rename is a window call).
+    name: RefCell<Vec<u16>>,
+}
+
+/// The characters of `name`, without the terminating zero.
+fn wide(name: PCWSTR) -> Vec<u16> {
+    if name.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the callers' names are zero-terminated strings that live through the call.
+    unsafe { name.as_wide() }.to_vec()
 }
 
 thread_local! {
@@ -563,6 +575,7 @@ impl Host {
             dark,
             backdrop,
             lent: Cell::new(false),
+            name: RefCell::new(wide(name)),
         })
     }
 
@@ -623,18 +636,36 @@ impl Host {
         name: PCWSTR,
         dark: bool,
     ) -> Result<Surface, WinError> {
+        let surface = self.fit(rect, dark)?;
+        self.put(rect, Some(opacity), name, false);
+        Ok(surface)
+    }
+
+    /// Names the window `name` (unless it is hidden and has that name), sets its `opacity` (unless
+    /// `None`: as it is) and puts it at `rect`, at the top of the topmost windows; shows it
+    /// too when `show` (without activating it), in the same window call. The window calls
+    /// of [`Host::place`]: they hold the window manager's lock, which other threads' window
+    /// and clipboard calls wait for.
+    pub fn put(&self, rect: Rect, opacity: Option<f32>, name: PCWSTR, show: bool) {
         let hwnd = self.hwnd;
-        // SAFETY: our window, on this thread; the name lives through the call, which copies
-        // it.
-        let _ = unsafe { SetWindowTextW(hwnd, name) };
-        if dark != self.dark {
-            self.dark = dark;
-            self.backdrop = apply_material(hwnd, dark) != Surface::Solid;
+        let wanted = wide(name);
+        // A shown window is renamed even to the same name, so a screen reader hears it
+        // again (a toast taking the place of one saying the same).
+        // SAFETY: plain query of our own window.
+        let shown = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        if shown || *self.name.borrow() != wanted {
+            // SAFETY: our window, on this thread; the name lives through the call, which
+            // copies it.
+            let _ = unsafe { SetWindowTextW(hwnd, name) };
+            *self.name.borrow_mut() = wanted;
         }
-        set_opacity(hwnd, opacity);
-        let wanted = Size {
-            w: u32::try_from(rect.right - rect.left).unwrap_or(1),
-            h: u32::try_from(rect.bottom - rect.top).unwrap_or(1),
+        if let Some(opacity) = opacity {
+            set_opacity(hwnd, opacity);
+        }
+        let flags = if show {
+            SWP_NOACTIVATE | SWP_SHOWWINDOW
+        } else {
+            SWP_NOACTIVATE
         };
         // SAFETY: our window; plain values. Without SWP_SHOWWINDOW it stays hidden. To the
         // top of the topmost windows, as a window made now would be.
@@ -646,8 +677,22 @@ impl Host {
                 rect.top,
                 rect.right - rect.left,
                 rect.bottom - rect.top,
-                SWP_NOACTIVATE,
+                flags,
             )
+        };
+    }
+
+    /// The part of [`Host::place`] without window calls (unless the theme changed): the
+    /// swap chain at least the size of `rect`, Windows' material in the theme `dark`. The
+    /// surface its content paints.
+    pub fn fit(&mut self, rect: Rect, dark: bool) -> Result<Surface, WinError> {
+        if dark != self.dark {
+            self.dark = dark;
+            self.backdrop = apply_material(self.hwnd, dark) != Surface::Solid;
+        }
+        let wanted = Size {
+            w: u32::try_from(rect.right - rect.left).unwrap_or(1),
+            h: u32::try_from(rect.bottom - rect.top).unwrap_or(1),
         };
         match self.target.as_mut() {
             // Resizing the buffers takes a while; one too large costs nothing (the content
@@ -789,12 +834,17 @@ pub fn apply_material(hwnd: HWND, dark: bool) -> Surface {
 /// material rather than its inactive flat colour. Until it is hidden, it goes back above
 /// a topmost window that takes the foreground ([`on_top`]).
 pub fn show(hwnd: HWND) {
-    // SAFETY: our window, on this thread. SW_SHOWNOACTIVATE leaves the focus alone; the
-    // message goes to our own window procedure, through `frame_message`.
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SendMessageW(hwnd, WM_NCACTIVATE, Some(WPARAM(1)), Some(LPARAM(0)));
-    }
+    // SAFETY: our window, on this thread. SW_SHOWNOACTIVATE leaves the focus alone.
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    shown(hwnd);
+}
+
+/// What [`show`] does once the window shows (shown by [`Host::put`]): its frame drawn as
+/// active, kept on top until hidden.
+pub fn shown(hwnd: HWND) {
+    // SAFETY: our window, on this thread; the message goes to our own window procedure,
+    // through `frame_message`.
+    unsafe { SendMessageW(hwnd, WM_NCACTIVATE, Some(WPARAM(1)), Some(LPARAM(0))) };
     on_top::shown(hwnd);
 }
 

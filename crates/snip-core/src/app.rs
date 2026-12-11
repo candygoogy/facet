@@ -3163,8 +3163,11 @@ impl App {
     }
 
     /// While a screenshot's copy runs and the overlay no longer needs the UI thread, makes
-    /// its "copied" toast ready to show (placed, painted and presented, hidden: [`Toast::stage`]),
-    /// so the clipboard's answer only shows the window. Only when no toast shows (one that
+    /// its "copied" toast ready to show: painted and presented in its hidden window, with no
+    /// window call ([`Toast::stage`]), so it never holds up the clipboard's thread, whose
+    /// calls wait for the same window manager's lock as window calls (staging with them cost
+    /// the copy 0.4 ms on the screen, 2026-12-11). The clipboard's answer then names, places
+    /// and shows the window in one go. Only when no toast shows (one that
     /// does may take the new one's place: [`Toast::show`]). `SNIP_TOAST_STAGE=0` turns it
     /// off ([`toast_stage_on`]). A staged toast no longer wanted (another capture, a failed
     /// copy, a different text) goes back to its slot, hidden.
