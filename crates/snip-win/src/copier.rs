@@ -5,7 +5,8 @@
 //! [`CopyJob`] it gives back tells when the job has ended. Whoever lent the job memory (a
 //! mapped staging texture) keeps it alive and mapped until [`CopyJob::try_take`] or
 //! [`CopyJob::wait`] says the job is over, or [`CopyJob::stop`] has returned: only then is
-//! the job sure to read it no more.
+//! the job sure to read it no more. [`background_off_thread`] does the same on a second
+//! thread, for work that must never hold up a capture's read back.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -66,6 +67,33 @@ where
     T: Send + 'static,
     F: FnOnce(&AtomicBool) -> T + Send + 'static,
 {
+    submit(Lane::Copy, job, wake)
+}
+
+/// [`copy_off_thread`] for work no capture waits on (magnetic edges' luma pass): it runs on
+/// a second thread at normal priority, so a capture's read back never queues behind it.
+pub fn background_off_thread<T, F>(job: F, wake: Option<Wake>) -> CopyJob<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&AtomicBool) -> T + Send + 'static,
+{
+    submit(Lane::Background, job, wake)
+}
+
+/// Which thread a job runs on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    /// `snip-copy`: read backs on the way to the clipboard, above normal priority.
+    Copy,
+    /// `snip-copy-bg`: everything else, normal priority.
+    Background,
+}
+
+fn submit<T, F>(lane: Lane, job: F, wake: Option<Wake>) -> CopyJob<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&AtomicBool) -> T + Send + 'static,
+{
     let (tx, rx) = mpsc::sync_channel(1);
     let shared = Arc::new(Shared {
         stop: AtomicBool::new(false),
@@ -91,7 +119,7 @@ where
             wake();
         }
     });
-    let refused = match worker() {
+    let refused = match worker(lane) {
         Some(inbox) => inbox.send(work).err().map(|mpsc::SendError(w)| w),
         None => Some(work),
     };
@@ -156,29 +184,36 @@ impl<T> Drop for CopyJob<T> {
     }
 }
 
-/// The copy thread's inbox, started on first use; `None` if it could not start.
-fn worker() -> Option<&'static Sender<Work>> {
-    static WORKER: OnceLock<Option<Sender<Work>>> = OnceLock::new();
-    WORKER
-        .get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<Work>();
-            std::thread::Builder::new()
-                .name("snip-copy".into())
-                .spawn(move || {
+/// The inbox of `lane`'s thread, started on first use; `None` if it could not start.
+fn worker(lane: Lane) -> Option<&'static Sender<Work>> {
+    static COPY: OnceLock<Option<Sender<Work>>> = OnceLock::new();
+    static BACKGROUND: OnceLock<Option<Sender<Work>>> = OnceLock::new();
+    let (cell, name) = match lane {
+        Lane::Copy => (&COPY, "snip-copy"),
+        Lane::Background => (&BACKGROUND, "snip-copy-bg"),
+    };
+    cell.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Work>();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                if lane == Lane::Copy {
                     // Its jobs are on the way from a confirm to the clipboard: under load
-                    // they should not queue behind normal threads, as the UI thread does not.
+                    // they should not queue behind normal threads, as the UI thread does
+                    // not.
                     // SAFETY: the pseudo-handle of this thread.
                     let _ = unsafe {
                         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)
                     };
-                    for work in rx {
-                        work();
-                    }
-                })
-                .ok()
-                .map(|_| tx)
-        })
-        .as_ref()
+                }
+                for work in rx {
+                    work();
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    })
+    .as_ref()
 }
 
 #[cfg(test)]
@@ -199,6 +234,29 @@ mod tests {
         assert!(woke_rx.recv_timeout(Duration::from_secs(5)).is_ok());
         let mut job = job;
         assert_eq!(job.try_take(), Taken::Done(true));
+    }
+
+    #[test]
+    fn a_read_back_never_waits_behind_background_work() {
+        let (release_tx, release_rx) = channel::<()>();
+        let (started_tx, started_rx) = channel();
+        let long = background_off_thread(
+            move |_| {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            },
+            None,
+        );
+        assert!(started_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        // The background job still runs: the read back's thread is free all the same.
+        let read_back = copy_off_thread(|_| 7, None);
+        let (done_tx, done_rx) = channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(read_back.wait());
+        });
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(Some(7)));
+        let _ = release_tx.send(());
+        let _ = long.wait();
     }
 
     #[test]
