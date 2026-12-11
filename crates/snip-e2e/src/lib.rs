@@ -356,9 +356,9 @@ mod tests {
             path: path.map(str::to_owned),
             started: None,
         };
-        let own = r"\\?\D:\Workspace\snip\target\release\facet.exe";
+        let own = r"\\?\E:\build\snip\target\release\facet.exe";
         let running = [
-            core(1, Some(r"d:\workspace\snip\target\release\FACET.exe")),
+            core(1, Some(r"e:\build\snip\target\release\FACET.exe")),
             core(
                 2,
                 Some(r"C:\Users\u\AppData\Local\Programs\Facet\facet.exe"),
