@@ -790,10 +790,15 @@ fn layered(r: &Renderer, image: &Image, view: &OverlayView<'_>, k: f32) -> Bitma
     };
     let mut dim = Bitmap::new(m.size());
     let (w, h) = (m.size().w as f32, m.size().h as f32);
-    for band in dim_bands(view.selection, &view.motion.marks, m)
+    // The light's cover, at its opacity, as the compositor lays it in the bands' hole.
+    let cover = view.motion.marks.light_fade.and_then(|f| {
+        let r = f.rect.intersect(&m)?;
+        Some((r, f.opacity))
+    });
+    let bands = dim_bands(view.selection, &view.motion.marks, m)
         .into_iter()
-        .flatten()
-    {
+        .flatten();
+    for (band, k) in bands.map(|b| (b, 1.0)).chain(cover) {
         for y in band.top..band.bottom {
             let v = ((y - m.top) as f32 + 0.5) / h;
             for x in band.left..band.right {
@@ -801,7 +806,7 @@ fn layered(r: &Renderer, image: &Image, view: &OverlayView<'_>, k: f32) -> Bitma
                 let at = (((y - m.top) as u32 * m.size().w + (x - m.left) as u32) * 4) as usize;
                 // Bands never overlap: each pixel is written once at most.
                 assert_eq!(dim.bgra[at + 3], 0, "bands overlap at ({x}, {y})");
-                let a = (vignette_alpha(u, v, view.dim, edge) * 255.0)
+                let a = (vignette_alpha(u, v, view.dim, edge) * k * 255.0)
                     .round()
                     .clamp(0.0, 255.0) as u8;
                 let af = f32::from(a) / 255.0;
@@ -813,6 +818,53 @@ fn layered(r: &Renderer, image: &Image, view: &OverlayView<'_>, k: f32) -> Bitma
         }
     }
     compose(&compose(&picture, &dim, k), &marks, 1.0)
+}
+
+/// The light coming in and going (`SelectionMotion::light_fade`): the compositor's cover
+/// lies in the bands' hole and the layers compose into the whole picture mid-fade, and the
+/// marks draw nothing more for it (the line that goes only fades where it was).
+#[test]
+fn the_light_s_cover_composes_into_the_overlay_and_leaves_the_marks_alone() {
+    use snip_render::{SelectionAnimations, SelectionMotion};
+    use std::time::{Duration, Instant};
+    let r = Renderer::new(Backend::Software).unwrap();
+    let image = r.image(&pattern()).unwrap();
+    let backdrop = Backdrop::new(0.6);
+    let (monitor, layout, bar) = scene(0, 0, 100, Mode::Window);
+    let mut over = Selection::new(Mode::Window, layout.clone(), pattern_windows(), 8);
+    over.on_pointer(Pointer::Move(Point { x: 600, y: 200 }));
+    let none = Selection::new(Mode::Window, layout, Vec::new(), 8);
+    let mut marks = SelectionAnimations::new(true);
+    marks.set_compositor(true);
+    let start = Instant::now();
+    marks.update(&over, 100, start);
+    let coming = marks.motion(start + Duration::from_millis(40));
+    let gone = start + Duration::from_secs(1);
+    marks.update(&none, 100, gone);
+    let going = marks.motion(gone + Duration::from_millis(40));
+    for (selection, m) in [(&over, coming), (&none, going)] {
+        let f = m.light_fade.expect("mid-fade");
+        assert!(f.opacity > 0.2 && f.opacity < 0.8, "{f:?}");
+        let with = Motion {
+            marks: m,
+            ..Motion::SETTLED
+        };
+        let without = Motion {
+            marks: SelectionMotion {
+                light_fade: None,
+                ..m
+            },
+            ..Motion::SETTLED
+        };
+        let mut v = view(selection, &bar, &monitor, &backdrop, None);
+        v.motion = &with;
+        let d = layered_difference(&r, &image, &v);
+        assert!(d <= 2, "{f:?}: off by {d}");
+        let marks_with = paint(&r, monitor.bounds, |p| paint_marks(p, &image, &v));
+        v.motion = &without;
+        let marks_without = paint(&r, monitor.bounds, |p| paint_marks(p, &image, &v));
+        assert!(marks_with == marks_without, "{f:?}");
+    }
 }
 
 /// A monitor of the pattern's size at `bounds`'s top-left, its layout, and its capture bar

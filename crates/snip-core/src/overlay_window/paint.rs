@@ -28,6 +28,17 @@ use super::misclick::bar_away;
 /// ([`snip_render::Layers::fade_dim_begun`]).
 const ENTRANCE_HEAD_START_FRAMES: u32 = 1;
 
+/// The environment variable that turns off the light's fade with the line, in Window mode
+/// and Rectangle mode's zones (`0`, `off` or `false`): the light then opens and closes at
+/// once, as before ([`snip_render::LightFade`]). Read once.
+const ZONE_FADE_VAR: &str = "SNIP_ZONE_FADE";
+
+/// Whether the light comes in and goes with the line's fade ([`ZONE_FADE_VAR`]).
+pub(super) fn zone_fade() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::warm::switch_on(std::env::var(ZONE_FADE_VAR).ok().as_deref()))
+}
+
 /// The longest the commit that brings the marks waits, on one turn, for their first
 /// frame's drawing on the graphics card ([`frame_drawn`]).
 pub(super) const UNVEIL_WAIT: Duration = Duration::from_millis(4);
@@ -938,6 +949,24 @@ impl State {
             if bands_due {
                 w.stack.set_bands(bands.as_ref())?;
                 commit = true;
+            }
+            // The light coming in or going: the compositor fades its cover in the same
+            // commit as the bands it lies in, with no frame of ours meanwhile. At the exit
+            // it stays as it is and fades out with the dim.
+            if !exiting {
+                let cover = motion
+                    .marks
+                    .light_fade
+                    .filter(|_| !picking && bands.is_some())
+                    .and_then(|f| {
+                        let r = f.rect.intersect(&origin)?;
+                        Some((r.translate(-origin.left, -origin.top), f))
+                    });
+                if w.stack
+                    .show_light_cover(cover.as_ref().map(|(r, f)| (*r, f)))?
+                {
+                    commit = true;
+                }
             }
             // The marks come with their first frame presented on the shown window
             // ([`Window::veiled`]), in the same commit. That commit waits for the graphics

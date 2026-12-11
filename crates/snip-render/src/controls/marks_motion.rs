@@ -6,7 +6,9 @@
 //! In Window mode the thin solid line over the window under the pointer flies there on a
 //! [`Spring`], and the light (the dim's hole, the compositor's bands) flies with it as one
 //! piece: both are the spring's rectangle at the same moment, on whole pixels. A highlight
-//! that shows where there was none lights its window at once while its line closes in. A
+//! that shows where there was none lights its window while its line closes in: the light comes
+//! in with the line's fade, and goes with it where it was ([`LightFade`]: the compositor fades
+//! a cover of dim over the light, so no frame is painted for it). A
 //! click opens that line into the selection's dashes, which take one step clockwise, while
 //! the handles grow out of the corners; a drag's release takes the same step. What goes
 //! fades where it was. A drag, a resize and a nudge are never eased. With Windows'
@@ -164,6 +166,16 @@ fn on_pixels(r: RectF) -> RectF {
     rect(edges(r).map(f32::round))
 }
 
+/// `r`, already on whole pixels, as a [`Rect`].
+fn whole(r: RectF) -> Rect {
+    Rect {
+        left: r.left as i32,
+        top: r.top as i32,
+        right: r.right as i32,
+        bottom: r.bottom as i32,
+    }
+}
+
 fn rect(e: [f32; 4]) -> RectF {
     RectF {
         left: e[0],
@@ -231,6 +243,71 @@ impl MarksGhost {
     }
 }
 
+/// The light (the dim's hole) over the window under the pointer coming in or going, with the
+/// line's fade: a cover of the dim, laid over the light, whose opacity the compositor runs
+/// from `from` to `to`, linear over [`MARKS_FADE`] for the whole way
+/// ([`crate::Layers::show_light_cover`]). Coming in, the hole opens at once under a cover at
+/// 1.0 that fades to 0.0; going, the hole stays open under a cover that fades from 0.0 to
+/// 1.0, then the dim closes on the same picture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LightFade {
+    /// Where the cover lies, in virtual-desktop pixels: the light, on whole pixels.
+    pub rect: Rect,
+    /// Its opacity at the moment the marks were sampled at (for a picture painted whole;
+    /// the compositor runs its own).
+    pub opacity: f32,
+    /// Its opacity when the fade began.
+    pub from: f32,
+    /// Its opacity at the end: 0.0 when the light comes in, 1.0 when it goes.
+    pub to: f32,
+    /// When the fade began; a new fade has a new one.
+    pub since: Instant,
+}
+
+impl LightFade {
+    /// How long it takes: [`MARKS_FADE`] for the whole way from one end to the other.
+    pub fn length(&self) -> Duration {
+        light_length(self.from, self.to)
+    }
+
+    /// Whether the light goes (the cover fades to 1.0, then the dim closes).
+    pub fn goes(&self) -> bool {
+        self.to > self.from
+    }
+}
+
+fn light_length(from: f32, to: f32) -> Duration {
+    MARKS_FADE.mul_f32((to - from).abs().min(1.0))
+}
+
+/// A fade of the light under way ([`SelectionAnimations`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LightRun {
+    /// Where a light that goes stays while it fades; `None`: the light coming in, which
+    /// follows the light where it is.
+    at: Option<Rect>,
+    from: f32,
+    to: f32,
+    since: Instant,
+}
+
+impl LightRun {
+    fn opacity(&self, now: Instant) -> f32 {
+        let length = light_length(self.from, self.to).as_secs_f32();
+        let t = now.saturating_duration_since(self.since).as_secs_f32();
+        let k = if length > 0.0 {
+            (t / length).min(1.0)
+        } else {
+            1.0
+        };
+        self.from + (self.to - self.from) * k
+    }
+
+    fn done(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) >= light_length(self.from, self.to)
+    }
+}
+
 /// The selection's marks at one moment while they move ([`SelectionAnimations::motion`]).
 /// [`SelectionMotion::SETTLED`] paints them where the truth is, in full.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -265,6 +342,8 @@ pub struct SelectionMotion {
     /// The line over the window under the pointer, coming in, is on the compositor's
     /// highlight layer ([`SelectionAnimations::compositor_line`]): the marks leave it out.
     pub line_on_compositor: bool,
+    /// The light coming in or going, on the compositor; `None`: as the truth is.
+    pub light_fade: Option<LightFade>,
 }
 
 impl SelectionMotion {
@@ -280,6 +359,7 @@ impl SelectionMotion {
         ghost: None,
         closing: None,
         line_on_compositor: false,
+        light_fade: None,
     };
 
     /// Everything but the line's place and the ghost, by their bits: what decides how the
@@ -305,6 +385,8 @@ impl SelectionMotion {
         self.label_fade.map(f32::to_bits).hash(h);
         self.line.map(|r| edges(r).map(f32::to_bits)).hash(h);
         self.light.hash(h);
+        // Not its opacity: the compositor runs it, frames do not.
+        self.light_fade.map(|f| (f.rect, f.since)).hash(h);
         self.ghost
             .map(|(g, o)| {
                 let kind = match g {
@@ -349,6 +431,11 @@ pub struct SelectionAnimations {
     /// The window the line came in over, while the compositor runs its entrance and holds
     /// it there ([`SelectionAnimations::compositor_line`]).
     on_compositor: Option<Rect>,
+    /// Whether the light comes in and goes with the line's fade
+    /// ([`SelectionAnimations::set_light_fade`]).
+    fade_light: bool,
+    /// The light's fade under way.
+    light_run: Option<LightRun>,
 }
 
 impl SelectionAnimations {
@@ -368,6 +455,17 @@ impl SelectionAnimations {
             closed: None,
             compositor: false,
             on_compositor: None,
+            fade_light: true,
+            light_run: None,
+        }
+    }
+
+    /// With `on` (the default), the light comes in and goes with the line's fade
+    /// ([`LightFade`]); off, it opens and closes at once.
+    pub fn set_light_fade(&mut self, on: bool) {
+        self.fade_light = on;
+        if !on {
+            self.light_run = None;
         }
     }
 
@@ -411,6 +509,7 @@ impl SelectionAnimations {
         if !self.enabled {
             return;
         }
+        self.fade_the_light(from, to, now);
         // What goes fades where it is.
         let goes = matches!(to, Truth::None | Truth::Drag(_) | Truth::Drawing);
         match from {
@@ -474,6 +573,46 @@ impl SelectionAnimations {
         }
     }
 
+    /// The light comes in when a highlight shows where the dim was whole, and goes where it
+    /// is when the highlight goes with nothing else to show; a fade turned back goes on from
+    /// where it got to. It keeps following the light while the highlight flies or is
+    /// clicked; anything else ends it at once. Called before `show` changes the line.
+    fn fade_the_light(&mut self, from: Truth, to: Truth, now: Instant) {
+        let run = self.light_run.take();
+        if !self.fade_light {
+            return;
+        }
+        self.light_run = match (from, to) {
+            (Truth::None, Truth::Hover(r)) => {
+                let from = match run {
+                    Some(l) if l.at == Some(r) => l.opacity(now),
+                    _ => 1.0,
+                };
+                Some(LightRun {
+                    at: None,
+                    from,
+                    to: 0.0,
+                    since: now,
+                })
+            }
+            (Truth::Hover(r), Truth::None) => {
+                let at = self
+                    .line
+                    .filter(|_| !self.appearing)
+                    .map_or(r, |s| whole(on_pixels(s.at(now))));
+                let from = run.map_or(0.0, |l| l.opacity(now));
+                Some(LightRun {
+                    at: Some(at),
+                    from,
+                    to: 1.0,
+                    since: now,
+                })
+            }
+            (Truth::Hover(_), Truth::Hover(_) | Truth::Selected(_)) => run,
+            _ => None,
+        };
+    }
+
     /// The marks at `now`.
     pub fn motion(&self, now: Instant) -> SelectionMotion {
         let mut m = SelectionMotion::SETTLED;
@@ -494,12 +633,7 @@ impl SelectionAnimations {
                     .line
                     .filter(|s| !s.seated(now))
                     .map(|s| on_pixels(s.at(now)));
-                m.light = m.line.filter(|_| !self.appearing).map(|r| Rect {
-                    left: r.left as i32,
-                    top: r.top as i32,
-                    right: r.right as i32,
-                    bottom: r.bottom as i32,
-                });
+                m.light = m.line.filter(|_| !self.appearing).map(whole);
                 m.line_fade = self.line_in.and_then(|t| running(t, MARKS_FADE, linear));
                 m.gap = self
                     .closing
@@ -530,14 +664,31 @@ impl SelectionAnimations {
         m.ghost = self
             .ghost
             .and_then(|(g, t)| running(t, MARKS_FADE, linear).map(|k| (g, 1.0 - k)));
+        m.light_fade = self.light_run.filter(|l| !l.done(now)).and_then(|l| {
+            let rect = match (l.at, self.truth) {
+                (Some(at), Truth::None) => at,
+                (None, Truth::Hover(r)) => m.light.unwrap_or(r),
+                (None, Truth::Selected(s)) => s,
+                _ => return None,
+            };
+            Some(LightFade {
+                rect,
+                opacity: l.opacity(now),
+                from: l.from,
+                to: l.to,
+                since: l.since,
+            })
+        });
         m
     }
 
     /// Whether anything still moves at `now`: keep painting until it is false.
     pub fn running(&self, now: Instant) -> bool {
         let mut m = self.motion(now);
-        // The compositor runs the line's entrance by itself.
+        // The compositor runs the line's entrance by itself, and the light's coming in; a
+        // light that goes holds the dim open until its end, which a frame closes.
         m.line_on_compositor = false;
+        m.light_fade = m.light_fade.filter(LightFade::goes);
         m != SelectionMotion::SETTLED
     }
 }
@@ -1142,6 +1293,51 @@ mod tests {
         }
         let fade = on.motion(ms(34)).line_fade.unwrap();
         assert!((fade - 34.0 / 83.0).abs() < 0.01, "{fade}");
+    }
+
+    #[test]
+    fn the_light_comes_in_and_goes_with_the_lines_fade_on_the_compositor() {
+        let now = Instant::now();
+        let ms = |n: u64| now + Duration::from_millis(n);
+        let mut a = SelectionAnimations::new(true);
+        a.set_compositor(true);
+        // Coming in: its cover fades from the dim to nothing over the line's fade, on the
+        // compositor, which asks for no frame.
+        a.show(Truth::Hover(LEFT), 100, now);
+        let f = a.motion(now).light_fade.expect("comes in");
+        assert_eq!(
+            (f.rect, f.from, f.to, f.length()),
+            (LEFT, 1.0, 0.0, MARKS_FADE)
+        );
+        assert!(!a.running(ms(20)));
+        assert!((a.motion(ms(40)).light_fade.unwrap().opacity - (1.0 - 40.0 / 83.0)).abs() < 0.01);
+        assert_eq!(a.motion(now + MARKS_FADE).light_fade, None);
+        // Going, it stays where it was under a cover fading back to the dim; frames close the
+        // dim at its end.
+        let gone = ms(500);
+        a.show(Truth::None, 100, gone);
+        let f = a.motion(gone).light_fade.expect("goes");
+        assert_eq!((f.rect, f.from, f.to), (LEFT, 0.0, 1.0));
+        assert!(a.running(gone));
+        assert_eq!(a.motion(gone + MARKS_FADE).light_fade, None);
+        assert!(!a.running(gone + MARKS_FADE));
+        // Turned back a quarter of the way, it comes in again from there.
+        a.show(Truth::Hover(LEFT), 100, ms(1000));
+        let back = ms(1100);
+        a.show(Truth::None, 100, back);
+        a.show(Truth::Hover(LEFT), 100, back + MARKS_FADE / 4);
+        let f = a.motion(back + MARKS_FADE / 4).light_fade.unwrap();
+        assert!((f.from - 0.25).abs() < 0.01 && f.to == 0.0, "{f:?}");
+        // With the switch off, or Windows' animations off, the light opens and closes at once.
+        let mut off = SelectionAnimations::new(true);
+        off.set_light_fade(false);
+        let mut still = SelectionAnimations::new(false);
+        for a in [&mut off, &mut still] {
+            a.show(Truth::Hover(LEFT), 100, now);
+            assert_eq!(a.motion(now).light_fade, None);
+            a.show(Truth::None, 100, ms(500));
+            assert_eq!(a.motion(ms(500)).light_fade, None);
+        }
     }
 
     #[test]
