@@ -665,6 +665,51 @@ fn window_mode_follows_the_pointer_on_the_compositor_clock_while_it_moves() {
     assert!(!overlay.state.borrow().watching());
 }
 
+/// A pointer that moves as the overlay opens is watched from the show, before any move
+/// message: the activation's handler reads it before its own work and shows the window it
+/// went to. Not with [`ENTRANCE_POINTER_VAR`] off, where only a move message starts the
+/// watch.
+#[test]
+fn the_entrance_follows_the_pointer_from_the_show() {
+    for on in [true, false] {
+        let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
+        let frozen = grey_frozen(&mut overlay, &layout);
+        let side_by_side = vec![
+            WindowInfo {
+                id: 1,
+                bounds: rect(0, 0, 640, 720),
+                title: "left".to_owned(),
+            },
+            WindowInfo {
+                id: 2,
+                bounds: rect(640, 0, 1280, 720),
+                title: "right".to_owned(),
+            },
+        ];
+        POINTER.with(|p| p.set(Some(at(100, 100))));
+        {
+            let mut state = overlay.state.borrow_mut();
+            state.pointer_now = test_pointer;
+            state.entrance_pointer = on;
+        }
+        overlay
+            .show(frozen, side_by_side, Mode::Window, false)
+            .unwrap();
+        assert!(matches!(stage(&overlay), Some(Stage::Entering { .. })));
+        assert_eq!(hovered(&overlay), Some(1));
+        {
+            let state = overlay.state.borrow();
+            assert_eq!(state.watching(), on);
+            // Begun where the pointer was: no hover frame is late latched for it.
+            assert!(!state.hover_latches());
+        }
+        // The pointer crosses to the right window; its move message is not in yet.
+        POINTER.with(|p| p.set(Some(at(900, 100))));
+        overlay.state.borrow_mut().entrance_pointer_first();
+        assert_eq!(hovered(&overlay), Some(if on { 2 } else { 1 }), "on {on}");
+    }
+}
+
 #[test]
 fn a_held_drag_gets_a_frame_per_signal_with_the_pointer_read_then() {
     // Under load the move messages come late, the frames don't.

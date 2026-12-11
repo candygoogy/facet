@@ -314,6 +314,17 @@ pub const FG_THREAD_VAR: &str = "SNIP_FG_THREAD";
 /// user's screen check.
 pub const FOCUS_BY_ACTIVATION_VAR: &str = "SNIP_FOCUS_BY_ACTIVATION";
 
+/// During the entrance, a pointer that moves as the overlay opens is followed on the
+/// compositor's clock from the show on ([`State::watch_from_show`]), not only after a first
+/// move message, whose turn of the loop handles the activation and the overlay's own posted
+/// work first; and that work (`WM_ACTIVATE`, the bars' warm-up, zones coming in) first
+/// paints a frame that waits
+/// ([`State::entrance_pointer_first`]). The user's real use of 2026-12-11: the first frame
+/// of such a pointer came 9 to 23 ms after the show, 3 to 4.7 ms of it in those messages.
+/// This environment variable set to `0` (`off`, `false`) keeps the order before; read once,
+/// as the overlay is made. Removed after the user's screen check.
+pub const ENTRANCE_POINTER_VAR: &str = "SNIP_ENTRANCE_POINTER";
+
 /// How a show places one window. Only the focused open's own window, when its first frame
 /// is not early ([`FirstFrame`]), is activated inside the show; every other window, and
 /// that one when its frame is early, shows without activation, and
@@ -1962,6 +1973,9 @@ struct State {
     fg_thread: bool,
     /// The helper's switch done, the activation gives the focus ([`FOCUS_BY_ACTIVATION_VAR`]).
     focus_by_activation: bool,
+    /// The entrance follows the pointer from the show, ahead of the activation's work
+    /// ([`ENTRANCE_POINTER_VAR`]).
+    entrance_pointer: bool,
     /// The window with the keyboard focus on this thread (`GetFocus`; tests replace it).
     focus_now: fn() -> isize,
     /// Sets the keyboard focus on one of the overlay's windows (`SetFocus`; tests replace it).
@@ -2269,6 +2283,9 @@ impl Overlay {
             fg_thread: crate::warm::switch_on(std::env::var(FG_THREAD_VAR).ok().as_deref()),
             focus_by_activation: crate::warm::switch_on(
                 std::env::var(FOCUS_BY_ACTIVATION_VAR).ok().as_deref(),
+            ),
+            entrance_pointer: crate::warm::switch_on(
+                std::env::var(ENTRANCE_POINTER_VAR).ok().as_deref(),
             ),
             focus_now,
             set_focus,
@@ -4261,6 +4278,7 @@ impl State {
             }
             self.scan_hidden();
             self.boost_clock();
+            self.watch_from_show(cursor, Instant::now());
         } else {
             log_open_diag();
         }
@@ -5803,6 +5821,8 @@ impl State {
             }
             // Activated: Ctrl may have been let go while the overlay had no key messages.
             WM_ACTIVATE => {
+                // Before `DefWindowProcW` gives the focus (1.5 to 6.7 ms in real use).
+                self.entrance_pointer_first();
                 self.mouse_ctrl = (self.ctrl_now)();
                 self.sync_ctrl();
                 return None;
@@ -5844,6 +5864,7 @@ impl State {
                 return Some(LRESULT(0));
             }
             WM_OVERLAY_PREPARE_BARS => {
+                self.entrance_pointer_first();
                 if self.session.is_some() {
                     if let Err(e) = self.prepare_bars() {
                         info!("overlay: preparing the bars failed: {e}");
@@ -5854,6 +5875,7 @@ impl State {
                 return Some(LRESULT(0));
             }
             WM_OVERLAY_ZONES => {
+                self.entrance_pointer_first();
                 self.take_zones();
                 return Some(LRESULT(0));
             }
@@ -6164,6 +6186,68 @@ impl State {
             .is_some_and(|s| matches!(s.stage, Stage::Entering { .. }))
             && self.windows.iter().any(|w| w.stale && w.image.is_some())
             && !(self.input_waiting)()
+    }
+
+    /// The overlay showed its first frame with the pointer at `cursor` (`now`): during the
+    /// entrance the pointer is read at each of the compositor's frames from here
+    /// ([`State::watch_pointer`]), and a turn of the loop woken by one paints a move before
+    /// the messages waiting ([`paints_first`]), as after a move message. Without it the
+    /// watch began with the first move message, whose turn handled the activation and the
+    /// overlay's posted work before the frame. A still pointer ends the watch after
+    /// [`crate::pointer_watch::STILL_FOR`] with nothing painted; it begins with no move
+    /// ([`PointerWatch::moved`]), so no hover frame is late latched for it. Off with
+    /// [`ENTRANCE_POINTER_VAR`].
+    fn watch_from_show(&mut self, cursor: Option<Point>, now: Instant) {
+        let Some(p) = cursor else { return };
+        let entering = self
+            .session
+            .as_ref()
+            .is_some_and(|s| matches!(s.stage, Stage::Entering { .. }));
+        if self.entrance_pointer && entering && self.hover_watch.is_none() && self.hovering() {
+            self.hover_watch = Some(PointerWatch::after(Some(p), p, now));
+        }
+    }
+
+    /// Before the activation (`WM_ACTIVATE`) or the overlay's own posted work (the bars'
+    /// warm-up, zones coming in) during the entrance ([`ENTRANCE_POINTER_VAR`]): a watched
+    /// pointer is read now and a move shows at once where its window can take a frame
+    /// ([`State::watch_pointer`]), and a frame a window waits for (the highlight's flight)
+    /// is painted if its display can take it, so the work runs after that frame instead of
+    /// before it. With nothing waiting, only the pointer is read. Not during a drag, whose
+    /// frames come at the loop's frame signals only ([`State::frame_driven`]).
+    pub(super) fn entrance_pointer_first(&mut self) {
+        let entering = self
+            .session
+            .as_ref()
+            .is_some_and(|s| matches!(s.stage, Stage::Entering { .. }));
+        if !self.entrance_pointer || !entering || self.frame_driven() {
+            return;
+        }
+        if self.watching() {
+            self.watch_pointer();
+        }
+        if !self.windows.iter().any(|w| w.stale && w.image.is_some()) {
+            return;
+        }
+        let painted = self.paint_windows(
+            Taker::Frame,
+            |w| w.stale,
+            // A window's first frame is the show's ([`State::first_visible_frame`]).
+            |t, shown, taken, _| {
+                if !shown {
+                    Go::Wait
+                } else if taken {
+                    Go::Taken
+                } else if t.frame_ready() {
+                    Go::Ready
+                } else {
+                    Go::Wait
+                }
+            },
+        );
+        if painted.is_err() {
+            self.cancel_by(Cancel::Broken("a frame failed to paint"));
+        }
     }
 
     /// At a compositor frame while the pointer moves in Window mode: reads where it is and,
