@@ -4,12 +4,16 @@
 //! at once; [`Readback::poll`] takes the pixels once the card has made them, never waiting, so
 //! the thread that renders goes on painting meanwhile. [`read_region`] does both and waits.
 //! A large picture is copied out of the mapped textures on the copy thread
-//! ([`snip_win::copy_off_thread`]): the thread that renders only maps and unmaps them.
+//! ([`snip_win::copy_off_thread`]): the thread that renders only maps and unmaps them. A
+//! [`Tap`] gets the same pixels written straight into its own block (the clipboard's), before
+//! the picture is copied.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::mem::MaybeUninit;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use snip_geometry::{Bitmap, Rect, Region, Size, luma_bgra};
-use snip_win::{CopyJob, Taken, background_off_thread, copy_off_thread};
+use snip_win::{CopyJob, Taken, Wake, background_off_thread, copy_off_thread, split};
 
 use crate::freeze::{Mapped, MappedRows, Staged};
 use crate::{CaptureError, Frozen};
@@ -31,6 +35,22 @@ pub struct Picture {
     pub all_black: bool,
 }
 
+/// Where the pixels of a rectangle read back go as well, written straight from the mapped
+/// textures before the picture is copied ([`Readback::tap`]): the clipboard's block, which
+/// can then be placed while the picture is still being copied. Only a read back copied on
+/// the copy thread (from [`OFF_THREAD_MIN`] bytes) writes them: on the thread that renders
+/// they would be a second pass there, and a small picture gains nothing.
+pub trait Tap: Send {
+    /// Where the picture's rows go: bottom-up (a DIB's order), `4 * size.w` bytes each,
+    /// `size.h` of them, BGRA made opaque; what no monitor covers is zero. `None` when there
+    /// is nowhere to write them. Asked once, on the thread that copies; the block stays
+    /// where it is until [`Tap::done`].
+    fn rows(&mut self, size: Size) -> Option<&mut [u8]>;
+    /// Every row is written (`true`), or the copy gave up or does not write them (`false`).
+    /// Called once, before the picture is copied (on the copy thread when written).
+    fn done(self: Box<Self>, written: bool);
+}
+
 /// A selection on its way back from the graphics card ([`start_read`]).
 ///
 /// Holds its own staging textures: the [`Frozen`] it came from may be dropped meanwhile.
@@ -46,11 +66,10 @@ pub struct Readback {
     mapped: Vec<(Rect, Mapped)>,
     /// The copy thread copying `mapped` into the picture.
     copy: Option<CopyJob<Option<Picture>>>,
-    /// Allocated lazily when the first part maps so `start_read` never zero-faults a 4K buffer
-    /// on the UI thread before the GPU finishes copying.
-    out: Option<Bitmap>,
-    /// A pixel taken so far is not black.
-    lit: bool,
+    /// Gets the pixels first ([`Readback::tap`]).
+    tap: Option<Box<dyn Tap>>,
+    /// Called once the copy thread is done ([`Readback::wake_with`]).
+    wake: Option<Wake>,
 }
 
 /// Has the graphics card copy the pixels under `region` out of `frozen`, and returns without
@@ -76,12 +95,28 @@ pub fn start_read(frozen: &Frozen, region: &Region) -> Result<Readback, CaptureE
         parts,
         mapped: Vec::new(),
         copy: None,
-        out: None,
-        lit: false,
+        tap: None,
+        wake: None,
     })
 }
 
 impl Readback {
+    /// Has `wake` called on the copy thread once it has copied the picture (or given up), so
+    /// the thread waiting for it can sleep until then instead of looking again and again.
+    pub fn wake_with(&mut self, wake: Wake) {
+        self.wake = Some(wake);
+    }
+
+    /// Has `tap` get the pixels too, written straight from the mapped textures before the
+    /// picture is copied. Only for a rectangle: a freeform's tap is told `done(false)` at
+    /// once (its picture is cut to the shape afterwards).
+    pub fn tap(&mut self, tap: Box<dyn Tap>) {
+        match self.region {
+            Region::Rect(_) => self.tap = Some(tap),
+            Region::Path(_) => tap.done(false),
+        }
+    }
+
     /// The picture once the graphics card has copied every part (and, for a large one, the
     /// copy thread has copied it out), else `None` (ask again on a later turn). Never waits.
     /// Once it has returned the picture, the readback is spent.
@@ -118,70 +153,51 @@ impl Readback {
             self.mapped.clear();
             return got.map(Some).ok_or(CaptureError::Unsupported);
         }
-        if !wait && self.out.is_none() && byte_len(self.bounds) >= OFF_THREAD_MIN {
-            return self.hand_over();
-        }
-        // Parts mapped for a copy thread that was not asked after all (a wait came first).
-        for (part, mapped) in std::mem::take(&mut self.mapped) {
-            self.paste_part(part, mapped.data(), mapped.pitch());
-        }
-        while let Some((part, staged)) = self.parts.last() {
-            let part = *part;
-            let Some(mapped) = staged.map(wait)? else {
-                return Ok(None);
-            };
-            self.paste_part(part, mapped.data(), mapped.pitch());
-            drop(mapped);
-            self.parts.pop();
-        }
-        Ok(Some(finish(
-            self.bounds,
-            &self.region,
-            self.out.take(),
-            self.lit,
-        )))
-    }
-
-    /// Copies one part's rows into the picture, on this thread.
-    fn paste_part(&mut self, part: Rect, data: &[u8], pitch: usize) {
-        let bounds = self.bounds;
-        let lit = if self.out.is_none() && part == bounds {
-            paste_direct(bounds, data, pitch, &never).map(|(bitmap, lit)| {
-                self.out = Some(bitmap);
-                lit
-            })
-        } else {
-            let dst = self.out.get_or_insert_with(|| Bitmap::new(bounds.size()));
-            paste(dst, bounds, part, data, pitch, &never)
-        };
-        self.lit |= lit.unwrap_or(false);
-    }
-
-    /// Maps every part the graphics card is done with; once all are, hands them to the copy
-    /// thread. Never waits.
-    fn hand_over(&mut self) -> Result<Option<Picture>, CaptureError> {
+        // Every part mapped first (they stay mapped across turns until copied), so a tap
+        // gets the whole picture in one pass.
         while let Some((_, staged)) = self.parts.last() {
-            let Some(mapped) = staged.map(false)? else {
+            let Some(mapped) = staged.map(wait)? else {
                 return Ok(None);
             };
             if let Some((part, _)) = self.parts.pop() {
                 self.mapped.push((part, mapped));
             }
         }
-        if self.mapped.is_empty() {
-            return Ok(Some(finish(self.bounds, &self.region, None, false)));
+        if !wait && !self.mapped.is_empty() && byte_len(self.bounds) >= OFF_THREAD_MIN {
+            return self.hand_over();
         }
+        let parts: Vec<Part<'_>> = self
+            .mapped
+            .iter()
+            .map(|(part, m)| (*part, m.data(), m.pitch()))
+            .collect();
+        if let Some(tap) = self.tap.take() {
+            tap.done(false);
+        }
+        let picture = assemble(self.bounds, &self.region, &parts);
+        self.mapped.clear();
+        picture.map(Some).ok_or(CaptureError::Unsupported)
+    }
+
+    /// Hands the mapped parts to the copy thread. Never waits.
+    fn hand_over(&mut self) -> Result<Option<Picture>, CaptureError> {
         let parts: Vec<(Rect, MappedRows)> =
             self.mapped.iter().map(|(p, m)| (*p, m.rows())).collect();
-        let (bounds, region) = (self.bounds, self.region.clone());
+        let (bounds, region, tap) = (self.bounds, self.region.clone(), self.tap.take());
         self.copy = Some(copy_off_thread(
             move |stop: &AtomicBool| {
                 // SAFETY: the readback keeps every part mapped until this job has ended:
                 // `step` unmaps them only once the job's result is in, and dropping the
                 // readback stops the job and waits for it first.
-                unsafe { assemble(bounds, &region, &parts, stop) }
+                let parts: Vec<Part<'_>> = parts
+                    .iter()
+                    .map(|(part, rows)| (*part, unsafe { rows.data() }, rows.pitch()))
+                    .collect();
+                assemble_split(bounds, &region, &parts, tap, &|| {
+                    stop.load(Ordering::Acquire)
+                })
             },
-            None,
+            self.wake.clone(),
         ));
         // The job may be done already (it ran here when the copy thread could not).
         self.step(false)
@@ -209,36 +225,168 @@ fn never() -> bool {
     false
 }
 
-/// The picture of `parts` (each a monitor's part of `bounds` and its mapped rows), on the
-/// copy thread; `None` once `stop` turns true.
-///
-/// # Safety
-/// Every part's rows stay mapped until this returns.
-unsafe fn assemble(
-    bounds: Rect,
-    region: &Region,
-    parts: &[(Rect, MappedRows)],
-    stop: &AtomicBool,
-) -> Option<Picture> {
-    let stopped = || stop.load(Ordering::Acquire);
+/// A monitor's part of the selection, its mapped rows and their pitch.
+type Part<'a> = (Rect, &'a [u8], usize);
+
+/// The picture of `parts` (each a monitor's part of `bounds`), on this thread.
+fn assemble(bounds: Rect, region: &Region, parts: &[Part<'_>]) -> Option<Picture> {
     let mut out: Option<Bitmap> = None;
     let mut lit = false;
-    for (part, rows) in parts {
-        // SAFETY: mapped until this returns (the caller's promise).
-        let data = unsafe { rows.data() };
-        if out.is_none() && *part == bounds {
-            let (bitmap, l) = paste_direct(bounds, data, rows.pitch(), &stopped)?;
+    for &(part, data, pitch) in parts {
+        if out.is_none() && part == bounds {
+            let (bitmap, l) = paste_direct(bounds, data, pitch, &never)?;
             out = Some(bitmap);
             lit |= l;
         } else {
             let dst = out.get_or_insert_with(|| Bitmap::new(bounds.size()));
-            lit |= paste(dst, bounds, *part, data, rows.pitch(), &stopped)?;
+            lit |= paste(dst, bounds, part, data, pitch, &never)?;
         }
     }
-    if stopped() {
+    Some(finish(bounds, region, out, lit))
+}
+
+/// Memory several threads write disjoint rows of.
+#[derive(Clone, Copy)]
+struct Rows(*mut u8);
+
+// SAFETY: a plain address; [`assemble_split`] has each row written by one task only, and
+// reads none of it before every task has ended.
+unsafe impl Send for Rows {}
+// SAFETY: as above.
+unsafe impl Sync for Rows {}
+
+/// [`assemble`] shared among the copy thread and the helper threads ([`snip_win::split`]):
+/// the tap's rows first, band by band, then the picture's. A copy into fresh memory is
+/// bound by its page faults, which the threads take in parallel. The tap is told as soon as
+/// its last band is written, while the picture's bands are still being copied.
+fn assemble_split(
+    bounds: Rect,
+    region: &Region,
+    parts: &[Part<'_>],
+    tap: Option<Box<dyn Tap>>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Picture> {
+    let size = bounds.size();
+    let (w, h) = (size.w as usize, size.h as usize);
+    let row = w * 4;
+    let total = row.checked_mul(h)?;
+    let covered: usize = parts
+        .iter()
+        .map(|(p, ..)| p.width() as usize * p.height() as usize)
+        .sum();
+    let gaps = covered < w * h;
+    // The tap's rows, if it has room for them.
+    let mut tap = tap;
+    let tap_rows = tap
+        .as_mut()
+        .and_then(|t| t.rows(size))
+        .filter(|rows| rows.len() >= total)
+        .map(|rows| Rows(rows.as_mut_ptr()));
+    let tap = Mutex::new(tap);
+    let mut bgra: Vec<u8> = Vec::with_capacity(total);
+    let out = Rows(bgra.as_mut_ptr());
+    let bands = h.div_ceil(BAND);
+    let tap_bands = if tap_rows.is_some() { bands } else { 0 };
+    let tap_left = AtomicUsize::new(tap_bands);
+    let colour = AtomicU32::new(0);
+    let stopped = AtomicBool::new(false);
+    let all = split(tap_bands + bands, &|i| {
+        if stopped.load(Ordering::Relaxed) || stop() {
+            stopped.store(true, Ordering::Relaxed);
+            return;
+        }
+        let (target, band, bottom_up) = match tap_rows {
+            Some(rows) if i < tap_bands => (rows, i, true),
+            _ => (out, i - tap_bands, false),
+        };
+        let ys = band * BAND..((band + 1) * BAND).min(h);
+        // SAFETY: band `band` of `target` is written by this task alone, inside the
+        // `total` bytes both targets hold; nothing reads them before `split` returns.
+        let c = unsafe { write_rows(bounds, parts, target, ys, bottom_up, gaps) };
+        if bottom_up {
+            if tap_left.fetch_sub(1, Ordering::AcqRel) == 1
+                && let Some(tap) = tap.lock().ok().and_then(|mut t| t.take())
+            {
+                tap.done(true);
+            }
+        } else {
+            colour.fetch_or(c, Ordering::Relaxed);
+        }
+    });
+    // Not written after all (stopped, a task failed, or no room).
+    if let Some(tap) = tap.into_inner().ok().flatten() {
+        tap.done(false);
+    }
+    if !all || stopped.load(Ordering::Relaxed) {
         return None;
     }
-    Some(finish(bounds, region, out, lit))
+    // SAFETY: every band of `bgra`'s `total` bytes was written (`all`, not stopped).
+    unsafe { bgra.set_len(total) };
+    const ALPHA: u32 = 0xff00_0000;
+    Some(finish(
+        bounds,
+        region,
+        Some(Bitmap { size, bgra }),
+        colour.load(Ordering::Relaxed) & !ALPHA != 0,
+    ))
+}
+
+/// Writes rows `ys` of the picture of `bounds` (counted from its top) from `parts` into
+/// `out`, which holds the whole picture, opaque as [`paste`] makes them; `bottom_up` as a
+/// DIB has them. With `gaps`, what no part covers is written as zero. Rows are written in
+/// the order they lie in `out`, which faults fresh pages in fastest. The bitwise OR of the
+/// pixels copied.
+///
+/// # Safety
+/// `out` holds `4 * w * h` writable bytes, and no one else uses these rows meanwhile.
+unsafe fn write_rows(
+    bounds: Rect,
+    parts: &[Part<'_>],
+    out: Rows,
+    ys: std::ops::Range<usize>,
+    bottom_up: bool,
+    gaps: bool,
+) -> u32 {
+    let (w, h) = (bounds.width() as usize, bounds.height() as usize);
+    let row = w * 4;
+    let mut colour = 0u32;
+    let mut one = |y: usize| {
+        let at = if bottom_up { h - 1 - y } else { y } * row;
+        // SAFETY: row `y` lies inside the `4 * w * h` bytes (the caller's promise), and only
+        // this call writes it.
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.0.add(at).cast(), row) };
+        if gaps {
+            dst.fill(MaybeUninit::new(0));
+        }
+        let y = bounds.top + y as i32;
+        for &(part, data, pitch) in parts {
+            if y < part.top || y >= part.bottom {
+                continue;
+            }
+            let (Ok(x), Ok(sy)) = (
+                usize::try_from(part.left - bounds.left),
+                usize::try_from(y - part.top),
+            ) else {
+                continue;
+            };
+            let len = part.width() as usize * 4;
+            let from = sy * pitch;
+            let Some(dst) = dst.get_mut(x * 4..x * 4 + len) else {
+                continue;
+            };
+            match data.get(from..from + len) {
+                Some(src) => colour |= copy_opaque_row(dst, src),
+                // Never left unwritten (a mapping shorter than its rows: not seen).
+                None => dst.fill(MaybeUninit::new(0)),
+            }
+        }
+    };
+    if bottom_up {
+        ys.rev().for_each(&mut one);
+    } else {
+        ys.for_each(&mut one);
+    }
+    colour
 }
 
 /// The picture of `region` from the pixels copied into `out` (`lit`: one of them is not
@@ -550,7 +698,7 @@ pub fn is_all_black(b: &Bitmap) -> bool {
 /// forcing alpha to `0xFF` and returning the bitwise OR of all source pixels. Unrolled 4
 /// pixels per iteration with independent accumulators so LLVM emits wide SIMD loads/OR/stores.
 #[inline]
-fn copy_opaque_row(dst: &mut [std::mem::MaybeUninit<u8>], src: &[u8]) -> u32 {
+fn copy_opaque_row(dst: &mut [MaybeUninit<u8>], src: &[u8]) -> u32 {
     const ALPHA: u32 = 0xff00_0000;
     let pixels = src.len() / 4;
     let mut c0 = 0u32;

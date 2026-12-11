@@ -67,7 +67,7 @@ const WM_SNIP_REQUEST: u32 = WM_APP + 1;
 /// Returns once the bitmap is placed; the PNG is encoded in the background. A busy clipboard
 /// is retried 5 times, 20 ms apart, then [`ClipError::Busy`] is returned.
 pub fn copy_image(b: Arc<Bitmap>) -> Result<(), ClipError> {
-    send(Content::Image(b, ClipPng::default()))
+    send(Content::Image(Dib::Of(b), ClipPng::default()))
 }
 
 /// [`copy_image`] without waiting: hands `b` to the clipboard's thread and returns at once.
@@ -82,7 +82,27 @@ pub fn copy_image_then(
     done: impl FnOnce(Result<(), ClipError>) + Send + 'static,
 ) -> ClipPng {
     let png = ClipPng::default();
-    hand_over(Content::Image(b, png.clone()), Reply(Some(Box::new(done))));
+    hand_over(
+        Content::Image(Dib::Of(b), png.clone()),
+        Reply(Some(Box::new(done))),
+    );
+    png
+}
+
+/// [`copy_image_then`] for a picture whose CF_DIBV5 was written straight from where its
+/// pixels were ([`DibBlock::new`]), before the picture itself is in: `block` is placed at
+/// once, and the PNG is made from the picture `picture` brings once it comes (none if its
+/// sender goes first). `done` and the order of copies are as [`copy_image_then`] has them.
+pub fn copy_dib_then(
+    block: DibBlock,
+    picture: Receiver<Arc<Bitmap>>,
+    done: impl FnOnce(Result<(), ClipError>) + Send + 'static,
+) -> ClipPng {
+    let png = ClipPng::default();
+    hand_over(
+        Content::Image(Dib::Made(block, picture), png.clone()),
+        Reply(Some(Box::new(done))),
+    );
     png
 }
 
@@ -270,7 +290,7 @@ pub(crate) fn drop_effect_format() -> u32 {
 /// What a copy puts on the clipboard.
 enum Content {
     /// The picture, and where its PNG goes once made.
-    Image(Arc<Bitmap>, ClipPng),
+    Image(Dib, ClipPng),
     Text(String),
     Files(Vec<PathBuf>),
 }
@@ -279,6 +299,31 @@ enum Content {
 struct Request {
     content: Content,
     answer: Reply,
+}
+
+/// A copied picture's CF_DIBV5.
+enum Dib {
+    /// Written from the picture on the owner thread, which also makes the PNG from it.
+    Of(Arc<Bitmap>),
+    /// Written already; the picture for the PNG comes through the receiver.
+    Made(DibBlock, Receiver<Arc<Bitmap>>),
+}
+
+/// The picture a PNG is made from.
+enum PngSource {
+    Ready(Arc<Bitmap>),
+    /// Still on its way ([`copy_dib_then`]); `None` if it never comes.
+    Later(Receiver<Arc<Bitmap>>),
+}
+
+impl PngSource {
+    /// The picture, waiting for it if it is still on its way.
+    fn picture(self) -> Option<Arc<Bitmap>> {
+        match self {
+            PngSource::Ready(b) => Some(b),
+            PngSource::Later(rx) => rx.recv().ok(),
+        }
+    }
 }
 
 /// What a copy's result is handed to.
@@ -336,11 +381,11 @@ enum PngJob {
     /// Being encoded on the shared PNG worker thread; the worker drops the bitmap once done.
     Encoding(mpsc::Receiver<Option<Arc<Vec<u8>>>>),
     /// The worker could not be started: the picture is kept and encoded on request.
-    NotStarted(Arc<Bitmap>, ClipPng),
+    NotStarted(PngSource, ClipPng),
 }
 
 struct PngWork {
-    source: Arc<Bitmap>,
+    source: PngSource,
     stop: Arc<AtomicBool>,
     /// Gets the PNG too, for the copy's owner ([`copy_image_then`]).
     shared: ClipPng,
@@ -364,18 +409,22 @@ fn png_worker() -> Option<&'static mpsc::Sender<PngWork>> {
                             shared,
                             reply,
                         } = job;
+                        // A picture still on its way is waited for here, off the owner thread.
+                        let source = source.picture();
                         let png = if stop.load(Ordering::Relaxed) {
                             None
-                        } else {
+                        } else if let Some(source) = &source {
                             // A panic in the encoder leaves the clipboard without its PNG;
                             // `catch_panic` also tells Core's crash handler that it is handled,
                             // so Core is not restarted for it.
                             snip_win::catch_panic(AssertUnwindSafe(|| {
-                                encode_png_fast(&source, || stop.load(Ordering::Relaxed))
+                                encode_png_fast(source, || stop.load(Ordering::Relaxed))
                             }))
                             .ok()
                             .flatten()
                             .map(Arc::new)
+                        } else {
+                            None
                         };
                         drop(source);
                         if let Some(png) = &png {
@@ -391,25 +440,22 @@ fn png_worker() -> Option<&'static mpsc::Sender<PngWork>> {
 }
 
 impl PendingPng {
-    /// Starts encoding `b` in the background; `shared` gets the PNG too once made.
-    fn start(b: Arc<Bitmap>, shared: ClipPng) -> PendingPng {
+    /// Starts encoding the picture of `source` in the background; `shared` gets the PNG too
+    /// once made.
+    fn start(source: PngSource, shared: ClipPng) -> PendingPng {
         let stop = Arc::new(AtomicBool::new(false));
         let (reply, rx) = mpsc::sync_channel(1);
         let job = match png_worker() {
-            Some(tx)
-                if tx
-                    .send(PngWork {
-                        source: Arc::clone(&b),
-                        stop: Arc::clone(&stop),
-                        shared: shared.clone(),
-                        reply,
-                    })
-                    .is_ok() =>
-            {
-                drop(b);
-                PngJob::Encoding(rx)
-            }
-            _ => PngJob::NotStarted(b, shared),
+            Some(tx) => match tx.send(PngWork {
+                source,
+                stop: Arc::clone(&stop),
+                shared: shared.clone(),
+                reply,
+            }) {
+                Ok(()) => PngJob::Encoding(rx),
+                Err(mpsc::SendError(work)) => PngJob::NotStarted(work.source, shared),
+            },
+            None => PngJob::NotStarted(source, shared),
         };
         PendingPng {
             stop,
@@ -421,8 +467,11 @@ impl PendingPng {
     fn bytes(mut self) -> Arc<Vec<u8>> {
         let png = match self.job.take() {
             Some(PngJob::Encoding(rx)) => rx.recv().ok().flatten(),
-            Some(PngJob::NotStarted(b, shared)) => {
-                let png = encode_png_fast(&b, || false).map(Arc::new);
+            Some(PngJob::NotStarted(source, shared)) => {
+                let png = source
+                    .picture()
+                    .and_then(|b| encode_png_fast(&b, || false))
+                    .map(Arc::new);
                 if let Some(png) = &png {
                     shared.set(png);
                 }
@@ -677,15 +726,12 @@ fn place(hwnd: HWND, content: Content) -> Result<(), ClipError> {
     // system-wide clipboard lock is held only for the fast metadata swap, and an allocation
     // failure never wipes what the user already had on the clipboard.
     match content {
-        Content::Image(b, shared) => {
-            if !is_valid(&b) {
-                return Err(
-                    WinError::new("copy_image: empty or malformed bitmap", E_INVALIDARG.0).into(),
-                );
-            }
-            let len = dibv5_len(b.size)
-                .ok_or_else(|| WinError::new("copy_image: bitmap too large", E_INVALIDARG.0))?;
-            let memory = global_with(len, |out| write_dibv5(&b, out))?;
+        Content::Image(dib, shared) => {
+            let (block, source) = match dib {
+                Dib::Of(b) => (DibBlock::of(&b)?, PngSource::Ready(b)),
+                Dib::Made(block, picture) => (block, PngSource::Later(picture)),
+            };
+            let memory = block.into_global();
             let open = open_clipboard(Some(hwnd))?;
             // SAFETY: the clipboard is open on this thread with our window. Emptying it sends us
             // WM_DESTROYCLIPBOARD, which drops an older pending PNG.
@@ -696,7 +742,7 @@ fn place(hwnd: HWND, content: Content) -> Result<(), ClipError> {
             // programs see the bitmap immediately; `WM_RENDERFORMAT` runs on this same thread's
             // message loop after `place` returns.
             drop(open);
-            PENDING.set(Some(PendingPng::start(b, shared)));
+            PENDING.set(Some(PendingPng::start(source, shared)));
         }
         Content::Text(s) => {
             let bytes = s
@@ -877,10 +923,98 @@ fn dibv5_len(size: Size) -> Option<usize> {
     (pixels as usize).checked_add(V5_HEADER)
 }
 
+/// A picture's CF_DIBV5 in the movable memory the clipboard takes, made before the clipboard
+/// is opened. [`DibBlock::new`] writes the header and leaves the pixel rows to the caller, on
+/// any thread; [`copy_dib_then`] places it.
+pub struct DibBlock {
+    /// Locked until the block goes to the clipboard ([`DibBlock::into_global`]).
+    memory: OwnedGlobal,
+    data: *mut u8,
+    len: usize,
+}
+
+// SAFETY: the block is plain memory this value alone refers to; a lock count is not tied to
+// a thread.
+unsafe impl Send for DibBlock {}
+
+impl DibBlock {
+    /// A block for a picture of `size`, its header written, its pixel rows not yet
+    /// ([`DibBlock::pixels_mut`]).
+    pub fn new(size: Size) -> Result<DibBlock, ClipError> {
+        if size.w == 0 || size.h == 0 {
+            return Err(WinError::new("copy_image: empty bitmap", E_INVALIDARG.0).into());
+        }
+        let len = dibv5_len(size)
+            .ok_or_else(|| WinError::new("copy_image: bitmap too large", E_INVALIDARG.0))?;
+        // SAFETY: plain allocation; freed on drop unless `put` hands it to the clipboard.
+        let memory = OwnedGlobal(
+            unsafe { GlobalAlloc(GMEM_MOVEABLE, len) }.map_err(|e| win("GlobalAlloc", &e))?,
+        );
+        // SAFETY: `memory` was just allocated and is not locked.
+        let data = unsafe { GlobalLock(memory.0) }.cast::<u8>();
+        if data.is_null() {
+            let e = windows::core::Error::from_thread();
+            return Err(win("GlobalLock", &e).into());
+        }
+        let mut block = DibBlock { memory, data, len };
+        write_dibv5_header(size, block.bytes());
+        Ok(block)
+    }
+
+    /// The CF_DIBV5 of `b`, as a copy of it places it.
+    pub fn of(b: &Bitmap) -> Result<DibBlock, ClipError> {
+        if !is_valid(b) {
+            return Err(
+                WinError::new("copy_image: empty or malformed bitmap", E_INVALIDARG.0).into(),
+            );
+        }
+        let mut block = DibBlock::new(b.size)?;
+        if !write_dibv5_pixels(b, block.pixels_mut()) {
+            return Err(WinError::new("copy_image: the bitmap was not written", E_FAIL.0).into());
+        }
+        Ok(block)
+    }
+
+    /// The pixel rows: bottom-up, `4 * w` bytes each, BGRA with straight alpha.
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes()[V5_HEADER..]
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: the block is locked while `self` lives, `len` bytes long, and only this
+        // value refers to it.
+        unsafe { std::slice::from_raw_parts_mut(self.data, self.len) }
+    }
+
+    /// Unlocked, for SetClipboardData.
+    fn into_global(self) -> OwnedGlobal {
+        let raw = self.memory.0;
+        std::mem::forget(self);
+        // SAFETY: matches the lock in `new`. It reports a "failure" with no error code when
+        // the lock count reaches zero, which is the expected case.
+        let _ = unsafe { GlobalUnlock(raw) };
+        OwnedGlobal(raw)
+    }
+}
+
+impl Drop for DibBlock {
+    fn drop(&mut self) {
+        // SAFETY: matches the lock in `new`; `memory` then frees the block as it drops.
+        let _ = unsafe { GlobalUnlock(self.memory.0) };
+    }
+}
+
 /// Writes `b` as a CF_DIBV5: BITMAPV5HEADER, 32-bit BI_BITFIELDS with an alpha mask, sRGB,
 /// bottom-up rows, straight alpha. `out` is [`dibv5_len`] bytes long.
+#[cfg(test)]
 fn write_dibv5(b: &Bitmap, out: &mut [u8]) {
-    let (w, h) = (b.size.w, b.size.h);
+    write_dibv5_header(b.size, out);
+    assert!(write_dibv5_pixels(b, &mut out[V5_HEADER..]));
+}
+
+/// The BITMAPV5HEADER of a CF_DIBV5 of `size`, at the start of `out`.
+fn write_dibv5_header(size: Size, out: &mut [u8]) {
+    let (w, h) = (size.w, size.h);
     let fields: [u32; V5_HEADER / 4] = [
         V5_HEADER as u32,
         w,
@@ -915,20 +1049,49 @@ fn write_dibv5(b: &Bitmap, out: &mut [u8]) {
         0, // profile size
         0, // reserved
     ];
-    let (header, pixels) = out.split_at_mut(V5_HEADER.min(out.len()));
+    let len = V5_HEADER.min(out.len());
+    let header = &mut out[..len];
     for (slot, field) in header.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
         *slot = field.to_le_bytes();
     }
-    let stride = w as usize * 4;
+}
+
+/// From this many bytes on, [`write_dibv5_pixels`] shares the rows with the copy helpers.
+const SPLIT_MIN: usize = 1 << 20;
+/// Rows each of its tasks writes.
+const SPLIT_ROWS: usize = 64;
+
+/// The pixel rows of `b` as a CF_DIBV5 has them: bottom-up, straight alpha. A large picture
+/// is shared with the copy helpers ([`snip_win::split`]): the copy into the block's fresh
+/// memory is bound by its page faults, which they take in parallel. `false` if a part of it
+/// failed (a panic), leaving rows unwritten.
+fn write_dibv5_pixels(b: &Bitmap, pixels: &mut [u8]) -> bool {
+    let stride = b.size.w as usize * 4;
     if stride == 0 {
-        return;
+        return true;
     }
-    for (dst, src) in pixels
-        .chunks_exact_mut(stride)
-        .zip(b.bgra.chunks_exact(stride).rev())
-    {
-        copy_row_straight(src, dst);
+    let rows = |dst: &mut [u8], first: usize| {
+        for (dst, src) in dst
+            .chunks_exact_mut(stride)
+            .zip(b.bgra.chunks_exact(stride).rev().skip(first))
+        {
+            copy_row_straight(src, dst);
+        }
+    };
+    if b.bgra.len() < SPLIT_MIN {
+        rows(pixels, 0);
+        return true;
     }
+    // Each band is taken by one task only; the lock is never contended.
+    let bands: Vec<Mutex<&mut [u8]>> = pixels
+        .chunks_mut(stride * SPLIT_ROWS)
+        .map(Mutex::new)
+        .collect();
+    snip_win::split(bands.len(), &|i| {
+        if let Ok(mut band) = bands[i].lock() {
+            rows(&mut band, i * SPLIT_ROWS);
+        }
+    })
 }
 
 /// Copies one premultiplied BGRA row into `dst` as straight-alpha BGRA in a single pass for
@@ -1192,6 +1355,11 @@ mod tests {
         for b in [&opaque, &partly] {
             assert_eq!(dibv5(b), dibv5_reference(b));
         }
+        // Over `SPLIT_MIN`: written in bands by several threads, the same bytes.
+        let mut large = crate::encode::tests::pattern(700, 400);
+        large.bgra[4 * 700 * 399..4 * 700 * 399 + 4].copy_from_slice(&[10, 20, 30, 128]);
+        assert!(large.bgra.len() >= SPLIT_MIN);
+        assert!(dibv5(&large) == dibv5_reference(&large));
     }
 
     #[test]
@@ -1200,7 +1368,7 @@ mod tests {
         let expected = decode_png(&crate::encode::encode_png(&b));
         let picture = Arc::downgrade(&b);
         let shared = ClipPng::default();
-        let pending = PendingPng::start(b, shared.clone());
+        let pending = PendingPng::start(PngSource::Ready(b), shared.clone());
         // Nobody asked for the PNG yet; the picture goes as soon as the encoder is done.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while picture.strong_count() > 0 && std::time::Instant::now() < deadline {
@@ -1216,15 +1384,55 @@ mod tests {
     #[test]
     fn a_replaced_png_tells_its_encoder_to_stop() {
         let b = Arc::new(crate::encode::tests::pattern(16, 16));
-        let older = PendingPng::start(Arc::clone(&b), ClipPng::default());
+        let older = PendingPng::start(PngSource::Ready(Arc::clone(&b)), ClipPng::default());
         let stop = Arc::clone(&older.stop);
         // As `place` does for a newer copy (and WM_DESTROYCLIPBOARD for an emptied clipboard).
         let slot = Cell::new(Some(older));
-        slot.set(Some(PendingPng::start(Arc::clone(&b), ClipPng::default())));
+        slot.set(Some(PendingPng::start(
+            PngSource::Ready(Arc::clone(&b)),
+            ClipPng::default(),
+        )));
         assert!(stop.load(Ordering::Relaxed), "the older encode goes on");
         let newer = slot.take().unwrap();
         assert!(!newer.stop.load(Ordering::Relaxed));
         assert_eq!(decode_png(&newer.bytes()).as_ref(), Some(&*b));
+    }
+
+    /// A block whose rows were written straight (bottom-up, as a read back writes them) is
+    /// the CF_DIBV5 a copy of the picture makes; its PNG waits for the picture to come.
+    #[test]
+    fn a_block_written_from_rows_matches_the_picture_and_its_png_waits_for_it() {
+        let b = crate::encode::tests::pattern(23, 7);
+        let mut opaque = b.clone();
+        for px in opaque.bgra.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let mut block = DibBlock::new(opaque.size).unwrap();
+        let stride = opaque.size.w as usize * 4;
+        for (dst, src) in block
+            .pixels_mut()
+            .chunks_exact_mut(stride)
+            .zip(opaque.bgra.chunks_exact(stride).rev())
+        {
+            dst.copy_from_slice(src);
+        }
+        assert_eq!(block.bytes(), dibv5(&opaque).as_slice());
+        assert_eq!(
+            DibBlock::of(&opaque).unwrap().bytes(),
+            dibv5(&opaque).as_slice()
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let shared = ClipPng::default();
+        let pending = PendingPng::start(PngSource::Later(rx), shared.clone());
+        tx.send(Arc::new(opaque.clone())).unwrap();
+        assert_eq!(decode_png(&pending.bytes()).as_ref(), Some(&opaque));
+        assert!(shared.get().is_some());
+        // The picture never comes: no PNG, and nothing waits for ever.
+        let (tx, rx) = mpsc::channel::<Arc<Bitmap>>();
+        let pending = PendingPng::start(PngSource::Later(rx), ClipPng::default());
+        drop(tx);
+        assert!(pending.bytes().is_empty());
     }
 
     #[test]

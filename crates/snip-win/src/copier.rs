@@ -6,12 +6,13 @@
 //! mapped staging texture) keeps it alive and mapped until [`CopyJob::try_take`] or
 //! [`CopyJob::wait`] says the job is over, or [`CopyJob::stop`] has returned: only then is
 //! the job sure to read it no more. [`background_off_thread`] does the same on a second
-//! thread, for work that must never hold up a capture's read back.
+//! thread, for work that must never hold up a capture's read back. [`split`] shares one
+//! large copy among the calling thread and a few helper threads.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
@@ -216,6 +217,141 @@ fn worker(lane: Lane) -> Option<&'static Sender<Work>> {
     .as_ref()
 }
 
+/// Helper threads [`split`] runs tasks on besides the calling thread.
+const HELPERS: usize = 3;
+
+/// One [`split`] call, shared with the helpers it woke.
+struct Split {
+    /// The next task not taken yet.
+    next: AtomicUsize,
+    count: usize,
+    /// The caller's tasks. Its lifetime is erased: a helper calls it only while counted in
+    /// `gate.active`, and the caller returns only once the gate is closed and none is.
+    task: *const (dyn Fn(usize) + Sync + 'static),
+    /// A task panicked.
+    failed: AtomicBool,
+    gate: Mutex<Gate>,
+    left: Condvar,
+}
+
+struct Gate {
+    /// Helpers inside the tasks now.
+    active: usize,
+    /// The caller is done: a helper that wakes now runs nothing.
+    closed: bool,
+}
+
+// SAFETY: `task` is `Sync` and called only under the rules on the field; the rest is
+// atomics and a mutex.
+unsafe impl Send for Split {}
+// SAFETY: as above.
+unsafe impl Sync for Split {}
+
+impl Split {
+    /// Takes and runs tasks until none is left.
+    fn run(&self) {
+        loop {
+            let i = self.next.fetch_add(1, Ordering::AcqRel);
+            if i >= self.count {
+                return;
+            }
+            // SAFETY: the caller of `split` is still inside it (see `task`).
+            let task = unsafe { &*self.task };
+            if catch_unwind(AssertUnwindSafe(|| task(i))).is_err() {
+                self.failed.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// On a helper: runs tasks unless the caller is done already.
+    fn help(&self) {
+        {
+            let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            if gate.closed {
+                return;
+            }
+            gate.active += 1;
+        }
+        self.run();
+        let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        gate.active -= 1;
+        if gate.active == 0 {
+            self.left.notify_all();
+        }
+    }
+}
+
+/// Runs `task(i)` for every `i` in `0..count`, taken in increasing order by this thread and
+/// up to [`HELPERS`] helper threads (above normal priority, like the copy thread), and
+/// returns once every task has ended. The tasks share the work, so a helper that wakes late
+/// leaves its share to the others: never slower than running them all here, give or take a
+/// wake. `false` when a task panicked. Splitting a copy of fresh memory over threads
+/// divides its page faults among them.
+pub fn split(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
+    // SAFETY: only the lifetime is erased; see `Split::task`.
+    let task: *const (dyn Fn(usize) + Sync + 'static) = unsafe { std::mem::transmute(task) };
+    let shared = Arc::new(Split {
+        next: AtomicUsize::new(0),
+        count,
+        task,
+        failed: AtomicBool::new(false),
+        gate: Mutex::new(Gate {
+            active: 0,
+            closed: false,
+        }),
+        left: Condvar::new(),
+    });
+    if count > 1 {
+        for helper in helpers().iter().take(count - 1) {
+            let _ = helper.send(Arc::clone(&shared));
+        }
+    }
+    shared.run();
+    let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+    gate.closed = true;
+    while gate.active > 0 {
+        gate = shared
+            .left
+            .wait(gate)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+    !shared.failed.load(Ordering::Acquire)
+}
+
+/// The helpers' inboxes, started on first use (fewer if the PC has fewer cores, or a
+/// thread could not start). None with `SNIP_SPLIT_COPY=0` (read once), which has every
+/// [`split`] run on its calling thread alone, for the screen comparison.
+fn helpers() -> &'static [Sender<Arc<Split>>] {
+    static HELPERS_INBOXES: OnceLock<Vec<Sender<Arc<Split>>>> = OnceLock::new();
+    HELPERS_INBOXES.get_or_init(|| {
+        let on = std::env::var("SNIP_SPLIT_COPY").map_or(true, |v| v.trim() != "0");
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let count = if on {
+            HELPERS.min(cores.saturating_sub(1))
+        } else {
+            0
+        };
+        (0..count)
+            .filter_map(|n| {
+                let (tx, rx) = mpsc::channel::<Arc<Split>>();
+                std::thread::Builder::new()
+                    .name(format!("snip-copy-help-{n}"))
+                    .spawn(move || {
+                        // SAFETY: the pseudo-handle of this thread.
+                        let _ = unsafe {
+                            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)
+                        };
+                        for job in rx {
+                            job.help();
+                        }
+                    })
+                    .ok()
+                    .map(|_| tx)
+            })
+            .collect()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +393,32 @@ mod tests {
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(Some(7)));
         let _ = release_tx.send(());
         let _ = long.wait();
+    }
+
+    #[test]
+    fn split_runs_every_task_once_and_returns_after_all() {
+        let ran: Vec<AtomicU8> = (0..100).map(|_| AtomicU8::new(0)).collect();
+        let threads = Mutex::new(std::collections::HashSet::new());
+        let all = split(ran.len(), &|i| {
+            // Long enough that the helpers take some.
+            std::thread::sleep(Duration::from_micros(200));
+            ran[i].fetch_add(1, Ordering::Relaxed);
+            let _ = threads
+                .lock()
+                .map(|mut t| t.insert(std::thread::current().id()));
+        });
+        assert!(all);
+        assert!(ran.iter().all(|r| r.load(Ordering::Relaxed) == 1));
+        let used = threads.lock().map(|t| t.len()).unwrap_or(0);
+        assert!(used >= 1 && used <= helpers().len() + 1, "{used} threads");
+        // A task that panics is told, after every other task has ended.
+        let done = AtomicUsize::new(0);
+        let all = split(8, &|i| {
+            assert!(i != 3, "task 3 fails");
+            done.fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(!all);
+        assert_eq!(done.load(Ordering::Relaxed), 7);
     }
 
     #[test]
