@@ -12,6 +12,7 @@ use super::capture_bar::color_picker_bar;
 use super::flyout::{Across, EDGE_MARGIN, FlyoutKind, flyout, place};
 use super::layout::Metrics;
 use super::magnifier::ColorFormat;
+use super::marks_motion::CropLook;
 use super::paint::dividers;
 use super::toast::{BAR_TOAST_GAP_DIP, HEIGHT_DIP as TOAST_HEIGHT_DIP};
 use super::{Bar, Control, ControlId};
@@ -257,13 +258,26 @@ pub fn command_row_dividers(bar: &Bar) -> Vec<Rect> {
 /// `scale` percent: the layer over the Mica with its 1-DIP top edge, and the soft shadow
 /// of the picture shown at `picture`. The picture itself is painted after this.
 pub fn paint_canvas(p: &mut Painter<'_>, canvas: Rect, picture: Rect, dark: bool, scale: u32) {
-    let (layer, stroke, shadow) = if let Some(c) = crate::contrast::current() {
-        // Window with a WindowText top edge, no shadow.
-        (c.window, c.text, [0, 0, 0, 0])
+    paint_canvas_faded(p, canvas, picture, 1.0, dark, scale);
+}
+
+/// [`paint_canvas`] with the picture's shadow at `shadow` of its strength: while the part
+/// of the picture shown changes under a fade ([`paint_picture_shadow`] paints the other's).
+pub fn paint_canvas_faded(
+    p: &mut Painter<'_>,
+    canvas: Rect,
+    picture: Rect,
+    shadow: f32,
+    dark: bool,
+    scale: u32,
+) {
+    let (layer, stroke) = if let Some(c) = crate::contrast::current() {
+        // Window with a WindowText top edge.
+        (c.window, c.text)
     } else if dark {
-        (LAYER_DARK, LAYER_STROKE_DARK, SHADOW_DARK)
+        (LAYER_DARK, LAYER_STROKE_DARK)
     } else {
-        (LAYER_LIGHT, LAYER_STROKE_LIGHT, SHADOW_LIGHT)
+        (LAYER_LIGHT, LAYER_STROKE_LIGHT)
     };
     let c = RectF::from(canvas);
     p.fill_rect(c, layer);
@@ -275,14 +289,30 @@ pub fn paint_canvas(p: &mut Painter<'_>, canvas: Rect, picture: Rect, dark: bool
         },
         stroke,
     );
-    let rings = if shadow[3] == 0 {
-        0
-    } else {
-        dip_to_px(SHADOW_DIP, scale).max(1)
-    };
+    paint_picture_shadow(p, canvas, picture, shadow, dark, scale);
+}
+
+/// Paints the soft shadow of the picture shown at `picture` inside `canvas`, at `opacity`
+/// of its strength. None in High Contrast.
+pub fn paint_picture_shadow(
+    p: &mut Painter<'_>,
+    canvas: Rect,
+    picture: Rect,
+    opacity: f32,
+    dark: bool,
+    scale: u32,
+) {
+    if crate::contrast::current().is_some() || opacity <= 0.0 {
+        return;
+    }
+    let shadow = faded(if dark { SHADOW_DARK } else { SHADOW_LIGHT }, opacity);
+    if shadow[3] == 0 {
+        return;
+    }
+    let rings = dip_to_px(SHADOW_DIP, scale).max(1);
     let drop = dip_to_px(SHADOW_DROP_DIP, scale) as f32;
     let r = RectF::from(picture);
-    p.clip(c, |p| {
+    p.clip(RectF::from(canvas), |p| {
         for ring in 1..=rings {
             let by = ring as f32;
             let mut s = r.grow(by);
@@ -295,19 +325,57 @@ pub fn paint_canvas(p: &mut Painter<'_>, canvas: Rect, picture: Rect, dark: bool
 
 /// Paints the picture's 1-DIP edge just outside `picture`.
 pub fn paint_picture_edge(p: &mut Painter<'_>, picture: Rect, dark: bool, scale: u32) {
+    paint_picture_edge_faded(p, picture, 1.0, dark, scale);
+}
+
+/// [`paint_picture_edge`] at `opacity`.
+pub fn paint_picture_edge_faded(
+    p: &mut Painter<'_>,
+    picture: Rect,
+    opacity: f32,
+    dark: bool,
+    scale: u32,
+) {
     let _ = dark;
+    if opacity <= 0.0 {
+        return;
+    }
     let w = (dip_to_px(1.0, scale) as f32).max(1.0);
     let r = RectF::from(picture);
     let edge = crate::contrast::current().map_or(PICTURE_STROKE, |c| c.text);
-    p.fill_around(r.grow(w), r, edge);
+    p.fill_around(r.grow(w), r, faded(edge, opacity));
 }
 
 /// Paints the crop tool over the picture shown at `picture`: the parts outside `crop`
 /// darkened by half, and around `crop` the selection's look (white dashes, corner brackets,
 /// side handles) at `scale` percent.
 pub fn paint_crop(p: &mut Painter<'_>, picture: Rect, crop: Rect, scale: u32) {
-    p.fill_around(RectF::from(picture), RectF::from(crop), CROP_DIM);
-    crate::overlay::paint_selection_marks(p, crop, scale);
+    paint_crop_with(p, picture, crop, scale, CropLook::IN);
+}
+
+/// [`paint_crop`] as `look` has it while the crop tool comes on or goes
+/// ([`crate::CropMotion`]): the dim at `look.dim` of its strength, the marks grown by
+/// `look.grow` at `look.marks` opacity.
+pub fn paint_crop_with(p: &mut Painter<'_>, picture: Rect, crop: Rect, scale: u32, look: CropLook) {
+    if look.dim > 0.0 {
+        p.fill_around(
+            RectF::from(picture),
+            RectF::from(crop),
+            faded(CROP_DIM, look.dim),
+        );
+    }
+    if look.marks > 0.0 {
+        crate::overlay::paint_selection_marks(p, crop, scale, look.grow, look.marks);
+    }
+}
+
+/// `bgra` at `opacity` of its alpha.
+fn faded(bgra: [u8; 4], opacity: f32) -> [u8; 4] {
+    if opacity >= 1.0 {
+        return bgra;
+    }
+    let [b, g, r, a] = bgra;
+    [b, g, r, (f32::from(a) * opacity.max(0.0)).round() as u8]
 }
 
 /// How far the crop's marks reach outside its rectangle, in pixels: what to repaint

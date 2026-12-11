@@ -56,16 +56,16 @@ use snip_render::window::{
 use snip_render::{
     Appearing, Backend, Backing, Bar, BarAnimations, BarLooks, BarResponse, BarToast, Behind,
     COMMAND_ROW_DIP, Chip, ColorFormat, ControlId, ControlState, CopiedCheck, CopyFade, CopyFades,
-    Flattening, FlyoutKind, FlyoutLooks, Highlights, Image, MAGNIFIER_CELLS, Magnifier, Motion,
-    PaintList, Painter, Renderer, TEXT_LAYER_REACH_PX, Target, TextMenuItem, ToastAnchor,
-    ToastKind, ToastMessage, ToastSide, ToastText, Tooltip, ViewTransform, WordLines,
+    CropLook, CropMotion, Flattening, FlyoutKind, FlyoutLooks, Highlights, Image, MAGNIFIER_CELLS,
+    Magnifier, Motion, PaintList, Painter, Renderer, TEXT_LAYER_REACH_PX, Target, TextMenuItem,
+    ToastAnchor, ToastKind, ToastMessage, ToastSide, ToastText, Tooltip, ViewTransform, WordLines,
     bar_appearing, bar_toast, cells_around, chip_tooltip, command_row_min_height,
     command_row_min_width, crop_marks_reach, editor_picker_bar, flatten_image, magnifier,
-    measure_toast_text, paint_bar_toast, paint_bar_with, paint_canvas, paint_chip_with,
-    paint_command_row, paint_crop, paint_document_list, paint_flyout_with, paint_list,
-    paint_magnifier, paint_picture_edge, paint_selection_frame, paint_text_layer_faded,
-    paint_tooltip_tabular, paint_tooltip_with, start_flatten_image, toast_gone, toast_leaves,
-    toast_moving, tooltip_above, tooltip_for,
+    measure_toast_text, paint_bar_toast, paint_bar_with, paint_canvas_faded, paint_chip_with,
+    paint_command_row, paint_crop_with, paint_document_list, paint_flyout_with, paint_list,
+    paint_magnifier, paint_picture_edge_faded, paint_picture_shadow, paint_selection_frame,
+    paint_text_layer_faded, paint_tooltip_tabular, paint_tooltip_with, start_flatten_image,
+    toast_gone, toast_leaves, toast_moving, tooltip_above, tooltip_for,
 };
 use snip_settings::{ImageFormat, PickerCopyFormat};
 use snip_text::{QR_TEXT_COPIED, Recognised, WordIndex};
@@ -191,6 +191,18 @@ fn glide_view(from: (Zoom, PointF), to: (Zoom, PointF), e: f32) -> (Zoom, PointF
 }
 /// How far a flyout's or the magnifier's shadow paints past its panel, in DIPs.
 const SHADOW_REACH_DIP: f32 = 40.0;
+/// How far the picture's own shadow and edge paint past it, in DIPs, with room to spare.
+const PICTURE_SHADOW_REACH_DIP: f32 = 12.0;
+
+/// `r` rounded to whole pixels, each edge to the nearest.
+fn round_px(r: RectF) -> Rect {
+    Rect {
+        left: r.left.round() as i32,
+        top: r.top.round() as i32,
+        right: r.right.round() as i32,
+        bottom: r.bottom.round() as i32,
+    }
+}
 /// How far round a flyout its acrylic reads what is under it, in DIPs: three standard
 /// deviations of its 30-DIP blur.
 const ACRYLIC_REACH_DIP: f32 = 90.0;
@@ -459,6 +471,11 @@ struct State {
     /// The crop tool is on, with this rectangle in picture pixels.
     crop: Option<Rect>,
     crop_drag: Option<CropDrag>,
+    /// The crop tool's marks and dim coming in and going ([`CropMotion`]).
+    crop_motion: CropMotion,
+    /// The crop rectangle when the crop tool went (picture pixels): its marks and dim fade
+    /// out there while [`State::crop_motion`] runs.
+    crop_gone: Option<Rect>,
     /// A middle-button pan: where it started and the pan then.
     pan_drag: Option<(Point, PointF)>,
     /// A mouse press is under way (the capture is ours when the window shows).
@@ -860,6 +877,8 @@ impl Editor {
             wheel_rest: 0,
             crop: None,
             crop_drag: None,
+            crop_motion: CropMotion::new(animations),
+            crop_gone: None,
             pan_drag: None,
             pressing: false,
             press_boost: None,
@@ -1496,22 +1515,38 @@ impl State {
 
     /// The crop rectangle on screen.
     fn crop_on_screen(&self) -> Option<Rect> {
-        let c = self.crop?;
+        self.crop.map(|c| round_px(self.on_screen(c)))
+    }
+
+    /// Picture rectangle `r` (picture pixels) where it shows, in window pixels.
+    fn on_screen(&self, r: Rect) -> RectF {
         let v = self.view();
         let a = v.point(PointF {
-            x: c.left as f32,
-            y: c.top as f32,
+            x: r.left as f32,
+            y: r.top as f32,
         });
         let b = v.point(PointF {
-            x: c.right as f32,
-            y: c.bottom as f32,
+            x: r.right as f32,
+            y: r.bottom as f32,
         });
-        Some(Rect {
-            left: a.x.round() as i32,
-            top: a.y.round() as i32,
-            right: b.x.round() as i32,
-            bottom: b.y.round() as i32,
-        })
+        RectF {
+            left: a.x,
+            top: a.y,
+            right: b.x,
+            bottom: b.y,
+        }
+    }
+
+    /// The crop rectangle painted at `at` (on screen) and, while the crop tool comes on or
+    /// goes, how it looks then (`None`: in full): the crop tool's, or the one that went
+    /// while its marks and dim fade out. Settled (`at` `None`), the crop tool's only.
+    fn crop_painted(&self, at: Option<Instant>) -> Option<(Rect, Option<CropLook>)> {
+        let look = at.and_then(|now| self.crop_motion.look(now));
+        let r = match self.crop {
+            Some(r) => r,
+            None => look.and(self.crop_gone)?,
+        };
+        Some((round_px(self.on_screen(r)), look))
     }
 
     /// The zoom that fits the picture in the window ("Best fit").
@@ -3101,11 +3136,13 @@ impl State {
         let e = self.markup.choose_tool(Tool::Crop);
         self.auto.note(e);
         self.markup.set_row(self.scale, self.client.w as i32);
-        // The whole picture glides into view round the crop, which stays where it showed.
+        // The whole picture glides into view round the crop, which stays where it showed;
+        // its marks and the dim come in meanwhile.
         self.glide(|s| {
             s.crop = Some(s.markup.doc.crop().unwrap_or_else(|| s.full()));
             s.fit();
         });
+        self.crop_motion.set(true, Instant::now());
     }
 
     /// Leaves the crop tool, applying the rectangle (`apply`, Enter or Apply: one undo
@@ -3115,6 +3152,9 @@ impl State {
         let (from, origin) = (self.shown_view_at(now), self.visible());
         let Some(r) = self.crop.take() else { return };
         self.crop_drag = None;
+        // Its marks and the dim fade out where the rectangle glides.
+        self.crop_gone = Some(r);
+        self.crop_motion.set(false, now);
         // Recognised before the crop, or still being recognised: dropped.
         self.drop_scan();
         if apply {
@@ -4946,8 +4986,9 @@ impl State {
             self.parts.push(grow(f.rect, self.px(SHADOW_REACH_DIP)));
             self.deferred = true;
         }
-        // The canvas while a zoom glides, and once more where it lands.
-        if gliding {
+        // The canvas while a zoom glides or the crop tool's marks and dim come or go, and
+        // once more where they land.
+        if gliding || self.crop_motion.running(now) {
             self.parts.push(self.canvas());
             self.deferred = true;
         }
@@ -5315,17 +5356,31 @@ impl State {
             .and_then(|now| self.chips_motion.live(now))
             .map(|a| a.opacity);
         let canvas = self.canvas();
-        let shown = self.shown();
-        let shown_px = outer_px(shown);
         let view = self.view();
-        paint_canvas(p, canvas, shown_px, self.dark, self.scale);
-        p.clip(RectF::from(canvas), |p| {
+        let crop = self.crop_painted(at);
+        // While the crop tool comes on or goes round a crop applied before, the part kept
+        // shows as at rest and the rest of the picture round it fades in or out with the
+        // dim, at this opacity.
+        let kept = self.markup.doc.crop().unwrap_or_else(|| self.full());
+        let around = crop
+            .and_then(|(_, look)| look)
+            .filter(|_| kept != self.full())
+            .map(|look| look.dim);
+        let (part, shown) = match around {
+            Some(_) => (kept, self.on_screen(kept)),
+            None => (self.visible(), self.shown()),
+        };
+        let shown_px = outer_px(shown);
+        let fade = around.unwrap_or(0.0);
+        paint_canvas_faded(p, canvas, shown_px, 1.0 - fade, self.dark, self.scale);
+        // The picture's part `part` with its drawing, shown at `shown`.
+        let paint_part = |p: &mut Painter<'_>, part: Rect, shown: RectF| {
             if let Some(image) = &self.image {
                 // A wheel burst, or a zoom gliding: the quick interpolation until it settles.
                 if self.wheeling || self.zoom_glide.is_some() {
-                    p.bitmap_quick(image, self.visible(), shown);
+                    p.bitmap_quick(image, part, shown);
                 } else {
-                    p.bitmap(image, self.visible(), shown);
+                    p.bitmap(image, part, shown);
                 }
                 let backing = Backing {
                     image,
@@ -5382,12 +5437,42 @@ impl State {
                     paint_document_list(p, Some(&backing), list, view, cull);
                 });
             }
-            paint_picture_edge(p, shown_px, self.dark, self.scale);
+        };
+        p.clip(RectF::from(canvas), |p| {
+            paint_part(p, part, shown);
+            paint_picture_edge_faded(p, shown_px, 1.0 - fade, self.dark, self.scale);
+            // The whole picture round the part kept, dimmed, with its own shadow and edge:
+            // one layer at the fade's opacity, so that over the part kept only the dim
+            // changes.
+            if let (Some(k), Some((c, _))) = (around, crop)
+                && k > 0.0
+            {
+                let full = self.full();
+                let (whole, whole_px) = (self.on_screen(full), outer_px(self.on_screen(full)));
+                let bounds = grow(whole_px, self.px(PICTURE_SHADOW_REACH_DIP));
+                let dim_only = CropLook {
+                    dim: 1.0,
+                    grow: 0.0,
+                    marks: 0.0,
+                };
+                p.opacity_within(RectF::from(bounds), k, |p| {
+                    paint_picture_shadow(p, canvas, whole_px, 1.0, self.dark, self.scale);
+                    paint_part(p, full, whole);
+                    paint_picture_edge_faded(p, whole_px, 1.0, self.dark, self.scale);
+                    paint_crop_with(p, whole_px, c, self.scale, dim_only);
+                });
+            }
             if let Some(o) = self.markup.selected_object() {
                 paint_selection_frame(p, o, view, self.accent, self.markup.tools.handle_scale());
             }
-            if let Some(c) = self.crop_on_screen() {
-                paint_crop(p, shown_px, c, self.scale);
+            if let Some((c, look)) = crop {
+                let look = look.unwrap_or(CropLook::IN);
+                // Round a crop applied before, the dim came with the layer above.
+                let look = match around {
+                    Some(_) => CropLook { dim: 0.0, ..look },
+                    None => look,
+                };
+                paint_crop_with(p, shown_px, c, self.scale, look);
             }
             let owned_fades;
             let fades: &[CopyFade] = match frame {
@@ -7474,6 +7559,50 @@ mod tests {
             y: whole.1.y + kept.top as f32 * whole.0.factor,
         };
         assert!((pan.x - want.x).abs() < 0.01 && (pan.y - want.y).abs() < 0.01);
+    }
+
+    /// The crop's marks and the dim outside come in with the crop tool and go where its
+    /// rectangle glides once it is applied; at once with "Animation effects" off.
+    #[test]
+    fn the_crop_s_marks_and_dim_come_in_and_go() {
+        let later = Duration::from_secs(1);
+        let e = animated_editor_with_text(true);
+        let mut s = e.state.borrow_mut();
+        let start = Instant::now();
+        s.start_crop();
+        let (on, look) = s.crop_painted(Some(start)).expect("the crop shows");
+        assert_eq!(Some(on), s.crop_on_screen());
+        let look = look.expect("it comes in");
+        assert_eq!((look.dim, look.grow, look.marks), (0.0, 0.0, 0.0));
+        assert_eq!(s.crop_painted(Some(start + later)), Some((on, None)));
+        // In full by now.
+        s.crop_motion = CropMotion::new(true);
+        s.crop_motion.set(true, start.checked_sub(later).unwrap());
+        let kept = rect(100, 60, 300, 200);
+        s.crop = Some(kept);
+        let end = Instant::now();
+        s.end_crop(true);
+        // It fades from where it was, on the rectangle kept wherever the view has it.
+        let (at, look) = s.crop_painted(Some(end)).expect("it fades out");
+        assert_eq!(at, round_px(s.on_screen(kept)));
+        assert_eq!(look, Some(CropLook::IN));
+        let faded = end + snip_render::MARKS_FADE + Duration::from_millis(40);
+        let (_, look) = s.crop_painted(Some(faded)).unwrap();
+        let look = look.unwrap();
+        assert_eq!(look.marks, 0.0);
+        assert!(look.dim > 0.0 && look.dim < 1.0);
+        assert_eq!(s.crop_painted(Some(end + later)), None);
+        // Settled (the acrylic's picture): never the one that went.
+        assert_eq!(s.crop_painted(None), None);
+        drop(s);
+
+        let e = animated_editor_with_text(false);
+        let mut s = e.state.borrow_mut();
+        let start = Instant::now();
+        s.start_crop();
+        assert_eq!(s.crop_painted(Some(start)).map(|(_, l)| l), Some(None));
+        s.end_crop(false);
+        assert_eq!(s.crop_painted(Some(start)), None);
     }
 
     /// A Ctrl+wheel while a zoom glides starts from the zoom shown then, not from where

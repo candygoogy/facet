@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use snip_geometry::design::motion as table;
 use snip_geometry::{Rect, RectF, Region, Selection, dip_to_px};
 
-use super::motion::{TOOLBAR_SLIDE, popup_slide};
+use super::motion::{CLOSE, TOOLBAR_SLIDE, popup_slide};
 use crate::easing::{CubicCurve, CubicPiece, decelerate};
 
 /// How long a mark takes to fade in or out, linear; the handles' opacity as they grow, and
@@ -545,6 +545,110 @@ impl SelectionAnimations {
 fn linear(t: f32) -> f32 {
     t.clamp(0.0, 1.0)
 }
+
+/// How long the dim outside the editor's crop rectangle takes to come in, on decelerate,
+/// with the view's glide; it goes over [`CLOSE`], evenly.
+const CROP_DIM_IN: Duration = Duration::from_millis(table::FAST_MS);
+
+/// How the editor's crop rectangle looks at one moment while the crop tool comes on or goes
+/// ([`CropMotion`]), each part 0.0 to 1.0.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CropLook {
+    /// The dim outside the rectangle, and the part of the picture shown round a crop
+    /// applied before.
+    pub dim: f32,
+    /// How far the corner brackets have grown out of the corners and the side handles come
+    /// in.
+    pub grow: f32,
+    /// The marks' opacity: the dashes, the brackets and the handles.
+    pub marks: f32,
+}
+
+impl CropLook {
+    /// In full.
+    pub const IN: CropLook = CropLook {
+        dim: 1.0,
+        grow: 1.0,
+        marks: 1.0,
+    };
+    /// Gone.
+    const OUT: CropLook = CropLook {
+        dim: 0.0,
+        grow: 0.0,
+        marks: 0.0,
+    };
+}
+
+/// The editor's crop rectangle as the crop tool comes on and goes. Its marks come in as a
+/// selected rectangle's do ([`SelectionAnimations`]: the handles grow out of the corners
+/// over [`MARKS_GROW`] on decelerate while they fade in over [`MARKS_FADE`]) and go as a
+/// selection that went ([`MarksGhost::Selection`]: they fade out where they are over
+/// [`MARKS_FADE`]); the dim outside comes in on decelerate with the view's glide and goes
+/// evenly over [`CLOSE`]. Turning back halfway starts from where it got to. With Windows'
+/// "Animation effects" off it comes and goes at once.
+#[derive(Debug, Clone, Copy)]
+pub struct CropMotion {
+    enabled: bool,
+    on: bool,
+    /// When it last began to come or go (`None`: settled, or animations are off).
+    since: Option<Instant>,
+    /// How it looked then.
+    from: CropLook,
+}
+
+impl CropMotion {
+    /// Off, settled. `enabled` is Windows' "Animation effects" setting.
+    pub const fn new(enabled: bool) -> CropMotion {
+        CropMotion {
+            enabled,
+            on: false,
+            since: None,
+            from: CropLook::OUT,
+        }
+    }
+
+    /// The crop tool comes on (`true`) or goes at `now`.
+    pub fn set(&mut self, on: bool, now: Instant) {
+        if on == self.on {
+            return;
+        }
+        let settled = if self.on { CropLook::IN } else { CropLook::OUT };
+        self.from = self.look(now).unwrap_or(settled);
+        self.on = on;
+        self.since = self.enabled.then_some(now);
+    }
+
+    /// How it looks at `now` while it comes or goes; `None` once settled (in full when on,
+    /// gone when off).
+    pub fn look(&self, now: Instant) -> Option<CropLook> {
+        let since = self.since?;
+        let elapsed = now.saturating_duration_since(since).as_secs_f32();
+        let ease = |length: Duration, curve: fn(f32) -> f32| {
+            curve((elapsed / length.as_secs_f32()).clamp(0.0, 1.0))
+        };
+        let f = self.from;
+        if self.on {
+            let look = CropLook {
+                dim: f.dim + (1.0 - f.dim) * ease(CROP_DIM_IN, decelerate),
+                grow: f.grow + (1.0 - f.grow) * ease(MARKS_GROW, decelerate),
+                marks: f.marks + (1.0 - f.marks) * ease(MARKS_FADE, linear),
+            };
+            (look != CropLook::IN).then_some(look)
+        } else {
+            let look = CropLook {
+                dim: f.dim * (1.0 - ease(CLOSE, linear)),
+                grow: f.grow,
+                marks: f.marks * (1.0 - ease(MARKS_FADE, linear)),
+            };
+            (look.dim > 0.0 || look.marks > 0.0).then_some(look)
+        }
+    }
+
+    /// Whether it still moves at `now`: keep painting until it is false.
+    pub fn running(&self, now: Instant) -> bool {
+        self.look(now).is_some()
+    }
+}
 /// How far outside its window, in pixels at `scale_percent`, a line coming in starts.
 pub fn appear_out_px(scale_percent: u32) -> f32 {
     dip_to_px(APPEAR_DIP, scale_percent) as f32
@@ -772,6 +876,39 @@ mod tests {
         // At the same frame rate or any other: the path is a function of time alone.
         let t = turn + Duration::from_millis(9);
         assert_eq!(s.at(t), s.at(t));
+    }
+
+    /// The crop's marks grow and fade in as a selected rectangle's handles, the dim on
+    /// the glide's curve; they go evenly, the marks first; turning back starts from where
+    /// they got to. At once without "Animation effects".
+    #[test]
+    fn the_crop_s_marks_come_in_and_go_from_where_they_are() {
+        let now = Instant::now();
+        let mut c = CropMotion::new(true);
+        c.set(true, now);
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        let half = c.look(now + MARKS_FADE / 2).unwrap();
+        let t = (MARKS_FADE / 2).as_secs_f32() / MARKS_GROW.as_secs_f32();
+        assert!(close(half.marks, 0.5), "{half:?}");
+        assert!(close(half.grow, decelerate(t)) && close(half.dim, decelerate(t)));
+        assert!(c.running(now + MARKS_GROW - Duration::from_millis(1)));
+        assert_eq!(c.look(now + MARKS_GROW), None);
+        let gone = now + MARKS_GROW;
+        c.set(false, gone);
+        let out = c.look(gone + MARKS_FADE / 2).unwrap();
+        assert!(close(out.marks, 0.5) && out.grow == 1.0, "{out:?}");
+        assert!(close(out.dim, 1.0 - t), "{out:?}");
+        // Back on halfway out: from where it got to.
+        let back = gone + MARKS_FADE / 2;
+        c.set(true, back);
+        assert_eq!(c.look(back), Some(out));
+        assert!(c.look(back + MARKS_FADE / 4).unwrap().marks > 0.5);
+
+        let mut c = CropMotion::new(false);
+        c.set(true, now);
+        assert_eq!(c.look(now), None);
+        c.set(false, now);
+        assert_eq!(c.look(now), None);
     }
 
     const LEFT: Rect = Rect {

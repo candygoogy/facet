@@ -55,8 +55,9 @@ pub use countdown::{
 };
 pub use editor::{
     COMMAND_ROW_DIP, command_row, command_row_dividers, command_row_min_height,
-    command_row_min_width, crop_marks_reach, editor_picker_bar, paint_canvas, paint_crop,
-    paint_picture_edge,
+    command_row_min_width, crop_marks_reach, editor_picker_bar, paint_canvas, paint_canvas_faded,
+    paint_crop, paint_crop_with, paint_picture_edge, paint_picture_edge_faded,
+    paint_picture_shadow,
 };
 pub(crate) use extractor::conic_pixels;
 pub use extractor::{
@@ -92,8 +93,8 @@ pub use magnifier::{
     Readout, cells_around, format_hex, format_rgb, magnifier, paint_magnifier, position_text,
 };
 pub use marks_motion::{
-    MARKS_FADE, MARKS_GROW, MarksGhost, SelectionAnimations, SelectionMotion, Spring,
-    appear_curves, appear_out_px,
+    CropLook, CropMotion, MARKS_FADE, MARKS_GROW, MarksGhost, SelectionAnimations, SelectionMotion,
+    Spring, appear_curves, appear_out_px,
 };
 pub use menu::{BarResponse, Menu, MenuKey, TextMenuItem, text_menu};
 pub use motion::{
