@@ -2222,6 +2222,10 @@ impl App {
     fn on_prefix(&mut self, held: bool) {
         if !held {
             self.drop_warm(DropReason::Released);
+            // No capture followed: the pins' chromes lent ahead are theirs again.
+            if self.pins.lent_ahead() {
+                self.pins.uncover();
+            }
             return;
         }
         let env_enabled = warm::enabled();
@@ -2268,6 +2272,17 @@ impl App {
                 }
                 Err(why) => debug!(why, "warm-up: first frame not painted at the prefix"),
             }
+        }
+        // The pins' chromes lent to the overlay's hidden windows now, off the open's path.
+        if ready
+            && self.pins.count() > 0
+            && crate::pin::cover_on()
+            && let Some(o) = self
+                .overlay
+                .as_ref()
+                .filter(|o| !o.is_open() && !o.is_fading())
+        {
+            self.pins.lend_ahead(&o.windows_for(&o.layout()));
         }
         self.warm_fs_check = if allowed && let Some(c) = check {
             Some((Instant::now(), fg_now, c))
@@ -4373,6 +4388,11 @@ impl App {
             None
         });
         offer_video(overlay, &self.settings, start);
+        // The frozen picture leaves the pins' chromes out: lent to the overlay's windows, they
+        // stay above them as they show, then fade out instead of vanishing.
+        if self.pins.count() > 0 && crate::pin::cover_on() {
+            self.pins.cover(&overlay.windows_for(frozen.layout()));
+        }
         let shown = if start == Start::TextExtractor {
             let options = ExtractorOptions {
                 auto_copy: t.extractor_auto_copy,
@@ -4387,6 +4407,9 @@ impl App {
         } else {
             overlay.show_with_lazy_windows(frozen, mode, quick_markup, activation)
         };
+        if self.pins.is_covered() && !(shown.is_ok() && overlay.is_open()) {
+            self.pins.uncover();
+        }
         if let Err(e) = shown {
             error!("capture: cannot show the overlay: {e}");
             return;
@@ -4416,6 +4439,10 @@ impl App {
         }
         for (index, note) in notes.iter().enumerate() {
             log_freeze_timing(index, note.timing());
+        }
+        // After the open and its log: the chromes the overlay holds fade out over it.
+        if self.pins.is_covered() {
+            self.pins.fade_covered();
         }
     }
 
@@ -5876,6 +5903,19 @@ impl App {
     /// Settles the pins' closes and hands their events on; makes a new spare pin window
     /// once one was used, when the overlay does not need the UI thread.
     fn serve_pins(&mut self) {
+        // The overlay that holds the pins' chromes closed: they fade back in over its exit,
+        // and are the pins' again once its windows are gone.
+        if self.pins.is_covered() && !self.pins.lent_ahead() {
+            let (open, fading) = self
+                .overlay
+                .as_ref()
+                .map_or((false, false), |o| (o.is_open(), o.is_fading()));
+            if fading {
+                self.pins.reveal();
+            } else if !open {
+                self.pins.uncover();
+            }
+        }
         for event in self.pins.take_events() {
             self.on_pin_event(event);
         }

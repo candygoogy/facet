@@ -39,13 +39,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DeferWindowPos,
-    DestroyWindow, EndDeferWindowPos, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_TOP, HWND_TOPMOST,
-    IDC_ARROW, IDC_SIZEALL, IsWindowVisible, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
-    RegisterClassExW, SC_CLOSE, SW_HIDE, SW_SHOWNA, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
-    SetCursor, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    DestroyWindow, EndDeferWindowPos, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE,
+    GWLP_USERDATA, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
+    HTTRANSPARENT, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_SIZEALL, IsWindowVisible, KillTimer,
+    LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SC_CLOSE, SET_WINDOW_POS_FLAGS,
+    SW_HIDE, SW_SHOWNA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_SETFOCUS, WM_SETTINGCHANGE,
@@ -129,6 +130,9 @@ pub(super) struct PinState {
     /// It is hidden with the others ([`hide`]): out of sight and taking no input until shown
     /// again ([`show`]).
     pub(super) hidden: Cell<bool>,
+    /// A capture's overlay is over it: its chrome's window is the overlay's ([`cover`]).
+    /// Kept when the window is reused meanwhile, so [`uncover`] still gives it back.
+    pub(super) covered: Cell<bool>,
     /// Windows' animation effects were on when it was made.
     pub(super) animate: Cell<bool>,
     /// It has the keyboard focus: its ring's glow shows.
@@ -242,6 +246,7 @@ impl PinWindow {
             follower: Cell::new(None),
             closing: Cell::new(false),
             hidden: Cell::new(false),
+            covered: Cell::new(false),
             animate: Cell::new(animate),
             focused: Cell::new(false),
             hints_left: Rc::clone(hints_left),
@@ -483,6 +488,84 @@ pub(super) fn show(hwnd: HWND, s: &PinState, visible: bool) {
     s.commit("its showing");
 }
 
+/// A capture's overlay window `owner` comes over the pin, and its frozen picture leaves
+/// the chrome out: the chrome's window is owned by `owner` from now, so Windows keeps it
+/// just above the overlay however the overlay is raised or activated, and it can fade out
+/// there ([`fade_cover`]) instead of vanishing at once. The badge's window, which takes the
+/// mouse, hides meanwhile. Until [`uncover`].
+pub(super) fn cover(s: &PinState, owner: HWND) {
+    let chrome = s.chrome.borrow();
+    let Some(c) = chrome.as_ref() else { return };
+    // Lent already (at the prefix, [`super::PinManager::cover`]): nothing to do.
+    // SAFETY: a plain query of our window.
+    if s.covered.replace(true) && unsafe { GetWindow(c.hwnd, GW_OWNER) }.is_ok_and(|o| o == owner) {
+        return;
+    }
+    set_owner(c.hwnd, owner);
+    if let Some(b) = c.badge.get() {
+        // SAFETY: our window, on this thread.
+        let _ = unsafe { ShowWindow(b, SW_HIDE) };
+    }
+}
+
+/// The chrome fades out (`covered`) or back in ([`PinChrome::cover`]), from the next commit,
+/// committed here.
+pub(super) fn fade_cover(s: &PinState, covered: bool) {
+    let faded = s.chrome.borrow().as_ref().map(|c| c.layer.cover(covered));
+    match faded {
+        Some(Ok(())) => s.commit("its frame under the overlay"),
+        Some(Err(e)) => s.failed("its frame under the overlay", &e),
+        None => {}
+    }
+}
+
+/// The overlay has gone: the chrome's window is the pin's again, put back directly above it
+/// in the Z order (where the overlay had taken it), with the badge's window over it as before.
+pub(super) fn uncover(hwnd: HWND, s: &PinState) {
+    if !s.covered.replace(false) {
+        return;
+    }
+    let chrome = s.chrome.borrow();
+    let Some(c) = chrome.as_ref() else { return };
+    set_owner(c.hwnd, hwnd);
+    // Directly above the pin: under the window over it, unless that is the chrome already.
+    // SAFETY: a plain query; none above gives an error.
+    let above = unsafe { GetWindow(hwnd, GW_HWNDPREV) }
+        .ok()
+        .filter(|h| !h.is_invalid());
+    let (after, z) = match above {
+        Some(h) if h == c.hwnd => (None, SWP_NOZORDER),
+        Some(h) => (Some(h), SWP_NOOWNERZORDER),
+        None => (Some(HWND_TOP), SWP_NOOWNERZORDER),
+    };
+    // Shown with the pin, should the overlay's windows have taken it out of sight as they hid.
+    // SAFETY: plain queries of our windows.
+    let lost = !s.closing.get()
+        && !s.hidden.get()
+        && unsafe { IsWindowVisible(hwnd).as_bool() && !IsWindowVisible(c.hwnd).as_bool() };
+    let show = if lost {
+        SWP_SHOWWINDOW
+    } else {
+        SET_WINDOW_POS_FLAGS(0)
+    };
+    if after.is_some() || lost {
+        // SAFETY: our window; plain values.
+        let _ = unsafe {
+            SetWindowPos(
+                c.hwnd,
+                after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | z | show,
+            )
+        };
+    }
+    drop(chrome);
+    sync_badge(hwnd, s);
+}
+
 /// Whether `msg` asks the window to close the way Windows closes windows: Alt+F4 (which
 /// Windows turns into `SC_CLOSE`), the system command, `WM_CLOSE` from anyone. The pin
 /// takes it as its own close, with its fade; the window is never destroyed by it.
@@ -701,6 +784,16 @@ pub(super) fn create_chrome_window() -> Result<HWND, WinError> {
     };
     snip_win::leave_out_of_captures(hwnd);
     Ok(hwnd)
+}
+
+/// Whether `hwnd` is a chrome window ([`create_chrome_window`]).
+pub(super) fn is_chrome_window(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 32];
+    // SAFETY: the stack buffer is valid for its slice length, which the call is given.
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    let class = &buf[..usize::try_from(n).unwrap_or(0).min(buf.len())];
+    // SAFETY: a static, nul-terminated class name.
+    class == unsafe { CHROME_CLASS.as_wide() }
 }
 
 /// Owns `chrome` by `owner`, so it stays just above the pin (and goes with it).
@@ -946,7 +1039,7 @@ pub(super) fn click_through(hwnd: HWND, s: &PinState, on: bool) {
 pub(super) fn sync_badge(hwnd: HWND, s: &PinState) {
     let chrome = s.chrome.borrow();
     let Some(c) = chrome.as_ref() else { return };
-    let want = s.through.get() && !s.closing.get() && !s.hidden.get();
+    let want = s.through.get() && !s.closing.get() && !s.hidden.get() && !s.covered.get();
     let badge = match c.badge.get() {
         Some(b) => b,
         None if want => match create_badge_window(c.hwnd, hwnd) {

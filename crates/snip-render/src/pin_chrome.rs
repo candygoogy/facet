@@ -1232,6 +1232,8 @@ pub struct PinChrome {
     _target: IDCompositionTarget,
     /// Everything, kept with the chrome.
     _root: IDCompositionVisual,
+    /// The same root, which [`PinChrome::cover`] fades.
+    cover_root: IDCompositionVisual,
     /// The frame: a visual at the pin's top-left pixel, over the one the pin's layer fades,
     /// closes and grows ([`PinLayer::set_frame`]), over the shadows, then the glow, the
     /// ring, its lift and the badge.
@@ -1308,6 +1310,9 @@ pub struct PinChrome {
     /// The scale, look and button size the button was painted for.
     painted: Cell<Option<(u32, ChromeLook, bool)>>,
     look: Cell<ChromeLook>,
+    /// The whole chrome while a capture's overlay comes over the pin ([`PinChrome::cover`]):
+    /// made the first time, so a chrome never covered keeps no effect on its root.
+    cover: RefCell<Option<Fade>>,
 }
 
 impl Renderer {
@@ -1339,6 +1344,7 @@ impl Renderer {
             hint: Fade::new(&device, b.hint)?,
             device,
             _target: b.target,
+            cover_root: b.root.clone(),
             _root: b.root,
             frame_origin: b.frame_origin,
             rest: b.rest,
@@ -1374,6 +1380,7 @@ impl Renderer {
             small: Cell::new(false),
             painted: Cell::new(None),
             look: Cell::new(look),
+            cover: RefCell::new(None),
         };
         // SAFETY: an effect of this device into a live visual of it.
         unsafe { chrome.depth.SetEffect(&chrome.badge.effect) }
@@ -1726,6 +1733,39 @@ impl PinChrome {
         let animate = self.look.get().animate;
         for f in [&self.button, &self.label, &self.hint] {
             f.to(&self.device, 0.0, motion::FAST_MS, Ease::Out, animate)?;
+        }
+        Ok(())
+    }
+
+    /// A capture's overlay comes over the pin (`covered`): the whole chrome, which the
+    /// overlay's frozen picture leaves out, fades out over [`motion::FAST_MS`] on
+    /// accelerate, as when the pin closes; or the overlay goes: it fades back in over the
+    /// same on decelerate. From where it is, should it turn halfway; at once with
+    /// animations off. Shown from the next commit.
+    pub fn cover(&self, covered: bool) -> Result<(), WinError> {
+        let animate = self.look.get().animate;
+        if covered {
+            self.prepare_cover()?;
+        }
+        let cover = self.cover.borrow();
+        let Some(fade) = cover.as_ref() else {
+            return Ok(());
+        };
+        if covered {
+            fade.to(&self.device, 0.0, motion::FAST_MS, Ease::Out, animate)
+        } else {
+            fade.to(&self.device, 1.0, motion::FAST_MS, Ease::In, animate)
+        }
+    }
+
+    /// Makes what [`PinChrome::cover`] fades, at rest (fully shown), ahead of an overlay
+    /// that may come (at the capture key's prefix), so its fade-out only plays.
+    pub fn prepare_cover(&self) -> Result<(), WinError> {
+        let mut cover = self.cover.borrow_mut();
+        if cover.is_none() {
+            let f = Fade::new(&self.device, self.cover_root.clone())?;
+            f.set_now(1.0)?;
+            *cover = Some(f);
         }
         Ok(())
     }
