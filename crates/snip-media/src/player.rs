@@ -27,7 +27,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use snip_geometry::Size;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL, RECT, S_OK};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
     D3D11_RESOURCE_MISC_SHARED, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
@@ -42,9 +42,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MEDIA_ENGINE_EVENT_FRAMESTEPCOMPLETED, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
     MF_MEDIA_ENGINE_EVENT_SEEKED, MF_MEDIA_ENGINE_EVENT_SEEKING, MF_MEDIA_ENGINE_SEEK_MODE_NORMAL,
     MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_MT_FRAME_RATE, MF_PD_DURATION,
-    MFCreateMFByteStreamOnStream,
 };
-use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
@@ -112,7 +110,7 @@ impl Player {
     /// Opens the clip at `path` on `device` and waits until its size and length are known.
     /// The first frame follows shortly from [`Player::frame`]; the player starts paused.
     pub fn open(path: &Path, device: &GraphicsDevice) -> Result<Player, MediaError> {
-        Player::open_with(path, None, device, false)
+        Player::open_with(path, device, false)
     }
 
     /// Opens the clip at `path` on the isolated `media` device (the process's kept one,
@@ -127,19 +125,18 @@ impl Player {
         display_device: &ID3D11Device,
     ) -> Result<Player, MediaError> {
         if let Some(isolated) = media
-            && let Ok(mut player) = Player::open_with(path, None, isolated, true)
+            && let Ok(mut player) = Player::open_with(path, isolated, true)
             && let Some(opened) = open_ring_on(&player.textures, display_device)
         {
             player.textures = opened;
             return Ok(player);
         }
         let shared = GraphicsDevice::on(display_device)?;
-        Player::open_with(path, None, &shared, false)
+        Player::open_with(path, &shared, false)
     }
 
     fn open_with(
         path: &Path,
-        bytes: Option<&'static [u8]>,
         device: &GraphicsDevice,
         shared_textures: bool,
     ) -> Result<Player, MediaError> {
@@ -153,7 +150,6 @@ impl Player {
         let has_update = Arc::new(AtomicBool::new(false));
         let job = Job {
             path: path.to_path_buf(),
-            bytes,
             device: device.device().clone(),
             manager: Manager(device.manager().clone()),
             shared_textures,
@@ -508,8 +504,6 @@ unsafe impl Send for Manager {}
 
 struct Job {
     path: PathBuf,
-    /// The clip itself when it is in memory (`path` then only names it).
-    bytes: Option<&'static [u8]>,
     device: ID3D11Device,
     manager: Manager,
     shared_textures: bool,
@@ -540,32 +534,6 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
         });
         Ok(())
     }
-}
-
-/// A clip of two frames (160x96, with a silent sound track, as the recorder writes them),
-/// played by [`warm_player`].
-const WARM_CLIP: &[u8] = include_bytes!("../assets/warm-clip.mp4");
-
-/// How long [`warm_player`] waits for the warm clip's first frame.
-const WARM_WAIT: Duration = Duration::from_secs(2);
-
-/// Warms the clip player ahead of its first open: a small clip held in memory is opened on
-/// `device` as a clip is, up to its first frame, and closed, so the media source, the
-/// H.264 and AAC decoders and the video decoder on the graphics card are loaded and set up
-/// once. A process's first clip open then takes about a third of its time (provisionally,
-/// 110 ms down to 38 on this PC). Touches no file. Call on a worker thread, never on a
-/// single-threaded UI COM thread.
-pub fn warm_player(device: &GraphicsDevice) -> Result<(), MediaError> {
-    let mut player = Player::open_with(Path::new("warm-clip.mp4"), Some(WARM_CLIP), device, false)?;
-    player.set_muted(true);
-    let t0 = Instant::now();
-    while player.frame().is_none() {
-        if t0.elapsed() > WARM_WAIT {
-            return Err(MediaError::Unsupported("the warm clip showed no frame"));
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    Ok(())
 }
 
 /// Where a seek to `goal` is. Seeks run with the engine paused (it plays on after landing),
@@ -727,25 +695,9 @@ impl Worker {
             .map_err(|e| dev_err("IMFMediaEngineEx", &e))?;
         let engine_ms = ms_since(t0);
         let wide: Vec<u16> = job.path.as_os_str().encode_wide().collect();
-        let url = BSTR::from_wide(&wide);
-        match job.bytes {
-            // SAFETY: plain calls on a stream this function owns; the engine copies the
-            // string and keeps its own reference to the stream.
-            Some(bytes) => unsafe {
-                let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)
-                    .and_then(|s| MFCreateMFByteStreamOnStream(&s))
-                    .map_err(|e| dev_err("the clip's memory stream", &e))?;
-                stream
-                    .Write(bytes)
-                    .and_then(|_| stream.SetCurrentPosition(0))
-                    .map_err(|e| dev_err("IMFByteStream::Write", &e))?;
-                ex.SetSourceFromByteStream(&stream, &url)
-                    .map_err(|e| dev_err("IMFMediaEngineEx::SetSourceFromByteStream", &e))?;
-            },
-            // SAFETY: plain call; the engine copies the string.
-            None => unsafe { engine.0.SetSource(&url) }
-                .map_err(|e| dev_err("IMFMediaEngine::SetSource", &e))?,
-        }
+        // SAFETY: plain call; the engine copies the string.
+        unsafe { engine.0.SetSource(&BSTR::from_wide(&wide)) }
+            .map_err(|e| dev_err("IMFMediaEngine::SetSource", &e))?;
         wait_for_metadata(&job.rx)?;
         let metadata_ms = ms_since(t0) - engine_ms;
 

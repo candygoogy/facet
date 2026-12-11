@@ -20,7 +20,7 @@ use snip_ipc::{
 };
 use snip_media::{
     Armed, GraphicsDevice, MediaDevice, MediaError, Recorder, RecorderHooks, Summary,
-    TICKS_PER_SECOND, TOO_SHORT, Ticks, media_device, warm_encoder, warm_player,
+    TICKS_PER_SECOND, TOO_SHORT, Ticks, media_device, warm_encoder,
 };
 use snip_render::window::transient;
 use snip_render::{Backend, GameHudOutcome, RecordBarState, Renderer};
@@ -584,25 +584,8 @@ fn spawn_prewarm_thread(
                 error = warm.as_ref().err().map(ToString::to_string),
                 "recorder encoder warmed"
             );
-            if warm_player_wanted() {
-                let t = Instant::now();
-                let warm = warm_player(media.device());
-                info!(
-                    ms = t.elapsed().as_millis() as u64,
-                    error = warm.as_ref().err().map(ToString::to_string),
-                    "clip player warmed"
-                );
-            }
         });
     spawned.ok().map(|_| rx)
-}
-
-/// `SNIP_WARM_PLAYER=1`: the pre-warm also warms the clip player ([`warm_player`]) after the
-/// encoder, so the first review's player opens about 75 ms sooner; off until the screen
-/// session has checked that the extra work ahead of Start costs Core's overlay nothing.
-fn warm_player_wanted() -> bool {
-    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WANTED.get_or_init(|| std::env::var_os("SNIP_WARM_PLAYER").is_some_and(|v| v == "1"))
 }
 
 /// How long the pre-warm waits for the UI renderer before it warms the encoder anyway.
