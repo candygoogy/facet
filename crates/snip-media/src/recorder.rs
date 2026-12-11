@@ -1358,6 +1358,18 @@ fn remux_if_room(
     cancelled: &dyn Fn() -> bool,
 ) -> Remux {
     let folder = path.parent().unwrap_or(Path::new(""));
+    // One remux of the file at a time (a clip window may open it meanwhile).
+    let _lock = match crate::remux::RemuxLock::take(path, cancelled) {
+        Ok(l) => l,
+        Err(MediaError::Cancelled) => return Remux::Cancelled,
+        Err(e) => {
+            tracing::warn!("remux lock not taken, the fragmented clip is kept: {e}");
+            return Remux::Failed;
+        }
+    };
+    if crate::finish::already_plain(path) {
+        return Remux::Done;
+    }
     let room = |index: u64| free_bytes(folder) >= index.saturating_add(INDEX_MARGIN);
     match crate::remux::in_place(path, &room, cancelled) {
         InPlaceOutcome::Done(Ok(())) => return Remux::Done,

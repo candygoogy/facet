@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::Media::MediaFoundation::{
     IMFSample, MF_E_INVALIDSTREAMNUMBER, MF_MT_SUBTYPE, MF_SINK_WRITER_DISABLE_THROTTLING,
     MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
@@ -18,11 +21,12 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateSourceReaderFromURL, MFSampleExtension_CleanPoint, MFTranscodeContainerType_MPEG4,
     MFVideoFormat_H264,
 };
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::core::HSTRING;
 
 use crate::MediaError;
 use crate::encoder::{MfRuntime, attributes, mf};
-use crate::finish::{InPlace, finish_in_place};
+use crate::finish::{InPlace, already_plain, finish_in_place};
 
 /// A temporary beside `path`, named as `snip-output` names its temporaries:
 /// `~<name>.<pid>-<n>.facet-tmp`.
@@ -54,16 +58,82 @@ pub fn remux_unless(
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), MediaError> {
+    let _lock = RemuxLock::take(fragmented, cancelled)?;
+    if already_plain(fragmented) {
+        return Ok(());
+    }
     match in_place(fragmented, &|_| true, cancelled) {
         InPlaceOutcome::Copy => copy_unless(fragmented, timeout, cancelled),
         InPlaceOutcome::Done(r) => r,
     }
 }
 
+/// One remux of a file at a time, across threads and processes: two clip windows on one
+/// fragmented clip, or a clip window and Stop. A pass that read the file before another
+/// finished it would append at the old end and, on a write error, cut the other's `moov`
+/// off; a copy would rename a stale file over it. Each takes this named mutex (per path)
+/// around its whole remux, then checks the file again ([`already_plain`]). Held until
+/// dropped, on the thread that took it.
+pub(crate) struct RemuxLock(HANDLE);
+
+impl RemuxLock {
+    /// Waits for the lock of `path`; `Err(Cancelled)` once `cancelled` returns true (asked
+    /// every 20 ms). A holder that died frees it at once (an abandoned mutex).
+    pub(crate) fn take(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<RemuxLock, MediaError> {
+        let name = HSTRING::from(lock_name(path));
+        // SAFETY: plain call with a valid name; the handle is closed below or by `RemuxLock`.
+        let handle = unsafe { CreateMutexW(None, false, &name) }.map_err(mf("CreateMutexW"))?;
+        let step = u32::try_from(CANCEL_CHECK.as_millis()).unwrap_or(20);
+        loop {
+            // SAFETY: `handle` is a valid mutex handle.
+            let r = unsafe { WaitForSingleObject(handle, step) };
+            if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
+                return Ok(RemuxLock(handle));
+            }
+            if r != WAIT_TIMEOUT || cancelled() {
+                // SAFETY: not owned, so only closed.
+                let _ = unsafe { CloseHandle(handle) };
+                return Err(if r == WAIT_TIMEOUT {
+                    MediaError::Cancelled
+                } else {
+                    MediaError::Encoder(format!("remux lock: wait {:#x}", r.0))
+                });
+            }
+        }
+    }
+}
+
+impl Drop for RemuxLock {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a mutex this thread owns (the wait succeeded); released and
+        // closed once, here.
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// The lock's name for `path`: in the session's namespace, a hash of the full path in lower
+/// case (FNV-1a, the same in every build and process), since a name holds no `\`.
+fn lock_name(path: &Path) -> String {
+    let full = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for c in full.to_string_lossy().chars().flat_map(char::to_lowercase) {
+        let c = if c == '/' { '\\' } else { c };
+        let mut buf = [0u8; 4];
+        for &b in c.encode_utf8(&mut buf).as_bytes() {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("Local\\facet-remux-{hash:016x}")
+}
+
 /// The copy through Media Foundation alone, never in place: the reference the in-place pass is
 /// tested against.
 #[doc(hidden)]
 pub fn remux_by_copy(fragmented: &Path, timeout: Duration) -> Result<(), MediaError> {
+    let _lock = RemuxLock::take(fragmented, &|| false)?;
     copy_unless(fragmented, timeout, &|| false)
 }
 
@@ -318,6 +388,47 @@ pub(crate) fn first_slice_type(data: &[u8]) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::first_slice_type;
+
+    /// A second remux of a file waits for the first and then finds it plain: it writes
+    /// nothing, so it can neither append at the old end nor cut the first one's index off.
+    #[test]
+    #[ignore = "media: needs the GPU encoder; run with --ignored"]
+    fn a_second_remux_waits_and_leaves_the_finished_file_alone() {
+        use std::time::Duration;
+        let dir = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ));
+        std::fs::create_dir_all(dir).unwrap();
+        let clip = dir.join(format!("remux-lock-{}.mp4", std::process::id()));
+        struct Gone(std::path::PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _gone = Gone(clip.clone());
+        let device = crate::GraphicsDevice::new().unwrap();
+        let size = snip_geometry::Size { w: 640, h: 360 };
+        crate::write_pattern_clip(&clip, size, 30, 45, &device).unwrap();
+        let fragmented = std::fs::read(&clip).unwrap();
+
+        // The first remux holds the lock (as Stop's pass, or another clip window, would).
+        let first = super::RemuxLock::take(&clip, &|| false).unwrap();
+        let second = {
+            let clip = clip.clone();
+            std::thread::spawn(move || super::remux_to_plain(&clip, Duration::from_secs(30)))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!second.is_finished(), "the second remux did not wait");
+        assert_eq!(std::fs::read(&clip).unwrap(), fragmented);
+        crate::finish::finish_in_place(&clip, &|_| true, &|| false).unwrap();
+        let finished = std::fs::read(&clip).unwrap();
+        drop(first);
+        second.join().unwrap().unwrap();
+        assert_eq!(std::fs::read(&clip).unwrap(), finished);
+        assert!(!crate::clip_is_fragmented(&clip).unwrap());
+    }
 
     #[test]
     fn first_slice_type_skips_parameter_sets() {
