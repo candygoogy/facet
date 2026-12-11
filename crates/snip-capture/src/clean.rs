@@ -172,9 +172,11 @@ fn run(rx: Receiver<Work>) {
                 let Some(slot) = job.slot.upgrade() else {
                     continue;
                 };
+                // Not the context's own thread: only copies run on it here.
                 let gpu = Gpu {
                     device: &job.device,
                     context: &job.context,
+                    owns_context: false,
                 };
                 let screen = Screen {
                     handle: HMONITOR(job.monitor as *mut core::ffi::c_void),

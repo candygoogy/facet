@@ -201,7 +201,7 @@ impl FrozenMonitor {
 
     /// Takes the pointer-free picture if it is in, or with `until`, waits for it until then.
     /// True when this settled the matter, the picture replaced or given up.
-    fn resolve_clean(&mut self, until: Option<Instant>) -> bool {
+    fn resolve_clean(&mut self, gpu: &Gpu<'_>, until: Option<Instant>) -> bool {
         let Clean::Pending { slot, since } = &self.clean else {
             return false;
         };
@@ -213,6 +213,8 @@ impl FrozenMonitor {
             },
             Some(until) => slot.wait_take(until),
         };
+        let outcome =
+            outcome.map(|r| r.and_then(|(method, shot)| Ok((method, finish_shot(gpu, shot)?))));
         match outcome {
             Some(Ok((method, shot))) => {
                 self.texture = shot.texture;
@@ -288,9 +290,14 @@ impl Frozen {
     /// settled by this call; those whose [`FreezeNote::clean`] is [`CleanPicture::Replaced`]
     /// have a new texture, and everything made from the old one must be made again.
     pub fn take_clean(&mut self) -> Vec<MonitorId> {
+        let gpu = Gpu {
+            device: &self.device,
+            context: &self.context,
+            owns_context: true,
+        };
         self.monitors
             .iter_mut()
-            .filter_map(|m| m.resolve_clean(None).then_some(m.id))
+            .filter_map(|m| m.resolve_clean(&gpu, None).then_some(m.id))
             .collect()
     }
 
@@ -299,6 +306,11 @@ impl Frozen {
     /// first one (a capture with the pointer beats none). Returns the monitors settled, as
     /// [`Frozen::take_clean`] does. Call it before reading anything back.
     pub fn settle(&mut self) -> Vec<MonitorId> {
+        let gpu = Gpu {
+            device: &self.device,
+            context: &self.context,
+            owns_context: true,
+        };
         self.monitors
             .iter_mut()
             .filter_map(|m| {
@@ -306,7 +318,7 @@ impl Frozen {
                     Clean::Pending { since, .. } => *since + CLEAN_WAIT,
                     _ => return None,
                 };
-                m.resolve_clean(Some(until)).then_some(m.id)
+                m.resolve_clean(&gpu, Some(until)).then_some(m.id)
             })
             .collect()
     }
@@ -355,6 +367,7 @@ impl Frozen {
         Gpu {
             device: &self.device,
             context: &self.context,
+            owns_context: true,
         }
     }
 }
@@ -378,6 +391,7 @@ impl Frozen {
         let gpu = Gpu {
             device,
             context: &context,
+            owns_context: true,
         };
         let mut monitors = Vec::with_capacity(pictures.len());
         for (m, picture) in layout.monitors().iter().zip(pictures) {
@@ -440,6 +454,7 @@ impl Frozen {
                 let gpu = Gpu {
                     device: &device,
                     context: &context,
+                    owns_context: false,
                 };
                 let texture = gpu.texture(
                     size.w,
@@ -455,6 +470,7 @@ impl Frozen {
                         hdr: false,
                         pointer: None,
                         cursor_drawn: false,
+                        unconverted: None,
                     },
                 ))
             });
@@ -567,6 +583,13 @@ enum PointerAction {
     TryNextSync,
 }
 
+#[cfg(test)]
+impl Shot {
+    pub(crate) fn texture(&self) -> &ID3D11Texture2D {
+        &self.texture
+    }
+}
+
 /// Whether a picture from `method` that may hold the pointer is kept for now while the
 /// worker tries `rest`, the methods after it: only Desktop Duplication's, the fastest, and
 /// only when Graphics Capture, which leaves the pointer out, is among them.
@@ -600,6 +623,7 @@ fn freeze_methods(
     let gpu = Gpu {
         device,
         context: &context,
+        owns_context: true,
     };
     // Sessions made on another device (the renderer was made again since) are no use.
     let mut warm: WarmSet<IDXGIOutputDuplication> = warm
@@ -815,6 +839,10 @@ pub(crate) struct Shot {
     /// Graphics Capture drew the pointer in: Windows refused to leave it out
     /// (`IsCursorCaptureEnabled`, before Windows 10 2004).
     cursor_drawn: bool,
+    /// The texture still holds the half-float HDR frame, copied on a thread that does not own
+    /// the context ([`Gpu::owns_context`]); the owner converts it with this SDR white level
+    /// ([`finish_shot`]) before it is shown.
+    unconverted: Option<f32>,
 }
 
 /// Whether a monitor's picture may hold the pointer: Desktop Duplication's as its frames tell
@@ -1406,6 +1434,7 @@ fn blit(gpu: &Gpu<'_>, screen: HDC, bounds: Rect) -> Result<Shot, CaptureError> 
                         hdr: false,
                         pointer: None,
                         cursor_drawn: false,
+                        unconverted: None,
                     })
                 });
             // SAFETY: restores the original object, then frees the DIB, which is no longer
@@ -1470,62 +1499,121 @@ fn keep(
             hdr: false,
             pointer: None,
             cursor_drawn: false,
+            unconverted: None,
         })
     } else if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-        let nits = sdr_white_nits(screen);
-        if let Some(texture) = crate::hdr_gpu::convert_hdr_to_sdr(gpu, src, w, h, nits, wait) {
-            return Ok(Shot {
-                texture,
-                hdr: true,
-                pointer: None,
-                cursor_drawn: false,
-            });
-        }
-        let area = D3D11_BOX {
-            left: 0,
-            top: 0,
-            front: 0,
-            right: w,
-            bottom: h,
-            back: 1,
-        };
-        let Some(staged) = gpu.stage(src, &area, DXGI_FORMAT_R16G16B16A16_FLOAT)? else {
-            return Err(CaptureError::Unsupported);
-        };
-        // Waited for here, not in Map: on the worker, a Map that waits would hold the
-        // protected context's lock, and the UI thread's drawing with it, until the copy is done.
-        gpu.wait()?;
-        let table = HalfToSrgb8::for_white_level(nits);
-        let dst_row = (w as usize)
-            .checked_mul(4)
-            .ok_or(CaptureError::Unsupported)?;
-        let total_bytes = dst_row
-            .checked_mul(h as usize)
-            .ok_or(CaptureError::Unsupported)?;
-        let src_row = (w as usize)
-            .checked_mul(8)
-            .ok_or(CaptureError::Unsupported)?;
-        let bgra = staged
-            .map_rows(true, |data, pitch| {
-                let mut bgra = vec![0u8; total_bytes];
-                for (y, d) in bgra.chunks_exact_mut(dst_row).enumerate() {
-                    if let Some(s) = data.get(y * pitch..y * pitch + src_row) {
-                        table.convert_row(s, d);
-                    }
-                }
-                bgra
-            })?
-            .ok_or(CaptureError::Unsupported)?;
-        let texture = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Shown, Some(&bgra))?;
-        Ok(Shot {
-            texture,
-            hdr: true,
-            pointer: None,
-            cursor_drawn: false,
-        })
+        keep_half_float(gpu, src, w, h, sdr_white_nits(screen), wait)
     } else {
         Err(CaptureError::Unsupported)
     }
+}
+
+/// Keeps a half-float HDR frame (`w` x `h`) in normal colours with `nits` as SDR white. On
+/// the context's own thread it is converted at once; elsewhere (the clean worker) it is only
+/// copied, as shader work there could interleave with the owner's Direct2D drawing, and the
+/// owner converts the copy when it takes the picture ([`finish_shot`]). `wait` as in [`keep`].
+pub(crate) fn keep_half_float(
+    gpu: &Gpu<'_>,
+    src: &ID3D11Texture2D,
+    w: u32,
+    h: u32,
+    nits: f32,
+    wait: bool,
+) -> Result<Shot, CaptureError> {
+    let (texture, unconverted) = if gpu.owns_context {
+        (hdr_to_sdr(gpu, src, w, h, nits, wait)?, None)
+    } else {
+        let copy = gpu.texture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, Use::Shown, None)?;
+        // SAFETY: both textures are on our device, of the same size and format.
+        unsafe {
+            gpu.context
+                .CopySubresourceRegion(&copy, 0, 0, 0, 0, src, 0, None)
+        };
+        if wait {
+            gpu.wait()?;
+        } else {
+            // SAFETY: a plain call on the protected immediate context.
+            unsafe { gpu.context.Flush() };
+        }
+        (copy, Some(nits))
+    };
+    Ok(Shot {
+        texture,
+        hdr: true,
+        pointer: None,
+        cursor_drawn: false,
+        unconverted,
+    })
+}
+
+/// Converts a shot kept on a thread that does not own the context ([`keep_half_float`]); any
+/// other shot is given back as it is. Call it on the context's own thread.
+pub(crate) fn finish_shot(gpu: &Gpu<'_>, shot: Shot) -> Result<Shot, CaptureError> {
+    let Some(nits) = shot.unconverted else {
+        return Ok(shot);
+    };
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `desc` is a valid out pointer.
+    unsafe { shot.texture.GetDesc(&mut desc) };
+    let texture = hdr_to_sdr(gpu, &shot.texture, desc.Width, desc.Height, nits, false)?;
+    Ok(Shot {
+        texture,
+        unconverted: None,
+        ..shot
+    })
+}
+
+/// A normal-colour copy of the half-float picture `src` (`w` x `h`), `nits` being SDR white:
+/// drawn on the graphics card ([`crate::hdr_gpu`]), or converted on the CPU when that is not
+/// available. Shader work: call it on the context's own thread. With `wait`, the card has
+/// finished when this returns.
+fn hdr_to_sdr(
+    gpu: &Gpu<'_>,
+    src: &ID3D11Texture2D,
+    w: u32,
+    h: u32,
+    nits: f32,
+    wait: bool,
+) -> Result<ID3D11Texture2D, CaptureError> {
+    if let Some(texture) = crate::hdr_gpu::convert_hdr_to_sdr(gpu, src, w, h, nits, wait) {
+        return Ok(texture);
+    }
+    let area = D3D11_BOX {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: w,
+        bottom: h,
+        back: 1,
+    };
+    let Some(staged) = gpu.stage(src, &area, DXGI_FORMAT_R16G16B16A16_FLOAT)? else {
+        return Err(CaptureError::Unsupported);
+    };
+    // Waited for here, not in Map: on the worker, a Map that waits would hold the
+    // protected context's lock, and the UI thread's drawing with it, until the copy is done.
+    gpu.wait()?;
+    let table = HalfToSrgb8::for_white_level(nits);
+    let dst_row = (w as usize)
+        .checked_mul(4)
+        .ok_or(CaptureError::Unsupported)?;
+    let total_bytes = dst_row
+        .checked_mul(h as usize)
+        .ok_or(CaptureError::Unsupported)?;
+    let src_row = (w as usize)
+        .checked_mul(8)
+        .ok_or(CaptureError::Unsupported)?;
+    let bgra = staged
+        .map_rows(true, |data, pitch| {
+            let mut bgra = vec![0u8; total_bytes];
+            for (y, d) in bgra.chunks_exact_mut(dst_row).enumerate() {
+                if let Some(s) = data.get(y * pitch..y * pitch + src_row) {
+                    table.convert_row(s, d);
+                }
+            }
+            bgra
+        })?
+        .ok_or(CaptureError::Unsupported)?;
+    gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Shown, Some(&bgra))
 }
 
 /// The SDR white level in nits of the monitor with handle `monitor` (an `HMONITOR` as a
@@ -1700,6 +1788,11 @@ pub(crate) enum Use {
 pub(crate) struct Gpu<'a> {
     pub(crate) device: &'a ID3D11Device,
     pub(crate) context: &'a ID3D11DeviceContext,
+    /// This is the thread the context's owner draws on (Direct2D, through the renderer), so
+    /// shader work may run on the context here. False on the clean worker: there only copies
+    /// run on the shared context, as the Direct3D multithread lock serialises single calls
+    /// but does not protect Direct2D's own sequences.
+    pub(crate) owns_context: bool,
 }
 
 impl Gpu<'_> {
