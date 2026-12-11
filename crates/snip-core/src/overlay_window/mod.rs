@@ -567,6 +567,16 @@ type HintWidth = (String, Option<(u16, u16)>, u32, f32);
 const TEXT_COPIED: &str = QR_TEXT_COPIED;
 /// How far from a selection edge a handle can be grabbed, in DIPs.
 const HANDLE_REACH_DIP: f32 = 8.0;
+/// What the overlay raises while it is open: the process's and the UI thread's priorities
+/// (with the thread's MMCSS task), and the device's GPU priority.
+struct Boost {
+    priority: PriorityBoost,
+    /// The device's GPU priority before, put back on close.
+    gpu_priority_before: Option<i32>,
+    /// The GPU priority granted, for the log.
+    gpu_priority: Option<i32>,
+}
+
 /// The GPU priority the overlay's device asks for while it is open: the top of
 /// `IDXGIDevice::SetGPUThreadPriority`'s relative range (-7 to 7), which needs no
 /// administrator rights (2026-11-22). Lower ones are tried if Windows refuses it.
@@ -2061,6 +2071,9 @@ struct State {
     /// The hidden windows raised at the capture key's prefix, each with the window that was
     /// above it, to put back if no capture follows ([`Overlay::raise_ahead`]).
     raised_ahead: Vec<(HWND, Option<HWND>)>,
+    /// The priorities taken at the capture key's prefix for the show that follows
+    /// ([`Overlay::boost_ahead`]), given back if no capture follows.
+    boost_ahead: Option<Boost>,
     /// How many layers have been painted: for tests, which count the frames a fade costs.
     paints: u64,
     /// Tests: the windows are never shown.
@@ -2318,6 +2331,7 @@ impl Overlay {
             cursor_fresh: Cell::new(false),
             fade_end: None,
             raised_ahead: Vec::new(),
+            boost_ahead: None,
             paints: 0,
             test_mode: false,
             animations_override: None,
@@ -3890,13 +3904,16 @@ impl State {
             .unwrap_or(0);
         // The overlay's frames should not wait behind a busy game: the UI thread, the
         // process and the device's GPU work go up while it is open.
-        let priority = snip_win::raise_priority();
-        let gpu_priority_before = self.renderer.gpu_priority();
-        let gpu_priority = gpu_priority_before.and_then(|_| {
-            (1..=GPU_PRIORITY)
-                .rev()
-                .find(|p| self.renderer.set_gpu_priority(*p))
-        });
+        // Taken at the prefix when one led here, else now.
+        let boosted_ahead = self.boost_ahead.is_some();
+        let Boost {
+            priority,
+            gpu_priority_before,
+            gpu_priority,
+        } = match self.boost_ahead.take() {
+            Some(boost) => boost,
+            None => self.boost(),
+        };
         let (process_raised, thread_raised) = priority.raised();
         // MMCSS: `true` with the thread's priority within the task raised, `false` without;
         // the error when the thread could not join the task.
@@ -3920,6 +3937,7 @@ impl State {
             info!(
                 ?activation,
                 gpu_priority,
+                boosted_ahead,
                 process_raised,
                 thread_raised,
                 mmcss_task = snip_win::MMCSS_TASK,
@@ -4315,6 +4333,7 @@ impl State {
             // stays, which may be none. Set ours now in case it already has.
             let shape = self.set_cursor();
             self.log_pointer(shape, "shown");
+            let pointer_ms = snip_capture::ms(bars_at.elapsed());
             // Now the windows show: made ahead, the menu's first frame and the toolbar's do
             // not wait for their backdrops. In live sessions defer this via a posted message
             // so Frame 1 and any immediate pointer input are never held up by bar warm-up.
@@ -4337,7 +4356,8 @@ impl State {
                 foreground_on_helper: fg_on_helper,
             };
             // Where the key-to-overlay time goes once the freeze is in (review C): the
-            // windows shown, the foreground taken, then the first visible frame.
+            // windows shown, the foreground taken, then the first visible frame; after it,
+            // `pointer_ms` of `bars_ms` the pointer's shape and its log line.
             info!(
                 setup_ms = steps.setup_ms,
                 show_windows_ms = steps.show_windows_ms,
@@ -4347,6 +4367,7 @@ impl State {
                 unveil_wait_ms = steps.unveil_wait_ms,
                 unveil_pending = steps.unveil_pending,
                 bars_ms = steps.bars_ms,
+                pointer_ms,
                 total_ms = steps.total_ms,
                 first_frame_ms = steps.first_frame_ms,
                 first_frame_early = steps.first_frame_early,

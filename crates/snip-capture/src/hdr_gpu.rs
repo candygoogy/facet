@@ -383,14 +383,7 @@ pub(crate) fn convert_hdr_to_sdr(
         return None;
     }
     let mut guard = CONVERTER.lock().unwrap_or_else(PoisonError::into_inner);
-    if !guard
-        .as_ref()
-        .is_some_and(|c| c.device.as_raw() == gpu.device.as_raw())
-    {
-        *guard = None;
-        *guard = HdrConverter::create_for(gpu);
-    }
-    let conv = guard.as_mut()?;
+    let conv = converter_for(&mut guard, gpu)?;
     let out = gpu
         .texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Target, None)
         .ok()?;
@@ -440,6 +433,61 @@ pub(crate) fn convert_hdr_to_sdr(
         unsafe { gpu.context.Flush() };
     }
     Some(out)
+}
+
+/// The converter on `gpu.device`, made now if there is none on it yet (one on an older
+/// device is dropped first).
+fn converter_for<'a>(
+    slot: &'a mut Option<HdrConverter>,
+    gpu: &Gpu<'_>,
+) -> Option<&'a mut HdrConverter> {
+    if !slot
+        .as_ref()
+        .is_some_and(|c| c.device.as_raw() == gpu.device.as_raw())
+    {
+        *slot = None;
+        *slot = HdrConverter::create_for(gpu);
+    }
+    slot.as_mut()
+}
+
+/// Side of the picture [`warm`] converts once.
+const WARM_SIDE: u32 = 8;
+
+/// Makes the converter on `device` ahead of the first HDR capture, so that capture does not
+/// make its shaders, buffer and context state on the key's path, then converts one tiny
+/// picture (sent, not waited for): drivers finish a shader at its first draw. Measured on
+/// 2026-12-11 (4K, provisional): the first capture's conversion 3.7 ms on the CPU and 3.1 ms
+/// on the graphics card without this, 0.3 ms and 1.7 ms with it; this costs 5 ms and about
+/// 0.6 MB that the first HDR capture would take anyway. Call it on the thread that draws on
+/// the device's immediate context (the pipeline is bound there, inside the converter's own
+/// context state). True when the converter is ready.
+pub(crate) fn warm(device: &ID3D11Device) -> bool {
+    // SAFETY: a plain getter on a live device.
+    let Ok(context) = (unsafe { device.GetImmediateContext() }) else {
+        return false;
+    };
+    let gpu = Gpu {
+        device,
+        context: &context,
+        owns_context: true,
+    };
+    let made = {
+        let mut guard = CONVERTER.lock().unwrap_or_else(PoisonError::into_inner);
+        converter_for(&mut guard, &gpu).is_some()
+    };
+    let black = [0u8; (WARM_SIDE * WARM_SIDE * 8) as usize];
+    made && gpu
+        .texture(
+            WARM_SIDE,
+            WARM_SIDE,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            Use::Shown,
+            Some(&black),
+        )
+        .ok()
+        .and_then(|src| convert_hdr_to_sdr(&gpu, &src, WARM_SIDE, WARM_SIDE, 80.0, false))
+        .is_some()
 }
 
 /// Drops the converter when its device was removed, so a lost device is not kept alive until
@@ -817,5 +865,25 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(read(finished.texture()), read(direct.texture()));
+    }
+
+    /// The warm-up makes the converter on the device it is given (replacing one on another
+    /// device), so the first HDR capture on it finds it made.
+    #[test]
+    fn warm_makes_the_converter_on_the_device() {
+        let (Some((first, _)), Some((second, _))) = (hardware_device(), hardware_device()) else {
+            return;
+        };
+        let on = |dev: &ID3D11Device| {
+            CONVERTER
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|c| c.device.as_raw() == dev.as_raw())
+        };
+        assert!(warm(&first));
+        assert!(on(&first));
+        assert!(warm(&second));
+        assert!(on(&second) && !on(&first));
     }
 }

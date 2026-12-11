@@ -2232,13 +2232,14 @@ impl App {
             if self.pins.lent_ahead() {
                 self.pins.uncover();
             }
-            // And the overlay's hidden windows go back where they were.
+            // And the overlay's hidden windows go back where they were, with its priorities.
             if let Some(o) = self
                 .overlay
                 .as_mut()
                 .filter(|o| !o.is_open() && !o.is_fading())
             {
                 o.undo_raise_ahead();
+                o.drop_boost_ahead();
             }
             return;
         }
@@ -2266,9 +2267,13 @@ impl App {
         let made = self.warm.on_held(allowed, Instant::now(), || {
             let layout = snip_win::monitors().ok()?;
             let device = overlay.as_mut()?.device().ok()?;
-            let warm = WarmDuplication::make(&device, &layout);
+            let mut warm = WarmDuplication::make(&device, &layout);
+            // The textures their frames go into, too: the first frame need not wait for a new
+            // texture's first use on the graphics card.
+            let pictures = warm.make_pictures(&layout);
             info!(
                 sessions = warm.len(),
+                pictures,
                 monitors = layout.monitors().len(),
                 made_ms = snip_capture::ms(warm.took()),
                 "warm-up: duplication sessions made ahead"
@@ -2296,9 +2301,11 @@ impl App {
                 .filter(|o| !o.is_open() && !o.is_fading())
         {
             let raised = o.raise_ahead();
+            // And the priorities its show would take on the way to the first frame.
+            let boosted = Overlay::boost_ahead_enabled() && o.boost_ahead();
             debug!(
                 raised,
-                "warm-up: the overlay's hidden windows raised at the prefix"
+                boosted, "warm-up: the overlay's hidden windows raised at the prefix"
             );
         }
         // The pins' chromes lent to the overlay's hidden windows now, off the open's path.
@@ -2355,17 +2362,30 @@ impl App {
         let _ = snip_win::full_screen_game_monitor();
         let check_ms = ms_since(started);
         let duplication = Instant::now();
-        let sessions = match (warm::enabled(), snip_win::monitors(), overlay.device()) {
-            (true, Ok(layout), Ok(device)) => WarmDuplication::make(&device, &layout).len(),
+        let (layout, device) = (snip_win::monitors(), overlay.device());
+        let sessions = match (warm::enabled(), &layout, &device) {
+            (true, Ok(layout), Ok(device)) => WarmDuplication::make(device, layout).len(),
             _ => 0,
         };
         let duplication_ms = ms_since(duplication);
+        // With an HDR monitor, the first HDR capture's converter (shaders, a context state),
+        // made here rather than on that capture's key path; kept as that capture would.
+        let hdr = Instant::now();
+        let hdr_converter = match (&layout, &device) {
+            (Ok(layout), Ok(device)) if layout.monitors().iter().any(|m| m.hdr) => {
+                Some(snip_capture::warm_hdr(device))
+            }
+            _ => None,
+        };
+        let hdr_ms = ms_since(hdr);
         let done = overlay.warm_up(WarmShow::from_env());
         info!(
             why,
             queries_ms = check_ms + done.queries_ms,
             duplication_ms,
             sessions,
+            hdr_converter,
+            hdr_ms,
             windows_ms = done.windows_ms,
             windows_shown = done.shown,
             how = ?done.how,
@@ -7167,6 +7187,7 @@ fn log_freeze_timing(monitor: usize, t: FreezeTiming) {
         session_ms = ms(t.session),
         first_frame_ms = ms(t.first_frame),
         copy_ms = ms(t.copy),
+        picture_ahead = t.picture_ahead,
         hdr = t.hdr,
         graphics_capture_ms = ms(t.graphics_capture),
         screen_copy_ms = ms(t.screen_copy),
