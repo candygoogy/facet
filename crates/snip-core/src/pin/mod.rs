@@ -1207,7 +1207,7 @@ impl PinManager {
             return;
         };
         cover.ahead = true;
-        self.each_covered(|s| {
+        self.each_covered(|_, s| {
             if let Some(Err(e)) = s.chrome.borrow().as_ref().map(|c| c.layer.prepare_cover()) {
                 s.failed("its frame's fade", &e);
             }
@@ -1225,7 +1225,7 @@ impl PinManager {
         if let Some(c) = self.cover.as_mut() {
             c.back = false;
         }
-        self.each_covered(|s| window::fade_cover(s, true));
+        self.each_covered(|hwnd, s| window::fade_cover(hwnd, s, true));
     }
 
     /// The overlay closed and fades out: the chromes it holds fade back in over it. Once.
@@ -1233,7 +1233,7 @@ impl PinManager {
         if self.cover.as_ref().is_none_or(|c| c.back) {
             return;
         }
-        self.each_covered(|s| window::fade_cover(s, false));
+        self.each_covered(|hwnd, s| window::fade_cover(hwnd, s, false));
         if let Some(c) = self.cover.as_mut() {
             c.back = true;
         }
@@ -1265,7 +1265,7 @@ impl PinManager {
     }
 
     /// Calls `f` on each pin window whose chrome the overlay holds, the spare's included.
-    fn each_covered(&self, f: impl Fn(&window::PinState)) {
+    fn each_covered(&self, f: impl Fn(HWND, &window::PinState)) {
         let Some(cover) = &self.cover else { return };
         for w in self
             .pins
@@ -1274,7 +1274,7 @@ impl PinManager {
             .chain(self.spare.as_ref())
         {
             if cover.pins.contains(&w.hwnd) && w.state.covered.get() {
-                f(&w.state);
+                f(w.hwnd, &w.state);
             }
         }
     }

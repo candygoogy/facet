@@ -26,6 +26,7 @@ use snip_win::WinError;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::time::Duration;
 use tracing::warn;
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
@@ -71,8 +72,17 @@ const TIMER_HINT: usize = 2;
 const TIMER_TIP: usize = 4;
 /// Timer id: a hidden pin's fade has played; its windows can go out of sight.
 const TIMER_HIDDEN: usize = 5;
+/// Timer id: the chrome's fade back in after a capture's overlay has played; the chrome can
+/// let go of it ([`PinChrome::settle_cover`]).
+const TIMER_COVER: usize = 6;
 /// Every timer a pin window sets.
-const TIMERS: [usize; 4] = [TIMER_CLOSED, TIMER_HINT, TIMER_TIP, TIMER_HIDDEN];
+const TIMERS: [usize; 5] = [
+    TIMER_CLOSED,
+    TIMER_HINT,
+    TIMER_TIP,
+    TIMER_HIDDEN,
+    TIMER_COVER,
+];
 /// The window class of a click-through pin's badge ([`sync_badge`]).
 const BADGE_CLASS: PCWSTR = w!("snip.pinbadge");
 /// The badge's window hands its mouse message (`wParam`, with its `lParam`) to the pin's.
@@ -508,12 +518,28 @@ pub(super) fn cover(s: &PinState, owner: HWND) {
     }
 }
 
-/// The chrome fades out (`covered`) or back in ([`PinChrome::cover`]), from the next commit,
-/// committed here.
-pub(super) fn fade_cover(s: &PinState, covered: bool) {
+/// The chrome of the pin `hwnd` fades out (`covered`) or back in ([`PinChrome::cover`]),
+/// from the next commit, committed here; back in, it lets go of the fade once that has
+/// played ([`PinChrome::settle_cover`], at [`TIMER_COVER`]).
+pub(super) fn fade_cover(hwnd: HWND, s: &PinState, covered: bool) {
     let faded = s.chrome.borrow().as_ref().map(|c| c.layer.cover(covered));
-    match faded {
-        Some(Ok(())) => s.commit("its frame under the overlay"),
+    commit_cover(hwnd, s, faded);
+}
+
+/// Commits what [`fade_cover`] or [`PinChrome::settle_cover`] did; a fade back in still
+/// playing is settled at [`TIMER_COVER`], a frame after its end.
+fn commit_cover(hwnd: HWND, s: &PinState, done: Option<Result<Option<Duration>, WinError>>) {
+    match done {
+        Some(Ok(left)) => {
+            if let Some(left) = left {
+                let ms =
+                    u32::try_from(left.as_millis()).map_or(u32::MAX, |ms| ms.saturating_add(17));
+                // SAFETY: our window, on this thread; no callback, so WM_TIMER is posted to
+                // it. Set again, it is replaced.
+                unsafe { SetTimer(Some(hwnd), TIMER_COVER, ms, None) };
+            }
+            s.commit("its frame under the overlay");
+        }
         Some(Err(e)) => s.failed("its frame under the overlay", &e),
         None => {}
     }
@@ -1577,6 +1603,13 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             if s.hidden.get() && !s.closing.get() {
                 hide_windows(hwnd, s);
             }
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == TIMER_COVER => {
+            // SAFETY: our window's timer, on this thread.
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_COVER) };
+            let settled = s.chrome.borrow().as_ref().map(|c| c.layer.settle_cover());
+            commit_cover(hwnd, s, settled);
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == TIMER_CLOSED => {

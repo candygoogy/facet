@@ -30,7 +30,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use snip_geometry::design::motion;
 use snip_geometry::{Point, PointF, Rect, RectF, Size, dip_to_px};
@@ -40,9 +40,9 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::D2D1_BRUSH_PROPERTIES;
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, IDCompositionAnimation,
-    IDCompositionDevice, IDCompositionEffectGroup, IDCompositionMatrixTransform,
-    IDCompositionScaleTransform, IDCompositionSurface, IDCompositionTarget, IDCompositionTransform,
-    IDCompositionVisual,
+    IDCompositionDevice, IDCompositionEffect, IDCompositionEffectGroup,
+    IDCompositionMatrixTransform, IDCompositionScaleTransform, IDCompositionSurface,
+    IDCompositionTarget, IDCompositionTransform, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -862,6 +862,13 @@ impl Fade {
             Some(c) => c.at(self.start.get().elapsed().as_secs_f64()),
             None => self.target.get(),
         }
+    }
+
+    /// How long its curve has left to play, while it plays.
+    fn left(&self) -> Option<Duration> {
+        let curve = self.curve.borrow();
+        let left = curve.as_ref()?.duration - self.start.get().elapsed().as_secs_f64();
+        (left > 0.0).then(|| Duration::from_secs_f64(left))
     }
 
     /// At `value` from the next commit, without a fade.
@@ -1737,21 +1744,42 @@ impl PinChrome {
     /// overlay's frozen picture leaves out, fades out over [`motion::FAST_MS`] evenly,
     /// as when the pin closes; or the overlay goes: it fades back in over the
     /// same on decelerate. From where it is, should it turn halfway; at once with
-    /// animations off. Shown from the next commit.
-    pub fn cover(&self, covered: bool) -> Result<(), WinError> {
+    /// animations off. Shown from the next commit. Back in whole, the chrome lets go of the
+    /// fade ([`PinChrome::settle_cover`]): how long the fade back in has left before then.
+    pub fn cover(&self, covered: bool) -> Result<Option<Duration>, WinError> {
         let animate = self.look.get().animate;
         if covered {
             self.prepare_cover()?;
         }
-        let cover = self.cover.borrow();
-        let Some(fade) = cover.as_ref() else {
-            return Ok(());
-        };
-        if covered {
-            fade.to(&self.device, 0.0, motion::FAST_MS, Ease::Linear, animate)
-        } else {
-            fade.to(&self.device, 1.0, motion::FAST_MS, Ease::In, animate)
+        if let Some(fade) = self.cover.borrow().as_ref() {
+            if covered {
+                return fade
+                    .to(&self.device, 0.0, motion::FAST_MS, Ease::Linear, animate)
+                    .map(|()| None);
+            }
+            fade.to(&self.device, 1.0, motion::FAST_MS, Ease::In, animate)?;
         }
+        self.settle_cover()
+    }
+
+    /// The chrome's fade back in ([`PinChrome::cover`]) has played: its root lets go of the
+    /// fade, so the chrome is composed exactly as before the overlay came, its parts straight
+    /// to the window again rather than through an off-screen picture of the whole chrome at
+    /// each change. From the next commit. How long the fade has left, while it plays;
+    /// nothing while the chrome is covered.
+    pub fn settle_cover(&self) -> Result<Option<Duration>, WinError> {
+        let mut cover = self.cover.borrow_mut();
+        let Some(fade) = cover.as_ref().filter(|f| f.target.get() == 1.0) else {
+            return Ok(None);
+        };
+        if let Some(left) = fade.left() {
+            return Ok(Some(left));
+        }
+        // SAFETY: a live visual of this device; no effect takes its own away.
+        unsafe { self.cover_root.SetEffect(None::<&IDCompositionEffect>) }
+            .map_err(win("render: pin chrome cover"))?;
+        *cover = None;
+        Ok(None)
     }
 
     /// Makes what [`PinChrome::cover`] fades, at rest (fully shown), ahead of an overlay
@@ -2277,6 +2305,50 @@ mod tests {
         chrome.show(true, false).unwrap();
         chrome.show(true, true).unwrap();
         assert_eq!(chrome.hot.target.get(), 0.0, "back from nothing, dark");
+    }
+
+    /// After a capture's overlay, the chrome fades back in whole and then lets go of the
+    /// fade: composed as before the overlay came, not through an off-screen picture of the
+    /// whole chrome kept at full opacity.
+    #[test]
+    fn the_chrome_lets_go_of_the_covers_fade_once_back_in() {
+        let renderer = Renderer::new(crate::Backend::Software).unwrap();
+        let layer = renderer.for_pin_window(hidden_window()).unwrap();
+        let look = ChromeLook {
+            dark: false,
+            accent: [255, 0, 0, 255],
+            on_accent: [255, 255, 255, 255],
+            high_contrast: false,
+            animate: true,
+        };
+        let chrome = renderer
+            .pin_chrome(&layer, hidden_window(), 100, look)
+            .unwrap();
+        let played = |chrome: &PinChrome| {
+            let fade = chrome.cover.borrow();
+            let fade = fade.as_ref().unwrap();
+            let ago = Duration::from_millis(motion::FAST_MS + 1);
+            fade.start.set(fade.start.get().checked_sub(ago).unwrap());
+        };
+        assert_eq!(chrome.cover(true).unwrap(), None);
+        played(&chrome);
+        let left = chrome.cover(false).unwrap();
+        assert!(
+            left.is_some_and(|l| l <= Duration::from_millis(motion::FAST_MS)),
+            "{left:?}"
+        );
+        assert!(chrome.cover.borrow().is_some(), "held while it fades in");
+        played(&chrome);
+        assert_eq!(chrome.settle_cover().unwrap(), None);
+        assert!(chrome.cover.borrow().is_none(), "let go once in whole");
+        // With animations off, at once.
+        chrome.look.set(ChromeLook {
+            animate: false,
+            ..look
+        });
+        chrome.cover(true).unwrap();
+        assert_eq!(chrome.cover(false).unwrap(), None);
+        assert!(chrome.cover.borrow().is_none());
     }
 
     /// The close button of a pin of `pin` at `scale_percent`, small as it would be from the
