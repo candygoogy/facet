@@ -36,7 +36,7 @@ pub use gif_export::{
     GifOptions, GifSizes, estimate_gif_bytes, estimate_gif_sizes, export_gif, release_gif_device,
     strip_thumbnails,
 };
-pub use player::{Player, PlayerSnapshot, warm_player};
+pub use player::{Player, PlayerSnapshot};
 pub use recorder::{Armed, MIN_FREE_BYTES, Recorder, RecorderHooks, Summary, THUMBNAIL_MAX};
 pub use remux::{remux_by_copy, remux_to_plain, remux_unless};
 pub use source::{Source, SourceEvent};
