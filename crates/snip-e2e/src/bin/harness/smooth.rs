@@ -126,10 +126,6 @@ const CARD: &str = "snip.preview";
 const TOAST: &str = "snip.toast";
 const PART: &str = "snip-e2e-pattern-part";
 const PIN: &str = "snip.pin";
-/// The editor scenario's pen strokes, and the pause between two of them (ms): shorter than
-/// the editor's hold of its automatic copy, as a hand writing.
-const EDITOR_STROKES: i32 = 6;
-const EDITOR_PAUSE_MS: f64 = 120.0;
 const ESC: u16 = 0x1B;
 
 // ---------- Scenarios ----------
@@ -170,7 +166,8 @@ enum Kind {
     PinDrag,
     /// A pin zoomed with Ctrl+wheel, in and out.
     PinZoom,
-    /// Pen strokes in an editor opened from the corner card, "Edits copy themselves" on.
+    /// A pen stroke across the picture of an editor opened from the corner card, its ink's
+    /// tip followed as the overlay's pen stroke's is.
     EditorPen,
 }
 
@@ -912,6 +909,17 @@ fn inside_spec(geo: &Geo) -> EdgeSpec {
     }
 }
 
+/// The default pen's ink, by its colour ([`Mark::Ink`]).
+fn ink_spec(geo: &Geo) -> EdgeSpec {
+    let red = snip_draw::default_style().pen.0;
+    EdgeSpec {
+        mark: Mark::Ink([red.b, red.g, red.r]),
+        channel: 1,
+        merge_gap: geo.px(3.0).max(3) as usize,
+        min_len: geo.px(6.0).max(4) as usize,
+    }
+}
+
 fn line_spec(geo: &Geo) -> EdgeSpec {
     EdgeSpec {
         mark: Mark::Line,
@@ -1194,8 +1202,9 @@ impl Run<'_> {
     }
 
     /// Confirms a large selection, opens the corner card's Mark up, brings the editor in
-    /// reach and chooses its Pen; the editor's window.
-    fn open_editor(&self) -> Result<isize, String> {
+    /// reach and chooses its Pen; the editor's window, and where it shows the picture
+    /// (screen pixels).
+    fn open_editor(&self) -> Result<(isize, Rect), String> {
         let (ctx, pid, geo) = (self.ctx, self.pid, self.geo);
         open_overlay(ctx, pid, geo)?;
         let (a, b, _) = geo.boxed(geo.margin(), 2400, 1400, 0);
@@ -1206,50 +1215,62 @@ impl Run<'_> {
         let clicked = super::click_card(ctx, card, true, cards)?;
         let (h, _) = super::wait_for_editor(pid, "Untitled - Facet", clicked)?;
         let chosen = super::reach_editor(ctx, h).and_then(|()| {
-            let (_, _, row) = super::editor_row(ctx, h)?;
+            let (client, scale, row) = super::editor_row(ctx, h)?;
             let (x, y) = super::centre_of(super::row_button(&row, ControlId::Pen)?);
-            super::click(x, y)
+            super::click(x, y)?;
+            // The selection's corners are both inside it.
+            let size = (b.0 - a.0 + 1, b.1 - a.1 + 1);
+            Ok(super::editor_picture(client, scale, size))
         });
-        if let Err(e) = chosen {
-            let _ = super::close_editor(pid, h);
-            return Err(e);
+        match chosen {
+            Ok(picture) => {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok((h, picture))
+            }
+            Err(e) => {
+                let _ = super::close_editor(pid, h);
+                Err(e)
+            }
         }
-        std::thread::sleep(Duration::from_millis(300));
-        Ok(h)
     }
 
-    /// [`EDITOR_STROKES`] diagonal pen strokes across editor `h`'s canvas at the scenario's
-    /// speed, a short pause between them as between a hand's strokes: each ends an edit,
-    /// which "Edits copy themselves" copies.
-    fn editor_strokes(&self, out: &mut Outcome, h: isize, sc: Scenario) -> Result<(), String> {
-        let (_, _, row) = super::editor_row(self.ctx, h)?;
-        let client = super::rect_of(sys::client_rect(h).ok_or("the editor has no client area")?);
-        let top = row.rect.bottom + self.geo.px(40.0);
-        let (left, right) = (
-            client.left + self.geo.px(60.0),
-            client.right - self.geo.px(60.0),
+    /// A pen stroke along a row of the editor's `picture` (screen pixels), measured as the
+    /// overlay's pen stroke is: the ink's tip on that row follows the pointer. The editor
+    /// shows the picture scaled, so the ink is told by its colour (the default pen's), not
+    /// against the pattern. The press lands on the picture: beside it the pen draws
+    /// nothing.
+    fn editor_stroke(&self, out: &mut Outcome, picture: Rect, sc: Scenario) -> Result<(), String> {
+        let geo = self.geo;
+        let inset = geo.px(60.0);
+        let (left, right) = (picture.left.max(0), picture.right.min(geo.p.right));
+        let row = (picture.top + picture.bottom) / 2;
+        let from = (left + inset, row);
+        let to = (right - inset, row);
+        if to.0 - from.0 < 400 || row <= 0 || row >= geo.p.bottom {
+            return Err(format!(
+                "no room for the stroke on the picture: {picture:?}"
+            ));
+        }
+        note_box(
+            out,
+            (picture.left, picture.top),
+            (picture.right, picture.bottom),
         );
-        let bottom = client.bottom - self.geo.px(40.0);
-        if right - left < 400 || bottom - top < 200 {
-            return Err(format!("the editor's canvas is too small: {client:?}"));
-        }
-        let mut steps = Vec::new();
-        for k in 0..EDITOR_STROKES {
-            let x = left + (right - left) * k / EDITOR_STROKES;
-            let from = (x, top);
-            let to = ((x + (right - left) / 3).min(right), bottom);
-            steps.extend([
-                Step::Move(from, SETUP_SPEED),
-                Step::Down,
-                Step::Move(to, sc.speed),
-                Step::Up,
-                Step::Hold(EDITOR_PAUSE_MS),
-            ]);
-        }
-        place((left, top), 200);
-        self.begin(out, job(self.ctx, self.geo, None))?;
-        play(&self.ctx.clock, (left, top), &steps, sc.rate);
-        self.end(out, 500)
+        let edge = geo.px(8.0);
+        let steps = [
+            Step::Down,
+            Step::Move(to, sc.speed),
+            Step::Hold(HOLD_MS),
+            Step::Up,
+        ];
+        self.measured_drag_within(
+            out,
+            from,
+            &steps,
+            (row, ink_spec(geo)),
+            1,
+            (left + edge, right - edge),
+        )
     }
 
     fn scenario(&self, sc: Scenario, out: &mut Outcome) -> Result<(), String> {
@@ -1634,13 +1655,11 @@ impl Run<'_> {
                 closed?;
             }
             Kind::EditorPen => {
-                let h = self.open_editor()?;
-                let result = self.editor_strokes(out, h, sc);
+                let (h, picture) = self.open_editor()?;
+                let result = self.editor_stroke(out, picture, sc);
                 // Undone, so closing asks nothing; then closed.
-                for _ in 0..EDITOR_STROKES {
-                    sys::press_ctrl(u16::from(b'Z'));
-                    std::thread::sleep(Duration::from_millis(30));
-                }
+                sys::press_ctrl(u16::from(b'Z'));
+                std::thread::sleep(Duration::from_millis(30));
                 let closed = super::close_editor(pid, h);
                 result?;
                 closed?;

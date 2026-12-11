@@ -36,8 +36,8 @@ overlay, Win+Shift+T; each slow and fast), region drag and extractor drag after 
 no-text card (slow, started as the card a first drag left slides in), esc exit, confirm
 toast card, second capture, zones hover (Rectangle mode's zones over the pattern's windows),
 picker move (the colour picker opened by Win+Shift+C), pin drag (a pin made with Ctrl+T,
-dragged by its body), editor pen (six pen strokes in an editor opened from the card, edits
-copying themselves), freeform large (slow and fast), entrance moving (Window mode opened
+dragged by its body), editor pen (a pen stroke across the picture of an editor opened from
+the card, its ink's tip followed as the overlay's pen stroke's is), freeform large (slow and fast), entrance moving (Window mode opened
 while the pointer moves at 125 moves/s from one of the pattern's windows into the next,
 crossing during the entrance; Facet's entrance line in its log tells how its frames came),
 window sweep (slow and fast), and pin zoom (Ctrl+wheel in and out). Slow is 500 px/s, fast
