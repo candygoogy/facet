@@ -32,7 +32,6 @@ pub(super) fn try_smart(
     range: TrimRange,
     out: &Path,
     progress: &dyn Fn(f32) -> bool,
-    gpu: bool,
 ) -> Result<bool, MediaError> {
     let url = HSTRING::from(src.as_os_str());
     let reader = only_stream(&url, VIDEO)?;
@@ -76,8 +75,8 @@ pub(super) fn try_smart(
     // The head's share of the bar is its share of the time.
     let share = (key_time - t0) as f64 / (t1 - t0) as f64;
     let head_progress = |p: f32| progress((f64::from(p) * share) as f32);
-    let result = transcode_with_fallback(src, head, &head_path, &head_progress, gpu, false)
-        .and_then(|_| {
+    let result =
+        transcode_with_fallback(src, head, &head_path, &head_progress, false).and_then(|_| {
             let tail = Tail {
                 reader: &reader,
                 key: (key_time, key_sample),
