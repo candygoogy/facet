@@ -101,22 +101,13 @@ pub enum Mark {
     /// A line drawn over the dim (a freeform shape being drawn): bright or dark pixels.
     Line,
     /// Pixels that differ from the pattern by more than [`CHANGED_BY`] on the channel: a
-    /// pixelated rectangle over the undimmed pattern inside a selection.
+    /// pixelated rectangle over the undimmed pattern inside a selection, ink over it (the
+    /// overlay's, or the editor's over its picture of the pattern).
     Changed,
-    /// Pixels of ink of this colour (blue, green, red), each channel within
-    /// [`INK_TOLERANCE`]: a stroke over a picture the screen does not show 1:1 (the
-    /// editor's canvas), where the pattern under it cannot be told.
-    Ink([u8; 3]),
 }
 
 /// How far, on the channel, a pixel of [`Mark::Changed`] differs from the pattern.
 pub const CHANGED_BY: u8 = 3;
-
-/// How far each channel of a pixel of [`Mark::Ink`] may be from the ink's colour. The
-/// default pen's red (0xE8 red) stays clear of the pattern wherever the pattern's red,
-/// which grows by 0x10 every 256 pixels across, is below 0xB8: on the left 2816 pixels of
-/// a monitor up to 2304 high.
-pub const INK_TOLERANCE: u8 = 0x30;
 
 /// How to find runs in a strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,10 +159,6 @@ pub fn strip_runs(actual: &[[u8; 4]], expected: &[[u8; 4]], spec: &EdgeSpec) -> 
             Mark::Inside => tone(*a, *e, spec.channel, dim) == Tone::Bright,
             Mark::Line => tone(*a, *e, spec.channel, dim) != Tone::Dim,
             Mark::Changed => a[ch].abs_diff(e[ch]) > CHANGED_BY,
-            Mark::Ink(ink) => a[..3]
-                .iter()
-                .zip(ink)
-                .all(|(a, i)| a.abs_diff(i) <= INK_TOLERANCE),
         })
         .collect();
     runs(&marks, spec.merge_gap, spec.min_len)
@@ -1998,39 +1985,6 @@ mod tests {
         };
         assert_eq!(strip_runs(&actual, &expected, &spec), vec![(100, 260)]);
         assert!(strip_runs(&expected, &expected, &spec).is_empty());
-    }
-
-    #[test]
-    fn ink_is_found_by_its_colour_whatever_lies_under_it() {
-        // The editor's picture, scaled: nothing on the row matches the pattern there.
-        let expected = expected_row(400);
-        let mut actual: Vec<[u8; 4]> = (0..400u32)
-            .map(|x| [(x * 7 % 256) as u8, 200, 0x90, 255])
-            .collect();
-        // The default pen's red (0xE81224) from 40 to 300, its edges blended.
-        for p in &mut actual[40..300] {
-            *p = [0x24, 0x12, 0xE8, 255];
-        }
-        actual[300] = [0x60, 0x80, 0xB0, 255];
-        let spec = EdgeSpec {
-            mark: Mark::Ink([0x24, 0x12, 0xE8]),
-            channel: 1,
-            merge_gap: 3,
-            min_len: 6,
-        };
-        assert_eq!(strip_runs(&actual, &expected, &spec), vec![(40, 300)]);
-        // The pattern itself has no such red in the left 2816 pixels, on any row of a 4K
-        // monitor.
-        let reddest = (0..2816u32)
-            .flat_map(|x| (0..2304u32).map(move |y| crate::pattern_pixel(x, y)))
-            .filter(|p| {
-                p[..3]
-                    .iter()
-                    .zip([0x24u8, 0x12, 0xE8])
-                    .all(|(a, i)| a.abs_diff(i) <= INK_TOLERANCE)
-            })
-            .count();
-        assert_eq!(reddest, 0);
     }
 
     #[test]

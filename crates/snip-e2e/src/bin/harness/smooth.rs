@@ -883,23 +883,36 @@ impl Outcome {
 
 /// The job for a scenario: the change rows, and the probe row `probe` (full width) if any.
 fn job(ctx: &Ctx, geo: &Geo, probe: Option<(i32, EdgeSpec)>) -> Job {
-    job_within(ctx, geo, probe, &[], (0, geo.p.width() as i32))
+    job_within(ctx, geo, probe, &[], (0, geo.p.width() as i32), &as_is)
+}
+
+/// The pixel of the pattern the screen shows at screen pixel `x`, `y`: its own (the pattern
+/// itself, or the overlay's frozen picture of it, shown one to one).
+fn as_is(x: i32, y: i32) -> (i32, i32) {
+    (x, y)
 }
 
 /// [`job`] with the probe row only from `x0` to `x1`, and its runs found on the rows
-/// `beside` too, over the same span.
+/// `beside` too, over the same span; the probe rows expect the pattern's pixel `shows`
+/// gives for each screen pixel.
 fn job_within(
     ctx: &Ctx,
     geo: &Geo,
     probe: Option<(i32, EdgeSpec)>,
     beside: &[i32],
     (x0, x1): (i32, i32),
+    shows: &dyn Fn(i32, i32) -> (i32, i32),
 ) -> Job {
     let w = geo.p.width();
     let mut strips: Vec<Strip> = geo.rows.iter().map(|&y| Strip::row(0, y, w)).collect();
     let mut row = |y: i32| {
         strips.push(Strip::row(x0 as u32, y as u32, (x1 - x0) as u32));
-        let expected: Vec<[u8; 4]> = (x0..x1).map(|x| ctx.expected(x, y)).collect();
+        let expected: Vec<[u8; 4]> = (x0..x1)
+            .map(|x| {
+                let (px, py) = shows(x, y);
+                ctx.expected(px, py)
+            })
+            .collect();
         (strips.len() - 1, expected)
     };
     let probe = probe.map(|(y, spec)| {
@@ -933,23 +946,48 @@ fn inside_spec(geo: &Geo) -> EdgeSpec {
     }
 }
 
-/// The default pen's ink, by its colour ([`Mark::Ink`]).
-fn ink_spec(geo: &Geo) -> EdgeSpec {
-    let red = snip_draw::default_style().pen.0;
-    EdgeSpec {
-        mark: Mark::Ink([red.b, red.g, red.r]),
-        channel: 1,
-        merge_gap: geo.px(3.0).max(3) as usize,
-        min_len: geo.px(6.0).max(4) as usize,
-    }
-}
-
 fn line_spec(geo: &Geo) -> EdgeSpec {
     EdgeSpec {
         mark: Mark::Line,
         channel: 1,
         merge_gap: geo.px(3.0).max(3) as usize,
         min_len: geo.px(6.0).max(4) as usize,
+    }
+}
+
+/// Where the editor shows its picture of the part captured: on screen at `shown`, the
+/// `size` pixels whose top-left was screen pixel `from` when captured.
+#[derive(Debug, Clone, Copy)]
+struct EditorPicture {
+    shown: Rect,
+    from: (i32, i32),
+    size: (i32, i32),
+}
+
+impl EditorPicture {
+    /// The screen pixel, as captured, that the picture shows at screen pixel `x`, `y`: one
+    /// to one at 100 %, scaled when the picture is fitted into the window.
+    fn shows(&self, x: i32, y: i32) -> (i32, i32) {
+        let s = self.shown;
+        let scaled = |d: i32, size: i32, shown: u32| {
+            (i64::from(d) * i64::from(size) / i64::from(shown.max(1))) as i32
+        };
+        (
+            self.from.0 + scaled(x - s.left, self.size.0, s.width()),
+            self.from.1 + scaled(y - s.top, self.size.1, s.height()),
+        )
+    }
+
+    /// The probe row: the first screen row from the picture's middle down that shows a row
+    /// of the pattern whose green is 197 (the pattern's top at `top`): far from the ink's
+    /// (0x12), so the faintest edge of the ink differs from it, and 58 rows from where the
+    /// green wraps round, so a row or two off still reads within [`an::CHANGED_BY`].
+    fn probe_row(&self, top: i32) -> i32 {
+        let s = self.shown;
+        let (_, mid) = self.shows(s.left, (s.top + s.bottom) / 2);
+        let want = mid + (197 - (mid - top)).rem_euclid(256);
+        let (h, size) = (i64::from(s.height()), i64::from(self.size.1.max(1)));
+        s.top + ((i64::from(want - self.from.1) * h + size - 1) / size) as i32
     }
 }
 
@@ -1011,10 +1049,15 @@ impl Run<'_> {
         direction: i32,
     ) -> Result<(), String> {
         let w = self.geo.p.width() as i32;
-        self.measured_drag_within(out, a, steps, (row, spec), direction, (0, w))
+        self.measured_drag_within(out, a, steps, (row, spec), direction, (0, w), &as_is)
     }
 
-    /// [`Run::measured_drag`] with the edge found only from `x0` to `x1` on the row.
+    /// [`Run::measured_drag`] with the edge found only from `x0` to `x1` on the row, which
+    /// shows the pattern's pixels as `shows` gives them ([`job_within`]).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the drag, its probe row and what the row shows"
+    )]
     fn measured_drag_within(
         &self,
         out: &mut Outcome,
@@ -1023,6 +1066,7 @@ impl Run<'_> {
         (row, spec): (i32, EdgeSpec),
         direction: i32,
         (x0, x1): (i32, i32),
+        shows: &dyn Fn(i32, i32) -> (i32, i32),
     ) -> Result<(), String> {
         place(a, 120);
         // A rectangle's edge is read again just below the probe row, on the pattern's
@@ -1034,7 +1078,7 @@ impl Run<'_> {
         let rows: &[i32] = if beside { &[below] } else { &[] };
         self.begin(
             out,
-            job_within(self.ctx, self.geo, Some((row, spec)), rows, (x0, x1)),
+            job_within(self.ctx, self.geo, Some((row, spec)), rows, (x0, x1), shows),
         )?;
         let played = play(&self.ctx.clock, a, steps, out.scenario.rate);
         self.end(out, 250)?;
@@ -1219,9 +1263,8 @@ impl Run<'_> {
     }
 
     /// Confirms a large selection, opens the corner card's Mark up, brings the editor in
-    /// reach and chooses its Pen; the editor's window, and where it shows the picture
-    /// (screen pixels).
-    fn open_editor(&self) -> Result<(isize, Rect), String> {
+    /// reach and chooses its Pen; the editor's window, and where it shows the picture.
+    fn open_editor(&self) -> Result<(isize, EditorPicture), String> {
         let (ctx, pid, geo) = (self.ctx, self.pid, self.geo);
         open_overlay(ctx, pid, geo)?;
         let (a, b, _) = geo.boxed(geo.margin(), 2400, 1400, 0);
@@ -1237,7 +1280,11 @@ impl Run<'_> {
             super::click(x, y)?;
             // The selection's corners are both inside it.
             let size = (b.0 - a.0 + 1, b.1 - a.1 + 1);
-            Ok(super::editor_picture(client, scale, size))
+            Ok(EditorPicture {
+                shown: super::editor_picture(client, scale, size),
+                from: a,
+                size,
+            })
         });
         match chosen {
             Ok(picture) => {
@@ -1251,19 +1298,30 @@ impl Run<'_> {
         }
     }
 
-    /// A pen stroke along a row of the editor's `picture` (screen pixels), measured as the
-    /// overlay's pen stroke is: the ink's tip on that row follows the pointer. The editor
-    /// shows the picture scaled, so the ink is told by its colour (the default pen's), not
-    /// against the pattern. The press lands on the picture: beside it the pen draws
-    /// nothing.
-    fn editor_stroke(&self, out: &mut Outcome, picture: Rect, sc: Scenario) -> Result<(), String> {
+    /// A pen stroke along a row of the editor's picture, measured as the overlay's pen
+    /// stroke is: the ink's tip on that row follows the pointer, told from the pattern the
+    /// picture shows there ([`EditorPicture::shows`]) as the overlay's is from the pattern.
+    /// The press lands on the picture: beside it the pen draws nothing.
+    ///
+    /// Told by the ink's colour instead (2026-12-11), the tip's half-covered pixel counted
+    /// only where the pattern under it lay close to the red: near the stroke's end, where
+    /// the edge offset is calibrated, and almost nowhere before. The tip read a pixel short
+    /// of the calibration all along, 2 ms more latency at 500 px/s than the overlay's.
+    fn editor_stroke(
+        &self,
+        out: &mut Outcome,
+        pic: EditorPicture,
+        sc: Scenario,
+    ) -> Result<(), String> {
         let geo = self.geo;
+        let picture = pic.shown;
         let inset = geo.px(60.0);
+        let edge = geo.px(8.0);
         let (left, right) = (picture.left.max(0), picture.right.min(geo.p.right));
-        let row = (picture.top + picture.bottom) / 2;
+        let row = pic.probe_row(geo.vb.top);
         let from = (left + inset, row);
         let to = (right - inset, row);
-        if to.0 - from.0 < 400 || row <= 0 || row >= geo.p.bottom {
+        if to.0 - from.0 < 400 || row <= 0 || row >= geo.p.bottom || row >= picture.bottom - edge {
             return Err(format!(
                 "no room for the stroke on the picture: {picture:?}"
             ));
@@ -1273,7 +1331,6 @@ impl Run<'_> {
             (picture.left, picture.top),
             (picture.right, picture.bottom),
         );
-        let edge = geo.px(8.0);
         let steps = [
             Step::Down,
             Step::Move(to, sc.speed),
@@ -1284,9 +1341,10 @@ impl Run<'_> {
             out,
             from,
             &steps,
-            (row, ink_spec(geo)),
+            (row, changed_spec(geo)),
             1,
             (left + edge, right - edge),
+            &|x, y| pic.shows(x, y),
         )
     }
 
@@ -1546,6 +1604,7 @@ impl Run<'_> {
                     (row, changed_spec(geo)),
                     1,
                     (a.0 + inset, b.0 - inset),
+                    &as_is,
                 )?;
             }
             Kind::PenStroke | Kind::PenScribble | Kind::LineDrag => {
@@ -1585,6 +1644,7 @@ impl Run<'_> {
                     (row, changed_spec(geo)),
                     1,
                     (a.0 + inset, b.0 - inset),
+                    &as_is,
                 )?;
             }
             Kind::EscExit => {
@@ -2967,6 +3027,61 @@ fn details(t: &mut String, rows: &[Row], outcomes: &[Outcome]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The smooth run's editor (2026-12-11): a 2401 x 1401 capture from 60,406 shown at
+    /// 100 % from 719,403. Along the whole 500 px/s stroke the ink's tip (the default pen,
+    /// 4 px wide, its round end half covering the third pixel past the pointer's) reads at
+    /// the offset the hold at its end calibrates; read by the ink's colour it read a pixel
+    /// short on 97 % of the stroke.
+    #[test]
+    fn the_editor_pen_tip_reads_at_one_offset_along_the_stroke() {
+        let pic = EditorPicture {
+            shown: Rect {
+                left: 719,
+                top: 403,
+                right: 719 + 2401,
+                bottom: 403 + 1401,
+            },
+            from: (60, 406),
+            size: (2401, 1401),
+        };
+        let row = pic.probe_row(0);
+        let (sx, sy) = pic.shows(800, row);
+        assert_eq!((sx, sy & 255), (800 - 719 + 60, 197));
+        assert!((403 + 700..403 + 700 + 256).contains(&row));
+        let (x0, x1) = (719 + 12, 719 + 2401 - 12);
+        let expected: Vec<[u8; 4]> = (x0..x1)
+            .map(|x| {
+                let (px, py) = pic.shows(x, row);
+                snip_e2e::pattern_pixel(px as u32, py as u32)
+            })
+            .collect();
+        let spec = EdgeSpec {
+            mark: Mark::Changed,
+            channel: 1,
+            merge_gap: 4,
+            min_len: 9,
+        };
+        let ink = [0x24u8, 0x12, 0xE8, 0xFF];
+        let tip_at = |pointer: i32| {
+            let mut actual = expected.clone();
+            for x in (pointer - 200).max(x0)..(pointer + 3).min(x1) {
+                let cover = if x == pointer + 2 { 0.48 } else { 1.0 };
+                let i = (x - x0) as usize;
+                for c in 0..3 {
+                    let (a, b) = (f32::from(ink[c]), f32::from(actual[i][c]));
+                    actual[i][c] = (cover * a + (1.0 - cover) * b).round() as u8;
+                }
+            }
+            let run = longest(&an::strip_runs(&actual, &expected, &spec)).unwrap();
+            x0 + run.1 as i32 - pointer
+        };
+        let at_rest = tip_at(3030);
+        assert_eq!(at_rest, 3);
+        for pointer in (809..3030).step_by(7) {
+            assert_eq!(tip_at(pointer), at_rest, "pointer at {pointer}");
+        }
+    }
 
     #[test]
     fn scenario_names_are_unique_and_filterable() {
