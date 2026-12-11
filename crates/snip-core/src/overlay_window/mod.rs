@@ -330,16 +330,6 @@ pub const FOCUS_BY_ACTIVATION_VAR: &str = "SNIP_FOCUS_BY_ACTIVATION";
 /// pointer's changes of speed; 1.4 refreshes at 144 Hz.
 const HOVER_AHEAD: Duration = Duration::from_millis(10);
 
-/// While the bars animate (a button's hover or press blend, a morph, a fade), the hover
-/// latch holds no frame: those frames show time, not the pointer, so holding them for a
-/// newer pointer gains nothing, and the latched ones missed refreshes (`xtask smooth
-/// --only hover-bar`, 2026-12-11: a latched blend frame presented 2 ms late and shown a
-/// refresh late, or none presented for a refresh; 112 of the scenario's 226 frames were
-/// held). They paint at their frame signal, as every other animation does. This
-/// environment variable set to `0` (`off`, `false`) latches them as before; read once, as
-/// the overlay is made. Removed after the user's screen check.
-pub const HOVER_LATCH_BARS_VAR: &str = "SNIP_HOVER_UNLATCH_BARS";
-
 /// How a show places one window. Only the focused open's own window, when its first frame
 /// is not early ([`FirstFrame`]), is activated inside the show; every other window, and
 /// that one when its frame is early, shows without activation, and
@@ -2009,8 +1999,6 @@ struct State {
     fg_thread: bool,
     /// The helper's switch done, the activation gives the focus ([`FOCUS_BY_ACTIVATION_VAR`]).
     focus_by_activation: bool,
-    /// The hover latch holds no frame while the bars animate ([`HOVER_LATCH_BARS_VAR`]).
-    hover_unlatch_bars: bool,
     /// The window with the keyboard focus on this thread (`GetFocus`; tests replace it).
     focus_now: fn() -> isize,
     /// Sets the keyboard focus on one of the overlay's windows (`SetFocus`; tests replace it).
@@ -2326,9 +2314,6 @@ impl Overlay {
             fg_thread: crate::warm::switch_on(std::env::var(FG_THREAD_VAR).ok().as_deref()),
             focus_by_activation: crate::warm::switch_on(
                 std::env::var(FOCUS_BY_ACTIVATION_VAR).ok().as_deref(),
-            ),
-            hover_unlatch_bars: crate::warm::switch_on(
-                std::env::var(HOVER_LATCH_BARS_VAR).ok().as_deref(),
             ),
             focus_now,
             set_focus,
@@ -5654,7 +5639,9 @@ impl State {
     /// Only frames after which the pointer may change the target within [`HOVER_AHEAD`]
     /// ([`target_may_change`]): on the screen (session 10, 2026-12-11) that had no late frame
     /// mid-flight, as latching none, and a faster window sweep; latching every one was worst.
-    /// Nor while the bars animate ([`HOVER_LATCH_BARS_VAR`]): their frames go at the signal.
+    /// Nor while the bars animate (a button's hover or press blend, a morph, a fade): those
+    /// frames show time, not the pointer, so they paint at their frame signal, as every other
+    /// animation does (screen session 13, 2026-12-11: 0 frames held against 68-83 latched).
     fn hover_latches(&self) -> bool {
         // Only once the pointer has moved: a frame held for a newer position of a still
         // pointer (as when the overlay appears under it and the highlight comes in) gains
@@ -5672,7 +5659,7 @@ impl State {
                 && !s.is_picker()
                 && s.highlight_shown == Some(s.selection.hover_rect())
                 && target_may_change(s.selection.hover_rect(), watch)
-                && !(self.hover_unlatch_bars && s.motion.running(Instant::now()))
+                && !s.motion.running(Instant::now())
         })
     }
 

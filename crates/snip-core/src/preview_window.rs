@@ -71,25 +71,6 @@ use crate::frame_pacing::{FramePacing, log_entrance};
 use crate::win_input::client_point;
 use snip_render::window::transient::{self, CARD_MOTION, Frame, Host, HostSlot, Phase, Placement};
 
-/// The environment variable that, set to `0` (`off`, `false`), leaves the corner card and the
-/// toast under a capture's overlay, vanishing as it shows and dropped (the toast at once,
-/// the card once the capture is read) as before ([`Preview::cover`],
-/// [`snip_render::window::Toast::cover`]): for the screen session's comparison of the
-/// overlay's entrance. Read once; removed after.
-pub(crate) const COVER_VAR: &str = "SNIP_TRANSIENT_COVER";
-
-/// Whether a capture's overlay holds the card and the toast as they leave ([`COVER_VAR`]).
-pub(crate) fn cover_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = crate::warm::switch_on(std::env::var(COVER_VAR).ok().as_deref());
-        if !on {
-            warn!("preview: the overlay leaves the card and the toast under it ({COVER_VAR})");
-        }
-        on
-    })
-}
-
 /// Timer id: the end of the stay.
 const TIMER_STAY: usize = 2;
 /// Timer id: Windows' hover time over an icon button, then its tooltip shows.
