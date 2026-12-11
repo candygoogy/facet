@@ -411,10 +411,11 @@ fn gpu_allocator(
 enum Target {
     /// GPU samples for the hardware encoder.
     Gpu(IMFVideoSampleAllocatorEx),
-    /// One NV12 texture and its staging copy, read back for the software encoder.
+    /// One NV12 texture and two staging copies, read back for the software encoder: a frame
+    /// is read back when the next one comes, so the graphics card has finished it by then.
     Cpu {
         nv12: ID3D11Texture2D,
-        staging: ID3D11Texture2D,
+        staging: [ID3D11Texture2D; 2],
     },
 }
 
@@ -697,6 +698,8 @@ pub struct VideoWriter {
     pending: Option<(IMFSample, Ticks)>,
     /// `Fixed` timing: the last frame, repeated into empty slots.
     last: Option<IMFSample>,
+    /// `Fixed` timing: the slot of the last frame given to the encoder.
+    placed_slot: Option<i64>,
     video_end: Ticks,
     audio_end: Ticks,
     dropped_busy: u64,
@@ -705,6 +708,10 @@ pub struct VideoWriter {
     /// Software encoder: read-back buffers, reused once no sample holds them
     /// ([`reusable_buffer`]), so a 4K frame does not allocate 12 MB.
     cpu_buffers: Vec<IMFMediaBuffer>,
+    /// Software encoder: the frame converted into a staging texture and not yet read back
+    /// (its staging index, media time and slot), and the staging texture the next one takes.
+    cpu_queued: Option<(usize, Ticks, i64)>,
+    cpu_next: usize,
     // Last: Media Foundation shuts down after every object above is released.
     _mf: MfRuntime,
 }
@@ -756,11 +763,14 @@ impl VideoWriter {
             last_slot: None,
             pending: None,
             last: None,
+            placed_slot: None,
             video_end: 0,
             audio_end: 0,
             dropped_busy: 0,
             gpu_nv12_len: None,
             cpu_buffers: Vec::new(),
+            cpu_queued: None,
+            cpu_next: 0,
             _mf: mf,
         };
         if hardware {
@@ -786,13 +796,16 @@ impl VideoWriter {
             D3D11_BIND_RENDER_TARGET.0 as u32,
             0,
         )?;
-        let staging = texture(
-            d,
-            size,
-            D3D11_USAGE_STAGING,
-            0,
-            D3D11_CPU_ACCESS_READ.0 as u32,
-        )?;
+        let staging = || {
+            texture(
+                d,
+                size,
+                D3D11_USAGE_STAGING,
+                0,
+                D3D11_CPU_ACCESS_READ.0 as u32,
+            )
+        };
+        let staging = [staging()?, staging()?];
         let w = sink_writer(path, size, fps, None)?;
         Ok(make(
             w,
@@ -823,10 +836,32 @@ impl VideoWriter {
         if self.last_slot.is_some_and(|l| slot <= l) {
             return Ok(());
         }
+        if let Target::Cpu { .. } = self.target {
+            if self.in_encoder() >= CPU_QUEUE {
+                self.dropped_busy += 1;
+                return Ok(());
+            }
+            // The previous frame is read back now, without waiting for the card: its
+            // conversion was queued a frame ago. This one is read back with the next.
+            let previous = self.read_back_queued()?;
+            self.queue_read_back(&frame.texture, media_time, slot)?;
+            self.last_slot = Some(slot);
+            if let Some((sample, t, s)) = previous {
+                self.place(sample, t, s)?;
+            }
+            return Ok(());
+        }
         let Some(sample) = self.convert(&frame.texture)? else {
             self.dropped_busy += 1;
             return Ok(());
         };
+        self.place(sample, media_time, slot)?;
+        self.last_slot = Some(slot);
+        Ok(())
+    }
+
+    /// Gives the encoder `sample`, the frame at `media_time` in `slot`.
+    fn place(&mut self, sample: IMFSample, media_time: Ticks, slot: i64) -> Result<(), MediaError> {
         match FRAME_TIMING {
             FrameTiming::Real => {
                 if let Some((p, pt)) = self.pending.take() {
@@ -835,7 +870,7 @@ impl VideoWriter {
                 self.pending = Some((sample, media_time));
             }
             FrameTiming::Fixed => {
-                let first = self.last_slot.map_or(slot, |l| l + 1);
+                let first = self.placed_slot.map_or(slot, |l| l + 1);
                 if let Some(last) = self.last.clone() {
                     for s in first..slot {
                         if let Some(r) = self.repeat(&last)? {
@@ -847,7 +882,7 @@ impl VideoWriter {
                 self.last = Some(sample);
             }
         }
-        self.last_slot = Some(slot);
+        self.placed_slot = Some(slot);
         Ok(())
     }
 
@@ -902,6 +937,9 @@ impl VideoWriter {
 
     /// Writes the last frame, fills missing sound at the end with silence and closes the file.
     pub fn finish(mut self) -> Result<(), MediaError> {
+        if let Some((sample, t, s)) = self.read_back_queued()? {
+            self.place(sample, t, s)?;
+        }
         if let Some((p, pt)) = self.pending.take() {
             self.write_video(&p, pt, frame_duration(self.fps))?;
         }
@@ -1012,56 +1050,82 @@ impl VideoWriter {
                 self.converter.convert(src, &dst)?;
                 Ok(Some(s))
             }
-            Target::Cpu { nv12, staging } => {
-                if self.in_encoder() >= CPU_QUEUE {
-                    return Ok(None);
-                }
-                let (nv12, staging) = (nv12.clone(), staging.clone());
-                self.converter.convert(src, &nv12)?;
-                let (w, h) = (self.converter.out.w as usize, self.converter.out.h as usize);
-                let ctx = &self.converter.ctx;
-                let bytes = w * h * 3 / 2;
-                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-                // SAFETY: the staging texture is NV12 at the video size: `h` luma rows then
-                // `h / 2` chroma rows, `RowPitch` apart, each at least `w` bytes; the memory
-                // buffer holds `bytes`. Both are unlocked/unmapped before use elsewhere.
-                unsafe {
-                    ctx.CopyResource(&staging, &nv12);
-                    ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m))
-                        .map_err(d3d("Map NV12"))?;
-                    let pitch = m.RowPitch as usize;
-                    let copied = if m.pData.is_null() || pitch < w {
-                        Err(windows::core::Error::from(
-                            windows::Win32::Foundation::E_UNEXPECTED,
-                        ))
+            // The software path reads frames back a frame late ([`VideoWriter::write_frame`]).
+            Target::Cpu { .. } => Ok(None),
+        }
+    }
+
+    /// Software encoder: converts `src` into the next staging texture, to be read back with
+    /// the next frame (or at the finish).
+    fn queue_read_back(
+        &mut self,
+        src: &ID3D11Texture2D,
+        media_time: Ticks,
+        slot: i64,
+    ) -> Result<(), MediaError> {
+        let Target::Cpu { nv12, staging } = &self.target else {
+            return Ok(());
+        };
+        let i = self.cpu_next;
+        let (nv12, staging) = (nv12.clone(), staging[i].clone());
+        self.converter.convert(src, &nv12)?;
+        // SAFETY: both textures are NV12 at the video size on this device.
+        unsafe {
+            self.converter.ctx.CopyResource(&staging, &nv12);
+            // Starts the card on it now rather than at the read-back.
+            self.converter.ctx.Flush();
+        }
+        self.cpu_queued = Some((i, media_time, slot));
+        self.cpu_next = 1 - i;
+        Ok(())
+    }
+
+    /// Software encoder: the queued frame read back as a sample, with its media time and slot.
+    fn read_back_queued(&mut self) -> Result<Option<(IMFSample, Ticks, i64)>, MediaError> {
+        let Some((i, media_time, slot)) = self.cpu_queued.take() else {
+            return Ok(None);
+        };
+        let Target::Cpu { staging, .. } = &self.target else {
+            return Ok(None);
+        };
+        let staging = staging[i].clone();
+        let (w, h) = (self.converter.out.w as usize, self.converter.out.h as usize);
+        let ctx = &self.converter.ctx;
+        let bytes = w * h * 3 / 2;
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: the staging texture is NV12 at the video size: `h` luma rows then `h / 2`
+        // chroma rows, `RowPitch` apart, each at least `w` bytes; the memory buffer holds
+        // `bytes`. Both are unlocked/unmapped before use elsewhere.
+        unsafe {
+            ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m))
+                .map_err(d3d("Map NV12"))?;
+            let pitch = m.RowPitch as usize;
+            let copied = if m.pData.is_null() || pitch < w {
+                Err(windows::core::Error::from(
+                    windows::Win32::Foundation::E_UNEXPECTED,
+                ))
+            } else {
+                reusable_buffer(&mut self.cpu_buffers, bytes as u32).and_then(|buf| {
+                    let mut p = std::ptr::null_mut();
+                    buf.Lock(&mut p, None, None)?;
+                    let src = m.pData as *const u8;
+                    if pitch == w {
+                        std::ptr::copy_nonoverlapping(src, p, bytes);
                     } else {
-                        reusable_buffer(&mut self.cpu_buffers, bytes as u32).and_then(|buf| {
-                            let mut p = std::ptr::null_mut();
-                            buf.Lock(&mut p, None, None)?;
-                            let src = m.pData as *const u8;
-                            if pitch == w {
-                                std::ptr::copy_nonoverlapping(src, p, bytes);
-                            } else {
-                                for row in 0..h + h / 2 {
-                                    std::ptr::copy_nonoverlapping(
-                                        src.add(row * pitch),
-                                        p.add(row * w),
-                                        w,
-                                    );
-                                }
-                            }
-                            buf.Unlock()?;
-                            buf.SetCurrentLength(bytes as u32)?;
-                            Ok(buf)
-                        })
-                    };
-                    ctx.Unmap(&staging, 0);
-                    let buf = copied.map_err(mf("NV12 read-back"))?;
-                    let s = MFCreateSample().map_err(mf("MFCreateSample"))?;
-                    s.AddBuffer(&buf).map_err(mf("AddBuffer"))?;
-                    Ok(Some(s))
-                }
-            }
+                        for row in 0..h + h / 2 {
+                            std::ptr::copy_nonoverlapping(src.add(row * pitch), p.add(row * w), w);
+                        }
+                    }
+                    buf.Unlock()?;
+                    buf.SetCurrentLength(bytes as u32)?;
+                    Ok(buf)
+                })
+            };
+            ctx.Unmap(&staging, 0);
+            let buf = copied.map_err(mf("NV12 read-back"))?;
+            let s = MFCreateSample().map_err(mf("MFCreateSample"))?;
+            s.AddBuffer(&buf).map_err(mf("AddBuffer"))?;
+            Ok(Some((s, media_time, slot)))
         }
     }
 

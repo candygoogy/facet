@@ -234,6 +234,21 @@ fn left_out_frames_are_counter_gaps() {
 }
 
 #[test]
+#[ignore = "media: needs the GPU video processor and takes over 2 s; run with --ignored"]
+fn the_software_encoder_s_late_read_back_keeps_left_out_frames_as_gaps() {
+    // Software frames are read back with the next frame: the gaps and the last frame
+    // (read back at the finish) must still land where they belong.
+    let device = GraphicsDevice::new().unwrap();
+    let clip = Clip::new("software-gaps");
+    let mut writer = VideoWriter::create_without_hardware(&clip.0, SIZE, FPS, &device).unwrap();
+    write(&mut writer, &device, 130, |n| (50..60).contains(&n));
+    writer.finish().unwrap();
+    let r = inspect(&clip.0).unwrap();
+    assert_eq!(r.frames, 120, "{r:?}");
+    assert_eq!(r.counter_gaps, 10, "{r:?}");
+}
+
+#[test]
 #[ignore = "media: needs the GPU encoder; run with --ignored"]
 fn writer_dropped_without_finish_leaves_a_clip() {
     let device = GraphicsDevice::new().unwrap();
