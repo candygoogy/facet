@@ -210,6 +210,47 @@ fn the_writer_loads_the_hardware_encoder_after_the_warm_up() {
     drop(pre);
 }
 
+/// A writer made ahead for the recording's size and rate is the recording's: no file before
+/// the recording takes it, then a clip as clean as a new writer's, before and after the
+/// remux. One per process (nextest): the writer made ahead is the process's.
+#[test]
+#[ignore = "media: needs the GPU encoder; run with --ignored"]
+fn the_writer_made_ahead_is_taken_and_its_clip_plays() {
+    let pre = MediaDevice::new().unwrap();
+    assert!(warm_encoder_for(pre.device(), SIZE, FPS).unwrap());
+    let clip = Clip::new("made-ahead");
+    assert!(!clip.0.exists());
+    let writer = VideoWriter::create(&clip.0, SIZE, FPS, pre.device()).unwrap();
+    assert!(writer.reused());
+    assert_eq!(writer.kind(), EncoderKind::Hardware);
+    round_trip(&clip, writer, pre.device());
+    // Taken once: the next recording makes its own.
+    let other = Clip::new("made-ahead-2");
+    let second = VideoWriter::create(&other.0, SIZE, FPS, pre.device()).unwrap();
+    assert!(!second.reused());
+}
+
+/// One made ahead for another size is not used, and nothing is made ahead after a recording
+/// made its writer.
+#[test]
+#[ignore = "media: needs the GPU encoder; run with --ignored"]
+fn a_writer_made_ahead_for_another_size_is_not_used() {
+    let pre = MediaDevice::new().unwrap();
+    let other = Size { w: 1280, h: 720 };
+    assert!(warm_encoder_for(pre.device(), other, FPS).unwrap());
+    let clip = Clip::new("ahead-other");
+    let writer = VideoWriter::create(&clip.0, SIZE, FPS, pre.device()).unwrap();
+    assert!(!writer.reused());
+    drop(writer);
+    assert!(!warm_encoder_for(pre.device(), SIZE, FPS).unwrap());
+    let again = Clip::new("ahead-late");
+    assert!(
+        !VideoWriter::create(&again.0, SIZE, FPS, pre.device())
+            .unwrap()
+            .reused()
+    );
+}
+
 #[test]
 #[ignore = "media: needs the GPU video processor and takes over 2 s; run with --ignored"]
 fn software_encoder_when_hardware_is_unavailable() {

@@ -20,7 +20,7 @@ use snip_ipc::{
 };
 use snip_media::{
     Armed, GraphicsDevice, MediaDevice, MediaError, Recorder, RecorderHooks, Summary,
-    TICKS_PER_SECOND, TOO_SHORT, Ticks, media_device, warm_encoder,
+    TICKS_PER_SECOND, TOO_SHORT, Ticks, media_device, warm_encoder, warm_encoder_for,
 };
 use snip_render::window::transient;
 use snip_render::{Backend, GameHudOutcome, RecordBarState, Renderer};
@@ -579,15 +579,76 @@ fn spawn_prewarm_thread(
                 let _ = ui.recv_timeout(PREWARM_UI_WAIT);
             }
             let t = Instant::now();
-            let warm = warm_encoder(media.device());
+            let expected = last_record_size();
+            let warm = match expected {
+                Some((size, fps)) => warm_encoder_for(media.device(), size, fps),
+                None => warm_encoder(media.device()),
+            };
             info!(
                 ms = t.elapsed().as_millis() as u64,
+                kept_for = ?expected,
                 hardware = warm.as_ref().is_ok_and(|h| *h),
                 error = warm.as_ref().err().map(ToString::to_string),
                 "recorder encoder warmed"
             );
         });
     spawned.ok().map(|_| rx)
+}
+
+/// The file in Core's data folder that holds the last recording's size and rate, for the
+/// next helper's encoder warm-up ([`warm_encoder_for`]): `<width> <height> <fps>`.
+const RECORD_SIZE_FILE: &str = "recorder-size.txt";
+
+/// The size (made even) and rate `job` records at, as far as the job says: a zone's own,
+/// a window's bounds at the start (its capture may differ; then the writer kept for it is
+/// not used).
+fn job_size(job: &RecordJob) -> (snip_geometry::Size, u8) {
+    let r = match &job.target {
+        Target::Zone { rect, .. } => rect,
+        Target::Window { bounds, .. } => bounds,
+    };
+    let size = snip_geometry::Size {
+        w: u32::try_from(r.right - r.left).unwrap_or(0) & !1,
+        h: u32::try_from(r.bottom - r.top).unwrap_or(0) & !1,
+    };
+    (size, job.fps)
+}
+
+/// The text [`RECORD_SIZE_FILE`] holds for a recording at `size` and `fps`.
+fn record_size_text(size: snip_geometry::Size, fps: u8) -> String {
+    format!("{} {} {fps}", size.w, size.h)
+}
+
+/// [`record_size_text`] read back; `None` for anything else or an empty size.
+fn parse_record_size(text: &str) -> Option<(snip_geometry::Size, u8)> {
+    let mut parts = text.split_whitespace().map(str::parse::<u32>);
+    let (w, h, fps) = (
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    );
+    let fps = u8::try_from(fps).ok().filter(|&f| f > 0)?;
+    (w > 0 && h > 0 && parts.next().is_none()).then_some((snip_geometry::Size { w, h }, fps))
+}
+
+/// The last recording's size and rate ([`RECORD_SIZE_FILE`]), if there was one.
+fn last_record_size() -> Option<(snip_geometry::Size, u8)> {
+    let path = link::data_dir()?.join(RECORD_SIZE_FILE);
+    parse_record_size(&std::fs::read_to_string(path).ok()?)
+}
+
+/// Keeps `job`'s size and rate for the next helper's warm-up, unless they are kept already.
+fn remember_record_size(job: &RecordJob) {
+    let Some(dir) = link::data_dir() else {
+        return;
+    };
+    let (size, fps) = job_size(job);
+    if last_record_size() == Some((size, fps)) {
+        return;
+    }
+    if let Err(e) = std::fs::write(dir.join(RECORD_SIZE_FILE), record_size_text(size, fps)) {
+        warn!("cannot keep the recording's size for the next warm-up: {e}");
+    }
 }
 
 /// `SNIP_PREPARE_DELAY_MS=<ms>` (up to 1500, read once): a recording with a countdown starts
@@ -1560,8 +1621,12 @@ impl App {
                     ok = r.is_ok(),
                     "prepare done"
                 );
+                let ok = r.is_ok();
                 let _ = tx.send(Event::Prepared(id, r));
                 waker.wake();
+                if ok {
+                    remember_record_size(&job);
+                }
             });
         let follow_up = match spawned {
             Ok(_) => {
@@ -2630,6 +2695,25 @@ mod tests {
         // `needs_frame` become true (e.g. first-show prime or hover), never on idle wakes.
         assert!(!should_run_frame(false, msg_woke, 0, None, false));
         assert!(should_run_frame(false, msg_woke, 0, None, true));
+    }
+
+    #[test]
+    fn the_last_recording_size_reads_back_and_nothing_else_does() {
+        let size = snip_geometry::Size { w: 1920, h: 1080 };
+        assert_eq!(
+            parse_record_size(&record_size_text(size, 60)),
+            Some((size, 60))
+        );
+        for bad in [
+            "",
+            "1920 1080",
+            "1920 1080 0",
+            "0 1080 60",
+            "1920 1080 60 1",
+            "a b c",
+        ] {
+            assert_eq!(parse_record_size(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
