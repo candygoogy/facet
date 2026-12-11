@@ -505,6 +505,10 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
         Launch::Record => spawn_prewarm_thread(Some(ui_ready_rx)),
         Launch::Clip(_) => None,
     };
+    if matches!(launch, Launch::Record) && countdown_warm2() {
+        // Its first tick is slow; made now, it is not the countdown's.
+        transient::warm_frame_clock();
+    }
     let renderer = match GraphicsDevice::new()
         .map_err(|e| e.to_string())
         .and_then(|g| Renderer::with_device(g.device()).map_err(|e| e.to_string()))
@@ -615,10 +619,23 @@ fn countdown_warm() -> bool {
     *WARM.get_or_init(|| countdown_warm_of(std::env::var("SNIP_COUNTDOWN_WARM").ok()))
 }
 
-/// [`countdown_warm`] from the variable's value: on unless it is `0`.
+/// `SNIP_COUNTDOWN_WARM2=0` (read once; only with [`countdown_warm`] on): the second pass
+/// off, for the screen's A/B: no frame clock started ahead, and the count's first frame at
+/// its very start ([`COUNT_LEAD`]).
+fn countdown_warm2() -> bool {
+    static WARM2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    countdown_warm()
+        && *WARM2.get_or_init(|| countdown_warm_of(std::env::var("SNIP_COUNTDOWN_WARM2").ok()))
+}
+
+/// [`countdown_warm`] and [`countdown_warm2`] from the variable's value: on unless it is `0`.
 fn countdown_warm_of(value: Option<String>) -> bool {
     value.is_none_or(|v| v.trim() != "0")
 }
+
+/// How far into its fade-in the countdown's first frame is ([`App::start_count`]): one
+/// frame at 240 Hz, enough for the disc to be drawn.
+const COUNT_LEAD: Duration = Duration::from_millis(4);
 
 /// A loop turn longer than this during the countdown's first [`SLOW_TURN_WINDOW`] is logged
 /// ([`App::trace_turn`]): three frames at 240 Hz.
@@ -1588,13 +1605,24 @@ impl App {
     /// with `paint`, comes last in the turn, so nothing after it holds its next frame up
     /// (2026-12-11: they held it up 22-28 ms on a cold helper). The seconds Core hears
     /// count from here too.
+    ///
+    /// The count is taken to have begun [`COUNT_LEAD`] before: at its very start the disc
+    /// is wholly transparent and its frame draws nothing, so the first frame that draws it
+    /// (Direct2D's first shadow, fade and glyphs: 9-13 ms on a cold helper, 2026-12-11)
+    /// came a frame after the window showed and held the next one up.
     fn start_count(&mut self, paint: bool) {
         let Some(c) = &mut self.countdown else {
             return;
         };
         let now = Instant::now();
-        c.start(now);
-        self.count_start = Some(now);
+        let lead = if countdown_warm2() {
+            COUNT_LEAD
+        } else {
+            Duration::ZERO
+        };
+        let start = now.checked_sub(lead).unwrap_or(now);
+        c.start(start);
+        self.count_start = Some(start);
         if paint && self.frame_countdown(now) {
             self.recover(now);
         }
@@ -2704,18 +2732,23 @@ mod tests {
         let t = Instant::now();
         bar.frame(&renderer, t0, 0, 0.0).expect("bar frame");
         let bar_1 = ms(t);
+        // As `start_count` does, or (`SNIP_TEST_LEAD=0`) from the count's very start.
+        let lead = if std::env::var("SNIP_TEST_LEAD").is_ok_and(|v| v == "0") {
+            Duration::ZERO
+        } else {
+            COUNT_LEAD
+        };
         c.start(t0);
         let t = Instant::now();
-        c.frame(t0 + Duration::from_millis(8), dark, accent)
-            .expect("countdown frame");
+        c.frame(t0 + lead, dark, accent).expect("countdown frame");
         let countdown_1 = ms(t);
         let t = Instant::now();
-        c.frame(t0 + Duration::from_millis(12), dark, accent)
+        c.frame(t0 + Duration::from_millis(20), dark, accent)
             .expect("countdown frame");
         let countdown_2 = ms(t);
         drop(border);
         println!(
-            "first_frames warm={warm} warm_ms={warm_ms:.2} border_new={border_new:.2} \
+            "first_frames warm={warm} lead={lead:?} warm_ms={warm_ms:.2} border_new={border_new:.2} \
              countdown_new={countdown_new:.2} bar_new={bar_new:.2} bar_1={bar_1:.2} \
              countdown_1={countdown_1:.2} countdown_2={countdown_2:.2}"
         );
@@ -2729,5 +2762,30 @@ mod tests {
         for scale in [100, 150, 250] {
             assert!(crate::countdown::warm(&renderer, scale, true, [215, 120, 0, 255]).is_ok());
         }
+    }
+
+    /// By hand, one cold process a run: how long the first compositor tick takes after the
+    /// first `request_frame` (the frame clock's thread starts then), against the ones
+    /// after it. `SNIP_TEST_CLOCK=early` warms the clock 200 ms before
+    /// ([`transient::warm_frame_clock`]).
+    #[test]
+    #[ignore = "timing, by hand"]
+    fn first_tick_cost() {
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        let early = std::env::var("SNIP_TEST_CLOCK").is_ok_and(|v| v == "early");
+        if early {
+            transient::warm_frame_clock();
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let mut ticks = Vec::new();
+        for _ in 0..6 {
+            let t = Instant::now();
+            for h in transient::request_frame() {
+                // SAFETY: the clock's event, never closed.
+                let _ = unsafe { WaitForSingleObject(h, 200) };
+            }
+            ticks.push(format!("{:.2}", t.elapsed().as_secs_f64() * 1000.0));
+        }
+        println!("first_tick early={early} ticks_ms={}", ticks.join(","));
     }
 }
