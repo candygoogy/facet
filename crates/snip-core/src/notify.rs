@@ -105,9 +105,9 @@ pub(crate) enum Click {
     Open,
     /// "Save elsewhere", after a failed save.
     SaveElsewhere,
-    /// A recording's body or "Open": the clip in the player.
+    /// A recording's body (and Enter on it): the clip in the player.
     Clip,
-    /// A recording's "Open screen recordings folder": Explorer, the clip selected.
+    /// A recording's "Open folder": Explorer, the clip selected.
     Folder,
     /// A recording's "Copy": the clip's file on the clipboard.
     CopyFile,
@@ -125,10 +125,15 @@ impl Click {
     }
 }
 
-// A recording's notification says what its corner card says.
-use snip_render::{CLIP_COPY, CLIP_FOLDER, CLIP_OPEN, ClipWarning, clip_saved_lines};
+// A recording's notification uses its corner card's words, shorter where the card has
+// room and a notification has not.
+use snip_render::{CLIP_COPY, ClipWarning, clip_saved_lines};
 /// What the picture of a recording's notification is.
 const CLIP_PICTURE_DESCRIPTION: &str = "Screen recording";
+/// A recording's notification button for the folder (Snipping Tool's
+/// `OpenAutoSaveFolderSettingsButton`): the card's "Open screen recordings folder" does not
+/// fit half a notification's width on one line.
+const CLIP_OPEN_FOLDER: &str = "Open folder";
 
 /// What a recording's notification is about, instead of a capture's picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,24 +202,28 @@ pub struct Notice {
 
 /// The toast XML for `n`, from the run `session`, with the picture file `image` (none when
 /// it could not be written): the card's two lines, the picture, and
-/// "Mark up" ("Save elsewhere" first after a failed save, as on the card). Pure.
+/// "Mark up" ("Save elsewhere" first after a failed save, as on the card). A saved
+/// recording: its title alone (a warning or auto-save off add their line), the picture
+/// (its play badge says a click plays it), Copy and Open folder (only Copy with auto-save
+/// off). Pure.
 pub(crate) fn notice_xml(n: &Notice, session: &str, image: Option<&Path>) -> String {
     match &n.clip {
         Some(ClipNotice::Saved { warning, .. }) => {
             let open = launch_args(session, n.capture, Click::Clip);
             let folder = launch_args(session, n.capture, Click::Folder);
             let copy = launch_args(session, n.capture, Click::CopyFile);
-            let (title, message) =
-                warning.map_or(clip_saved_lines(n.auto_save), |w| (w.title, w.line));
-            // Auto-save off: the clip was copied, never saved, so there is no folder to open.
+            let (title, message) = match warning {
+                Some(w) => (w.title, w.line),
+                // Saved: the title says it all (the card's line explains a setting).
+                None if n.auto_save => (clip_saved_lines(true).0, ""),
+                None => clip_saved_lines(false),
+            };
+            // The body opens the clip, so no button does. Auto-save off: the clip was
+            // copied, never saved, so there is no folder to open.
             let buttons: &[(&str, &str)] = if n.auto_save {
-                &[
-                    (CLIP_OPEN, &open),
-                    (CLIP_FOLDER, &folder),
-                    (CLIP_COPY, &copy),
-                ]
+                &[(CLIP_COPY, &copy), (CLIP_OPEN_FOLDER, &folder)]
             } else {
-                &[(CLIP_OPEN, &open), (CLIP_COPY, &copy)]
+                &[(CLIP_COPY, &copy)]
             };
             return toast_xml(&ToastText {
                 launch: &open,
@@ -986,7 +995,7 @@ mod tests {
     }
 
     #[test]
-    fn a_recording_s_notice_has_its_title_line_and_three_actions() {
+    fn a_recording_s_notice_is_its_title_with_copy_and_open_folder() {
         let mut n = notice(PreviewNote::None, true);
         n.clip = Some(ClipNotice::Saved {
             path: PathBuf::from(r"D:\v\Screen Recording 1.mp4"),
@@ -995,15 +1004,23 @@ mod tests {
         });
         let picture = Path::new(r"D:\data\notifications\s-7.png");
         let xml = notice_xml(&n, "s", Some(picture));
-        assert!(xml.contains("<text>Screen recording saved</text>"), "{xml}");
-        assert!(xml.contains(
-            "<text>Screen recordings are automatically saved to your Screen Recordings \
-             folder.</text>"
-        ));
+        // The title is the whole message.
+        assert!(
+            xml.contains("<text>Screen recording saved</text></binding>"),
+            "{xml}"
+        );
+        assert_eq!(xml.matches("<text>").count(), 1, "{xml}");
+        // The body plays the clip; the buttons are Copy, then Open folder, and no Open.
         assert!(xml.contains("launch=\"clip:s:7\""));
-        assert!(xml.contains("content=\"Open\" arguments=\"clip:s:7\""));
-        assert!(xml.contains("content=\"Open screen recordings folder\" arguments=\"folder:s:7\""));
-        assert!(xml.contains("content=\"Copy\" arguments=\"copyfile:s:7\""));
+        assert!(
+            xml.contains(
+                "<actions><action activationType=\"foreground\" content=\"Copy\" \
+                 arguments=\"copyfile:s:7\"/><action activationType=\"foreground\" \
+                 content=\"Open folder\" arguments=\"folder:s:7\"/></actions>"
+            ),
+            "{xml}"
+        );
+        assert!(!xml.contains("content=\"Open\""), "{xml}");
         // The thumbnail, from the picture file made of it.
         assert!(xml.contains(
             "<image placement=\"hero\" src=\"file:///D:/data/notifications/s-7.png\" \
@@ -1025,8 +1042,14 @@ mod tests {
             "<text>Automatic save is turned off. This copy is deleted after a day.</text>"
         ));
         assert!(!xml.contains("saved"), "{xml}");
-        assert!(xml.contains("content=\"Open\" arguments=\"clip:s:7\""));
-        assert!(xml.contains("content=\"Copy\" arguments=\"copyfile:s:7\""));
+        assert!(xml.contains("launch=\"clip:s:7\""));
+        assert!(
+            xml.contains(
+                "<actions><action activationType=\"foreground\" content=\"Copy\" \
+                 arguments=\"copyfile:s:7\"/></actions>"
+            ),
+            "{xml}"
+        );
         assert!(!xml.contains("folder:s:7"), "{xml}");
     }
 
@@ -1036,8 +1059,7 @@ mod tests {
     }
 
     /// A clip saved after a problem (a stop, or no sound): the notification says the
-    /// warning, word for word what the card says, and keeps the picture and the three
-    /// actions.
+    /// warning, word for word what the card says, and keeps the picture and the buttons.
     #[test]
     fn a_recording_s_notice_with_a_warning_says_what_the_card_says() {
         use crate::record_flow::{
@@ -1070,11 +1092,15 @@ mod tests {
             assert!(!xml.contains("Screen recording saved"));
             assert!(xml.contains("<image placement=\"hero\""));
             assert!(xml.contains("launch=\"clip:s:7\""));
-            assert!(xml.contains("content=\"Open\" arguments=\"clip:s:7\""));
             assert!(
-                xml.contains("content=\"Open screen recordings folder\" arguments=\"folder:s:7\"")
+                xml.contains(
+                    "content=\"Copy\" arguments=\"copyfile:s:7\"/><action \
+                     activationType=\"foreground\" content=\"Open folder\" \
+                     arguments=\"folder:s:7\"/></actions>"
+                ),
+                "{xml}"
             );
-            assert!(xml.contains("content=\"Copy\" arguments=\"copyfile:s:7\""));
+            assert!(!xml.contains("content=\"Open\""), "{xml}");
         }
     }
 
