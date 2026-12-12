@@ -64,10 +64,9 @@ impl Overlay {
         true
     }
 
-    /// Paints, off-screen and unseen, the marks layer's first frame of a capture on the
-    /// monitor under the pointer (its capture bar as the last capture left it), so the
-    /// capture the prefix leads to finds what an idle spell let go made again and the
-    /// graphics card awake ([`snip_render::warm_marks`]). Nothing happens while the
+    /// Paints the last capture bar on the hidden marks layer under the pointer,
+    /// without presenting. This wakes the graphics card and rebuilds the caches
+    /// released at idle ([`snip_render::warm_marks`]). Nothing happens while the
     /// overlay is open or fading out. The ms it took, or why it did nothing.
     pub fn prefix_warm(&mut self) -> Result<f64, &'static str> {
         self.state.borrow_mut().prefix_warm()
@@ -155,7 +154,7 @@ impl State {
             .ok_or("no monitor")?;
         let window = self
             .windows
-            .iter()
+            .iter_mut()
             .find(|w| w.monitor.id == monitor.id)
             .ok_or("no window for the monitor")?;
         // The look the show reads, queried here if a broadcast let it go.
@@ -172,6 +171,7 @@ impl State {
         let transparency = look.transparency_effects && !look.energy_saver;
         warm_marks(
             &self.renderer,
+            &mut window.marks.target,
             &bar,
             look.dark,
             look.accent,

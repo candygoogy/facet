@@ -3756,62 +3756,52 @@ pub fn warm_up(
     done
 }
 
-/// Paints the marks layer's first frame (`bar` over an empty selection, acrylic when
-/// `transparency`) off-screen in a target just round the bar, then sends the work to the
-/// graphics card without waiting for it. For the Win+Shift prefix after a long idle: it
-/// makes again what the idle trim gave back (Direct2D's glyph and effect caches, the
-/// driver's buffers, `backdrop`'s recycled surface of the bar's size) and wakes the card,
-/// so the first frame of the capture that follows does not. Nothing is shown.
+/// Warms the capture bar on the hidden marks layer after an idle trim. Uses its
+/// own drawing context and back buffer, without presenting. The next show must
+/// repaint the marks in full before presenting, just as after any other hide.
 pub fn warm_marks(
     renderer: &Renderer,
+    target: &mut crate::Target,
     bar: &Bar,
     dark: bool,
     accent: [u8; 4],
     transparency: bool,
     backdrop: &Backdrop,
 ) -> Result<(), WinError> {
-    // Room for the bar's shadow on every side.
-    let margin = dip_to_px(24.0, bar.scale_percent).max(1);
+    // Only the acrylic needs a source. The shadow extends past the bar but
+    // samples nothing there, so the grey picture need only cover the panel.
     let r = bar.rect;
-    let bounds = Rect {
-        left: 0,
-        top: 0,
-        right: r.right - r.left + 2 * margin,
-        bottom: r.bottom - r.top + 2 * margin,
+    let image = if transparency && !crate::contrast::is_on() {
+        let mut picture = Bitmap::new(r.size());
+        picture.bgra.fill(0x80);
+        Some(renderer.image(&picture)?)
+    } else {
+        None
     };
-    let bar = bar.translate(margin - r.left, margin - r.top);
-    let monitor = Monitor {
-        id: MonitorId(0),
-        bounds,
-        scale_percent: bar.scale_percent,
-        hdr: false,
-    };
-    let layout = Layout::new(vec![monitor])
-        .map_err(|_| WinError::new("render: marks warm-up layout", E_INVALIDARG))?;
-    let selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 0);
-    let size = bounds.size();
-    let mut picture = Bitmap::new(size);
-    picture.bgra.fill(0x80);
-    let image = renderer.image(&picture)?;
-    let mut target = renderer.offscreen(size)?;
-    let view = OverlayView {
-        selection: &selection,
-        bar: &bar,
-        strip: None,
-        focus: None,
-        monitor: bounds,
-        dim: dim_for_theme(dark),
-        size_label: None,
-        dark,
-        accent,
-        motion: &Motion::SETTLED,
+    let under = image.as_ref().map(|image| Under {
+        image,
+        origin: Point {
+            x: r.left,
+            y: r.top,
+        },
         backdrop,
-        transparency,
-        exiting: false,
-        markup: MarkupView::default(),
-    };
+        dim: dim_for_theme(dark),
+        hole: &[],
+    });
+    let margin = dip_to_px(24.0, bar.scale_percent).max(1);
     let mut p = target.begin()?;
-    paint_marks(&mut p, &image, &view);
+    p.translate((margin - r.left) as f32, (margin - r.top) as f32, |p| {
+        paint_main_bar(
+            p,
+            bar,
+            dark,
+            accent,
+            None,
+            &Motion::SETTLED,
+            backdrop,
+            under.as_ref(),
+        );
+    });
     let done = p.finish();
     // The bar's blurred backdrop of the grey picture goes back to the pool, where the
     // capture's first frame finds a surface of its size.
