@@ -355,6 +355,11 @@ impl ZoneTree {
             })
             .enumerate()
             .collect();
+        // The first hover seeds the cache with just the window. Avoid
+        // allocating and dropping the 32 × 32 grid on the overlay thread.
+        if zones.is_empty() {
+            return ZoneTree { nodes };
+        }
         // Larger first, so every parent is placed before its children; among equals, outer
         // kind and shallower source depth come first, then input order.
         zones.sort_by_key(|(i, z)| (std::cmp::Reverse(area(&z.rect)), z.kind, z.depth, *i));
@@ -870,6 +875,16 @@ mod tests {
             "outside every inner zone only the window"
         );
         assert!(tree.chain(Point { x: 1000, y: 10 }).is_empty(), "outside");
+    }
+
+    #[test]
+    fn a_window_waiting_for_parts_has_a_single_level() {
+        let tree = ZoneTree::new(WINDOW, []);
+        let mut chain = Vec::with_capacity(1);
+        tree.chain_into(Point { x: 120, y: 120 }, &mut chain);
+        assert_eq!(chain, [tree.window()]);
+        tree.chain_into(Point { x: -1, y: 120 }, &mut chain);
+        assert!(chain.is_empty());
     }
 
     #[test]

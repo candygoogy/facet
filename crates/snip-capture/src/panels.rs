@@ -237,7 +237,7 @@ impl Picture<'_> {
         // Keep only the strongest edge of each narrow divider.
         let mut cuts: Vec<(u32, usize, bool)> = Vec::new();
         let mut last = 0;
-        for d in margin..=length - margin {
+        'candidate: for d in margin..=length - margin {
             let base = origin + d as usize * step;
             // Tabs interrupt the bottom edge of their strip. Allow more
             // gaps here than in the body, where text often lines up.
@@ -248,6 +248,7 @@ impl Picture<'_> {
             };
             let mut up = 0u32;
             let mut down = 0u32;
+            let mut misses = 0;
             for (i, offset) in offsets.iter().enumerate() {
                 let at = base + offset;
                 let a = self.pixels[at - step];
@@ -260,9 +261,12 @@ impl Picture<'_> {
                     } else {
                         down |= 1 << i;
                     }
-                }
-                if up.count_ones().max(down.count_ones()) as usize + SAMPLES - i - 1 < support {
-                    break;
+                } else {
+                    // Most lines are flat. Reject them before counting bits.
+                    misses += 1;
+                    if misses > SAMPLES - support {
+                        continue 'candidate;
+                    }
                 }
             }
             if (up.count_ones().max(down.count_ones()) as usize) < support {
