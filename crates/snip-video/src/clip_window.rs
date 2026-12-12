@@ -3789,8 +3789,7 @@ impl State {
         }
         self.paint_deferred = 0;
         let client = self.client_rect();
-        let parts: Option<Vec<Rect>> =
-            (!self.whole && target.can_present_parts()).then(|| merge(&self.parts, &client));
+        let partial = !self.whole && target.can_present_parts();
         self.anims.update(&self.bar, None, now);
         self.sync_bar_swap(now);
         if let Some(f) = &self.flyout {
@@ -3808,9 +3807,14 @@ impl State {
                 self.trim_readouts_cache = Some((r, fps, trim_readouts(r, fps)));
             }
         }
-        let areas = parts.clone().unwrap_or_else(|| vec![client]);
+        let areas = if partial {
+            merge(&mut self.parts, &client);
+            self.parts.as_slice()
+        } else {
+            std::slice::from_ref(&client)
+        };
         let painted = target.begin().and_then(|mut p| {
-            for area in &areas {
+            for area in areas {
                 p.clip(RectF::from(*area), |p| {
                     p.clear([0, 0, 0, 0]);
                     self.paint_scene(p, *area, now);
@@ -3818,12 +3822,12 @@ impl State {
             }
             p.finish()
         });
-        let presented = painted.and_then(|()| match &parts {
-            Some(ps) if ps.is_empty() => Ok(()),
-            Some(ps) if visible && ready => target.present_parts_immediate(ps),
-            Some(ps) => target.present_parts(ps),
-            None if visible && ready => target.present_immediate(),
-            None => target.present(),
+        let presented = painted.and_then(|()| match (partial, visible && ready) {
+            (true, _) if areas.is_empty() => Ok(()),
+            (true, true) => target.present_parts_immediate(areas),
+            (true, false) => target.present_parts(areas),
+            (false, true) => target.present_immediate(),
+            (false, false) => target.present(),
         });
         self.target = Some(target);
         self.parts.clear();
@@ -4125,17 +4129,23 @@ fn step_target(
     (to != from && (span.0..=span.1).contains(&to)).then_some(to)
 }
 
-/// `parts` inside `client`, overlapping ones merged.
-fn merge(parts: &[Rect], client: &Rect) -> Vec<Rect> {
-    let mut out: Vec<Rect> = Vec::new();
-    for r in parts.iter().filter_map(|r| r.intersect(client)) {
-        let mut r = r;
-        while let Some(i) = out.iter().position(|o| o.intersect(&r).is_some()) {
-            r = r.union(&out.swap_remove(i));
+/// Clip and merge in place. The first `n` entries are the output so far, always
+/// fitting in the prefix already read. Swap-remove within that prefix only.
+fn merge(parts: &mut Vec<Rect>, client: &Rect) {
+    let mut n = 0;
+    for next in 0..parts.len() {
+        let Some(mut r) = parts[next].intersect(client) else {
+            continue;
+        };
+        while let Some(i) = parts[..n].iter().position(|o| o.intersect(&r).is_some()) {
+            r = r.union(&parts[i]);
+            n -= 1;
+            parts[i] = parts[n];
         }
-        out.push(r);
+        parts[n] = r;
+        n += 1;
     }
-    out
+    parts.truncate(n);
 }
 
 /// Save as: the clip copied to `to` as it is (no re-encode), through a temporary file in
@@ -4161,6 +4171,28 @@ fn copy_clip(from: &Path, to: &Path, cut: &dyn Fn() -> bool, progressed: &dyn Fn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dirty_areas_are_clipped_and_a_bridge_merges_both_sides() {
+        let area = |left, right| Rect {
+            left,
+            top: 0,
+            right,
+            bottom: 10,
+        };
+        let client = area(0, 100);
+        let mut parts = vec![
+            area(-20, -1),
+            area(-5, 15),
+            area(30, 45),
+            area(90, 110),
+            area(14, 31),
+        ];
+        merge(&mut parts, &client);
+        assert_eq!(parts, [area(90, 100), area(0, 45)]);
+        merge(&mut parts, &area(50, 80));
+        assert!(parts.is_empty());
+    }
 
     /// A window shown at the Stop on the stand-in: alone until the player's first frame,
     /// under it while that fades in from nothing (so its first painted frame is the

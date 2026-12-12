@@ -312,7 +312,7 @@ pub struct Home {
     /// Whether the clipboard holds a picture, asked as New's options open.
     clipboard: Rc<dyn Fn() -> bool>,
     /// The keys New's options show beside each action.
-    menu_keys: MenuKeys,
+    menu_keys: Rc<MenuKeys>,
     new_focus: FocusHandle,
     /// The "…" button's focus, which the window gives back when Settings returns here.
     more_focus: FocusHandle,
@@ -403,7 +403,7 @@ impl Home {
             text: false,
             pins: true,
             clipboard: Rc::new(snip_win::clipboard_has_picture),
-            menu_keys: MenuKeys::default(),
+            menu_keys: Rc::default(),
             new_focus,
             more_focus: cx.focus_handle().tab_stop(true),
             shown: true,
@@ -451,7 +451,7 @@ impl Home {
         self.recording = s.recording_offered();
         self.text = s.text.enabled;
         self.pins = s.screenshots.pins;
-        self.menu_keys = s.shortcuts.menu_keys();
+        self.menu_keys = Rc::new(s.shortcuts.menu_keys());
         self.remembered = s.screenshots.mode;
         let shown = self.shown_mode();
         self.scene.update(cx, |sc, cx| sc.set_mode(shown, cx));
@@ -849,7 +849,7 @@ impl Home {
             text: self.text,
             pins: self.pins,
             clipboard: Rc::clone(&self.clipboard),
-            keys: self.menu_keys.clone(),
+            keys: Rc::clone(&self.menu_keys),
             paused: self.paused == Some(true),
         };
         // Accent surface with crisp bottom bevel (`accent_surface`), flattening cleanly on press
@@ -1407,7 +1407,7 @@ struct Offer {
     pins: bool,
     /// Whether the clipboard holds a picture: Pin from clipboard is enabled.
     clipboard: Rc<dyn Fn() -> bool>,
-    keys: MenuKeys,
+    keys: Rc<MenuKeys>,
     paused: bool,
 }
 

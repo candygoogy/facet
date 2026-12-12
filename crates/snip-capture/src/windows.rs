@@ -17,9 +17,8 @@ use windows::core::BOOL;
 struct CollectState {
     virtual_screen: Option<Rect>,
     windows: Vec<WindowInfo>,
-    /// Indices into `windows` of those that may hold a clear margin
-    /// ([`may_have_clear_margin`]), for [`hug_shown_parts`].
-    clear_margin: Vec<usize>,
+    /// Id and bounds of windows that may hold a clear margin, for [`Hug::run`].
+    clear_margin: Vec<(u64, Rect)>,
 }
 
 /// State passed into the `EnumWindows` callback for bounds-only snapshots (magnetic edges).
@@ -33,7 +32,7 @@ struct CollectRectsState {
 /// shadow, in physical pixels when the process is per-monitor DPI aware. A frameless popup
 /// whose bounds also hold a clear margin (the taskbar's overflow of hidden icons and other
 /// Windows 11 XAML flyouts) is narrowed to what it shows, as its UI Automation parts give it
-/// ([`hug_shown_parts`]); only such windows cost that look.
+/// ([`Hug::run`]); only such windows cost that look.
 pub fn window_snapshot() -> Vec<WindowInfo> {
     let (mut windows, hug) = window_snapshot_quick();
     if let Some(hug) = hug {
@@ -55,11 +54,7 @@ pub fn window_snapshot_quick() -> (Vec<WindowInfo>, Option<Hug>) {
     // SAFETY: the callback only accesses `state`, which outlives the call. A failed
     // enumeration leaves what was collected so far.
     let _ = unsafe { EnumWindows(Some(collect), LPARAM((&raw mut state) as isize)) };
-    let asked: Vec<(u64, Rect)> = state
-        .clear_margin
-        .iter()
-        .filter_map(|&i| state.windows.get(i).map(|w| (w.id, w.bounds)))
-        .collect();
+    let asked = state.clear_margin;
     let hug = (!asked.is_empty()).then_some(Hug { asked });
     (state.windows, hug)
 }
@@ -78,26 +73,44 @@ pub struct Hugged(pub Vec<(u64, Rect)>);
 impl Hug {
     /// Looks at what each window shows through UI Automation. Blocks, for up to 150 ms per
     /// window: call it off the UI thread.
-    pub fn run(self) -> Hugged {
-        let mut windows: Vec<WindowInfo> = self
-            .asked
-            .iter()
-            .map(|&(id, bounds)| WindowInfo {
-                id,
-                bounds,
-                title: String::new(),
-            })
-            .collect();
-        let all: Vec<usize> = (0..windows.len()).collect();
-        hug_shown_parts(&mut windows, &all);
-        Hugged(
-            windows
-                .into_iter()
-                .zip(self.asked)
-                .filter(|(w, (_, before))| w.bounds != *before)
-                .map(|(w, _)| (w.id, w.bounds))
-                .collect(),
-        )
+    pub fn run(mut self) -> Hugged {
+        let own = std::process::id();
+        self.asked.retain(|&(id, _)| {
+            let h = HWND(id as usize as *mut core::ffi::c_void);
+            let mut pid = 0u32;
+            // SAFETY: `pid` is a valid out pointer.
+            unsafe { GetWindowThreadProcessId(h, Some(&raw mut pid)) };
+            pid != own && !is_shell_desktop(h)
+        });
+        if self.asked.is_empty() {
+            return Hugged::default();
+        }
+        // The caller's COM apartment is unknown. Pass just ids and bounds to
+        // the MTA thread, narrowing the same list down to the changed windows.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || snip_win::with_mta(|| self.narrowed()))
+                .join()
+                .unwrap_or_default()
+        })
+    }
+
+    fn narrowed(mut self) -> Hugged {
+        let Ok(client) = crate::uia::Client::new() else {
+            return Hugged::default();
+        };
+        self.asked.retain_mut(|(id, bounds)| {
+            let h = HWND(*id as usize as *mut core::ffi::c_void);
+            let Some(shown) = client
+                .part_rects(h)
+                .and_then(|parts| shown_bounds(*bounds, parts))
+            else {
+                return false;
+            };
+            *bounds = shown;
+            true
+        });
+        Hugged(self.asked)
     }
 }
 
@@ -161,20 +174,16 @@ unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
     // the enumeration and used by nothing else meanwhile.
     let state = unsafe { &mut *(data.0 as *mut CollectState) };
     if let Some((raw, bounds)) = describe(h, state.virtual_screen) {
-        // No DWM frame (the bounds are the window's own) and the style of a frameless
-        // composed popup: two plain reads, so every other window costs nothing more.
-        // SAFETY: plain read-only queries.
-        let (style, ex_style) = unsafe {
-            (
-                GetWindowLongW(h, GWL_STYLE) as u32,
-                GetWindowLongW(h, GWL_EXSTYLE) as u32,
-            )
-        };
-        if raw == bounds && may_have_clear_margin(style, ex_style) {
-            state.clear_margin.push(state.windows.len());
+        let id = h.0 as usize as u64;
+        // Only a window without a DWM frame needs a style query, and only a
+        // frameless popup needs the extended style too.
+        // SAFETY: plain read-only query on the enumerated handle.
+        let style = |index| unsafe { GetWindowLongW(h, index) as u32 };
+        if raw == bounds && may_have_clear_margin(style(GWL_STYLE), || style(GWL_EXSTYLE)) {
+            state.clear_margin.push((id, bounds));
         }
         state.windows.push(WindowInfo {
-            id: h.0 as usize as u64,
+            id,
             bounds,
             title: title(h),
         });
@@ -228,68 +237,24 @@ fn describe(h: HWND, virtual_screen: Option<Rect>) -> Option<(Rect, Rect)> {
 /// (`TopLevelWindowForOverflowXamlIsland`), whose window spans a clear margin around the
 /// panel it shows (room for its shadow and its slide). Windows with a caption or a sizing
 /// frame are left out: DWM's frame bounds already give what they show.
-fn may_have_clear_margin(style: u32, ex_style: u32) -> bool {
+fn may_have_clear_margin(style: u32, ex_style: impl FnOnce() -> u32) -> bool {
     style & WS_POPUP.0 != 0
         && style & WS_CAPTION.0 != WS_CAPTION.0
         && style & WS_THICKFRAME.0 == 0
-        && ex_style & WS_EX_NOREDIRECTIONBITMAP.0 != 0
+        && ex_style() & WS_EX_NOREDIRECTIONBITMAP.0 != 0
 }
 
 /// What window `window` shows, from its UI Automation parts' rectangles: their union inside
 /// the window, leaving out those that span all of it (the window's root or the XAML island,
 /// which cover the clear margin too). `None` when nothing smaller is there, too small to be
 /// a zone, or the union is the window: it then keeps its own bounds.
-fn shown_bounds(window: Rect, parts: &[Rect]) -> Option<Rect> {
+fn shown_bounds(window: Rect, parts: impl IntoIterator<Item = Rect>) -> Option<Rect> {
     let union = parts
-        .iter()
+        .into_iter()
         .filter_map(|p| p.intersect(&window))
         .filter(|r| *r != window)
         .reduce(|a, b| a.union(&b))?;
     (union != window && snip_geometry::zone_large_enough(&union)).then_some(union)
-}
-
-/// Narrows `windows[i]` for each `i` in `which` to what it shows ([`shown_bounds`]). One UI
-/// Automation client on a thread of its own in COM's multithreaded apartment (the caller's
-/// apartment is unknown), with [`crate::uia::DEADLINE`] per window; a window that does not
-/// answer in time, or is the shell's desktop or Facet's own, keeps its bounds.
-fn hug_shown_parts(windows: &mut [WindowInfo], which: &[usize]) {
-    let own = std::process::id();
-    let asked: Vec<(usize, HWND, Rect)> = which
-        .iter()
-        .filter_map(|&i| {
-            let w = windows.get(i)?;
-            let h = HWND(w.id as usize as *mut core::ffi::c_void);
-            let mut pid = 0u32;
-            // SAFETY: `pid` is a valid out pointer.
-            unsafe { GetWindowThreadProcessId(h, Some(&raw mut pid)) };
-            (pid != own && !is_shell_desktop(h)).then_some((i, h, w.bounds))
-        })
-        .collect();
-    if asked.is_empty() {
-        return;
-    }
-    // Raw handles are not `Send`; the scoped thread gets their values.
-    let ids: Vec<isize> = asked.iter().map(|(_, h, _)| h.0 as isize).collect();
-    let found: Vec<Option<Vec<Rect>>> = std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                snip_win::with_mta(|| {
-                    let Ok(client) = crate::uia::Client::new() else {
-                        return Vec::new();
-                    };
-                    ids.iter()
-                        .map(|&h| client.part_rects(HWND(h as *mut core::ffi::c_void)))
-                        .collect()
-                })
-            })
-            .join()
-            .unwrap_or_default()
-    });
-    for ((i, _, window), parts) in asked.into_iter().zip(found) {
-        if let Some(shown) = parts.and_then(|p| shown_bounds(window, &p)) {
-            windows[i].bounds = shown;
-        }
-    }
 }
 
 /// True for the shell's desktop windows (`Progman`, "Program Manager", and `WorkerW`, which
@@ -411,13 +376,15 @@ mod tests {
     #[test]
     fn only_frameless_composed_popups_may_have_a_clear_margin() {
         // TopLevelWindowForOverflowXamlIsland.
-        assert!(may_have_clear_margin(0x8400_0000, 0x0020_0088));
+        assert!(may_have_clear_margin(0x8400_0000, || 0x0020_0088));
         // Chrome_WidgetWin_1, ApplicationFrameWindow, CASCADIA_HOSTING_WINDOW_CLASS.
-        assert!(!may_have_clear_margin(0x16CF_0000, 0x0020_0100));
-        assert!(!may_have_clear_margin(0x95CF_0000, 0x0020_0100));
-        assert!(!may_have_clear_margin(0x14CF_0000, 0x0020_0100));
+        assert!(!may_have_clear_margin(0x16CF_0000, || unreachable!(
+            "framed window queried its extended style"
+        )));
+        assert!(!may_have_clear_margin(0x95CF_0000, || 0x0020_0100));
+        assert!(!may_have_clear_margin(0x14CF_0000, || 0x0020_0100));
         // Shell_TrayWnd: a popup, but drawn through a redirection surface.
-        assert!(!may_have_clear_margin(0x9600_0000, 0x0000_0088));
+        assert!(!may_have_clear_margin(0x9600_0000, || 0x0000_0088));
     }
 
     /// The overflow's window as recorded (3386,1917 to 3737,2088 at 150 %), with its XAML
@@ -431,11 +398,11 @@ mod tests {
         let icon_a = rect(3458, 1977, 3506, 2025);
         let icon_b = rect(3512, 1977, 3560, 2025);
         let parts = [island, panel, icon_a, icon_b];
-        assert_eq!(shown_bounds(window, &parts), Some(panel));
+        assert_eq!(shown_bounds(window, parts), Some(panel));
         // Parts only (no panel element): their union, clipped to the window.
         let spill = rect(3700, 2050, 3800, 2100);
         assert_eq!(
-            shown_bounds(window, &[island, icon_a, spill]),
+            shown_bounds(window, [island, icon_a, spill]),
             Some(rect(3458, 1977, 3737, 2088))
         );
     }
@@ -443,16 +410,13 @@ mod tests {
     #[test]
     fn a_flyout_without_smaller_parts_keeps_its_bounds() {
         let window = rect(3386, 1917, 3737, 2088);
-        assert_eq!(shown_bounds(window, &[]), None);
-        assert_eq!(
-            shown_bounds(window, &[window, rect(0, 0, 4000, 2200)]),
-            None
-        );
+        assert_eq!(shown_bounds(window, []), None);
+        assert_eq!(shown_bounds(window, [window, rect(0, 0, 4000, 2200)]), None);
         // Off the window, empty, or too small to be a zone.
         assert_eq!(
             shown_bounds(
                 window,
-                &[
+                [
                     rect(0, 0, 100, 100),
                     Rect::default(),
                     rect(3400, 1930, 3402, 1932)
@@ -464,7 +428,7 @@ mod tests {
         assert_eq!(
             shown_bounds(
                 window,
-                &[rect(3386, 1917, 3600, 2088), rect(3600, 1917, 3737, 2088)]
+                [rect(3386, 1917, 3600, 2088), rect(3600, 1917, 3737, 2088)]
             ),
             None
         );

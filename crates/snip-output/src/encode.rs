@@ -74,22 +74,12 @@ pub(crate) fn premultiply([b, g, r, a]: [u8; 4]) -> [u8; 4] {
 /// `b` as a PNG: 8-bit RGB when every pixel is opaque (a quarter fewer bytes to filter and
 /// compress), else 8-bit RGBA with straight alpha; no chunks beyond the image itself.
 ///
-/// Starts optimistically as RGB (skipping a full-frame opacity pre-scan on the common opaque
-/// case) and restarts as RGBA at the first non-opaque band, producing identical output.
+/// Checks the four corners for transparency before trying RGB, avoiding a full-frame
+/// opacity scan on the common opaque case.
 ///
 /// Empty if `b` is not valid (no pixels, or a buffer of the wrong length).
 pub fn encode_png(b: &Bitmap) -> Vec<u8> {
-    if !is_valid(b) {
-        return Vec::new();
-    }
-    let never = || false;
-    match encode_png_with(b, false, png::ColorType::Rgb, &never) {
-        Ok(out) => out,
-        Err(Halt::NotOpaque) => {
-            encode_png_with(b, false, png::ColorType::Rgba, &never).unwrap_or_default()
-        }
-        Err(Halt::Nothing) => Vec::new(),
-    }
+    png_bytes(b, false, &|| false).unwrap_or_default()
 }
 
 /// Writes the premultiplied BGRA pixels of `bgra` into `rgb`, three bytes each, and tells
@@ -227,18 +217,30 @@ fn with_band_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
 /// full-size copy of the picture) and asks `stop` before each band: `None` as soon as it returns true, and
 /// when `b` is not valid.
 ///
-/// It starts as RGB, since the colour type goes in the header before any pixel; at the first
-/// band with a pixel that is not opaque it starts again as RGBA. A freeform cut's transparent
-/// corners are in the first band, so little is thrown away.
+/// Uses the same colour choice as [`encode_png`].
 pub fn encode_png_fast(b: &Bitmap, stop: impl Fn() -> bool) -> Option<Vec<u8>> {
+    png_bytes(b, true, &stop)
+}
+
+fn png_bytes(b: &Bitmap, fast: bool, stop: &impl Fn() -> bool) -> Option<Vec<u8>> {
     if !is_valid(b) {
         return None;
     }
-    match encode_png_with(b, true, png::ColorType::Rgb, &stop) {
-        Ok(out) => Some(out),
-        Err(Halt::NotOpaque) => encode_png_with(b, true, png::ColorType::Rgba, &stop).ok(),
-        Err(Halt::Nothing) => None,
+    // Freeform cuts and gaps between monitors often reach a corner. Even a gap
+    // confined to the bottom row would otherwise throw away the entire RGB stream.
+    let stride = b.size.w as usize * 4;
+    let len = b.bgra.len();
+    if [3, stride - 1, len - stride + 3, len - 1]
+        .into_iter()
+        .all(|i| b.bgra[i] == 255)
+    {
+        match encode_png_with(b, fast, png::ColorType::Rgb, stop) {
+            Ok(out) => return Some(out),
+            Err(Halt::Nothing) => return None,
+            Err(Halt::NotOpaque) => {}
+        }
     }
+    encode_png_with(b, fast, png::ColorType::Rgba, stop).ok()
 }
 
 /// Why [`encode_png_with`] gave no PNG.
@@ -752,13 +754,33 @@ pub(crate) mod tests {
 
     #[test]
     fn one_transparent_pixel_keeps_rgba() {
-        // The last pixel, so the fast encoder meets it in its last band and starts again.
+        // A non-corner pixel in the last band still forces a restart.
         let mut b = opaque(64, BAND_ROWS as u32 * 3);
         let end = b.bgra.len();
-        b.bgra[end - 4..].fill(0);
+        b.bgra[end - 8..end - 4].fill(0);
         for bytes in [encode_png(&b), encode_png_fast(&b, || false).unwrap()] {
             assert_eq!(colour_of(&bytes), png::ColorType::Rgba);
             assert_eq!(decode_png(&bytes).as_ref(), Some(&b));
+        }
+    }
+
+    #[test]
+    fn transparent_corners_take_one_pass_and_match_direct_rgba_encoding() {
+        let w = 17;
+        let h = BAND_ROWS * 3 + 1;
+        for i in [0, w - 1, (h - 1) * w, w * h - 1] {
+            let mut b = opaque(w as u32, h as u32);
+            b.bgra[i * 4..i * 4 + 4].fill(0);
+            let bands = Cell::new(0);
+            let fast = encode_png_fast(&b, || {
+                bands.set(bands.get() + 1);
+                false
+            })
+            .unwrap();
+            assert_eq!(bands.get(), h.div_ceil(BAND_ROWS));
+            let rgba = |fast| encode_png_with(&b, fast, png::ColorType::Rgba, &|| false).ok();
+            assert_eq!(Some(fast), rgba(true));
+            assert_eq!(Some(encode_png(&b)), rgba(false));
         }
     }
 

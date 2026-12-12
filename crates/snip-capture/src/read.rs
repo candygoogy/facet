@@ -10,7 +10,7 @@
 
 use std::mem::MaybeUninit;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use snip_geometry::{Bitmap, Rect, Region, Size, luma_bgra};
 use snip_win::{CopyJob, Taken, Wake, background_off_thread, copy_off_thread, split};
@@ -313,7 +313,7 @@ fn assemble_split(
     let bands = h.div_ceil(BAND);
     let tap_bands = if tap_rows.is_some() { bands } else { 0 };
     let tap_left = AtomicUsize::new(tap_bands);
-    let colour = AtomicU32::new(0);
+    let lit = AtomicBool::new(false);
     let stopped = AtomicBool::new(false);
     let all = split(tap_bands + bands, &|i| {
         if stopped.load(Ordering::Relaxed) || stop() {
@@ -327,15 +327,15 @@ fn assemble_split(
         let ys = band * BAND..((band + 1) * BAND).min(h);
         // SAFETY: band `band` of `target` is written by this task alone, inside the
         // `total` bytes both targets hold; nothing reads them before `split` returns.
-        let c = unsafe { write_rows(bounds, parts, target, ys, bottom_up, gaps) };
+        let band_lit = unsafe { write_rows(bounds, parts, target, ys, bottom_up, gaps) };
         if bottom_up {
             if tap_left.fetch_sub(1, Ordering::AcqRel) == 1
                 && let Some(tap) = tap.lock().ok().and_then(|mut t| t.take())
             {
                 tap.done(true);
             }
-        } else {
-            colour.fetch_or(c, Ordering::Relaxed);
+        } else if band_lit {
+            lit.store(true, Ordering::Relaxed);
         }
     });
     // Not written after all (stopped, a task failed, or no room).
@@ -347,27 +347,44 @@ fn assemble_split(
     }
     // SAFETY: every band of `bgra`'s `total` bytes was written (`all`, not stopped).
     unsafe { bgra.set_len(total) };
-    const ALPHA: u32 = 0xff00_0000;
     Some(finish(
         bounds,
         region,
         Some(Bitmap { size, bgra }),
-        colour.load(Ordering::Relaxed) & !ALPHA != 0,
+        lit.load(Ordering::Relaxed),
     ))
 }
 
-/// Whether some pixel of `bounds` may be covered by none of `parts`, so rows must be
-/// zeroed before the parts are copied in. Only a single part that is the whole picture
-/// leaves none: summing areas would miss gaps when parts overlap (odd monitor layouts).
+/// Only skip clearing uninitialised rows when every pixel will be written. Disjoint
+/// parts inside the bounds can be counted exactly, even across several monitors.
 fn leaves_gaps(bounds: Rect, parts: &[Part<'_>]) -> bool {
-    !matches!(parts, [(part, ..)] if *part == bounds)
+    if let [(part, ..)] = parts {
+        return *part != bounds;
+    }
+    // The row writer uses signed offsets within the selection.
+    if bounds.width() > i32::MAX as u32 || bounds.height() > i32::MAX as u32 {
+        return true;
+    }
+    let area = |r: Rect| u64::from(r.width()) * u64::from(r.height());
+    let mut covered = 0;
+    for (i, &(part, ..)) in parts.iter().enumerate() {
+        if part.intersect(&bounds) != Some(part)
+            || parts[..i]
+                .iter()
+                .any(|(other, ..)| part.intersect(other).is_some())
+        {
+            return true;
+        }
+        covered += area(part);
+    }
+    covered != area(bounds)
 }
 
 /// Writes rows `ys` of the picture of `bounds` (counted from its top) from `parts` into
 /// `out`, which holds the whole picture, opaque as [`paste`] makes them; `bottom_up` as a
 /// DIB has them. With `gaps`, what no part covers is written as zero. Rows are written in
-/// the order they lie in `out`, which faults fresh pages in fastest. The bitwise OR of the
-/// pixels copied.
+/// the order they lie in `out`, which faults fresh pages in fastest. For the picture
+/// (top-down), returns whether any copied pixel was non-black.
 ///
 /// # Safety
 /// `out` holds `4 * w * h` writable bytes, and no one else uses these rows meanwhile.
@@ -378,10 +395,10 @@ unsafe fn write_rows(
     ys: std::ops::Range<usize>,
     bottom_up: bool,
     gaps: bool,
-) -> u32 {
+) -> bool {
     let (w, h) = (bounds.width() as usize, bounds.height() as usize);
     let row = w * 4;
-    let mut colour = 0u32;
+    let mut lit = false;
     let mut one = |y: usize| {
         let at = if bottom_up { h - 1 - y } else { y } * row;
         // SAFETY: row `y` lies inside the `4 * w * h` bytes (the caller's promise), and only
@@ -407,7 +424,12 @@ unsafe fn write_rows(
                 continue;
             };
             match data.get(from..from + len) {
-                Some(src) => colour |= copy_opaque_row(dst, src),
+                // Only the picture needs the black check, and only until a lit pixel
+                // is found in this band. The clipboard rows never need the reduction.
+                Some(src) if bottom_up || lit => {
+                    copy_opaque_row::<false>(dst, src);
+                }
+                Some(src) => lit = copy_opaque_row::<true>(dst, src) & 0x00ff_ffff != 0,
                 // Never left unwritten (a mapping shorter than its rows: not seen).
                 None => dst.fill(MaybeUninit::new(0)),
             }
@@ -418,7 +440,7 @@ unsafe fn write_rows(
     } else {
         ys.for_each(&mut one);
     }
-    colour
+    lit
 }
 
 /// The picture of `region` from the pixels copied into `out` (`lit`: one of them is not
@@ -727,10 +749,10 @@ pub fn is_all_black(b: &Bitmap) -> bool {
 }
 
 /// Copies `src` (a slice of 4-byte BGRA pixels) into uninitialised `dst` (same length),
-/// forcing alpha to `0xFF` and returning the bitwise OR of all source pixels. Unrolled 4
+/// forcing alpha to `0xFF` and, with `CHECK`, returning the OR of all source pixels. Unrolled 4
 /// pixels per iteration with independent accumulators so LLVM emits wide SIMD loads/OR/stores.
 #[inline]
-fn copy_opaque_row(dst: &mut [MaybeUninit<u8>], src: &[u8]) -> u32 {
+fn copy_opaque_row<const CHECK: bool>(dst: &mut [MaybeUninit<u8>], src: &[u8]) -> u32 {
     const ALPHA: u32 = 0xff00_0000;
     let pixels = src.len() / 4;
     let mut c0 = 0u32;
@@ -748,10 +770,12 @@ fn copy_opaque_row(dst: &mut [MaybeUninit<u8>], src: &[u8]) -> u32 {
             let v1 = src_ptr.add(4).cast::<u32>().read_unaligned();
             let v2 = src_ptr.add(8).cast::<u32>().read_unaligned();
             let v3 = src_ptr.add(12).cast::<u32>().read_unaligned();
-            c0 |= v0;
-            c1 |= v1;
-            c2 |= v2;
-            c3 |= v3;
+            if CHECK {
+                c0 |= v0;
+                c1 |= v1;
+                c2 |= v2;
+                c3 |= v3;
+            }
             dst_ptr.cast::<u32>().write_unaligned(v0 | ALPHA);
             dst_ptr.add(4).cast::<u32>().write_unaligned(v1 | ALPHA);
             dst_ptr.add(8).cast::<u32>().write_unaligned(v2 | ALPHA);
@@ -765,7 +789,9 @@ fn copy_opaque_row(dst: &mut [MaybeUninit<u8>], src: &[u8]) -> u32 {
         // SAFETY: remaining pixels stay strictly within `pixels * 4 <= src.len() == dst.len()`.
         unsafe {
             let v = src_ptr.cast::<u32>().read_unaligned();
-            colour |= v;
+            if CHECK {
+                colour |= v;
+            }
             dst_ptr.cast::<u32>().write_unaligned(v | ALPHA);
             src_ptr = src_ptr.add(4);
             dst_ptr = dst_ptr.add(4);
@@ -806,7 +832,7 @@ fn paste_direct(
             let band = BAND.min(h - y);
             if contiguous {
                 let (from, to) = (y * row, (y + band) * row);
-                colour |= copy_opaque_row(&mut spare[from..to], &pixels[from..to]);
+                colour |= copy_opaque_row::<true>(&mut spare[from..to], &pixels[from..to]);
                 written = to;
             } else {
                 for i in y..y + band {
@@ -816,7 +842,7 @@ fn paste_direct(
                     let Some(dst) = spare.get_mut(written..written + row) else {
                         break 'bands;
                     };
-                    colour |= copy_opaque_row(dst, src);
+                    colour |= copy_opaque_row::<true>(dst, src);
                     written += row;
                 }
             }
@@ -970,6 +996,36 @@ mod tests {
     }
 
     #[test]
+    fn gap_check_matches_pixel_coverage_for_two_monitors() {
+        let bounds = rect(-2, -1, 2, 2);
+        let mut pieces = Vec::new();
+        for x in bounds.left..bounds.right {
+            for y in bounds.top..bounds.bottom {
+                for right in x + 1..=bounds.right {
+                    for bottom in y + 1..=bounds.bottom {
+                        pieces.push(rect(x, y, right, bottom));
+                    }
+                }
+            }
+        }
+        for &a in &pieces {
+            for &b in &pieces {
+                let gap = (bounds.top..bounds.bottom).any(|y| {
+                    (bounds.left..bounds.right).any(|x| {
+                        let p = Point { x, y };
+                        !a.contains(p) && !b.contains(p)
+                    })
+                });
+                let clear = leaves_gaps(bounds, &[(a, &[], 0), (b, &[], 0)]);
+                // Overlap can conservatively clear even if all pixels are covered.
+                if gap || a.intersect(&b).is_none() {
+                    assert_eq!(clear, gap, "{a:?} {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn overlapping_parts_count_as_gaps() {
         // Two 2x2 parts of a 4x2 selection overlap by a column, so their areas sum to the
         // whole (8 pixels) while column 3 is covered by neither.
@@ -982,6 +1038,33 @@ mod tests {
         assert!(leaves_gaps(bounds, &overlapping));
         let whole: [Part<'_>; 1] = [(bounds, &data[..], 16)];
         assert!(!leaves_gaps(bounds, &whole));
+    }
+
+    #[test]
+    fn split_copy_detects_colour_in_either_band_and_keeps_writing_after_it() {
+        let bounds = rect(-3, 0, 5, BAND as i32 + 1);
+        let left = Rect { right: 0, ..bounds };
+        let right = Rect { left: 0, ..bounds };
+        let mut a = vec![0; left.height() as usize * 16];
+        let mut b = vec![0; right.height() as usize * 20];
+        for p in b.as_chunks_mut::<4>().0 {
+            p[3] = 255;
+        }
+        for n in 0..3 {
+            if n == 1 {
+                b[BAND * 20 + 18] = 1;
+            } else if n == 2 {
+                a[0] = 2;
+            }
+            let parts: [Part<'_>; 2] = [(left, &a, 16), (right, &b, 20)];
+            let got = assemble_split(bounds, &Region::Rect(bounds), &parts, None, &never).unwrap();
+            let mut expected = Bitmap::new(bounds.size());
+            for (part, data, pitch) in parts {
+                paste(&mut expected, bounds, part, data, pitch, &never);
+            }
+            assert_eq!(got.bitmap, expected);
+            assert_eq!(got.all_black, n == 0);
+        }
     }
 
     #[test]

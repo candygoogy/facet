@@ -15,7 +15,7 @@
 #![allow(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Sink, Write, sink};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -156,38 +156,22 @@ pub fn estimate_gif_bytes(
     Ok(extrapolate(&done, done.frames as u64))
 }
 
-/// The sampled GIF of an estimate. A failure on a device kept from an earlier run (gone with
-/// a graphics reset) is tried once more on a new one.
+/// Count the sampled GIF without keeping its bytes. If a device kept from an earlier
+/// run fails after a graphics reset, try once more on a new device.
 fn estimate(
     src: &Path,
     range: Option<TrimRange>,
     opts: GifOptions,
     cancel: &dyn Fn() -> bool,
-) -> Result<Done<Vec<u8>>, MediaError> {
+) -> Result<Done<Sink>, MediaError> {
     let progress = |_| !cancel();
     let kept = KeptDevice::take()?;
     let reused = kept.reused;
-    match encode(
-        src,
-        range,
-        opts,
-        ESTIMATE_EVERY,
-        Vec::new(),
-        &progress,
-        kept,
-    ) {
+    match encode(src, range, opts, ESTIMATE_EVERY, sink(), &progress, kept) {
         Err(e) if reused && !matches!(e, MediaError::Cancelled) => {
             tracing::warn!("GIF: estimate failed on the kept device ({e}); on a new one");
             let fresh = KeptDevice::new()?;
-            encode(
-                src,
-                range,
-                opts,
-                ESTIMATE_EVERY,
-                Vec::new(),
-                &progress,
-                fresh,
-            )
+            encode(src, range, opts, ESTIMATE_EVERY, sink(), &progress, fresh)
         }
         r => r,
     }
@@ -195,10 +179,9 @@ fn estimate(
 
 /// The bytes of a GIF of `frames` frames, from the frames `done` made (one in
 /// `ESTIMATE_EVERY`): its header, the frames' mean size times `frames`, the trailer.
-fn extrapolate(done: &Done<Vec<u8>>, frames: u64) -> u64 {
-    let total = done.sink.len() as u64;
+fn extrapolate(done: &Done<Sink>, frames: u64) -> u64 {
     // The trailer is one byte; the frames are what lies between it and the header.
-    let body = total.saturating_sub(done.header + 1);
+    let body = done.bytes.saturating_sub(done.header + 1);
     let made = (done.made as u64).max(1);
     done.header + body * frames / made + 1
 }
@@ -325,6 +308,8 @@ pub fn release_gif_device() {
 /// What `encode` made.
 struct Done<W> {
     sink: W,
+    /// Total bytes written, including the trailer.
+    bytes: u64,
     /// Bytes before the first frame (header, screen descriptor, loop extension).
     header: u64,
     /// GIF frames in the whole GIF.
@@ -466,7 +451,8 @@ fn encode_on<W: Write + Send>(
                     Err(MediaError::Unsupported("no frames to make a GIF of"))
                 } else {
                     Ok(Done {
-                        sink,
+                        sink: sink.inner,
+                        bytes: sink.n,
                         header,
                         frames,
                         made,
@@ -883,7 +869,7 @@ fn write_frames<W: Write>(
     h: u16,
     frames: Receiver<Made>,
     stop: &AtomicBool,
-) -> Result<(W, u64, usize), MediaError> {
+) -> Result<(Counting<W>, u64, usize), MediaError> {
     let fail = |e| {
         stop.store(true, Ordering::Relaxed);
         gif_err(e)
@@ -912,7 +898,7 @@ fn write_frames<W: Write>(
         }
     }
     let sink = enc.into_inner().map_err(fail)?;
-    Ok((sink.inner, header, next))
+    Ok((sink, header, next))
 }
 
 /// Decodes and downscales `frames` (frame indices at the clip's frame rate) from `path`
@@ -1613,6 +1599,27 @@ mod tests {
         release_gif_device();
         again.keep();
         assert!(!kept());
+    }
+
+    #[test]
+    fn counting_a_sample_matches_the_encoded_gif_including_repeats_and_trailer() {
+        let frames = || {
+            let (tx, rx) = sync_channel(2);
+            let mut frame = exact_palette_from_bgra(2, 1, &[0, 0, 0, 255, 0, 0, 255, 255]).unwrap();
+            frame.make_lzw_pre_encoded();
+            tx.send((1, None, 5)).unwrap();
+            tx.send((0, Some(frame), 4)).unwrap();
+            rx
+        };
+        let stop = AtomicBool::new(false);
+        let (gif, header, count) = write_frames(Vec::new(), 2, 1, frames(), &stop).unwrap();
+        let (sample, sample_header, written) = write_frames(sink(), 2, 1, frames(), &stop).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(gif.inner.last(), Some(&b';'));
+        assert_eq!(
+            (sample.n, sample_header, written),
+            (gif.inner.len() as u64, header, count)
+        );
     }
 
     #[test]
