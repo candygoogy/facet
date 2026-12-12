@@ -2447,6 +2447,12 @@ impl App {
                 boosted, "warm-up: the overlay's hidden windows raised at the prefix"
             );
         }
+        // Facet's notification banners off the screen now, so they have left by S: Windows
+        // shows them above the overlay, where they would cover what is to be picked. A send
+        // to the notifier's thread, which makes the call to Windows.
+        if ready && let Some(notifier) = self.notifier.as_mut() {
+            notifier.hide_banners("prefix");
+        }
         // The pins' chromes lent to the overlay's hidden windows now, off the open's path.
         if ready
             && self.pins.count() > 0
@@ -4803,6 +4809,12 @@ impl App {
         // After the open and its log: the chromes the overlay holds fade out over it.
         if self.pins.is_covered() {
             self.pins.fade_covered();
+        }
+        // And Facet's notification banners still on screen leave it (those the prefix took
+        // are not taken again): Windows shows them above the overlay. After the first frame,
+        // so the call to Windows on the notifier's thread never competes with the open.
+        if let Some(notifier) = self.notifier.as_mut() {
+            notifier.hide_banners("overlay");
         }
     }
 

@@ -21,7 +21,7 @@ use snip_render::{
     MARKUP_AND_SHARE, PICTURE_DESCRIPTION, PreviewNote, SAVE_ELSEWHERE, preview_lines, thumbnail,
 };
 use snip_win::notification::{
-    ACCEPTS_NOTIFICATIONS, ClickSink, ToastText, Toasts, toast_xml, user_notification_state,
+    ACCEPTS_NOTIFICATIONS, ClickSink, Shown, ToastText, Toasts, toast_xml, user_notification_state,
 };
 use tracing::{info, warn};
 
@@ -59,6 +59,44 @@ const EXIT_WAIT: Duration = Duration::from_millis(500);
 const QUIET_WAIT: Duration = Duration::from_millis(1000);
 /// How often Windows is asked meanwhile.
 const QUIET_POLL: Duration = Duration::from_millis(10);
+/// How long a banner stays on screen when Windows' setting cannot be read (its default).
+const BANNER_SECONDS: u32 = 5;
+/// Added to the banner's time on screen: its slide in, and a pointer resting on it a little.
+const BANNER_MARGIN: Duration = Duration::from_secs(1);
+
+/// The notifications shown lately, newest last, whose banner may still be on screen: a
+/// capture that starts takes them off it ([`Banners::take_on_screen`]), as Windows shows
+/// banners above the overlay. Each is taken once, and never after its time on screen, when
+/// it is in the notification centre already: only the banner goes, the entry stays.
+struct Banners<T> {
+    shown: Vec<(u64, Instant, T)>,
+}
+
+impl<T> Banners<T> {
+    fn new() -> Self {
+        Banners { shown: Vec::new() }
+    }
+
+    /// The notification of `capture` was shown at `at`, replacing one of the same capture.
+    fn shown(&mut self, capture: u64, at: Instant, t: T) {
+        self.forget(capture);
+        self.shown.push((capture, at, t));
+    }
+
+    /// The notification of `capture` was removed.
+    fn forget(&mut self, capture: u64) {
+        self.shown.retain(|(c, _, _)| *c != capture);
+    }
+
+    /// Those whose banner may still be on screen at `now`, a banner staying `stays`, with
+    /// when each was shown; every one is forgotten, those past their time too.
+    fn take_on_screen(&mut self, now: Instant, stays: Duration) -> Vec<(u64, Instant, T)> {
+        std::mem::take(&mut self.shown)
+            .into_iter()
+            .filter(|(_, at, _)| now.saturating_duration_since(*at) < stays)
+            .collect()
+    }
+}
 
 /// What a click on a notification asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,6 +499,9 @@ pub trait Notifier {
     fn show(&mut self, notice: Notice);
     /// Removes the notification of `capture` from the screen and the notification centre.
     fn withdraw(&mut self, capture: u64);
+    /// A capture starts: the banners of snip's notifications still on screen leave it, so
+    /// none covers the overlay; they stay in the notification centre. Returns at once.
+    fn hide_banners(&mut self, _why: &'static str) {}
 }
 
 /// Hands back, from the notifier's thread, a notice Windows refused to show, so its capture
@@ -489,6 +530,8 @@ pub fn windows_notifier() -> NotifierFactory {
 enum Job {
     Show(Notice),
     Withdraw(u64),
+    /// The banners on screen leave it; the log's word for why.
+    HideBanners(&'static str),
     /// Logs how many of snip's notifications the notification centre holds (tests).
     #[cfg(test)]
     CountInCentre(Sender<Option<u32>>),
@@ -558,6 +601,10 @@ impl Notifier for WindowsNotifier {
     fn withdraw(&mut self, capture: u64) {
         self.send(Job::Withdraw(capture));
     }
+
+    fn hide_banners(&mut self, why: &'static str) {
+        self.send(Job::HideBanners(why));
+    }
 }
 
 impl Drop for WindowsNotifier {
@@ -597,14 +644,23 @@ impl Worker {
             warn!("notification: cannot clear an earlier run's ({e})");
         }
         info!(ms = ms_since(started), "notification: ready");
+        // Dropped before the notifier: COM objects of this thread.
+        let mut banners = Banners::new();
         while let Ok(job) = inbox.recv() {
             match job {
-                Job::Show(notice) => self.show(&toasts, notice),
+                Job::Show(notice) => {
+                    let capture = notice.capture;
+                    if let Some(shown) = self.show(&toasts, notice) {
+                        banners.shown(capture, Instant::now(), shown);
+                    }
+                }
+                Job::HideBanners(why) => hide_banners(&toasts, &mut banners, why),
                 #[cfg(test)]
                 Job::CountInCentre(reply) => {
                     let _ = reply.send(toasts.in_centre().ok());
                 }
                 Job::Withdraw(capture) => {
+                    banners.forget(capture);
                     if let Err(e) = toasts.remove(&capture.to_string()) {
                         warn!(capture, "notification: cannot remove ({e})");
                     }
@@ -613,6 +669,7 @@ impl Worker {
                 }
             }
         }
+        drop(banners);
         if let Err(e) = toasts.clear() {
             warn!("notification: cannot clear at exit ({e})");
         }
@@ -620,7 +677,9 @@ impl Worker {
         remove_pictures(&folder);
     }
 
-    fn show(&self, toasts: &Toasts, n: Notice) {
+    /// Shows `n`'s notification; the notification shown, for its banner to be taken off
+    /// the screen later ([`Banners`]).
+    fn show(&self, toasts: &Toasts, n: Notice) -> Option<Shown> {
         let capture = n.capture;
         let started = Instant::now();
         let png = match &n.clip {
@@ -658,19 +717,22 @@ impl Worker {
         }
         let waited_ms = ms_since(started) - built_ms;
         let shown = Instant::now();
-        match toasts.show(&xml, &n.capture.to_string()) {
-            Ok(()) => info!(
-                capture = n.capture,
-                built_ms,
-                state_first,
-                state,
-                waited_ms,
-                show_ms = ms_since(shown),
-                // From the picture on the clipboard to Windows having taken the notification.
-                after_clipboard_ms = n.copied_at.map(ms_since),
-                bytes = png.len(),
-                "notification: shown"
-            ),
+        match toasts.show_kept(&xml, &n.capture.to_string()) {
+            Ok(kept) => {
+                info!(
+                    capture = n.capture,
+                    built_ms,
+                    state_first,
+                    state,
+                    waited_ms,
+                    show_ms = ms_since(shown),
+                    // From the picture on the clipboard to Windows having taken the notification.
+                    after_clipboard_ms = n.copied_at.map(ms_since),
+                    bytes = png.len(),
+                    "notification: shown"
+                );
+                Some(kept)
+            }
             Err(e) => {
                 warn!(
                     capture,
@@ -678,9 +740,47 @@ impl Worker {
                 );
                 self.available.store(false, Ordering::Release);
                 (self.on_refused)(n);
+                None
             }
         }
     }
+}
+
+/// Takes the banners of snip's notifications still on screen off it ([`Banners`]), so none
+/// covers a capture's overlay; each stays in the notification centre. Logs what it did, and
+/// how many the centre holds after, which shows that the entries stayed.
+fn hide_banners(toasts: &Toasts, banners: &mut Banners<Shown>, why: &'static str) {
+    let started = Instant::now();
+    let seconds = snip_win::notification::banner_seconds()
+        .filter(|s| *s > 0)
+        .unwrap_or(BANNER_SECONDS);
+    let stays = Duration::from_secs(u64::from(seconds)) + BANNER_MARGIN;
+    let taken = banners.take_on_screen(started, stays);
+    if taken.is_empty() {
+        return;
+    }
+    let of = taken.len();
+    let mut hidden = 0;
+    for (capture, at, shown) in taken {
+        match toasts.hide(&shown) {
+            Ok(()) => hidden += 1,
+            Err(e) => {
+                warn!(capture, why, "notification: banner not hidden ({e})");
+                // Tried again by the next call (the prefix's, Facet not yet in front, may
+                // fail where the overlay's succeeds); its time on screen still counts.
+                banners.shown(capture, at, shown);
+            }
+        }
+    }
+    info!(
+        why,
+        hidden,
+        of,
+        banner_s = seconds,
+        hide_ms = ms_since(started),
+        in_centre = toasts.in_centre().ok(),
+        "notification: banners taken off the screen for a capture"
+    );
 }
 
 /// The notification's picture: `capture` fitted into [`HERO`] inside its margins, never
@@ -841,6 +941,38 @@ mod tests {
 
     use super::*;
     use snip_win::SaveFailure;
+
+    #[test]
+    fn a_capture_takes_off_only_banners_still_on_screen_and_each_once() {
+        let t0 = Instant::now();
+        let stays = Duration::from_secs(5) + BANNER_MARGIN;
+        let mut banners = Banners::new();
+        banners.shown(1, t0, "old");
+        banners.shown(2, t0 + Duration::from_secs(4), "first");
+        // Shown again for the same capture: one banner, the newer.
+        banners.shown(2, t0 + Duration::from_secs(5), "again");
+        banners.shown(3, t0 + Duration::from_secs(6), "new");
+        // Capture 1's banner went to the notification centre a second ago: left alone.
+        let taken: Vec<_> = banners
+            .take_on_screen(t0 + Duration::from_secs(7), stays)
+            .into_iter()
+            .map(|(c, _, t)| (c, t))
+            .collect();
+        assert_eq!(taken, vec![(2, "again"), (3, "new")]);
+        // A second capture hides nothing again.
+        assert!(
+            banners
+                .take_on_screen(t0 + Duration::from_secs(8), stays)
+                .is_empty()
+        );
+        banners.shown(4, t0 + Duration::from_secs(9), "removed");
+        banners.forget(4);
+        assert!(
+            banners
+                .take_on_screen(t0 + Duration::from_secs(10), stays)
+                .is_empty()
+        );
+    }
 
     fn notice(note: PreviewNote, auto_save: bool) -> Notice {
         Notice {

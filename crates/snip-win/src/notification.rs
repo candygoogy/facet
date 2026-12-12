@@ -228,6 +228,27 @@ pub fn user_notification_state() -> Option<i32> {
 /// [`user_notification_state`] when notifications show (`QUNS_ACCEPTS_NOTIFICATIONS`).
 pub const ACCEPTS_NOTIFICATIONS: i32 = windows::Win32::UI::Shell::QUNS_ACCEPTS_NOTIFICATIONS.0;
 
+/// How long Windows keeps a notification's banner on screen before it goes to the
+/// notification centre: the "Dismiss notifications after this amount of time" setting
+/// (`SPI_GETMESSAGEDURATION`, in seconds; 5 unless changed). `None` when it cannot be read.
+pub fn banner_seconds() -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETMESSAGEDURATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut seconds: u32 = 0;
+    // SAFETY: SPI_GETMESSAGEDURATION writes one ULONG to the pointer, which is valid.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETMESSAGEDURATION,
+            0,
+            Some((&raw mut seconds).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .ok()
+    .map(|()| seconds)
+}
+
 // ---------- Showing, and the clicks ----------
 
 /// What a click on a notification hands over: the arguments of the part clicked (the
@@ -245,6 +266,10 @@ pub struct Toasts {
     activator: Option<u32>,
     com: bool,
 }
+
+/// A notification [`Toasts::show_kept`] showed, for [`Toasts::hide`]. A COM object: dropped
+/// on the thread of its [`Toasts`], before them.
+pub struct Shown(ToastNotification);
 
 /// Removes the notifications the copy named snip left in the notification centre
 /// ([`LEGACY_APP_ID`]): their shortcut is gone and their pictures moved. On a thread of its
@@ -320,6 +345,12 @@ impl Toasts {
     /// of them, or by policy) without an error, so it is asked first: an error then lets
     /// the caller show the corner card instead.
     pub fn show(&self, xml: &str, tag: &str) -> Result<(), WinError> {
+        self.show_kept(xml, tag).map(drop)
+    }
+
+    /// [`Toasts::show`], handing back the notification shown, so its banner can be taken off
+    /// the screen later ([`Toasts::hide`]). Drop it on this thread, before the [`Toasts`].
+    pub fn show_kept(&self, xml: &str, tag: &str) -> Result<Shown, WinError> {
         if let Ok(setting) = self.notifier.Setting()
             && setting != NotificationSetting::Enabled
         {
@@ -339,7 +370,18 @@ impl Toasts {
             .map_err(|e| WinError::from_win("notifications: tag", &e))?;
         self.notifier
             .Show(&toast)
-            .map_err(|e| WinError::from_win("notifications: Show", &e))
+            .map_err(|e| WinError::from_win("notifications: Show", &e))?;
+        Ok(Shown(toast))
+    }
+
+    /// Takes the banner of `shown` off the screen (`ToastNotifier.Hide`: "Removes the
+    /// specified toast notification from the screen"; only on Windows Phone does it also
+    /// leave the notification centre), so it no longer covers a capture's overlay, which it
+    /// would: Windows shows banners above every topmost window.
+    pub fn hide(&self, shown: &Shown) -> Result<(), WinError> {
+        self.notifier
+            .Hide(&shown.0)
+            .map_err(|e| WinError::from_win("notifications: Hide", &e))
     }
 
     /// Removes the notification of the capture `tag` from the screen and the notification
