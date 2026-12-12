@@ -4,7 +4,7 @@
 //! slower: past the idle trim the first frame finds Direct2D's caches and the driver's
 //! buffers given back and the graphics card asleep (real use, 2026-12-10, by time since
 //! the previous capture: `total_ms` p50 6.7 under 15 s, 7.9 from 15 s to 2 min, 14.7 past
-//! 10 min). So at the prefix, when nothing has drawn for [`QUIET`], Core paints the marks
+//! 10 min). So at the prefix, after a trim or [`QUIET`] without drawing, Core paints the marks
 //! layer's first frame off-screen once. Nothing is shown, and Win+Shift held again soon
 //! after (it starts Windows' own shortcuts too) does nothing more.
 //!
@@ -50,7 +50,7 @@ pub(crate) const QUIET: Duration = Duration::from_secs(15);
 pub(crate) struct PrefixWarm {
     /// Something that draws is open or under way now.
     in_use: bool,
-    /// When that last ended, or the last warm-up ran; `None` before either.
+    /// When that last ended, or the last warm-up ran; `None` at startup and after a trim.
     last: Option<Instant>,
 }
 

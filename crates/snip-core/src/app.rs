@@ -3537,6 +3537,9 @@ impl App {
         if let Some(renderer) = self.renderer.as_ref() {
             let started = Instant::now();
             renderer.trim_idle(0, true);
+            // The trim releases the resources the prefix paints to warm. This can
+            // happen five seconds before the usual quiet period would expire.
+            self.prefix_warm = PrefixWarm::default();
             info!(ms = ms_since(started), "renderer: idle memory given back");
         }
     }
@@ -9404,6 +9407,29 @@ mod tests {
                 None => self.0.remove(&k),
             };
         }
+    }
+
+    #[test]
+    fn a_trim_makes_the_next_prefix_warm_even_before_the_quiet_period_ends() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-trim-prefix-{}", std::process::id()));
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        app.renderer = Some(Rc::new(
+            Renderer::new(snip_render::Backend::Software).unwrap(),
+        ));
+        let now = Instant::now();
+        app.prefix_warm.on_turn(true, || now);
+        app.prefix_warm.on_turn(false, || now);
+        let after_trim = now + idle_trim::DELAY;
+        assert!(!app.prefix_warm.on_prefix(after_trim));
+        app.on_idle_trim_timer();
+        assert!(app.prefix_warm.on_prefix(after_trim));
+        assert!(!app.prefix_warm.on_prefix(after_trim));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
