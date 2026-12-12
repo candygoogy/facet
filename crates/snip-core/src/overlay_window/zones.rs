@@ -224,7 +224,7 @@ pub(crate) trait ZoneProvider {
     /// True when top-level window `id` is the shell's desktop, never a zone.
     fn is_desktop(&self, id: u64) -> bool;
     /// Asks for the zones of window `id` whose visible frame is `window`.
-    fn request(&mut self, id: u64, window: Rect, parts: bool);
+    fn request_at(&mut self, id: u64, window: Rect, p: Point) -> Option<Rect>;
     /// Asks ahead, behind every [`ZoneProvider::request`], for the parts of window `id`.
     fn prefetch(&mut self, _id: u64, _window: Rect) {}
     /// Takes in what came in; true when the overlay should hit test again.
@@ -255,8 +255,8 @@ impl ZoneProvider for ZoneSource {
     fn is_desktop(&self, id: u64) -> bool {
         ZoneSource::is_desktop(self, id)
     }
-    fn request(&mut self, id: u64, window: Rect, parts: bool) {
-        ZoneSource::request(self, id, window, parts);
+    fn request_at(&mut self, id: u64, window: Rect, p: Point) -> Option<Rect> {
+        ZoneSource::request_at(self, id, window, p)
     }
     fn prefetch(&mut self, id: u64, window: Rect) {
         ZoneSource::prefetch(self, id, window);
@@ -302,6 +302,8 @@ pub(super) struct ZoneHover {
     occluders: Vec<Rect>,
     /// Which `(window_index, window_id, window_bounds)` `occluders` was collected for.
     occluders_for: Option<(usize, u64, Rect)>,
+    /// Ask for browser controls on leaving the loaded page's interior.
+    page: Option<Rect>,
     /// Scratch buffers for rectangle subtraction, reused across hover frames.
     occlude_scratch: OccludeScratch,
     /// Scratch output for one `occlude_rects` call, reused across hover frames.
@@ -1185,7 +1187,7 @@ impl State {
             s.zones.occluders_for = Some((win_idx, id, bounds));
             // "Windows only" asks for no tree: the top-level window is the one level.
             if parts {
-                src.request(id, bounds, true);
+                s.zones.page = src.request_at(id, bounds, p);
                 // Returning to a window whose gather completed while away:
                 // no worker wake is coming. Keep readback off the move itself.
                 if src.needs_panels(id)
@@ -1194,6 +1196,8 @@ impl State {
                     poll_later(first.hwnd);
                 }
             }
+        } else if parts && s.zones.page.is_some_and(|page| !page.contains(p)) {
+            s.zones.page = src.request_at(id, bounds, p);
         }
         Some((win_idx, id, bounds))
     }

@@ -45,7 +45,9 @@ impl ZoneProvider for FakeZones {
         }
         self.desktop.contains(&id)
     }
-    fn request(&mut self, _id: u64, _window: Rect, _parts: bool) {}
+    fn request_at(&mut self, _id: u64, _window: Rect, _p: Point) -> Option<Rect> {
+        None
+    }
     fn prefetch(&mut self, id: u64, _window: Rect) {
         self.ahead.borrow_mut().push(id);
     }
