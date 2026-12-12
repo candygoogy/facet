@@ -59,8 +59,10 @@ pub(super) enum LineTo {
     /// The selection's line went with nothing else to show: the layer's line fades out
     /// where it is when it is that one, on the light's clock; another goes at once.
     Leave(LineLeave),
-    /// The marks draw the line from this frame: the layer's goes at once. One already
-    /// leaving goes on leaving.
+    /// The marks draw the line from this frame: the layer's goes at once, also one that
+    /// was leaving here (the marks took it on: a highlight came back while it faded, and
+    /// flies on from it; [`snip_render::SelectionAnimations::compositor_leave`] is `None`
+    /// from then).
     TakenBack,
     /// The exit's frames: nothing changes but a line whose look is unknown, painted again.
     Keep,
@@ -250,8 +252,13 @@ impl Window {
                 LayerLine::Leaving { .. } | LayerLine::None => {}
             },
             LineTo::TakenBack => {
-                if matches!(from, LayerLine::Shown { .. }) {
-                    log("hide", "taken_back", None);
+                let reason = match from {
+                    LayerLine::Shown { .. } => Some("taken_back"),
+                    LayerLine::Leaving { .. } => Some("flown_on"),
+                    LayerLine::None => None,
+                };
+                if let Some(reason) = reason {
+                    log("hide", reason, None);
                     self.stack.hide_highlight()?;
                     self.line.state = LayerLine::None;
                     done.changed = true;
