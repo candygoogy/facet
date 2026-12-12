@@ -316,6 +316,26 @@ impl StateBlend {
     }
 }
 
+/// The clip bar and its state, shared between the window and the cross-fade that keeps
+/// a copy of what shows: [`Appearing`] copies it on every change it is fed, and a shared
+/// one is copied by a count.
+type BarPair = Rc<(Bar, ClipBarState)>;
+
+/// Feeds `bar` and `state` to `swap`, through `fed` (what it was fed last), which is made
+/// again only when one of them changed.
+fn feed_bar_swap(
+    swap: &mut Appearing<BarPair>,
+    fed: &mut BarPair,
+    bar: &Bar,
+    state: &ClipBarState,
+    now: Instant,
+) {
+    if fed.0 != *bar || fed.1 != *state {
+        *fed = Rc::new((bar.clone(), state.clone()));
+    }
+    swap.update(Some(fed), now);
+}
+
 /// The play mark on the paused video: a disc of radius `r` around `c` with the play glyph
 /// (`glyph` pixels) in it, blended at `opacity`. The fade's layer is made no larger than
 /// the disc and its antialiased edge: unbounded, Direct2D made it the size of the whole
@@ -1087,7 +1107,10 @@ struct State {
     bar_state: ClipBarState,
     anims: BarAnimations,
     /// Clip bar <-> Trim bar cross-fade (`BLEND`, 83 ms decelerate).
-    bar_swap: Appearing<(Bar, ClipBarState)>,
+    bar_swap: Appearing<BarPair>,
+    /// The bar and its state as last fed to `bar_swap`: made again only when they change,
+    /// so a paint that changes neither copies nothing.
+    bar_fed: BarPair,
     /// Busy status ("Trimming N%", "Preparing…") fade (`TIP`, 167 ms linear).
     busy_presence: Presence,
     busy_ghost: Option<String>,
@@ -1599,10 +1622,11 @@ impl State {
         let bar = clip_bar(layout.bar, scale, &bar_state);
         let mut anims = BarAnimations::new(animate);
         anims.bar_at_once(&bar);
-        let mut bar_swap = Appearing::new(BLEND, animate, |a: &(Bar, ClipBarState), b| {
+        let mut bar_swap = Appearing::new(BLEND, animate, |a: &BarPair, b| {
             a.1.trimming == b.1.trimming
         });
-        bar_swap.show_at_once(&(bar.clone(), bar_state.clone()));
+        let bar_fed = Rc::new((bar.clone(), bar_state.clone()));
+        bar_swap.show_at_once(&bar_fed);
         Ok(State {
             hwnd,
             path,
@@ -1636,6 +1660,7 @@ impl State {
             bar_state,
             anims,
             bar_swap,
+            bar_fed,
             busy_presence: Presence::new(TIP, animate),
             busy_ghost: None,
             play_glyph: GlyphSwap::new(PLAY_ICON),
@@ -2193,8 +2218,13 @@ impl State {
 
     /// Feeds the current bar and bar state into `bar_swap` (`BLEND` cross-fade on trim toggle).
     pub(super) fn sync_bar_swap(&mut self, now: Instant) {
-        self.bar_swap
-            .update(Some(&(self.bar.clone(), self.bar_state.clone())), now);
+        feed_bar_swap(
+            &mut self.bar_swap,
+            &mut self.bar_fed,
+            &self.bar,
+            &self.bar_state,
+            now,
+        );
     }
 
     /// Updates timeline track thickness, thumb dot radius and trim handle hover/press blends.
@@ -4584,6 +4614,35 @@ mod tests {
         assert!(c.w <= 1536 && c.h <= 832 + 1, "{c:?}");
         let small = client_for(Size { w: 200, h: 100 }, Size { w: 1920, h: 1040 }, 100);
         assert_eq!((small.w, small.h), (600, 340));
+    }
+
+    /// The bar cross-fade fed only on change still fades out what showed last: the bar
+    /// and state of the paint before trim mode came, not those when it was first fed.
+    #[test]
+    fn the_bar_cross_fade_fades_out_the_last_bar_fed() {
+        let l = clip_layout(Size { w: 1000, h: 640 }, 100);
+        let t0 = Instant::now();
+        let mut state = bar_state();
+        let mut fed = Rc::new((clip_bar(l.bar, 100, &state), state.clone()));
+        let mut swap = Appearing::new(BLEND, true, |a: &BarPair, b| a.1.trimming == b.1.trimming);
+        swap.show_at_once(&fed);
+        let first = Rc::clone(&fed);
+        let bar = clip_bar(l.bar, 100, &state);
+        feed_bar_swap(&mut swap, &mut fed, &bar, &state, t0);
+        assert!(Rc::ptr_eq(&fed, &first), "nothing changed: nothing copied");
+        state.position_ms = 7_000;
+        state.playing = true;
+        let last = clip_bar(l.bar, 100, &state);
+        feed_bar_swap(&mut swap, &mut fed, &last, &state, t0);
+        let before = state.clone();
+        state.trimming = true;
+        let trim = clip_bar(l.bar, 100, &state);
+        feed_bar_swap(&mut swap, &mut fed, &trim, &state, t0);
+        let Some((ghost, _)) = swap.ghost(t0 + Duration::from_millis(1)) else {
+            panic!("the clip bar fades out");
+        };
+        assert!(ghost.0 == last && ghost.1 == before);
+        assert!(fed.0 == trim && fed.1 == state);
     }
 
     fn bar_state() -> ClipBarState {
