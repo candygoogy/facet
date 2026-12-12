@@ -39,7 +39,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::encode::{decodable, decode_png, encode_png_fast, is_valid, premultiply, unpremultiply};
+use crate::encode::{
+    decodable, decode_png, encode_png_fast, is_opaque, is_valid, premultiply, unpremultiply,
+};
 
 /// Why a copy failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -244,9 +246,13 @@ pub fn flush_clipboard() {
 /// rendering). `None` if the clipboard cannot be opened, holds no picture, or the two forms
 /// differ.
 pub fn read_image() -> Option<Bitmap> {
-    let _open = open_clipboard(None).ok()?;
-    let png = clipboard_bytes(png_format()).and_then(|b| decode_png(&b));
-    let dib = clipboard_bytes(u32::from(CF_DIBV5.0)).and_then(|b| decode_dib(&b));
+    let open = open_clipboard(None).ok()?;
+    let png = open
+        .bytes(png_format())
+        .and_then(|b| decode_png(b.as_ref()));
+    let dib = open
+        .bytes(u32::from(CF_DIBV5.0))
+        .and_then(|b| decode_dib(b.as_ref()));
     match (png, dib) {
         (Some(png), Some(dib)) => (png == dib).then_some(png),
         (png, dib) => png.or(dib),
@@ -259,35 +265,36 @@ pub fn read_image() -> Option<Bitmap> {
 /// or holds no picture this reads. It may wait for another program to render a delayed
 /// format, and decodes the whole picture: call it off the UI thread.
 pub fn paste_image() -> Option<Bitmap> {
-    let _open = open_clipboard(None).ok()?;
+    let open = open_clipboard(None).ok()?;
     picture_of(
-        || clipboard_bytes(png_format()),
-        || clipboard_bytes(u32::from(CF_DIBV5.0)),
-        || clipboard_bytes(u32::from(CF_DIB.0)),
+        || open.bytes(png_format()),
+        || open.bytes(u32::from(CF_DIBV5.0)),
+        || open.bytes(u32::from(CF_DIB.0)),
     )
 }
 
 /// The picture of the first of the clipboard's forms, asked for in this order, that holds
 /// one: `png`, then `dibv5`, then `dib` (only asked for when needed, since asking renders a
 /// delayed format).
-fn picture_of(
-    png: impl FnOnce() -> Option<Vec<u8>>,
-    dibv5: impl FnOnce() -> Option<Vec<u8>>,
-    dib: impl FnOnce() -> Option<Vec<u8>>,
+fn picture_of<B: AsRef<[u8]>>(
+    png: impl FnOnce() -> Option<B>,
+    dibv5: impl FnOnce() -> Option<B>,
+    dib: impl FnOnce() -> Option<B>,
 ) -> Option<Bitmap> {
     png()
-        .and_then(|b| decode_png(&b))
-        .or_else(|| dibv5().and_then(|b| decode_dib(&b)))
-        .or_else(|| dib().and_then(|b| decode_dib(&b)))
+        .and_then(|b| decode_png(b.as_ref()))
+        .or_else(|| dibv5().and_then(|b| decode_dib(b.as_ref())))
+        .or_else(|| dib().and_then(|b| decode_dib(b.as_ref())))
         .filter(|b| b.size.w > 0 && b.size.h > 0)
 }
 
 /// The Unicode text on the clipboard, up to its terminating zero, for tests. `None` if the
 /// clipboard cannot be opened or holds no text.
 pub fn read_text() -> Option<String> {
-    let _open = open_clipboard(None).ok()?;
-    let bytes = clipboard_bytes(u32::from(CF_UNICODETEXT.0))?;
+    let open = open_clipboard(None).ok()?;
+    let bytes = open.bytes(u32::from(CF_UNICODETEXT.0))?;
     let units: Vec<u16> = bytes
+        .as_ref()
         .as_chunks::<2>()
         .0
         .iter()
@@ -300,11 +307,11 @@ pub fn read_text() -> Option<String> {
 /// The files on the clipboard (CF_HDROP) and the "Preferred DropEffect" next to them, for
 /// tests. `None` if the clipboard cannot be opened or holds no files.
 pub fn read_files() -> Option<(Vec<PathBuf>, Option<u32>)> {
-    let _open = open_clipboard(None).ok()?;
-    let bytes = clipboard_bytes(u32::from(CF_HDROP.0))?;
-    let paths = parse_drop_files(&bytes)?;
-    let effect = clipboard_bytes(drop_effect_format())
-        .and_then(|b| Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?)));
+    let open = open_clipboard(None).ok()?;
+    let paths = parse_drop_files(open.bytes(u32::from(CF_HDROP.0))?.as_ref())?;
+    let effect = open
+        .bytes(drop_effect_format())
+        .and_then(|b| Some(u32::from_le_bytes(b.as_ref().get(..4)?.try_into().ok()?)));
     Some((paths, effect))
 }
 
@@ -1005,20 +1012,44 @@ fn put_delayed(format: u32) -> Result<(), WinError> {
     }
 }
 
-/// A copy of the bytes of `format`; the clipboard must be open on this thread.
-fn clipboard_bytes(format: u32) -> Option<Vec<u8>> {
-    // SAFETY: the clipboard is open; the handle stays valid until it is closed, and the
-    // block is read only while locked.
-    unsafe {
-        let handle = GetClipboardData(format).ok()?;
-        let memory = HGLOBAL(handle.0);
-        let data = GlobalLock(memory).cast::<u8>().cast_const();
-        if data.is_null() {
-            return None;
+/// Borrow one clipboard block while decoding it. A 4K DIB would otherwise need a
+/// second 32 MiB allocation just to hold the input.
+struct LockedBytes<'a> {
+    _open: &'a Opened,
+    memory: HGLOBAL,
+    bytes: *const [u8],
+}
+
+impl Opened {
+    fn bytes(&self, format: u32) -> Option<LockedBytes<'_>> {
+        // SAFETY: the clipboard is open and owns the block. The guard borrows this
+        // Opened and keeps the block locked for every read through AsRef.
+        unsafe {
+            let memory = HGLOBAL(GetClipboardData(format).ok()?.0);
+            let data = GlobalLock(memory).cast::<u8>();
+            if data.is_null() {
+                return None;
+            }
+            Some(LockedBytes {
+                _open: self,
+                memory,
+                bytes: std::ptr::slice_from_raw_parts(data, GlobalSize(memory)),
+            })
         }
-        let bytes = std::slice::from_raw_parts(data, GlobalSize(memory)).to_vec();
-        let _ = GlobalUnlock(memory);
-        Some(bytes)
+    }
+}
+
+impl AsRef<[u8]> for LockedBytes<'_> {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: the successful lock covers GlobalSize bytes until the guard drops.
+        unsafe { &*self.bytes }
+    }
+}
+
+impl Drop for LockedBytes<'_> {
+    fn drop(&mut self) {
+        // SAFETY: one successful GlobalLock, and the clipboard is still open.
+        let _ = unsafe { GlobalUnlock(self.memory) };
     }
 }
 
@@ -1311,17 +1342,31 @@ fn decode_dib(b: &[u8]) -> Option<Bitmap> {
     offset = offset.checked_add(colours.checked_mul(4)?)?;
     let data = b.get(offset..)?.get(..len)?;
     let alpha_used = has_alpha_mask || data.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
-    let mut bgra = Vec::with_capacity(data.len());
-    let mut push_row = |row: &[u8]| {
-        for &[pb, pg, pr, pa] in row.as_chunks::<4>().0 {
-            let a = if alpha_used { pa } else { 255 };
-            bgra.extend_from_slice(&premultiply([pb, pg, pr, a]));
+    let mut bgra = vec![0; data.len()];
+    for (y, dst) in bgra.chunks_exact_mut(stride).enumerate() {
+        let from = if height < 0 { y } else { h as usize - 1 - y } * stride;
+        let row = &data[from..from + stride];
+        if !alpha_used {
+            for (to, &[b, g, r, _]) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(row.as_chunks::<4>().0)
+            {
+                *to = [b, g, r, 255];
+            }
+        } else if is_opaque(row) {
+            dst.copy_from_slice(row);
+        } else {
+            for (to, &p) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(row.as_chunks::<4>().0)
+            {
+                *to = premultiply(p);
+            }
         }
-    };
-    if height < 0 {
-        data.chunks_exact(stride).for_each(&mut push_row);
-    } else {
-        data.chunks_exact(stride).rev().for_each(&mut push_row);
     }
     Some(Bitmap {
         size: Size { w, h },
@@ -1407,6 +1452,36 @@ mod tests {
     }
 
     #[test]
+    fn dib_rows_match_scalar_premultiplication_in_both_directions() {
+        for w in [1, 3, 512, 513] {
+            let mut rows = vec![0; w * 4 * 3];
+            for (i, p) in rows.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *p = [i as u8, (i >> 2) as u8, 177, 255];
+            }
+            for mixed in [false, true] {
+                if mixed {
+                    // A whole zero-alpha row is transparent when another row uses alpha.
+                    for p in rows[..w * 4].as_chunks_mut::<4>().0 {
+                        p[3] = 0;
+                    }
+                    rows[w * 8 - 1] = 128;
+                }
+                for height in [-3, 3] {
+                    let mut expected = Vec::new();
+                    for y in 0..3 {
+                        let start = if height < 0 { y } else { 2 - y } * w * 4;
+                        for &p in rows[start..start + w * 4].as_chunks::<4>().0 {
+                            expected.extend_from_slice(&premultiply(p));
+                        }
+                    }
+                    let bytes = dib(w as i32, height, 32, &rows);
+                    assert_eq!(decode_dib(&bytes).unwrap().bgra, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_pasted_picture_prefers_the_png_and_skips_what_is_no_picture() {
         let mut png_pic = Bitmap::new(Size { w: 3, h: 1 });
         png_pic.bgra.fill(255);
@@ -1418,7 +1493,7 @@ mod tests {
         let from_dib = picture_of(|| Some(b"not a png".to_vec()), || None, || Some(dib32));
         assert_eq!(from_dib.unwrap().size, Size { w: 1, h: 1 });
         assert!(picture_of(|| None, || Some(vec![0; 12]), || None).is_none());
-        assert!(picture_of(|| None, || None, || None).is_none());
+        assert!(picture_of::<&[u8]>(|| None, || None, || None).is_none());
     }
 
     fn counting() -> (Reply, Receiver<Result<(), ClipError>>) {
