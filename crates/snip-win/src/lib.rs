@@ -14,7 +14,7 @@ mod dialog;
 mod error;
 mod footprint;
 mod frame;
-pub mod front_guard;
+pub mod front;
 mod hidden_window;
 mod instance;
 mod journal;
