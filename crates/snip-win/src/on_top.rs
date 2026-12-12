@@ -206,7 +206,7 @@ fn raise(hwnd: HWND) {
 }
 
 /// Whether `hwnd` belongs to this process.
-fn of_this_process(hwnd: isize) -> bool {
+pub(crate) fn of_this_process(hwnd: isize) -> bool {
     let mut pid = 0;
     // SAFETY: plain calls; an invalid window handle leaves `pid` 0.
     unsafe {
