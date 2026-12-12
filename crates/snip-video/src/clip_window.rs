@@ -316,6 +316,64 @@ impl StateBlend {
     }
 }
 
+/// The clip bar and its state, shared between the window and the cross-fade that keeps
+/// a copy of what shows: [`Appearing`] copies it on every change it is fed, and a shared
+/// one is copied by a count.
+type BarPair = Rc<(Bar, ClipBarState)>;
+
+/// Feeds `bar` and `state` to `swap`, through `fed` (what it was fed last), which is made
+/// again only when one of them changed.
+fn feed_bar_swap(
+    swap: &mut Appearing<BarPair>,
+    fed: &mut BarPair,
+    bar: &Bar,
+    state: &ClipBarState,
+    now: Instant,
+) {
+    if fed.0 != *bar || fed.1 != *state {
+        *fed = Rc::new((bar.clone(), state.clone()));
+    }
+    swap.update(Some(fed), now);
+}
+
+/// The play mark on the paused video: a disc of radius `r` around `c` with the play glyph
+/// (`glyph` pixels) in it, blended at `opacity`. The fade's layer is made no larger than
+/// the disc and its antialiased edge: unbounded, Direct2D made it the size of the whole
+/// clip window on every paint of the paused video, at rest too.
+fn paint_play_mark(p: &mut Painter<'_>, c: PointF, r: f32, glyph: f32, opacity: f32) {
+    let edge = r + 2.0;
+    let around = RectF {
+        left: c.x - edge,
+        top: c.y - edge,
+        right: c.x + edge,
+        bottom: c.y + edge,
+    };
+    p.opacity_within(around, opacity, |p| paint_play_mark_opaque(p, c, r, glyph));
+}
+
+/// What [`paint_play_mark`] blends: the disc and its glyph at full opacity.
+fn paint_play_mark_opaque(p: &mut Painter<'_>, c: PointF, r: f32, glyph: f32) {
+    p.fill_ellipse(c, r, r, MARK_DISC);
+    let style = TextStyle {
+        family: ICON_FONT,
+        size: glyph,
+        weight: 400,
+        align: TextAlign::Center,
+    };
+    let mut buf = [0u8; 4];
+    p.text(
+        PLAY_GLYPH.encode_utf8(&mut buf),
+        RectF {
+            left: c.x - r,
+            top: c.y - r,
+            right: c.x + r,
+            bottom: c.y + r,
+        },
+        &style,
+        [0xff, 0xff, 0xff, 0xff],
+    );
+}
+
 /// A [`Presence`] starting shown and settled (opacity 1.0, not running), still ready to
 /// fade out when `set(false, now)` is called.
 pub(super) fn settled_presence(category: Category, animate: bool, now: Instant) -> Presence {
@@ -1049,7 +1107,10 @@ struct State {
     bar_state: ClipBarState,
     anims: BarAnimations,
     /// Clip bar <-> Trim bar cross-fade (`BLEND`, 83 ms decelerate).
-    bar_swap: Appearing<(Bar, ClipBarState)>,
+    bar_swap: Appearing<BarPair>,
+    /// The bar and its state as last fed to `bar_swap`: made again only when they change,
+    /// so a paint that changes neither copies nothing.
+    bar_fed: BarPair,
     /// Busy status ("Trimming N%", "Preparing…") fade (`TIP`, 167 ms linear).
     busy_presence: Presence,
     busy_ghost: Option<String>,
@@ -1561,10 +1622,11 @@ impl State {
         let bar = clip_bar(layout.bar, scale, &bar_state);
         let mut anims = BarAnimations::new(animate);
         anims.bar_at_once(&bar);
-        let mut bar_swap = Appearing::new(BLEND, animate, |a: &(Bar, ClipBarState), b| {
+        let mut bar_swap = Appearing::new(BLEND, animate, |a: &BarPair, b| {
             a.1.trimming == b.1.trimming
         });
-        bar_swap.show_at_once(&(bar.clone(), bar_state.clone()));
+        let bar_fed = Rc::new((bar.clone(), bar_state.clone()));
+        bar_swap.show_at_once(&bar_fed);
         Ok(State {
             hwnd,
             path,
@@ -1598,6 +1660,7 @@ impl State {
             bar_state,
             anims,
             bar_swap,
+            bar_fed,
             busy_presence: Presence::new(TIP, animate),
             busy_ghost: None,
             play_glyph: GlyphSwap::new(PLAY_ICON),
@@ -2155,8 +2218,13 @@ impl State {
 
     /// Feeds the current bar and bar state into `bar_swap` (`BLEND` cross-fade on trim toggle).
     pub(super) fn sync_bar_swap(&mut self, now: Instant) {
-        self.bar_swap
-            .update(Some(&(self.bar.clone(), self.bar_state.clone())), now);
+        feed_bar_swap(
+            &mut self.bar_swap,
+            &mut self.bar_fed,
+            &self.bar,
+            &self.bar_state,
+            now,
+        );
     }
 
     /// Updates timeline track thickness, thumb dot radius and trim handle hover/press blends.
@@ -3901,29 +3969,13 @@ impl State {
         // The play mark on the paused video, coming in with the first frame.
         let mark = self.mark.at(now, self.animate) * first;
         if mark > 0.0 && image.is_some() && self.mark_area().intersect(&area).is_some() {
-            let c = self.mark_centre();
-            let r = px(MARK_DIP) / 2.0;
-            p.opacity(mark, |p| {
-                p.fill_ellipse(c, r, r, MARK_DISC);
-                let style = TextStyle {
-                    family: ICON_FONT,
-                    size: px(MARK_GLYPH_DIP),
-                    weight: 400,
-                    align: TextAlign::Center,
-                };
-                let mut buf = [0u8; 4];
-                p.text(
-                    PLAY_GLYPH.encode_utf8(&mut buf),
-                    RectF {
-                        left: c.x - r,
-                        top: c.y - r,
-                        right: c.x + r,
-                        bottom: c.y + r,
-                    },
-                    &style,
-                    [0xff, 0xff, 0xff, 0xff],
-                );
-            });
+            paint_play_mark(
+                p,
+                self.mark_centre(),
+                px(MARK_DIP) / 2.0,
+                px(MARK_GLYPH_DIP),
+                mark,
+            );
         }
         // The timeline (culled when dirty `area` only touches the video plate or bar).
         let timeline_rect = self.timeline_area();
@@ -4171,6 +4223,44 @@ fn copy_clip(from: &Path, to: &Path, cut: &dyn Fn() -> bool, progressed: &dyn Fn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The play mark fading paints as it did through an unbounded layer: its layer, made no
+    /// larger than the disc and its edge, loses none of it, at fractional centres and
+    /// scales too.
+    #[test]
+    fn a_fading_play_mark_paints_as_through_an_unbounded_layer() {
+        let Ok(r) = Renderer::new(snip_render::Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let paint = |f: &dyn Fn(&mut Painter<'_>)| {
+            let Ok(mut t) = r.offscreen(Size { w: 160, h: 120 }) else {
+                panic!("no target");
+            };
+            let Ok(mut p) = t.begin() else {
+                panic!("no painter");
+            };
+            p.clear([0x40, 0x80, 0x20, 0xff]);
+            f(&mut p);
+            assert!(p.finish().is_ok());
+            let Ok(b) = t.read_back() else {
+                panic!("no read back");
+            };
+            b
+        };
+        for (c, radius, glyph) in [
+            (PointF { x: 80.0, y: 60.0 }, 24.0, 10.0),
+            (PointF { x: 70.5, y: 55.5 }, 36.5, 30.0),
+            (PointF { x: 48.0, y: 47.5 }, 47.0, 40.0),
+        ] {
+            for opacity in [0.3, 1.0] {
+                let bounded = paint(&|p| paint_play_mark(p, c, radius, glyph, opacity));
+                let whole = paint(&|p| {
+                    p.opacity(opacity, |p| paint_play_mark_opaque(p, c, radius, glyph));
+                });
+                assert!(bounded == whole, "{c:?} r {radius} at {opacity}");
+            }
+        }
+    }
 
     #[test]
     fn dirty_areas_are_clipped_and_a_bridge_merges_both_sides() {
@@ -4524,6 +4614,35 @@ mod tests {
         assert!(c.w <= 1536 && c.h <= 832 + 1, "{c:?}");
         let small = client_for(Size { w: 200, h: 100 }, Size { w: 1920, h: 1040 }, 100);
         assert_eq!((small.w, small.h), (600, 340));
+    }
+
+    /// The bar cross-fade fed only on change still fades out what showed last: the bar
+    /// and state of the paint before trim mode came, not those when it was first fed.
+    #[test]
+    fn the_bar_cross_fade_fades_out_the_last_bar_fed() {
+        let l = clip_layout(Size { w: 1000, h: 640 }, 100);
+        let t0 = Instant::now();
+        let mut state = bar_state();
+        let mut fed = Rc::new((clip_bar(l.bar, 100, &state), state.clone()));
+        let mut swap = Appearing::new(BLEND, true, |a: &BarPair, b| a.1.trimming == b.1.trimming);
+        swap.show_at_once(&fed);
+        let first = Rc::clone(&fed);
+        let bar = clip_bar(l.bar, 100, &state);
+        feed_bar_swap(&mut swap, &mut fed, &bar, &state, t0);
+        assert!(Rc::ptr_eq(&fed, &first), "nothing changed: nothing copied");
+        state.position_ms = 7_000;
+        state.playing = true;
+        let last = clip_bar(l.bar, 100, &state);
+        feed_bar_swap(&mut swap, &mut fed, &last, &state, t0);
+        let before = state.clone();
+        state.trimming = true;
+        let trim = clip_bar(l.bar, 100, &state);
+        feed_bar_swap(&mut swap, &mut fed, &trim, &state, t0);
+        let Some((ghost, _)) = swap.ghost(t0 + Duration::from_millis(1)) else {
+            panic!("the clip bar fades out");
+        };
+        assert!(ghost.0 == last && ghost.1 == before);
+        assert!(fed.0 == trim && fed.1 == state);
     }
 
     fn bar_state() -> ClipBarState {
