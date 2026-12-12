@@ -1,7 +1,8 @@
 //! A drawing: the objects back to front, an optional crop, and the undo history.
 
-use snip_geometry::{Rect, Size};
+use snip_geometry::{Rect, RectF, Size};
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::history::{History, Step};
@@ -10,13 +11,24 @@ use crate::object::{Object, ObjectId};
 /// An object with its stamp: a number no other object content ever had in this process
 /// ([`Document::stamped`]). Undo and redo move the pair, so a stamp always names the same
 /// content, also in a copy of the document.
-pub(crate) type Stamped = (Object, u64);
+#[derive(Debug, Clone)]
+pub(crate) struct Stamped {
+    pub(crate) object: Object,
+    stamp: u64,
+    /// Bounds of a long stroke's points, before width and hit tolerance. Filled only
+    /// when hit-tested and moved with the immutable object through undo and redo.
+    pub(crate) point_bounds: OnceLock<RectF>,
+}
 
 /// The next stamp, process-wide.
 static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
 
 fn stamp(o: Object) -> Stamped {
-    (o, NEXT_STAMP.fetch_add(1, Ordering::Relaxed))
+    Stamped {
+        object: o,
+        stamp: NEXT_STAMP.fetch_add(1, Ordering::Relaxed),
+        point_bounds: OnceLock::new(),
+    }
 }
 
 /// A drawing over a picture of `canvas` pixels.
@@ -49,19 +61,23 @@ impl Document {
 
     /// The objects, back to front.
     pub fn objects(&self) -> impl DoubleEndedIterator<Item = (ObjectId, &Object)> {
-        self.objects.iter().map(|(id, (o, _))| (*id, o))
+        self.objects.iter().map(|(id, s)| (*id, &s.object))
+    }
+
+    pub(crate) fn for_hit_test(&self) -> impl DoubleEndedIterator<Item = (ObjectId, &Stamped)> {
+        self.objects.iter().map(|(id, s)| (*id, s))
     }
 
     /// The objects, back to front, each with its stamp: a number that names that object's
     /// content for the rest of the process (a change gives it a new one), so painters can
     /// keep what they work out from it.
     pub fn stamped(&self) -> impl DoubleEndedIterator<Item = (ObjectId, u64, &Object)> {
-        self.objects.iter().map(|(id, (o, s))| (*id, *s, o))
+        self.objects.iter().map(|(id, s)| (*id, s.stamp, &s.object))
     }
 
     /// The object with this id, if it is in the drawing.
     pub fn get(&self, id: ObjectId) -> Option<&Object> {
-        self.index_of(id).map(|i| &self.objects[i].1.0)
+        self.index_of(id).map(|i| &self.objects[i].1.object)
     }
 
     /// Adds `o` in front of the others. One undo step.

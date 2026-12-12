@@ -3,13 +3,13 @@
 use snip_geometry::{PointF, RectF};
 
 use crate::arrow::arrow_head;
-use crate::document::Document;
+use crate::document::{Document, Stamped};
 use crate::object::{Blur, BlurLook, Object, ObjectId, Shape, ShapeKind, blur_feather, blur_reach};
 use crate::rotate::rotate_about;
 
 /// The front-most object within `tolerance` picture pixels of `p`.
 pub fn hit_test(doc: &Document, p: PointF, tolerance: f32) -> Option<ObjectId> {
-    doc.objects()
+    doc.for_hit_test()
         .rev()
         .find(|(_, o)| hits(o, p, tolerance))
         .map(|(id, _)| id)
@@ -90,16 +90,20 @@ pub fn distance_to_segment(p: PointF, a: PointF, b: PointF) -> f32 {
     distance_sq_to_segment(p, a, b).sqrt()
 }
 
-fn hits(o: &Object, p: PointF, tolerance: f32) -> bool {
-    match o {
+fn hits(entry: &Stamped, p: PointF, tolerance: f32) -> bool {
+    match &entry.object {
         Object::Stroke(s) => {
             let reach = s.width / 2.0 + tolerance;
             if reach < 0.0 {
                 return false;
             }
-            if s.points.len() > 16 && !inside(around(s.points.iter().copied()).grow(reach + 1.0), p)
-            {
-                return false;
+            if s.points.len() > 16 {
+                let area = entry
+                    .point_bounds
+                    .get_or_init(|| around(s.points.iter().copied()));
+                if !inside(area.grow(reach + 1.0), p) {
+                    return false;
+                }
             }
             let reach_sq = reach * reach;
             match s.points.as_slice() {
@@ -488,6 +492,31 @@ mod tests {
         let (d2, ids) = doc_with(vec![inverted]);
         assert_eq!(hit_test(&d2, p(30.0, 30.0), 0.0), Some(ids[0]));
         assert_eq!(hit_test(&d2, p(5.0, 30.0), 0.0), None);
+    }
+
+    #[test]
+    fn stroke_bounds_follow_the_object_version_through_edits_and_undo() {
+        let stroke = |y| {
+            Object::Stroke(Stroke {
+                points: (0..40).map(|i| p(i as f32, y)).collect(),
+                color: RED,
+                width: 4.0,
+                highlighter: false,
+            })
+        };
+        let (mut d, ids) = doc_with(vec![stroke(10.0)]);
+        let id = ids[0];
+        let hit = |doc: &Document, y| hit_test(doc, p(20.0, y), 0.0);
+        assert_eq!(hit(&d, 10.0), Some(id));
+        assert!(d.replace(id, stroke(40.0)));
+        assert_eq!(hit(&d, 40.0), Some(id));
+        assert!(d.replace_again(id, stroke(70.0)));
+        assert_eq!(hit(&d, 70.0), Some(id));
+        assert!(d.undo());
+        assert_eq!(hit(&d, 10.0), Some(id));
+        assert_eq!(hit(&d, 70.0), None);
+        assert!(d.redo());
+        assert_eq!(hit(&d, 70.0), Some(id));
     }
 
     #[test]
