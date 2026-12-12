@@ -604,7 +604,6 @@ impl Recorder {
             "record: job sent"
         );
         self.phase = Phase::Starting;
-        sweep_temporary_soon(data_dir);
         self.temporary = Some(temporary);
         self.copying = !save_to_folder;
         self.copy_saved = options.quiet_game && !r.auto_save && r.game_always_save;
@@ -614,6 +613,9 @@ impl Recorder {
         self.unreported = Some(job.clone());
         self.resent = false;
         self.send(VideoRequest::Start { job });
+        // Let the helper start while we check the temporary folder and launch
+        // its cleanup thread. Only files over a day old are eligible.
+        sweep_temporary_soon(data_dir);
         Ok(())
     }
 
