@@ -3255,7 +3255,13 @@ impl App {
     /// wanted (another capture, a failed copy, a different text) goes back to its slot, hidden.
     fn stage_toast(&mut self) {
         let capture = self.waiting.timing.as_ref().map(|d| d.capture);
-        let wanted = self.waiting.toast.zip(capture);
+        // Keep the request until the copy answers (the setting may change),
+        // but do not paint and present a hidden toast while it is off.
+        let wanted = self
+            .waiting
+            .toast
+            .zip(capture)
+            .filter(|_| self.settings.screenshots.copied_toast);
         if let Some((id, s)) = &self.waiting.staged
             && wanted.is_none_or(|((area, says), c)| c != *id || !s.is_for(area, says))
         {
@@ -8896,6 +8902,41 @@ mod tests {
     /// The toast first, then the card on a later turn; nothing while the overlay is open or
     /// paints its exit (`overlay_busy`), nor while the copy has not answered (`held`). The
     /// exit fade itself is not busy (`Overlay::exit_needs_frames` is false): they show over it.
+    #[test]
+    fn a_disabled_copy_toast_is_never_painted_ahead() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-stage-toast-{}", std::process::id()));
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let layout = Layout::new(vec![monitor(1, 0, 800, 600)]).unwrap();
+        let mut overlay = Overlay::prepare(&layout).unwrap();
+        overlay.hide_for_tests();
+        app.overlay = Some(overlay);
+        app.stage = Stage::Copying(1);
+        app.waiting.timing = Some(Delivery {
+            capture: 1,
+            confirmed: Instant::now(),
+            read_ms: None,
+            copy_ms: None,
+            toast: None,
+            toast_steps: None,
+            card: None,
+            over_fade: false,
+        });
+        app.waiting.toast = Some((layout.virtual_bounds(), ToastSays::Copied));
+        app.settings.screenshots.copied_toast = false;
+        app.stage_toast();
+        assert!(app.waiting.staged.is_none());
+        // The switch can change while the clipboard thread is still working.
+        app.settings.screenshots.copied_toast = true;
+        app.stage_toast();
+        assert!(app.waiting.staged.is_some());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_toast_shows_first_then_the_card_on_a_later_turn() {
         for (toast, card, held, busy, want) in [
