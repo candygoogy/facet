@@ -13,8 +13,8 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     AutomationElementMode_None, CUIAutomation8, IUIAutomation, IUIAutomation2,
     IUIAutomationCacheRequest, IUIAutomationElement, TreeScope_Subtree,
-    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsOffscreenPropertyId,
-    UIA_ToolTipControlTypeId,
+    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_GroupControlTypeId,
+    UIA_IsOffscreenPropertyId, UIA_ToolTipControlTypeId,
 };
 use windows::core::Interface;
 
@@ -33,6 +33,7 @@ pub const MIN_PART_PX: u32 = snip_geometry::MIN_ZONE_SIDE_PX;
 pub(crate) struct Client {
     uia: IUIAutomation,
     cache: IUIAutomationCacheRequest,
+    web_cache: IUIAutomationCacheRequest,
 }
 
 impl Client {
@@ -58,7 +59,19 @@ impl Client {
             cache.SetTreeFilter(&view)?;
             // Cached values only: no live references back into the application.
             cache.SetAutomationElementMode(AutomationElementMode_None)?;
-            Ok(Client { uia, cache })
+            // Chromium exposes plain divs as non-control Groups. Include just
+            // those alongside the controls, without fetching the entire raw view.
+            let web_cache = cache.Clone()?;
+            let group = uia.CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &UIA_GroupControlTypeId.0.into(),
+            )?;
+            web_cache.SetTreeFilter(&uia.CreateOrCondition(&view, &group)?)?;
+            Ok(Client {
+                uia,
+                cache,
+                web_cache,
+            })
         }
     }
 
@@ -73,10 +86,20 @@ impl Client {
         clip: Rect,
         children: &[Zone],
         scale: u32,
+        chromium: bool,
     ) -> Option<Vec<Zone>> {
-        let mut raw = self.raw_parts(hwnd)?;
+        let cache = if chromium {
+            &self.web_cache
+        } else {
+            &self.cache
+        };
+        let mut raw = self.raw_parts(hwnd, cache)?;
         correct_host_bounds(&mut raw, clip, children, scale);
-        Some(clip_parts_to_ancestors(clip, &raw))
+        let mut parts = clip_parts_to_ancestors(clip, &raw);
+        if chromium {
+            filter_web_groups(&mut parts, scale);
+        }
+        Some(parts)
     }
 
     /// The bounding rectangles of window `hwnd`'s parts as the application gives them (on
@@ -84,15 +107,19 @@ impl Client {
     /// for [`crate::windows`] to find what a window with a clear margin shows. `None` as
     /// for [`Client::snapshot`].
     pub(crate) fn part_rects(&self, hwnd: HWND) -> Option<impl Iterator<Item = Rect>> {
-        Some(self.raw_parts(hwnd)?.into_iter().map(|p| p.rect))
+        Some(
+            self.raw_parts(hwnd, &self.cache)?
+                .into_iter()
+                .map(|p| p.rect),
+        )
     }
 
     /// The parts of `hwnd` in pre-order with their parents, unclipped.
-    fn raw_parts(&self, hwnd: HWND) -> Option<Vec<RawPart>> {
+    fn raw_parts(&self, hwnd: HWND, cache: &IUIAutomationCacheRequest) -> Option<Vec<RawPart>> {
         let start = Instant::now();
         // SAFETY: plain COM call on the thread that made the client; the handle is only
         // passed on, and a closed window makes the call fail.
-        let root = unsafe { self.uia.ElementFromHandleBuildCache(hwnd, &self.cache) }.ok()?;
+        let root = unsafe { self.uia.ElementFromHandleBuildCache(hwnd, cache) }.ok()?;
         if start.elapsed() > DEADLINE {
             return None;
         }
@@ -143,6 +170,23 @@ impl Client {
         }
         Some(raw)
     }
+}
+
+/// A div around a single line can span the whole card. Keep only substantial
+/// groups (48 DIP each way) inside documents. Filter after clipping so the
+/// wrapper still clips its contents and its buttons and labels stay reachable.
+fn filter_web_groups(parts: &mut Vec<Zone>, scale: u32) {
+    let min_side = (48 * scale).div_ceil(100);
+    let mut document = None;
+    parts.retain(|z| {
+        if document.is_some_and(|depth| z.depth <= depth) {
+            document = None;
+        }
+        if z.control == 50_030 && document.is_none() {
+            document = Some(z.depth);
+        }
+        document.is_none() || z.control != 50_026 || z.rect.width().min(z.rect.height()) >= min_side
+    });
 }
 
 /// Some XAML hosts (Terminal, taskbar) give the root pane's origin in
@@ -201,6 +245,29 @@ fn push_cached_children(
 mod tests {
     use super::*;
     use snip_geometry::ZoneKind;
+
+    #[test]
+    fn web_cards_survive_without_label_wrappers_or_lost_buttons() {
+        let part = |depth, control, width, height| Zone {
+            rect: Rect {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            },
+            depth,
+            control,
+            kind: ZoneKind::Part,
+        };
+        let document = part(2, 50_030, 1887, 1394);
+        let card = part(3, 50_026, 427, 189);
+        let label = part(4, 50_026, 379, 44);
+        let button = part(5, 50_000, 131, 43);
+        let toolbar = part(2, 50_026, 1600, 48);
+        let mut parts = vec![document, card, label, button, toolbar];
+        filter_web_groups(&mut parts, 150);
+        assert_eq!(parts, [document, card, button, toolbar]);
+    }
 
     #[test]
     fn corrects_only_a_root_pane_with_a_matching_physical_surface() {
