@@ -5217,16 +5217,13 @@ impl App {
             },
         };
         drop(frozen);
-        // A plain rectangle on its way to the clipboard: the clipboard's block is written
-        // straight from the read back, ahead of the picture.
+        // A plain selection on its way to the clipboard: the clipboard's block is written
+        // straight from the read back, ahead of the picture. A freeform's block is cut to its
+        // shape there as its picture is (transparent outside), so the clipboard gets the bytes
+        // a copy of the finished picture would place.
         // A small one is copied on this thread at once, with nothing to wake or tap.
         let clip = match &mut coming {
-            Coming::Read(rb)
-                if rb.off_thread()
-                    && drawing.is_none()
-                    && pin.is_none()
-                    && matches!(region, Region::Rect(_)) =>
-            {
+            Coming::Read(rb) if rb.off_thread() && drawing.is_none() && pin.is_none() => {
                 let slot = Arc::new(Mutex::new(None));
                 rb.tap(Box::new(ClipTap {
                     block: None,
