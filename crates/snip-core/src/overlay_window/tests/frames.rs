@@ -1015,8 +1015,10 @@ fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
     assert_eq!(paints(&overlay), before);
     assert!(overlay.state.borrow().windows[0].latch.is_some());
     assert!(overlay.state.borrow().windows[0].signal_taken);
-    // Moving onto a different window immediately releases the armed latch, paints at once,
-    // clears `w.latch`, and consumes `w.signal_taken`.
+    // Moving onto a different window immediately releases the armed latch, shows at once
+    // and clears `w.latch`. The windows reach under the capture bar, whose acrylic holds the
+    // light where it was while it flies: the line and the light commit, nothing is
+    // presented, and the display can still take a frame.
     let timing_before = overlay
         .state
         .borrow()
@@ -1027,11 +1029,11 @@ fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
         .summary();
     POINTER.with(|p| p.set(Some(at(900, 100))));
     overlay.state.borrow_mut().on_move(at(900, 100), false);
-    assert_eq!(paints(&overlay), before + 1);
+    assert_eq!(paints(&overlay), before);
     let state = overlay.state.borrow();
     let w = &state.windows[0];
     assert!(w.latch.is_none());
-    assert!(!w.signal_taken);
+    assert!(w.signal_taken);
     let s = state.session.as_ref().unwrap();
     assert_eq!(s.highlight_shown, Some(Some(rect(640, 0, 1280, 720))));
     let timing_after = s.highlight_timing.summary();
@@ -1188,4 +1190,57 @@ fn a_crossing_that_changes_no_marks_moves_the_line_without_their_signal() {
     // Whether the frame signal is still left is not asserted: the hidden overlay's window
     // is a real one, and the display may hand it a new signal between the drain above and
     // the move (seen under the full parallel test run), which the frame then rightly takes.
+}
+
+/// Window mode, two windows side by side under the capture bar: while the light flies from
+/// one to the other, the bar's acrylic keeps showing it where it was and the marks layer
+/// presents nothing; once it lands, one frame brings the acrylic up to date. Before
+/// 2026-12-12 every frame of the flight repainted the acrylic, so a crossing right after
+/// found a frame queued and showed a refresh late (`cargo xtask smooth`, window sweep fast).
+#[test]
+fn a_flight_under_a_bar_repaints_its_acrylic_once_when_it_lands() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let side_by_side = vec![
+        WindowInfo {
+            id: 1,
+            bounds: rect(0, 0, 640, 720),
+            title: "left".to_owned(),
+        },
+        WindowInfo {
+            id: 2,
+            bounds: rect(640, 0, 1280, 720),
+            title: "right".to_owned(),
+        },
+    ];
+    overlay
+        .show(frozen, side_by_side, Mode::Window, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(100, 400), false);
+    assert_eq!(hovered(&overlay), Some(1));
+    settle_windows(&mut overlay);
+    let before = paints(&overlay);
+    overlay.state.borrow_mut().on_move(at(1100, 400), false);
+    assert_eq!(hovered(&overlay), Some(2));
+    // The flight's frames: the line and the light move, the marks layer does not.
+    let mut steps = 0;
+    let mut last = overlay.state.borrow().windows[0].line.placed();
+    let end = Instant::now() + Duration::from_secs(1);
+    while overlay.state.borrow().windows[0].stale && Instant::now() < end {
+        turn(&mut overlay);
+        let placed = overlay.state.borrow().windows[0].line.placed();
+        if placed != last {
+            steps += 1;
+        }
+        last = placed;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(steps > 5, "the line flew in {steps} steps");
+    assert_eq!(
+        paints(&overlay),
+        before + 1,
+        "one frame of the marks, once it landed"
+    );
 }

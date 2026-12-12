@@ -392,6 +392,10 @@ struct LineState {
     /// When it came in where there was none, until it flies elsewhere: the compositor
     /// closes it in meanwhile, following `spring` ([`appear_curves`]).
     entrance: Option<Instant>,
+    /// Where the bars' acrylic shows the light while the line flies
+    /// ([`SelectionMotion::bars_light`]): the window it was on when its flight from one
+    /// highlighted window to another began; `None` for a flight from anything else.
+    bars: Option<Rect>,
 }
 
 /// A fade of the light under way ([`SelectionAnimations`]).
@@ -430,6 +434,10 @@ pub struct SelectionMotion {
     /// there with the zone line: the line's rectangle, but while a line comes in (the light
     /// is on its window at once); `None`: on the window.
     pub light: Option<Rect>,
+    /// Where the bars' acrylic shows the light while it flies from one window to another:
+    /// where it was before the flight, held until it lands, so the bars' blurred backdrop
+    /// is not repainted at every frame of the flight; `None`: where [`Self::light`] is.
+    pub bars_light: Option<Rect>,
     /// The outline's gaps while they open, as a share of the selection's gap (0.0: a solid
     /// line, 1.0: the selection's dashes); `None`: dashed.
     pub gap: Option<f32>,
@@ -458,6 +466,7 @@ impl SelectionMotion {
     /// The marks where the truth is.
     pub const SETTLED: SelectionMotion = SelectionMotion {
         light: None,
+        bars_light: None,
         gap: None,
         step: None,
         handles: None,
@@ -489,6 +498,7 @@ impl SelectionMotion {
         self.look().hash(h);
         self.label_fade.map(f32::to_bits).hash(h);
         self.light.hash(h);
+        self.bars_light.hash(h);
         // Not its opacity: the compositor runs it, frames do not.
         self.light_fade.map(|f| (f.rect, f.since)).hash(h);
         self.ghost
@@ -659,9 +669,9 @@ impl SelectionAnimations {
             // Window to window, or back while the line that went still fades: it flies on
             // from where it is, with the speed it has; one that went turns back from the
             // opacity it got to.
-            (Truth::Hover(_), Truth::Hover(r)) => self.fly_line(r, now),
+            (Truth::Hover(_), Truth::Hover(r)) => self.fly_line(r, now, true),
             (_, Truth::Hover(r)) if back => {
-                self.fly_line(r, now);
+                self.fly_line(r, now, false);
                 if let Some(l) = &mut self.line {
                     l.opacity = l.opacity.towards(1.0, now);
                 }
@@ -676,6 +686,7 @@ impl SelectionAnimations {
                     spring,
                     opacity: LineOpacity::full(now),
                     entrance: None,
+                    bars: None,
                 });
             }
             // A highlight where there was none: it fades in and closes in on the window, in
@@ -692,6 +703,7 @@ impl SelectionAnimations {
                         since: now,
                     },
                     entrance: Some(now),
+                    bars: None,
                 });
             }
             // A resize or a nudge of the selection is never eased.
@@ -713,10 +725,16 @@ impl SelectionAnimations {
     }
 
     /// The line flies to `r` from `now`, from where it is (also from its way in) and with
-    /// the speed it has.
-    fn fly_line(&mut self, r: Rect, now: Instant) {
+    /// the speed it has. From a highlighted window (`from_window`), the bars' acrylic keeps
+    /// showing the light on the window it was on until the flight lands
+    /// ([`SelectionMotion::bars_light`]); a turn in flight keeps what it holds.
+    fn fly_line(&mut self, r: Rect, now: Instant, from_window: bool) {
+        let flying = self.flying(now).is_some();
         match &mut self.line {
             Some(l) => {
+                if !flying {
+                    l.bars = from_window.then(|| whole(l.spring.target()));
+                }
                 l.spring.retarget(RectF::from(r), now);
                 l.entrance = None;
             }
@@ -725,6 +743,7 @@ impl SelectionAnimations {
                     spring: Spring::new(self.omega, RectF::from(r), now),
                     opacity: LineOpacity::full(now),
                     entrance: None,
+                    bars: None,
                 });
             }
         }
@@ -786,7 +805,10 @@ impl SelectionAnimations {
             Some(ease(since, length, curve)).filter(|k| *k < 1.0)
         };
         match self.truth {
-            Truth::Hover(_) => m.light = self.flying(now).map(whole),
+            Truth::Hover(_) => {
+                m.light = self.flying(now).map(whole);
+                m.bars_light = m.light.and(self.line.and_then(|l| l.bars));
+            }
             Truth::Selected(_) => {
                 if let Some((t, opens)) = self.commit {
                     if opens {

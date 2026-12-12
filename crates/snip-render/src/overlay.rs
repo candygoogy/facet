@@ -387,6 +387,17 @@ impl<'a> Shape<'a> {
         }
     }
 
+    /// The shape as the marks layer paints it with the marks `moving`: as [`Shape::lit`],
+    /// but while the light flies from one window to another the bars' acrylic (the only
+    /// thing of the marks layer the light changes) shows it where it was until it lands
+    /// ([`SelectionMotion::bars_light`]); the compositor's dim follows the flight.
+    fn lit_marks(self, moving: &SelectionMotion) -> Shape<'a> {
+        match (self, moving.bars_light) {
+            (Shape::Window(_), Some(held)) => Shape::Window(held),
+            (shape, _) => shape.lit(moving),
+        }
+    }
+
     /// The dim's rectangular hole with the marks `moving`: the shape's rectangle, or with
     /// nothing to show a light that goes, open under its cover until its fade ends
     /// ([`SelectionMotion::light_fade`]); the marks draw nothing there.
@@ -490,13 +501,19 @@ struct FramePrep<'a> {
 }
 
 impl<'a> FramePrep<'a> {
-    fn new(view: &OverlayView<'a>, parts: Option<&[Rect]>) -> FramePrep<'a> {
+    /// With `marks`, for the marks layer ([`Shape::lit_marks`]); otherwise for the whole
+    /// overlay, whose dim follows the light ([`paint_overlay`]).
+    fn new(view: &OverlayView<'a>, parts: Option<&[Rect]>, marks: bool) -> FramePrep<'a> {
         let moving = if view.markup.extractor.is_some() {
             SelectionMotion::SETTLED
         } else {
             view.motion.marks
         };
-        let shape = Shape::of(view.selection).lit(&moving);
+        let shape = if marks {
+            Shape::of(view.selection).lit_marks(&moving)
+        } else {
+            Shape::of(view.selection).lit(&moving)
+        };
         let hole = shape.hole();
         let drawing = (!view.exiting)
             .then(|| {
@@ -535,7 +552,7 @@ impl<'a> FramePrep<'a> {
 /// ([`paint_picture`], the compositor's dim in [`dim_bands`], [`paint_marks`]), which come
 /// out as this.
 pub fn paint_overlay(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayView<'_>) {
-    let prep = FramePrep::new(view, None);
+    let prep = FramePrep::new(view, None, false);
     paint_overlay_in(p, frozen_part, view, None, false, &prep);
 }
 
@@ -818,7 +835,7 @@ pub fn line_pieces(t: &LineTemplate, rect: Rect) -> [LinePiece; 8] {
 /// over [`paint_picture`] and the dim of [`dim_bands`], it shows what [`paint_overlay`]
 /// paints. With `view.exiting`, only that freeform dim.
 pub fn paint_marks(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayView<'_>) {
-    let prep = FramePrep::new(view, None);
+    let prep = FramePrep::new(view, None, true);
     paint_overlay_in(p, frozen_part, view, None, true, &prep);
 }
 
@@ -2067,7 +2084,7 @@ pub fn paint_marks_parts(
     if parts.is_empty() {
         return;
     }
-    let prep = FramePrep::new(view, Some(parts));
+    let prep = FramePrep::new(view, Some(parts), true);
     for part in parts {
         p.clip(RectF::from(*part), |p| {
             paint_overlay_in(p, frozen_part, view, Some(*part), true, &prep);
@@ -2906,7 +2923,7 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
     } else {
         view.motion.marks
     };
-    let shape = Shape::of(view.selection).lit(&moving);
+    let shape = Shape::of(view.selection).lit_marks(&moving);
     let mark = match &shape {
         Shape::None => Mark::None,
         Shape::Rect(rect, handles) => Mark::Rect {
