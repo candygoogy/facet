@@ -220,7 +220,7 @@ fn hide_from_the_desktop(state: &mut State, animations: bool) {
     state.pointer_now = || None;
     // Nor is it ever moved: a nudge's move is recorded ([`CURSOR_MOVED`]).
     state.move_cursor = record_cursor_move;
-    state.move_history = |_| Vec::new();
+    state.move_history = |_, history| history.clear();
     state.message_time = || 0;
     // Nor the real keyboard's Ctrl: a test holds it with [`CTRL_HELD`].
     state.ctrl_now = || CTRL_HELD.get();

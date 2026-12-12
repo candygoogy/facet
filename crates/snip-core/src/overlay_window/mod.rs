@@ -2054,9 +2054,10 @@ struct State {
     pointer_now: fn() -> Option<Point>,
     /// Moves the real pointer (SetCursorPos, an arrow key's nudge; tests replace it).
     move_cursor: fn(Point),
-    /// The pointer's positions up to one, newest first ([`snip_win::move_history`]; tests
-    /// replace it): ink takes every one, not only the move messages'.
-    move_history: fn(MovePoint) -> Vec<MovePoint>,
+    /// The pointer's positions up to one, newest first, into a buffer the stroke keeps
+    /// ([`snip_win::move_history_into`]; tests replace it): ink takes every one, not only
+    /// the move messages'.
+    move_history: fn(MovePoint, &mut Vec<MovePoint>),
     /// The time of the message being handled ([`snip_win::message_time`]; tests replace it).
     message_time: fn() -> u32,
     /// A window was left out of captures (`WDA_EXCLUDEFROMCAPTURE`) because a pointer-free
@@ -2343,7 +2344,7 @@ impl Overlay {
             foreground_generation: 0,
             pointer_now: cursor_pos,
             move_cursor: nudge::move_cursor,
-            move_history: snip_win::move_history,
+            move_history: snip_win::move_history_into,
             message_time: snip_win::message_time,
             capture_excluded: false,
             show_chrome: snip_win::demo_show_chrome(),
@@ -6578,7 +6579,7 @@ impl State {
         let Some(s) = &mut self.session else { return };
         let Some(ink) = &mut s.ink else { return };
         let mut effect = Effect::None;
-        for q in ink.take(m, ahead, history) {
+        for &q in ink.take(m, ahead, history) {
             if let Route::ToTool(e) =
                 s.markup
                     .route_pointer(&s.selection, q, PointerKind::Move, mods)

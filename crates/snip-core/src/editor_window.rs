@@ -2371,8 +2371,11 @@ impl State {
             at: self.to_screen(p),
             time: snip_win::message_time(),
         };
-        let Some(ink) = &mut self.ink else { return };
-        for q in ink.take(m, false, snip_win::move_history) {
+        // Out of the window while its positions are routed (they are borrowed from it).
+        let Some(mut ink) = self.ink.take() else {
+            return;
+        };
+        for &q in ink.take(m, false, snip_win::move_history_into) {
             let q = Point {
                 x: q.x - origin.x,
                 y: q.y - origin.y,
@@ -2385,6 +2388,7 @@ impl State {
                 self.auto.note(e);
             }
         }
+        self.ink = Some(ink);
     }
 
     /// `p` (window pixels) in screen pixels.

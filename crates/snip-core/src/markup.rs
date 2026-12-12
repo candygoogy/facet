@@ -112,6 +112,11 @@ pub(crate) struct InkTrail {
     /// The system's history answered the last look: a frame may then read the pointer
     /// ahead of the queued moves (the overlay's `State::catches_up`).
     pub(crate) reads: bool,
+    /// The system's history at the last look, newest first: kept from one move to the next,
+    /// so a stroke's moves read it without allocating.
+    history: Vec<MovePoint>,
+    /// The positions the last look added ([`InkTrail::take`]), kept likewise.
+    fresh: Vec<Point>,
 }
 
 impl InkTrail {
@@ -119,32 +124,38 @@ impl InkTrail {
         InkTrail {
             trail: MoveTrail::new(start),
             reads: false,
+            history: Vec::with_capacity(snip_win::MOVE_HISTORY),
+            fresh: Vec::new(),
         }
     }
 
     /// The positions to add for `m`, oldest first: a move message's (`ahead` false), or
     /// where the pointer is at a frame (`ahead`, its time unknown). From the history when
     /// it holds `m`; else a message's position alone, and nothing for a frame's (it would
-    /// come before the moves still queued).
+    /// come before the moves still queued). `history` fills its buffer with the positions
+    /// up to `m`, newest first ([`snip_win::move_history_into`]).
     pub(crate) fn take(
         &mut self,
         m: MovePoint,
         ahead: bool,
-        history: fn(MovePoint) -> Vec<MovePoint>,
-    ) -> Vec<Point> {
+        history: fn(MovePoint, &mut Vec<MovePoint>),
+    ) -> &[Point] {
+        self.fresh.clear();
         if !ahead && self.trail.covers(m) {
-            return Vec::new();
+            return &self.fresh;
         }
-        let h = history(m);
-        self.reads = !h.is_empty();
-        if h.is_empty() {
-            if ahead {
-                return Vec::new();
+        self.history.clear();
+        history(m, &mut self.history);
+        self.reads = !self.history.is_empty();
+        if self.history.is_empty() {
+            if !ahead {
+                self.trail.record(m);
+                self.fresh.push(m.at);
             }
-            self.trail.record(m);
-            return vec![m.at];
+            return &self.fresh;
         }
-        self.trail.merge(&h)
+        self.trail.merge_into(&self.history, &mut self.fresh);
+        &self.fresh
     }
 }
 
