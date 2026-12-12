@@ -1037,6 +1037,36 @@ impl ChromeLook {
 /// accent, the colour on it and whether High Contrast is on.
 type RingKey = ([u8; 4], [u8; 4], bool);
 
+/// All inputs to a frame's clips and transforms. Showing the zoom label lays
+/// the same frame out again just after the zoom has already placed it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Placement {
+    art: FrameArt,
+    pin: Size,
+    clear: Option<i32>,
+}
+
+impl Placement {
+    fn apply<E>(
+        self,
+        placed: &Cell<Option<Self>>,
+        set: impl FnOnce([Slice; 8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if placed.get() == Some(self) {
+            return Ok(());
+        }
+        let mut slices = frame_slices(self.art, self.pin);
+        if let Some(clear) = self.clear {
+            slices = clear_of_badge(slices, clear);
+        }
+        // A failed setter can leave a mixture of the old and new placement.
+        placed.set(None);
+        set(slices)?;
+        placed.set(Some(self));
+        Ok(())
+    }
+}
+
 /// A nine-slice: eight visuals that show one small picture round the pin, clipped and
 /// stretched ([`frame_slices`]), each through its own transform, and the art the picture
 /// was painted for.
@@ -1044,6 +1074,7 @@ struct Nine {
     parts: [IDCompositionVisual; 8],
     transforms: [IDCompositionMatrixTransform; 8],
     art: Cell<Option<FrameArt>>,
+    placed: Cell<Option<Placement>>,
 }
 
 impl Nine {
@@ -1077,6 +1108,7 @@ impl Nine {
             parts: made.clone().map(|(v, _)| v),
             transforms: made.map(|(_, t)| t),
             art: Cell::new(None),
+            placed: Cell::new(None),
         })
     }
 }
@@ -1925,32 +1957,37 @@ impl PinChrome {
             let clear = badge_clear(small, scale);
             for nine in [&self.rest, &self.up, &self.glow, &self.ring, &self.lift] {
                 let Some(art) = nine.art.get() else { continue };
-                let mut slices = frame_slices(art, pin);
-                if std::ptr::eq(nine, &self.ring) || std::ptr::eq(nine, &self.lift) {
-                    slices = clear_of_badge(slices, clear);
-                }
-                for ((visual, transform), part) in
-                    nine.parts.iter().zip(&nine.transforms).zip(slices)
-                {
-                    let mut matrix = D2D1_BRUSH_PROPERTIES::default().transform;
-                    matrix.M11 = part.scale.0;
-                    matrix.M22 = part.scale.1;
-                    matrix.M31 = part.offset.0;
-                    matrix.M32 = part.offset.1;
-                    let clip = D2D_RECT_F {
-                        left: part.clip.left,
-                        top: part.clip.top,
-                        right: part.clip.right,
-                        bottom: part.clip.bottom,
-                    };
-                    // SAFETY: plain values into a live visual and its transform, of one
-                    // device. The clip is in the visual's own pixels: its transform moves it
-                    // with the content.
-                    unsafe {
-                        visual.SetClip2(&clip)?;
-                        transform.SetMatrix(&matrix)?;
+                let ring = std::ptr::eq(nine, &self.ring) || std::ptr::eq(nine, &self.lift);
+                let placement = Placement {
+                    art,
+                    pin,
+                    clear: ring.then_some(clear),
+                };
+                placement.apply(&nine.placed, |slices| -> windows::core::Result<()> {
+                    for ((visual, transform), part) in
+                        nine.parts.iter().zip(&nine.transforms).zip(slices)
+                    {
+                        let mut matrix = D2D1_BRUSH_PROPERTIES::default().transform;
+                        matrix.M11 = part.scale.0;
+                        matrix.M22 = part.scale.1;
+                        matrix.M31 = part.offset.0;
+                        matrix.M32 = part.offset.1;
+                        let clip = D2D_RECT_F {
+                            left: part.clip.left,
+                            top: part.clip.top,
+                            right: part.clip.right,
+                            bottom: part.clip.bottom,
+                        };
+                        // SAFETY: plain values into a live visual and its transform, of one
+                        // device. The clip is in the visual's own pixels: its transform moves it
+                        // with the content.
+                        unsafe {
+                            visual.SetClip2(&clip)?;
+                            transform.SetMatrix(&matrix)?;
+                        }
                     }
-                }
+                    Ok(())
+                })?;
             }
             // Each look has room for the rest look's shadow round it ([`PinChrome::paint_button`]).
             let pad = LABEL_SHADOW_PX as f32;
@@ -2571,6 +2608,37 @@ mod tests {
             ..far
         };
         assert_eq!(label_at(tiny, m, label, edge, (100, true)).x, m + 20 - 108);
+    }
+
+    #[test]
+    fn frame_placement_skips_repeats_and_retries_after_a_partial_update() {
+        let placed = Cell::new(None);
+        let layout = Placement {
+            art: FrameArt::ring(PINNED_RING, 100),
+            pin: Size { w: 400, h: 300 },
+            clear: Some(12),
+        };
+        let apply = |layout: Placement| layout.apply(&placed, |_| Ok::<_, ()>(()));
+        apply(layout).unwrap();
+        assert!(layout.apply(&placed, |_| Err(())).is_ok());
+        for changed in [
+            Placement {
+                pin: Size { w: 440, h: 330 },
+                ..layout
+            },
+            Placement {
+                clear: Some(9),
+                ..layout
+            },
+            Placement {
+                art: FrameArt::ring(PINNED_RING, 150),
+                ..layout
+            },
+        ] {
+            assert!(changed.apply(&placed, |_| Err(())).is_err());
+            assert!(placed.get().is_none());
+            apply(layout).unwrap();
+        }
     }
 
     /// The frame's parts cover the frame round any pin once each: along each axis they
