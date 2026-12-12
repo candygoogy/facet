@@ -1634,8 +1634,9 @@ struct Session {
     /// the first presented frame after a Window-mode hover switch already moves visibly.
     marks_lead: Duration,
     /// Last display timestamp painted for [`Session::marks_motion`], keeping sub-refresh
-    /// retargets strictly continuous with what was just presented.
-    last_marks_at: Option<Instant>,
+    /// retargets strictly continuous with what was just presented, and the frame turn
+    /// ([`State::frame_turns`]) it was painted in ([`paint::marks_times`]).
+    last_marks_at: Option<(Instant, u64)>,
     /// The open flyout's rows, swatches and switch knobs blending into their looks.
     flyout_looks: FlyoutLooks,
     dark: bool,
@@ -2183,6 +2184,9 @@ struct State {
     /// During [`Overlay::on_frame_timed`]: how the loop's turn came, for the breakdown of
     /// a drag's late frames.
     turn: Option<FrameTurn>,
+    /// The frame turns taken so far ([`State::on_frame`], the lens's clock aside): a frame
+    /// painted for input in the same turn as the last one goes to the same compositor frame.
+    frame_turns: u64,
     /// Quick markup's colours and widths as last used: the next overlay of this session
     /// starts with them.
     markup_style: Style,
@@ -2450,6 +2454,7 @@ impl Overlay {
             move_by_clock: false,
             hover_watch: None,
             turn: None,
+            frame_turns: 0,
             markup_style: default_style(),
             tools: ToolMemory::default(),
             picker_format: ColorFormat::Hex,
@@ -8103,6 +8108,7 @@ impl State {
             self.on_lens_clock(Instant::now());
             return;
         }
+        self.frame_turns = self.frame_turns.wrapping_add(1);
         // The Text extractor's next step, at the first frame it is due.
         self.extractor_due(Instant::now());
         let frame_driven = self.frame_driven();

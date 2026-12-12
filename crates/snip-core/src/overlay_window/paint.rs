@@ -130,6 +130,7 @@ impl State {
         self.messages_give_way(now);
         let frame_driven = self.frame_driven();
         let latch_active = self.latch_active();
+        let frame_turns = self.frame_turns;
         let move_at = self.move_at;
         let by_clock = self.move_by_clock;
         let turn = self.turn;
@@ -269,23 +270,10 @@ impl State {
             let looks_moving = s.flyout_looks.running(now);
             // The selection's marks set off after what the selection shows now; nothing
             // reads them back. The colour picker shows none of them, and the Text
-            // extractor's thin outline stands still. Sample one refresh ahead (strictly
-            // monotonic against `last_marks_at`) so the first presented frame after a
-            // Window-mode hover switch already moves visibly instead of painting a dt=0
-            // duplicate of the previous window; on a mid-refresh highlight switch where
-            // `now < last_marks_at`, guarantee a full `marks_lead` step (capped at 2 refreshes
-            // ahead of `now`) so the first frame moves past the transition tolerance.
-            let highlight_changing = matches!(s.selection.mode(), Mode::Window | Mode::Rectangle)
-                && s.press.is_none()
-                && s.highlight_shown
-                    .is_some_and(|shown| s.selection.hover_rect() != shown);
-            let marks_update_at = s.last_marks_at.map_or(now, |t| t.max(now));
-            let target_at = if highlight_changing {
-                (marks_update_at + s.marks_lead).min(now + s.marks_lead * 2)
-            } else {
-                now + s.marks_lead
-            };
-            let marks_at = s.last_marks_at.map_or(target_at, |t| t.max(target_at));
+            // extractor's thin outline stands still. Sampled one refresh ahead, and never
+            // twice at one moment for two compositor frames ([`marks_times`]).
+            let last_marks = s.last_marks_at.map(|(at, turn)| (at, turn == frame_turns));
+            let (marks_update_at, marks_at) = marks_times(now, last_marks, s.marks_lead);
             s.marks_motion
                 .update(&s.selection, s.bar.scale_percent, marks_update_at);
             let marks_shown = !picking && !s.is_extractor();
@@ -1109,7 +1097,7 @@ impl State {
         }
         if highlight_painted {
             if let Some(at) = marks_sample_at {
-                s.last_marks_at = Some(at);
+                s.last_marks_at = Some((at, frame_turns));
             }
             if let Some(h) = highlight_now {
                 if s.highlight_shown != Some(h) {
@@ -1219,6 +1207,34 @@ impl State {
         if painted.is_err() {
             self.cancel_by(Cancel::Broken("a picture failed to paint"));
         }
+    }
+}
+
+/// When a frame painted at `now` sets the selection's marks off after a change
+/// (`.0`) and the moment it samples them at (`.1`), from the moment the last frame that
+/// moved them sampled (`last.0`, and `last.1` whether it was painted in this same frame
+/// turn) and one refresh (`lead`).
+///
+/// A frame samples one refresh ahead, `now + lead`, so the first frame after the highlight
+/// moves to another window already shows it on its way; and never before the last one. A
+/// frame painted for input in the same turn as the last one, before the moment that one
+/// sampled (the pointer crossing into another window between two of the compositor's
+/// frames), goes to the same compositor frame and takes that one's place there: it
+/// samples the same moment, and the compositor's next frame samples a refresh further on.
+/// Its change sets off a refresh before that moment, from where the frame on screen shows
+/// the marks, so it already moves a refresh's way, as the first frame of any change does.
+/// Sampling it a refresh past the last one instead (as up to 2026-12-12) left the next
+/// compositor frame the same moment to sample: the line and the light stood still for a
+/// refresh at almost every crossing (`cargo xtask smooth`, zones hover and window sweep).
+pub(super) fn marks_times(
+    now: Instant,
+    last: Option<(Instant, bool)>,
+    lead: Duration,
+) -> (Instant, Instant) {
+    match last {
+        Some((last, true)) if now < last => (last.checked_sub(lead).unwrap_or(now), last),
+        Some((last, _)) => (last.max(now), last.max(now + lead)),
+        None => (now, now + lead),
     }
 }
 

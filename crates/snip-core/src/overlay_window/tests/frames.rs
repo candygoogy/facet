@@ -1075,3 +1075,39 @@ fn the_light_fades_with_the_line_from_the_change_s_own_frame() {
         assert_eq!(cover(&overlay), None);
     }
 }
+
+/// The marks' frames at 240 Hz: one at each compositor frame turn, and a crossing into
+/// another window painted at once between two of them. Every turn samples a moment of its
+/// own, a refresh after the one before; the crossing's frame takes the place of the turn's
+/// frame, still to be composed, and samples its moment. Before 2026-12-12 it sampled a
+/// refresh further, which left the next turn nothing new to show.
+#[test]
+fn a_crossing_between_two_frames_leaves_no_frame_without_a_step() {
+    let lead = Duration::from_micros(4_167);
+    let t0 = Instant::now();
+    // A frame at a compositor frame turn: one refresh ahead.
+    let (_, first) = marks_times(t0, None, lead);
+    assert_eq!(first, t0 + lead);
+    // The pointer crosses 3 ms later, in the same turn: the same moment, the change set
+    // off a refresh before it, from what the screen shows.
+    let crossing = t0 + Duration::from_millis(3);
+    let (set_off, sampled) = marks_times(crossing, Some((first, true)), lead);
+    assert_eq!((set_off, sampled), (t0, first));
+    // The next turn: a full refresh on, also when it comes a little early.
+    for next in [
+        t0 + lead - Duration::from_micros(50),
+        t0 + lead + Duration::from_micros(30),
+    ] {
+        let (_, after) = marks_times(next, Some((sampled, false)), lead);
+        assert_eq!(after, next + lead);
+    }
+    // A crossing with nothing in flight (the last frame long shown, in this turn or not)
+    // moves a refresh ahead at once.
+    let later = t0 + Duration::from_millis(300);
+    for same in [true, false] {
+        assert_eq!(
+            marks_times(later, Some((first, same)), lead),
+            (later, later + lead)
+        );
+    }
+}
