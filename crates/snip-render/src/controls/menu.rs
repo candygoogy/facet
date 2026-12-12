@@ -41,7 +41,7 @@ pub fn text_menu(on_redaction: bool, at: Point, bounds: Rect, scale_percent: u32
 }
 
 /// A drop-down menu: a flyout of items under its button.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Menu {
     /// The flyout, in physical pixels.
     pub rect: Rect,
@@ -53,6 +53,23 @@ pub struct Menu {
     pub highlight: Option<ControlId>,
     /// The drop-down button that opens it.
     pub button: ControlId,
+}
+
+impl Clone for Menu {
+    fn clone(&self) -> Self {
+        Self {
+            items: self.items.clone(),
+            ..*self
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.rect = source.rect;
+        self.items.clone_from(&source.items);
+        self.open = source.open;
+        self.highlight = source.highlight;
+        self.button = source.button;
+    }
 }
 
 impl Menu {

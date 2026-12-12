@@ -441,7 +441,7 @@ pub struct Control {
 }
 
 /// A row of icon buttons on a rounded panel, with the mode menu.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Bar {
     /// The panel, in physical pixels.
     pub rect: Rect,
@@ -459,6 +459,30 @@ pub struct Bar {
     pub menu_aside: Option<Menu>,
     /// The ink colour shown under a pen or highlighter button, `[b, g, r, a]`.
     pub ink: Vec<(ControlId, [u8; 4])>,
+}
+
+// Appearing keeps the last frame for a fade-out. Reuse its buffers when a button
+// changes state or the bar moves with the selection.
+impl Clone for Bar {
+    fn clone(&self) -> Self {
+        Self {
+            controls: self.controls.clone(),
+            menu: self.menu.clone(),
+            menu_aside: self.menu_aside.clone(),
+            ink: self.ink.clone(),
+            ..*self
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.rect = source.rect;
+        self.controls.clone_from(&source.controls);
+        self.scale_percent = source.scale_percent;
+        self.mode = source.mode;
+        self.menu.clone_from(&source.menu);
+        self.menu_aside.clone_from(&source.menu_aside);
+        self.ink.clone_from(&source.ink);
+    }
 }
 
 impl Bar {

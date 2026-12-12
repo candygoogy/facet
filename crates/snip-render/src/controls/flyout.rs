@@ -79,7 +79,7 @@ pub enum FlyoutKind {
 }
 
 /// A laid-out flyout, in physical pixels.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Flyout {
     /// Which flyout.
     pub kind: FlyoutKind,
@@ -100,6 +100,30 @@ pub struct Flyout {
     /// It opens below its anchor (the toolbar, the pointer), not above: it slides in from
     /// above while it opens ([`flyout_offset`]).
     pub below: bool,
+}
+
+// A slider drag changes the value every frame, but the controls and swatches
+// still fit in the buffers Appearing already holds.
+impl Clone for Flyout {
+    fn clone(&self) -> Self {
+        Self {
+            controls: self.controls.clone(),
+            swatches: self.swatches.clone(),
+            ..*self
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.kind = source.kind;
+        self.rect = source.rect;
+        self.controls.clone_from(&source.controls);
+        self.swatches.clone_from(&source.swatches);
+        self.slider = source.slider;
+        self.zoom_percent = source.zoom_percent;
+        self.scale_percent = source.scale_percent;
+        self.style = source.style;
+        self.below = source.below;
+    }
 }
 
 impl std::hash::Hash for Flyout {

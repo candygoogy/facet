@@ -1659,6 +1659,31 @@ mod tests {
         text_menu(false, Point { x: 100, y: 100 }, bounds, 100)
     }
 
+    #[test]
+    fn changing_controls_reuses_the_buffers_and_leaves_the_latest_ghost() {
+        let now = Instant::now();
+        let mut b = bar();
+        let mut a = settled(&b, now);
+        let buffers = |b: &Bar| (b.controls.as_ptr(), b.menu.items.as_ptr());
+        let before = buffers(a.bar.shown.as_ref().unwrap());
+        b.controls[0].state = ControlState::Hovered;
+        b.menu.open = true;
+        b.menu.highlight = Some(b.menu.items[0].id);
+        a.update(&b, None, now);
+        assert_eq!(buffers(a.bar.shown.as_ref().unwrap()), before);
+        a.bar.leave(now);
+        assert_eq!(*a.bar.ghost(now).unwrap().0, b);
+
+        let mut f = a_flyout();
+        a.set_flyout(Some(&f), now);
+        let before = a.flyout.shown.as_ref().unwrap().controls.as_ptr();
+        f.controls[0].state = ControlState::Hovered;
+        a.set_flyout(Some(&f), now);
+        let shown = a.flyout.shown.as_ref().unwrap();
+        assert_eq!(shown.controls.as_ptr(), before);
+        assert_eq!(*shown, f);
+    }
+
     fn monitor() -> Monitor {
         Monitor {
             id: MonitorId(1),
