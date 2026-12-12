@@ -84,7 +84,7 @@ pub use shell_surface::{
     ClientAreaAnimationGuard, ShellSurface, send_escape_to_shell, shell_surface_of,
     shortcut_modifiers_held, suppress_client_area_animation,
 };
-pub use sound::play_capture_sound;
+pub use sound::{play_capture_sound, warm_capture_sound};
 pub use system::{
     AccentTextColors, ColourWatch, ForegroundTry, FullScreenCheck, HighContrastColors, MMCSS_TASK,
     NotificationState, PriorityBoost, accent_color, accent_color_for_theme,
