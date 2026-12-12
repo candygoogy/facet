@@ -2,8 +2,10 @@
 //! zoom and opacity, zooming around the pointer, and keeping a part of it on screen. Pure:
 //! no Windows calls.
 //!
-//! A pin shows one picture pixel per screen pixel at 100 %: its window is the picture's
-//! size times its zoom, in physical pixels.
+//! A pin shows one picture pixel per screen pixel at 100 %: its view (the whole picture at
+//! its zoom, [`pin_size`]) is the picture's size times its zoom, in physical pixels. Its
+//! window is that view while the view fits on its monitor; past that, only the view's part
+//! on the monitor ([`pin_windows`]).
 
 use crate::{Point, Rect, Size};
 
@@ -87,6 +89,39 @@ pub fn pin_zoom_around(rect: Rect, picture: Size, zoom: f32, anchor: Point) -> R
         right: left + size.w as i32,
         bottom: top + size.h as i32,
     }
+}
+
+/// A pin's windows for its view, `view` (the whole picture at its zoom, placed on the
+/// virtual desktop), shown on `screen` (the bounds of the monitor it is used on: the
+/// pointer's), its chrome reaching `margin` past the view each side: the pin's window and
+/// its chrome's.
+///
+/// While the view fits on `screen` each way they are the view and the view `margin` larger
+/// each side, wherever the view is (across monitors too). A view larger than `screen` either
+/// way ([`pin_clipped`]) shows on `screen` only: both windows are their parts on it, so they
+/// stop growing with the zoom, and once the view covers the screen a zoom step or a drag
+/// moves no window at all: the picture moves inside the pin's window instead (its offset,
+/// the view's top-left corner less the window's). A view off `screen` altogether keeps the
+/// first rule.
+pub fn pin_windows(view: Rect, screen: Rect, margin: i32) -> (Rect, Rect) {
+    let around = Rect {
+        left: view.left - margin,
+        top: view.top - margin,
+        right: view.right + margin,
+        bottom: view.bottom + margin,
+    };
+    if pin_clipped(view, screen)
+        && let (Some(window), Some(chrome)) = (view.intersect(&screen), around.intersect(&screen))
+    {
+        return (window, chrome);
+    }
+    (view, around)
+}
+
+/// Whether a pin's view `view` is larger than `screen` either way, so it shows only its part
+/// on `screen` ([`pin_windows`]).
+pub fn pin_clipped(view: Rect, screen: Rect) -> bool {
+    view.width() > screen.width() || view.height() > screen.height()
 }
 
 /// The zoom after the wheel moved `units` wheel units (positive: in) from `zoom`, with
@@ -318,6 +353,44 @@ mod tests {
         // The limits hold and drop what they stop.
         assert_eq!(pin_opacity_wheel(100, 50, 0), (100, 0));
         assert_eq!(pin_opacity_wheel(25, -120, 0), (PIN_MIN_OPACITY, 0));
+    }
+
+    /// A view that fits on its monitor is its own window, its chrome round it, even across
+    /// monitors; one larger than the monitor either way shows only its part there, and once
+    /// it covers the monitor a zoom step changes neither window.
+    #[test]
+    fn a_pin_larger_than_its_monitor_stops_growing_its_windows() {
+        let screen = rect(0, 0, 1920, 1080);
+        // Fits, even half off the monitor: unchanged, as before.
+        let small = rect(1800, 900, 400, 300);
+        assert!(!pin_clipped(small, screen));
+        assert_eq!(
+            pin_windows(small, screen, 40),
+            (small, rect(1760, 860, 480, 380))
+        );
+        // Wider than the monitor: only its part on it, the chrome's too.
+        let wide = rect(-500, 200, 3000, 400);
+        assert!(pin_clipped(wide, screen));
+        assert_eq!(
+            pin_windows(wide, screen, 40),
+            (rect(0, 200, 1920, 400), rect(0, 160, 1920, 480))
+        );
+        // Covering it at 700 % and zoomed on to 800 % around the pointer: both windows are
+        // the monitor's, still.
+        let picture = Size { w: 1190, h: 700 };
+        let anchor = Point { x: 1000, y: 500 };
+        let at_7 = rect(-3000, -2000, 8330, 4900);
+        let at_8 = pin_zoom_around(at_7, picture, 8.0, anchor);
+        assert_ne!(at_7, at_8);
+        assert_eq!(pin_windows(at_7, screen, 40), (screen, screen));
+        assert_eq!(pin_windows(at_8, screen, 40), (screen, screen));
+        // Zoomed back out until it fits: its own window again, at once.
+        let back = pin_zoom_around(at_8, picture, 1.0, anchor);
+        assert!(!pin_clipped(back, screen));
+        assert_eq!(pin_windows(back, screen, 0).0, back);
+        // Off its monitor altogether (never so in use): the first rule.
+        let away = rect(5000, 0, 3000, 300);
+        assert_eq!(pin_windows(away, screen, 0).0, away);
     }
 
     #[test]
