@@ -16,6 +16,7 @@ use super::menu::Menu;
 use super::motion::{FLYOUT_SLIDE_DIP, Motion};
 use super::paint::{button_look, fade, focus_ring_around, glyph, paint_slider, panel, theme};
 use super::preview::paint_push_button_blended;
+use super::record_bar::ElapsedText;
 use super::slider::Slider;
 use super::{Bar, Control, ControlId, ControlState};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, Under};
@@ -155,36 +156,37 @@ pub struct ClipBarState {
 
 /// `ms` to the millisecond, as trim mode shows a time: "0:07.567", "1:02:03.075".
 pub fn format_exact(ms: u64) -> String {
-    format!("{}.{:03}", super::record_bar::format_elapsed(ms), ms % 1000)
+    ElapsedText::exact(ms).as_str().to_owned()
 }
 
 /// Trim mode's readout before Cancel in its three parts: "Keeps ", the kept length (the
 /// strong part) and " · 1160 frames" ("1 frame" for one).
-pub fn kept_parts(state: &ClipBarState) -> [String; 3] {
-    let unit = if state.kept_frames == 1 {
-        "frame"
+fn kept_parts(state: &ClipBarState) -> [ElapsedText; 3] {
+    let mut lead = ElapsedText::default();
+    lead.append("Keeps ");
+    let mut tail = ElapsedText::default();
+    tail.append(" \u{b7} ");
+    tail.number(state.kept_frames, 1);
+    tail.append(if state.kept_frames == 1 {
+        " frame"
     } else {
-        "frames"
-    };
-    [
-        "Keeps ".to_owned(),
-        format_exact(state.kept_ms),
-        format!(" \u{b7} {} {unit}", state.kept_frames),
-    ]
+        " frames"
+    });
+    [lead, ElapsedText::exact(state.kept_ms), tail]
 }
 
 /// The two parts of the time: where the playhead is, and " / " with the length. In trim
 /// mode, where the playhead is to the millisecond, alone.
-fn time_parts(state: &ClipBarState) -> (String, String) {
+fn time_parts(state: &ClipBarState) -> (ElapsedText, ElapsedText) {
     if state.trimming {
-        return (format_exact(state.position_ms), String::new());
+        return (
+            ElapsedText::exact(state.position_ms),
+            ElapsedText::default(),
+        );
     }
     (
-        super::record_bar::format_elapsed(state.position_ms),
-        format!(
-            " / {}",
-            super::record_bar::format_elapsed(state.duration_ms)
-        ),
+        ElapsedText::of(state.position_ms),
+        ElapsedText::prefixed(" / ", state.duration_ms),
     )
 }
 
@@ -583,16 +585,17 @@ fn paint_clip_bar_rest(
         && state.kept_frames > 0
         && let Some(cancel) = find(ControlId::TrimCancel)
     {
-        let [lead, kept, tail] = kept_parts(state);
+        let parts = kept_parts(state);
+        let [lead, kept, tail] = parts.each_ref().map(ElapsedText::as_str);
         let strong = TextStyle {
             weight: 600,
             ..style
         };
         let widths = [
             // A trailing space is not measured: "Keeps x" less the "x" is "Keeps " whole.
-            (p.text_width(&format!("{lead}x"), &style) - p.text_width("x", &style)).ceil(),
-            p.passing_width(&kept, &strong).ceil(),
-            p.passing_width(&tail, &style).ceil(),
+            (p.text_width("Keeps x", &style) - p.text_width("x", &style)).ceil(),
+            p.passing_width(kept, &strong).ceil(),
+            p.passing_width(tail, &style).ceil(),
         ];
         let mut x = cancel.left as f32 - px_f(KEPT_GAP_DIP, scale) - widths.iter().sum::<f32>();
         for ((text, w), (s, ink)) in [lead, kept, tail].iter().zip(widths).zip([
@@ -625,11 +628,11 @@ fn paint_clip_bar_rest(
             weight: 600,
             ..style
         };
-        let w = p.passing_width(&now, &strong);
-        p.text_passing(&now, r, &strong, fade(t.icon, time_a));
-        if !rest.is_empty() {
+        let w = p.passing_width(now.as_str(), &strong);
+        p.text_passing(now.as_str(), r, &strong, fade(t.icon, time_a));
+        if !rest.as_str().is_empty() {
             p.text_passing(
-                &rest,
+                rest.as_str(),
                 RectF {
                     left: left + w,
                     ..r
@@ -873,16 +876,36 @@ mod tests {
             kept_frames: 1160,
             ..state()
         };
-        assert_eq!(time_parts(&trim), ("0:15.550".to_owned(), String::new()));
+        let (now, rest) = time_parts(&trim);
+        assert_eq!((now.as_str(), rest.as_str()), ("0:15.550", ""));
         assert_eq!(
-            kept_parts(&trim),
-            ["Keeps ", "0:19.333", " \u{b7} 1160 frames"].map(str::to_owned)
+            kept_parts(&trim).each_ref().map(ElapsedText::as_str),
+            ["Keeps ", "0:19.333", " \u{b7} 1160 frames"]
         );
         let one = ClipBarState {
             kept_frames: 1,
             ..trim
         };
-        assert_eq!(kept_parts(&one)[2], " \u{b7} 1 frame");
+        assert_eq!(kept_parts(&one)[2].as_str(), " \u{b7} 1 frame");
+    }
+
+    #[test]
+    fn clip_readouts_fit_even_the_largest_times_and_frame_counts() {
+        let full = ClipBarState {
+            position_ms: u64::MAX,
+            duration_ms: u64::MAX,
+            kept_frames: u64::MAX,
+            ..state()
+        };
+        let elapsed = super::super::record_bar::format_elapsed(u64::MAX);
+        assert_eq!(format_exact(u64::MAX), format!("{elapsed}.615"));
+        let (now, rest) = time_parts(&full);
+        assert_eq!(now.as_str(), elapsed);
+        assert_eq!(rest.as_str(), format!(" / {elapsed}"));
+        assert_eq!(
+            kept_parts(&full)[2].as_str(),
+            format!(" · {} frames", u64::MAX)
+        );
     }
 
     #[test]
