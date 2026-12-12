@@ -744,6 +744,13 @@ fn grow(r: Rect, by: i32) -> Rect {
     }
 }
 
+/// What a QR chip's fade layer has to hold: its panel and the panel's shadow, which paints
+/// up to 33 DIP past it at any scale; `reach` is [`SHADOW_REACH_DIP`] in pixels, as the
+/// chips' repainted areas have it. A layer left unbounded is made as large as the canvas.
+fn chip_layer(c: &Chip, reach: i32) -> RectF {
+    RectF::from(grow(c.rect, reach))
+}
+
 fn single_layout(client: Size, scale: u32) -> Result<Layout, WinError> {
     Layout::new(vec![Monitor {
         id: MonitorId(0),
@@ -5673,16 +5680,20 @@ impl State {
                 let (dark, accent) = (self.dark, self.accent);
                 paint_chip_with(p, c, hovered, dark, accent, &self.backdrop, None, fades);
             };
+            // Each layer no larger than its chip paints (`chip_layer`), not the canvas.
+            let reach = self.px(SHADOW_REACH_DIP);
             if let Some((ghost, opacity)) = &chips_ghost {
                 for c in ghost.iter() {
-                    p.opacity(*opacity, |p| chip(p, c, None));
+                    p.opacity_within(chip_layer(c, reach), *opacity, |p| chip(p, c, None));
                 }
             }
             for c in self.shown_chips() {
                 let hovered = self.scan.shared.chip_hover;
                 match chips_fade {
                     Some(o) if o <= 0.0 => {}
-                    Some(o) if o < 1.0 => p.opacity(o, |p| chip(p, c, hovered)),
+                    Some(o) if o < 1.0 => {
+                        p.opacity_within(chip_layer(c, reach), o, |p| chip(p, c, hovered));
+                    }
                     _ => chip(p, c, hovered),
                 }
             }
@@ -7654,6 +7665,59 @@ mod tests {
             assert!(!s.words_motion.running(now + snip_render::CLOSE));
             assert!(!s.chips_motion.running(now + snip_render::CLOSE));
         }
+    }
+
+    /// A fading chip's layer is no larger than the chip paints ([`chip_layer`]), and shows
+    /// the very pixels a layer as large as the canvas did: panel, buttons and the whole
+    /// shadow, at every scale, in both themes, also at an odd place.
+    #[test]
+    fn a_fading_chip_paints_as_through_a_canvas_sized_layer() {
+        let e = animated_editor_with_text(false);
+        let s = e.state.borrow();
+        let size = Size { w: 640, h: 360 };
+        let bounds = rect(0, 0, 640, 360);
+        let painted = |c: &Chip, dark: bool, layer: Option<RectF>, opacity: f32| {
+            let mut target = s.renderer.offscreen(size).unwrap();
+            let mut p = target.begin().unwrap();
+            // Not one colour behind it: the blend of each pixel counts.
+            p.fill_rect(RectF::from(bounds), [0x30, 0x90, 0xd0, 0xff]);
+            p.fill_rect(RectF::from(rect(0, 0, 320, 360)), [0xf0, 0xf0, 0xf0, 0xff]);
+            let hovered = Some(c.copy.id);
+            let chip = |p: &mut Painter<'_>| {
+                paint_chip_with(p, c, hovered, dark, s.accent, &s.backdrop, None, &[]);
+            };
+            match layer {
+                Some(layer) => p.opacity_within(layer, opacity, chip),
+                None => p.opacity(opacity, chip),
+            }
+            p.finish().unwrap();
+            target.read_back().unwrap()
+        };
+        let mut shadow_seen = false;
+        for scale in [100, 125, 150, 175, 250] {
+            for (code, kind) in [
+                (rect(280, 60, 360, 140), snip_text::QrKind::Link),
+                (rect(301, 173, 344, 216), snip_text::QrKind::Text),
+            ] {
+                let label = "https://example.com/menu".to_owned();
+                let c = snip_render::qr_chip(code, bounds, scale, label, kind, 0);
+                let reach = dip_to_px(SHADOW_REACH_DIP, scale);
+                for dark in [true, false] {
+                    for opacity in [0.3, 0.75] {
+                        let whole = painted(&c, dark, None, opacity);
+                        let within = painted(&c, dark, Some(chip_layer(&c, reach)), opacity);
+                        assert!(
+                            within == whole,
+                            "scale {scale}, {kind:?}, dark {dark}, opacity {opacity}"
+                        );
+                        // The shadow does paint past the panel: a layer of the panel
+                        // alone would lose it.
+                        shadow_seen |= painted(&c, dark, Some(chip_layer(&c, 0)), opacity) != whole;
+                    }
+                }
+            }
+        }
+        assert!(shadow_seen, "the chip's shadow never showed past its panel");
     }
 
     /// The pointer on the colour picker's button makes what its bar's first frame needs
