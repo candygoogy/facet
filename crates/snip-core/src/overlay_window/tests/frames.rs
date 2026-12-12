@@ -1111,3 +1111,54 @@ fn a_crossing_between_two_frames_leaves_no_frame_without_a_step() {
         );
     }
 }
+
+/// Window mode, two windows well below the capture bar: a crossing from one to the other
+/// changes nothing the marks layer paints (the light under the bar's acrylic stays as it
+/// is), so while the marks layer's display has not taken its last frame yet, the line and
+/// the light's bands still go to the new window at once, with nothing presented. Before
+/// 2026-12-12 they waited for that layer's frame signal, a refresh late.
+#[test]
+fn a_crossing_that_changes_no_marks_moves_the_line_without_their_signal() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let below_the_bar = vec![
+        WindowInfo {
+            id: 1,
+            bounds: rect(40, 400, 600, 700),
+            title: "left".to_owned(),
+        },
+        WindowInfo {
+            id: 2,
+            bounds: rect(680, 400, 1240, 700),
+            title: "right".to_owned(),
+        },
+    ];
+    overlay
+        .show(frozen, below_the_bar, Mode::Window, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(300, 550), false);
+    assert_eq!(hovered(&overlay), Some(1));
+    settle_windows(&mut overlay);
+    let placed = overlay.state.borrow().windows[0].line.placed();
+    let bands = overlay.state.borrow().windows[0].stack.bands();
+    let before = paints(&overlay);
+    still_showing_its_last_frame(&overlay);
+    overlay.state.borrow_mut().on_move(at(900, 550), false);
+    assert_eq!(hovered(&overlay), Some(2));
+    let state = overlay.state.borrow();
+    let w = &state.windows[0];
+    assert_eq!(state.paints, before, "the marks layer presented");
+    assert_ne!(
+        w.line.placed(),
+        placed,
+        "the line waited for the marks layer"
+    );
+    assert_ne!(
+        w.stack.bands(),
+        bands,
+        "the light waited for the marks layer"
+    );
+    assert!(!w.signal_taken, "its frame signal is left where it is");
+}

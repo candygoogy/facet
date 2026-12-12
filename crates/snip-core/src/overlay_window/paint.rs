@@ -555,6 +555,46 @@ impl State {
             // not at the exit, whose fade takes them from where they are, and not while
             // [`Stage::Before`] holds the entrance back for a shell surface to disappear.
             let unveiling = w.veiled && !exiting && s.stage != Stage::Before && shown_check(w.hwnd);
+            // A frame whose key changed for the compositor's layers alone (the zone line and
+            // the light's bands in flight) leaves the marks layer's pixels as they are, in its
+            // frame already presented: it needs no frame signal, and its line and bands commit
+            // now instead of waiting for the marks layer's display to take its last frame (a
+            // crossing into another window right after a flight's frame under a bar's acrylic
+            // waited, and came a refresh late: `cargo xtask smooth`, window sweep fast,
+            // 2026-12-12). Its signal is taken as before when it is there, left when not.
+            let mut ahead: Option<(Footprint, Changed)> = None;
+            if marks_due
+                && !picture_due
+                && !exiting
+                && !unveiling
+                && !(latch_active && w.latch.is_some())
+                && w.marks.target.can_present_parts()
+                && w.marks.presented.is_some()
+            {
+                let view = OverlayView {
+                    selection,
+                    bar: &s.bar,
+                    strip,
+                    focus,
+                    monitor: origin,
+                    dim,
+                    size_label: size_label
+                        .get_or_insert_with(|| format_size_label(selection))
+                        .clone(),
+                    dark: s.dark,
+                    accent: s.accent,
+                    motion: &motion,
+                    backdrop: &w.backdrop,
+                    transparency: s.transparency,
+                    exiting,
+                    markup,
+                };
+                let shows = footprint(&view);
+                let changed = changed_parts(w.marks.presented.as_ref(), &shows);
+                ahead = Some((shows, changed));
+            }
+            let marks_unchanged =
+                matches!(&ahead, Some((_, Changed::Parts(parts))) if parts.is_empty());
             // A window where no layer needs a frame needs no frames for now (input that
             // changes something marks it stale again); its frame signal is left for the
             // frame that changes something.
@@ -581,8 +621,9 @@ impl State {
                         w.guard_look = None;
                     }
                 }
-                // Not ready: the bands wait too, for the frame of the marks they go with.
-                if !go.presents() {
+                // Not ready: the bands wait too, for the frame of the marks they go with,
+                // unless those have nothing to repaint.
+                if !go.presents() && !marks_unchanged {
                     if changes_highlight && w.deferred.is_none() {
                         let took = w.took;
                         w.deferred = Some(Deferral {
@@ -664,12 +705,16 @@ impl State {
                         markup,
                     };
                     let layer = &mut w.marks;
-                    let shows = footprint(&view);
-                    let changed = if layer.target.can_present_parts() {
-                        changed_parts(layer.presented.as_ref(), &shows)
-                    } else {
-                        Changed::Whole
-                    };
+                    // Worked out above when the frame might have needed none.
+                    let (shows, changed) = ahead.take().unwrap_or_else(|| {
+                        let shows = footprint(&view);
+                        let changed = if layer.target.can_present_parts() {
+                            changed_parts(layer.presented.as_ref(), &shows)
+                        } else {
+                            Changed::Whole
+                        };
+                        (shows, changed)
+                    });
                     if matches!(&changed, Changed::Parts(parts) if parts.is_empty()) {
                         // Nothing changed on this layer.
                         layer.shown_key = Some(key);
@@ -773,8 +818,9 @@ impl State {
                     }
                 }
                 // `ready` may have taken the frame signal: when nothing was presented, the
-                // display can still take a frame now.
-                w.signal_taken = !painted;
+                // display can still take a frame now (not when it was not there: a frame
+                // with unchanged marks that did not wait for it).
+                w.signal_taken = !painted && go.presents();
                 if !painted {
                     traced = None;
                 }
