@@ -485,6 +485,9 @@ impl State {
             reason: None,
         };
         let scale = s.bar.scale_percent;
+        // What every window's frame key shares, hashed once for this pass at the first
+        // window that needs a key ([`frame_key_shared`]).
+        let mut shared_key: Option<DefaultHasher> = None;
         for (index, w) in self.windows.iter_mut().enumerate() {
             if w.image.is_none() || !pick(w) {
                 continue;
@@ -528,9 +531,12 @@ impl State {
             if let Some(l) = &mut markup.lens {
                 l.dim = dim;
             }
-            let key = frame_key(
-                selection, &s.bar, strip, &markup, focus, dim, &motion, exiting, picking,
-            );
+            let shared = shared_key.get_or_insert_with(|| {
+                frame_key_shared(
+                    selection, &s.bar, strip, &markup, focus, &motion, exiting, picking,
+                )
+            });
+            let key = frame_key_finish(shared, markup.lens.as_ref(), dim);
             let picture_due = !w.picture_shown && (!pictures_only || w.picture.is_surface());
             // At the exit the marks layer keeps its last frame (bars, selection, toolbar,
             // flyout) and the compositor fades it out: no frames of ours. Not
@@ -1270,6 +1276,12 @@ pub(super) fn present_decision<T: ?Sized>(
 /// stays the same while it is open (its monitor, the frozen picture, the theme): equal
 /// keys, the same pixels. The selection counts by its revision, so this costs no copy of
 /// a freeform shape however long.
+///
+/// Made in two steps, as all windows of one pass share nearly everything (the bars, the
+/// menus, the motion): [`frame_key_shared`] once per pass, then [`frame_key_finish`] per
+/// window with what differs between them, the dim and the lens (whose dim is the
+/// window's). The drawing counts by its revision only, never by a window's dirty parts.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments, reason = "everything one frame shows")]
 fn frame_key(
     selection: &Selection,
@@ -1282,13 +1294,40 @@ fn frame_key(
     exiting: bool,
     picking: bool,
 ) -> u64 {
+    let shared = frame_key_shared(
+        selection, bar, strip, markup, focus, motion, exiting, picking,
+    );
+    frame_key_finish(&shared, markup.lens.as_ref(), dim)
+}
+
+/// A window's frame key ([`frame_key`]) from the pass's `shared` part, with its `lens` and
+/// `dim`.
+fn frame_key_finish(shared: &DefaultHasher, lens: Option<&LensView>, dim: f32) -> u64 {
+    let mut h = shared.clone();
+    if let Some(l) = lens {
+        l.hash_into(&mut h);
+    }
+    dim.to_bits().hash(&mut h);
+    h.finish()
+}
+
+/// The part of [`frame_key`] every window of a pass shares: all but the lens and the dim,
+/// which `markup`'s lens and the window's dim give per window ([`frame_key_finish`]).
+#[allow(clippy::too_many_arguments, reason = "everything one frame shows")]
+fn frame_key_shared(
+    selection: &Selection,
+    bar: &Bar,
+    strip: Option<&Bar>,
+    markup: &MarkupView<'_>,
+    focus: Option<ControlId>,
+    motion: &Motion,
+    exiting: bool,
+    picking: bool,
+) -> DefaultHasher {
     let mut h = DefaultHasher::new();
     picking.hash(&mut h);
     if let Some(m) = &markup.magnifier {
         m.hash_into(&mut h);
-    }
-    if let Some(l) = &markup.lens {
-        l.hash_into(&mut h);
     }
     markup.label_fade.map(f32::to_bits).hash(&mut h);
     selection.revision().hash(&mut h);
@@ -1302,7 +1341,6 @@ fn frame_key(
     markup.key_tips.hash(&mut h);
     markup.hint.hash(&mut h);
     focus.hash(&mut h);
-    dim.to_bits().hash(&mut h);
     snip_render::motion_hash(motion, &mut h);
     snip_render::scan_motion_hash(motion, &mut h);
     motion.border_flash.map(f32::to_bits).hash(&mut h);
@@ -1323,7 +1361,7 @@ fn frame_key(
         (b.id, b.from, b.t.to_bits()).hash(&mut h);
     }
     exiting.hash(&mut h);
-    h.finish()
+    h
 }
 
 /// The hint a frame shows with `motion`: the one up now, or the one whose time is up while
@@ -1410,5 +1448,42 @@ fn trace_kind(press: Press) -> TraceKind {
         Press::Selection => TraceKind::Select,
         Press::Markup => TraceKind::Markup,
         Press::Controls | Press::Swallowed | Press::Chip(_) => TraceKind::Other,
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use snip_geometry::{Monitor, MonitorId};
+
+    /// The shared part hashed once serves every window of a pass: each window's key is the
+    /// one made for it alone, and still tells their dims apart.
+    #[test]
+    fn a_shared_key_part_gives_each_window_its_own_key() {
+        let monitor = Monitor {
+            id: MonitorId(1),
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            scale_percent: 150,
+            hdr: false,
+        };
+        let layout = Layout::new(vec![monitor.clone()]).unwrap();
+        let selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 8);
+        let bar = snip_render::capture_bar(&monitor, Mode::Rectangle, true, true, false, true);
+        let markup = MarkupView::default();
+        let motion = Motion::SETTLED;
+        let alone = |dim: f32| {
+            frame_key(
+                &selection, &bar, None, &markup, None, dim, &motion, false, false,
+            )
+        };
+        let shared = frame_key_shared(&selection, &bar, None, &markup, None, &motion, false, false);
+        assert_eq!(frame_key_finish(&shared, None, 0.5), alone(0.5));
+        assert_eq!(frame_key_finish(&shared, None, 0.3), alone(0.3));
+        assert_ne!(alone(0.5), alone(0.3));
     }
 }
