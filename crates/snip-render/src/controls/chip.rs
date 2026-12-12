@@ -107,6 +107,141 @@ impl Chip {
         }
     }
 
+    /// Positions all editor chips in code order. Returns the number placed before
+    /// falling back to covering codes. All rectangles are in window pixels.
+    pub fn place_in_editor(
+        chips: &mut [Chip],
+        codes: &[Rect],
+        picture: Rect,
+        canvas: Rect,
+        notice: Option<Rect>,
+        zoom: Option<Rect>,
+        words: &[Rect],
+    ) -> usize {
+        let count = chips.len().min(codes.len());
+        let chips = &mut chips[..count];
+        let Some(first) = chips.first() else { return 0 };
+        let gap = first.px(OFFSET);
+        let edge = first.px(6.0);
+        let bounds = Rect {
+            left: canvas.left + edge,
+            top: canvas.top + edge,
+            right: canvas.right - edge,
+            bottom: canvas.bottom - edge,
+        };
+        let h = high(first.rect);
+        let obstacles = codes.iter().copied().chain(notice).chain(zoom);
+        // Prefer the canvas outside the picture. Inside it, only use blank space.
+        let aligned = (0..chips.len()).all(|i| {
+            let code = codes[i];
+            let (placed, rest) = chips.split_at_mut(i);
+            let chip = &mut rest[0];
+            let w = wide(chip.rect);
+            if w > wide(bounds) {
+                return false;
+            }
+            let x = ((code.left + code.right - w) / 2).clamp(bounds.left, bounds.right - w);
+            for y in [picture.bottom + gap, code.bottom + gap, code.top - gap - h] {
+                if y < bounds.top || y + h > bounds.bottom {
+                    continue;
+                }
+                let panel = Rect {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                };
+                if obstacles.clone().all(|r| clear(panel, r, gap))
+                    && placed.iter().all(|c| clear(panel, c.rect, gap))
+                    && (y >= picture.bottom || words.iter().all(|r| clear(panel, *r, gap)))
+                {
+                    chip.translate(x - chip.rect.left, y - chip.rect.top);
+                    return true;
+                }
+            }
+            false
+        });
+        if aligned {
+            return chips.len();
+        }
+
+        // Group under the command row (or the note), centred in reading order. If a
+        // code blocks a row, jump past its bottom in one step. At high zoom a side
+        // margin may be the only available space.
+        let top = notice.map_or(canvas.top, |r| r.bottom) + gap;
+        let slot = |w: i32, top: i32, avoid: &[Rect]| {
+            if w > wide(bounds) {
+                return None;
+            }
+            let centre = (bounds.left + bounds.right - w) / 2;
+            let start = Rect {
+                left: centre,
+                top,
+                right: centre + w,
+                bottom: top + h,
+            };
+            free_slot(
+                start,
+                bounds,
+                gap,
+                obstacles.clone().chain(avoid.iter().copied()),
+            )
+        };
+        let width = chips.iter().map(|c| wide(c.rect) + gap).sum::<i32>() - gap;
+        // A page full of text can leave no blank band. The grouped fallback can
+        // cover words in that case, but never a code or another control.
+        let group = |w, y| {
+            slot(w, y, words).or_else(|| {
+                if words.is_empty() {
+                    None
+                } else {
+                    slot(w, y, &[])
+                }
+            })
+        };
+        if let Some((mut x, y)) = group(width, top) {
+            for chip in chips.iter_mut() {
+                chip.translate(x - chip.rect.left, y - chip.rect.top);
+                x += wide(chip.rect) + gap;
+            }
+            return chips.len();
+        }
+        let mut next = top;
+        let mut stacked = 0;
+        for chip in chips.iter_mut() {
+            let Some((x, y)) = group(wide(chip.rect), next) else {
+                break;
+            };
+            chip.translate(x - chip.rect.left, y - chip.rect.top);
+            next = y + h + gap;
+            stacked += 1;
+        }
+
+        // Keep the part of the stack that fit. Start the rest at their original
+        // per-code positions, giving up spacing before allowing controls to overlap.
+        let visible = picture.intersect(&canvas).unwrap_or(canvas);
+        for (i, &code) in codes[..count].iter().enumerate().skip(stacked) {
+            let (placed, rest) = chips.split_at_mut(i);
+            let chip = &mut rest[0];
+            let start = chip_rect(code, visible, wide(chip.rect), h, gap).clamp_to(&canvas);
+            let from_top = start.translate(0, canvas.top - start.top);
+            let controls = notice.into_iter().chain(zoom);
+            let blockers = controls.clone().chain(placed.iter().map(|c| c.rect));
+            let (x, y) = [gap, 0]
+                .into_iter()
+                .find_map(|space| {
+                    [start, from_top]
+                        .into_iter()
+                        .find_map(|r| free_slot(r, canvas, space, blockers.clone()))
+                })
+                .or_else(|| free_slot(start, canvas, gap, controls.clone()))
+                .or_else(|| free_slot(from_top, canvas, gap, controls))
+                .unwrap_or((start.left, start.top));
+            chip.translate(x - chip.rect.left, y - chip.rect.top);
+        }
+        stacked
+    }
+
     /// The divider before Copy, in physical pixels.
     fn divider(&self) -> RectF {
         let w = self.px(DIVIDER_W).max(1) as f32;
@@ -119,6 +254,56 @@ impl Chip {
             right,
             bottom: (mid + h / 2.0).round(),
         }
+    }
+}
+
+fn clear(panel: Rect, other: Rect, gap: i32) -> bool {
+    panel.right + gap <= other.left
+        || panel.left >= other.right + gap
+        || panel.bottom + gap <= other.top
+        || panel.top >= other.bottom + gap
+}
+
+/// Search down from the preferred position, then along either side of the canvas.
+fn free_slot(
+    start: Rect,
+    bounds: Rect,
+    gap: i32,
+    obstacles: impl Iterator<Item = Rect> + Clone,
+) -> Option<(i32, i32)> {
+    for x in [start.left, bounds.left, bounds.right - wide(start)] {
+        let mut panel = start.translate(x - start.left, 0);
+        while panel.bottom <= bounds.bottom {
+            let blocker = obstacles
+                .clone()
+                .filter(|r| !clear(panel, *r, gap))
+                .map(|r| r.bottom)
+                .max();
+            match blocker {
+                Some(bottom) => panel = panel.translate(0, bottom + gap - panel.top),
+                None => return Some((x, panel.top)),
+            }
+        }
+    }
+    None
+}
+
+/// The original per-code position, also used when the editor runs out of blank space.
+fn chip_rect(code: Rect, bounds: Rect, w: i32, h: i32, gap: i32) -> Rect {
+    let x = (code.left + code.right) / 2 - w / 2;
+    let below = code.bottom + gap;
+    let y = if below + h <= bounds.bottom {
+        below
+    } else {
+        code.top - gap - h
+    };
+    let x = x.clamp(bounds.left, (bounds.right - w).max(bounds.left));
+    let y = y.clamp(bounds.top, (bounds.bottom - h).max(bounds.top));
+    Rect {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
     }
 }
 
@@ -149,23 +334,9 @@ pub fn qr_chip(
     let w = lead + primary_w + divider_room + px(COPY) + px(PAD);
     let h = px(HEIGHT);
 
-    let x = (code.left + code.right) / 2 - w / 2;
-    let below = code.bottom + px(OFFSET);
-    let y = if below + h <= bounds.bottom {
-        below
-    } else {
-        code.top - px(OFFSET) - h
-    };
-    let x = x.clamp(bounds.left, (bounds.right - w).max(bounds.left));
-    let y = y.clamp(bounds.top, (bounds.bottom - h).max(bounds.top));
-    let rect = Rect {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + h,
-    };
+    let rect = chip_rect(code, bounds, w, h, px(OFFSET));
 
-    let top = y + (h - px(COPY)) / 2;
+    let top = rect.top + (h - px(COPY)) / 2;
     let bottom = top + px(COPY);
     let copy_left = rect.right - px(PAD) - px(COPY);
     let mut copy = new_control(ControlId::QrCopy(index), ControlState::Normal);
@@ -627,6 +798,123 @@ mod tests {
             c.primary.as_ref().map(|b| b.rect),
             laid.primary.as_ref().map(|b| b.rect.translate(dx, dy))
         );
+    }
+
+    #[test]
+    fn editor_chips_use_the_margin_then_blank_space_below_or_above() {
+        let canvas = r(0, 48, 800, 468);
+        let picture = r(252, 110, 548, 406);
+        let code = r(284, 142, 516, 374);
+        let mut row = chips(1, "https://example.com");
+        let original = row[0].clone();
+        let mut place = |picture, words: &[Rect]| {
+            assert_eq!(
+                Chip::place_in_editor(&mut row, &[code], picture, canvas, None, None, words),
+                1
+            );
+            buttons_moved_with(&row[0], &original);
+            let panel = row[0].rect;
+            assert_eq!(panel.left + panel.right, 800);
+            assert!(panel.intersect(&code).is_none());
+            panel
+        };
+        assert_eq!(place(picture, &[]).top, 414);
+        assert_eq!(place(canvas, &[]).top, 382);
+        assert_eq!(place(canvas, &[r(360, 390, 400, 400)]).bottom, 134);
+    }
+
+    #[test]
+    fn editor_chips_clear_each_other_the_codes_and_the_notice_even_when_stacked() {
+        let notice = r(155, 8, 345, 48);
+        let codes = [r(180, 130, 245, 220), r(255, 130, 320, 220)];
+        let zoom = r(220, 235, 280, 267);
+        let mut row = chips(2, "https://example.com");
+        let original = row.clone();
+        for width in [800, 500] {
+            let canvas = r(0, 0, width, 340);
+            let placed = Chip::place_in_editor(
+                &mut row,
+                &codes,
+                canvas,
+                canvas,
+                Some(notice),
+                Some(zoom),
+                &[],
+            );
+            assert_eq!(placed, 2);
+            assert_eq!(row[0].rect.top, 56);
+            assert_eq!(row[1].rect.top, if width == 800 { 56 } else { 275 });
+            assert!(row[0].rect.intersect(&row[1].rect).is_none());
+            let inside = r(6, 6, width - 6, 334);
+            for (c, before) in row.iter().zip(&original) {
+                buttons_moved_with(c, before);
+                assert_eq!(c.rect.intersect(&inside), Some(c.rect));
+                for other in [notice, zoom, codes[0], codes[1]] {
+                    assert!(c.rect.intersect(&other).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn editor_chips_align_at_150_percent_and_long_links_stop_at_the_canvas_edge() {
+        let canvas = r(0, 72, 1500, 702);
+        let picture = r(24, 168, 1476, 600);
+        let codes = [r(180, 300, 420, 540), r(1250, 300, 1450, 500)];
+        let mut row = [
+            qr_chip(
+                codes[0],
+                canvas,
+                150,
+                "https://example.com".into(),
+                QrKind::Link,
+                0,
+            ),
+            qr_chip(
+                codes[1],
+                canvas,
+                150,
+                "https://example.com/".repeat(12),
+                QrKind::Link,
+                1,
+            ),
+        ];
+        assert_eq!(
+            Chip::place_in_editor(&mut row, &codes, picture, canvas, None, None, &[]),
+            2
+        );
+        assert_eq!(row[0].rect.top, 612);
+        assert_eq!(row[1].rect.top, 612);
+        assert!((row[0].rect.left + row[0].rect.right - 600).abs() <= 1);
+        assert_eq!(row[1].rect.right, 1491);
+        assert!(row[0].rect.right + 12 <= row[1].rect.left);
+    }
+
+    #[test]
+    fn editor_chips_stay_visible_when_only_one_fits_in_the_stack() {
+        let canvas = r(0, 0, 550, 286);
+        let notice = r(115, 8, 435, 48);
+        let codes = [
+            r(15, 112, 175, 272),
+            r(195, 112, 355, 272),
+            r(375, 112, 535, 272),
+        ];
+        let mut row = chips(3, "https://example.com");
+        let original = row.clone();
+        let stacked =
+            Chip::place_in_editor(&mut row, &codes, canvas, canvas, Some(notice), None, &[]);
+        assert_eq!(stacked, 1);
+        assert_eq!(row[0].rect.top, 56);
+        for (i, chip) in row.iter().enumerate() {
+            buttons_moved_with(chip, &original[i]);
+            assert_eq!(chip.rect.intersect(&canvas), Some(chip.rect));
+            assert!(chip.rect.intersect(&notice).is_none());
+            assert!(
+                row[..i]
+                    .iter()
+                    .all(|c| chip.rect.intersect(&c.rect).is_none())
+            );
+        }
     }
 
     #[test]

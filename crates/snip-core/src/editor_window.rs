@@ -692,6 +692,10 @@ struct Scan {
     shared: ScanState,
     /// The chips of the QR codes found, in window pixels, placed for [`Scan::chips_for`].
     chips: Vec<Chip>,
+    /// Retry placement when a notice or zoom badge frees space for the stack.
+    chips_overflow: bool,
+    /// Reused across pans and zoom steps. Codes first, then the words.
+    obstacles: Vec<Rect>,
     /// The view the chips were placed for ([`State::chips_key`]).
     chips_for: Option<u64>,
     /// The chip button the main button went down on; it acts on release over it.
@@ -1914,6 +1918,9 @@ impl State {
                 // SAFETY: our window and timer.
                 let _ = unsafe { KillTimer(Some(self.hwnd), ZOOM_CHIP_TIMER) };
                 self.zoom_chip = None;
+                if self.scan.chips_overflow {
+                    self.scan.chips_for = None;
+                }
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == WHEEL_TIMER => {
@@ -2820,25 +2827,35 @@ impl State {
     }
 
     /// A recognition's result: kept only when it belongs to the scan running.
-    /// Then the words and the QR codes' chips show, with a hint on how to select the
-    /// words, or the notice says why there are none.
-    fn text_done(&mut self, done: Done) {
+    /// Words get a selection hint. A QR chip speaks for itself.
+    fn text_done(&mut self, mut done: Done) {
         let running =
             matches!(self.text.state(), TextState::Running { token } if *token == done.token);
         if !running {
             // Late, or of an older scan: dropped.
             return;
         }
+        // Assign button IDs in reading order so grouped chips still act on their own code.
+        done.qr
+            .sort_unstable_by_key(|hit| (hit.rect.top, hit.rect.left));
         self.text.finish(done);
         self.markup.set_scanning(false);
         self.end_scan_glow();
         self.scan.chips_for = None;
-        self.prepare_chips();
-        match self
+        let after = self
             .scan
             .shared
-            .scan_done(&self.text, self.markup.scan_text_on())
-        {
+            .scan_done(&self.text, self.markup.scan_text_on());
+        // Snipping Tool reference §7: QRCodeScanCompletedWithResults is for Narrator.
+        // §5: keep TextActionsScansCompletedWithoutResults for an empty combined scan
+        // and OcrScanNoTextDetected for text alone. Never suppress a recognition error.
+        let qr_only = matches!(self.text.state(), TextState::Ready { text, qr, .. }
+            if !qr.is_empty() && text.is_empty());
+        let after = match after {
+            AfterScan::Status(_) if qr_only => AfterScan::Quiet,
+            other => other,
+        };
+        match after {
             AfterScan::Redact => self.apply_quick_redact(),
             AfterScan::Status(status) => {
                 self.show_toast(status_kind(&status), status.into());
@@ -2846,6 +2863,7 @@ impl State {
             AfterScan::Hint => self.show_toast(ToastKind::Note, DRAG_TO_SELECT.into()),
             AfterScan::Quiet => {}
         }
+        self.prepare_chips();
     }
 
     /// Places the QR chips just found and makes what their fade in needs (their shadows
@@ -2866,7 +2884,7 @@ impl State {
             // Each once at its place, fully transparent: nothing shows.
             for c in chips {
                 p.clip(RectF::from(grow(c.rect, reach)), |p| {
-                    p.opacity(0.0, |p| {
+                    p.opacity_within(chip_layer(c, reach), 0.0, |p| {
                         paint_chip_with(p, c, None, dark, accent, backdrop, None, &[]);
                     });
                 });
@@ -3093,12 +3111,13 @@ impl State {
             v.offset.y.to_bits(),
         )
             .hash(&mut h);
-        (self.canvas(), self.scale, self.scan.shared.revision).hash(&mut h);
+        // Hover and selection change the highlights, never the positions of words.
+        (self.canvas(), self.scale).hash(&mut h);
         h.finish()
     }
 
-    /// Places the QR codes' chips again when the view changed: each under its code as the
-    /// window shows it, kept inside the picture as shown. Nothing to do without codes.
+    /// The editor can use the canvas around the picture. Only rebuild labels and
+    /// buttons on a new result or DPI change, and reuse the buffers while panning.
     fn place_chips(&mut self) {
         let Some(origin) = self
             .scan
@@ -3114,29 +3133,43 @@ impl State {
             return;
         }
         self.scan.chips_for = Some(key);
-        let view = self.view();
+        let view = self.words_view(origin);
         let picture = outer_px(self.shown());
-        let bounds = picture.intersect(&self.canvas()).unwrap_or(picture);
-        let on_screen = |r: Rect| {
-            let a = view.point(PointF {
-                x: (r.left + origin.x) as f32,
-                y: (r.top + origin.y) as f32,
-            });
-            let b = view.point(PointF {
-                x: (r.right + origin.x) as f32,
-                y: (r.bottom + origin.y) as f32,
-            });
-            outer_px(RectF {
-                left: a.x,
-                top: a.y,
-                right: b.x,
-                bottom: b.y,
-            })
-        };
-        self.scan.chips = (0..u8::MAX)
-            .zip(self.text.qr())
-            .map(|(index, hit)| chip_of(hit, on_screen(hit.rect), bounds, self.scale, index))
-            .collect();
+        let canvas = self.canvas();
+        let notice = self.toast_shown().map(|t| t.rest);
+        let zoom = self.zoom_chip.as_ref().map(|t| t.rect);
+        let hits = self.text.qr();
+        let mut obstacles = std::mem::take(&mut self.scan.obstacles);
+        obstacles.clear();
+        obstacles.extend(
+            hits.iter()
+                .map(|hit| outer_px(self.on_screen(hit.rect.translate(origin.x, origin.y)))),
+        );
+        if let TextState::Ready { text, .. } = self.text.state() {
+            obstacles.extend(
+                text.lines
+                    .iter()
+                    .flat_map(|line| line.words.iter().map(|word| view.to_target(word.rect))),
+            );
+        }
+        let scan = &mut self.scan;
+        scan.obstacles = obstacles;
+        let (codes, words) = scan.obstacles.split_at(hits.len());
+        if scan
+            .chips
+            .first()
+            .is_none_or(|chip| chip.scale_percent != self.scale)
+        {
+            scan.chips = (0..u8::MAX)
+                .zip(hits)
+                .map(|(index, hit)| {
+                    chip_of(hit, codes[usize::from(index)], canvas, self.scale, index)
+                })
+                .collect();
+        }
+        let clear =
+            Chip::place_in_editor(&mut scan.chips, codes, picture, canvas, notice, zoom, words);
+        scan.chips_overflow = clear < scan.chips.len();
         if let Some(id) = self.scan.chip_press {
             self.chip_look(id, ControlState::Pressed);
         }
@@ -4231,6 +4264,7 @@ impl State {
         }
         self.whole = true;
         // At once, so the window never shows a stretched or missing frame while resized.
+        self.place_chips();
         self.paint_logged();
     }
 
@@ -4359,6 +4393,19 @@ impl State {
             measured: (measured, self.scale),
             dismissed: None,
         });
+        // Reserve the note's resting place before reading its backdrop. Keep the
+        // chips still when it fades away, until the next view change.
+        if !self.text.qr().is_empty() {
+            if self.toast_shown().is_some_and(|toast| {
+                self.scan
+                    .chips
+                    .iter()
+                    .any(|c| c.rect.intersect(&toast.rest).is_some())
+            }) {
+                self.scan.chips_for = None;
+            }
+            self.place_chips();
+        }
         self.make_toast_scene();
         self.toast_frame();
     }
@@ -4606,6 +4653,11 @@ impl State {
         let Some(shown) = self.toast_shown() else {
             self.toast = None;
             self.toast_scene = None;
+            // A crowded group can use the space the notice just vacated.
+            if self.scan.chips_overflow {
+                self.scan.chips_for = None;
+                self.schedule_pending = true;
+            }
             self.deferred = true;
             return;
         };
@@ -6910,6 +6962,78 @@ mod tests {
     }
 
     #[test]
+    fn a_qr_only_scan_shows_just_the_chip_below_the_picture() {
+        let e = editor_with_text(pattern(160, 160));
+        let (job, reply) = scan(&e);
+        let code = QrHit {
+            text: "https://example.com".into(),
+            rect: rect(10, 10, 150, 150),
+        };
+        answer(&job, reply, Recognised::default(), vec![code]);
+        assert_eq!(e.toast(), None);
+        let s = e.state.borrow();
+        let chip = s.shown_chips()[0].rect;
+        let picture = outer_px(s.shown());
+        assert_eq!(chip.top, picture.bottom + s.px(8.0));
+        assert!((centre(chip).x - centre(picture).x).abs() <= 1);
+        assert_eq!(chip.intersect(&s.canvas()), Some(chip));
+    }
+
+    #[test]
+    fn scan_chip_actions_stay_live_when_the_code_fills_the_canvas() {
+        let e = editor_with_text(pattern(160, 160));
+        let (job, reply) = scan(&e);
+        let code = QrHit {
+            text: "https://example.com".into(),
+            rect: rect(0, 0, 160, 160),
+        };
+        answer(&job, reply, Recognised::default(), vec![code]);
+        let mut s = e.state.borrow_mut();
+        let (client, zoom, pan) = (s.client, s.zoom, s.pan);
+        // A view occupied entirely by the code, then back to the original view.
+        s.client = Size { w: 800, h: 500 };
+        s.zoom.factor = 8.0;
+        s.pan = PointF::default();
+        s.place_chips();
+        let chip = &s.shown_chips()[0];
+        assert_eq!(chip.rect.intersect(&s.canvas()), Some(chip.rect));
+        assert_eq!(chip.rect.top, s.canvas().top);
+        let open = centre(chip.primary.as_ref().unwrap().rect);
+        let copy = centre(chip.copy.rect);
+        drop(s);
+        click_at(&e, open);
+        assert_eq!(opened(), vec!["https://example.com".to_owned()]);
+        click_at(&e, copy);
+        assert_eq!(copied(), vec!["https://example.com".to_owned()]);
+        let mut s = e.state.borrow_mut();
+        (s.client, s.zoom, s.pan) = (client, zoom, pan);
+        s.place_chips();
+        let copy = centre(s.shown_chips()[0].copy.rect);
+        drop(s);
+        click_at(&e, copy);
+        assert_eq!(copied(), vec!["https://example.com".to_owned()]);
+    }
+
+    #[test]
+    fn a_qr_result_keeps_a_recognition_error_and_misses_its_notice() {
+        let e = editor_with_text(pattern(300, 240));
+        let (job, reply) = scan(&e);
+        reply(Done {
+            token: job.token,
+            text: Err(snip_ocr::OcrError::NoLanguage),
+            qr: vec![QrHit {
+                text: "hello".into(),
+                rect: rect(10, 10, 290, 230),
+            }],
+        });
+        pump();
+        let s = e.state.borrow();
+        let toast = s.toast_shown().unwrap();
+        assert_eq!(toast.message.kind, ToastKind::Problem);
+        assert!(s.shown_chips()[0].rect.intersect(&toast.rest).is_none());
+    }
+
+    #[test]
     fn a_link_codes_open_button_opens_it_and_the_editor_stays() {
         let e = editor_with_text(pattern(1200, 800));
         let (job, reply) = scan(&e);
@@ -6920,24 +7044,20 @@ mod tests {
         answer(&job, reply, snip_text::Recognised::default(), vec![code]);
         let chips = e.state.borrow().scan.chips.clone();
         assert_eq!(chips.len(), 1);
-        // Under the code as the window shows it, inside the picture.
+        // The fit margin is tight here, so the chip can use the picture below the code.
         let bottom = over(&e, 550.0, 200.0).y;
         let picture = outer_px(e.state.borrow().shown());
         assert!(chips[0].rect.top >= bottom, "{:?}", chips[0].rect);
-        assert!(picture.contains(Point {
-            x: chips[0].rect.left,
-            y: chips[0].rect.top
-        }));
+        assert!(chips[0].rect.top <= picture.bottom + e.state.borrow().px(8.0));
         let primary = chips[0].primary.clone().unwrap();
         click_at(&e, centre(primary.rect));
         assert_eq!(opened(), vec!["https://example.com/menu".to_owned()]);
         assert!(e.is_open());
         click_at(&e, centre(chips[0].copy.rect));
         assert_eq!(copied(), vec!["https://example.com/menu".to_owned()]);
-        // The chip shows what it copied: its copy button confirms it with the check, no
-        // toast (the scan's note, no words found, stays its time).
+        // The chip confirms Copy with its own check.
         e.state.borrow_mut().schedule();
-        assert_ne!(e.toast(), Some(as_toast(snip_text::QR_TEXT_COPIED)));
+        assert_eq!(e.toast(), None);
         assert!(e.state.borrow().scan.chips[0].copy.copied);
         assert!(opened().is_empty());
     }
@@ -7652,6 +7772,7 @@ mod tests {
                 rect: rect(500, 100, 600, 200),
             };
             answer(&job, reply, hello_world(), vec![code]);
+            assert_eq!(e.toast(), Some(as_toast(DRAG_TO_SELECT)));
             let mut s = e.state.borrow_mut();
             s.paint_now().unwrap();
             let now = Instant::now();
