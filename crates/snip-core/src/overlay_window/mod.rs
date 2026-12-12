@@ -2058,6 +2058,9 @@ struct State {
     /// ([`snip_win::move_history_into`]; tests replace it): ink takes every one, not only
     /// the move messages'.
     move_history: fn(MovePoint, &mut Vec<MovePoint>),
+    /// Called on the copy thread once it has copied a scan's pixels out, in place of the
+    /// message that wakes the loop ([`State::scan_wake`]); tests set it.
+    scan_wake: Option<snip_win::Wake>,
     /// The time of the message being handled ([`snip_win::message_time`]; tests replace it).
     message_time: fn() -> u32,
     /// A window was left out of captures (`WDA_EXCLUDEFROMCAPTURE`) because a pointer-free
@@ -2345,6 +2348,7 @@ impl Overlay {
             pointer_now: cursor_pos,
             move_cursor: nudge::move_cursor,
             move_history: snip_win::move_history_into,
+            scan_wake: None,
             message_time: snip_win::message_time,
             capture_excluded: false,
             show_chrome: snip_win::demo_show_chrome(),

@@ -77,6 +77,35 @@ fn once_a_drawing_tool_is_picked_ctrl_c_copies_the_capture_despite_selected_word
     settle_frames(&mut overlay);
 }
 
+/// A large scan's pixels are copied out on the copy thread, which wakes the loop once it
+/// is done (the recogniser then gets them on that turn, not at the next frame's). A small
+/// one is copied on this thread as it is taken: nothing to wake for.
+#[test]
+fn a_large_scan_s_copy_wakes_the_loop_once_it_is_done() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // 1.8 MB of pixels, and 0.24 MB: the copy thread takes those of 1 MiB and more.
+    for (corner, size, wakes) in [
+        (at(1000, 600), Size { w: 901, h: 501 }, true),
+        (at(400, 300), Size { w: 301, h: 201 }, false),
+    ] {
+        let mut overlay = overlay_with_text(Mode::Rectangle, &[at(100, 100), corner]);
+        let woken = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&woken);
+        overlay.state.borrow_mut().scan_wake =
+            Some(Arc::new(move || flag.store(true, Ordering::Release)));
+        let job = scan(&mut overlay);
+        assert_eq!(job.picture.size, size);
+        // The copy thread wakes right after it leaves the picture to be taken.
+        let end = Instant::now() + Duration::from_secs(2);
+        while wakes && !woken.load(Ordering::Acquire) {
+            assert!(Instant::now() < end, "the copy never woke the loop");
+            std::thread::yield_now();
+        }
+        assert_eq!(woken.load(Ordering::Acquire), wakes, "{size:?}");
+        settle_frames(&mut overlay);
+    }
+}
+
 #[test]
 fn a_resize_of_the_selection_cancels_a_running_scan_and_its_late_result_is_dropped() {
     let mut overlay = overlay_with_a_rectangle();
