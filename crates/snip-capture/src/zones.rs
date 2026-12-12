@@ -618,16 +618,12 @@ fn parts_worker(
             .and_then(|vs| job.window.intersect(&vs))
             .unwrap_or(job.window);
         let snapshot = || {
-            let parts = client
-                .filter(|_| !is_own_window(hwnd))?
-                .snapshot(hwnd, clip)?;
+            let client = client.filter(|_| !is_own_window(hwnd))?;
+            let scale = snip_win::scale_percent_of(job.window);
             let mut zones = child_zones_in(hwnd, job.window);
+            let parts = client.snapshot(hwnd, clip, &zones, scale)?;
             zones.extend(parts);
-            Some(ZoneTree::at_scale(
-                job.window,
-                zones,
-                window_scale(job.window),
-            ))
+            Some(ZoneTree::at_scale(job.window, zones, ZoneScale::new(scale)))
         };
         let tree = snapshot();
         if job.session != session.load(Ordering::Relaxed) {
@@ -978,7 +974,7 @@ mod tests {
                 let mut runs = Vec::new();
                 for _ in 0..3 {
                     let start = Instant::now();
-                    let parts = client.snapshot(hwnd, bounds);
+                    let parts = client.snapshot(hwnd, bounds, &[], 100);
                     runs.push((start.elapsed(), parts));
                 }
                 let _ = tx.send(runs);
