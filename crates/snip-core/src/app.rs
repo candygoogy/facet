@@ -5985,8 +5985,7 @@ impl App {
     /// Opens an editor on a notification's `picture` (saved as `file` if it was), near the
     /// notification: Windows shows those on the primary monitor.
     fn open_notified_editor(&mut self, picture: Arc<Bitmap>, file: Option<PathBuf>) {
-        let near = primary_work_area().ok().map(|(r, _)| r);
-        if let Err(e) = self.open_editor(picture, file, near) {
+        if let Err(e) = self.open_editor(picture, file, None) {
             warn!("notification: cannot open the editor: {e}");
         }
     }
@@ -6128,8 +6127,7 @@ impl App {
             PreviewAction::Open => {
                 let from = editor_from_card(last);
                 // The card shows on the primary monitor's work area: the editor opens there.
-                let near = primary_work_area().ok().map(|(r, _)| r);
-                match self.open_editor(from.picture, from.file, near) {
+                match self.open_editor(from.picture, from.file, None) {
                     Ok(()) => {
                         let hwnd = self.editors.last().map(Editor::hwnd);
                         if let (true, Some(hwnd)) = (from.file_coming, hwnd)

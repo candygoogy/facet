@@ -789,7 +789,9 @@ impl Editor {
         register_frame_class(CLASS, Some(window_proc))?;
         let (work, scale) = match options.near {
             Some(area) => work_area_for(area)?,
-            None => primary_work_area()?,
+            // Opening from a card or notification used to try the primary again
+            // if the first lookup failed during a display change.
+            None => primary_work_area().or_else(|_| primary_work_area())?,
         };
         let size = window_size(picture.size, work, scale);
         let at = centred(size, work);
