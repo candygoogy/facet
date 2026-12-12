@@ -1548,4 +1548,57 @@ mod tests {
             Some(pane)
         );
     }
+
+    #[test]
+    fn zone_gaps_in_a_toolbar_keep_an_icon_lit_instead_of_the_bar_or_sidebar() {
+        // The user's video and log of 2026-12-12 (T3 Code at 150 %): a sidebar with a list
+        // panel and, 6 px under it, a footer bar of 48 px icons 6 px apart, the bar as tall
+        // as the icons. Sliding along the icons lit the bar between each two; leaving the
+        // panel for the footer lit the whole sidebar: the outline grew and shrank back.
+        let part = |r: Rect| Zone {
+            rect: r,
+            kind: ZoneKind::Part,
+            depth: 0,
+            control: 50_000,
+        };
+        let window = rect(0, 0, 3021, 2088);
+        let sidebar = rect(0, 0, 384, 2088);
+        let panel = rect(0, 132, 383, 2022);
+        let row = rect(15, 1962, 368, 2010);
+        let bar = rect(12, 2028, 371, 2076);
+        let icons = [
+            rect(12, 2028, 60, 2076),
+            rect(66, 2028, 114, 2076),
+            rect(120, 2028, 168, 2076),
+            rect(174, 2028, 222, 2076),
+        ];
+        let tree = ZoneTree::at_scale(
+            window,
+            [part(sidebar), part(panel), part(row), part(bar)]
+                .into_iter()
+                .chain(icons.iter().map(|&r| part(r))),
+            ZoneScale::new(150),
+        );
+        let mut level = ZoneLevel::default();
+        let mut sweep = |points: &mut dyn Iterator<Item = Point>| {
+            let mut lit = Vec::new();
+            for p in points {
+                let mut chain = tree.chain(p);
+                let pick = level.build(&mut chain, ZoneScale::new(150)).map(|z| z.rect);
+                if lit.last() != Some(&pick) {
+                    lit.push(pick);
+                }
+            }
+            lit
+        };
+        let along = sweep(&mut (20..215).map(|x| Point { x, y: 2052 }));
+        let want: Vec<Option<Rect>> = icons.iter().map(|&r| Some(r)).collect();
+        assert_eq!(along, want, "icon to icon, never the bar between them");
+        let down = sweep(&mut (1990..2086).map(|y| Point { x: 90, y }));
+        assert_eq!(
+            down,
+            vec![Some(row), Some(icons[1])],
+            "row to icon, never the panel, the bar or the sidebar"
+        );
+    }
 }
