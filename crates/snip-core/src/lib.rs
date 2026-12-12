@@ -56,6 +56,7 @@ pub use preview_window::Preview;
 pub use record_flow::{RecordRefusal, RecordSelection, start_recording};
 pub use snip_render::window::Toast;
 pub use snip_render::{PreviewAction, PreviewNote};
+pub use sound::warm_capture_sound;
 pub use text_actions::{RedactOptions, TextActions, TextSink, TextState};
 pub use tool_memory::ToolMemory;
 pub use ui_helper::{helper_path, start_ui};

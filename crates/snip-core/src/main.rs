@@ -42,7 +42,7 @@ use snip_core::logging::CrashLog;
 use snip_core::{
     App, Command, DATA_DIR_VAR, Options, Switch, USAGE, cleanup, core_pipe_name, helper_path,
     keep_ipc, logging, parse_command, ran_before, request_for, start_ui, system_store,
-    test_registry, video_helper_path,
+    test_registry, video_helper_path, warm_capture_sound,
 };
 use snip_ipc::{IpcError, Reply, Request, data_dir_instance};
 use snip_win::legacy::{self, FolderMove};
@@ -235,8 +235,8 @@ fn main() -> ExitCode {
         }
     };
     // After the overlay's warm-up (in `App::start_with`), on a thread of its own, which then
-    // starts the copy threads.
-    preload_uia();
+    // starts the copy threads, the clipboard's and, with the sound on, the sound's.
+    preload_uia(app.settings().screenshots.sound);
     // Tried again in the background while it cannot listen.
     let server = keep_ipc(Arc::new(app.handle()));
     guard.on_args(app.command_sender());
@@ -487,12 +487,14 @@ const UIA_DLL: PCWSTR = w!("uiautomationcore.dll");
 /// for its tree as soon as it appears, and the DLL must be there by then, not load on the
 /// overlay's thread before its first frame. Never waits and never fails the start: a
 /// failure is logged, and the DLL then loads at its first use as before. The same thread
-/// then starts the copy threads ([`snip_win::start_copy_threads`]) and the clipboard's
-/// ([`snip_output::start_clipboard_thread`]).
-fn preload_uia() {
+/// then starts the copy threads ([`snip_win::start_copy_threads`]), the clipboard's
+/// ([`snip_output::start_clipboard_thread`]) and, with `capture_sound` on, the sound's
+/// ([`warm_capture_sound`]; with it off nothing is loaded, and a sound switched on later
+/// starts its thread at first use).
+fn preload_uia(capture_sound: bool) {
     let spawned = std::thread::Builder::new()
         .name("facet-uia-preload".into())
-        .spawn(|| {
+        .spawn(move || {
             let started = Instant::now();
             match load_system_dll(UIA_DLL) {
                 Ok(_) => info!(
@@ -518,6 +520,11 @@ fn preload_uia() {
                 ms = started.elapsed().as_secs_f64() * 1000.0,
                 "clipboard thread started"
             );
+            // Started by the first capture, the sound's thread and winmm's loading cost
+            // that capture about 25 ms more than the later ones. Logs its time itself.
+            if capture_sound {
+                warm_capture_sound();
+            }
         });
     if let Err(e) = spawned {
         warn!("UI Automation not preloaded: no thread ({e})");
