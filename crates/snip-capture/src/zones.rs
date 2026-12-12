@@ -12,12 +12,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::Duration;
 
 use snip_geometry::{Rect, WindowInfo, Zone, ZoneKind, ZoneScale, ZoneTree};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetParent, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+    EnumChildWindows, GetClassNameW, GetParent, GetWindowRect, GetWindowThreadProcessId,
+    IsWindowVisible,
 };
 use windows::core::BOOL;
 
@@ -482,7 +484,10 @@ impl ZoneSource {
                 }
                 (Stage::Panels, outcome) => {
                     entry.panels = State::Done;
-                    if let Outcome::Tree(tree) = outcome {
+                    // A Chromium retry can deliver real controls during the pass.
+                    if let Outcome::Tree(tree) = outcome
+                        && sparse(&entry.tree)
+                    {
                         entry.tree = tree;
                         changed = true;
                     }
@@ -576,13 +581,27 @@ fn children_worker(jobs: &Receiver<Job>, done: &Sender<Done>, session: &AtomicU6
     }
 }
 
+/// Chromium may initially return just its window controls while bringing up
+/// its accessibility provider. Other sparse apps, notably GPUI, stay sparse.
+fn chromium(hwnd: HWND) -> bool {
+    let mut class = [0; 64];
+    // SAFETY: the name goes into the supplied slice. A closed window yields zero.
+    let n = unsafe { GetClassNameW(hwnd, &mut class) };
+    n > 0
+        && class[..n as usize]
+            .iter()
+            .copied()
+            .eq("Chrome_WidgetWin_1".encode_utf16())
+}
+
 fn parts_worker(
     client: Option<&crate::uia::Client>,
     jobs: &Receiver<Job>,
     done: &Sender<Done>,
     session: &AtomicU64,
 ) {
-    while let Ok(mut job) = jobs.recv() {
+    let mut queued = None;
+    while let Some(mut job) = queued.take().or_else(|| jobs.recv().ok()) {
         // Only the newest request counts: the pointer has moved on from the others, which
         // are asked again when it comes back.
         while let Ok(newer) = jobs.try_recv() {
@@ -598,27 +617,49 @@ fn parts_worker(
         let clip = virtual_screen_bounds()
             .and_then(|vs| job.window.intersect(&vs))
             .unwrap_or(job.window);
-        let parts = match client {
-            Some(client) if !is_own_window(hwnd) => client.snapshot(hwnd, clip),
-            _ => None,
+        let snapshot = || {
+            let parts = client
+                .filter(|_| !is_own_window(hwnd))?
+                .snapshot(hwnd, clip)?;
+            let mut zones = child_zones_in(hwnd, job.window);
+            zones.extend(parts);
+            Some(ZoneTree::at_scale(
+                job.window,
+                zones,
+                window_scale(job.window),
+            ))
         };
-        let outcome = match parts {
-            Some(parts) => {
-                let mut zones = child_zones_in(hwnd, job.window);
-                zones.extend(parts);
-                Outcome::Tree(ZoneTree::at_scale(
-                    job.window,
-                    zones,
-                    window_scale(job.window),
-                ))
-            }
-            None => Outcome::Nothing,
-        };
+        let tree = snapshot();
         if job.session != session.load(Ordering::Relaxed) {
             continue;
         }
-        if !finish(done, &job, Stage::Parts, outcome) {
+        let retry = tree.as_ref().is_some_and(sparse) && chromium(hwnd);
+        if !finish(
+            done,
+            &job,
+            Stage::Parts,
+            tree.map_or(Outcome::Nothing, Outcome::Tree),
+        ) {
             return;
+        }
+        if !retry {
+            continue;
+        }
+        // Publish the first result immediately. Allow one follow-up only in
+        // an idle gap, with the next window always taking priority.
+        match jobs.recv_timeout(Duration::from_millis(90)) {
+            Ok(next) => queued = Some(next),
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {
+                if job.session == session.load(Ordering::Relaxed)
+                    && let Some(tree) = snapshot()
+                    && !sparse(&tree)
+                    && job.session == session.load(Ordering::Relaxed)
+                    && !finish(done, &job, Stage::Parts, Outcome::Tree(tree))
+                {
+                    return;
+                }
+            }
         }
     }
 }
@@ -639,6 +680,53 @@ mod tests {
     use windows::core::{PCWSTR, w};
 
     use super::*;
+
+    #[test]
+    fn a_late_panel_pass_cannot_replace_the_loaded_chromium_controls() {
+        let (children, _jobs) = channel();
+        let (parts, requests) = channel();
+        let (done_tx, done) = channel();
+        let mut source = ZoneSource {
+            children,
+            parts,
+            done,
+            session: Arc::new(AtomicU64::new(0)),
+            wake: None,
+            cache: HashMap::new(),
+            windows: None,
+            windows_asked: false,
+            desktop: RefCell::new(HashMap::new()),
+        };
+        source.begin_session(Arc::new(|| {}));
+        let bounds = rect(0, 0, 800, 600);
+        source.request(77, bounds, true);
+        let job = requests.recv().unwrap();
+        let editor = Zone {
+            rect: rect(160, 60, 780, 550),
+            kind: ZoneKind::Part,
+            control: 50_004,
+            depth: 1,
+        };
+        let inferred = Zone {
+            rect: rect(180, 0, 800, 600),
+            control: 50_033,
+            ..editor
+        };
+        finish(
+            &done_tx,
+            &job,
+            Stage::Parts,
+            Outcome::Tree(ZoneTree::new(bounds, [editor])),
+        );
+        finish(
+            &done_tx,
+            &job,
+            Stage::Panels,
+            Outcome::Tree(ZoneTree::new(bounds, [inferred])),
+        );
+        source.poll();
+        assert_eq!(source.get(77).unwrap().zones().nth(1), Some(editor));
+    }
 
     #[test]
     fn client_surface_cannot_hide_its_inferred_panes() {
