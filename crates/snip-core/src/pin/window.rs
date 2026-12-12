@@ -17,7 +17,8 @@
 use snip_geometry::design::motion;
 use snip_geometry::{
     Layout, PIN_GRAB_DIP, Point, Rect, Size, dip_to_px, pin_clamp_drag, pin_keep_on_screen,
-    pin_min_zoom, pin_opacity_wheel, pin_windows, pin_zoom_around, pin_zoom_step, pin_zoom_wheel,
+    pin_max_zoom, pin_min_zoom, pin_opacity_wheel, pin_windows, pin_zoom_around, pin_zoom_step,
+    pin_zoom_wheel,
 };
 use snip_render::{
     ChromeLook, PinChrome, PinLayer, Renderer, pin_badge, pin_close_button, text_on_accent,
@@ -1071,8 +1072,20 @@ pub(super) fn show_with_chrome(
 
 /// Zooms the pin `notches` steps around `anchor` (on the virtual desktop): the zoom keys.
 pub(super) fn zoom_by(hwnd: HWND, s: &PinState, notches: i32, anchor: Point) {
-    let zoom = pin_zoom_step(s.zoom.get(), notches, min_zoom(hwnd, s));
+    let zoom = pin_zoom_step(
+        s.zoom.get(),
+        notches,
+        min_zoom(hwnd, s),
+        max_zoom(s, anchor),
+    );
     set_zoom(hwnd, s, zoom, anchor);
+}
+
+/// The pin's largest zoom on the monitor at `anchor` ([`pin_max_zoom`]): its whole picture
+/// still fits on it. That monitor is the one a view larger than it is cut to
+/// ([`set_zoom`]), found in the monitors as last read, so a zoom step asks Windows nothing.
+pub(super) fn max_zoom(s: &PinState, anchor: Point) -> f32 {
+    pin_max_zoom(s.picture.get(), screen_at(s, anchor).size())
 }
 
 /// The pin's smallest zoom on its monitor now ([`pin_min_zoom`]): its short side never under
@@ -1083,10 +1096,17 @@ pub(super) fn min_zoom(hwnd: HWND, s: &PinState) -> f32 {
 
 /// Ctrl+wheel (or a touchpad pinch) moved `delta` units over the pin, with the pointer at
 /// `anchor`: it zooms by every unit ([`pin_zoom_wheel`]), so a smooth wheel or a pinch
-/// follows the hand and a notch is one step. Where the zoom holds (at 10 % or 800 %, or in
-/// the stop at 100 %) the news comes all the same, so the label shows where it stands.
+/// follows the hand and a notch is one step. Where the zoom holds (at its least, where the
+/// picture fills its monitor ([`max_zoom`]), or in the stop at 100 %) the news comes all the
+/// same, so the label shows where it stands.
 fn wheel_zoom(hwnd: HWND, s: &PinState, delta: i32, anchor: Point) {
-    let (zoom, held) = pin_zoom_wheel(s.zoom.get(), delta, s.zoom_held.get(), min_zoom(hwnd, s));
+    let (zoom, held) = pin_zoom_wheel(
+        s.zoom.get(),
+        delta,
+        s.zoom_held.get(),
+        min_zoom(hwnd, s),
+        max_zoom(s, anchor),
+    );
     s.zoom_held.set(held);
     if zoom == s.zoom.get() {
         if delta != 0 {
@@ -2775,50 +2795,72 @@ mod tests {
         window_rect(s.chrome.borrow().as_ref().unwrap().hwnd)
     }
 
-    /// Zoomed in until it is larger than its monitor, a pin stops growing its windows: each
-    /// further Ctrl+wheel step zooms the picture around the pointer inside a window (and a
-    /// chrome's window) that stays the monitor's, so no window moves, and its label comes in
-    /// the step's own commit, kept on the monitor; the manager's own showing of the same text
-    /// is then skipped. A drag moves the picture inside, not the window. Zoomed back out
-    /// until it fits, its windows are the picture at its zoom again, the chrome round it.
+    /// The label shows the new zoom from the step's own commit, and the manager's showing of
+    /// the same news then shows nothing again.
+    fn assert_labelled(pins: &super::super::PinManager, s: &PinState, zoom: f32) {
+        let text = format!("{}%", (zoom * 100.0).round() as u32);
+        assert!(s.label_shown.get(), "{text}: shown by the zoom");
+        assert!(
+            s.chrome.borrow().as_ref().unwrap().layer.label_shows(&text),
+            "{text}"
+        );
+        let renderer = s.painter.borrow().clone().unwrap();
+        pins.show_label(&renderer, s.id.get(), &text);
+        assert!(!s.label_shown.get());
+    }
+
+    /// Ctrl+wheel in stops where the whole picture fills its monitor one way (400 % for
+    /// 200 x 150 on 800 x 600), its window the picture's own still, and the label shows the
+    /// zoom where it holds; a picture larger than its monitor at 100 % stays there on a turn
+    /// in (the label showing "100%"), and zooms out.
+    #[test]
+    fn a_pins_zoom_stops_where_it_fills_its_monitor() {
+        let (pins, hwnd, s) = pin(200, 150, Point { x: 300, y: 225 });
+        let anchor = Point { x: 400, y: 300 };
+        for _ in 0..40 {
+            ctrl_wheel(hwnd, 1, anchor);
+        }
+        assert_eq!(s.zoom.get(), 4.0);
+        let placed = s.placed.get();
+        assert_eq!(placed.view.size(), SCREEN.size());
+        assert_eq!(window_rect(hwnd), placed.view, "not cut");
+        assert_eq!(placed.offset, Point::default());
+        ctrl_wheel(hwnd, 1, anchor);
+        assert_eq!(s.zoom.get(), 4.0);
+        assert_eq!(window_rect(hwnd), placed.view);
+        assert_labelled(&pins, &s, 4.0);
+        ctrl_wheel(hwnd, -1, anchor);
+        assert!((s.zoom.get() - 4.0 / 1.1).abs() < 1e-5);
+
+        let (pins, hwnd, s) = pin(1000, 700, Point { x: -100, y: -50 });
+        let view = s.placed.get().view;
+        ctrl_wheel(hwnd, 1, Point { x: 400, y: 300 });
+        ctrl_wheel(hwnd, 1, Point { x: 400, y: 300 });
+        assert_eq!(s.zoom.get(), 1.0);
+        assert_eq!(window_rect(hwnd), view, "its own size, not cut");
+        assert_labelled(&pins, &s, 1.0);
+        ctrl_wheel(hwnd, -1, Point { x: 400, y: 300 });
+        assert!((s.zoom.get() - 1.0 / 1.1).abs() < 1e-3);
+    }
+
+    /// A pin zoomed in past its monitor (zoomed on a larger one, its monitor now this one)
+    /// shows only its part there and holds its zoom on a turn in. Zoomed out, each Ctrl+wheel
+    /// step zooms the picture around the pointer inside a window (and a chrome's window) that
+    /// stays the monitor's while the view covers it, so no window moves, and its label comes
+    /// in the step's own commit, kept on the monitor. A drag moves the picture inside, not the
+    /// window. Once it fits, its windows are the picture at its zoom again, the chrome round it.
     #[test]
     fn a_pin_zoomed_in_past_its_monitor_moves_no_window() {
         let picture = Size { w: 200, h: 150 };
         let (pins, hwnd, s) = pin(200, 150, Point { x: 300, y: 225 });
-        let id = s.id.get();
         let anchor = Point { x: 400, y: 300 };
         let margin = margin_of(&s);
         assert!(margin > 0, "the chrome follows the pin");
-        let mut cut = 0;
-        while s.zoom.get() < snip_geometry::PIN_MAX_ZOOM {
-            let before = s.placed.get();
-            ctrl_wheel(hwnd, 1, anchor);
+        set_zoom(hwnd, &s, snip_geometry::PIN_MAX_ZOOM, anchor);
+        let cut_to_screen = |s: &PinState| {
             let placed = s.placed.get();
-            let zoom = s.zoom.get();
-            // The picture under the pointer stays under it.
-            assert_eq!(
-                placed.view,
-                pin_zoom_around(before.view, picture, zoom, anchor)
-            );
-            // The label shows the new zoom, from this step's commit.
-            let text = format!("{}%", (zoom * 100.0).round() as u32);
-            assert!(s.label_shown.get(), "{text}: shown by the zoom");
-            assert!(
-                s.chrome.borrow().as_ref().unwrap().layer.label_shows(&text),
-                "{text}"
-            );
-            // Its news, as the manager hears it, shows nothing again.
-            let renderer = s.painter.borrow().clone().unwrap();
-            pins.show_label(&renderer, id, &text);
-            assert!(!s.label_shown.get());
-            if placed.view.width() <= 800 && placed.view.height() <= 600 {
-                assert_eq!(window_rect(hwnd), placed.view, "{zoom}: as before");
-                assert_eq!(placed.offset, Point::default());
-                continue;
-            }
-            cut += 1;
-            assert_eq!(window_rect(hwnd), SCREEN, "{zoom}: cut to its monitor");
-            assert_eq!(chrome_rect(&s), SCREEN);
+            assert_eq!(window_rect(hwnd), SCREEN, "cut to its monitor");
+            assert_eq!(chrome_rect(s), SCREEN);
             assert_eq!(
                 placed.offset,
                 Point {
@@ -2826,13 +2868,18 @@ mod tests {
                     y: placed.view.top
                 }
             );
-        }
-        assert!(cut >= 5, "{cut} steps past the monitor");
+        };
+        cut_to_screen(&s);
+        // A turn in holds there, the label showing it.
+        let held = s.placed.get();
+        ctrl_wheel(hwnd, 1, anchor);
+        assert_eq!(s.zoom.get(), snip_geometry::PIN_MAX_ZOOM);
+        assert_eq!(s.placed.get(), held);
+        assert_labelled(&pins, &s, snip_geometry::PIN_MAX_ZOOM);
 
         // A drag moves the picture inside the window: the window stays.
         let offset = s.placed.get().offset;
-        let press = Point { x: 400, y: 300 };
-        send(hwnd, WM_LBUTTONDOWN, 0, press);
+        send(hwnd, WM_LBUTTONDOWN, 0, anchor);
         // The press reads the real monitors: the made-up one again.
         fake_screen(&s);
         send(hwnd, WM_MOUSEMOVE, 0x0001, Point { x: 450, y: 320 });
@@ -2846,25 +2893,52 @@ mod tests {
             }
         );
 
-        // Zoomed back out: its own windows again once it fits.
+        // Zoomed out: the window stays the monitor's while the view covers it, then is the
+        // picture's own once it fits.
         let anchor = Point { x: 450, y: 320 };
+        let mut cut = 0;
         while s.zoom.get() > 1.0 {
+            let before = s.placed.get();
             ctrl_wheel(hwnd, -1, anchor);
             let placed = s.placed.get();
-            if placed.view.width() <= 800 && placed.view.height() <= 600 {
-                assert_eq!(window_rect(hwnd), placed.view);
+            let zoom = s.zoom.get();
+            // The picture under the pointer stays under it.
+            assert_eq!(
+                placed.view,
+                pin_zoom_around(before.view, picture, zoom, anchor)
+            );
+            assert_labelled(&pins, &s, zoom);
+            if placed.view.width() > 800 || placed.view.height() > 600 {
+                // Its part on the monitor, all of it while the view covers it.
+                cut += 1;
+                let window = placed.view.intersect(&SCREEN).unwrap();
+                assert_eq!(window_rect(hwnd), window, "{zoom}: cut to its monitor");
                 assert_eq!(
-                    chrome_rect(&s),
-                    rect(
-                        placed.view.left - margin,
-                        placed.view.top - margin,
-                        placed.view.width() as i32 + 2 * margin,
-                        placed.view.height() as i32 + 2 * margin
-                    )
+                    placed.offset,
+                    Point {
+                        x: placed.view.left - window.left,
+                        y: placed.view.top - window.top
+                    }
                 );
-                assert_eq!(placed.offset, Point::default());
+                if placed.view.intersect(&SCREEN) == Some(SCREEN) {
+                    assert_eq!(window, SCREEN);
+                    assert_eq!(chrome_rect(&s), SCREEN);
+                }
+                continue;
             }
+            assert_eq!(window_rect(hwnd), placed.view, "{zoom}: as before");
+            assert_eq!(
+                chrome_rect(&s),
+                rect(
+                    placed.view.left - margin,
+                    placed.view.top - margin,
+                    placed.view.width() as i32 + 2 * margin,
+                    placed.view.height() as i32 + 2 * margin
+                )
+            );
+            assert_eq!(placed.offset, Point::default());
         }
+        assert!(cut >= 5, "{cut} steps past the monitor");
         assert_eq!(window_rect(hwnd).size(), pin_size(picture, 1.0));
     }
 

@@ -46,14 +46,31 @@ pub fn pin_min_zoom(picture: Size, scale_percent: u32) -> f32 {
     }
 }
 
+/// The largest zoom of a pin of `picture` on a monitor of `screen` (its bounds' size): the
+/// whole picture still fits on it each way, never over [`PIN_MAX_ZOOM`] and never under
+/// 100 %, so a picture already larger than its monitor does not zoom in (it still zooms out).
+pub fn pin_max_zoom(picture: Size, screen: Size) -> f32 {
+    let room = |screen: u32, picture: u32| screen as f32 / picture.max(1) as f32;
+    room(screen.w, picture.w)
+        .min(room(screen.h, picture.h))
+        .clamp(1.0, PIN_MAX_ZOOM)
+}
+
+/// The top of the zoom's range from `zoom` with `max` its pin's largest ([`pin_max_zoom`]):
+/// a zoom already over it (its pin moved to a smaller monitor) holds there on a turn in
+/// rather than shrink, and zooms out as usual.
+fn zoom_top(zoom: f32, max: f32) -> f32 {
+    max.max(zoom).min(PIN_MAX_ZOOM)
+}
+
 /// The zoom `notches` wheel notches from `zoom` (positive: in), each [`PIN_ZOOM_STEP`],
-/// within `min`..=[`PIN_MAX_ZOOM`] (`min` from [`pin_min_zoom`]). Passing 100 % stops there
-/// once, so the picture's own size is always one notch away.
-pub fn pin_zoom_step(zoom: f32, notches: i32, min: f32) -> f32 {
+/// within `min`..=`max` (from [`pin_min_zoom`] and [`pin_max_zoom`]; a zoom over `max`
+/// holds). Passing 100 % stops there once, so the picture's own size is always one notch away.
+pub fn pin_zoom_step(zoom: f32, notches: i32, min: f32, max: f32) -> f32 {
     if notches == 0 {
         return zoom;
     }
-    let next = (zoom * PIN_ZOOM_STEP.powi(notches)).clamp(min, PIN_MAX_ZOOM);
+    let next = (zoom * PIN_ZOOM_STEP.powi(notches)).clamp(min, zoom_top(zoom, max));
     let crosses = (zoom < 1.0 && next > 1.0) || (zoom > 1.0 && next < 1.0);
     if crosses || (next - 1.0).abs() < 0.001 {
         1.0
@@ -127,10 +144,10 @@ pub fn pin_clipped(view: Rect, screen: Rect) -> bool {
 /// The zoom after the wheel moved `units` wheel units (positive: in) from `zoom`, with
 /// `held` units gathered at 100 % so far: the new zoom and the units held now. Every unit
 /// counts ([`PIN_ZOOM_STEP`] per [`PIN_WHEEL_NOTCH`], so a smooth wheel or a touchpad zooms
-/// continuously and a notch is exactly one step), within `min`..=[`PIN_MAX_ZOOM`] (`min`
-/// from [`pin_min_zoom`]). Passing 100 % stops there; leaving it takes [`PIN_DETENT_UNITS`]
-/// the same way.
-pub fn pin_zoom_wheel(zoom: f32, units: i32, held: i32, min: f32) -> (f32, i32) {
+/// continuously and a notch is exactly one step), within `min`..=`max` (from
+/// [`pin_min_zoom`] and [`pin_max_zoom`]; a zoom over `max` holds). Passing 100 % stops
+/// there; leaving it takes [`PIN_DETENT_UNITS`] the same way.
+pub fn pin_zoom_wheel(zoom: f32, units: i32, held: i32, min: f32, max: f32) -> (f32, i32) {
     if units == 0 {
         return (zoom, held);
     }
@@ -152,7 +169,7 @@ pub fn pin_zoom_wheel(zoom: f32, units: i32, held: i32, min: f32) -> (f32, i32) 
     } else {
         PIN_ZOOM_STEP.powf(units as f32 / PIN_WHEEL_NOTCH as f32)
     };
-    let next = (zoom * factor).clamp(min, PIN_MAX_ZOOM);
+    let next = (zoom * factor).clamp(min, zoom_top(zoom, max));
     let crosses = (zoom < 1.0 && next > 1.0) || (zoom > 1.0 && next < 1.0);
     if crosses || (next - 1.0).abs() < 0.004 {
         (1.0, 0)
@@ -249,6 +266,8 @@ mod tests {
 
     /// The least zoom of a picture large enough for [`PIN_MIN_ZOOM`].
     const M: f32 = PIN_MIN_ZOOM;
+    /// The largest zoom of a picture small enough for [`PIN_MAX_ZOOM`].
+    const X: f32 = PIN_MAX_ZOOM;
 
     fn rect(left: i32, top: i32, w: i32, h: i32) -> Rect {
         Rect {
@@ -261,20 +280,20 @@ mod tests {
 
     #[test]
     fn pin_zoom_steps_stop_once_at_100_and_stay_in_range() {
-        assert!((pin_zoom_step(1.0, 1, M) - 1.1).abs() < 1e-6);
-        assert!((pin_zoom_step(1.0, -1, M) - 1.0 / 1.1).abs() < 1e-3);
+        assert!((pin_zoom_step(1.0, 1, M, X) - 1.1).abs() < 1e-6);
+        assert!((pin_zoom_step(1.0, -1, M, X) - 1.0 / 1.1).abs() < 1e-3);
         // 0.95 * 1.1 passes 100 %: it stops there, then goes on.
-        assert_eq!(pin_zoom_step(0.95, 1, M), 1.0);
-        assert_eq!(pin_zoom_step(1.05, -1, M), 1.0);
-        assert_eq!(pin_zoom_step(7.9, 3, M), PIN_MAX_ZOOM);
-        assert_eq!(pin_zoom_step(0.11, -3, M), PIN_MIN_ZOOM);
+        assert_eq!(pin_zoom_step(0.95, 1, M, X), 1.0);
+        assert_eq!(pin_zoom_step(1.05, -1, M, X), 1.0);
+        assert_eq!(pin_zoom_step(7.9, 3, M, X), PIN_MAX_ZOOM);
+        assert_eq!(pin_zoom_step(0.11, -3, M, X), PIN_MIN_ZOOM);
         // Ten notches in and ten out come back to 100 %.
         let mut z = 1.0;
         for _ in 0..10 {
-            z = pin_zoom_step(z, 1, M);
+            z = pin_zoom_step(z, 1, M, X);
         }
         for _ in 0..10 {
-            z = pin_zoom_step(z, -1, M);
+            z = pin_zoom_step(z, -1, M, X);
         }
         assert!((z - 1.0).abs() < 1e-4, "{z}");
     }
@@ -298,28 +317,28 @@ mod tests {
     #[test]
     fn pin_wheel_zoom_counts_every_unit_and_holds_at_100() {
         // A notch from 100 %: one step.
-        assert_eq!(pin_zoom_wheel(1.0, 120, 0, M), (1.1, 0));
+        assert_eq!(pin_zoom_wheel(1.0, 120, 0, M, X), (1.1, 0));
         // Fine movement away from 100 %: a share of a step at once.
-        let (z, held) = pin_zoom_wheel(1.5, 30, 0, M);
+        let (z, held) = pin_zoom_wheel(1.5, 30, 0, M, X);
         assert!((z - 1.5 * 1.1f32.powf(0.25)).abs() < 1e-5, "{z}");
         assert_eq!(held, 0);
         // Four quarter notches make one notch.
         let mut z = 2.0;
         for _ in 0..4 {
-            z = pin_zoom_wheel(z, 30, 0, M).0;
+            z = pin_zoom_wheel(z, 30, 0, M, X).0;
         }
         assert!((z - 2.2).abs() < 1e-4, "{z}");
         // At 100 % fine movement gathers until half a notch, then leaves with all of it.
-        assert_eq!(pin_zoom_wheel(1.0, 40, 0, M), (1.0, 40));
-        let (z, held) = pin_zoom_wheel(1.0, 40, 40, M);
+        assert_eq!(pin_zoom_wheel(1.0, 40, 0, M, X), (1.0, 40));
+        let (z, held) = pin_zoom_wheel(1.0, 40, 40, M, X);
         assert!((z - 1.1f32.powf(80.0 / 120.0)).abs() < 1e-5, "{z}");
         assert_eq!(held, 0);
         // A turn the other way starts the detent again.
-        assert_eq!(pin_zoom_wheel(1.0, -40, 40, M), (1.0, -40));
+        assert_eq!(pin_zoom_wheel(1.0, -40, 40, M, X), (1.0, -40));
         // Passing 100 % stops there; the range holds.
-        assert_eq!(pin_zoom_wheel(0.99, 30, 0, M), (1.0, 0));
-        assert_eq!(pin_zoom_wheel(7.9, 360, 0, M).0, PIN_MAX_ZOOM);
-        assert_eq!(pin_zoom_wheel(0.11, -360, 0, M).0, PIN_MIN_ZOOM);
+        assert_eq!(pin_zoom_wheel(0.99, 30, 0, M, X), (1.0, 0));
+        assert_eq!(pin_zoom_wheel(7.9, 360, 0, M, X).0, PIN_MAX_ZOOM);
+        assert_eq!(pin_zoom_wheel(0.11, -360, 0, M, X).0, PIN_MIN_ZOOM);
     }
 
     /// Zooming out stops where the short side is 48 DIP; a picture shorter than that at
@@ -334,14 +353,52 @@ mod tests {
         assert!((pin_min_zoom(Size { w: 400, h: 200 }, 150) - 0.36).abs() < 1e-6);
         assert_eq!(pin_size(Size { w: 400, h: 200 }, min).h, 48);
         // Zooming out far stops there, by notches or the wheel.
-        assert_eq!(pin_zoom_step(0.3, -5, min), min);
-        assert_eq!(pin_zoom_wheel(0.3, -600, 0, min).0, min);
+        assert_eq!(pin_zoom_step(0.3, -5, min, X), min);
+        assert_eq!(pin_zoom_wheel(0.3, -600, 0, min, X).0, min);
         // A picture under 48 DIP: no zoom out, in it still goes.
         let tiny = pin_min_zoom(Size { w: 300, h: 40 }, 100);
         assert_eq!(tiny, 1.0);
-        assert_eq!(pin_zoom_step(1.0, -1, tiny), 1.0);
-        assert_eq!(pin_zoom_wheel(1.0, -240, 0, tiny).0, 1.0);
-        assert!(pin_zoom_step(1.0, 1, tiny) > 1.0);
+        assert_eq!(pin_zoom_step(1.0, -1, tiny, X), 1.0);
+        assert_eq!(pin_zoom_wheel(1.0, -240, 0, tiny, X).0, 1.0);
+        assert!(pin_zoom_step(1.0, 1, tiny, X) > 1.0);
+    }
+
+    /// Zooming in stops once the whole picture fills its monitor one way; a picture already
+    /// larger than its monitor stays at 100 % (it still zooms out); a zoom over the largest
+    /// (its pin moved to a smaller monitor) holds on a turn in and zooms out as usual.
+    #[test]
+    fn pin_zoom_in_stops_where_the_picture_fills_its_monitor() {
+        let screen = Size { w: 1920, h: 1080 };
+        // 1200 x 500: the width fills first, at 160 %, and the picture fits there.
+        let picture = Size { w: 1200, h: 500 };
+        let max = pin_max_zoom(picture, screen);
+        assert!((max - 1.6).abs() < 1e-6, "{max}");
+        assert_eq!(pin_size(picture, max), Size { w: 1920, h: 800 });
+        // 1190 x 700: the height fills first, and the rounded size still fits.
+        let tall = Size { w: 1190, h: 700 };
+        let fit = pin_size(tall, pin_max_zoom(tall, screen));
+        assert_eq!(fit.h, 1080);
+        assert!(fit.w <= 1920);
+        assert_eq!(pin_zoom_step(1.5, 3, M, max), max);
+        assert_eq!(pin_zoom_wheel(1.5, 600, 0, M, max), (max, 0));
+        assert_eq!(pin_zoom_wheel(max, 120, 0, M, max), (max, 0));
+        // A small picture: 800 % at most, as before.
+        assert_eq!(pin_max_zoom(Size { w: 100, h: 50 }, screen), PIN_MAX_ZOOM);
+        // Larger than its monitor at 100 %: no zoom in, past the detent or by a notch.
+        let big = pin_max_zoom(Size { w: 2400, h: 900 }, screen);
+        assert_eq!(big, 1.0);
+        assert_eq!(pin_zoom_wheel(1.0, 40, 0, M, big), (1.0, 40));
+        assert_eq!(pin_zoom_wheel(1.0, 40, 40, M, big), (1.0, 0));
+        assert_eq!(pin_zoom_step(1.0, 1, M, big), 1.0);
+        // It zooms out, and the detent at 100 % holds on the way back.
+        assert!((pin_zoom_step(1.0, -1, M, big) - 1.0 / 1.1).abs() < 1e-3);
+        assert_eq!(pin_zoom_wheel(1.0, -40, 0, M, big), (1.0, -40));
+        assert_eq!(pin_zoom_wheel(0.95, 120, 0, M, big), (1.0, 0));
+        // Over the largest: a turn in holds, a turn out zooms out from there.
+        assert_eq!(pin_zoom_wheel(3.0, 120, 0, M, max), (3.0, 0));
+        assert_eq!(pin_zoom_step(3.0, 1, M, max), 3.0);
+        assert!((pin_zoom_wheel(3.0, -120, 0, M, max).0 - 3.0 / 1.1).abs() < 1e-5);
+        assert!((pin_zoom_step(3.0, -1, M, max) - 3.0 / 1.1).abs() < 1e-5);
     }
 
     #[test]
