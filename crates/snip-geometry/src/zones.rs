@@ -31,7 +31,7 @@ pub const MIN_ZONE_AREA_PX: u64 = 12 * 12;
 pub const NEAR_RECT_PX: u32 = 2;
 
 /// Every level below the window is at least this many DIP on each side.
-pub const MIN_LEVEL_SIDE_DIP: u32 = 16;
+pub const MIN_LEVEL_SIDE_DIP: u32 = 12;
 
 /// Nested levels whose four edges each differ by at most this many DIP, and by at most
 /// [`NEAR_LEVEL_PERCENT`] of the outer one's shorter side, are one level.
@@ -41,32 +41,11 @@ pub const NEAR_LEVEL_DIP: u32 = 6;
 pub const NEAR_LEVEL_PERCENT: u32 = 4;
 
 /// The default level is at least this many DIP on its shorter side...
-pub const DEFAULT_LEVEL_SIDE_DIP: u32 = 48;
+pub const DEFAULT_LEVEL_SIDE_DIP: u32 = 20;
 
-/// ...and at least this many DIP² in area (for example 48 × 250 or 100 × 120).
-pub const DEFAULT_LEVEL_AREA_DIP2: u64 = 12_000;
-
-/// UI Automation control types that are never the default level, as bits from ControlType
-/// 50000 (`UIA_ButtonControlTypeId`): Button, Check box, Combo box, Link, Menu item, Progress
-/// bar, Radio button, Scroll bar, Slider, Spinner, Tab item, Text, Tree item, Thumb, Split
-/// button, Header item and Separator. The wheel still reaches them.
-const LEAF_CONTROLS: u64 = (1 << 0)
-    | (1 << 2)
-    | (1 << 3)
-    | (1 << 5)
-    | (1 << 11)
-    | (1 << 12)
-    | (1 << 13)
-    | (1 << 14)
-    | (1 << 15)
-    | (1 << 16)
-    | (1 << 19)
-    | (1 << 20)
-    | (1 << 24)
-    | (1 << 27)
-    | (1 << 31)
-    | (1 << 35)
-    | (1 << 38);
+/// ...and at least this many DIP² in area. A 90 × 20 row or a 60 × 30 button
+/// qualifies, while a 40 × 40 toolbar icon stays a wheel step away.
+pub const DEFAULT_LEVEL_AREA_DIP2: u64 = 1_800;
 
 /// True when `r` is large enough for a worker to offer: at least [`MIN_ZONE_SIDE_PX`] px on
 /// each side and at least [`MIN_ZONE_AREA_PX`] px² in area.
@@ -133,16 +112,15 @@ impl ZoneScale {
     }
 
     /// True when `z` may be the default level: its shorter side at least
-    /// [`DEFAULT_LEVEL_SIDE_DIP`], its area at least [`DEFAULT_LEVEL_AREA_DIP2`], and not a
-    /// leaf control ([`LEAF_CONTROLS`]).
+    /// [`DEFAULT_LEVEL_SIDE_DIP`], its area at least [`DEFAULT_LEVEL_AREA_DIP2`].
+    /// Leave progress bars, scroll bars, text labels, thumbs and separators to the
+    /// wheel so a row or button stays lit across its contents.
     pub fn worth_default(&self, z: &Zone) -> bool {
         let r = &z.rect;
         r.width().min(r.height()) >= self.default_side_px
             && area(r) >= self.default_area_px
             && !(z.kind == ZoneKind::Part
-                && z.control
-                    .checked_sub(50_000)
-                    .is_some_and(|i| i < 64 && LEAF_CONTROLS & (1 << i) != 0))
+                && matches!(z.control, 50_012 | 50_014 | 50_020 | 50_027 | 50_038))
     }
 }
 
@@ -516,12 +494,15 @@ impl ZoneLevel {
     /// smaller ones, stopping at the window and at the smallest. Returns the new pick.
     pub fn wheel(&mut self, chain: &[Zone], notches: i32) -> Option<Zone> {
         let current = self.pick(chain)?;
-        let last = chain.len() - 1;
+        self.wheel_from(chain, current.rect, notches)
+    }
+
+    /// Step from the lit rectangle even when a worker has since supplied
+    /// deeper levels and the chain now has a different default.
+    pub fn wheel_from(&mut self, chain: &[Zone], lit: Rect, notches: i32) -> Option<Zone> {
+        let last = chain.len().checked_sub(1)?;
         let default = self.default.min(last);
-        let at = chain
-            .iter()
-            .position(|z| z.rect == current.rect)
-            .unwrap_or(default);
+        let at = chain.iter().position(|z| z.rect == lit).unwrap_or(default);
         let to = (at as i64 - i64::from(notches)).clamp(0, last as i64) as usize;
         self.held = (to != default).then_some(chain[to].rect);
         Some(chain[to])
@@ -975,11 +956,11 @@ mod tests {
     fn zone_scale_turns_the_dip_rules_into_pixels() {
         // (scale, floor, near tolerance on a large zone, default side, default area).
         for (scale, floor, near, side, area_px) in [
-            (100, 16, 6, 48, 12_000u32),
-            (125, 20, 7, 60, 18_750),
-            (150, 24, 9, 72, 27_000),
-            (175, 28, 10, 84, 36_750),
-            (200, 32, 12, 96, 48_000),
+            (100, 12, 6, 20, 1_800u32),
+            (125, 15, 7, 25, 2_813),
+            (150, 18, 9, 30, 4_050),
+            (175, 21, 10, 35, 5_513),
+            (200, 24, 12, 40, 7_200),
         ] {
             let s = ZoneScale::new(scale);
             let sq = |n: u32| rect(0, 0, n as i32, n as i32);
@@ -1000,8 +981,8 @@ mod tests {
             assert!(!s.worth_default(&part(side - 1, 4000, 50_008)), "too thin");
             assert!(!s.worth_default(&part(side, long - 1, 50_008)), "too small");
             assert!(
-                !s.worth_default(&part(1000, 1000, 50_000)),
-                "a button is a leaf"
+                !s.worth_default(&part(1000, 1000, 50_038)),
+                "separators stay on the wheel"
             );
         }
         // The 4 % share caps the tolerance on smaller zones, never under 2 px.
@@ -1016,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn zone_default_level_skips_leaf_controls_and_small_parts() {
+    fn zone_default_level_picks_controls_but_leaves_labels_and_small_icons_on_the_wheel() {
         // At 150 %: a window, a tool bar 90 px tall, a button in it.
         let part = |r: Rect, control: u16| Zone {
             rect: r,
@@ -1044,8 +1025,8 @@ mod tests {
         };
         assert_eq!(
             pick(&mut level, Point { x: 40, y: 40 }),
-            Some(rect(0, 0, 2400, 90)),
-            "the tool bar, not its button"
+            Some(rect(10, 10, 80, 80)),
+            "a 46 DIP button is a useful target"
         );
         assert_eq!(
             pick(&mut level, Point { x: 500, y: 270 }),
@@ -1065,10 +1046,38 @@ mod tests {
         let mut chain = tree.chain(Point { x: 40, y: 40 });
         level.build(&mut chain, ZoneScale::new(150));
         assert_eq!(
-            level.wheel(&chain, -1).map(|z| z.rect),
-            Some(rect(10, 10, 80, 80)),
-            "the button by wheel down"
+            level.wheel(&chain, 1).map(|z| z.rect),
+            Some(rect(0, 0, 2400, 90)),
+            "the toolbar by wheel up"
         );
+    }
+
+    #[test]
+    fn zone_compact_rows_tabs_and_links_light_with_their_label_one_step_down() {
+        let scale = ZoneScale::new(150);
+        for control in [50_007, 50_019, 50_024, 50_005, 50_000] {
+            let row = rect(30, 30, 210, 63);
+            let label = rect(36, 36, 164, 56);
+            let tree = ZoneTree::at_scale(
+                WINDOW,
+                [
+                    Zone {
+                        control,
+                        ..zone(ZoneKind::Part, row)
+                    },
+                    Zone {
+                        control: 50_020,
+                        ..zone(ZoneKind::Part, label)
+                    },
+                ],
+                scale,
+            );
+            let mut chain = tree.chain(Point { x: 90, y: 40 });
+            let mut level = ZoneLevel::default();
+            assert_eq!(level.build(&mut chain, scale).unwrap().rect, row);
+            assert_eq!(level.wheel(&chain, -1).unwrap().rect, label);
+            assert_eq!(level.wheel(&chain, 2).unwrap().rect, WINDOW);
+        }
     }
 
     #[test]
@@ -1122,9 +1131,9 @@ mod tests {
                     depth: 2,
                     control: 50_000,
                 },
-                // Under 16 px on a side (100 x 15) and 15 x 15: dropped.
-                zone(ZoneKind::Part, rect(50, 600, 150, 615)),
-                zone(ZoneKind::Part, rect(50, 620, 65, 635)),
+                // Under 12 px on a side: dropped.
+                zone(ZoneKind::Part, rect(50, 600, 150, 611)),
+                zone(ZoneKind::Part, rect(50, 620, 61, 631)),
             ],
         );
         assert_eq!(tree.window().kind, ZoneKind::Window);
@@ -1150,19 +1159,19 @@ mod tests {
         assert_eq!(
             tree.chain(Point { x: 80, y: 607 }).len(),
             1,
-            "thin 15-px zone dropped"
+            "thin 11-px zone dropped"
         );
         assert_eq!(
             tree.chain(Point { x: 55, y: 625 }).len(),
             1,
-            "15x15 zone dropped"
+            "11x11 zone dropped"
         );
     }
 
     #[test]
     fn zone_levels_follow_the_monitor_scale() {
-        // A 20 px part: a level at 100 %, under the 24 px floor at 150 %.
-        let small = rect(100, 100, 120, 120);
+        // A 16 px part: a level at 100 %, under the 18 px floor at 150 %.
+        let small = rect(100, 100, 116, 116);
         let tree = |scale| ZoneTree::at_scale(WINDOW, [zone(ZoneKind::Part, small)], scale);
         let p = Point { x: 110, y: 110 };
         assert_eq!(tree(ZoneScale::new(100)).chain(p).len(), 2);

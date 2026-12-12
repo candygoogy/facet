@@ -41,22 +41,30 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use snip_capture::{Wake, ZoneSource};
+use snip_capture::{LumaGrid, Wake, ZoneSource};
 use snip_geometry::{
     MIN_DRAG_PX, Mode, OccludeScratch, Point, Rect, WindowInfo, Zone, ZoneKind, ZoneLevel,
     ZoneScale, ZoneTree, occlude_rect_at, occlude_rects, zone_large_enough,
 };
 use snip_settings::{MagnifierMode, RectangleZones, ZonesLight};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetTimer, WM_APP};
 
 use super::logging::diag_zone;
 use super::loupe::{Pace, PaceTune};
-use super::{HINT_SHOWS, Press, Session, State, over_controls};
+use super::{HINT_SHOWS, MagneticPixels, Press, Session, State, over_controls};
 
 /// Posted to the first window by a zone worker: something new came in
 /// ([`State::take_zones`]).
 pub(super) const WM_OVERLAY_ZONES: u32 = WM_APP + 0x47;
+
+/// Only armed while waiting for the frozen picture of a sparse window.
+pub(super) const PANEL_TIMER: usize = 0x534E_504E;
+
+fn poll_later(hwnd: HWND) {
+    // SAFETY: our own window, no callback. A failed timer leaves native zones intact.
+    unsafe { SetTimer(Some(hwnd), PANEL_TIMER, 10, None) };
+}
 
 /// One notch of a wheel (Windows' `WHEEL_DELTA`).
 const NOTCH: i32 = 120;
@@ -165,6 +173,10 @@ pub(crate) trait ZoneProvider {
     fn poll(&mut self) -> bool;
     /// The best tree of window `id` so far.
     fn get(&self, id: u64) -> Option<&ZoneTree>;
+    fn needs_panels(&self, _id: u64) -> bool {
+        false
+    }
+    fn request_panels(&mut self, _id: u64, _bounds: Rect, _grid: &Arc<LumaGrid>, _above: &[Rect]) {}
     /// Core is idle: what the last session gathered may go.
     fn trim_idle(&mut self) {}
 }
@@ -193,6 +205,12 @@ impl ZoneProvider for ZoneSource {
     }
     fn get(&self, id: u64) -> Option<&ZoneTree> {
         ZoneSource::get(self, id)
+    }
+    fn needs_panels(&self, id: u64) -> bool {
+        ZoneSource::needs_panels(self, id)
+    }
+    fn request_panels(&mut self, id: u64, bounds: Rect, grid: &Arc<LumaGrid>, above: &[Rect]) {
+        ZoneSource::request_panels(self, id, bounds, grid, above);
     }
     fn trim_idle(&mut self) {
         ZoneSource::trim_idle(self);
@@ -593,6 +611,40 @@ impl State {
             }
             self.zones_came();
         }
+        self.poll_panels();
+    }
+
+    /// Only a native gather with no useful interior triggers readback. Share
+    /// magnetic edges' grid even when snapping itself is off. GPU mapping
+    /// belongs on this thread, the divider search on the zones worker.
+    pub(super) fn poll_panels(&mut self) {
+        if self.rectangle_zones != RectangleZones::Parts
+            || !self
+                .session
+                .as_ref()
+                .is_some_and(|s| self.zones_on(s) && s.press.is_none())
+        {
+            return;
+        }
+        let (Some(s), Some(src), Some(first)) = (
+            &mut self.session,
+            &mut self.zone_source,
+            self.windows.first(),
+        ) else {
+            return;
+        };
+        let Some(id) = s.zones.window.filter(|&id| src.needs_panels(id)) else {
+            return;
+        };
+        let Some(frozen) = &s.frozen else { return };
+        let bounds = self.layout.virtual_bounds();
+        s.magnetic.start_pixels(frozen, bounds);
+        s.magnetic.poll_pixels(false);
+        match &s.magnetic.pixels {
+            MagneticPixels::Ready(grid) => src.request_panels(id, bounds, grid, &s.zones.occluders),
+            MagneticPixels::Reading(_) => poll_later(first.hwnd),
+            _ => {}
+        }
     }
 
     /// Zones came in, the provider's or the window list: with [`ZonesLight::Settled`],
@@ -971,6 +1023,13 @@ impl State {
             // "Windows only" asks for no tree: the top-level window is the one level.
             if parts {
                 src.request(id, bounds, true);
+                // Returning to a window whose gather completed while away:
+                // no worker wake is coming. Keep readback off the move itself.
+                if src.needs_panels(id)
+                    && let Some(first) = own.first()
+                {
+                    poll_later(first.hwnd);
+                }
             }
         }
         Some((win_idx, id, bounds))
@@ -1113,7 +1172,18 @@ impl State {
             return true;
         }
         s.zones.wheel_part -= notches * NOTCH;
-        let picked = s.zones.level.wheel(&s.zones.chain, notches);
+        let lit = s.selection.zone();
+        // A delivery invalidates the hit test but leaves the resting light alone.
+        // Rebuild on an explicit step so even a late part is reachable right away.
+        if s.zones.occluders_for.is_none()
+            && let Some(p) = s.last_pointer
+        {
+            self.zone_at(p);
+        }
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        let picked = lit.and_then(|r| s.zones.level.wheel_from(&s.zones.chain, r, notches));
         if s.selection.set_zone(picked.map(|z| z.rect)) {
             s.zones.why = "wheel";
             self.redraw();
