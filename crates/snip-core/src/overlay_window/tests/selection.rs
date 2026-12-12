@@ -742,8 +742,15 @@ fn magnetic_edges_clears_on_picker_mode_switch_and_holds_back() {
     assert_eq!(DETENTS.with(|d| d.borrow().len()), detents_before_picker);
     overlay.state.borrow_mut().close_picker();
 
-    // Switching away from Rectangle mode clears any visible start-corner guides.
-    overlay.state.borrow_mut().on_move(at(103, 123), false);
+    // Switching away from Rectangle mode clears any visible start-corner guides. The detent
+    // put the pointer on the corner (the recorder stands in for `move_cursor`), so the hover
+    // resumes there: a move back to (103, 123) would be timed from the detent across the
+    // picker's few milliseconds and read as a fast sweep about half the time.
+    assert_eq!(
+        DETENTS.with(|d| d.borrow().last().copied()),
+        Some(at(100, 120))
+    );
+    overlay.state.borrow_mut().on_move(at(100, 120), false);
     assert!(
         overlay
             .state
