@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
+use crate::LumaGrid;
 use crate::windows::{frame_bounds, is_cloaked, is_shell_desktop, virtual_screen_bounds};
 
 /// The smallest child window offered, in pixels on each side.
@@ -147,6 +148,7 @@ enum Stage {
     Windows,
     Children,
     Parts,
+    Panels,
 }
 
 struct Job {
@@ -155,6 +157,32 @@ struct Job {
     id: u64,
     window: Rect,
     wake: Option<Wake>,
+    picture: Option<PanelJob>,
+}
+
+struct PanelJob {
+    grid: Arc<LumaGrid>,
+    bounds: Rect,
+    above: Vec<Rect>,
+    native: Vec<Zone>,
+}
+
+impl PanelJob {
+    fn detect(&self, window: Rect, scale: u32) -> Outcome {
+        // Split inside the client surface. Otherwise a slightly inset native
+        // pane would be a later overlapping sibling, hiding every inferred cut.
+        let client = self
+            .native
+            .iter()
+            .filter(|z| fills_client(window, z.rect))
+            .fold(window, |r, z| r.intersect(&z.rect).unwrap_or(r));
+        let panes = crate::panels::panels(&self.grid, self.bounds, client, scale, &self.above);
+        if panes.is_empty() {
+            return Outcome::Nothing;
+        }
+        let zones = panes.into_iter().chain(self.native.iter().copied());
+        Outcome::Tree(ZoneTree::at_scale(window, zones, ZoneScale::new(scale)))
+    }
 }
 
 enum Outcome {
@@ -189,6 +217,26 @@ struct Entry {
     tree: ZoneTree,
     children: State,
     parts: State,
+    panels: State,
+}
+
+fn fills_client(w: Rect, r: Rect) -> bool {
+    r.width() >= w.width() - w.width() / 8 && r.height() >= w.height() - w.height() / 8
+}
+
+/// Ignore title-bar controls and near-full client surfaces when deciding
+/// whether an app exposes its layout. Never scan a large tree on the overlay.
+fn sparse(tree: &ZoneTree) -> bool {
+    let w = tree.window().rect;
+    tree.len() <= 16
+        && !tree.zones().skip(1).any(|z| {
+            let r = z.rect;
+            r.width() >= 48
+                && r.height() >= 48
+                && r.bottom.abs_diff(w.top) > w.height() / 8
+                && r.top.abs_diff(w.bottom) > w.height() / 8
+                && !fills_client(w, r)
+        })
 }
 
 /// The zones of the windows the pointer has been over during one overlay session, filled
@@ -301,6 +349,7 @@ impl ZoneSource {
             id,
             window,
             wake: wake.clone(),
+            picture: None,
         };
         if entry.children == State::NotAsked {
             entry.children = State::Waiting;
@@ -310,6 +359,47 @@ impl ZoneSource {
             entry.parts = State::Waiting;
             let _ = self.parts.send(job(Stage::Parts, &self.wake));
         }
+    }
+
+    /// Only after both native results, once per window in this session.
+    pub fn needs_panels(&self, id: u64) -> bool {
+        self.cache.get(&id).is_some_and(|e| {
+            e.children == State::Done
+                && e.parts == State::Done
+                && e.panels == State::NotAsked
+                && e.window.width() >= 200
+                && e.window.height() >= 120
+                && sparse(&e.tree)
+        })
+    }
+
+    /// Shares the session's frozen pixels with the child-window worker. Called
+    /// on readback completion, never from a mouse move.
+    pub fn request_panels(&mut self, id: u64, bounds: Rect, grid: &Arc<LumaGrid>, above: &[Rect]) {
+        if !self.needs_panels(id) {
+            return;
+        }
+        let Some(entry) = self.cache.get_mut(&id) else {
+            return;
+        };
+        let job = Job {
+            stage: Stage::Panels,
+            session: self.session.load(Ordering::Relaxed),
+            id,
+            window: entry.window,
+            wake: self.wake.clone(),
+            picture: Some(PanelJob {
+                grid: Arc::clone(grid),
+                bounds,
+                above: above.to_vec(),
+                native: entry.tree.zones().skip(1).collect(),
+            }),
+        };
+        entry.panels = if self.children.send(job).is_ok() {
+            State::Waiting
+        } else {
+            State::Done
+        };
     }
 
     /// Asks once per session for the top-level windows, listed on a worker thread as
@@ -327,6 +417,7 @@ impl ZoneSource {
             id: 0,
             window: Rect::default(),
             wake: self.wake.clone(),
+            picture: None,
         });
     }
 
@@ -389,6 +480,13 @@ impl ZoneSource {
                     entry.parts = State::NotAsked;
                     changed = true;
                 }
+                (Stage::Panels, outcome) => {
+                    entry.panels = State::Done;
+                    if let Outcome::Tree(tree) = outcome {
+                        entry.tree = tree;
+                        changed = true;
+                    }
+                }
             }
         }
         changed
@@ -404,7 +502,7 @@ impl ZoneSource {
     pub fn pending(&self, id: u64) -> bool {
         self.cache
             .get(&id)
-            .is_some_and(|e| e.children == State::Waiting || e.parts == State::Waiting)
+            .is_some_and(|e| [e.children, e.parts, e.panels].contains(&State::Waiting))
     }
 }
 
@@ -415,6 +513,7 @@ impl Entry {
             tree: ZoneTree::new(window, []),
             children: State::NotAsked,
             parts: State::NotAsked,
+            panels: State::NotAsked,
         }
     }
 }
@@ -456,6 +555,15 @@ fn children_worker(jobs: &Receiver<Job>, done: &Sender<Done>, session: &AtomicU6
         if job.stage == Stage::Windows {
             let list = crate::window_snapshot();
             if !finish(done, &job, Stage::Windows, Outcome::Windows(list)) {
+                return;
+            }
+            continue;
+        }
+        if let Some(picture) = &job.picture {
+            let outcome = picture.detect(job.window, snip_win::scale_percent_of(job.window));
+            if job.session == session.load(Ordering::Relaxed)
+                && !finish(done, &job, Stage::Panels, outcome)
+            {
                 return;
             }
             continue;
@@ -531,6 +639,106 @@ mod tests {
     use windows::core::{PCWSTR, w};
 
     use super::*;
+
+    #[test]
+    fn client_surface_cannot_hide_its_inferred_panes() {
+        let window = rect(0, 0, 800, 600);
+        let surface = rect(0, 40, 800, 600);
+        let job = PanelJob {
+            grid: Arc::new(LumaGrid {
+                size: window.size(),
+                luma: (0..800 * 600)
+                    .map(|p| if p % 800 < 200 { 24 } else { 28 })
+                    .collect(),
+            }),
+            bounds: window,
+            above: vec![],
+            native: vec![Zone {
+                rect: surface,
+                kind: ZoneKind::Child,
+                depth: 1,
+                control: 0,
+            }],
+        };
+        let Outcome::Tree(tree) = job.detect(window, 100) else {
+            panic!("no panels")
+        };
+        let chain = tree.chain(Point { x: 25, y: 200 });
+        assert_eq!(chain[1].rect, surface);
+        assert_eq!(chain[2].rect, rect(0, 40, 200, 600));
+    }
+
+    #[test]
+    fn sparse_window_gets_one_panel_pass_after_both_native_sources_finish() {
+        let (children, jobs) = channel();
+        let (parts, requests) = channel();
+        let (done_tx, done) = channel();
+        let mut source = ZoneSource {
+            children,
+            parts,
+            done,
+            session: Arc::new(AtomicU64::new(0)),
+            wake: None,
+            cache: HashMap::new(),
+            windows: None,
+            windows_asked: false,
+            desktop: RefCell::new(HashMap::new()),
+        };
+        source.begin_session(Arc::new(|| {}));
+        let bounds = rect(0, 0, 800, 600);
+        source.request(77, bounds, true);
+        let job = jobs.recv().unwrap();
+        let part = requests.recv().unwrap();
+        let button = Zone {
+            rect: rect(700, 0, 800, 36),
+            kind: ZoneKind::Part,
+            control: 50_000,
+            depth: 1,
+        };
+        finish(
+            &done_tx,
+            &part,
+            Stage::Parts,
+            Outcome::Tree(ZoneTree::new(bounds, [button])),
+        );
+        source.poll();
+        assert!(!source.needs_panels(77));
+        finish(
+            &done_tx,
+            &job,
+            Stage::Children,
+            Outcome::Tree(ZoneTree::new(bounds, [])),
+        );
+        source.poll();
+        assert!(source.needs_panels(77));
+        let grid = Arc::new(LumaGrid {
+            size: bounds.size(),
+            luma: (0..800 * 600)
+                .map(|p| if p % 800 < 200 { 24 } else { 28 })
+                .collect(),
+        });
+        for _ in 0..2 {
+            source.request_panels(77, bounds, &grid, &[]);
+        }
+        assert!(!source.needs_panels(77));
+        let job = jobs.recv().unwrap();
+        assert!(jobs.try_recv().is_err());
+        let outcome = job.picture.as_ref().unwrap().detect(bounds, 100);
+        finish(&done_tx, &job, Stage::Panels, outcome);
+        assert!(source.poll());
+        let tree = source.get(77).unwrap();
+        assert_eq!(
+            tree.chain(Point { x: 25, y: 200 })[1].rect,
+            rect(0, 0, 200, 600)
+        );
+        assert_eq!(
+            tree.chain(Point { x: 750, y: 20 }).last().unwrap().rect,
+            button.rect
+        );
+        assert!(!source.needs_panels(77));
+        assert!(!source.pending(77));
+        assert!(!sparse(tree));
+    }
 
     const X: i32 = 120;
     const Y: i32 = 140;

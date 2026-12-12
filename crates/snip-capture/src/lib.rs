@@ -14,6 +14,7 @@ mod clean;
 mod freeze;
 mod hdr;
 mod hdr_gpu;
+mod panels;
 mod read;
 mod uia;
 mod warm;

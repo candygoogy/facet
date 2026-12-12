@@ -9,7 +9,7 @@
 
 use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use snip_capture::{
@@ -1005,16 +1005,16 @@ struct Tip {
     warm: Option<Rect>,
 }
 
-/// Lazily read 1-byte/px CPU luma of the frozen desktop for magnetic edge snapping.
+/// Session luma shared by magnetic edges and the zone panel worker.
 #[derive(Default)]
 enum MagneticPixels {
-    /// Not started: stays idle when magnetic edges are off or before the first drag.
+    /// Neither a snap nor a window lacking native parts has needed the pixels.
     #[default]
     Idle,
     /// GPU read-back in flight, started lazily on the first hover/drag.
     Reading(LumaReadback),
     /// 1-byte/px luma grid ready in CPU memory, anchored at `MagneticState::origin`.
-    Ready(LumaGrid),
+    Ready(Arc<LumaGrid>),
     /// Read-back failed; window-rect snapping continues without retrying.
     Failed,
 }
@@ -1187,7 +1187,9 @@ impl MagneticState {
                 }
             }
             MagneticPixels::Ready(grid) => {
-                if !grid.luma.is_empty() {
+                if let Ok(grid) = Arc::try_unwrap(grid)
+                    && !grid.luma.is_empty()
+                {
                     self.spare_luma = grid.luma;
                 }
             }
@@ -1204,7 +1206,7 @@ impl MagneticState {
                 readback.poll()
             };
             match outcome {
-                Ok(Some(grid)) => self.pixels = MagneticPixels::Ready(grid),
+                Ok(Some(grid)) => self.pixels = MagneticPixels::Ready(Arc::new(grid)),
                 Ok(None) => {}
                 Err(e) => {
                     warn!("magnetic edges: pixel read-back failed: {e}");
@@ -6006,6 +6008,12 @@ impl State {
             }
             WM_TIMER if wp.0 == LOUPE_TIMER => {
                 self.on_loupe_timer(Instant::now());
+                return Some(LRESULT(0));
+            }
+            WM_TIMER if wp.0 == zones::PANEL_TIMER => {
+                // SAFETY: single shot on our own overlay window.
+                let _ = unsafe { KillTimer(Some(hwnd), zones::PANEL_TIMER) };
+                self.poll_panels();
                 return Some(LRESULT(0));
             }
             WM_TIMER if wp.0 == EXTRACT_TIMER => {

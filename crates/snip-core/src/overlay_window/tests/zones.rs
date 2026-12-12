@@ -44,6 +44,14 @@ impl ZoneProvider for FakeZones {
     fn get(&self, id: u64) -> Option<&ZoneTree> {
         self.trees.get(&id)
     }
+    fn needs_panels(&self, id: u64) -> bool {
+        self.get(id).is_some_and(|tree| tree.len() == 1)
+    }
+    fn request_panels(&mut self, id: u64, bounds: Rect, grid: &Arc<LumaGrid>, above: &[Rect]) {
+        assert_eq!(bounds.size(), grid.size);
+        assert!(above.is_empty());
+        self.later = Some((id, app_tree(true)));
+    }
 }
 
 fn window() -> Rect {
@@ -697,6 +705,41 @@ fn zone_settled_click_before_the_light_takes_the_zone_only_where_the_selection_s
     plain.state.borrow_mut().on_move(ON_BUTTON, false);
     click_at(&mut plain, ON_BUTTON);
     assert!(plain.take_result().is_none());
+}
+
+#[test]
+fn zone_fallback_uses_shared_pixels_only_in_parts_mode_without_magnetic_edges() {
+    for setting in [RectangleZones::Windows, RectangleZones::Parts] {
+        let overlay = overlay_with_zones(false, setting);
+        let mut state = overlay.state.borrow_mut();
+        state.zone_source = Some(Box::new(app_zones(ZoneTree::new(window(), []), None)));
+        state.on_move(ON_BUTTON, false);
+        assert_eq!(
+            state.session.as_ref().unwrap().selection.zone(),
+            Some(window())
+        );
+        assert!(matches!(
+            state.session.as_ref().unwrap().magnetic.pixels,
+            MagneticPixels::Idle
+        ));
+        let size = state.layout.virtual_bounds().size();
+        let grid = Arc::new(LumaGrid {
+            size,
+            luma: vec![35; (size.w * size.h) as usize],
+        });
+        state.session.as_mut().unwrap().magnetic.pixels = MagneticPixels::Ready(Arc::clone(&grid));
+        state.poll_panels();
+        state.take_zones();
+        let expected = if setting == RectangleZones::Parts {
+            button()
+        } else {
+            window()
+        };
+        assert_eq!(
+            state.session.as_ref().unwrap().selection.zone(),
+            Some(expected)
+        );
+    }
 }
 
 #[test]
