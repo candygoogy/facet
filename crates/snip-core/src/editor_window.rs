@@ -852,15 +852,16 @@ impl Editor {
             // the activation (a notification clicked from the notification centre, the
             // right to the foreground spent by another window): ask for the foreground as
             // the overlay and pins do, and say how it went.
+            let before = snip_win::front_guard::foreground_now();
             let front = snip_win::try_foreground(hwnd.0 as isize);
             if front.ours {
-                debug!(?front, "editor: in front");
+                info!(?front, before, "editor: in front");
                 // In front now, but the notification centre's flyout, once closed, hands
                 // the foreground back to the window active before: taken back once if
                 // that happens with no input from the user.
                 snip_win::front_guard::start(hwnd);
             } else {
-                warn!(?front, "editor: shown but not in front");
+                warn!(?front, before, "editor: shown but not in front");
             }
         }
         let state = editor.state.borrow();
