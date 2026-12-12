@@ -6279,7 +6279,11 @@ impl App {
 
     /// Pins the capture of `region`, Quick markup's `drawing` painted in: the pin shows at
     /// once in the selection's place, its picture copied on the graphics card from the
-    /// frozen monitors, under the overlay's closing windows. The picture is then read back
+    /// frozen monitors, over the overlay's closing windows ([`crate::pin::land_on`]): the
+    /// same pixels as their frozen picture there (and the drawing, which fades out with
+    /// their marks), so what is seen is the pin landing, its ring settling, its shadow
+    /// rising and its badge coming, while the dim fades out round it. Under them, their
+    /// picture hid all of that until they hid. The picture is then read back
     /// as a capture's is, off the UI thread's path, for auto-save and the pin's PNG; nothing
     /// reaches the clipboard and no sound or card follows: the pin is the confirmation, and
     /// once the picture is back the toast says "Pinned to screen" ([`App::say_pinned`]).
@@ -6298,7 +6302,11 @@ impl App {
         let pinned = match self.overlay.as_ref() {
             Some(overlay) => {
                 let renderer = overlay.renderer();
-                let below = overlay.window_handles();
+                let below = if crate::pin::land_on() {
+                    Vec::new()
+                } else {
+                    overlay.window_handles()
+                };
                 let bounds = region_bounds(&region);
                 let mut images = Vec::new();
                 let mut failed = None;
