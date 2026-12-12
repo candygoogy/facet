@@ -1075,3 +1075,90 @@ fn the_light_fades_with_the_line_from_the_change_s_own_frame() {
         assert_eq!(cover(&overlay), None);
     }
 }
+
+/// The marks' frames at 240 Hz: one at each compositor frame turn, and a crossing into
+/// another window painted at once between two of them. Every turn samples a moment of its
+/// own, a refresh after the one before; the crossing's frame takes the place of the turn's
+/// frame, still to be composed, and samples its moment. Before 2026-12-12 it sampled a
+/// refresh further, which left the next turn nothing new to show.
+#[test]
+fn a_crossing_between_two_frames_leaves_no_frame_without_a_step() {
+    let lead = Duration::from_micros(4_167);
+    let t0 = Instant::now();
+    // A frame at a compositor frame turn: one refresh ahead.
+    let (_, first) = marks_times(t0, None, lead);
+    assert_eq!(first, t0 + lead);
+    // The pointer crosses 3 ms later, in the same turn: the same moment, the change set
+    // off a refresh before it, from what the screen shows.
+    let crossing = t0 + Duration::from_millis(3);
+    let (set_off, sampled) = marks_times(crossing, Some((first, true)), lead);
+    assert_eq!((set_off, sampled), (t0, first));
+    // The next turn: a full refresh on, also when it comes a little early.
+    for next in [
+        t0 + lead - Duration::from_micros(50),
+        t0 + lead + Duration::from_micros(30),
+    ] {
+        let (_, after) = marks_times(next, Some((sampled, false)), lead);
+        assert_eq!(after, next + lead);
+    }
+    // A crossing with nothing in flight (the last frame long shown, in this turn or not)
+    // moves a refresh ahead at once.
+    let later = t0 + Duration::from_millis(300);
+    for same in [true, false] {
+        assert_eq!(
+            marks_times(later, Some((first, same)), lead),
+            (later, later + lead)
+        );
+    }
+}
+
+/// Window mode, two windows well below the capture bar: a crossing from one to the other
+/// changes nothing the marks layer paints (the light under the bar's acrylic stays as it
+/// is), so while the marks layer's display has not taken its last frame yet, the line and
+/// the light's bands still go to the new window at once, with nothing presented. Before
+/// 2026-12-12 they waited for that layer's frame signal, a refresh late.
+#[test]
+fn a_crossing_that_changes_no_marks_moves_the_line_without_their_signal() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let below_the_bar = vec![
+        WindowInfo {
+            id: 1,
+            bounds: rect(40, 400, 600, 700),
+            title: "left".to_owned(),
+        },
+        WindowInfo {
+            id: 2,
+            bounds: rect(680, 400, 1240, 700),
+            title: "right".to_owned(),
+        },
+    ];
+    overlay
+        .show(frozen, below_the_bar, Mode::Window, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(300, 550), false);
+    assert_eq!(hovered(&overlay), Some(1));
+    settle_windows(&mut overlay);
+    let placed = overlay.state.borrow().windows[0].line.placed();
+    let bands = overlay.state.borrow().windows[0].stack.bands();
+    let before = paints(&overlay);
+    still_showing_its_last_frame(&overlay);
+    overlay.state.borrow_mut().on_move(at(900, 550), false);
+    assert_eq!(hovered(&overlay), Some(2));
+    let state = overlay.state.borrow();
+    let w = &state.windows[0];
+    assert_eq!(state.paints, before, "the marks layer presented");
+    assert_ne!(
+        w.line.placed(),
+        placed,
+        "the line waited for the marks layer"
+    );
+    assert_ne!(
+        w.stack.bands(),
+        bands,
+        "the light waited for the marks layer"
+    );
+    assert!(!w.signal_taken, "its frame signal is left where it is");
+}

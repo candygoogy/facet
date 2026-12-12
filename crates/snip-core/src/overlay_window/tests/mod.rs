@@ -11,7 +11,7 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::WindowsAndMessaging::{WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
 
 use super::fade::{entrance_curve, exit_curve, fades_out, over_opacity};
-use super::paint::present_decision;
+use super::paint::{marks_times, present_decision};
 use super::scan::{centre_of_rect, qr_outline};
 use super::*;
 use crate::markup::Strip;
