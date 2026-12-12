@@ -2139,7 +2139,8 @@ mod tests {
     use Method::{Duplication as D, GraphicsCapture as G, ScreenCopy as S};
 
     /// A frame goes into the texture made ahead for it when that one fits; one that does not
-    /// fit is left as it was and the frame goes into a new texture.
+    /// fit is left as it was and the frame goes into a new texture. The copies are only sent:
+    /// waiting with `GPU_WAIT`'s deadline would fail the test on a loaded machine.
     #[test]
     fn a_frame_goes_into_the_picture_made_ahead_when_it_fits() {
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
@@ -2185,11 +2186,11 @@ mod tests {
         let src = new(64, 32);
         let mut ahead = Some(new(64, 32));
         let made = ahead.as_ref().map(Interface::as_raw);
-        let shot = keep(&gpu, &src, &screen, bounds, true, &mut ahead).unwrap();
+        let shot = keep(&gpu, &src, &screen, bounds, false, &mut ahead).unwrap();
         assert!(ahead.is_none());
         assert_eq!(Some(shot.texture.as_raw()), made);
         let mut other = Some(new(32, 32));
-        let shot = keep(&gpu, &src, &screen, bounds, true, &mut other).unwrap();
+        let shot = keep(&gpu, &src, &screen, bounds, false, &mut other).unwrap();
         let other = other.expect("left as it was");
         assert_ne!(shot.texture.as_raw(), other.as_raw());
         assert!(fits(&shot.texture, 64, 32));

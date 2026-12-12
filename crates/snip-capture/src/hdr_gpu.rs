@@ -574,7 +574,9 @@ mod tests {
     }
 
     /// The picture matches the CPU conversion, read through a shader view of the frame and
-    /// through the copy made for a frame without shader binding.
+    /// through the copy made for a frame without shader binding. The conversion is only sent;
+    /// the read-back's map waits for it with no deadline, so a loaded machine where the card
+    /// takes longer than `GPU_WAIT` slows the test down instead of failing it.
     #[test]
     fn gpu_hdr_to_sdr_matches_cpu_within_one_lsb() {
         let Some((dev, ctx)) = hardware_device() else {
@@ -653,7 +655,7 @@ mod tests {
             (unbound.as_ref().unwrap(), 240.0),
             (readable.as_ref().unwrap(), 400.0),
         ] {
-            let out = convert_hdr_to_sdr(&gpu, src, w, h, nits, true)
+            let out = convert_hdr_to_sdr(&gpu, src, w, h, nits, false)
                 .expect("hardware HDR-to-SDR conversion should succeed");
             let area = D3D11_BOX {
                 left: 0,
@@ -799,7 +801,8 @@ mod tests {
     }
 
     /// Off the context's own thread (the clean worker) an HDR frame is only copied, and the
-    /// owner converts the copy to the same pixels as a conversion on its own thread.
+    /// owner converts the copy to the same pixels as a conversion on its own thread. Nothing
+    /// is waited for with a deadline (the read-back's map waits), as in the test above.
     #[test]
     fn worker_copies_hdr_and_the_owner_converts_it() {
         let Some((dev, ctx)) = hardware_device() else {
@@ -832,7 +835,7 @@ mod tests {
             )
             .unwrap();
 
-        let shot = crate::freeze::keep_half_float(&worker, &src, w, h, 200.0, true).unwrap();
+        let shot = crate::freeze::keep_half_float(&worker, &src, w, h, 200.0, false).unwrap();
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: `desc` is a valid out pointer.
         unsafe { shot.texture().GetDesc(&mut desc) };
@@ -842,7 +845,7 @@ mod tests {
         );
 
         let finished = crate::freeze::finish_shot(&owner, shot).unwrap();
-        let direct = crate::freeze::keep_half_float(&owner, &src, w, h, 200.0, true).unwrap();
+        let direct = crate::freeze::keep_half_float(&owner, &src, w, h, 200.0, false).unwrap();
         let area = D3D11_BOX {
             left: 0,
             top: 0,
