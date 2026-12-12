@@ -1263,14 +1263,26 @@ fn copy_row_straight(src: &[u8], dst: &mut [u8]) {
             *d = *s;
         }
         if acc != ALPHA_MASK {
-            for (d, s) in d8
-                .as_flattened_mut()
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(s8.as_flattened().as_chunks::<4>().0)
-            {
-                *d = unpremultiply(*s);
+            // Two pixels at a time: both opaque stay as copied and both fully transparent
+            // are zero, as `unpremultiply` gives for each (the inside and the outside of a
+            // freeform cut); only the others (an edge, a shadow) go one by one.
+            for (d, s) in d8.iter_mut().zip(s8) {
+                let alphas = u64::from_le_bytes(*s) & ALPHA_MASK;
+                if alphas == ALPHA_MASK {
+                    continue;
+                }
+                if alphas == 0 {
+                    *d = [0; 8];
+                    continue;
+                }
+                for (d, s) in d
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(s.as_chunks::<4>().0)
+                {
+                    *d = unpremultiply(*s);
+                }
             }
         }
         for (d, s) in d_rem
@@ -1551,6 +1563,20 @@ mod tests {
         set(18, 4, [200, 3, 90, 51]);
         for x in 0..w {
             set(x, 7, [250, 128, 3, 100 + x as u8]);
+            // A transparent row that kept its colours (invalid input, zeroed), and a row
+            // whose pairs of pixels mix opaque, transparent and partly transparent ones.
+            set(x, 3, [9, 8, 7, 0]);
+            set(
+                x,
+                5,
+                [
+                    [1, 2, 3, 255],
+                    [4, 5, 6, 0],
+                    [0, 0, 0, 0],
+                    [7, 60, 9, 77],
+                    [5, 5, 5, 255],
+                ][x as usize % 5],
+            );
         }
         for b in [&opaque, &partly] {
             assert_eq!(dibv5(b), dibv5_reference(b));

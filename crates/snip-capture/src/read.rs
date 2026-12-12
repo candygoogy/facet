@@ -12,7 +12,7 @@ use std::mem::MaybeUninit;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use snip_geometry::{Bitmap, Rect, Region, Size, luma_bgra};
+use snip_geometry::{Bitmap, ClosedPath, Rect, Region, Size, luma_bgra};
 use snip_win::{CopyJob, Taken, Wake, background_off_thread, copy_off_thread, split};
 
 use crate::freeze::{Mapped, MappedRows, Staged};
@@ -35,14 +35,15 @@ pub struct Picture {
     pub all_black: bool,
 }
 
-/// Where the pixels of a rectangle read back go as well, written straight from the mapped
-/// textures before the picture is copied ([`Readback::tap`]): the clipboard's block, which
-/// can then be placed while the picture is still being copied. Only a read back copied on
-/// the copy thread (from [`OFF_THREAD_MIN`] bytes) writes them: on the thread that renders
-/// they would be a second pass there, and a small picture gains nothing.
+/// Where the pixels of a read back go as well, written straight from the mapped textures
+/// before the picture is copied ([`Readback::tap`]): the clipboard's block, which can then
+/// be placed while the picture is still being copied. Only a read back copied on the copy
+/// thread (from [`OFF_THREAD_MIN`] bytes) writes them: on the thread that renders they
+/// would be a second pass there, and a small picture gains nothing.
 pub trait Tap: Send {
     /// Where the picture's rows go: bottom-up (a DIB's order), `4 * size.w` bytes each,
-    /// `size.h` of them, BGRA made opaque; what no monitor covers is zero. `None` when there
+    /// `size.h` of them, BGRA made opaque; what no monitor covers is zero, and so is what
+    /// lies outside a freeform shape. `None` when there
     /// is nowhere to write them. Asked once, on the thread that copies; the block stays
     /// where it is until [`Tap::done`].
     fn rows(&mut self, size: Size) -> Option<&mut [u8]>;
@@ -122,13 +123,10 @@ impl Readback {
     }
 
     /// Has `tap` get the pixels too, written straight from the mapped textures before the
-    /// picture is copied. Only for a rectangle: a freeform's tap is told `done(false)` at
-    /// once (its picture is cut to the shape afterwards).
+    /// picture is copied. For a freeform, its rows are cut to the shape as the picture is
+    /// (transparent outside) before it is told they are written.
     pub fn tap(&mut self, tap: Box<dyn Tap>) {
-        match self.region {
-            Region::Rect(_) => self.tap = Some(tap),
-            Region::Path(_) => tap.done(false),
-        }
+        self.tap = Some(tap);
     }
 
     /// The picture once the graphics card has copied every part (and, for a large one, the
@@ -300,8 +298,15 @@ fn assemble_split(
     let row = w * 4;
     let total = row.checked_mul(h)?;
     let gaps = leaves_gaps(bounds, parts);
-    // The tap's rows, if it has room for them.
+    // The tap's rows, if it has room for them. A shape whose bounds are not the picture's
+    // (never read back so) could not be cut out of them.
     let mut tap = tap;
+    if let Region::Path(path) = region
+        && path.bounds().size() != size
+        && let Some(tap) = tap.take()
+    {
+        tap.done(false);
+    }
     let tap_rows = tap
         .as_mut()
         .and_then(|t| t.rows(size))
@@ -332,6 +337,12 @@ fn assemble_split(
             if tap_left.fetch_sub(1, Ordering::AcqRel) == 1
                 && let Some(tap) = tap.lock().ok().and_then(|mut t| t.take())
             {
+                if let Region::Path(path) = region {
+                    // SAFETY: this was the last band of the tap's `total` bytes: every task
+                    // that writes them has ended, and nothing reads them before `done`.
+                    let rows = unsafe { std::slice::from_raw_parts_mut(target.0, total) };
+                    clear_outside_bottom_up(path, rows);
+                }
                 tap.done(true);
             }
         } else if band_lit {
@@ -450,7 +461,7 @@ fn finish(bounds: Rect, region: &Region, out: Option<Bitmap>, lit: bool) -> Pict
     // TODO(F7 observe): Freeform: result outside the shape (here: transparent).
     let all_black = match region {
         Region::Rect(_) => !lit,
-        Region::Path(p) => !keep_inside(&mut bitmap, &p.mask()),
+        Region::Path(p) => !keep_inside(&mut bitmap, p),
     };
     Picture { bitmap, all_black }
 }
@@ -930,25 +941,76 @@ fn paste(
     Some(colour & !ALPHA != 0)
 }
 
-/// Clears every pixel of `b` where `mask` (the same size) has alpha 0. Returns true when at
-/// least one kept pixel is not black (fusing the mask and non-black check into one pass).
-fn keep_inside(b: &mut Bitmap, mask: &Bitmap) -> bool {
+/// Clears every pixel of `b` (the picture of `path`'s bounds) outside `path`: what clearing
+/// the pixels where [`ClosedPath::mask`] has alpha 0 gives, without making that mask (a
+/// second buffer the picture's size). Returns true when at least one kept pixel is not black.
+///
+/// The runs outside the shape are zeroed whole and never read; the pixels inside are read
+/// only until the first one that is not black.
+fn keep_inside(b: &mut Bitmap, path: &ClosedPath) -> bool {
     const RGB_MASK: u32 = 0x00ff_ffff;
-    let mut colour = 0u32;
-    for (px, m) in b
-        .bgra
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(mask.bgra.as_chunks::<4>().0)
-    {
-        if m[3] == 0 {
-            *px = [0; 4];
-        } else {
-            colour |= u32::from_le_bytes(*px);
+    let bounds = path.bounds();
+    let width = bounds.width() as usize;
+    let whole = width
+        .saturating_mul(bounds.height() as usize)
+        .saturating_mul(4);
+    // As the mask had them: the pixels both hold, in the order of the bytes.
+    let len = b.bgra.len().min(whole) / 4 * 4;
+    let bgra = &mut b.bgra[..len];
+    let mut lit = false;
+    // Everything before `done` is as it ends: the runs come in the order of the bytes.
+    let mut done = 0;
+    path.for_each_span(|row, from, to| {
+        let start = ((row * width + from) * 4).min(len);
+        let end = ((row * width + to) * 4).min(len);
+        if let Some(outside) = bgra.get_mut(done..start) {
+            outside.fill(0);
         }
+        if !lit && let Some(inside) = bgra.get(start..end) {
+            lit = inside
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| u32::from_le_bytes(*px) & RGB_MASK != 0);
+        }
+        done = done.max(end);
+    });
+    if let Some(outside) = bgra.get_mut(done..len) {
+        outside.fill(0);
     }
-    colour & RGB_MASK != 0
+    lit
+}
+
+/// Clears every pixel outside `path` in `rows`, the picture of its bounds with the rows
+/// bottom-up (a DIB's order, as a [`Tap`] has them): what [`keep_inside`] clears in the
+/// picture. The runs outside the shape are zeroed whole; the pixels inside are not touched.
+fn clear_outside_bottom_up(path: &ClosedPath, rows: &mut [u8]) {
+    let bounds = path.bounds();
+    let (w, h) = (bounds.width() as usize, bounds.height() as usize);
+    // Pixels `from..to` of row `row`, counted from the top of the picture.
+    let mut clear = |row: usize, from: usize, to: usize| {
+        let at = (h - 1 - row) * w * 4;
+        if let Some(outside) = rows.get_mut(at + from * 4..at + to * 4) {
+            outside.fill(0);
+        }
+    };
+    // The rows above `row` are done, and `row` up to pixel `x`: the runs come top to
+    // bottom, and left to right in a row.
+    let (mut row, mut x) = (0, 0);
+    path.for_each_span(|r, from, to| {
+        while row < r.min(h) {
+            clear(row, x, w);
+            (row, x) = (row + 1, 0);
+        }
+        if row < h {
+            clear(row, x, from);
+            x = to;
+        }
+    });
+    while row < h {
+        clear(row, x, w);
+        (row, x) = (row + 1, 0);
+    }
 }
 
 #[cfg(test)]
@@ -1088,7 +1150,7 @@ mod tests {
         let mut out = Bitmap::new(b.size());
         let (pixels, pitch) = frame(b, 8);
         paste(&mut out, b, b, &pixels, pitch, &never);
-        let lit = keep_inside(&mut out, &path.mask());
+        let lit = keep_inside(&mut out, &path);
         assert!(lit);
         assert_eq!(out.pixel(2, 2), Some([2, 2, 7, 255]));
         assert_eq!(out.pixel(19, 19), Some([0, 0, 0, 0]));
@@ -1096,8 +1158,155 @@ mod tests {
         let mut only_outside = Bitmap::new(b.size());
         let last = only_outside.bgra.len() - 4;
         only_outside.bgra[last..].copy_from_slice(&[50, 60, 70, 255]);
-        assert!(!keep_inside(&mut only_outside, &path.mask()));
+        assert!(!keep_inside(&mut only_outside, &path));
         assert!(is_all_black(&only_outside));
+    }
+
+    /// A tap that keeps its block and hands it over when told.
+    struct Block {
+        rows: Vec<u8>,
+        out: std::sync::mpsc::Sender<(Vec<u8>, bool)>,
+    }
+
+    impl Tap for Block {
+        fn rows(&mut self, size: Size) -> Option<&mut [u8]> {
+            self.rows = vec![0xEE; size.w as usize * size.h as usize * 4];
+            Some(&mut self.rows)
+        }
+
+        fn done(self: Box<Self>, written: bool) {
+            let _ = self.out.send((self.rows, written));
+        }
+    }
+
+    #[test]
+    fn a_freeform_s_tap_gets_the_cut_picture_bottom_up() {
+        // A star that crosses itself, over more than one band of rows: rows without any
+        // pixel inside, rows with two runs, the middle left out.
+        let mut f = FreeformPath::new();
+        for (x, y) in [(50, 0), (79, 190), (2, 75), (98, 75), (21, 190)] {
+            f.push(Point { x, y });
+        }
+        let path = f.close().unwrap();
+        let b = path.bounds();
+        assert!(b.height() as usize > 2 * BAND);
+        let (pixels, pitch) = frame(b, 8);
+        let parts: [Part<'_>; 1] = [(b, &pixels, pitch)];
+        let (out, taken) = std::sync::mpsc::channel();
+        let tap = Box::new(Block {
+            rows: Vec::new(),
+            out,
+        });
+        let region = Region::Path(path.clone());
+        let got = assemble_split(b, &region, &parts, Some(tap), &never).unwrap();
+        let (rows, written) = taken.recv().unwrap();
+        assert!(written);
+        // The picture, cut to the shape, with its rows the other way up.
+        let row = b.width() as usize * 4;
+        let expected: Vec<u8> = got
+            .bitmap
+            .bgra
+            .chunks_exact(row)
+            .rev()
+            .flatten()
+            .copied()
+            .collect();
+        assert!(rows == expected);
+        assert_eq!(got.bitmap.pixel(48, 20), Some([50, 20, 7, 255]), "inside");
+        assert_eq!(got.bitmap.pixel(48, 100), Some([0, 0, 0, 0]), "the middle");
+        assert_eq!(got.bitmap.pixel(0, 0), Some([0, 0, 0, 0]), "outside");
+
+        // A shape that is not the picture's: the tap is told nothing was written.
+        let other = rect(b.left, b.top, b.right + 3, b.bottom);
+        let (pixels, pitch) = frame(other, 0);
+        let parts: [Part<'_>; 1] = [(other, &pixels, pitch)];
+        let (out, taken) = std::sync::mpsc::channel();
+        let tap = Box::new(Block {
+            rows: Vec::new(),
+            out,
+        });
+        assert!(assemble_split(other, &region, &parts, Some(tap), &never).is_some());
+        assert!(!taken.recv().unwrap().1);
+    }
+
+    /// What `keep_inside` did before it walked the path's runs: the mask, pixel by pixel.
+    fn keep_inside_by_mask(b: &mut Bitmap, mask: &Bitmap) -> bool {
+        let mut colour = 0u32;
+        for (px, m) in b
+            .bgra
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(mask.bgra.as_chunks::<4>().0)
+        {
+            if m[3] == 0 {
+                *px = [0; 4];
+            } else {
+                colour |= u32::from_le_bytes(*px);
+            }
+        }
+        colour & 0x00ff_ffff != 0
+    }
+
+    #[test]
+    fn keeping_inside_by_runs_gives_the_masks_pixels() {
+        // A triangle, a star that crosses itself (its middle is outside), a shape with a
+        // notch and flat edges, and one drawn at negative coordinates.
+        let shapes: [&[(i32, i32)]; 4] = [
+            &[(0, 0), (20, 0), (0, 20)],
+            &[(50, 0), (79, 90), (2, 35), (98, 35), (21, 90)],
+            &[
+                (0, 0),
+                (30, 0),
+                (30, 9),
+                (12, 9),
+                (12, 17),
+                (30, 17),
+                (30, 26),
+                (0, 26),
+            ],
+            &[(-40, -7), (-3, -30), (11, 4), (-20, -12), (-33, 9)],
+        ];
+        for points in shapes {
+            let mut f = FreeformPath::new();
+            for &(x, y) in points {
+                f.push(Point { x, y });
+            }
+            let path = f.close().unwrap();
+            let mask = path.mask();
+            let size = path.bounds().size();
+            let len = size.w as usize * size.h as usize * 4;
+            // Every pixel coloured; only the first inside one; only the last inside one;
+            // colour outside the shape only; alpha alone inside.
+            let inside: Vec<usize> = (0..len / 4).filter(|i| mask.bgra[i * 4 + 3] != 0).collect();
+            let outside = (0..len / 4).find(|i| mask.bgra[i * 4 + 3] == 0).unwrap();
+            let (first, last) = (inside[0], inside[inside.len() - 1]);
+            let mut pictures = vec![Bitmap {
+                size,
+                bgra: (0..len).map(|i| (i * 7 + 1) as u8 | 1).collect(),
+            }];
+            for (at, px) in [
+                (first, [0, 0, 9, 255]),
+                (last, [3, 0, 0, 255]),
+                (outside, [50, 60, 70, 255]),
+                (first, [0, 0, 0, 255]),
+            ] {
+                let mut b = Bitmap::new(size);
+                b.bgra[at * 4..at * 4 + 4].copy_from_slice(&px);
+                pictures.push(b);
+            }
+            for (n, picture) in pictures.into_iter().enumerate() {
+                let (mut by_runs, mut by_mask) = (picture.clone(), picture);
+                let lit = keep_inside(&mut by_runs, &path);
+                assert_eq!(
+                    lit,
+                    keep_inside_by_mask(&mut by_mask, &mask),
+                    "{points:?} #{n}"
+                );
+                assert_eq!(lit, n < 3, "{points:?} #{n}");
+                assert_eq!(by_runs, by_mask, "{points:?} #{n}");
+            }
+        }
     }
 
     #[test]

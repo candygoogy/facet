@@ -171,14 +171,42 @@ fn to_rgba(bgra: &[u8], rgba: &mut [u8]) {
         }
         return;
     }
-    for (to, &px) in rgba
+    // A band with transparency is mostly runs of opaque and of fully transparent pixels (a
+    // freeform cut, a gap between monitors): four pixels at a time, those only swap red and
+    // blue or are zero, as `unpremultiply` gives for each of them; the others (an edge, a
+    // shadow) go one by one.
+    let one = |to: &mut [u8; 4], px: [u8; 4]| {
+        let [b, g, r, a] = unpremultiply(px);
+        *to = [r, g, b, a];
+    };
+    let (src4, src_rem) = bgra.as_chunks::<16>();
+    let (dst4, dst_rem) = rgba.as_chunks_mut::<16>();
+    for (to, s) in dst4.iter_mut().zip(src4) {
+        if s[3] & s[7] & s[11] & s[15] == 255 {
+            *to = [
+                s[2], s[1], s[0], 255, s[6], s[5], s[4], 255, s[10], s[9], s[8], 255, s[14], s[13],
+                s[12], 255,
+            ];
+        } else if s[3] | s[7] | s[11] | s[15] == 0 {
+            *to = [0; 16];
+        } else {
+            for (to, &px) in to
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(s.as_chunks::<4>().0)
+            {
+                one(to, px);
+            }
+        }
+    }
+    for (to, &px) in dst_rem
         .as_chunks_mut::<4>()
         .0
         .iter_mut()
-        .zip(bgra.as_chunks::<4>().0)
+        .zip(src_rem.as_chunks::<4>().0)
     {
-        let [b, g, r, a] = unpremultiply(px);
-        *to = [r, g, b, a];
+        one(to, px);
     }
 }
 
@@ -761,6 +789,47 @@ pub(crate) mod tests {
         for bytes in [encode_png(&b), encode_png_fast(&b, || false).unwrap()] {
             assert_eq!(colour_of(&bytes), png::ColorType::Rgba);
             assert_eq!(decode_png(&bytes).as_ref(), Some(&b));
+        }
+    }
+
+    /// A band with transparency: groups of four pixels that are all opaque, all fully
+    /// transparent or mixed give what unpremultiplying each pixel gives, also for pixels no
+    /// valid picture has (colour under alpha 0, colour above its alpha), at every length
+    /// around the groups' borders.
+    #[test]
+    fn rgba_rows_with_transparency_match_unpremultiplying_every_pixel() {
+        let kinds: [[u8; 4]; 6] = [
+            [10, 20, 30, 255],
+            [0, 0, 0, 0],
+            [9, 8, 7, 0],
+            [40, 60, 80, 128],
+            [200, 5, 90, 60],
+            [1, 2, 3, 254],
+        ];
+        // Every way to fill a group of four from the six kinds, then one transparent pixel
+        // (so that no slice of it is wholly opaque) and up to three pixels more.
+        let mut bgra = Vec::new();
+        for n in 0..6usize.pow(4) {
+            for place in 0..4 {
+                bgra.extend_from_slice(&kinds[n / 6usize.pow(place) % 6]);
+            }
+        }
+        for tail in 0..4 {
+            let mut src = vec![0u8; 4];
+            src.extend_from_slice(&bgra);
+            src.extend(kinds.iter().take(tail).flatten());
+            let expected: Vec<u8> = src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|&px| {
+                    let [b, g, r, a] = unpremultiply(px);
+                    [r, g, b, a]
+                })
+                .collect();
+            let mut got = vec![0xAA; src.len()];
+            to_rgba(&src, &mut got);
+            assert_eq!(got, expected, "tail {tail}");
         }
     }
 
