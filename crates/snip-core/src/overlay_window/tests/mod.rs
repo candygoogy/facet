@@ -124,15 +124,6 @@ fn step_in(
     (s, asked)
 }
 
-/// The marks draw a highlight coming in frame by frame, as without its layer (the fallback
-/// when the layer fails), for tests of those frames.
-fn marks_draw_the_highlight(overlay: &Overlay) {
-    let mut state = overlay.state.borrow_mut();
-    if let Some(s) = state.session.as_mut() {
-        s.marks_motion.set_compositor(false);
-    }
-}
-
 fn region() -> Region {
     Region::Rect(AT)
 }

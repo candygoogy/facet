@@ -1003,25 +1003,50 @@ fn zones_animated() -> Overlay {
     overlay
 }
 
-/// [`zones_animated`], the button lit with its line held on the compositor's highlight
-/// layer and its entrance over.
-fn button_lit_on_the_compositor() -> Overlay {
+/// What the window's zone line shows: the window or zone it goes to and the opacity it goes
+/// to. Its pieces are where it is, and the marks layer's last frame shows no marks while
+/// nothing is selected or dragged: the zone line has one drawer.
+fn line(overlay: &Overlay) -> Option<(Rect, f32)> {
+    let state = overlay.state.borrow();
+    let w = &state.windows[0];
+    if let Some(s) = state.session.as_ref()
+        && s.selection.region().is_none()
+        && s.selection.dragging_rect().is_none()
+    {
+        assert!(
+            w.marks.presented.as_ref().is_none_or(|f| !f.shows_marks()),
+            "the marks draw a line"
+        );
+    }
+    let v = w.line.shown()?;
+    let origin = w.monitor.bounds;
+    assert_eq!(
+        w.line.placed(),
+        Some(v.rect.translate(-origin.left, -origin.top)),
+        "the pieces are where the line is"
+    );
+    Some((v.target, v.opacity.to))
+}
+
+/// [`zones_animated`], the button lit and its entrance over.
+fn button_lit() -> Overlay {
     let mut overlay = zones_animated();
     overlay.state.borrow_mut().on_move(ON_BUTTON, false);
     settle_frames(&mut overlay);
     let shown = overlay.state.borrow().windows[0].line.shown();
-    let Some((at, came_in)) = shown else {
-        panic!("not held on the compositor");
+    let Some(v) = shown else {
+        panic!("no line");
     };
-    assert_eq!(at, button());
+    assert_eq!((v.target, v.entrance.is_some()), (button(), true));
     // Its entrance over: in full.
+    let came_in = v.opacity.since;
     run_until(&mut overlay, Duration::from_secs(1), |_| {
         Instant::now() >= came_in + snip_render::MARKS_FADE
     });
     overlay
 }
 
-/// How the highlight layer's opacity was last set.
+/// How the zone line's opacity was last set.
 fn highlight_set(overlay: &Overlay) -> MarksSet {
     overlay.state.borrow().windows[0].stack.highlight_set()
 }
@@ -1041,14 +1066,13 @@ fn leaves_as_a_line(set: MarksSet) {
 
 #[test]
 fn zone_line_leaves_as_a_line_at_the_exit_not_on_the_dim_s_long_tail() {
-    let mut overlay = button_lit_on_the_compositor();
+    let mut overlay = button_lit();
     click_at(&mut overlay, ON_BUTTON);
     let fading = run_until(&mut overlay, Duration::from_secs(1), |o| {
         o.state.borrow().windows[0].fade.is_some()
     });
     assert!(fading, "the exit's fade runs");
-    // The dim fades over the exit's 350 ms; the line held on the compositor, and the marks,
-    // go as marks go.
+    // The dim fades over the exit's 350 ms; the zone line, and the marks, go as marks go.
     leaves_as_a_line(highlight_set(&overlay));
     leaves_as_a_line(overlay.state.borrow().windows[0].stack.marks_set());
     assert_eq!(copied(&mut overlay), Some(Region::Rect(button())));
@@ -1056,122 +1080,79 @@ fn zone_line_leaves_as_a_line_at_the_exit_not_on_the_dim_s_long_tail() {
 
 #[test]
 fn zone_space_takes_the_line_away_with_the_light_on_the_compositor() {
-    let mut overlay = button_lit_on_the_compositor();
+    let mut overlay = button_lit();
     overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
-    let gone = run_until(&mut overlay, Duration::from_secs(1), |o| {
-        o.state.borrow().windows[0].line.shown().is_none()
-    });
-    assert!(gone, "the line's layer let go");
+    turn(&mut overlay);
     // The line fades out where it is on the compositor, from the moment the light's cover
-    // starts fading in over it; the marks paint no copy of the line.
+    // starts fading in over it.
+    assert_eq!(line(&overlay), Some((button(), 0.0)));
     leaves_as_a_line(highlight_set(&overlay));
-    let state = overlay.state.borrow();
-    let s = state.session.as_ref().unwrap();
-    let leave = s
-        .marks_motion
-        .compositor_leave()
-        .expect("left on the compositor");
-    let at_once = s.marks_motion.motion(leave.since);
-    let light = at_once.light_fade.expect("the light goes");
-    assert_eq!(
-        (leave.rect, light.rect, light.since),
-        (button(), button(), leave.since)
-    );
-    assert_eq!(at_once.ghost, None);
+    {
+        let state = overlay.state.borrow();
+        let v = state.windows[0].line.shown().unwrap();
+        let s = state.session.as_ref().unwrap();
+        let light = s
+            .marks_motion
+            .motion(v.opacity.since)
+            .light_fade
+            .expect("the light goes");
+        assert_eq!(
+            (v.rect, light.rect, light.since),
+            (button(), button(), v.opacity.since)
+        );
+    }
+    settles_on(&mut overlay, "muted", None);
+    assert_eq!(highlight_set(&overlay), MarksSet::Held(0.0));
 }
 
 /// A window that forgets what its layers show (a theme's change, the pointer-free picture)
-/// still knows its highlight layer shows a line: the line goes as it always does when the
+/// paints its zone line again where it is, and the line goes as it always does when the
 /// pointer leaves before the next frame, never left on screen.
 #[test]
 fn zone_line_forgotten_by_a_repaint_still_leaves_when_the_pointer_does() {
-    let mut overlay = button_lit_on_the_compositor();
+    let mut overlay = button_lit();
     overlay.state.borrow_mut().windows[0].forget_marks();
+    assert!(overlay.state.borrow().windows[0].line.repaints());
     overlay.state.borrow_mut().on_move(at(1000, 650), false);
-    settle_frames(&mut overlay);
+    turn(&mut overlay);
     assert_eq!(lit(&overlay), None);
-    assert_eq!(overlay.state.borrow().windows[0].line.shown(), None);
+    assert_eq!(line(&overlay), Some((button(), 0.0)));
+    assert!(!overlay.state.borrow().windows[0].line.repaints());
     leaves_as_a_line(highlight_set(&overlay));
+    settles_on(&mut overlay, "left", None);
 }
 
-/// The zone lines one window shows, by layer: those shown (coming in or held) and those
-/// still leaving.
-#[derive(Debug, Default)]
-struct Lines {
-    shown: Vec<(&'static str, Rect)>,
-    leaving: Vec<(&'static str, Rect)>,
-}
-
-fn lines(overlay: &Overlay) -> Lines {
-    let state = overlay.state.borrow();
-    let w = &state.windows[0];
-    let now = Instant::now();
-    let mut l = Lines::default();
-    match w.line.state() {
-        super::super::line::LayerLine::Shown { rect, .. } => l.shown.push(("highlight", rect)),
-        super::super::line::LayerLine::Leaving { rect, .. } if w.line.on_screen(now).is_some() => {
-            l.leaving.push(("highlight", rect));
-        }
-        _ => {}
-    }
-    let (line, ghost) = w.marks_lines;
-    if let Some(r) = line {
-        l.shown.push(("marks", r));
-    }
-    if let Some(g) = ghost {
-        l.leaving.push((
-            "marks",
-            rect(
-                g.left.floor() as i32,
-                g.top.floor() as i32,
-                g.right.ceil() as i32,
-                g.bottom.ceil() as i32,
-            ),
-        ));
-    }
-    // The layer holds one line's pixels at most: the one it shows or lets leave.
-    let held = w
-        .line
-        .on_screen(now)
-        .or_else(|| w.line.shown().map(|(r, _)| r));
-    if let Some(p) = w.line.painted() {
-        assert!(
-            held.is_none_or(|h| h == p),
-            "the layer holds {p:?}'s pixels while it shows {held:?}"
-        );
-    }
-    l
-}
-
-/// At most one line shown across both layers, at `step`.
+/// Once every fade of `step` is over, the line shows `want` in full, or nothing.
 #[track_caller]
-fn one_line_at_most(overlay: &Overlay, step: &str) -> Lines {
-    let l = lines(overlay);
-    assert!(l.shown.len() <= 1, "{step}: two lines shown: {l:?}");
-    l
-}
-
-/// Once every fade of `step` is over: no line leaving, and the one shown is `want`.
-#[track_caller]
-fn settles_on(overlay: &mut Overlay, step: &str, want: Option<(&str, Rect)>) {
+fn settles_on(overlay: &mut Overlay, step: &str, want: Option<Rect>) {
     settle_frames(overlay);
     let over = Instant::now() + snip_render::MARKS_FADE + Duration::from_millis(30);
     run_until(overlay, Duration::from_secs(1), |_| Instant::now() >= over);
     settle_frames(overlay);
-    let l = one_line_at_most(overlay, step);
-    assert!(l.leaving.is_empty(), "{step}: a line left behind: {l:?}");
-    assert_eq!(l.shown.first().copied(), want, "{step}");
+    assert_eq!(line(overlay), want.map(|r| (r, 1.0)), "{step}");
 }
 
-/// A warm hop on the screen's layers: the line the compositor holds stays through the hold,
-/// then the marks take it and fly it to the zone the pointer lands on, in one frame's
-/// commit. One line at every step, never two and never none.
+/// Each edge of `r` lies between those of `a` and `b`: on its way from one to the other
+/// (sampled a refresh ahead, it has set off already).
+#[track_caller]
+fn assert_between(r: Rect, a: Rect, b: Rect, step: &str) {
+    let within = |v: i32, x: i32, y: i32| v >= x.min(y) && v <= x.max(y);
+    assert!(
+        within(r.left, a.left, b.left)
+            && within(r.top, a.top, b.top)
+            && within(r.right, a.right, b.right)
+            && within(r.bottom, a.bottom, b.bottom),
+        "{step}: {r:?} not between {a:?} and {b:?}"
+    );
+}
+
+/// A warm hop: the line stays through the hold, then flies to the zone the pointer lands on.
 #[test]
-fn zone_warm_hop_shows_one_line_at_every_step() {
+fn zone_warm_hop_flies_the_one_line_to_where_the_pointer_lands() {
     let mut overlay = zones_animated();
     overlay.set_zones_light(ZonesLight::Settled);
     let t0 = Instant::now();
-    let hover = |overlay: &mut Overlay, x: i32, ms: u64, step: &str| {
+    let hover = |overlay: &mut Overlay, x: i32, ms: u64| {
         {
             let mut state = overlay.state.borrow_mut();
             if state.hover_zone_at(at(x, 230), t0 + Duration::from_millis(ms)) {
@@ -1179,124 +1160,115 @@ fn zone_warm_hop_shows_one_line_at_every_step() {
             }
         }
         turn(overlay);
-        one_line_at_most(overlay, step)
+        line(overlay)
     };
-    // The first light, after the dwell: the button's line comes in on the compositor.
+    // The first light, after the dwell: the button's line comes in.
     for i in 0..20 {
-        hover(
-            &mut overlay,
-            250 + i,
-            8 * u64::try_from(i).unwrap(),
-            "crawl",
-        );
+        hover(&mut overlay, 250 + i, 8 * u64::try_from(i).unwrap());
     }
-    settles_on(&mut overlay, "first light", Some(("highlight", button())));
-    // Away fast: held, nothing changes on either layer.
+    settles_on(&mut overlay, "first light", Some(button()));
+    // Away fast: held, nothing changes.
     for i in 0..5 {
         let l = hover(
             &mut overlay,
             290 + 40 * i,
             160 + 8 * u64::try_from(i).unwrap(),
-            "away",
         );
-        assert_eq!(l.shown, [("highlight", button())], "away {i}");
-        assert!(l.leaving.is_empty(), "away {i}: {l:?}");
+        assert_eq!(l, Some((button(), 1.0)), "away {i}");
     }
-    // Landing: at the fourth slow report the marks have the line, on its way to the pane;
-    // the compositor's went in the same commit, and nothing fades where the button was.
+    // Landing: at the fourth slow report the line goes to the pane, from where it is.
     for i in 0..6 {
         let l = hover(
             &mut overlay,
             452 + 2 * i,
             200 + 8 * u64::try_from(i).unwrap(),
-            "land",
         );
-        let want = if i < 3 {
-            ("highlight", button())
-        } else {
-            ("marks", pane())
-        };
-        assert_eq!(l.shown, [want], "land {i}");
-        assert!(l.leaving.is_empty(), "land {i}: {l:?}");
+        let want = if i < 3 { button() } else { pane() };
+        assert_eq!(l, Some((want, 1.0)), "land {i}");
+        if i == 3 {
+            let v = overlay.state.borrow().windows[0].line.shown().unwrap();
+            assert_eq!(v.entrance, None);
+            assert_between(v.rect, button(), pane(), "flies from there");
+        }
     }
-    settles_on(&mut overlay, "landed", Some(("marks", pane())));
+    settles_on(&mut overlay, "landed", Some(pane()));
 }
 
-/// A zone lit while the last one's line still fades on the compositor: the marks take that
-/// line on and fly it there, and it goes from the compositor's layer in the same commit, so
-/// it never shows twice.
+/// A zone lit while the last one's line still fades: that line turns back and flies there.
 #[test]
-fn zone_line_leaving_on_the_compositor_flies_on_to_a_zone_lit_meanwhile() {
-    let mut overlay = button_lit_on_the_compositor();
+fn zone_line_leaving_flies_on_to_a_zone_lit_meanwhile() {
+    let mut overlay = button_lit();
     let step = |overlay: &mut Overlay, p: Point| {
         overlay.state.borrow_mut().on_move(p, false);
         turn(overlay);
     };
     step(&mut overlay, at(1000, 650));
-    let l = one_line_at_most(&overlay, "leave");
-    assert!(l.shown.is_empty(), "{l:?}");
-    // Still fading (83 ms from the move): as it is whenever this machine is not stalled.
-    let fading = l.leaving == [("highlight", button())];
+    assert_eq!(line(&overlay), Some((button(), 0.0)));
     step(&mut overlay, at(400, 400));
-    let l = one_line_at_most(&overlay, "lit meanwhile");
-    if fading {
-        assert_eq!(l.shown, [("marks", pane())]);
-        assert!(l.leaving.is_empty(), "left behind: {l:?}");
-        assert_eq!(highlight_set(&overlay), MarksSet::Held(0.0));
+    let v = overlay.state.borrow().windows[0].line.shown().unwrap();
+    // Still fading (83 ms from the move): as it is whenever this machine is not stalled.
+    if v.entrance.is_none() {
+        assert_eq!((v.target, v.opacity.to), (pane(), 1.0));
+        assert!(v.opacity.from > 0.0, "from the opacity it got to");
+        assert_between(v.rect, button(), pane(), "from where it was");
     }
-    settles_on(&mut overlay, "flown on", None.or(l.shown.first().copied()));
+    settles_on(&mut overlay, "flown on", Some(pane()));
 }
 
+/// Every hand-off the zone line went through when two layers drew it (the log of 2026-12-12:
+/// settle, leave, taken back mid-entrance, the hold's end, fly-on, warm flight, Space and
+/// Space again, the exit), on the screen's layers: at every step one line or none, on the
+/// window's zone line alone (the marks show nothing of it), and once a fade is over nothing
+/// left where a line was. After the exit and the hide, nothing shows and no pixels are kept.
 #[test]
-fn zone_line_is_never_shown_twice_nor_left_behind() {
+fn zone_line_has_one_drawer_through_every_hand_off() {
     let mut overlay = zones_animated();
     let pane_at = at(400, 400);
     let nowhere = at(1000, 650);
     let step = |overlay: &mut Overlay, f: &dyn Fn(&mut State)| {
         f(&mut overlay.state.borrow_mut());
         turn(overlay);
+        line(overlay)
     };
-    // Hover A: the button comes in on the compositor.
-    step(&mut overlay, &|s| s.on_move(ON_BUTTON, false));
-    let l = one_line_at_most(&overlay, "hover A");
-    assert_eq!(l.shown, [("highlight", button())]);
-    // B mid-fade: the marks take the line back and fly it to the pane.
-    step(&mut overlay, &|s| s.on_move(pane_at, false));
-    let l = one_line_at_most(&overlay, "quick hover B");
-    assert_eq!(l.shown, [("marks", pane())]);
-    settles_on(&mut overlay, "B", Some(("marks", pane())));
-    // The light disarmed (the pointer leaves), then armed again mid-fade on the button.
-    step(&mut overlay, &|s| s.on_move(nowhere, false));
-    let l = one_line_at_most(&overlay, "disarm");
-    assert!(l.shown.is_empty(), "disarm: {l:?}");
-    step(&mut overlay, &|s| s.on_move(ON_BUTTON, false));
-    one_line_at_most(&overlay, "arm");
-    // Space mid-entrance: it leaves where it is; Space again mid-leave: back on the marks.
-    step(&mut overlay, &|s| {
+    // Settle: the button comes in.
+    assert_eq!(
+        step(&mut overlay, &|s| s.on_move(ON_BUTTON, false)),
+        Some((button(), 1.0))
+    );
+    // Taken back mid-entrance: the same line flies to the pane.
+    assert_eq!(
+        step(&mut overlay, &|s| s.on_move(pane_at, false)),
+        Some((pane(), 1.0))
+    );
+    settles_on(&mut overlay, "pane", Some(pane()));
+    // Leave, then the button lit again mid-fade: it flies on, turning back.
+    assert_eq!(
+        step(&mut overlay, &|s| s.on_move(nowhere, false)),
+        Some((pane(), 0.0))
+    );
+    let back = step(&mut overlay, &|s| s.on_move(ON_BUTTON, false));
+    assert_eq!(back, Some((button(), 1.0)));
+    settles_on(&mut overlay, "back", Some(button()));
+    // Space mutes: it leaves where it is; Space again mid-leave: back where it was.
+    let muted = step(&mut overlay, &|s| {
         s.on_key(VK_SPACE.0, NO_MODS);
     });
-    let l = one_line_at_most(&overlay, "mute");
-    assert!(l.shown.is_empty(), "mute: {l:?}");
-    step(&mut overlay, &|s| {
+    assert_eq!(muted, Some((button(), 0.0)));
+    let unmuted = step(&mut overlay, &|s| {
         s.on_key(VK_SPACE.0, NO_MODS);
     });
-    one_line_at_most(&overlay, "unmute");
-    settles_on(&mut overlay, "unmute", Some(("marks", button())));
-    // C from nothing: the pane on the compositor, over a layer that held the button.
+    assert_eq!(unmuted, Some((button(), 1.0)));
+    settles_on(&mut overlay, "unmuted", Some(button()));
+    // Gone, then the pane from nothing: one line, round the pane.
     step(&mut overlay, &|s| s.on_move(nowhere, false));
     settles_on(&mut overlay, "nothing lit", None);
-    step(&mut overlay, &|s| s.on_move(pane_at, false));
-    let l = one_line_at_most(&overlay, "hover C");
-    assert_eq!(l.shown, [("highlight", pane())]);
     assert_eq!(
-        overlay.state.borrow().windows[0].line.painted(),
-        Some(pane()),
-        "the button's pixels cleared"
+        step(&mut overlay, &|s| s.on_move(pane_at, false)),
+        Some((pane(), 1.0))
     );
-    settles_on(&mut overlay, "C", Some(("highlight", pane())));
-    // The exit: one line at most while it fades, none after.
+    settles_on(&mut overlay, "pane again", Some(pane()));
+    // The exit: the line leaves as marks that go, and nothing is left after.
     click_at(&mut overlay, pane_at);
-    one_line_at_most(&overlay, "exit");
     let over = run_until(&mut overlay, Duration::from_secs(2), |o| {
         let s = o.state.borrow();
         s.session.is_none() && s.exit.is_none()
@@ -1304,10 +1276,7 @@ fn zone_line_is_never_shown_twice_nor_left_behind() {
     assert!(over, "the exit ended");
     let state = overlay.state.borrow();
     let w = &state.windows[0];
-    assert_eq!(
-        w.line.on_screen(Instant::now()),
-        None,
-        "no line after the exit"
-    );
-    assert_eq!(w.line.painted(), None, "no pixels kept");
+    assert_eq!(w.line.shown(), None, "no line after the exit");
+    assert_eq!(w.line.placed(), None, "no pixels kept");
+    assert_eq!(w.stack.highlight_set(), MarksSet::Held(0.0));
 }

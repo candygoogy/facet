@@ -112,32 +112,39 @@ fn the_entrance_paints_its_frames_before_the_messages_unless_input_waits() {
     assert!(!overlay.entrance_paints_first());
 }
 
-/// The entrance's frames (here a highlight coming in under the pointer) are counted with
-/// what made up their gaps: the one after the frame that started the fade on its own, and
-/// what the thread did meanwhile is watched only until the entrance is over.
+/// The entrance's frames (here a drag under way) are counted with what made up their gaps:
+/// the one after the frame that started the fade on its own, and what the thread did
+/// meanwhile is watched only until the entrance is over.
 #[test]
 fn the_entrance_counts_its_gaps_and_watches_the_thread_only_meanwhile() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
     let frozen = grey_frozen(&mut overlay, &layout);
-    let window = WindowInfo {
-        id: 1,
-        bounds: rect(100, 100, 700, 500),
-        title: "window".to_owned(),
-    };
     overlay
-        .show(frozen, vec![window], Mode::Window, true)
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
         .unwrap();
-    marks_draw_the_highlight(&overlay);
     assert!(crate::turn_watch::on());
-    overlay.state.borrow_mut().on_move(at(300, 300), false);
     let counted = |o: &Overlay| {
         let state = o.state.borrow();
         let pacing = state.session.as_ref().and_then(|s| s.pacing.as_ref());
         pacing.and_then(FadeFrames::summary).map_or(0, |s| s.frames)
     };
-    assert!(run_until(&mut overlay, Duration::from_millis(250), |o| {
-        counted(o) >= 3
-    }));
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    let end = Instant::now() + Duration::from_millis(250);
+    let mut i = 0;
+    while Instant::now() < end && counted(&overlay) < 3 {
+        i += 1;
+        overlay
+            .state
+            .borrow_mut()
+            .on_move(at(300 + 4 * i, 300 + 3 * i), true);
+        turn(&mut overlay);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        counted(&overlay) >= 3,
+        "{} frames counted",
+        counted(&overlay)
+    );
     {
         let state = overlay.state.borrow();
         let pacing = state.session.as_ref().unwrap().pacing.as_ref().unwrap();
@@ -152,9 +159,9 @@ fn the_entrance_counts_its_gaps_and_watches_the_thread_only_meanwhile() {
     assert!(!crate::turn_watch::on());
 }
 
-/// A highlight coming in under a still pointer is the compositor's: one frame puts it on the
-/// highlight layer, then no frame is asked for while it fades and closes in; leaving the
-/// window hands the line back to the marks, and the layer shows nothing.
+/// A highlight coming in under a still pointer is the compositor's: one frame puts the zone
+/// line there, then no frame is asked for while it fades and closes in; leaving the window
+/// fades it out where it is, and then it shows nothing.
 #[test]
 fn a_highlight_coming_in_under_a_still_pointer_asks_for_no_frames() {
     let window = rect(100, 100, 700, 500);
@@ -169,13 +176,13 @@ fn a_highlight_coming_in_under_a_still_pointer_asks_for_no_frames() {
         .show(frozen, vec![info], Mode::Window, true)
         .unwrap();
     overlay.state.borrow_mut().on_move(at(300, 300), false);
-    let shown = |o: &Overlay| o.state.borrow().windows[0].line.shown().map(|(r, _)| r);
+    let shown = |o: &Overlay| o.state.borrow().windows[0].line.shown().map(|v| v.target);
     assert!(run_until(&mut overlay, Duration::from_millis(100), |o| {
         shown(o) == Some(window)
     }));
     assert!(overlay.frame_waits().is_none(), "frames asked for");
     overlay.state.borrow_mut().on_move(at(1000, 600), false);
-    assert!(run_until(&mut overlay, Duration::from_millis(100), |o| {
+    assert!(run_until(&mut overlay, Duration::from_millis(300), |o| {
         shown(o).is_none()
     }));
 }

@@ -27,7 +27,7 @@
 //! ([`WARM_SLOW_DIP_S`], or [`WARM_REST`] with no move), so the next zone lights where the
 //! pointer lands; and a lit zone the pointer leaves on its way is held up to
 //! [`ZONE_HOLD`], so that the zone it lands on is a change from one zone to another: line
-//! and light fly there in one piece (the marks' spring), with no fade between. Over the
+//! and light fly there in one piece (the zone line's spring), with no fade between. Over the
 //! bars, with Ctrl or on bare desktop nothing is held. Cold again [`ZONE_COOL`] after the
 //! last zone went, at a press, on Space and where zones may not show. A zone held is not
 //! under the pointer: a press and the wheel end the hold first

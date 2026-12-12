@@ -275,13 +275,14 @@ pub(super) fn log_highlight(
     }
 }
 
-/// A `diag:` line for a zone outline (Window mode's line, Rectangle mode's zones): `event`
-/// (`show`, `move`, `fade_out`, `hide`, `repaint`, `failed`, `exit`, `lit`, `forget`,
-/// `hidden`; of Rectangle mode's warm snap: `warm`, `cold`, `hold`) for `reason` (of `lit`:
-/// [`super::zones::ZoneHover::why`]), on `layer` (`highlight`: the compositor's layer of the
-/// window over `monitor`; `marks`: the marks layer; `session`: what the frames lit), from
-/// the line `from` to `to`, with what the pointer lights (`hover`) and the line the marks
-/// draw (`marks`). At events only.
+/// A `diag:` line for the zone line (Window mode's line, Rectangle mode's zones): `event`
+/// (`show`, `move`, `fade_in`, `fade_out`, `hide`, `repaint`, `failed`, `exit`, `lit`,
+/// `forget`, `hidden`; of Rectangle mode's warm snap: `warm`, `cold`, `hold`) for `reason`
+/// (of `lit`: [`super::zones::ZoneHover::why`]), on `layer` (`line`: the zone line, its one
+/// drawer, on the window over `monitor`; `marks`: the marks layer's exit; `session`: what the
+/// frames lit), from the window or zone it went to, `from`, to the one it goes to, `to`,
+/// with what the pointer lights (`hover`) and the opacity it goes to (`opacity_to`). At
+/// events only, never for the steps of a flight.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn diag_zone(
     event: &str,
@@ -291,18 +292,18 @@ pub(super) fn diag_zone(
     from: Option<Rect>,
     to: Option<Rect>,
     hover: Option<Rect>,
-    marks: Option<snip_geometry::RectF>,
+    opacity_to: Option<f32>,
 ) {
-    use crate::diag::{R, RF};
+    use crate::diag::R;
     let r = |r: Option<Rect>| r.map_or("none".to_owned(), |r| R(r).to_string());
     info!(
         "diag: zone {event} reason={reason} layer={layer} monitor={} from={} to={} hover={} \
-         marks_line={}",
+         opacity_to={}",
         r(monitor),
         r(from),
         r(to),
         r(hover),
-        marks.map_or("none".to_owned(), |m| RF(m).to_string())
+        opacity_to.map_or("none".to_owned(), |o| format!("{o:.2}"))
     );
 }
 
@@ -316,9 +317,9 @@ impl Window {
         diag_zone(
             event,
             reason,
-            "highlight",
+            "line",
             Some(self.monitor.bounds),
-            self.line.shown().map(|(r, _)| r),
+            self.line.shown().map(|v| v.target),
             None,
             None,
             None,

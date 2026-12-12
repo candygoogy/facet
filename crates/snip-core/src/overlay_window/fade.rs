@@ -399,15 +399,9 @@ impl State {
         let fg = (self.foreground)();
         let fg_index = self.windows.iter().position(|w| w.hwnd.0 as isize == fg);
         let place = self.place;
-        let renderer = &self.renderer;
         let hide_one = |w: &mut super::Window| {
-            // The highlight layer shows nothing and keeps no memory until the next line.
-            let _ = w.put_line(
-                renderer,
-                super::line::LineTo::Hidden,
-                super::line::LineLook::default(),
-                super::line::LineDiag::default(),
-            );
+            // The zone line shows nothing and keeps no memory until the next line.
+            let _ = w.line_hidden();
             let _ = w.stack.show_light_cover(None);
             w.image = None;
             w.backdrop.clear();

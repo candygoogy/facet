@@ -835,7 +835,6 @@ fn the_light_s_cover_composes_into_the_overlay_and_leaves_the_marks_alone() {
     over.on_pointer(Pointer::Move(Point { x: 600, y: 200 }));
     let none = Selection::new(Mode::Window, layout, Vec::new(), 8);
     let mut marks = SelectionAnimations::new(true);
-    marks.set_compositor(true);
     let start = Instant::now();
     marks.update(&over, 100, start);
     let coming = marks.motion(start + Duration::from_millis(40));
@@ -1985,9 +1984,6 @@ fn the_warm_up_and_each_opening_make_the_magnifiers_shadow() {
     assert_eq!(fresh.shadows_made(), made, "after prepare_overlay");
 }
 
-/// An opaque white pixel.
-const WHITE: [u8; 4] = [0xff; 4];
-
 /// One refresh at 240 Hz.
 const REFRESH: std::time::Duration = std::time::Duration::from_nanos(1_000_000_000 / 240);
 
@@ -2082,23 +2078,21 @@ fn magnet_pictures() {
             )
         };
         let glide: Vec<Bitmap> = [0, 2, 6, 12, 24, 48].map(frame).into();
-        // In the frame of the change the light and the line are still on the light window;
-        // seated, both are on the dark one, as when nothing moves.
+        // In the frame of the change the light is still on the light window; seated, on the
+        // dark one, as when nothing moves. The line is the compositor's zone line, which no
+        // layer painted here draws.
         assert_ne!(glide[0].pixel(600, 250), original.pixel(600, 250));
         assert_eq!(glide[0].pixel(100, 300), original.pixel(100, 300));
-        assert_eq!(glide[0].pixel(60, 450), Some(WHITE));
         assert_eq!(glide[5].pixel(600, 250), original.pixel(600, 250));
-        assert_ne!(glide[5].pixel(60, 450), Some(WHITE));
-        assert_eq!(glide[5].pixel(360, 300), Some(WHITE));
         let still = snip_render::SelectionMotion::SETTLED;
         let settled = magnet_frame(
             &r, &image, &selection, &bar, &monitor, &backdrop, dark, still, None,
         );
         assert_eq!(glide[5], settled);
-        // Mid-flight the compositor's bands hold the line's rectangle, on whole pixels, and
-        // the layers compose to the whole picture.
+        // Mid-flight the compositor's bands hold the zone line's rectangle, on whole pixels,
+        // and the layers compose to the whole picture.
         let m = marks.motion(crossed + REFRESH * 6);
-        let line = m.line.expect("in flight");
+        let line = snip_geometry::RectF::from(m.zone.expect("in flight").rect);
         let bands = dim_bands(&selection, &m, monitor.bounds).expect("bands");
         let hole = snip_geometry::RectF {
             left: bands[2].right as f32,
