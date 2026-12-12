@@ -6884,6 +6884,10 @@ impl App {
         {
             editor.say_pinned();
         }
+        if crate::editor_window::uses_original_pixels(&src.drawing) {
+            self.encode_pin_png(id, src.picture);
+            return;
+        }
         // The PNG's pixels come back from the graphics card on a later turn, never waited
         // for here ([`App::poll_pin_flattens`]).
         match snip_render::start_flatten_image(
