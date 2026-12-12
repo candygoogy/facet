@@ -89,22 +89,25 @@ const SPAN_MIN: Duration = Duration::from_millis(1);
 const KEEP: usize = 128;
 
 /// When a [`Pace`] reads settled: once the pointer's path speed over [`SLOW_SPAN`] has
-/// stayed under `slow_dip_s` for `dwell`, or once it has rested for `rest`.
+/// stayed under `slow_dip_s` for `dwell`, or once it has rested for `rest`; and when it
+/// stops: net speed over `fast_dip_s` ([`ESCAPE_DIP`] away).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct PaceTune {
     /// DIPs a second.
     pub(super) slow_dip_s: f32,
     pub(super) dwell: Duration,
     pub(super) rest: Duration,
+    /// DIPs a second.
+    pub(super) fast_dip_s: f32,
 }
 
 impl PaceTune {
-    /// The lens's measure, and a zone's first light: [`SLOW_DIP_S`], [`DWELL`],
-    /// [`REST_DWELL`].
+    /// The lens's measure: [`SLOW_DIP_S`], [`DWELL`], [`REST_DWELL`], [`FAST_DIP_S`].
     pub(super) const SETTLE: PaceTune = PaceTune {
         slow_dip_s: SLOW_DIP_S,
         dwell: DWELL,
         rest: REST_DWELL,
+        fast_dip_s: FAST_DIP_S,
     };
 }
 
@@ -129,7 +132,7 @@ struct Sample {
 /// no move comes while the mouse rests); hidden again once it has left [`ESCAPE_DIP`] from
 /// where it settled at a net speed over [`FAST_DIP_S`] across [`FAST_SPAN`]. Between the
 /// two speeds it stays as it is. A pure function of the samples and the times it is given.
-/// Those three values are its [`PaceTune`], the lens's unless set ([`Pace::set_tune`]).
+/// Those four values are its [`PaceTune`], the lens's unless set ([`Pace::set_tune`]).
 #[derive(Debug, Default)]
 pub(super) struct Pace {
     /// The latest positions, oldest first, keeping one anchor at or before `now - FAST_SPAN`.
@@ -190,7 +193,7 @@ impl Pace {
         if self.shown {
             let anchor = *self.settled_at.get_or_insert(at);
             let escaped = dist_dip(anchor, at, scale_percent) >= ESCAPE_DIP;
-            if escaped && fast.is_some_and(|v| v > FAST_DIP_S) {
+            if escaped && fast.is_some_and(|v| v > self.tune.fast_dip_s) {
                 self.shown = false;
                 self.slow_since = None;
                 self.settled_at = None;

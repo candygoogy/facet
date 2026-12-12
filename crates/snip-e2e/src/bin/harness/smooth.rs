@@ -82,10 +82,10 @@
 //! settle` scenarios keep the default, at an office mouse's 125 moves a second: `fast`
 //! travels at 1500 px/s and stops on one of the pattern's windows, `slow` travels there at
 //! 1500 px/s and then creeps on at 125 px/s. Nothing may light while the pointer travels
-//! fast; the first changed frame after it settles is the light, due the lens's rest dwell
-//! (130 ms) after the last move, or its slow dwell (110 ms) after the pointer first reads
-//! slow by the lens's measure (path over the last 32 ms under 250 DIP/s,
-//! [`slowed_at`]). The delay passes from the dwell to two refreshes plus [`SETTLE_TOL_MS`]
+//! fast; the first changed frame after it settles is the light, due the first light's rest
+//! dwell (70 ms) after the last move, or its slow dwell (60 ms) after the pointer first
+//! reads slow by its measure (path over the last 32 ms under 400 DIP/s, [`slowed_at`];
+//! snip-core's `zones::FIRST_TUNE`). The delay passes from the dwell to two refreshes plus [`SETTLE_TOL_MS`]
 //! after it ([`settle_window`]): the dwell's timer fires at its deadline, and the display
 //! path (present, composition, scan-out, up to a refresh's wait) follows; the report gives
 //! the excess over the dwell. The light's own frames are judged as any burst's.
@@ -130,20 +130,22 @@ const OFFICE_RATE: f64 = 125.0;
 const SETUP_SPEED: f64 = 8000.0;
 /// How long the overlay stays still after opening before the `after still` drags press.
 const STILL_BEFORE_MS: u64 = 6000;
-/// The `zones settle` scenarios' travel: well over the 1200 px/s below which a zone could
-/// light (snip-core's `loupe::FAST_DIP_S`, 800 DIP/s, at 150 %).
+/// The `zones settle` scenarios' travel: well over the 600 px/s below which the first zone
+/// could light (snip-core's `zones::FIRST_TUNE`, 400 DIP/s, at 150 %).
 const SETTLE_FAST: f64 = 1500.0;
-/// The `zones settle slow` creep, 1 px per move at 125 moves a second: under the 375 px/s
-/// that read slow at 150 % (snip-core's `loupe::SLOW_DIP_S`, 250 DIP/s).
+/// The `zones settle slow` creep, 1 px per move at 125 moves a second: under the 600 px/s
+/// that read slow at 150 % (snip-core's `zones::FIRST_TUNE`, 400 DIP/s).
 const SETTLE_SLOW: f64 = 125.0;
 /// How far the creep goes, in ms: past the lens's slow span and its dwell.
 const SETTLE_CREEP_MS: f64 = 400.0;
-/// snip-core's `loupe` constants the light's delay is judged by: the slow speed (DIP/s),
-/// the span it is measured over, the dwell under it and the dwell at rest (ms).
-const ZONES_SLOW_DIP_S: f64 = 250.0;
+/// snip-core's first light (`zones::FIRST_TUNE`, the `loupe` pace's span) the light's
+/// delay is judged by: the slow speed (DIP/s), the span it is measured over, the dwell
+/// under it and the dwell at rest (ms). With `SNIP_ZONE_FOLLOW=0` they are the lens's 250,
+/// 110 and 130.
+const ZONES_SLOW_DIP_S: f64 = 400.0;
 const ZONES_SLOW_SPAN_MS: f64 = 32.0;
-const ZONES_DWELL_MS: f64 = 110.0;
-const ZONES_REST_MS: f64 = 130.0;
+const ZONES_DWELL_MS: f64 = 60.0;
+const ZONES_REST_MS: f64 = 70.0;
 /// What the light's delay may exceed the dwell by beyond two refreshes (ms).
 const SETTLE_TOL_MS: f64 = 3.0;
 /// The line snip logs once the Text extractor's scan is in, `words=false` when it found none.
@@ -2557,7 +2559,7 @@ fn slowed_at(moves: &[(f64, i32, i32)], span: f64, limit: f64) -> Option<f64> {
 /// When the zone's light may show, ms after the pointer settled, for a lens `dwell` (ms)
 /// at `refresh` (ms): from the dwell to two refreshes plus [`SETTLE_TOL_MS`] after it. The
 /// timer fires at the deadline; the frame it paints then waits for a refresh, the
-/// compositor and scan-out (at 240 Hz: 130 to 141.3 ms at rest, 110 to 121.3 ms slow).
+/// compositor and scan-out (at 240 Hz: 70 to 81.3 ms at rest, 60 to 71.3 ms slow).
 fn settle_window(dwell: f64, refresh: f64) -> (f64, f64) {
     (dwell, dwell + 2.0 * refresh + SETTLE_TOL_MS)
 }
@@ -3495,17 +3497,17 @@ mod tests {
             settle(&times, &early, (0.0, fast_end)),
             (1, Some(times[10]))
         );
-        // The light's window at 240 Hz: the screen's 139.5 and 118.6 ms pass; before the
+        // The light's window at 240 Hz: 9.5 and 8.6 ms past the dwells pass; before the
         // dwell, or past two refreshes and 3 ms after it, fails.
         let r = 1000.0 / 240.0;
         let ok = |delay: f64, dwell: f64| {
             let (lo, hi) = settle_window(dwell, r);
             (lo..=hi).contains(&delay)
         };
-        assert!(ok(139.5, ZONES_REST_MS) && ok(118.6, ZONES_DWELL_MS));
-        assert!(ok(130.0, ZONES_REST_MS) && ok(141.3, ZONES_REST_MS));
-        assert!(!ok(129.0, ZONES_REST_MS) && !ok(141.5, ZONES_REST_MS));
-        assert!(!ok(108.0, ZONES_DWELL_MS) && !ok(121.5, ZONES_DWELL_MS));
+        assert!(ok(79.5, ZONES_REST_MS) && ok(68.6, ZONES_DWELL_MS));
+        assert!(ok(70.0, ZONES_REST_MS) && ok(81.3, ZONES_REST_MS));
+        assert!(!ok(69.0, ZONES_REST_MS) && !ok(81.5, ZONES_REST_MS));
+        assert!(!ok(58.0, ZONES_DWELL_MS) && !ok(71.5, ZONES_DWELL_MS));
     }
 
     #[test]
