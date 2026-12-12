@@ -889,6 +889,49 @@ fn shown_over_captures_previous_foreground_before_taking_focus_and_restores_on_h
     settle_frames(&mut overlay);
 }
 
+/// A confirmed pin changes no style until Core has shown the pin: click-through, the
+/// overlay's windows would hand the pointer to the program under them while the pin's
+/// windows show, and a pointer changing its shape holds those up. The hand-back, which
+/// follows the pin at once, lets clicks through and goes non-activating in one step. A copy
+/// lets clicks through at the confirm, as before
+/// ([`screenshot_confirm_hands_the_foreground_back_while_fading`]).
+#[test]
+fn a_confirmed_pin_lets_clicks_through_only_once_the_pin_is_shown() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    };
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
+    overlay.set_unified_overlay(true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    let hwnd = overlay.state.borrow().windows[0].hwnd;
+    // SAFETY: a live overlay window owned by this test.
+    let style_of = || unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let both = (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) as isize;
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(600, 400), true);
+    overlay.state.borrow_mut().on_up(at(600, 400));
+    settle_frames(&mut overlay);
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'T'), CTRL));
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Pin(..), _))
+    ));
+    assert!(overlay.state.borrow().exit.is_some(), "fading");
+    assert_eq!(
+        style_of() & both,
+        0,
+        "the pointer's window while the pin is made"
+    );
+    overlay.hand_back_now();
+    assert_eq!(style_of() & both, both, "click-through from the hand-back");
+    overlay.end_exit();
+    assert_eq!(style_of() & both, 0, "cleared with the hide");
+}
+
 /// A confirmed screenshot changes nothing but click-through until Core has put it on the
 /// clipboard; then ([`Overlay::hand_back_now`]) it goes non-activating and gives the
 /// foreground back to the program it opened over from the helper thread ([`hand_back`])

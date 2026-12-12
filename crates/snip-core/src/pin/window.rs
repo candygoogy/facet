@@ -954,6 +954,55 @@ pub(super) fn show_chrome_over(chrome: HWND, pin: HWND, rect: Rect, margin: i32,
     };
 }
 
+/// Shows a new pin's window at `rect` on the virtual desktop and its chrome window round it,
+/// `margin` larger each side, in one call to Windows, without taking the focus: the pin on
+/// top of every topmost window, or directly under `below` (our own window), its chrome
+/// directly above it, as [`PinWindow::show_at`] then [`show_chrome_over`] leave them. With
+/// `keep_chrome_z` the chrome stays where it is in the Z order, as [`show_chrome_at`]
+/// leaves it. One call takes Windows' window lock once, not twice, and both windows show in
+/// the same frame. False when Windows refuses the batch: nothing was shown, and the caller
+/// shows each window by itself.
+pub(super) fn show_with_chrome(
+    pin: HWND,
+    chrome: HWND,
+    rect: Rect,
+    margin: i32,
+    below: Option<HWND>,
+    keep_chrome_z: bool,
+    show: bool,
+) -> bool {
+    let visibility = if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+    let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | visibility;
+    let top = below.unwrap_or(HWND_TOPMOST);
+    // The chrome first, where the pin would go; then the pin directly under it.
+    let (chrome_after, chrome_flags, pin_after) = if keep_chrome_z {
+        (None, flags | SWP_NOZORDER, top)
+    } else {
+        (Some(top), flags, chrome)
+    };
+    let (w, h) = (rect.width() as i32, rect.height() as i32);
+    // SAFETY: our windows, on this thread; plain values. A failed batch is let go of by
+    // Windows.
+    unsafe {
+        BeginDeferWindowPos(2)
+            .and_then(|d| {
+                DeferWindowPos(
+                    d,
+                    chrome,
+                    chrome_after,
+                    rect.left - margin,
+                    rect.top - margin,
+                    w + 2 * margin,
+                    h + 2 * margin,
+                    chrome_flags,
+                )
+            })
+            .and_then(|d| DeferWindowPos(d, pin, Some(pin_after), rect.left, rect.top, w, h, flags))
+            .and_then(|d| EndDeferWindowPos(d))
+    }
+    .is_ok()
+}
+
 /// Zooms the pin `notches` steps around `anchor` (on the virtual desktop): the zoom keys.
 pub(super) fn zoom_by(hwnd: HWND, s: &PinState, notches: i32, anchor: Point) {
     let zoom = pin_zoom_step(s.zoom.get(), notches, min_zoom(hwnd, s));
