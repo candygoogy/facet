@@ -1,4 +1,4 @@
-//! Straight panel boundaries in a window with no useful native parts.
+//! Panel boundaries in the frozen picture of a window with little native detail.
 
 use crate::LumaGrid;
 use snip_geometry::{Rect, Zone, ZoneKind};
@@ -7,16 +7,29 @@ use snip_geometry::{Rect, Zone, ZoneKind};
 const SAMPLES: usize = 32;
 const SUPPORT: usize = 23;
 const MAX_DEPTH: u16 = 5;
+const MAX_CARDS: usize = 16;
+const MAX_SIDES: usize = 128;
 
 struct Picture<'a> {
     pixels: &'a [u8],
     bounds: Rect,
     above: &'a [Rect],
     scale: u32,
+    cards: Vec<Rect>,
 }
 
-/// Look for full-length dividers, then look again inside each side. This finds
-/// a split editor below a title bar even if its own divider stops at the bar.
+/// A vertical edge at x, covering [top, bottom), relative to the client.
+#[derive(Clone, Copy)]
+struct Side {
+    x: usize,
+    top: usize,
+    bottom: usize,
+    outside: u8,
+    inside: u8,
+}
+
+/// Find inset rectangles first so their borders cannot split the entire
+/// window. Then look for dividers inside the client and each card.
 pub(super) fn panels(
     grid: &LumaGrid,
     bounds: Rect,
@@ -29,20 +42,160 @@ pub(super) fn panels(
         && grid.size == bounds.size()
         && u64::from(grid.size.w) * u64::from(grid.size.h) == grid.luma.len() as u64
     {
-        let picture = Picture {
+        let mut picture = Picture {
             pixels: &grid.luma,
             bounds,
             above,
             scale: scale.clamp(100, 500),
+            cards: Vec::new(),
         };
+        picture.find_cards(region);
+        for &rect in &picture.cards {
+            out.push(Zone {
+                rect,
+                kind: ZoneKind::Part,
+                depth: 1,
+                control: 50_033,
+            });
+        }
         picture.split(region, 1, &mut out);
+        for &rect in &picture.cards {
+            picture.split(rect, 2, &mut out);
+        }
     }
     out
 }
 
 impl Picture<'_> {
+    fn origin(&self, r: Rect) -> usize {
+        r.top.abs_diff(self.bounds.top) as usize * self.bounds.width() as usize
+            + r.left.abs_diff(self.bounds.left) as usize
+    }
+
+    /// Sample every 16 DIP down the picture but visit every column on those
+    /// rows. A stable step on three rows is worth following to its exact ends.
+    /// A one-pixel border gives two such edges, the outer one first.
+    fn sides(&self, r: Rect) -> Vec<Side> {
+        let stride = self.bounds.width() as usize;
+        let pixels = &self.pixels[self.origin(r)..];
+        let (w, h) = (r.width() as usize, r.height() as usize);
+        let gap = 16 * self.scale as usize / 100;
+        let mut sides = Vec::new();
+        let mut until = vec![0; w];
+        for y in (gap..h.saturating_sub(gap)).step_by(gap) {
+            let row = &pixels[y * stride..y * stride + w];
+            for x in 1..w {
+                let (a, b) = (row[x - 1], row[x]);
+                if a.abs_diff(b) < 2 || y < until[x] {
+                    continue;
+                }
+                let same = |line: usize| {
+                    let at = line * stride + x;
+                    pixels[at - 1] == a && pixels[at] == b
+                };
+                if !same(y - gap) || !same(y + gap) {
+                    continue;
+                }
+                let (mut top, mut bottom) = (y, y + 1);
+                while top > 0 && same(top - 1) {
+                    top -= 1;
+                }
+                while bottom < h && same(bottom) {
+                    bottom += 1;
+                }
+                until[x] = bottom;
+                if top == 0 || bottom == h || bottom - top < gap * 2 {
+                    continue;
+                }
+                if sides.len() == MAX_SIDES {
+                    // Repeated patterns are a poor source of individual cards.
+                    return Vec::new();
+                }
+                sides.push(Side {
+                    x,
+                    top,
+                    bottom,
+                    outside: a,
+                    inside: b,
+                });
+            }
+        }
+        sides.sort_unstable_by_key(|s| s.x);
+        sides
+    }
+
+    fn find_cards(&mut self, r: Rect) {
+        let dip = |n: usize| n * self.scale as usize / 100;
+        if r.width() as usize <= dip(80) || r.height() as usize <= dip(48) {
+            return;
+        }
+        let sides = self.sides(r);
+        for (i, &left) in sides.iter().enumerate() {
+            for &right in &sides[i + 1..] {
+                if right.x - left.x < dip(80) {
+                    continue;
+                }
+                if left.outside != right.inside
+                    || left.inside != right.outside
+                    || left.top.abs_diff(right.top) > dip(8)
+                    || left.bottom.abs_diff(right.bottom) > dip(8)
+                {
+                    continue;
+                }
+                let Some(card) = self.closed_card(r, left, right) else {
+                    continue;
+                };
+                if card.height() as usize >= dip(48)
+                    && !self.above.iter().any(|o| o.intersect(&card).is_some())
+                    && !self.cards.iter().any(|c| {
+                        c.intersect(&card).is_some_and(|overlap| {
+                            overlap != card || c.left.abs_diff(card.left) <= 3
+                        })
+                    })
+                {
+                    self.cards.push(card);
+                    if self.cards.len() == MAX_CARDS {
+                        return;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    /// Follow rounded corners outward. Both horizontal edges must repeat
+    /// the side's colour transition across the middle of the card.
+    fn closed_card(&self, r: Rect, left: Side, right: Side) -> Option<Rect> {
+        let stride = self.bounds.width() as usize;
+        let pixels = &self.pixels[self.origin(r)..];
+        let radius = 24 * self.scale as usize / 100;
+        let edge = |y: usize, a: u8, b: u8| {
+            let mut votes = 0;
+            for i in 2..14 {
+                let at = y * stride + left.x + (right.x - left.x) * i / 16;
+                if pixels[at - stride] == a && pixels[at] == b {
+                    votes += 1;
+                }
+            }
+            votes >= 9
+        };
+        let top = left.top.min(right.top);
+        let bottom = left.bottom.max(right.bottom);
+        let y0 = (top.saturating_sub(radius).max(1)..=top)
+            .rev()
+            .find(|&y| edge(y, left.outside, left.inside))?;
+        let y1 = (bottom..=(bottom + radius).min(r.height() as usize - 1))
+            .find(|&y| edge(y, left.inside, left.outside))?;
+        Some(Rect {
+            left: r.left.saturating_add_unsigned(left.x as u32),
+            right: r.left.saturating_add_unsigned(right.x as u32),
+            top: r.top.saturating_add_unsigned(y0 as u32),
+            bottom: r.top.saturating_add_unsigned(y1 as u32),
+        })
+    }
+
     fn split(&self, r: Rect, depth: u16, out: &mut Vec<Zone>) {
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH || out.len() >= 96 {
             return;
         }
         let (horizontal, y) = self.best_cut(r, false);
@@ -78,8 +231,7 @@ impl Picture<'_> {
         if length < 2 * margin || span < 80 * self.scale / 100 {
             return (0, 0);
         }
-        let origin = r.top.abs_diff(self.bounds.top) as usize * stride
-            + r.left.abs_diff(self.bounds.left) as usize;
+        let origin = self.origin(r);
         let offsets: [usize; SAMPLES] =
             std::array::from_fn(|i| ((2 * i + 1) * span as usize / (2 * SAMPLES)) * along);
         // Keep only the strongest edge of each narrow divider.
@@ -87,8 +239,15 @@ impl Picture<'_> {
         let mut last = 0;
         for d in margin..=length - margin {
             let base = origin + d as usize * step;
-            let mut up = 0;
-            let mut down = 0;
+            // Tabs interrupt the bottom edge of their strip. Allow more
+            // gaps here than in the body, where text often lines up.
+            let support = if !vertical && d <= 56 * self.scale / 100 {
+                19
+            } else {
+                SUPPORT
+            };
+            let mut up = 0u32;
+            let mut down = 0u32;
             for (i, offset) in offsets.iter().enumerate() {
                 let at = base + offset;
                 let a = self.pixels[at - step];
@@ -97,17 +256,16 @@ impl Picture<'_> {
                     && (self.pixels[at - 2 * step] == a || self.pixels[at + step] == b)
                 {
                     if a < b {
-                        up += 1;
+                        up |= 1 << i;
                     } else {
-                        down += 1;
+                        down |= 1 << i;
                     }
                 }
-                if up.max(down) + SAMPLES - i - 1 < SUPPORT {
+                if up.count_ones().max(down.count_ones()) as usize + SAMPLES - i - 1 < support {
                     break;
                 }
             }
-            let score = up.max(down);
-            if score < SUPPORT {
+            if (up.count_ones().max(down.count_ones()) as usize) < support {
                 continue;
             }
             let at = start.saturating_add_unsigned(d);
@@ -125,7 +283,32 @@ impl Picture<'_> {
                     ..r
                 }
             };
-            if self.above.iter().any(|o| line.intersect(o).is_some()) {
+            if self
+                .cards
+                .iter()
+                .any(|c| *c != r && c.intersect(&r) == Some(*c) && line.intersect(c).is_some())
+            {
+                continue;
+            }
+            // A covered sample cannot vote for a divider, but a small
+            // floating window need not erase the entire remaining line.
+            for part in self.above.iter().filter_map(|o| line.intersect(o)) {
+                let covered = if vertical {
+                    part.top..part.bottom
+                } else {
+                    part.left..part.right
+                };
+                let start = if vertical { r.top } else { r.left };
+                for (i, offset) in offsets.iter().enumerate() {
+                    if covered.contains(&start.saturating_add_unsigned((offset / along) as u32)) {
+                        up &= !(1 << i);
+                        down &= !(1 << i);
+                    }
+                }
+            }
+            let (up, down) = (up.count_ones(), down.count_ones());
+            let score = up.max(down) as usize;
+            if score < support {
                 continue;
             }
             if d - last <= 3
@@ -144,10 +327,21 @@ impl Picture<'_> {
         }
         let mut best = (0, 0);
         for &(d, score, rising) in &cuts {
-            // Opposite edges a text line apart usually mark the current row.
+            // A highlighted row returns to the same background on both
+            // sides. A tab strip can instead separate two different tones.
             if !vertical
                 && cuts.iter().any(|&(other, _, direction)| {
-                    direction != rising && (4..=32 * self.scale / 100).contains(&d.abs_diff(other))
+                    direction != rising
+                        && (4..=32 * self.scale / 100).contains(&d.abs_diff(other))
+                        && offsets
+                            .iter()
+                            .filter(|&&offset| {
+                                let before = origin + (d.min(other) as usize - 1) * step + offset;
+                                let after = origin + d.max(other) as usize * step + offset;
+                                self.pixels[before].abs_diff(self.pixels[after]) <= 1
+                            })
+                            .count()
+                            >= SAMPLES / 2
                 })
             {
                 continue;
@@ -212,6 +406,116 @@ mod tests {
         assert_eq!(at(-600, 600), rect(-800, 530, -40, 710));
         assert_eq!(at(-600, 40), rect(-1000, 10, -40, 58));
         assert_eq!(tree.chain(Point { x: -600, y: 300 }).len(), 4);
+    }
+
+    #[test]
+    fn rounded_tonal_panel_and_nested_one_pixel_border_keep_their_visual_bounds() {
+        let screen = rect(-800, -100, 400, 700);
+        let outer = rect(-740, -40, 320, 640);
+        let inner = rect(-620, 120, -180, 470);
+        let grid = image(screen, |x, y| {
+            let p = Point { x, y };
+            let dx = x - x.clamp(outer.left + 14, outer.right - 15);
+            let dy = y - y.clamp(outer.top + 14, outer.bottom - 15);
+            if dx * dx + dy * dy > 14 * 14 {
+                30
+            } else if inner.contains(p)
+                && (x == inner.left
+                    || x == inner.right - 1
+                    || y == inner.top
+                    || y == inner.bottom - 1)
+            {
+                80
+            } else if inner.contains(p) && y % 21 < 9 && x % 11 == -1 && x > inner.left + 10 {
+                190
+            } else {
+                32
+            }
+        });
+        let tree = ZoneTree::new(screen, panels(&grid, screen, screen, 100, &[]));
+        let chain = tree.chain(Point { x: -400, y: 260 });
+        assert_eq!(
+            chain.iter().map(|z| z.rect).collect::<Vec<_>>(),
+            [screen, outer, inner]
+        );
+        assert_eq!(
+            tree.chain(Point { x: -760, y: 260 }).len(),
+            1,
+            "no invented margin pane"
+        );
+    }
+
+    #[test]
+    fn separate_cards_do_not_split_the_gutter_or_turn_decorations_into_panes() {
+        let screen = rect(0, 0, 1000, 700);
+        let first = rect(50, 150, 430, 480);
+        let second = rect(530, 150, 910, 480);
+        let badge = rect(70, 170, 120, 195);
+        let grid = image(screen, |x, y| {
+            let p = Point { x, y };
+            if badge.contains(p) {
+                180
+            } else if first.contains(p) || second.contains(p) {
+                45
+            } else {
+                30
+            }
+        });
+        let tree = ZoneTree::new(screen, panels(&grid, screen, screen, 100, &[]));
+        assert_eq!(tree.len(), 3);
+        assert_eq!(tree.chain(Point { x: 80, y: 180 })[1].rect, first);
+        assert_eq!(tree.chain(Point { x: 600, y: 340 })[1].rect, second);
+        let masked = panels(&grid, screen, screen, 100, &[first]);
+        assert_eq!(masked.iter().map(|z| z.rect).collect::<Vec<_>>(), [second]);
+    }
+
+    #[test]
+    fn title_and_tab_strips_survive_opposite_contrast_and_a_broken_edge() {
+        let screen = rect(0, 0, 1000, 700);
+        let grid = image(screen, |x, y| {
+            if y < 48 {
+                38
+            } else if y < 93 || (y < 96 && x < 340) {
+                30
+            } else {
+                44
+            }
+        });
+        let tree = ZoneTree::new(screen, panels(&grid, screen, screen, 150, &[]));
+        let at = |y| tree.chain(Point { x: 800, y }).last().unwrap().rect;
+        assert_eq!(at(10), rect(0, 0, 1000, 48));
+        assert_eq!(at(60), rect(0, 48, 1000, 93));
+        assert_eq!(at(500), rect(0, 93, 1000, 700));
+    }
+
+    #[test]
+    fn a_small_cover_does_not_erase_a_long_divider() {
+        let screen = rect(0, 0, 1000, 700);
+        let cover = rect(200, 20, 400, 130);
+        let grid = image(screen, |x, y| {
+            if cover.contains(Point { x, y }) {
+                128
+            } else if x < 300 {
+                30
+            } else {
+                40
+            }
+        });
+        assert_eq!(panels(&grid, screen, screen, 100, &[cover, cover]).len(), 2);
+    }
+
+    #[test]
+    fn a_cover_cannot_supply_the_missing_votes_for_a_divider() {
+        let screen = rect(0, 0, 1000, 700);
+        let cover = rect(300, 385, 400, 560);
+        let grid = image(screen, |x, y| {
+            if cover.contains(Point { x, y }) || (x >= 300 && y < 385) {
+                40
+            } else {
+                30
+            }
+        });
+        assert!(panels(&grid, screen, screen, 100, &[cover]).is_empty());
     }
 
     #[test]
