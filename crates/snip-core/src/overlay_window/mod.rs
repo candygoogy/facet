@@ -577,12 +577,83 @@ const WM_OVERLAY_PREPARE_BARS: u32 = WM_APP + 0x46;
 /// Posted to the focus window by the foreground helper thread
 /// ([`State::foreground_on_helper`]): the switch is done ([`State::on_foreground_done`]).
 const WM_OVERLAY_FOREGROUND: u32 = WM_APP + 0x48;
+/// Posted to the first window by the hidden-window scan worker: the banner-click hook for
+/// another program's notification banner is in ([`State::take_banner`]).
+const WM_OVERLAY_BANNER: u32 = WM_APP + 0x4A;
+/// Posted by the banner-click hook ([`snip_win::BannerClick`]): a main-button press on the
+/// notification banner, which the banner never got; its point in `lParam`.
+const WM_OVERLAY_FED_DOWN: u32 = WM_APP + 0x4B;
+/// Its release, wherever it landed; its point in `lParam`.
+const WM_OVERLAY_FED_UP: u32 = WM_APP + 0x4C;
+/// The pointer moved over the banner during that press ([`snip_win::BannerClick::take_move`]).
+const WM_OVERLAY_FED_MOVE: u32 = WM_APP + 0x4D;
+/// What the banner-click hook posts.
+const BANNER_FEED: snip_win::FeedMessages = snip_win::FeedMessages {
+    down: WM_OVERLAY_FED_DOWN,
+    up: WM_OVERLAY_FED_UP,
+    moved: WM_OVERLAY_FED_MOVE,
+};
+
+/// Whether presses on another program's notification banner go to the overlay
+/// ([`snip_win::BannerClick`]); `SNIP_BANNER_CLICK=0` turns it off (trial).
+fn banner_click_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SNIP_BANNER_CLICK").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Looks for another program's notification banner and, when one shows, starts the
+/// banner-click hook for the overlay's window `hwnd`, which goes to the overlay through `tx`
+/// and [`WM_OVERLAY_BANNER`]. A closed overlay dropped the receiver: the hook goes at once.
+fn arm_banner_click(hwnd: isize, tx: &mpsc::Sender<snip_win::BannerClick>) {
+    let started = Instant::now();
+    let found = snip_win::find_banner();
+    let find_us = started.elapsed().as_secs_f64() * 1e6;
+    let Some(banner) = found else {
+        info!(
+            find_us = format!("{find_us:.1}"),
+            "overlay: no notification banner on screen"
+        );
+        return;
+    };
+    info!(
+        class = banner.class,
+        exe = banner.exe.as_str(),
+        pid = banner.pid,
+        left = banner.rect.left,
+        top = banner.rect.top,
+        width = banner.rect.width(),
+        height = banner.rect.height(),
+        find_us = format!("{find_us:.1}"),
+        "overlay: a notification banner is on screen"
+    );
+    match snip_win::BannerClick::install(&banner, hwnd, BANNER_FEED) {
+        Ok(click) => {
+            if tx.send(click).is_ok() {
+                // SAFETY: posting to a window of this process is allowed from any thread; to
+                // a window destroyed since, the call fails harmlessly.
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(HWND(hwnd as *mut core::ffi::c_void)),
+                        WM_OVERLAY_BANNER,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                };
+            }
+        }
+        Err(e) => warn!("overlay: the notification banner keeps its clicks: {e}"),
+    }
+}
 
 /// Job sent to the persistent background hidden-window scanner thread.
 struct HiddenScanJob {
     monitors: Vec<Rect>,
     hwnd: isize,
-    tx: mpsc::Sender<Option<snip_win::HiddenWindow>>,
+    /// Where the scan's result goes; `None`: no scan (the Text extractor).
+    tx: Option<mpsc::Sender<Option<snip_win::HiddenWindow>>>,
+    /// Where the banner-click hook goes, if one is wanted ([`arm_banner_click`]); looked
+    /// for first, as it takes well under a millisecond.
+    banner: Option<mpsc::Sender<snip_win::BannerClick>>,
 }
 
 /// Returns a persistent lazy worker thread for `scan_hidden`, avoiding a per-open OS thread
@@ -596,6 +667,10 @@ fn hidden_scan_worker() -> Option<&'static mpsc::Sender<HiddenScanJob>> {
                 .name("hidden-window scan".into())
                 .spawn(move || {
                     while let Ok(job) = rx.recv() {
+                        if let Some(banner) = &job.banner {
+                            arm_banner_click(job.hwnd, banner);
+                        }
+                        let Some(tx) = job.tx else { continue };
                         let started = Instant::now();
                         let found = snip_win::hidden_window_over_any(&job.monitors);
                         info!(
@@ -604,7 +679,7 @@ fn hidden_scan_worker() -> Option<&'static mpsc::Sender<HiddenScanJob>> {
                             "overlay: scanned for windows that hide themselves"
                         );
                         // A closed overlay dropped the receiver: nothing to tell.
-                        if job.tx.send(found).is_ok() {
+                        if tx.send(found).is_ok() {
                             // SAFETY: posting to a window of this process is allowed from any
                             // thread; to a window destroyed since, the call fails harmlessly.
                             let _ = unsafe {
@@ -638,7 +713,14 @@ fn hidden_scan_worker() -> Option<&'static mpsc::Sender<HiddenScanJob>> {
 fn uia_may_change(msg: u32) -> bool {
     !matches!(
         msg,
-        WM_GETOBJECT | WM_INPUT | WM_SETCURSOR | WM_MOUSEMOVE | WM_TIMER | WM_PAINT | WM_NCHITTEST
+        WM_GETOBJECT
+            | WM_INPUT
+            | WM_SETCURSOR
+            | WM_MOUSEMOVE
+            | WM_OVERLAY_FED_MOVE
+            | WM_TIMER
+            | WM_PAINT
+            | WM_NCHITTEST
     )
 }
 
@@ -1491,6 +1573,15 @@ struct Session {
     /// True once `scan_hidden` finished across all monitors and found no display-affinity
     /// window, so `App::on_read` can skip its redundant UI-thread confirm scan.
     hidden_scan_clear: bool,
+    /// The banner-click hook, until it comes in ([`WM_OVERLAY_BANNER`]).
+    banner_rx: Option<mpsc::Receiver<snip_win::BannerClick>>,
+    /// The banner-click hook, while a notification banner showed at the open; dropped with
+    /// the session, which removes it.
+    banner_click: Option<snip_win::BannerClick>,
+    /// The press under way was taken from the notification banner: Windows does not know
+    /// the button is down, so the overlay's own move messages say it is up
+    /// ([`State::fed_pressing`]).
+    fed_press: bool,
     /// A menu or a flyout was open at the last frame ([`State::messages_give_way`]).
     popup_open: bool,
     /// Windows' hover time when the overlay opened: tooltips show after it.
@@ -4062,6 +4153,9 @@ impl State {
             hidden: None,
             hidden_scan: None,
             hidden_scan_clear: false,
+            banner_rx: None,
+            banner_click: None,
+            fed_press: false,
             popup_open: false,
             hover_time: look.hover_time,
             focus: None,
@@ -4494,13 +4588,17 @@ impl State {
     /// a monitor hides itself from screenshots, so the frozen picture shows what is behind
     /// it (or black) there ([`snip_win::hidden_window_over_any`], a few ms). The result
     /// comes back to the first window ([`WM_OVERLAY_HIDDEN`], [`State::take_hidden`]). Not
-    /// for the Text extractor, nor in tests. Uses one lazy persistent worker thread.
+    /// for the Text extractor, nor in tests. Uses one lazy persistent worker thread, which
+    /// first looks for another program's notification banner ([`arm_banner_click`]; for the
+    /// Text extractor too).
     fn scan_hidden(&mut self) {
         let Some(first) = self.windows.first() else {
             return;
         };
         let Some(s) = &mut self.session else { return };
-        if self.test_mode || s.is_extractor() {
+        let hidden = !s.is_extractor();
+        let banner = banner_click_on();
+        if self.test_mode || !(hidden || banner) {
             return;
         }
         let Some(worker) = hidden_scan_worker() else {
@@ -4509,11 +4607,26 @@ impl State {
         };
         let monitors: Vec<Rect> = self.layout.monitors().iter().map(|m| m.bounds).collect();
         let hwnd = first.hwnd.0 as isize;
-        let (tx, rx) = mpsc::channel();
-        s.hidden_scan = Some(rx);
-        if worker.send(HiddenScanJob { monitors, hwnd, tx }).is_err() {
+        let tx = hidden.then(|| {
+            let (tx, rx) = mpsc::channel();
+            s.hidden_scan = Some(rx);
+            tx
+        });
+        let banner = banner.then(|| {
+            let (tx, rx) = mpsc::channel();
+            s.banner_rx = Some(rx);
+            tx
+        });
+        let job = HiddenScanJob {
+            monitors,
+            hwnd,
+            tx,
+            banner,
+        };
+        if worker.send(job).is_err() {
             warn!("overlay: cannot queue hidden-window scan");
             s.hidden_scan = None;
+            s.banner_rx = None;
         }
     }
 
@@ -4527,6 +4640,84 @@ impl State {
         s.hidden_scan = None;
         s.hidden_scan_clear = found.is_none();
         self.hidden_found(found);
+    }
+
+    /// The banner-click hook is in ([`WM_OVERLAY_BANNER`]): kept until the session ends. A
+    /// message for an overlay closed since finds no hook.
+    fn take_banner(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        if let Some(Ok(click)) = s.banner_rx.as_ref().map(mpsc::Receiver::try_recv) {
+            s.banner_rx = None;
+            s.banner_click = Some(click);
+        }
+    }
+
+    /// A press taken from the notification banner is under way and still the overlay's.
+    fn fed_pressing(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.fed_press && s.press.is_some())
+    }
+
+    /// A main-button press at `p` landed on another program's notification banner, which
+    /// never got it ([`WM_OVERLAY_FED_DOWN`]): the overlay takes it as its own
+    /// `WM_LBUTTONDOWN`.
+    fn on_fed_down(&mut self, hwnd: HWND, p: Point) {
+        let Some(s) = &mut self.session else { return };
+        if s.press.is_some() {
+            return;
+        }
+        s.fed_press = true;
+        s.handover = None;
+        info!(
+            x = p.x,
+            y = p.y,
+            "overlay: a press on a notification banner came to the overlay"
+        );
+        self.mouse_shift = key_down(VK_SHIFT.0);
+        // SAFETY: our own window, on its thread.
+        unsafe { SetCapture(hwnd) };
+        self.on_down(p);
+    }
+
+    /// The pointer moved over the banner during a press taken from it
+    /// ([`WM_OVERLAY_FED_MOVE`]): its latest point, as a move with the button held.
+    fn on_fed_move(&mut self) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.banner_click.is_none())
+        {
+            self.take_banner();
+        }
+        let Some(p) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.banner_click.as_ref())
+            .and_then(snip_win::BannerClick::take_move)
+        else {
+            return;
+        };
+        if !self.fed_pressing() {
+            return;
+        }
+        self.mouse_shift = key_down(VK_SHIFT.0);
+        self.on_move_with_ctrl(p, true, None);
+    }
+
+    /// The release of a press taken from the banner, at `p` ([`WM_OVERLAY_FED_UP`]): as the
+    /// overlay's own `WM_LBUTTONUP`.
+    fn on_fed_up(&mut self, p: Point) {
+        let Some(s) = &mut self.session else { return };
+        if !std::mem::take(&mut s.fed_press) {
+            return;
+        }
+        self.mouse_shift = key_down(VK_SHIFT.0);
+        self.on_up(p);
+        // SAFETY: plain call; releasing a capture we do not hold does nothing.
+        unsafe {
+            let _ = ReleaseCapture();
+        }
     }
 
     /// Populates deferred magnetic window rectangles once, skipping window-title queries.
@@ -6033,6 +6224,22 @@ impl State {
                 self.take_hidden();
                 return Some(LRESULT(0));
             }
+            WM_OVERLAY_BANNER => {
+                self.take_banner();
+                return Some(LRESULT(0));
+            }
+            WM_OVERLAY_FED_DOWN => {
+                self.on_fed_down(hwnd, snip_win::unpack_point(lp.0));
+                return Some(LRESULT(0));
+            }
+            WM_OVERLAY_FED_UP => {
+                self.on_fed_up(snip_win::unpack_point(lp.0));
+                return Some(LRESULT(0));
+            }
+            WM_OVERLAY_FED_MOVE => {
+                self.on_fed_move();
+                return Some(LRESULT(0));
+            }
             WM_OVERLAY_PREPARE_BARS => {
                 self.entrance_pointer_first();
                 if self.session.is_some() {
@@ -6096,7 +6303,9 @@ impl State {
             }
             WM_MOUSEMOVE => {
                 let ctrl = wp.0 & MK_CONTROL.0 as usize != 0;
-                self.on_move_with_ctrl(at(lp), wp.0 & MK_LBUTTON != 0, Some(ctrl));
+                // A press taken from the notification banner is down though Windows says not.
+                let held = wp.0 & MK_LBUTTON != 0 || self.fed_pressing();
+                self.on_move_with_ctrl(at(lp), held, Some(ctrl));
                 self.cursor_fresh.set(false);
                 Some(LRESULT(0))
             }

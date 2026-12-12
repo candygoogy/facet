@@ -4,6 +4,7 @@
 //! Thin safe wrappers over Windows calls. Every unsafe block states why it is sound.
 
 pub mod announce;
+mod banner_click;
 mod capture_exclusion;
 mod clipboard_watch;
 mod cloak;
@@ -35,6 +36,7 @@ mod system;
 mod tray;
 pub mod windows_records;
 
+pub use banner_click::{BannerClick, BannerWindow, FeedMessages, find_banner, unpack_point};
 pub use capture_exclusion::{
     DEMO_SHOW_CHROME_VAR, demo_show_chrome, leave_out_of_captures, leave_out_of_captures_unless,
     show_chrome_from,
