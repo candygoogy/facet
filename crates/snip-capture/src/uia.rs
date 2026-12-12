@@ -83,8 +83,8 @@ impl Client {
     /// screen, tooltips left out; the window's own element is not among them), unclipped,
     /// for [`crate::windows`] to find what a window with a clear margin shows. `None` as
     /// for [`Client::snapshot`].
-    pub(crate) fn part_rects(&self, hwnd: HWND) -> Option<Vec<Rect>> {
-        Some(self.raw_parts(hwnd)?.iter().map(|p| p.rect).collect())
+    pub(crate) fn part_rects(&self, hwnd: HWND) -> Option<impl Iterator<Item = Rect>> {
+        Some(self.raw_parts(hwnd)?.into_iter().map(|p| p.rect))
     }
 
     /// The parts of `hwnd` in pre-order with their parents, unclipped.
