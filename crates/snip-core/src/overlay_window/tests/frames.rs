@@ -527,8 +527,8 @@ fn the_light_flies_with_the_line_and_a_click_mid_flight_takes_the_window_under_t
             bands[2].is_some_and(|b| b.right > 0) && bands[3].is_some_and(|b| b.left < 1280),
             "{bands:?}"
         );
-        let line = s.marks_motion.motion(Instant::now()).line;
-        assert!(line.is_some_and(|l| l.left > 0.0), "{line:?}");
+        let line = s.marks_motion.zone_line(Instant::now());
+        assert!(line.is_some_and(|l| l.rect.left > 0), "{line:?}");
     }
     overlay.state.borrow_mut().on_down(at(100, 100));
     overlay.state.borrow_mut().on_up(at(100, 100));
@@ -801,7 +801,6 @@ fn hover_latches_only_while_highlight_target_matches_shown() {
         },
     ];
     overlay.show(frozen, windows, Mode::Window, true).unwrap();
-    marks_draw_the_highlight(&overlay);
     POINTER.with(|p| p.set(Some(at(100, 100))));
     overlay.state.borrow_mut().pointer_now = test_pointer;
     overlay.state.borrow_mut().on_move(at(100, 100), false);
@@ -876,7 +875,6 @@ fn hover_latch_holds_only_frames_the_pointer_may_change_the_target_before() {
         },
     ];
     overlay.show(frozen, windows, Mode::Window, true).unwrap();
-    marks_draw_the_highlight(&overlay);
     POINTER.with(|p| p.set(Some(at(100, 100))));
     overlay.state.borrow_mut().pointer_now = test_pointer;
     overlay.state.borrow_mut().on_move(at(100, 100), false);
@@ -914,7 +912,6 @@ fn hover_latch_holds_no_frame_while_the_bars_animate() {
         title: "left".to_owned(),
     }];
     overlay.show(frozen, windows, Mode::Window, true).unwrap();
-    marks_draw_the_highlight(&overlay);
     POINTER.with(|p| p.set(Some(at(100, 100))));
     overlay.state.borrow_mut().pointer_now = test_pointer;
     overlay.state.borrow_mut().on_move(at(100, 100), false);
@@ -965,7 +962,6 @@ fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
     overlay
         .show(frozen, side_by_side, Mode::Window, true)
         .unwrap();
-    marks_draw_the_highlight(&overlay);
     POINTER.with(|p| p.set(Some(at(100, 100))));
     overlay.state.borrow_mut().pointer_now = test_pointer;
     overlay.state.borrow_mut().on_move(at(100, 100), false);

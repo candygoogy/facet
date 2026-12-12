@@ -612,10 +612,10 @@ fn bands_around(monitor: Rect, hole: Option<Rect>) -> [Rect; 4] {
 }
 
 /// The line over the window under the pointer, `window`, at its final look, with its
-/// shadow, as the marks paint it once it has come in (at `scale_percent`, over a dim of
-/// `dim`, `dark` the theme's): for the compositor's highlight layer
-/// ([`crate::Layers::show_highlight`]), which brings it in by itself. Only inside
-/// [`highlight_areas`].
+/// shadow (at `scale_percent`, over a dim of `dim`, `dark` the theme's): what the
+/// compositor's zone line ([`crate::ZoneLine`]) shows, cut from this painted once round its
+/// template ([`line_template`], [`line_pieces`]). Only within [`marks_reach`] outside the
+/// window and [`marks_inner_reach`] inside it.
 pub fn paint_highlight(
     p: &mut Painter<'_>,
     window: Rect,
@@ -651,38 +651,163 @@ pub fn paint_highlight(
     marks.outline(p, inset(RectF::from(window), marks.width / 2.0), look);
 }
 
-/// Where [`paint_highlight`] paints for `window`: four bands along its edges (its line, the
-/// line's dark edge and its shadow), or one rectangle when the window is too small to have
-/// an inside left; for painting and keeping only those parts of a surface.
-pub fn highlight_areas(window: Rect, scale_percent: u32) -> Vec<Rect> {
+/// The zone line's template at one scale: [`paint_highlight`] round `window` in a surface
+/// `size` pixels square. Its line, halo and shadow reach `out` pixels outside the window and
+/// `inner` inside it, and are the same all along each edge between its corners' `inner`
+/// pixels: the zone line's pieces ([`line_pieces`]) cut the corners out of it as they are
+/// and stretch one row or column of each edge to any length, so a line round any window is
+/// these pixels, never painted again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineTemplate {
+    /// How far the line's pixels reach outside its window.
+    pub out: i32,
+    /// How far they reach inside it.
+    pub inner: i32,
+    /// The window it is painted round, in the surface's pixels.
+    pub window: Rect,
+    /// The surface's side.
+    pub size: i32,
+}
+
+/// [`LineTemplate`] at `scale_percent`.
+pub fn line_template(scale_percent: u32) -> LineTemplate {
     let out = marks_reach(scale_percent).max(dip_to_px(CUTOUT_SHADOW_REACH_DIP, scale_percent)) + 2;
     let inner = marks_inner_reach(scale_percent) + 2;
-    let all = grow_px(window, out);
-    let hole = grow_px(window, -inner);
-    if hole.is_empty() {
-        return vec![all];
+    // Each edge keeps this many pixels the same between its corners.
+    const RUN: i32 = 8;
+    let side = 2 * inner + 2 * RUN;
+    LineTemplate {
+        out,
+        inner,
+        window: Rect {
+            left: out,
+            top: out,
+            right: out + side,
+            bottom: out + side,
+        },
+        size: 2 * out + side,
     }
-    vec![
+}
+
+/// One piece of the zone line ([`line_pieces`]): the part `clip` of the template (its
+/// pixels), shown at `x × scale.0 + offset.0`, `y × scale.1 + offset.1` (whole pixels).
+/// A corner is moved alone; an edge is one row or column stretched along its length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinePiece {
+    /// The template's pixels it shows; empty: none.
+    pub clip: Rect,
+    /// Its stretch across and down (1: none).
+    pub scale: (i32, i32),
+    /// Where its pixels go, after the stretch.
+    pub offset: (i32, i32),
+}
+
+impl LinePiece {
+    /// Where it shows, in the pixels `rect` was in.
+    pub fn shown(&self) -> Rect {
+        let c = self.clip;
         Rect {
-            bottom: hole.top,
-            ..all
-        },
-        Rect {
-            top: hole.bottom,
-            ..all
-        },
-        Rect {
-            top: hole.top,
-            bottom: hole.bottom,
-            right: hole.left,
-            ..all
-        },
-        Rect {
-            top: hole.top,
-            bottom: hole.bottom,
-            left: hole.right,
-            ..all
-        },
+            left: c.left * self.scale.0 + self.offset.0,
+            top: c.top * self.scale.1 + self.offset.1,
+            right: c.right * self.scale.0 + self.offset.0,
+            bottom: c.bottom * self.scale.1 + self.offset.1,
+        }
+    }
+}
+
+/// The zone line round `rect` (any pixels) as eight pieces of template `t`: the four
+/// corners, then the top, bottom, left and right edges. They do not overlap, and together
+/// they show what [`paint_highlight`] paints round `rect` (but for a window narrower than two
+/// corners, whose corners meet halfway). No piece is painted: placing a line is moving
+/// pieces.
+pub fn line_pieces(t: &LineTemplate, rect: Rect) -> [LinePiece; 8] {
+    let (w, h) = (rect.width() as i32, rect.height() as i32);
+    let tw = t.window;
+    // How far each corner reaches inward: `inner`, but halfway across a small window.
+    let left_in = t.inner.min(w / 2);
+    let right_in = t.inner.min(w - left_in);
+    let top_in = t.inner.min(h / 2);
+    let bottom_in = t.inner.min(h - top_in);
+    let (o, l, tp, r, b) = (t.out, rect.left, rect.top, rect.right, rect.bottom);
+    let corner = |clip: Rect, dx: i32, dy: i32| LinePiece {
+        clip,
+        scale: (1, 1),
+        offset: (dx, dy),
+    };
+    let clip = |left, top, right, bottom| Rect {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let none = Rect::default();
+    // The row and the column each edge stretches: the middle of the template's edges.
+    let cx = (tw.left + tw.right) / 2;
+    let cy = (tw.top + tw.bottom) / 2;
+    let across = w - left_in - right_in;
+    let down = h - top_in - bottom_in;
+    let edge_x = |top: i32, bottom: i32, dy: i32| {
+        if across > 0 {
+            LinePiece {
+                clip: clip(cx, top, cx + 1, bottom),
+                scale: (across, 1),
+                offset: (l + left_in - cx * across, dy),
+            }
+        } else {
+            corner(none, 0, 0)
+        }
+    };
+    let edge_y = |left: i32, right: i32, dx: i32| {
+        if down > 0 {
+            LinePiece {
+                clip: clip(left, cy, right, cy + 1),
+                scale: (1, down),
+                offset: (dx, tp + top_in - cy * down),
+            }
+        } else {
+            corner(none, 0, 0)
+        }
+    };
+    [
+        corner(
+            clip(tw.left - o, tw.top - o, tw.left + left_in, tw.top + top_in),
+            l - tw.left,
+            tp - tw.top,
+        ),
+        corner(
+            clip(
+                tw.right - right_in,
+                tw.top - o,
+                tw.right + o,
+                tw.top + top_in,
+            ),
+            r - tw.right,
+            tp - tw.top,
+        ),
+        corner(
+            clip(
+                tw.left - o,
+                tw.bottom - bottom_in,
+                tw.left + left_in,
+                tw.bottom + o,
+            ),
+            l - tw.left,
+            b - tw.bottom,
+        ),
+        corner(
+            clip(
+                tw.right - right_in,
+                tw.bottom - bottom_in,
+                tw.right + o,
+                tw.bottom + o,
+            ),
+            r - tw.right,
+            b - tw.bottom,
+        ),
+        edge_x(tw.top - o, tw.top + top_in, tp - tw.top),
+        edge_x(tw.bottom - bottom_in, tw.bottom + o, b - tw.bottom),
+        edge_y(tw.left - o, tw.left + left_in, l - tw.left),
+        edge_y(tw.right - right_in, tw.right + o, r - tw.right),
     ]
 }
 
@@ -963,9 +1088,10 @@ fn paint_overlay_in(
         }
     };
     let marks_hidden = extractor.is_some_and(|e| !e.marks);
-    // Where the marks are: the line over a window flies with its light.
+    // Where the marks are: none over a window, whose line is the compositor's zone line
+    // ([`crate::ZoneLine`]).
     let marks_at = match shape {
-        Shape::Window(r) => Some(moving.line.map_or(*r, outer)),
+        Shape::Window(_) => None,
         _ => shape.bounds(),
     };
     let marks_touch = match (marks_at, only) {
@@ -1019,40 +1145,9 @@ fn paint_overlay_in(
                 marks.rect(p, line);
             }
         }
-        Shape::Window(r) if thin => {
-            if shadow_opacity > 0.0 {
-                p.glow_around_rect(
-                    *r,
-                    shadow_reach,
-                    &CUTOUT_SHADOW_STOPS,
-                    DIM_RGB,
-                    shadow_opacity,
-                );
-            }
-            marks.rect(p, inset(RectF::from(*r), marks.width / 2.0));
-        }
-        // Coming in, the line is on the compositor's highlight layer ([`paint_highlight`]).
-        Shape::Window(_) if moving.line_on_compositor => {}
-        // Pointing at a window: a solid line, flying with the light.
-        Shape::Window(r) => {
-            let fade = moving.line_fade.unwrap_or(1.0);
-            if shadow_opacity > 0.0 && fade > 0.0 {
-                p.glow_around_rect(
-                    moving.line.map_or(*r, outer),
-                    shadow_reach,
-                    &CUTOUT_SHADOW_STOPS,
-                    DIM_RGB,
-                    shadow_opacity * fade,
-                );
-            }
-            let at = moving.line.unwrap_or(RectF::from(*r));
-            let look = Outline {
-                gap: moving.gap.unwrap_or(0.0),
-                step: 0.0,
-                opacity: fade,
-            };
-            marks.outline(p, inset(at, marks.width / 2.0), look);
-        }
+        // Over a window, the line is the compositor's zone line, and nothing of it is drawn
+        // here: it has one drawer ([`crate::ZoneLine`]).
+        Shape::Window(_) => {}
         // The hole's polygon is the shape's outline; just closed, its closing stretch runs
         // from the last point towards the first.
         Shape::Path(..) => {
@@ -1144,7 +1239,6 @@ fn paint_overlay_in(
         if touches(grow_px(outer(at), reach)) {
             let line = inset(at, marks.width / 2.0);
             match ghost {
-                MarksGhost::Line(_) => marks.outline(p, line, Outline::solid(opacity)),
                 MarksGhost::Handles(_) => {
                     let look = FrameLook {
                         outline: None,
@@ -1970,7 +2064,7 @@ pub struct Footprint {
     dim: f32,
     mark: Mark,
     /// How the selection's marks look while they move ([`SelectionMotion`]), by its bits.
-    marks_look: [u32; 7],
+    marks_look: [u32; 6],
     /// A hash of marks that went and still fade out, and their outer edge.
     ghost: Option<(u64, Rect)>,
     /// The drawing, where it shows.
@@ -2041,6 +2135,12 @@ impl Footprint {
     pub fn shows_exit(&self) -> bool {
         self.whole.exiting
     }
+
+    /// Whether the frame shows a selection's marks (its outline, handles, or a shape's):
+    /// never for a window or zone lit, whose line is the compositor's zone line alone.
+    pub fn shows_marks(&self) -> bool {
+        !matches!(self.mark, Mark::None | Mark::Light(_))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2061,14 +2161,15 @@ struct Whole {
 #[derive(Debug, Clone, PartialEq)]
 enum Mark {
     None,
-    /// A rectangle selected (`handles`), being dragged, or the window under the pointer;
-    /// its marks' outer edge is `line` (where the line over a window has flown to), else
-    /// `rect`.
+    /// A rectangle selected (`handles`) or being dragged; its marks' outer edge is `line`.
     Rect {
         rect: Rect,
         handles: bool,
         line: Rect,
     },
+    /// The light over the window or zone lit, where it is: no marks (its line is the
+    /// compositor's zone line), but the hole the bars' acrylic shows round.
+    Light(Rect),
     /// A freeform shape, selected or being drawn.
     Points(Stroke),
 }
@@ -2761,12 +2862,9 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
             handles: *handles,
             line: *rect,
         },
-        Shape::Window(_) if moving.line_on_compositor => Mark::None,
-        Shape::Window(rect) => Mark::Rect {
-            rect: *rect,
-            handles: false,
-            line: moving.line.map_or(*rect, outer),
-        },
+        // The compositor's zone line, not the marks': only the light, which the bars'
+        // acrylic shows round.
+        Shape::Window(rect) => Mark::Light(*rect),
         Shape::Path(points, b) => Mark::Points(Stroke::new(points, *b, true)),
         Shape::Drawing(points, b) => Mark::Points(Stroke::new(points, *b, false)),
     };
@@ -2872,8 +2970,7 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
         ghost: moving.ghost.map(|(g, opacity)| {
             let mut h = DefaultHasher::new();
             let kind = match g {
-                MarksGhost::Line(_) => 0u8,
-                MarksGhost::Handles(_) => 1,
+                MarksGhost::Handles(_) => 1u8,
                 MarksGhost::Selection(_) => 2,
             };
             (kind, opacity.to_bits()).hash(&mut h);
@@ -3123,7 +3220,9 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
         for mark in [&before.mark, &now.mark] {
             match mark {
                 Mark::None => {}
-                Mark::Rect { rect, .. } => parts.extend(ring_outside(*rect, glow)),
+                Mark::Rect { rect, .. } | Mark::Light(rect) => {
+                    parts.extend(ring_outside(*rect, glow));
+                }
                 Mark::Points(stroke) => parts.push(grow_px(stroke.bounds, glow)),
             }
         }
@@ -3206,7 +3305,7 @@ fn extractor_parts(
     parts: &mut Vec<Rect>,
 ) {
     let rects = [a.1, b.1].map(|m| match m {
-        Mark::Rect { rect, .. } => Some(*rect),
+        Mark::Rect { rect, .. } | Mark::Light(rect) => Some(*rect),
         Mark::None | Mark::Points(_) => None,
     });
     let rects = rects.iter().flatten();
@@ -3300,7 +3399,7 @@ fn mark_parts_bands(
         _ => {
             for mark in [a, b] {
                 match mark {
-                    Mark::None => {}
+                    Mark::None | Mark::Light(_) => {}
                     Mark::Rect { line, .. } => {
                         let (buf, n) = ring_bands(*line, out_reach, inner_reach);
                         parts.extend_from_slice(&buf[..n]);
@@ -3342,7 +3441,7 @@ fn mark_parts(a: &Mark, b: &Mark, reach: i32, bars: &[Option<Rect>], parts: &mut
 /// selected freeform shape's bounds (inside which its hole lies). `None` without one.
 fn mark_hole(mark: &Mark) -> Option<Rect> {
     match mark {
-        Mark::Rect { rect, .. } => Some(*rect),
+        Mark::Rect { rect, .. } | Mark::Light(rect) => Some(*rect),
         Mark::Points(stroke) if stroke.closed => Some(stroke.bounds),
         Mark::None | Mark::Points(_) => None,
     }
@@ -3807,15 +3906,6 @@ impl Outline {
         step: 0.0,
         opacity: 1.0,
     };
-
-    /// The solid line over a window, at `opacity`.
-    fn solid(opacity: f32) -> Outline {
-        Outline {
-            gap: 0.0,
-            step: 0.0,
-            opacity,
-        }
-    }
 }
 
 /// How a selected rectangle's marks look while they come in or go.

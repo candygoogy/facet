@@ -3,19 +3,22 @@
 //! changes it and is never eased; and the marks, which tell the eye and may move. Nothing
 //! here is read back: hit-testing and the capture use the selection alone.
 //!
-//! In Window mode the thin solid line over the window under the pointer flies there on a
-//! [`Spring`], and the light (the dim's hole, the compositor's bands) flies with it as one
-//! piece: both are the spring's rectangle at the same moment, on whole pixels. A highlight
-//! that shows where there was none lights its window while its line closes in: the light comes
-//! in with the line's fade, and goes with it where it was ([`LightFade`]: the compositor fades
-//! a cover of dim over the light, so no frame is painted for it). A highlight that comes
-//! back while the last one still fades where it went takes that one on: the same line flies
-//! to the window from where it is, its opacity turning back from where it got to, and the
-//! light with it, so neither shows twice and nothing fades in beside what fades out. A
-//! click opens that line into the selection's dashes, which take one step clockwise, while
-//! the handles grow out of the corners; a drag's release takes the same step. What goes
-//! fades where it was. A drag, a resize and a nudge are never eased. With Windows'
-//! "Animation effects" off, every mark is where the truth is at once.
+//! In Window mode (and over Rectangle mode's zones) the thin solid line over the window
+//! under the pointer, the zone line, has one drawer: the compositor's zone line
+//! ([`crate::ZoneLine`]), which [`SelectionAnimations::zone_line`] tells where it is and how
+//! opaque at each moment; the marks never draw it, so it cannot show twice. It flies from one
+//! window to another on a [`Spring`], and the light (the dim's hole, the compositor's bands)
+//! flies with it as one piece: both are the spring's rectangle at the same moment, on whole
+//! pixels, committed together. A line that shows where there was none lights its window
+//! while it closes in: the compositor fades it in and closes it in by itself, and the light
+//! comes in with its fade, and goes with it where it was ([`LightFade`]: the compositor fades
+//! a cover of dim over the light, so no frame is painted for it). A highlight that comes back
+//! while the last one still fades where it went takes that one on: the same line flies to
+//! the window from where it is, its opacity turning back from where it got to, and the light
+//! with it. A click opens that line into the selection's dashes, which take one step
+//! clockwise, while the handles grow out of the corners; a drag's release takes the same
+//! step. What goes fades where it was. A drag, a resize and a nudge are never eased. With
+//! Windows' "Animation effects" off, every mark is where the truth is at once.
 
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
@@ -229,9 +232,7 @@ impl Truth {
 /// Marks that went and fade out where they were ([`MARKS_FADE`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MarksGhost {
-    /// The line over a window, by its outer edge, where it was.
-    Line(RectF),
-    /// A selection's corner brackets and side handles; its outline went on as the line.
+    /// A selection's corner brackets and side handles; its outline went on as the zone line.
     Handles(Rect),
     /// A whole selection: its dashed outline and its handles.
     Selection(Rect),
@@ -241,7 +242,6 @@ impl MarksGhost {
     /// The outer edge of the marks.
     pub fn rect(&self) -> RectF {
         match self {
-            MarksGhost::Line(r) => *r,
             MarksGhost::Handles(r) | MarksGhost::Selection(r) => RectF::from(*r),
         }
     }
@@ -284,26 +284,114 @@ fn light_length(from: f32, to: f32) -> Duration {
     MARKS_FADE.mul_f32((to - from).abs().min(1.0))
 }
 
-/// The line over a window that went with nothing else to show, while it fades where it is:
-/// a highlight that comes back meanwhile takes it on ([`SelectionAnimations`]).
+/// The zone line's opacity: linear from `from` at `since` to `to` (0.0 or 1.0), at the rate
+/// of [`MARKS_FADE`] for the whole way, which the compositor runs by itself
+/// ([`LineOpacity::curve`]). Two that hold the same value are equal whenever they began.
 #[derive(Debug, Clone, Copy)]
-struct Gone {
-    /// The line as it went: at rest where the marks' ghost of it fades, or the entrance the
-    /// compositor goes on running under its fade.
-    line: Spring,
-    /// Its opacity as it went.
-    opacity: f32,
-    since: Instant,
+pub struct LineOpacity {
+    /// Its opacity at `since`.
+    pub from: f32,
+    /// Where it goes and stays.
+    pub to: f32,
+    /// When it set off from `from`.
+    pub since: Instant,
 }
 
-impl Gone {
-    /// Its opacity at `now`, falling at the rate of [`MARKS_FADE`] for the whole way;
-    /// `None` once it is gone.
-    fn opacity(&self, now: Instant) -> Option<f32> {
-        let fallen =
-            now.saturating_duration_since(self.since).as_secs_f32() / MARKS_FADE.as_secs_f32();
-        Some(self.opacity - fallen).filter(|o| *o > 0.0)
+impl PartialEq for LineOpacity {
+    fn eq(&self, other: &LineOpacity) -> bool {
+        self.from.to_bits() == other.from.to_bits()
+            && self.to.to_bits() == other.to.to_bits()
+            && (self.from == self.to || self.since == other.since)
     }
+}
+
+impl LineOpacity {
+    /// In full from `now`.
+    pub fn full(now: Instant) -> LineOpacity {
+        LineOpacity {
+            from: 1.0,
+            to: 1.0,
+            since: now,
+        }
+    }
+
+    /// Its opacity at `now`.
+    pub fn at(&self, now: Instant) -> f32 {
+        let length = light_length(self.from, self.to).as_secs_f32();
+        let t = now.saturating_duration_since(self.since).as_secs_f32();
+        let k = if length > 0.0 {
+            (t / length).min(1.0)
+        } else {
+            1.0
+        };
+        self.from + (self.to - self.from) * k
+    }
+
+    /// Whether it got to `to` by `now`.
+    pub fn done(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) >= light_length(self.from, self.to)
+    }
+
+    /// From where it is at `now` to `to`.
+    fn towards(&self, to: f32, now: Instant) -> LineOpacity {
+        LineOpacity {
+            from: self.at(now),
+            to,
+            since: now,
+        }
+    }
+
+    /// The curve the compositor runs from `since`: held at `to` when it holds.
+    pub fn curve(&self) -> CubicCurve {
+        let length = light_length(self.from, self.to).as_secs_f64();
+        let pieces = if length > 0.0 {
+            vec![CubicPiece {
+                begin: 0.0,
+                constant: self.from,
+                linear: (self.to - self.from).signum() / MARKS_FADE.as_secs_f32(),
+                quadratic: 0.0,
+                cubic: 0.0,
+            }]
+        } else {
+            Vec::new()
+        };
+        CubicCurve {
+            pieces,
+            duration: length,
+            end: self.to,
+        }
+    }
+}
+
+/// The line over the window or zone the pointer lights, as its one drawer shows it (the
+/// compositor's zone line, [`crate::ZoneLine`]): nothing else draws it, so it shows once.
+/// [`SelectionAnimations::zone_line`] gives it at each moment, coming in, held, flying from
+/// one window to another, and fading out where it went.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZoneLineView {
+    /// Where it is at that moment, by its outer edge, on whole pixels (virtual-desktop
+    /// pixels): on its window, or on its way there.
+    pub rect: Rect,
+    /// Where it goes: the window or zone lit, or where it went.
+    pub target: Rect,
+    /// When it came in where there was none, while the compositor closes it in on `rect`
+    /// from [`appear_out_px`] outside, by itself ([`appear_curves`]); `None` once it flew.
+    pub entrance: Option<Instant>,
+    /// Its opacity, which the compositor runs.
+    pub opacity: LineOpacity,
+}
+
+/// The zone line while there is one ([`SelectionAnimations`]): shown, or leaving where it
+/// went.
+#[derive(Debug, Clone, Copy)]
+struct LineState {
+    /// Where it is and goes: closing in on its window while it comes in, flying to another
+    /// after, at rest where it went once it goes.
+    spring: Spring,
+    opacity: LineOpacity,
+    /// When it came in where there was none, until it flies elsewhere: the compositor
+    /// closes it in meanwhile, following `spring` ([`appear_curves`]).
+    entrance: Option<Instant>,
 }
 
 /// A fade of the light under way ([`SelectionAnimations`]).
@@ -338,18 +426,12 @@ impl LightRun {
 /// [`SelectionMotion::SETTLED`] paints them where the truth is, in full.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SelectionMotion {
-    /// Where the line over the window under the pointer is while it flies there, by its
-    /// outer edge, on whole pixels; `None`: on the window.
-    pub line: Option<RectF>,
     /// Where the light (the dim's hole) over the window under the pointer is while it flies
-    /// there with the line: the line's rectangle, but while a highlight appears (the light
+    /// there with the zone line: the line's rectangle, but while a line comes in (the light
     /// is on its window at once); `None`: on the window.
     pub light: Option<Rect>,
-    /// The line's opacity while it fades in; `None`: opaque.
-    pub line_fade: Option<f32>,
-    /// The outline's gaps while they open or close, as a share of the selection's gap
-    /// (0.0: a solid line, 1.0: the selection's dashes); `None`: solid over a window,
-    /// dashed otherwise.
+    /// The outline's gaps while they open, as a share of the selection's gap (0.0: a solid
+    /// line, 1.0: the selection's dashes); `None`: dashed.
     pub gap: Option<f32>,
     /// How far the dashes have stepped clockwise, as a share of one dash and gap, while
     /// they step; `None`: at rest.
@@ -365,36 +447,33 @@ pub struct SelectionMotion {
     /// from its last point to its first, and how far its inside has lit up, each 0.0 to
     /// 1.0; `None`: closed and lit.
     pub closing: Option<(f32, f32)>,
-    /// The line over the window under the pointer, coming in, is on the compositor's
-    /// highlight layer ([`SelectionAnimations::compositor_line`]): the marks leave it out.
-    pub line_on_compositor: bool,
     /// The light coming in or going, on the compositor; `None`: as the truth is.
     pub light_fade: Option<LightFade>,
+    /// The zone line, for its one drawer, the compositor's ([`SelectionAnimations::zone_line`]);
+    /// the marks never draw it.
+    pub zone: Option<ZoneLineView>,
 }
 
 impl SelectionMotion {
     /// The marks where the truth is.
     pub const SETTLED: SelectionMotion = SelectionMotion {
-        line: None,
         light: None,
-        line_fade: None,
         gap: None,
         step: None,
         handles: None,
         label_fade: None,
         ghost: None,
         closing: None,
-        line_on_compositor: false,
         light_fade: None,
+        zone: None,
     };
 
-    /// Everything but the line's place and the ghost, by their bits: what decides how the
+    /// Everything but the light's place and the ghost, by their bits: what decides how the
     /// marks look where they are.
     /// The size label's fade is left out: it goes with the label.
-    pub(crate) fn look(&self) -> [u32; 7] {
+    pub(crate) fn look(&self) -> [u32; 6] {
         let bits = |v: Option<f32>| v.map_or(u32::MAX, f32::to_bits);
         [
-            bits(self.line_fade),
             bits(self.gap),
             bits(self.step),
             bits(self.handles.map(|h| h.0)),
@@ -404,20 +483,18 @@ impl SelectionMotion {
         ]
     }
 
-    /// Hashes everything into `h`, for a frame's key.
+    /// Hashes what the marks layer shows into `h`, for a frame's key: not the zone line,
+    /// which is the compositor's.
     pub fn hash_into(&self, h: &mut impl Hasher) {
         self.look().hash(h);
-        self.line_on_compositor.hash(h);
         self.label_fade.map(f32::to_bits).hash(h);
-        self.line.map(|r| edges(r).map(f32::to_bits)).hash(h);
         self.light.hash(h);
         // Not its opacity: the compositor runs it, frames do not.
         self.light_fade.map(|f| (f.rect, f.since)).hash(h);
         self.ghost
             .map(|(g, o)| {
                 let kind = match g {
-                    MarksGhost::Line(_) => 0u8,
-                    MarksGhost::Handles(_) => 1,
+                    MarksGhost::Handles(_) => 1u8,
                     MarksGhost::Selection(_) => 2,
                 };
                 (kind, edges(g.rect()).map(f32::to_bits), o.to_bits())
@@ -433,15 +510,8 @@ pub struct SelectionAnimations {
     enabled: bool,
     omega: f32,
     truth: Truth,
-    /// The line over the window under the pointer, while there is one.
-    line: Option<Spring>,
-    /// When the line began to fade in, after no window was under the pointer.
-    line_in: Option<Instant>,
-    /// Whether the line closes in on the window it appeared over: the light is on that
-    /// window already. Until the line flies to another.
-    appearing: bool,
-    /// When the selection's dashes began to close back into the line (started over).
-    closing: Option<Instant>,
+    /// The zone line, while there is one: shown, or leaving where it went.
+    line: Option<LineState>,
     /// When a rectangle was selected, and whether by a click on a window (its line opens
     /// into dashes).
     commit: Option<(Instant, bool)>,
@@ -451,23 +521,12 @@ pub struct SelectionAnimations {
     ghost: Option<(MarksGhost, Instant)>,
     /// When a freeform shape was closed.
     closed: Option<Instant>,
-    /// Whether a line coming in where there was none goes to the compositor
-    /// ([`SelectionAnimations::set_compositor`]).
-    compositor: bool,
-    /// The window the line came in over, while the compositor runs its entrance and holds
-    /// it there ([`SelectionAnimations::compositor_line`]).
-    on_compositor: Option<Rect>,
-    /// The line held on the compositor that went, leaving there
-    /// ([`SelectionAnimations::compositor_leave`]).
-    left_compositor: Option<LineLeave>,
     /// Whether the light comes in and goes with the line's fade
     /// ([`SelectionAnimations::set_light_fade`]).
     fade_light: bool,
     /// The light's fade under way.
     light_run: Option<LightRun>,
-    /// The line that went with nothing else to show, until anything else shows.
-    gone: Option<Gone>,
-    /// Whether a highlight that comes back takes that line on
+    /// Whether a highlight that comes back takes the line that went on
     /// ([`SelectionAnimations::set_fly_on`]).
     fly_on: bool,
 }
@@ -480,27 +539,20 @@ impl SelectionAnimations {
             omega: table::SPRING_PER_S,
             truth: Truth::None,
             line: None,
-            line_in: None,
-            appearing: false,
-            closing: None,
             commit: None,
             label_in: None,
             ghost: None,
             closed: None,
-            compositor: false,
-            on_compositor: None,
-            left_compositor: None,
             fade_light: true,
             light_run: None,
-            gone: None,
             fly_on: true,
         }
     }
 
     /// With `on` (the default), a highlight that comes back while the last one still fades
     /// where it went takes that one on: its line flies on to the window from where it is,
-    /// at the opacity it has, and the light with it. Off, the one fades out where it is
-    /// while the other comes in as from nothing.
+    /// at the opacity it has, and the light with it. Off, it comes in as from nothing, in
+    /// place of the one that went (there is one line).
     pub fn set_fly_on(&mut self, on: bool) {
         self.fly_on = on;
     }
@@ -514,42 +566,53 @@ impl SelectionAnimations {
         }
     }
 
-    /// With `on`, a line that comes in where there was none (fading in and closing in on
-    /// its window) is the compositor's to animate and hold: painted once at its final look
-    /// on the highlight layer, which fades and scales it by itself
-    /// ([`SelectionAnimations::compositor_line`]). A line held there that goes with nothing
-    /// else to show leaves there ([`SelectionAnimations::compositor_leave`]); once the
-    /// selection shows anything else, the marks take the line back where it got to, as if
-    /// they had drawn it all along.
-    pub fn set_compositor(&mut self, on: bool) {
-        self.compositor = on;
-        if !on {
-            self.on_compositor = None;
-        }
-    }
-
-    /// The window the line came in over and when, while the compositor animates and holds
-    /// it ([`SelectionAnimations::set_compositor`]).
-    pub fn compositor_line(&self) -> Option<(Rect, Instant)> {
-        match (self.on_compositor, self.truth, self.line_in) {
-            (Some(r), Truth::Hover(h), Some(since)) if r == h => Some((r, since)),
-            _ => None,
-        }
-    }
-
     /// The selection is `selection` at `now`, at the bar's `scale_percent`: the marks set
     /// off after any change of what it shows.
     pub fn update(&mut self, selection: &Selection, scale_percent: u32, now: Instant) {
         self.show(Truth::of(selection), scale_percent, now);
     }
 
-    /// The line held on the compositor that went with nothing else to show: where it was,
-    /// when it came in and when it went. The compositor fades it out where it is, with the
-    /// light's cover, on the same clock ([`line_leave`]); the marks draw no ghost of it.
-    /// `None` again once a highlight that came back took that line on: the marks draw it
-    /// from then, and it goes from the compositor in the same frame.
-    pub fn compositor_leave(&self) -> Option<LineLeave> {
-        self.left_compositor
+    /// The zone line at `now`, for its one drawer: coming in where there was none (faded
+    /// in and closed in by the compositor), held, flying on a [`Spring`] from one window to
+    /// another (picking up where it is and how fast it goes), and fading out where it went
+    /// with nothing else to show; `None` once gone, and from the moment a click opens it
+    /// into the selection's outline. With Windows' "Animation effects" off, on the window
+    /// under the pointer, in full, or nothing.
+    pub fn zone_line(&self, now: Instant) -> Option<ZoneLineView> {
+        if !self.enabled {
+            return match self.truth {
+                Truth::Hover(r) => Some(ZoneLineView {
+                    rect: r,
+                    target: r,
+                    entrance: None,
+                    opacity: LineOpacity::full(now),
+                }),
+                _ => None,
+            };
+        }
+        let l = self.line?;
+        if l.opacity.to <= 0.0 && l.opacity.done(now) {
+            return None;
+        }
+        let target = whole(l.spring.target());
+        let rect = match l.entrance {
+            Some(_) => target,
+            None => whole(on_pixels(l.spring.at(now))),
+        };
+        Some(ZoneLineView {
+            rect,
+            target,
+            entrance: l.entrance,
+            opacity: l.opacity,
+        })
+    }
+
+    /// The zone line where it flies at `now`, on whole pixels; `None` while it comes in,
+    /// rests, or there is none.
+    fn flying(&self, now: Instant) -> Option<RectF> {
+        self.line
+            .filter(|l| l.entrance.is_none() && !l.spring.seated(now))
+            .map(|l| on_pixels(l.spring.at(now)))
     }
 
     /// The selection shows `to` from `now`.
@@ -559,117 +622,77 @@ impl SelectionAnimations {
             return;
         }
         self.truth = to;
-        // What goes fades where it is.
-        let goes = matches!(to, Truth::None | Truth::Drag(_) | Truth::Drawing);
-        // A line the compositor holds that goes leaves there; anything else to show: the
-        // marks take the line back from the compositor, from where its entrance got to (its
-        // spring and its fade run on the same clock).
-        let held = self.on_compositor.take();
-        if let (Truth::Hover(r), Some(came_in)) = (from, self.line_in)
-            && goes
-            && held == Some(r)
-        {
-            self.left_compositor = Some(LineLeave {
-                rect: r,
-                came_in,
-                since: now,
-            });
-        }
         if !self.enabled {
+            self.line = None;
             return;
         }
+        // What goes fades where it is.
+        let goes = matches!(to, Truth::None | Truth::Drag(_) | Truth::Drawing);
         // The line that went, taken on by a highlight that comes back while it still fades
         // (with the light's fade, which it turns back with).
-        let back = self
-            .gone
-            .take()
-            .filter(|_| {
-                self.fly_on
-                    && self.fade_light
-                    && matches!((from, to), (Truth::None, Truth::Hover(_)))
-            })
-            .and_then(|g| g.opacity(now).map(|opacity| (g.line, opacity)));
-        self.fade_the_light(from, to, back.is_some(), now);
+        let back = self.fly_on
+            && self.fade_light
+            && matches!((from, to), (Truth::None, Truth::Hover(_)))
+            && self
+                .line
+                .is_some_and(|l| l.opacity.to <= 0.0 && !l.opacity.done(now));
+        self.fade_the_light(from, to, back, now);
         match from {
-            Truth::Hover(r) if goes && held == Some(r) => {
-                if let (Truth::None, Some(came_in)) = (to, self.line_in) {
-                    self.gone = Some(Gone {
-                        line: self
-                            .line
-                            .unwrap_or_else(|| Spring::new(self.omega, RectF::from(r), now)),
-                        opacity: line_opacity(came_in, now),
-                        since: now,
-                    });
-                }
-            }
-            Truth::Hover(r) if goes => {
-                let at = self.line.map_or(RectF::from(r), |s| on_pixels(s.at(now)));
-                self.ghost = Some((MarksGhost::Line(at), now));
-                if to == Truth::None {
-                    self.gone = Some(Gone {
-                        line: Spring::new(self.omega, at, now),
-                        opacity: 1.0,
-                        since: now,
-                    });
+            // The line stays where it is and fades out there; while it still came in, the
+            // compositor closes it in on its window meanwhile.
+            Truth::Hover(_) if goes => {
+                if let Some(l) = &mut self.line {
+                    if l.entrance.is_none() {
+                        l.spring = Spring::new(self.omega, on_pixels(l.spring.at(now)), now);
+                    }
+                    l.opacity = l.opacity.towards(0.0, now);
                 }
             }
             Truth::Selected(s) if goes => self.ghost = Some((MarksGhost::Selection(s), now)),
             _ => {}
         }
-        if !matches!(to, Truth::Hover(_)) {
+        // A selection's outline opens from the line: from this moment it is the marks'.
+        if matches!(to, Truth::Selected(_) | Truth::Shape) {
             self.line = None;
-            self.line_in = None;
-            self.closing = None;
-        }
-        self.appearing = false;
-        // A highlight back while the last one still fades where it went: that line flies on
-        // to the window, from where it is and at the opacity it has, which rises again; the
-        // marks draw it from this frame, whichever layer it left on.
-        if let (Some((mut line, opacity)), Truth::Hover(r)) = (back, to) {
-            line.retarget(RectF::from(r), now);
-            self.line = Some(line);
-            self.line_in = Some(
-                now.checked_sub(MARKS_FADE.mul_f32(opacity.min(1.0)))
-                    .unwrap_or(now),
-            );
-            self.closing = None;
-            if matches!(self.ghost, Some((MarksGhost::Line(_), _))) {
-                self.ghost = None;
-            }
-            self.left_compositor = None;
-            return;
         }
         match (from, to) {
-            // Window to window: the line flies on from where it is.
-            (Truth::Hover(_), Truth::Hover(r)) => match &mut self.line {
-                Some(line) => line.retarget(RectF::from(r), now),
-                None => self.line = Some(Spring::new(self.omega, RectF::from(r), now)),
-            },
-            // Started over over a window: the handles fade, the dashes close back into
-            // the line and it flies to the window.
+            // Window to window, or back while the line that went still fades: it flies on
+            // from where it is, with the speed it has; one that went turns back from the
+            // opacity it got to.
+            (Truth::Hover(_), Truth::Hover(r)) => self.fly_line(r, now),
+            (_, Truth::Hover(r)) if back => {
+                self.fly_line(r, now);
+                if let Some(l) = &mut self.line {
+                    l.opacity = l.opacity.towards(1.0, now);
+                }
+            }
+            // Started over over a window: the handles fade, and the line flies from the
+            // selection to the window.
             (Truth::Selected(s), Truth::Hover(r)) => {
                 self.ghost = Some((MarksGhost::Handles(s), now));
-                self.closing = Some(now);
-                self.line_in = None;
-                let mut line = Spring::new(self.omega, RectF::from(s), now);
-                line.retarget(RectF::from(r), now);
-                self.line = Some(line);
+                let mut spring = Spring::new(self.omega, RectF::from(s), now);
+                spring.retarget(RectF::from(r), now);
+                self.line = Some(LineState {
+                    spring,
+                    opacity: LineOpacity::full(now),
+                    entrance: None,
+                });
             }
-            // A highlight where there was none: it fades in and closes in on the window.
+            // A highlight where there was none: it fades in and closes in on the window, in
+            // place of any line that went.
             (_, Truth::Hover(r)) => {
                 let out = dip_to_px(APPEAR_DIP, scale_percent) as f32;
-                let mut line = Spring::new(self.omega, RectF::from(r).grow(out), now);
-                line.retarget(RectF::from(r), now);
-                self.line = Some(line);
-                self.line_in = Some(now);
-                self.appearing = true;
-                self.closing = None;
-                // The compositor's layer holds one line: while one leaves there, the marks
-                // bring this one in.
-                let leaving = self.left_compositor.is_some_and(|l| l.running(now));
-                if self.compositor && !leaving {
-                    self.on_compositor = Some(r);
-                }
+                let mut spring = Spring::new(self.omega, RectF::from(r).grow(out), now);
+                spring.retarget(RectF::from(r), now);
+                self.line = Some(LineState {
+                    spring,
+                    opacity: LineOpacity {
+                        from: 0.0,
+                        to: 1.0,
+                        since: now,
+                    },
+                    entrance: Some(now),
+                });
             }
             // A resize or a nudge of the selection is never eased.
             (Truth::Selected(_), Truth::Selected(_)) => {}
@@ -686,6 +709,24 @@ impl SelectionAnimations {
             }
             (Truth::Drawing, Truth::Shape) => self.closed = Some(now),
             _ => {}
+        }
+    }
+
+    /// The line flies to `r` from `now`, from where it is (also from its way in) and with
+    /// the speed it has.
+    fn fly_line(&mut self, r: Rect, now: Instant) {
+        match &mut self.line {
+            Some(l) => {
+                l.spring.retarget(RectF::from(r), now);
+                l.entrance = None;
+            }
+            None => {
+                self.line = Some(LineState {
+                    spring: Spring::new(self.omega, RectF::from(r), now),
+                    opacity: LineOpacity::full(now),
+                    entrance: None,
+                });
+            }
         }
     }
 
@@ -715,8 +756,8 @@ impl SelectionAnimations {
             (Truth::Hover(r), Truth::None) => {
                 let at = self
                     .line
-                    .filter(|_| !self.appearing)
-                    .map_or(r, |s| whole(on_pixels(s.at(now))));
+                    .filter(|l| l.entrance.is_none())
+                    .map_or(r, |l| whole(on_pixels(l.spring.at(now))));
                 let from = run.map_or(0.0, |l| l.opacity(now));
                 Some(LightRun {
                     at: Some(at),
@@ -733,6 +774,7 @@ impl SelectionAnimations {
     /// The marks at `now`.
     pub fn motion(&self, now: Instant) -> SelectionMotion {
         let mut m = SelectionMotion::SETTLED;
+        m.zone = self.zone_line(now);
         if !self.enabled {
             return m;
         }
@@ -744,19 +786,7 @@ impl SelectionAnimations {
             Some(ease(since, length, curve)).filter(|k| *k < 1.0)
         };
         match self.truth {
-            Truth::Hover(r) if self.on_compositor == Some(r) => m.line_on_compositor = true,
-            Truth::Hover(_) => {
-                m.line = self
-                    .line
-                    .filter(|s| !s.seated(now))
-                    .map(|s| on_pixels(s.at(now)));
-                m.light = m.line.filter(|_| !self.appearing).map(whole);
-                m.line_fade = self.line_in.and_then(|t| running(t, MARKS_FADE, linear));
-                m.gap = self
-                    .closing
-                    .and_then(|t| running(t, MARKS_FADE, decelerate))
-                    .map(|k| 1.0 - k);
-            }
+            Truth::Hover(_) => m.light = self.flying(now).map(whole),
             Truth::Selected(_) => {
                 if let Some((t, opens)) = self.commit {
                     if opens {
@@ -799,14 +829,15 @@ impl SelectionAnimations {
         m
     }
 
-    /// Whether anything still moves at `now`: keep painting until it is false.
+    /// Whether anything still moves at `now` that needs frames: keep painting until it is
+    /// false. The compositor runs the zone line's entrance and fades by itself, and the
+    /// light's coming in; its flight takes a frame a refresh (with the light it lies on), and
+    /// a light that goes holds the dim open until its end, which a frame closes.
     pub fn running(&self, now: Instant) -> bool {
         let mut m = self.motion(now);
-        // The compositor runs the line's entrance by itself, and the light's coming in; a
-        // light that goes holds the dim open until its end, which a frame closes.
-        m.line_on_compositor = false;
+        m.zone = None;
         m.light_fade = m.light_fade.filter(LightFade::goes);
-        m != SelectionMotion::SETTLED
+        m != SelectionMotion::SETTLED || self.flying(now).is_some()
     }
 }
 
@@ -935,42 +966,6 @@ impl CropMotion {
     }
 }
 
-/// A line the compositor held leaving there ([`SelectionAnimations::compositor_leave`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LineLeave {
-    /// The window it was over, in virtual-desktop pixels.
-    pub rect: Rect,
-    /// When it began to come in.
-    pub came_in: Instant,
-    /// When it went.
-    pub since: Instant,
-}
-
-impl LineLeave {
-    /// Its fade out ([`line_leave`]).
-    pub fn curve(&self) -> CubicCurve {
-        line_leave(self.came_in, self.since)
-    }
-
-    /// Whether it still fades at `now`.
-    pub fn running(&self, now: Instant) -> bool {
-        now < self.since + MARKS_FADE.mul_f32(line_opacity(self.came_in, self.since))
-    }
-}
-
-/// The opacity of a line on the compositor that `came_in` at `now`, linear from 0 to 1 over
-/// [`MARKS_FADE`] ([`appear_curves`]).
-fn line_opacity(came_in: Instant, now: Instant) -> f32 {
-    (now.saturating_duration_since(came_in).as_secs_f32() / MARKS_FADE.as_secs_f32()).min(1.0)
-}
-
-/// A line on the compositor that `came_in` leaving at `now`, as the marks' line goes (a
-/// [`MarksGhost::Line`]): its opacity linear from where its entrance got to down to 0, at
-/// the rate of [`MARKS_FADE`] for the whole way.
-pub fn line_leave(came_in: Instant, now: Instant) -> CubicCurve {
-    leave_from(line_opacity(came_in, now))
-}
-
 /// The marks leaving as marks that go fade where they are ([`MarksGhost`]): their opacity
 /// linear from 1 to 0 over [`MARKS_FADE`], for the compositor to run.
 pub fn marks_leave() -> CubicCurve {
@@ -997,26 +992,15 @@ pub fn appear_out_px(scale_percent: u32) -> f32 {
     dip_to_px(APPEAR_DIP, scale_percent) as f32
 }
 
-/// The compositor's curves for a line coming in over `window` (pixels), `out` pixels
-/// outside it at first: its opacity, linear from 0 to 1 over [`MARKS_FADE`]; and its scale
-/// about the window's centre across and down, which keep the line's outer edge where
-/// [`Spring`] puts it when the marks draw it (each edge on its own spring, the same path
-/// for all four as they start equally far out and at rest, aiming [`LAND_PX`] past the
-/// window): `1 + 2·r(t)/size`, `r(t) = (out + LAND_PX)·f(t) − LAND_PX` the pixels still to
-/// go, `f(t) = (1 + ω(1 − KICK)t)·e^(−ωt)`, in cubic pieces, then 1 once on the window.
-pub fn appear_curves(window: Rect, out: f32) -> (CubicCurve, CubicCurve, CubicCurve) {
-    let fade = MARKS_FADE.as_secs_f64();
-    let opacity = CubicCurve {
-        pieces: vec![CubicPiece {
-            begin: 0.0,
-            constant: 0.0,
-            linear: (1.0 / fade) as f32,
-            quadratic: 0.0,
-            cubic: 0.0,
-        }],
-        duration: fade,
-        end: 1.0,
-    };
+/// The compositor's curves for the zone line coming in over `window` (pixels), `out` pixels
+/// outside it at first ([`ZoneLineView::entrance`]): its scale about the window's centre
+/// across and down, which keep the line's outer edge where its [`Spring`] has it (each edge
+/// on its own spring, the same path for all four as they start equally far out and at rest,
+/// aiming [`LAND_PX`] past the window), so a flight that starts on its way in goes on from
+/// there: `1 + 2·r(t)/size`, `r(t) = (out + LAND_PX)·f(t) − LAND_PX` the pixels still to go,
+/// `f(t) = (1 + ω(1 − KICK)t)·e^(−ωt)`, in cubic pieces, then 1 once on the window. Its fade in
+/// is [`ZoneLineView::opacity`].
+pub fn appear_curves(window: Rect, out: f32) -> (CubicCurve, CubicCurve) {
     let w = f64::from(table::SPRING_PER_S);
     let kick = f64::from(KICK);
     let f = move |t: f64| (1.0 + w * (1.0 - kick) * t) * (-w * t).exp();
@@ -1049,7 +1033,7 @@ pub fn appear_curves(window: Rect, out: f32) -> (CubicCurve, CubicCurve, CubicCu
             |t| k * reach * df(t),
         )
     };
-    (opacity, scale(window.width()), scale(window.height()))
+    (scale(window.width()), scale(window.height()))
 }
 
 /// `value` from 0 to `duration` seconds in `n` cubic pieces matching it and its slope
@@ -1267,17 +1251,31 @@ mod tests {
         bottom: 500,
     };
 
+    /// The zone line at `now`; it must be there.
+    #[track_caller]
+    fn zone(a: &SelectionAnimations, now: Instant) -> ZoneLineView {
+        a.zone_line(now).expect("a zone line")
+    }
+
     #[test]
-    fn a_highlight_fades_in_and_closes_in_then_rests() {
+    fn a_highlight_fades_in_and_closes_in_on_the_compositor_with_no_frame() {
         let now = Instant::now();
         let mut a = SelectionAnimations::new(true);
         a.show(Truth::Hover(LEFT), 150, now);
-        let m = a.motion(now);
-        // 6 DIPs out at 150 %: 9 pixels, fading in from nothing.
-        assert_eq!(m.line, Some(RectF::from(LEFT).grow(9.0)));
-        assert_eq!(m.line_fade, Some(0.0));
-        assert!(a.running(now + MARKS_FADE / 2));
-        assert!(!a.running(now + Duration::from_millis(100)));
+        let z = zone(&a, now);
+        // On its window, closed in from outside it by the compositor, fading in from nothing.
+        assert_eq!((z.rect, z.target, z.entrance), (LEFT, LEFT, Some(now)));
+        assert_eq!(
+            (z.opacity.from, z.opacity.to, z.opacity.since),
+            (0.0, 1.0, now)
+        );
+        assert!((z.opacity.at(now + MARKS_FADE / 2) - 0.5).abs() < 0.01);
+        // The marks show nothing of it, and no frame is asked for.
+        assert_eq!(a.motion(now).light, None);
+        assert!(!a.running(now));
+        assert!(!a.running(now + MARKS_FADE / 2));
+        // Held: the same line, the same curves, whenever asked.
+        assert_eq!(a.zone_line(now + Duration::from_secs(1)), Some(z));
     }
 
     #[test]
@@ -1289,8 +1287,9 @@ mod tests {
         let click = now + Duration::from_millis(220);
         a.show(Truth::Selected(RIGHT), 100, click);
         let m = a.motion(click);
-        // On the window at once, solid, the handles not grown yet.
-        assert_eq!(m.line, None);
+        // The zone line is gone in the click's frame: the selection's outline opens from it,
+        // solid, the handles not grown yet.
+        assert_eq!(m.zone, None);
         assert_eq!(
             (m.gap, m.step, m.handles),
             (Some(0.0), Some(0.0), Some((0.0, 0.0)))
@@ -1318,20 +1317,25 @@ mod tests {
         let now = Instant::now();
         let mut a = SelectionAnimations::new(true);
         a.show(Truth::Selected(LEFT), 100, now);
-        // Started over over a window: the handles fade, the dashes close into the line,
-        // and it flies from the selection to the window.
+        // Started over over a window: the handles fade, and the line flies from the
+        // selection to the window, in full.
         let over = now + Duration::from_secs(1);
         a.show(Truth::Hover(RIGHT), 100, over);
         let m = a.motion(over);
         assert_eq!(m.ghost, Some((MarksGhost::Handles(LEFT), 1.0)));
-        assert_eq!(m.gap, Some(1.0));
-        assert_eq!(m.line, Some(RectF::from(LEFT)));
-        // The pointer leaves the last window: its line fades where it is.
+        let z = m.zone.expect("the line");
+        assert_eq!((z.rect, z.target, z.entrance), (LEFT, RIGHT, None));
+        assert_eq!(z.opacity, LineOpacity::full(over));
+        // The pointer leaves the last window: its line fades where it is, and stays there.
         let gone = over + FRAME * 2;
-        let at = a.motion(gone).line;
+        let at = zone(&a, gone).rect;
         a.show(Truth::None, 100, gone);
-        assert_eq!(a.motion(gone).ghost.map(|g| g.0), at.map(MarksGhost::Line));
-        assert_eq!(a.motion(gone + MARKS_FADE).ghost, None);
+        let z = zone(&a, gone);
+        assert_eq!((z.rect, z.target), (at, at));
+        assert_eq!((z.opacity.from, z.opacity.to), (1.0, 0.0));
+        assert_eq!(zone(&a, gone + MARKS_FADE / 2).rect, at);
+        assert_eq!(a.zone_line(gone + MARKS_FADE), None);
+        assert!(!a.running(gone + MARKS_FADE));
     }
 
     #[test]
@@ -1340,25 +1344,24 @@ mod tests {
         let mut a = SelectionAnimations::new(true);
         // Appearing: the light is on the window at once while the line closes in.
         a.show(Truth::Hover(LEFT), 150, now);
-        assert!(a.motion(now).line.is_some());
         assert_eq!(a.motion(now).light, None);
         let moved = now + Duration::from_secs(1);
         a.show(Truth::Hover(RIGHT), 150, moved);
         let mut seated = None;
         for n in 0..240u32 {
             let m = a.motion(moved + FRAME * n);
-            match (m.line, m.light) {
+            let z = m.zone.expect("the line");
+            assert_eq!((z.target, z.entrance), (RIGHT, None), "frame {n}");
+            match m.light {
                 // One piece: the light is the line's rectangle, on whole pixels.
-                (Some(line), Some(light)) => {
-                    assert_eq!(RectF::from(light), line, "frame {n}");
-                    assert_eq!(on_pixels(line), line, "frame {n}");
-                }
-                (None, None) => {
+                Some(light) => assert_eq!(light, z.rect, "frame {n}"),
+                None => {
+                    assert_eq!(z.rect, RIGHT, "frame {n}");
                     seated = Some(n);
                     break;
                 }
-                other => panic!("frame {n}: {other:?}"),
             }
+            assert!(a.running(moved + FRAME * n), "frame {n}");
         }
         // In the change's frame both are still on the window left; mid-flight between them.
         assert_eq!(a.motion(moved).light, Some(LEFT));
@@ -1366,21 +1369,20 @@ mod tests {
             .motion(moved + Duration::from_secs_f32(1.0 / a.omega))
             .light;
         assert!(mid.is_some_and(|m| m.left > LEFT.left && m.left < RIGHT.left));
-        // Seated: on the window (`None` paints both at the selection's window).
         assert!(seated.is_some());
         assert!(!a.running(moved + Duration::from_secs(1)));
     }
 
     #[test]
     fn a_glide_lands_on_whole_pixels_without_a_late_last_step() {
-        // The refreshes (240 Hz) at which the line, drawn on whole pixels, shows somewhere
-        // new, until it rests: `None` paints it on its window.
-        fn steps(a: &SelectionAnimations, window: Rect, from: Instant) -> Vec<u32> {
+        // The refreshes (240 Hz) at which the line, on whole pixels, shows somewhere new,
+        // until it rests.
+        fn steps(a: &SelectionAnimations, from: Instant) -> Vec<u32> {
             let mut shown = None;
             let mut steps = Vec::new();
             for n in 0..240u32 {
                 let now = from + FRAME * n;
-                let at = a.motion(now).line.unwrap_or(RectF::from(window));
+                let at = a.zone_line(now).map(|z| z.rect);
                 if shown != Some(at) {
                     steps.push(n);
                     shown = Some(at);
@@ -1410,7 +1412,7 @@ mod tests {
             // Off the refreshes' beat by a quarter of one at a time.
             let moved = now + Duration::from_secs(1) + FRAME * phase / 4;
             a.show(Truth::Hover(to), 150, moved);
-            let steps = steps(&a, to, moved);
+            let steps = steps(&a, moved);
             let gaps: Vec<u32> = steps.windows(2).map(|w| w[1] - w[0]).collect();
             // Its last two steps come at most two refreshes apart, and it rests with its
             // last one: no frame after it.
@@ -1422,13 +1424,11 @@ mod tests {
                 !a.running(moved + FRAME * steps[steps.len() - 1]),
                 "{steps:?}"
             );
+            assert_eq!(
+                a.zone_line(moved + Duration::from_secs(1)).map(|z| z.rect),
+                Some(to)
+            );
         }
-        // A line coming in where there was none (by the marks: no compositor) lands the same.
-        let mut a = SelectionAnimations::new(true);
-        a.show(Truth::Hover(LEFT), 150, now);
-        let steps = steps(&a, LEFT, now);
-        let gaps: Vec<u32> = steps.windows(2).map(|w| w[1] - w[0]).collect();
-        assert!(gaps[gaps.len() - 2..].iter().all(|g| *g <= 2), "{steps:?}");
     }
 
     #[test]
@@ -1453,7 +1453,16 @@ mod tests {
         let mut a = SelectionAnimations::new(false);
         a.show(Truth::Hover(LEFT), 100, now);
         a.show(Truth::Hover(RIGHT), 100, now);
-        assert_eq!(a.motion(now), SelectionMotion::SETTLED);
+        let m = a.motion(now);
+        // The line on the window under the pointer, in full, at once.
+        assert_eq!(
+            m.zone.map(|z| (z.rect, z.entrance, z.opacity)),
+            Some((RIGHT, None, LineOpacity::full(now)))
+        );
+        assert_eq!(
+            SelectionMotion { zone: None, ..m },
+            SelectionMotion::SETTLED
+        );
         a.show(Truth::Selected(RIGHT), 100, now);
         a.show(Truth::None, 100, now);
         assert_eq!(a.motion(now), SelectionMotion::SETTLED);
@@ -1461,30 +1470,34 @@ mod tests {
     }
 
     #[test]
-    fn a_line_coming_in_is_the_compositors_and_handed_back_where_it_got_to() {
+    fn a_line_coming_in_flown_elsewhere_goes_on_from_where_its_entrance_got_to() {
         let now = Instant::now();
         let ms = |n: u64| now + Duration::from_millis(n);
-        let mut on = SelectionAnimations::new(true);
-        on.set_compositor(true);
-        let mut off = SelectionAnimations::new(true);
-        for a in [&mut on, &mut off] {
-            a.show(Truth::Hover(LEFT), 150, now);
-        }
-        // Held on the compositor: no frame of the marks is asked for.
-        assert_eq!(on.compositor_line(), Some((LEFT, now)));
-        assert!(on.motion(ms(20)).line_on_compositor);
-        assert!(!on.running(ms(20)) && off.running(ms(20)));
-        // The pointer goes to another window mid-way: the marks take the line back and go on
-        // exactly as if they had drawn it from the start (its fade not restarted).
-        for a in [&mut on, &mut off] {
-            a.show(Truth::Hover(RIGHT), 150, ms(30));
-        }
-        assert_eq!(on.compositor_line(), None);
-        for t in [30, 34, 50, 90, 200] {
-            assert_eq!(on.motion(ms(t)), off.motion(ms(t)), "at {t} ms");
-        }
-        let fade = on.motion(ms(34)).line_fade.unwrap();
-        assert!((fade - 34.0 / 83.0).abs() < 0.01, "{fade}");
+        let mut a = SelectionAnimations::new(true);
+        a.show(Truth::Hover(LEFT), 150, now);
+        // The pointer goes to another window mid-way: the line flies on from where the
+        // compositor's close-in has it (the spring it follows), its fade not restarted.
+        let mut spring = Spring::new(
+            table::SPRING_PER_S,
+            RectF::from(LEFT).grow(appear_out_px(150)),
+            now,
+        );
+        spring.retarget(RectF::from(LEFT), now);
+        a.show(Truth::Hover(RIGHT), 150, ms(30));
+        let z = zone(&a, ms(30));
+        assert_eq!((z.entrance, z.target), (None, RIGHT));
+        assert_eq!(z.rect, whole(on_pixels(spring.at(ms(30)))));
+        assert_eq!(
+            z.opacity,
+            LineOpacity {
+                from: 0.0,
+                to: 1.0,
+                since: now
+            }
+        );
+        // From now on it takes a frame a refresh until it rests on the window.
+        assert!(a.running(ms(34)));
+        assert!(!a.running(ms(1000)));
     }
 
     #[test]
@@ -1492,7 +1505,6 @@ mod tests {
         let now = Instant::now();
         let ms = |n: u64| now + Duration::from_millis(n);
         let mut a = SelectionAnimations::new(true);
-        a.set_compositor(true);
         // Coming in: its cover fades from the dim to nothing over the line's fade, on the
         // compositor, which asks for no frame.
         a.show(Truth::Hover(LEFT), 100, now);
@@ -1536,83 +1548,153 @@ mod tests {
     fn a_highlight_back_while_the_last_one_fades_flies_on_from_it() {
         let now = Instant::now();
         let ms = |n: u64| now + Duration::from_millis(n);
-        // Whichever layer held the line that went: the compositor's, or the marks'.
-        for compositor in [true, false] {
-            let mut a = SelectionAnimations::new(true);
-            a.set_compositor(compositor);
-            a.show(Truth::Hover(LEFT), 100, now);
-            let went = ms(500);
-            a.show(Truth::None, 100, went);
-            assert_eq!(a.compositor_leave().is_some(), compositor);
-            // Another window lights a quarter of the way into its fade.
-            let back = went + MARKS_FADE / 4;
-            a.show(Truth::Hover(RIGHT), 100, back);
-            let m = a.motion(back);
-            // One line, the one that went: where it was, at the opacity it had, drawn by the
-            // marks; no ghost of it, none left on the compositor, no entrance.
-            assert_eq!(m.line, Some(RectF::from(LEFT)), "compositor {compositor}");
-            assert_eq!(m.light, Some(LEFT));
-            let fade = m.line_fade.expect("still rising");
-            assert!((fade - 0.75).abs() < 0.01, "{fade}");
-            assert_eq!(m.ghost, None);
-            assert!(!m.line_on_compositor);
-            assert_eq!((a.compositor_leave(), a.compositor_line()), (None, None));
-            // The light's cover turns back from where it got to, over the light as it flies.
-            let f = m.light_fade.expect("turns back");
-            assert!((f.from - 0.25).abs() < 0.01 && f.to == 0.0, "{f:?}");
-            assert_eq!(f.rect, LEFT);
-            // It flies to the other window, line and light as one, the opacity only rising.
-            let (mut left, mut opacity) = (LEFT.left as f32, fade);
-            for t in 1..=60 {
-                let at = back + FRAME * t;
-                let m = a.motion(at);
-                let line = m.line.unwrap_or(RectF::from(RIGHT));
-                assert!(
-                    line.left >= left && line.left <= RIGHT.left as f32,
-                    "{line:?}"
-                );
-                assert_eq!(m.light.unwrap_or(RIGHT), whole(line));
-                if let Some(f) = m.light_fade {
-                    assert_eq!(f.rect, whole(line), "the cover lies on the light");
-                }
-                let o = m.line_fade.unwrap_or(1.0);
-                assert!(o >= opacity, "{o} after {opacity}");
-                assert_eq!(m.ghost, None);
-                (left, opacity) = (line.left, o);
+        let mut a = SelectionAnimations::new(true);
+        a.show(Truth::Hover(LEFT), 100, now);
+        let went = ms(500);
+        a.show(Truth::None, 100, went);
+        // Another window lights a quarter of the way into its fade.
+        let back = went + MARKS_FADE / 4;
+        a.show(Truth::Hover(RIGHT), 100, back);
+        let m = a.motion(back);
+        // One line, the one that went: where it was, at the opacity it had, rising again;
+        // no entrance, no ghost.
+        let z = m.zone.expect("the line");
+        assert_eq!((z.rect, z.target, z.entrance), (LEFT, RIGHT, None));
+        assert!(
+            (z.opacity.from - 0.75).abs() < 0.01 && z.opacity.to == 1.0,
+            "{z:?}"
+        );
+        assert_eq!(m.light, Some(LEFT));
+        assert_eq!(m.ghost, None);
+        // The light's cover turns back from where it got to, over the light as it flies.
+        let f = m.light_fade.expect("turns back");
+        assert!((f.from - 0.25).abs() < 0.01 && f.to == 0.0, "{f:?}");
+        assert_eq!(f.rect, LEFT);
+        // It flies to the other window, line and light as one, the opacity only rising.
+        let (mut left, mut opacity) = (LEFT.left, z.opacity.at(back));
+        for t in 1..=60 {
+            let at = back + FRAME * t;
+            let m = a.motion(at);
+            let z = m.zone.expect("the line");
+            assert!(z.rect.left >= left && z.rect.left <= RIGHT.left, "{z:?}");
+            assert_eq!(m.light.unwrap_or(RIGHT), z.rect);
+            if let Some(f) = m.light_fade {
+                assert_eq!(f.rect, z.rect, "the cover lies on the light");
             }
-            assert_eq!(a.motion(ms(1200)), SelectionMotion::SETTLED);
-            assert!(!a.running(ms(1200)));
-            // The same window again, mid-fade: the line turns back where it is.
-            a.show(Truth::None, 100, ms(2000));
-            a.show(Truth::Hover(RIGHT), 100, ms(2000) + MARKS_FADE / 2);
-            let m = a.motion(ms(2000) + MARKS_FADE / 2);
-            assert_eq!((m.line, m.light, m.ghost), (None, None, None));
-            assert!((m.line_fade.unwrap() - 0.5).abs() < 0.01);
-            // Once its fade is over, a highlight comes in as from nothing.
-            a.show(Truth::None, 100, ms(3000));
-            let later = ms(3000) + MARKS_FADE + FRAME;
-            a.show(Truth::Hover(LEFT), 100, later);
-            let m = a.motion(later);
-            assert_eq!(m.light_fade.map(|f| (f.rect, f.from)), Some((LEFT, 1.0)));
-            assert_eq!(m.light, None, "the light is on its window at once");
-            assert_eq!(m.line_on_compositor, compositor);
+            let o = z.opacity.at(at);
+            assert!(o >= opacity, "{o} after {opacity}");
+            (left, opacity) = (z.rect.left, o);
         }
-        // Switched off: the one that went fades on where it is, the other comes in.
+        assert!(!a.running(ms(1200)));
+        assert_eq!(zone(&a, ms(1200)).rect, RIGHT);
+        // The same window again, mid-fade: the line turns back where it is.
+        a.show(Truth::None, 100, ms(2000));
+        a.show(Truth::Hover(RIGHT), 100, ms(2000) + MARKS_FADE / 2);
+        let z = zone(&a, ms(2000) + MARKS_FADE / 2);
+        assert_eq!((z.rect, z.entrance), (RIGHT, None));
+        assert!((z.opacity.from - 0.5).abs() < 0.01 && z.opacity.to == 1.0);
+        // Once its fade is over, a highlight comes in as from nothing.
+        a.show(Truth::None, 100, ms(3000));
+        let later = ms(3000) + MARKS_FADE + FRAME;
+        a.show(Truth::Hover(LEFT), 100, later);
+        let m = a.motion(later);
+        assert_eq!(m.light_fade.map(|f| (f.rect, f.from)), Some((LEFT, 1.0)));
+        assert_eq!(m.light, None, "the light is on its window at once");
+        assert_eq!(m.zone.and_then(|z| z.entrance), Some(later));
+        // Switched off: the other comes in as from nothing, in place of the one that went.
         let mut off = SelectionAnimations::new(true);
         off.set_fly_on(false);
         off.show(Truth::Hover(LEFT), 100, now);
         off.show(Truth::None, 100, ms(500));
-        off.show(Truth::Hover(RIGHT), 100, ms(500) + MARKS_FADE / 4);
-        let m = off.motion(ms(500) + MARKS_FADE / 4);
-        assert!(matches!(m.ghost, Some((MarksGhost::Line(_), _))), "{m:?}");
+        let lit = ms(500) + MARKS_FADE / 4;
+        off.show(Truth::Hover(RIGHT), 100, lit);
+        let m = off.motion(lit);
+        assert_eq!(
+            m.zone.map(|z| (z.rect, z.entrance, z.opacity.from)),
+            Some((RIGHT, Some(lit), 0.0))
+        );
         assert_eq!(m.light_fade.map(|f| (f.rect, f.from)), Some((RIGHT, 1.0)));
+    }
+
+    /// Every hand-off the zone line went through before it had one drawer (the overlay's log
+    /// of 2026-12-12: settle, leave, hold's end, warm flight, fly-on, taken back mid-entrance,
+    /// Space, a press, the exit's leave), as one run: at every refresh there is one line or
+    /// none, never a copy in the marks, and once a fade is over nothing is left where a line
+    /// was.
+    #[test]
+    fn the_zone_line_has_one_drawer_through_every_hand_off() {
+        let now = Instant::now();
+        let ms = |n: u64| now + Duration::from_millis(n);
+        let a_zone = Rect {
+            left: 340,
+            top: 342,
+            right: 672,
+            bottom: 1281,
+        };
+        let b_zone = Rect {
+            left: 340,
+            top: 342,
+            right: 2060,
+            bottom: 469,
+        };
+        let mut a = SelectionAnimations::new(true);
+        let steps: [(u64, Truth); 13] = [
+            (0, Truth::Hover(a_zone)),       // settle: comes in
+            (400, Truth::None),              // leave: fades where it is
+            (900, Truth::Hover(a_zone)),     // lit again from nothing
+            (1000, Truth::Hover(b_zone)),    // taken back mid-entrance: flies from its way in
+            (1400, Truth::None),             // hold's end
+            (1420, Truth::Hover(a_zone)),    // fly-on while it fades
+            (1500, Truth::Hover(b_zone)),    // warm flight
+            (1900, Truth::None),             // Space mutes: leaves
+            (1930, Truth::Hover(b_zone)),    // Space again mid-leave: back
+            (2300, Truth::Drag(b_zone)),     // a press that drags: leaves where it is
+            (2700, Truth::Hover(a_zone)),    // released elsewhere and started over
+            (3100, Truth::Selected(a_zone)), // a click: the selection's outline takes it
+            (3500, Truth::None),
+        ];
+        let mut t = 0;
+        for (i, (at, truth)) in steps.iter().enumerate() {
+            let until = steps.get(i + 1).map_or(*at + 600, |s| s.0);
+            a.show(*truth, 150, ms(*at));
+            while t < until {
+                let when = ms(t);
+                let z = a.motion(when).zone;
+                match truth {
+                    // Lit: the one line goes to what is lit, from wherever it was.
+                    Truth::Hover(r) => assert_eq!(z.map(|z| z.target), Some(*r), "{t} ms"),
+                    // A click: the selection's outline took it at once.
+                    Truth::Selected(_) => assert_eq!(z, None, "{t} ms"),
+                    // Nothing lit: it fades where it went, then is gone.
+                    _ => {
+                        let left = ms(*at) + MARKS_FADE;
+                        if when >= left {
+                            assert_eq!(z, None, "{t} ms: left behind");
+                        } else if let Some(z) = z {
+                            assert_eq!((z.rect, z.opacity.to), (z.target, 0.0), "{t} ms");
+                        }
+                    }
+                }
+                t += 4;
+            }
+        }
+        // A click took it: none, and none after the last leave.
+        assert_eq!(a.zone_line(ms(3200)), None);
+        assert_eq!(a.zone_line(ms(4100)), None);
+        assert!(!a.running(ms(4100)));
     }
 
     #[test]
     fn the_compositors_scale_keeps_the_lines_outer_edge_where_the_spring_has_it() {
         let now = Instant::now();
         let out = appear_out_px(150);
-        let (opacity, sx, sy) = appear_curves(LEFT, out);
+        let (sx, sy) = appear_curves(LEFT, out);
+        let opacity = LineOpacity {
+            from: 0.0,
+            to: 1.0,
+            since: now,
+        }
+        .curve();
         let mut spring = Spring::new(table::SPRING_PER_S, RectF::from(LEFT).grow(out), now);
         spring.retarget(RectF::from(LEFT), now);
         let (cx, cy) = (300.0, 200.0);

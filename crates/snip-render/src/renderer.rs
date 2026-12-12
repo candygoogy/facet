@@ -77,8 +77,10 @@ use crate::easing::CubicCurve;
 
 mod content_fade;
 mod dot;
+mod zone_line;
 use crate::painter::{FormatCache, InkCache, Painter, Scratch, SharedFormats};
 pub use dot::{Dot, DotOpacity, pulse_opacity};
+pub use zone_line::ZoneLine;
 
 /// Maps a `windows` error to a [`WinError`] with `context`.
 pub(crate) fn win(context: &'static str) -> impl FnOnce(windows::core::Error) -> WinError {
@@ -704,9 +706,10 @@ impl Renderer {
                 .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR)
                 .and_then(|()| dim_group.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD))
                 .map_err(win("render: dim setup"))?;
-            // The highlight's layer: hidden (at 0) until shown; scaled about its centre while
-            // it closes in, by whole source pixels so its thin line stays crisp; its opacity
-            // multiplied in as it is composed where the device can.
+            // The highlight's layer, the zone line's ([`ZoneLine`]): hidden (at 0) until
+            // shown; scaled about its centre while it closes in, by whole source pixels so its
+            // thin line stays crisp (its edges, stretched along, are the same all along); its
+            // opacity multiplied in as it is composed where the device can.
             let _ = highlight
                 .cast::<IDCompositionVisual2>()
                 .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY));
@@ -817,47 +820,6 @@ impl Renderer {
         };
         let marks = self.swap_chain_target(marks_swap, size, true, paced, true, None)?;
         Ok((picture, marks, layers))
-    }
-
-    /// The target that paints the highlight's layer of `layers` ([`Layers::show_highlight`]):
-    /// a virtual surface of the window's size, which keeps memory only for the parts
-    /// painted ([`Target::begin_area`], [`Target::trim_surface`]). Shows from the next
-    /// commit once [`Layers::show_highlight`] shows the layer.
-    pub fn highlight_target(&self, layers: &Layers) -> Result<Target, WinError> {
-        self.dev().check()?;
-        let size = layers.window_size;
-        // SAFETY: plain calls on live objects of one device.
-        let (virtual_surface, surface) = unsafe {
-            let v = layers
-                .device
-                .CreateVirtualSurface(
-                    size.w,
-                    size.h,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_ALPHA_MODE_PREMULTIPLIED,
-                )
-                .map_err(win("render: CreateVirtualSurface"))?;
-            let s: IDCompositionSurface = v.cast().map_err(win("render: IDCompositionSurface"))?;
-            layers
-                .highlight
-                .SetContent(&s)
-                .map_err(win("render: IDCompositionVisual::SetContent"))?;
-            (v, s)
-        };
-        let ctx = self.context()?;
-        self.surface_target(
-            ctx,
-            size,
-            SurfaceLayer {
-                device: layers.device.clone(),
-                visual: layers.highlight.clone(),
-                surface,
-                drawing: None,
-                area: None,
-                origin: None,
-                trim: Some(virtual_surface),
-            },
-        )
     }
 
     /// [`Renderer::for_paced_window`]'s target.
@@ -1549,9 +1511,9 @@ pub struct Layers {
     multiply: bool,
     /// How the marks were last set ([`Layers::marks_set`]).
     marks_set: Cell<MarksSet>,
-    /// Between the dim and the marks: what [`Renderer::highlight_target`] paints (the line
-    /// over the window under the pointer), its opacity and its scale about a centre, which
-    /// the compositor can animate by itself ([`Layers::show_highlight`]).
+    /// Between the dim and the marks: the zone line's pieces ([`Renderer::zone_line`]), its
+    /// opacity and its scale about a centre, which the compositor can animate by itself
+    /// ([`Layers::scale_highlight`], [`Layers::fade_highlight`]).
     highlight: IDCompositionVisual,
     highlight_effect: IDCompositionEffectGroup,
     highlight_scale: IDCompositionScaleTransform,
@@ -1596,14 +1558,12 @@ struct Strip {
     mirrored: Option<DimSet>,
 }
 
-/// How the highlight's layer comes in ([`Layers::show_highlight`]): its opacity and its
-/// scale about `centre` (window pixels) follow the curves, `elapsed` into them already.
+/// How the highlight's layer closes in ([`Layers::scale_highlight`]): its scale about
+/// `centre` (window pixels) follows the curves, `elapsed` into them already.
 #[derive(Debug, Clone)]
 pub struct HighlightEntrance {
     /// The centre the layer is scaled about, in window pixels.
     pub centre: (f32, f32),
-    /// Its opacity over time.
-    pub opacity: CubicCurve,
     /// Its scale across over time.
     pub scale_x: CubicCurve,
     /// Its scale down over time.
@@ -2026,39 +1986,30 @@ impl Layers {
         }
     }
 
-    /// The highlight's layer shows from the next commit: at its final look, held (`None`),
-    /// or coming in on `entrance`'s curves, which the compositor runs by itself.
-    pub fn show_highlight(&self, entrance: Option<&HighlightEntrance>) -> Result<(), WinError> {
-        let Some(e) = entrance else {
-            // SAFETY: plain calls on live objects of one device.
-            unsafe {
-                self.highlight_scale
-                    .SetScaleX2(1.0)
-                    .and_then(|()| self.highlight_scale.SetScaleY2(1.0))
-            }
-            .and_then(|()| set_opacity(&self.highlight, &self.highlight_effect, 1.0))
-            .map_err(win("render: Layers::show_highlight"))?;
-            self.highlight_set.set(MarksSet::Held(1.0));
-            return Ok(());
-        };
+    /// The highlight's layer is scaled about a centre from the next commit as `entrance`
+    /// closes it in, which the compositor runs by itself; at its own size with `None`.
+    pub fn scale_highlight(&self, entrance: Option<&HighlightEntrance>) -> Result<(), WinError> {
         let set = || -> windows::core::Result<()> {
             // SAFETY: plain calls on live objects of one device; the animations are copied
             // by the setters, so they may go after.
             unsafe {
-                let scale_x = self.animation(&e.scale_x, e.elapsed)?;
-                let scale_y = self.animation(&e.scale_y, e.elapsed)?;
-                let opacity = self.animation(&e.opacity, e.elapsed)?;
-                self.highlight_scale.SetCenterX2(e.centre.0)?;
-                self.highlight_scale.SetCenterY2(e.centre.1)?;
-                self.highlight_scale.SetScaleX(&scale_x)?;
-                self.highlight_scale.SetScaleY(&scale_y)?;
-                self.highlight_effect.SetOpacity(&opacity)?;
-                self.highlight.SetEffect(&self.highlight_effect)
+                match entrance {
+                    None => {
+                        self.highlight_scale.SetScaleX2(1.0)?;
+                        self.highlight_scale.SetScaleY2(1.0)
+                    }
+                    Some(e) => {
+                        let scale_x = self.animation(&e.scale_x, e.elapsed)?;
+                        let scale_y = self.animation(&e.scale_y, e.elapsed)?;
+                        self.highlight_scale.SetCenterX2(e.centre.0)?;
+                        self.highlight_scale.SetCenterY2(e.centre.1)?;
+                        self.highlight_scale.SetScaleX(&scale_x)?;
+                        self.highlight_scale.SetScaleY(&scale_y)
+                    }
+                }
             }
         };
-        set().map_err(win("render: Layers::show_highlight"))?;
-        self.highlight_set.set(MarksSet::of(&e.opacity));
-        Ok(())
+        set().map_err(win("render: Layers::scale_highlight"))
     }
 
     /// The highlight's opacity follows `curve`, begun `elapsed` before the compositor's

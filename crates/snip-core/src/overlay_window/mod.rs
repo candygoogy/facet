@@ -692,16 +692,10 @@ struct Window {
     /// When the compositor's fade of the dim (the entrance's, or the exit's) started on this
     /// window; `None` while none runs.
     fade: Option<Instant>,
-    /// The highlight layer and the line it holds: painted once at its final look, the
-    /// compositor fades it in and closes it in by itself
-    /// ([`snip_render::SelectionAnimations::set_compositor`]); anything else the selection
-    /// shows takes the line back into the marks where it got to. Changed only through
-    /// [`Window::put_line`].
+    /// The zone line, the line over the window or zone the pointer lights: its one drawer,
+    /// on the highlight layer, changed only through [`Window::put_line`] (and at the exit
+    /// and the hide).
     line: line::HighlightLine,
-    /// Tests: the lines the marks layer's last frame draws, the one shown and one still
-    /// leaving ([`State::paint_windows`]).
-    #[cfg(test)]
-    marks_lines: (Option<Rect>, Option<snip_geometry::RectF>),
     /// The marks are held at 0 until a frame is presented while the window is shown: its
     /// layer may still hold an earlier capture's last frame, and a frame presented while
     /// the window is hidden is never shown (flip model).
@@ -805,8 +799,7 @@ impl Window {
 
     /// What the marks layer shows is unknown: its next frame paints it whole.
     fn forget_marks(&mut self) {
-        // The highlight layer's line is painted again too (a theme's change), still known to
-        // be shown: whatever comes next takes it away as it always does.
+        // The zone line is painted again too (a theme's change), where it is.
         self.line.forget();
         self.marks.presented = None;
         self.marks.shown_key = None;
@@ -3601,8 +3594,6 @@ impl State {
                 stale: false,
                 fade: None,
                 line: line::HighlightLine::new(),
-                #[cfg(test)]
-                marks_lines: (None, None),
                 veiled: false,
                 unveil_tries: 0,
                 unveil_waited: Duration::ZERO,
@@ -4089,9 +4080,6 @@ impl State {
             motion: BarAnimations::new(animating),
             marks_motion: {
                 let mut m = SelectionAnimations::new(animating);
-                // A line coming in is the compositor's to bring in and hold: a still
-                // pointer asks for no frame meanwhile ([`Window::highlight`]).
-                m.set_compositor(true);
                 // The light fades with the line ([`snip_render::LightFade`]); on the screen
                 // (2026-12-11, session 19) no later frame or latency than without.
                 m.set_light_fade(true);

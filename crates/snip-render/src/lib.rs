@@ -64,25 +64,24 @@ pub use controls::{
     CopyFade, CopyFades, CropLook, CropMotion, Entrance, ExtractorGlow, FLYOUT, FLYOUT_OPEN,
     FLYOUT_SLIDE_DIP, Flyout, FlyoutKind, GLOW_FADE, GLOW_TURN_DEG_PER_MS, GLOW_WIDEST_DIP,
     Highlights, KeyMatch, KeyTip, KeyTips, LENS, LENS_SIDE_DIP, LENS_ZOOM, LOUPE, Lens, LensLook,
-    LensMotion, LensView, LensZoom, LightFade, LineLeave, MAGNIFIER_CELLS, MAGNIFIER_FLIP,
+    LensMotion, LensView, LensZoom, LightFade, LineOpacity, MAGNIFIER_CELLS, MAGNIFIER_FLIP,
     MARKS_EXIT_MS, MARKS_FADE, MARKS_GROW, MENU, MORPH, Magnifier, MagnifierGlide, MagnifierView,
     MarksGhost, Menu, MenuKey, Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS, Readout,
     RecordAction, RecordMorph, START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations,
     SelectionMotion, Slider, Spring, StripMorph, TEXT_LAYER_REACH_PX, TIP, TextMenuItem, TextTools,
-    ToolbarKind, Tooltip, WordLines, WordRange, ZOOM_SLIDER_END, access_keys, appear_curves,
-    appear_out_px, bar_appearing, bar_key_tips, capture_bar, cells_around, chip_tooltip,
-    color_picker_bar, color_picker_bar_for, command_row, command_row_dividers,
+    ToolbarKind, Tooltip, WordLines, WordRange, ZOOM_SLIDER_END, ZoneLineView, access_keys,
+    appear_curves, appear_out_px, bar_appearing, bar_key_tips, capture_bar, cells_around,
+    chip_tooltip, color_picker_bar, color_picker_bar_for, command_row, command_row_dividers,
     command_row_min_height, command_row_min_width, confirms_copy, conic_colour, crop_marks_reach,
     crop_toolbar, editor_picker_bar, extractor_bar, extractor_glow, flyout, flyout_offset,
     flyout_opening, format_hex, format_rgb, glow_colour, hint_beside, hint_runs_width,
-    hint_text_width, lens, line_leave, magnifier, marks_leave, markup_toolbar,
-    markup_toolbar_with_pin, menu_keys, paint_bar, paint_bar_with, paint_canvas,
-    paint_canvas_faded, paint_chip, paint_chip_with, paint_command_row, paint_crop,
-    paint_crop_with, paint_flyout, paint_flyout_with, paint_key_tips, paint_magnifier,
-    paint_picture_edge, paint_picture_edge_faded, paint_picture_shadow, paint_text_layer,
-    paint_text_layer_faded, paint_tooltip, paint_tooltip_tabular, paint_tooltip_with, place_qr_row,
-    place_toolbar, position_text, qr_chip, quick_leave, selection_strip, text_menu, tooltip_above,
-    tooltip_for,
+    hint_text_width, lens, magnifier, marks_leave, markup_toolbar, markup_toolbar_with_pin,
+    menu_keys, paint_bar, paint_bar_with, paint_canvas, paint_canvas_faded, paint_chip,
+    paint_chip_with, paint_command_row, paint_crop, paint_crop_with, paint_flyout,
+    paint_flyout_with, paint_key_tips, paint_magnifier, paint_picture_edge,
+    paint_picture_edge_faded, paint_picture_shadow, paint_text_layer, paint_text_layer_faded,
+    paint_tooltip, paint_tooltip_tabular, paint_tooltip_with, place_qr_row, place_toolbar,
+    position_text, qr_chip, quick_leave, selection_strip, text_menu, tooltip_above, tooltip_for,
 };
 pub use controls::{
     BORDER_DIP, BORDER_FADE_MS, BORDER_REACH_PX, COUNTDOWN_DISC_DIP, COUNTDOWN_SECONDS,
@@ -134,11 +133,12 @@ pub use flatten::{
     start_flatten_parts,
 };
 pub use overlay::{
-    Changed, ChipsView, DrawingView, ExtractorView, FRAME_REACH_PX, Footprint, MarkupView,
-    OverlayView, SnapGuides, TOOLBAR_GAP_DIP, TextView, changed_parts, dim_alpha, dim_bands,
-    footprint, highlight_areas, motion_hash, paint_highlight, paint_marks, paint_marks_parts,
-    paint_overlay, paint_picture, prepare_chips, prepare_flyout, prepare_overlay,
-    prepare_overlay_with, prepare_toast, scan_motion_hash, size_label_at, warm_marks, warm_up,
+    Changed, ChipsView, DrawingView, ExtractorView, FRAME_REACH_PX, Footprint, LinePiece,
+    LineTemplate, MarkupView, OverlayView, SnapGuides, TOOLBAR_GAP_DIP, TextView, changed_parts,
+    dim_alpha, dim_bands, footprint, line_pieces, line_template, motion_hash, paint_highlight,
+    paint_marks, paint_marks_parts, paint_overlay, paint_picture, prepare_chips, prepare_flyout,
+    prepare_overlay, prepare_overlay_with, prepare_toast, scan_motion_hash, size_label_at,
+    warm_marks, warm_up,
 };
 pub use painter::{Backdrop, Dashes, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
 #[cfg(feature = "test-support")]
@@ -150,7 +150,7 @@ pub use pin_chrome::{
 pub use pin_layer::PinLayer;
 pub use renderer::{
     Backend, CompositorClock, DimSet, Dot, DotOpacity, HighlightEntrance, Image, Layers, MarksSet,
-    PictureLayer, ReadBack, Renderer, SwapSample, Target, pulse_opacity,
+    PictureLayer, ReadBack, Renderer, SwapSample, Target, ZoneLine, pulse_opacity,
 };
 
 /// Counts this thread's heap allocations, for unit tests that check a frame's work makes

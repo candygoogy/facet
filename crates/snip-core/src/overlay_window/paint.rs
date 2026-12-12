@@ -19,7 +19,7 @@ use super::extractor::{
     extraction_moving, extractor_view, notice_view, scan_glow_view, toast_view,
 };
 use super::fade::{entrance_curve, exit_curve, over_opacity};
-use super::line::{LineDiag, LineLook, LineTo};
+use super::line::{LineDiag, LineLook};
 use super::loupe;
 use super::misclick::bar_away;
 
@@ -474,42 +474,16 @@ impl State {
                 now.saturating_duration_since(d.since) < PICKER_DIM_TIME + PICKER_BAND_MARGIN
             });
         let window_count = self.windows.len();
-        // The line coming in, on the compositor's highlight layers ([`super::Window::highlight`]):
-        // at the exit each keeps what it shows and fades with the marks.
-        let compositor_line = (!exiting && !picking && motion.marks.line_on_compositor)
-            .then(|| s.marks_motion.compositor_line())
-            .flatten();
-        // The line held there that went, leaving there with the light's cover.
-        let leaving_line = s.marks_motion.compositor_leave();
-        // For the `diag:` lines of the zone outline ([`super::logging::diag_zone`]): what
-        // the pointer lights, and the line the marks draw.
+        // The zone line, for its one drawer on each window's highlight layer
+        // ([`super::Window::put_line`]); none while the colour picker shows.
+        let zone = motion.marks.zone.filter(|_| !picking);
+        // For the `diag:` lines of the zone line ([`super::logging::diag_zone`]): what the
+        // pointer lights.
         let diag_hover = selection.hover_rect();
-        let diag_marks = motion
-            .marks
-            .line
-            .filter(|_| !motion.marks.line_on_compositor);
         let line_diag = LineDiag {
             hover: diag_hover,
-            marks: diag_marks,
             reason: None,
         };
-        // Tests: the lines the marks draw in this frame, the one shown and one still leaving.
-        #[cfg(test)]
-        let marks_lines = (
-            (!exiting
-                && !picking
-                && !motion.marks.line_on_compositor
-                && selection.region().is_none()
-                && selection.dragging_rect().is_none()
-                && selection.drawing_points().is_none())
-            .then(|| selection.hover_rect())
-            .flatten(),
-            motion.marks.ghost.and_then(|(g, o)| match g {
-                snip_render::MarksGhost::Line(r) if o > 0.0 => Some(r),
-                _ => None,
-            }),
-        );
-        let mut highlight_failed = false;
         let scale = s.bar.scale_percent;
         for (index, w) in self.windows.iter_mut().enumerate() {
             if w.image.is_none() || !pick(w) {
@@ -785,10 +759,6 @@ impl State {
                                     marks_presented.unwrap_or(returned),
                                 ));
                         layer.presented = Some(shows);
-                        #[cfg(test)]
-                        {
-                            w.marks_lines = marks_lines;
-                        }
                         layer.shown_key = Some(key);
                         w.drawing_dirty.clear();
                         self.paints += 1;
@@ -910,30 +880,21 @@ impl State {
             // Coalesce any pending compositor property changes now that this window is
             // actually committing (deferred frames above left `commit_pending` untouched).
             let mut commit = std::mem::take(&mut w.commit_pending);
-            // The highlight layer follows the marks just presented (or already shown), in
-            // the same commit: it brings the line in when the marks leave it out, lets it
-            // leave there when it goes with nothing else to show, and lets go of it when the
-            // marks take it back. At the exit it keeps what it shows until the fade.
-            let to = if exiting {
-                LineTo::Keep
-            } else {
-                match compositor_line.filter(|(r, _)| r.intersect(&origin).is_some()) {
-                    Some((rect, came_in)) => LineTo::Show { rect, came_in },
-                    None => leaving_line.map_or(LineTo::TakenBack, LineTo::Leave),
-                }
-            };
+            // The zone line goes where it is at this frame, in the commit of the light it lies
+            // on (and of the marks just presented, or already shown). At the exit it keeps
+            // what it shows until the fade.
+            let want = if exiting { w.line.shown() } else { zone };
             let look = LineLook {
                 scale,
                 dim,
                 dark: s.dark,
             };
-            let done = w.put_line(&self.renderer, to, look, line_diag)?;
+            let done = w.put_line(&self.renderer, want, look, line_diag)?;
             if done.changed {
                 commit = true;
-                // The highlight changed on screen, though the marks may not.
-                highlight_painted |= !done.failed;
+                // The line changed on screen, though the marks may not.
+                highlight_painted = true;
             }
-            highlight_failed |= done.failed;
             // The dim moves with the marks' frame just presented: committed right after it.
             if bands_due {
                 w.stack.set_bands(bands.as_ref())?;
@@ -1012,8 +973,8 @@ impl State {
                     } else {
                         w.stack.fade_dim(curve)?;
                     }
-                    // The marks, and a line on the highlight layer, leave as marks that go
-                    // fade where they are: on the dim's long faint tail a thin bright line
+                    // The marks, and the zone line, leave as marks that go fade where they
+                    // are: on the dim's long faint tail a thin bright line
                     // stayed in sight over a screen that already looked undimmed. A dim
                     // painted into the marks fades as the dim. At the entrance they are
                     // there already.
@@ -1034,14 +995,9 @@ impl State {
                         None,
                         None,
                         diag_hover,
-                        diag_marks,
+                        None,
                     );
-                    let look = LineLook {
-                        scale,
-                        dim,
-                        dark: s.dark,
-                    };
-                    w.put_line(&self.renderer, LineTo::Exit, look, line_diag)?;
+                    w.line_exit(line_diag)?;
                 } else {
                     // The entrance: begun a frame back, so the dim's first visible step
                     // comes with the capture bar's first frame.
@@ -1145,12 +1101,6 @@ impl State {
                 }
             }
         }
-        if highlight_failed {
-            s.marks_motion.set_compositor(false);
-            for w in &mut self.windows {
-                w.stale = true;
-            }
-        }
         if highlight_painted {
             if let Some(at) = marks_sample_at {
                 s.last_marks_at = Some(at);
@@ -1160,16 +1110,12 @@ impl State {
                     super::logging::diag_zone(
                         "lit",
                         s.zones.why(),
-                        if motion.marks.line_on_compositor {
-                            "highlight"
-                        } else {
-                            "marks"
-                        },
+                        "session",
                         None,
                         s.highlight_shown.flatten(),
                         h,
                         diag_hover,
-                        diag_marks,
+                        None,
                     );
                 }
                 s.highlight_shown = Some(h);

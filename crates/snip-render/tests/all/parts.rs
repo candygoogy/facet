@@ -18,8 +18,9 @@ use snip_render::{
     Backdrop, Backend, Bar, Blend, Changed, Chip, ChipsView, ColorFormat, ControlId, ControlState,
     DrawingView, Flyout, FlyoutKind, Highlights, LensView, LensZoom, MarkupView, Motion,
     OverlayView, Renderer, START_OVER_HINT, TextView, Tooltip, WordLines, capture_bar,
-    changed_parts, color_picker_bar, flyout, footprint, highlight_areas, hint_beside, lens,
-    paint_highlight, paint_marks, paint_marks_parts, qr_chip, selection_strip, tooltip_for,
+    changed_parts, color_picker_bar, flyout, footprint, hint_beside, lens, line_pieces,
+    line_template, paint_highlight, paint_marks, paint_marks_parts, qr_chip, selection_strip,
+    tooltip_for,
 };
 use snip_text::{Line, Recognised, Word, WordIndex};
 
@@ -1848,11 +1849,12 @@ fn snapped_corner_bracket_fades_with_guides_fade() {
     );
 }
 
-/// The line over a window, handed to the compositor's highlight layer: the marks without it
-/// over the layer at its final look come out as the marks that draw it, and the layer paints
-/// nothing outside the parts it keeps.
+/// The line over a window has one drawer, the compositor's zone line: the marks draw
+/// nothing of it (a frame with a window lit is the frame with none), and the zone line's
+/// eight pieces of its template, moved and stretched, come out as the line painted round
+/// the window, at any size, with no piece over another.
 #[test]
-fn the_highlight_layer_under_the_marks_shows_the_line_the_marks_drew() {
+fn the_zone_line_is_its_template_s_pieces_and_never_the_marks() {
     let r = Renderer::new(Backend::Software).unwrap();
     let image = r.image(&pattern()).unwrap();
     let backdrop = Backdrop::new(0.6);
@@ -1863,53 +1865,83 @@ fn the_highlight_layer_under_the_marks_shows_the_line_the_marks_drew() {
         right: 900,
         bottom: 600,
     };
-    let info = WindowInfo {
+    let info = || WindowInfo {
         id: 1,
         bounds: window,
         title: "window".to_owned(),
     };
-    let frame = Frame::new(Mode::Window, vec![info]).pointer(&[Pointer::Move(at(500, 400))]);
-    let drawn_m = frame.motion();
-    let mut away_m = frame.motion();
-    away_m.marks.line_on_compositor = true;
-    let paint = |m: &Motion| {
+    let marks = |frame: &Frame| {
+        let m = frame.motion();
         let mut t = r.offscreen(size).unwrap();
         let mut p = t.begin().unwrap();
-        paint_marks(&mut p, &image, &frame.view(&backdrop, m));
+        paint_marks(&mut p, &image, &frame.view(&backdrop, &m));
         p.finish().unwrap();
         t.read_back().unwrap()
     };
-    let drawn = paint(&drawn_m);
-    let without = paint(&away_m);
+    let lit = Frame::new(Mode::Window, vec![info()]).pointer(&[Pointer::Move(at(500, 400))]);
+    let unlit = Frame::new(Mode::Window, vec![info()]).pointer(&[Pointer::Move(at(1100, 700))]);
+    assert_eq!(lit.selection.hover_rect(), Some(window));
+    assert_eq!(unlit.selection.hover_rect(), None);
+    assert!(
+        marks(&lit).bgra == marks(&unlit).bgra,
+        "the marks draw a line"
+    );
+    assert!(!footprint(&lit.view(&backdrop, &lit.motion())).shows_marks());
+
     let scale = monitor().scale_percent;
-    let mut t = r.offscreen(size).unwrap();
-    let mut p = t.begin().unwrap();
-    paint_highlight(&mut p, window, scale, 0.6, true);
+    let t = line_template(scale);
+    let side = t.size as u32;
+    let mut target = r.offscreen(Size { w: side, h: side }).unwrap();
+    let mut p = target.begin().unwrap();
+    paint_highlight(&mut p, t.window, scale, 0.6, true);
     p.finish().unwrap();
-    let layer = t.read_back().unwrap();
-    let areas = highlight_areas(window, scale);
-    let mut worst = 0u8;
-    for y in 0..H {
-        for x in 0..W {
-            let (m, h, d) = (
-                without.pixel(x, y).unwrap(),
-                layer.pixel(x, y).unwrap(),
-                drawn.pixel(x, y).unwrap(),
-            );
-            let inside = areas.iter().any(|a| a.contains(at(x as i32, y as i32)));
-            assert!(
-                inside || h == [0, 0, 0, 0],
-                "painted outside its parts at {x},{y}"
-            );
-            // Premultiplied: the marks over the layer.
-            let over = |c: usize| {
-                let v = u32::from(m[c]) + u32::from(h[c]) * (255 - u32::from(m[3])) / 255;
-                v.min(255) as u8
-            };
-            for (c, drawn) in d.iter().enumerate() {
-                worst = worst.max(over(c).abs_diff(*drawn));
+    let template = target.read_back().unwrap();
+    let small = Rect {
+        left: 40,
+        top: 700,
+        right: 52,
+        bottom: 740,
+    };
+    for window in [window, small] {
+        let mut direct = r.offscreen(size).unwrap();
+        let mut p = direct.begin().unwrap();
+        paint_highlight(&mut p, window, scale, 0.6, true);
+        p.finish().unwrap();
+        let direct = direct.read_back().unwrap();
+        let mut composed = vec![[0u8; 4]; (W * H) as usize];
+        let mut covered = vec![false; (W * H) as usize];
+        for piece in line_pieces(&t, window) {
+            let shown = piece.shown();
+            for y in shown.top.max(0)..shown.bottom.min(H as i32) {
+                for x in shown.left.max(0)..shown.right.min(W as i32) {
+                    let i = (y as u32 * W + x as u32) as usize;
+                    assert!(!covered[i], "two pieces at {x},{y}");
+                    covered[i] = true;
+                    let sx = (x - piece.offset.0).div_euclid(piece.scale.0);
+                    let sy = (y - piece.offset.1).div_euclid(piece.scale.1);
+                    composed[i] = template.pixel(sx as u32, sy as u32).unwrap();
+                }
             }
         }
+        let mut worst = 0u8;
+        // A window narrower than two corners has them meet halfway: only its outside is
+        // the same.
+        let exact = window.width() as i32 > 2 * t.inner && window.height() as i32 > 2 * t.inner;
+        for y in 0..H {
+            for x in 0..W {
+                let inside = x as i32 >= window.left
+                    && (x as i32) < window.right
+                    && y as i32 >= window.top
+                    && (y as i32) < window.bottom;
+                if !exact && inside {
+                    continue;
+                }
+                let (c, d) = (composed[(y * W + x) as usize], direct.pixel(x, y).unwrap());
+                for k in 0..4 {
+                    worst = worst.max(c[k].abs_diff(d[k]));
+                }
+            }
+        }
+        assert!(worst <= 2, "{window:?}: the pieces differ by {worst}");
     }
-    assert!(worst <= 2, "the composite differs by {worst}");
 }
