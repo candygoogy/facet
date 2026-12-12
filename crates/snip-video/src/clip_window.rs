@@ -1925,7 +1925,17 @@ impl State {
         self.paint(Instant::now());
         // SAFETY: our window, on its thread.
         let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNORMAL) };
-        let t = snip_win::try_foreground(self.hwnd.0 as isize);
+        // As the editor: a show whose activation Windows refuses (opened from the
+        // notification centre) leaves the window behind; it is raised in the same call.
+        let shown = snip_win::front::bring_shown(self.hwnd.0 as isize);
+        let t = shown.front;
+        if let Some(r) = &shown.raise {
+            if r.raised && r.covered_after.is_empty() {
+                info!(covered_before = ?r.covered_before, before = shown.before, "clip: the show left it behind; raised to the top at once");
+            } else {
+                warn!(raised = r.raised, covered_before = ?r.covered_before, covered_after = ?r.covered_after, before = shown.before, "clip: the show left it behind and the raise did not put it on top");
+            }
+        }
         self.open_trace.start(Instant::now());
         info!(
             ms = self.opened.elapsed().as_millis() as u64,
