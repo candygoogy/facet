@@ -1159,7 +1159,8 @@ impl FlyoutPainting<'_> {
                 p.opacity_within(label, share, |p| p.text(text, label, body, t.icon));
             }
         }
-        p.text(shown, label, value, t.icon_secondary);
+        // A new value at each step of a drag: kept among the passing texts.
+        p.text_passing(shown, label, value, t.icon_secondary);
         let id = self.f.slider_id();
         let control = self.f.controls.iter().find(|c| c.id == id);
         // The thumb's accent centre grows under the pointer and shrinks while pressed.

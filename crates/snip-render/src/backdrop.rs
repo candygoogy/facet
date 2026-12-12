@@ -139,10 +139,28 @@ pub fn vignette_bitmap(size: Size, center: f32, edge: f32, pad: u32) -> Bitmap {
         })
         .collect();
 
+    // The curve's value at each column of the row at hand.
+    let mut curve = vec![0.0f32; w_usize];
+
     for iy in 0..h_usize {
         let v = (iy as f32 + 0.5) * inv_h;
         let dy = (v - 0.48) / 0.82;
         let dy2 = dy * dy;
+        // The ellipse is centred across, so a column right of the middle lies as far from
+        // it as its mirror on the left: where the two squared distances are the same bit
+        // for bit (at the dim's width, all of them), the root and the power are worked out
+        // once for the pair, which halves the cost of the bitmap.
+        if finite_params {
+            for ix in 0..w_usize {
+                let mirror = w_usize - 1 - ix;
+                curve[ix] = if mirror < ix && dx2[mirror].to_bits() == dx2[ix].to_bits() {
+                    curve[mirror]
+                } else {
+                    let d = (dx2[ix] + dy2).sqrt();
+                    d.clamp(0.0, 1.0).powf(VIGNETTE_GAMMA)
+                };
+            }
+        }
         let bayer_row = &BAYER_DITHER[iy & 3];
         let row_start = (pad_usize + iy) * stride;
         let Some(row) = bitmap.bgra.get_mut(row_start..row_start + stride) else {
@@ -152,16 +170,14 @@ pub fn vignette_bitmap(size: Size, center: f32, edge: f32, pad: u32) -> Bitmap {
         let inner_start = pad_usize * 4;
         let inner_end = inner_start + w_usize * 4;
         if let Some(inner) = row.get_mut(inner_start..inner_end) {
-            for (ix, (px, &x2)) in inner
+            for (ix, (px, &t)) in inner
                 .as_chunks_mut::<4>()
                 .0
                 .iter_mut()
-                .zip(&dx2)
+                .zip(&curve)
                 .enumerate()
             {
                 let base_a = if finite_params {
-                    let d = (x2 + dy2).sqrt();
-                    let t = d.clamp(0.0, 1.0).powf(VIGNETTE_GAMMA);
                     (center + span * t).clamp(0.0, 1.0)
                 } else {
                     0.0
@@ -337,5 +353,47 @@ mod tests {
         // Zero dim yields completely transparent zero pixels even with dithering.
         let zero = vignette_bitmap(Size { w: 16, h: 16 }, 0.0, dim_edge(0.0), 1);
         assert!(zero.bgra.iter().all(|&b| b == 0));
+    }
+
+    /// Each pixel is what the curve gives at its own place, also right of the middle,
+    /// where the value comes from the mirrored column: at the dim's size, at an odd one
+    /// and at one where left and right do not mirror exactly.
+    #[test]
+    fn vignette_bitmap_gives_each_pixel_its_own_value() {
+        let (center, edge) = (DIM_DARK_CENTER, dim_edge(DIM_DARK_CENTER));
+        // At the dim's width every column has its mirror's squared distance, bit for bit.
+        let dx2 = |ix: u32| {
+            let dx = ((ix as f32 + 0.5) * (1.0 / VIGNETTE_SIZE.w as f32) - 0.50) / 0.84;
+            (dx * dx).to_bits()
+        };
+        assert!((0..VIGNETTE_SIZE.w).all(|ix| dx2(ix) == dx2(VIGNETTE_SIZE.w - 1 - ix)));
+        for size in [VIGNETTE_SIZE, Size { w: 37, h: 21 }, Size { w: 100, h: 3 }] {
+            let bitmap = vignette_bitmap(size, center, edge, 1);
+            let (inv_w, inv_h) = (1.0 / size.w as f32, 1.0 / size.h as f32);
+            let [r_base, g_base, b_base] = DIM_RGB.map(|c| f32::from(c) / 255.0);
+            for iy in 0..size.h {
+                let dy = ((iy as f32 + 0.5) * inv_h - 0.48) / 0.82;
+                for ix in 0..size.w {
+                    let dx = ((ix as f32 + 0.5) * inv_w - 0.50) / 0.84;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    let t = d.clamp(0.0, 1.0).powf(VIGNETTE_GAMMA);
+                    let base = (center + (edge - center) * t).clamp(0.0, 1.0);
+                    let dither = BAYER_DITHER[iy as usize & 3][ix as usize & 3];
+                    let a = ((base + dither).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let af = f32::from(a);
+                    let expected = [
+                        ((b_base * af).round() as u8).min(a),
+                        ((g_base * af).round() as u8).min(a),
+                        ((r_base * af).round() as u8).min(a),
+                        a,
+                    ];
+                    assert_eq!(
+                        bitmap.pixel(ix + 1, iy + 1),
+                        Some(expected),
+                        "pixel {ix}, {iy} of {size:?}"
+                    );
+                }
+            }
+        }
     }
 }

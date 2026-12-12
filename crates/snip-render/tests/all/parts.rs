@@ -989,6 +989,95 @@ fn a_freeform_shape_selected_paints_its_dim_whole() {
     assert_eq!(check(&drawing, &selected), Changed::Whole);
 }
 
+/// A pentagram, selected, with a stroke drawn through it: by the even-odd rule its five
+/// points are inside the shape and its middle is not.
+fn selected_star() -> Frame {
+    let corners = [
+        at(640, 150),
+        at(840, 700),
+        at(300, 360),
+        at(980, 360),
+        at(440, 700),
+    ];
+    let mut events = vec![Pointer::Down(corners[0])];
+    events.extend(corners[1..].iter().map(|c| Pointer::Move(*c)));
+    events.push(Pointer::Up(corners[4]));
+    let star = Frame::new(Mode::Freeform, Vec::new()).pointer(&events);
+    assert!(matches!(
+        star.selection.region(),
+        Some(snip_geometry::Region::Path(_))
+    ));
+    star.draw(pen(&[(640.5, 250.5), (640.5, 520.5), (560.5, 560.5)]))
+}
+
+/// Paints `frame` whole with `motion`, then each of `parts` again on its own over that,
+/// and checks that no pixel changed: a part comes out as the whole frame paints it.
+fn parts_repaint_as_the_whole(frame: &Frame, motion: &Motion, parts: &[Rect]) {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let image = r.image(&pattern()).unwrap();
+    let backdrop = Backdrop::new(0.6);
+    let mut t = r.offscreen(Size { w: W, h: H }).unwrap();
+    let mut p = t.begin().unwrap();
+    paint_marks(&mut p, &image, &frame.view(&backdrop, motion));
+    p.finish().unwrap();
+    let whole = t.read_back().unwrap();
+    let mut p = t.begin().unwrap();
+    paint_marks_parts(&mut p, &image, &frame.view(&backdrop, motion), parts);
+    p.finish().unwrap();
+    let again = t.read_back().unwrap();
+    let wrong = (0..H)
+        .flat_map(|y| (0..W).map(move |x| (x, y)))
+        .filter(|&(x, y)| again.pixel(x, y) != whole.pixel(x, y))
+        .collect::<Vec<_>>();
+    assert!(
+        wrong.is_empty(),
+        "{} pixels differ, first at {:?}",
+        wrong.len(),
+        wrong.first()
+    );
+}
+
+#[test]
+fn parts_clear_of_a_freeform_outline_repaint_as_the_whole_frame() {
+    // A part the outline stays clear of is painted without the shape's polygon: the dim as
+    // a rectangle or not at all, by the side it lies on.
+    let rect = |left, top, right, bottom| Rect {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let parts = [
+        // Inside the star's top point, on the stroke: lit.
+        rect(620, 290, 660, 330),
+        // In its middle, outside by the even-odd rule: the stroke under the dim.
+        rect(600, 420, 680, 500),
+        // Just past where the outline's shadow ends, below the edge at y = 360.
+        rect(600, 382, 680, 400),
+        // Outside the shape's bounds, and under the capture bar.
+        rect(20, 300, 120, 380),
+        rect(500, 0, 780, 90),
+        // Across the outline, and close beside it: painted with the polygon, as before.
+        rect(560, 340, 720, 380),
+        rect(600, 364, 680, 376),
+    ];
+    let star = selected_star();
+    parts_repaint_as_the_whole(&star, &star.motion(), &parts);
+    // Just closed: the closing stretch half drawn, the inside still lighting up.
+    let closing = Motion {
+        marks: snip_render::SelectionMotion {
+            closing: Some((0.5, 0.4)),
+            ..snip_render::SelectionMotion::SETTLED
+        },
+        ..star.motion()
+    };
+    parts_repaint_as_the_whole(&star, &closing, &parts);
+    // The outline's pulse reaches further than its marks.
+    let mut flashing = star.clone();
+    flashing.flash = Some(0.6);
+    parts_repaint_as_the_whole(&flashing, &flashing.motion(), &parts);
+}
+
 #[test]
 fn a_freeform_shape_being_drawn_repaints_its_new_end() {
     let start = Frame::new(Mode::Freeform, Vec::new());

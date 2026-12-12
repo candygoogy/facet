@@ -29,7 +29,7 @@ use crate::draw::{
     Backing, PaintList, ViewTransform, paint_document, paint_document_list, paint_list,
     paint_selection_frame,
 };
-use crate::painter::{Backdrop, DASHED_MITER_LIMIT, Dashes, Painter, Under};
+use crate::painter::{Backdrop, DASHED_MITER_LIMIT, Dashes, Painter, Under, clear_of_outline};
 use crate::renderer::{Image, Renderer};
 
 /// What the overlay shows over the frozen picture. Coordinates are physical pixels on the
@@ -864,6 +864,16 @@ fn paint_overlay_in(
     let extractor = view.markup.extractor.as_ref();
     let (moving, shape, hole) = (prep.moving, &prep.shape, &prep.hole);
     let edge = vignette_edge(view.dim, view.dark);
+    // A selected freeform shape, painted by parts: a part its outline does not come near
+    // shows none of the outline's marks, and the dim round the shape all over it or not at
+    // all, so the shape's polygon (every point of it, for each part of each frame) is not
+    // made or filled for it. Most parts are such: a bar's button, a stroke drawn inside.
+    let away = match (shape, only) {
+        (Shape::Path(..), Some(a)) => {
+            clear_of_outline(hole.points(), RectF::from(a), path_marks_reach(scale))
+        }
+        _ => None,
+    };
     // The Text extractor's words shown: the inside dims but for a box round each line, the
     // picture as it is there (cleared on the marks layer, over the compositor's hole).
     let lines = extractor.and_then(|e| e.lines);
@@ -946,12 +956,31 @@ fn paint_overlay_in(
                 }
             }
             None => {
-                p.fill_vignette_with_hole(monitor, hole.points(), view.dim, edge);
                 // A freeform shape just closed: its inside lights up.
-                if let (Shape::Path(..), Some((_, lit))) = (shape, moving.closing) {
-                    let still = (f32::from(alpha) * (1.0 - lit)).round() as u8;
-                    if still > 0 {
-                        p.fill_polygon(hole.points(), dim_bgra(still));
+                let still = match (shape, moving.closing) {
+                    (Shape::Path(..), Some((_, lit))) => {
+                        (f32::from(alpha) * (1.0 - lit)).round() as u8
+                    }
+                    _ => 0,
+                };
+                match (away, only) {
+                    // All of the part outside the shape: the dim as a rectangle.
+                    (Some(false), Some(a)) => {
+                        if let Some(a) = a.intersect(&view.monitor) {
+                            p.fill_vignette_rect(monitor, RectF::from(a), view.dim, edge);
+                        }
+                    }
+                    // All of it inside: no dim, but what is left of it after closing.
+                    (Some(true), Some(a)) => {
+                        if still > 0 {
+                            p.fill_rect(RectF::from(a), dim_bgra(still));
+                        }
+                    }
+                    _ => {
+                        p.fill_vignette_with_hole(monitor, hole.points(), view.dim, edge);
+                        if still > 0 {
+                            p.fill_polygon(hole.points(), dim_bgra(still));
+                        }
                     }
                 }
             }
@@ -1148,6 +1177,9 @@ fn paint_overlay_in(
         // Over a window, the line is the compositor's zone line, and nothing of it is drawn
         // here: it has one drawer ([`crate::ZoneLine`]).
         Shape::Window(_) => {}
+        // The outline passes nowhere near this part: its shadow and its line paint nothing
+        // in it.
+        Shape::Path(..) if away.is_some() => {}
         // The hole's polygon is the shape's outline; just closed, its closing stretch runs
         // from the last point towards the first.
         Shape::Path(..) => {
@@ -1260,6 +1292,12 @@ fn paint_overlay_in(
         && shape
             .bounds()
             .is_some_and(|r| touches(grow_px(r, glow_reach(scale))))
+        // Along a freeform shape's outline, it reaches no part the outline stays clear of.
+        && !(matches!(shape, Shape::Path(..))
+            && only.is_some_and(|a| {
+                let reach = glow_reach(scale) as f32 + 1.0;
+                clear_of_outline(hole.points(), RectF::from(a), reach).is_some()
+            }))
     {
         paint_glow(p, shape, hole, scale, strength);
     }
@@ -1510,6 +1548,20 @@ fn paint_overlay_in(
     if let Some(t) = hint {
         paint_hint_with(p, t, view.dark, scale, hint_opacity, view.backdrop, under);
     }
+}
+
+/// How far a selected freeform shape's outline paints from its line, in pixels at `scale`
+/// percent: the lift shadow round it ([`CUTOUT_SHADOW_REACH_DIP`]), the dark edge's round
+/// joins and the white line's mitres ([`Marks::path_reach`], of the widest marks), and the
+/// smoothed edge of the dim painted round the shape, with a pixel of room.
+fn path_marks_reach(scale: u32) -> f32 {
+    let px = |dip: f32| dip_to_px(dip, scale) as f32;
+    let widest = Marks {
+        width: px(OUTLINE_DIP).max(1.0),
+        halo: px(HALO_DIP).max(1.0),
+        dashes: OUTLINE_DASHES,
+    };
+    widest.path_reach().max(marks_reach(scale) as f32) + 1.0
 }
 
 /// Edge dim opacity paired with `dim` for theme `dark`: scales proportionally while

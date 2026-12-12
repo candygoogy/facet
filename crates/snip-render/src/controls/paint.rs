@@ -1819,7 +1819,9 @@ impl Painting<'_> {
         // Live (the colour under the pointer, nothing fixed yet: the value cannot be
         // clicked), in the secondary ink; fixed, in the primary.
         let text_color = ink_of(t.icon_secondary, t.icon);
-        p.text(text, label, &label_style, text_color);
+        // Live, it changes with each pixel the pointer crosses: laid out among the passing
+        // texts, so the values gone by do not push the bars' labels out of those kept.
+        p.text_passing(text, label, &label_style, text_color);
     }
 
     /// The open mode menu: an acrylic flyout; the current mode's item filled and marked by

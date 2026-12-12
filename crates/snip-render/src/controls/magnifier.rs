@@ -546,7 +546,9 @@ fn paint_loupe(
             right: value.right - px(8.0),
             ..value
         };
-        p.text(&format_hex(centre), text, &style, t.icon);
+        // A new value with each pixel the pointer crosses: laid out among the passing
+        // texts, so the values gone by do not push the bars' labels out of those kept.
+        p.text_passing(&format_hex(centre), text, &style, t.icon);
     }
     p.stroke_round_rect(r.grow(-line / 2.0), radius - line / 2.0, line, t.stroke);
 }
