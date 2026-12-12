@@ -726,18 +726,21 @@ impl State {
         };
         let mut ahead = [(0u64, Rect::default()); PREFETCH_MOST];
         let mut n = 0;
-        for (i, w) in list.iter().enumerate() {
+        for w in list {
             if n == PREFETCH_MOST {
                 break;
             }
             let b = w.bounds;
-            if b.width() < PREFETCH_MIN_PX || b.height() < PREFETCH_MIN_PX || !counts(w) {
+            if b.width() < PREFETCH_MIN_PX || b.height() < PREFETCH_MIN_PX {
                 continue;
             }
-            let covered = list[..i]
+            // A window below the size cutoff cannot contain b. If a skipped window
+            // contains b but is itself covered, the same front window covers b too.
+            // Test the kept windows before looking up the candidate's class.
+            let covered = ahead[..n]
                 .iter()
-                .any(|a| a.bounds.intersect(&b) == Some(b) && counts(a));
-            if !covered {
+                .any(|(_, bounds)| bounds.intersect(&b) == Some(b));
+            if !covered && counts(w) {
                 ahead[n] = (w.id, b);
                 n += 1;
             }
