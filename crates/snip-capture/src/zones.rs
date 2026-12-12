@@ -706,6 +706,7 @@ fn parts_worker(
             continue;
         }
         let hwnd = hwnd_of(job.id);
+        let is_chromium = chromium(hwnd);
         let clip = virtual_screen_bounds()
             .and_then(|vs| job.window.intersect(&vs))
             .unwrap_or(job.window);
@@ -713,7 +714,7 @@ fn parts_worker(
             let client = client.filter(|_| !is_own_window(hwnd))?;
             let scale = snip_win::scale_percent_of(job.window);
             let mut zones = child_zones_in(hwnd, job.window);
-            let parts = client.snapshot(hwnd, clip, &zones, scale)?;
+            let parts = client.snapshot(hwnd, clip, &zones, scale, is_chromium)?;
             zones.extend(parts);
             Some(ZoneTree::at_scale(job.window, zones, ZoneScale::new(scale)))
         };
@@ -721,7 +722,7 @@ fn parts_worker(
         if job.session != session.load(Ordering::Relaxed) {
             continue;
         }
-        let retry = tree.as_ref().is_some_and(sparse) && chromium(hwnd);
+        let retry = is_chromium && tree.as_ref().is_some_and(sparse);
         // A Chromium window asked for ahead that is still bringing up its accessibility is
         // asked again when the pointer gets there, with the retry below.
         let outcome = match tree {
@@ -1106,7 +1107,7 @@ mod tests {
                 let mut runs = Vec::new();
                 for _ in 0..3 {
                     let start = Instant::now();
-                    let parts = client.snapshot(hwnd, bounds, &[], 100);
+                    let parts = client.snapshot(hwnd, bounds, &[], 100, false);
                     runs.push((start.elapsed(), parts));
                 }
                 let _ = tx.send(runs);
