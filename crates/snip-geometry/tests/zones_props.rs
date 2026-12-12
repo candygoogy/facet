@@ -95,9 +95,17 @@ proptest! {
         for pair in levels.windows(2) {
             prop_assert!(!rules.near(&pair[0].rect, &pair[1].rect));
         }
-        // The default is the smallest level worth a screenshot, else the window.
-        let default = levels.iter().rposition(|z| rules.worth_default(z)).unwrap_or(0);
-        prop_assert_eq!(picked, Some(levels[default]));
+        // Only an inset action can yield its default to the row above it.
+        let last_worth = levels.iter().rposition(|z| rules.worth_default(z)).unwrap_or(0);
+        let default = levels.iter().position(|z| Some(*z) == picked).unwrap();
+        if default != last_worth {
+            prop_assert_eq!(default + 1, last_worth);
+            prop_assert!(matches!(levels[default].control, 50007 | 50011 | 50019 | 50024 | 50029));
+            let row = levels[default].rect;
+            let action = levels[last_worth].rect;
+            prop_assert!(action.width() * 4 >= row.width() * 3);
+            prop_assert!(action.height() * 2 >= row.height());
+        }
         if default > 0 {
             let r = levels[default].rect;
             prop_assert!(at_least_dip(r.width().min(r.height()), DEFAULT_LEVEL_SIDE_DIP, scale));

@@ -166,7 +166,7 @@ struct PanelJob {
     grid: Arc<LumaGrid>,
     bounds: Rect,
     above: Vec<Rect>,
-    native: Vec<Zone>,
+    native: Arc<[Zone]>,
 }
 
 impl PanelJob {
@@ -205,6 +205,7 @@ struct Done {
     window: Rect,
     stage: Stage,
     outcome: Outcome,
+    panel_native: Option<Arc<[Zone]>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +221,8 @@ struct Entry {
     children: State,
     parts: State,
     panels: State,
+    /// Prepared on the worker only if the interior lacks useful parts.
+    panel_native: Option<Arc<[Zone]>>,
 }
 
 fn fills_client(w: Rect, r: Rect) -> bool {
@@ -227,18 +230,18 @@ fn fills_client(w: Rect, r: Rect) -> bool {
 }
 
 /// Ignore title-bar controls and near-full client surfaces when deciding
-/// whether an app exposes its layout. Never scan a large tree on the overlay.
+/// whether an app exposes its layout. Chromium can have dozens of toolbar
+/// buttons before it exposes the first page control. Worker threads only.
 fn sparse(tree: &ZoneTree) -> bool {
     let w = tree.window().rect;
-    tree.len() <= 16
-        && !tree.zones().skip(1).any(|z| {
-            let r = z.rect;
-            r.width() >= 48
-                && r.height() >= 48
-                && r.bottom.abs_diff(w.top) > w.height() / 8
-                && r.top.abs_diff(w.bottom) > w.height() / 8
-                && !fills_client(w, r)
-        })
+    !tree.zones().skip(1).any(|z| {
+        let r = z.rect;
+        r.width() >= 48
+            && r.height() >= 48
+            && r.bottom.abs_diff(w.top) > w.height() / 8
+            && r.top.abs_diff(w.bottom) > w.height() / 8
+            && !fills_client(w, r)
+    })
 }
 
 /// The zones of the windows the pointer has been over during one overlay session, filled
@@ -371,7 +374,7 @@ impl ZoneSource {
                 && e.panels == State::NotAsked
                 && e.window.width() >= 200
                 && e.window.height() >= 120
-                && sparse(&e.tree)
+                && e.panel_native.is_some()
         })
     }
 
@@ -384,6 +387,9 @@ impl ZoneSource {
         let Some(entry) = self.cache.get_mut(&id) else {
             return;
         };
+        let Some(native) = &entry.panel_native else {
+            return;
+        };
         let job = Job {
             stage: Stage::Panels,
             session: self.session.load(Ordering::Relaxed),
@@ -394,7 +400,7 @@ impl ZoneSource {
                 grid: Arc::clone(grid),
                 bounds,
                 above: above.to_vec(),
-                native: entry.tree.zones().skip(1).collect(),
+                native: Arc::clone(native),
             }),
         };
         entry.panels = if self.children.send(job).is_ok() {
@@ -465,6 +471,7 @@ impl ZoneSource {
                     entry.children = State::Done;
                     // A tree with parts holds the child windows already.
                     if entry.parts != State::Done || entry.tree.len() == 1 {
+                        entry.panel_native = done.panel_native;
                         entry.tree = tree;
                         changed = true;
                     }
@@ -472,6 +479,7 @@ impl ZoneSource {
                 (Stage::Children | Stage::Windows, _) => entry.children = State::Done,
                 (Stage::Parts, Outcome::Tree(tree)) => {
                     entry.parts = State::Done;
+                    entry.panel_native = done.panel_native;
                     entry.tree = tree;
                     changed = true;
                 }
@@ -486,7 +494,7 @@ impl ZoneSource {
                     entry.panels = State::Done;
                     // A Chromium retry can deliver real controls during the pass.
                     if let Outcome::Tree(tree) = outcome
-                        && sparse(&entry.tree)
+                        && entry.panel_native.take().is_some()
                     {
                         entry.tree = tree;
                         changed = true;
@@ -519,6 +527,7 @@ impl Entry {
             children: State::NotAsked,
             parts: State::NotAsked,
             panels: State::NotAsked,
+            panel_native: None,
         }
     }
 }
@@ -537,6 +546,12 @@ fn hwnd_of(id: u64) -> HWND {
 /// releases the window's state, which only [`ZoneSource::poll`] takes in (a job put off
 /// for a newer one must be asked again if the pointer is still on its window).
 fn finish(done: &Sender<Done>, job: &Job, stage: Stage, outcome: Outcome) -> bool {
+    let panel_native = match &outcome {
+        Outcome::Tree(tree) if stage != Stage::Panels && sparse(tree) => {
+            Some(tree.zones().skip(1).collect())
+        }
+        _ => None,
+    };
     let sent = done
         .send(Done {
             session: job.session,
@@ -544,6 +559,7 @@ fn finish(done: &Sender<Done>, job: &Job, stage: Stage, outcome: Outcome) -> boo
             window: job.window,
             stage,
             outcome,
+            panel_native,
         })
         .is_ok();
     if sent && let Some(w) = &job.wake {
@@ -618,16 +634,12 @@ fn parts_worker(
             .and_then(|vs| job.window.intersect(&vs))
             .unwrap_or(job.window);
         let snapshot = || {
-            let parts = client
-                .filter(|_| !is_own_window(hwnd))?
-                .snapshot(hwnd, clip)?;
+            let client = client.filter(|_| !is_own_window(hwnd))?;
+            let scale = snip_win::scale_percent_of(job.window);
             let mut zones = child_zones_in(hwnd, job.window);
+            let parts = client.snapshot(hwnd, clip, &zones, scale)?;
             zones.extend(parts);
-            Some(ZoneTree::at_scale(
-                job.window,
-                zones,
-                window_scale(job.window),
-            ))
+            Some(ZoneTree::at_scale(job.window, zones, ZoneScale::new(scale)))
         };
         let tree = snapshot();
         if job.session != session.load(Ordering::Relaxed) {
@@ -680,6 +692,33 @@ mod tests {
     use windows::core::{PCWSTR, w};
 
     use super::*;
+
+    #[test]
+    fn a_full_browser_toolbar_does_not_count_as_page_content() {
+        let w = rect(0, 0, 1800, 1200);
+        let mut parts: Vec<_> = (0..30)
+            .map(|i| Zone {
+                rect: rect(i * 50, 40, i * 50 + 48, 88),
+                kind: ZoneKind::Part,
+                control: 50_000,
+                depth: 2,
+            })
+            .collect();
+        parts.push(Zone {
+            rect: rect(0, 110, 1800, 1200),
+            kind: ZoneKind::Child,
+            control: 0,
+            depth: 1,
+        });
+        assert!(sparse(&ZoneTree::new(w, parts.iter().copied())));
+        parts.push(Zone {
+            rect: rect(40, 200, 800, 400),
+            kind: ZoneKind::Part,
+            control: 50_007,
+            depth: 3,
+        });
+        assert!(!sparse(&ZoneTree::new(w, parts)));
+    }
 
     #[test]
     fn a_late_panel_pass_cannot_replace_the_loaded_chromium_controls() {
@@ -741,12 +780,12 @@ mod tests {
             }),
             bounds: window,
             above: vec![],
-            native: vec![Zone {
+            native: Arc::from([Zone {
                 rect: surface,
                 kind: ZoneKind::Child,
                 depth: 1,
                 control: 0,
-            }],
+            }]),
         };
         let Outcome::Tree(tree) = job.detect(window, 100) else {
             panic!("no panels")
@@ -978,7 +1017,7 @@ mod tests {
                 let mut runs = Vec::new();
                 for _ in 0..3 {
                     let start = Instant::now();
-                    let parts = client.snapshot(hwnd, bounds);
+                    let parts = client.snapshot(hwnd, bounds, &[], 100);
                     runs.push((start.elapsed(), parts));
                 }
                 let _ = tx.send(runs);

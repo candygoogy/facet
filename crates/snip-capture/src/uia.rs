@@ -67,8 +67,15 @@ impl Client {
     /// [`snip_geometry::zone_large_enough`], in pre-order (a later sibling is on top of an
     /// earlier one it overlaps). `None` when the application does not answer, or not within
     /// [`DEADLINE`].
-    pub(crate) fn snapshot(&self, hwnd: HWND, clip: Rect) -> Option<Vec<Zone>> {
-        let raw = self.raw_parts(hwnd)?;
+    pub(crate) fn snapshot(
+        &self,
+        hwnd: HWND,
+        clip: Rect,
+        children: &[Zone],
+        scale: u32,
+    ) -> Option<Vec<Zone>> {
+        let mut raw = self.raw_parts(hwnd)?;
+        correct_host_bounds(&mut raw, clip, children, scale);
         Some(clip_parts_to_ancestors(clip, &raw))
     }
 
@@ -138,6 +145,35 @@ impl Client {
     }
 }
 
+/// Some XAML hosts (Terminal, taskbar) give the root pane's origin in
+/// pixels but its size in DIP. Only repair it when the physical frame or a
+/// child HWND independently confirms both dimensions and the same origin.
+pub(crate) fn correct_host_bounds(raw: &mut [RawPart], frame: Rect, children: &[Zone], scale: u32) {
+    if scale <= 100 {
+        return;
+    }
+    let matches = |logical: u32, physical: u32| {
+        (u64::from(logical) * u64::from(scale)).abs_diff(u64::from(physical) * 100) <= 100
+    };
+    for part in raw {
+        let r = part.rect;
+        if part.parent.is_some() || part.control != 50_033 || r.is_empty() || part.skip {
+            continue;
+        }
+        if let Some(host) = std::iter::once(frame)
+            .chain(children.iter().map(|z| z.rect))
+            .find(|h| {
+                h.left == r.left
+                    && h.top == r.top
+                    && matches(r.width(), h.width())
+                    && matches(r.height(), h.height())
+            })
+        {
+            part.rect = host;
+        }
+    }
+}
+
 /// Pushes `elem`'s cached children onto `stack` in reverse order so popping visits them in
 /// UIA tree order (pre-order DFS, later siblings last).
 fn push_cached_children(
@@ -158,5 +194,78 @@ fn push_cached_children(
         if let Ok(child) = unsafe { children.GetElement(i) } {
             stack.push((child, parent));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snip_geometry::ZoneKind;
+
+    #[test]
+    fn corrects_only_a_root_pane_with_a_matching_physical_surface() {
+        let host = Rect {
+            left: -1900,
+            top: 317,
+            right: -184,
+            bottom: 1253,
+        };
+        let logical = Rect {
+            right: -756,
+            bottom: 941,
+            ..host
+        };
+        let body = Rect { top: 377, ..host };
+        let pane = RawPart {
+            rect: logical,
+            parent: None,
+            control: 50_033,
+            skip: false,
+        };
+        let content = RawPart {
+            rect: body,
+            parent: Some(0),
+            control: 50_025,
+            skip: false,
+        };
+        let child = Zone {
+            rect: host,
+            kind: ZoneKind::Child,
+            depth: 1,
+            control: 0,
+        };
+        let frame = Rect {
+            left: -1910,
+            top: 316,
+            right: -174,
+            bottom: 1263,
+        };
+        let mut raw = [pane, content];
+        correct_host_bounds(&mut raw, frame, &[child], 150);
+        assert_eq!(clip_parts_to_ancestors(frame, &raw)[1].rect, body);
+        for (root, scale) in [
+            (pane, 125),
+            (
+                RawPart {
+                    control: 50_008,
+                    ..pane
+                },
+                150,
+            ),
+            (
+                RawPart {
+                    parent: Some(0),
+                    ..pane
+                },
+                150,
+            ),
+        ] {
+            let mut raw = [root, content];
+            correct_host_bounds(&mut raw, frame, &[child], scale);
+            assert_eq!(raw[0].rect, logical);
+        }
+        let mut raw = [pane, content];
+        correct_host_bounds(&mut raw, frame, &[], 150);
+        assert_eq!(raw[0].rect, logical);
     }
 }
