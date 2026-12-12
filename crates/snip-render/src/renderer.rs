@@ -362,7 +362,15 @@ pub struct Renderer {
     dev: RefCell<Rc<DeviceState>>,
     /// How many devices were made after the first ([`Renderer::generation`]).
     generation: Cell<u64>,
+    /// The dim's Studio Vignette pictures made so far for [`Renderer::for_layered_window`],
+    /// by centre and edge opacity: every monitor's overlay window takes the same two, made
+    /// once. Let go of by [`Renderer::trim_idle`].
+    vignettes: RefCell<Vec<([u32; 2], Rc<Bitmap>)>>,
 }
+
+/// How many vignette pictures a renderer keeps: the dark and the light dim, and room for
+/// another dim strength.
+const VIGNETTES_KEPT: usize = 4;
 
 impl std::fmt::Debug for Renderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -394,6 +402,7 @@ impl Renderer {
             shared_formats: Rc::new(RefCell::new(SharedFormats::new(dwrite))),
             dev: RefCell::new(Rc::new(dev)),
             generation: Cell::new(0),
+            vignettes: RefCell::new(Vec::new()),
         })
     }
 
@@ -420,6 +429,7 @@ impl Renderer {
             shared_formats: Rc::new(RefCell::new(SharedFormats::new(dwrite))),
             dev: RefCell::new(Rc::new(dev)),
             generation: Cell::new(0),
+            vignettes: RefCell::new(Vec::new()),
         })
     }
 
@@ -479,6 +489,7 @@ impl Renderer {
     /// immediate context's state as it requires). For a renderer with nothing on screen.
     pub fn trim_idle(&self, unused_ms: u32, driver: bool) {
         self.shared_formats.borrow_mut().trim_passing();
+        self.vignettes.borrow_mut().clear();
         let dev = self.dev();
         // SAFETY: live devices of this thread; plain calls that only release memory.
         unsafe {
@@ -668,7 +679,7 @@ impl Renderer {
                 .CreateAnimation()
                 .map_err(win("render: CreateAnimation"))?;
             let dim_ctx = self.context()?;
-            let dark_bmp = vignette_bitmap(VIGNETTE_SIZE, dim, dim_edge(dim), 1);
+            let dark_bmp = self.vignette(dim, dim_edge(dim));
             let surface_dark =
                 bitmap_surface(&dim_ctx, &device, &dark_bmp, "render: dim dark surface")?;
             let light_center = if dim <= 0.0 {
@@ -676,7 +687,7 @@ impl Renderer {
             } else {
                 (dim + (DIM_LIGHT_CENTER - DIM_DARK_CENTER)).min(0.85)
             };
-            let light_bmp = vignette_bitmap(VIGNETTE_SIZE, light_center, dim_edge(light_center), 1);
+            let light_bmp = self.vignette(light_center, dim_edge(light_center));
             let surface_light =
                 bitmap_surface(&dim_ctx, &device, &light_bmp, "render: dim light surface")?;
             // A surface is painted transparent at once, which also has its memory
@@ -820,6 +831,22 @@ impl Renderer {
         };
         let marks = self.swap_chain_target(marks_swap, size, true, paced, true, None)?;
         Ok((picture, marks, layers))
+    }
+
+    /// The dim's Studio Vignette picture of `center` and `edge` opacity, 1-pixel padded, as
+    /// [`vignette_bitmap`] makes it: made the first time, then kept for the next window.
+    fn vignette(&self, center: f32, edge: f32) -> Rc<Bitmap> {
+        let key = [center.to_bits(), edge.to_bits()];
+        let mut kept = self.vignettes.borrow_mut();
+        if let Some((_, b)) = kept.iter().find(|(k, _)| *k == key) {
+            return Rc::clone(b);
+        }
+        let made = Rc::new(vignette_bitmap(VIGNETTE_SIZE, center, edge, 1));
+        if kept.len() >= VIGNETTES_KEPT {
+            kept.remove(0);
+        }
+        kept.push((key, Rc::clone(&made)));
+        made
     }
 
     /// [`Renderer::for_paced_window`]'s target.
@@ -3289,6 +3316,24 @@ pub(crate) fn begin_time(now: i64, freq: i64, rate: (u32, u32), frames_ago: u32)
         return now;
     }
     now - freq * i64::from(frames_ago) * i64::from(den) / i64::from(num)
+}
+
+#[cfg(test)]
+mod vignette_tests {
+    use super::*;
+
+    #[test]
+    fn each_vignette_is_made_once_until_the_renderer_trims() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let (center, edge) = (DIM_DARK_CENTER, dim_edge(DIM_DARK_CENTER));
+        let first = r.vignette(center, edge);
+        assert!(*first == vignette_bitmap(VIGNETTE_SIZE, center, edge, 1));
+        assert!(Rc::ptr_eq(&first, &r.vignette(center, edge)));
+        let light = r.vignette(0.5, dim_edge(0.5));
+        assert!(*light == vignette_bitmap(VIGNETTE_SIZE, 0.5, dim_edge(0.5), 1));
+        r.trim_idle(0, false);
+        assert!(!Rc::ptr_eq(&first, &r.vignette(center, edge)));
+    }
 }
 
 #[cfg(test)]

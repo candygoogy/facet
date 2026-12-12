@@ -314,6 +314,13 @@ fn copy_part(base: &Bitmap, origin: Point, bounds: Rect) -> Bitmap {
     if base_rect == bounds {
         return base.clone();
     }
+    // A part wholly inside the picture (a crop) is copied row by row into a new buffer,
+    // without first zeroing one the size of the part only to write over all of it.
+    if base_rect.intersect(&bounds) == Some(bounds)
+        && let Some(part) = base.crop(bounds.translate(-origin.x, -origin.y))
+    {
+        return part;
+    }
     let mut out = Bitmap::new(size);
     let Some(common) = base_rect.intersect(&bounds) else {
         return out;
@@ -516,6 +523,58 @@ fn copy_parts(p: &mut crate::Painter<'_>, parts: &[(&Image, Point)], bounds: Rec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_part_gives_each_pixel_of_the_part_and_clear_ones_past_the_picture() {
+        // A 7 x 5 picture placed at (3, -2), each pixel its own value.
+        let size = Size { w: 7, h: 5 };
+        let bgra = (0..size.w * size.h * 4).map(|i| (i % 251) as u8).collect();
+        let base = Bitmap { size, bgra };
+        let origin = Point { x: 3, y: -2 };
+        let pixel = |x: i32, y: i32| {
+            let (bx, by) = (x - origin.x, y - origin.y);
+            if bx < 0 || by < 0 || bx >= size.w as i32 || by >= size.h as i32 {
+                return [0; 4];
+            }
+            base.pixel(bx as u32, by as u32).unwrap()
+        };
+        let parts = [
+            Rect {
+                left: 4,
+                top: -1,
+                right: 8,
+                bottom: 2,
+            }, // inside: a crop
+            Rect {
+                left: 3,
+                top: -2,
+                right: 10,
+                bottom: 3,
+            }, // the whole picture
+            Rect {
+                left: 1,
+                top: 0,
+                right: 6,
+                bottom: 6,
+            }, // overhanging
+            Rect {
+                left: 20,
+                top: 20,
+                right: 22,
+                bottom: 21,
+            }, // outside
+        ];
+        for part in parts {
+            let out = copy_part(&base, origin, part);
+            assert_eq!(out.size, part.size());
+            for y in part.top..part.bottom {
+                for x in part.left..part.right {
+                    let at = out.pixel((x - part.left) as u32, (y - part.top) as u32);
+                    assert_eq!(at, Some(pixel(x, y)), "{part:?} at {x}, {y}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn unpremultiply_skips_opaque_blocks_and_turns_every_other_pixel() {

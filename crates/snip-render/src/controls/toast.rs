@@ -599,6 +599,12 @@ impl BarToast<'_> {
         }
     }
 
+    /// Where it paints at rest, shadow included, pixels: [`BarToast::area`] before its
+    /// offset moves it.
+    fn rest_area(&self) -> RectF {
+        RectF::from(self.at_rest().area())
+    }
+
     /// This toast at rest, all shown: what the pictures kept between frames are made for.
     pub fn at_rest(&self) -> Self {
         BarToast {
@@ -899,9 +905,12 @@ pub(crate) fn paint_bar_toast_in(
         );
         paint_insides(p, &layout, &toast.message, dark);
     };
+    // The fade's layer is made no larger than the toast with its shadow: unbounded, it
+    // took the whole clip (the editor's canvas, the clip window) on every frame of a fade.
+    let bounds = toast.rest_area();
     p.translate(0.0, toast.offset as f32, |p| match toast.opacity {
         255 => paint(p),
-        a => p.opacity(f32::from(a) / 255.0, paint),
+        a => p.opacity_within(bounds, f32::from(a) / 255.0, paint),
     });
 }
 
@@ -924,18 +933,22 @@ pub fn paint_bar_toast_replacing(
         toast_layout(from.rest, from.scale),
         toast_layout(to.rest, to.scale),
     );
+    // Each layer is made no larger than what it holds, as in `paint_bar_toast_in`.
+    let (from_area, to_area) = (from.rest_area(), to.rest_area());
     let paint = |p: &mut Painter<'_>| {
         panel(p, to.rest, to.scale, dark, RADIUS_DIP, backdrop, None);
         if t < 1.0 {
-            p.opacity(1.0 - t, |p| paint_insides(p, &old, &from.message, dark));
+            p.opacity_within(from_area, 1.0 - t, |p| {
+                paint_insides(p, &old, &from.message, dark);
+            });
         }
         if t > 0.0 {
-            p.opacity(t, |p| paint_insides(p, &new, &to.message, dark));
+            p.opacity_within(to_area, t, |p| paint_insides(p, &new, &to.message, dark));
         }
     };
     p.translate(0.0, to.offset as f32, |p| match to.opacity {
         255 => paint(p),
-        a => p.opacity(f32::from(a) / 255.0, paint),
+        a => p.opacity_within(to_area, f32::from(a) / 255.0, paint),
     });
 }
 
