@@ -2119,7 +2119,7 @@ const SIZE_TEXT_DIP: f32 = 12.0;
 const SIZE_HEIGHT_DIP: f32 = 24.0;
 const SIZE_PADDING_DIP: f32 = 8.0;
 
-/// Where a small panel holding `text` goes ([`paint_label`]): its left edge at `left`, its
+/// Where a small panel holding `text` goes ([`paint_passing_label`]): its left edge at `left`, its
 /// top where `top_for` puts a label of the given height. The width is estimated from the
 /// length, which fits digits and short words.
 pub(crate) fn label_rect(text: &str, left: f32, top_for: impl Fn(f32) -> f32, scale: u32) -> RectF {
@@ -2142,7 +2142,7 @@ pub(crate) fn label_rect(text: &str, left: f32, top_for: impl Fn(f32) -> f32, sc
 /// down.
 pub(crate) const LABEL_SHADOW_PX: i32 = 3;
 
-/// The panel of a small label ([`paint_label`]) in `r`, without its text: the label's tint,
+/// The panel of a small label ([`paint_passing_label`]) in `r`, without its text: the label's tint,
 /// its 1 px edge and its soft shadow, corners as a button's.
 pub(crate) fn paint_label_panel(p: &mut Painter<'_>, r: RectF, dark: bool, scale: u32) {
     let t = theme(dark);
@@ -2254,12 +2254,7 @@ pub(crate) fn paint_keycap(
     p.text(key, face, &keycap_style(k, scale), c.text);
 }
 
-/// A small panel holding `text` in `r` (from [`label_rect`]), with a soft shadow.
-pub(crate) fn paint_label(p: &mut Painter<'_>, text: &str, r: RectF, dark: bool, scale: u32) {
-    label_in(p, text, r, dark, scale, false);
-}
-
-/// [`paint_label`] for a text that changes from frame to frame (the size label, the lens's
+/// A small panel for text that changes from frame to frame (the size label, the lens's
 /// "x, y"), laid out as [`Painter::text_passing`] does.
 pub(crate) fn paint_passing_label(
     p: &mut Painter<'_>,
@@ -2268,16 +2263,8 @@ pub(crate) fn paint_passing_label(
     dark: bool,
     scale: u32,
 ) {
-    label_in(p, text, r, dark, scale, true);
-}
-
-fn label_in(p: &mut Painter<'_>, text: &str, r: RectF, dark: bool, scale: u32, passing: bool) {
     let t = theme(dark);
     paint_label_panel(p, r, dark, scale);
     let style = label_style(scale);
-    if passing {
-        p.text_passing(text, r, &style, t.icon);
-    } else {
-        p.text(text, r, &style, t.icon);
-    }
+    p.text_passing(text, r, &style, t.icon);
 }

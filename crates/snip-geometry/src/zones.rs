@@ -362,7 +362,7 @@ impl ZoneTree {
             .enumerate()
             .collect();
         // The first hover seeds the cache with just the window. Avoid
-        // allocating and dropping the 32 × 32 grid on the overlay thread.
+        // allocating and dropping the grid on the overlay thread.
         if zones.is_empty() {
             return ZoneTree { nodes, bridge_px };
         }
@@ -374,8 +374,8 @@ impl ZoneTree {
         // Each grid cell lists the placed zones that cover part of it. A zone's parent
         // holds its top-left pixel, so only the zones of that pixel's cell are candidates:
         // the deepest that holds it whole, the topmost among equals, else the window.
-        let grid = Grid::new(window);
-        let mut cells: Vec<Vec<u32>> = vec![Vec::new(); GRID * GRID];
+        let grid = Grid::new(window, zones.len());
+        let mut cells: Vec<Vec<u32>> = vec![Vec::new(); grid.side * grid.side];
         for (i, zone) in zones {
             let r = &zone.rect;
             let parent = cells[grid.cell(r.left, r.top)]
@@ -401,7 +401,7 @@ impl ZoneTree {
             let (c0, r0) = grid.col_row(r.left, r.top);
             let (c1, r1) = grid.col_row(r.right - 1, r.bottom - 1);
             for row in r0..=r1 {
-                for cell in &mut cells[row * GRID + c0..=row * GRID + c1] {
+                for cell in &mut cells[row * grid.side + c0..=row * grid.side + c1] {
                     cell.push(id);
                 }
             }
@@ -781,11 +781,12 @@ fn prune_dominated(rects: &mut Vec<Rect>) {
     rects.truncate(w);
 }
 
-/// Cells per side of the grid that [`ZoneTree::new`] finds parents with.
+/// Maximum cells per side of the grid that [`ZoneTree::new`] finds parents with.
 const GRID: usize = 32;
 
-/// The window cut into `GRID` × `GRID` cells.
+/// The window cut into `side` × `side` cells.
 struct Grid {
+    side: usize,
     left: i32,
     top: i32,
     cell_w: i32,
@@ -793,17 +794,22 @@ struct Grid {
 }
 
 impl Grid {
-    fn new(window: Rect) -> Grid {
-        let side = |len: u32| {
-            i32::try_from(len.div_ceil(GRID as u32))
+    fn new(window: Rect, count: usize) -> Grid {
+        // Aim for one cell per zone. Even a single large pane can otherwise
+        // allocate a list in nearly all 1024 cells. The exact containment test
+        // still decides parenthood when more candidates share a cell.
+        let side = count.isqrt().clamp(1, GRID);
+        let cell_size = |len: u32| {
+            i32::try_from(len.div_ceil(side as u32))
                 .unwrap_or(i32::MAX)
                 .max(1)
         };
         Grid {
+            side,
             left: window.left,
             top: window.top,
-            cell_w: side(window.width()),
-            cell_h: side(window.height()),
+            cell_w: cell_size(window.width()),
+            cell_h: cell_size(window.height()),
         }
     }
 
@@ -812,14 +818,14 @@ impl Grid {
         let at = |v: i32, start: i32, size: i32| {
             usize::try_from((i64::from(v) - i64::from(start)) / i64::from(size))
                 .unwrap_or(0)
-                .min(GRID - 1)
+                .min(self.side - 1)
         };
         (at(x, self.left, self.cell_w), at(y, self.top, self.cell_h))
     }
 
     fn cell(&self, x: i32, y: i32) -> usize {
         let (col, row) = self.col_row(x, y);
-        row * GRID + col
+        row * self.side + col
     }
 }
 
@@ -947,6 +953,24 @@ mod tests {
         assert_eq!(twin.len(), 2);
         assert_eq!(twin[1].kind, ZoneKind::Part, "inner kind wins a tie");
         assert_eq!(tree.window().kind, ZoneKind::Window);
+    }
+
+    #[test]
+    fn parent_choice_is_independent_of_grid_size() {
+        let window = rect(-993, -501, 6, 300);
+        let lower = rect(-950, -410, -20, 280);
+        let upper = rect(-970, -460, -35, 285);
+        let child = rect(-93, 220, -36, 279);
+        for copies in [1, 2, 15, 97, 1024] {
+            let parts = [lower, upper]
+                .into_iter()
+                .chain(std::iter::repeat_n(child, copies));
+            let tree = ZoneTree::new(window, parts.map(|r| zone(ZoneKind::Part, r)));
+            assert_eq!(
+                rects(&tree.chain(Point { x: -40, y: 272 })),
+                [window, upper, child],
+            );
+        }
     }
 
     #[test]

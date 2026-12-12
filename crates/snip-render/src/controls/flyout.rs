@@ -79,7 +79,7 @@ pub enum FlyoutKind {
 }
 
 /// A laid-out flyout, in physical pixels.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Flyout {
     /// Which flyout.
     pub kind: FlyoutKind,
@@ -100,6 +100,30 @@ pub struct Flyout {
     /// It opens below its anchor (the toolbar, the pointer), not above: it slides in from
     /// above while it opens ([`flyout_offset`]).
     pub below: bool,
+}
+
+// A slider drag changes the value every frame, but the controls and swatches
+// still fit in the buffers Appearing already holds.
+impl Clone for Flyout {
+    fn clone(&self) -> Self {
+        Self {
+            controls: self.controls.clone(),
+            swatches: self.swatches.clone(),
+            ..*self
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.kind = source.kind;
+        self.rect = source.rect;
+        self.controls.clone_from(&source.controls);
+        self.swatches.clone_from(&source.swatches);
+        self.slider = source.slider;
+        self.zoom_percent = source.zoom_percent;
+        self.scale_percent = source.scale_percent;
+        self.style = source.style;
+        self.below = source.below;
+    }
 }
 
 impl std::hash::Hash for Flyout {
@@ -1177,21 +1201,16 @@ impl FlyoutPainting<'_> {
 
     fn shapes(&self, p: &mut Painter<'_>) {
         let t = theme(self.dark);
-        let shapes: Vec<&Control> = self
-            .f
-            .controls
-            .iter()
-            .filter(|c| {
-                matches!(
-                    c.id,
-                    ControlId::ShapeRectangle
-                        | ControlId::ShapeOval
-                        | ControlId::ShapeLine
-                        | ControlId::ShapeArrow
-                )
-            })
-            .collect();
-        let Some(radius) = self.segment_track(p, &shapes) else {
+        let shapes = self.f.controls.iter().filter(|c| {
+            matches!(
+                c.id,
+                ControlId::ShapeRectangle
+                    | ControlId::ShapeOval
+                    | ControlId::ShapeLine
+                    | ControlId::ShapeArrow
+            )
+        });
+        let Some(radius) = self.segment_track(p, shapes.clone()) else {
             return;
         };
         let icon = TextStyle {
@@ -1233,9 +1252,13 @@ impl FlyoutPainting<'_> {
     /// panel's widths: the recessed track, each segment's hover or press fill, and one raised
     /// thumb gliding to the chosen segment ([`crate::segment_glide`]). Returns the segments'
     /// corners; `None` without segments.
-    fn segment_track(&self, p: &mut Painter<'_>, segments: &[&Control]) -> Option<f32> {
+    fn segment_track<'a>(
+        &self,
+        p: &mut Painter<'_>,
+        segments: impl DoubleEndedIterator<Item = &'a Control> + Clone,
+    ) -> Option<f32> {
         let t = theme(self.dark);
-        let (first, last) = (segments.first()?, segments.last()?);
+        let (first, last) = (segments.clone().next()?, segments.clone().next_back()?);
         let pad = self.px(2.0);
         let track = RectF {
             left: first.rect.left as f32,
@@ -1246,22 +1269,21 @@ impl FlyoutPainting<'_> {
         .grow(pad);
         let radius = self.px(4.0);
         p.fill_round_rect(track, radius + pad, t.track);
-        for c in segments {
+        let mut chosen = None;
+        for (i, c) in segments.clone().enumerate() {
+            if chosen.is_none() && c.state == ControlState::Checked {
+                chosen = Some(i as f32);
+            }
             let fill = self.fill(c);
             if fill[3] > 0 {
                 p.fill_round_rect(RectF::from(c.rect), radius, fill);
             }
         }
-        let chosen = segments
-            .iter()
-            .position(|c| c.state == ControlState::Checked)
-            .map(|i| i as f32);
-        let rects: Vec<Rect> = segments.iter().map(|c| c.rect).collect();
         if let Some(thumb) = self
             .motion
             .flyout_segment
             .or(chosen)
-            .and_then(|at| super::looks::segment_thumb_rect(&rects, at))
+            .and_then(|at| super::looks::segment_thumb_rect(segments.map(|c| c.rect), at))
         {
             self.raised(p, thumb, radius, 1.0);
         }
@@ -1273,20 +1295,13 @@ impl FlyoutPainting<'_> {
     /// in the primary ink and the others in the secondary, as the GIF panel's widths.
     fn looks(&self, p: &mut Painter<'_>) {
         let t = theme(self.dark);
-        let looks: Vec<&Control> = self
-            .f
-            .controls
-            .iter()
-            .filter(|c| {
-                matches!(
-                    c.id,
-                    ControlId::BlurLookBlur
-                        | ControlId::BlurLookPixelate
-                        | ControlId::BlurLookBlackBox
-                )
-            })
-            .collect();
-        let Some(radius) = self.segment_track(p, &looks) else {
+        let looks = self.f.controls.iter().filter(|c| {
+            matches!(
+                c.id,
+                ControlId::BlurLookBlur | ControlId::BlurLookPixelate | ControlId::BlurLookBlackBox
+            )
+        });
+        let Some(radius) = self.segment_track(p, looks.clone()) else {
             return;
         };
         let icon = TextStyle {

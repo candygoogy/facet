@@ -169,20 +169,24 @@ pub fn format_elapsed(ms: u64) -> String {
     ElapsedText::of(ms).as_str().to_owned()
 }
 
-/// [`format_elapsed`]'s text on the stack, so painting the clock allocates nothing.
-struct ElapsedText {
-    buf: [u8; 24],
+/// A clock or clip readout on the stack. Even at u64::MAX the time with milliseconds
+/// takes 23 bytes and the frame count with its separator and unit takes 31.
+#[derive(Default)]
+pub(super) struct ElapsedText {
+    buf: [u8; 32],
     len: usize,
 }
 
 impl ElapsedText {
-    fn of(ms: u64) -> ElapsedText {
+    pub(super) fn of(ms: u64) -> ElapsedText {
+        Self::prefixed("", ms)
+    }
+
+    pub(super) fn prefixed(prefix: &str, ms: u64) -> ElapsedText {
         let s = ms / 1_000;
         let (h, m, sec) = (s / 3_600, (s / 60) % 60, s % 60);
-        let mut t = ElapsedText {
-            buf: [0; 24],
-            len: 0,
-        };
+        let mut t = Self::default();
+        t.append(prefix);
         if h > 0 {
             t.number(h, 1);
             t.push(b':');
@@ -195,6 +199,19 @@ impl ElapsedText {
         t
     }
 
+    pub(super) fn exact(ms: u64) -> Self {
+        let mut t = Self::of(ms);
+        t.push(b'.');
+        t.number(ms % 1000, 3);
+        t
+    }
+
+    pub(super) fn append(&mut self, text: &str) {
+        for b in text.bytes() {
+            self.push(b);
+        }
+    }
+
     fn push(&mut self, b: u8) {
         if let Some(slot) = self.buf.get_mut(self.len) {
             *slot = b;
@@ -203,7 +220,7 @@ impl ElapsedText {
     }
 
     /// `n` in decimal, at least `digits` digits (zeros in front).
-    fn number(&mut self, n: u64, digits: usize) {
+    pub(super) fn number(&mut self, n: u64, digits: usize) {
         let mut rev = [0u8; 20];
         let (mut n, mut count) = (n, 0);
         while (n > 0 || count < digits) && count < rev.len() {
@@ -216,7 +233,7 @@ impl ElapsedText {
         }
     }
 
-    fn as_str(&self) -> &str {
+    pub(super) fn as_str(&self) -> &str {
         std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
 
@@ -1315,7 +1332,7 @@ fn paint_time(p: &mut Painter<'_>, view: &RecordBarView<'_>, slot: RectF, change
     };
     if word < 1.0 {
         let time = ElapsedText::of(view.state.elapsed_ms);
-        p.text(time.as_str(), text, &style, fade(colour, 1.0 - word));
+        p.text_passing(time.as_str(), text, &style, fade(colour, 1.0 - word));
     }
     if word > 0.0 {
         p.text(PAUSED_TEXT, text, &style, fade(colour, word));
