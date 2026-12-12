@@ -864,6 +864,14 @@ fn paint_overlay_in(
     let extractor = view.markup.extractor.as_ref();
     let (moving, shape, hole) = (prep.moving, &prep.shape, &prep.hole);
     let edge = vignette_edge(view.dim, view.dark);
+    // A selected freeform shape, painted by parts: a part its outline does not come near
+    // shows none of the outline's marks, and the dim round the shape all over it or not at
+    // all, so the shape's polygon (every point of it, for each part of each frame) is not
+    // made or filled for it. Most parts are such: a bar's button, a stroke drawn inside.
+    let away = match (shape, only) {
+        (Shape::Path(..), Some(a)) => clear_of_outline(hole.points(), a, path_marks_reach(scale)),
+        _ => None,
+    };
     // The Text extractor's words shown: the inside dims but for a box round each line, the
     // picture as it is there (cleared on the marks layer, over the compositor's hole).
     let lines = extractor.and_then(|e| e.lines);
@@ -946,12 +954,31 @@ fn paint_overlay_in(
                 }
             }
             None => {
-                p.fill_vignette_with_hole(monitor, hole.points(), view.dim, edge);
                 // A freeform shape just closed: its inside lights up.
-                if let (Shape::Path(..), Some((_, lit))) = (shape, moving.closing) {
-                    let still = (f32::from(alpha) * (1.0 - lit)).round() as u8;
-                    if still > 0 {
-                        p.fill_polygon(hole.points(), dim_bgra(still));
+                let still = match (shape, moving.closing) {
+                    (Shape::Path(..), Some((_, lit))) => {
+                        (f32::from(alpha) * (1.0 - lit)).round() as u8
+                    }
+                    _ => 0,
+                };
+                match (away, only) {
+                    // All of the part outside the shape: the dim as a rectangle.
+                    (Some(false), Some(a)) => {
+                        if let Some(a) = a.intersect(&view.monitor) {
+                            p.fill_vignette_rect(monitor, RectF::from(a), view.dim, edge);
+                        }
+                    }
+                    // All of it inside: no dim, but what is left of it after closing.
+                    (Some(true), Some(a)) => {
+                        if still > 0 {
+                            p.fill_rect(RectF::from(a), dim_bgra(still));
+                        }
+                    }
+                    _ => {
+                        p.fill_vignette_with_hole(monitor, hole.points(), view.dim, edge);
+                        if still > 0 {
+                            p.fill_polygon(hole.points(), dim_bgra(still));
+                        }
                     }
                 }
             }
@@ -1148,6 +1175,9 @@ fn paint_overlay_in(
         // Over a window, the line is the compositor's zone line, and nothing of it is drawn
         // here: it has one drawer ([`crate::ZoneLine`]).
         Shape::Window(_) => {}
+        // The outline passes nowhere near this part: its shadow and its line paint nothing
+        // in it.
+        Shape::Path(..) if away.is_some() => {}
         // The hole's polygon is the shape's outline; just closed, its closing stretch runs
         // from the last point towards the first.
         Shape::Path(..) => {
@@ -1260,6 +1290,12 @@ fn paint_overlay_in(
         && shape
             .bounds()
             .is_some_and(|r| touches(grow_px(r, glow_reach(scale))))
+        // Along a freeform shape's outline, it reaches no part the outline stays clear of.
+        && !(matches!(shape, Shape::Path(..))
+            && only.is_some_and(|a| {
+                let reach = glow_reach(scale) as f32 + 1.0;
+                clear_of_outline(hole.points(), a, reach).is_some()
+            }))
     {
         paint_glow(p, shape, hole, scale, strength);
     }
@@ -1510,6 +1546,70 @@ fn paint_overlay_in(
     if let Some(t) = hint {
         paint_hint_with(p, t, view.dark, scale, hint_opacity, view.backdrop, under);
     }
+}
+
+/// How far a selected freeform shape's outline paints from its line, in pixels at `scale`
+/// percent: the lift shadow round it ([`CUTOUT_SHADOW_REACH_DIP`]), the dark edge's round
+/// joins and the white line's mitres ([`Marks::path_reach`], of the widest marks), and the
+/// smoothed edge of the dim painted round the shape, with a pixel of room.
+fn path_marks_reach(scale: u32) -> f32 {
+    let px = |dip: f32| dip_to_px(dip, scale) as f32;
+    let widest = Marks {
+        width: px(OUTLINE_DIP).max(1.0),
+        halo: px(HALO_DIP).max(1.0),
+        dashes: OUTLINE_DASHES,
+    };
+    widest.path_reach().max(marks_reach(scale) as f32) + 1.0
+}
+
+/// Whether the closed outline through `points` stays clear of `area` by more than `reach`
+/// pixels, and then on which side of it `area` lies: `Some(true)` when all of `area` is
+/// inside the shape (by the even-odd rule, as the shape is filled), `Some(false)` when all
+/// of it is outside, `None` when the outline passes within `reach` of `area` (or has too
+/// few points to be a shape).
+///
+/// Every edge is looked at, a few comparisons each: next to nothing beside making the
+/// shape's geometry and filling it, which a part clear of the outline is spared.
+fn clear_of_outline(points: &[PointF], area: Rect, reach: f32) -> Option<bool> {
+    if points.len() < 3 {
+        return None;
+    }
+    let f = |v: i32| f64::from(v);
+    let reach = f64::from(reach);
+    let (left, top) = (f(area.left) - reach, f(area.top) - reach);
+    let (right, bottom) = (f(area.right) + reach, f(area.bottom) + reach);
+    // A point of `area`, for the side: with no edge through `area`, any will do.
+    let (cx, cy) = (
+        (f(area.left) + f(area.right)) / 2.0,
+        (f(area.top) + f(area.bottom)) / 2.0,
+    );
+    let mut inside = false;
+    let last = points.last()?;
+    let (mut ax, mut ay) = (f64::from(last.x), f64::from(last.y));
+    for b in points {
+        let (bx, by) = (f64::from(b.x), f64::from(b.y));
+        // The edge's own rectangle meets the grown area: it passes through it unless all
+        // four corners lie strictly on one side of its line.
+        if ax.max(bx) >= left && ax.min(bx) <= right && ay.max(by) >= top && ay.min(by) <= bottom {
+            let side = |x: f64, y: f64| (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+            let corners = [
+                side(left, top),
+                side(right, top),
+                side(right, bottom),
+                side(left, bottom),
+            ];
+            let one_side = corners.iter().all(|s| *s > 0.0) || corners.iter().all(|s| *s < 0.0);
+            if !one_side {
+                return None;
+            }
+        }
+        // Even-odd: the edges crossing the line to the right of the point.
+        if (ay <= cy) != (by <= cy) && ax + (cy - ay) * (bx - ax) / (by - ay) > cx {
+            inside = !inside;
+        }
+        (ax, ay) = (bx, by);
+    }
+    Some(inside)
 }
 
 /// Edge dim opacity paired with `dim` for theme `dark`: scales proportionally while
