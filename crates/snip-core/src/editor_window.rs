@@ -320,6 +320,12 @@ pub struct PinSource {
     pub shown: Rect,
 }
 
+/// With no crop or drawing, flattening would just clone the whole bitmap. The
+/// saved flag alone cannot tell us this, since saving keeps the objects editable.
+pub(crate) fn uses_original_pixels(doc: &snip_draw::Document) -> bool {
+    doc.crop().is_none() && doc.objects().next().is_none()
+}
+
 /// What an editor window asks Core to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorRequest {
@@ -783,7 +789,9 @@ impl Editor {
         register_frame_class(CLASS, Some(window_proc))?;
         let (work, scale) = match options.near {
             Some(area) => work_area_for(area)?,
-            None => primary_work_area()?,
+            // Opening from a card or notification used to try the primary again
+            // if the first lookup failed during a display change.
+            None => primary_work_area().or_else(|_| primary_work_area())?,
         };
         let size = window_size(picture.size, work, scale);
         let at = centred(size, work);
@@ -3714,6 +3722,9 @@ impl State {
             warn!("editor: cannot flatten the picture: failed for the test");
             return None;
         }
+        if uses_original_pixels(&self.markup.doc) {
+            return Some(Arc::clone(&self.picture));
+        }
         match flatten_image(
             &self.renderer,
             &self.picture,
@@ -3822,6 +3833,15 @@ impl State {
     /// for it and dropped once its pixels are delivered (a 4K one holds ~33 MB). A copy
     /// still on its way is replaced, in its texture: it never comes.
     fn start_auto_copy(&mut self) {
+        let original = self.image.is_some() && uses_original_pixels(&self.markup.doc);
+        #[cfg(test)]
+        let original = original && !self.fail_flatten;
+        if original {
+            // Undo can remove the last edit while its read-back is still pending.
+            self.drop_copy_back();
+            self.send_copy(Arc::clone(&self.picture), false);
+            return;
+        }
         let keep = self.copy_back.take().and_then(Flattening::into_kept);
         let started = Instant::now();
         let made = self.image.as_ref().map(|image| {
@@ -6275,6 +6295,32 @@ mod tests {
             right: left + 40.0,
             bottom: 70.0,
         }
+    }
+
+    #[test]
+    fn only_a_plain_editor_picture_can_go_out_without_copying_pixels() {
+        let e = auto_copying();
+        let mut s = e.state.borrow_mut();
+        assert!(Arc::ptr_eq(&s.flattened().unwrap(), &s.picture));
+
+        assert!(s.markup.doc.set_crop(Some(rect(10, 10, 250, 180))));
+        let cropped = s.flattened().unwrap();
+        assert_eq!(cropped.size, Size { w: 240, h: 170 });
+        assert_eq!(cropped.pixel(0, 0), s.picture.pixel(10, 10));
+        assert!(s.markup.doc.undo());
+
+        redact_step(&mut s, redaction(20.0));
+        s.markup.doc.mark_saved();
+        assert_eq!(s.flattened().unwrap().pixel(30, 40), Some([0, 0, 0, 0xff]));
+        assert!(s.copy_back.is_some());
+        // Undo before the redaction's read-back finishes. Only the original goes out.
+        assert!(s.markup.doc.undo());
+        s.auto.note(Effect::Changed);
+        s.after_message();
+        assert!(s.copy_back.is_none());
+        let sent = pictures();
+        assert_eq!(sent.len(), 1);
+        assert!(Arc::ptr_eq(&sent[0], &s.picture));
     }
 
     #[test]

@@ -22,6 +22,7 @@ struct FakeZones {
     trees: HashMap<u64, ZoneTree>,
     /// The shell's desktop windows among `windows`.
     desktop: Vec<u64>,
+    desktop_checks: Option<Rc<RefCell<Vec<u64>>>>,
     /// A tree a worker delivers at the next poll.
     later: Option<(u64, ZoneTree)>,
     /// The windows asked for ahead, in order.
@@ -36,6 +37,9 @@ impl ZoneProvider for FakeZones {
         Some(&self.windows)
     }
     fn is_desktop(&self, id: u64) -> bool {
+        if let Some(checks) = &self.desktop_checks {
+            checks.borrow_mut().push(id);
+        }
         self.desktop.contains(&id)
     }
     fn request(&mut self, _id: u64, _window: Rect, _parts: bool) {}
@@ -207,6 +211,7 @@ fn app_zones(tree: ZoneTree, later: Option<ZoneTree>) -> FakeZones {
         ],
         trees: HashMap::from([(77, tree)]),
         desktop: vec![DESKTOP],
+        desktop_checks: None,
         later: later.map(|t| (77, t)),
         ahead: Rc::default(),
     }
@@ -550,6 +555,7 @@ fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
             ],
             trees: HashMap::from([(99, front_tree), (77, back_tree)]),
             desktop: vec![DESKTOP],
+            desktop_checks: None,
             later: None,
             ahead: Rc::default(),
         }));
@@ -623,6 +629,7 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
             ],
             trees: HashMap::from([(99, front_tree), (77, back_tree)]),
             desktop: vec![DESKTOP],
+            desktop_checks: None,
             later: None,
             ahead: Rc::default(),
         }));
@@ -1136,6 +1143,15 @@ fn zone_parts_are_asked_for_ahead_once_front_to_back_for_windows_worth_it() {
     source
         .windows
         .insert(3, window(80, rect(950, 150, 1250, 500)));
+    // Inside the already covered window, then partly exposed beside the app.
+    source
+        .windows
+        .insert(4, window(81, rect(220, 220, 350, 350)));
+    source
+        .windows
+        .insert(5, window(82, rect(850, 200, 980, 340)));
+    let checks = Rc::default();
+    source.desktop_checks = Some(Rc::clone(&checks));
     let ahead = Rc::clone(&source.ahead);
     let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     let overlay = zones_shown_with(
@@ -1147,10 +1163,15 @@ fn zone_parts_are_asked_for_ahead_once_front_to_back_for_windows_worth_it() {
         ZonesLight::Settled,
         source,
     );
-    assert_eq!(*ahead.borrow(), [77, 80], "the desktop is no zone either");
+    assert_eq!(
+        *ahead.borrow(),
+        [77, 80, 82],
+        "the desktop is no zone either"
+    );
+    assert_eq!(*checks.borrow(), [77, 80, 82, DESKTOP]);
     // A worker's delivery asks for nothing more: once a session.
     overlay.state.borrow_mut().take_zones();
-    assert_eq!(*ahead.borrow(), [77, 80]);
+    assert_eq!(*ahead.borrow(), [77, 80, 82]);
 }
 
 /// The cost of one hover move over zones, as the move handler pays it (the clock read

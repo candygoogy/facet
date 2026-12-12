@@ -240,6 +240,22 @@ enum Phase {
     Live(RecState),
 }
 
+/// A helper requested ahead of time. The first job or clip claims it, even if the
+/// worker has already started the process and Core hasn't heard back yet.
+struct PendingLaunch {
+    since: Instant,
+    wake: Option<mpsc::Sender<()>>,
+}
+
+impl PendingLaunch {
+    fn claim(&mut self) {
+        if let Some(wake) = self.wake.take() {
+            // After the delay the worker no longer needs the signal.
+            let _ = wake.send(());
+        }
+    }
+}
+
 /// Core's recording: the helper it started, the recording's state, and the zone (for where
 /// a toast shows).
 pub(crate) struct Recorder {
@@ -267,10 +283,8 @@ pub(crate) struct Recorder {
     /// Core has no helper of its own to watch and takes the one that answers: at start (a
     /// helper may outlive an earlier Core) and after a launch that only forwarded.
     adopt_wanted: bool,
-    /// A start of the helper ahead of a job is on its way (since then), and whether a job or
-    /// clip was sent to it meanwhile: no other launch is made, and a job or clip goes to its
-    /// pipe, which it waits for.
-    launching: Option<(Instant, bool)>,
+    /// While a launch is pending, new work waits for its pipe instead of starting another.
+    launching: Option<PendingLaunch>,
     /// The helper running was started ahead and has had no job or clip yet (since then):
     /// it is told to end when the overlay closes without a recording.
     ahead: Option<Instant>,
@@ -390,12 +404,12 @@ impl Recorder {
         if self.active() || self.child.is_some() || self.launching.is_some() {
             return;
         }
-        self.launch_ahead();
+        self.launch_ahead(AHEAD_DELAY);
     }
 
-    /// Starts `facet-video.exe record` on a worker thread, after [`AHEAD_DELAY`]; the child
-    /// comes back as [`VideoEvent::Launched`].
-    fn launch_ahead(&mut self) {
+    /// Delays speculative work during the overlay's opening frames. A real request
+    /// wakes the worker immediately. The child comes back as [`VideoEvent::Launched`].
+    fn launch_ahead(&mut self, delay: Duration) {
         self.serial += 1;
         let (sink, serial) = (Arc::clone(&self.sink), self.serial);
         let launcher = Arc::clone(&self.launcher);
@@ -404,10 +418,14 @@ impl Recorder {
             .into_iter()
             .map(str::to_owned)
             .collect();
+        let (wake, needed) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("facet-video-ahead".into())
             .spawn(move || {
-                std::thread::sleep(AHEAD_DELAY);
+                if needed.recv_timeout(delay) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                    // Core ended before the speculative launch.
+                    return;
+                }
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 let result = launcher(&args);
                 sink(VideoEvent::Launched {
@@ -417,7 +435,10 @@ impl Recorder {
             });
         match spawned {
             Ok(_) => {
-                self.launching = Some((Instant::now(), false));
+                self.launching = Some(PendingLaunch {
+                    since: Instant::now(),
+                    wake: Some(wake),
+                });
                 self.adopt_wanted = false;
                 info!("record: starting the helper ahead of the job");
             }
@@ -439,8 +460,8 @@ impl Recorder {
             warn!(child, "record: a helper started ahead is no longer wanted");
             return Vec::new();
         }
-        let launch_ms = asked.map(|(t, _)| t.elapsed().as_millis() as u64);
-        let taken = asked.is_some_and(|(_, taken)| taken);
+        let launch_ms = asked.as_ref().map(|p| p.since.elapsed().as_millis() as u64);
+        let taken = asked.is_some_and(|p| p.wake.is_none());
         match result {
             Ok(mut c) => {
                 let sink = Arc::clone(&self.sink);
@@ -554,8 +575,8 @@ impl Recorder {
         // for its pipe).
         let ahead_ms = self.ahead.take().map(|t| t.elapsed().as_millis() as u64);
         let still_starting = self.launching.is_some();
-        if let Some((_, taken)) = &mut self.launching {
-            *taken = true;
+        if let Some(pending) = &mut self.launching {
+            pending.claim();
         }
         if self.child.is_none() && !still_starting {
             self.launch(&["record"]).map_err(|e| {
@@ -630,8 +651,8 @@ impl Recorder {
         if self.child.is_some() || self.launching.is_some() {
             // The helper holds a clip window now: no longer one to end at the overlay's close.
             self.ahead = None;
-            if let Some((_, taken)) = &mut self.launching {
-                *taken = true;
+            if let Some(pending) = &mut self.launching {
+                pending.claim();
             }
             self.send(VideoRequest::OpenClip {
                 path: path.to_path_buf(),
@@ -1609,6 +1630,46 @@ mod tests {
         a.recorder.sync_ahead(false, false, true);
         assert!(a.requests.recv_timeout(Duration::from_millis(300)).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_wakes_the_pending_launch_and_claims_its_helper() {
+        let mut a = Ahead::new("ahead-wake");
+        // Longer than the harness timeout, so only a wake can start this helper.
+        a.recorder.launch_ahead(Duration::from_secs(60));
+        let data = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join("target/tmp/record-ahead-wake");
+        let mut settings = Settings::default();
+        settings.recording.folder = data.join("videos").to_string_lossy().into_owned();
+        let selection = RecordSelection::Zone {
+            zone: r(0, 0, 400, 300),
+            monitors: vec![r(0, 0, 1920, 1080)],
+        };
+        assert_eq!(
+            a.recorder
+                .start(&settings, &data, "s", selection, RecordOptions::default()),
+            Ok(())
+        );
+        a.take_launch();
+        assert_eq!(a.starts(), 1);
+        assert!(a.recorder.ahead.is_none());
+        assert!(matches!(a.next_request(), VideoRequest::Start { .. }));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn opening_a_clip_wakes_the_same_pending_helper() {
+        let mut a = Ahead::new("ahead-clip");
+        a.recorder.launch_ahead(Duration::from_secs(60));
+        let path = PathBuf::from("clip.mp4");
+        assert!(a.recorder.open_clip(&path).is_empty());
+        a.take_launch();
+        assert_eq!(a.starts(), 1);
+        assert!(a.recorder.ahead.is_none());
+        assert_eq!(a.next_request(), VideoRequest::OpenClip { path });
     }
 
     /// The overlay closing without a recording tells the helper started ahead to end; the

@@ -3508,6 +3508,9 @@ impl App {
         if !self.idle_trim.on_timer(self.renderer_in_use()) {
             return;
         }
+        // A recording can take over the corner card without dismissing the screenshot.
+        // By now any click queued for the old card has had a chance to run.
+        self.forget_finished_capture();
         self.kept.trim_idle();
         snip_capture::trim_idle();
         if let Some(overlay) = self.overlay.as_ref() {
@@ -5985,8 +5988,7 @@ impl App {
     /// Opens an editor on a notification's `picture` (saved as `file` if it was), near the
     /// notification: Windows shows those on the primary monitor.
     fn open_notified_editor(&mut self, picture: Arc<Bitmap>, file: Option<PathBuf>) {
-        let near = primary_work_area().ok().map(|(r, _)| r);
-        if let Err(e) = self.open_editor(picture, file, near) {
+        if let Err(e) = self.open_editor(picture, file, None) {
             warn!("notification: cannot open the editor: {e}");
         }
     }
@@ -6128,8 +6130,7 @@ impl App {
             PreviewAction::Open => {
                 let from = editor_from_card(last);
                 // The card shows on the primary monitor's work area: the editor opens there.
-                let near = primary_work_area().ok().map(|(r, _)| r);
-                match self.open_editor(from.picture, from.file, near) {
+                match self.open_editor(from.picture, from.file, None) {
                     Ok(()) => {
                         let hwnd = self.editors.last().map(Editor::hwnd);
                         if let (true, Some(hwnd)) = (from.file_coming, hwnd)
@@ -6883,6 +6884,10 @@ impl App {
             && let Some(editor) = self.editors.get(i)
         {
             editor.say_pinned();
+        }
+        if crate::editor_window::uses_original_pixels(&src.drawing) {
+            self.encode_pin_png(id, src.picture);
+            return;
         }
         // The PNG's pixels come back from the graphics card on a later turn, never waited
         // for here ([`App::poll_pin_flattens`]).
@@ -9310,6 +9315,32 @@ mod tests {
                 None => self.0.remove(&k),
             };
         }
+    }
+
+    #[test]
+    fn idle_trim_releases_a_screenshot_replaced_by_a_recording_card() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-replaced-card-{}", std::process::id()));
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let mut last = capture(false);
+        last.preview_open = true;
+        let picture = Arc::downgrade(&last.bitmap);
+        app.last = Some(last);
+        app.show_clip_card(
+            CLIP_IDS,
+            ClipNotice::Message {
+                title: "Recording stopped",
+                line: "Disk full",
+            },
+            false,
+        );
+        app.on_idle_trim_timer();
+        assert!(picture.upgrade().is_none());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The capture whose notification Windows refused gets the
