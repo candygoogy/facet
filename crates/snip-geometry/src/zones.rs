@@ -1,13 +1,14 @@
 //! Zones in Rectangle mode: the window under the pointer, its child windows and its UI
 //! Automation parts, nested by containment. A hover lights one zone of the chain under the
-//! pointer, by default the smallest worth a screenshot ([`ZoneScale::worth_default`]); the
-//! wheel steps one level larger or smaller.
+//! pointer. The default favors a complete row over a row-wide action inside it.
+//! The wheel steps one level larger or smaller.
 
 use crate::rect::{Point, Rect};
 
 /// Where a zone comes from. The order puts broader containers before finer parts so a
 /// window keeps its kind when a full-window child or part collapses into it, while among
-/// nested non-window zones that are one level ([`ZoneScale::near`]) the inner kind wins.
+/// nested non-window zones that are one level ([`ZoneScale::near`]) the inner kind wins
+/// unless it is just a text label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ZoneKind {
     /// A top-level window's visible frame.
@@ -43,9 +44,10 @@ pub const NEAR_LEVEL_PERCENT: u32 = 4;
 /// The default level is at least this many DIP on its shorter side...
 pub const DEFAULT_LEVEL_SIDE_DIP: u32 = 20;
 
-/// ...and at least this many DIP² in area. A 90 × 20 row or a 60 × 30 button
-/// qualifies, while a 40 × 40 toolbar icon stays a wheel step away.
-pub const DEFAULT_LEVEL_AREA_DIP2: u64 = 1_800;
+/// A 32 × 32 DIP action, such as a browser toolbar button, can light.
+pub const DEFAULT_LEVEL_AREA_DIP2: u64 = 1_024;
+/// Keep small images and decorative containers on the wheel.
+const CONTENT_AREA_DIP2: u64 = 1_800;
 
 /// True when `r` is large enough for a worker to offer: at least [`MIN_ZONE_SIDE_PX`] px on
 /// each side and at least [`MIN_ZONE_AREA_PX`] px² in area.
@@ -66,6 +68,7 @@ pub struct ZoneScale {
     default_side_px: u32,
     /// [`DEFAULT_LEVEL_AREA_DIP2`], rounded up.
     default_area_px: u64,
+    content_area_px: u64,
 }
 
 impl ZoneScale {
@@ -81,6 +84,7 @@ impl ZoneScale {
             near_px: (NEAR_LEVEL_DIP as u64 * s / 100) as u32,
             default_side_px: (DEFAULT_LEVEL_SIDE_DIP as u64 * s).div_ceil(100) as u32,
             default_area_px: (DEFAULT_LEVEL_AREA_DIP2 * s * s).div_ceil(100 * 100),
+            content_area_px: (CONTENT_AREA_DIP2 * s * s).div_ceil(100 * 100),
         }
     }
 
@@ -117,10 +121,22 @@ impl ZoneScale {
     /// wheel so a row or button stays lit across its contents.
     pub fn worth_default(&self, z: &Zone) -> bool {
         let r = &z.rect;
-        r.width().min(r.height()) >= self.default_side_px
-            && area(r) >= self.default_area_px
-            && !(z.kind == ZoneKind::Part
-                && matches!(z.control, 50_012 | 50_014 | 50_020 | 50_027 | 50_038))
+        let min_area = match z.control {
+            50_012 | 50_014 | 50_020 | 50_027 | 50_038 => return false,
+            // Buttons, selectable items, links and compact input controls.
+            50_000
+            | 50_002..=50_005
+            | 50_007
+            | 50_011
+            | 50_013
+            | 50_019
+            | 50_024
+            | 50_029
+            | 50_031
+            | 50_035 => self.default_area_px,
+            _ => self.content_area_px,
+        };
+        r.width().min(r.height()) >= self.default_side_px && area(r) >= min_area
     }
 }
 
@@ -205,6 +221,15 @@ pub struct Zone {
 }
 
 impl Zone {
+    /// A label filling a control is still part of that control. Losing its
+    /// type would demote the whole rectangle to a wheel-only text level.
+    fn merge_inner(&mut self, inner: Zone) {
+        if self.kind != ZoneKind::Window && inner.control != 50_020 {
+            self.kind = inner.kind;
+            self.control = inner.control;
+        }
+    }
+
     /// What the zone is, in plain English, for the breadcrumb the wheel shows: "Window",
     /// "Pane" for a child window (UI Automation's word for a window inside a window), the
     /// ControlType's name for a part ("Part" for one it does not know).
@@ -303,7 +328,7 @@ impl ZoneTree {
     /// ([`ZoneScale::large_enough`]) are dropped. A zone's parent is the deepest zone that
     /// holds it whole (the topmost of equally deep ones). A zone that is one level with its
     /// parent ([`ZoneScale::near`]) collapses into it: the parent keeps its rectangle, the
-    /// inner kind and control win, while the top-level window keeps [`ZoneKind::Window`].
+    /// inner control wins unless it is text or the parent is the top-level window.
     /// Among overlapping siblings, one later in `inner` is on top.
     pub fn at_scale(
         window: Rect,
@@ -349,11 +374,7 @@ impl ZoneTree {
                 .max_by_key(|&c| (nodes[c as usize].zone.depth, order[c as usize]))
                 .map_or(0, |c| c as usize);
             if scale.near(&nodes[parent].zone.rect, r) {
-                if parent != 0 {
-                    // Collapse into one level; the inner kind and control win.
-                    nodes[parent].zone.kind = zone.kind;
-                    nodes[parent].zone.control = zone.control;
-                }
+                nodes[parent].zone.merge_inner(zone);
                 continue;
             }
             let Ok(id) = u32::try_from(nodes.len()) else {
@@ -447,9 +468,8 @@ impl ZoneLevel {
     /// trimming) into levels in place, in one pass with no allocation: levels below the
     /// window under the floor ([`ZoneScale::large_enough`]) go, and a level that is one with
     /// the level above it ([`ZoneScale::near`]) collapses into it (the outer rectangle stays,
-    /// the inner kind and control win unless the outer is the window). Notes the default
-    /// level, the smallest worth a screenshot or else the window (a scan from the smallest
-    /// up, which usually stops at once), and returns the pick.
+    /// the inner control wins except for labels or the window). Notes the default
+    /// level, preferring a complete item over a padded action, and returns the pick.
     pub fn build(&mut self, chain: &mut Vec<Zone>, scale: ZoneScale) -> Option<Zone> {
         let mut w = 0usize;
         for i in 0..chain.len() {
@@ -458,10 +478,7 @@ impl ZoneLevel {
                 continue;
             }
             if w > 0 && scale.near(&chain[w - 1].rect, &z.rect) {
-                if chain[w - 1].kind != ZoneKind::Window {
-                    chain[w - 1].kind = z.kind;
-                    chain[w - 1].control = z.control;
-                }
+                chain[w - 1].merge_inner(z);
                 continue;
             }
             chain[w] = z;
@@ -472,6 +489,20 @@ impl ZoneLevel {
             .iter()
             .rposition(|z| scale.worth_default(z))
             .unwrap_or(0);
+        // A row-wide link or button is often just the padded hit target of
+        // the item. Keep its full row lit, but allow a distinct small action.
+        if self.default > 0 {
+            let inner = chain[self.default];
+            let outer = chain[self.default - 1];
+            if matches!(outer.control, 50_007 | 50_011 | 50_019 | 50_024 | 50_029)
+                && matches!(inner.control, 50_000 | 50_005 | 50_025 | 50_026)
+                && holds(&outer.rect, &inner.rect)
+                && inner.rect.width() >= outer.rect.width() - outer.rect.width() / 4
+                && inner.rect.height() >= outer.rect.height().div_ceil(2)
+            {
+                self.default -= 1;
+            }
+        }
         self.pick(chain)
     }
 
@@ -1077,6 +1108,94 @@ mod tests {
             assert_eq!(level.build(&mut chain, scale).unwrap().rect, row);
             assert_eq!(level.wheel(&chain, -1).unwrap().rect, label);
             assert_eq!(level.wheel(&chain, 2).unwrap().rect, WINDOW);
+        }
+    }
+
+    #[test]
+    fn compact_actions_light_but_their_icons_and_labels_do_not() {
+        let scale = ZoneScale::new(150);
+        for (control, w, h) in [
+            (50_000, 48, 48),
+            (50_019, 77, 45),
+            (50_011, 64, 36),
+            (50_031, 96, 36),
+        ] {
+            let r = rect(0, 0, w, h);
+            assert!(scale.worth_default(&Zone {
+                control,
+                ..zone(ZoneKind::Part, r)
+            }));
+            for decoration in [50_006, 50_020, 50_038] {
+                assert!(!scale.worth_default(&Zone {
+                    control: decoration,
+                    ..zone(ZoneKind::Part, r)
+                }));
+            }
+        }
+        assert!(!scale.worth_default(&Zone {
+            control: 50_000,
+            ..zone(ZoneKind::Part, rect(0, 0, 24, 24))
+        }));
+    }
+
+    #[test]
+    fn inset_row_action_lights_the_whole_item_but_keeps_its_own_wheel_level() {
+        let scale = ZoneScale::new(150);
+        let row = rect(0, 0, 440, 60);
+        let link = rect(12, 3, 411, 57);
+        let separate = rect(14, 10, 110, 50);
+        let tree = ZoneTree::at_scale(
+            WINDOW,
+            [
+                Zone {
+                    control: 50_007,
+                    ..zone(ZoneKind::Part, row)
+                },
+                Zone {
+                    control: 50_005,
+                    ..zone(ZoneKind::Part, link)
+                },
+                Zone {
+                    control: 50_000,
+                    ..zone(ZoneKind::Part, separate)
+                },
+            ],
+            scale,
+        );
+        let mut level = ZoneLevel::default();
+        let mut chain = tree.chain(Point { x: 200, y: 30 });
+        assert_eq!(level.build(&mut chain, scale).unwrap().rect, row);
+        assert_eq!(level.wheel(&chain, -1).unwrap().rect, link);
+        level.reset();
+        let mut chain = tree.chain(Point { x: 30, y: 30 });
+        assert_eq!(level.build(&mut chain, scale).unwrap().rect, separate);
+    }
+
+    #[test]
+    fn coincident_text_cannot_downgrade_a_terminal_surface_or_a_button() {
+        for control in [50_025, 50_000] {
+            let r = rect(10, 20, 600, 300);
+            let tree = ZoneTree::new(
+                WINDOW,
+                [
+                    Zone {
+                        control,
+                        ..zone(ZoneKind::Part, r)
+                    },
+                    Zone {
+                        control: 50_020,
+                        ..zone(ZoneKind::Part, r)
+                    },
+                ],
+            );
+            let mut chain = tree.chain(Point { x: 50, y: 50 });
+            assert_eq!(
+                ZoneLevel::default()
+                    .build(&mut chain, ZoneScale::new(150))
+                    .unwrap()
+                    .control,
+                control
+            );
         }
     }
 
