@@ -31,7 +31,9 @@ pub const MIN_ZONE_AREA_PX: u64 = 12 * 12;
 /// level, at any scale and size ([`ZoneScale::near`] allows more).
 pub const NEAR_RECT_PX: u32 = 2;
 
-/// Every level below the window is at least this many DIP on each side.
+/// Every level below the window is at least this many DIP on each side. A gap or padding
+/// band of a parent within this distance of one of its children is no target of its own
+/// either: it belongs to the nearest child ([`ZoneTree::chain_into`]).
 pub const MIN_LEVEL_SIDE_DIP: u32 = 12;
 
 /// Nested levels whose four edges each differ by at most this many DIP, and by at most
@@ -312,6 +314,9 @@ struct Node {
 pub struct ZoneTree {
     /// `nodes[0]` is the window.
     nodes: Vec<Node>,
+    /// [`MIN_LEVEL_SIDE_DIP`] at the tree's scale: how far outside a child the pointer
+    /// still picks it when no child holds the pointer.
+    bridge_px: u32,
 }
 
 impl ZoneTree {
@@ -344,8 +349,9 @@ impl ZoneTree {
             },
             children: Vec::new(),
         }];
+        let bridge_px = scale.min_side_px;
         if window.is_empty() {
-            return ZoneTree { nodes };
+            return ZoneTree { nodes, bridge_px };
         }
         let mut zones: Vec<(usize, Zone)> = inner
             .into_iter()
@@ -358,7 +364,7 @@ impl ZoneTree {
         // The first hover seeds the cache with just the window. Avoid
         // allocating and dropping the 32 × 32 grid on the overlay thread.
         if zones.is_empty() {
-            return ZoneTree { nodes };
+            return ZoneTree { nodes, bridge_px };
         }
         // Larger first, so every parent is placed before its children; among equals, outer
         // kind and shallower source depth come first, then input order.
@@ -403,7 +409,7 @@ impl ZoneTree {
         for node in &mut nodes {
             node.children.sort_unstable_by_key(|&c| order[c as usize]);
         }
-        ZoneTree { nodes }
+        ZoneTree { nodes, bridge_px }
     }
 
     /// The window's zone.
@@ -426,25 +432,49 @@ impl ZoneTree {
         false
     }
 
-    /// The zones that hold `p`, from the window down to the smallest, into `out` (cleared
+    /// The zones under `p`, from the window down to the smallest, into `out` (cleared
     /// first). Empty when `p` is outside the window. At each level the topmost child that
-    /// holds `p` wins.
-    pub fn chain_into(&self, p: Point, out: &mut Vec<Zone>) {
+    /// holds `p` wins. When none does, the nearest child at most [`MIN_LEVEL_SIDE_DIP`]
+    /// away does (the topmost among equally near ones), and the walk goes on from the
+    /// pixel of it nearest to `p`: a gap between rows or a parent's padding beside them
+    /// picks what its nearest pixel inside a child picks, so crossing one never lights the
+    /// whole parent for a frame between neighbours.
+    ///
+    /// Returns the point the walk ended at: `p`, or the pixel of the last child it stepped
+    /// into from outside. Every zone of `out` holds `p` or that point.
+    pub fn chain_into(&self, p: Point, out: &mut Vec<Zone>) -> Point {
         out.clear();
         let mut at = 0usize;
+        let mut p = p;
         if !self.nodes[at].zone.rect.contains(p) {
-            return;
+            return p;
         }
         loop {
             out.push(self.nodes[at].zone);
-            let next = self.nodes[at]
-                .children
+            let children = &self.nodes[at].children;
+            if let Some(&c) = children
                 .iter()
                 .rev()
-                .find(|&&c| self.nodes[c as usize].zone.rect.contains(p));
-            match next {
-                Some(&c) => at = c as usize,
-                None => return,
+                .find(|&&c| self.nodes[c as usize].zone.rect.contains(p))
+            {
+                at = c as usize;
+                continue;
+            }
+            // Topmost first; a strictly nearer child replaces it.
+            let mut near: Option<(u32, usize, Point)> = None;
+            for &c in children.iter().rev() {
+                let q = nearest_inside(&self.nodes[c as usize].zone.rect, p);
+                let d = p.x.abs_diff(q.x).max(p.y.abs_diff(q.y));
+                if d <= self.bridge_px && near.is_none_or(|(best, _, _)| d < best) {
+                    near = Some((d, c as usize, q));
+                }
+            }
+            match near {
+                Some((_, c, q)) => {
+                    at = c;
+                    p = q;
+                }
+                None => return p,
             }
         }
     }
@@ -790,6 +820,14 @@ impl Grid {
     fn cell(&self, x: i32, y: i32) -> usize {
         let (col, row) = self.col_row(x, y);
         row * GRID + col
+    }
+}
+
+/// The pixel of `r` (not empty) nearest to `p`.
+fn nearest_inside(r: &Rect, p: Point) -> Point {
+    Point {
+        x: p.x.clamp(r.left, r.right - 1),
+        y: p.y.clamp(r.top, r.bottom - 1),
     }
 }
 
@@ -1453,6 +1491,114 @@ mod tests {
                 &mut scratch
             ),
             None
+        );
+    }
+
+    #[test]
+    fn zone_gap_between_rows_keeps_a_row_lit_instead_of_their_pane() {
+        // The rectangles of the user's log of 2026-12-12 (150 %): a list pane with three
+        // items 4 px apart and a 48 px button 6 px under the pane, in a larger container.
+        // Moving the pointer straight down over them lit the pane (or the container) for
+        // one frame in every gap: row, pane, next row, a twitch at each crossing.
+        let part = |r: Rect, control: u16| Zone {
+            rect: r,
+            kind: ZoneKind::Part,
+            depth: 0,
+            control,
+        };
+        let window = rect(1025, 0, 3840, 2114);
+        let container = rect(1767, 489, 2151, 1695);
+        let pane = rect(1767, 621, 2150, 1629);
+        let rows = [
+            rect(1782, 1395, 2135, 1443),
+            rect(1779, 1447, 2138, 1565),
+            rect(1782, 1569, 2135, 1617),
+        ];
+        let button = rect(1887, 1635, 1935, 1683);
+        let tree = ZoneTree::at_scale(
+            window,
+            [
+                part(container, 50_033),
+                part(pane, 50_008),
+                part(rows[0], 50_007),
+                part(rows[1], 50_007),
+                part(rows[2], 50_007),
+                part(button, 50_000),
+            ],
+            ZoneScale::new(150),
+        );
+        let mut level = ZoneLevel::default();
+        let mut lit = Vec::new();
+        for y in 1400..1680 {
+            let mut chain = tree.chain(Point { x: 1910, y });
+            let pick = level.build(&mut chain, ZoneScale::new(150)).map(|z| z.rect);
+            if lit.last() != Some(&pick) {
+                lit.push(pick);
+            }
+        }
+        let want: Vec<Option<Rect>> = rows.iter().chain([&button]).map(|&r| Some(r)).collect();
+        assert_eq!(
+            lit, want,
+            "each gap belongs to the nearest row, never the pane"
+        );
+        // Far from every row, the pane itself still lights.
+        let mut chain = tree.chain(Point { x: 1910, y: 900 });
+        assert_eq!(
+            level.build(&mut chain, ZoneScale::new(150)).map(|z| z.rect),
+            Some(pane)
+        );
+    }
+
+    #[test]
+    fn zone_gaps_in_a_toolbar_keep_an_icon_lit_instead_of_the_bar_or_sidebar() {
+        // The user's video and log of 2026-12-12 (T3 Code at 150 %): a sidebar with a list
+        // panel and, 6 px under it, a footer bar of 48 px icons 6 px apart, the bar as tall
+        // as the icons. Sliding along the icons lit the bar between each two; leaving the
+        // panel for the footer lit the whole sidebar: the outline grew and shrank back.
+        let part = |r: Rect| Zone {
+            rect: r,
+            kind: ZoneKind::Part,
+            depth: 0,
+            control: 50_000,
+        };
+        let window = rect(0, 0, 3021, 2088);
+        let sidebar = rect(0, 0, 384, 2088);
+        let panel = rect(0, 132, 383, 2022);
+        let row = rect(15, 1962, 368, 2010);
+        let bar = rect(12, 2028, 371, 2076);
+        let icons = [
+            rect(12, 2028, 60, 2076),
+            rect(66, 2028, 114, 2076),
+            rect(120, 2028, 168, 2076),
+            rect(174, 2028, 222, 2076),
+        ];
+        let tree = ZoneTree::at_scale(
+            window,
+            [part(sidebar), part(panel), part(row), part(bar)]
+                .into_iter()
+                .chain(icons.iter().map(|&r| part(r))),
+            ZoneScale::new(150),
+        );
+        let mut level = ZoneLevel::default();
+        let mut sweep = |points: &mut dyn Iterator<Item = Point>| {
+            let mut lit = Vec::new();
+            for p in points {
+                let mut chain = tree.chain(p);
+                let pick = level.build(&mut chain, ZoneScale::new(150)).map(|z| z.rect);
+                if lit.last() != Some(&pick) {
+                    lit.push(pick);
+                }
+            }
+            lit
+        };
+        let along = sweep(&mut (20..215).map(|x| Point { x, y: 2052 }));
+        let want: Vec<Option<Rect>> = icons.iter().map(|&r| Some(r)).collect();
+        assert_eq!(along, want, "icon to icon, never the bar between them");
+        let down = sweep(&mut (1990..2086).map(|y| Point { x: 90, y }));
+        assert_eq!(
+            down,
+            vec![Some(row), Some(icons[1])],
+            "row to icon, never the panel, the bar or the sidebar"
         );
     }
 }

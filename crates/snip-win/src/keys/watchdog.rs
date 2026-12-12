@@ -349,7 +349,7 @@ fn modifier_held() -> bool {
 
 /// True when the foreground window belongs to an elevated process, or to one whose token
 /// cannot be read (which usually means the same).
-fn foreground_is_elevated() -> bool {
+pub(crate) fn foreground_is_elevated() -> bool {
     // SAFETY: plain call.
     let fg = unsafe { GetForegroundWindow() };
     if fg.is_invalid() {

@@ -229,6 +229,17 @@ fn zone_hover_lights_the_smallest_zone_under_the_pointer() {
     assert_eq!(lit(&overlay), None, "no window there");
 }
 
+/// The pane's few pixels beside the button are no target of their own: crossing them
+/// keeps the button lit instead of flashing the pane between neighbours.
+#[test]
+fn zone_hover_just_beside_a_part_keeps_the_part_lit() {
+    let overlay = overlay_with_zones(false, RectangleZones::Parts);
+    overlay.state.borrow_mut().on_move(at(325, 230), false);
+    assert_eq!(lit(&overlay), Some(button()));
+    overlay.state.borrow_mut().on_move(at(340, 230), false);
+    assert_eq!(lit(&overlay), Some(pane()), "further away the pane lights");
+}
+
 #[test]
 fn zone_click_takes_the_lit_zone() {
     let mut overlay = overlay_with_zones(false, RectangleZones::Parts);
@@ -1061,8 +1072,10 @@ fn zone_follow_lights_after_a_short_dwell_then_follows_at_any_speed_for_the_whol
     assert_eq!(crawl.iter().position(Option::is_some), Some(9), "{crawl:?}");
     assert_eq!(snap(&overlay), (true, false, "settle"));
     // Away at 5000 DIP/s (40 px a report): each zone lights in the move that reaches it,
-    // the button, the pane, the window; nothing held, nothing for the clock to do.
-    let away = glide(&overlay, t0, 160, at(290, 230), 40, 8);
+    // the button, the pane, the window; nothing held, nothing for the clock to do. (Each
+    // report past the button and the pane is more than 12 DIP from them, where a gap would
+    // still pick them.)
+    let away = glide(&overlay, t0, 160, at(300, 230), 40, 8);
     let mut want = vec![Some(button())];
     want.extend([Some(pane()); 5]);
     want.extend([Some(window()); 2]);
@@ -1409,11 +1422,12 @@ fn zone_warm_hop_flies_the_one_line_to_where_the_pointer_lands() {
             hover(&mut overlay, 250 + i, 8 * u64::try_from(i).unwrap());
         }
         settles_on(&mut overlay, "first light", Some(button()));
-        // Away fast (40 px a report).
+        // Away fast (40 px a report), the second report 20 px past the button (within
+        // 12 DIP of it, a gap would still pick it).
         for i in 0..5 {
             let l = hover(
                 &mut overlay,
-                290 + 40 * i,
+                300 + 40 * i,
                 160 + 8 * u64::try_from(i).unwrap(),
             );
             let want = if follow && i > 0 { pane() } else { button() };

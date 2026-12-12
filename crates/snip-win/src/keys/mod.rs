@@ -13,3 +13,4 @@ pub use hook::{HookEvent, KeyRouting, KeyboardHook, remove_keyboard_hooks};
 pub use hotkey::HotKeys;
 pub use machine::{DUMMY_VK, Decision, KeyEvent, KeyMachine, OverlayKey, Trigger};
 pub use watchdog::Watchdog;
+pub(crate) use watchdog::foreground_is_elevated;
