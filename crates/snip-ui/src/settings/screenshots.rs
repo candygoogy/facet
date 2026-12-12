@@ -192,7 +192,9 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                     cx,
                 )
                 .dependent()
-                .description("The first zone lights once the pointer stops, then the outline follows it"),
+                .description(
+                    "The first zone lights once the pointer stops, then the outline follows it",
+                ),
                 sh.rectangle_zones != RectangleZones::Off,
             )
             .into_any_element(),
