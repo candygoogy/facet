@@ -106,7 +106,16 @@ impl State {
         // A pin is made before the windows let clicks through ([`crate::pin::first`]).
         let click_through_now = !(matches!(result, OverlayResult::Pin(..)) && crate::pin::first());
         if let Some(frozen) = session.frozen.take() {
-            self.result = Some((result, frozen));
+            // Let the GPU copy the selection while we set up the exit. A drawing
+            // must be flattened first, and a pending clean picture can still
+            // replace the frozen pixels. App::deliver handles both of those.
+            let read = match &result {
+                OverlayResult::Copy(region, None) if !frozen.clean_pending() => {
+                    Some(snip_capture::start_read(&frozen, region))
+                }
+                _ => None,
+            };
+            self.result = Some((result, super::CaptureSource { frozen, read }));
         }
         if fade {
             self.start_exit(
@@ -133,7 +142,7 @@ impl State {
             return;
         };
         if let Some(frozen) = session.frozen.take() {
-            self.result = Some((result, frozen));
+            self.result = Some((result, frozen.into()));
         }
         self.hide(session);
     }
@@ -151,7 +160,7 @@ impl State {
             return;
         };
         if let Some(frozen) = session.frozen.take() {
-            self.result = Some((result, frozen));
+            self.result = Some((result, frozen.into()));
         }
         self.start_exit(
             session,
@@ -203,7 +212,7 @@ impl State {
             return;
         };
         if let Some(frozen) = session.frozen.take() {
-            self.result = Some((result, frozen));
+            self.result = Some((result, frozen.into()));
         }
         let now = Instant::now();
         let show_capture_bar = !super::misclick::bar_away(&session);

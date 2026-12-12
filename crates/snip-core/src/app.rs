@@ -99,8 +99,8 @@ use crate::notify::{
     parse_launch, windows_notifier,
 };
 use crate::overlay_window::{
-    Activation, CloseReason, ExtractorOptions, FrameTurn, Overlay, OverlayResult, WarmShow,
-    paints_first,
+    Activation, CaptureSource, CloseReason, ExtractorOptions, FrameTurn, Overlay, OverlayResult,
+    WarmShow, paints_first,
 };
 use crate::pin::{PinEvent, PinId, PinManager, PinOptions, PinRequest};
 use crate::prefix_warm::{self, PrefixWarm};
@@ -3428,9 +3428,9 @@ impl App {
     /// [`App::drain`]'s work.
     fn drain_events(&mut self) {
         loop {
-            if let Some((result, frozen)) = self.overlay.as_mut().and_then(Overlay::take_result) {
+            if let Some((result, source)) = self.overlay.as_mut().and_then(Overlay::take_delivery) {
                 self.sync_key_routing();
-                self.finish_capture(result, frozen);
+                self.finish_capture(result, source);
                 continue;
             }
             match self.events.try_recv() {
@@ -4673,7 +4673,14 @@ impl App {
             }
             log_freeze_notes(&frozen);
             self.instant_delivery = true;
-            self.deliver(Region::Rect(region), None, false, frozen, true, false);
+            self.deliver(
+                Region::Rect(region),
+                None,
+                false,
+                frozen.into(),
+                true,
+                false,
+            );
             return;
         }
         let mode = match start {
@@ -4817,7 +4824,7 @@ impl App {
         }
     }
 
-    fn finish_capture(&mut self, result: OverlayResult, frozen: Frozen) {
+    fn finish_capture(&mut self, result: OverlayResult, source: CaptureSource) {
         let choices = self.overlay.as_ref().and_then(Overlay::last_choices);
         let copy_on_click = self
             .overlay
@@ -4885,13 +4892,13 @@ impl App {
                 return;
             }
             OverlayResult::Copy(region, drawing) => {
-                self.deliver(region, drawing, false, frozen, true, skip_hidden_scan);
+                self.deliver(region, drawing, false, source, true, skip_hidden_scan);
             }
             OverlayResult::SaveAs(region, drawing) => {
-                self.deliver(region, drawing, true, frozen, true, skip_hidden_scan);
+                self.deliver(region, drawing, true, source, true, skip_hidden_scan);
             }
             OverlayResult::Pin(region, drawing) => {
-                self.pin_capture(region, drawing, frozen, skip_hidden_scan);
+                self.pin_capture(region, drawing, source.frozen, skip_hidden_scan);
             }
             OverlayResult::ColorCopied { colour, at } => {
                 self.copy_colour(colour, at);
@@ -5145,7 +5152,8 @@ impl App {
         }
     }
 
-    /// Starts the delivery of `region` of `frozen`: the graphics card copies the selection
+    /// Starts delivery of `region` from the frozen screen. The overlay may already have
+    /// queued the readback before its exit fade. The graphics card copies the selection
     /// back while the UI thread goes on (an overlay's exit fade keeps its frames); a later
     /// turn takes the picture ([`App::poll_reading`], [`App::on_read`]), hands it to the
     /// clipboard's thread and saves it, and the clipboard's answer ([`App::on_copied`]) lets
@@ -5159,7 +5167,7 @@ impl App {
         region: Region,
         drawing: Option<Document>,
         save_as: bool,
-        mut frozen: Frozen,
+        CaptureSource { mut frozen, read }: CaptureSource,
         corner_card: bool,
         skip_hidden_scan: bool,
     ) {
@@ -5219,7 +5227,7 @@ impl App {
                 },
                 None,
             ),
-            None => match start_read(&frozen, &region) {
+            None => match read.unwrap_or_else(|| start_read(&frozen, &region)) {
                 Ok(r) => (Coming::Read(r), drawing),
                 Err(e) => {
                     error!("capture: cannot read the selection back: {e}");
@@ -6398,7 +6406,14 @@ impl App {
                 let pointer_changed = snip_win::cursor_state().map(|c| c.handle) != pointer;
                 info!(pin = pin.0, ms, pointer_changed, "capture: pinned");
                 self.pin_delivery = Some(pin);
-                self.deliver(region, drawing, false, frozen, false, skip_hidden_scan);
+                self.deliver(
+                    region,
+                    drawing,
+                    false,
+                    frozen.into(),
+                    false,
+                    skip_hidden_scan,
+                );
                 self.pin_delivery = None;
             }
             Err(e) => error!("capture: cannot pin the selection: {e}"),

@@ -87,11 +87,15 @@ fn ctrl_u_blurs_and_the_blur_goes_out_with_the_capture() {
     settle_frames(&mut overlay);
     assert_eq!(objects(&overlay), 2);
     assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
-    let result = overlay.take_result().map(|(r, _)| r);
+    let (result, source) = overlay.take_delivery().unwrap();
+    assert!(
+        source.read.is_none(),
+        "the blur must be flattened before readback"
+    );
     assert!(
         matches!(
             &result,
-            Some(OverlayResult::Copy(_, Some(d)))
+            OverlayResult::Copy(_, Some(d))
                 if matches!(d.objects().last(), Some((_, snip_draw::Object::Blur(_))))
         ),
         "{result:?}"

@@ -121,6 +121,18 @@ use scan::{chip_at, chip_look, shown_chips};
 use extractor::Extraction;
 pub use extractor::ExtractorOptions;
 
+/// The frozen screen and, for a plain copy, the readback queued before the exit fade.
+pub(crate) struct CaptureSource {
+    pub frozen: Frozen,
+    pub read: Option<Result<Readback, snip_capture::CaptureError>>,
+}
+
+impl From<Frozen> for CaptureSource {
+    fn from(frozen: Frozen) -> Self {
+        Self { frozen, read: None }
+    }
+}
+
 /// How the overlay ended.
 #[derive(Clone)]
 pub enum OverlayResult {
@@ -2049,7 +2061,7 @@ struct State {
     session: Option<Session>,
     /// The fade after the session closed, while it runs.
     exit: Option<Exit>,
-    result: Option<(OverlayResult, Frozen)>,
+    result: Option<(OverlayResult, CaptureSource)>,
     last_choices: Option<(Mode, bool)>,
     desktop_check: fn() -> bool,
     /// The foreground window, 0 for none ([`foreground_window`]; tests replace it).
@@ -2979,6 +2991,12 @@ impl Overlay {
     /// How the overlay ended, with the frozen screen to read the region from, once; `None`
     /// while it is open or after the result was taken.
     pub fn take_result(&mut self) -> Option<(OverlayResult, Frozen)> {
+        self.take_delivery()
+            .map(|(result, source)| (result, source.frozen))
+    }
+
+    /// Like [`Self::take_result`], keeping any readback the exit already started.
+    pub(crate) fn take_delivery(&mut self) -> Option<(OverlayResult, CaptureSource)> {
         self.state.borrow_mut().result.take()
     }
 
@@ -3977,7 +3995,7 @@ impl State {
             self.record_bar_reveal_delay_ms = 0;
             self.record_quiet_game = record::selection_is_quiet_game(&selection, full_screen_app);
             self.record_countdown_override = None;
-            self.result = Some((OverlayResult::Record(selection), frozen));
+            self.result = Some((OverlayResult::Record(selection), frozen.into()));
             return Ok(());
         }
         self.await_clean(&mut frozen);

@@ -157,6 +157,29 @@ fn with_the_demo_switch_the_overlay_stays_capturable_and_waits_for_the_picture()
 }
 
 #[test]
+fn a_plain_copy_is_already_reading_the_final_selection_when_the_fade_starts() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    overlay.state.borrow_mut().on_down(at(30, 100));
+    overlay.state.borrow_mut().on_move(at(130, 140), true);
+    overlay.state.borrow_mut().on_up(at(229, 189));
+    assert!(overlay.is_fading());
+    let (result, source) = overlay.take_delivery().unwrap();
+    let expected = rect(30, 100, 230, 190);
+    assert!(matches!(result, OverlayResult::Copy(Region::Rect(r), None) if r == expected));
+    let mut read = source
+        .read
+        .expect("the exit overlaps the readback")
+        .unwrap();
+    let picture = read.wait().unwrap();
+    assert_eq!(picture.bitmap.size, expected.size());
+    assert_eq!(picture.bitmap.pixel(0, 0), Some([0x80, 0x80, 0x80, 0xff]));
+}
+
+#[test]
 fn a_capture_confirmed_before_the_pointer_free_picture_reads_that_picture() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
     let mut frozen = grey_frozen(&mut overlay, &layout);
@@ -171,7 +194,9 @@ fn a_capture_confirmed_before_the_pointer_free_picture_reads_that_picture() {
         .state
         .borrow_mut()
         .finish(OverlayResult::Copy(region(), None));
-    let (_, mut frozen) = overlay.take_result().unwrap();
+    let (_, source) = overlay.take_delivery().unwrap();
+    assert!(source.read.is_none());
+    let mut frozen = source.frozen;
     assert!(frozen.clean_pending());
     // What Core does before reading back (`App::deliver`).
     frozen.settle();
