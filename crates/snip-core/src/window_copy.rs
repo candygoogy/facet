@@ -1,8 +1,9 @@
 //! The toast after Windows' own Alt+PrtScn: Windows copies the active window,
 //! snip only says so. The keyboard hook reports the key going by, which arms a window of
 //! [`WINDOW_COPY_WAIT`]; the first clipboard update in it that holds a bitmap shows
-//! "Window copied to clipboard" and disarms it. Pure decisions; Core makes the calls (the
-//! clipboard listener, its timer, the toast).
+//! "Window copied to clipboard" and disarms it. Over an administrator window the hook sees
+//! no key, and Core recognises Windows' copy by itself (`snip_win::elevated_window_copy`).
+//! Pure decisions; Core makes the calls (the clipboard listener, the toast).
 
 use std::time::{Duration, Instant};
 
@@ -21,10 +22,9 @@ pub(crate) struct WindowCopyWatch {
 
 impl WindowCopyWatch {
     /// The key went by at `seen` with the active window at `area`: armed for
-    /// [`WINDOW_COPY_WAIT`] from `seen`, restarted if already armed. True when it was not
-    /// armed: the clipboard listener must be added.
-    pub(crate) fn arm(&mut self, seen: Instant, area: Rect) -> bool {
-        self.armed.replace((seen, area)).is_none()
+    /// [`WINDOW_COPY_WAIT`] from `seen`, restarted if already armed.
+    pub(crate) fn arm(&mut self, seen: Instant, area: Rect) {
+        self.armed = Some((seen, area));
     }
 
     /// Whether a clipboard update is awaited, so it is worth asking what the clipboard holds.
@@ -35,8 +35,8 @@ impl WindowCopyWatch {
     /// A clipboard update at `now`; `bitmap` says it holds a bitmap another program placed.
     /// The key's moment and the toast's area when it is the copy awaited: the toast shows
     /// and the watch disarms. An update past the wait disarms it with no toast; one without
-    /// a bitmap in time leaves it armed. Call [`WindowCopyWatch::is_armed`] after it to know
-    /// whether the listener can go.
+    /// a bitmap in time leaves it armed: [`WindowCopyWatch::is_armed`] after it tells
+    /// whether this update still belongs to the key.
     pub(crate) fn on_update(&mut self, now: Instant, bitmap: bool) -> Option<(Instant, Rect)> {
         let (seen, area) = self.armed?;
         if now.saturating_duration_since(seen) > WINDOW_COPY_WAIT {
@@ -50,10 +50,9 @@ impl WindowCopyWatch {
         Some((seen, area))
     }
 
-    /// The wait is over (its timer fired) or the toast is off: disarmed. True when it was
-    /// armed: the listener must go.
-    pub(crate) fn disarm(&mut self) -> bool {
-        self.armed.take().is_some()
+    /// The toast is off or Core paused: disarmed.
+    pub(crate) fn disarm(&mut self) {
+        self.armed = None;
     }
 }
 
@@ -72,7 +71,7 @@ mod tests {
     fn the_first_bitmap_update_in_the_wait_shows_the_toast_once() {
         let t0 = Instant::now();
         let mut w = WindowCopyWatch::default();
-        assert!(w.arm(t0, AREA), "the listener is added");
+        w.arm(t0, AREA);
         // Another change with no bitmap (text, say) keeps it armed.
         assert_eq!(w.on_update(t0 + Duration::from_millis(30), false), None);
         assert!(w.is_armed());
@@ -80,10 +79,9 @@ mod tests {
             w.on_update(t0 + Duration::from_millis(60), true),
             Some((t0, AREA))
         );
-        // Disarmed after the toast: a later copy shows nothing, the listener can go.
+        // Disarmed after the toast: a later copy shows nothing.
         assert!(!w.is_armed());
         assert_eq!(w.on_update(t0 + Duration::from_millis(90), true), None);
-        assert!(!w.disarm());
     }
 
     #[test]
@@ -93,20 +91,16 @@ mod tests {
         w.arm(t0, AREA);
         assert_eq!(w.on_update(t0 + WINDOW_COPY_WAIT * 2, true), None);
         assert!(!w.is_armed());
-        // The timer's disarm: armed once, then nothing left to remove.
         let t1 = t0 + WINDOW_COPY_WAIT * 3;
-        assert!(w.arm(t1, AREA));
-        assert!(
-            !w.arm(t1 + Duration::from_millis(500), AREA),
-            "already listening"
-        );
+        w.arm(t1, AREA);
+        w.arm(t1 + Duration::from_millis(500), AREA);
         assert_eq!(
             w.on_update(t1 + Duration::from_millis(1400), true),
             Some((t1 + Duration::from_millis(500), AREA)),
             "the second press restarted the wait"
         );
         w.arm(t1, AREA);
-        assert!(w.disarm());
-        assert!(!w.disarm());
+        w.disarm();
+        assert!(!w.is_armed());
     }
 }

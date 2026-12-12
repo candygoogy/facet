@@ -39,7 +39,8 @@ pub use capture_exclusion::{
     show_chrome_from,
 };
 pub use clipboard_watch::{
-    active_window_area, clipboard_has_foreign_bitmap, clipboard_has_picture, listen_to_clipboard,
+    active_window_area, clipboard_has_foreign_bitmap, clipboard_has_picture, elevated_window_copy,
+    listen_to_clipboard,
 };
 pub use cloak::{cloak_window, wait_for_composition};
 pub use copier::{

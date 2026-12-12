@@ -116,7 +116,7 @@ use crate::vblank_guard;
 use crate::video_helper::VideoLauncher;
 use crate::warm::{self, DropReason, Warm};
 use crate::watch::SettingsWatcher;
-use crate::window_copy::{WINDOW_COPY_WAIT, WindowCopyWatch};
+use crate::window_copy::WindowCopyWatch;
 
 /// The longest wait for a display to take an animation frame; past it the frame is painted
 /// anyway, so an animation always ends. Displays take frames at 60 Hz or faster, so this is
@@ -240,9 +240,6 @@ const TOOL_WRITE_DELAY: Duration = Duration::from_secs(2);
 const LAYOUT_TIMER: usize = 0x5350;
 /// How long after the last display change that happens: the changes come in bursts.
 const LAYOUT_SETTLE: Duration = Duration::from_secs(1);
-/// The hidden window's timer that ends the wait for Windows' Alt+PrtScn copy
-/// ([`WINDOW_COPY_WAIT`] after the key) and removes the clipboard listener.
-const WINDOW_COPY_TIMER: usize = 0x5351;
 /// The hidden window's timer that gives the renderer's memory back ([`idle_trim::DELAY`]
 /// after the last drawing).
 const IDLE_TRIM_TIMER: usize = 0x5352;
@@ -482,8 +479,8 @@ enum Event {
     /// Alt+PrtScn went to Windows, which copies the active window; the keyboard hook saw it
     /// at the [`Instant`] ([`HookEvent::WindowCopy`]).
     WindowCopy(Instant),
-    /// The clipboard changed (`WM_CLIPBOARDUPDATE`), heard only while a [`Event::WindowCopy`]
-    /// waits for its copy.
+    /// The clipboard changed (`WM_CLIPBOARDUPDATE`), heard only while the Alt+PrtScn toast
+    /// can show (`App::sync_clipboard_listener`).
     ClipboardChanged,
     /// The session locked, the PC sleeps, the display changed...: an open overlay closes,
     /// and the duplication sessions made ahead go.
@@ -1906,6 +1903,8 @@ pub struct App {
     /// The active window Alt+PrtScn copies hides itself from screenshots: its toast says so
     /// ([`window_copy_says`]).
     window_copy_hidden: Option<snip_win::HiddenWindow>,
+    /// The hidden window gets `WM_CLIPBOARDUPDATE` ([`App::sync_clipboard_listener`]).
+    clipboard_listening: bool,
     /// Where the last confirmed capture is on its way to the clipboard.
     stage: Stage,
     /// Its picture, while the graphics card copies it back.
@@ -2170,6 +2169,7 @@ impl App {
             waiting: Waiting::default(),
             window_copy: WindowCopyWatch::default(),
             window_copy_hidden: None,
+            clipboard_listening: false,
             stage: Stage::Idle,
             reading: None,
             saver: None,
@@ -2225,6 +2225,7 @@ impl App {
         app.install_keys();
         let keys_ms = ms_since(t);
         app.apply_system();
+        app.sync_clipboard_listener();
         app.sync_tray();
         app.reread_after_watch_start();
         let t = Instant::now();
@@ -3382,8 +3383,6 @@ impl App {
             self.on_layout_timer();
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == TOOL_TIMER {
             self.on_tool_timer();
-        } else if ours && msg.message == WM_TIMER && msg.wParam.0 == WINDOW_COPY_TIMER {
-            self.end_window_copy_wait();
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == IDLE_TRIM_TIMER {
             self.on_idle_trim_timer();
         } else if !wake {
@@ -6017,19 +6016,24 @@ impl App {
 
     // ---------- Windows' Alt+PrtScn ----------
 
-    /// Alt+PrtScn went to Windows at `seen`: with `copied_toast` on, the clipboard
-    /// is listened to for [`WINDOW_COPY_WAIT`], and the first update with a bitmap shows
-    /// "Window copied to clipboard" on the monitor of the active window, which Windows
-    /// copies. Listened to only then, so no other clipboard change wakes Core.
+    /// Alt+PrtScn went to Windows at `seen`: the first clipboard update with a bitmap within
+    /// [`crate::window_copy::WINDOW_COPY_WAIT`] shows "Window copied to clipboard" on the
+    /// monitor of the active window, which Windows copies. Only while the clipboard is
+    /// listened to ([`App::sync_clipboard_listener`]: `copied_toast` on, not paused).
     fn on_window_copy(&mut self, seen: Instant) {
-        if !self.settings.screenshots.copied_toast || self.paused || self.overlay.is_none() {
+        if !self.clipboard_listening || self.overlay.is_none() {
             return;
         }
         let Some(area) = snip_win::active_window_area() else {
             return;
         };
-        // The window Windows copies, while it is still the active one: one affinity read,
-        // its name only when it hides.
+        self.note_window_copy_hidden();
+        self.window_copy.arm(seen, area);
+    }
+
+    /// The window Windows copies, while it is still the active one: one affinity read, its
+    /// name only when it hides; the toast says so ([`window_copy_says`]).
+    fn note_window_copy_hidden(&mut self) {
         self.window_copy_hidden = snip_win::foreground_hides();
         if let Some(h) = &self.window_copy_hidden {
             warn!(
@@ -6039,65 +6043,73 @@ impl App {
                 "alt+prtscn: the active window hides itself from screenshots"
             );
         }
-        if self.window_copy.arm(seen, area)
-            && let Err(e) = snip_win::listen_to_clipboard(self.hwnd.0 as isize, true)
-        {
-            warn!("alt+prtscn: cannot listen to the clipboard: {e}");
-            self.window_copy.disarm();
-            return;
-        }
-        // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to it.
-        // Setting it again restarts it. If it fails, the next clipboard update past the wait
-        // ends it.
-        unsafe {
-            SetTimer(
-                Some(self.hwnd),
-                WINDOW_COPY_TIMER,
-                WINDOW_COPY_WAIT.as_millis() as u32,
-                None,
-            )
-        };
     }
 
-    /// The clipboard changed while an Alt+PrtScn waits: the toast if it now holds a bitmap
-    /// another program placed (only the formats and the owner are asked, never the
-    /// contents).
+    /// The clipboard changed. While an Alt+PrtScn the hook saw waits, the toast if it now
+    /// holds a bitmap another program placed (only the formats and the owner are asked).
+    /// Otherwise the toast if it is Windows' own Alt+PrtScn of an administrator window,
+    /// whose key the hook cannot see ([`snip_win::elevated_window_copy`]: two cheap queries
+    /// for any other copy).
     fn on_clipboard_changed(&mut self) {
-        if !self.window_copy.is_armed() {
+        if !self.clipboard_listening || self.overlay.is_none() {
             return;
         }
-        let shown = self
-            .window_copy
-            .on_update(Instant::now(), snip_win::clipboard_has_foreign_bitmap());
-        if !self.window_copy.is_armed() {
-            self.stop_listening_to_clipboard();
+        if self.window_copy.is_armed() {
+            let shown = self
+                .window_copy
+                .on_update(Instant::now(), snip_win::clipboard_has_foreign_bitmap());
+            if let Some((seen, area)) = shown {
+                self.show_window_copy_toast(area, Some(ms_since(seen)));
+                return;
+            }
+            if self.window_copy.is_armed() {
+                // Something else was copied first; the key's copy may still come.
+                return;
+            }
         }
-        if let Some((seen, area)) = shown {
-            let copied_ms = ms_since(seen);
-            let t = Instant::now();
-            let says = window_copy_says(self.window_copy_hidden.as_ref());
-            self.show_toast(area, says);
-            info!(
-                copied_ms,
-                hidden = self.window_copy_hidden.is_some(),
-                toast_ms = ms_since(t),
-                shown = self.toast.is_some(),
-                "alt+prtscn: toast"
-            );
+        if let Some(area) = snip_win::elevated_window_copy() {
+            self.note_window_copy_hidden();
+            self.show_window_copy_toast(area, None);
         }
     }
 
-    /// [`WINDOW_COPY_TIMER`] fired: no copy came in time, the listener goes.
-    fn end_window_copy_wait(&mut self) {
-        self.window_copy.disarm();
-        self.stop_listening_to_clipboard();
+    /// "Window copied to clipboard" (or that the window hides itself) over `area`;
+    /// `copied_ms` from the key to the copy when the hook saw the key.
+    fn show_window_copy_toast(&mut self, area: Rect, copied_ms: Option<f64>) {
+        let t = Instant::now();
+        let says = window_copy_says(self.window_copy_hidden.as_ref());
+        self.show_toast(area, says);
+        info!(
+            copied_ms,
+            elevated = copied_ms.is_none(),
+            hidden = self.window_copy_hidden.is_some(),
+            toast_ms = ms_since(t),
+            shown = self.toast.is_some(),
+            "alt+prtscn: toast"
+        );
     }
 
-    fn stop_listening_to_clipboard(&mut self) {
-        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
-        let _ = unsafe { KillTimer(Some(self.hwnd), WINDOW_COPY_TIMER) };
-        // Fails harmlessly when the window was not listening.
-        let _ = snip_win::listen_to_clipboard(self.hwnd.0 as isize, false);
+    /// Listens to the clipboard while the Alt+PrtScn toast can show: `copied_toast` on, not
+    /// paused, keys in use and first run done (the hook's keys stand then). Each copy then
+    /// wakes Core for two format queries, so an administrator window's copy, whose key the
+    /// hook cannot see, is heard too. Call after anything that changes those.
+    fn sync_clipboard_listener(&mut self) {
+        let wanted = self.settings.screenshots.copied_toast
+            && !self.paused
+            && self.use_keys
+            && self.first_run_done;
+        if wanted == self.clipboard_listening {
+            return;
+        }
+        match snip_win::listen_to_clipboard(self.hwnd.0 as isize, wanted) {
+            Ok(()) => self.clipboard_listening = wanted,
+            Err(e) if wanted => warn!("alt+prtscn: cannot listen to the clipboard: {e}"),
+            // Removing failed: the window no longer listens anyway.
+            Err(_) => self.clipboard_listening = false,
+        }
+        if !self.clipboard_listening {
+            self.window_copy.disarm();
+        }
     }
 
     fn on_preview(&mut self, capture: u64, action: PreviewAction) {
@@ -7095,6 +7107,7 @@ impl App {
                 self.show_user_step(always);
             }
         }
+        self.sync_clipboard_listener();
         // Last, once the keys are in place: a test that waits for this line may press them.
         info!("settings: changes applied");
     }
@@ -7308,6 +7321,7 @@ impl App {
             self.install_keys();
         }
         self.apply_system();
+        self.sync_clipboard_listener();
     }
 
     /// Makes the Windows settings match the settings file and the pause state. Returns where
@@ -7951,7 +7965,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     match msg {
         // Handled by the loop; inside a modal loop the events wait in the channel.
         WM_SNIP_WAKE => LRESULT(0),
-        // Only while an Alt+PrtScn waits for Windows' copy (`App::on_window_copy`).
+        // Only while the Alt+PrtScn toast can show (`App::sync_clipboard_listener`).
         WM_CLIPBOARDUPDATE => {
             MAILBOX.with(|cell| {
                 if let Ok(slot) = cell.try_borrow()

@@ -1,13 +1,16 @@
 //! Hearing a copy Windows makes itself (Alt+PrtScn copies the active window): a listener for
 //! clipboard updates on a window, whether the clipboard now holds a bitmap another process
-//! placed, whether it holds a picture at all, and where the active window is. Nothing here
-//! opens the clipboard or reads what it holds.
+//! placed, whether it holds a picture at all, and where the active window is. Only
+//! [`elevated_window_copy`] opens the clipboard, to read a bitmap's size, never its pixels.
 
 use snip_geometry::Rect;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{BITMAP, GetObjectW, HBITMAP};
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, GetClipboardOwner, IsClipboardFormatAvailable,
-    RegisterClipboardFormatW, RemoveClipboardFormatListener,
+    AddClipboardFormatListener, CloseClipboard, GetClipboardData, GetClipboardOwner,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    RemoveClipboardFormatListener,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -15,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::WinError;
+use crate::keys::foreground_is_elevated;
 
 /// `CF_BITMAP`: what Windows' own PrtScn and Alt+PrtScn place.
 const CF_BITMAP: u32 = 2;
@@ -78,6 +82,86 @@ pub fn clipboard_has_foreign_bitmap() -> bool {
     pid != unsafe { GetCurrentProcessId() }
 }
 
+/// Windows' own Alt+PrtScn of an administrator window, which the keyboard hook cannot see
+/// (Windows keeps an elevated window's keys from a normal program's hook): the clipboard
+/// holds a `CF_BITMAP` with no owner (Windows' copy empties the clipboard without a window;
+/// every program's copy, snip's included, names its window), the foreground window is
+/// elevated, and the bitmap has that window's size ([`copy_fits_window`]; a plain PrtScn
+/// copies the whole screen). The window's bounds, where the toast goes, when all three
+/// hold. Cheap until the last step: two format and owner queries for any other copy, and
+/// the clipboard is opened only to read the bitmap's size.
+pub fn elevated_window_copy() -> Option<Rect> {
+    // SAFETY: plain calls; neither needs the clipboard open.
+    let ownerless =
+        unsafe { IsClipboardFormatAvailable(CF_BITMAP).is_ok() && GetClipboardOwner().is_err() };
+    if !ownerless || !foreground_is_elevated() {
+        return None;
+    }
+    // SAFETY: plain call.
+    let foreground = unsafe { GetForegroundWindow() };
+    let mut r = RECT::default();
+    // SAFETY: `r` is a live local; a vanished window makes the call fail, which is checked.
+    unsafe { GetWindowRect(foreground, &mut r) }.ok()?;
+    let window = Rect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    };
+    let mut f = RECT::default();
+    // SAFETY: DWMWA_EXTENDED_FRAME_BOUNDS writes one RECT to the pointer, whose size is given.
+    let frame = unsafe {
+        DwmGetWindowAttribute(
+            foreground,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut f).cast(),
+            size_of::<RECT>() as u32,
+        )
+    }
+    .map_or(window, |()| Rect {
+        left: f.left,
+        top: f.top,
+        right: f.right,
+        bottom: f.bottom,
+    });
+    let size = clipboard_bitmap_size()?;
+    copy_fits_window(size, window, frame).then_some(window)
+}
+
+/// The size of the clipboard's `CF_BITMAP`, opened for no window (a read: the owner stays
+/// as it is) and closed at once. `None` when it is busy or holds none.
+fn clipboard_bitmap_size() -> Option<(i32, i32)> {
+    // SAFETY: plain call; closed below on every path once it succeeded.
+    unsafe { OpenClipboard(None) }.ok()?;
+    // SAFETY: the clipboard is open on this thread. The handle stays the clipboard's: it is
+    // only asked its size, before the clipboard closes.
+    let size = unsafe { GetClipboardData(CF_BITMAP) }.ok().and_then(|h| {
+        let mut bm = BITMAP::default();
+        // SAFETY: a live bitmap while the clipboard is open; `bm` is as large as the call
+        // is told.
+        let got = unsafe {
+            GetObjectW(
+                HBITMAP(h.0).into(),
+                size_of::<BITMAP>() as i32,
+                Some((&raw mut bm).cast()),
+            )
+        };
+        (got != 0).then_some((bm.bmWidth, bm.bmHeight.abs()))
+    });
+    // SAFETY: opened above on this thread.
+    let _ = unsafe { CloseClipboard() };
+    size
+}
+
+/// Whether a copied bitmap of `size` (width, height) is a copy of the window with
+/// `GetWindowRect` bounds `window` and DWM frame bounds `frame` (the visible window,
+/// without the invisible resize borders): its size equals either, to a pixel.
+fn copy_fits_window(size: (i32, i32), window: Rect, frame: Rect) -> bool {
+    [window, frame].iter().any(|r| {
+        (size.0 - (r.right - r.left)).abs() <= 1 && (size.1 - (r.bottom - r.top)).abs() <= 1
+    })
+}
+
 /// The bounds of the foreground window (physical pixels on the virtual desktop with
 /// per-monitor DPI awareness), or a one-pixel rectangle at the pointer when there is none;
 /// `None` when neither can be read.
@@ -104,4 +188,42 @@ pub fn active_window_area() -> Option<Rect> {
         right: p.x + 1,
         bottom: p.y + 1,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn only_a_copy_the_size_of_the_window_counts_as_its_copy() {
+        // A resizable window: 7 px invisible borders around the visible frame, which Windows'
+        // copy leaves out; a dialog without them has both rects the same.
+        let window = rect(100, 100, 645, 437);
+        let frame = rect(107, 100, 638, 430);
+        assert!(
+            copy_fits_window((531, 330), window, frame),
+            "the visible frame"
+        );
+        assert!(
+            copy_fits_window((545, 337), window, frame),
+            "the whole window rect"
+        );
+        assert!(
+            copy_fits_window((532, 330), window, frame),
+            "a pixel of rounding"
+        );
+        // A plain PrtScn over the same window copies the whole screen.
+        assert!(!copy_fits_window((3840, 2160), window, frame));
+        // Another picture of a size near the window's is not taken for it.
+        assert!(!copy_fits_window((531, 340), window, frame));
+    }
 }
