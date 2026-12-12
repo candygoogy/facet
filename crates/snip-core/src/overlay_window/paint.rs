@@ -1159,7 +1159,7 @@ impl State {
                 if s.highlight_shown != Some(h) {
                     super::logging::diag_zone(
                         "lit",
-                        "hover",
+                        s.zones.why(),
                         if motion.marks.line_on_compositor {
                             "highlight"
                         } else {
