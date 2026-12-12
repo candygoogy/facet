@@ -529,12 +529,20 @@ impl ZoneLevel {
         if self.default > 0 {
             let inner = chain[self.default];
             let outer = chain[self.default - 1];
-            if matches!(outer.control, 50_007 | 50_011 | 50_019 | 50_024 | 50_029)
+            let row_action = matches!(outer.control, 50_007 | 50_011 | 50_019 | 50_024 | 50_029)
                 && matches!(inner.control, 50_000 | 50_005 | 50_025 | 50_026)
                 && holds(&outer.rect, &inner.rect)
                 && inner.rect.width() >= outer.rect.width() - outer.rect.width() / 4
-                && inner.rect.height() >= outer.rect.height().div_ceil(2)
-            {
+                && inner.rect.height() >= outer.rect.height().div_ceil(2);
+            // A chart or thumbnail inside a web card comes one wheel step
+            // below it. Don't promote an entire page around a standalone image.
+            let card_image = inner.control == 50_006
+                && outer.control == 50_026
+                && area(&inner.rect) <= area(&outer.rect) / 2
+                && chain[..self.default - 1]
+                    .iter()
+                    .any(|z| z.control == 50_030 && area(&outer.rect) <= area(&z.rect) / 2);
+            if row_action || card_image {
                 self.default -= 1;
             }
         }
@@ -1102,6 +1110,37 @@ mod tests {
         assert!(s.near(&tiny, &rect(2, 2, 28, 28)));
         assert!(!s.near(&tiny, &rect(3, 0, 30, 30)));
         assert_eq!(ZoneScale::new(0), ZoneScale::new(100));
+    }
+
+    #[test]
+    fn crossing_a_chart_keeps_the_web_card_lit_and_the_chart_on_the_wheel() {
+        let part = |rect, control| Zone {
+            control,
+            ..zone(ZoneKind::Part, rect)
+        };
+        let document = part(rect(0, 80, 1000, 800), 50_030);
+        let card = part(rect(100, 150, 527, 339), 50_026);
+        let chart = part(rect(397, 250, 503, 315), 50_006);
+        let scale = ZoneScale::new(150);
+        let tree = ZoneTree::at_scale(WINDOW, [document, card, chart], scale);
+        let mut level = ZoneLevel::default();
+        let mut chain = Vec::new();
+        for x in 100..527 {
+            tree.chain_into(Point { x, y: 280 }, &mut chain);
+            assert_eq!(level.build(&mut chain, scale).unwrap().rect, card.rect);
+        }
+        tree.chain_into(Point { x: 420, y: 280 }, &mut chain);
+        level.build(&mut chain, scale);
+        assert_eq!(level.wheel(&chain, -1).unwrap().rect, chart.rect);
+
+        // An image on the main page and a button in a card still light.
+        let page = part(rect(10, 90, 990, 790), 50_026);
+        let button = part(chart.rect, 50_000);
+        for (parent, child) in [(page, chart), (card, button)] {
+            level.reset();
+            let mut chain = vec![document, parent, child];
+            assert_eq!(level.build(&mut chain, scale), Some(child));
+        }
     }
 
     #[test]
