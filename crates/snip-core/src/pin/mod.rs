@@ -298,7 +298,7 @@ pub struct PinManager {
     spare: Option<PinWindow>,
     /// The windows' notes, read by [`PinManager::take_events`].
     notes: Notes,
-    /// A pin took the spare window: a new one is wanted ([`PinManager::wants_spare`]).
+    /// The spare was used or deferred while pins were off ([`PinManager::wants_spare`]).
     refill: bool,
     /// Showing a pin's change failed since the last [`PinManager::take_failed`].
     failed: bool,
@@ -369,8 +369,16 @@ impl PinManager {
         }
     }
 
-    /// Whether a pin took the spare window and [`PinManager::prepare_spare`] should make
-    /// another.
+    /// While pins are off, keep no hidden window or chrome. Let an overlay
+    /// return any borrowed chrome before dropping its window.
+    pub(crate) fn defer_spare(&mut self) {
+        if !self.is_covered() {
+            self.spare = None;
+            self.refill = true;
+        }
+    }
+
+    /// Whether [`PinManager::prepare_spare`] should make a window once pins are enabled.
     pub fn wants_spare(&self) -> bool {
         self.refill && self.spare.is_none()
     }

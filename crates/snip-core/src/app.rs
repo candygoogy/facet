@@ -3320,7 +3320,11 @@ impl App {
             warn!("preview: cannot prepare its window: {e}");
         }
         info!(toast_ms, card_ms = ms_since(t), "transient windows made");
-        self.pins.prepare_spare(&renderer);
+        if self.settings.screenshots.pins {
+            self.pins.prepare_spare(&renderer);
+        } else {
+            self.pins.defer_spare();
+        }
         drop(renderer);
         self.prepare_tray_menu();
     }
@@ -6491,7 +6495,10 @@ impl App {
                 Err(e) => warn!("pin: cannot make the graphics device again: {e}"),
             }
         }
-        if self.pins.wants_spare()
+        // A pin that finished closing above may have parked its window.
+        if !self.settings.screenshots.pins {
+            self.pins.defer_spare();
+        } else if self.pins.wants_spare()
             && let Some(o) = self
                 .overlay
                 .as_ref()
@@ -8899,14 +8906,7 @@ mod tests {
         assert_eq!(records(&key_bindings(&off, true, true, true).0), []);
     }
 
-    /// The toast first, then the card on a later turn; nothing while the overlay is open or
-    /// paints its exit (`overlay_busy`), nor while the copy has not answered (`held`). The
-    /// exit fade itself is not busy (`Overlay::exit_needs_frames` is false): they show over it.
-    #[test]
-    fn a_disabled_copy_toast_is_never_painted_ahead() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-stage-toast-{}", std::process::id()));
+    fn app_with_hidden_overlay(dir: &Path) -> App {
         let options = Options::headless(Box::new(Values::default()));
         let mut app =
             App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
@@ -8914,6 +8914,36 @@ mod tests {
         let mut overlay = Overlay::prepare(&layout).unwrap();
         overlay.hide_for_tests();
         app.overlay = Some(overlay);
+        app
+    }
+
+    #[test]
+    fn the_spare_pin_window_waits_until_pins_are_enabled() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-pin-spare-{}", std::process::id()));
+        let mut app = app_with_hidden_overlay(&dir);
+        app.settings.screenshots.pins = false;
+        app.prepare_transients();
+        assert!(app.pins.wants_spare(), "deferred at startup");
+        app.serve_pins();
+        assert!(app.pins.wants_spare(), "still off");
+        app.settings.screenshots.pins = true;
+        app.serve_pins();
+        assert!(!app.pins.wants_spare(), "ready for the first pin");
+        app.settings.screenshots.pins = false;
+        app.serve_pins();
+        assert!(app.pins.wants_spare(), "released while off");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_disabled_copy_toast_is_never_painted_ahead() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-stage-toast-{}", std::process::id()));
+        let mut app = app_with_hidden_overlay(&dir);
         app.stage = Stage::Copying(1);
         app.waiting.timing = Some(Delivery {
             capture: 1,
@@ -8925,7 +8955,7 @@ mod tests {
             card: None,
             over_fade: false,
         });
-        app.waiting.toast = Some((layout.virtual_bounds(), ToastSays::Copied));
+        app.waiting.toast = Some((monitor(1, 0, 800, 600).bounds, ToastSays::Copied));
         app.settings.screenshots.copied_toast = false;
         app.stage_toast();
         assert!(app.waiting.staged.is_none());
@@ -8937,6 +8967,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The toast first, then the card on a later turn; nothing while the overlay is open or
+    /// paints its exit (`overlay_busy`), nor while the copy has not answered (`held`). The
+    /// exit fade itself is not busy (`Overlay::exit_needs_frames` is false): they show over it.
     #[test]
     fn the_toast_shows_first_then_the_card_on_a_later_turn() {
         for (toast, card, held, busy, want) in [
