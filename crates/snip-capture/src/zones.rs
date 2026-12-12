@@ -16,13 +16,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use snip_geometry::{Rect, WindowInfo, Zone, ZoneKind, ZoneScale, ZoneTree};
+use snip_geometry::{Point, Rect, WindowInfo, Zone, ZoneKind, ZoneScale, ZoneTree};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, GetParent, GetWindowRect, GetWindowThreadProcessId,
-    IsWindowVisible,
+    EnumChildWindows, FindWindowExW, GetClassNameW, GetParent, GetWindowRect,
+    GetWindowThreadProcessId, IsWindowVisible,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, w};
 
 use crate::LumaGrid;
 use crate::windows::{frame_bounds, is_cloaked, is_shell_desktop, virtual_screen_bounds};
@@ -151,11 +151,15 @@ enum Stage {
     Windows,
     Children,
     Parts,
+    /// Upgrade an already loaded web page to the whole browser.
+    Browser,
     Panels,
 }
 
 struct Job {
     stage: Stage,
+    /// Where this hover needs parts. Prefetch has no pointer yet.
+    pointer: Option<Point>,
     session: u64,
     id: u64,
     window: Rect,
@@ -195,6 +199,8 @@ enum Outcome {
     Windows(Vec<WindowInfo>),
     /// The tree with this stage's zones.
     Tree(ZoneTree),
+    /// A page and the area where the browser's own controls are still far away.
+    Page(ZoneTree, Rect),
     /// Nothing, for good: the window is gone, is Facet's own, or its application was too
     /// slow.
     Nothing,
@@ -225,6 +231,7 @@ struct Entry {
     parts: State,
     /// The parts wait as asked for ahead: a hover's request asks again, at the front.
     parts_ahead: bool,
+    page: Option<Rect>,
     panels: State,
     /// Prepared on the worker only if the interior lacks useful parts.
     panel_native: Option<Arc<[Zone]>>,
@@ -348,6 +355,22 @@ impl ZoneSource {
     /// or queued yet, so call it on every hover frame. A different `window` for the same
     /// `id` starts over.
     pub fn request(&mut self, id: u64, window: Rect, parts: bool) {
+        self.request_inner(id, window, parts, None);
+    }
+
+    /// Asks for the parts at `p`. A returned page interior needs another
+    /// request when the pointer leaves it, even inside the same window.
+    pub fn request_at(&mut self, id: u64, window: Rect, p: Point) -> Option<Rect> {
+        self.request_inner(id, window, true, Some(p))
+    }
+
+    fn request_inner(
+        &mut self,
+        id: u64,
+        window: Rect,
+        parts: bool,
+        p: Option<Point>,
+    ) -> Option<Rect> {
         let entry = self.cache.entry(id).or_insert_with(|| Entry::new(window));
         if entry.window != window {
             *entry = Entry::new(window);
@@ -355,6 +378,7 @@ impl ZoneSource {
         let session = self.session.load(Ordering::Relaxed);
         let job = |stage: Stage, wake: &Option<Wake>| Job {
             stage,
+            pointer: p,
             session,
             id,
             window,
@@ -367,11 +391,20 @@ impl ZoneSource {
             let _ = self.children.send(job(Stage::Children, &self.wake));
         }
         let ahead = entry.parts == State::Waiting && entry.parts_ahead;
-        if parts && (entry.parts == State::NotAsked || ahead) {
+        if parts && let Some(page) = entry.page {
+            if p.is_some_and(|p| page.contains(p)) {
+                return Some(page);
+            }
+            if entry.parts != State::Waiting {
+                entry.parts = State::Waiting;
+                let _ = self.parts.send(job(Stage::Browser, &self.wake));
+            }
+        } else if parts && (entry.parts == State::NotAsked || ahead) {
             entry.parts = State::Waiting;
             entry.parts_ahead = false;
             let _ = self.parts.send(job(Stage::Parts, &self.wake));
         }
+        None
     }
 
     /// Asks ahead for the UI Automation parts (with the child windows) of top-level window
@@ -387,6 +420,7 @@ impl ZoneSource {
         entry.parts_ahead = true;
         let _ = self.parts.send(Job {
             stage: Stage::Parts,
+            pointer: None,
             session: self.session.load(Ordering::Relaxed),
             id,
             window,
@@ -422,6 +456,7 @@ impl ZoneSource {
         };
         let job = Job {
             stage: Stage::Panels,
+            pointer: None,
             session: self.session.load(Ordering::Relaxed),
             id,
             window: entry.window,
@@ -452,6 +487,7 @@ impl ZoneSource {
         self.windows_asked = true;
         let _ = self.children.send(Job {
             stage: Stage::Windows,
+            pointer: None,
             session: self.session.load(Ordering::Relaxed),
             id: 0,
             window: Rect::default(),
@@ -498,29 +534,41 @@ impl ZoneSource {
             if entry.window != done.window {
                 continue;
             }
+            if matches!(done.stage, Stage::Parts | Stage::Browser) {
+                entry.page = match &done.outcome {
+                    Outcome::Page(_, page) => Some(*page),
+                    Outcome::Later => entry.page,
+                    _ => None,
+                };
+            }
             match (done.stage, done.outcome) {
                 (Stage::Children, Outcome::Tree(tree)) => {
                     entry.children = State::Done;
                     // A tree with parts holds the child windows already.
-                    if entry.parts != State::Done || entry.tree.len() == 1 {
+                    if entry.page.is_none() && (entry.parts != State::Done || entry.tree.len() == 1)
+                    {
                         entry.panel_native = done.panel_native;
                         entry.tree = tree;
                         changed = true;
                     }
                 }
                 (Stage::Children | Stage::Windows, _) => entry.children = State::Done,
-                (Stage::Parts, Outcome::Tree(tree)) => {
+                (Stage::Parts | Stage::Browser, Outcome::Tree(tree) | Outcome::Page(tree, _)) => {
+                    // A prefetched page already contains the native children.
+                    if entry.page.is_some() && entry.children == State::NotAsked {
+                        entry.children = State::Done;
+                    }
                     entry.parts = State::Done;
                     entry.parts_ahead = false;
                     entry.panel_native = done.panel_native;
                     entry.tree = tree;
                     changed = true;
                 }
-                (Stage::Parts, Outcome::Nothing | Outcome::Windows(_)) => {
+                (Stage::Parts | Stage::Browser, Outcome::Nothing | Outcome::Windows(_)) => {
                     entry.parts = State::Done;
                     entry.parts_ahead = false;
                 }
-                (Stage::Parts, Outcome::Later) => {
+                (Stage::Parts | Stage::Browser, Outcome::Later) => {
                     entry.parts = State::NotAsked;
                     entry.parts_ahead = false;
                     changed = true;
@@ -562,6 +610,7 @@ impl Entry {
             children: State::NotAsked,
             parts: State::NotAsked,
             parts_ahead: false,
+            page: None,
             panels: State::NotAsked,
             panel_native: None,
         }
@@ -646,6 +695,67 @@ fn chromium(hwnd: HWND) -> bool {
             .eq("Chrome_WidgetWin_1".encode_utf16())
 }
 
+/// The renderer exposes the document directly. Walking the browser above it
+/// would also visit hundreds of controls in the title bar and toolbars.
+fn browser_page(
+    client: &crate::uia::Client,
+    hwnd: HWND,
+    job: &Job,
+    clip: Rect,
+) -> Option<(ZoneTree, Rect)> {
+    let window = job.window;
+    let mut previous = None;
+    let mut renderer = None;
+    // SAFETY: read-only child queries with a static class name. A closed
+    // window ends the search or fails the subsequent snapshot.
+    while let Ok(child) = unsafe {
+        FindWindowExW(
+            Some(hwnd),
+            previous,
+            w!("Chrome_RenderWidgetHostHWND"),
+            None,
+        )
+    } {
+        previous = Some(child);
+        // SAFETY: a read-only visibility query on the enumerated handle.
+        if unsafe { IsWindowVisible(child) }.as_bool() && renderer.replace(child).is_some() {
+            return None;
+        }
+    }
+    let renderer = renderer?;
+    let scale = snip_win::scale_percent_of(window);
+    let area = window_rect(renderer)?.intersect(&window)?;
+    let inset = (64 * scale / 100) as i32;
+    if area.width() < window.width() * 7 / 8
+        || area.height() < window.height() * 3 / 4
+        || area.top - window.top < inset / 2
+    {
+        return None;
+    }
+    // Start gathering tabs and toolbar buttons before the pointer gets there.
+    let page = Rect {
+        left: area.left + inset,
+        top: area.top + inset,
+        right: area.right - inset,
+        bottom: area.bottom - inset,
+    };
+    if page.is_empty() || !(job.ahead || job.pointer.is_some_and(|p| page.contains(p))) {
+        return None;
+    }
+    let mut zones = child_zones_in(hwnd, window);
+    let parts = client.snapshot(renderer, clip.intersect(&area)?, &zones, scale, true)?;
+    if !parts
+        .iter()
+        .any(|z| z.control == 50_030 && fills_client(area, z.rect))
+        || !parts.iter().any(|z| !fills_client(area, z.rect))
+    {
+        return None;
+    }
+    zones.extend(parts);
+    let tree = ZoneTree::at_scale(window, zones, ZoneScale::new(scale));
+    (!sparse(&tree)).then_some((tree, page))
+}
+
 /// The parts worker's next job: of the requests queued, only the newest counts (the
 /// pointer has moved on from the others, which are put off and asked again when it comes
 /// back); with none, the oldest window asked for ahead; with neither, it waits. `None` once
@@ -663,7 +773,7 @@ fn next_parts_job(
                 Ok(job) if job.ahead => ahead.push_back(job),
                 Ok(job) => {
                     if let Some(old) = hover.replace(job)
-                        && !finish(done, &old, Stage::Parts, Outcome::Later)
+                        && !finish(done, &old, old.stage, Outcome::Later)
                     {
                         return None;
                     }
@@ -702,7 +812,7 @@ fn parts_worker(
         if taken.0 != now {
             taken = (now, HashSet::new());
         }
-        if !taken.1.insert((job.id, job.window)) {
+        if job.stage != Stage::Browser && !taken.1.insert((job.id, job.window)) {
             continue;
         }
         let hwnd = hwnd_of(job.id);
@@ -710,6 +820,29 @@ fn parts_worker(
         let clip = virtual_screen_bounds()
             .and_then(|vs| job.window.intersect(&vs))
             .unwrap_or(job.window);
+        if is_chromium
+            && job.stage == Stage::Parts
+            && let Some(client) = client
+            && !is_own_window(hwnd)
+        {
+            let start = Instant::now();
+            let page = browser_page(client, hwnd, &job, clip);
+            if job.session != session.load(Ordering::Relaxed) {
+                continue;
+            }
+            if let Some((tree, page)) = page {
+                if !finish(done, &job, Stage::Parts, Outcome::Page(tree, page)) {
+                    return;
+                }
+                continue;
+            }
+            if start.elapsed() >= crate::uia::DEADLINE {
+                if !finish(done, &job, Stage::Parts, Outcome::Nothing) {
+                    return;
+                }
+                continue;
+            }
+        }
         let snapshot = || {
             let client = client.filter(|_| !is_own_window(hwnd))?;
             let scale = snip_win::scale_percent_of(job.window);
@@ -720,6 +853,16 @@ fn parts_worker(
         };
         let tree = snapshot();
         if job.session != session.load(Ordering::Relaxed) {
+            continue;
+        }
+        if job.stage == Stage::Browser {
+            // A failed or still-loading browser must not erase the working page.
+            let outcome = tree
+                .filter(|t| !sparse(t) && t.zones().any(|z| z.control == 50_030))
+                .map_or(Outcome::Nothing, Outcome::Tree);
+            if !finish(done, &job, job.stage, outcome) {
+                return;
+            }
             continue;
         }
         let retry = is_chromium && tree.as_ref().is_some_and(sparse);
@@ -782,6 +925,82 @@ mod tests {
     use windows::core::{PCWSTR, w};
 
     use super::*;
+
+    #[test]
+    fn a_prefetched_page_stays_available_while_browser_controls_load() {
+        let (children, native) = channel();
+        let (parts, requests) = channel();
+        let (done_tx, done) = channel();
+        let mut source = ZoneSource {
+            children,
+            parts,
+            done,
+            session: Arc::new(AtomicU64::new(0)),
+            wake: None,
+            cache: HashMap::new(),
+            windows: None,
+            windows_asked: false,
+            desktop: RefCell::new(HashMap::new()),
+        };
+        source.begin_session(Arc::new(|| {}));
+        let window = rect(0, 0, 1200, 900);
+        let interior = rect(64, 144, 1136, 836);
+        let card = Zone {
+            rect: rect(160, 190, 450, 320),
+            kind: ZoneKind::Part,
+            control: 50_026,
+            depth: 1,
+        };
+        source.prefetch(77, window);
+        let ahead = requests.try_recv().unwrap();
+        let body = Point { x: 200, y: 210 };
+        source.request_at(77, window, body);
+        assert_eq!(requests.try_recv().unwrap().stage, Stage::Parts);
+        finish(
+            &done_tx,
+            &ahead,
+            Stage::Parts,
+            Outcome::Page(ZoneTree::new(window, [card]), interior),
+        );
+        assert!(source.poll());
+        assert_eq!(source.request_at(77, window, body), Some(interior));
+        assert!(requests.try_recv().is_err());
+        for _ in 0..2 {
+            assert_eq!(
+                source.request_at(77, window, Point { x: 200, y: 130 }),
+                None
+            );
+        }
+        let browser = requests.try_recv().unwrap();
+        assert_eq!(browser.stage, Stage::Browser);
+        assert!(requests.try_recv().is_err());
+        finish(
+            &done_tx,
+            &native.try_recv().unwrap(),
+            Stage::Children,
+            Outcome::Tree(ZoneTree::new(window, [])),
+        );
+        source.poll();
+        assert_eq!(
+            source.get(77).unwrap().chain(body).last().unwrap().rect,
+            card.rect
+        );
+        let tab = Zone {
+            rect: rect(0, 0, 150, 40),
+            control: 50_019,
+            ..card
+        };
+        finish(
+            &done_tx,
+            &browser,
+            Stage::Browser,
+            Outcome::Tree(ZoneTree::new(window, [tab, card])),
+        );
+        assert!(source.poll());
+        assert_eq!(source.get(77).unwrap().len(), 3);
+        assert_eq!(source.request_at(77, window, body), None);
+        assert!(requests.try_recv().is_err());
+    }
 
     #[test]
     fn a_full_browser_toolbar_does_not_count_as_page_content() {
