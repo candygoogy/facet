@@ -88,6 +88,32 @@ const SPAN_MIN: Duration = Duration::from_millis(1);
 /// memory if move messages arrive in a burst.
 const KEEP: usize = 128;
 
+/// When a [`Pace`] reads settled: once the pointer's path speed over [`SLOW_SPAN`] has
+/// stayed under `slow_dip_s` for `dwell`, or once it has rested for `rest`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PaceTune {
+    /// DIPs a second.
+    pub(super) slow_dip_s: f32,
+    pub(super) dwell: Duration,
+    pub(super) rest: Duration,
+}
+
+impl PaceTune {
+    /// The lens's measure, and a zone's first light: [`SLOW_DIP_S`], [`DWELL`],
+    /// [`REST_DWELL`].
+    pub(super) const SETTLE: PaceTune = PaceTune {
+        slow_dip_s: SLOW_DIP_S,
+        dwell: DWELL,
+        rest: REST_DWELL,
+    };
+}
+
+impl Default for PaceTune {
+    fn default() -> PaceTune {
+        PaceTune::SETTLE
+    }
+}
+
 /// A pointer position, when it came, and its distance from the previous one.
 #[derive(Debug, Clone, Copy)]
 struct Sample {
@@ -103,6 +129,7 @@ struct Sample {
 /// no move comes while the mouse rests); hidden again once it has left [`ESCAPE_DIP`] from
 /// where it settled at a net speed over [`FAST_DIP_S`] across [`FAST_SPAN`]. Between the
 /// two speeds it stays as it is. A pure function of the samples and the times it is given.
+/// Those three values are its [`PaceTune`], the lens's unless set ([`Pace::set_tune`]).
 #[derive(Debug, Default)]
 pub(super) struct Pace {
     /// The latest positions, oldest first, keeping one anchor at or before `now - FAST_SPAN`.
@@ -113,12 +140,18 @@ pub(super) struct Pace {
     /// [`ESCAPE_DIP`] distance hysteresis.
     settled_at: Option<Point>,
     shown: bool,
+    tune: PaceTune,
 }
 
 impl Pace {
     /// Whether the magnifier shows.
     pub(super) fn shown(&self) -> bool {
         self.shown
+    }
+
+    /// From now on it reads settled by `tune`; what it reads now stays.
+    pub(super) fn set_tune(&mut self, tune: PaceTune) {
+        self.tune = tune;
     }
 
     /// Makes room for every position it keeps, once, so no later sample allocates: the
@@ -161,12 +194,12 @@ impl Pace {
                 self.shown = false;
                 self.slow_since = None;
                 self.settled_at = None;
-            } else if slow.is_some_and(|v| v < SLOW_DIP_S) {
+            } else if slow.is_some_and(|v| v < self.tune.slow_dip_s) {
                 self.settled_at = Some(at);
             }
         } else {
             match slow {
-                Some(v) if v < SLOW_DIP_S => {
+                Some(v) if v < self.tune.slow_dip_s => {
                     self.slow_since.get_or_insert(now);
                 }
                 Some(_) => self.slow_since = None,
@@ -194,9 +227,9 @@ impl Pace {
             return None;
         }
         if let Some(since) = self.slow_since {
-            return Some(since + DWELL);
+            return Some(since + self.tune.dwell);
         }
-        self.samples.back().map(|s| s.time + REST_DWELL)
+        self.samples.back().map(|s| s.time + self.tune.rest)
     }
 
     /// When the pointer last moved (its last sample); `None` before any.

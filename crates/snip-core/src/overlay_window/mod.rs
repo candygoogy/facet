@@ -4095,6 +4095,9 @@ impl State {
                 // The light fades with the line ([`snip_render::LightFade`]); on the screen
                 // (2026-12-11, session 19) no later frame or latency than without.
                 m.set_light_fade(true);
+                // With warm snap ([`zones::WarmSnap`]; its switch turns both off for the
+                // on-screen A/B): a highlight back while the last still fades flies on.
+                m.set_fly_on(zones::WarmSnap::default().on);
                 m
             },
             marks_lead,
@@ -6686,6 +6689,9 @@ impl State {
             }
             return;
         }
+        // A zone held though the pointer has left it is not under this press: it goes first.
+        self.end_zone_hold();
+        let Some(s) = &mut self.session else { return };
         // A press on a lit zone is a click until it moves: its start snaps only once it is a
         // drag ([`State::let_go_zone`]).
         let fresh_drag = s.selection.mode() == Mode::Rectangle

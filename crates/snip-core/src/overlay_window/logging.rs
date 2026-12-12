@@ -277,10 +277,11 @@ pub(super) fn log_highlight(
 
 /// A `diag:` line for a zone outline (Window mode's line, Rectangle mode's zones): `event`
 /// (`show`, `move`, `fade_out`, `hide`, `repaint`, `failed`, `exit`, `lit`, `forget`,
-/// `hidden`) for `reason`, on `layer` (`highlight`: the compositor's layer of the window over
-/// `monitor`; `marks`: the marks layer; `session`: what the frames lit), from the line `from`
-/// to `to`, with what the pointer lights (`hover`) and the line the marks draw (`marks`).
-/// At events only.
+/// `hidden`; of Rectangle mode's warm snap: `warm`, `cold`, `hold`) for `reason` (of `lit`:
+/// [`super::zones::ZoneHover::why`]), on `layer` (`highlight`: the compositor's layer of the
+/// window over `monitor`; `marks`: the marks layer; `session`: what the frames lit), from
+/// the line `from` to `to`, with what the pointer lights (`hover`) and the line the marks
+/// draw (`marks`). At events only.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn diag_zone(
     event: &str,
