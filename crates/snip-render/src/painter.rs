@@ -2560,6 +2560,60 @@ mod tests {
         p.finish().unwrap();
     }
 
+    /// The colour picker's values change with each pixel the pointer crosses: the bar's
+    /// live value and the magnifier's HEX are laid out among the passing texts, so a pass
+    /// over a picture does not push the bars' labels out of the layouts kept.
+    #[test]
+    fn the_colour_pickers_values_pass_by_the_kept_layouts() {
+        use snip_geometry::{Bitmap, Monitor, MonitorId, Point};
+
+        use crate::controls::{
+            ColorFormat, ControlId, MAGNIFIER_CELLS, color_picker_bar, magnifier, paint_bar,
+            paint_magnifier,
+        };
+
+        let r = Renderer::new(Backend::Software).unwrap();
+        let mut t = r.offscreen(Size { w: 800, h: 400 }).unwrap();
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 400,
+        };
+        let monitor = Monitor {
+            id: MonitorId(1),
+            bounds,
+            scale_percent: 100,
+            hdr: false,
+        };
+        let backdrop = Backdrop::new(0.0);
+        let m = magnifier(Point { x: 100, y: 200 }, bounds, 100);
+        let side = MAGNIFIER_CELLS;
+        let mut source = Bitmap::new(Size { w: side, h: side });
+        let mut p = t.begin().unwrap();
+        let mut pass = |p: &mut Painter<'_>, i: u8| {
+            let ink = [i, 255 - i, i / 2, 0xff];
+            let mut bar = color_picker_bar(&monitor, [0; 4], ColorFormat::Hex, true);
+            for (id, value) in &mut bar.ink {
+                if *id == ControlId::HexValue {
+                    *value = ink;
+                }
+            }
+            paint_bar(p, &bar, true, [0xd4, 0x78, 0x00, 0xff], None);
+            for px in source.bgra.as_chunks_mut::<4>().0 {
+                *px = ink;
+            }
+            paint_magnifier(p, &m, &source, true, &backdrop);
+        };
+        pass(&mut p, 0);
+        let kept = p.target.res.formats.shared.borrow().layouts.len();
+        for i in 1..=200 {
+            pass(&mut p, i);
+        }
+        assert_eq!(p.target.res.formats.shared.borrow().layouts.len(), kept);
+        p.finish().unwrap();
+    }
+
     /// Tabular figures make every digit as wide as "0" (Segoe UI Variable's "1" is
     /// narrower by default), so "111%" and "100%" lay out equally wide.
     #[test]
