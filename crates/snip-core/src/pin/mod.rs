@@ -265,7 +265,8 @@ impl Default for PinOptions {
 pub struct ClosedPin {
     /// The picture.
     pub png: Arc<Vec<u8>>,
-    /// Its window on the virtual desktop as it closed.
+    /// Its view on the virtual desktop as it closed: the whole picture at its zoom, its
+    /// window unless it was zoomed in past its monitor.
     pub rect: Rect,
     /// Its zoom (1.0 is 100 %).
     pub zoom: f32,
@@ -305,6 +306,9 @@ pub struct PinManager {
     /// How many more times the hint may show, shared with the windows, which wait for the
     /// pointer to rest only while some are left.
     hints_left: Rc<Cell<u8>>,
+    /// What paints a zoom's label in the zoom's own commit, shared with the windows: the
+    /// renderer the chrome is shown with ([`PinManager::show_chrome`], and the like).
+    painter: Rc<RefCell<Option<Rc<Renderer>>>>,
     /// The last pin closed, while it can come back: only the latest, never one whose PNG had
     /// not come.
     closed: Option<ClosedPin>,
@@ -339,6 +343,7 @@ impl PinManager {
             refill: false,
             failed: false,
             hints_left: Rc::new(Cell::new(0)),
+            painter: Rc::new(RefCell::new(None)),
             closed: None,
             next_id: 1,
             cover: None,
@@ -360,7 +365,13 @@ impl PinManager {
         if self.spare.is_some() {
             return;
         }
-        match PinWindow::new(renderer, &self.notes, &self.hints_left, self.animate()) {
+        match PinWindow::new(
+            renderer,
+            &self.notes,
+            &self.hints_left,
+            &self.painter,
+            self.animate(),
+        ) {
             Ok(w) => {
                 self.spare = Some(w);
                 self.refill = false;
@@ -475,33 +486,61 @@ impl PinManager {
         let started = Instant::now();
         let window = match self.spare.take().filter(|w| !w.state.destroyed.get()) {
             Some(w) => w,
-            None => PinWindow::new(renderer, &self.notes, &self.hints_left, self.animate())?,
+            None => PinWindow::new(
+                renderer,
+                &self.notes,
+                &self.hints_left,
+                &self.painter,
+                self.animate(),
+            )?,
         };
         self.refill = true;
         let animate = self.animate();
         window.reset(id, size, animate);
         window.state.zoom.set(look.zoom);
         window.state.opacity.set(look.opacity);
-        let rect = pin_rect(look.at, size, look.zoom);
+        let view = pin_rect(look.at, size, look.zoom);
+        // A pin brought back zoomed in past its monitor shows only its part there.
+        let margin = window
+            .state
+            .chrome
+            .borrow()
+            .as_ref()
+            .map_or(0, |c| c.layer.margin());
+        // The monitors read once: for its monitor, its scale, and its zoom steps after.
+        let layout = snip_win::monitors().ok();
+        let screen = window::screen_in(layout.as_ref(), view);
+        let mut placed = window::place_view(view, screen, margin, look.zoom);
+        let rect = placed.window;
         // The frame, laid out first: painting it again (only on a monitor of another scale
         // than the spare's) commits the layer.
-        let scale = scale_at(rect).unwrap_or_else(|| window::scale_of(window.hwnd));
+        let scale = layout
+            .as_ref()
+            .map(|l| l.nearest(window::centre(rect)).scale_percent)
+            .unwrap_or_else(|| window::scale_of(window.hwnd));
+        window.state.screens.replace(layout);
         if let Some(c) = window.state.chrome.borrow().as_ref() {
+            // The margin of the monitor's scale, should it differ from the spare's.
+            let margin = snip_render::pin_chrome_margin(scale);
+            if margin != c.layer.margin() {
+                placed = window::place_view(view, screen, margin, look.zoom);
+            }
             let chrome_look = window::chrome_look(&window.state);
             // The ring's lift plays from the commit that shows the picture, just below.
             if let Err(e) = c
                 .layer
-                .layout_frame(renderer, rect.size(), scale, chrome_look)
+                .layout_frame(renderer, view.size(), placed.around, scale, chrome_look)
                 .and_then(|()| c.layer.pinned(look.lift))
             {
                 warn!("pin: cannot lay out its frame: {e}");
             }
         }
+        window.state.placed.set(placed);
         let framed = Instant::now();
         let shown = (|| {
             let layer = &window.state.layer;
             let mut target = renderer.pin_picture(layer, size)?;
-            layer.set_zoom(look.zoom)?;
+            layer.set_zoom(look.zoom, placed.offset)?;
             layer.set_opacity(f32::from(look.opacity) / 100.0)?;
             if let (Some(from), true) = (look.grow_from, animate) {
                 layer.grow_from(from.translate(-rect.left, -rect.top), rect.size())?;
@@ -542,8 +581,8 @@ impl PinManager {
         let keep_z = window.state.covered.get() && under.is_some();
         // Both windows in one call to Windows where it takes it (`show_ms`); else, or
         // without a chrome, one call each (`show_ms`, then `chrome_ms`).
-        let together = chrome.is_some_and(|(c, margin)| {
-            window::show_with_chrome(window.hwnd, c, rect, margin, under, keep_z, show)
+        let together = chrome.is_some_and(|(c, _)| {
+            window::show_with_chrome(window.hwnd, c, rect, placed.chrome, under, keep_z, show)
         });
         if !together {
             window.show_at(rect, under, show);
@@ -553,8 +592,8 @@ impl PinManager {
             window.state.follower.set(Some((c, margin)));
             match (together, keep_z) {
                 (true, _) => {}
-                (false, true) => window::show_chrome_at(c, rect, margin, show),
-                (false, false) => window::show_chrome_over(c, window.hwnd, rect, margin, show),
+                (false, true) => window::show_chrome_at(c, placed.chrome, show),
+                (false, false) => window::show_chrome_over(c, window.hwnd, placed.chrome, show),
             }
         }
         let chrome_shown = Instant::now();
@@ -592,10 +631,23 @@ impl PinManager {
     /// Lays the pin's chrome out again for the pin's size and scale now (making it if the
     /// window could not make it ahead), and shows it as the pin's state asks: its ring
     /// brightens and its close button fades in while it is hovered.
-    pub fn show_chrome(&self, renderer: &Renderer, id: PinId) {
+    pub fn show_chrome(&self, renderer: &Rc<Renderer>, id: PinId) {
+        self.keep_painter(renderer);
         let Some(p) = self.find(id) else { return };
         if self.lay_out_chrome(renderer, p) {
             p.window.state.commit("its chrome");
+        }
+    }
+
+    /// Keeps `renderer` for the windows to paint a zoom's label with, in the zoom's commit.
+    fn keep_painter(&self, renderer: &Rc<Renderer>) {
+        let kept = self
+            .painter
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| Rc::ptr_eq(r, renderer));
+        if !kept {
+            self.painter.replace(Some(Rc::clone(renderer)));
         }
     }
 
@@ -610,7 +662,15 @@ impl PinManager {
         let pin_hwnd = p.window.hwnd;
         let scale = window::scale_of(pin_hwnd);
         let look = window::chrome_look(s);
-        let rect = p.window.rect();
+        // Its view on the monitor it was last placed for, the chrome reaching past it by its
+        // scale's margin (a new scale's, after a DPI change).
+        let was = window::placed_now(pin_hwnd, s);
+        let placed = window::place_view(
+            was.view,
+            was.screen,
+            snip_render::pin_chrome_margin(scale),
+            s.zoom.get(),
+        );
         if s.chrome.borrow().is_none() {
             match window::make_chrome(renderer, &s.layer, pin_hwnd, scale, look) {
                 Ok(c) => *s.chrome.borrow_mut() = Some(c),
@@ -625,13 +685,19 @@ impl PinManager {
             let Some(c) = chrome.as_ref() else {
                 return false;
             };
-            if let Err(e) = c.layer.layout(Some(renderer), rect.size(), scale, look) {
+            if let Err(e) = c.layer.layout(
+                Some(renderer),
+                placed.view.size(),
+                placed.around,
+                scale,
+                look,
+            ) {
                 warn!("pin: cannot lay out its chrome: {e}");
             }
             let margin = c.layer.margin();
             s.follower.set(Some((c.hwnd, margin)));
-            let window = window::window_rect(pin_hwnd);
-            window::show_chrome_at(c.hwnd, window, margin, self.options.show);
+            s.placed.set(placed);
+            window::show_chrome_at(c.hwnd, placed.chrome, self.options.show);
         }
         window::sync_chrome(s);
         // A new scale may size the badge anew.
@@ -644,17 +710,28 @@ impl PinManager {
     /// Shows `text` in the pin's label (its zoom, its opacity), under it or, near the
     /// bottom of its monitor, inside its bottom edge (above a pin too low for that), kept
     /// on its monitor; it holds a moment and fades.
-    pub fn show_label(&self, renderer: &Renderer, id: PinId, text: &str) {
+    /// A zoom shows its own label in its own commit, laid out with it: the same text for the
+    /// same news is not shown again here.
+    pub fn show_label(&self, renderer: &Rc<Renderer>, id: PinId, text: &str) {
+        self.keep_painter(renderer);
         let Some(p) = self.find(id) else { return };
+        let s = &p.window.state;
+        if s.label_shown.replace(false)
+            && s.chrome
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| c.layer.label_shows(text))
+        {
+            return;
+        }
         // The chrome and the label in one commit (the label's).
         if !self.lay_out_chrome(renderer, p) {
             return;
         }
-        let s = &p.window.state;
         let chrome = s.chrome.borrow();
         let Some(c) = chrome.as_ref() else { return };
         let rect = p.window.rect();
-        let m = c.layer.margin();
+        let area = window::window_rect(c.hwnd);
         // The pin's monitor (the one most of it is on), in the chrome window's pixels.
         let monitor = snip_win::monitors()
             .ok()
@@ -671,7 +748,7 @@ impl PinManager {
                 right: i32::MAX / 4,
                 bottom: i32::MAX / 4,
             })
-            .translate(m - rect.left, m - rect.top);
+            .translate(-area.left, -area.top);
         let shown = c
             .layer
             .label(renderer, text, monitor)
@@ -690,7 +767,8 @@ impl PinManager {
     /// Shows the hint on pin `id` beside the pointer at `at` (in the pin's window,
     /// [`PinEvent::Hint`]), kept on the pointer's monitor, when hints are left: the number
     /// of times it has shown now, to remember. `None` when it does not show.
-    pub fn show_hint(&self, renderer: &Renderer, id: PinId, at: Point) -> Option<u8> {
+    pub fn show_hint(&self, renderer: &Rc<Renderer>, id: PinId, at: Point) -> Option<u8> {
+        self.keep_painter(renderer);
         let left = self.hints_left.get();
         let p = self.find(id)?;
         if left == 0 || !Self::show_tip(renderer, p, at, PIN_HINT) {
@@ -702,7 +780,8 @@ impl PinManager {
 
     /// Shows the tooltip [`PIN_THROUGH_TIP`] on click-through pin `id`'s badge, beside the
     /// pointer at `at` (in the pin's window, [`PinEvent::ThroughTip`]).
-    pub fn show_through_tip(&self, renderer: &Renderer, id: PinId, at: Point) {
+    pub fn show_through_tip(&self, renderer: &Rc<Renderer>, id: PinId, at: Point) {
+        self.keep_painter(renderer);
         if let Some(p) = self.find(id)
             && p.window.state.through.get()
         {
@@ -791,7 +870,7 @@ impl PinManager {
                 let s = &p.window.state;
                 (
                     p.id,
-                    p.window.rect(),
+                    s.placed.get().view,
                     s.zoom.get(),
                     s.opacity.get(),
                     (p.png.clone(), p.thumb.clone()),
@@ -1431,7 +1510,7 @@ impl PinManager {
                         let s = &pin.window.state;
                         self.closed = pin.png.clone().map(|png| ClosedPin {
                             png,
-                            rect: pin.window.rect(),
+                            rect: s.placed.get().view,
                             zoom: s.zoom.get(),
                             opacity: s.opacity.get(),
                             thumb: pin.thumb.clone(),
@@ -1451,7 +1530,7 @@ impl PinManager {
     }
 }
 
-/// What a pin is made again from after a device loss: its id, window, zoom, opacity, PNG,
+/// What a pin is made again from after a device loss: its id, view, zoom, opacity, PNG,
 /// and whether it lets the mouse through and is hidden.
 type Rebuilt = (
     PinId,

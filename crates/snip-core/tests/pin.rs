@@ -351,7 +351,7 @@ fn a_pin_chrome_follows_every_drag_move() {
 fn the_pin_hint_shows_until_a_pin_is_zoomed() {
     use windows::Win32::UI::WindowsAndMessaging::WM_TIMER;
     snip_win::set_dpi_awareness().unwrap();
-    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let renderer = std::rc::Rc::new(Renderer::new(Backend::Hardware).unwrap());
     let mut pins = manager();
     pins.prepare_spare(&renderer);
     pins.set_hint_shown(1);

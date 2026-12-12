@@ -81,6 +81,11 @@ pub struct PinLayer {
     shrink: Cell<Option<IDCompositionScaleTransform>>,
     /// The picture's size in pixels, once it has one.
     size: Cell<Size>,
+    /// Where the picture's top-left pixel is in the window ([`PinLayer::set_zoom`]): none
+    /// while the window is the whole picture, up and left of the window while it shows only
+    /// a part of it. The frame's origin is the picture's, so the close shrinks both about the
+    /// window's middle.
+    offset: Cell<(f32, f32)>,
     /// The opacity set last ([`PinLayer::set_opacity`]), for a frame that comes later.
     opacity: Cell<f32>,
     /// The frame's visuals in the chrome's window, in the pin's coordinates
@@ -131,6 +136,7 @@ impl Renderer {
                 effect,
                 shrink: Cell::new(None),
                 size: Cell::new(Size::default()),
+                offset: Cell::new((0.0, 0.0)),
                 opacity: Cell::new(1.0),
                 frame: RefCell::new(None),
             })
@@ -189,9 +195,14 @@ impl PinLayer {
         self.size.get()
     }
 
-    /// Shows the picture at `zoom` (1.0: one picture pixel per screen pixel), from the
-    /// window's top-left corner: each pixel a crisp block above 100 %, smoothed below.
-    pub fn set_zoom(&self, zoom: f32) -> Result<(), WinError> {
+    /// Shows the picture at `zoom` (1.0: one picture pixel per screen pixel), its top-left
+    /// pixel at `offset` in the window (the window's top-left corner while the window is the
+    /// whole picture; up and left of it while the window shows only a part,
+    /// [`snip_geometry::pin_windows`]): each pixel a crisp block above 100 %, smoothed below.
+    /// The same few properties whatever the zoom: nothing is painted.
+    pub fn set_zoom(&self, zoom: f32, offset: snip_geometry::Point) -> Result<(), WinError> {
+        let (x, y) = (offset.x as f32, offset.y as f32);
+        self.offset.set((x, y));
         let mode = if zoom > 1.0 {
             DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
         } else {
@@ -202,8 +213,8 @@ impl PinLayer {
             self.zoom
                 .SetScaleX2(zoom)
                 .and_then(|()| self.zoom.SetScaleY2(zoom))
-                .and_then(|()| self.picture.SetOffsetX2(0.0))
-                .and_then(|()| self.picture.SetOffsetY2(0.0))
+                .and_then(|()| self.picture.SetOffsetX2(x))
+                .and_then(|()| self.picture.SetOffsetY2(y))
                 .and_then(|()| self.picture.SetBitmapInterpolationMode(mode))
         }
         .map_err(win("render: PinLayer::set_zoom"))
@@ -378,15 +389,17 @@ impl PinLayer {
             self.effect.SetOpacity(&fade_anim)?;
             self.root.SetEffect(&self.effect)?;
             // The frame: the same curves about the same centre (its origin is the
-            // picture's), on a transform of its own.
+            // picture's, the window's own less the picture's offset), on a transform of its
+            // own.
             if let Some(Frame {
                 root: (visual, effect),
                 ..
             }) = self.frame.borrow().as_ref()
             {
+                let (dx, dy) = self.offset.get();
                 let frame = self.device.CreateScaleTransform()?;
-                frame.SetCenterX2(window.w as f32 / 2.0)?;
-                frame.SetCenterY2(window.h as f32 / 2.0)?;
+                frame.SetCenterX2(window.w as f32 / 2.0 - dx)?;
+                frame.SetCenterY2(window.h as f32 / 2.0 - dy)?;
                 frame.SetScaleX(&shrink_anim)?;
                 frame.SetScaleY(&shrink_anim)?;
                 visual.SetTransform(&frame)?;
@@ -464,6 +477,7 @@ impl PinLayer {
     /// memory back once the compositor lets go of it: for a window kept for reuse.
     pub fn clear(&self) -> Result<(), WinError> {
         self.size.set(Size::default());
+        self.offset.set((0.0, 0.0));
         self.opacity.set(1.0);
         let mut identity = D2D1_BRUSH_PROPERTIES::default().transform;
         identity.M11 = 1.0;
