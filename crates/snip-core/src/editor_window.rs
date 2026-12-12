@@ -850,18 +850,29 @@ impl Editor {
             let _ = unsafe { ShowWindow(hwnd, SW_SHOWNORMAL) };
             // Showing alone leaves it behind the program in front whenever Windows refuses
             // the activation (a notification clicked from the notification centre, the
-            // right to the foreground spent by another window): ask for the foreground as
-            // the overlay and pins do, and say how it went.
-            let before = snip_win::front_guard::foreground_now();
-            let front = snip_win::try_foreground(hwnd.0 as isize);
+            // right to the foreground spent by another window): the foreground is asked
+            // for as the overlay and pins do, and a window the show left behind is raised
+            // to the top in the same call, so its entrance plays in front. Nothing brings
+            // it up later.
+            let shown = snip_win::front::bring_shown(hwnd.0 as isize);
+            let (front, before) = (shown.front, shown.before);
             if front.ours {
                 info!(?front, before, "editor: in front");
-                // In front now, but the notification centre's flyout, once closed, hands
-                // the foreground back to the window active before: taken back once if
-                // that happens with no input from the user.
-                snip_win::front_guard::start(hwnd);
             } else {
                 warn!(?front, before, "editor: shown but not in front");
+            }
+            match shown.raise {
+                Some(r) if r.raised && r.covered_after.is_empty() => info!(
+                    covered_before = ?r.covered_before,
+                    "editor: the show left it behind; raised to the top at once"
+                ),
+                Some(r) => warn!(
+                    raised = r.raised,
+                    covered_before = ?r.covered_before,
+                    covered_after = ?r.covered_after,
+                    "editor: the show left it behind and the raise did not put it on top"
+                ),
+                None => {}
             }
         }
         let state = editor.state.borrow();
@@ -1443,7 +1454,6 @@ impl Drop for Editor {
         let hwnd = self.state.borrow().hwnd;
         let closed = self.state.borrow().closed;
         if !closed {
-            snip_win::front_guard::end(hwnd);
             // SAFETY: our window, on its own thread; the state pointer is cleared first so
             // no message reaches the state while it is destroyed.
             unsafe {
@@ -4222,7 +4232,6 @@ impl State {
             }
         }
         self.closed = true;
-        snip_win::front_guard::end(self.hwnd);
         // The blurs' scratch bitmaps and the ink tessellations go back to the video memory
         // now, not when Core next drops closed editors.
         if let Some(t) = &mut self.target {
