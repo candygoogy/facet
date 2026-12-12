@@ -986,10 +986,12 @@ impl PinManager {
             right: at.x + shown.w as i32,
             bottom: at.y + shown.h as i32,
         };
-        let least = snip_geometry::pin_min_zoom(size, scale_at(place).unwrap_or(100));
+        let (scale, screen) = monitor_for(place);
+        let least = snip_geometry::pin_min_zoom(size, scale);
+        let most = snip_geometry::pin_max_zoom(size, screen.size());
         let look = Look {
             at,
-            zoom: zoom.clamp(least, snip_geometry::PIN_MAX_ZOOM),
+            zoom: zoom.clamp(least, most),
             opacity: 100,
             grow_from: None,
             lift: true,
@@ -1076,7 +1078,8 @@ impl PinManager {
                 y: (r.top + r.bottom) / 2,
             };
             let min = window::min_zoom(p.window.hwnd, &p.window.state);
-            let zoom = zoom.clamp(min, snip_geometry::PIN_MAX_ZOOM);
+            let max = window::max_zoom(&p.window.state, centre);
+            let zoom = zoom.clamp(min, max);
             window::set_zoom(p.window.hwnd, &p.window.state, zoom, centre);
         }
     }
@@ -1219,15 +1222,25 @@ impl PinManager {
             bottom: size.h as i32,
         });
         let id = PinId(self.next_id);
+        let (scale, screen) = monitor_for(closed.rect);
+        let zoom = closed.zoom.clamp(
+            snip_geometry::pin_min_zoom(size, scale),
+            snip_geometry::pin_max_zoom(size, screen.size()),
+        );
+        // Closed zoomed past where it fills its monitor (moved to a smaller one): back at
+        // that zoom, around the middle of what showed, rather than at the old corner.
+        let view = if zoom < closed.zoom {
+            let shown = closed.rect.intersect(&screen).unwrap_or(closed.rect);
+            snip_geometry::pin_zoom_around(closed.rect, size, zoom, window::centre(shown))
+        } else {
+            closed.rect
+        };
         let look = Look {
             at: Point {
-                x: closed.rect.left,
-                y: closed.rect.top,
+                x: view.left,
+                y: view.top,
             },
-            zoom: closed.zoom.clamp(
-                snip_geometry::pin_min_zoom(size, scale_at(closed.rect).unwrap_or(100)),
-                snip_geometry::PIN_MAX_ZOOM,
-            ),
+            zoom,
             opacity: closed.opacity.clamp(snip_geometry::PIN_MIN_OPACITY, 100),
             grow_from: None,
             lift: true,
@@ -1541,16 +1554,20 @@ type Rebuilt = (
     (bool, bool),
 );
 
-/// The scale of the monitor under the middle of `rect`, where a window there takes its
-/// scale from.
-fn scale_at(rect: Rect) -> Option<u32> {
+/// For a new pin's view `rect`, from the monitors read once: the scale of the monitor under
+/// its middle, where a window there takes its scale from (100 % when they cannot be read),
+/// and the bounds of the monitor it is placed for ([`window::screen_in`]), which bound its
+/// zoom ([`snip_geometry::pin_max_zoom`]).
+fn monitor_for(rect: Rect) -> (u32, Rect) {
     let middle = Point {
         x: rect.left + rect.width() as i32 / 2,
         y: rect.top + rect.height() as i32 / 2,
     };
-    snip_win::monitors()
-        .ok()
-        .map(|l| l.nearest(middle).scale_percent)
+    let layout = snip_win::monitors().ok();
+    let scale = layout
+        .as_ref()
+        .map_or(100, |l| l.nearest(middle).scale_percent);
+    (scale, window::screen_in(layout.as_ref(), rect))
 }
 
 /// How a new pin shows.

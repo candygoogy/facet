@@ -618,6 +618,50 @@ fn a_closed_pin_comes_back_as_it_was() {
     assert!(!pins.can_restore());
 }
 
+/// A pin closed zoomed in past where its whole picture fills its monitor (zoomed on a larger
+/// one) comes back at that fill, around the middle of what showed of it.
+#[test]
+fn a_closed_pin_comes_back_no_larger_than_its_monitor() {
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut pins = manager();
+    // 4000 x 2: wider than a monitor's half at least, too thin to zoom out.
+    let picture = pattern(4000, 2);
+    let size = picture.size;
+    let png = Arc::new(snip_output::encode_png(&picture));
+    // Closed at 200 %, from the desktop's origin.
+    let view = rect(0, 0, 8000, 4);
+    let closed = snip_core::ClosedPin {
+        png,
+        rect: view,
+        zoom: 2.0,
+        opacity: 100,
+        thumb: None,
+    };
+    // Its monitor: the one most of it is on.
+    let layout = snip_win::monitors().unwrap();
+    let screen = layout
+        .monitors()
+        .iter()
+        .filter_map(|m| m.bounds.intersect(&view).map(|part| (part, m.bounds)))
+        .max_by_key(|(part, _)| u64::from(part.width()) * u64::from(part.height()))
+        .map(|(_, bounds)| bounds)
+        .unwrap();
+    let fill = snip_geometry::pin_max_zoom(size, screen.size());
+    assert!(fill < 2.0, "{fill}");
+    let back = pins.restore(&renderer, &picture, closed).unwrap();
+    assert_eq!(pins.zoom(back), Some(fill));
+    let shown = view.intersect(&screen).unwrap();
+    let middle = Point {
+        x: (shown.left + shown.right) / 2,
+        y: (shown.top + shown.bottom) / 2,
+    };
+    assert_eq!(
+        pins.rect(back),
+        Some(snip_geometry::pin_zoom_around(view, size, fill, middle))
+    );
+}
+
 /// Click-through: the pin's window lets the mouse through (layered and transparent) and
 /// takes it again; the count the tray menu shows follows.
 #[test]
