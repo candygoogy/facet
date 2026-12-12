@@ -74,20 +74,20 @@ pub const fn segment_glide(index: f32) -> ScalarBlend {
 /// The raised thumb's rectangle across the segments `rects` at continuous index `pos`
 /// (`0.0..=len-1`), between two segments while it glides.
 pub(crate) fn segment_thumb_rect(
-    rects: &[snip_geometry::Rect],
+    mut rects: impl Iterator<Item = snip_geometry::Rect> + Clone,
     pos: f32,
 ) -> Option<snip_geometry::RectF> {
     use snip_geometry::RectF;
-    let last = rects.len().checked_sub(1)?;
+    let last = rects.clone().count().checked_sub(1)?;
     let p = pos.clamp(0.0, last as f32);
     let lo = (p.floor() as usize).min(last);
     let hi = (lo + 1).min(last);
     let frac = p - lo as f32;
-    let a = RectF::from(rects[lo]);
+    let a = RectF::from(rects.nth(lo)?);
     if lo == hi || frac <= 0.0 {
         return Some(a);
     }
-    let b = RectF::from(rects[hi]);
+    let b = RectF::from(rects.next()?);
     Some(RectF {
         left: a.left + (b.left - a.left) * frac,
         top: a.top + (b.top - a.top) * frac,
@@ -540,10 +540,13 @@ mod tests {
             bottom: 38,
         };
         let segs = [r(0, 100), r(102, 202), r(204, 304)];
-        assert_eq!(segment_thumb_rect(&segs, 2.0), Some(segs[2].into()));
-        let mid = segment_thumb_rect(&segs, 0.5).unwrap();
+        assert_eq!(
+            segment_thumb_rect(segs.into_iter(), 2.0),
+            Some(segs[2].into())
+        );
+        let mid = segment_thumb_rect(segs.into_iter(), 0.5).unwrap();
         assert_eq!((mid.left, mid.right), (51.0, 151.0));
-        assert_eq!(segment_thumb_rect(&[], 0.0), None);
+        assert_eq!(segment_thumb_rect(std::iter::empty(), 0.0), None);
         // The glide: under way at once, there after 250 ms, a new choice from where it is.
         let t0 = Instant::now();
         let mut g = segment_glide(0.0);

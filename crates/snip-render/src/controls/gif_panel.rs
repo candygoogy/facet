@@ -622,12 +622,11 @@ fn width_chips(p: &mut Painter<'_>, bar: &Bar, dim: f32, pill_pos: f32, look: &C
     let scale = bar.scale_percent;
     let t = theme(look.dark);
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
-    let chips: Vec<&super::Control> = bar
+    let chips = bar
         .controls
         .iter()
-        .filter(|c| matches!(c.id, ControlId::GifWidth(_)))
-        .collect();
-    let (Some(first), Some(last)) = (chips.first(), chips.last()) else {
+        .filter(|c| matches!(c.id, ControlId::GifWidth(_)));
+    let (Some(first), Some(last)) = (chips.clone().next(), chips.clone().next_back()) else {
         return;
     };
     let pad = px(SEGMENT_PAD_DIP);
@@ -647,7 +646,7 @@ fn width_chips(p: &mut Painter<'_>, bar: &Bar, dim: f32, pill_pos: f32, look: &C
         ControlState::Pressed => t.pressed,
         _ => [0, 0, 0, 0],
     };
-    for c in &chips {
+    for c in chips.clone() {
         let r = RectF::from(c.rect);
         let mut fill = chip_hover_fill(c.state);
         if let Some(b) = look.motion.blend(c.id) {
@@ -658,8 +657,7 @@ fn width_chips(p: &mut Painter<'_>, bar: &Bar, dim: f32, pill_pos: f32, look: &C
         }
     }
     // Single raised pill gliding across the track.
-    let rects: Vec<Rect> = chips.iter().map(|c| c.rect).collect();
-    if let Some(pill) = segment_thumb_rect(&rects, pill_pos) {
+    if let Some(pill) = segment_thumb_rect(chips.clone().map(|c| c.rect), pill_pos) {
         p.fill_round_rect(pill, radius, t.raised);
         if let Some(edge) = t.raised_edge {
             p.stroke_round_rect(pill.grow(-w / 2.0), radius - w / 2.0, w, edge);
