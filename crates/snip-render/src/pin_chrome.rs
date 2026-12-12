@@ -780,15 +780,53 @@ fn hint_room(bounds: Rect, window: Size, pad: i32) -> Rect {
     bounds.intersect(&inner).unwrap_or(bounds)
 }
 
+/// Where a pin is in its chrome's window: the pin's top-left pixel in the window, and the
+/// window's size. Usually the window is the pin `margin` larger each side
+/// ([`Around::margin`]); round a pin larger than its monitor it is only its part there
+/// ([`snip_geometry::pin_windows`]), so the pin may start far up and left of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Around {
+    pub(crate) origin: Point,
+    pub(crate) window: Size,
+}
+
+impl Around {
+    /// The window of a pin of `pin` pixels, `margin` larger each side.
+    pub(crate) fn margin(pin: Size, margin: i32) -> Around {
+        Around {
+            origin: Point {
+                x: margin,
+                y: margin,
+            },
+            window: Size {
+                w: (pin.w as i32 + 2 * margin).max(0) as u32,
+                h: (pin.h as i32 + 2 * margin).max(0) as u32,
+            },
+        }
+    }
+
+    /// The window at `window`, in the pin's own pixels (its top-left pixel at 0, 0).
+    pub(crate) fn of(window: Rect) -> Around {
+        Around {
+            origin: Point {
+                x: -window.left,
+                y: -window.top,
+            },
+            window: window.size(),
+        }
+    }
+}
+
 /// Where the label's surface (`label` pixels, its shadow's room round it) goes in the chrome's
-/// window of a pin of `pin` pixels with `margin` round it, at `scale_percent`, kept on the
-/// pin's monitor (`monitor`, in the window's pixels): centred under the pin, [`LABEL_GAP_DIP`]
-/// below it; where the monitor ends sooner, inside the pin's bottom edge; on a pin too low
-/// to hold it there, above the pin and its badge. Across, never past the monitor's sides
-/// (beside a small pin at the screen's edge it was cut off there).
+/// window `around` a pin of `pin` pixels, at `scale_percent`, kept on the pin's monitor
+/// (`monitor`, in the window's pixels): centred under the pin, [`LABEL_GAP_DIP`] below it;
+/// where the monitor ends sooner, inside the pin's bottom edge (on the monitor, the gap above
+/// its bottom, when the pin reaches past it); on a pin too low to hold it there, above the
+/// pin and its badge. Across, never past the monitor's sides (beside a small pin at the
+/// screen's edge it was cut off there).
 pub(crate) fn label_at(
     pin: Size,
-    margin: i32,
+    around: Around,
     label: Size,
     monitor: Rect,
     (scale_percent, small): (u32, bool),
@@ -797,24 +835,26 @@ pub(crate) fn label_at(
     let shadow = LABEL_SHADOW_PX;
     let (w, h) = (label.w as i32, label.h as i32);
     let panel = h - 2 * shadow;
+    let Point { x: ox, y: oy } = around.origin;
     let window = Rect {
         left: 0,
         top: 0,
-        right: pin.w as i32 + 2 * margin,
-        bottom: pin.h as i32 + 2 * margin,
+        right: around.window.w as i32,
+        bottom: around.window.h as i32,
     };
     let room = monitor.intersect(&window).unwrap_or(window);
-    let x = (margin + pin.w as i32 / 2 - w / 2)
+    let x = (ox + pin.w as i32 / 2 - w / 2)
         .min(room.right - w)
         .max(room.left);
-    let below = margin + pin.h as i32 + gap;
+    let below = oy + pin.h as i32 + gap;
     let y = if below + panel <= room.bottom {
         below
     } else if pin.h as i32 >= panel + 2 * gap {
-        margin + pin.h as i32 - gap - panel
+        // A pin taller than the monitor ends below it: the label stays on it.
+        (oy + pin.h as i32 - gap - panel).min(room.bottom - gap - panel)
     } else {
         let badge = pin_badge(scale_percent, small).top.min(0);
-        margin + badge - gap - panel
+        oy + badge - gap - panel
     };
     Point { x, y: y - shadow }
 }
@@ -1327,6 +1367,9 @@ pub struct PinChrome {
     /// badge and button are the small ones ([`pin_small`]).
     pin: Cell<Size>,
     margin: Cell<i32>,
+    /// The chrome's window in the pin's pixels, when it is not the pin [`PinChrome::margin`]
+    /// larger each side: round a pin larger than its monitor ([`PinChrome::layout`]).
+    window: Cell<Option<Rect>>,
     scale: Cell<u32>,
     small: Cell<bool>,
     /// The scale, look and button size the button was painted for.
@@ -1398,6 +1441,7 @@ impl Renderer {
             hint_metrics: Cell::new((0.0, 0)),
             pin: Cell::new(Size::default()),
             margin: Cell::new(pin_chrome_margin(scale_percent)),
+            window: Cell::new(None),
             scale: Cell::new(scale_percent),
             small: Cell::new(false),
             painted: Cell::new(None),
@@ -1433,16 +1477,34 @@ impl PinChrome {
         self.small.get()
     }
 
-    /// Lays the chrome out for a pin of `pin` pixels; for its window at `scale_percent`
-    /// and in `look`, painting again what they change. Call it as the pin is zoomed, before
-    /// the pin layer's commit, so both show together.
+    /// Whether the label was last shown with `text` ([`PinChrome::label`]).
+    pub fn label_shows(&self, text: &str) -> bool {
+        *self.label_text.borrow() == text
+    }
+
+    /// Where the pin is in the chrome's window, as last laid out.
+    fn around(&self) -> Around {
+        match self.window.get() {
+            Some(window) => Around::of(window),
+            None => Around::margin(self.pin.get(), self.margin.get()),
+        }
+    }
+
+    /// Lays the chrome out for a pin of `pin` pixels whose chrome's window is `window` (in
+    /// the pin's pixels, its top-left pixel at 0, 0; `None`: the pin [`pin_chrome_margin`]
+    /// larger each side, as it is unless the pin is larger than its monitor,
+    /// [`snip_geometry::pin_windows`]); for its window at `scale_percent` and in `look`,
+    /// painting again what they change. Call it as the pin is zoomed or its view moves,
+    /// before the pin layer's commit, so both show together.
     pub fn layout(
         &self,
         renderer: Option<&Renderer>,
         pin: Size,
+        window: Option<Rect>,
         scale_percent: u32,
         look: ChromeLook,
     ) -> Result<(), WinError> {
+        self.window.set(window);
         self.lay_out(renderer, pin, scale_percent, look, true)
     }
 
@@ -1453,9 +1515,11 @@ impl PinChrome {
         &self,
         renderer: &Renderer,
         pin: Size,
+        window: Option<Rect>,
         scale_percent: u32,
         look: ChromeLook,
     ) -> Result<(), WinError> {
+        self.window.set(window);
         self.fresh.set(true);
         self.lay_out(Some(renderer), pin, scale_percent, look, false)
     }
@@ -1515,7 +1579,8 @@ impl PinChrome {
         let diameter = |s: bool| if s { SMALL_BADGE_DIP.0 } else { BADGE_DIP.0 };
         let curve = decelerate_curve(MORPH_MS as f64 / 1000.0);
         let (pin, scale) = (self.pin.get(), self.scale.get());
-        let m = self.margin.get() as f32;
+        let origin = self.around().origin;
+        let (ox, oy) = (origin.x as f32, origin.y as f32);
         let button = match (
             pin_close_button(pin, scale, was),
             pin_close_button(pin, scale, small),
@@ -1526,8 +1591,8 @@ impl PinChrome {
                 let still = |o: i32, n: i32| (o as f32 - ratio * n as f32) / (1.0 - ratio);
                 Some((
                     ratio,
-                    still(old.left, new.left) + m,
-                    still(old.top, new.top) + m,
+                    still(old.left, new.left) + ox,
+                    still(old.top, new.top) + oy,
                 ))
             }
             _ => None,
@@ -1857,7 +1922,8 @@ impl PinChrome {
 
     /// Shows `text` in the label under the pin, kept on its monitor (`monitor`, in the
     /// chrome window's pixels) as [`label_at`] places it, held a moment after the last call
-    /// and then faded.
+    /// and then faded. Shown from the pin layer's next commit, with whatever else changed
+    /// (a zoom step's picture and frame): nothing here commits.
     pub fn label(&self, renderer: &Renderer, text: &str, monitor: Rect) -> Result<(), WinError> {
         if *self.label_text.borrow() != text {
             self.paint_label(renderer, text)?;
@@ -1885,13 +1951,7 @@ impl PinChrome {
             self.hint_painted.set(Some(key));
         }
         let (text_px, pad) = self.hint_metrics.get();
-        let m = self.margin.get();
-        let pin = self.pin.get();
-        let window = Size {
-            w: (pin.w as i32 + 2 * m) as u32,
-            h: (pin.h as i32 + 2 * m) as u32,
-        };
-        let room = hint_room(bounds, window, pad);
+        let room = hint_room(bounds, self.around().window, pad);
         let t = hint_beside(text, text_px, pointer, room, self.scale.get());
         // SAFETY: plain values into a live visual.
         unsafe {
@@ -1918,7 +1978,8 @@ impl PinChrome {
     fn place(&self) -> Result<(), WinError> {
         let pin = self.pin.get();
         let scale = self.scale.get();
-        let m = self.margin.get() as f32;
+        let origin = self.around().origin;
+        let (ox, oy) = (origin.x as f32, origin.y as f32);
         let small = self.small.get();
         let button = pin_close_button(pin, scale, small).unwrap_or_default();
         // The badge scales about its circle's centre as it lands.
@@ -1927,8 +1988,8 @@ impl PinChrome {
         let run = || -> windows::core::Result<()> {
             // SAFETY: plain values into a live visual of one device.
             unsafe {
-                self.frame_origin.SetOffsetX2(m)?;
-                self.frame_origin.SetOffsetY2(m)?;
+                self.frame_origin.SetOffsetX2(ox)?;
+                self.frame_origin.SetOffsetY2(oy)?;
                 self.badge_place.SetOffsetX2(art_at)?;
                 self.badge_place.SetOffsetY2(art_at)?;
                 self.depth_place.SetOffsetX2(art_at)?;
@@ -1994,8 +2055,8 @@ impl PinChrome {
             for v in &self.looks {
                 // SAFETY: plain values into a live visual of one device.
                 unsafe {
-                    v.SetOffsetX2(m + button.left as f32 - pad)?;
-                    v.SetOffsetY2(m + button.top as f32 - pad)?;
+                    v.SetOffsetX2(ox + button.left as f32 - pad)?;
+                    v.SetOffsetY2(oy + button.top as f32 - pad)?;
                 }
             }
             Ok(())
@@ -2006,7 +2067,7 @@ impl PinChrome {
     fn place_label(&self, monitor: Rect) -> Result<(), WinError> {
         let at = label_at(
             self.pin.get(),
-            self.margin.get(),
+            self.around(),
             self.label_size.get(),
             monitor,
             (self.scale.get(), self.small.get()),
@@ -2033,13 +2094,24 @@ impl PinChrome {
             w: size.w.max(1),
             h: size.h.max(1),
         };
+        let surface = self.new_surface(visual, size)?;
+        self.paint_into(renderer, visual, &surface, size, paint)?;
+        Ok(surface)
+    }
+
+    /// A new surface of `size` pixels (at least one each way), the content of `visual`.
+    fn new_surface(
+        &self,
+        visual: &IDCompositionVisual,
+        size: Size,
+    ) -> Result<IDCompositionSurface, WinError> {
         // SAFETY: plain calls on live objects of one device, on this thread.
-        let surface = unsafe {
+        unsafe {
             let surface = self
                 .device
                 .CreateSurface(
-                    size.w,
-                    size.h,
+                    size.w.max(1),
+                    size.h.max(1),
                     DXGI_FORMAT_B8G8R8A8_UNORM,
                     DXGI_ALPHA_MODE_PREMULTIPLIED,
                 )
@@ -2047,10 +2119,37 @@ impl PinChrome {
             visual
                 .SetContent(&surface)
                 .map_err(win("render: pin chrome SetContent"))?;
-            surface
-        };
-        self.paint_into(renderer, visual, &surface, size, paint)?;
-        Ok(surface)
+            Ok(surface)
+        }
+    }
+
+    /// [`PinChrome::paint_into`] without its commit: what is painted shows from the next one.
+    fn paint_into_uncommitted(
+        &self,
+        renderer: &Renderer,
+        visual: &IDCompositionVisual,
+        surface: &IDCompositionSurface,
+        size: Size,
+        paint: impl FnOnce(&mut Painter<'_>),
+    ) -> Result<(), WinError> {
+        let ctx = renderer.context()?;
+        let mut target = renderer.surface_target(
+            ctx,
+            size,
+            SurfaceLayer {
+                device: self.device.clone(),
+                visual: visual.clone(),
+                surface: surface.clone(),
+                drawing: None,
+                area: None,
+                origin: None,
+                trim: None,
+            },
+        )?;
+        let mut p = target.begin()?;
+        p.clear([0, 0, 0, 0]);
+        paint(&mut p);
+        p.finish()
     }
 
     fn paint_into(
@@ -2294,12 +2393,21 @@ impl PinChrome {
         let paint = |p: &mut Painter<'_>| paint_passing_label(p, text, r, dark, scale);
         let reuse = self.label_size.get() == size;
         let surface = self.label_surface.borrow().clone();
+        // Not committed here: the label's text, place and fade show in the caller's commit,
+        // with the zoom that changed them ([`PinChrome::label`]).
         if let Some(surface) = surface.filter(|_| reuse) {
-            return self.paint_into(renderer, &self.label.visual, &surface, size, paint);
+            return self.paint_into_uncommitted(
+                renderer,
+                &self.label.visual,
+                &surface,
+                size,
+                paint,
+            );
         }
         self.label_size.set(size);
         self.label_surface.replace(None);
-        let surface = self.paint_surface(renderer, &self.label.visual, size, paint)?;
+        let surface = self.new_surface(&self.label.visual, size)?;
+        self.paint_into_uncommitted(renderer, &self.label.visual, &surface, size, paint)?;
         self.label_surface.replace(Some(surface));
         Ok(())
     }
@@ -2573,7 +2681,7 @@ mod tests {
             bottom: 10_000,
         };
         // Under the pin, centred: 8 px down, less the shadow's 3.
-        let at = label_at(pin, m, label, far, (100, false));
+        let at = label_at(pin, Around::margin(pin, m), label, far, (100, false));
         assert_eq!(
             at,
             Point {
@@ -2586,7 +2694,7 @@ mod tests {
             bottom: m + 310,
             ..far
         };
-        let at = label_at(pin, m, label, low, (100, false));
+        let at = label_at(pin, Around::margin(pin, m), label, low, (100, false));
         assert_eq!(at.y, m + 300 - 8 - 24 - 3);
         // A 20 px pin there: above it and its badge.
         let tiny = Size { w: 20, h: 20 };
@@ -2594,7 +2702,7 @@ mod tests {
             bottom: m + 30,
             ..far
         };
-        let at = label_at(tiny, m, label, low, (100, true));
+        let at = label_at(tiny, Around::margin(tiny, m), label, low, (100, true));
         let badge = pin_badge(100, true);
         assert!(
             at.y + 3 + 24 <= m + badge.top - 8,
@@ -2602,12 +2710,66 @@ mod tests {
         );
         // At the monitor's left edge (the pin's left edge on it): not past it.
         let edge = Rect { left: m, ..far };
-        assert_eq!(label_at(tiny, m, label, edge, (100, true)).x, m);
+        assert_eq!(
+            label_at(tiny, Around::margin(tiny, m), label, edge, (100, true)).x,
+            m
+        );
         let edge = Rect {
             right: m + 20,
             ..far
         };
-        assert_eq!(label_at(tiny, m, label, edge, (100, true)).x, m + 20 - 108);
+        assert_eq!(
+            label_at(tiny, Around::margin(tiny, m), label, edge, (100, true)).x,
+            m + 20 - 108
+        );
+    }
+
+    /// Round a pin larger than its monitor the chrome's window is only the monitor's part:
+    /// the label is placed from the pin's real top-left pixel, far outside the window, and
+    /// stays on the monitor: under the pin's middle where that is on it, the gap above the
+    /// monitor's bottom.
+    #[test]
+    fn the_label_of_a_pin_larger_than_its_monitor_stays_on_it() {
+        let label = Size { w: 108, h: 30 };
+        // A 9520 x 5600 pin whose top-left pixel is at (-3571, -2357) on a 1920 x 1080
+        // monitor, its chrome's window the monitor: (3571, 2357) .. in the pin's pixels.
+        let pin = Size { w: 9520, h: 5600 };
+        let window = Rect {
+            left: 3571,
+            top: 2357,
+            right: 3571 + 1920,
+            bottom: 2357 + 1080,
+        };
+        let around = Around::of(window);
+        assert_eq!(around.origin, Point { x: -3571, y: -2357 });
+        let monitor = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let at = label_at(pin, around, label, monitor, (100, false));
+        // Across: centred under the pin's middle, which is on the monitor.
+        assert_eq!(at.x, -3571 + 9520 / 2 - 108 / 2);
+        // A pin whose middle is past the monitor's right side: held inside it.
+        let right = Around::of(window.translate(-3000, 0));
+        assert_eq!(
+            label_at(pin, right, label, monitor, (100, false)).x,
+            1920 - 108
+        );
+        // Down: the gap above the monitor's bottom, not inside the pin's far bottom edge.
+        assert_eq!(at.y, 1080 - 8 - 24 - 3);
+        // The usual window, the pin 40 px larger each side, is the margin's.
+        let usual = Around::margin(Size { w: 400, h: 300 }, 40);
+        assert_eq!(
+            usual,
+            Around::of(Rect {
+                left: -40,
+                top: -40,
+                right: 440,
+                bottom: 340
+            })
+        );
     }
 
     #[test]

@@ -16,8 +16,8 @@
 
 use snip_geometry::design::motion;
 use snip_geometry::{
-    PIN_GRAB_DIP, Point, Rect, Size, dip_to_px, pin_clamp_drag, pin_keep_on_screen, pin_min_zoom,
-    pin_opacity_wheel, pin_zoom_around, pin_zoom_step, pin_zoom_wheel,
+    Layout, PIN_GRAB_DIP, Point, Rect, Size, dip_to_px, pin_clamp_drag, pin_keep_on_screen,
+    pin_min_zoom, pin_opacity_wheel, pin_windows, pin_zoom_around, pin_zoom_step, pin_zoom_wheel,
 };
 use snip_render::{
     ChromeLook, PinChrome, PinLayer, Renderer, pin_badge, pin_close_button, text_on_accent,
@@ -140,6 +140,18 @@ pub(super) struct PinState {
     /// The picture's size in pixels.
     pub(super) picture: Cell<Size>,
     pub(super) zoom: Cell<f32>,
+    /// Where its view is and how it shows: its windows and the picture's place in them
+    /// ([`Placed`]).
+    pub(super) placed: Cell<Placed>,
+    /// The monitors as last read (as it was made, at a press, a display change), so a zoom
+    /// step or a drag move finds the pointer's without asking Windows.
+    pub(super) screens: RefCell<Option<Layout>>,
+    /// What paints the zoom label in the zoom's own commit, shared by all pins; none until
+    /// the manager has been handed one ([`super::PinManager::show_label`]).
+    pub(super) painter: Rc<RefCell<Option<Rc<Renderer>>>>,
+    /// The zoom showed its label in its own commit: the manager's showing of the same text
+    /// for the same news is skipped ([`super::PinManager::show_label`]).
+    pub(super) label_shown: Cell<bool>,
     /// In percent.
     pub(super) opacity: Cell<u8>,
     /// While the main button drags it.
@@ -201,6 +213,55 @@ pub(super) struct PinState {
     notes: Notes,
 }
 
+/// Where a pin's view is and how it shows ([`place_view`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct Placed {
+    /// The view: the whole picture at its zoom, on the virtual desktop.
+    pub(super) view: Rect,
+    /// The bounds of the monitor it is used on (the pointer's at its last zoom or drag),
+    /// to which a zoomed-in view larger than it is cut.
+    pub(super) screen: Rect,
+    /// The pin's window and its chrome's, on the virtual desktop.
+    pub(super) window: Rect,
+    pub(super) chrome: Rect,
+    /// Where the picture's top-left pixel is in the pin's window: (0, 0) unless the view is
+    /// cut, then up and left of it.
+    pub(super) offset: Point,
+    /// The chrome's window in the view's pixels when it is not the view the margin larger
+    /// each side (a cut view's).
+    pub(super) around: Option<Rect>,
+}
+
+/// No monitor's bounds: nothing is cut to it.
+const UNBOUNDED: Rect = Rect {
+    left: i32::MIN / 4,
+    top: i32::MIN / 4,
+    right: i32::MAX / 4,
+    bottom: i32::MAX / 4,
+};
+
+/// How a pin's view `view` at `zoom` shows on `screen`, its chrome `margin` larger each side
+/// ([`pin_windows`]): while it fits on `screen`, and always at 100 % and less (its picture's
+/// own size or smaller, as a capture is), its window is the view; a zoomed-in view larger
+/// than `screen` either way shows only its part there, in windows that stop growing with the
+/// zoom, the picture moving inside.
+pub(super) fn place_view(view: Rect, screen: Rect, margin: i32, zoom: f32) -> Placed {
+    let cut_to = if zoom > 1.0 { screen } else { UNBOUNDED };
+    let (window, chrome) = pin_windows(view, cut_to, margin);
+    let cut = window != view;
+    Placed {
+        view,
+        screen,
+        window,
+        chrome,
+        offset: Point {
+            x: view.left - window.left,
+            y: view.top - window.top,
+        },
+        around: cut.then(|| chrome.translate(-view.left, -view.top)),
+    }
+}
+
 /// A pin's chrome window and what it shows.
 pub(super) struct ChromeWindow {
     pub(super) hwnd: HWND,
@@ -255,6 +316,7 @@ impl PinWindow {
         renderer: &Renderer,
         notes: &Notes,
         hints_left: &Rc<Cell<u8>>,
+        painter: &Rc<RefCell<Option<Rc<Renderer>>>>,
         animate: bool,
     ) -> Result<Self, WinError> {
         let hwnd = create_window()?;
@@ -278,6 +340,10 @@ impl PinWindow {
             layer,
             picture: Cell::new(Size::default()),
             zoom: Cell::new(1.0),
+            placed: Cell::new(Placed::default()),
+            screens: RefCell::new(None),
+            painter: Rc::clone(painter),
+            label_shown: Cell::new(false),
             opacity: Cell::new(100),
             grab: Cell::new(None),
             drag_boost: Cell::new(None),
@@ -320,6 +386,9 @@ impl PinWindow {
         s.id.set(id);
         s.picture.set(picture);
         s.zoom.set(1.0);
+        s.placed.set(Placed::default());
+        s.screens.replace(None);
+        s.label_shown.set(false);
         s.opacity.set(100);
         s.grab.set(None);
         s.hovered.set(false);
@@ -785,7 +854,10 @@ pub(super) fn scale_of(hwnd: HWND) -> u32 {
 fn close_button(hwnd: HWND, s: &PinState) -> Option<Rect> {
     let chrome = s.chrome.borrow();
     let c = chrome.as_ref().filter(|_| !s.closing.get())?;
-    pin_close_button(window_rect(hwnd).size(), scale_of(hwnd), c.layer.small())
+    // At the view's top-right corner, which a cut view's window may not reach.
+    let placed = s.placed.get();
+    pin_close_button(placed.view.size(), scale_of(hwnd), c.layer.small())
+        .map(|b| b.translate(placed.offset.x, placed.offset.y))
 }
 
 /// The pointer is at `client` in the pin: the close button lights or goes dark.
@@ -885,15 +957,9 @@ extern "system" fn chrome_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-/// Shows the chrome window round the pin at `pin` (its window rect), `margin` larger each
-/// side, without taking the focus: just above the pin, as its owner keeps it.
-pub(super) fn show_chrome_at(chrome: HWND, pin: Rect, margin: i32, show: bool) {
-    let rect = Rect {
-        left: pin.left - margin,
-        top: pin.top - margin,
-        right: pin.right + margin,
-        bottom: pin.bottom + margin,
-    };
+/// Shows the chrome window at `rect` (round the pin, [`Placed::chrome`]) without taking the
+/// focus: just above the pin, as its owner keeps it.
+pub(super) fn show_chrome_at(chrome: HWND, rect: Rect, show: bool) {
     // Already there and shown (or hidden) as asked, as at each hover and zoom notch once the
     // pin has moved it along: no window call.
     // SAFETY: a plain query of our window.
@@ -930,14 +996,14 @@ fn directly_above(pin: HWND, chrome: HWND) -> (Option<HWND>, SET_WINDOW_POS_FLAG
     }
 }
 
-/// Shows a new pin's chrome window round the pin `pin` (its window rect `rect`), `margin`
-/// larger each side, without taking the focus, directly above the pin in the Z order. The
+/// Shows a new pin's chrome window at `rect` (round the pin `pin`, [`Placed::chrome`]),
+/// without taking the focus, directly above the pin in the Z order. The
 /// pin's own show ([`PinWindow::show_at`]) moves the pin alone, to the top or under a
 /// capture's overlay: above its chrome, made before it. Left there (Windows keeps an owned
 /// window above its owner only in calls that move both), the picture covered what the
 /// chrome shows over it, the close button, the hint and the badge's inner part, until the
 /// pin was next activated. One window call, as [`show_chrome_at`]'s.
-pub(super) fn show_chrome_over(chrome: HWND, pin: HWND, rect: Rect, margin: i32, show: bool) {
+pub(super) fn show_chrome_over(chrome: HWND, pin: HWND, rect: Rect, show: bool) {
     let (after, z) = directly_above(pin, chrome);
     let visibility = if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
     // SAFETY: our window; plain values.
@@ -945,17 +1011,17 @@ pub(super) fn show_chrome_over(chrome: HWND, pin: HWND, rect: Rect, margin: i32,
         SetWindowPos(
             chrome,
             after,
-            rect.left - margin,
-            rect.top - margin,
-            rect.width() as i32 + 2 * margin,
-            rect.height() as i32 + 2 * margin,
+            rect.left,
+            rect.top,
+            rect.width() as i32,
+            rect.height() as i32,
             SWP_NOACTIVATE | z | visibility,
         )
     };
 }
 
-/// Shows a new pin's window at `rect` on the virtual desktop and its chrome window round it,
-/// `margin` larger each side, in one call to Windows, without taking the focus: the pin on
+/// Shows a new pin's window at `rect` on the virtual desktop and its chrome window at
+/// `chrome_rect` round it ([`Placed`]), in one call to Windows, without taking the focus: the pin on
 /// top of every topmost window, or directly under `below` (our own window), its chrome
 /// directly above it, as [`PinWindow::show_at`] then [`show_chrome_over`] leave them. With
 /// `keep_chrome_z` the chrome stays where it is in the Z order, as [`show_chrome_at`]
@@ -966,7 +1032,7 @@ pub(super) fn show_with_chrome(
     pin: HWND,
     chrome: HWND,
     rect: Rect,
-    margin: i32,
+    chrome_rect: Rect,
     below: Option<HWND>,
     keep_chrome_z: bool,
     show: bool,
@@ -990,10 +1056,10 @@ pub(super) fn show_with_chrome(
                     d,
                     chrome,
                     chrome_after,
-                    rect.left - margin,
-                    rect.top - margin,
-                    w + 2 * margin,
-                    h + 2 * margin,
+                    chrome_rect.left,
+                    chrome_rect.top,
+                    chrome_rect.width() as i32,
+                    chrome_rect.height() as i32,
                     chrome_flags,
                 )
             })
@@ -1024,10 +1090,16 @@ fn wheel_zoom(hwnd: HWND, s: &PinState, delta: i32, anchor: Point) {
     s.zoom_held.set(held);
     if zoom == s.zoom.get() {
         if delta != 0 {
+            let placed = s.placed.get();
+            let labelled = zoom_label(s, &placed, zoom);
+            if labelled {
+                s.commit("its zoom label");
+            }
+            s.label_shown.set(labelled);
             s.note(PinEvent::Zoomed {
                 id: s.id.get(),
                 zoom,
-                rect: window_rect(hwnd),
+                rect: placed.window,
             });
         }
         return;
@@ -1035,43 +1107,213 @@ fn wheel_zoom(hwnd: HWND, s: &PinState, delta: i32, anchor: Point) {
     set_zoom(hwnd, s, zoom, anchor);
 }
 
-/// Sets the pin's zoom to `zoom` around `anchor`, at once: the picture's scale and its
-/// chrome's layout in one commit, the window and its chrome's window in one window batch,
-/// so the picture, its window and its frame change together. There is no glide: the
-/// window's size and the compositor's scale cannot be made to land in the same frame all
-/// through one, and a smooth wheel or a pinch moves in small steps anyway. While the pin is
-/// dragged, the drag keeps holding the same point of the picture.
+/// Sets the pin's zoom to `zoom` around `anchor`, at once: the picture's scale and place,
+/// its chrome's layout and the zoom label in one commit, the window and its chrome's window
+/// (when they change) in one window batch, so the picture, its window, its frame and its
+/// label change together. A zoomed-in view larger than the pointer's monitor shows only its
+/// part there ([`place_view`]): its windows stop growing, and once the view covers the
+/// monitor a step moves no window at all, only the picture inside, so nothing can show the
+/// window's move and the compositor's change in different frames. There is no glide: below
+/// that, the window's size and the compositor's scale cannot be made to land in the same
+/// frame all through one, and a smooth wheel or a pinch moves in small steps anyway. While
+/// the pin is dragged, the drag keeps holding the same point of the picture.
 pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
     let old = s.zoom.get();
     if zoom == old {
         return;
     }
-    let before = window_rect(hwnd);
-    let rect = pin_zoom_around(before, s.picture.get(), zoom, anchor);
+    let was = placed_now(hwnd, s);
+    let before = was.view;
+    let view = pin_zoom_around(before, s.picture.get(), zoom, anchor);
     s.zoom.set(zoom);
     if let Some(mut drag) = s.grab.get() {
-        drag.at = zoomed_point(drag.at, before, rect, anchor, zoom / old);
+        drag.at = zoomed_point(drag.at, before, view, anchor, zoom / old);
         s.grab.set(Some(drag));
     }
-    if let Err(e) = s.layer.set_zoom(zoom) {
+    let placed = place_view(view, screen_at(s, anchor), margin_of(s), zoom);
+    s.placed.set(placed);
+    if let Err(e) = s.layer.set_zoom(zoom, placed.offset) {
         warn!("pin: cannot zoom: {e}");
     }
     {
         let chrome = s.chrome.borrow();
         if let Some(c) = chrome.as_ref() {
             // Laid out for the new size before the commit, so the ring moves with it.
-            let _ = c
-                .layer
-                .layout(None, rect.size(), scale_of(hwnd), chrome_look(s));
+            let _ = c.layer.layout(
+                None,
+                view.size(),
+                placed.around,
+                scale_of(hwnd),
+                chrome_look(s),
+            );
         }
     }
-    place(hwnd, s, rect, true);
+    let labelled = zoom_label(s, &placed, zoom);
+    if placed.window != was.window || placed.chrome != was.chrome {
+        place(hwnd, s, placed.window, placed.chrome, true);
+    } else if s.through.get() {
+        // The badge moved with the picture inside a window that stayed.
+        sync_badge(hwnd, s);
+    }
     s.commit("the zoom");
+    s.label_shown.set(labelled);
     s.note(PinEvent::Zoomed {
         id: s.id.get(),
         zoom,
-        rect,
+        rect: placed.window,
     });
+}
+
+/// Shows the pin's zoom, `zoom`, in its label, laid out for `placed` (on the pin's monitor),
+/// from the next commit: the zoom's own. False when it cannot here (no chrome, or nothing
+/// handed to paint it with yet): the manager shows it then ([`super::PinManager::show_label`]).
+fn zoom_label(s: &PinState, placed: &Placed, zoom: f32) -> bool {
+    let painter = s.painter.borrow();
+    let Some(renderer) = painter.as_ref() else {
+        return false;
+    };
+    let chrome = s.chrome.borrow();
+    let Some(c) = chrome.as_ref() else {
+        return false;
+    };
+    let mut buf = [0u8; 12];
+    let text = percent_text(&mut buf, (zoom * 100.0).round() as u32);
+    let monitor = label_monitor(s, placed).translate(-placed.chrome.left, -placed.chrome.top);
+    match c.layer.label(renderer, text, monitor) {
+        Ok(()) => true,
+        Err(e) => {
+            s.failed("its zoom label", &e);
+            false
+        }
+    }
+}
+
+/// `percent` followed by `%`, as the label shows a zoom ("150%"), written into `buf`
+/// rather than a new string at each zoom step.
+pub(super) fn percent_text(buf: &mut [u8; 12], percent: u32) -> &str {
+    let mut digits = [0u8; 10];
+    let mut n = percent;
+    let mut len = 0;
+    loop {
+        digits[len] = b'0' + (n % 10) as u8;
+        len += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for (i, d) in digits[..len].iter().rev().enumerate() {
+        buf[i] = *d;
+    }
+    buf[len] = b'%';
+    std::str::from_utf8(&buf[..=len]).unwrap_or("%")
+}
+
+/// The monitor the label of a pin placed as `placed` stays on: the one it is cut to, else
+/// the one most of its window is on.
+fn label_monitor(s: &PinState, placed: &Placed) -> Rect {
+    if placed.around.is_some() {
+        return placed.screen;
+    }
+    with_screens(s, |l| most_of(l, placed.window))
+        .flatten()
+        .unwrap_or(UNBOUNDED)
+}
+
+/// The bounds of the monitor of `layout` that most of `rect` is on; none when it is on none.
+fn most_of(layout: &Layout, rect: Rect) -> Option<Rect> {
+    layout
+        .monitors()
+        .iter()
+        .filter_map(|m| m.bounds.intersect(&rect).map(|part| (part, m.bounds)))
+        .max_by_key(|(part, _)| u64::from(part.width()) * u64::from(part.height()))
+        .map(|(_, bounds)| bounds)
+}
+
+/// Runs `f` on the monitors as last read, reading them now the first time.
+fn with_screens<R>(s: &PinState, f: impl FnOnce(&Layout) -> R) -> Option<R> {
+    if s.screens.borrow().is_none() {
+        s.screens.replace(snip_win::monitors().ok());
+    }
+    s.screens.borrow().as_ref().map(f)
+}
+
+/// The bounds of the monitor at `p` (or the nearest), from the monitors as last read.
+fn screen_at(s: &PinState, p: Point) -> Rect {
+    with_screens(s, |l| l.nearest(p).bounds).unwrap_or(UNBOUNDED)
+}
+
+/// The monitor of `layout` a new pin's view `view` is placed for: the one most of it is on,
+/// else the one nearest its middle.
+pub(super) fn screen_in(layout: Option<&Layout>, view: Rect) -> Rect {
+    layout.map_or(UNBOUNDED, |l| {
+        most_of(l, view).unwrap_or_else(|| l.nearest(centre(view)).bounds)
+    })
+}
+
+/// How far the pin's chrome's window reaches past the view each side, in pixels.
+fn margin_of(s: &PinState) -> i32 {
+    s.follower.get().map_or(0, |(_, margin)| margin)
+}
+
+/// The pin's placement, its view moved along should Windows have moved its window by itself
+/// (as it can when a monitor goes).
+pub(super) fn placed_now(hwnd: HWND, s: &PinState) -> Placed {
+    let placed = s.placed.get();
+    let now = window_rect(hwnd);
+    if now == placed.window || now == Rect::default() {
+        return placed;
+    }
+    let (dx, dy) = (now.left - placed.window.left, now.top - placed.window.top);
+    let moved = Placed {
+        view: placed.view.translate(dx, dy),
+        window: placed.window.translate(dx, dy),
+        chrome: placed.chrome.translate(dx, dy),
+        ..placed
+    };
+    s.placed.set(moved);
+    moved
+}
+
+/// Moves the pin's view to `view`, shown on `screen` ([`place_view`]): its windows move (and
+/// size, when that changes) only when they change, which a zoomed-in pin larger than its
+/// monitor does not while its view covers the monitor; the picture's place in them and the
+/// chrome's layout follow, committed when they changed. A view that fits moves as before: its
+/// windows only, the picture moving with them.
+fn move_view(hwnd: HWND, s: &PinState, view: Rect, screen: Rect) {
+    let was = s.placed.get();
+    let placed = place_view(view, screen, margin_of(s), s.zoom.get());
+    s.placed.set(placed);
+    let mut changed = false;
+    if placed.offset != was.offset {
+        if let Err(e) = s.layer.set_zoom(s.zoom.get(), placed.offset) {
+            warn!("pin: cannot move its picture: {e}");
+        }
+        changed = true;
+    }
+    if placed.around != was.around {
+        if let Some(c) = s.chrome.borrow().as_ref() {
+            let _ = c.layer.layout(
+                None,
+                view.size(),
+                placed.around,
+                scale_of(hwnd),
+                chrome_look(s),
+            );
+        }
+        changed = true;
+    }
+    if placed.window != was.window || placed.chrome != was.chrome {
+        let resize =
+            placed.window.size() != was.window.size() || placed.chrome.size() != was.chrome.size();
+        place(hwnd, s, placed.window, placed.chrome, resize);
+    } else if changed && s.through.get() {
+        // The badge moved with the picture inside a window that stayed.
+        sync_badge(hwnd, s);
+    }
+    if changed {
+        s.commit("its view");
+    }
 }
 
 /// Stops every timer of the window ([`TIMERS`]): a window put away or reused for another
@@ -1136,19 +1378,18 @@ pub(super) fn centre(r: Rect) -> Point {
 /// Moves the pin `dx`, `dy` pixels (the arrow keys), keeping a part to grab on the desktop,
 /// its chrome with it.
 fn nudge(hwnd: HWND, s: &PinState, dx: i32, dy: i32) {
-    let r = window_rect(hwnd);
-    let desktop = snip_win::monitors()
-        .map(|l| l.virtual_bounds())
-        .unwrap_or(r);
+    let placed = placed_now(hwnd, s);
+    let r = placed.view;
+    let desktop = with_screens(s, |l| l.virtual_bounds()).unwrap_or(r);
     let keep = dip_to_px(PIN_GRAB_DIP as f32, scale_of(hwnd));
     let to = pin_clamp_drag(r.translate(dx, dy), desktop, keep);
     if to == r {
         return;
     }
-    place(hwnd, s, to, false);
+    move_view(hwnd, s, to, placed.screen);
     s.note(PinEvent::Moved {
         id: s.id.get(),
-        rect: to,
+        rect: s.placed.get().window,
     });
 }
 
@@ -1227,8 +1468,17 @@ pub(super) fn sync_badge(hwnd: HWND, s: &PinState) {
         }
         return;
     }
-    let pin = window_rect(hwnd);
-    let r = pin_badge(scale_of(hwnd), c.layer.small()).translate(pin.left, pin.top);
+    // At the view's top-left corner; off a cut view's windows (off its monitor), it shows
+    // nothing there, so it takes no mouse there either.
+    let placed = s.placed.get();
+    let r = pin_badge(scale_of(hwnd), c.layer.small()).translate(placed.view.left, placed.view.top);
+    if placed.around.is_some() && r.intersect(&placed.chrome).is_none() {
+        if shown {
+            // SAFETY: our window, on this thread.
+            let _ = unsafe { ShowWindow(badge, SW_HIDE) };
+        }
+        return;
+    }
     // Directly above the chrome (the window above it goes first), unless it is already.
     // SAFETY: a plain query; none above gives an error.
     let above = unsafe { GetWindow(c.hwnd, GW_HWNDPREV) }
@@ -1414,13 +1664,27 @@ pub(super) fn keep_on_screen(hwnd: HWND, s: &PinState) -> bool {
         .iter()
         .map(|m| (m.bounds, m.scale_percent))
         .collect();
-    let Some(rect) = pin_keep_on_screen(window_rect(hwnd), &monitors) else {
-        return false;
+    let placed = placed_now(hwnd, s);
+    let to = pin_keep_on_screen(placed.view, &monitors);
+    let view = to.unwrap_or(placed.view);
+    // Its monitor stays its own while it is there; else the one most of it is on now.
+    let screen = if monitors.iter().any(|(b, _)| *b == placed.screen) {
+        placed.screen
+    } else {
+        let window = placed
+            .window
+            .translate(view.left - placed.view.left, view.top - placed.view.top);
+        most_of(&layout, window).unwrap_or_else(|| layout.nearest(centre(view)).bounds)
     };
-    place(hwnd, s, rect, false);
+    s.screens.replace(Some(layout));
+    // Cut to a monitor that changed, a view that stays may still need its windows anew.
+    move_view(hwnd, s, view, screen);
+    if to.is_none() {
+        return false;
+    }
     s.note(PinEvent::Moved {
         id: s.id.get(),
-        rect,
+        rect: s.placed.get().window,
     });
     true
 }
@@ -1524,15 +1788,24 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
         WM_LBUTTONDOWN if !s.closing.get() => {
             cancel_hint(hwnd, s, true);
             let press = client_point(lp);
-            // What the drag needs, worked out once rather than at every move.
-            let desktop = snip_win::monitors()
-                .map(|l| l.virtual_bounds())
-                .unwrap_or_else(|_| window_rect(hwnd));
+            // What the drag needs, worked out once rather than at every move; the monitors
+            // kept for the moves to find the pointer's.
+            let layout = snip_win::monitors().ok();
+            let desktop = layout
+                .as_ref()
+                .map_or_else(|| window_rect(hwnd), |l| l.virtual_bounds());
+            if layout.is_some() {
+                s.screens.replace(layout);
+            }
+            let offset = placed_now(hwnd, s).offset;
             // SAFETY: our window.
             let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
             let scale = (dpi * 100 + 48) / 96;
             s.grab.set(Some(Drag {
-                at: press,
+                at: Point {
+                    x: press.x - offset.x,
+                    y: press.y - offset.y,
+                },
                 desktop,
                 keep: dip_to_px(PIN_GRAB_DIP as f32, scale),
                 slop: dip_to_px(DRAG_SLOP_DIP, scale).max(1),
@@ -2071,7 +2344,7 @@ pub(super) fn hide_hint(s: &PinState) {
 /// A drag of the pin by the main button.
 #[derive(Debug, Clone, Copy)]
 struct Drag {
-    /// Where the pointer holds the window, in the window.
+    /// Where the pointer holds the pin, in its view (in the window, unless the view is cut).
     at: Point,
     /// The virtual desktop's bounds.
     desktop: Rect,
@@ -2093,8 +2366,13 @@ struct Drag {
 /// down lets go of the pin there instead and asks for its picture to be dragged out
 /// ([`PinEvent::DragOut`]).
 fn drag_to(hwnd: HWND, s: &PinState, mut drag: Drag, client: Point) {
+    let placed = placed_now(hwnd, s);
+    let held = Point {
+        x: client.x - placed.offset.x,
+        y: client.y - placed.offset.y,
+    };
     if !drag.lifted {
-        let (dx, dy) = (client.x - drag.at.x, client.y - drag.at.y);
+        let (dx, dy) = (held.x - drag.at.x, held.y - drag.at.y);
         if dx * dx + dy * dy < drag.slop * drag.slop {
             return;
         }
@@ -2105,7 +2383,10 @@ fn drag_to(hwnd: HWND, s: &PinState, mut drag: Drag, client: Point) {
             let _ = unsafe { ReleaseCapture() };
             s.note(PinEvent::DragOut {
                 id: s.id.get(),
-                at: drag.at,
+                at: Point {
+                    x: drag.at.x + placed.offset.x,
+                    y: drag.at.y + placed.offset.y,
+                },
             });
             return;
         }
@@ -2116,28 +2397,32 @@ fn drag_to(hwnd: HWND, s: &PinState, mut drag: Drag, client: Point) {
         lift(s, true);
         s.commit("its lift");
     }
-    let r = window_rect(hwnd);
-    let moved = r.translate(client.x - drag.at.x, client.y - drag.at.y);
+    let view = placed.view;
+    let moved = view.translate(held.x - drag.at.x, held.y - drag.at.y);
     let to = pin_clamp_drag(moved, drag.desktop, drag.keep);
-    if to != r {
-        place(hwnd, s, to, false);
+    if to != view {
+        let pointer = Point {
+            x: placed.window.left + client.x,
+            y: placed.window.top + client.y,
+        };
+        move_view(hwnd, s, to, screen_at(s, pointer));
         diag_once(DIAG_DRAG, "first_drag", hwnd, s);
     }
 }
 
 /// Moves the window to `rect` (and sizes it, with `resize`), keeping its Z order and the
-/// focus, with its follower ([`PinState::follower`]) in the same window call so both move
-/// in the same frame. A move alone is one cheap call: the content is DirectComposition's
-/// and moves with the window.
-fn place(hwnd: HWND, s: &PinState, rect: Rect, resize: bool) {
-    place_windows(hwnd, s, rect, resize);
+/// focus, with its follower ([`PinState::follower`]) to `chrome` in the same window call so
+/// both move in the same frame. A move alone is one cheap call: the content is
+/// DirectComposition's and moves with the window.
+fn place(hwnd: HWND, s: &PinState, rect: Rect, chrome: Rect, resize: bool) {
+    place_windows(hwnd, s, rect, chrome, resize);
     if s.through.get() {
         sync_badge(hwnd, s);
     }
 }
 
 /// [`place`]'s window calls.
-fn place_windows(hwnd: HWND, s: &PinState, rect: Rect, resize: bool) {
+fn place_windows(hwnd: HWND, s: &PinState, rect: Rect, chrome: Rect, resize: bool) {
     // No SWP_NOSENDCHANGING in the batch: although documented for it, DeferWindowPos
     // refuses that flag (ERROR_INVALID_PARAMETER), and every drag move then left the
     // follower behind. Single calls take it, and skip a message with it.
@@ -2148,16 +2433,16 @@ fn place_windows(hwnd: HWND, s: &PinState, rect: Rect, resize: bool) {
         single = flags | SWP_NOSENDCHANGING;
     }
     let (w, h) = (rect.width() as i32, rect.height() as i32);
-    let Some((follower, margin)) = s.follower.get() else {
+    let Some((follower, _)) = s.follower.get() else {
         // SAFETY: our window; plain values.
         let _ = unsafe { SetWindowPos(hwnd, None, rect.left, rect.top, w, h, single) };
         return;
     };
     let (fx, fy, fw, fh) = (
-        rect.left - margin,
-        rect.top - margin,
-        w + 2 * margin,
-        h + 2 * margin,
+        chrome.left,
+        chrome.top,
+        chrome.width() as i32,
+        chrome.height() as i32,
     );
     // SAFETY: our windows; plain values. A failed batch is let go of by Windows.
     let moved = unsafe {
@@ -2418,4 +2703,196 @@ fn create_window() -> Result<HWND, WinError> {
         )
     };
     Ok(hwnd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snip_geometry::{Bitmap, Monitor, MonitorId, pin_size};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
+
+    /// One monitor of 800 x 600 at the desktop's origin, in place of the real ones.
+    const SCREEN: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+    };
+
+    fn rect(left: i32, top: i32, w: i32, h: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        }
+    }
+
+    /// A hidden pin of a `w` x `h` picture at `at`, its monitor [`SCREEN`], its chrome shown
+    /// once (as a hover shows it), so its zoom label can be painted in a zoom's commit.
+    fn pin(w: u32, h: u32, at: Point) -> (super::super::PinManager, HWND, Rc<PinState>) {
+        snip_win::set_dpi_awareness().unwrap();
+        let renderer = Rc::new(Renderer::new(snip_render::Backend::Software).unwrap());
+        let mut pins = super::super::PinManager::new(super::super::PinOptions {
+            show: false,
+            animate: Some(false),
+        });
+        let mut picture = Bitmap::new(Size { w, h });
+        picture.bgra.fill(0xff);
+        let id = pins.pin_bitmap(&renderer, &picture, at).unwrap();
+        let s = Rc::clone(&pins.find(id).unwrap().window.state);
+        let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
+        fake_screen(&s);
+        pins.show_chrome(&renderer, id);
+        pins.take_events();
+        (pins, hwnd, s)
+    }
+
+    /// The pin's monitors are [`SCREEN`] alone.
+    fn fake_screen(s: &PinState) {
+        let screen = Monitor {
+            id: MonitorId(1),
+            bounds: SCREEN,
+            scale_percent: 100,
+            hdr: false,
+        };
+        s.screens.replace(Some(Layout::new(vec![screen]).unwrap()));
+    }
+
+    fn send(hwnd: HWND, msg: u32, wp: usize, p: Point) {
+        let lp = LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize);
+        // SAFETY: our hidden window, on this thread: a direct call.
+        unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wp)), Some(lp)) };
+    }
+
+    /// One Ctrl+wheel notch (`notches` < 0: out) at `at` on the desktop.
+    fn ctrl_wheel(hwnd: HWND, notches: i16, at: Point) {
+        let delta = (notches * 120) as u16 as usize;
+        send(hwnd, WM_MOUSEWHEEL, (delta << 16) | MK_CONTROL, at);
+    }
+
+    fn chrome_rect(s: &PinState) -> Rect {
+        window_rect(s.chrome.borrow().as_ref().unwrap().hwnd)
+    }
+
+    /// Zoomed in until it is larger than its monitor, a pin stops growing its windows: each
+    /// further Ctrl+wheel step zooms the picture around the pointer inside a window (and a
+    /// chrome's window) that stays the monitor's, so no window moves, and its label comes in
+    /// the step's own commit, kept on the monitor; the manager's own showing of the same text
+    /// is then skipped. A drag moves the picture inside, not the window. Zoomed back out
+    /// until it fits, its windows are the picture at its zoom again, the chrome round it.
+    #[test]
+    fn a_pin_zoomed_in_past_its_monitor_moves_no_window() {
+        let picture = Size { w: 200, h: 150 };
+        let (pins, hwnd, s) = pin(200, 150, Point { x: 300, y: 225 });
+        let id = s.id.get();
+        let anchor = Point { x: 400, y: 300 };
+        let margin = margin_of(&s);
+        assert!(margin > 0, "the chrome follows the pin");
+        let mut cut = 0;
+        while s.zoom.get() < snip_geometry::PIN_MAX_ZOOM {
+            let before = s.placed.get();
+            ctrl_wheel(hwnd, 1, anchor);
+            let placed = s.placed.get();
+            let zoom = s.zoom.get();
+            // The picture under the pointer stays under it.
+            assert_eq!(
+                placed.view,
+                pin_zoom_around(before.view, picture, zoom, anchor)
+            );
+            // The label shows the new zoom, from this step's commit.
+            let text = format!("{}%", (zoom * 100.0).round() as u32);
+            assert!(s.label_shown.get(), "{text}: shown by the zoom");
+            assert!(
+                s.chrome.borrow().as_ref().unwrap().layer.label_shows(&text),
+                "{text}"
+            );
+            // Its news, as the manager hears it, shows nothing again.
+            let renderer = s.painter.borrow().clone().unwrap();
+            pins.show_label(&renderer, id, &text);
+            assert!(!s.label_shown.get());
+            if placed.view.width() <= 800 && placed.view.height() <= 600 {
+                assert_eq!(window_rect(hwnd), placed.view, "{zoom}: as before");
+                assert_eq!(placed.offset, Point::default());
+                continue;
+            }
+            cut += 1;
+            assert_eq!(window_rect(hwnd), SCREEN, "{zoom}: cut to its monitor");
+            assert_eq!(chrome_rect(&s), SCREEN);
+            assert_eq!(
+                placed.offset,
+                Point {
+                    x: placed.view.left,
+                    y: placed.view.top
+                }
+            );
+        }
+        assert!(cut >= 5, "{cut} steps past the monitor");
+
+        // A drag moves the picture inside the window: the window stays.
+        let offset = s.placed.get().offset;
+        let press = Point { x: 400, y: 300 };
+        send(hwnd, WM_LBUTTONDOWN, 0, press);
+        // The press reads the real monitors: the made-up one again.
+        fake_screen(&s);
+        send(hwnd, WM_MOUSEMOVE, 0x0001, Point { x: 450, y: 320 });
+        send(hwnd, WM_LBUTTONUP, 0, Point { x: 450, y: 320 });
+        assert_eq!(window_rect(hwnd), SCREEN);
+        assert_eq!(
+            s.placed.get().offset,
+            Point {
+                x: offset.x + 50,
+                y: offset.y + 20
+            }
+        );
+
+        // Zoomed back out: its own windows again once it fits.
+        let anchor = Point { x: 450, y: 320 };
+        while s.zoom.get() > 1.0 {
+            ctrl_wheel(hwnd, -1, anchor);
+            let placed = s.placed.get();
+            if placed.view.width() <= 800 && placed.view.height() <= 600 {
+                assert_eq!(window_rect(hwnd), placed.view);
+                assert_eq!(
+                    chrome_rect(&s),
+                    rect(
+                        placed.view.left - margin,
+                        placed.view.top - margin,
+                        placed.view.width() as i32 + 2 * margin,
+                        placed.view.height() as i32 + 2 * margin
+                    )
+                );
+                assert_eq!(placed.offset, Point::default());
+            }
+        }
+        assert_eq!(window_rect(hwnd).size(), pin_size(picture, 1.0));
+    }
+
+    /// On a pin cut to its monitor the close button is where the view's top-right corner is,
+    /// in the window's pixels: hovering it there lights it, and a click there closes the pin.
+    #[test]
+    fn a_cut_pins_close_button_is_hit_where_it_shows() {
+        let (_pins, hwnd, s) = pin(100, 200, Point { x: 20, y: 50 });
+        // 400 % around the picture's top-right corner: 400 x 800, taller than the monitor,
+        // its left part off it.
+        set_zoom(hwnd, &s, 4.0, Point { x: 120, y: 50 });
+        let placed = s.placed.get();
+        assert_eq!(placed.view, rect(-280, 50, 400, 800));
+        assert_eq!(window_rect(hwnd), rect(0, 50, 120, 550));
+        assert_eq!(placed.offset, Point { x: -280, y: 0 });
+        let button = close_button(hwnd, &s).expect("room for the button");
+        let small = s.chrome.borrow().as_ref().unwrap().layer.small();
+        let in_view = pin_close_button(placed.view.size(), scale_of(hwnd), small).unwrap();
+        assert_eq!(button, in_view.translate(-280, 0));
+        assert!(
+            button.right <= 120 && button.left >= 0,
+            "{button:?} in the window"
+        );
+        let middle = centre(button);
+        send(hwnd, WM_MOUSEMOVE, 0, middle);
+        assert!(s.button_hot.get(), "lit");
+        send(hwnd, WM_LBUTTONDOWN, 0x0001, middle);
+        send(hwnd, WM_LBUTTONUP, 0, middle);
+        assert!(s.closing.get(), "closed by its button");
+    }
 }
