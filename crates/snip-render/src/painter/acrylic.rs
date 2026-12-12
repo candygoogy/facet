@@ -361,15 +361,22 @@ impl Painter<'_> {
             0.0
         };
         let hole = under.hole;
-        let hole_inside = hole.len() >= 3 && overlaps(hole, shape);
-        let rect_hole = hole_inside.then(|| axis_aligned(hole)).flatten();
+        let near_hole = hole.len() >= 3 && overlaps(hole, shape);
+        let rect_hole = near_hole.then(|| axis_aligned(hole)).flatten();
+        // A freeform shape whose outline stays clear of the panel: which side it is on.
+        let side = (near_hole && rect_hole.is_none())
+            .then(|| clear_of_outline(hole, shape, 2.0))
+            .flatten();
+        // A panel all outside a freeform shape (inside its bounds only) is painted as one
+        // outside its bounds: the dimmed backdrop over the plain one, with no layer or
+        // polygon, and the same pixels at its corners wherever it stands.
+        let hole_inside = near_hole && side != Some(false);
         // The dimmed backdrop shows only outside the hole. A panel all inside it (a toolbar
         // standing in a large selection, a flyout, the lens over it) draws none of it, so
         // it is not made for that panel either: one blurred picture a panel, not two.
         let lit = match rect_hole {
             Some(h) => around(shape, h).next().is_none(),
-            // A freeform shape: all inside it when its outline stays clear of the panel.
-            None => hole_inside && clear_of_outline(hole, shape, 2.0) == Some(true),
+            None => side == Some(true),
         };
         let need_plain = k < 1.0 || hole_inside;
         let need_dimmed = k > 0.0 && !lit;
@@ -1623,8 +1630,7 @@ mod tests {
         );
         assert_eq!(rect_made, (true, false));
         assert_eq!(shape_made, (true, false));
-        // The outline through the panel, and the panel outside the shape but within its
-        // bounds (in the notch of an L): both backdrops, as ever.
+        // The outline through the panel: both backdrops, as ever.
         let across = [
             pt(8.5, 8.5),
             pt(88.5, 8.5),
@@ -1641,7 +1647,13 @@ mod tests {
             pt(4.5, 92.5),
         ];
         assert_eq!(paint(&across).1, (true, true));
-        assert_eq!(paint(&notch).1, (true, true));
+        // All outside the shape (in the notch), the panel is painted as outside its bounds:
+        // the same pixels, corners too, and at full dim only the dimmed backdrop is made.
+        let (in_notch, notch_made) = paint(&notch);
+        let (unholed, unholed_made) = paint(&[]);
+        assert_eq!(notch_made, (false, true));
+        assert_eq!(notch_made, unholed_made);
+        assert!(in_notch == unholed, "outside a shape as outside its bounds");
         // A rectangle the panel reaches out of: dimmed outside it.
         let part = [pt(8.0, 8.0), pt(48.0, 8.0), pt(48.0, 88.0), pt(8.0, 88.0)];
         assert_eq!(paint(&part).1, (true, true));
