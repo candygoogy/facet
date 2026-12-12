@@ -1202,7 +1202,8 @@ impl State {
         let parts = self.rectangle_zones == RectangleZones::Parts;
         let s = self.session.as_mut()?;
         let src = self.zone_source.as_ref()?;
-        match src.get(id).filter(|_| parts) {
+        // `near`: where the walk ended, inside a row it picked across a gap beside `p`.
+        let near = match src.get(id).filter(|_| parts) {
             Some(tree) => tree.chain_into(p, &mut s.zones.raw_chain),
             None => {
                 s.zones.raw_chain.clear();
@@ -1212,12 +1213,14 @@ impl State {
                     depth: 0,
                     control: 0,
                 });
+                p
             }
-        }
+        };
         // Child windows and parts are clipped to the monitor under the pointer (the window
         // keeps its frame, as in Window mode), then every level is trimmed by the windows
         // above; a child or part that is too small, mostly covered or covered at the pointer
         // goes, while the window's level stays wherever the pointer is on a visible part.
+        // A level picked across a gap is tested where the walk ended inside it.
         s.zones.chain.clear();
         for i in 0..s.zones.raw_chain.len() {
             let zone = s.zones.raw_chain[i];
@@ -1234,7 +1237,8 @@ impl State {
                 r
             };
             let is_window = zone.kind == ZoneKind::Window;
-            if let Some(rect) = s.zones.occlude_zone(id, rect, is_window, p) {
+            let at = if rect.contains(p) { p } else { near };
+            if let Some(rect) = s.zones.occlude_zone(id, rect, is_window, at) {
                 s.zones.chain.push(Zone { rect, ..zone });
             }
         }
