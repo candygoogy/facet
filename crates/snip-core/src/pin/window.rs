@@ -1910,7 +1910,7 @@ pub(super) fn made(hwnd: HWND, s: &PinState, how: &str) {
 }
 
 /// A new pin has landed, with `under` under the pointer: the one look at it after it showed
-/// ([`LANDED_MS`]). A pin shows under a still pointer, often under the closing overlay it
+/// ([`LANDED_MS`]). A pin shows under a still pointer, often over the closing overlay it
 /// was made from, and hears of the pointer only through the moves Windows sends as windows
 /// come and go: a hover that began so is judged as after a give-back ([`hover_verdict`]),
 /// ended with the pointer elsewhere and its leave asked for if it is not, so the pin is

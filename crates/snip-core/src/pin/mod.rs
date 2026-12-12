@@ -21,6 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use snip_draw::Document;
 use snip_geometry::{Bitmap, Point, Rect, Region, Size, pin_size};
@@ -40,14 +41,39 @@ pub(crate) const PIN_COVER_VAR: &str = "SNIP_PIN_COVER";
 pub(crate) fn cover_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let off = std::env::var(PIN_COVER_VAR).is_ok_and(|v| {
-            let v = v.trim();
-            v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
-        });
+        let off = switched_off(PIN_COVER_VAR);
         if off {
             warn!("pin: the overlay leaves the pins' chromes under it ({PIN_COVER_VAR})");
         }
         !off
+    })
+}
+
+/// The environment variable that, set to `0` (`off`, `false`), shows a capture's new pin
+/// under the closing overlay's windows as before: their frozen picture hid its landing, and
+/// its ring, shadow and badge came at once, settled, as they hid ([`land_on`]). For the
+/// screen session's comparison of the handoff. Read once; removed after.
+pub(crate) const PIN_LAND_VAR: &str = "SNIP_PIN_LAND";
+
+/// Whether a capture's new pin shows over the closing overlay ([`PIN_LAND_VAR`]): on top of
+/// every topmost window, as a pin from the editor or the clipboard, so its landing plays
+/// in sight from its first frame while the overlay's dim fades out round it.
+pub(crate) fn land_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = switched_off(PIN_LAND_VAR);
+        if off {
+            warn!("pin: a capture's pin shows under the closing overlay ({PIN_LAND_VAR})");
+        }
+        !off
+    })
+}
+
+/// Whether the environment variable `var` is set to `0`, `off` or `false`.
+fn switched_off(var: &str) -> bool {
+    std::env::var(var).is_ok_and(|v| {
+        let v = v.trim();
+        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
     })
 }
 
@@ -327,8 +353,10 @@ impl PinManager {
     /// `renderer`'s device placed with their top-left pixel at a point (the frozen
     /// monitors, as [`Renderer::texture_image`] shows them), with `drawing` painted over
     /// them, cut to the region. The pin shows at once at the region's place, at 100 %,
-    /// without taking the focus: directly under the lowest of `below` (our own windows, such
-    /// as the closing overlay's) when given, else on top of every topmost window.
+    /// without taking the focus: on top of every topmost window, the closing overlay's
+    /// included, whose frozen picture shows the same pixels there, so only the pin's landing
+    /// is seen ([`land_on`]); or, with `below` (our own windows), directly under the lowest of
+    /// them.
     pub fn pin(
         &mut self,
         renderer: &Renderer,
@@ -410,6 +438,7 @@ impl PinManager {
                 windows::Win32::Foundation::E_INVALIDARG.0,
             ));
         }
+        let started = Instant::now();
         let window = match self.spare.take().filter(|w| !w.state.destroyed.get()) {
             Some(w) => w,
             None => PinWindow::new(renderer, &self.notes, &self.hints_left, self.animate())?,
@@ -434,6 +463,7 @@ impl PinManager {
                 warn!("pin: cannot lay out its frame: {e}");
             }
         }
+        let framed = Instant::now();
         let shown = (|| {
             let layer = &window.state.layer;
             let mut target = renderer.pin_picture(layer, size)?;
@@ -442,41 +472,62 @@ impl PinManager {
             if let (Some(from), true) = (look.grow_from, animate) {
                 layer.grow_from(from.translate(-rect.left, -rect.top), rect.size())?;
             }
+            let surfaced = Instant::now();
             paint_capture(renderer, &mut target, parts, drawing, region)?;
+            let painted = Instant::now();
             // Commits the picture, zoom and opacity together, before the window shows.
-            target.present()
+            target.present()?;
+            Ok::<_, WinError>((surfaced, painted, Instant::now()))
         })();
         // A window that failed may be broken with the device: it is not kept, and the
         // owner checks the device ([`PinManager::take_failed`]).
         if shown.is_err() {
             self.failed = true;
         }
-        shown?;
-        let hwnds: Vec<HWND> = below
-            .iter()
-            .map(|&h| HWND(h as *mut core::ffi::c_void))
-            .collect();
-        let under = window::lowest_of(&hwnds);
+        let (surfaced, painted, committed) = shown?;
+        // On top (no `below`, the common case): no walk of the Z order, no list.
+        let under = if below.is_empty() {
+            None
+        } else {
+            let hwnds: Vec<HWND> = below
+                .iter()
+                .map(|&h| HWND(h as *mut core::ffi::c_void))
+                .collect();
+            window::lowest_of(&hwnds)
+        };
         window.show_at(rect, under, self.options.show);
+        let pin_shown = Instant::now();
         if let Some(c) = window.state.chrome.borrow().as_ref() {
             let margin = c.layer.margin();
             window.state.follower.set(Some((c.hwnd, margin)));
-            if window.state.covered.get() {
-                // A reused window whose chrome an overlay still holds: it stays above that
-                // overlay until the give-back puts it over the pin ([`window::uncover`]).
+            if window.state.covered.get() && under.is_some() {
+                // A reused window whose chrome an overlay still holds, its pin under that
+                // overlay: it stays above it until the give-back puts it over the pin
+                // ([`window::uncover`]). Over a pin on top it would lie under the picture.
                 window::show_chrome_at(c.hwnd, rect, margin, self.options.show);
             } else {
                 window::show_chrome_over(c.hwnd, window.hwnd, rect, margin, self.options.show);
             }
         }
+        let chrome_shown = Instant::now();
         info!(id = id.0, w = size.w, h = size.h, "pin: shown");
+        // Each step's time, so a slow pin names its step: the frame laid out and its landing
+        // set, the picture's surface made, painted, committed, then the two windows shown.
+        let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
         window::made(
             window.hwnd,
             &window.state,
             &format!(
-                "lift={} under_overlay={}",
+                "lift={} under_overlay={} frame_ms={:.2} surface_ms={:.2} paint_ms={:.2} \
+                 commit_ms={:.2} show_ms={:.2} chrome_ms={:.2}",
                 look.lift && animate,
-                under.is_some()
+                under.is_some(),
+                ms(started, framed),
+                ms(framed, surfaced),
+                ms(surfaced, painted),
+                ms(painted, committed),
+                ms(committed, pin_shown),
+                ms(pin_shown, chrome_shown),
             ),
         );
         self.pins.push(Pin {
@@ -1507,6 +1558,100 @@ mod tests {
         // The pointer turns out to be elsewhere (an overlay's window still over the pin).
         assert_eq!(settles(window::Under::Other), (Some(1), 0, false));
         assert_eq!(leaves(&mut pins), 1, "the hover ends as a leave does");
+        // SAFETY: our window, on this thread.
+        unsafe { DestroyWindow(overlay) }.unwrap();
+    }
+
+    /// A capture's pin lands over the closing overlay: given no window to go under, it shows
+    /// above a topmost window already up, its chrome directly above it. So does one made
+    /// from a window whose chrome that overlay still holds (a pin closed under it): left
+    /// where the overlay keeps it, that chrome lay under the picture on top, the badge's
+    /// inner part out of sight until the give-back.
+    #[test]
+    fn a_captures_pin_lands_over_the_closing_overlay() {
+        use snip_geometry::Region;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, GetWindow,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        };
+        snip_win::set_dpi_awareness().unwrap();
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let mut pins = PinManager::new(PinOptions {
+            show: false,
+            animate: Some(false),
+        });
+        let mut picture = Bitmap::new(Size { w: 40, h: 30 });
+        picture.bgra.fill(0xff);
+        let image = renderer.image(&picture).unwrap();
+        let at = Point { x: 300, y: 200 };
+        let region = Region::Rect(Rect {
+            left: at.x,
+            top: at.y,
+            right: at.x + 40,
+            bottom: at.y + 30,
+        });
+        // SAFETY: a plain window of a system class, on this thread; never shown.
+        let overlay = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        // SAFETY: plain queries of our windows.
+        let above = |h: HWND| unsafe { GetWindow(h, GW_HWNDPREV) }.ok();
+        // SAFETY: a plain query of our window.
+        let owner = |h: HWND| unsafe { GetWindow(h, GW_OWNER) }.ok();
+        let over_overlay = |h: HWND| {
+            let mut next = h;
+            for _ in 0..4096 {
+                // SAFETY: a plain query; the end of the Z order ends the walk.
+                match unsafe { GetWindow(next, GW_HWNDNEXT) } {
+                    Ok(n) if n == overlay => return true,
+                    Ok(n) if !n.is_invalid() => next = n,
+                    _ => break,
+                }
+            }
+            false
+        };
+        let land = |pins: &mut PinManager| {
+            let id = pins
+                .pin(&renderer, &[(&image, at)], None, &region, &[])
+                .unwrap();
+            let handle = |h: isize| HWND(h as *mut core::ffi::c_void);
+            (
+                id,
+                handle(pins.hwnd(id).unwrap()),
+                handle(pins.chrome_hwnd(id).unwrap()),
+            )
+        };
+
+        let (first, pin, chrome) = land(&mut pins);
+        assert!(over_overlay(pin), "over the overlay");
+        assert_eq!(above(pin), Some(chrome), "its chrome directly above it");
+
+        // Closed while the overlay holds its chrome: its window is the next pin's.
+        pins.cover(&[(overlay.0 as isize, pins.rect(first).unwrap())]);
+        pins.close(first);
+        pins.take_events();
+        let (_, again, lent) = land(&mut pins);
+        assert_eq!((again, lent), (pin, chrome), "the window is used again");
+        assert_eq!(owner(lent), Some(overlay), "its chrome still the overlay's");
+        assert!(over_overlay(again), "over the overlay");
+        assert_eq!(above(again), Some(lent), "the lent chrome over its pin too");
+        pins.uncover_at(None);
+        assert_eq!(owner(lent), Some(again), "given back");
+        assert_eq!(above(again), Some(lent), "and left where it is");
         // SAFETY: our window, on this thread.
         unsafe { DestroyWindow(overlay) }.unwrap();
     }
