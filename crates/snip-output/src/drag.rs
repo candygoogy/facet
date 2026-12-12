@@ -44,30 +44,49 @@ pub fn drag_thumbnail(picture: &Bitmap) -> Bitmap {
         h: scale(h) as u32,
     };
     let mut out = Bitmap::new(size);
+    let stride = w as usize * 4;
+    if stride == 0 {
+        return out;
+    }
+    // The pixels of the picture that pixel `i` of `n` covers along a side of `of` pixels.
     let span = |i: u32, n: u32, of: u32| {
         let from = (u64::from(i) * u64::from(of) / u64::from(n)) as u32;
         let to = ((u64::from(i + 1) * u64::from(of)).div_ceil(u64::from(n)) as u32).max(from + 1);
-        from..to.min(of)
+        from as usize..to.min(of) as usize
     };
-    for y in 0..size.h {
-        let rows = span(y, size.h, h);
-        for x in 0..size.w {
-            let cols = span(x, size.w, w);
-            let mut sum = [0u64; 4];
-            let mut n = 0u64;
-            for sy in rows.clone() {
-                for sx in cols.clone() {
-                    let at = ((sy as usize) * (w as usize) + sx as usize) * 4;
-                    for (s, &v) in sum.iter_mut().zip(&picture.bgra[at..at + 4]) {
-                        *s += u64::from(v);
+    // Each row of the picture is walked once, left to right, adding its pixels to the sums
+    // of the drag image's pixels they fall in (their columns worked out once): the whole
+    // picture goes by in the order it lies in memory, a slice of a row at a time.
+    let cols: Vec<std::ops::Range<usize>> = (0..size.w).map(|x| span(x, size.w, w)).collect();
+    let mut sums = vec![[0u64; 4]; cols.len()];
+    for (y, out_row) in out.bgra.chunks_exact_mut(cols.len() * 4).enumerate() {
+        let rows = span(y as u32, size.h, h);
+        sums.fill([0; 4]);
+        for row in picture.bgra[rows.start * stride..rows.end * stride].chunks_exact(stride) {
+            for (sum, cols) in sums.iter_mut().zip(&cols) {
+                // 65536 pixels at a time, whose sum fits 32 bits.
+                for piece in row[cols.start * 4..cols.end * 4].chunks(4 << 16) {
+                    let mut part = [0u32; 4];
+                    for px in piece.as_chunks::<4>().0 {
+                        for (p, &v) in part.iter_mut().zip(px) {
+                            *p += u32::from(v);
+                        }
                     }
-                    n += 1;
+                    for (s, p) in sum.iter_mut().zip(part) {
+                        *s += u64::from(p);
+                    }
                 }
             }
-            let at = ((y as usize) * (size.w as usize) + x as usize) * 4;
-            for (d, s) in out.bgra[at..at + 4].iter_mut().zip(sum) {
-                *d = (s / n.max(1)) as u8;
-            }
+        }
+        for ((d, sum), cols) in out_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&sums)
+            .zip(&cols)
+        {
+            let n = ((rows.len() * cols.len()) as u64).max(1);
+            *d = sum.map(|s| (s / n) as u8);
         }
     }
     out
@@ -266,5 +285,75 @@ mod tests {
             bgra: vec![7; 100 * 50 * 4],
         };
         assert!(drag_thumbnail(&small) == small);
+    }
+
+    /// The drag image as it was made before the picture was walked row by row: for each of
+    /// its pixels, the mean of the block of the picture it covers.
+    fn thumbnail_by_blocks(picture: &Bitmap) -> Bitmap {
+        let Size { w, h } = picture.size;
+        let long = w.max(h).max(1);
+        let scale = |v: u32| ((u64::from(v) * u64::from(DRAG_IMAGE_SIDE)) / u64::from(long)).max(1);
+        let size = Size {
+            w: scale(w) as u32,
+            h: scale(h) as u32,
+        };
+        let mut out = Bitmap::new(size);
+        let span = |i: u32, n: u32, of: u32| {
+            let from = (u64::from(i) * u64::from(of) / u64::from(n)) as u32;
+            let to =
+                ((u64::from(i + 1) * u64::from(of)).div_ceil(u64::from(n)) as u32).max(from + 1);
+            from..to.min(of)
+        };
+        for y in 0..size.h {
+            for x in 0..size.w {
+                let (mut sum, mut n) = ([0u64; 4], 0u64);
+                for sy in span(y, size.h, h) {
+                    for sx in span(x, size.w, w) {
+                        let at = ((sy as usize) * (w as usize) + sx as usize) * 4;
+                        for (s, &v) in sum.iter_mut().zip(&picture.bgra[at..at + 4]) {
+                            *s += u64::from(v);
+                        }
+                        n += 1;
+                    }
+                }
+                let at = ((y as usize) * (size.w as usize) + x as usize) * 4;
+                for (d, s) in out.bgra[at..at + 4].iter_mut().zip(sum) {
+                    *d = (s / n.max(1)) as u8;
+                }
+            }
+        }
+        out
+    }
+
+    /// Sizes that do not divide evenly (the blocks then overlap by a pixel), a wide and a
+    /// tall strip, and a side of one pixel: the same drag image as block by block.
+    #[test]
+    fn a_drag_image_is_the_mean_of_each_block_of_the_picture() {
+        for (w, h) in [
+            (701, 333),
+            (241, 241),
+            (1000, 250),
+            (250, 1000),
+            (3000, 1),
+            (1, 777),
+        ] {
+            let mut seed = 0x2545_F491u32;
+            let bgra = (0..w as usize * h as usize * 4)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    (seed >> 11) as u8
+                })
+                .collect();
+            let picture = Bitmap {
+                size: Size { w, h },
+                bgra,
+            };
+            assert!(
+                drag_thumbnail(&picture) == thumbnail_by_blocks(&picture),
+                "{w} x {h}"
+            );
+        }
     }
 }
