@@ -88,13 +88,12 @@ impl<T> Banners<T> {
         self.shown.retain(|(c, _, _)| *c != capture);
     }
 
-    /// Those whose banner may still be on screen at `now`, a banner staying `stays`; every
-    /// one is forgotten, those past their time too.
-    fn take_on_screen(&mut self, now: Instant, stays: Duration) -> Vec<(u64, T)> {
+    /// Those whose banner may still be on screen at `now`, a banner staying `stays`, with
+    /// when each was shown; every one is forgotten, those past their time too.
+    fn take_on_screen(&mut self, now: Instant, stays: Duration) -> Vec<(u64, Instant, T)> {
         std::mem::take(&mut self.shown)
             .into_iter()
             .filter(|(_, at, _)| now.saturating_duration_since(*at) < stays)
-            .map(|(capture, _, t)| (capture, t))
             .collect()
     }
 }
@@ -760,17 +759,23 @@ fn hide_banners(toasts: &Toasts, banners: &mut Banners<Shown>, why: &'static str
     if taken.is_empty() {
         return;
     }
+    let of = taken.len();
     let mut hidden = 0;
-    for (capture, shown) in &taken {
-        match toasts.hide(shown) {
+    for (capture, at, shown) in taken {
+        match toasts.hide(&shown) {
             Ok(()) => hidden += 1,
-            Err(e) => warn!(capture, why, "notification: banner not hidden ({e})"),
+            Err(e) => {
+                warn!(capture, why, "notification: banner not hidden ({e})");
+                // Tried again by the next call (the prefix's, Facet not yet in front, may
+                // fail where the overlay's succeeds); its time on screen still counts.
+                banners.shown(capture, at, shown);
+            }
         }
     }
     info!(
         why,
         hidden,
-        of = taken.len(),
+        of,
         banner_s = seconds,
         hide_ms = ms_since(started),
         in_centre = toasts.in_centre().ok(),
@@ -948,7 +953,11 @@ mod tests {
         banners.shown(2, t0 + Duration::from_secs(5), "again");
         banners.shown(3, t0 + Duration::from_secs(6), "new");
         // Capture 1's banner went to the notification centre a second ago: left alone.
-        let taken = banners.take_on_screen(t0 + Duration::from_secs(7), stays);
+        let taken: Vec<_> = banners
+            .take_on_screen(t0 + Duration::from_secs(7), stays)
+            .into_iter()
+            .map(|(c, _, t)| (c, t))
+            .collect();
         assert_eq!(taken, vec![(2, "again"), (3, "new")]);
         // A second capture hides nothing again.
         assert!(
