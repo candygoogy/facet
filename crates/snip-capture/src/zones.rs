@@ -6,14 +6,15 @@
 //! [`ZoneSource::get`] returns the best tree so far. Two worker threads do the work: one
 //! lists child windows (well under a millisecond), the other owns COM and one UI Automation
 //! client and takes one snapshot of the window at a time, so a slow application never holds
-//! up child windows of the next one.
+//! up child windows of the next one. Windows asked for ahead ([`ZoneSource::prefetch`])
+//! wait behind every hover's request.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::time::{Duration, Instant};
 
 use snip_geometry::{Rect, WindowInfo, Zone, ZoneKind, ZoneScale, ZoneTree};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
@@ -160,6 +161,8 @@ struct Job {
     window: Rect,
     wake: Option<Wake>,
     picture: Option<PanelJob>,
+    /// Asked for ahead ([`ZoneSource::prefetch`]): taken only while no other request waits.
+    ahead: bool,
 }
 
 struct PanelJob {
@@ -220,6 +223,8 @@ struct Entry {
     tree: ZoneTree,
     children: State,
     parts: State,
+    /// The parts wait as asked for ahead: a hover's request asks again, at the front.
+    parts_ahead: bool,
     panels: State,
     /// Prepared on the worker only if the interior lacks useful parts.
     panel_native: Option<Arc<[Zone]>>,
@@ -355,15 +360,40 @@ impl ZoneSource {
             window,
             wake: wake.clone(),
             picture: None,
+            ahead: false,
         };
         if entry.children == State::NotAsked {
             entry.children = State::Waiting;
             let _ = self.children.send(job(Stage::Children, &self.wake));
         }
-        if parts && entry.parts == State::NotAsked {
+        let ahead = entry.parts == State::Waiting && entry.parts_ahead;
+        if parts && (entry.parts == State::NotAsked || ahead) {
             entry.parts = State::Waiting;
+            entry.parts_ahead = false;
             let _ = self.parts.send(job(Stage::Parts, &self.wake));
         }
+    }
+
+    /// Asks ahead for the UI Automation parts (with the child windows) of top-level window
+    /// `id` whose visible frame is `window`, before the pointer gets there: the worker takes
+    /// it only while no [`ZoneSource::request`] waits, and a request for it then is taken at
+    /// once. Does nothing for a window already asked for. Never waits.
+    pub fn prefetch(&mut self, id: u64, window: Rect) {
+        let entry = self.cache.entry(id).or_insert_with(|| Entry::new(window));
+        if entry.window != window || entry.parts != State::NotAsked {
+            return;
+        }
+        entry.parts = State::Waiting;
+        entry.parts_ahead = true;
+        let _ = self.parts.send(Job {
+            stage: Stage::Parts,
+            session: self.session.load(Ordering::Relaxed),
+            id,
+            window,
+            wake: self.wake.clone(),
+            picture: None,
+            ahead: true,
+        });
     }
 
     /// Only after both native results, once per window in this session.
@@ -402,6 +432,7 @@ impl ZoneSource {
                 above: above.to_vec(),
                 native: Arc::clone(native),
             }),
+            ahead: false,
         };
         entry.panels = if self.children.send(job).is_ok() {
             State::Waiting
@@ -426,6 +457,7 @@ impl ZoneSource {
             window: Rect::default(),
             wake: self.wake.clone(),
             picture: None,
+            ahead: false,
         });
     }
 
@@ -479,15 +511,18 @@ impl ZoneSource {
                 (Stage::Children | Stage::Windows, _) => entry.children = State::Done,
                 (Stage::Parts, Outcome::Tree(tree)) => {
                     entry.parts = State::Done;
+                    entry.parts_ahead = false;
                     entry.panel_native = done.panel_native;
                     entry.tree = tree;
                     changed = true;
                 }
                 (Stage::Parts, Outcome::Nothing | Outcome::Windows(_)) => {
                     entry.parts = State::Done;
+                    entry.parts_ahead = false;
                 }
                 (Stage::Parts, Outcome::Later) => {
                     entry.parts = State::NotAsked;
+                    entry.parts_ahead = false;
                     changed = true;
                 }
                 (Stage::Panels, outcome) => {
@@ -526,6 +561,7 @@ impl Entry {
             tree: ZoneTree::new(window, []),
             children: State::NotAsked,
             parts: State::NotAsked,
+            parts_ahead: false,
             panels: State::NotAsked,
             panel_native: None,
         }
@@ -610,6 +646,43 @@ fn chromium(hwnd: HWND) -> bool {
             .eq("Chrome_WidgetWin_1".encode_utf16())
 }
 
+/// The parts worker's next job: of the requests queued, only the newest counts (the
+/// pointer has moved on from the others, which are put off and asked again when it comes
+/// back); with none, the oldest window asked for ahead; with neither, it waits. `None` once
+/// the overlay is gone.
+fn next_parts_job(
+    jobs: &Receiver<Job>,
+    done: &Sender<Done>,
+    queued: &mut Option<Job>,
+    ahead: &mut VecDeque<Job>,
+) -> Option<Job> {
+    loop {
+        let mut hover = queued.take();
+        loop {
+            match jobs.try_recv() {
+                Ok(job) if job.ahead => ahead.push_back(job),
+                Ok(job) => {
+                    if let Some(old) = hover.replace(job)
+                        && !finish(done, &old, Stage::Parts, Outcome::Later)
+                    {
+                        return None;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return None,
+            }
+        }
+        if let Some(job) = hover.or_else(|| ahead.pop_front()) {
+            return Some(job);
+        }
+        match jobs.recv() {
+            Ok(job) if job.ahead => ahead.push_back(job),
+            Ok(job) => *queued = Some(job),
+            Err(_) => return None,
+        }
+    }
+}
+
 fn parts_worker(
     client: Option<&crate::uia::Client>,
     jobs: &Receiver<Job>,
@@ -617,16 +690,19 @@ fn parts_worker(
     session: &AtomicU64,
 ) {
     let mut queued = None;
-    while let Some(mut job) = queued.take().or_else(|| jobs.recv().ok()) {
-        // Only the newest request counts: the pointer has moved on from the others, which
-        // are asked again when it comes back.
-        while let Ok(newer) = jobs.try_recv() {
-            if !finish(done, &job, Stage::Parts, Outcome::Later) {
-                return;
-            }
-            job = newer;
+    let mut ahead = VecDeque::new();
+    // The windows (id and frame) snapshot in `taken.0`'s session, whose outcome went out
+    // already: a request for one asked for ahead meanwhile, or the reverse, is done with.
+    let mut taken: (u64, HashSet<(u64, Rect)>) = (0, HashSet::new());
+    while let Some(job) = next_parts_job(jobs, done, &mut queued, &mut ahead) {
+        let now = session.load(Ordering::Relaxed);
+        if job.session != now {
+            continue;
         }
-        if job.session != session.load(Ordering::Relaxed) {
+        if taken.0 != now {
+            taken = (now, HashSet::new());
+        }
+        if !taken.1.insert((job.id, job.window)) {
             continue;
         }
         let hwnd = hwnd_of(job.id);
@@ -646,32 +722,45 @@ fn parts_worker(
             continue;
         }
         let retry = tree.as_ref().is_some_and(sparse) && chromium(hwnd);
-        if !finish(
-            done,
-            &job,
-            Stage::Parts,
-            tree.map_or(Outcome::Nothing, Outcome::Tree),
-        ) {
+        // A Chromium window asked for ahead that is still bringing up its accessibility is
+        // asked again when the pointer gets there, with the retry below.
+        let outcome = match tree {
+            Some(_) if retry && job.ahead => {
+                taken.1.remove(&(job.id, job.window));
+                Outcome::Later
+            }
+            Some(tree) => Outcome::Tree(tree),
+            None => Outcome::Nothing,
+        };
+        if !finish(done, &job, Stage::Parts, outcome) {
             return;
         }
-        if !retry {
+        if !retry || job.ahead {
             continue;
         }
         // Publish the first result immediately. Allow one follow-up only in
-        // an idle gap, with the next window always taking priority.
-        match jobs.recv_timeout(Duration::from_millis(90)) {
-            Ok(next) => queued = Some(next),
-            Err(RecvTimeoutError::Disconnected) => return,
-            Err(RecvTimeoutError::Timeout) => {
-                if job.session == session.load(Ordering::Relaxed)
-                    && let Some(tree) = snapshot()
-                    && !sparse(&tree)
-                    && job.session == session.load(Ordering::Relaxed)
-                    && !finish(done, &job, Stage::Parts, Outcome::Tree(tree))
-                {
-                    return;
+        // an idle gap, with the next window always taking priority (windows asked for
+        // ahead wait).
+        let gap = Instant::now() + Duration::from_millis(90);
+        let idle = loop {
+            match jobs.recv_timeout(gap.saturating_duration_since(Instant::now())) {
+                Ok(next) if next.ahead => ahead.push_back(next),
+                Ok(next) => {
+                    queued = Some(next);
+                    break false;
                 }
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => break true,
             }
+        };
+        if idle
+            && job.session == session.load(Ordering::Relaxed)
+            && let Some(tree) = snapshot()
+            && !sparse(&tree)
+            && job.session == session.load(Ordering::Relaxed)
+            && !finish(done, &job, Stage::Parts, Outcome::Tree(tree))
+        {
+            return;
         }
     }
 }
@@ -1111,6 +1200,57 @@ mod tests {
 
     /// The session's trees stay when it ends (the overlay closing, a capture on its way)
     /// and go when the next begins: no zone of the last session shows in the next.
+    #[test]
+    fn windows_asked_for_ahead_wait_behind_every_request_and_a_request_takes_one_at_once() {
+        // A source with no workers: the test takes the parts worker's jobs.
+        let (children, _children_jobs) = channel();
+        let (parts, parts_jobs) = channel();
+        let (done_tx, done) = channel();
+        let mut source = ZoneSource {
+            children,
+            parts,
+            done,
+            session: Arc::new(AtomicU64::new(0)),
+            wake: None,
+            cache: HashMap::new(),
+            windows: None,
+            windows_asked: false,
+            desktop: RefCell::new(HashMap::new()),
+        };
+        source.begin_session(Arc::new(|| {}));
+        let (a, b, c) = (
+            rect(0, 0, 400, 300),
+            rect(500, 0, 900, 300),
+            rect(0, 400, 400, 700),
+        );
+        source.prefetch(1, a);
+        source.prefetch(2, b);
+        source.prefetch(2, b);
+        // The pointer reaches window 2 while it waits ahead: asked again, as a request (once),
+        // then crosses on to window 3.
+        source.request(2, b, true);
+        source.request(2, b, true);
+        source.request(3, c, true);
+        source.prefetch(3, c);
+        let (mut queued, mut ahead) = (None, VecDeque::new());
+        let mut next = || {
+            next_parts_job(&parts_jobs, &done_tx, &mut queued, &mut ahead).map(|j| (j.id, j.ahead))
+        };
+        // Of the requests only the newest, 2's put off for it; then the windows ahead in order.
+        assert_eq!(next(), Some((3, false)));
+        assert!(matches!(
+            source.done.try_recv(),
+            Ok(Done {
+                id: 2,
+                outcome: Outcome::Later,
+                ..
+            })
+        ));
+        assert_eq!(next(), Some((1, true)));
+        assert_eq!(next(), Some((2, true)));
+        assert!(parts_jobs.try_recv().is_err(), "nothing more was asked");
+    }
+
     #[test]
     fn zone_trees_go_when_the_next_session_begins_not_when_one_ends() {
         let (children, children_jobs) = channel();
