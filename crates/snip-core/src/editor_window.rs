@@ -844,6 +844,16 @@ impl Editor {
         if options.show {
             // SAFETY: our window, on this thread.
             let _ = unsafe { ShowWindow(hwnd, SW_SHOWNORMAL) };
+            // Showing alone leaves it behind the program in front whenever Windows refuses
+            // the activation (a notification clicked from the notification centre, the
+            // right to the foreground spent by another window): ask for the foreground as
+            // the overlay and pins do, and say how it went.
+            let front = snip_win::try_foreground(hwnd.0 as isize);
+            if front.ours {
+                debug!(?front, "editor: in front");
+            } else {
+                warn!(?front, "editor: shown but not in front");
+            }
         }
         let state = editor.state.borrow();
         info!(
