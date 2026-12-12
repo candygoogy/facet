@@ -1,11 +1,11 @@
 //! The clipboard.
 //!
 //! Every write goes through one owner window on its own thread with a message loop (the
-//! thread `snip-clipboard`, started by the first copy). A copied picture is placed as
-//! CF_DIBV5 (32-bit, straight alpha, sRGB) at once; "PNG" is announced with delayed rendering,
-//! encoded on a background thread, and handed over when a program asks for it
-//! (`WM_RENDERFORMAT`). [`flush_clipboard`] renders what is still delayed and ends the
-//! thread, so the picture stays pasteable after snip exits.
+//! thread `snip-clipboard`, started ahead by [`start_clipboard_thread`] or else by the first
+//! copy). A copied picture is placed as CF_DIBV5 (32-bit, straight alpha, sRGB) at once;
+//! "PNG" is announced with delayed rendering, encoded on a background thread, and handed
+//! over when a program asks for it (`WM_RENDERFORMAT`). [`flush_clipboard`] renders what is
+//! still delayed and ends the thread, so the picture stays pasteable after snip exits.
 
 use std::cell::Cell;
 use std::panic::AssertUnwindSafe;
@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Size};
 use snip_win::WinError;
@@ -52,10 +52,21 @@ pub enum ClipError {
     Win(#[from] WinError),
 }
 
-/// Retries after the first attempt to open a busy clipboard.
-const OPEN_RETRIES: u32 = 5;
-/// The wait between two attempts.
-const RETRY_GAP: Duration = Duration::from_millis(20);
+/// The waits before each retry to open a busy clipboard. A program that has it open (a
+/// clipboard manager or a browser reading the last copy) mostly closes it within a
+/// millisecond, so the first retries come soon; then the waits grow, to about 100 ms in all
+/// as before. A single 20 ms wait used to cost a copy that found it busy 20 ms.
+const RETRY_GAPS: [Duration; 9] = [
+    Duration::from_micros(250),
+    Duration::from_micros(500),
+    Duration::from_millis(1),
+    Duration::from_millis(2),
+    Duration::from_millis(4),
+    Duration::from_millis(8),
+    Duration::from_millis(16),
+    Duration::from_millis(32),
+    Duration::from_millis(40),
+];
 /// How long a copy waits for the owner thread. Far above a normal copy, which takes
 /// milliseconds; reached only if the owner thread is stuck.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -65,7 +76,7 @@ const WM_SNIP_REQUEST: u32 = WM_APP + 1;
 /// Puts `b` on the clipboard, replacing what was there: CF_DIBV5 at once, PNG on request.
 ///
 /// Returns once the bitmap is placed; the PNG is encoded in the background. A busy clipboard
-/// is retried 5 times, 20 ms apart, then [`ClipError::Busy`] is returned.
+/// is retried for about 100 ms ([`RETRY_GAPS`]), then [`ClipError::Busy`] is returned.
 pub fn copy_image(b: Arc<Bitmap>) -> Result<(), ClipError> {
     send(Content::Image(Dib::Of(b), ClipPng::default()))
 }
@@ -127,6 +138,73 @@ impl ClipPng {
     fn set(&self, png: &Arc<Vec<u8>>) {
         let _ = self.0.set(Arc::clone(png));
     }
+}
+
+/// How the latest copy went on the owner thread, step by step ([`last_place_steps`]), for
+/// Core's `capture: on the clipboard` line. `*_ms` are milliseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PlaceSteps {
+    /// The copy started the owner thread: none was running ([`start_clipboard_thread`]).
+    pub started_owner: bool,
+    /// From the copy being handed over to the owner thread taking it up (with the thread's
+    /// start when `started_owner`).
+    pub wait_ms: f64,
+    /// Opening the clipboard, with any waits for another program holding it open.
+    pub open_ms: f64,
+    /// Attempts to open it that found it busy.
+    pub open_retries: u32,
+    /// Emptying it, which waits for the previous owner's window to answer
+    /// `WM_DESTROYCLIPBOARD`.
+    pub empty_ms: f64,
+    /// The previous owner was another window (another program, most often).
+    pub other_owner: bool,
+    /// Placing the data and announcing the delayed formats.
+    pub set_ms: f64,
+    /// Closing it, which tells the programs that listen for clipboard changes.
+    pub close_ms: f64,
+    /// Handing the PNG to its encoder (with the encoder thread's start on its first use).
+    pub png_ms: f64,
+}
+
+/// The steps of the latest copy, written by the owner thread before it answers.
+static LAST_STEPS: Mutex<PlaceSteps> = Mutex::new(PlaceSteps {
+    started_owner: false,
+    wait_ms: 0.0,
+    open_ms: 0.0,
+    open_retries: 0,
+    empty_ms: 0.0,
+    other_owner: false,
+    set_ms: 0.0,
+    close_ms: 0.0,
+    png_ms: 0.0,
+});
+
+/// How the latest copy went, step by step. Read it once the copy has answered: the owner
+/// thread writes it just before.
+pub fn last_place_steps() -> PlaceSteps {
+    *lock(&LAST_STEPS)
+}
+
+/// Starts the owner thread (with its window) and the PNG encoder's thread now, at an idle
+/// moment, rather than inside the first copy: a thread's start in a process with the
+/// graphics drivers loaded is slow (each loaded DLL is told of it), and the first copy
+/// after Core's start waited for both. Idle, they wait for work at no cost. Returns once
+/// the owner window exists.
+pub fn start_clipboard_thread() {
+    {
+        let mut owner = lock(&OWNER);
+        if owner.as_ref().is_none_or(|o| o.thread.is_finished())
+            && let Ok(o) = Owner::start()
+        {
+            *owner = Some(o);
+        }
+    }
+    let _ = png_worker();
+}
+
+/// Milliseconds since `t`.
+fn ms_since(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
 }
 
 /// Puts `s` on the clipboard as Unicode text, replacing what was there. Retries as
@@ -299,6 +377,10 @@ enum Content {
 struct Request {
     content: Content,
     answer: Reply,
+    /// When it was handed over.
+    asked: Instant,
+    /// Handing it over started the owner thread.
+    started_owner: bool,
 }
 
 /// A copied picture's CF_DIBV5.
@@ -544,8 +626,10 @@ fn send(content: Content) -> Result<(), ClipError> {
 /// Hands `content` to the owner thread (starting it if needed) without waiting; `answer`
 /// gets the result there, or here at once when it cannot be handed over.
 fn hand_over(content: Content, answer: Reply) {
+    let asked = Instant::now();
     let mut owner = lock(&OWNER);
-    if owner.as_ref().is_none_or(|o| o.thread.is_finished()) {
+    let started_owner = owner.as_ref().is_none_or(|o| o.thread.is_finished());
+    if started_owner {
         match Owner::start() {
             Ok(o) => *owner = Some(o),
             Err(e) => return answer.give(Err(e.into())),
@@ -556,7 +640,12 @@ fn hand_over(content: Content, answer: Reply) {
             WinError::new("clipboard: owner thread", E_FAIL.0).into()
         ));
     };
-    if let Err(mpsc::SendError(request)) = running.requests.send(Request { content, answer }) {
+    if let Err(mpsc::SendError(request)) = running.requests.send(Request {
+        content,
+        answer,
+        asked,
+        started_owner,
+    }) {
         return request.answer.give(Err(
             WinError::new("clipboard: owner thread gone", E_FAIL.0).into()
         ));
@@ -601,7 +690,14 @@ fn owner_thread(ready: &Sender<Result<isize, WinError>>, inbox: &Receiver<Reques
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         if msg.message == WM_SNIP_REQUEST && msg.hwnd == hwnd {
             while let Ok(request) = inbox.try_recv() {
-                request.answer.give(place(hwnd, request.content));
+                let mut steps = PlaceSteps {
+                    started_owner: request.started_owner,
+                    wait_ms: ms_since(request.asked),
+                    ..PlaceSteps::default()
+                };
+                let result = place(hwnd, request.content, &mut steps);
+                *lock(&LAST_STEPS) = steps;
+                request.answer.give(result);
             }
             continue;
         }
@@ -730,8 +826,9 @@ fn render_all(hwnd: HWND) {
     }
 }
 
-/// Empties the clipboard, taking ownership, and places `content`. Runs on the owner thread.
-fn place(hwnd: HWND, content: Content) -> Result<(), ClipError> {
+/// Empties the clipboard, taking ownership, and places `content`, timing a picture's steps
+/// into `steps`. Runs on the owner thread.
+fn place(hwnd: HWND, content: Content, steps: &mut PlaceSteps) -> Result<(), ClipError> {
     // Prepare the global memory block(s) before opening and emptying the clipboard so the
     // system-wide clipboard lock is held only for the fast metadata swap, and an allocation
     // failure never wipes what the user already had on the clipboard.
@@ -742,17 +839,30 @@ fn place(hwnd: HWND, content: Content) -> Result<(), ClipError> {
                 Dib::Made(block, picture) => (block, PngSource::Later(picture)),
             };
             let memory = block.into_global();
+            let t = Instant::now();
             let open = open_clipboard(Some(hwnd))?;
+            steps.open_ms = ms_since(t);
+            steps.open_retries = open.retries;
+            let t = Instant::now();
+            // SAFETY: the clipboard is open on this thread.
+            steps.other_owner = unsafe { GetClipboardOwner() }.is_ok_and(|o| o != hwnd);
             // SAFETY: the clipboard is open on this thread with our window. Emptying it sends us
             // WM_DESTROYCLIPBOARD, which drops an older pending PNG.
             unsafe { EmptyClipboard() }.map_err(|e| win("EmptyClipboard", &e))?;
+            steps.empty_ms = ms_since(t);
+            let t = Instant::now();
             put(u32::from(CF_DIBV5.0), memory)?;
             put_delayed(png_format())?;
+            steps.set_ms = ms_since(t);
             // Release the clipboard before spawning the background PNG encoder so pasting
             // programs see the bitmap immediately; `WM_RENDERFORMAT` runs on this same thread's
             // message loop after `place` returns.
+            let t = Instant::now();
             drop(open);
+            steps.close_ms = ms_since(t);
+            let t = Instant::now();
             PENDING.set(Some(PendingPng::start(source, shared)));
+            steps.png_ms = ms_since(t);
         }
         Content::Text(s) => {
             let bytes = s
@@ -794,7 +904,10 @@ fn place(hwnd: HWND, content: Content) -> Result<(), ClipError> {
 // ---------- Clipboard calls ----------
 
 /// The clipboard, open on this thread until dropped.
-struct Opened;
+struct Opened {
+    /// Attempts that found it busy first.
+    retries: u32,
+}
 
 impl Drop for Opened {
     fn drop(&mut self) {
@@ -803,18 +916,20 @@ impl Drop for Opened {
     }
 }
 
-/// Opens the clipboard for `owner`, retrying a busy one [`OPEN_RETRIES`] times.
+/// Opens the clipboard for `owner`, retrying a busy one after each of [`RETRY_GAPS`].
 fn open_clipboard(owner: Option<HWND>) -> Result<Opened, ClipError> {
-    for attempt in 0..=OPEN_RETRIES {
-        if attempt > 0 {
-            std::thread::sleep(RETRY_GAP);
-        }
+    let mut retries = 0;
+    loop {
         // SAFETY: `owner` is our own window or none.
         if unsafe { OpenClipboard(owner) }.is_ok() {
-            return Ok(Opened);
+            return Ok(Opened { retries });
         }
+        let Some(gap) = RETRY_GAPS.get(retries as usize) else {
+            return Err(ClipError::Busy);
+        };
+        std::thread::sleep(*gap);
+        retries += 1;
     }
-    Err(ClipError::Busy)
 }
 
 /// A movable global memory block freed on drop unless handed to the clipboard via [`put`].
@@ -1460,12 +1575,23 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    /// A busy clipboard is tried again within a millisecond, and for no less long in all
+    /// than the old five 20 ms waits.
+    #[test]
+    fn a_busy_clipboard_is_retried_soon_then_for_as_long_as_before() {
+        assert!(RETRY_GAPS[0] <= Duration::from_millis(1));
+        assert!(RETRY_GAPS.windows(2).all(|w| w[0] <= w[1]));
+        assert!(RETRY_GAPS.iter().sum::<Duration>() >= Duration::from_millis(100));
+    }
+
     #[test]
     fn a_reply_dropped_unanswered_reports_a_failure() {
         let (reply, rx) = counting();
         let request = Request {
             content: Content::Text(String::new()),
             answer: reply,
+            asked: Instant::now(),
+            started_owner: false,
         };
         // As when the owner thread ends with the request still in its inbox.
         drop(request);

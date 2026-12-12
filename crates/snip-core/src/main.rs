@@ -487,7 +487,8 @@ const UIA_DLL: PCWSTR = w!("uiautomationcore.dll");
 /// for its tree as soon as it appears, and the DLL must be there by then, not load on the
 /// overlay's thread before its first frame. Never waits and never fails the start: a
 /// failure is logged, and the DLL then loads at its first use as before. The same thread
-/// then starts the copy threads ([`snip_win::start_copy_threads`]).
+/// then starts the copy threads ([`snip_win::start_copy_threads`]) and the clipboard's
+/// ([`snip_output::start_clipboard_thread`]).
 fn preload_uia() {
     let spawned = std::thread::Builder::new()
         .name("facet-uia-preload".into())
@@ -508,6 +509,14 @@ fn preload_uia() {
             info!(
                 ms = started.elapsed().as_secs_f64() * 1000.0,
                 "copy threads started"
+            );
+            // Started by the first copy, the clipboard's owner thread and its PNG encoder
+            // cost it up to tens of milliseconds, for the same reason.
+            let started = Instant::now();
+            snip_output::start_clipboard_thread();
+            info!(
+                ms = started.elapsed().as_secs_f64() * 1000.0,
+                "clipboard thread started"
             );
         });
     if let Err(e) = spawned {
