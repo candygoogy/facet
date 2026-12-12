@@ -208,8 +208,9 @@ impl Tap for Rows {
 }
 
 /// A tap gets the picture's own pixels bottom-up, transparent black in the gap below the
-/// second monitor, before the picture is in, on the copy thread. A small selection's tap
-/// (copied on this thread) and a freeform's write nothing.
+/// second monitor, before the picture is in, on the copy thread; a freeform's rows are cut
+/// to its shape as its picture is. A small selection's tap (copied on this thread) writes
+/// nothing.
 #[test]
 fn a_tap_gets_the_rows_bottom_up_before_the_picture() {
     let monitor = |id, bounds| Monitor {
@@ -224,12 +225,25 @@ fn a_tap_gets_the_rows_bottom_up_before_the_picture() {
     ])
     .unwrap();
     let frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
+    let freeform = |points: &[(i32, i32)]| {
+        let mut f = snip_geometry::FreeformPath::new();
+        for &(x, y) in points {
+            f.push(snip_geometry::Point { x, y });
+        }
+        Region::Path(f.close().unwrap())
+    };
     for (region, written) in [
-        (rect(0, 0, 1600, 768), true),
-        (rect(1000, 500, 1100, 520), false),
+        (Region::Rect(rect(0, 0, 1600, 768)), true),
+        (Region::Rect(rect(1000, 500, 1100, 520)), false),
+        // Across both monitors and the gap below the second one.
+        (
+            freeform(&[(300, 10), (1500, 400), (1200, 760), (40, 600)]),
+            true,
+        ),
+        (freeform(&[(0, 0), (20, 0), (0, 20)]), false),
     ] {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut readback = start_read(&frozen, &Region::Rect(region)).unwrap();
+        let mut readback = start_read(&frozen, &region).unwrap();
         readback.tap(Box::new(Rows {
             rows: Vec::new(),
             done: tx,
@@ -247,7 +261,7 @@ fn a_tap_gets_the_rows_bottom_up_before_the_picture() {
         let Some(rows) = rows else {
             continue;
         };
-        let stride = region.width() as usize * 4;
+        let stride = picture.bitmap.size.w as usize * 4;
         let flipped: Vec<u8> = picture
             .bitmap
             .bgra
@@ -257,18 +271,14 @@ fn a_tap_gets_the_rows_bottom_up_before_the_picture() {
             .copied()
             .collect();
         assert!(rows == flipped, "the rows of {region:?} differ");
+        if let Region::Path(path) = &region {
+            // Cut to the shape: a corner of its bounds is outside it, its middle inside.
+            assert_eq!(picture.bitmap.pixel(0, 0), Some([0, 0, 0, 0]));
+            let b = path.bounds();
+            let (x, y) = (b.width() / 2, b.height() / 2);
+            assert_eq!(picture.bitmap.pixel(x, y).map(|p| p[3]), Some(255));
+        }
     }
-    let mut f = snip_geometry::FreeformPath::new();
-    for (x, y) in [(0, 0), (20, 0), (0, 20)] {
-        f.push(snip_geometry::Point { x, y });
-    }
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut readback = start_read(&frozen, &Region::Path(f.close().unwrap())).unwrap();
-    readback.tap(Box::new(Rows {
-        rows: Vec::new(),
-        done: tx,
-    }));
-    assert_eq!(rx.try_recv(), Ok(None));
 }
 
 /// Magnetic edges' luma of a desktop over `OFF_THREAD_MIN` bytes is converted on the copy
