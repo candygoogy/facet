@@ -8,8 +8,9 @@ pub mod names;
 pub mod save;
 
 pub use clipboard::{
-    ClipError, ClipPng, DibBlock, copy_dib_then, copy_files, copy_image, copy_image_then,
-    copy_text, flush_clipboard, paste_image, read_files, read_image, read_text,
+    ClipError, ClipPng, DibBlock, PlaceSteps, copy_dib_then, copy_files, copy_image,
+    copy_image_then, copy_text, flush_clipboard, last_place_steps, paste_image, read_files,
+    read_image, read_text, start_clipboard_thread,
 };
 pub use drag::{drag_out, drag_thumbnail};
 pub use encode::{encode_jpg, encode_png};

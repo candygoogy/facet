@@ -5605,10 +5605,21 @@ impl App {
         if let Some(d) = timing {
             d.copy_ms = on_clipboard_ms.zip(d.read_ms).map(|(all, read)| all - read);
         }
+        // The clipboard thread's steps, written just before it answered.
+        let steps = snip_output::last_place_steps();
         info!(
             ms = on_clipboard_ms,
             w = size.map(|s| s.w),
             h = size.map(|s| s.h),
+            wait_ms = steps.wait_ms,
+            started_owner = steps.started_owner,
+            open_ms = steps.open_ms,
+            open_retries = steps.open_retries,
+            empty_ms = steps.empty_ms,
+            other_owner = steps.other_owner,
+            set_ms = steps.set_ms,
+            close_ms = steps.close_ms,
+            png_ms = steps.png_ms,
             "capture: on the clipboard"
         );
         if sound_wanted(copy_failed, &self.settings.screenshots) {
