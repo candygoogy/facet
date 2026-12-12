@@ -293,21 +293,12 @@ fn flatten_with(
     Ok(flat)
 }
 
-/// With a [`Region::Path`], clears the pixels of `flat` (its bounds) outside the shape.
+/// With a [`Region::Path`], clears the pixels of `flat` (its bounds) outside the shape:
+/// the runs outside are zeroed whole, with no mask the size of the picture made first and
+/// no look at each pixel.
 fn cut_to(out: &Region, flat: &mut Bitmap) {
     if let Region::Path(path) = out {
-        let mask = path.mask();
-        for (px, m) in flat
-            .bgra
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(mask.bgra.as_chunks::<4>().0)
-        {
-            if m[3] == 0 {
-                *px = [0; 4];
-            }
-        }
+        path.clear_outside(&mut flat.bgra);
     }
 }
 
