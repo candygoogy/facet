@@ -978,13 +978,18 @@ enum SaveTarget {
 
 struct SaveJob {
     capture: u64,
-    bitmap: Arc<Bitmap>,
+    picture: SavePicture,
     target: SaveTarget,
-    format: ImageFormat,
     /// A pinned capture's pin, saved as PNG: it takes the file's bytes as its own PNG as
     /// soon as they are encoded, before the file is written, instead of encoding the same
     /// picture again (C3, [`App::pin_png_made`]).
     pin: Option<PinId>,
+}
+
+enum SavePicture {
+    Encode(Arc<Bitmap>, ImageFormat),
+    /// Save as PNG from a pin. Core made these bytes with the file encoder.
+    PinPng(Arc<Vec<u8>>),
 }
 
 /// The worker thread that encodes and saves, one picture after the other.
@@ -1000,9 +1005,7 @@ impl SaveWorker {
             .name("snip-save".into())
             .spawn(move || {
                 for job in rx {
-                    let outcome = save(&job, |pin, png| {
-                        // Its drag image too, as the pin's own encode makes it.
-                        let thumb = snip_output::drag_thumbnail(&job.bitmap);
+                    let outcome = save(&job, |pin, png, thumb| {
                         mailbox.send(Event::Call(Box::new(move |app: &mut App| {
                             app.pin_png_made(pin, png, thumb);
                         })));
@@ -1031,13 +1034,19 @@ impl Drop for SaveWorker {
     }
 }
 
-/// Encodes `job`'s picture once, hands those bytes to `to_pin` when the job carries a pin
-/// (before the file is written), then writes the file.
-fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>)) -> SaveOutcome {
-    let bytes = Arc::new(snip_output::encode_for_file(&job.bitmap, job.format));
-    if let Some(pin) = job.pin {
-        to_pin(pin, Arc::clone(&bytes));
-    }
+/// A pinned capture shares its PNG with the pin before writing the file. A later
+/// Save as PNG from the pin already has those bytes.
+fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap)) -> SaveOutcome {
+    let (bytes, format) = match &job.picture {
+        SavePicture::Encode(bitmap, format) => {
+            let bytes = Arc::new(snip_output::encode_for_file(bitmap, *format));
+            if let Some(pin) = job.pin {
+                to_pin(pin, Arc::clone(&bytes), snip_output::drag_thumbnail(bitmap));
+            }
+            (bytes, *format)
+        }
+        SavePicture::PinPng(png) => (Arc::clone(png), ImageFormat::Png),
+    };
     let path = match &job.target {
         SaveTarget::Auto { folder, name } => unique_path(folder, name, Path::exists),
         SaveTarget::Exact(path) => path.clone(),
@@ -1048,7 +1057,7 @@ fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>)) -> SaveOutcome 
             kind: SaveFailure::Other,
         };
     };
-    snip_output::save_encoded(&bytes, folder, &name.to_string_lossy(), job.format)
+    snip_output::save_encoded(&bytes, folder, &name.to_string_lossy(), format)
 }
 
 /// The auto-save of pinned capture `capture`, into `folder` as `name`: a PNG save makes
@@ -1063,9 +1072,8 @@ fn pinned_save_job(
 ) -> SaveJob {
     SaveJob {
         capture,
-        bitmap,
+        picture: SavePicture::Encode(bitmap, format),
         target: SaveTarget::Auto { folder, name },
-        format,
         pin: (format == ImageFormat::Png).then_some(pin),
     }
 }
@@ -5673,9 +5681,8 @@ impl App {
         }
         let job = SaveJob {
             capture,
-            bitmap,
+            picture: SavePicture::Encode(bitmap, format),
             target,
-            format,
             pin: None,
         };
         let sent = self
@@ -6753,7 +6760,7 @@ impl App {
     }
 
     /// "Save as": asks where, over the pin (the dialog's owner, so it shows above it), then
-    /// saves the pin's picture there, decoded off this thread. A failure says so in the
+    /// saves the pin's picture there. A failure says so in the
     /// toast, as the editor's does.
     fn save_pin_as(&mut self, id: PinId, png: Arc<Vec<u8>>, area: Rect) {
         let suggested = file_name(
@@ -6765,20 +6772,24 @@ impl App {
         let Some((path, format)) = snip_output::save_as_dialog(owner, &suggested) else {
             return;
         };
-        self.decode_pin(png, move |app, bitmap| {
-            app.save_pin_job(bitmap, SaveTarget::Exact(path), format, area);
-        });
+        self.save_pin_to(png, path, format, area);
     }
 
-    /// Hands `bitmap` to the saving thread for `target`, as no capture: a failure shows
+    fn save_pin_to(&mut self, png: Arc<Vec<u8>>, path: PathBuf, format: ImageFormat, area: Rect) {
+        // Even clipboard pins hold a fresh file-quality PNG from encode_pin_png.
+        // Only a different file format needs the pixels back.
+        match format {
+            ImageFormat::Png if png.is_empty() => warn!("pin: cannot read its picture back"),
+            ImageFormat::Png => self.save_pin_job(SavePicture::PinPng(png), path, area),
+            ImageFormat::Jpg => self.decode_pin(png, move |app, bitmap| {
+                app.save_pin_job(SavePicture::Encode(bitmap, format), path, area);
+            }),
+        }
+    }
+
+    /// A pin's own save goes through the same worker as captures. A failure shows
     /// the toast at `area` ([`App::on_pin_saved`]).
-    fn save_pin_job(
-        &mut self,
-        bitmap: Arc<Bitmap>,
-        target: SaveTarget,
-        format: ImageFormat,
-        area: Rect,
-    ) {
+    fn save_pin_job(&mut self, picture: SavePicture, path: PathBuf, area: Rect) {
         if self.saver.is_none() {
             self.saver = SaveWorker::start(self.mailbox.clone());
         }
@@ -6787,9 +6798,8 @@ impl App {
         self.pin_saves.push((capture, area));
         let job = SaveJob {
             capture,
-            bitmap,
-            target,
-            format,
+            picture,
+            target: SaveTarget::Exact(path),
             pin: None,
         };
         let sent = self
@@ -9645,21 +9655,20 @@ mod tests {
         };
         let job = |px: [u8; 4]| SaveJob {
             capture: 1,
-            bitmap: Arc::new(filled(4, 4, px)),
+            picture: SavePicture::Encode(Arc::new(filled(4, 4, px)), ImageFormat::Png),
             target: SaveTarget::Auto {
                 folder: dir.clone(),
                 name: file_name(Kind::Screenshot, when, "png"),
             },
-            format: ImageFormat::Png,
             pin: None,
         };
         let saved = |outcome: SaveOutcome| match outcome {
             SaveOutcome::Saved(path) => path,
             other => panic!("not saved: {other:?}"),
         };
-        let first = saved(save(&job([255, 0, 0, 255]), |_, _| {}));
+        let first = saved(save(&job([255, 0, 0, 255]), |_, _, _| {}));
         let before = std::fs::read(&first).unwrap();
-        let second = saved(save(&job([0, 0, 255, 255]), |_, _| {}));
+        let second = saved(save(&job([0, 0, 255, 255]), |_, _, _| {}));
         assert_eq!(
             second.file_name().unwrap(),
             "Screenshot 2026-10-25 023000 (2).png"
@@ -9675,6 +9684,30 @@ mod tests {
             "Screen Recording 2026-10-25 023000 (2).mp4"
         );
         assert_eq!(std::fs::read(&clip).unwrap(), b"first clip");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_a_pin_as_png_writes_the_same_bytes_as_decoding_and_encoding_again() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-pin-save-{}", std::process::id()));
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let path = dir.join("pin.png");
+        let mut picture = filled(17, 19, [10, 200, 30, 255]);
+        for pixel in [[20, 10, 50, 255], [3, 5, 37, 83]] {
+            picture.bgra[4..8].copy_from_slice(&pixel);
+            let png = Arc::new(snip_output::encode_png(&picture));
+            let decoded = snip_output::encode::decode_png(&png).unwrap();
+            let expected = snip_output::encode_for_file(&decoded, ImageFormat::Png);
+            app.save_pin_to(png, path.clone(), ImageFormat::Png, Rect::default());
+            // The save worker finishes queued writes on drop, without a UI turn.
+            drop(app.saver.take());
+            assert_eq!(std::fs::read(&path).unwrap(), expected);
+        }
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9694,7 +9727,7 @@ mod tests {
             pinned_save_job(9, Arc::clone(&picture), dir.clone(), name, format, pin)
         };
         let mut given = Vec::new();
-        let outcome = save(&job(ImageFormat::Png), |to, png| given.push((to, png)));
+        let outcome = save(&job(ImageFormat::Png), |to, png, _| given.push((to, png)));
         let SaveOutcome::Saved(path) = outcome else {
             panic!("not saved: {outcome:?}");
         };
@@ -9704,7 +9737,7 @@ mod tests {
         let jpg = job(ImageFormat::Jpg);
         assert_eq!(jpg.pin, None);
         assert!(matches!(
-            save(&jpg, |_, _| panic!("a JPEG is no pin's PNG")),
+            save(&jpg, |_, _, _| panic!("a JPEG is no pin's PNG")),
             SaveOutcome::Saved(_)
         ));
         let _ = std::fs::remove_dir_all(&dir);
