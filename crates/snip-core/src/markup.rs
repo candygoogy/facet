@@ -574,9 +574,10 @@ impl Markup {
             .reduce(|a, b| a.union(&b))
     }
 
-    /// [`Markup::take_dirty`] as the few rectangles it is kept in.
-    pub(crate) fn take_dirty_parts(&mut self) -> Vec<Rect> {
-        std::mem::take(&mut self.dirty)
+    /// [`Markup::take_dirty`] as the few rectangles it is kept in. Their list stays
+    /// allocated for the next changes: a stroke's moves take them without allocating.
+    pub(crate) fn take_dirty_parts(&mut self) -> std::vec::Drain<'_, Rect> {
+        self.dirty.drain(..)
     }
 
     /// The selected shape as it shows now (its new version while it is moved).

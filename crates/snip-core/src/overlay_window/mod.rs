@@ -7468,11 +7468,13 @@ impl State {
         }
         let dirty = s.markup.take_dirty_parts();
         for w in &mut self.windows {
-            for &d in &dirty {
+            for &d in dirty.as_slice() {
                 add_part(&mut w.drawing_dirty, d, snip_draw::CHANGED_PARTS);
             }
         }
-        if repaint || effect != Effect::None || !dirty.is_empty() {
+        let changed = !dirty.as_slice().is_empty();
+        drop(dirty);
+        if repaint || effect != Effect::None || changed {
             self.redraw();
         }
     }

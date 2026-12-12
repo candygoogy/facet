@@ -4898,9 +4898,10 @@ impl State {
         {
             self.scheduled = (!self.whole).then(|| self.parts.clone());
         }
+        let (view, canvas) = (self.view(), self.canvas());
         for d in self.markup.take_dirty_parts() {
-            let r = self.view().to_target(RectF::from(d));
-            if let Some(r) = r.intersect(&self.canvas()) {
+            let r = view.to_target(RectF::from(d));
+            if let Some(r) = r.intersect(&canvas) {
                 under.push(r);
                 self.parts.push(r);
             }
