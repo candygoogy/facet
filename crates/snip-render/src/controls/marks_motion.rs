@@ -20,6 +20,7 @@
 //! step. What goes fades where it was. A drag, a resize and a nudge are never eased. With
 //! Windows' "Animation effects" off, every mark is where the truth is at once.
 
+use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
@@ -392,6 +393,10 @@ struct LineState {
     /// When it came in where there was none, until it flies elsewhere: the compositor
     /// closes it in meanwhile, following `spring` ([`appear_curves`]).
     entrance: Option<Instant>,
+    /// Where the bars' acrylic shows the light while the line flies
+    /// ([`SelectionMotion::bars_light`]): the window it was on when its flight from one
+    /// highlighted window to another began; `None` for a flight from anything else.
+    bars: Option<Rect>,
 }
 
 /// A fade of the light under way ([`SelectionAnimations`]).
@@ -430,6 +435,10 @@ pub struct SelectionMotion {
     /// there with the zone line: the line's rectangle, but while a line comes in (the light
     /// is on its window at once); `None`: on the window.
     pub light: Option<Rect>,
+    /// Where the bars' acrylic shows the light while it flies from one window to another:
+    /// where it was before the flight, held until it lands, so the bars' blurred backdrop
+    /// is not repainted at every frame of the flight; `None`: where [`Self::light`] is.
+    pub bars_light: Option<Rect>,
     /// The outline's gaps while they open, as a share of the selection's gap (0.0: a solid
     /// line, 1.0: the selection's dashes); `None`: dashed.
     pub gap: Option<f32>,
@@ -458,6 +467,7 @@ impl SelectionMotion {
     /// The marks where the truth is.
     pub const SETTLED: SelectionMotion = SelectionMotion {
         light: None,
+        bars_light: None,
         gap: None,
         step: None,
         handles: None,
@@ -489,6 +499,7 @@ impl SelectionMotion {
         self.look().hash(h);
         self.label_fade.map(f32::to_bits).hash(h);
         self.light.hash(h);
+        self.bars_light.hash(h);
         // Not its opacity: the compositor runs it, frames do not.
         self.light_fade.map(|f| (f.rect, f.since)).hash(h);
         self.ghost
@@ -529,6 +540,43 @@ pub struct SelectionAnimations {
     /// Whether a highlight that comes back takes the line that went on
     /// ([`SelectionAnimations::set_fly_on`]).
     fly_on: bool,
+    /// The flight as its last frames drew it ([`SelectionAnimations::flying`]).
+    drawn: Cell<Option<DrawnFlight>>,
+}
+
+/// The line in flight as frames drew it: at the moment `at`, `drawn` (edges on whole
+/// pixels), and what the frame before that moment drew, `before`.
+#[derive(Debug, Clone, Copy)]
+struct DrawnFlight {
+    at: Instant,
+    before: Option<[f32; 4]>,
+    drawn: [f32; 4],
+}
+
+/// Where a flight's edges are drawn at a frame: where the spring has them (`spring`, on
+/// whole pixels), but an edge that would show the same pixel as the frame before (`before`)
+/// while it is not on its target (`to`) yet takes a pixel's step towards it, never past
+/// it, and an edge that took such steps goes on from where it was drawn until the spring
+/// passes it. So no frame of a flight shows an edge standing still before it lands: at
+/// some 0.8 pixel a refresh in its last pixels, it stood on one for two refreshes.
+fn drawn_edges(spring: [f32; 4], before: Option<[f32; 4]>, to: [f32; 4]) -> [f32; 4] {
+    let Some(before) = before else {
+        return spring;
+    };
+    let mut out = spring;
+    for i in 0..4 {
+        let (x, b, t) = (spring[i], before[i], to[i]);
+        if x == t {
+            continue;
+        }
+        let dir = (t - x).signum();
+        // Not past where the frame before drew it, towards the target, which that frame
+        // had not reached: a pixel on from there.
+        if (x - b) * dir <= 0.0 && (t - b) * dir > 0.0 {
+            out[i] = b + dir;
+        }
+    }
+    out
 }
 
 impl SelectionAnimations {
@@ -546,6 +594,7 @@ impl SelectionAnimations {
             fade_light: true,
             light_run: None,
             fly_on: true,
+            drawn: Cell::new(None),
         }
     }
 
@@ -597,7 +646,7 @@ impl SelectionAnimations {
         let target = whole(l.spring.target());
         let rect = match l.entrance {
             Some(_) => target,
-            None => whole(on_pixels(l.spring.at(now))),
+            None => whole(self.line_at(&l, now)),
         };
         Some(ZoneLineView {
             rect,
@@ -608,11 +657,44 @@ impl SelectionAnimations {
     }
 
     /// The zone line where it flies at `now`, on whole pixels; `None` while it comes in,
-    /// rests, or there is none.
+    /// rests, or there is none. Frames at later moments never draw an edge where the frame
+    /// before drew it until it lands ([`drawn_edges`]); a frame at the same moment draws
+    /// what the last one at that moment drew from the same frame before, and one at an
+    /// earlier moment (a change set off in the past) the spring's place.
     fn flying(&self, now: Instant) -> Option<RectF> {
-        self.line
+        let Some(l) = self
+            .line
             .filter(|l| l.entrance.is_none() && !l.spring.seated(now))
-            .map(|l| on_pixels(l.spring.at(now)))
+        else {
+            self.drawn.set(None);
+            return None;
+        };
+        let spring = edges(on_pixels(l.spring.at(now)));
+        let before = match self.drawn.get() {
+            None => None,
+            Some(d) if d.at == now => d.before,
+            Some(d) if d.at < now => Some(d.drawn),
+            Some(_) => return Some(rect(spring)),
+        };
+        let to = edges(on_pixels(l.spring.target()));
+        let drawn = drawn_edges(spring, before, to);
+        self.drawn.set(Some(DrawnFlight {
+            at: now,
+            before,
+            drawn,
+        }));
+        // Drawn on its target: landed, though the spring still nears it.
+        (drawn != to).then(|| rect(drawn))
+    }
+
+    /// Where the zone line is drawn at `now` while it is not coming in: in flight
+    /// ([`Self::flying`]), on its target once landed there, or where its spring rests.
+    fn line_at(&self, l: &LineState, now: Instant) -> RectF {
+        match self.flying(now) {
+            Some(r) => r,
+            None if l.spring.seated(now) => on_pixels(l.spring.at(now)),
+            None => on_pixels(l.spring.target()),
+        }
     }
 
     /// The selection shows `to` from `now`.
@@ -641,9 +723,12 @@ impl SelectionAnimations {
             // The line stays where it is and fades out there; while it still came in, the
             // compositor closes it in on its window meanwhile.
             Truth::Hover(_) if goes => {
+                let drawn = self.line.map(|l| self.line_at(&l, now));
                 if let Some(l) = &mut self.line {
-                    if l.entrance.is_none() {
-                        l.spring = Spring::new(self.omega, on_pixels(l.spring.at(now)), now);
+                    if l.entrance.is_none()
+                        && let Some(at) = drawn
+                    {
+                        l.spring = Spring::new(self.omega, at, now);
                     }
                     l.opacity = l.opacity.towards(0.0, now);
                 }
@@ -659,9 +744,9 @@ impl SelectionAnimations {
             // Window to window, or back while the line that went still fades: it flies on
             // from where it is, with the speed it has; one that went turns back from the
             // opacity it got to.
-            (Truth::Hover(_), Truth::Hover(r)) => self.fly_line(r, now),
+            (Truth::Hover(_), Truth::Hover(r)) => self.fly_line(r, now, true),
             (_, Truth::Hover(r)) if back => {
-                self.fly_line(r, now);
+                self.fly_line(r, now, false);
                 if let Some(l) = &mut self.line {
                     l.opacity = l.opacity.towards(1.0, now);
                 }
@@ -676,6 +761,7 @@ impl SelectionAnimations {
                     spring,
                     opacity: LineOpacity::full(now),
                     entrance: None,
+                    bars: None,
                 });
             }
             // A highlight where there was none: it fades in and closes in on the window, in
@@ -692,6 +778,7 @@ impl SelectionAnimations {
                         since: now,
                     },
                     entrance: Some(now),
+                    bars: None,
                 });
             }
             // A resize or a nudge of the selection is never eased.
@@ -713,10 +800,16 @@ impl SelectionAnimations {
     }
 
     /// The line flies to `r` from `now`, from where it is (also from its way in) and with
-    /// the speed it has.
-    fn fly_line(&mut self, r: Rect, now: Instant) {
+    /// the speed it has. From a highlighted window (`from_window`), the bars' acrylic keeps
+    /// showing the light on the window it was on until the flight lands
+    /// ([`SelectionMotion::bars_light`]); a turn in flight keeps what it holds.
+    fn fly_line(&mut self, r: Rect, now: Instant, from_window: bool) {
+        let flying = self.flying(now).is_some();
         match &mut self.line {
             Some(l) => {
+                if !flying {
+                    l.bars = from_window.then(|| whole(l.spring.target()));
+                }
                 l.spring.retarget(RectF::from(r), now);
                 l.entrance = None;
             }
@@ -725,6 +818,7 @@ impl SelectionAnimations {
                     spring: Spring::new(self.omega, RectF::from(r), now),
                     opacity: LineOpacity::full(now),
                     entrance: None,
+                    bars: None,
                 });
             }
         }
@@ -757,7 +851,7 @@ impl SelectionAnimations {
                 let at = self
                     .line
                     .filter(|l| l.entrance.is_none())
-                    .map_or(r, |l| whole(on_pixels(l.spring.at(now))));
+                    .map_or(r, |l| whole(self.line_at(&l, now)));
                 let from = run.map_or(0.0, |l| l.opacity(now));
                 Some(LightRun {
                     at: Some(at),
@@ -786,7 +880,10 @@ impl SelectionAnimations {
             Some(ease(since, length, curve)).filter(|k| *k < 1.0)
         };
         match self.truth {
-            Truth::Hover(_) => m.light = self.flying(now).map(whole),
+            Truth::Hover(_) => {
+                m.light = self.flying(now).map(whole);
+                m.bars_light = m.light.and(self.line.and_then(|l| l.bars));
+            }
             Truth::Selected(_) => {
                 if let Some((t, opens)) = self.commit {
                     if opens {
@@ -1428,6 +1525,45 @@ mod tests {
                 a.zone_line(moved + Duration::from_secs(1)).map(|z| z.rect),
                 Some(to)
             );
+        }
+    }
+
+    /// At 240 Hz, every frame of a flight shows the line somewhere new until it is on its
+    /// window, long flights and short, whatever the phase; then it stays, with nothing
+    /// left running. Drawn where the spring has it, the last pixels came two refreshes
+    /// apart (the line stood still for a refresh just before it landed).
+    #[test]
+    fn a_flight_never_shows_the_same_place_twice_before_it_lands() {
+        let now = Instant::now();
+        for d in [8, 20, 40, 90, 250, 800] {
+            let to = Rect {
+                left: LEFT.left + d,
+                top: LEFT.top + d / 2,
+                right: LEFT.right + d,
+                bottom: LEFT.bottom + d / 3,
+            };
+            for phase in 0..8u32 {
+                let mut a = SelectionAnimations::new(true);
+                a.show(Truth::Hover(LEFT), 150, now);
+                let moved = now + Duration::from_secs(1) + FRAME * phase / 8;
+                a.show(Truth::Hover(to), 150, moved);
+                let mut shown = a.zone_line(moved).map(|z| z.rect);
+                let mut n = 1;
+                while shown != Some(to) {
+                    let at = moved + FRAME * n;
+                    let now_shown = a.zone_line(at).map(|z| z.rect);
+                    assert_ne!(
+                        now_shown, shown,
+                        "{d} px, phase {phase}: still at refresh {n}"
+                    );
+                    shown = now_shown;
+                    n += 1;
+                    assert!(n < 240, "{d} px, phase {phase}: not landed");
+                }
+                let at = moved + FRAME * n;
+                assert_eq!(a.zone_line(at).map(|z| z.rect), Some(to));
+                assert!(!a.running(at), "{d} px, phase {phase}: still running");
+            }
         }
     }
 

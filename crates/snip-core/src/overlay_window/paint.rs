@@ -841,7 +841,12 @@ impl State {
                         );
                     }
                 }
-                if painted {
+                // A highlight change whose marks had nothing to repaint (the bars' acrylic
+                // holds the light where it was while it flies) still shows now: the line and
+                // the light commit below. It ends a deferral and a late latch as a frame does.
+                let shown_by_commit =
+                    !painted && marks_unchanged && changes_highlight && go.presents();
+                if painted || shown_by_commit {
                     let deferred = w.deferred.take();
                     let prev_latch = w.latch.take();
                     latch_cleared |= prev_latch.is_some();
@@ -899,7 +904,7 @@ impl State {
                     }
                     // Frames painted while the compositor fades (input, or the bars' own
                     // animations), and the one that starts the fade.
-                    if index == s.bar_window && s.pacing.is_some() {
+                    if painted && index == s.bar_window && s.pacing.is_some() {
                         let presented = marks_presented.unwrap_or(painting);
                         fade_frame = Some((
                             w.fade.is_some(),
