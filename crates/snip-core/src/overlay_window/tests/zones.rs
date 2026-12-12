@@ -700,6 +700,33 @@ fn zone_settled_click_before_the_light_takes_the_zone_only_where_the_selection_s
 }
 
 #[test]
+fn zone_wheel_can_enter_late_parts_without_a_pointer_move() {
+    let overlay = settled_overlay(false);
+    let mut state = overlay.state.borrow_mut();
+    state.zone_source = Some(Box::new(app_zones(
+        ZoneTree::new(window(), []),
+        Some(app_tree(true)),
+    )));
+    state.on_move(ON_BUTTON, false);
+    state.on_loupe_timer(Instant::now() + Duration::from_secs(1));
+    state.take_zones();
+    assert_eq!(
+        state.session.as_ref().unwrap().selection.zone(),
+        Some(window())
+    );
+    assert!(state.zone_wheel(-120));
+    assert_eq!(
+        state.session.as_ref().unwrap().selection.zone(),
+        Some(pane())
+    );
+    assert!(state.zone_wheel(-120));
+    assert_eq!(
+        state.session.as_ref().unwrap().selection.zone(),
+        Some(button())
+    );
+}
+
+#[test]
 fn zone_settled_changes_nothing_under_a_resting_pointer() {
     let after = |o: &Overlay, ms: u64| {
         o.state

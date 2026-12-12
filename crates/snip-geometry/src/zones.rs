@@ -494,12 +494,15 @@ impl ZoneLevel {
     /// smaller ones, stopping at the window and at the smallest. Returns the new pick.
     pub fn wheel(&mut self, chain: &[Zone], notches: i32) -> Option<Zone> {
         let current = self.pick(chain)?;
-        let last = chain.len() - 1;
+        self.wheel_from(chain, current.rect, notches)
+    }
+
+    /// Step from the lit rectangle even when a worker has since supplied
+    /// deeper levels and the chain now has a different default.
+    pub fn wheel_from(&mut self, chain: &[Zone], lit: Rect, notches: i32) -> Option<Zone> {
+        let last = chain.len().checked_sub(1)?;
         let default = self.default.min(last);
-        let at = chain
-            .iter()
-            .position(|z| z.rect == current.rect)
-            .unwrap_or(default);
+        let at = chain.iter().position(|z| z.rect == lit).unwrap_or(default);
         let to = (at as i64 - i64::from(notches)).clamp(0, last as i64) as usize;
         self.held = (to != default).then_some(chain[to].rect);
         Some(chain[to])

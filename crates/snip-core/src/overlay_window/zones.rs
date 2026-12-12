@@ -1113,7 +1113,18 @@ impl State {
             return true;
         }
         s.zones.wheel_part -= notches * NOTCH;
-        let picked = s.zones.level.wheel(&s.zones.chain, notches);
+        let lit = s.selection.zone();
+        // A delivery invalidates the hit test but leaves the resting light alone.
+        // Rebuild on an explicit step so even a late part is reachable right away.
+        if s.zones.occluders_for.is_none()
+            && let Some(p) = s.last_pointer
+        {
+            self.zone_at(p);
+        }
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        let picked = lit.and_then(|r| s.zones.level.wheel_from(&s.zones.chain, r, notches));
         if s.selection.set_zone(picked.map(|z| z.rect)) {
             s.zones.why = "wheel";
             self.redraw();
