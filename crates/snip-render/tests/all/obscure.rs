@@ -619,6 +619,31 @@ fn a_blur_with_nothing_changed_under_it_is_not_made_again() {
 }
 
 #[test]
+fn each_blur_depends_on_objects_through_its_own_position() {
+    let renderer = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 120, h: 120 };
+    let mut target = renderer.offscreen(size).unwrap();
+    let mut d = Document::new(size);
+    let area = rf(10.0, 10.0, 90.0, 90.0);
+    d.add(blur(area, BlurLook::Blur, 3));
+    let middle = d.add(line(p(15.0, 20.0), p(80.0, 20.0), RED, 4.0));
+    d.add(blur(area, BlurLook::Pixelate, 3));
+    let mut draw = |doc: &Document| {
+        let mut pt = target.begin().unwrap();
+        paint_document(&mut pt, None, doc, None, None, ViewTransform::IDENTITY);
+        pt.finish().unwrap();
+        target.blurs_made()
+    };
+    assert_eq!(draw(&d), 2);
+    assert_eq!(draw(&d), 2);
+    assert!(d.replace(middle, line(p(15.0, 45.0), p(80.0, 45.0), RED, 4.0)));
+    // The second key must change, triggering the whole under-pass.
+    assert_eq!(draw(&d), 4);
+    assert!(d.undo());
+    assert_eq!(draw(&d), 4);
+}
+
+#[test]
 fn a_blur_dragged_larger_makes_few_scratch_bitmaps() {
     // A bitmap larger than every kept one is made half as large
     // again. A blur dragged from 100 to 2800 pixels in 300-pixel moves outgrows a 256-pixel

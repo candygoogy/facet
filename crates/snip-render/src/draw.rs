@@ -158,13 +158,14 @@ pub(crate) fn in_order<'a>(
     in_progress: Option<&'a Object>,
     hidden: Option<ObjectId>,
 ) -> Vec<Drawn<'a>> {
-    let mut out = Vec::new();
+    let objects = doc.stamped();
+    let mut out = Vec::with_capacity(objects.size_hint().0 + usize::from(in_progress.is_some()));
     let mut placed = false;
     let fresh = |object| Drawn {
         object,
         stamp: None,
     };
-    for (id, stamp, o) in doc.stamped() {
+    for (id, stamp, o) in objects {
         if Some(id) == hidden {
             if let Some(n) = in_progress {
                 out.push(fresh(n));
@@ -263,19 +264,21 @@ fn blur_keys(
     backing: Option<&Backing<'_>>,
 ) -> Option<Vec<u64>> {
     use std::hash::{Hash, Hasher};
-    let last = shown.last()?.index;
-    let stamps: Option<Vec<u64>> = objects[..=last].iter().map(|d| d.stamp).collect();
-    let stamps = stamps?;
+    // Each successive key extends the same sequence of fixed-width stamps.
+    // Finish a snapshot of the hash at each visible blur, then continue with
+    // the next object, including intervening blurs outside the current clip.
+    let mut h = std::collections::hash_map::DefaultHasher::new();
     let origin = backing.map(|b| (b.origin.x, b.origin.y));
-    let keys = shown
-        .iter()
-        .map(|s| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            origin.hash(&mut h);
-            stamps[..=s.index].hash(&mut h);
-            h.finish()
-        })
-        .collect();
+    origin.hash(&mut h);
+    let mut start = 0;
+    let mut keys = Vec::with_capacity(shown.len());
+    for s in shown {
+        for d in &objects[start..=s.index] {
+            d.stamp?.hash(&mut h);
+        }
+        keys.push(h.finish());
+        start = s.index + 1;
+    }
     Some(keys)
 }
 
