@@ -215,18 +215,19 @@ thread_local! {
 }
 
 /// The system's move history as `GetMouseMovePointsEx` gives it: up to 64 positions
-/// ending at `m` (time 0: its latest), newest first.
-fn fake_history(m: MovePoint) -> Vec<MovePoint> {
+/// ending at `m` (time 0: its latest), newest first, into `out`.
+fn fake_history(m: MovePoint, out: &mut Vec<MovePoint>) {
+    out.clear();
     PATH.with_borrow(|path| {
         let Some(end) = path
             .iter()
             .rposition(|q| q.at == m.at && (m.time == 0 || q.time == m.time))
         else {
-            return Vec::new();
+            return;
         };
         let start = end.saturating_sub(snip_win::MOVE_HISTORY - 1);
-        path[start..=end].iter().rev().copied().collect()
-    })
+        out.extend(path[start..=end].iter().rev().copied());
+    });
 }
 
 fn stroke_points(overlay: &Overlay) -> Vec<snip_geometry::PointF> {

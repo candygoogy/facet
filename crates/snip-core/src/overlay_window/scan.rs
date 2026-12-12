@@ -1,6 +1,7 @@
 //! Scan text, its words and redactions, and the QR chips.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::Instant;
 
 use snip_capture::start_read;
@@ -14,6 +15,9 @@ use snip_render::{
 use snip_text::Recognised;
 
 use tracing::{info, warn};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
 
 use super::extractor::ToastOn;
 use super::{Cancel, Session, State, TEXT_COPIED, region_bounds};
@@ -31,6 +35,7 @@ impl State {
         if !self.text.enabled() {
             return;
         }
+        let wake = self.scan_wake();
         let Some(s) = &mut self.session else { return };
         s.markup.set_scan_text(true);
         if let Some(region) = s.selection.region().cloned() {
@@ -47,7 +52,15 @@ impl State {
                 self.text.cancel();
                 s.scan = s.scan.cleared();
                 match s.frozen.as_ref().map(|f| start_read(f, &region)) {
-                    Some(Ok(reading)) => {
+                    Some(Ok(mut reading)) => {
+                        // A large one is copied out on the copy thread, which wakes the
+                        // loop once it is done: the pixels then go to the recogniser on
+                        // that turn, not at the next frame's.
+                        if reading.off_thread()
+                            && let Some(wake) = wake
+                        {
+                            reading.wake_with(wake);
+                        }
                         let b = region_bounds(&region);
                         s.scan.shared.origin = Some(Point {
                             x: b.left,
@@ -64,6 +77,27 @@ impl State {
             }
         }
         self.redraw();
+    }
+
+    /// What the copy thread calls once it has copied a scan's pixels out: an empty message
+    /// posted to this thread, which does nothing but end the loop's wait (for the next
+    /// frame, while the scan's glow animates), so that [`State::poll_scan`] takes the
+    /// pixels at once. It goes to no window, so it changes nothing of theirs. None in
+    /// tests, which turn the loop themselves, unless they set one.
+    fn scan_wake(&self) -> Option<snip_win::Wake> {
+        if let Some(wake) = &self.scan_wake {
+            return Some(Arc::clone(wake));
+        }
+        if self.test_mode {
+            return None;
+        }
+        // SAFETY: plain call; this is the thread whose loop polls the scan.
+        let thread = unsafe { GetCurrentThreadId() };
+        Some(Arc::new(move || {
+            // SAFETY: plain call, allowed from any thread; to a thread gone since (or one
+            // whose queue is full) it fails harmlessly, and the loop looks again anyway.
+            let _ = unsafe { PostThreadMessageW(thread, WM_NULL, WPARAM(0), LPARAM(0)) };
+        }))
     }
 
     /// "Scan text" clicked in Scan text mode: the mode ends, as when a drawing tool is
