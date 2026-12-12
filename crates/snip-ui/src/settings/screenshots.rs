@@ -180,7 +180,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 switch_card(
                     model,
                     "screenshots.zones_light",
-                    "Light only where the pointer stops",
+                    "Wait for the pointer to stop at first",
                     |s| s.screenshots.zones_light == ZonesLight::Settled,
                     |s, v| {
                         s.screenshots.zones_light = if v {
@@ -192,7 +192,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                     cx,
                 )
                 .dependent()
-                .description("Nothing lights while the pointer travels"),
+                .description("The first zone lights once the pointer stops, then the outline follows it"),
                 sh.rectangle_zones != RectangleZones::Off,
             )
             .into_any_element(),
