@@ -8346,7 +8346,7 @@ fn capture_drawing(s: &mut Session) -> Option<Document> {
         let _ = s.markup.finish_drag();
     }
     if s.keeps_selection() {
-        s.markup.result()
+        s.markup.take_drawing()
     } else {
         None
     }

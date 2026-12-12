@@ -577,13 +577,13 @@ impl Markup {
         self.doc.get(id)
     }
 
-    /// The drawing to copy with the selection, `None` when there is none.
-    pub(crate) fn result(&self) -> Option<Document> {
-        self.doc
-            .objects()
-            .next()
-            .is_some()
-            .then(|| self.doc.clone())
+    /// Takes the drawing when confirming a capture. The exit fade uses the marks already
+    /// on screen, so it needs no second copy of the strokes or their undo history.
+    pub(crate) fn take_drawing(&mut self) -> Option<Document> {
+        self.has_drawing().then(|| {
+            let empty = Document::new(self.doc.canvas());
+            std::mem::replace(&mut self.doc, empty)
+        })
     }
 
     fn mark(&mut self, r: Rect) {
@@ -902,10 +902,6 @@ impl Markup {
     /// the toolbar and its flyout go, the tool and the style stay. Returns markup as it was,
     /// for [`Markup::restore`].
     pub(crate) fn start_over(&mut self) -> Markup {
-        let mut old = self.clone();
-        old.held = None;
-        old.restyled = false;
-        old.close_flyout();
         let tool = self.tools.tool();
         let mut fresh = Markup::new(self.canvas, *self.tools.style());
         let _ = fresh.tools.set_tool(tool);
@@ -923,7 +919,10 @@ impl Markup {
         fresh.record_sound = self.record_sound;
         fresh.revision = self.revision + 1;
         fresh.dirty = vec![self.canvas];
-        *self = fresh;
+        let mut old = std::mem::replace(self, fresh);
+        old.held = None;
+        old.restyled = false;
+        old.close_flyout();
         old
     }
 
@@ -2408,6 +2407,22 @@ mod tests {
     }
 
     #[test]
+    fn a_confirmed_capture_takes_the_drawing_and_its_undo_history() {
+        let sel = selected(at(100, 100), at(499, 399));
+        let mut m = markup_for(&sel);
+        click(&mut m, &sel, ControlId::Pen);
+        pen_line(&mut m, &sel, at(200, 200), at(300, 200));
+        let canvas = m.doc.canvas();
+        let mut drawing = m.take_drawing().unwrap();
+        assert_eq!(drawing.objects().count(), 1);
+        assert!(drawing.undo());
+        assert!(drawing.objects().next().is_none());
+        assert_eq!(m.doc.canvas(), canvas);
+        assert!(!m.has_drawing());
+        assert!(!m.doc.can_undo());
+    }
+
+    #[test]
     fn starting_over_keeps_the_old_drawing_and_history_for_a_restore() {
         let sel = selected(at(100, 100), at(499, 399));
         let mut m = markup_for(&sel);
@@ -2499,7 +2514,7 @@ mod tests {
         let mut base = Bitmap::new(r.size());
         base.bgra.fill(0xff);
         let renderer = Renderer::new(Backend::Software).unwrap();
-        let doc = m.result().unwrap();
+        let doc = m.take_drawing().unwrap();
         let flat = flatten(&renderer, &base, &doc, at(r.left, r.top), &region).unwrap();
         let pen = default_style().pen.0;
         assert_eq!(flat.pixel(50, 50), Some([pen.b, pen.g, pen.r, 0xff]));
