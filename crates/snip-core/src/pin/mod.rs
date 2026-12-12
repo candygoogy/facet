@@ -69,6 +69,32 @@ pub(crate) fn land_on() -> bool {
     })
 }
 
+/// The environment variable that, set to `0` (`off`, `false`), lets clicks through the
+/// closing overlay before a capture's pin is made, as before ([`first`]). For the screen
+/// session's comparison of the slow pin. Read once; removed after.
+pub(crate) const PIN_FIRST_VAR: &str = "SNIP_PIN_FIRST";
+
+/// Whether a capture's pin is made before the closing overlay lets clicks through
+/// ([`PIN_FIRST_VAR`]). A pin took 11.4 and 11.8 ms against 2.3, twice in 17: the 9.4 ms
+/// more came between its landing being set and its windows being shown, and no step
+/// stalled in hundreds of pins made without one (hidden, off the screen, with the graphics
+/// card and the compositor busy, with the overlay's priorities). What only the overlay
+/// adds: click-through from the confirm, it hands the pointer to the program under it,
+/// which may give it another shape just as the pin's windows show; Windows' input calls
+/// stall by the same 9.4 ms in the screen sessions. Suspected, not reproduced: the overlay
+/// stays the pointer's window for the pin's making and lets clicks through from the
+/// hand-back that follows it at once, and `capture: pinned` says `pointer_changed`.
+pub(crate) fn first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = switched_off(PIN_FIRST_VAR);
+        if off {
+            warn!("pin: the closing overlay lets clicks through before the pin ({PIN_FIRST_VAR})");
+        }
+        !off
+    })
+}
+
 /// Whether the environment variable `var` is set to `0`, `off` or `false`.
 fn switched_off(var: &str) -> bool {
     std::env::var(var).is_ok_and(|v| {
@@ -495,24 +521,39 @@ impl PinManager {
                 .collect();
             window::lowest_of(&hwnds)
         };
-        window.show_at(rect, under, self.options.show);
+        let show = self.options.show;
+        let chrome = window
+            .state
+            .chrome
+            .borrow()
+            .as_ref()
+            .map(|c| (c.hwnd, c.layer.margin()));
+        // A reused window whose chrome an overlay still holds, its pin under that overlay:
+        // it stays above it until the give-back puts it over the pin ([`window::uncover`]).
+        // Over a pin on top it would lie under the picture.
+        let keep_z = window.state.covered.get() && under.is_some();
+        // Both windows in one call to Windows where it takes it (`show_ms`); else, or
+        // without a chrome, one call each (`show_ms`, then `chrome_ms`).
+        let together = chrome.is_some_and(|(c, margin)| {
+            window::show_with_chrome(window.hwnd, c, rect, margin, under, keep_z, show)
+        });
+        if !together {
+            window.show_at(rect, under, show);
+        }
         let pin_shown = Instant::now();
-        if let Some(c) = window.state.chrome.borrow().as_ref() {
-            let margin = c.layer.margin();
-            window.state.follower.set(Some((c.hwnd, margin)));
-            if window.state.covered.get() && under.is_some() {
-                // A reused window whose chrome an overlay still holds, its pin under that
-                // overlay: it stays above it until the give-back puts it over the pin
-                // ([`window::uncover`]). Over a pin on top it would lie under the picture.
-                window::show_chrome_at(c.hwnd, rect, margin, self.options.show);
-            } else {
-                window::show_chrome_over(c.hwnd, window.hwnd, rect, margin, self.options.show);
+        if let Some((c, margin)) = chrome {
+            window.state.follower.set(Some((c, margin)));
+            match (together, keep_z) {
+                (true, _) => {}
+                (false, true) => window::show_chrome_at(c, rect, margin, show),
+                (false, false) => window::show_chrome_over(c, window.hwnd, rect, margin, show),
             }
         }
         let chrome_shown = Instant::now();
         info!(id = id.0, w = size.w, h = size.h, "pin: shown");
         // Each step's time, so a slow pin names its step: the frame laid out and its landing
-        // set, the picture's surface made, painted, committed, then the two windows shown.
+        // set, the picture's surface made, painted, committed, then the two windows shown
+        // (`show_ms`: both in one call, `chrome_ms` then next to nothing).
         let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
         window::made(
             window.hwnd,

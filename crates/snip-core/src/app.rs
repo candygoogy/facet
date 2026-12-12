@@ -6295,6 +6295,9 @@ impl App {
         skip_hidden_scan: bool,
     ) {
         let started = Instant::now();
+        // The pointer's shape before and after, for the log: a change while the pin's windows
+        // show is the suspected cause of a pin's rare 9.4 ms more ([`crate::pin::first`]).
+        let pointer = snip_win::cursor_state().map(|c| c.handle);
         // As for a copy: never the pointer in the picture.
         if frozen.clean_pending() {
             frozen.settle();
@@ -6342,7 +6345,9 @@ impl App {
         };
         match pinned {
             Ok(pin) => {
-                info!(pin = pin.0, ms = ms_since(started), "capture: pinned");
+                let ms = ms_since(started);
+                let pointer_changed = snip_win::cursor_state().map(|c| c.handle) != pointer;
+                info!(pin = pin.0, ms, pointer_changed, "capture: pinned");
                 self.pin_delivery = Some(pin);
                 self.deliver(region, drawing, false, frozen, false, skip_hidden_scan);
                 self.pin_delivery = None;

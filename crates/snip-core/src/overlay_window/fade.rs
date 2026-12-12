@@ -103,11 +103,23 @@ impl State {
                 | OverlayResult::ColorCopied { .. }
                 | OverlayResult::TextCopied { .. }
         );
+        // A pin is made before the windows let clicks through ([`crate::pin::first`]).
+        let click_through_now = !(matches!(result, OverlayResult::Pin(..)) && crate::pin::first());
         if let Some(frozen) = session.frozen.take() {
             self.result = Some((result, frozen));
         }
         if fade {
-            self.start_exit(session, None, None, false, false, None, false, restore_now);
+            self.start_exit(
+                session,
+                None,
+                None,
+                false,
+                false,
+                None,
+                false,
+                restore_now,
+                click_through_now,
+            );
         } else {
             self.hide(session);
         }
@@ -141,7 +153,17 @@ impl State {
         if let Some(frozen) = session.frozen.take() {
             self.result = Some((result, frozen));
         }
-        self.start_exit(session, Some(until), None, false, true, None, false, false);
+        self.start_exit(
+            session,
+            Some(until),
+            None,
+            false,
+            true,
+            None,
+            false,
+            false,
+            true,
+        );
     }
 
     /// Closes the overlay into a recording: when counting down with animations enabled, holds
@@ -211,6 +233,7 @@ impl State {
             true,
             show_capture_bar,
             morph,
+            true,
             true,
             true,
         );
@@ -477,6 +500,7 @@ impl State {
         record_morph: Option<super::RecordMorphExit>,
         fade_marks: bool,
         restore_now: bool,
+        click_through_now: bool,
     ) {
         session.pacing = Some(FadeFrames::default());
         // For cancels and recording handoffs (`restore_now`), make every overlay window
@@ -486,15 +510,20 @@ impl State {
         // natively): nothing more happens before the result is on the clipboard. Then Core
         // calls [`Overlay::hand_back_now`], which gives the foreground back from a helper
         // thread while the fade plays (handed back at confirm, the switch cost the clipboard
-        // about 4 ms).
+        // about 4 ms). A pin's fade (`!click_through_now`) sets nothing yet: click-through, the
+        // windows hand the pointer to the program under them just as the pin's windows show
+        // ([`crate::pin::first`]); the hand-back, which follows the pin at once, sets both
+        // styles.
         if restore_now {
             for w in &self.windows {
                 super::set_ex_style(w.hwnd, true, true);
             }
             self.restore_foreground_if_ours(&mut session);
         } else {
-            for w in &self.windows {
-                super::set_ex_style(w.hwnd, false, true);
+            if click_through_now {
+                for w in &self.windows {
+                    super::set_ex_style(w.hwnd, false, true);
+                }
             }
             // `shown_over` stays: the hide gives the foreground back if no hand-back did.
             self.hand_back_due = true;
