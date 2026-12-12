@@ -624,6 +624,11 @@ impl State {
         if s.zones.began || !wants {
             return;
         }
+        // The dedicated shortcuts have no way back to Rectangle mode. A tool
+        // opened from the capture bar before this posted message still does.
+        if s.picker_by_key() || (s.is_extractor() && !s.can_return_to_snip()) {
+            return;
+        }
         let test_mode = self.test_mode;
         let wake: Wake = Arc::new(move || {
             if test_mode {

@@ -2,7 +2,7 @@
 //! ready: a window, a pane in it and in the pane a part worth a screenshot (an image, named
 //! `button` from before the default level skipped leaf controls).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -18,6 +18,7 @@ use super::super::zones::{
 use super::*;
 
 struct FakeZones {
+    windows_requested: Rc<Cell<bool>>,
     windows: Vec<WindowInfo>,
     trees: HashMap<u64, ZoneTree>,
     /// The shell's desktop windows among `windows`.
@@ -32,7 +33,9 @@ struct FakeZones {
 impl ZoneProvider for FakeZones {
     fn begin_session(&mut self, _wake: Wake) {}
     fn end_session(&mut self) {}
-    fn request_windows(&mut self) {}
+    fn request_windows(&mut self) {
+        self.windows_requested.set(true);
+    }
     fn windows(&self) -> Option<&[WindowInfo]> {
         Some(&self.windows)
     }
@@ -197,6 +200,7 @@ fn app_tree(button: bool) -> ZoneTree {
 /// `later` delivered at the next poll.
 fn app_zones(tree: ZoneTree, later: Option<ZoneTree>) -> FakeZones {
     FakeZones {
+        windows_requested: Rc::default(),
         windows: vec![
             WindowInfo {
                 id: 77,
@@ -214,6 +218,58 @@ fn app_zones(tree: ZoneTree, later: Option<ZoneTree>) -> FakeZones {
         desktop_checks: None,
         later: later.map(|t| (77, t)),
         ahead: Rc::default(),
+    }
+}
+
+#[test]
+fn standalone_picker_and_extractor_skip_the_zone_window_list() {
+    for picker in [true, false] {
+        let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+        overlay.set_text(true, TextSink::new(|_| {}));
+        overlay.set_rectangle_zones(RectangleZones::Parts);
+        let source = app_zones(app_tree(true), None);
+        let requested = Rc::clone(&source.windows_requested);
+        overlay.set_zone_source(Box::new(source));
+        let frozen = grey_frozen(&mut overlay, &layout);
+        if picker {
+            overlay.show_picker(frozen, Activation::Focused).unwrap();
+        } else {
+            let options = ExtractorOptions {
+                auto_copy: false,
+                remove_line_breaks: true,
+            };
+            overlay
+                .show_extractor(frozen, options, Activation::Focused)
+                .unwrap();
+        }
+        settle_frames(&mut overlay);
+        assert!(!requested.get());
+    }
+}
+
+#[test]
+fn a_tool_opened_before_zone_preparation_can_still_return_to_zones() {
+    for picker in [true, false] {
+        let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+        overlay.set_text(true, TextSink::new(|_| {}));
+        overlay.set_rectangle_zones(RectangleZones::Parts);
+        let frozen = grey_frozen(&mut overlay, &layout);
+        overlay
+            .show(frozen, Vec::new(), Mode::Rectangle, true)
+            .unwrap();
+        let source = app_zones(app_tree(true), None);
+        let requested = Rc::clone(&source.windows_requested);
+        overlay.set_zone_source(Box::new(source));
+        let mut state = overlay.state.borrow_mut();
+        if picker {
+            state.open_picker();
+        } else {
+            state.open_extractor();
+        }
+        let s = state.session.as_ref().unwrap();
+        assert!(s.is_picker() || s.is_extractor());
+        state.begin_zones();
+        assert!(requested.get());
     }
 }
 
@@ -536,6 +592,7 @@ fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
         let mut state = overlay.state.borrow_mut();
         state.rectangle_zones = RectangleZones::Parts;
         state.zone_source = Some(Box::new(FakeZones {
+            windows_requested: Rc::default(),
             windows: vec![
                 WindowInfo {
                     id: 99,
@@ -610,6 +667,7 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
         let mut state = overlay.state.borrow_mut();
         state.rectangle_zones = RectangleZones::Parts;
         state.zone_source = Some(Box::new(FakeZones {
+            windows_requested: Rc::default(),
             windows: vec![
                 WindowInfo {
                     id: 99,
