@@ -1925,6 +1925,26 @@ fn the_warm_up_leaves_the_bars_shadows_made() {
 }
 
 #[test]
+fn warming_an_opaque_bar_uploads_no_picture() {
+    let (_, _, bar) = scene(-800, -600, 150, Mode::Rectangle);
+    let r = Renderer::new(Backend::Software).unwrap();
+    let backdrop = Backdrop::new(0.6);
+    let mut marks = r.offscreen(MONITOR.size()).unwrap();
+    snip_render::warm_marks(
+        &r,
+        &mut marks,
+        &bar,
+        false,
+        design_accent(false),
+        false,
+        &backdrop,
+    )
+    .unwrap();
+    assert_eq!(r.copies(), (0, 0));
+    assert!(backdrop.shadows_made() > 0);
+}
+
+#[test]
 fn the_prefix_warm_up_paints_the_bars_first_frame_unseen_with_the_windows_backdrop() {
     // At the Win+Shift prefix after an idle spell, the marks layer's first frame is
     // painted off-screen with the window's backdrop: the capture's first frame then makes
@@ -1932,13 +1952,26 @@ fn the_prefix_warm_up_paints_the_bars_first_frame_unseen_with_the_windows_backdr
     let (monitor, layout, bar) = scene(0, 0, 150, Mode::Rectangle);
     let r = Renderer::new(Backend::Software).unwrap();
     let backdrop = Backdrop::new(0.6);
-    snip_render::warm_marks(&r, &bar, false, design_accent(false), true, &backdrop).unwrap();
+    let mut marks = r.offscreen(monitor.bounds.size()).unwrap();
+    snip_render::warm_marks(
+        &r,
+        &mut marks,
+        &bar,
+        false,
+        design_accent(false),
+        true,
+        &backdrop,
+    )
+    .unwrap();
     let made = backdrop.shadows_made();
     assert!(made > 0);
     let selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 8);
     let image = r.image(&pattern()).unwrap();
     let v = view(&selection, &bar, &monitor, &backdrop, None);
-    let first = paint(&r, v.monitor, |p| paint_marks(p, &image, &v));
+    let mut p = marks.begin().unwrap();
+    paint_marks(&mut p, &image, &v);
+    p.finish().unwrap();
+    let first = marks.read_back().unwrap();
     assert_eq!(backdrop.shadows_made(), made);
     // The same frame as without the warm-up: nothing of the grey picture is kept.
     let cold = Backdrop::new(0.6);
