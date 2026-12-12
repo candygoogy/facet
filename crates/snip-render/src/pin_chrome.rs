@@ -50,7 +50,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::Interface;
 
 use crate::controls::paint::{
-    ShadowDip, glyph, label_rect, paint_label, paint_label_panel, shadow_layers,
+    ShadowDip, glyph, label_rect, paint_label_panel, paint_passing_label, shadow_layers,
 };
 use crate::controls::{Tooltip, hint_beside, hint_text_width, on_accent, paint_tooltip_with};
 use crate::easing::{CubicCurve, CubicPiece, decelerate, linear_curve, open_curve};
@@ -2254,7 +2254,7 @@ impl PinChrome {
             w: (r.right + shadow).ceil() as u32,
             h: (r.bottom + shadow).ceil() as u32,
         };
-        let paint = |p: &mut Painter<'_>| paint_label(p, text, r, dark, scale);
+        let paint = |p: &mut Painter<'_>| paint_passing_label(p, text, r, dark, scale);
         let reuse = self.label_size.get() == size;
         let surface = self.label_surface.borrow().clone();
         if let Some(surface) = surface.filter(|_| reuse) {

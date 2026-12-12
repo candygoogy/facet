@@ -1315,7 +1315,7 @@ fn paint_time(p: &mut Painter<'_>, view: &RecordBarView<'_>, slot: RectF, change
     };
     if word < 1.0 {
         let time = ElapsedText::of(view.state.elapsed_ms);
-        p.text(time.as_str(), text, &style, fade(colour, 1.0 - word));
+        p.text_passing(time.as_str(), text, &style, fade(colour, 1.0 - word));
     }
     if word > 0.0 {
         p.text(PAUSED_TEXT, text, &style, fade(colour, word));

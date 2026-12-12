@@ -11,7 +11,7 @@ use snip_geometry::{Point, PointF, Rect, RectF, dip_to_px};
 
 use super::ControlId;
 use super::ControlState;
-use super::paint::{SliderParts, fade, focus_ring_around, paint_label, paint_slider, theme};
+use super::paint::{SliderParts, fade, focus_ring_around, paint_label_panel, paint_slider, theme};
 use crate::painter::{Painter, TextAlign, TextStyle, UI_FONT};
 use crate::renderer::Image;
 
@@ -43,7 +43,7 @@ const READOUT_GAP_DIP: f32 = 6.0;
 const READOUT_SPLIT_DIP: f32 = 6.0;
 const READOUT_PAD_DIP: f32 = 8.0;
 const READOUT_TEXT_DIP: f32 = 12.0;
-/// The readout's height ([`paint_label`]'s), in DIPs.
+/// The readout's height ([`paint_label_panel`]'s), in DIPs.
 const READOUT_HEIGHT_DIP: f32 = 24.0;
 
 /// Where the timeline's parts are, in physical pixels.
@@ -496,8 +496,8 @@ fn paint_strip(
         let bottom = strip.top - line - px(READOUT_GAP_DIP);
         let pad = px(READOUT_PAD_DIP);
         let measured = readouts.map(|(time, frame)| {
-            let tw = p.text_width(time, &strong).ceil();
-            let fw = p.text_width(frame, &small).ceil();
+            let tw = p.passing_width(time, &strong).ceil();
+            let fw = p.passing_width(frame, &small).ceil();
             (tw, tw + px(READOUT_SPLIT_DIP) + fw + 2.0 * pad)
         });
         // Over their handles' inner edges, kept over the strip and its handles, and apart.
@@ -516,17 +516,17 @@ fn paint_strip(
                 right: left + width,
                 bottom: bottom.round(),
             };
-            paint_label(p, "", r, view.dark, scale);
+            paint_label_panel(p, r, view.dark, scale);
             let text_r = RectF {
                 left: r.left + pad,
                 ..r
             };
-            p.text(time, text_r, &strong, th.icon);
+            p.text_passing(time, text_r, &strong, th.icon);
             let frame_r = RectF {
                 left: r.left + pad + tw + px(READOUT_SPLIT_DIP),
                 ..r
             };
-            p.text(frame, frame_r, &small, th.icon_secondary);
+            p.text_passing(frame, frame_r, &small, th.icon_secondary);
         }
     }
 }

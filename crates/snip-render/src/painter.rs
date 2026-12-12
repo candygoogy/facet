@@ -109,8 +109,10 @@ impl Dashes {
 /// with room for the size label's last values.
 const LAYOUTS: usize = 64;
 /// How many layouts of texts that change from frame to frame ([`Painter::text_passing`]) a
-/// [`FormatCache`] keeps, apart from the others.
-const PASSING: usize = 8;
+/// [`FormatCache`] keeps, apart from the others. Trimming measures and draws seven
+/// changing strings (two per handle, two for the kept part and one playhead).
+/// Leave room for "Keeps", progress and the old clock during a bar cross-fade.
+const PASSING: usize = 20;
 /// How many geometries a [`FormatCache`] keeps ([`Painter::geometry`]).
 const GEOMETRIES: usize = 16;
 /// The mitre limit of [`Painter::polyline_dashed`]'s joins, in half widths of the line.
@@ -2410,7 +2412,17 @@ impl<'a> Painter<'a> {
     /// The width in pixels that [`Painter::text`] gives `s` in `style`; 0 when it cannot be
     /// measured (reported by [`Painter::finish`]).
     pub fn text_width(&mut self, s: &str, style: &TextStyle) -> f32 {
-        let Some(layout) = self.text_layout(s, style, f32::MAX, f32::MAX) else {
+        self.measure_width(s, style, false)
+    }
+
+    /// Measure a changing value in the same cache as [`Painter::text_passing`].
+    pub(crate) fn passing_width(&mut self, s: &str, style: &TextStyle) -> f32 {
+        self.measure_width(s, style, true)
+    }
+
+    fn measure_width(&mut self, s: &str, style: &TextStyle, passing: bool) -> f32 {
+        let Some(layout) = self.layout_of(s, style, None, (f32::MAX, f32::MAX), (passing, false))
+        else {
             return 0.0;
         };
         let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
@@ -2611,6 +2623,85 @@ mod tests {
             pass(&mut p, i);
         }
         assert_eq!(p.target.res.formats.shared.borrow().layouts.len(), kept);
+        p.finish().unwrap();
+    }
+
+    #[test]
+    fn scrubbing_trim_keeps_the_labels_and_fits_one_frame_of_readouts() {
+        use crate::controls::{
+            ClipBarState, ClipLook, ControlState, Motion, TimelineView, clip_bar, format_exact,
+            paint_clip_bar, paint_timeline_bar, timeline_bar,
+        };
+        let r = Renderer::new(Backend::Software).unwrap();
+        let mut t = r.offscreen(Size { w: 800, h: 220 }).unwrap();
+        let mut p = t.begin().unwrap();
+        let look = ClipLook {
+            dark: true,
+            accent: [0xff; 4],
+            focus: None,
+            motion: &Motion::SETTLED,
+            backdrop: &Backdrop::new(0.0),
+            behind: None,
+        };
+        let paint = |p: &mut Painter<'_>, i: u64| {
+            let state = ClipBarState {
+                playing: false,
+                muted: false,
+                volume: 1.0,
+                position_ms: i * 17,
+                duration_ms: 10_000,
+                trimming: true,
+                busy: None,
+                kept_ms: 10_000 - i * 17,
+                kept_frames: 600 - i,
+                temporary: false,
+            };
+            let area = Rect {
+                left: 16,
+                top: 150,
+                right: 784,
+                bottom: 200,
+            };
+            let bar = clip_bar(area, 100, &state);
+            paint_clip_bar(p, &bar, &state, &look);
+            let strip = timeline_bar(area.translate(0, -70), 600, i, Some((i, 599)));
+            paint_timeline_bar(
+                p,
+                &strip,
+                &TimelineView {
+                    dark: true,
+                    accent: look.accent,
+                    scale_percent: 100,
+                    hovered: false,
+                    thumb: ControlState::Normal,
+                    focus: None,
+                    frames: &[],
+                    frames_opacity: 1.0,
+                    readouts: Some([
+                        (&format_exact(i * 17), &format!("frame {i}")),
+                        ("0:09.983", "frame 599"),
+                    ]),
+                },
+            );
+        };
+        paint(&mut p, 0);
+        let shared = p.target.res.formats.shared.clone();
+        let kept = shared.borrow().layouts.len();
+        for i in 1..40 {
+            paint(&mut p, i);
+        }
+        assert_eq!(shared.borrow().layouts.len(), kept);
+        let layouts = || {
+            shared
+                .borrow()
+                .passing
+                .iter()
+                .map(|(_, l, _)| l.clone())
+                .collect::<Vec<_>>()
+        };
+        let before = layouts();
+        paint(&mut p, 39);
+        assert_eq!(layouts(), before);
         p.finish().unwrap();
     }
 

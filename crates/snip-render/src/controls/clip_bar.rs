@@ -591,8 +591,8 @@ fn paint_clip_bar_rest(
         let widths = [
             // A trailing space is not measured: "Keeps x" less the "x" is "Keeps " whole.
             (p.text_width(&format!("{lead}x"), &style) - p.text_width("x", &style)).ceil(),
-            p.text_width(&kept, &strong).ceil(),
-            p.text_width(&tail, &style).ceil(),
+            p.passing_width(&kept, &strong).ceil(),
+            p.passing_width(&tail, &style).ceil(),
         ];
         let mut x = cancel.left as f32 - px_f(KEPT_GAP_DIP, scale) - widths.iter().sum::<f32>();
         for ((text, w), (s, ink)) in [lead, kept, tail].iter().zip(widths).zip([
@@ -600,7 +600,7 @@ fn paint_clip_bar_rest(
             (&strong, t.icon),
             (&style, t.icon_secondary),
         ]) {
-            p.text(
+            p.text_passing(
                 text,
                 RectF {
                     left: x,
@@ -625,22 +625,24 @@ fn paint_clip_bar_rest(
             weight: 600,
             ..style
         };
-        let w = p.text_width(&now, &strong);
-        p.text(&now, r, &strong, fade(t.icon, time_a));
-        p.text(
-            &rest,
-            RectF {
-                left: left + w,
-                ..r
-            },
-            &style,
-            fade(t.icon_secondary, time_a),
-        );
+        let w = p.passing_width(&now, &strong);
+        p.text_passing(&now, r, &strong, fade(t.icon, time_a));
+        if !rest.is_empty() {
+            p.text_passing(
+                &rest,
+                RectF {
+                    left: left + w,
+                    ..r
+                },
+                &style,
+                fade(t.icon_secondary, time_a),
+            );
+        }
     }
     if let Some(busy) = busy_text
         && busy_a > 0.0
     {
-        p.text(busy, r, &style, fade(t.icon, busy_a));
+        p.text_passing(busy, r, &style, fade(t.icon, busy_a));
     }
 }
 
@@ -821,7 +823,7 @@ impl VolumeFlyout {
                 align: TextAlign::End,
             };
             let shown = format!("{}", s.value.round() as i32);
-            p.text(&shown, value, &style, t.icon_secondary);
+            p.text_passing(&shown, value, &style, t.icon_secondary);
         });
     }
 }
