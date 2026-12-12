@@ -137,7 +137,7 @@ pub struct ToastText<'a> {
     pub launch: &'a str,
     /// The first line, in bold.
     pub title: &'a str,
-    /// The second line.
+    /// The second line; empty for none (the title is then the whole message).
     pub message: &'a str,
     /// The picture file and its description, shown across the top (`placement="hero"`:
     /// Windows crops it to 2:1, so it is made 2:1).
@@ -163,9 +163,13 @@ pub fn toast_xml(t: &ToastText<'_>) -> String {
     }
     x.push_str("<text>");
     x.push_str(&escape(t.title));
-    x.push_str("</text><text>");
-    x.push_str(&escape(t.message));
-    x.push_str("</text></binding></visual>");
+    x.push_str("</text>");
+    if !t.message.is_empty() {
+        x.push_str("<text>");
+        x.push_str(&escape(t.message));
+        x.push_str("</text>");
+    }
+    x.push_str("</binding></visual>");
     if !t.buttons.is_empty() {
         x.push_str("<actions>");
         for (label, arguments) in t.buttons {
@@ -607,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn text_is_escaped_and_no_buttons_means_no_actions() {
+    fn text_is_escaped_and_no_message_or_buttons_means_neither_is_written() {
         let xml = toast_xml(&ToastText {
             launch: "a&b",
             title: "<Tom's \"pic\">",
@@ -616,8 +620,13 @@ mod tests {
             buttons: &[],
         });
         assert!(xml.contains("launch=\"a&amp;b\""));
-        assert!(xml.contains("<text>&lt;Tom&apos;s &quot;pic&quot;&gt;</text>"));
+        assert!(xml.contains("<text>&lt;Tom&apos;s &quot;pic&quot;&gt;</text></binding>"));
         assert!(!xml.contains("<actions>") && !xml.contains("<image"));
+        assert_eq!(
+            xml.matches("<text>").count(),
+            1,
+            "no empty second line: {xml}"
+        );
     }
 
     #[test]

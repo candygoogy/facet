@@ -9,9 +9,9 @@
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ use snip_render::{
 use snip_win::notification::{
     ACCEPTS_NOTIFICATIONS, ClickSink, Shown, ToastText, Toasts, toast_xml, user_notification_state,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// How many captures a click on their notification can still open. The newest holds its
 /// picture whole (a whole 4K screen is 33 MB), the older ones only a PNG of it
@@ -105,9 +105,9 @@ pub(crate) enum Click {
     Open,
     /// "Save elsewhere", after a failed save.
     SaveElsewhere,
-    /// A recording's body or "Open": the clip in the player.
+    /// A recording's body (and Enter on it): the clip in the player.
     Clip,
-    /// A recording's "Open screen recordings folder": Explorer, the clip selected.
+    /// A recording's "Open folder": Explorer, the clip selected.
     Folder,
     /// A recording's "Copy": the clip's file on the clipboard.
     CopyFile,
@@ -125,10 +125,15 @@ impl Click {
     }
 }
 
-// A recording's notification says what its corner card says.
-use snip_render::{CLIP_COPY, CLIP_FOLDER, CLIP_OPEN, ClipWarning, clip_saved_lines};
+// A recording's notification uses its corner card's words, shorter where the card has
+// room and a notification has not.
+use snip_render::{CLIP_COPY, ClipWarning, clip_saved_lines};
 /// What the picture of a recording's notification is.
 const CLIP_PICTURE_DESCRIPTION: &str = "Screen recording";
+/// A recording's notification button for the folder (Snipping Tool's
+/// `OpenAutoSaveFolderSettingsButton`): the card's "Open screen recordings folder" does not
+/// fit half a notification's width on one line.
+const CLIP_OPEN_FOLDER: &str = "Open folder";
 
 /// What a recording's notification is about, instead of a capture's picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,24 +202,28 @@ pub struct Notice {
 
 /// The toast XML for `n`, from the run `session`, with the picture file `image` (none when
 /// it could not be written): the card's two lines, the picture, and
-/// "Mark up" ("Save elsewhere" first after a failed save, as on the card). Pure.
+/// "Mark up" ("Save elsewhere" first after a failed save, as on the card). A saved
+/// recording: its title alone (a warning or auto-save off add their line), the picture
+/// (its play badge says a click plays it), Copy and Open folder (only Copy with auto-save
+/// off). Pure.
 pub(crate) fn notice_xml(n: &Notice, session: &str, image: Option<&Path>) -> String {
     match &n.clip {
         Some(ClipNotice::Saved { warning, .. }) => {
             let open = launch_args(session, n.capture, Click::Clip);
             let folder = launch_args(session, n.capture, Click::Folder);
             let copy = launch_args(session, n.capture, Click::CopyFile);
-            let (title, message) =
-                warning.map_or(clip_saved_lines(n.auto_save), |w| (w.title, w.line));
-            // Auto-save off: the clip was copied, never saved, so there is no folder to open.
+            let (title, message) = match warning {
+                Some(w) => (w.title, w.line),
+                // Saved: the title says it all (the card's line explains a setting).
+                None if n.auto_save => (clip_saved_lines(true).0, ""),
+                None => clip_saved_lines(false),
+            };
+            // The body opens the clip, so no button does. Auto-save off: the clip was
+            // copied, never saved, so there is no folder to open.
             let buttons: &[(&str, &str)] = if n.auto_save {
-                &[
-                    (CLIP_OPEN, &open),
-                    (CLIP_FOLDER, &folder),
-                    (CLIP_COPY, &copy),
-                ]
+                &[(CLIP_COPY, &copy), (CLIP_OPEN_FOLDER, &folder)]
             } else {
-                &[(CLIP_OPEN, &open), (CLIP_COPY, &copy)]
+                &[(CLIP_COPY, &copy)]
             };
             return toast_xml(&ToastText {
                 launch: &open,
@@ -684,13 +693,22 @@ impl Worker {
         let started = Instant::now();
         let png = match &n.clip {
             None => snip_output::encode_png(&hero_picture(&n.picture)),
-            // The helper's thumbnail, framed as a capture's picture is.
+            // The helper's thumbnail, framed as a capture's picture is, with a play badge.
             Some(ClipNotice::Saved {
                 thumbnail: Some(t), ..
             }) => std::fs::read(t)
                 .ok()
                 .and_then(|b| snip_output::encode::decode_png(&b))
-                .map(|b| snip_output::encode_png(&hero_picture(&b)))
+                .map(|b| {
+                    let mut hero = hero_picture(&b);
+                    let badge = Instant::now();
+                    draw_play_badge(&mut hero);
+                    debug!(
+                        us = badge.elapsed().as_micros() as u64,
+                        "notification: play badge drawn"
+                    );
+                    snip_output::encode_png(&hero)
+                })
                 .unwrap_or_default(),
             Some(_) => Vec::new(),
         };
@@ -832,6 +850,129 @@ pub(crate) fn hero_picture(capture: &Bitmap) -> Bitmap {
         }
     }
     out
+}
+
+/// The play badge on a recording's picture: the 2026-12-12 board's 40 DIP disc on its
+/// 170 DIP frame, twice over as [`HERO`] is (364 DIPs wide at 200 %). Its disc's radius, in
+/// pixels.
+const BADGE_RADIUS: f32 = 40.0;
+/// How dark the disc is (0-1): it shows the badge on a light frame.
+const BADGE_DISC_ALPHA: f32 = 0.55;
+/// The light rim around the disc, its width in pixels and strength (0-1): it shows the
+/// badge on a dark frame.
+const BADGE_RIM: f32 = 2.0;
+const BADGE_RIM_ALPHA: f32 = 0.35;
+/// The badge's soft shadow: its drop and spread (a Gaussian's sigma), in pixels, and its
+/// strength (0-1).
+const BADGE_SHADOW_DROP: f32 = 4.0;
+const BADGE_SHADOW_SIGMA: f32 = 8.0;
+const BADGE_SHADOW_ALPHA: f32 = 0.4;
+/// The white triangle, from the badge's middle in pixels: its upright side's `x`, its
+/// tip's `x`, and its half height (its own middle a little right of the disc's, as a play
+/// mark's is).
+const BADGE_TRIANGLE: (f32, f32, f32) = (-10.0, 16.0, 16.0);
+/// The square the badge is drawn in, in pixels: the disc, its rim and its shadow.
+const BADGE_SIDE: u32 = 136;
+/// Where the badge's middle sits in [`HERO`]: the middle of the frame, which
+/// [`hero_picture`] centres across and between its top and bottom margins.
+const BADGE_CENTRE: (f32, f32) = (
+    (HERO.w / 2) as f32,
+    (HERO_TOP + (HERO.h - HERO_TOP - HERO_BOTTOM) / 2) as f32,
+);
+
+/// Draws the play badge into `hero` (a [`hero_picture`]), a recording's picture: a dark
+/// disc with a light rim and a soft shadow, a white triangle. Blends only the badge's
+/// square with a premultiplied, anti-aliased mask made once; nothing allocated after the
+/// first call.
+pub(crate) fn draw_play_badge(hero: &mut Bitmap) {
+    static MASK: OnceLock<Vec<u8>> = OnceLock::new();
+    if hero.size != HERO {
+        return;
+    }
+    let mask = MASK.get_or_init(badge_mask);
+    let side = BADGE_SIDE as usize;
+    let x0 = BADGE_CENTRE.0 as usize - side / 2;
+    let y0 = BADGE_CENTRE.1 as usize - side / 2;
+    let w = HERO.w as usize;
+    for (row, m) in mask.chunks_exact(side * 4).enumerate() {
+        let start = ((y0 + row) * w + x0) * 4;
+        let dst = &mut hero.bgra[start..start + side * 4];
+        for (d, m) in dst
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(m.as_chunks::<4>().0)
+        {
+            let keep = 255 - u16::from(m[3]);
+            if keep == 255 {
+                continue;
+            }
+            // Premultiplied "over": the mask's channels never exceed its alpha, so the sum
+            // stays within 255.
+            for (d, m) in d.iter_mut().zip(m) {
+                *d = (u16::from(*m) + (u16::from(*d) * keep + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+/// The badge's mask, [`BADGE_SIDE`] square, premultiplied BGRA (grey: white over black
+/// with some alpha), its middle at the square's middle. Layered bottom to top: the shadow
+/// and the rim outside the disc, the disc, the triangle (4 x 4 samples a pixel).
+fn badge_mask() -> Vec<u8> {
+    let side = BADGE_SIDE as usize;
+    let half = BADGE_SIDE as f32 / 2.0;
+    let (left, tip, half_h) = BADGE_TRIANGLE;
+    let inside_triangle =
+        |x: f32, y: f32| x >= left && y.abs() <= half_h * (tip - x) / (tip - left);
+    // Premultiplied grey `v` and alpha `a`, with `cv` at `ca` painted over them.
+    let over =
+        |(v, a): (f32, f32), cv: f32, ca: f32| (cv * ca + v * (1.0 - ca), ca + a * (1.0 - ca));
+    let mut out = vec![0u8; side * side * 4];
+    for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (col, row) = ((i % side) as f32, (i / side) as f32);
+        let (x, y) = (col + 0.5 - half, row + 0.5 - half);
+        let d = x.hypot(y);
+        let disc = (BADGE_RADIUS - d + 0.5).clamp(0.0, 1.0);
+        let rim = (BADGE_RADIUS + BADGE_RIM - d + 0.5).clamp(0.0, 1.0) - disc;
+        let dropped = x.hypot(y - BADGE_SHADOW_DROP);
+        let shadow = BADGE_SHADOW_ALPHA
+            * normal_cdf((BADGE_RADIUS - dropped) / BADGE_SHADOW_SIGMA)
+            * (1.0 - disc);
+        let mut va = (0.0, shadow);
+        va = over(va, 1.0, BADGE_RIM_ALPHA * rim);
+        va = over(va, 0.0, BADGE_DISC_ALPHA * disc);
+        if x >= left - 1.0 && x <= tip + 1.0 && y.abs() <= half_h + 1.0 {
+            let hits = (0u8..16)
+                .filter(|&s| {
+                    let sx = col + (f32::from(s % 4) + 0.5) / 4.0 - half;
+                    let sy = row + (f32::from(s / 4) + 0.5) / 4.0 - half;
+                    inside_triangle(sx, sy)
+                })
+                .count();
+            va = over(va, 1.0, hits as f32 / 16.0);
+        }
+        let v = (va.0 * 255.0).round().clamp(0.0, 255.0) as u8;
+        let a = (va.1 * 255.0).round().clamp(0.0, 255.0) as u8;
+        *px = [v, v, v, a];
+    }
+    out
+}
+
+/// The standard normal distribution's cumulative function (Abramowitz and Stegun 7.1.26
+/// for erf, within 1.5e-7): how much of a Gaussian-blurred edge lies `x` sigmas inside.
+fn normal_cdf(x: f32) -> f32 {
+    let z = x.abs() / std::f32::consts::SQRT_2;
+    let t = 1.0 / (1.0 + 0.327_591_1 * z);
+    let poly = t
+        * (0.254_829_6
+            + t * (-0.284_496_74 + t * (1.421_413_7 + t * (-1.453_152 + t * 1.061_405_4))));
+    let erf = 1.0 - poly * (-z * z).exp();
+    if x >= 0.0 {
+        0.5 * (1.0 + erf)
+    } else {
+        0.5 * (1.0 - erf)
+    }
 }
 
 /// How much of pixel (`x`, `y`) lies inside a `w` x `h` rectangle with [`HERO_RADIUS`]
@@ -986,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn a_recording_s_notice_has_its_title_line_and_three_actions() {
+    fn a_recording_s_notice_is_its_title_with_copy_and_open_folder() {
         let mut n = notice(PreviewNote::None, true);
         n.clip = Some(ClipNotice::Saved {
             path: PathBuf::from(r"D:\v\Screen Recording 1.mp4"),
@@ -995,15 +1136,23 @@ mod tests {
         });
         let picture = Path::new(r"D:\data\notifications\s-7.png");
         let xml = notice_xml(&n, "s", Some(picture));
-        assert!(xml.contains("<text>Screen recording saved</text>"), "{xml}");
-        assert!(xml.contains(
-            "<text>Screen recordings are automatically saved to your Screen Recordings \
-             folder.</text>"
-        ));
+        // The title is the whole message.
+        assert!(
+            xml.contains("<text>Screen recording saved</text></binding>"),
+            "{xml}"
+        );
+        assert_eq!(xml.matches("<text>").count(), 1, "{xml}");
+        // The body plays the clip; the buttons are Copy, then Open folder, and no Open.
         assert!(xml.contains("launch=\"clip:s:7\""));
-        assert!(xml.contains("content=\"Open\" arguments=\"clip:s:7\""));
-        assert!(xml.contains("content=\"Open screen recordings folder\" arguments=\"folder:s:7\""));
-        assert!(xml.contains("content=\"Copy\" arguments=\"copyfile:s:7\""));
+        assert!(
+            xml.contains(
+                "<actions><action activationType=\"foreground\" content=\"Copy\" \
+                 arguments=\"copyfile:s:7\"/><action activationType=\"foreground\" \
+                 content=\"Open folder\" arguments=\"folder:s:7\"/></actions>"
+            ),
+            "{xml}"
+        );
+        assert!(!xml.contains("content=\"Open\""), "{xml}");
         // The thumbnail, from the picture file made of it.
         assert!(xml.contains(
             "<image placement=\"hero\" src=\"file:///D:/data/notifications/s-7.png\" \
@@ -1025,8 +1174,14 @@ mod tests {
             "<text>Automatic save is turned off. This copy is deleted after a day.</text>"
         ));
         assert!(!xml.contains("saved"), "{xml}");
-        assert!(xml.contains("content=\"Open\" arguments=\"clip:s:7\""));
-        assert!(xml.contains("content=\"Copy\" arguments=\"copyfile:s:7\""));
+        assert!(xml.contains("launch=\"clip:s:7\""));
+        assert!(
+            xml.contains(
+                "<actions><action activationType=\"foreground\" content=\"Copy\" \
+                 arguments=\"copyfile:s:7\"/></actions>"
+            ),
+            "{xml}"
+        );
         assert!(!xml.contains("folder:s:7"), "{xml}");
     }
 
@@ -1036,8 +1191,7 @@ mod tests {
     }
 
     /// A clip saved after a problem (a stop, or no sound): the notification says the
-    /// warning, word for word what the card says, and keeps the picture and the three
-    /// actions.
+    /// warning, word for word what the card says, and keeps the picture and the buttons.
     #[test]
     fn a_recording_s_notice_with_a_warning_says_what_the_card_says() {
         use crate::record_flow::{
@@ -1070,11 +1224,15 @@ mod tests {
             assert!(!xml.contains("Screen recording saved"));
             assert!(xml.contains("<image placement=\"hero\""));
             assert!(xml.contains("launch=\"clip:s:7\""));
-            assert!(xml.contains("content=\"Open\" arguments=\"clip:s:7\""));
             assert!(
-                xml.contains("content=\"Open screen recordings folder\" arguments=\"folder:s:7\"")
+                xml.contains(
+                    "content=\"Copy\" arguments=\"copyfile:s:7\"/><action \
+                     activationType=\"foreground\" content=\"Open folder\" \
+                     arguments=\"folder:s:7\"/></actions>"
+                ),
+                "{xml}"
             );
-            assert!(xml.contains("content=\"Copy\" arguments=\"copyfile:s:7\""));
+            assert!(!xml.contains("content=\"Open\""), "{xml}");
         }
     }
 
@@ -1289,6 +1447,38 @@ mod tests {
             below[3] > 0 && below[0] == 0,
             "a dark, soft shadow under it: {below:?}"
         );
+    }
+
+    /// A recording's picture carries a play badge in the middle of its frame: a dark disc
+    /// that shows on a white frame, a light rim that shows on a black one, a white
+    /// triangle; the rest of the picture is untouched.
+    #[test]
+    fn a_recording_s_picture_has_a_play_badge_on_any_frame() {
+        let frame = |v: u8| {
+            let mut b = Bitmap::new(Size { w: 1600, h: 1000 });
+            b.bgra.fill(v);
+            hero_picture(&b)
+        };
+        let (cx, cy) = (BADGE_CENTRE.0 as u32, BADGE_CENTRE.1 as u32);
+        let r = BADGE_RADIUS as u32;
+        let mut white = frame(255);
+        let plain = white.clone();
+        draw_play_badge(&mut white);
+        let px = |b: &Bitmap, x: u32, y: u32| b.pixel(x, y).unwrap();
+        // Inside the disc, left of the triangle: darkened, still opaque.
+        let disc = px(&white, cx - r * 3 / 4, cy);
+        assert!(disc[0] < 140 && disc[3] == 255, "dark disc: {disc:?}");
+        // The triangle's middle: white.
+        assert_eq!(px(&white, cx + 2, cy), [255; 4]);
+        // Away from the badge: as it was.
+        assert_eq!(px(&white, cx - 3 * r, cy), px(&plain, cx - 3 * r, cy));
+        assert_eq!(px(&white, 0, 0), px(&plain, 0, 0));
+
+        let mut black = frame(0);
+        draw_play_badge(&mut black);
+        let rim = px(&black, cx - r - 1, cy);
+        assert!(rim[0] > 40, "a light rim on a black frame: {rim:?}");
+        assert_eq!(px(&black, cx + 2, cy), [255; 4]);
     }
 
     #[test]
