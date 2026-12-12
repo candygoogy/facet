@@ -508,8 +508,9 @@ pub trait Notifier {
     fn show(&mut self, notice: Notice);
     /// Removes the notification of `capture` from the screen and the notification centre.
     fn withdraw(&mut self, capture: u64);
-    /// A capture starts: the banners of snip's notifications still on screen leave it, so
-    /// none covers the overlay; they stay in the notification centre. Returns at once.
+    /// A capture's overlay is up, its picture frozen: the banners of snip's notifications
+    /// still on screen leave it, so none covers the overlay (the picture keeps them); they
+    /// stay in the notification centre. Returns at once.
     fn hide_banners(&mut self, _why: &'static str) {}
 }
 
@@ -784,8 +785,7 @@ fn hide_banners(toasts: &Toasts, banners: &mut Banners<Shown>, why: &'static str
             Ok(()) => hidden += 1,
             Err(e) => {
                 warn!(capture, why, "notification: banner not hidden ({e})");
-                // Tried again by the next call (the prefix's, Facet not yet in front, may
-                // fail where the overlay's succeeds); its time on screen still counts.
+                // Tried again by the next capture's call; its time on screen still counts.
                 banners.shown(capture, at, shown);
             }
         }
