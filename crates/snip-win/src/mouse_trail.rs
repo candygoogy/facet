@@ -43,6 +43,15 @@ pub fn message_time() -> u32 {
 /// above the primary monitor they read as large positive numbers ([`to_display`],
 /// [`from_display`]).
 pub fn move_history(newest: MovePoint) -> Vec<MovePoint> {
+    let mut out = Vec::new();
+    move_history_into(newest, &mut out);
+    out
+}
+
+/// [`move_history`] into `out`, which it clears first: a caller keeping `out` from one
+/// move to the next reads the history without allocating.
+pub fn move_history_into(newest: MovePoint, history: &mut Vec<MovePoint>) {
+    history.clear();
     let input = MOUSEMOVEPOINT {
         x: to_display(newest.at.x),
         y: to_display(newest.at.y),
@@ -60,30 +69,27 @@ pub fn move_history(newest: MovePoint) -> Vec<MovePoint> {
         )
     };
     let Ok(n) = usize::try_from(n) else {
-        return Vec::new();
+        return;
     };
     let slice = &out[..n.min(MOVE_HISTORY)];
     // The first is the point asked for; anything else is not the history we know.
     let Some(first) = slice.first() else {
-        return Vec::new();
+        return;
     };
     let first_at = Point {
         x: from_display(first.x),
         y: from_display(first.y),
     };
     if first_at != newest.at || (newest.time != 0 && first.time != newest.time) {
-        return Vec::new();
+        return;
     }
-    slice
-        .iter()
-        .map(|m| MovePoint {
-            at: Point {
-                x: from_display(m.x),
-                y: from_display(m.y),
-            },
-            time: m.time,
-        })
-        .collect()
+    history.extend(slice.iter().map(|m| MovePoint {
+        at: Point {
+            x: from_display(m.x),
+            y: from_display(m.y),
+        },
+        time: m.time,
+    }));
 }
 
 /// A screen coordinate as `GetMouseMovePointsEx` takes it: its low 16 bits.
@@ -131,13 +137,20 @@ impl MoveTrail {
     /// yet, oldest first, which it records as used: back from the newest to the first one
     /// used, or to anything older than the newest used.
     pub fn merge(&mut self, history: &[MovePoint]) -> Vec<Point> {
+        let mut out = Vec::new();
+        self.merge_into(history, &mut out);
+        out
+    }
+
+    /// [`MoveTrail::merge`] onto the end of `out`, keeping what it holds: a caller keeping
+    /// `out` from one move to the next merges without allocating.
+    pub fn merge_into(&mut self, history: &[MovePoint], out: &mut Vec<Point>) {
         let count = history.iter().take_while(|m| !self.covers(**m)).count();
-        let mut out = Vec::with_capacity(count);
+        out.reserve(count);
         for &m in history[..count].iter().rev() {
             self.record(m);
             out.push(m.at);
         }
-        out
     }
 
     /// Records `m` as used.
@@ -233,7 +246,8 @@ mod tests {
         #[test]
         fn messages_in_order_with_overlapping_histories_lose_nothing(path in path()) {
             // Each message's history reaches back past the one before (the app keeps up):
-            // the stroke gets every position of the path, in order.
+            // the stroke gets every position of the path, in order, each merge appended to
+            // what came before.
             let mut trail = MoveTrail::new(path[0]);
             let mut got = vec![path[0].at];
             let mut end = 0;
@@ -241,7 +255,7 @@ mod tests {
                 end = (end + 1 + end % 5).min(path.len() - 1);
                 let start = end.saturating_sub(MOVE_HISTORY - 1);
                 let history: Vec<MovePoint> = path[start..=end].iter().rev().copied().collect();
-                got.extend(trail.merge(&history));
+                trail.merge_into(&history, &mut got);
             }
             prop_assert_eq!(got, path.iter().map(|m| m.at).collect::<Vec<_>>());
         }
