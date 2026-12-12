@@ -362,8 +362,17 @@ impl Painter<'_> {
         };
         let hole = under.hole;
         let hole_inside = hole.len() >= 3 && overlaps(hole, shape);
+        let rect_hole = hole_inside.then(|| axis_aligned(hole)).flatten();
+        // The dimmed backdrop shows only outside the hole. A panel all inside it (a toolbar
+        // standing in a large selection, a flyout, the lens over it) draws none of it, so
+        // it is not made for that panel either: one blurred picture a panel, not two.
+        let lit = match rect_hole {
+            Some(h) => around(shape, h).next().is_none(),
+            // A freeform shape: all inside it when its outline stays clear of the panel.
+            None => hole_inside && clear_of_outline(hole, shape, 2.0) == Some(true),
+        };
         let need_plain = k < 1.0 || hole_inside;
-        let need_dimmed = k > 0.0;
+        let need_dimmed = k > 0.0 && !lit;
         let surface = backdrop
             .ready(&self.target.res.ctx, &self.target.dev)
             .and_then(|mut s| {
@@ -405,7 +414,7 @@ impl Painter<'_> {
                     res.ctx.FillRoundedRectangle(&shape_rr, plain);
                 }
                 if let Some(dimmed) = dimmed.as_ref().filter(|_| need_dimmed) {
-                    if let Some(hole) = hole_inside.then(|| axis_aligned(hole)).flatten() {
+                    if let Some(hole) = rect_hole {
                         // A rectangular hole: the dimmed backdrop over the plain one in the
                         // bands around it, each clipped on whole pixels (the hole's edges
                         // are), as the mask below paints it, without geometries.
@@ -706,6 +715,56 @@ fn overlaps(polygon: &[PointF], r: RectF) -> bool {
         bottom = bottom.max(p.y);
     }
     left < r.right && right > r.left && top < r.bottom && bottom > r.top
+}
+
+/// Whether the closed outline through `points` stays clear of `area` by more than `reach`
+/// pixels, and then on which side of it `area` lies: `Some(true)` when all of `area` is
+/// inside the shape (by the even-odd rule, as the shape is filled), `Some(false)` when all
+/// of it is outside, `None` when the outline passes within `reach` of `area` (or has too
+/// few points to be a shape).
+///
+/// Every edge is looked at, a few comparisons each: next to nothing beside making the
+/// shape's geometry and filling it, which a part clear of the outline is spared.
+pub(crate) fn clear_of_outline(points: &[PointF], area: RectF, reach: f32) -> Option<bool> {
+    if points.len() < 3 {
+        return None;
+    }
+    let f = |v: f32| f64::from(v);
+    let reach = f64::from(reach);
+    let (left, top) = (f(area.left) - reach, f(area.top) - reach);
+    let (right, bottom) = (f(area.right) + reach, f(area.bottom) + reach);
+    // A point of `area`, for the side: with no edge through `area`, any will do.
+    let (cx, cy) = (
+        (f(area.left) + f(area.right)) / 2.0,
+        (f(area.top) + f(area.bottom)) / 2.0,
+    );
+    let mut inside = false;
+    let last = points.last()?;
+    let (mut ax, mut ay) = (f64::from(last.x), f64::from(last.y));
+    for b in points {
+        let (bx, by) = (f64::from(b.x), f64::from(b.y));
+        // The edge's own rectangle meets the grown area: it passes through it unless all
+        // four corners lie strictly on one side of its line.
+        if ax.max(bx) >= left && ax.min(bx) <= right && ay.max(by) >= top && ay.min(by) <= bottom {
+            let side = |x: f64, y: f64| (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+            let corners = [
+                side(left, top),
+                side(right, top),
+                side(right, bottom),
+                side(left, bottom),
+            ];
+            let one_side = corners.iter().all(|s| *s > 0.0) || corners.iter().all(|s| *s < 0.0);
+            if !one_side {
+                return None;
+            }
+        }
+        // Even-odd: the edges crossing the line to the right of the point.
+        if (ay <= cy) != (by <= cy) && ax + (cy - ay) * (bx - ax) / (by - ay) > cx {
+            inside = !inside;
+        }
+        (ax, ay) = (bx, by);
+    }
+    Some(inside)
 }
 
 /// The device context of `s`, which [`Backdrop::ready`] made.
@@ -1492,6 +1551,100 @@ mod tests {
         let s = backdrop.state.borrow();
         assert!(s.surfaces.is_empty());
         assert!(s.effects.is_some());
+    }
+
+    #[test]
+    fn a_panel_all_inside_the_hole_makes_no_dimmed_backdrop() {
+        use snip_geometry::Bitmap;
+
+        const SIDE: u32 = 96;
+        let r = Renderer::new(Backend::Software).unwrap();
+        let mut bmp = Bitmap::new(Size { w: SIDE, h: SIDE });
+        for (i, px) in bmp.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i as u32 % SIDE, i as u32 / SIDE);
+            *px = [(x * 2) as u8, (y * 2) as u8, 0x40, 0xff];
+        }
+        let img = r.image(&bmp).unwrap();
+        let area = Rect {
+            left: 32,
+            top: 32,
+            right: 64,
+            bottom: 56,
+        };
+        let shape = RectF::from(area);
+        let recipe = Recipe {
+            blur_dip: 8.0,
+            saturation: 1.0,
+            luminosity: [0x2c, 0x2c, 0x2c, 0xf5],
+            tint: [0x2c, 0x2c, 0x2c, 0x26],
+            noise: 0.02,
+            blend: true,
+        };
+        // The panel over `hole` at full dim, on a new target with a new backdrop: its
+        // pixels, and whether the plain and the dimmed backdrops were made.
+        let paint = |hole: &[PointF]| {
+            let backdrop = Backdrop::new(0.25);
+            let mut t = r.offscreen(Size { w: SIDE, h: SIDE }).unwrap();
+            let mut p = t.begin().unwrap();
+            p.clear([0, 0, 0, 0]);
+            let under = Under {
+                image: &img,
+                origin: Point { x: 0, y: 0 },
+                backdrop: &backdrop,
+                dim: 0.25,
+                hole,
+            };
+            assert!(p.acrylic(&under, shape, 8.0, area, &recipe, 8.0));
+            p.finish().unwrap();
+            let s = backdrop.state.borrow();
+            let made = (
+                s.surfaces[0].plain.is_some(),
+                s.surfaces[0].dimmed.is_some(),
+            );
+            (t.read_back().unwrap(), made)
+        };
+        let pt = |x: f32, y: f32| PointF { x, y };
+        // A rectangle round the panel, and a freeform shape whose outline stays clear of it:
+        // the panel is lit all over, the same pixels either way, with no dimmed backdrop.
+        let rect = [pt(8.0, 8.0), pt(88.0, 8.0), pt(88.0, 88.0), pt(8.0, 88.0)];
+        let round = [
+            pt(8.5, 8.5),
+            pt(48.5, 4.5),
+            pt(88.5, 8.5),
+            pt(92.5, 48.5),
+            pt(88.5, 88.5),
+            pt(8.5, 88.5),
+        ];
+        let (in_rect, rect_made) = paint(&rect);
+        let (in_shape, shape_made) = paint(&round);
+        assert!(
+            in_shape == in_rect,
+            "lit inside a shape as inside a rectangle"
+        );
+        assert_eq!(rect_made, (true, false));
+        assert_eq!(shape_made, (true, false));
+        // The outline through the panel, and the panel outside the shape but within its
+        // bounds (in the notch of an L): both backdrops, as ever.
+        let across = [
+            pt(8.5, 8.5),
+            pt(88.5, 8.5),
+            pt(48.5, 44.5),
+            pt(88.5, 88.5),
+            pt(8.5, 88.5),
+        ];
+        let notch = [
+            pt(4.5, 4.5),
+            pt(92.5, 4.5),
+            pt(92.5, 20.5),
+            pt(20.5, 20.5),
+            pt(20.5, 92.5),
+            pt(4.5, 92.5),
+        ];
+        assert_eq!(paint(&across).1, (true, true));
+        assert_eq!(paint(&notch).1, (true, true));
+        // A rectangle the panel reaches out of: dimmed outside it.
+        let part = [pt(8.0, 8.0), pt(48.0, 8.0), pt(48.0, 88.0), pt(8.0, 88.0)];
+        assert_eq!(paint(&part).1, (true, true));
     }
 
     #[test]

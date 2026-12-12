@@ -2486,7 +2486,7 @@ mod ink;
 mod obscure;
 
 pub use acrylic::Backdrop;
-pub(crate) use acrylic::{Recipe, ShadowLayer, Under};
+pub(crate) use acrylic::{Recipe, ShadowLayer, Under, clear_of_outline};
 pub(crate) use ink::InkCache;
 pub(crate) use obscure::{Obscured, Scratch, input_area, paint_obscured, paint_rect, pixel_rect};
 

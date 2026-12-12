@@ -29,7 +29,7 @@ use crate::draw::{
     Backing, PaintList, ViewTransform, paint_document, paint_document_list, paint_list,
     paint_selection_frame,
 };
-use crate::painter::{Backdrop, DASHED_MITER_LIMIT, Dashes, Painter, Under};
+use crate::painter::{Backdrop, DASHED_MITER_LIMIT, Dashes, Painter, Under, clear_of_outline};
 use crate::renderer::{Image, Renderer};
 
 /// What the overlay shows over the frozen picture. Coordinates are physical pixels on the
@@ -869,7 +869,9 @@ fn paint_overlay_in(
     // all, so the shape's polygon (every point of it, for each part of each frame) is not
     // made or filled for it. Most parts are such: a bar's button, a stroke drawn inside.
     let away = match (shape, only) {
-        (Shape::Path(..), Some(a)) => clear_of_outline(hole.points(), a, path_marks_reach(scale)),
+        (Shape::Path(..), Some(a)) => {
+            clear_of_outline(hole.points(), RectF::from(a), path_marks_reach(scale))
+        }
         _ => None,
     };
     // The Text extractor's words shown: the inside dims but for a box round each line, the
@@ -1294,7 +1296,7 @@ fn paint_overlay_in(
         && !(matches!(shape, Shape::Path(..))
             && only.is_some_and(|a| {
                 let reach = glow_reach(scale) as f32 + 1.0;
-                clear_of_outline(hole.points(), a, reach).is_some()
+                clear_of_outline(hole.points(), RectF::from(a), reach).is_some()
             }))
     {
         paint_glow(p, shape, hole, scale, strength);
@@ -1560,56 +1562,6 @@ fn path_marks_reach(scale: u32) -> f32 {
         dashes: OUTLINE_DASHES,
     };
     widest.path_reach().max(marks_reach(scale) as f32) + 1.0
-}
-
-/// Whether the closed outline through `points` stays clear of `area` by more than `reach`
-/// pixels, and then on which side of it `area` lies: `Some(true)` when all of `area` is
-/// inside the shape (by the even-odd rule, as the shape is filled), `Some(false)` when all
-/// of it is outside, `None` when the outline passes within `reach` of `area` (or has too
-/// few points to be a shape).
-///
-/// Every edge is looked at, a few comparisons each: next to nothing beside making the
-/// shape's geometry and filling it, which a part clear of the outline is spared.
-fn clear_of_outline(points: &[PointF], area: Rect, reach: f32) -> Option<bool> {
-    if points.len() < 3 {
-        return None;
-    }
-    let f = |v: i32| f64::from(v);
-    let reach = f64::from(reach);
-    let (left, top) = (f(area.left) - reach, f(area.top) - reach);
-    let (right, bottom) = (f(area.right) + reach, f(area.bottom) + reach);
-    // A point of `area`, for the side: with no edge through `area`, any will do.
-    let (cx, cy) = (
-        (f(area.left) + f(area.right)) / 2.0,
-        (f(area.top) + f(area.bottom)) / 2.0,
-    );
-    let mut inside = false;
-    let last = points.last()?;
-    let (mut ax, mut ay) = (f64::from(last.x), f64::from(last.y));
-    for b in points {
-        let (bx, by) = (f64::from(b.x), f64::from(b.y));
-        // The edge's own rectangle meets the grown area: it passes through it unless all
-        // four corners lie strictly on one side of its line.
-        if ax.max(bx) >= left && ax.min(bx) <= right && ay.max(by) >= top && ay.min(by) <= bottom {
-            let side = |x: f64, y: f64| (bx - ax) * (y - ay) - (by - ay) * (x - ax);
-            let corners = [
-                side(left, top),
-                side(right, top),
-                side(right, bottom),
-                side(left, bottom),
-            ];
-            let one_side = corners.iter().all(|s| *s > 0.0) || corners.iter().all(|s| *s < 0.0);
-            if !one_side {
-                return None;
-            }
-        }
-        // Even-odd: the edges crossing the line to the right of the point.
-        if (ay <= cy) != (by <= cy) && ax + (cy - ay) * (bx - ax) / (by - ay) > cx {
-            inside = !inside;
-        }
-        (ax, ay) = (bx, by);
-    }
-    Some(inside)
 }
 
 /// Edge dim opacity paired with `dim` for theme `dark`: scales proportionally while
