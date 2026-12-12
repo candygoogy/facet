@@ -692,8 +692,8 @@ struct Scan {
     shared: ScanState,
     /// The chips of the QR codes found, in window pixels, placed for [`Scan::chips_for`].
     chips: Vec<Chip>,
-    /// Chips without a safe place at this zoom, retried when the view changes.
-    overflow: Vec<Chip>,
+    /// Retry placement when a notice or zoom badge frees space for the stack.
+    chips_overflow: bool,
     /// Reused across pans and zoom steps. Codes first, then the words.
     obstacles: Vec<Rect>,
     /// The view the chips were placed for ([`State::chips_key`]).
@@ -1918,7 +1918,7 @@ impl State {
                 // SAFETY: our window and timer.
                 let _ = unsafe { KillTimer(Some(self.hwnd), ZOOM_CHIP_TIMER) };
                 self.zoom_chip = None;
-                if !self.scan.overflow.is_empty() {
+                if self.scan.chips_overflow {
                     self.scan.chips_for = None;
                 }
                 Some(LRESULT(0))
@@ -3155,7 +3155,6 @@ impl State {
         let scan = &mut self.scan;
         scan.obstacles = obstacles;
         let (codes, words) = scan.obstacles.split_at(hits.len());
-        scan.chips.append(&mut scan.overflow);
         if scan
             .chips
             .first()
@@ -3167,11 +3166,10 @@ impl State {
                     chip_of(hit, codes[usize::from(index)], canvas, self.scale, index)
                 })
                 .collect();
-            scan.overflow.reserve(scan.chips.len());
         }
-        let count =
+        let clear =
             Chip::place_in_editor(&mut scan.chips, codes, picture, canvas, notice, zoom, words);
-        scan.overflow.extend(scan.chips.drain(count..));
+        scan.chips_overflow = clear < scan.chips.len();
         if let Some(id) = self.scan.chip_press {
             self.chip_look(id, ControlState::Pressed);
         }
@@ -3218,7 +3216,6 @@ impl State {
     /// Shows QR chip button `id` in `state` (pressed, or at rest).
     fn chip_look(&mut self, id: ControlId, state: ControlState) {
         scan_state::chip_look(&mut self.scan.chips, id, state);
-        scan_state::chip_look(&mut self.scan.overflow, id, state);
     }
 
     // ---------- Crop ----------
@@ -4657,7 +4654,7 @@ impl State {
             self.toast = None;
             self.toast_scene = None;
             // A crowded group can use the space the notice just vacated.
-            if !self.scan.overflow.is_empty() {
+            if self.scan.chips_overflow {
                 self.scan.chips_for = None;
                 self.schedule_pending = true;
             }
@@ -6983,7 +6980,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_chips_return_with_their_own_actions_when_zoom_leaves_room_again() {
+    fn scan_chip_actions_stay_live_when_the_code_fills_the_canvas() {
         let e = editor_with_text(pattern(160, 160));
         let (job, reply) = scan(&e);
         let code = QrHit {
@@ -6998,7 +6995,17 @@ mod tests {
         s.zoom.factor = 8.0;
         s.pan = PointF::default();
         s.place_chips();
-        assert!(s.shown_chips().is_empty());
+        let chip = &s.shown_chips()[0];
+        assert_eq!(chip.rect.intersect(&s.canvas()), Some(chip.rect));
+        assert_eq!(chip.rect.top, s.canvas().top);
+        let open = centre(chip.primary.as_ref().unwrap().rect);
+        let copy = centre(chip.copy.rect);
+        drop(s);
+        click_at(&e, open);
+        assert_eq!(opened(), vec!["https://example.com".to_owned()]);
+        click_at(&e, copy);
+        assert_eq!(copied(), vec!["https://example.com".to_owned()]);
+        let mut s = e.state.borrow_mut();
         (s.client, s.zoom, s.pan) = (client, zoom, pan);
         s.place_chips();
         let copy = centre(s.shown_chips()[0].copy.rect);
