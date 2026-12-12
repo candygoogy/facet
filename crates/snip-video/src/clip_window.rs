@@ -316,6 +316,44 @@ impl StateBlend {
     }
 }
 
+/// The play mark on the paused video: a disc of radius `r` around `c` with the play glyph
+/// (`glyph` pixels) in it, blended at `opacity`. The fade's layer is made no larger than
+/// the disc and its antialiased edge: unbounded, Direct2D made it the size of the whole
+/// clip window on every paint of the paused video, at rest too.
+fn paint_play_mark(p: &mut Painter<'_>, c: PointF, r: f32, glyph: f32, opacity: f32) {
+    let edge = r + 2.0;
+    let around = RectF {
+        left: c.x - edge,
+        top: c.y - edge,
+        right: c.x + edge,
+        bottom: c.y + edge,
+    };
+    p.opacity_within(around, opacity, |p| paint_play_mark_opaque(p, c, r, glyph));
+}
+
+/// What [`paint_play_mark`] blends: the disc and its glyph at full opacity.
+fn paint_play_mark_opaque(p: &mut Painter<'_>, c: PointF, r: f32, glyph: f32) {
+    p.fill_ellipse(c, r, r, MARK_DISC);
+    let style = TextStyle {
+        family: ICON_FONT,
+        size: glyph,
+        weight: 400,
+        align: TextAlign::Center,
+    };
+    let mut buf = [0u8; 4];
+    p.text(
+        PLAY_GLYPH.encode_utf8(&mut buf),
+        RectF {
+            left: c.x - r,
+            top: c.y - r,
+            right: c.x + r,
+            bottom: c.y + r,
+        },
+        &style,
+        [0xff, 0xff, 0xff, 0xff],
+    );
+}
+
 /// A [`Presence`] starting shown and settled (opacity 1.0, not running), still ready to
 /// fade out when `set(false, now)` is called.
 pub(super) fn settled_presence(category: Category, animate: bool, now: Instant) -> Presence {
@@ -3901,29 +3939,13 @@ impl State {
         // The play mark on the paused video, coming in with the first frame.
         let mark = self.mark.at(now, self.animate) * first;
         if mark > 0.0 && image.is_some() && self.mark_area().intersect(&area).is_some() {
-            let c = self.mark_centre();
-            let r = px(MARK_DIP) / 2.0;
-            p.opacity(mark, |p| {
-                p.fill_ellipse(c, r, r, MARK_DISC);
-                let style = TextStyle {
-                    family: ICON_FONT,
-                    size: px(MARK_GLYPH_DIP),
-                    weight: 400,
-                    align: TextAlign::Center,
-                };
-                let mut buf = [0u8; 4];
-                p.text(
-                    PLAY_GLYPH.encode_utf8(&mut buf),
-                    RectF {
-                        left: c.x - r,
-                        top: c.y - r,
-                        right: c.x + r,
-                        bottom: c.y + r,
-                    },
-                    &style,
-                    [0xff, 0xff, 0xff, 0xff],
-                );
-            });
+            paint_play_mark(
+                p,
+                self.mark_centre(),
+                px(MARK_DIP) / 2.0,
+                px(MARK_GLYPH_DIP),
+                mark,
+            );
         }
         // The timeline (culled when dirty `area` only touches the video plate or bar).
         let timeline_rect = self.timeline_area();
@@ -4171,6 +4193,44 @@ fn copy_clip(from: &Path, to: &Path, cut: &dyn Fn() -> bool, progressed: &dyn Fn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The play mark fading paints as it did through an unbounded layer: its layer, made no
+    /// larger than the disc and its edge, loses none of it, at fractional centres and
+    /// scales too.
+    #[test]
+    fn a_fading_play_mark_paints_as_through_an_unbounded_layer() {
+        let Ok(r) = Renderer::new(snip_render::Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let paint = |f: &dyn Fn(&mut Painter<'_>)| {
+            let Ok(mut t) = r.offscreen(Size { w: 160, h: 120 }) else {
+                panic!("no target");
+            };
+            let Ok(mut p) = t.begin() else {
+                panic!("no painter");
+            };
+            p.clear([0x40, 0x80, 0x20, 0xff]);
+            f(&mut p);
+            assert!(p.finish().is_ok());
+            let Ok(b) = t.read_back() else {
+                panic!("no read back");
+            };
+            b
+        };
+        for (c, radius, glyph) in [
+            (PointF { x: 80.0, y: 60.0 }, 24.0, 10.0),
+            (PointF { x: 70.5, y: 55.5 }, 36.5, 30.0),
+            (PointF { x: 48.0, y: 47.5 }, 47.0, 40.0),
+        ] {
+            for opacity in [0.3, 1.0] {
+                let bounded = paint(&|p| paint_play_mark(p, c, radius, glyph, opacity));
+                let whole = paint(&|p| {
+                    p.opacity(opacity, |p| paint_play_mark_opaque(p, c, radius, glyph));
+                });
+                assert!(bounded == whole, "{c:?} r {radius} at {opacity}");
+            }
+        }
+    }
 
     #[test]
     fn dirty_areas_are_clipped_and_a_bridge_merges_both_sides() {
