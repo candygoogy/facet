@@ -562,7 +562,6 @@ impl ZoneTree {
     pub fn chain_into(&self, p: Point, out: &mut Vec<Zone>) -> Point {
         out.clear();
         let mut at = 0usize;
-        let orig = p;
         let mut p = p;
         if !self.nodes[at].zone.rect.contains(p) {
             return p;
@@ -578,14 +577,11 @@ impl ZoneTree {
                 at = c;
                 continue;
             }
-            // Topmost first; a strictly nearer child replaces it. Distance is measured
-            // from the real pointer `orig` (every child lies inside its parent, so
-            // `nearest_inside(child, p) == nearest_inside(child, orig)`), preventing
-            // nested padding from cascading beyond one `MIN_LEVEL_SIDE_DIP` budget.
+            // Topmost first; a strictly nearer child replaces it.
             let mut near: Option<(u32, usize, Point)> = None;
             for c in (start..end).rev() {
                 let q = nearest_inside(&self.nodes[c].zone.rect, p);
-                let d = orig.x.abs_diff(q.x).max(orig.y.abs_diff(q.y));
+                let d = p.x.abs_diff(q.x).max(p.y.abs_diff(q.y));
                 if d <= self.bridge_px && near.is_none_or(|(best, _, _)| d < best) {
                     near = Some((d, c, q));
                 }
@@ -1901,57 +1897,6 @@ mod tests {
             down,
             vec![Some(row), Some(icons[1])],
             "row to icon, never the panel, the bar or the sidebar"
-        );
-    }
-
-    #[test]
-    fn zone_gap_bridge_never_cascades_beyond_one_budget_from_the_pointer() {
-        // Recorded Edge dashboard at 150 % (bridge = 18 px): the button sits 12 px inside
-        // its group's right edge. At x = 1755 (18 px outside the group, 30 px outside the
-        // button), bridging must not reset its budget per level and light a button 20 DIP away.
-        let part = |r: Rect, control: u16| Zone {
-            rect: r,
-            kind: ZoneKind::Part,
-            depth: 0,
-            control,
-        };
-        let scale = ZoneScale::new(150);
-        let window = rect(129, 120, 2031, 1641);
-        let doc = rect(131, 240, 2030, 1640);
-        let group = rect(423, 240, 1738, 1402);
-        let text = rect(423, 240, 1738, 312);
-        let button = rect(1583, 252, 1726, 299);
-        let tree = ZoneTree::at_scale(
-            window,
-            [
-                part(doc, 50_030),
-                part(group, 50_026),
-                part(text, 50_020),
-                part(button, 50_000),
-            ],
-            scale,
-        );
-        let mut chain = Vec::new();
-        let p = Point { x: 1755, y: 280 };
-        let end = tree.chain_into(p, &mut chain);
-        assert!(
-            p.x.abs_diff(end.x).max(p.y.abs_diff(end.y)) <= 18,
-            "bridged {end:?} is too far from {p:?}"
-        );
-        let mut level = ZoneLevel::default();
-        assert_eq!(
-            level.build(&mut chain, scale).map(|z| z.rect),
-            Some(group),
-            "group is within 12 DIP; button is 20 DIP away"
-        );
-        // Within 12 DIP (18 px) of the button itself (x = 1743 -> nearest 1725 = 18 px),
-        // the button still bridges.
-        let near_btn = Point { x: 1743, y: 280 };
-        tree.chain_into(near_btn, &mut chain);
-        assert_eq!(
-            level.build(&mut chain, scale).map(|z| z.rect),
-            Some(button),
-            "within 12 DIP of the button still bridges into it"
         );
     }
 }

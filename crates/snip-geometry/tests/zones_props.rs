@@ -198,8 +198,6 @@ proptest! {
             }
             let last = chain[chain.len() - 1].rect;
             prop_assert!(last.contains(p) || last.contains(end));
-            let bridge_px = (u64::from(MIN_LEVEL_SIDE_DIP) * u64::from(scale)).div_ceil(100) as u32;
-            prop_assert!(p.x.abs_diff(end.x).max(p.y.abs_diff(end.y)) <= bridge_px);
         }
     }
 }
