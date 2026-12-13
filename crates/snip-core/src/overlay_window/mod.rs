@@ -1587,6 +1587,8 @@ struct Session {
     hidden_scan_clear: bool,
     /// A small copy gets one nonblocking poll before the last Windows calls of the exit.
     copy_exit_pending: bool,
+    /// One small rectangle under a stationary drag, valid only for this frozen screen.
+    drag_read: Option<DragRead>,
     /// The banner-click hook, until it comes in ([`WM_OVERLAY_BANNER`]).
     banner_rx: Option<mpsc::Receiver<snip_win::BannerClick>>,
     /// The banner-click hook, while a notification banner showed at the open; dropped with
@@ -1839,6 +1841,43 @@ impl Session {
         }
     }
 
+    /// Use a pause in a drag to queue the GPU copy. No mapping, clipboard access or
+    /// extra wake-up here. A mouse reporting at 125 Hz can stand still for 8 ms
+    /// between moves, so wait longer before spending a staging texture. Limit the
+    /// speculative copy to 1 MiB of pixels and bound the height even for thin drags.
+    fn prepare_drag_read(&mut self, now: Instant) {
+        let Some(rect) = self.selection.dragging_rect().filter(|r| {
+            matches!(
+                self.mode,
+                SessionMode::Snip {
+                    quick_markup: false,
+                    unified_overlay: false
+                }
+            ) && self.selection.drag_counts()
+                && r.width() <= 512
+                && r.height() <= 512
+        }) else {
+            self.drag_read = None;
+            return;
+        };
+        match &self.drag_read {
+            Some(DragRead::Tried(r, _)) if *r == rect => return,
+            Some(DragRead::Still(r, since)) if *r == rect => {
+                if now.duration_since(*since) < Duration::from_millis(10) {
+                    return;
+                }
+            }
+            _ => {
+                self.drag_read = Some(DragRead::Still(rect, now));
+                return;
+            }
+        }
+        if let Some(frozen) = self.frozen.as_ref().filter(|f| !f.clean_pending()) {
+            let read = snip_capture::start_read(frozen, &Region::Rect(rect)).ok();
+            self.drag_read = Some(DragRead::Tried(rect, read));
+        }
+    }
+
     /// Whether Quick mark-up is currently enabled (only possible in Snip mode).
     #[cfg(test)]
     fn quick_markup(&self) -> bool {
@@ -1861,6 +1900,22 @@ impl Session {
                 unified_overlay,
             } if quick_markup || unified_overlay
         )
+    }
+}
+
+/// A failed allocation is retried at confirm only, never on every stationary frame.
+enum DragRead {
+    Still(Rect, Instant),
+    Tried(Rect, Option<Readback>),
+}
+
+impl DragRead {
+    /// A final move or a snap at release can change even a stationary drag.
+    fn for_region(self, region: &Region) -> Option<Readback> {
+        match self {
+            Self::Tried(r, read) if *region == Region::Rect(r) => read,
+            _ => None,
+        }
     }
 }
 
@@ -4180,6 +4235,7 @@ impl State {
             hidden_scan: None,
             hidden_scan_clear: false,
             copy_exit_pending: false,
+            drag_read: None,
             banner_rx: None,
             banner_click: None,
             fed_press: false,
@@ -6062,7 +6118,9 @@ impl State {
             if let Some(drag) = &mut s.drag
                 && s.press == Some(Press::Selection)
             {
-                drag.pointer_still(Instant::now());
+                let now = Instant::now();
+                drag.pointer_still(now);
+                s.prepare_drag_read(now);
             }
             return;
         }

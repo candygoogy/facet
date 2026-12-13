@@ -157,6 +157,36 @@ fn with_the_demo_switch_the_overlay_stays_capturable_and_waits_for_the_picture()
 }
 
 #[test]
+fn a_still_drag_queues_one_read_for_its_exact_bounds_only() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    let mut state = overlay.state.borrow_mut();
+    state.on_down(at(30, 100));
+    state.on_move(at(130, 140), true);
+    let s = state.session.as_mut().unwrap();
+    let now = Instant::now();
+    s.prepare_drag_read(now);
+    s.prepare_drag_read(now + Duration::from_millis(8));
+    assert!(matches!(s.drag_read, Some(DragRead::Still(..))));
+    s.prepare_drag_read(now + Duration::from_millis(12));
+    let expected = rect(30, 100, 131, 141);
+    let mut read = s
+        .drag_read
+        .take()
+        .unwrap()
+        .for_region(&Region::Rect(expected))
+        .unwrap();
+    assert_eq!(read.wait().unwrap().bitmap.size, expected.size());
+    // A failed attempt is not retried on every subsequent frame.
+    s.drag_read = Some(DragRead::Tried(expected, None));
+    s.prepare_drag_read(now + Duration::from_secs(1));
+    assert!(matches!(s.drag_read, Some(DragRead::Tried(_, None))));
+}
+
+#[test]
 fn a_plain_copy_is_already_reading_the_final_selection_when_the_fade_starts() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -165,6 +195,18 @@ fn a_plain_copy_is_already_reading_the_final_selection_when_the_fade_starts() {
         .unwrap();
     overlay.state.borrow_mut().on_down(at(30, 100));
     overlay.state.borrow_mut().on_move(at(130, 140), true);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.pointer_now = || Some(at(130, 140));
+        state.catch_up_pointer();
+        let session = state.session.as_mut().unwrap();
+        assert!(matches!(session.drag_read, Some(DragRead::Still(..))));
+        session.prepare_drag_read(Instant::now() + Duration::from_millis(12));
+        assert!(matches!(
+            session.drag_read,
+            Some(DragRead::Tried(r, Some(_))) if r == rect(30, 100, 131, 141)
+        ));
+    }
     overlay.state.borrow_mut().on_up(at(229, 189));
     assert!(overlay.is_fading());
     let pending = |overlay: &Overlay| {
