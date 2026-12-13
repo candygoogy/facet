@@ -782,7 +782,7 @@ fn exact_palette_from_bgra(w: u16, h: u16, px: &[u8]) -> Option<gif::Frame<'stat
 
     let mut lookup = |p: &[u8; 4]| -> Option<u8> {
         // Non-zero top byte distinguishes valid entries from empty (0) slots.
-        let key = u32::from_le_bytes([p[0], p[1], p[2], 1]);
+        let key = u32::from_le_bytes(*p) | 0xff00_0000;
         if key == last_key {
             return Some(last_idx);
         }
@@ -823,7 +823,21 @@ fn exact_palette_from_bgra(w: u16, h: u16, px: &[u8]) -> Option<gif::Frame<'stat
 
     let mut indices = Vec::with_capacity(total);
     indices.extend_from_slice(&head[..head_len]);
-    for p in &pixels[head_len..] {
+    // Solid stretches of screen content need only one lookup per block. A difference
+    // in alpha alone takes the mixed path, where lookup still ignores it.
+    let (groups, rest) = pixels[head_len..].as_chunks::<8>();
+    for group in groups {
+        if *group == [group[0]; 8] {
+            indices.extend_from_slice(&[lookup(&group[0])?; 8]);
+        } else {
+            let mut block = [0; 8];
+            for (dst, p) in block.iter_mut().zip(group) {
+                *dst = lookup(p)?;
+            }
+            indices.extend_from_slice(&block);
+        }
+    }
+    for p in rest {
         indices.push(lookup(p)?);
     }
 
@@ -1620,6 +1634,34 @@ mod tests {
             (sample.n, sample_header, written),
             (gif.inner.len() as u64, header, count)
         );
+    }
+
+    #[test]
+    fn exact_palette_keeps_first_seen_order_across_solid_and_mixed_blocks() {
+        // Cross the stack probe, every block tail and the 256-colour boundary.
+        for n in 4095..=4112 {
+            let mut bgra = Vec::new();
+            let mut expected = Vec::new();
+            let mut palette = Vec::new();
+            for i in 0..n {
+                let c = match i {
+                    0..256 => i as u8,
+                    4096..4104 => 23,
+                    _ => (i * 43) as u8,
+                };
+                let alpha = if i < 4096 { 0 } else { 255 };
+                bgra.extend_from_slice(&[c, 7, !c, alpha]);
+                expected.push(c);
+                if i < 256 {
+                    palette.extend_from_slice(&[!c, 7, c]);
+                }
+            }
+            let frame = exact_palette_from_bgra(n as u16, 1, &bgra).unwrap();
+            assert_eq!(frame.buffer.as_ref(), expected);
+            assert_eq!(frame.palette.unwrap(), palette);
+            bgra[(n - 1) * 4 + 1] = 8;
+            assert!(exact_palette_from_bgra(n as u16, 1, &bgra).is_none());
+        }
     }
 
     #[test]
