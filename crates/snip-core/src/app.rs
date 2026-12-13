@@ -277,7 +277,7 @@ impl TrayIcon for Tray {
 pub type TrayFactory =
     Box<dyn Fn(bool, Box<dyn Fn(TrayCommand)>) -> Result<Box<dyn TrayIcon>, WinError>>;
 
-/// Starts a window of the windows helper, `facet-ui.exe <word>`: [`crate::start_ui`] in the
+/// Starts a window of the windows helper, `facet-ui.exe <word>`: [`crate::ui_helper::start_ui_queued`] in the
 /// product. Swapped in tests, which never start the helper.
 pub type UiLauncher = Box<dyn Fn(UiWindow) -> Result<(), WinError>>;
 
@@ -404,7 +404,7 @@ impl Options {
             tray: Box::new(|paused, on| Ok(Box::new(Tray::show(paused, on)?))),
             ran_before: false,
             first_run_page: true,
-            ui: Box::new(crate::ui_helper::start_ui),
+            ui: Box::new(crate::ui_helper::start_ui_queued),
             // A copy with a data folder of its own (tests, the end-to-end harness) shows
             // the card: its notifications would carry the installed snip's name, and a
             // click could reach either copy.
@@ -7866,7 +7866,7 @@ fn open_folder(folder: &Path, failed: impl FnOnce(String) + Send + 'static) -> R
 }
 
 /// Starts `command` (Explorer, 5 to 30 ms to create the process) on a thread of its own, as
-/// [`crate::ui_helper::start_ui`] warms the helper, so the click's animation never waits for
+/// [`crate::ui_helper::start_ui_queued`] hands words to the helper, so the click's animation never waits for
 /// it; `failed` hears why it did not start, on that thread.
 fn spawn_off_thread(
     mut command: std::process::Command,
