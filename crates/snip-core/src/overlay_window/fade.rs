@@ -428,6 +428,7 @@ impl State {
                 let _ = KillTimer(Some(w.hwnd), SHELL_TIMER);
             }
         }
+        self.tip_timer_armed.set(false);
         if let Some(clock) = &mut self.lens_clock {
             clock.disarm();
         }

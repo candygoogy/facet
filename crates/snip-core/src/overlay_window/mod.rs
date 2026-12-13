@@ -2003,9 +2003,12 @@ struct State {
     /// The renderer's [`Renderer::generation`] the windows were made at: another one
     /// means their layers are on a lost device ([`Overlay::device`] makes them again).
     built_on: u64,
-    /// The widths of hints' texts, measured once per text, semibold run and scale
+    /// The widths of hints' texts, measured once per text, breadcrumb runs and scale
     /// ([`State::hint_width`]).
     hint_widths: Vec<HintWidth>,
+    /// Whether `TOOLTIP_TIMER` is currently armed on the first window, avoiding redundant
+    /// `KillTimer` syscalls when wheel steps or pointer moves disarm an inactive timer.
+    tip_timer_armed: Cell<bool>,
     layout: Layout,
     windows: Vec<Window>,
     session: Option<Session>,
@@ -2361,6 +2364,7 @@ impl Overlay {
             built_on: renderer.generation(),
             renderer,
             hint_widths: Vec::new(),
+            tip_timer_armed: Cell::new(false),
             layout: layout.clone(),
             windows: Vec::new(),
             session: None,

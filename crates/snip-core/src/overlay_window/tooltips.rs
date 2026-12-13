@@ -81,16 +81,18 @@ impl State {
         let Some(first) = self.windows.first() else {
             return;
         };
-        // SAFETY: our own window; no callback, so WM_TIMER is posted to it. Setting it again
-        // replaces it; killing one it does not have fails harmlessly.
-        unsafe {
-            match wait {
-                Some(d) => {
-                    let ms = d.as_millis().clamp(1, 10_000) as u32;
-                    SetTimer(Some(first.hwnd), TOOLTIP_TIMER, ms, None);
-                }
-                None => {
-                    let _ = KillTimer(Some(first.hwnd), TOOLTIP_TIMER);
+        match wait {
+            Some(d) => {
+                let ms = d.as_millis().clamp(1, 10_000) as u32;
+                // SAFETY: our own window; no callback, so WM_TIMER is posted to it. Setting it
+                // again replaces it.
+                unsafe { SetTimer(Some(first.hwnd), TOOLTIP_TIMER, ms, None) };
+                self.tip_timer_armed.set(true);
+            }
+            None => {
+                if self.tip_timer_armed.replace(false) {
+                    // SAFETY: our own window; killing a timer it does not have fails harmlessly.
+                    let _ = unsafe { KillTimer(Some(first.hwnd), TOOLTIP_TIMER) };
                 }
             }
         }
