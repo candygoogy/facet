@@ -542,6 +542,9 @@ pub struct SelectionAnimations {
     fly_on: bool,
     /// The flight as its last frames drew it ([`SelectionAnimations::flying`]).
     drawn: Cell<Option<DrawnFlight>>,
+    /// The latest moment a frame found the line's flight landed, with the moment its
+    /// spring set off on that flight ([`SelectionAnimations::fly_line`]).
+    landed: Cell<Option<(Instant, Instant)>>,
 }
 
 /// The line in flight as frames drew it: at the moment `at`, `drawn` (edges on whole
@@ -595,6 +598,7 @@ impl SelectionAnimations {
             light_run: None,
             fly_on: true,
             drawn: Cell::new(None),
+            landed: Cell::new(None),
         }
     }
 
@@ -667,6 +671,9 @@ impl SelectionAnimations {
             .filter(|l| l.entrance.is_none() && !l.spring.seated(now))
         else {
             self.drawn.set(None);
+            if let Some(l) = self.line.filter(|l| l.entrance.is_none()) {
+                self.landed_at(&l, now);
+            }
             return None;
         };
         let spring = edges(on_pixels(l.spring.at(now)));
@@ -684,7 +691,21 @@ impl SelectionAnimations {
             drawn,
         }));
         // Drawn on its target: landed, though the spring still nears it.
-        (drawn != to).then(|| rect(drawn))
+        if drawn == to {
+            self.landed_at(&l, now);
+            return None;
+        }
+        Some(rect(drawn))
+    }
+
+    /// A frame at `now` found the flight of `l` landed.
+    fn landed_at(&self, l: &LineState, now: Instant) {
+        let since = l.spring.since;
+        let at = match self.landed.get() {
+            Some((at, s)) if s == since => at.max(now),
+            _ => now,
+        };
+        self.landed.set(Some((at, since)));
     }
 
     /// Where the zone line is drawn at `now` while it is not coming in: in flight
@@ -802,9 +823,16 @@ impl SelectionAnimations {
     /// The line flies to `r` from `now`, from where it is (also from its way in) and with
     /// the speed it has. From a highlighted window (`from_window`), the bars' acrylic keeps
     /// showing the light on the window it was on until the flight lands
-    /// ([`SelectionMotion::bars_light`]); a turn in flight keeps what it holds.
+    /// ([`SelectionMotion::bars_light`]); a turn in flight keeps what it holds. A flight a
+    /// frame already drew landed has landed, though `now` comes before that frame's
+    /// moment (frames sample a refresh ahead): the bars' acrylic was repainted round its
+    /// window then, so it holds that one.
     fn fly_line(&mut self, r: Rect, now: Instant, from_window: bool) {
-        let flying = self.flying(now).is_some();
+        let shown_landed = self
+            .line
+            .zip(self.landed.get())
+            .is_some_and(|(l, (at, since))| since == l.spring.since && at >= now);
+        let flying = !shown_landed && self.flying(now).is_some();
         match &mut self.line {
             Some(l) => {
                 if !flying {
@@ -1565,6 +1593,41 @@ mod tests {
                 assert!(!a.running(at), "{d} px, phase {phase}: still running");
             }
         }
+    }
+
+    /// Frames sample the marks a refresh ahead, so the frame that shows a flight landed
+    /// (the bars' acrylic repainted round the window it landed on) is sampled at a moment
+    /// the spring has not reached yet; a crossing that sets off before that moment holds
+    /// the light where it landed, not where the flight before began: the bars' acrylic
+    /// stays as that frame painted it.
+    #[test]
+    fn a_crossing_right_after_a_landing_holds_the_light_where_it_landed() {
+        let now = Instant::now();
+        let far = Rect {
+            left: 1400,
+            top: 0,
+            right: 2000,
+            bottom: 600,
+        };
+        let mut a = SelectionAnimations::new(true);
+        a.show(Truth::Hover(LEFT), 150, now);
+        let moved = now + Duration::from_secs(1);
+        a.show(Truth::Hover(RIGHT), 150, moved);
+        assert_eq!(a.motion(moved + FRAME).bars_light, Some(LEFT));
+        // The first frame that shows it landed.
+        let mut n = 1;
+        while a.motion(moved + FRAME * n).light.is_some() {
+            n += 1;
+            assert!(n < 240, "not landed");
+        }
+        let landed = moved + FRAME * n;
+        assert_eq!(a.motion(landed).bars_light, None);
+        // A crossing a moment later takes that frame's place: set off a refresh before it,
+        // sampled at its moment.
+        a.show(Truth::Hover(far), 150, landed - FRAME);
+        let m = a.motion(landed);
+        assert!(m.light.is_some(), "the new flight shows");
+        assert_eq!(m.bars_light, Some(RIGHT));
     }
 
     #[test]
