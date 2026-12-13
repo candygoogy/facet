@@ -2,11 +2,10 @@
 
 use std::time::Duration;
 
-use snip_geometry::Rect;
 use tracing::info;
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 
-use super::{LateLatch, Shape, State, Window, cursor_pos, system_cursor};
+use super::{LateLatch, Shape, State, cursor_pos, system_cursor};
 use crate::compositor_stats::CompositorSample;
 use crate::frame_pacing::{DragFrames, FadeFrames, FadeGap, HighlightTiming};
 
@@ -271,58 +270,6 @@ pub(super) fn log_highlight(
             delay_us_max = t.delay_us_max,
             hover_latched,
             "overlay highlight"
-        );
-    }
-}
-
-/// A `diag:` line for the zone line (Window mode's line, Rectangle mode's zones): `event`
-/// (`show`, `move`, `fade_in`, `fade_out`, `hide`, `repaint`, `failed`, `exit`, `lit`,
-/// `forget`, `hidden`; of Rectangle mode's warm snap: `warm`, `cold`, `hold`) for `reason`
-/// (of `lit`: [`super::zones::ZoneHover::why`]), on `layer` (`line`: the zone line, its one
-/// drawer, on the window over `monitor`; `marks`: the marks layer's exit; `session`: what the
-/// frames lit), from the window or zone it went to, `from`, to the one it goes to, `to`,
-/// with what the pointer lights (`hover`) and the opacity it goes to (`opacity_to`). At
-/// events only, never for the steps of a flight.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn diag_zone(
-    event: &str,
-    reason: &str,
-    layer: &str,
-    monitor: Option<Rect>,
-    from: Option<Rect>,
-    to: Option<Rect>,
-    hover: Option<Rect>,
-    opacity_to: Option<f32>,
-) {
-    use crate::diag::R;
-    let r = |r: Option<Rect>| r.map_or("none".to_owned(), |r| R(r).to_string());
-    info!(
-        "diag: zone {event} reason={reason} layer={layer} monitor={} from={} to={} hover={} \
-         opacity_to={}",
-        r(monitor),
-        r(from),
-        r(to),
-        r(hover),
-        opacity_to.map_or("none".to_owned(), |o| format!("{o:.2}"))
-    );
-}
-
-impl Window {
-    /// [`diag_zone`] for this window's highlight layer as `event` happens to it for
-    /// `reason`, logged only while the layer shows a line (or is to repaint one).
-    pub(super) fn diag_line(&self, event: &str, reason: &str) {
-        if self.line.shown().is_none() && !self.line.repaints() {
-            return;
-        }
-        diag_zone(
-            event,
-            reason,
-            "line",
-            Some(self.monitor.bounds),
-            self.line.shown().map(|v| v.target),
-            None,
-            None,
-            None,
         );
     }
 }

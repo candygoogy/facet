@@ -28,7 +28,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::warn;
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -90,11 +90,6 @@ pub(super) const TIMER_LANDED: usize = 8;
 /// shadow over 250 ms, the badge 83 ms later) and the overlay of the capture it was made
 /// from, which fades out over it for 350 ms, has gone.
 const LANDED_MS: u32 = 500;
-/// [`PinState::diag_owed`]: the first mouse move, mouse leave and drag move since the pin was
-/// made or its chrome given back.
-const DIAG_MOVE: u8 = 1;
-const DIAG_LEAVE: u8 = 2;
-const DIAG_DRAG: u8 = 4;
 /// Every timer a pin window sets.
 const TIMERS: [usize; 7] = [
     TIMER_CLOSED,
@@ -201,10 +196,6 @@ pub(super) struct PinState {
     /// went down on it.
     badge_hot: Cell<bool>,
     badge_down: Cell<bool>,
-    /// The `diag:` lines still owed since the pin was made ([`made`]) or the last give-back
-    /// ([`uncover`]): the first mouse move, mouse leave and drag move ([`DIAG_MOVE`],
-    /// [`DIAG_LEAVE`], [`DIAG_DRAG`]).
-    diag_owed: Cell<u8>,
     /// The chrome, made with the window (none only when it could not be made).
     pub(super) chrome: RefCell<Option<ChromeWindow>>,
     /// Its [`PinWindow`] is being dropped: the window goes on purpose.
@@ -367,7 +358,6 @@ impl PinWindow {
             button_down: Cell::new(false),
             badge_hot: Cell::new(false),
             badge_down: Cell::new(false),
-            diag_owed: Cell::new(0),
             chrome: RefCell::new(chrome),
             dropping: Cell::new(false),
             destroyed: Cell::new(false),
@@ -606,19 +596,17 @@ pub(super) fn show(hwnd: HWND, s: &PinState, visible: bool) {
     s.commit("its showing");
 }
 
-/// A capture's overlay window `owner` comes over the pin `hwnd`, and its frozen picture leaves
+/// A capture's overlay window `owner` comes over the pin (state `s`), and its frozen picture leaves
 /// the chrome out: the chrome's window is owned by `owner` from now, so Windows keeps it
 /// just above the overlay however the overlay is raised or activated, and it can fade out
 /// there ([`fade_cover`]) instead of vanishing at once. The badge's window, which takes the
 /// mouse, hides meanwhile. Until [`uncover`].
-pub(super) fn cover(hwnd: HWND, s: &PinState, owner: HWND) {
+pub(super) fn cover(s: &PinState, owner: HWND) {
     let chrome = s.chrome.borrow();
     let Some(c) = chrome.as_ref() else { return };
     // Lent already (at the prefix, [`super::PinManager::cover`]): nothing to do.
     // SAFETY: a plain query of our window.
     if s.covered.replace(true) && unsafe { GetWindow(c.hwnd, GW_OWNER) }.is_ok_and(|o| o == owner) {
-        drop(chrome);
-        diag("lend", "already", hwnd, s);
         return;
     }
     set_owner(c.hwnd, owner);
@@ -626,8 +614,6 @@ pub(super) fn cover(hwnd: HWND, s: &PinState, owner: HWND) {
         // SAFETY: our window, on this thread.
         let _ = unsafe { ShowWindow(b, SW_HIDE) };
     }
-    drop(chrome);
-    diag("lend", "new", hwnd, s);
 }
 
 /// The chrome of the pin `hwnd` fades out (`covered`) or back in ([`PinChrome::cover`]),
@@ -635,9 +621,7 @@ pub(super) fn cover(hwnd: HWND, s: &PinState, owner: HWND) {
 /// played ([`PinChrome::settle_cover`], at [`TIMER_COVER`]).
 pub(super) fn fade_cover(hwnd: HWND, s: &PinState, covered: bool) {
     let faded = s.chrome.borrow().as_ref().map(|c| c.layer.cover(covered));
-    let left = cover_left(faded.as_ref());
     commit_cover(hwnd, s, faded);
-    diag(if covered { "fade_out" } else { "fade_in" }, &left, hwnd, s);
 }
 
 /// Commits what [`fade_cover`] or [`PinChrome::settle_cover`] did; a fade back in still
@@ -664,7 +648,6 @@ fn commit_cover(hwnd: HWND, s: &PinState, done: Option<Result<Option<Duration>, 
 /// and the pin takes the pointer, at `pointer`, again ([`regain_pointer`]).
 pub(super) fn uncover(hwnd: HWND, s: &PinState, pointer: Option<Point>) {
     if !s.covered.replace(false) {
-        diag("give_back", "not_covered", hwnd, s);
         return;
     }
     let chrome = s.chrome.borrow();
@@ -698,13 +681,6 @@ pub(super) fn uncover(hwnd: HWND, s: &PinState, pointer: Option<Point>) {
     drop(chrome);
     sync_badge(hwnd, s);
     regain_pointer(hwnd, s, pointer);
-    let how = format!(
-        "after={} lost={lost} pointer={}",
-        after.map_or("none".to_owned(), |h| crate::diag::H(h).to_string()),
-        crate::diag::P(pointer)
-    );
-    diag("give_back", &how, hwnd, s);
-    s.diag_owed.set(DIAG_MOVE | DIAG_LEAVE | DIAG_DRAG);
 }
 
 /// Whether `msg` asks the window to close the way Windows closes windows: Alt+F4 (which
@@ -1854,7 +1830,6 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
                 track_button(hwnd, s, Some(client_point(lp)));
                 rest_hint(hwnd, s, client_point(lp));
             }
-            diag_once(DIAG_MOVE, "first_mousemove", hwnd, s);
             Some(LRESULT(0))
         }
         WM_LBUTTONUP => {
@@ -1874,7 +1849,6 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
         WM_MOUSELEAVE => {
             s.tracked.set(false);
             leave(hwnd, s);
-            diag_once(DIAG_LEAVE, "first_mouseleave", hwnd, s);
             Some(LRESULT(0))
         }
         WM_LBUTTONDBLCLK => {
@@ -2029,9 +2003,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             // SAFETY: our window's timer, on this thread.
             let _ = unsafe { KillTimer(Some(hwnd), TIMER_COVER) };
             let settled = s.chrome.borrow().as_ref().map(|c| c.layer.settle_cover());
-            let left = cover_left(settled.as_ref());
             commit_cover(hwnd, s, settled);
-            diag("cover_settle", &left, hwnd, s);
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == TIMER_SETTLE => {
@@ -2113,12 +2085,6 @@ pub(super) fn regain_pointer(hwnd: HWND, s: &PinState, pointer: Option<Point>) {
         Settle::Arm => start_settle(hwnd, s),
         Settle::Done => {}
     }
-    diag(
-        "hover_check",
-        &format!("at=give_back under={under:?}"),
-        hwnd,
-        s,
-    );
 }
 
 /// What is under the pointer, for [`hover_verdict`].
@@ -2231,24 +2197,15 @@ pub(super) fn settle_hover(hwnd: HWND, s: &PinState, under: Under) -> bool {
     } else {
         s.settle_ticks.set(left);
     }
-    diag(
-        "hover_check",
-        &format!("at=tick under={under:?} tracked={tracked} verdict={verdict:?} stopped={stopped}"),
-        hwnd,
-        s,
-    );
     stopped
 }
 
-/// A new pin has just shown (`how`: `key=value` pairs for its `diag:` line): its state is
-/// logged, with its first mouse move, leave and drag to come, and it is looked at once more
-/// when it has landed ([`landed`], at [`TIMER_LANDED`]).
-pub(super) fn made(hwnd: HWND, s: &PinState, how: &str) {
-    s.diag_owed.set(DIAG_MOVE | DIAG_LEAVE | DIAG_DRAG);
+/// A new pin has just shown: it is looked at once more when it has landed ([`landed`], at
+/// [`TIMER_LANDED`]).
+pub(super) fn made(hwnd: HWND) {
     // SAFETY: our window, on this thread; no callback, so WM_TIMER is posted to it. Set
     // again, it is replaced.
     unsafe { SetTimer(Some(hwnd), TIMER_LANDED, LANDED_MS, None) };
-    diag("created", how, hwnd, s);
 }
 
 /// A new pin has landed, with `under` under the pointer: the one look at it after it showed
@@ -2257,7 +2214,7 @@ pub(super) fn made(hwnd: HWND, s: &PinState, how: &str) {
 /// come and go: a hover that began so is judged as after a give-back ([`hover_verdict`]),
 /// ended with the pointer elsewhere and its leave asked for if it is not, so the pin is
 /// never left looking hovered. A press or drag under way, or that check already running, is
-/// left alone. Logged either way.
+/// left alone.
 pub(super) fn landed(hwnd: HWND, s: &PinState, under: Under) {
     // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
     let _ = unsafe { KillTimer(Some(hwnd), TIMER_LANDED) };
@@ -2276,12 +2233,6 @@ pub(super) fn landed(hwnd: HWND, s: &PinState, under: Under) {
         Settle::Arm => track_leave(hwnd, s),
         Settle::Done => {}
     }
-    diag(
-        "landed",
-        &format!("under={under:?} tracked={tracked} held={held} verdict={verdict:?}"),
-        hwnd,
-        s,
-    );
 }
 
 /// The drag ends; the place it ended at is news, and a pin picked up is put down: its
@@ -2426,7 +2377,6 @@ fn drag_to(hwnd: HWND, s: &PinState, mut drag: Drag, client: Point) {
             y: placed.window.top + client.y,
         };
         move_view(hwnd, s, to, screen_at(s, pointer));
-        diag_once(DIAG_DRAG, "first_drag", hwnd, s);
     }
 }
 
@@ -2479,109 +2429,6 @@ fn place_windows(hwnd: HWND, s: &PinState, rect: Rect, chrome: Rect, resize: boo
             let _ = SetWindowPos(follower, None, fx, fy, fw, fh, single);
         }
     }
-}
-
-/// Logs one `diag:` line for the pin `hwnd` (state `s`) at `event` (with `detail`, `key=value` pairs):
-/// its id, its hover, drag, press and badge states, its pin, chrome and badge windows (rect,
-/// shown), the chrome's owner and place in the Z order next to the pin ([`z_from`]), the
-/// chrome's own state ([`PinChrome::diag`]) and the pointer. A few window queries; at
-/// events only.
-pub(super) fn diag(event: &str, detail: &str, hwnd: HWND, s: &PinState) {
-    use crate::diag::{H, R, cursor};
-    let chrome = s.chrome.borrow();
-    // SAFETY: plain queries of our windows; a gone window reads as hidden and empty.
-    let pin_vis = unsafe { IsWindowVisible(hwnd).as_bool() };
-    let chrome_part = chrome.as_ref().map_or("chrome=none".to_owned(), |c| {
-        // SAFETY: as above.
-        let (vis, owner) = unsafe {
-            (
-                IsWindowVisible(c.hwnd).as_bool(),
-                GetWindow(c.hwnd, GW_OWNER).unwrap_or_default(),
-            )
-        };
-        let badge = c.badge.get().map_or("badge_win=none".to_owned(), |b| {
-            // SAFETY: as above.
-            let vis = unsafe { IsWindowVisible(b).as_bool() };
-            format!(
-                "badge_win={} badge_rect={} badge_vis={vis}",
-                H(b),
-                R(window_rect(b))
-            )
-        });
-        format!(
-            "chrome={} chrome_rect={} chrome_vis={vis} owner={} chrome_z={} {badge} {}",
-            H(c.hwnd),
-            R(window_rect(c.hwnd)),
-            H(owner),
-            z_from(hwnd, c.hwnd),
-            c.layer.diag()
-        )
-    });
-    let grab = s.grab.get();
-    info!(
-        "diag: pin {event}{}{detail} id={} hovered={} grab={} lifted={} button_hot={} \
-         button_down={} badge_hot={} badge_down={} through={} covered={} hidden={} \
-         closing={} opacity={} pin={} pin_rect={} pin_vis={pin_vis} {chrome_part} cursor={}",
-        if detail.is_empty() { "" } else { " " },
-        s.id.get().0,
-        s.hovered.get(),
-        grab.is_some(),
-        grab.is_some_and(|d| d.lifted),
-        s.button_hot.get(),
-        s.button_down.get(),
-        s.badge_hot.get(),
-        s.badge_down.get(),
-        s.through.get(),
-        s.covered.get(),
-        s.hidden.get(),
-        s.closing.get(),
-        s.opacity.get(),
-        H(hwnd),
-        R(window_rect(hwnd)),
-        cursor()
-    );
-}
-
-/// The `detail` of a [`diag`] line after the cover's fade changed: how long the fade back
-/// in has left (`cover_left_ms=0` once let go), `err` when it failed, `none` without a chrome.
-fn cover_left(done: Option<&Result<Option<Duration>, WinError>>) -> String {
-    match done {
-        Some(Ok(left)) => format!("cover_left_ms={}", left.map_or(0, |d| d.as_millis())),
-        Some(Err(_)) => "cover_left_ms=err".to_owned(),
-        None => "cover_left_ms=none".to_owned(),
-    }
-}
-
-/// [`diag`] at `event`, once per give-back for each of `bit` ([`PinState::diag_owed`]).
-fn diag_once(bit: u8, event: &str, hwnd: HWND, s: &PinState) {
-    let owed = s.diag_owed.get();
-    if owed & bit != 0 {
-        s.diag_owed.set(owed & !bit);
-        diag(event, "", hwnd, s);
-    }
-}
-
-/// Where the chrome window sits in the Z order next to its pin's window: `+n` when it is
-/// `n` windows above the pin (`+1` directly above, as it should be), `-n` when below,
-/// `far` when not within [`Z_WALK`] windows either way.
-fn z_from(pin: HWND, chrome: HWND) -> String {
-    const Z_WALK: i32 = 64;
-    for (dir, sign) in [(GW_HWNDPREV, '+'), (GW_HWNDNEXT, '-')] {
-        let mut at = pin;
-        for n in 1..=Z_WALK {
-            // SAFETY: a plain query; the end of the list gives an error.
-            match unsafe { GetWindow(at, dir) } {
-                Ok(h) if !h.is_invalid() => {
-                    if h == chrome {
-                        return format!("{sign}{n}");
-                    }
-                    at = h;
-                }
-                _ => break,
-            }
-        }
-    }
-    "far".to_owned()
 }
 
 /// The window's rect on the virtual desktop; empty when it cannot be read.

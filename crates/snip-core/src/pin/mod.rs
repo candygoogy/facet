@@ -21,7 +21,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
 
 use snip_draw::Document;
 use snip_geometry::{Bitmap, Point, Rect, Region, Size, pin_size};
@@ -483,7 +482,6 @@ impl PinManager {
                 windows::Win32::Foundation::E_INVALIDARG.0,
             ));
         }
-        let started = Instant::now();
         let window = match self.spare.take().filter(|w| !w.state.destroyed.get()) {
             Some(w) => w,
             None => PinWindow::new(
@@ -536,7 +534,6 @@ impl PinManager {
             }
         }
         window.state.placed.set(placed);
-        let framed = Instant::now();
         let shown = (|| {
             let layer = &window.state.layer;
             let mut target = renderer.pin_picture(layer, size)?;
@@ -545,19 +542,17 @@ impl PinManager {
             if let (Some(from), true) = (look.grow_from, animate) {
                 layer.grow_from(from.translate(-rect.left, -rect.top), rect.size())?;
             }
-            let surfaced = Instant::now();
             paint_capture(renderer, &mut target, parts, drawing, region)?;
-            let painted = Instant::now();
             // Commits the picture, zoom and opacity together, before the window shows.
             target.present()?;
-            Ok::<_, WinError>((surfaced, painted, Instant::now()))
+            Ok::<_, WinError>(())
         })();
         // A window that failed may be broken with the device: it is not kept, and the
         // owner checks the device ([`PinManager::take_failed`]).
         if shown.is_err() {
             self.failed = true;
         }
-        let (surfaced, painted, committed) = shown?;
+        shown?;
         // On top (no `below`, the common case): no walk of the Z order, no list.
         let under = if below.is_empty() {
             None
@@ -579,15 +574,14 @@ impl PinManager {
         // it stays above it until the give-back puts it over the pin ([`window::uncover`]).
         // Over a pin on top it would lie under the picture.
         let keep_z = window.state.covered.get() && under.is_some();
-        // Both windows in one call to Windows where it takes it (`show_ms`); else, or
-        // without a chrome, one call each (`show_ms`, then `chrome_ms`).
+        // Both windows in one call to Windows where it takes it; else, or without a chrome,
+        // one call each.
         let together = chrome.is_some_and(|(c, _)| {
             window::show_with_chrome(window.hwnd, c, rect, placed.chrome, under, keep_z, show)
         });
         if !together {
             window.show_at(rect, under, show);
         }
-        let pin_shown = Instant::now();
         if let Some((c, margin)) = chrome {
             window.state.follower.set(Some((c, margin)));
             match (together, keep_z) {
@@ -596,28 +590,8 @@ impl PinManager {
                 (false, false) => window::show_chrome_over(c, window.hwnd, placed.chrome, show),
             }
         }
-        let chrome_shown = Instant::now();
         info!(id = id.0, w = size.w, h = size.h, "pin: shown");
-        // Each step's time, so a slow pin names its step: the frame laid out and its landing
-        // set, the picture's surface made, painted, committed, then the two windows shown
-        // (`show_ms`: both in one call, `chrome_ms` then next to nothing).
-        let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
-        window::made(
-            window.hwnd,
-            &window.state,
-            &format!(
-                "lift={} under_overlay={} frame_ms={:.2} surface_ms={:.2} paint_ms={:.2} \
-                 commit_ms={:.2} show_ms={:.2} chrome_ms={:.2}",
-                look.lift && animate,
-                under.is_some(),
-                ms(started, framed),
-                ms(framed, surfaced),
-                ms(surfaced, painted),
-                ms(painted, committed),
-                ms(committed, pin_shown),
-                ms(pin_shown, chrome_shown),
-            ),
-        );
+        window::made(window.hwnd);
         self.pins.push(Pin {
             id,
             window,
@@ -1387,7 +1361,7 @@ impl PinManager {
                     .find(|(_, bounds)| bounds.contains(middle))
                     .map_or(first, |&(h, _)| h)
             };
-            window::cover(p.window.hwnd, s, HWND(owner as *mut core::ffi::c_void));
+            window::cover(s, HWND(owner as *mut core::ffi::c_void));
             if s.covered.get() && !cover.pins.contains(&p.window.hwnd) {
                 cover.pins.push(p.window.hwnd);
             }
@@ -1414,11 +1388,10 @@ impl PinManager {
             return;
         };
         cover.ahead = true;
-        self.each_covered(|hwnd, s| {
+        self.each_covered(|_, s| {
             if let Some(Err(e)) = s.chrome.borrow().as_ref().map(|c| c.layer.prepare_cover()) {
                 s.failed("its frame's fade", &e);
             }
-            window::diag("lend_prefix", "", hwnd, s);
         });
     }
 

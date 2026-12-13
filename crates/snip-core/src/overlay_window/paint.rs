@@ -19,7 +19,7 @@ use super::extractor::{
     extraction_moving, extractor_view, notice_view, scan_glow_view, toast_view,
 };
 use super::fade::{entrance_curve, exit_curve, over_opacity};
-use super::line::{LineDiag, LineLook};
+use super::line::LineLook;
 use super::loupe;
 use super::misclick::bar_away;
 
@@ -465,13 +465,6 @@ impl State {
         // The zone line, for its one drawer on each window's highlight layer
         // ([`super::Window::put_line`]); none while the colour picker shows.
         let zone = motion.marks.zone.filter(|_| !picking);
-        // For the `diag:` lines of the zone line ([`super::logging::diag_zone`]): what the
-        // pointer lights.
-        let diag_hover = selection.hover_rect();
-        let line_diag = LineDiag {
-            hover: diag_hover,
-            reason: None,
-        };
         let scale = s.bar.scale_percent;
         // What every window's frame key shares, hashed once for this pass at the first
         // window that needs a key ([`frame_key_shared`]).
@@ -935,7 +928,7 @@ impl State {
                 dim,
                 dark: s.dark,
             };
-            let done = w.put_line(&self.renderer, want, look, line_diag)?;
+            let done = w.put_line(&self.renderer, want, look)?;
             if done.changed {
                 commit = true;
                 // The line changed on screen, though the marks may not.
@@ -1029,21 +1022,7 @@ impl State {
                     } else {
                         w.stack.fade_marks(&marks_leave())?;
                     }
-                    super::logging::diag_zone(
-                        "exit",
-                        if painted_dim {
-                            "fade_with_dim"
-                        } else {
-                            "marks_leave"
-                        },
-                        "marks",
-                        Some(origin),
-                        None,
-                        None,
-                        diag_hover,
-                        None,
-                    );
-                    w.line_exit(line_diag)?;
+                    w.line_exit()?;
                 } else {
                     // The entrance: begun a frame back, so the dim's first visible step
                     // comes with the capture bar's first frame.
@@ -1168,18 +1147,6 @@ impl State {
                 s.last_marks_at = Some((at, frame_turns));
             }
             if let Some(h) = highlight_now {
-                if s.highlight_shown != Some(h) {
-                    super::logging::diag_zone(
-                        "lit",
-                        s.zones.why(),
-                        "session",
-                        None,
-                        s.highlight_shown.flatten(),
-                        h,
-                        diag_hover,
-                        None,
-                    );
-                }
                 s.highlight_shown = Some(h);
             }
         }

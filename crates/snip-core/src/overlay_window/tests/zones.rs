@@ -951,12 +951,11 @@ fn first_light(overlay: &Overlay, t0: Instant) {
     assert_eq!(crawl.last(), Some(&Some(button())));
 }
 
-/// The hover's warm snap: whether it is warm, whether the lit zone is held, and why what
-/// is lit last changed.
-fn snap(overlay: &Overlay) -> (bool, bool, &'static str) {
+/// The hover's warm snap: whether it is warm, and whether the lit zone is held.
+fn snap(overlay: &Overlay) -> (bool, bool) {
     let state = overlay.state.borrow();
     let zones = &state.session.as_ref().unwrap().zones;
-    (zones.warm(), zones.held(), zones.why())
+    (zones.warm(), zones.held())
 }
 
 #[test]
@@ -964,18 +963,18 @@ fn zone_warm_holds_the_zone_the_pointer_leaves_and_changes_to_the_one_it_lands_o
     let overlay = warm_overlay(false, true, ZONE_HOLD);
     let t0 = Instant::now();
     first_light(&overlay, t0);
-    assert_eq!(snap(&overlay), (true, false, "settle"));
+    assert_eq!(snap(&overlay), (true, false));
     // Away fast into the pane (40 px a report, 5000 DIP/s): the button stays lit, held.
     let away = glide(&overlay, t0, 160, at(290, 230), 40, 5);
     assert_eq!(away, [Some(button()); 5]);
-    assert_eq!(snap(&overlay), (true, true, "settle"));
+    assert_eq!(snap(&overlay), (true, true));
     // It lands (2 px a report): the pane lights at the first report whose speed over 32 ms
     // is under 600 DIP/s, the fourth, with no dwell and straight from the button: one
     // change from zone to zone, which the marks fly.
     let land = glide(&overlay, t0, 200, at(452, 230), 2, 6);
     assert_eq!(land[..3], [Some(button()); 3], "{land:?}");
     assert_eq!(land[3..], [Some(pane()); 3], "{land:?}");
-    assert_eq!(snap(&overlay), (true, false, "warm_flight"));
+    assert_eq!(snap(&overlay), (true, false));
 }
 
 #[test]
@@ -993,13 +992,13 @@ fn zone_warm_hold_runs_out_and_the_next_zone_still_lights_where_the_pointer_land
     assert_eq!(overlay.state.borrow().zones_light_due(), Some(end));
     overlay.state.borrow_mut().on_loupe_timer(end);
     assert_eq!(lit(&overlay), None);
-    assert_eq!(snap(&overlay), (true, false, "hold_end"));
+    assert_eq!(snap(&overlay), (true, false));
     // Still warm: the window lights where the pointer lands, at the fourth slow report,
     // not after a dwell.
     let land = glide(&overlay, t0, 336, at(817, 230), 2, 6);
     assert_eq!(land[..3], [None; 3], "{land:?}");
     assert_eq!(land[3..], [Some(window()); 3], "{land:?}");
-    assert_eq!(snap(&overlay), (true, false, "warm"));
+    assert_eq!(snap(&overlay), (true, false));
 }
 
 #[test]
@@ -1023,7 +1022,7 @@ fn zone_warm_cools_600_ms_after_the_last_zone_went_on_space_and_at_a_press() {
     // Onto bare desktop: nothing is held there, the zone goes at once.
     hover(at(1000, 650), 160);
     assert_eq!(lit(&overlay), None);
-    assert_eq!(snap(&overlay), (true, false, "nowhere"));
+    assert_eq!(snap(&overlay), (true, false));
     // Warm for 600 ms with nothing lit, then cold: the next light waits for the dwell
     // again (lit at the 19th report of a crawl, as the first light of a capture is).
     hover(at(1001, 650), 752);
@@ -1036,7 +1035,7 @@ fn zone_warm_cools_600_ms_after_the_last_zone_went_on_space_and_at_a_press() {
         Some(18),
         "{crawl:?}"
     );
-    assert_eq!(snap(&overlay), (true, false, "settle"));
+    assert_eq!(snap(&overlay), (true, false));
     // Space: muted and cold; Space again lights the zone under the settled pointer, warm.
     hover(at(270, 230), 960);
     overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
@@ -1074,7 +1073,7 @@ fn zone_held_is_neither_clicked_nor_stepped_a_press_and_the_wheel_end_the_hold_f
     let overlay = held(false);
     assert!(!overlay.state.borrow_mut().zone_wheel(120));
     assert_eq!(lit(&overlay), None);
-    assert_eq!(snap(&overlay), (true, false, "hold_cut"));
+    assert_eq!(snap(&overlay), (true, false));
 }
 
 #[test]
@@ -1114,13 +1113,13 @@ fn zone_warm_switched_off_waits_for_the_settle_each_time_and_a_hold_of_0_holds_n
     // (110 ms from the fourth slow report).
     assert_eq!(
         hop(false, ZONE_HOLD),
-        (left.to_vec(), Some(17), (false, false, "settle"))
+        (left.to_vec(), Some(17), (false, false))
     );
     // On with no hold: the zone goes as the pointer leaves it, and the pane lights where
     // the pointer lands, from nothing.
     assert_eq!(
         hop(true, Duration::ZERO),
-        (left.to_vec(), Some(3), (true, false, "warm"))
+        (left.to_vec(), Some(3), (true, false))
     );
 }
 
@@ -1137,7 +1136,7 @@ fn zone_follow_lights_after_a_short_dwell_then_follows_at_any_speed_for_the_whol
     // 60 ms after the pace first reads slow at the second; the lens's measure takes 110.
     let crawl = glide(&overlay, t0, 0, at(250, 230), 1, 20);
     assert_eq!(crawl.iter().position(Option::is_some), Some(9), "{crawl:?}");
-    assert_eq!(snap(&overlay), (true, false, "settle"));
+    assert_eq!(snap(&overlay), (true, false));
     // Away at 5000 DIP/s (40 px a report): each zone lights in the move that reaches it,
     // the button, the pane, the window; nothing held, nothing for the clock to do. (Each
     // report past the button and the pane is more than 12 DIP from them, where a gap would
@@ -1147,17 +1146,17 @@ fn zone_follow_lights_after_a_short_dwell_then_follows_at_any_speed_for_the_whol
     want.extend([Some(pane()); 5]);
     want.extend([Some(window()); 2]);
     assert_eq!(away, want);
-    assert_eq!(snap(&overlay), (true, false, "follow"));
+    assert_eq!(snap(&overlay), (true, false));
     assert_eq!(overlay.state.borrow().zones_light_due(), None);
     // Onto bare desktop: nothing lit there; back on the window 1.7 s later, still warm: it
     // lights in that move, no dwell.
     assert_eq!(glide(&overlay, t0, 300, at(1000, 650), 0, 1), [None]);
-    assert_eq!(snap(&overlay), (true, false, "nowhere"));
+    assert_eq!(snap(&overlay), (true, false));
     assert_eq!(
         glide(&overlay, t0, 2000, at(850, 230), 0, 1),
         [Some(window())]
     );
-    assert_eq!(snap(&overlay), (true, false, "warm"));
+    assert_eq!(snap(&overlay), (true, false));
 }
 
 #[test]

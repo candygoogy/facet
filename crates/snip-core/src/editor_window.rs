@@ -557,11 +557,6 @@ struct State {
     whole: bool,
     /// A frame waits for the display.
     deferred: bool,
-    /// The frames of the crop's motion or drag under way, for its `diag:` line
-    /// ([`State::diag_crop`]).
-    crop_diag: Option<crate::diag::Frames>,
-    /// How the next [`State::paint_now`] came ([`crate::diag::Via`]), for [`State::crop_diag`].
-    diag_via: crate::diag::Via,
     /// `collect_changes()` was deferred during a `driven()` drag so 1-8 kHz input does not
     /// re-hash `shown_now()` until the swap chain's next frame signal.
     schedule_pending: bool,
@@ -970,8 +965,6 @@ impl Editor {
             parts: Vec::new(),
             whole: true,
             deferred: false,
-            crop_diag: None,
-            diag_via: crate::diag::Via::Other,
             schedule_pending: false,
             frame_in_hand: false,
             wheeled: false,
@@ -1421,13 +1414,6 @@ impl Editor {
             || (signalled.is_some() && signalled == mine)
             || s.target.as_mut().is_some_and(Target::frame_ready);
         if ready {
-            s.diag_via = if signalled.is_none() {
-                crate::diag::Via::Timeout
-            } else if signalled == mine {
-                crate::diag::Via::Wait
-            } else {
-                crate::diag::Via::Direct
-            };
             s.paint_logged();
         }
     }
@@ -2083,7 +2069,6 @@ impl State {
         self.auto.note(e);
         if let Some(d) = self.crop_drag.take() {
             self.crop = Some(d.original);
-            self.diag_crop_drop("lost", &d);
         }
         self.pan_drag = None;
         if let Some(k) = &mut self.picker {
@@ -2160,7 +2145,6 @@ impl State {
                         from: self.picture_at(p),
                         original,
                     });
-                    self.diag_crop("drag");
                     self.press();
                 }
             }
@@ -2344,8 +2328,7 @@ impl State {
     }
 
     fn left_up(&mut self, p: Point, mods: Mods) {
-        if let Some(d) = self.crop_drag.take() {
-            self.diag_crop_drop("drop", &d);
+        if self.crop_drag.take().is_some() {
             self.release();
             return;
         }
@@ -3249,7 +3232,6 @@ impl State {
             s.fit();
         });
         self.crop_motion.set(true, Instant::now());
-        self.diag_crop("enter");
     }
 
     /// Leaves the crop tool, applying the rectangle (`apply`, Enter or Apply: one undo
@@ -3276,86 +3258,6 @@ impl State {
         // The part kept glides to fill the window.
         self.fit();
         self.glide_from(from, origin, now);
-        self.diag_crop(if apply { "apply" } else { "cancel" });
-    }
-
-    /// Logs a `diag:` line as the crop's motion `kind` begins (`enter`, `apply`, `cancel`)
-    /// or a handle's drag does (`drag`): animations on, the motion ([`CropMotion::diag`]),
-    /// the view's glide (its time and the picture's rect on screen where it starts and
-    /// lands), the crop rectangle (picture and window pixels), and whether the swap chain
-    /// has a frame wait. Its frames are counted from now ([`State::diag_crop_frame`]); a
-    /// motion still counting is cut short with its own line first.
-    fn diag_crop(&mut self, kind: &'static str) {
-        use crate::diag::{Frames, R, RF};
-        if let Some(d) = self.crop_diag.take() {
-            info!("diag: crop motion_cut {}", d.summary());
-        }
-        let now = Instant::now();
-        let size = self.visible().size();
-        let glide = self.zoom_glide.map_or("glide=none".to_owned(), |g| {
-            format!(
-                "glide_ms={} glide_from={} glide_to={}",
-                ZOOM_GLIDE.as_millis(),
-                RF(shown_rect(g.from.1, g.from.0, size)),
-                RF(self.shown())
-            )
-        });
-        let crop = self.crop.or(self.crop_gone);
-        info!(
-            "diag: crop {kind} animations={} {} {glide} crop={} crop_screen={} waitable={} \
-             show={} deferred={}",
-            self.animations,
-            self.crop_motion.diag(),
-            crop.map_or("none".to_owned(), |r| R(r).to_string()),
-            crop.map_or("none".to_owned(), |r| R(round_px(self.on_screen(r)))
-                .to_string()),
-            self.target
-                .as_ref()
-                .is_some_and(|t| t.frame_waitable().is_some()),
-            self.show,
-            self.deferred
-        );
-        self.crop_diag = Some(Frames::new(kind, now));
-    }
-
-    /// After a frame (started at `now`, a zoom gliding then with `gliding`): one more asked
-    /// for the crop's motion under way when a next frame waits; once the motion has
-    /// painted where it lands (no glide, no crop motion), its `diag:` line with the
-    /// counts. A drag's counts end at its drop ([`State::diag_crop_drop`]).
-    fn diag_crop_frame(&mut self, gliding: bool, now: Instant) {
-        let Some(d) = &mut self.crop_diag else { return };
-        if self.deferred {
-            d.asked();
-        }
-        if d.kind != "drag" && !gliding && !self.crop_motion.running(now) {
-            info!("diag: crop motion_end {}", d.summary());
-            self.crop_diag = None;
-        }
-    }
-
-    /// A handle's drag ended (`how`: `drop`, `lost`): a `diag:` line with the rectangle
-    /// where it ended and where it began, the view, whether anything still moves, and the
-    /// drag's frames.
-    fn diag_crop_drop(&mut self, how: &str, d: &CropDrag) {
-        use crate::diag::{R, RF};
-        let now = Instant::now();
-        let frames = self
-            .crop_diag
-            .take()
-            .map_or("kind=none".to_owned(), |f| f.summary());
-        info!(
-            "diag: crop {how} handle={:?} crop={} original={} crop_screen={} view={} zoom={:.3} \
-             gliding={} motion_running={} {frames}",
-            d.handle,
-            self.crop.map_or("none".to_owned(), |r| R(r).to_string()),
-            R(d.original),
-            self.crop_on_screen()
-                .map_or("none".to_owned(), |r| R(r).to_string()),
-            RF(self.shown()),
-            self.zoom.factor,
-            self.zoom_gliding(now),
-            self.crop_motion.running(now)
-        );
     }
 
     // ---------- Colour picker ----------
@@ -4856,7 +4758,6 @@ impl State {
             target.as_mut().is_some_and(Target::frame_ready)
         }) || in_hand
         {
-            self.diag_via = crate::diag::Via::Direct;
             self.paint_logged();
         } else {
             self.deferred = true;
@@ -5074,7 +4975,6 @@ impl State {
     /// Paints what waits ([`State::parts`], or everything) and presents it.
     fn paint_now(&mut self) -> Result<(), WinError> {
         self.deferred = false;
-        let via = std::mem::replace(&mut self.diag_via, crate::diag::Via::Other);
         if std::mem::take(&mut self.schedule_pending) {
             self.collect_changes();
             if !self.whole && self.parts.is_empty() {
@@ -5171,11 +5071,6 @@ impl State {
             );
         }
         self.target = Some(target);
-        if presented.is_ok()
-            && let Some(d) = &mut self.crop_diag
-        {
-            d.painted(Instant::now(), via);
-        }
         self.parts.clear();
         self.whole = false;
         // A flyout still opening: its area again at the display's next frame.
@@ -5310,7 +5205,6 @@ impl State {
             self.whole = true;
             self.deferred = true;
         }
-        self.diag_crop_frame(gliding, now);
         presented
     }
 
