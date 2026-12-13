@@ -491,6 +491,17 @@ const BANNER_FEED: snip_win::FeedMessages = snip_win::FeedMessages {
     up: WM_OVERLAY_FED_UP,
     moved: WM_OVERLAY_FED_MOVE,
 };
+/// Posted by the wheel hook of an overlay open without the focus ([`snip_win::WheelSink`]):
+/// a turn of the wheel, which the program in front never got; laid out as `WM_MOUSEWHEEL`
+/// (the delta in the high word of `wParam`; no key flags, Ctrl is read here).
+const WM_OVERLAY_WHEEL: u32 = WM_APP + 0x4E;
+/// The same for the horizontal wheel (`WM_MOUSEHWHEEL`), which the overlay does not use.
+const WM_OVERLAY_HWHEEL: u32 = WM_APP + 0x4F;
+/// What the wheel hook posts.
+const WHEEL_FEED: snip_win::WheelMessages = snip_win::WheelMessages {
+    vertical: WM_OVERLAY_WHEEL,
+    horizontal: WM_OVERLAY_HWHEEL,
+};
 
 /// Looks for another program's notification banner and, when one shows, starts the
 /// banner-click hook for the overlay's window `hwnd`, which goes to the overlay through `tx`
@@ -1473,6 +1484,9 @@ struct Session {
     /// The banner-click hook, while a notification banner showed at the open; dropped with
     /// the session, which removes it.
     banner_click: Option<snip_win::BannerClick>,
+    /// The wheel hook, while the session is open without the focus
+    /// ([`State::sync_wheel_sink`]): the wheel comes here, not to the program in front.
+    wheel_sink: Option<snip_win::WheelSink>,
     /// The press under way was taken from the notification banner: Windows does not know
     /// the button is down, so the overlay's own move messages say it is up
     /// ([`State::fed_pressing`]).
@@ -2116,6 +2130,10 @@ struct State {
     lens_clock: Option<LatchTimer>,
     /// While a pointer move is handled: when its handling began ([`State::on_move`]).
     move_at: Option<Instant>,
+    /// While a pointer move is handled: it is a foreground game's snap-back of the pointer
+    /// ([`cursor_trap::CursorTrap::snapped_back`]), no move of the hand, so no pace takes
+    /// it.
+    move_warped: bool,
     /// While a pointer move is handled: the compositor's clock caught it, not a message.
     move_by_clock: bool,
     /// Window mode with no button held: the pointer is read at each compositor frame while
@@ -2201,6 +2219,10 @@ struct State {
     /// Whether the next session opens over a full-screen app/game (and its monitor rect if
     /// known), set by Core from [`snip_win::FullScreenCheck`] right before `show`.
     full_screen_next: Option<Option<Rect>>,
+    /// The full-screen game's window the next session opens over without the focus, set by
+    /// Core from [`snip_win::FullScreenCheck::foreground`] right before `show`: no zone
+    /// lights over it ([`ZoneHover::over_game`]).
+    zone_game_next: Option<u64>,
     /// The next session opens straight in the colour picker ([`Overlay::show_picker`]).
     picker_next: bool,
     /// Whether the most recent `OverlayResult::Record` targets a full-screen game monitor
@@ -2388,6 +2410,7 @@ impl Overlay {
             latch: LateLatch::new(),
             lens_clock: LatchTimer::new(),
             move_at: None,
+            move_warped: false,
             move_by_clock: false,
             hover_watch: None,
             turn: None,
@@ -2419,6 +2442,7 @@ impl Overlay {
             record_from_start_bar: true,
             record_bar_reveal_delay_ms: 0,
             full_screen_next: None,
+            zone_game_next: None,
             picker_next: false,
             record_quiet_game: false,
             record_countdown_override: None,
@@ -2752,6 +2776,13 @@ impl Overlay {
     /// `RecordJob::quiet_game = true`.
     pub fn set_full_screen_app(&mut self, full_screen_app: Option<Option<Rect>>) {
         self.state.borrow_mut().full_screen_next = full_screen_app;
+    }
+
+    /// Notes the full-screen game's window (its zones id) the next session opens over
+    /// without the focus: for that session no zone lights over it and none of its parts are
+    /// asked for, until Space; `None` otherwise.
+    pub fn set_zone_game(&mut self, window: Option<u64>) {
+        self.state.borrow_mut().zone_game_next = window;
     }
 
     /// Signals that `facet-video.exe` has shown its recording chrome, releasing any active
@@ -3798,6 +3829,7 @@ impl State {
         // answer is dropped, and the watch does not wait for it.
         self.foreground_pending = None;
         let full_screen_app = self.full_screen_next.take();
+        let zone_game = self.zone_game_next.take();
         // Opened by the colour picker's key: no dim, no entrance; the picker replaces the
         // capture bar before the first frame.
         let picker = std::mem::take(&mut self.picker_next) && extractor.is_none();
@@ -3993,7 +4025,7 @@ impl State {
             access: AccessKeys::default(),
             lens: LensMotion::new(self.lens_zoom, animating),
             magnetic,
-            zones: ZoneHover::opened(cursor),
+            zones: ZoneHover::opened(cursor).over_game(zone_game),
             loupe_pace: loupe::Pace::default(),
             ctrl: loupe::CtrlHold::opened(ctrl_at_open, Instant::now()),
             nudged_until: None,
@@ -4020,6 +4052,7 @@ impl State {
             drag_read: None,
             banner_rx: None,
             banner_click: None,
+            wheel_sink: None,
             fed_press: false,
             popup_open: false,
             hover_time: look.hover_time,
@@ -4373,6 +4406,7 @@ impl State {
             // slow pointer.
             if unfocused {
                 self.start_cursor_trap_raw_input();
+                self.sync_wheel_sink();
             } else {
                 self.start_slow_pointer();
             }
@@ -5045,10 +5079,40 @@ impl State {
         }
     }
 
-    /// Notifies Core (`on_activation_change`) so the keyboard hook's routing stays in sync.
-    fn notify_activation(&self, activation: Activation) {
+    /// Notifies Core (`on_activation_change`) so the keyboard hook's routing stays in sync,
+    /// and takes the wheel from the program in front, or gives it back, to match
+    /// ([`State::sync_wheel_sink`]).
+    fn notify_activation(&mut self, activation: Activation) {
         if let Some(cb) = self.on_activation_change.as_ref() {
             cb(activation);
+        }
+        self.sync_wheel_sink();
+    }
+
+    /// Whether the wheel is the overlay's by a hook ([`snip_win::WheelSink`]): while the
+    /// session is open without the focus, the program in front (a full-screen game) would
+    /// get it otherwise, through its focus window and raw input.
+    fn wants_wheel_sink(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.activation == Activation::Unfocused)
+    }
+
+    /// Installs the wheel hook while [`State::wants_wheel_sink`], removes it once not (a
+    /// test overlay never installs one). Installing never waits for the hook.
+    fn sync_wheel_sink(&mut self) {
+        let wants = self.wants_wheel_sink() && !self.test_mode;
+        let target = self.windows.first().map(|w| w.hwnd.0 as isize);
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        match (wants, s.wheel_sink.is_some(), target) {
+            (true, false, Some(target)) => match snip_win::WheelSink::install(target, WHEEL_FEED) {
+                Ok(sink) => s.wheel_sink = Some(sink),
+                Err(e) => warn!("overlay: the wheel stays with the program in front: {e}"),
+            },
+            (false, true, _) => s.wheel_sink = None,
+            _ => {}
         }
     }
 
@@ -5084,6 +5148,8 @@ impl State {
         }
         self.start_cursor_trap_raw_input();
         self.set_activation(Activation::Unfocused);
+        // Already unfocused (a shell surface's wait) notifies nothing: the hook all the same.
+        self.sync_wheel_sink();
     }
 
     /// Registers background raw mouse input (`RIDEV_INPUTSINK`) on the bar/primary overlay
@@ -5141,8 +5207,19 @@ impl State {
             .and_then(|s| s.cursor_trap.as_mut())
             .is_some_and(|trap| trap.on_raw_delta(dx, dy, pos, now));
         if triggered {
-            self.promote_to_focused();
+            self.trap_broken();
         }
+    }
+
+    /// A foreground game's cursor trap was found: the paces forget the moves of the trap
+    /// (the first real move after starts afresh), then the overlay takes the focus
+    /// ([`State::promote_to_focused`]).
+    fn trap_broken(&mut self) {
+        if let Some(s) = &mut self.session {
+            s.zones.forget_pace();
+            s.loupe_pace.forget();
+        }
+        self.promote_to_focused();
     }
 
     /// Hands the foreground switch for `target` to the helper thread, so the UI thread keeps
@@ -6199,15 +6276,29 @@ impl State {
             // level larger or smaller.
             WM_MOUSEWHEEL => {
                 let ctrl = wp.0 & MK_CONTROL.0 as usize != 0;
-                let delta = i32::from((wp.0 >> 16) as u16 as i16);
-                let taken = if ctrl {
-                    self.lens_wheel(delta)
-                } else {
-                    self.zone_wheel(delta)
-                };
-                taken.then_some(LRESULT(0))
+                self.on_wheel(snip_win::wheel_delta(wp.0), ctrl)
+                    .then_some(LRESULT(0))
             }
+            // The wheel taken from the program in front while open without the focus: as
+            // `WM_MOUSEWHEEL`, Ctrl read now (no key messages come). Always answered: it
+            // was swallowed for the overlay, so it goes nowhere else.
+            WM_OVERLAY_WHEEL => {
+                let ctrl = (self.ctrl_now)();
+                self.on_wheel(snip_win::wheel_delta(wp.0), ctrl);
+                Some(LRESULT(0))
+            }
+            WM_OVERLAY_HWHEEL => Some(LRESULT(0)),
             _ => None,
+        }
+    }
+
+    /// A turn of the wheel, `delta` in Windows' wheel units: with Ctrl the lens's zoom,
+    /// otherwise the zones' level ([`State::zone_wheel`]). True when taken.
+    fn on_wheel(&mut self, delta: i32, ctrl: bool) -> bool {
+        if ctrl {
+            self.lens_wheel(delta)
+        } else {
+            self.zone_wheel(delta)
         }
     }
 
@@ -6325,8 +6416,23 @@ impl State {
         self.on_move_with_ctrl(p, button_down, None);
     }
 
+    /// [`State::on_move`] with the move's handling beginning at `now`.
+    #[cfg(test)]
+    fn on_move_at(&mut self, p: Point, button_down: bool, now: Instant) {
+        self.on_move_handled(p, button_down, None, now);
+    }
+
     fn on_move_with_ctrl(&mut self, p: Point, button_down: bool, msg_ctrl: Option<bool>) {
-        let now = Instant::now();
+        self.on_move_handled(p, button_down, msg_ctrl, Instant::now());
+    }
+
+    fn on_move_handled(
+        &mut self,
+        p: Point,
+        button_down: bool,
+        msg_ctrl: Option<bool>,
+        now: Instant,
+    ) {
         // When unfocused, the overlay receives no key messages so poll Ctrl directly. When
         // focused on a real `WM_MOUSEMOVE`, `MK_CONTROL` in `wParam` gives the live Ctrl state
         // without calling `GetAsyncKeyState`; direct test calls (`msg_ctrl == None`) still sync.
@@ -6344,19 +6450,24 @@ impl State {
         } else {
             self.sync_ctrl();
         }
-        if self
+        // A game pinning the pointer snaps it back each frame: those moves are no pace's.
+        let (warped, broke) = self
             .session
             .as_mut()
             .filter(|s| s.activation == Activation::Unfocused)
             .and_then(|s| s.cursor_trap.as_mut())
-            .is_some_and(|trap| trap.on_move(p, now))
-        {
-            self.promote_to_focused();
+            .map_or((false, false), |trap| {
+                let broke = trap.on_move(p, now);
+                (trap.snapped_back(), broke)
+            });
+        if broke {
+            self.trap_broken();
             if self.session.is_none() {
                 return;
             }
         }
         self.move_at = Some(now);
+        self.move_warped = warped;
         let before = self.session.as_ref().and_then(|s| s.last_pointer);
         let read = (!button_down && self.hovering())
             .then(|| (self.pointer_now)())
@@ -6364,6 +6475,7 @@ impl State {
         let p = read.unwrap_or(p);
         self.handle_move(p, button_down);
         self.move_at = None;
+        self.move_warped = false;
         let watch = read.is_some() && self.hovering();
         match (&mut self.hover_watch, watch) {
             (_, false) => self.hover_watch = None,

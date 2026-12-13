@@ -375,6 +375,7 @@ pub fn no_full_screen() -> FullScreenCheck {
         pointer_hidden: false,
         pointer_clipped: false,
         non_game_app: false,
+        foreground: None,
         monitor: None,
     }
 }
@@ -1433,6 +1434,16 @@ fn overlay_activation(check: &FullScreenCheck) -> Activation {
     } else {
         Activation::Focused
     }
+}
+
+/// The window the overlay keeps zones off for its session ([`Overlay::set_zone_game`]): the
+/// exact foreground window `check` read, when the overlay opens without the focus
+/// (`activation`) over a full-screen game. A browser in F11 or another full-screen app that
+/// is no game keeps its zones.
+fn zone_game_window(check: Option<&FullScreenCheck>, activation: Activation) -> Option<u64> {
+    check
+        .filter(|c| activation == Activation::Unfocused && c.is_full_screen_game())
+        .and_then(|c| c.foreground)
 }
 
 /// Whether holding the screenshot prefix (`Win+Shift`) may open Desktop Duplication ahead
@@ -4760,6 +4771,7 @@ impl App {
         } else {
             None
         });
+        overlay.set_zone_game(zone_game_window(check.as_ref(), activation));
         offer_video(overlay, &self.settings, start);
         // Windows the show would make again (a new monitor layout or device) are made now, so
         // the pins, the toast and the card are lent to the windows that show.
@@ -8592,6 +8604,7 @@ mod tests {
             pointer_hidden: hidden,
             pointer_clipped: clipped,
             non_game_app: false,
+            foreground: None,
             monitor: Some(Rect {
                 left: 0,
                 top: 0,
@@ -8652,6 +8665,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn zones_stay_off_only_the_game_window_an_unfocused_overlay_opens_over() {
+        use snip_win::NotificationState::{AcceptsNotifications, Busy};
+        let game = FullScreenCheck {
+            foreground: Some(0x1234),
+            ..check(Busy, true, false, false)
+        };
+        assert_eq!(
+            zone_game_window(Some(&game), overlay_activation(&game)),
+            Some(0x1234)
+        );
+        // Focused (a locked pointer), a browser in F11, the desktop: no window kept off.
+        assert_eq!(zone_game_window(Some(&game), Activation::Focused), None);
+        let f11 = FullScreenCheck {
+            non_game_app: true,
+            ..game
+        };
+        assert_eq!(zone_game_window(Some(&f11), Activation::Unfocused), None);
+        let desktop = FullScreenCheck {
+            foreground: Some(0x1234),
+            ..check(AcceptsNotifications, false, false, false)
+        };
+        assert_eq!(
+            zone_game_window(Some(&desktop), Activation::Unfocused),
+            None
+        );
+        assert_eq!(zone_game_window(None, Activation::Unfocused), None);
     }
 
     #[test]
@@ -10234,6 +10276,7 @@ enabled = false
             pointer_hidden: false,
             pointer_clipped: false,
             non_game_app: false,
+            foreground: None,
         };
         // Full-screen game/app: never defer live-screen WGC clean capture.
         assert!(!should_defer_clean(Some(&check(Busy, true))));
@@ -10512,6 +10555,7 @@ enabled = false
             pointer_hidden: true,
             pointer_clipped: true,
             non_game_app: false,
+            foreground: None,
             monitor: Some(Rect {
                 left: 0,
                 top: 0,
@@ -10632,6 +10676,7 @@ enabled = false
             pointer_hidden: false,
             pointer_clipped: false,
             non_game_app: false,
+            foreground: None,
             monitor: None,
         };
 

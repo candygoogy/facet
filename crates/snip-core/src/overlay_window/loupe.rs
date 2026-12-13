@@ -119,6 +119,7 @@ impl Default for PaceTune {
 
 /// A pointer position, when it came, and its distance from the previous one.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq))]
 struct Sample {
     at: Point,
     time: Instant,
@@ -134,6 +135,7 @@ struct Sample {
 /// two speeds it stays as it is. A pure function of the samples and the times it is given.
 /// Those four values are its [`PaceTune`], the lens's unless set ([`Pace::set_tune`]).
 #[derive(Debug, Default)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct Pace {
     /// The latest positions, oldest first, keeping one anchor at or before `now - FAST_SPAN`.
     samples: VecDeque<Sample>,
@@ -244,9 +246,25 @@ impl Pace {
         self.samples.back().map(|s| s.time + self.tune.rest)
     }
 
+    /// The positions it keeps, oldest first.
+    #[cfg(test)]
+    pub(super) fn points(&self) -> Vec<Point> {
+        self.samples.iter().map(|s| s.at).collect()
+    }
+
     /// When the pointer last moved (its last sample); `None` before any.
     pub(super) fn last(&self) -> Option<Instant> {
         self.samples.back().map(|s| s.time)
+    }
+
+    /// Forgets everything: the next sample starts afresh, read as not settled (a cursor
+    /// trap's moves were no hand's). The tune stays.
+    pub(super) fn forget(&mut self) {
+        self.samples.clear();
+        self.slow_anchor = 0;
+        self.slow_since = None;
+        self.settled_at = None;
+        self.shown = false;
     }
 
     /// Clears the slow-dwell state before a drag counts (or while the whole selection
@@ -606,14 +624,18 @@ impl State {
         if self.selection_magnifier == MagnifierMode::Off {
             return;
         }
-        let now = Instant::now();
+        let now = self.move_at.unwrap_or_else(Instant::now);
         let scale = self.layout.nearest(p).scale_percent;
         let paced = self.paced_target().is_some();
+        let warped = self.move_warped;
         let Some(s) = &mut self.session else { return };
         let moved = s.lens_pointer != Some(p);
         s.lens_pointer = Some(p);
         if s.press == Some(Press::Selection) {
-            s.loupe_pace.sample(p, scale, now);
+            // A game's snap-back of the pointer is no move of the hand.
+            if !warped {
+                s.loupe_pace.sample(p, scale, now);
+            }
             if !paced {
                 s.loupe_pace.disarm();
             }

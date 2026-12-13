@@ -12,7 +12,7 @@ use snip_render::MarksSet;
 use snip_settings::{RectangleZones, ZonesLight};
 
 use super::super::zones::{
-    CLICK_SLOP_DIP, CRUMB_SHOWS, FIRST_TUNE, STEP_UP_HOLD, ZONES_HINT, ZONES_HINT_REST,
+    CLICK_SLOP_DIP, CRUMB_SHOWS, FIRST_TUNE, LATE_PARTS, STEP_UP_HOLD, ZONES_HINT, ZONES_HINT_REST,
     ZONES_HINT_TIMES, breadcrumb, click_slop_px,
 };
 use super::*;
@@ -33,6 +33,10 @@ struct FakeZones {
     ahead: Rc<RefCell<Vec<u64>>>,
     /// How many times the window list was asked for at a key press.
     lists_ahead: Rc<Cell<u32>>,
+    /// The windows whose zones were asked for at the pointer, in order.
+    requests: Rc<RefCell<Vec<u64>>>,
+    /// The windows whose picture was handed over for panes, in order.
+    panels: Rc<RefCell<Vec<u64>>>,
 }
 
 impl ZoneProvider for FakeZones {
@@ -53,7 +57,8 @@ impl ZoneProvider for FakeZones {
         }
         self.desktop.contains(&id)
     }
-    fn request_at(&mut self, _id: u64, _window: Rect, _p: Point) -> Option<Rect> {
+    fn request_at(&mut self, id: u64, _window: Rect, _p: Point) -> Option<Rect> {
+        self.requests.borrow_mut().push(id);
         None
     }
     fn prefetch(&mut self, id: u64, _window: Rect) {
@@ -77,6 +82,7 @@ impl ZoneProvider for FakeZones {
     fn request_panels(&mut self, id: u64, bounds: Rect, grid: &Arc<LumaGrid>, above: &[Rect]) {
         assert_eq!(bounds.size(), grid.size);
         assert!(above.is_empty());
+        self.panels.borrow_mut().push(id);
         self.later = Some((id, app_tree(true)));
     }
 }
@@ -228,6 +234,8 @@ fn app_zones(tree: ZoneTree, later: Option<ZoneTree>) -> FakeZones {
         moves: None,
         ahead: Rc::default(),
         lists_ahead: Rc::default(),
+        requests: Rc::default(),
+        panels: Rc::default(),
     }
 }
 
@@ -645,6 +653,8 @@ fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
             moves: None,
             ahead: Rc::default(),
             lists_ahead: Rc::default(),
+            requests: Rc::default(),
+            panels: Rc::default(),
         }));
     }
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -985,6 +995,8 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
             moves: None,
             ahead: Rc::default(),
             lists_ahead: Rc::default(),
+            requests: Rc::default(),
+            panels: Rc::default(),
         }));
     }
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -1131,8 +1143,10 @@ fn zone_wheel_can_enter_late_parts_without_a_pointer_move() {
         Some(app_tree(true)),
     )));
     state.on_move(ON_BUTTON, false);
-    state.on_loupe_timer(Instant::now() + Duration::from_secs(1));
-    state.take_zones();
+    let lit_at = Instant::now() + Duration::from_secs(1);
+    state.on_loupe_timer(lit_at);
+    // Past the late parts' moment: they change nothing under the resting pointer.
+    state.take_zones_at(lit_at + LATE_PARTS + Duration::from_millis(50));
     assert_eq!(
         state.session.as_ref().unwrap().selection.zone(),
         Some(window())
@@ -1172,8 +1186,10 @@ fn zone_settled_changes_nothing_under_a_resting_pointer() {
     overlay.state.borrow_mut().on_move(at(251, 230), false);
     after(&overlay, 1000);
     assert_eq!(lit(&overlay), Some(pane()));
-    // The part comes in under the resting pointer: nothing changes; the next move picks
-    // with it.
+    // The part comes in under the resting pointer at once: nothing changes, as a part (the
+    // pane) never swaps for another at rest (only the window level may, once:
+    // `late_parts_light_the_part_under_a_resting_pointer_once`); the next move picks with
+    // it.
     overlay.state.borrow_mut().take_zones();
     assert_eq!(lit(&overlay), Some(pane()), "nothing changes at rest");
     overlay.state.borrow_mut().on_move(at(252, 230), false);
@@ -2308,4 +2324,345 @@ fn hover_latch_stays_off_in_rectangle_mode_when_zones_are_off_muted_or_cold() {
         !cold.state.borrow().hover_latches(),
         "muted zones must not late-latch"
     );
+}
+
+/// The full-screen game's window in the game tests: the whole monitor, behind the app.
+const GAME: u64 = 55;
+
+fn game_bounds() -> Rect {
+    rect(0, 0, 1280, 720)
+}
+
+/// Over the game, outside the app on top of it.
+const ON_GAME: Point = Point { x: 1000, y: 650 };
+
+/// An overlay opened without the focus over a full-screen game ([`GAME`], covering the
+/// monitor, its tree only its own frame so far), with the app (window 77) on top of it, as
+/// Core opens it over a game; zones lighting as `light`. Also the windows whose zones were
+/// asked for at the pointer, ahead, and for panes.
+fn game_overlay(quick_markup: bool, light: ZonesLight) -> (Overlay, [Rc<RefCell<Vec<u64>>>; 3]) {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let mut source = app_zones(app_tree(true), None);
+    source.windows.insert(
+        1,
+        WindowInfo {
+            id: GAME,
+            bounds: game_bounds(),
+            title: "Game".into(),
+        },
+    );
+    source.trees.insert(GAME, ZoneTree::new(game_bounds(), []));
+    let seen = [
+        Rc::clone(&source.requests),
+        Rc::clone(&source.ahead),
+        Rc::clone(&source.panels),
+    ];
+    overlay.set_zones_light(light);
+    overlay.set_zone_game(Some(GAME));
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.rectangle_zones = RectangleZones::Parts;
+        state.zone_source = Some(Box::new(source));
+    }
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with_lazy_windows(frozen, Mode::Rectangle, quick_markup, Activation::Unfocused)
+        .unwrap();
+    settle_frames(&mut overlay);
+    (overlay, seen)
+}
+
+/// Hands the frozen picture's grid to the zones as magnetic edges would, and polls for
+/// panes where the pointer is.
+fn poll_panels_now(overlay: &Overlay) {
+    let mut state = overlay.state.borrow_mut();
+    let size = state.layout.virtual_bounds().size();
+    let grid = Arc::new(LumaGrid {
+        size,
+        luma: vec![35; (size.w * size.h) as usize],
+    });
+    state.session.as_mut().unwrap().magnetic.pixels = MagneticPixels::Ready(grid);
+    state.poll_panels();
+}
+
+#[test]
+fn a_full_screen_game_window_never_lights_and_its_zones_are_never_asked_for() {
+    for light in [ZonesLight::Always, ZonesLight::Settled] {
+        let (overlay, [requests, ahead, panels]) = game_overlay(false, light);
+        let rest = |o: &Overlay| {
+            o.state
+                .borrow_mut()
+                .on_loupe_timer(Instant::now() + Duration::from_secs(1));
+        };
+        overlay.state.borrow_mut().on_move(at(990, 640), false);
+        overlay.state.borrow_mut().on_move(ON_GAME, false);
+        rest(&overlay);
+        assert_eq!(
+            lit(&overlay),
+            None,
+            "{light:?}: the dim stays over the game"
+        );
+        poll_panels_now(&overlay);
+        // The app on top of the game keeps its zones, and the game stays dark after it.
+        overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+        rest(&overlay);
+        assert_eq!(lit(&overlay), Some(button()), "{light:?}");
+        overlay.state.borrow_mut().on_move(ON_GAME, false);
+        rest(&overlay);
+        assert_eq!(lit(&overlay), None, "{light:?}");
+        poll_panels_now(&overlay);
+        assert!(!overlay.state.borrow_mut().zone_wheel(120), "{light:?}");
+        assert!(
+            !requests.borrow().contains(&GAME),
+            "{:?}",
+            requests.borrow()
+        );
+        assert_eq!(*ahead.borrow(), [77], "{light:?}: only the app ahead");
+        assert!(
+            panels.borrow().is_empty(),
+            "{light:?}: {:?}",
+            panels.borrow()
+        );
+    }
+}
+
+#[test]
+fn a_press_over_the_game_window_draws_from_its_first_pixel() {
+    let (overlay, _) = game_overlay(true, ZonesLight::Always);
+    // Over a lit zone, a slip under its 4 DIP click slop is a click; over the game it
+    // is the rectangle drawn, as with zones off.
+    let end = at(ON_GAME.x + MIN_DRAG_PX, ON_GAME.y + MIN_DRAG_PX);
+    overlay.state.borrow_mut().on_move(ON_GAME, false);
+    overlay.state.borrow_mut().on_down(ON_GAME);
+    overlay.state.borrow_mut().on_move(end, true);
+    assert_eq!(lit(&overlay), None);
+    overlay.state.borrow_mut().on_up(end);
+    let (region, _, _) = selection_and_strip(&overlay);
+    assert_eq!(region, Some(Region::Rect(Rect::from_points(ON_GAME, end))));
+}
+
+#[test]
+fn space_lets_the_game_window_light_as_its_window_alone() {
+    let (mut overlay, [requests, _, panels]) = game_overlay(false, ZonesLight::Always);
+    overlay.state.borrow_mut().on_move(ON_GAME, false);
+    assert_eq!(lit(&overlay), None);
+    // The game's window where the app on top leaves it, as any covered window lights.
+    let uncovered = rect(900, 0, 1280, 720);
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert_eq!(
+        lit(&overlay),
+        Some(uncovered),
+        "the game's window, lit at once"
+    );
+    poll_panels_now(&overlay);
+    assert!(
+        !requests.borrow().contains(&GAME),
+        "{:?}",
+        requests.borrow()
+    );
+    assert!(panels.borrow().is_empty(), "{:?}", panels.borrow());
+    // The app keeps its parts.
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), Some(button()));
+    // Space again mutes as anywhere.
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert_eq!(lit(&overlay), None, "muted");
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    // A click on the game takes its window.
+    click_at(&mut overlay, ON_GAME);
+    assert_eq!(copied(&mut overlay), Some(Region::Rect(uncovered)));
+}
+
+#[test]
+fn a_game_s_snap_backs_never_reach_the_paces_and_a_breakout_starts_them_afresh() {
+    use super::super::loupe::Pace;
+    let (overlay, _) = game_overlay(false, ZonesLight::Settled);
+    let t0 = Instant::now();
+    let ms = |n: u64| t0 + Duration::from_millis(n);
+    let mv = |p: Point, t: Instant, down: bool| overlay.state.borrow_mut().on_move_at(p, down, t);
+    let zones_pace = |o: &Overlay, check: &dyn Fn(&Pace)| {
+        let state = o.state.borrow();
+        check(state.session.as_ref().unwrap().zones.pace());
+    };
+    // A game pins the pointer at A and snaps it back each frame; the hand moves it away.
+    let a = at(1000, 400);
+    mv(a, ms(0), false);
+    mv(at(1025, 400), ms(8), false);
+    mv(a, ms(16), false);
+    mv(at(1030, 402), ms(24), false);
+    mv(at(1001, 401), ms(32), false);
+    let mut want = Pace::default();
+    want.set_tune(FIRST_TUNE);
+    for (p, t) in [(a, 0), (at(1025, 400), 8), (at(1030, 402), 24)] {
+        want.sample(p, 100, ms(t));
+    }
+    zones_pace(&overlay, &|pace| {
+        assert_eq!(*pace, want, "as without the snap-backs")
+    });
+    // The third return breaks out: the overlay takes the focus and the pace starts afresh,
+    // the breakout's own return left out too.
+    mv(at(1026, 400), ms(40), false);
+    mv(a, ms(48), false);
+    assert_eq!(
+        overlay.state.borrow().session.as_ref().unwrap().activation,
+        Activation::Focused
+    );
+    let mut fresh = Pace::default();
+    fresh.set_tune(FIRST_TUNE);
+    zones_pace(&overlay, &|pace| assert_eq!(*pace, fresh));
+    mv(at(1010, 410), ms(56), false);
+    fresh.sample(at(1010, 410), 100, ms(56));
+    zones_pace(&overlay, &|pace| assert_eq!(*pace, fresh, "a fresh anchor"));
+
+    // The lens's pace during a press leaves them out the same way.
+    let (overlay, _) = game_overlay(false, ZonesLight::Settled);
+    let mv = |p: Point, t: Instant, down: bool| overlay.state.borrow_mut().on_move_at(p, down, t);
+    mv(a, ms(0), false);
+    overlay.state.borrow_mut().on_down(a);
+    mv(at(1025, 400), ms(8), true);
+    mv(a, ms(16), true);
+    mv(at(1030, 402), ms(24), true);
+    mv(at(1001, 401), ms(32), true);
+    let state = overlay.state.borrow();
+    assert_eq!(
+        state.session.as_ref().unwrap().loupe_pace.points(),
+        [a, at(1025, 400), at(1030, 402)]
+    );
+}
+
+#[test]
+fn a_wheel_notch_before_the_first_light_lights_the_zone_and_steps_from_it() {
+    // Still settling on the button: the notch up lights it and steps to the pane at once.
+    let overlay = settled_overlay(false);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), None, "not settled yet");
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(pane()));
+    assert!(warm(&overlay), "the hover follows from here");
+    assert!(overlay.state.borrow_mut().zone_wheel(-120));
+    assert_eq!(lit(&overlay), Some(button()));
+    // No move since the open: the zone where the pointer opened, half a notch at a time.
+    let overlay = settled_overlay_at(false, || Some(ON_BUTTON));
+    assert!(overlay.state.borrow_mut().zone_wheel(60));
+    assert_eq!(lit(&overlay), None, "half a notch lights nothing");
+    assert!(overlay.state.borrow_mut().zone_wheel(60));
+    assert_eq!(lit(&overlay), Some(pane()));
+    // Muted, or with the mode menu open: the wheel is not the zones'.
+    let overlay = settled_overlay_at(false, || Some(ON_BUTTON));
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert!(!overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), None, "muted");
+    let overlay = settled_overlay_at(false, || Some(ON_BUTTON));
+    let alt = Mods {
+        ctrl: false,
+        shift: false,
+        alt: true,
+    };
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'A'), alt));
+    assert!(!overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), None, "menu open");
+    // Over a full-screen game's window nothing lights by the wheel either.
+    let (overlay, _) = game_overlay(false, ZonesLight::Settled);
+    overlay.state.borrow_mut().on_move(ON_GAME, false);
+    assert!(!overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), None, "over the game");
+}
+
+/// A settled overlay whose window lit while its parts were on their way: the pointer rests
+/// on the button and the window level lit at the instant returned; the parts come at the
+/// next delivery.
+fn window_lit_while_gathering() -> (Overlay, Instant) {
+    let overlay = settled_overlay(false);
+    overlay.state.borrow_mut().zone_source = Some(Box::new(app_zones(
+        ZoneTree::new(window(), []),
+        Some(app_tree(true)),
+    )));
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    let lit_at = Instant::now() + Duration::from_secs(1);
+    overlay.state.borrow_mut().on_loupe_timer(lit_at);
+    assert_eq!(lit(&overlay), Some(window()));
+    (overlay, lit_at)
+}
+
+#[test]
+fn late_parts_light_the_part_under_a_resting_pointer_once() {
+    let (overlay, lit_at) = window_lit_while_gathering();
+    overlay
+        .state
+        .borrow_mut()
+        .take_zones_at(lit_at + Duration::from_millis(120));
+    assert_eq!(lit(&overlay), Some(button()), "window to part, once");
+    // Once: the wheel to the pane, and parts coming again change nothing.
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(pane()));
+    overlay.state.borrow_mut().zone_source =
+        Some(Box::new(app_zones(app_tree(false), Some(app_tree(true)))));
+    overlay
+        .state
+        .borrow_mut()
+        .take_zones_at(lit_at + Duration::from_millis(150));
+    assert_eq!(lit(&overlay), Some(pane()));
+}
+
+#[test]
+fn late_parts_after_250_ms_change_nothing() {
+    let (overlay, lit_at) = window_lit_while_gathering();
+    overlay
+        .state
+        .borrow_mut()
+        .take_zones_at(lit_at + LATE_PARTS + Duration::from_millis(1));
+    assert_eq!(lit(&overlay), Some(window()), "read by then: nothing moves");
+}
+
+#[test]
+fn late_parts_after_a_wheel_step_change_nothing() {
+    let (overlay, lit_at) = window_lit_while_gathering();
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(window()), "the largest already");
+    overlay
+        .state
+        .borrow_mut()
+        .take_zones_at(lit_at + Duration::from_millis(120));
+    assert_eq!(lit(&overlay), Some(window()), "the wheel picked it");
+}
+
+#[test]
+fn an_unfocused_overlay_takes_the_wheel_until_it_has_the_focus_or_closes() {
+    let wants = |o: &Overlay| o.state.borrow().wants_wheel_sink();
+    let (mut overlay, _) = game_overlay(false, ZonesLight::Always);
+    assert!(wants(&overlay), "open without the focus over the game");
+    overlay.promote_to_focused_for_tests();
+    assert!(!wants(&overlay), "the focus brings the wheel by itself");
+    let (overlay, _) = game_overlay(false, ZonesLight::Always);
+    overlay.state.borrow_mut().close();
+    assert!(!wants(&overlay), "closed");
+    assert!(
+        !wants(&overlay_with_zones(false, RectangleZones::Parts)),
+        "focused"
+    );
+}
+
+#[test]
+fn the_wheel_taken_from_the_game_steps_the_zones_as_the_overlay_s_own() {
+    let (overlay, _) = game_overlay(false, ZonesLight::Always);
+    let hwnd = overlay.state.borrow().windows[0].hwnd;
+    let fed = |msg: u32, delta: i16| {
+        overlay.state.borrow_mut().handle_message(
+            hwnd,
+            msg,
+            WPARAM((usize::from(delta as u16)) << 16),
+            LPARAM(0),
+        )
+    };
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(fed(WM_OVERLAY_WHEEL, 120), Some(LRESULT(0)));
+    assert_eq!(lit(&overlay), Some(pane()), "one level larger");
+    assert_eq!(fed(WM_OVERLAY_WHEEL, -120), Some(LRESULT(0)));
+    assert_eq!(lit(&overlay), Some(button()));
+    // Swallowed for the overlay even where it means nothing: over the game, sideways.
+    assert_eq!(fed(WM_OVERLAY_HWHEEL, 120), Some(LRESULT(0)));
+    assert_eq!(lit(&overlay), Some(button()));
+    overlay.state.borrow_mut().on_move(ON_GAME, false);
+    assert_eq!(fed(WM_OVERLAY_WHEEL, 120), Some(LRESULT(0)));
+    assert_eq!(lit(&overlay), None);
 }

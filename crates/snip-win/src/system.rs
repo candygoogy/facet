@@ -1040,6 +1040,10 @@ pub struct FullScreenCheck {
     /// The bounds of the monitor holding the foreground window (the nearest one), physical
     /// pixels; `None` without a foreground window or when it cannot be read.
     pub monitor: Option<Rect>,
+    /// The foreground window read for this check, as the zones' window id (its handle);
+    /// `None` without one. The overlay keeps zones off this exact window when it opens over
+    /// a full-screen game, without looking the foreground up again.
+    pub foreground: Option<u64>,
 }
 
 impl FullScreenCheck {
@@ -1141,6 +1145,7 @@ pub fn full_screen_game_monitor() -> FullScreenCheck {
         pointer_clipped: pointer_clipped(monitor),
         non_game_app,
         monitor,
+        foreground: (!foreground.is_invalid()).then_some(foreground.0 as usize as u64),
     }
 }
 
@@ -1709,6 +1714,7 @@ mod tests {
             pointer_hidden,
             pointer_clipped: false,
             non_game_app: false,
+            foreground: None,
             monitor: None,
         };
         let busy = NotificationState::Busy;
@@ -1742,6 +1748,7 @@ mod tests {
             pointer_hidden: true,
             pointer_clipped: false,
             non_game_app: false,
+            foreground: None,
             monitor: None,
         };
         assert!(exclusive.is_game());
@@ -1752,6 +1759,7 @@ mod tests {
             pointer_hidden: true,
             pointer_clipped: false,
             non_game_app: false,
+            foreground: None,
             monitor: Some(m),
         };
         assert_eq!(busy.game_monitor(), Some(m));
@@ -1772,6 +1780,7 @@ mod tests {
             pointer_hidden: false,
             pointer_clipped: false,
             non_game_app: false,
+            foreground: None,
             monitor: Some(m),
         };
         assert!(lobby.is_full_screen_game());
