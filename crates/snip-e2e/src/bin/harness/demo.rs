@@ -188,14 +188,14 @@ pub(super) fn demo(args: &Args) -> Result<bool, String> {
             demo_root().join(demo::out_folder_name(&format!("{y:04}-{mo:02}-{day:02}")))
         }
     };
-    std::fs::create_dir_all(&out).map_err(|e| format!("create {}: {e}", out.display()))?;
     if let Some((image, pid)) = sys::find_core() {
         return Err(format!(
             "{image} runs (process {pid}); quit Facet before the demo (it uses the same keys)"
         ));
     }
     let ctx = Ctx::new(args)?;
-    let result = run(&ctx, &takes, &out);
+    let snip = ctx.start_snip(args)?;
+    let result = run(&ctx, snip, &takes, &out);
     super::remove_scratch(&args.dir);
     match result {
         Ok(made) => {
@@ -213,18 +213,15 @@ pub(super) fn demo(args: &Args) -> Result<bool, String> {
     }
 }
 
-fn run(ctx: &Ctx, takes: &[Take], out: &Path) -> Result<Vec<String>, String> {
+fn run(ctx: &Ctx, snip: Proc, takes: &[Take], out: &Path) -> Result<Vec<String>, String> {
+    std::fs::create_dir_all(out).map_err(|e| format!("create {}: {e}", out.display()))?;
     let _watch = InputWatch::start()?;
     let pattern = ctx.start_pattern(&["--demo"])?;
     let shots = ctx.shots.clone();
     let recordings = record::recordings(ctx);
     std::fs::create_dir_all(&recordings).map_err(|e| format!("{e}"))?;
     let settings = demo::settings_toml(&shots, &recordings);
-    std::fs::write(ctx.data.join("settings.toml"), &settings).map_err(|e| format!("{e}"))?;
-    *ctx.settings.borrow_mut() = settings;
-    let mut command = ctx.snip_command();
-    command.env(snip_win::DEMO_SHOW_CHROME_VAR, "1");
-    let snip = ctx.start_snip_with(command)?;
+    ctx.apply_settings(settings)?;
     let m = ctx.primary().clone();
     let mut d = Demo {
         ctx,

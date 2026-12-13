@@ -104,10 +104,12 @@ pub(super) fn soak(args: &Args) -> Result<bool, String> {
     if snip_ipc::send(&users, &Request::Status, 1000).is_ok() {
         return Err("your Facet runs: its hook would take the keys. Quit it first.".to_owned());
     }
+    let ctx = Ctx::new(args)?;
+    let snip = ctx.start_snip(args)?;
     let backup = sys::backup_clipboard();
     snip_e2e::rec_guard::run_then_clean(
         &mut Vec::new(),
-        |_| active(args, &out),
+        |_| active(s, &out, ctx, snip),
         || {
             sys::empty_clipboard();
             match &backup {
@@ -134,11 +136,8 @@ fn minutes_of(hours: f64) -> u32 {
     (hours * 60.0).round().max(1.0) as u32
 }
 
-fn active(args: &Args, out: &Path) -> Result<bool, String> {
-    let s = &args.soak;
-    let ctx = Ctx::new(args)?;
+fn active(s: &SoakArgs, out: &Path, ctx: Ctx, snip: super::Proc) -> Result<bool, String> {
     soak_settings(&ctx, s)?;
-    let snip = ctx.start_snip()?;
     let pid = snip.pid();
     let pipe = snip_ipc::session_pipe_name(Some(&ctx.data)).map_err(|e| format!("{e:?}"))?;
     let total = minutes_of(s.hours);

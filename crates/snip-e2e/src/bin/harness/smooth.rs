@@ -800,11 +800,7 @@ fn write_settings(ctx: &Ctx, mode: Mode, zones_light: &str) -> Result<(), String
          zones_light = \"{zones_light}\"\n",
         ctx.shots.display()
     );
-    let path = ctx.data.join("settings.toml");
-    std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
-    // The settings watch reacts after 100 ms.
-    std::thread::sleep(Duration::from_millis(500));
-    Ok(())
+    ctx.apply_settings(text)
 }
 
 fn visible(pid: u32, class: &str) -> bool {
@@ -2842,8 +2838,10 @@ pub(crate) fn smooth(args: &Args) -> Result<bool, String> {
         ));
     }
     let started = std::time::Instant::now();
+    let ctx = Ctx::new(args)?;
+    let snip = ctx.start_snip(args)?;
     let backup = sys::backup_clipboard();
-    let result = run_all(args, &scenarios);
+    let result = run_all(args, &scenarios, ctx, snip);
     let clipboard = match &backup {
         Some(b) if sys::restore_clipboard(b) => {
             if b.skipped > 0 {
@@ -2896,7 +2894,12 @@ fn write_report(out: &Path, text: &str) -> Result<(), String> {
     std::fs::write(out, text).map_err(|e| format!("write {}: {e}", out.display()))
 }
 
-fn run_all(args: &Args, scenarios: &[Scenario]) -> Result<(String, bool), String> {
+fn run_all(
+    args: &Args,
+    scenarios: &[Scenario],
+    ctx: Ctx,
+    snip: super::Proc,
+) -> Result<(String, bool), String> {
     let header = sys::header();
     let (class, pm, sm) = sys::own_priority();
     if snip_e2e::is_provisional(class, pm, sm) {
@@ -2905,7 +2908,6 @@ fn run_all(args: &Args, scenarios: &[Scenario]) -> Result<(String, bool), String
              provisional. Run `cargo xtask smooth` from your own terminal for numbers that count."
         );
     }
-    let ctx = Ctx::new(args)?;
     let setup = |k: Kind| (k.mode(), k.zones_light());
     let mut current = setup(scenarios[0].kind);
     write_settings(&ctx, current.0, current.1)?;
@@ -2913,7 +2915,6 @@ fn run_all(args: &Args, scenarios: &[Scenario]) -> Result<(String, bool), String
     // snip's own trace of each drag frame, for the cross-check of late frames. The folder
     // is new for each run (`Ctx::new`), so the file holds this run's sessions alone.
     let trace_file = args.dir.join("frame-trace.csv");
-    let snip = ctx.start_snip_traced(&trace_file)?;
     let pid = snip.pid();
     let geo = Geo::new(&ctx)?;
     let rec = if args.no_recorder {

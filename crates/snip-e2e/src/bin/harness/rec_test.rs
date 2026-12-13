@@ -139,8 +139,8 @@ fn runs(args: &Args, lines: &mut Vec<String>) -> Result<bool, String> {
     }
     let ctx = Ctx::new(args)?;
     say(lines, format!("monitors={}", ctx.layout.monitors().len()));
+    let snip = ctx.start_snip(args)?;
     ctx.write_settings("rectangle", false)?;
-    let snip = ctx.start_snip()?;
     let mut all_passed = true;
     let length = Duration::from_secs(u64::from(args.seconds));
     let pid = snip.pid();
@@ -197,8 +197,8 @@ fn countdown_runs(args: &Args, lines: &mut Vec<String>) -> Result<bool, String> 
         ),
     );
     let ctx = Ctx::new(args)?;
+    let snip = ctx.start_snip(args)?;
     ctx.write_settings("rectangle", false)?;
-    let snip = ctx.start_snip()?;
     let pid = snip.pid();
     let mut all_ran = true;
     let ran = run_until_halted(

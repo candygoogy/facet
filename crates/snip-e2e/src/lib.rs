@@ -7,6 +7,7 @@
 
 pub mod dda;
 pub mod demo;
+pub mod isolation;
 pub mod rec_check;
 pub mod rec_guard;
 pub mod recorder;

@@ -95,7 +95,7 @@ impl Log {
 
     /// Every log file's whole lines, oldest first: a line still being written is left for
     /// the next look.
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         let mut files: Vec<PathBuf> = super::list_files(&self.dir)
             .into_iter()
             .filter(|p| {
