@@ -904,11 +904,10 @@ fn first_light(overlay: &Overlay, t0: Instant) {
     assert_eq!(crawl.last(), Some(&Some(button())));
 }
 
-/// The hover's warm snap: whether it is warm, and whether the lit zone is held.
-fn snap(overlay: &Overlay) -> (bool, bool) {
+/// Whether the hover is warm.
+fn warm(overlay: &Overlay) -> bool {
     let state = overlay.state.borrow();
-    let zones = &state.session.as_ref().unwrap().zones;
-    (zones.warm(), zones.held())
+    state.session.as_ref().unwrap().zones.warm()
 }
 
 #[test]
@@ -919,7 +918,7 @@ fn zone_follow_lights_after_a_short_dwell_then_follows_at_any_speed_for_the_whol
     // 60 ms after the pace first reads slow at the second; the lens's measure takes 110.
     let crawl = glide(&overlay, t0, 0, at(250, 230), 1, 20);
     assert_eq!(crawl.iter().position(Option::is_some), Some(9), "{crawl:?}");
-    assert_eq!(snap(&overlay), (true, false));
+    assert!(warm(&overlay));
     // Away at 5000 DIP/s (40 px a report): each zone lights in the move that reaches it,
     // the button, the pane, the window; nothing held, nothing for the clock to do. (Each
     // report past the button and the pane is more than 12 DIP from them, where a gap would
@@ -929,17 +928,17 @@ fn zone_follow_lights_after_a_short_dwell_then_follows_at_any_speed_for_the_whol
     want.extend([Some(pane()); 5]);
     want.extend([Some(window()); 2]);
     assert_eq!(away, want);
-    assert_eq!(snap(&overlay), (true, false));
+    assert!(warm(&overlay));
     assert_eq!(overlay.state.borrow().zones_light_due(), None);
     // Onto bare desktop: nothing lit there; back on the window 1.7 s later, still warm: it
     // lights in that move, no dwell.
     assert_eq!(glide(&overlay, t0, 300, at(1000, 650), 0, 1), [None]);
-    assert_eq!(snap(&overlay), (true, false));
+    assert!(warm(&overlay));
     assert_eq!(
         glide(&overlay, t0, 2000, at(850, 230), 0, 1),
         [Some(window())]
     );
-    assert_eq!(snap(&overlay), (true, false));
+    assert!(warm(&overlay));
 }
 
 #[test]
@@ -957,14 +956,14 @@ fn zone_follow_still_ends_on_space_and_at_a_press() {
         .last_pointer = Some(at(269, 230));
     overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
     assert_eq!(lit(&overlay), None);
-    assert!(!snap(&overlay).0, "cold on Space");
+    assert!(!warm(&overlay), "cold on Space");
     let muted = glide(&overlay, t0, 160, at(290, 230), 40, 5);
     assert!(muted.iter().all(Option::is_none), "{muted:?}");
     // A press: cold, whatever it becomes.
     let overlay = follow_overlay(false);
     first_light(&overlay, t0);
     overlay.state.borrow_mut().on_down(at(269, 230));
-    assert!(!snap(&overlay).0, "cold at a press");
+    assert!(!warm(&overlay), "cold at a press");
 }
 
 #[test]
@@ -1325,7 +1324,7 @@ fn zone_line_leaving_flies_on_to_a_zone_lit_meanwhile() {
 }
 
 /// Every hand-off the zone line went through when two layers drew it (the log of 2026-12-12:
-/// settle, leave, taken back mid-entrance, the hold's end, fly-on, warm flight, Space and
+/// settle, leave, taken back mid-entrance, fly-on, warm flight, Space and
 /// Space again, the exit), on the screen's layers: at every step one line or none, on the
 /// window's zone line alone (the marks show nothing of it), and once a fade is over nothing
 /// left where a line was. After the exit and the hide, nothing shows and no pixels are kept.
