@@ -2549,9 +2549,9 @@ fn outline_area(code: Rect, scale: u32) -> Rect {
     grow_px(code, dip_to_px(CODE_OUTLINE_DIP, scale).max(1) + 1)
 }
 
-/// Where the start-over hint paints, shadow included.
+/// Where the start-over or zones breadcrumb hint paints, shadow included.
 fn hint_area(view: &OverlayView<'_>) -> Option<Rect> {
-    let reach = dip_to_px(BAR_REACH_DIP, view.bar.scale_percent);
+    let reach = crate::controls::hint_shadow_reach_px(view.bar.scale_percent);
     view.markup.hint.map(|t| grow_px(t.rect, reach))
 }
 

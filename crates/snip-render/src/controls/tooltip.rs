@@ -330,7 +330,7 @@ fn paint_hint_in(
     if opacity >= 1.0 {
         paint(p);
     } else {
-        let bounds = RectF::from(t.rect).grow(dip_to_px(48.0, scale_percent) as f32);
+        let bounds = RectF::from(t.rect).grow(hint_shadow_reach_px(scale_percent) as f32);
         p.opacity_within(bounds, opacity, paint);
     }
 }
@@ -363,6 +363,13 @@ fn crumb_backdrop_area(panel: Rect, under: &Under<'_>, scale_percent: u32) -> Re
         right: left.saturating_add(strip_w).min(pic_right),
         bottom: panel.bottom,
     }
+}
+
+/// Shadow reach of a hint/tooltip panel (`theme.shadow`: `dy = 8`, `sigma = 8` DIP ->
+/// `3 * sigma + dy = 32` DIP, plus `1` px shadow bitmap pad and `1` px safety). Hints
+/// never slide or show focus rings, so their painted pixels stay strictly within this reach.
+pub(crate) fn hint_shadow_reach_px(scale_percent: u32) -> i32 {
+    (32.0 * scale_percent as f32 / 100.0).ceil() as i32 + 2
 }
 
 /// Inner body of [`paint_hint_in`] for a resolved `theme`.
@@ -1011,6 +1018,64 @@ mod tests {
                 p.finish().unwrap();
             }
         });
+    }
+
+    /// Clipping a hint (opaque or fading) to `hint_shadow_reach_px` must match an unclipped
+    /// full-canvas render bit-for-bit across scales.
+    #[test]
+    fn hint_shadow_reach_covers_all_hint_pixels_bit_for_bit() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let canvas = Size { w: 720, h: 260 };
+        let mut t_full = r.offscreen(canvas).unwrap();
+        let mut t_clipped = r.offscreen(canvas).unwrap();
+        let accent = [0xd4, 0x78, 0x00, 0xff];
+        let text = "Edge \u{203a} Panel \u{203a} Button 320 \u{d7} 48";
+        let pick = text.find("Button").unwrap() as u16;
+        let size_from = text.rfind("320").unwrap() as u16;
+        let crumb = Crumb {
+            picked: (pick, pick + "Button".len() as u16),
+            size_from,
+        };
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: canvas.w as i32,
+            bottom: canvas.h as i32,
+        };
+
+        for scale in [100u32, 125, 150, 200] {
+            let w = hint_runs_width(&r, text, crumb, scale).unwrap();
+            let mut tip = hint_beside(Cow::Borrowed(text), w, Point { x: 100, y: 80 }, bounds, scale);
+            tip.crumb = Some(crumb);
+            let reach = hint_shadow_reach_px(scale);
+            let clip_rect = RectF::from(Rect {
+                left: tip.rect.left - reach,
+                top: tip.rect.top - reach,
+                right: tip.rect.right + reach,
+                bottom: tip.rect.bottom + reach,
+            });
+            let backdrop = Backdrop::new(0.0);
+            for opacity in [1.0f32, 0.5] {
+                let mut p = t_full.begin().unwrap();
+                p.clear([0, 0, 0, 0]);
+                paint_hint_with(&mut p, &tip, true, accent, scale, opacity, &backdrop, None);
+                p.finish().unwrap();
+                let full = t_full.read_back().unwrap();
+
+                let mut p = t_clipped.begin().unwrap();
+                p.clear([0, 0, 0, 0]);
+                p.clip(clip_rect, |p| {
+                    paint_hint_with(p, &tip, true, accent, scale, opacity, &backdrop, None);
+                });
+                p.finish().unwrap();
+                let clipped = t_clipped.read_back().unwrap();
+
+                assert_eq!(
+                    full.bgra, clipped.bgra,
+                    "hint_shadow_reach_px clipped a visible pixel at scale={scale}% opacity={opacity}"
+                );
+            }
+        }
     }
 
     /// Breadcrumb acrylic strip caching must match exact panel-rect acrylic across scales,
