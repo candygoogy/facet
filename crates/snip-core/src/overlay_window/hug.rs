@@ -70,7 +70,9 @@ impl State {
             narrowed = narrowed.len(),
             "overlay: popups narrowed to what they show"
         );
-        if s.selection.narrow_windows(&narrowed) {
+        let hover_changed = s.selection.narrow_windows(&narrowed);
+        self.zones_windows_narrowed();
+        if hover_changed {
             self.apply(Outcome::Redraw);
         }
     }

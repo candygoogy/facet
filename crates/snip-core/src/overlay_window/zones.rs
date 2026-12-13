@@ -571,6 +571,16 @@ impl State {
         self.poll_panels();
     }
 
+    /// The session's windows were narrowed in place ([`State::take_hug`]): the list keeps its
+    /// address and length, which the hit test takes for the same list, so the window under
+    /// the pointer, the windows above it and the cached occlusion are taken again, and the
+    /// hover is tested again as when the window list comes in.
+    pub(super) fn zones_windows_narrowed(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        s.zones.invalidate_occlude_cache();
+        self.zones_came();
+    }
+
     /// Once a session, as soon as the window list is in, with parts: the windows the pointer
     /// may go to next are asked for ahead ([`ZoneProvider::prefetch`]), front to back, at
     /// most [`PREFETCH_MOST`], none smaller than [`PREFETCH_MIN_PX`] or wholly under one

@@ -710,6 +710,41 @@ fn a_move_within_the_same_window_reuses_its_desktop_check_until_delivery() {
     );
 }
 
+/// A popup narrowed in place by the look at what it shows ([`State::take_hug`]) trims the
+/// zones under it by what it shows from the next move on, not by the frame it had.
+#[test]
+fn a_cover_narrowed_by_the_hug_trims_zones_by_what_it_shows() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let mut source = app_zones(app_tree(true), None);
+    let popup = WindowInfo {
+        id: 99,
+        bounds: rect(240, 100, 400, 600),
+        title: String::new(),
+    };
+    source.windows.insert(0, popup);
+    let windows = source.windows.clone();
+    overlay.set_zones_light(ZonesLight::Always);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.rectangle_zones = RectangleZones::Parts;
+        state.zone_source = Some(Box::new(source));
+    }
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(frozen, windows, Mode::Rectangle, false, Activation::Focused)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(220, 230), false);
+    assert_eq!(lit(&overlay), Some(rect(200, 200, 240, 310)));
+    let (tx, rx) = std::sync::mpsc::channel();
+    overlay.state.borrow_mut().session.as_mut().unwrap().hug = Some(rx);
+    tx.send(snip_capture::Hugged(vec![(99, rect(300, 100, 400, 600))]))
+        .unwrap();
+    overlay.state.borrow_mut().take_hug();
+    overlay.state.borrow_mut().on_move(at(225, 230), false);
+    assert_eq!(lit(&overlay), Some(rect(200, 200, 300, 310)));
+}
+
 /// The monitor clip is skipped only when the tree's own window lies on one monitor: a
 /// provider's tree is not bound to the frame the window list gives.
 #[test]
