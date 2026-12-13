@@ -811,6 +811,9 @@ fn thumbnail_of(src: &Bitmap, part: Rect, max: Size) -> Bitmap {
     // two reciprocals instead of six `u64` divisions per output pixel.
     let x_spans: Vec<(usize, usize)> = (0..dw).map(|x| span(x, dw, sw)).collect();
     let base_dx = (sw / dw) as usize;
+    // The `u16` path sums a pixel's columns (each at most 255 rows of 255) in 32 bits:
+    // up to 66,051 of them fit. A wider span takes the 64-bit path.
+    let narrow = (base_dx as u64 + 1) * 255 * 255 <= u64::from(u32::MAX);
 
     let render_band = |band: &mut [u8], first_y: usize| {
         let mut columns_u16 = vec![0u16; row_len];
@@ -834,7 +837,7 @@ fn thumbnail_of(src: &Bitmap, part: Rect, max: Size) -> Bitmap {
             let r0 = thumb_recip(c0);
             let r1 = thumb_recip(c1);
 
-            if row_ptrs.len() <= 255 {
+            if row_ptrs.len() <= 255 && narrow {
                 sum_rows_u16(&row_ptrs, &mut columns_u16);
                 for (&(x0, x1), dst) in x_spans
                     .iter()
@@ -2459,5 +2462,16 @@ mod tests {
             std_mid.fill[3] > std_rest.fill[3] && std_mid.fill[3] < std_hover.fill[3],
             "{std_mid:?}"
         );
+    }
+
+    /// A thumbnail so much narrower than its picture that each pixel sums more than 66,051
+    /// columns of 255 rows: past what 32 bits hold for a channel of white. Still the mean.
+    #[test]
+    fn a_thumbnail_of_a_very_wide_picture_does_not_overflow_its_sums() {
+        let mut wide = Bitmap::new(Size { w: 66_052, h: 255 });
+        wide.bgra.fill(255);
+        let t = thumbnail(&wide, Size { w: 1, h: 1 });
+        assert_eq!(t.size, Size { w: 1, h: 1 });
+        assert_eq!(t.bgra, [255; 4]);
     }
 }
