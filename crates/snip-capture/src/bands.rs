@@ -60,20 +60,28 @@ pub(super) fn top(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<
         bottom: limit,
         ..window
     };
-    let extra = zones
-        .iter()
-        .find(|z| command(z) && z.rect.top.abs_diff(tools.bottom) <= seam && z.rect.bottom <= limit)
-        .map(|z| z.rect.bottom)
-        .or_else(|| {
-            (document.is_some()
-                && title.control != 50_037
-                && row(gap)
-                && zones.iter().any(|z| {
-                    matches!(z.control, 50_000 | 50_005 | 50_011)
-                        && z.rect.intersect(&gap) == Some(z.rect)
-                }))
-            .then_some(limit)
-        });
+    // At a flush page edge even the shortest row (20 DIP) would extend
+    // past the limit, since it can overlap the toolbar by only 4 DIP.
+    let extra = if gap.is_empty() {
+        None
+    } else {
+        zones
+            .iter()
+            .find(|z| {
+                command(z) && z.rect.top.abs_diff(tools.bottom) <= seam && z.rect.bottom <= limit
+            })
+            .map(|z| z.rect.bottom)
+            .or_else(|| {
+                (document.is_some()
+                    && title.control != 50_037
+                    && row(gap)
+                    && zones.iter().any(|z| {
+                        matches!(z.control, 50_000 | 50_005 | 50_011)
+                            && z.rect.intersect(&gap) == Some(z.rect)
+                    }))
+                .then_some(limit)
+            })
+    };
     let band = Rect {
         bottom: extra.unwrap_or(tools.bottom),
         ..window
