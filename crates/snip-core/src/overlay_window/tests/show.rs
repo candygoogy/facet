@@ -3,43 +3,19 @@
 use super::*;
 use snip_render::MarksSet;
 
-/// Review A: the warm-up shows each window once, cloaked, a tool window that a click
-/// cannot activate, and shown without activation; then hides it, and everything is as
-/// before: hidden, uncloaked, its style unchanged, the foreground untouched. Its display
-/// affinity is never touched (the toggle broke other programs' pop-ups).
+/// Review A: the warm-up only makes a show's queries: no window is shown, placed or
+/// cloaked (a warm show broke other programs' pop-ups), and a capture shows as usual
+/// afterwards.
 #[test]
-fn the_warm_up_shows_each_window_unseen_and_leaves_it_as_it_was() {
+fn the_warm_up_shows_no_window() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
     let hwnd = overlay.state.borrow().windows[0].hwnd;
-    // SAFETY: a plain query on our own window.
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
     PLACED.with(|p| p.borrow_mut().clear());
-    let done = overlay.warm_up(WarmShow::Cloaked);
-    assert_eq!(done.skipped, None);
-    assert_eq!((done.how, done.shown), (WarmShow::Cloaked, 1));
-    assert!(done.foreground_kept);
-    let placed = PLACED.with(|p| p.borrow().clone());
-    assert_eq!(placed.len(), 2, "one show and one hide");
-    let (show, hide) = (placed[0], placed[1]);
-    assert_eq!((show.hwnd, hide.hwnd), (hwnd, hwnd));
-    assert!(has(show.flags, SWP_SHOWWINDOW | SWP_NOACTIVATE));
-    assert!(!has(show.flags, SWP_HIDEWINDOW));
-    assert!(show.cloaked && !show.excluded);
-    let tool = WS_EX_TOOLWINDOW.0 as isize;
-    let no_activate = WS_EX_NOACTIVATE.0 as isize;
-    assert_eq!(show.ex_style & (tool | no_activate), tool | no_activate);
-    assert!(has(hide.flags, SWP_HIDEWINDOW | SWP_NOACTIVATE));
-    assert!(!has(hide.flags, SWP_SHOWWINDOW));
-    // SAFETY: plain queries on our own window.
-    unsafe {
-        assert!(!windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool());
-        assert_eq!(GetWindowLongPtrW(hwnd, GWL_EXSTYLE), style);
-        assert_ne!(GetForegroundWindow(), hwnd);
-    }
+    overlay.warm_up();
+    assert!(PLACED.with(|p| p.borrow().is_empty()));
+    // SAFETY: a plain query on our own window.
+    assert!(!unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool());
     assert!(!cloaked(hwnd));
-    assert_eq!(affinity(hwnd), WDA_NONE.0);
-    assert!(!overlay.state.borrow().capture_excluded);
-    // A capture shows as usual afterwards.
     let frozen = grey_frozen(&mut overlay, &layout);
     overlay
         .show(frozen, Vec::new(), Mode::Rectangle, true)
@@ -50,13 +26,9 @@ fn the_warm_up_shows_each_window_unseen_and_leaves_it_as_it_was() {
 }
 
 /// The picture layer is one DirectComposition surface, which a show paints the
-/// frozen picture into, unless the switch brings back its swap chain.
+/// frozen picture into.
 #[test]
-fn the_picture_layer_is_a_surface_unless_the_switch_asks_for_the_swap_chain() {
-    assert_eq!(picture_layer_from(None), PictureLayer::Surface);
-    assert_eq!(picture_layer_from(Some("0")), PictureLayer::Surface);
-    assert_eq!(picture_layer_from(Some(" 1 ")), PictureLayer::SwapChain);
-    assert_eq!(picture_layer_from(Some("On")), PictureLayer::SwapChain);
+fn the_picture_layer_is_a_surface() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
     let frozen = grey_frozen(&mut overlay, &layout);
     overlay
@@ -65,51 +37,15 @@ fn the_picture_layer_is_a_surface_unless_the_switch_asks_for_the_swap_chain() {
     {
         let state = overlay.state.borrow();
         let w = &state.windows[0];
-        // As the environment of this run says (a surface when it says nothing).
-        let surface = picture_layer() == PictureLayer::Surface;
-        assert_eq!(w.picture.is_surface(), surface);
+        assert!(w.picture.is_surface());
         assert!(w.picture_shown && w.marks.presented.is_some());
-        // Each layer is painted once: a surface while hidden (it keeps the picture once the
-        // window shows), a swap chain once shown (it shows nothing presented while hidden);
-        // the marks once shown, with no hidden 4K frame of theirs before it.
+        // Each layer is painted once: the picture's surface while hidden (it keeps the
+        // picture once the window shows); the marks once shown, with no hidden 4K frame of theirs before it.
         assert_eq!(w.picture_paints, 1);
         assert_eq!(state.paints, 2, "the picture and the marks, once each");
     }
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
-}
-
-/// Review A: off shows nothing; "clear" (nothing to draw) once a capture has shown,
-/// whose frames may still be in the swap chains, shows cloaked instead; nothing shows
-/// while the overlay is open.
-#[test]
-fn the_warm_up_is_cloaked_once_a_capture_has_shown_and_never_over_an_open_one() {
-    // Off unless asked for: a warm show broke other programs' pop-ups.
-    assert_eq!(WarmShow::parse(None), WarmShow::Off);
-    assert_eq!(WarmShow::parse(Some(" off ")), WarmShow::Off);
-    assert_eq!(WarmShow::parse(Some("Cloaked")), WarmShow::Cloaked);
-    assert_eq!(WarmShow::parse(Some("Clear")), WarmShow::Clear);
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
-    PLACED.with(|p| p.borrow_mut().clear());
-    assert_eq!(overlay.warm_up(WarmShow::Off).shown, 0);
-    assert!(PLACED.with(|p| p.borrow().is_empty()));
-    // Fresh windows: nothing presented yet, shown uncloaked.
-    let fresh = overlay.warm_up(WarmShow::Clear);
-    assert_eq!((fresh.how, fresh.shown), (WarmShow::Clear, 1));
-    assert!(PLACED.with(|p| p.borrow().iter().all(|p| !p.cloaked && !p.excluded)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
-    PLACED.with(|p| p.borrow_mut().clear());
-    let open = overlay.warm_up(WarmShow::Cloaked);
-    assert_eq!(open.skipped, Some("the overlay is in use"));
-    assert!(PLACED.with(|p| p.borrow().is_empty()));
-    overlay.state.borrow_mut().close();
-    settle_frames(&mut overlay);
-    let after = overlay.warm_up(WarmShow::Clear);
-    assert_eq!((after.how, after.shown), (WarmShow::Cloaked, 1));
-    assert!(PLACED.with(|p| p.borrow()[0].cloaked));
 }
 
 /// Review C: a show records where its time went, the parts within the whole.
@@ -172,26 +108,14 @@ fn switch_noted(_: isize) -> bool {
 }
 
 /// A focused open with no shell surface in front paints its first visible frame before it
-/// takes the foreground, unless `SNIP_FIRST_FRAME=after` asks for the old order.
+/// takes the foreground.
 #[test]
-fn the_first_frame_goes_before_the_foreground_switch_unless_asked_otherwise() {
-    assert_eq!(FirstFrame::parse(None), FirstFrame::BeforeForeground);
-    assert_eq!(
-        FirstFrame::parse(Some(" After ")),
-        FirstFrame::AfterForeground
-    );
-    assert_eq!(
-        FirstFrame::parse(Some("before")),
-        FirstFrame::BeforeForeground
-    );
-    for (order, early) in [
-        (FirstFrame::BeforeForeground, true),
-        (FirstFrame::AfterForeground, false),
-    ] {
+fn the_first_frame_goes_before_the_foreground_switch() {
+    {
+        let early = true;
         let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
         {
             let mut state = overlay.state.borrow_mut();
-            state.first_frame = order;
             state.frame_drawn = drawn_noted;
             state.take_foreground = switch_noted;
         }
@@ -201,11 +125,7 @@ fn the_first_frame_goes_before_the_foreground_switch_unless_asked_otherwise() {
         overlay
             .show(frozen, Vec::new(), Mode::Rectangle, true)
             .unwrap();
-        assert_eq!(
-            DRAWN_AT_SWITCH.with(std::cell::Cell::get),
-            Some(early),
-            "{order:?}"
-        );
+        assert_eq!(DRAWN_AT_SWITCH.with(std::cell::Cell::get), Some(early));
         let s = overlay.show_steps().unwrap();
         assert_eq!(s.first_frame_early, early);
         assert!(
@@ -226,7 +146,7 @@ fn the_first_frame_goes_before_the_foreground_switch_unless_asked_otherwise() {
 
 /// A focused open whose first frame comes early shows its window without activation, as
 /// every other window, so the foreground switch comes after that frame; a frame after the
-/// switch (a shell surface in front, a deferred show, `SNIP_FIRST_FRAME=after`) activates
+/// switch (a shell surface in front, a deferred show) activates
 /// it inside the show as before.
 #[test]
 fn a_focused_open_with_an_early_frame_shows_its_window_without_activation() {

@@ -132,8 +132,10 @@ impl State {
                 | OverlayResult::ColorCopied { .. }
                 | OverlayResult::TextCopied { .. }
         );
-        // A pin is made before the windows let clicks through ([`crate::pin::first`]).
-        let click_through_now = !(matches!(result, OverlayResult::Pin(..)) && crate::pin::first());
+        // A pin is made before the windows let clicks through: click-through from the
+        // confirm hands the pointer to the program under them, which may give it another
+        // shape just as the pin's windows show (suspected cause of a pin's rare 9.4 ms more).
+        let click_through_now = !matches!(result, OverlayResult::Pin(..));
         if let Some(frozen) = session.frozen.take() {
             self.result = Some((result, super::CaptureSource { frozen, read }));
         }
@@ -543,7 +545,7 @@ impl State {
         // thread while the fade plays (handed back at confirm, the switch cost the clipboard
         // about 4 ms). A pin's fade (`!click_through_now`) sets nothing yet: click-through, the
         // windows hand the pointer to the program under them just as the pin's windows show
-        // ([`crate::pin::first`]); the hand-back, which follows the pin at once, sets both
+        // (see above); the hand-back, which follows the pin at once, sets both
         // styles.
         if restore_now {
             for w in &self.windows {
@@ -629,12 +631,11 @@ impl State {
         // The edge strip shows that row as before (the picture, and the dim on the same
         // curve from the same moment): shown first, over the window, the two show the same
         // pixels there, so the order of the two changes on screen does not matter.
-        let shrink = self.hand_back_shrink;
         let place = self.place;
         let excluded = self.capture_excluded;
         for w in &mut self.windows {
             super::set_ex_style(w.hwnd, true, true);
-            let Some(strip) = w.strip.filter(|_| shrink) else {
+            let Some(strip) = w.strip else {
                 continue;
             };
             if !matches!(w.stack.mirror_strip(), Ok(true)) {

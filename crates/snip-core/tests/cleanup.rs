@@ -184,7 +184,6 @@ impl Sandbox {
             .env("SNIP_TEST_REGISTRY", &self.tag)
             .env_remove("SNIP_NO_SYSTEM_CHANGES")
             .env_remove("SNIP_CRASH_TEST")
-            .env_remove("SNIP_WARM_OVERLAY")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

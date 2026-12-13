@@ -9,36 +9,24 @@
 //! after (it starts Windows' own shortcuts too) does nothing more.
 //!
 //! [`PrefixWarm`] applies these rules; it knows nothing of Direct3D, so they are tested
-//! with plain values. On by default; `SNIP_PREFIX_WARM=0` (`off`, `false`) turns it off.
+//! with plain values.
 
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-
-/// The environment variable that turns the warm-up off: `0`, `off` or `false`.
-const SWITCH_VAR: &str = "SNIP_PREFIX_WARM";
-
-/// Whether the prefix warms the first frame ([`SWITCH_VAR`]); read once.
-pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::warm::switch_on(std::env::var(SWITCH_VAR).ok().as_deref()))
-}
 
 /// Whether an open the prefix did not lead (PrtScn, the tray, Home, a delayed snip) makes
 /// its Desktop Duplication sessions first and paints the first frame ahead
 /// ([`crate::overlay_window::Overlay::prefix_warm`]) while the sessions wait for the
 /// compositor's first frame (about 5.5 ms, real use), which the freeze then takes from them.
 /// Only for an open that shows the overlay, after the full-screen check found no
-/// full-screen program in front (as the prefix's sessions), and only when the warm-ups are
-/// on; [`PrefixWarm::on_prefix`] then says whether the renderer was quiet long enough.
+/// full-screen program in front (as the prefix's sessions); [`PrefixWarm::on_prefix`] then says whether the renderer was quiet long enough.
 /// The user's screen session of 2026-12-11 (`--trigger uri --pause-s 20`, 2x2 interleaved,
 /// 8 runs each): Core's `shown_ms` p50 7.39 / 7.79 ms this way against 8.28 / 8.73 ms.
 pub(crate) fn cold_open_overlaps(
-    enabled: bool,
     made_at_prefix: bool,
     opens_overlay: bool,
     full_screen_app: bool,
 ) -> bool {
-    enabled && !made_at_prefix && opens_overlay && !full_screen_app
+    !made_at_prefix && opens_overlay && !full_screen_app
 }
 
 /// How long nothing must have drawn before the prefix warms: the first gap at which real
@@ -81,6 +69,7 @@ impl PrefixWarm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::OnceLock;
 
     fn at(s: u64) -> Instant {
         static BASE: OnceLock<Instant> = OnceLock::new();
@@ -100,13 +89,12 @@ mod tests {
 
     #[test]
     fn only_an_overlay_open_without_the_prefixs_sessions_overlaps_the_freeze() {
-        assert!(cold_open_overlaps(true, false, true, false));
-        // The warm-ups switched off, sessions from the prefix, PrtScn taking the whole screen at once
-        // (no overlay), or a full-screen program in front: as before.
-        assert!(!cold_open_overlaps(false, false, true, false));
-        assert!(!cold_open_overlaps(true, true, true, false));
-        assert!(!cold_open_overlaps(true, false, false, false));
-        assert!(!cold_open_overlaps(true, false, true, true));
+        assert!(cold_open_overlaps(false, true, false));
+        // Sessions from the prefix, PrtScn taking the whole screen at once (no overlay), or a
+        // full-screen program in front: as before.
+        assert!(!cold_open_overlaps(true, true, false));
+        assert!(!cold_open_overlaps(false, false, false));
+        assert!(!cold_open_overlaps(false, true, true));
     }
 
     #[test]

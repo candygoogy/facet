@@ -153,8 +153,7 @@ const SETTLE_SLOW: f64 = 125.0;
 const SETTLE_CREEP_MS: f64 = 400.0;
 /// snip-core's first light (`zones::FIRST_TUNE`, the `loupe` pace's span) the light's
 /// delay is judged by: the slow speed (DIP/s), the span it is measured over, the dwell
-/// under it and the dwell at rest (ms). With `SNIP_ZONE_FOLLOW=0` they are the lens's 250,
-/// 110 and 130.
+/// under it and the dwell at rest (ms).
 const ZONES_SLOW_DIP_S: f64 = 400.0;
 const ZONES_SLOW_SPAN_MS: f64 = 32.0;
 const ZONES_DWELL_MS: f64 = 60.0;

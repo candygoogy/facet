@@ -76,7 +76,7 @@ fn a_drawing_marked_is_waited_for_once_and_the_next_painting_drops_its_mark() {
 /// mark is still waited for, and a wait for all the work after it still ends.
 #[test]
 fn a_window_targets_marks_are_waited_for_frame_after_frame() {
-    use snip_render::{DIM_DARK_CENTER, PictureLayer};
+    use snip_render::DIM_DARK_CENTER;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
     };
@@ -101,7 +101,7 @@ fn a_window_targets_marks_are_waited_for_frame_after_frame() {
     }
     .unwrap();
     let (picture, mut marks, layers) = r
-        .for_layered_window(hwnd.0 as isize, DIM_DARK_CENTER, PictureLayer::Surface)
+        .for_layered_window(hwnd.0 as isize, DIM_DARK_CENTER)
         .unwrap();
     let limit = Duration::from_secs(10);
     for i in 0..3u8 {
@@ -535,12 +535,11 @@ fn a_frame_presented_by_parts_keeps_the_rest_of_the_frame_before() {
     assert_eq!(b.pixel(42, 22), Some([255, 0, 0, 255]));
 }
 
-/// A layered window's picture is a DirectComposition surface unless asked for the swap
-/// chain: painted and shown (a commit) like any target, resized, with no frame statistics,
-/// no parts and no read-back. A hidden window, never shown.
+/// A layered window's picture is a DirectComposition surface: painted and shown (a commit)
+/// like any target, resized, with no frame statistics, no parts and no read-back. A hidden
+/// window, never shown.
 #[test]
-fn a_layered_windows_picture_is_a_surface_unless_the_swap_chain_is_asked_for() {
-    use snip_render::PictureLayer;
+fn a_layered_windows_picture_is_a_surface() {
     use std::sync::mpsc;
     use std::time::Duration;
     let (tx, rx) = mpsc::channel();
@@ -550,76 +549,66 @@ fn a_layered_windows_picture_is_a_surface_unless_the_swap_chain_is_asked_for() {
         };
         use windows::core::w;
         let r = Renderer::new(Backend::Software).unwrap();
-        let mut kinds = Vec::new();
-        for kind in [PictureLayer::Surface, PictureLayer::SwapChain] {
-            // SAFETY: a plain hidden popup of the predefined STATIC class, destroyed below.
-            let hwnd = unsafe {
-                CreateWindowExW(
-                    WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
-                    w!("STATIC"),
-                    w!("snip-render test"),
-                    WS_POPUP,
-                    0,
-                    0,
-                    64,
-                    32,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            }
-            .unwrap();
-            let (mut picture, _marks, layers) =
-                r.for_layered_window(hwnd.0 as isize, 0.5, kind).unwrap();
-            assert_eq!(picture.size(), Size { w: 64, h: 32 });
-            for size in [Size { w: 64, h: 32 }, Size { w: 80, h: 40 }] {
-                picture.resize(size).unwrap();
-                let mut p = picture.begin().unwrap();
-                p.clear(WHITE);
-                p.clip(rectf(4.0, 4.0, 20.0, 20.0), |p| {
-                    p.fill_rect(rectf(0.0, 0.0, 80.0, 40.0), RED);
-                });
-                p.finish().unwrap();
-                picture.present().unwrap();
-                layers.commit().unwrap();
-            }
-            assert_eq!(picture.size(), Size { w: 80, h: 40 });
-            assert!(picture.frame_waitable().is_none());
-            let surface = picture.is_surface();
-            if surface {
-                assert!(picture.swap_sample().is_none() && picture.last_frame_shown().is_none());
-                assert!(picture.read_back().is_err() && picture.start_read_back(None).is_err());
-                assert!(!picture.can_present_parts());
-                let part = Rect {
-                    left: 0,
-                    top: 0,
-                    right: 8,
-                    bottom: 8,
-                };
-                assert!(picture.present_parts(&[part]).is_err());
-            } else {
-                assert!(picture.can_present_parts());
-                assert_eq!(picture.read_back().unwrap().size, Size { w: 80, h: 40 });
-            }
-            drop((picture, _marks, layers));
-            // SAFETY: the window was created above on this thread.
-            unsafe { DestroyWindow(hwnd) }.unwrap();
-            kinds.push(surface);
+        // SAFETY: a plain hidden popup of the predefined STATIC class, destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                w!("STATIC"),
+                w!("snip-render test"),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                32,
+                None,
+                None,
+                None,
+                None,
+            )
         }
-        tx.send(kinds).unwrap();
+        .unwrap();
+        let (mut picture, _marks, layers) = r.for_layered_window(hwnd.0 as isize, 0.5).unwrap();
+        assert_eq!(picture.size(), Size { w: 64, h: 32 });
+        for size in [Size { w: 64, h: 32 }, Size { w: 80, h: 40 }] {
+            picture.resize(size).unwrap();
+            let mut p = picture.begin().unwrap();
+            p.clear(WHITE);
+            p.clip(rectf(4.0, 4.0, 20.0, 20.0), |p| {
+                p.fill_rect(rectf(0.0, 0.0, 80.0, 40.0), RED);
+            });
+            p.finish().unwrap();
+            picture.present().unwrap();
+            layers.commit().unwrap();
+        }
+        assert_eq!(picture.size(), Size { w: 80, h: 40 });
+        assert!(picture.frame_waitable().is_none());
+        let surface = picture.is_surface();
+        assert!(picture.swap_sample().is_none() && picture.last_frame_shown().is_none());
+        assert!(picture.read_back().is_err() && picture.start_read_back(None).is_err());
+        assert!(!picture.can_present_parts());
+        let part = Rect {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 8,
+        };
+        assert!(picture.present_parts(&[part]).is_err());
+        drop((picture, _marks, layers));
+        // SAFETY: the window was created above on this thread.
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+        tx.send(surface).unwrap();
     });
-    let kinds = rx
+    let surface = rx
         .recv_timeout(Duration::from_secs(20))
         .expect("the layers were made and painted");
-    assert_eq!(kinds, [true, false]);
+    assert!(surface);
 }
 
 /// The overlay's dim and marks fade in DirectComposition's multiply mode (no off-screen
 /// pass): their device is a version 2 one, so the `IDCompositionVisual2` cast succeeds.
 #[test]
 fn layers_fade_in_multiply_mode() {
-    use snip_render::{DIM_DARK_CENTER, PictureLayer};
+    use snip_render::DIM_DARK_CENTER;
     use std::sync::mpsc;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -647,7 +636,7 @@ fn layers_fade_in_multiply_mode() {
         }
         .unwrap();
         let (picture, marks, layers) = r
-            .for_layered_window(hwnd.0 as isize, DIM_DARK_CENTER, PictureLayer::Surface)
+            .for_layered_window(hwnd.0 as isize, DIM_DARK_CENTER)
             .unwrap();
         let multiplies = layers.multiplies();
         drop((picture, marks, layers));
@@ -668,7 +657,7 @@ fn layers_fade_in_multiply_mode() {
 /// monitor transform, and clear bands cleanly on a hidden window.
 #[test]
 fn layers_vignette_bands_theme_and_size_commit_cleanly() {
-    use snip_render::{DIM_DARK_CENTER, PictureLayer};
+    use snip_render::DIM_DARK_CENTER;
     use std::sync::mpsc;
     use std::time::Duration;
     let (tx, rx) = mpsc::channel();
@@ -697,7 +686,7 @@ fn layers_vignette_bands_theme_and_size_commit_cleanly() {
         }
         .unwrap();
         let (_picture, _marks, layers) = r
-            .for_layered_window(hwnd.0 as isize, DIM_DARK_CENTER, PictureLayer::Surface)
+            .for_layered_window(hwnd.0 as isize, DIM_DARK_CENTER)
             .unwrap();
         let bands = [
             Rect {

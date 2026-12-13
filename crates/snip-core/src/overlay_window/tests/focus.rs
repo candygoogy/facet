@@ -120,10 +120,9 @@ fn an_overlay_that_never_had_the_focus_is_not_cancelled_by_an_activation_change(
 /// gap; once Start has gone the overlay takes the foreground, and it gives up in time.
 #[test]
 fn an_overlay_opened_under_start_dismisses_it_then_takes_the_foreground() {
-    use super::shell::{DismissMethod, DismissStep, DismissView, dismiss_step};
+    use super::shell::{DismissStep, DismissView, dismiss_step};
     let ms = Duration::from_millis;
     let under_start = DismissView {
-        method: DismissMethod::parse(None),
         elapsed: ms(15),
         since_escape: None,
         escapes: 0,
@@ -133,7 +132,6 @@ fn an_overlay_opened_under_start_dismisses_it_then_takes_the_foreground() {
         none: false,
         modifiers: true,
     };
-    assert_eq!(under_start.method, DismissMethod::Esc);
     assert_eq!(dismiss_step(under_start), DismissStep::TakeForeground);
     let held = DismissView {
         focus_tries: 3,
@@ -185,17 +183,6 @@ fn an_overlay_opened_under_start_dismisses_it_then_takes_the_foreground() {
         }),
         DismissStep::GiveUp
     );
-    // The other methods: only the foreground, or nothing.
-    let focus = DismissView {
-        method: DismissMethod::parse(Some("Focus")),
-        ..released
-    };
-    assert_eq!(dismiss_step(focus), DismissStep::TakeForeground);
-    let off = DismissView {
-        method: DismissMethod::parse(Some("off")),
-        ..released
-    };
-    assert_eq!(dismiss_step(off), DismissStep::GiveUp);
 }
 
 /// Brought in front past Start or Search, the overlay then loses the foreground as the
@@ -982,7 +969,6 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading() {
             state.take_foreground = take_fg_ok;
             state.restore_foreground = record_restore;
             state.hand_back = record_hand_back;
-            state.hand_back_shrink = true;
             state.place = record_resize;
         }
         FG.set(GAME);
@@ -1157,8 +1143,7 @@ fn esc_cancel_with_fade_sets_click_through_noactivate_and_restores_foreground() 
 
 /// An open whose first frame ends the session at once (Full screen with Quick markup off
 /// copies) still takes the foreground first and hands it back to the program it opened
-/// over, with the first frame before the foreground switch ([`FirstFrame::BeforeForeground`])
-/// as with the old order. Full screen in combined capture mode's Record makes its result
+/// over, with the first frame before the foreground switch. Full screen in combined capture mode's Record makes its result
 /// before any window shows: the focus never leaves that program.
 #[test]
 fn an_open_that_ends_at_once_gives_the_focus_back_to_the_program_it_opened_over() {
@@ -1177,16 +1162,10 @@ fn an_open_that_ends_at_once_gives_the_focus_back_to_the_program_it_opened_over(
         RESTORED.set(hwnd);
         FG.set(hwnd);
     }
-    for (record, order) in [
-        (true, FirstFrame::BeforeForeground),
-        (false, FirstFrame::BeforeForeground),
-        (false, FirstFrame::AfterForeground),
-        (true, FirstFrame::AfterForeground),
-    ] {
+    for record in [true, false] {
         let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
         {
             let mut state = overlay.state.borrow_mut();
-            state.first_frame = order;
             state.pointer_now = || Some(Point { x: 400, y: 300 });
             state.foreground = current_fg;
             state.take_foreground = take_fg_ok;
@@ -1208,17 +1187,17 @@ fn an_open_that_ends_at_once_gives_the_focus_back_to_the_program_it_opened_over(
         if record {
             assert!(
                 matches!(result, Some(OverlayResult::Record(_))),
-                "{order:?}: {result:?}"
+                "{result:?}"
             );
         } else {
             assert!(
                 matches!(result, Some(OverlayResult::Copy(..))),
-                "{order:?}: {result:?}"
+                "{result:?}"
             );
         }
         let restored = if record { 0 } else { GAME };
-        assert_eq!(RESTORED.get(), restored, "record {record}, {order:?}");
-        assert_eq!(FG.get(), GAME, "record {record}, {order:?}");
+        assert_eq!(RESTORED.get(), restored, "record {record}");
+        assert_eq!(FG.get(), GAME, "record {record}");
         overlay.end_exit();
         settle_frames(&mut overlay);
     }

@@ -88,15 +88,11 @@ Before merging UI changes in `snip-ui`, verify the Home, Settings and first-run 
 | `SNIP_DEMO_DIR` | Where `cargo xtask demo` puts its `demo-<date>` folder without `--out` (default `target\demo`) |
 | `SNIP_ISCC` | Inno Setup's `ISCC.exe` for `installer\build.ps1` (default: Inno Setup 6 under Program Files (x86)) |
 | `SNIP_CARGO_LOCK` | Optional script that `installer\build.ps1` runs heavy cargo commands through, for a machine-wide build lock |
-| `SNIP_IDLE_TRIM` | Set to `0` to keep cached Direct2D and GPU driver buffers in memory while idle (by default Facet releases them 10 s after the last draw) |
 | `SNIP_FRAME_TRACE` | Path to a CSV file where `facet.exe` appends per-frame presentation timing while a pointer button is held on the overlay (selection drags, markup strokes, controls) |
 | `SNIP_FRAME_TRACE_COMPOSITOR` | Set to `1` alongside `SNIP_FRAME_TRACE` to also query `IDCompositionDevice::GetFrameStatistics` (`comp_next_frame_qpc`) after each traced frame |
 | `SNIP_UI_MEASURE` | `<ms>`: `facet-ui.exe` prints cold/warm open phase timings (`first_frame_unix_us`, `presented_unix_us`) to stdout and closes each window `<ms>` after its first frame |
 | `SNIP_UI_LINGER_MS` | Overrides how long `facet-ui.exe` stays running after its last window closes (default `180000` ms / 3 min; set to `0` to exit immediately with the window) |
 | `SNIP_LATE_LATCH` | Set to `1`, `on` or `true` to enable experimental late latching on selection drags (paints just before the compositor's next frame instead of immediately on the swap-chain signal; off by default) |
-| `SNIP_WARM_DUPLICATION` | Set to `0`, `off` or `false` to disable pre-creating Desktop Duplication sessions when Win+Shift is held ahead of S (on by default) |
-| `SNIP_WARM_OVERLAY` | Controls one-time unseen overlay warm-up show: `cloaked` (`DWMWA_CLOAK`), `clear` (uncloaked empty frame), or `off` (default; only warms queries) |
-| `SNIP_START_DISMISS` | How the overlay dismisses a live shell surface (Start, Search, Quick Settings) above it: `esc` (default), `focus` (foreground request only), or `off` |
 
 ## Licence
 

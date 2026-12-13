@@ -10,26 +10,11 @@
 //! the effects' shaders and the bars' shadows are not part of it.
 //!
 //! [`IdleTrim`] applies these rules; it knows nothing of Direct3D, so they are tested with
-//! plain values. On by default (`SNIP_IDLE_TRIM=0`, `off` or `false` turns it off): the
-//! on-screen A/B bench (`xtask bench --gap-seconds 15 --runs 30`) measured 11.20 ms median
-//! vs 10.47 ms without (+0.73 ms, under a quarter of a 240 Hz frame).
+//! plain values. The on-screen A/B bench (`xtask bench --gap-seconds 15 --runs 30`)
+//! measured 11.20 ms median vs 10.47 ms without (+0.73 ms, under a quarter of a 240 Hz
+//! frame).
 
-use std::sync::OnceLock;
 use std::time::Duration;
-
-/// The environment variable that turns the idle trim off: `0`, `off` or `false`.
-const SWITCH_VAR: &str = "SNIP_IDLE_TRIM";
-
-/// Whether the renderer's memory is given back when idle ([`SWITCH_VAR`]); read once.
-pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switched_on(std::env::var(SWITCH_VAR).ok().as_deref()))
-}
-
-/// On unless the variable says off.
-fn switched_on(value: Option<&str>) -> bool {
-    crate::warm::switch_on(value)
-}
 
 /// How long nothing has to be drawn before the renderer's memory is given back: captures
 /// taken in a row keep it.
@@ -109,15 +94,6 @@ impl IdleTrim {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_trim_is_on_by_default_and_turns_off_with_zero() {
-        assert!(switched_on(None));
-        assert!(switched_on(Some("1")));
-        assert!(!switched_on(Some("0")));
-        assert!(!switched_on(Some("off")));
-        assert!(!switched_on(Some("false")));
-    }
 
     #[test]
     fn the_start_up_warm_up_is_given_back_once_idle() {

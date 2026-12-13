@@ -68,17 +68,6 @@ use crate::{CaptureError, Method};
 /// half-float for a monitor in HDR.
 pub(crate) const DUPLICATION_FORMATS: [DXGI_FORMAT; 2] =
     [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT];
-/// When set to `1`, the copy out of a Desktop Duplication frame is waited for on the CPU
-/// before the frame is released, as it once was; otherwise it is only sent to the
-/// graphics card (see [`keep`]). For comparing the two on screen.
-pub const KEEP_WAIT_VAR: &str = "SNIP_KEEP_WAIT";
-
-/// Whether [`keep`] waits for the copy out of a Desktop Duplication frame ([`KEEP_WAIT_VAR`]).
-fn keep_waits() -> bool {
-    static WAITS: OnceLock<bool> = OnceLock::new();
-    *WAITS.get_or_init(|| std::env::var(KEEP_WAIT_VAR).is_ok_and(|v| v == "1"))
-}
-
 /// How long a fresh capture session may take to deliver its first frame.
 const FRAME_WAIT: Duration = Duration::from_secs(1);
 /// How long the graphics card may take to finish a copy.
@@ -1189,7 +1178,7 @@ fn first_frame(
                 // `keep` has queued and sent its copy of the frame before `_held` releases it.
                 let copying = Instant::now();
                 let ahead = picture.is_some();
-                let shot = keep(gpu, &texture, screen, bounds, keep_waits(), &mut picture);
+                let shot = keep(gpu, &texture, screen, bounds, false, &mut picture);
                 add(&mut timing.copy, copying.elapsed());
                 timing.picture_ahead = ahead && picture.is_none();
                 let mut shot = shot?;
@@ -1563,8 +1552,7 @@ fn blit(gpu: &Gpu<'_>, screen: HDC, bounds: Rect) -> Result<Shot, CaptureError> 
 /// a Desktop Duplication frame, this relies on DXGI ordering what Windows writes into the
 /// frame after `ReleaseFrame` behind the work sent before it, as for any surface shared
 /// across processes. The same holds for an HDR frame converted on the graphics card; only the
-/// CPU fallback for HDR waits, as the CPU reads the pixels. [`KEEP_WAIT_VAR`] brings the wait
-/// back.
+/// CPU fallback for HDR waits, as the CPU reads the pixels.
 ///
 /// A normal-colour frame goes into `ahead` (taken) when that texture was made ahead for it
 /// ([`WarmDuplication::make_pictures`]) and fits, else into a new one.

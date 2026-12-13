@@ -62,11 +62,10 @@ impl State {
         self.paint_windows(Taker::Input, |_| true, |_, _, _, _| Go::Always)
     }
 
-    /// Paints the windows while they are still hidden, as a show begins: a picture surface
-    /// keeps this capture's picture once its window shows, so it is painted now, and the
-    /// dim's bands are set. Nothing else: a frame a swap chain presents while its window is
-    /// hidden is never shown (flip model), so the marks layer (and a picture swap chain)
-    /// paints its first frame once the windows are visible, with no 4K frame of the marks
+    /// Paints the windows while they are still hidden, as a show begins: the picture's
+    /// surface keeps this capture's picture once its window shows, so it is painted now, and
+    /// the dim's bands are set. Nothing else: a frame a swap chain presents while its window
+    /// is hidden is never shown (flip model), so the marks layer paints its first frame once the windows are visible, with no 4K frame of the marks
     /// queued on the graphics card before it.
     pub(super) fn paint_hidden(&mut self) -> Result<(), WinError> {
         self.pictures_only = true;
@@ -518,7 +517,7 @@ impl State {
                 )
             });
             let key = frame_key_finish(shared, markup.lens.as_ref(), dim);
-            let picture_due = !w.picture_shown && (!pictures_only || w.picture.is_surface());
+            let picture_due = !w.picture_shown;
             // At the exit the marks layer keeps its last frame (bars, selection, toolbar,
             // flyout) and the compositor fades it out: no frames of ours. Not
             // while the Text extractor's glow holds the windows: its "Text copied" toast

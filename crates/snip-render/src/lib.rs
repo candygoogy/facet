@@ -150,7 +150,7 @@ pub use pin_chrome::{
 pub use pin_layer::PinLayer;
 pub use renderer::{
     Backend, CompositorClock, DimSet, Dot, DotOpacity, HighlightEntrance, Image, Layers, MarksSet,
-    PictureLayer, ReadBack, Renderer, SwapSample, Target, ZoneLine, pulse_opacity,
+    ReadBack, Renderer, SwapSample, Target, ZoneLine, pulse_opacity,
 };
 
 /// Counts this thread's heap allocations, for unit tests that check a frame's work makes

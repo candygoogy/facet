@@ -27,17 +27,6 @@ use windows::core::w;
 
 use super::fade;
 
-/// The environment variable that keeps the fading windows at their monitor's size at the
-/// hand-back: `0`, `off` or `false` (for the on-screen A/B of [`shrink_from_env`]).
-const SHRINK_VAR: &str = "SNIP_HANDBACK_SHRINK";
-
-/// Whether the hand-back makes the fading windows a pixel shorter ([`SHRINK_VAR`]); read
-/// once. On by default.
-pub(super) fn shrink_from_env() -> bool {
-    static SHRINK: OnceLock<bool> = OnceLock::new();
-    *SHRINK.get_or_init(|| crate::warm::switch_on(std::env::var(SHRINK_VAR).ok().as_deref()))
-}
-
 /// Makes, hidden, the edge strip of an overlay window over `monitor` with its layers
 /// `stack` ([`snip_render::Layers::make_strip`]): a window one row tall over the monitor's
 /// bottom row, topmost, a tool window, never activated and click-through, which can never

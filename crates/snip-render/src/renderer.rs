@@ -623,7 +623,8 @@ impl Renderer {
 
     /// The layers of the window `hwnd` (its client area), stacked by DirectComposition,
     /// bottom to top ([`Layers`]): `picture`, a transparent target that is not paced, for
-    /// what is painted once, made as `kind` says; the dim, which the compositor draws by
+    /// what is painted once, a DirectComposition surface (one buffer, shown from the commit
+    /// after each painting, which [`Target::present`] makes); the dim, which the compositor draws by
     /// itself (four bands clipping a cached Studio Vignette surface stretched across the
     /// window over the parts [`Layers::set_bands`] gives, with `dim` as the dark-theme
     /// center opacity, 0.0 to 1.0); and `marks`, a paced transparent target, as
@@ -636,7 +637,6 @@ impl Renderer {
         &self,
         hwnd: isize,
         dim: f32,
-        kind: PictureLayer,
     ) -> Result<(Target, Target, Layers), WinError> {
         self.dev().check()?;
         let hwnd = HWND(hwnd as *mut c_void);
@@ -645,14 +645,9 @@ impl Renderer {
         let d3d = &dev.d3d;
         let dxgi: IDXGIDevice = d3d.cast().map_err(win("render: IDXGIDevice"))?;
         let paced = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-        let plain = DXGI_SWAP_CHAIN_FLAG(0);
-        let picture_swap = match kind {
-            PictureLayer::Surface => None,
-            PictureLayer::SwapChain => Some(composition_swap_chain(d3d, &dxgi, size, plain)?),
-        };
         let marks_swap = composition_swap_chain(d3d, &dxgi, size, paced)?;
         // SAFETY: live devices and swap chains; `hwnd` was checked by GetClientRect.
-        let (layers, picture) = unsafe {
+        let picture = unsafe {
             let device = composition_device(&dxgi)?;
             let target = device
                 .CreateTargetForHwnd(hwnd, true)
@@ -692,15 +687,9 @@ impl Renderer {
                 bitmap_surface(&dim_ctx, &device, &light_bmp, "render: dim light surface")?;
             // A surface is painted transparent at once, which also has its memory
             // allocated now rather than at the overlay's first frame.
-            let picture = match picture_swap {
-                Some(swap) => Picture::Swap(swap),
-                None => {
-                    let clear = D2D1_COLOR_F::default();
-                    let what = "render: the picture's surface";
-                    let surface = filled_surface(&dim_ctx, &device, size, clear, what)?;
-                    Picture::Surface(surface, dim_ctx)
-                }
-            };
+            let clear = D2D1_COLOR_F::default();
+            let what = "render: the picture's surface";
+            let surface = filled_surface(&dim_ctx, &device, size, clear, what)?;
             // Multiply: an opacity is applied to the pixels as they are composed, without
             // the off-screen surface a group's opacity otherwise takes (Windows 8.1 and
             // later; without it the result is the same, at a higher cost). Right for the
@@ -759,11 +748,9 @@ impl Renderer {
                     dim_group.AddVisual(&cover_clip, false, None::<&IDCompositionVisual>)
                 })
                 .map_err(win("render: AddVisual"))?;
-            let picture_content: windows::core::IUnknown = match &picture {
-                Picture::Swap(swap) => swap.cast(),
-                Picture::Surface(surface, _) => surface.cast(),
-            }
-            .map_err(win("render: the picture's content"))?;
+            let picture_content: windows::core::IUnknown = surface
+                .cast()
+                .map_err(win("render: the picture's content"))?;
             root.SetContent(&picture_content)
                 .and_then(|()| marks.SetContent(&marks_swap))
                 .and_then(|()| root.AddVisual(&dim_group, false, None::<&IDCompositionVisual>))
@@ -803,32 +790,27 @@ impl Renderer {
                 dim_set: RefCell::new(DimSet::Held(1.0)),
                 strip: RefCell::new(None),
             };
-            (layers, picture)
+            (layers, surface, dim_ctx)
         };
-        let picture = match picture {
-            Picture::Swap(swap) => self.swap_chain_target(swap, size, true, plain, false, None)?,
-            Picture::Surface(surface, ctx) => {
-                // The context paints into the surface only between a painting's begin and
-                // end: the target's own bitmap is a stand-in, never shown.
-                let stand_in = new_bitmap(
-                    &ctx,
-                    Size { w: 1, h: 1 },
-                    D2D1_BITMAP_OPTIONS_TARGET,
-                    D2D1_ALPHA_MODE_PREMULTIPLIED,
-                )?;
-                let mut t = self.target(ctx, size, stand_in, None)?;
-                t.surface = Some(SurfaceLayer {
-                    device: layers.device.clone(),
-                    visual: layers._root.clone(),
-                    surface,
-                    drawing: None,
-                    area: None,
-                    origin: None,
-                    trim: None,
-                });
-                t
-            }
-        };
+        let (layers, surface, ctx) = picture;
+        // The context paints into the surface only between a painting's begin and end: the
+        // target's own bitmap is a stand-in, never shown.
+        let stand_in = new_bitmap(
+            &ctx,
+            Size { w: 1, h: 1 },
+            D2D1_BITMAP_OPTIONS_TARGET,
+            D2D1_ALPHA_MODE_PREMULTIPLIED,
+        )?;
+        let mut picture = self.target(ctx, size, stand_in, None)?;
+        picture.surface = Some(SurfaceLayer {
+            device: layers.device.clone(),
+            visual: layers._root.clone(),
+            surface,
+            drawing: None,
+            area: None,
+            origin: None,
+            trim: None,
+        });
         let marks = self.swap_chain_target(marks_swap, size, true, paced, true, None)?;
         Ok((picture, marks, layers))
     }
@@ -1148,26 +1130,6 @@ fn stroke_styles(
 
 const E_INVALIDARG: i32 = windows::Win32::Foundation::E_INVALIDARG.0;
 const E_FAIL: i32 = windows::Win32::Foundation::E_FAIL.0;
-
-/// What the picture layer of [`Renderer::for_layered_window`] is made of.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PictureLayer {
-    /// A DirectComposition surface: one buffer, shown from the commit after each painting,
-    /// which [`Target::present`] makes. The default.
-    #[default]
-    Surface,
-    /// A composition swap chain, as before: two buffers, about 33 MB more at 4K. Kept for
-    /// one release, to compare the two on screen.
-    SwapChain,
-}
-
-/// The picture layer while [`Renderer::for_layered_window`] makes it.
-enum Picture {
-    Swap(IDXGISwapChain1),
-    /// The surface, and the device context that painted it, which its target keeps.
-    Surface(IDCompositionSurface, ID2D1DeviceContext),
-}
-
 /// A DirectComposition surface of `size` (premultiplied BGRA) made on `device`, every pixel
 /// `colour` (straight alpha, premultiplied as it is written), drawn with `ctx`. `what`
 /// names a failure of the drawing.
@@ -1499,11 +1461,11 @@ fn composition_swap_chain(
 /// compositor frame. A swap chain's frames are not part of that: present a frame before the
 /// commit of the bands that go with it, at once, on the same thread, so both normally make
 /// the same compositor frame; DirectComposition does not promise it. A picture painted into
-/// a surface ([`PictureLayer::Surface`]) is part of it: its [`Target::present`] is a commit.
+/// its surface is part of it: its [`Target::present`] is a commit.
 pub struct Layers {
     device: IDCompositionDevice,
     _target: IDCompositionTarget,
-    /// The root: its content is the picture (a surface or a swap chain), its children the
+    /// The root: its content is the picture (a surface), its children the
     /// dim and the marks above it.
     _root: IDCompositionVisual,
     /// The dim's bands, under one visual whose opacity is the dim's.
@@ -2474,7 +2436,7 @@ impl Target {
         }
     }
 
-    /// Whether it paints into a DirectComposition surface ([`PictureLayer::Surface`]),
+    /// Whether it paints into a DirectComposition surface (a window's picture layer),
     /// which keeps what was painted into it until it is painted again, shown or hidden.
     pub fn is_surface(&self) -> bool {
         self.surface.is_some()

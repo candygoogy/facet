@@ -272,32 +272,14 @@ fn record_cursor_move(p: Point) {
     CURSOR_MOVED.set(Some(p));
 }
 
-/// A window as [`State::warm_up`] would have shown or hidden it.
-#[derive(Debug, Clone, Copy)]
-struct Placed {
-    hwnd: HWND,
-    flags: SET_WINDOW_POS_FLAGS,
-    cloaked: bool,
-    excluded: bool,
-    ex_style: isize,
-}
-
 thread_local! {
-    static PLACED: RefCell<Vec<Placed>> = const { RefCell::new(Vec::new()) };
+    /// The windows [`State::place`] was asked to place.
+    static PLACED: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The test overlay's [`State::place`]: records what the window is like at that moment,
-/// and shows nothing.
-fn record_place(hwnd: HWND, _at: Rect, flags: SET_WINDOW_POS_FLAGS) -> bool {
-    let placed = Placed {
-        hwnd,
-        flags,
-        cloaked: cloaked(hwnd),
-        excluded: affinity(hwnd) == WDA_EXCLUDEFROMCAPTURE.0,
-        // SAFETY: a plain query on our own window.
-        ex_style: unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) },
-    };
-    PLACED.with(|p| p.borrow_mut().push(placed));
+/// The test overlay's [`State::place`]: records the window, and shows nothing.
+fn record_place(hwnd: HWND, _at: Rect, _flags: SET_WINDOW_POS_FLAGS) -> bool {
+    PLACED.with(|p| p.borrow_mut().push(hwnd));
     true
 }
 
