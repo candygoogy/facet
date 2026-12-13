@@ -142,9 +142,12 @@ struct State {
     dev: Option<Rc<DeviceState>>,
     /// A device context of its own, to make pictures while a painter draws.
     ctx: Option<ID2D1DeviceContext>,
-    /// Reusable Direct2D effects and brush for building acrylic backdrops and shadows; kept
+    /// Reusable Direct2D effects and brush for building acrylic backdrops; kept
     /// across [`Backdrop::clear`] so each capture skips recreating the effect graph.
     effects: Option<AcrylicEffects>,
+    /// Reusable shadow effects and white solid brush for cold shadow builds.
+    shadow_effects: Vec<ID2D1Effect>,
+    shadow_brush: Option<ID2D1SolidColorBrush>,
     /// The frozen picture the backdrops were made from.
     source: Option<ID2D1Bitmap1>,
     surfaces: Vec<Surface>,
@@ -541,13 +544,98 @@ impl Painter<'_> {
         {
             return;
         }
+        // Horizontal 3-slice template when the panel is wide enough that its middle
+        // columns have identical blurred shadow profiles (past both rounded corners'
+        // Gaussian blur support). Every breadcrumb, tooltip, and bar of the same height
+        // shares one cached shadow bitmap across all widths with zero GPU rebuilds.
+        let r_w = r.right - r.left;
+        let cap = shadow_cap(radius, layers);
+        let tpl_w = 2 * cap + SHADOW_MID_PX;
+        let use_slices = cache_size.0 >= tpl_w && (r_w - cache_size.0 as f32).abs() < 0.01;
+        let key_w = if use_slices { tpl_w } else { cache_size.0 };
         let shadow = backdrop
             .ready(&self.target.res.ctx, &self.target.dev)
-            .and_then(|mut s| shadow(&mut s, (cache_size.0, cache_size.1, radius), layers));
+            .and_then(|mut s| shadow(&mut s, (key_w, cache_size.1, radius), layers));
         let (bitmap, margin) = match shadow {
             Ok(s) => s,
             Err(e) => return self.fail(e),
         };
+        let alpha = opacity.min(1.0);
+        if use_slices {
+            let bmp_w = (tpl_w + 2 * margin as u32) as f32;
+            let bmp_h = (cache_size.1 + 2 * margin as u32) as f32;
+            let cap_f = cap as f32;
+            let dest_top = r.top - margin;
+            let dest_bottom = r.bottom + margin;
+            let dest_left = r.left - margin;
+            let dest_right = r.right + margin;
+            // Snap the two slice joins to whole pixels so per-primitive AA never splits
+            // a pixel across adjacent DrawBitmap calls when `r.left` is fractional.
+            let split_l = (r.left + cap_f).ceil();
+            let split_r = (r.right - cap_f).floor();
+            let left_src_r = split_l - dest_left;
+            let right_src_l = bmp_w - (dest_right - split_r);
+            let mid_src_l = margin + cap_f + 1.0;
+            let mid_src_r = mid_src_l + (SHADOW_MID_PX - 2) as f32;
+            let draw = |dest: RectF, src: RectF| {
+                // SAFETY: drawing a bitmap of this device between BeginDraw and EndDraw.
+                unsafe {
+                    self.target.res.ctx.DrawBitmap(
+                        &bitmap,
+                        Some(&rect(dest)),
+                        alpha,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        Some(&rect(src)),
+                        None,
+                    );
+                }
+            };
+            draw(
+                RectF {
+                    left: dest_left,
+                    top: dest_top,
+                    right: split_l,
+                    bottom: dest_bottom,
+                },
+                RectF {
+                    left: 0.0,
+                    top: 0.0,
+                    right: left_src_r,
+                    bottom: bmp_h,
+                },
+            );
+            if split_l < split_r {
+                draw(
+                    RectF {
+                        left: split_l,
+                        top: dest_top,
+                        right: split_r,
+                        bottom: dest_bottom,
+                    },
+                    RectF {
+                        left: mid_src_l,
+                        top: 0.0,
+                        right: mid_src_r,
+                        bottom: bmp_h,
+                    },
+                );
+            }
+            draw(
+                RectF {
+                    left: split_r,
+                    top: dest_top,
+                    right: dest_right,
+                    bottom: dest_bottom,
+                },
+                RectF {
+                    left: right_src_l,
+                    top: 0.0,
+                    right: bmp_w,
+                    bottom: bmp_h,
+                },
+            );
+            return;
+        }
         let dest = RectF {
             left: r.left - margin,
             top: r.top - margin,
@@ -559,7 +647,7 @@ impl Painter<'_> {
             self.target.res.ctx.DrawBitmap(
                 &bitmap,
                 Some(&rect(dest)),
-                opacity.min(1.0),
+                alpha,
                 D2D1_INTERPOLATION_MODE_LINEAR,
                 None,
                 None,
@@ -1318,6 +1406,18 @@ fn build_surface_variants(
     res
 }
 
+/// Width of the uniform horizontal middle band in a 3-slice shadow template (px):
+/// 1 px of subpixel snap slack on each side plus 2 identical interior columns for linear
+/// sampling.
+const SHADOW_MID_PX: u32 = 4;
+
+/// Horizontal reach (px) from a panel's left or right edge past which every column of
+/// its blurred rounded-rectangle shadow is identical.
+fn shadow_cap(radius: f32, layers: &[ShadowLayer]) -> u32 {
+    let max_sigma = layers.iter().map(|l| l.sigma).fold(0.0f32, f32::max);
+    (radius + 3.5 * max_sigma).ceil() as u32 + 2
+}
+
 /// The shadow picture of `outline` (width, height, corner radius) made of `layers`, and its
 /// margin around the shape, made when it is not kept yet. Finding a kept one allocates
 /// nothing: every bar, menu, tooltip and lens asks for its shadow each frame it paints.
@@ -1336,6 +1436,19 @@ fn shadow(
         return Ok((s.shadows[i].bitmap.clone(), s.shadows[i].margin));
     }
     let ctx = own_context(s)?;
+    while s.shadow_effects.len() < layers.len() {
+        let e = effect(&ctx, &CLSID_D2D1Shadow).map_err(win("render: soft shadow"))?;
+        s.shadow_effects.push(e);
+    }
+    let white = if let Some(b) = &s.shadow_brush {
+        b.clone()
+    } else {
+        // SAFETY: plain call on live context.
+        let b = unsafe { ctx.CreateSolidColorBrush(&color([0xff; 4]), None) }
+            .map_err(win("render: soft shadow"))?;
+        s.shadow_brush = Some(b.clone());
+        b
+    };
     let (w, h, radius) = &outline;
     let margin = layers
         .iter()
@@ -1354,11 +1467,10 @@ fn shadow(
         height: h + 2 * margin as u32,
     };
     // SAFETY: the command list is drawn into and closed before it is used; plain calls on
-    // live objects otherwise.
+    // live objects otherwise. Inputs are detached before returning so the command list frees.
     let made = unsafe {
-        (|| -> windows::core::Result<ID2D1Bitmap1> {
+        let res = (|| -> windows::core::Result<ID2D1Bitmap1> {
             let list = ctx.CreateCommandList()?;
-            let white = ctx.CreateSolidColorBrush(&color([0xff; 4]), None)?;
             ctx.SetTarget(&list);
             ctx.BeginDraw();
             ctx.FillRoundedRectangle(&rounded(shape, *radius), &white);
@@ -1366,21 +1478,20 @@ fn shadow(
             ctx.SetTarget(None::<&ID2D1Image>);
             ended?;
             list.Close()?;
-            let mut effects = Vec::new();
-            for l in layers {
-                let e = effect(&ctx, &CLSID_D2D1Shadow)?;
+            let mut outputs = Vec::with_capacity(layers.len());
+            for (e, l) in s.shadow_effects.iter().zip(layers) {
                 e.SetInput(0, &list, false);
-                set_float(&e, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0, l.sigma)?;
+                set_float(e, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0, l.sigma)?;
                 set(
-                    &e,
+                    e,
                     D2D1_SHADOW_PROP_COLOR.0,
                     D2D1_PROPERTY_TYPE_VECTOR4,
                     &floats4(&rgba(l.color)),
                 )?;
-                effects.push((e.GetOutput()?, l.dy));
+                outputs.push((e.GetOutput()?, l.dy));
             }
             paint_into(&ctx, size, |ctx| {
-                for (image, dy) in &effects {
+                for (image, dy) in &outputs {
                     let at = vec2!(margin, margin + dy);
                     ctx.DrawImage(
                         image,
@@ -1392,7 +1503,11 @@ fn shadow(
                 }
                 Ok(())
             })
-        })()
+        })();
+        for e in s.shadow_effects.iter().take(layers.len()) {
+            e.SetInput(0, None::<&ID2D1Image>, false);
+        }
+        res
     }
     .map_err(win("render: soft shadow"))?;
     s.shadows_made += 1;
@@ -1815,5 +1930,145 @@ mod tests {
         assert!(s.surfaces[0].dimmed.is_none());
         assert_eq!(s.shadows.len(), 1);
         assert!(s.noise.is_some());
+    }
+
+    #[test]
+    fn three_slice_shadow_matches_full_shadow_and_reuses_across_widths() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let canvas = Size { w: 720, h: 200 };
+        let mut t_sliced = r.offscreen(canvas).unwrap();
+        let mut t_full = r.offscreen(canvas).unwrap();
+        let mut t_clipped = r.offscreen(canvas).unwrap();
+
+        for (scale, h, widths, max_allowed_diff) in [
+            (100u32, 30u32, &[96u32, 180, 320, 520][..], 1u8),
+            (125, 38, &[120, 240, 420], 1),
+            (150, 45, &[140, 260, 480], 1),
+            (200, 60, &[190, 360], 2),
+        ] {
+            let s = scale as f32 / 100.0;
+            let radius = 8.0 * s;
+            let layers = [
+                ShadowLayer {
+                    dy: 8.0 * s,
+                    sigma: 8.0 * s,
+                    color: [0, 0, 0, 0x3d],
+                },
+                ShadowLayer {
+                    dy: 0.0,
+                    sigma: 1.0 * s,
+                    color: [0, 0, 0, 0x2e],
+                },
+            ];
+            let sliced_backdrop = Backdrop::new(0.0);
+            for &w in widths {
+                for &(x, y, opacity) in &[(70.0f32, 70.0f32, 1.0f32), (70.3, 70.7, 0.5)] {
+                    let shape = RectF {
+                        left: x,
+                        top: y,
+                        right: x + w as f32,
+                        bottom: y + h as f32,
+                    };
+                    // Sliced path (normal `soft_shadow`).
+                    let mut p = t_sliced.begin().unwrap();
+                    p.clear([0, 0, 0, 0]);
+                    p.soft_shadow(&sliced_backdrop, shape, radius, &layers, opacity);
+                    p.finish().unwrap();
+                    let actual = t_sliced.read_back().unwrap();
+
+                    // Clipped partial repaint over the same 3-slice shadow must be bit-identical.
+                    let mid_x = (x + w as f32 / 2.0).round();
+                    let mut p = t_clipped.begin().unwrap();
+                    p.clear([0, 0, 0, 0]);
+                    for band in [
+                        RectF {
+                            left: 0.0,
+                            top: 0.0,
+                            right: mid_x,
+                            bottom: canvas.h as f32,
+                        },
+                        RectF {
+                            left: mid_x,
+                            top: 0.0,
+                            right: canvas.w as f32,
+                            bottom: canvas.h as f32,
+                        },
+                    ] {
+                        p.clip(band, |p| {
+                            p.soft_shadow(&sliced_backdrop, shape, radius, &layers, opacity);
+                        });
+                    }
+                    p.finish().unwrap();
+                    let clipped = t_clipped.read_back().unwrap();
+                    assert_eq!(
+                        actual.bgra, clipped.bgra,
+                        "clipped 3-slice shadow must be bit-identical at scale={scale}% w={w} pos=({x},{y})"
+                    );
+
+                    // Un-sliced reference: build exact full-width `(w, h)` shadow directly.
+                    // Direct2D's `CLSID_D2D1Shadow` (`OPTIMIZATION_BALANCED`) downscales into a
+                    // width-dependent grid, so full-width renders vary by <= 1 LSB (<= 2 at 200%)
+                    // in the outer alpha tail.
+                    let full_backdrop = Backdrop::new(0.0);
+                    let mut p = t_full.begin().unwrap();
+                    p.clear([0, 0, 0, 0]);
+                    let (bitmap, margin) = full_backdrop
+                        .ready(&p.target.res.ctx, &p.target.dev)
+                        .and_then(|mut st| shadow(&mut st, (w, h, radius), &layers))
+                        .unwrap();
+                    let dest = RectF {
+                        left: shape.left - margin,
+                        top: shape.top - margin,
+                        right: shape.right + margin,
+                        bottom: shape.bottom + margin,
+                    };
+                    // SAFETY: live bitmap on this device between BeginDraw and EndDraw.
+                    unsafe {
+                        p.target.res.ctx.DrawBitmap(
+                            &bitmap,
+                            Some(&rect(dest)),
+                            opacity,
+                            D2D1_INTERPOLATION_MODE_LINEAR,
+                            None,
+                            None,
+                        );
+                    }
+                    p.finish().unwrap();
+                    let expected = t_full.read_back().unwrap();
+
+                    let max_diff = actual
+                        .bgra
+                        .iter()
+                        .zip(&expected.bgra)
+                        .map(|(&a, &e)| a.abs_diff(e))
+                        .max()
+                        .unwrap_or(0);
+                    assert!(
+                        max_diff <= max_allowed_diff,
+                        "3-slice shadow max_diff={max_diff} > {max_allowed_diff} at scale={scale}% w={w} h={h} pos=({x},{y}) opacity={opacity}"
+                    );
+                }
+            }
+            // All widths of the same `(h, radius, layers)` share 1 cached template.
+            assert_eq!(
+                sliced_backdrop.state.borrow().shadows_made,
+                1,
+                "expected 1 cached shadow template at scale={scale}%"
+            );
+            // Painting another width with the cached template allocates nothing.
+            let extra = RectF {
+                left: 70.0,
+                top: 70.0,
+                right: 70.0 + (widths[0] + 47) as f32,
+                bottom: 70.0 + h as f32,
+            };
+            let mut p = t_sliced.begin().unwrap();
+            let allocs = crate::allocations::during(|| {
+                p.soft_shadow(&sliced_backdrop, extra, radius, &layers, 1.0);
+            });
+            p.finish().unwrap();
+            assert_eq!(allocs, 0);
+            assert_eq!(sliced_backdrop.state.borrow().shadows_made, 1);
+        }
     }
 }
