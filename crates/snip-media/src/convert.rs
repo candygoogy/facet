@@ -5,6 +5,8 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::Cell;
+
 use snip_geometry::Rect;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
@@ -42,6 +44,25 @@ struct Params {
     src_end: [f32; 2],
     white: f32,
     filtered: f32,
+}
+
+impl Params {
+    fn to_bits(self) -> [u32; 12] {
+        [
+            self.origin[0].to_bits(),
+            self.origin[1].to_bits(),
+            self.step[0].to_bits(),
+            self.step[1].to_bits(),
+            self.dst_origin[0].to_bits(),
+            self.dst_origin[1].to_bits(),
+            self.src_size[0].to_bits(),
+            self.src_size[1].to_bits(),
+            self.src_end[0].to_bits(),
+            self.src_end[1].to_bits(),
+            self.white.to_bits(),
+            self.filtered.to_bits(),
+        ]
+    }
 }
 
 /// The scRGB value that is SDR white for `sdr_white_nits`; a value that is not a positive
@@ -113,6 +134,9 @@ pub(crate) struct Converter {
     ps: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     params: ID3D11Buffer,
+    last_params: Cell<Option<[u32; 12]>>,
+    #[cfg(test)]
+    params_uploads: Cell<usize>,
 }
 
 impl Converter {
@@ -206,6 +230,9 @@ impl Converter {
             ps,
             sampler,
             params,
+            last_params: Cell::new(None),
+            #[cfg(test)]
+            params_uploads: Cell::new(0),
         })
     }
 
@@ -251,12 +278,19 @@ impl Converter {
             self.context1.as_ref(),
             self.state.as_ref(),
         );
+        let bits = p.to_bits();
+        let needs_upload = self.last_params.get() != Some(bits);
         // SAFETY: every object is live and made on this device; the constant data is a
         // `Params` of the buffer's size; the views are unbound again before `_scope` drops
         // and restores the prior device context state and releases the multithread lock.
         unsafe {
             let c = &self.context;
-            c.UpdateSubresource(&self.params, 0, None, (&raw const p).cast(), 0, 0);
+            if needs_upload {
+                c.UpdateSubresource(&self.params, 0, None, (&raw const p).cast(), 0, 0);
+                self.last_params.set(Some(bits));
+                #[cfg(test)]
+                self.params_uploads.set(self.params_uploads.get() + 1);
+            }
             if self.state.is_none() {
                 c.IASetInputLayout(None);
                 c.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -457,7 +491,13 @@ mod tests {
             bottom: 16,
         };
         conv.draw(&srv, (16, 16), area, &rtv, area, Some(80.0));
+        assert_eq!(conv.params_uploads.get(), 1);
+        // Identical geometry & white level on the next frame skips `UpdateSubresource`.
+        conv.draw(&srv, (16, 16), area, &rtv, area, Some(80.0));
+        assert_eq!(conv.params_uploads.get(), 1);
+        // Changed white level uploads the updated constant buffer.
         conv.draw(&srv, (16, 16), area, &rtv, area, Some(200.0));
+        assert_eq!(conv.params_uploads.get(), 2);
 
         let mut got_blend = None;
         let mut got_factor = [0.0f32; 4];
