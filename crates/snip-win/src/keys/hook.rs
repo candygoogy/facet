@@ -57,6 +57,8 @@ pub(crate) struct HookShared {
     pub(crate) escape_only: AtomicBool,
     /// The overlay's keyboard selection runs ([`KeyRouting::set_keyboard_selection`]).
     pub(crate) keyboard_selection: AtomicBool,
+    /// Pin to screen is enabled for the overlay.
+    pins: AtomicBool,
 }
 
 /// Turns the forwarding of the overlay's keys on and off from any thread (see
@@ -83,6 +85,11 @@ impl KeyRouting {
     /// Ctrl+arrows are the overlay's too.
     pub fn set_keyboard_selection(&self, on: bool) {
         self.0.keyboard_selection.store(on, Ordering::Release);
+    }
+
+    /// Route plain Ctrl+T while Pin to screen is enabled.
+    pub fn set_pins(&self, on: bool) {
+        self.0.pins.store(on, Ordering::Release);
     }
 }
 
@@ -391,6 +398,9 @@ fn decide(k: &KBDLLHOOKSTRUCT) -> bool {
         state
             .machine
             .set_keyboard_selection(state.shared.keyboard_selection.load(Ordering::Acquire));
+        state
+            .machine
+            .set_pins(state.shared.pins.load(Ordering::Acquire));
         let decision = state.machine.on_event(ev);
         // A few bit tests; `on_event` only hands the event on, the receiver does the work.
         if let Some(held) = state.machine.take_prefix_change() {
