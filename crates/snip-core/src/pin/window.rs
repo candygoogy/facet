@@ -381,6 +381,7 @@ impl PinWindow {
         s.screens.replace(None);
         s.label_shown.set(false);
         s.opacity.set(100);
+        s.drag_boost.take();
         s.grab.set(None);
         s.hovered.set(false);
         s.tracked.set(false);
@@ -426,6 +427,8 @@ impl PinWindow {
     /// is left to fire.
     pub(super) fn park(&self) {
         kill_timers(self.hwnd);
+        self.state.drag_boost.take();
+        self.state.grab.set(None);
         if let Some(c) = self.state.chrome.borrow().as_ref() {
             let _ = c.layer.hide_now();
             // SAFETY: our windows, on this thread.
@@ -457,6 +460,7 @@ impl PinWindow {
 
 impl Drop for PinWindow {
     fn drop(&mut self) {
+        self.state.drag_boost.take();
         self.state.dropping.set(true);
         if self.state.destroyed.get() {
             // Its handle may name another window by now.
@@ -476,7 +480,7 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
     }
     s.closing.set(true);
     set_click_through(hwnd, true);
-    s.grab.set(None);
+    cancel_drag(s);
     // SAFETY: releasing the mouse is harmless when this window does not hold it.
     let _ = unsafe { ReleaseCapture() };
     cancel_hint(hwnd, s, false);
@@ -521,8 +525,8 @@ pub(super) fn hide(hwnd: HWND, s: &PinState, animate: bool) {
         return;
     }
     set_click_through(hwnd, true);
-    s.grab.set(None);
-    if s.button_down.get() || s.badge_down.get() {
+    let dragging = cancel_drag(s);
+    if dragging || s.button_down.get() || s.badge_down.get() {
         // SAFETY: releasing the mouse is harmless when this window does not hold it.
         let _ = unsafe { ReleaseCapture() };
     }
@@ -1407,7 +1411,7 @@ pub(super) fn click_through(hwnd: HWND, s: &PinState, on: bool) {
     sync_badge(hwnd, s);
     if on {
         cancel_hint(hwnd, s, true);
-        s.grab.set(None);
+        cancel_drag(s);
         // SAFETY: releasing the mouse is harmless when this window does not hold it.
         let _ = unsafe { ReleaseCapture() };
         s.button_hot.set(false);
@@ -2235,6 +2239,20 @@ pub(super) fn landed(hwnd: HWND, s: &PinState, under: Under) {
     }
 }
 
+/// Drops any active drag state (clock boost, grab, lifted shadow and cursor), returning
+/// `true` when a drag was held so callers that release capture conditionally can do so.
+fn cancel_drag(s: &PinState) -> bool {
+    s.drag_boost.take();
+    let Some(drag) = s.grab.take() else {
+        return false;
+    };
+    if drag.lifted {
+        set_cursor(IDC_ARROW);
+        lift(s, false);
+    }
+    true
+}
+
 /// The drag ends; the place it ended at is news, and a pin picked up is put down: its
 /// shadow settles and the arrow comes back.
 fn end_drag(hwnd: HWND, s: &PinState) {
@@ -2815,5 +2833,78 @@ mod tests {
         send(hwnd, WM_LBUTTONDOWN, 0x0001, middle);
         send(hwnd, WM_LBUTTONUP, 0, middle);
         assert!(s.closing.get(), "closed by its button");
+    }
+
+    /// Hiding, making click-through, closing, parking, or resetting a pin mid-drag must drop
+    /// its DRR clock boost and clear `grab` (so neither the boost nor mouse capture leaks).
+    #[test]
+    fn hide_click_through_and_close_drop_drag_boost_and_grab() {
+        let drag = Drag {
+            at: Point { x: 10, y: 10 },
+            desktop: SCREEN,
+            keep: 40,
+            slop: 4,
+            lifted: true,
+            out: false,
+        };
+        let arm = |s: &PinState| -> bool {
+            s.grab.set(Some(drag));
+            let boost = snip_render::ClockBoost::start();
+            let had_boost = boost.is_some();
+            s.drag_boost.set(boost);
+            had_boost
+        };
+
+        // 1. hide() mid-drag
+        let (_pins, hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
+        let had_boost = arm(&s);
+        hide(hwnd, &s, false);
+        assert!(s.grab.get().is_none(), "hide clears grab");
+        if had_boost {
+            assert!(
+                s.drag_boost.take().is_none(),
+                "hide must drop drag_boost instead of leaking a DRR boost"
+            );
+        }
+
+        // 2. click_through(true) mid-drag
+        let (_pins, hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
+        let had_boost = arm(&s);
+        click_through(hwnd, &s, true);
+        assert!(s.grab.get().is_none(), "click_through clears grab");
+        if had_boost {
+            assert!(
+                s.drag_boost.take().is_none(),
+                "click_through(true) must drop drag_boost"
+            );
+        }
+
+        // 3. start_close() mid-drag
+        let (_pins, hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
+        let had_boost = arm(&s);
+        start_close(hwnd, &s);
+        assert!(s.grab.get().is_none(), "start_close clears grab");
+        if had_boost {
+            assert!(
+                s.drag_boost.take().is_none(),
+                "start_close must drop drag_boost"
+            );
+        }
+
+        // 4. park() and reset() mid-drag
+        let (pins, _hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
+        let w = &pins.pins[0].window;
+        let had_boost = arm(&s);
+        w.park();
+        assert!(s.grab.get().is_none(), "park clears grab");
+        if had_boost {
+            assert!(s.drag_boost.take().is_none(), "park must drop drag_boost");
+        }
+        let had_boost = arm(&s);
+        w.reset(PinId(99), Size { w: 120, h: 80 }, false);
+        assert!(s.grab.get().is_none(), "reset clears grab");
+        if had_boost {
+            assert!(s.drag_boost.take().is_none(), "reset must drop drag_boost");
+        }
     }
 }

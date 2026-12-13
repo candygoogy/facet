@@ -785,6 +785,7 @@ impl PinManager {
         // (their pins keep their ids); the old windows' drops add none.
         self.pins.clear();
         self.spare = None;
+        self.cover = None;
         let mut made = 0;
         let mut closed = Vec::new();
         for (id, rect, zoom, opacity, (png, thumb), (through, hidden)) in old {
@@ -1244,6 +1245,7 @@ impl PinManager {
         self.pins.clear();
         // The spare's layer belonged to the old device too, when that is why.
         self.spare = None;
+        self.cover = None;
         self.notes.borrow_mut().clear();
         if n > 0 {
             info!(pins = n, "pin: all closed at once");
@@ -1789,5 +1791,37 @@ mod tests {
                 Settle::Leave
             );
         }
+    }
+
+    /// `drop_all` and `rebuild` destroy all existing pin and chrome windows, so they must also
+    /// clear `self.cover` rather than leaving destroyed HWNDs for a later `uncover`.
+    #[test]
+    fn drop_all_and_rebuild_clear_stale_cover() {
+        snip_win::set_dpi_awareness().unwrap();
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let mut pins = PinManager::new(PinOptions {
+            show: false,
+            animate: Some(false),
+        });
+        let mut picture = Bitmap::new(Size { w: 40, h: 30 });
+        picture.bgra.fill(0xff);
+        let _id = pins
+            .pin_bitmap(&renderer, &picture, Point { x: 100, y: 100 })
+            .unwrap();
+        pins.cover = Some(Cover {
+            pins: Vec::new(),
+            back: false,
+            ahead: false,
+        });
+        pins.rebuild(&renderer);
+        assert!(pins.cover.is_none(), "rebuild must clear stale cover");
+
+        pins.cover = Some(Cover {
+            pins: Vec::new(),
+            back: false,
+            ahead: false,
+        });
+        pins.drop_all();
+        assert!(pins.cover.is_none(), "drop_all must clear stale cover");
     }
 }
