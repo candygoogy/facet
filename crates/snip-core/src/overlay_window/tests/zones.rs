@@ -665,6 +665,34 @@ fn cached_occlusion_picks_the_visible_piece_at_each_side_of_a_cover() {
 }
 
 #[test]
+fn a_move_within_the_same_window_reuses_its_desktop_check_until_delivery() {
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let mut source = app_zones(app_tree(false), Some(app_tree(true)));
+    let checks = Rc::default();
+    source.desktop_checks = Some(Rc::clone(&checks));
+    let overlay = zones_shown_with(
+        overlay,
+        layout,
+        false,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Always,
+        source,
+    );
+    let mut state = overlay.state.borrow_mut();
+    state.on_move(ON_BUTTON, false);
+    checks.borrow_mut().clear();
+    state.on_move(at(270, 230), false);
+    assert!(checks.borrow().is_empty());
+    state.take_zones();
+    assert_eq!(*checks.borrow(), [77]);
+    assert_eq!(
+        state.session.as_ref().unwrap().selection.zone(),
+        Some(button())
+    );
+}
+
+#[test]
 fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_zones_light(ZonesLight::Always);

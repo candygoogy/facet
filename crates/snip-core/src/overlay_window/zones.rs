@@ -925,17 +925,26 @@ impl State {
             s.zones.invalidate_occlude_cache();
             s.zones.cache_list_key = Some(list_key);
         }
-        // Front to back; the overlay's own windows and the shell's desktop cover every
-        // monitor and are never zones (bare desktop lights nothing).
-        let hit = list
-            .iter()
-            .enumerate()
-            .find(|(_, w)| {
-                w.bounds.contains(p)
-                    && !own.iter().any(|o| o.hwnd.0 as usize as u64 == w.id)
-                    && !src.is_desktop(w.id)
+        // A move within the last window can only hit a different one if it
+        // enters one of the overlapping frames already collected above it.
+        // Leave the page check below in place even on this fast path.
+        let hit = s
+            .zones
+            .occluders_for
+            .filter(|(_, _, bounds)| {
+                bounds.contains(p) && !s.zones.occluders.iter().any(|r| r.contains(p))
             })
-            .map(|(idx, w)| (idx, w.id, w.bounds));
+            .or_else(|| {
+                // Front to back, skipping our own windows and the shell's desktop.
+                list.iter()
+                    .enumerate()
+                    .find(|(_, w)| {
+                        w.bounds.contains(p)
+                            && !own.iter().any(|o| o.hwnd.0 as usize as u64 == w.id)
+                            && !src.is_desktop(w.id)
+                    })
+                    .map(|(idx, w)| (idx, w.id, w.bounds))
+            });
         s.zones.window = hit.map(|(_, id, _)| id);
         let Some((win_idx, id, bounds)) = hit else {
             s.zones.chain.clear();
@@ -987,7 +996,8 @@ impl State {
         let s = self.session.as_mut()?;
         let src = self.zone_source.as_ref()?;
         // `near`: where the walk ended, inside a row it picked across a gap beside `p`.
-        let near = match src.get(id).filter(|_| parts) {
+        let tree = if parts { src.get(id) } else { None };
+        let near = match tree {
             Some(tree) => tree.chain_into(p, &mut s.zones.raw_chain),
             None => {
                 s.zones.raw_chain.clear();
