@@ -91,6 +91,7 @@ const CORE_IMAGES: [&str; 2] = ["facet.exe", "snip.exe"];
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
 fn main() -> ExitCode {
+    snip_win::mark_test_hooks!();
     // Windows' own error boxes stay away (Microsoft's advice for every program): a helper
     // that cannot load, e.g. facet-video.exe on an N edition without mfplat.dll, would
     // otherwise show "MFPlat.DLL was not found" before Facet's own message. Children

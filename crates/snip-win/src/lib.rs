@@ -21,6 +21,24 @@ macro_rules! test_var_os {
     }};
 }
 
+/// The bytes a program built with the test hooks holds, and one built without them never
+/// does: [`mark_test_hooks!`] keeps them in each program's `main` under the calling crate's
+/// `test-hooks` feature, and `cargo xtask` looks for them (present in the tools' builds,
+/// absent from the shipped ones). Long and unlike any other text, so the optimiser cannot
+/// fold it into instructions as it may a short literal.
+pub const TEST_HOOKS_MARKER: &str = "facet/test-hooks-compiled-in/3c9e1d57b2a64f08";
+
+/// In a program's `main`: with the calling crate's `test-hooks` feature, keeps
+/// [`TEST_HOOKS_MARKER`] in the program (its address handed to [`std::hint::black_box`],
+/// which may read it); without it, nothing.
+#[macro_export]
+macro_rules! mark_test_hooks {
+    () => {
+        #[cfg(feature = "test-hooks")]
+        let _ = ::std::hint::black_box($crate::TEST_HOOKS_MARKER.as_ptr());
+    };
+}
+
 pub mod announce;
 mod banner_click;
 mod capture_exclusion;

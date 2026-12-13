@@ -10,6 +10,7 @@ use snip_ui::{USAGE, parse_ask};
 use snip_win::{Launch, print_to_console, single_instance};
 
 fn main() -> ExitCode {
+    snip_win::mark_test_hooks!();
     snip_ui::measure::begin_process();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let ask = match parse_ask(&args) {

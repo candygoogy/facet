@@ -97,11 +97,11 @@ fn run_build(
     }
 }
 
-/// The `--features` value that turns the `test-hooks` feature of each of `packages` on.
-fn test_hooks(packages: &[&str]) -> String {
-    let features: Vec<String> = packages.iter().map(|p| format!("{p}/test-hooks")).collect();
-    features.join(",")
-}
+/// The `--features` value that turns the `test-hooks` feature of every package of the
+/// invocation on. Unqualified on purpose: each of these packages has a dev-dependency on
+/// itself (for its tests), so `snip-core/test-hooks` names that dev-dependency's feature,
+/// which a build leaves inactive, and the programs came out without the hooks.
+const TEST_HOOKS: &str = "test-hooks";
 
 /// The arguments of one optimised build of `packages` into `target_dir`, with their
 /// `test-hooks` feature when `hooks`.
@@ -113,7 +113,7 @@ fn release_args(target_dir: &str, packages: &[&str], hooks: bool) -> Vec<String>
         args.extend(["-p".to_owned(), (*p).to_owned()]);
     }
     if hooks {
-        args.extend(["--features".to_owned(), test_hooks(packages)]);
+        args.extend(["--features".to_owned(), TEST_HOOKS.to_owned()]);
     }
     args
 }
@@ -133,11 +133,40 @@ pub fn build_shipped(cargo: &OsString, root: &Path, hooks: bool) -> Result<PathB
     Ok(dir.join("release"))
 }
 
+/// Checks that the three programs in `dir` were built with the test hooks (`hooks`) or
+/// without them, by [`xtask::shipped::has_hooks_marker`].
+pub fn verify_hooks(dir: &Path, hooks: bool) -> Result<(), String> {
+    for program in xtask::shipped::PROGRAMS {
+        let path = dir.join(program);
+        let bytes =
+            std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        match (xtask::shipped::has_hooks_marker(&bytes), hooks) {
+            (true, true) | (false, false) => {}
+            (false, true) => {
+                return Err(format!(
+                    "{} was built without the test hooks: a test copy would ignore \
+                     SNIP_DATA_DIR and use the user's own data folder; not started",
+                    path.display()
+                ));
+            }
+            (true, false) => {
+                return Err(format!(
+                    "{} holds the test hooks, which the shipped program must not",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Builds the programs a run needs and returns them; the recording helper and the windows
 /// helper land beside `facet.exe`, where Core starts them. Optimised (`release`): the
 /// shipped build of the three programs, then the harness, both into `target\crt-static`
-/// (see the module's note). Otherwise one debug build of all four packages. The programs
-/// have their `test-hooks` feature either way.
+/// (see the module's note). Otherwise a debug build of the three programs, then one of the
+/// harness. The programs have their `test-hooks` feature either way, checked before anything
+/// runs ([`verify_hooks`]); the harness is built on its own so that its packages, which
+/// have no such feature, never meet `--features`.
 pub fn build(cargo: &OsString, root: &Path, release: bool) -> Result<Programs, String> {
     let target = if release {
         let dir = build_shipped(cargo, root, true)?;
@@ -148,18 +177,19 @@ pub fn build(cargo: &OsString, root: &Path, release: bool) -> Result<Programs, S
         run_build(cargo, root, &args, Some(&flags))?;
         dir
     } else {
-        let features = test_hooks(SHIPPED);
         let mut args = vec!["build"];
-        for p in SHIPPED.iter().chain(&["snip-e2e"]) {
+        for p in SHIPPED {
             args.extend(["-p", p]);
         }
-        args.extend(["--features", features.as_str()]);
+        args.extend(["--features", TEST_HOOKS]);
         run_build(cargo, root, &args, None)?;
+        run_build(cargo, root, &["build", "-p", "snip-e2e"], None)?;
         std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| root.join("target"))
             .join("debug")
     };
+    verify_hooks(&target, true)?;
     Ok(Programs {
         snip: target.join("facet.exe"),
         pattern: target.join("pattern.exe"),
@@ -288,7 +318,7 @@ mod tests {
         // The tools' build: the same, with each program's test hooks.
         assert_eq!(
             release_args("t", SHIPPED_INVOCATIONS[0], true)[9..],
-            ["--features", "snip-core/test-hooks,snip-video/test-hooks"]
+            ["--features", "test-hooks"]
         );
     }
 
