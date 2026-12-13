@@ -91,9 +91,8 @@ fn window_rect(hwnd: HWND) -> Option<Rect> {
 struct ChildState {
     top: HWND,
     window: Rect,
-    /// Each listed child's clipped bounds, for its own children; `None` for a child that
-    /// is hidden or wholly clipped away.
-    clips: HashMap<isize, Option<Rect>>,
+    /// Only visible, nonempty clips can contribute to a descendant.
+    clips: HashMap<isize, Rect>,
     zones: Vec<Zone>,
 }
 
@@ -102,26 +101,23 @@ unsafe extern "system" fn collect_child(h: HWND, data: LPARAM) -> BOOL {
     // enumeration and used by nothing else meanwhile.
     let state = unsafe { &mut *(data.0 as *mut ChildState) };
     // SAFETY: plain read-only query; false when an ancestor is hidden too.
-    let visible = unsafe { IsWindowVisible(h) }.as_bool();
+    if !unsafe { IsWindowVisible(h) }.as_bool() {
+        return BOOL(1);
+    }
     // SAFETY: plain read-only query. Children come after their parent in the enumeration.
     let parent = unsafe { GetParent(h) }.unwrap_or(state.top);
     let parent_clip = if parent == state.top {
         Some(state.window)
     } else {
-        state.clips.get(&(parent.0 as isize)).copied().flatten()
+        state.clips.get(&(parent.0 as isize)).copied()
     };
-    let clip = if visible {
-        parent_clip.and_then(|p| window_rect(h).and_then(|r| r.intersect(&p)))
-    } else {
-        None
+    let Some(clip) = parent_clip.and_then(|p| window_rect(h)?.intersect(&p)) else {
+        return BOOL(1);
     };
     state.clips.insert(h.0 as isize, clip);
-    if let Some(rect) = clip
-        && rect.width() >= MIN_CHILD_PX
-        && rect.height() >= MIN_CHILD_PX
-    {
+    if clip.width() >= MIN_CHILD_PX && clip.height() >= MIN_CHILD_PX {
         state.zones.push(Zone {
-            rect,
+            rect: clip,
             kind: ZoneKind::Child,
             depth: 1,
             control: 0,
