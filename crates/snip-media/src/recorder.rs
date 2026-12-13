@@ -637,12 +637,8 @@ impl<F> Default for Primed<F> {
 /// waiting for the timer's tick; `PRIME_WAIT_MS` only bounds a wait nobody ends.
 fn prime<F: Feed>(feed: &mut F, ready: impl Fn() -> bool) -> Primed<F::Frame> {
     let mut p = Primed::default();
-    while !ready() {
-        if p.gone.is_some() {
-            // The source says so again on every call at once: no longer polled.
-            std::thread::sleep(Duration::from_millis(1));
-            continue;
-        }
+    // A lost source has no more frames. The caller joins the encoder thread next.
+    while p.gone.is_none() && !ready() {
         match feed.next(PRIME_WAIT_MS) {
             Some(Event::Frame(f)) => p.held = Some(f),
             Some(Event::Closed) => p.gone = Some(StopReason::TargetClosed),
@@ -671,13 +667,12 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
     // The target closed or its display went during the countdown. The source says so again
     // on every call at once, so it is no longer polled; the recording stops at the start.
     let mut gone: Option<StopReason> = primed.gone;
-    let wait = Duration::from_millis(u64::from(timeout_ms));
     let (start, on_stop) = loop {
         let msg = if gone.is_some() {
-            match ctx.rx.recv_timeout(wait) {
+            // Only a message (or disconnection) can advance this countdown now.
+            match ctx.rx.recv() {
                 Ok(m) => Some(m),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return Ok(Ended::Discarded),
+                Err(_) => return Ok(Ended::Discarded),
             }
         } else {
             match ctx.rx.try_recv() {
@@ -2534,6 +2529,81 @@ mod tests {
 
         fn capture_time(frame: &Ticks) -> Ticks {
             *frame
+        }
+    }
+
+    #[test]
+    fn a_lost_source_ends_priming_and_handles_start_and_cancellation() {
+        for (lost, reason) in [
+            (Step::Closed, StopReason::TargetClosed),
+            (Step::DisplayLost, StopReason::DisplayLost),
+        ] {
+            // Priming stops as soon as the source reports loss and keeps the last frame.
+            let r = rig(u64::MAX);
+            let mut feed = Script {
+                steps: [Step::Frame(42), lost].into(),
+                tx: r.tx.clone(),
+            };
+            let checks = std::cell::Cell::new(0);
+            let primed = prime(&mut feed, || {
+                checks.set(checks.get() + 1);
+                checks.get() > 2
+            });
+            assert_eq!(checks.get(), 2);
+            assert_eq!(primed.held, Some(42));
+            assert_eq!(primed.gone, Some(reason));
+
+            // Discard after SoundDone cancels cleanly without calling the stop callback or
+            // polling the lost source again.
+            let calls = Arc::new(AtomicI64::new(0));
+            let mut closed_feed = Closed(Arc::clone(&calls));
+            r.tx.send(ToFrames::SoundDone(false)).unwrap();
+            r.tx.send(ToFrames::Discard).unwrap();
+            let ended = run(&mut closed_feed, &mut Written::default(), &r.ctx, primed).unwrap();
+            assert!(matches!(ended, Ended::Discarded));
+            assert!(r.stops.lock().unwrap().is_empty());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+            // Stop or owner disconnect during the armed wait also discards without polling.
+            for send_stop in [true, false] {
+                let r = rig(u64::MAX);
+                let calls = Arc::new(AtomicI64::new(0));
+                let mut closed_feed = Closed(Arc::clone(&calls));
+                let primed = Primed {
+                    held: Some(42),
+                    gone: Some(reason),
+                };
+                if send_stop {
+                    r.tx.send(ToFrames::Stop(audio::now())).unwrap();
+                } else {
+                    drop(r.tx);
+                }
+                let ended = run(&mut closed_feed, &mut Written::default(), &r.ctx, primed).unwrap();
+                assert!(matches!(ended, Ended::Discarded));
+                assert!(r.stops.lock().unwrap().is_empty());
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+            }
+
+            // Start after a priming loss stops at the start with the original reason and
+            // preserves message order (SoundDone before Start), without polling the source.
+            let r = rig(u64::MAX);
+            let calls = Arc::new(AtomicI64::new(0));
+            let mut closed_feed = Closed(Arc::clone(&calls));
+            let primed = Primed {
+                held: Some(42),
+                gone: Some(reason),
+            };
+            r.tx.send(ToFrames::SoundDone(false)).unwrap();
+            let stops = Arc::clone(&r.stops);
+            r.tx.send(ToFrames::Start(
+                audio::now(),
+                Box::new(move |why| stops.lock().unwrap().push(why)),
+            ))
+            .unwrap();
+            let ended = run(&mut closed_feed, &mut Written::default(), &r.ctx, primed).unwrap();
+            assert!(matches!(ended, Ended::TooShort));
+            assert_eq!(*r.stops.lock().unwrap(), vec![reason]);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
         }
     }
 
