@@ -5,7 +5,7 @@ use std::time::Duration;
 use tracing::info;
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 
-use super::{LateLatch, Shape, State, cursor_pos, system_cursor};
+use super::{Shape, State, cursor_pos, system_cursor};
 use crate::compositor_stats::CompositorSample;
 use crate::frame_pacing::{DragFrames, FadeFrames, FadeGap, HighlightTiming};
 
@@ -130,10 +130,6 @@ pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FadeFrames, 
 /// Logs how the frames of a drag of the selection came (button down to up, on every
 /// monitor): how many, over how long, the longest time between two, and what painting and
 /// presenting one took (`paint_ms`, on the UI thread) and how many pixels it changed.
-/// With late latching ([`late_latch`]; `late_latch` false when it is off): how many frames
-/// were late latched, how many refreshes went without a new frame while it latched
-/// (`missed`, from the frame statistics), the margin at the end (`latch_margin_ms`), and
-/// whether the drag gave up late latching as misses kept coming (`latch_gave_up`).
 ///
 /// Then which of the displays' refreshes showed a new frame, from the marks layers' frame
 /// statistics after each frame ([`crate::frame_pacing::RefreshCount`], every monitor added
@@ -173,7 +169,7 @@ pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FadeFrames, 
 /// that display's vblanks (`display_refreshes`), by DirectComposition's statistics
 /// ([`crate::compositor_stats`]): at 240 Hz about 240 vblanks a second whatever the
 /// presents; far fewer means the display ran at a variable rate.
-pub(super) fn log_drag(drag: Option<DragFrames>, latch: &LateLatch) {
+pub(super) fn log_drag(drag: Option<DragFrames>) {
     if let Some(s) = drag.as_ref().and_then(DragFrames::summary) {
         let to_ms = |d: Duration| d.as_secs_f64() * 1000.0;
         let w = s.worst_gap;
@@ -193,11 +189,6 @@ pub(super) fn log_drag(drag: Option<DragFrames>, latch: &LateLatch) {
             paint_ms_p50 = s.paint_ms_p50,
             paint_ms_p95 = s.paint_ms_p95,
             dirty_px_p95 = s.dirty_px_p95,
-            late_latch = latch.timer.is_some(),
-            latch_margin_ms = to_ms(latch.margin.get()),
-            latched = latch.margin.latched,
-            missed = latch.margin.missed,
-            latch_gave_up = latch.margin.gave_up(),
             dxgi_refreshes = r.refreshes,
             dxgi_new_frames = r.new_frames,
             dxgi_missed = r.missed,

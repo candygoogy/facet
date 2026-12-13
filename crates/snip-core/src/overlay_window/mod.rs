@@ -66,7 +66,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::frame_pacing::{DragFrames, FadeFrames, HighlightTiming};
 use crate::frame_trace::{self, FrameTrace, GuardLook};
-use crate::late_latch::{self, LatchTimer, Margin, Plan};
+use crate::late_latch::{self, LatchTimer, Plan};
 use crate::markup::{InkTrail, Markup, PointerKind, Route, StripStep, strip_step, text_tools_for};
 use crate::picker::Picker;
 use crate::pointer_watch::{Look, PointerWatch};
@@ -682,11 +682,12 @@ struct Window {
     /// The loop's wait took this window's frame signal and no frame was presented since:
     /// the display can take a frame now, though the signal is gone.
     signal_taken: bool,
-    /// During a drag, the late-latched frame this window waits to paint ([`late_latch`]):
-    /// its frame signal was taken, and moves only mark it stale until the latch timer fires.
+    /// The late-latched frame of a Window-mode hover this window waits to paint
+    /// ([`late_latch`]): its frame signal was taken, and moves only mark it stale until the
+    /// latch timer fires.
     latch: Option<Latch>,
     /// The refresh rate of this window's monitor (`None` inside when Windows cannot say),
-    /// looked up at the first late latch of each drag; `None` until then.
+    /// looked up at its first late latch; `None` until then.
     refresh_hz: Option<Option<f64>>,
     /// What took this window's frame signal since the marks layer last presented, and
     /// when; `None` when nothing did. For the log of highlight changes that wait.
@@ -723,7 +724,7 @@ struct Window {
     strip_shown: bool,
 }
 
-/// A late-latched frame of a drag, waiting for its time.
+/// A late-latched frame of a hover, waiting for its time.
 #[derive(Debug, Clone, Copy)]
 struct Latch {
     /// When it is painted: its margin before the compositor's next frame.
@@ -737,20 +738,16 @@ struct Latch {
 /// window-sweep response latency by ~1.5-2.0 ms without risking missed refreshes.
 const HOVER_LATCH_MARGIN: Duration = Duration::from_millis(2);
 
-/// Late latching of drags (`SNIP_LATE_LATCH`) and active Window-mode hover springs
-/// ([`HOVER_LATCH_MARGIN`]): the shared high-resolution waitable timer and adaptive drag margin.
+/// Late latching of active Window-mode hover springs ([`HOVER_LATCH_MARGIN`]): its
+/// high-resolution waitable timer.
 struct LateLatch {
     timer: Option<LatchTimer>,
-    drag_enabled: bool,
-    margin: Margin,
 }
 
 impl LateLatch {
     fn new() -> LateLatch {
         LateLatch {
             timer: LatchTimer::new(),
-            drag_enabled: late_latch::enabled(),
-            margin: Margin::default(),
         }
     }
 }
@@ -875,7 +872,7 @@ fn target_may_change(lit: Option<Rect>, watch: &PointerWatch) -> bool {
     lit.is_none_or(|r| !r.contains(watch.ahead(HOVER_AHEAD)))
 }
 
-/// The late latch of a drag's frame on `w`, whose frame signal was just taken
+/// The late latch of a hover's frame on `w`, whose frame signal was just taken
 /// ([`late_latch`]): painted `margin` before the compositor's next frame (`clock`, from the
 /// window's DirectComposition device). `None`, and the frame is painted now as without late
 /// latching, when the compositor cannot say when its next frame comes, when the window's
@@ -2107,7 +2104,7 @@ struct State {
     /// [`State::hide`] retired the windows: Core has yet to hear it
     /// ([`Overlay::take_retired`]).
     retire_noted: bool,
-    /// Late latching of drags.
+    /// Late latching of hover springs.
     latch: LateLatch,
     /// The lens's moments ([`State::lens_due`]: its dwells, Ctrl's hold, the zones' light
     /// under a settled pointer) as a high resolution timer the loop waits on beside the
@@ -5723,16 +5720,6 @@ impl State {
         })
     }
 
-    /// Whether a drag's frames are late latched ([`late_latch`]): only the selection's,
-    /// whose paint times the latch's margin learns from, when `SNIP_LATE_LATCH` is on.
-    fn drag_latches(&self) -> bool {
-        self.latch.drag_enabled
-            && self
-                .session
-                .as_ref()
-                .is_some_and(|s| s.press == Some(Press::Selection) && s.selection.follows_pointer())
-    }
-
     /// Whether an active Window-mode hover animation late-latches its spring ticks so fast
     /// window sweeps sample the live pointer 2.0 ms before the compositor's refresh instead
     /// of at the very start of the interval.
@@ -5773,20 +5760,9 @@ impl State {
         self.frame_driven() || self.hover_latches()
     }
 
-    /// Whether adaptive drag late-latching is active (`Margin::observe` / `record_paint`).
-    pub(super) fn latches(&self) -> bool {
-        self.drag_latches()
-    }
-
-    /// Margin before the compositor's next frame for the active late-latching mode, if any.
+    /// Margin before the compositor's next frame while a hover late-latches, if it does.
     fn latch_margin(&self) -> Option<Duration> {
-        if self.drag_latches() && !self.latch.margin.gave_up() {
-            Some(self.latch.margin.get())
-        } else if self.hover_latches() {
-            Some(HOVER_LATCH_MARGIN)
-        } else {
-            None
-        }
+        self.hover_latches().then_some(HOVER_LATCH_MARGIN)
     }
 
     /// Whether a drag's frame catches the pointer up when it is painted
@@ -6756,7 +6732,6 @@ impl State {
         let outcome = s.selection.on_pointer(Pointer::Down(start_pt));
         self.start_loupe_pace(p);
         self.reset_latches();
-        self.latch.margin.begin_drag();
         self.apply(outcome);
     }
 
@@ -6836,7 +6811,7 @@ impl State {
                 s.magnetic.end_drag();
                 s.markup
                     .route_pointer(&s.selection, effective, PointerKind::Up, mods);
-                log_drag(s.drag.take(), &self.latch);
+                log_drag(s.drag.take());
                 let outcome = s.selection.on_pointer(Pointer::Up(effective));
                 self.reset_latches();
                 self.drag_ended();
@@ -7591,7 +7566,7 @@ impl State {
             s.nudged_until = None;
             s.magnetic.end_drag();
             s.markup.lost_release(p);
-            log_drag(s.drag.take(), &self.latch);
+            log_drag(s.drag.take());
             flush_trace(&mut s.trace);
             self.reset_latches();
         }
@@ -7652,7 +7627,7 @@ impl State {
                 s.nudged_until = None;
                 s.magnetic.end_drag();
                 s.markup.lost_release(p);
-                log_drag(s.drag.take(), &self.latch);
+                log_drag(s.drag.take());
                 let outcome = s.selection.on_pointer(Pointer::Up(p));
                 self.reset_latches();
                 self.drag_ended();
@@ -7913,13 +7888,11 @@ impl State {
     /// A turn of the loop's wait for frames: `signalled` is the handle that woke it, `None`
     /// when it timed out.
     ///
-    /// During a drag with late latching on ([`late_latch`]), a window whose frame signal
-    /// comes with a frame to paint does not paint it now: it waits for the latch timer, set
-    /// for the compositor's next frame less the margin ([`latch_window`]); moves
-    /// meanwhile only mark it stale. When the timer fires, the pointer is sampled and the
-    /// frame painted. The swap chain's frame statistics after each frame tell whether the
-    /// frames make their refreshes, which widens or narrows the margin, or gives up late
-    /// latching for the rest of the drag ([`Margin::observe`]).
+    /// While a Window-mode hover late-latches ([`late_latch`], [`State::hover_latches`]), a
+    /// window whose frame signal comes with a frame to paint does not paint it now: it waits
+    /// for the latch timer, set for the compositor's next frame less the margin
+    /// ([`latch_window`]); moves meanwhile only mark it stale. When the timer fires, the
+    /// pointer is sampled and the frame painted.
     fn on_frame(&mut self, signalled: Option<HANDLE>) {
         // The lens's clock, waited on with the frame signals while something animates: its
         // moment, and nothing else of a frame's turn.
@@ -7971,10 +7944,7 @@ impl State {
                 held_now |= w.latch.is_some();
             }
         }
-        if held_now
-            && !self.drag_latches()
-            && let Some(s) = &mut self.session
-        {
+        if held_now && let Some(s) = &mut self.session {
             s.hover_latched = s.hover_latched.saturating_add(1);
         }
         // Late-latched frames whose time has come: the timer fired (or the wait timed out).

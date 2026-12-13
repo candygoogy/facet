@@ -3189,11 +3189,6 @@ fn report(
         opt(dwm),
         opt(cadence)
     );
-    let _ = writeln!(
-        t,
-        "- {}",
-        late_latch_note(std::env::var("SNIP_LATE_LATCH").ok())
-    );
     let _ = writeln!(t, "- {}", activation_note(ctx.unfocused));
     if !recorder {
         return report_log_only(t, rows, outcomes, planned);
@@ -3319,21 +3314,6 @@ fn report(
     }
     details(&mut t, rows, outcomes);
     t
-}
-
-/// The report's line on snip's late latching, which follows `SNIP_LATE_LATCH` (`value`,
-/// `None` when unset) as snip inherits it from this run: on for `1`, `on` or `true`, as
-/// snip reads it.
-fn late_latch_note(value: Option<String>) -> String {
-    let on = value.as_deref().is_some_and(|v| {
-        let v = v.trim();
-        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-    });
-    if on {
-        "Late latching **on** (`SNIP_LATE_LATCH` set for this run)".to_owned()
-    } else {
-        "Late latching off (`SNIP_LATE_LATCH=1` in the environment turns it on)".to_owned()
-    }
 }
 
 /// The report's line on how the overlays open: focused unless `unfocused`.

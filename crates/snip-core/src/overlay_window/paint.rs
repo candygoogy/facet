@@ -103,11 +103,9 @@ impl State {
     /// at their next signal. A signal `ready` takes is tagged with `taker`, the caller's
     /// path ([`Window::took`]), for the log of highlight changes that wait.
     ///
-    /// During a drag, a window whose late-latched frame waits for its time ([`Window::latch`])
-    /// presents nothing until it is due. After each frame of the drag the swap chain's
-    /// frame statistics are counted ([`crate::frame_pacing::DragFrames::record_swap`]);
-    /// while late latching, they also set the latch's margin
-    /// ([`crate::late_latch::Margin::observe`]).
+    /// A window whose late-latched frame waits for its time ([`Window::latch`]) presents
+    /// nothing until it is due. After each frame of a drag the swap chain's frame statistics
+    /// are counted ([`crate::frame_pacing::DragFrames::record_swap`]).
     pub(super) fn paint_windows(
         &mut self,
         taker: Taker,
@@ -137,8 +135,6 @@ impl State {
         let shown_check = self.shown_check;
         let frame_drawn_now = self.frame_drawn;
         let pictures_only = self.pictures_only;
-        // The misses this drag's frames show feed the late latch's margin.
-        let latching = self.latches() && self.latch.timer.is_some();
         let lens_at = self.lens_at_time(now);
         // The lens while selecting as this frame shows it (its dim set per window), and the
         // size label's fade as it steps aside for it.
@@ -843,13 +839,8 @@ impl State {
                     let deferred = w.deferred.take();
                     let prev_latch = w.latch.take();
                     latch_cleared |= prev_latch.is_some();
-                    let latch = prev_latch.filter(|l| l.due && latch_active);
-                    if latch.is_some() && latching {
-                        self.latch.margin.latched();
-                    }
                     if s.drag.is_some() {
                         let paint = painting.elapsed();
-                        self.latch.margin.record_paint(paint);
                         let presented = marks_presented.unwrap_or(painting);
                         let times = FrameTimes {
                             signal: w.signal_seen,
@@ -1132,12 +1123,9 @@ impl State {
                 w.vblank.observe(sample);
             }
             if let Some(drag) = drag {
-                let stretch = drag.record_swap(index, sample);
+                drag.record_swap(index, sample);
                 if trace_on || drag.should_sample_mode() {
                     drag.record_mode(w.marks.target.presentation_mode());
-                }
-                if let Some(stretch) = stretch.filter(|_| latching) {
-                    self.latch.margin.observe(stretch);
                 }
             }
         }

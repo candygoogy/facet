@@ -92,7 +92,6 @@ Before merging UI changes in `snip-ui`, verify the Home, Settings and first-run 
 | `SNIP_FRAME_TRACE_COMPOSITOR` | Set to `1` alongside `SNIP_FRAME_TRACE` to also query `IDCompositionDevice::GetFrameStatistics` (`comp_next_frame_qpc`) after each traced frame |
 | `SNIP_UI_MEASURE` | `<ms>`: `facet-ui.exe` prints cold/warm open phase timings (`first_frame_unix_us`, `presented_unix_us`) to stdout and closes each window `<ms>` after its first frame |
 | `SNIP_UI_LINGER_MS` | Overrides how long `facet-ui.exe` stays running after its last window closes (default `180000` ms / 3 min; set to `0` to exit immediately with the window) |
-| `SNIP_LATE_LATCH` | Set to `1`, `on` or `true` to enable experimental late latching on selection drags (paints just before the compositor's next frame instead of immediately on the swap-chain signal; off by default) |
 
 ## Licence
 
