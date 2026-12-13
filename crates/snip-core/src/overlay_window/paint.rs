@@ -183,7 +183,7 @@ impl State {
             _ => None,
         };
         let mut marks_sample_at: Option<Instant> = None;
-        let (motion, moving) = if exiting {
+        let (motion, moving, marks_animating) = if exiting {
             let moving = leaving.is_some() || morph_moving || marks_fade.is_some();
             let motion = Motion {
                 bar_ghost: leaving.map(|(bar, opacity)| {
@@ -197,7 +197,7 @@ impl State {
                 exiting_marks_fade: marks_fade,
                 ..Motion::SETTLED
             };
-            (motion, moving)
+            (motion, moving, moving)
         } else {
             let picking = s.is_picker();
             // The copy buttons shown: the bar's, and the QR chips' in Scan text mode.
@@ -299,20 +299,28 @@ impl State {
             }
             // The key-opened picker's magnifier fading in where it first appears.
             let magnifier_moving = s.mode.picker().is_some_and(|p| p.magnifier_moving(now));
-            (
-                motion,
-                s.motion.running_without_hint(now)
-                    || lens_moving
-                    || looks_moving
-                    || marks_moving
-                    || start_gliding
-                    || magnetic_moving
-                    || magnifier_moving,
-            )
+            let bar_moving = s.motion.running_without_hint(now);
+            let marks_needs_swap = marks_moving
+                && (motion.marks.ghost.is_some()
+                    || motion.marks.gap.is_some()
+                    || motion.marks.step.is_some()
+                    || motion.marks.handles.is_some()
+                    || motion.marks.label_fade.is_some()
+                    || motion.marks.closing.is_some());
+            let marks_animating = bar_moving
+                || lens_moving
+                || looks_moving
+                || marks_needs_swap
+                || start_gliding
+                || magnetic_moving
+                || magnifier_moving;
+            (motion, marks_animating || marks_moving, marks_animating)
         };
         // The Text extractor's glow turns on while it is held after the overlay closed;
         // once the fade starts it stands still and leaves with the marks, with no frames.
-        let moving = moving || ((!exiting || held) && extraction_moving(s, now));
+        let extract_moving = (!exiting || held) && extraction_moving(s, now);
+        let moving = moving || extract_moving;
+        let marks_animating = marks_animating || extract_moving;
         // The fade each window starts once it has presented both layers.
         let curve = match (exit, s.stage) {
             (Some(_), _) if held => None,
@@ -604,10 +612,15 @@ impl State {
             // A window where no layer needs a frame needs no frames for now (input that
             // changes something marks it stale again); its frame signal is left for the
             // frame that changes something.
+            let latch_held = latch_active && w.latch.is_some_and(|l| !l.due);
+            if !picture_due && !marks_due && latch_held {
+                w.stale = true;
+                continue;
+            }
             if picture_due || marks_due {
                 let shown_yet = w.picture_shown || w.marks.presented.is_some();
                 let taken = w.signal_taken;
-                let held = latch_active && w.latch.is_some_and(|l| !l.due);
+                let held = latch_held;
                 let signals = w.marks.target.signals_taken();
                 let go = if held {
                     Go::Wait
@@ -649,6 +662,7 @@ impl State {
                         );
                     }
                     w.stale = true;
+                    w.marks_waiting = true;
                     continue;
                 }
                 let size_label = if exiting {
@@ -1036,6 +1050,11 @@ impl State {
             w.stale = moving
                 || (painted_dim && (rising || picker_running))
                 || (w.veiled && w.unveil_tries > 0);
+            w.marks_waiting = marks_animating
+                || !w.picture_shown
+                || w.marks.presented.is_none()
+                || (painted_dim && (rising || picker_running))
+                || (w.veiled && w.unveil_tries > 0);
             // Both layers show what the fade needs: the compositor takes it from here.
             if let Some(curve) = &curve
                 && w.fade.is_none()
@@ -1259,6 +1278,9 @@ impl State {
                     && !input_due
             });
             if all_wait {
+                for w in &mut self.windows {
+                    w.marks_waiting = true;
+                }
                 if let Some(s) = self.session.as_mut() {
                     s.motion.set_bar_away(bar_away(s), now);
                 }

@@ -473,6 +473,7 @@ impl State {
             w.image = None;
             w.backdrop.clear();
             w.stale = false;
+            w.marks_waiting = false;
             w.fade = None;
             w.forget_frames();
             // The blurs' scratch bitmaps and the ink tessellations go back to the video

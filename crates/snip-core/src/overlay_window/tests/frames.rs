@@ -1296,3 +1296,67 @@ fn a_flight_under_a_bar_repaints_its_acrylic_once_when_it_lands() {
         "one frame of the marks, once it landed"
     );
 }
+
+#[test]
+fn zone_line_flight_waits_on_compositor_clock_not_marks_swap_chain() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let below_the_bar = vec![
+        WindowInfo {
+            id: 1,
+            bounds: rect(40, 400, 600, 700),
+            title: "left".to_owned(),
+        },
+        WindowInfo {
+            id: 2,
+            bounds: rect(680, 400, 1240, 700),
+            title: "right".to_owned(),
+        },
+    ];
+    overlay
+        .show(frozen, below_the_bar, Mode::Window, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(300, 550), false);
+    settle_windows(&mut overlay);
+    still_showing_its_last_frame(&overlay);
+    let swap_waitable = overlay.state.borrow().windows[0]
+        .pacer()
+        .frame_waitable()
+        .expect("marks target is paced");
+
+    // Start a zone-line flight: frame 1 bypasses the marks swap chain and keeps
+    // `marks_waiting == false`, so `frame_waits` paces on the compositor clock alone.
+    overlay.state.borrow_mut().on_move(at(900, 550), false);
+    {
+        let s = overlay.state.borrow();
+        let w = &s.windows[0];
+        assert!(w.stale, "zone line flight must request frames");
+        assert!(
+            !w.marks_waiting,
+            "pure DComp zone-line flight must not wait on marks swap chain"
+        );
+    }
+    let waits = overlay.frame_waits().expect("flight wants frame waits");
+    assert!(
+        !waits.contains(&swap_waitable),
+        "DComp-only flight must not include the marks swap chain waitable handle"
+    );
+
+    // Moving onto a capture bar button starts a bar blend: now marks DOES need frames,
+    // so `frame_waits` includes the marks swap chain waitable handle again.
+    let btn = {
+        let s = overlay.state.borrow();
+        let c = s.session.as_ref().unwrap().bar.controls[0].rect;
+        at((c.left + c.right) / 2, (c.top + c.bottom) / 2)
+    };
+    overlay.state.borrow_mut().on_move(btn, false);
+    assert!(overlay.state.borrow().windows[0].marks_waiting);
+    overlay.state.borrow_mut().windows[0].signal_taken = false;
+    let waits = overlay.frame_waits().expect("bar blend wants frame waits");
+    assert!(
+        waits.contains(&swap_waitable),
+        "bar animation must wait on the marks swap chain handle"
+    );
+}

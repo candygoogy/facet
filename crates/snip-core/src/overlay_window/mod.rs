@@ -674,6 +674,11 @@ struct Window {
     /// What this window shows is not final: something was moving when it was last painted,
     /// or the overlay changed since. It gets animation frames until it is final.
     stale: bool,
+    /// Whether the next frame for this window needs the `marks` swap chain (bar/selection
+    /// animation, deferred marks paint, or pending unveil). When false, only DirectComposition
+    /// layers (zone line flight / light cover) are moving, so `push_frame_waits` paces on the
+    /// compositor clock and never stalls behind `marks`'s swap-chain waitable handle.
+    marks_waiting: bool,
     /// When the compositor's fade of the dim (the entrance's, or the exit's) started on this
     /// window; `None` while none runs.
     fade: Option<Instant>,
@@ -3305,11 +3310,13 @@ impl Overlay {
         }
         let latch_active = state.latch_active();
         let watching = state.watching();
+        let frame_driven = state.frame_driven();
         let polling = state.catches_up();
         if !state.animating() && !watching && !polling {
             return false;
         }
         let mut latched = false;
+        let mut need_clock = watching;
         for w in &state.windows {
             let held = latch_active && w.latch.is_some();
             latched |= held;
@@ -3317,15 +3324,12 @@ impl Overlay {
             if !needs {
                 continue;
             }
-            // A signal taken with no frame since will not come again until one is presented:
-            // such a window (an animation whose last turn had nothing new for it) waits for
-            // the compositor's next frame instead of the loop's time limit.
-            if w.signal_taken {
-                for h in snip_render::window::transient::request_frame() {
-                    if !waits.contains(&h) {
-                        waits.push(h);
-                    }
-                }
+            // A signal taken with no frame since will not come again until one is presented,
+            // and a window animating only DirectComposition layers (zone-line flight / light
+            // cover) needs no marks swap-chain present: pace both on the compositor clock so
+            // they never stall behind the marks swap chain under GPU load.
+            if w.signal_taken || (!frame_driven && !w.marks_waiting) {
+                need_clock = true;
             } else if let Some(h) = w.pacer().frame_waitable()
                 && !waits.contains(&h)
             {
@@ -3339,13 +3343,11 @@ impl Overlay {
         {
             waits.push(timer.handle());
         }
-        // The pointer moves in Window mode: it is read again at the compositor's next frame.
-        if watching {
-            for h in snip_render::window::transient::request_frame() {
-                if !waits.contains(&h) {
-                    waits.push(h);
-                }
-            }
+        if need_clock
+            && let Some(h) = snip_render::window::transient::request_frame_handle()
+            && !waits.contains(&h)
+        {
+            waits.push(h);
         }
         true
     }
@@ -3679,6 +3681,7 @@ impl State {
                 image: None,
                 backdrop: Backdrop::new(DIM_DARK_CENTER),
                 stale: false,
+                marks_waiting: false,
                 fade: None,
                 line: line::HighlightLine::new(),
                 hint: hint::OverlayHint::new(),
@@ -8111,22 +8114,32 @@ impl State {
         let woke = self.turn.map(|t| t.woke);
         let woke_qpc = self.turn.and_then(|t| t.woke_qpc);
         let trace_on = frame_trace::on();
+        let clock_signalled =
+            signalled.is_some() && snip_render::window::transient::is_frame(signalled);
         for w in &mut self.windows {
             // The wait took this signal: the display can take a frame, whether or not this
             // window paints one now (the next input may paint it at once).
-            if signalled.is_none() || w.pacer().frame_waitable() != signalled {
-                continue;
-            }
-            w.signal_taken = true;
-            let seen = Instant::now();
-            w.took = Some((Taker::LoopWait, seen));
-            w.signal_seen = Some(woke.unwrap_or(seen));
-            if trace_on {
-                w.signal_qpc = Some(woke_qpc.unwrap_or_else(vblank_guard::qpc_now));
-                w.guard_look = None;
-            }
-            if let Some(margin) = latch_margin
+            if signalled.is_some() && w.pacer().frame_waitable() == signalled {
+                w.signal_taken = true;
+                let seen = Instant::now();
+                w.took = Some((Taker::LoopWait, seen));
+                w.signal_seen = Some(woke.unwrap_or(seen));
+                if trace_on {
+                    w.signal_qpc = Some(woke_qpc.unwrap_or_else(vblank_guard::qpc_now));
+                    w.guard_look = None;
+                }
+                if let Some(margin) = latch_margin
+                    && w.stale
+                    && w.latch.is_none()
+                {
+                    let clock = w.stack.compositor_clock();
+                    w.latch = latch_window(w, clock, margin);
+                    held_now |= w.latch.is_some();
+                }
+            } else if clock_signalled
+                && let Some(margin) = latch_margin
                 && w.stale
+                && !w.marks_waiting
                 && w.latch.is_none()
             {
                 let clock = w.stack.compositor_clock();
