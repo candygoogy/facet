@@ -32,7 +32,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory, IDWriteFontCollection,
-    IDWriteTextFormat, IDWriteTextLayout,
+    IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{BOOL, HSTRING, w};
@@ -221,6 +221,8 @@ pub(crate) struct SharedFormats {
     passing: Vec<(LayoutKey, IDWriteTextLayout, u64)>,
     /// Geometries of [`Painter::geometry`], zero-shift LRU via `tick`.
     geometries: Vec<(GeometryKey, ID2D1Geometry, u64)>,
+    /// Cached OpenType `tnum` typography shared across every `tabular` layout.
+    tabular_typography: Option<IDWriteTypography>,
     /// Monotonic access counter for zero-shift LRU eviction.
     tick: u64,
 }
@@ -236,6 +238,7 @@ impl SharedFormats {
             layouts: Vec::new(),
             passing: Vec::new(),
             geometries: Vec::new(),
+            tabular_typography: None,
             tick: 0,
         }
     }
@@ -308,22 +311,32 @@ impl SharedFormats {
         let layout = unsafe { self.dwrite.CreateTextLayout(wide, &format, max_w, max_h) }
             .map_err(win("render: CreateTextLayout"))?;
         if tabular {
-            let feature = DWRITE_FONT_FEATURE {
-                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-                parameter: 1,
+            let typography = match &self.tabular_typography {
+                Some(t) => t.clone(),
+                None => {
+                    let feature = DWRITE_FONT_FEATURE {
+                        nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                        parameter: 1,
+                    };
+                    // SAFETY: `dwrite` is a live factory; the feature is a plain value.
+                    let t = unsafe {
+                        self.dwrite.CreateTypography().and_then(|t| {
+                            t.AddFontFeature(feature)?;
+                            Ok(t)
+                        })
+                    }
+                    .map_err(win("render: tabular figures"))?;
+                    self.tabular_typography = Some(t.clone());
+                    t
+                }
             };
             let range = DWRITE_TEXT_RANGE {
                 startPosition: 0,
                 length: wide.len() as u32,
             };
-            // SAFETY: the typography lives until the layout has taken it.
-            unsafe {
-                self.dwrite.CreateTypography().and_then(|typography| {
-                    typography.AddFontFeature(feature)?;
-                    layout.SetTypography(&typography, range)
-                })
-            }
-            .map_err(win("render: tabular figures"))?;
+            // SAFETY: `typography` lives until `SetTypography` retains its own reference.
+            unsafe { layout.SetTypography(&typography, range) }
+                .map_err(win("render: tabular figures"))?;
         }
         let list = if passing {
             &mut self.passing
@@ -2857,5 +2870,37 @@ mod tests {
         }
         assert_eq!(p.target.res.formats.vignettes.len(), 1);
         p.finish().unwrap();
+    }
+
+    #[test]
+    fn tabular_layout_caches_one_typography_object() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let t = r.offscreen(Size { w: 128, h: 64 }).unwrap();
+        let style = TextStyle {
+            family: UI_FONT,
+            size: 14.0,
+            weight: 600,
+            align: TextAlign::Start,
+        };
+        let mut formats = t.res.formats.shared.borrow_mut();
+        assert!(formats.tabular_typography.is_none());
+        let l1 = formats
+            .layout_in("00:01", &style, None, (128.0, 64.0), true, true)
+            .unwrap();
+        let first_ptr = formats.tabular_typography.clone().unwrap();
+        let l2 = formats
+            .layout_in("00:02", &style, None, (128.0, 64.0), true, true)
+            .unwrap();
+        assert_eq!(formats.tabular_typography.as_ref(), Some(&first_ptr));
+        // Both layouts carry the tabular figures typography.
+        let mut got1 = None;
+        let mut got2 = None;
+        // SAFETY: live layouts; out-pointers are valid locals.
+        unsafe {
+            l1.GetTypography(0, &mut got1, None).unwrap();
+            l2.GetTypography(0, &mut got2, None).unwrap();
+        }
+        assert_eq!(got1.as_ref(), Some(&first_ptr));
+        assert_eq!(got2.as_ref(), Some(&first_ptr));
     }
 }
