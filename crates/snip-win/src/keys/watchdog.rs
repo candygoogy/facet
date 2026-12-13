@@ -81,9 +81,10 @@ impl Watchdog {
             hook,
             shared,
             on_reinstall: Box::new(on_reinstall),
-            // Not assumed unlocked: a snip started on the lock screen gets no WTS_SESSION_LOCK,
+            // Read by `start_watching` once it has registered for session notices. Not
+            // assumed unlocked: a snip started on the lock screen gets no WTS_SESSION_LOCK,
             // and its self-test key would wake the display every 30 s (2026-11-26).
-            locked: session_is_locked(),
+            locked: true,
             session_notices: false,
             pending: None,
             events_at_tick: 0,
@@ -173,12 +174,26 @@ fn sync_selftest_timer(hwnd: HWND, locked: bool, session_notices: bool) {
     }
 }
 
+/// Whether session notices come (`register`) and whether the session is locked
+/// (`locked_now`), read in that order: a lock or unlock after the read arrives as a notice,
+/// while one between an earlier read and registering would be missed for good.
+fn register_then_read(
+    register: impl FnOnce() -> bool,
+    locked_now: impl FnOnce() -> bool,
+) -> (bool, bool) {
+    let notices = register();
+    (notices, locked_now())
+}
+
 fn start_watching(hwnd: HWND) {
-    // SAFETY: `hwnd` is this thread's window. Failure only means no session notices.
-    let notices = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
-    let locked = with_dog(|d| {
+    let (notices, locked) = register_then_read(
+        // SAFETY: `hwnd` is this thread's window. Failure only means no session notices.
+        || unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok(),
+        session_is_locked,
+    );
+    with_dog(|d| {
         d.session_notices = notices;
-        d.locked
+        d.locked = locked;
     });
     sync_selftest_timer(hwnd, locked, notices);
 }
@@ -478,6 +493,23 @@ mod tests {
         // Without WTS session notifications, keep polling so unlock is still noticed.
         assert!(selftest_timer_wanted(true, false));
         assert!(selftest_timer_wanted(false, false));
+    }
+
+    /// An unlock while the watchdog registers for session notices sends it no notice, so the
+    /// state is read after registering: read before, it stayed locked with its timer off.
+    #[test]
+    fn an_unlock_while_registering_is_not_missed() {
+        let locked = std::cell::Cell::new(true);
+        let (notices, was_locked) = register_then_read(
+            || {
+                locked.set(false);
+                true
+            },
+            || locked.get(),
+        );
+        assert!(notices);
+        assert!(!was_locked);
+        assert!(selftest_timer_wanted(was_locked, notices));
     }
 
     /// A snip started on the lock screen must know it is locked, or its self-test key wakes
