@@ -651,6 +651,13 @@ impl ZoneSource {
                     entry.parts_ahead = false;
                 }
                 (Stage::Parts | Stage::Browser, Outcome::Later) => {
+                    // A queued hover can lose to a newer one after its prefetch
+                    // already delivered. The worker won't take those parts again.
+                    if done.stage == Stage::Parts
+                        && (entry.parts == State::Done || entry.page.is_some())
+                    {
+                        continue;
+                    }
                     entry.parts = State::NotAsked;
                     entry.parts_ahead = false;
                     changed = true;
@@ -1819,8 +1826,41 @@ mod tests {
         assert!(parts_jobs.try_recv().is_err(), "window 2 is done");
     }
 
-    /// The session's trees stay when it ends (the overlay closing, a capture on its way)
-    /// and go when the next begins: no zone of the last session shows in the next.
+    #[test]
+    fn a_superseded_hover_cannot_undo_a_completed_prefetch() {
+        let (mut source, children, done) = source_without_workers();
+        let (parts, jobs) = channel();
+        source.parts = parts;
+        source.begin_session(Arc::new(|| {}));
+        let w = rect(0, 0, 800, 600);
+        source.prefetch(1, w);
+        let prefetch = jobs.try_recv().unwrap();
+        // The pointer crosses this window while its prefetch is in progress.
+        source.request(1, w, true);
+        source.request(2, w, true);
+        let child = children.try_recv().unwrap();
+        finish(
+            &done,
+            &child,
+            Stage::Children,
+            Outcome::Tree(ZoneTree::new(w, [])),
+        );
+        finish(
+            &done,
+            &prefetch,
+            Stage::Parts,
+            Outcome::Tree(ZoneTree::new(w, [])),
+        );
+        let next = next_parts_job(&jobs, &done, &mut None, &mut VecDeque::new()).unwrap();
+        assert_eq!(next.id, 2);
+        source.poll();
+        source.request(1, w, true);
+        // The worker has marked 1 taken. It will never answer a duplicate request.
+        assert!(jobs.try_recv().is_err());
+        assert!(!source.pending(1));
+        assert!(source.needs_panels(1));
+    }
+
     #[test]
     fn windows_asked_for_ahead_wait_behind_every_request_and_a_request_takes_one_at_once() {
         // A source with no workers: the test takes the parts worker's jobs.
@@ -1873,6 +1913,7 @@ mod tests {
         assert!(parts_jobs.try_recv().is_err(), "nothing more was asked");
     }
 
+    /// The session's trees stay when it ends and go when the next begins.
     #[test]
     fn zone_trees_go_when_the_next_session_begins_not_when_one_ends() {
         let (children, children_jobs) = channel();
