@@ -1315,7 +1315,7 @@ impl State {
         }
         s.zones.wheel_part -= notches * NOTCH;
         // The wheel picks its level outright: nothing is held back after it.
-        s.zones.step_up = None;
+        let held_step_up = s.zones.step_up.take().is_some();
         let lit = s.selection.zone();
         // A delivery invalidates the hit test but leaves the resting light alone.
         // Rebuild on an explicit step so even a late part is reachable right away.
@@ -1327,7 +1327,26 @@ impl State {
         let Some(s) = &mut self.session else {
             return false;
         };
-        let picked = lit.and_then(|r| s.zones.level.wheel_from(&s.zones.chain, r, notches));
+        let picked = match lit {
+            Some(r) if held_step_up && !s.zones.chain.iter().any(|z| z.rect == r) => {
+                if notches > 0 {
+                    // During a step-up hold, `r` is a held child whose parent is the
+                    // current default under the pointer: the first notch up lands on
+                    // that parent instead of skipping past it.
+                    s.zones.level.pick(&s.zones.chain).and_then(|parent| {
+                        s.zones
+                            .level
+                            .wheel_from(&s.zones.chain, parent.rect, notches - 1)
+                    })
+                } else {
+                    // Scrolling down while a smaller child is held must not grow to
+                    // the parent under the pointer.
+                    return true;
+                }
+            }
+            Some(r) => s.zones.level.wheel_from(&s.zones.chain, r, notches),
+            None => None,
+        };
         if s.selection.set_zone(picked.map(|z| z.rect)) {
             self.redraw();
         }

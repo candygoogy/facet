@@ -2023,3 +2023,32 @@ fn zone_wheel_level_resets_after_bare_desktop_selection_or_mute() {
         "unmuting with Space must not stay stuck on the old wheel-held pane"
     );
 }
+
+#[test]
+fn zone_wheel_during_a_step_up_hold_steps_to_the_parent_and_never_grows_on_scroll_down() {
+    let t0 = Instant::now();
+    // 1. Scroll up 1 notch during the 80 ms hold must land on the parent pane, not skip to window.
+    let overlay = two_parts_lit(t0);
+    // Move fast into wide_pane (gap > 12 DIP from left_part): starts the step-up hold.
+    let _ = glide(&overlay, t0, 160, at(290, 230), 40, 2);
+    assert_eq!(lit(&overlay), Some(left_part()));
+    assert!(overlay.state.borrow().zones_hold_due().is_some());
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(
+        lit(&overlay),
+        Some(wide_pane()),
+        "one notch up from a held child must land on its parent pane"
+    );
+    assert_eq!(overlay.state.borrow().zones_hold_due(), None);
+
+    // 2. Scroll down during the 80 ms hold must never grow from left_part to wide_pane.
+    let overlay2 = two_parts_lit(t0);
+    let _ = glide(&overlay2, t0, 160, at(290, 230), 40, 2);
+    assert_eq!(lit(&overlay2), Some(left_part()));
+    assert!(overlay2.state.borrow_mut().zone_wheel(-120));
+    assert_eq!(
+        lit(&overlay2),
+        Some(left_part()),
+        "scrolling down during a step-up hold must not grow to the parent"
+    );
+}
