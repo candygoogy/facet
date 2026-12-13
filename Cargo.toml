@@ -35,7 +35,7 @@ thiserror = "2"
 png = "0.18"
 # Release builds strip `debug!`/`trace!` spans and formatting at compile time (runtime logging
 # already filters at `INFO`); debug builds keep all levels.
-tracing = { version = "0.1", features = ["release_max_level_info"] }
+tracing = { version = "0.1", default-features = false, features = ["std", "release_max_level_info"] }
 tracing-appender = "0.2"
 # The subscriber that writes `tracing` events through `tracing-appender`'s file writer.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
