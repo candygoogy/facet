@@ -471,8 +471,6 @@ mod tests {
     use super::*;
     use windows::Win32::System::RemoteDesktop::WTS_SESSIONSTATE_UNLOCK;
 
-    /// A snip started on the lock screen must know it is locked, or its self-test key wakes
-    /// the display every 30 s (2026-11-26). Windows reports the state in `SessionFlags`.
     #[test]
     fn selftest_timer_pauses_while_locked_when_session_notices_are_active() {
         assert!(selftest_timer_wanted(false, true));
@@ -482,6 +480,8 @@ mod tests {
         assert!(selftest_timer_wanted(false, false));
     }
 
+    /// A snip started on the lock screen must know it is locked, or its self-test key wakes
+    /// the display every 30 s (2026-11-26). Windows reports the state in `SessionFlags`.
     #[test]
     fn session_flags_tell_locked_from_unlocked() {
         assert!(locked_from_flags(WTS_SESSIONSTATE_LOCK as i32));
