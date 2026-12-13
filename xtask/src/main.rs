@@ -2,9 +2,11 @@
 //!
 //! `cargo xtask check` runs the formatter check, the lints (the workspace's every target,
 //! then the shipped programs without their tests' `test-hooks` feature), the tests, the
-//! licence check, the boundary check, the local-path check and the shipped-programs check
-//! (`shipped.rs`: built as the installer builds them, they hold no developer or test
-//! variable's name), in that order, and stops at the first failure. The tests run under cargo-nextest
+//! licence check, the boundary check, the local-path check, the tools' build check (built
+//! as `cargo xtask e2e` builds them, the programs hold the test hooks' marker) and the
+//! shipped-programs check (`shipped.rs`: built as the installer builds them, they hold
+//! neither that marker nor any developer or test variable's name), in that order, and stops
+//! at the first failure. The tests run under cargo-nextest
 //! (one process per test, in parallel) when it is installed, else under `cargo test`; doc
 //! tests are skipped either way, as the workspace has none.
 //!
@@ -135,6 +137,7 @@ enum Step {
     Licences,
     Boundaries,
     Paths,
+    Hooks,
     Shipped,
 }
 
@@ -172,6 +175,7 @@ const STEPS: &[(&str, Step)] = &[
     ("licences", Step::Licences),
     ("boundaries", Step::Boundaries),
     ("paths", Step::Paths),
+    ("hooks", Step::Hooks),
     ("shipped", Step::Shipped),
 ];
 
@@ -204,6 +208,7 @@ fn check() -> Result<(), String> {
             Step::Licences => check_licences(&cargo, &root),
             Step::Boundaries => check_boundaries(&cargo, &root),
             Step::Paths => check_paths(&root),
+            Step::Hooks => check_hooks(&cargo, &root),
             Step::Shipped => check_shipped(&cargo, &root),
         };
         result.map_err(|e| format!("{label} failed: {e}"))?;
@@ -327,10 +332,24 @@ fn check_boundaries(cargo: &OsString, root: &Path) -> Result<(), String> {
     ))
 }
 
+/// Builds the programs as the tools do (`test-hooks` on) and fails unless each holds the
+/// hooks' marker ([`shipped::has_hooks_marker`]).
+fn check_hooks(cargo: &OsString, root: &Path) -> Result<(), String> {
+    let dir = e2e::build_shipped(cargo, root, true)?;
+    e2e::verify_hooks(&dir, true)?;
+    println!(
+        "xtask: the tools' build of {} holds the test hooks",
+        shipped::PROGRAMS.join(", ")
+    );
+    Ok(())
+}
+
 /// Builds the shipped programs as the installer does (no `test-hooks`) and fails when one
-/// of them holds a developer or test variable's name ([`shipped::snip_names`]).
+/// of them holds the hooks' marker or a developer or test variable's name
+/// ([`shipped::snip_names`]).
 fn check_shipped(cargo: &OsString, root: &Path) -> Result<(), String> {
     let dir = e2e::build_shipped(cargo, root, false)?;
+    e2e::verify_hooks(&dir, false)?;
     let mut found = 0;
     for program in shipped::PROGRAMS {
         let path = dir.join(program);

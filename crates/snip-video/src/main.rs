@@ -14,6 +14,7 @@ use tracing_appender::rolling::{RollingFileAppender, Rotation};
 const KEEP_FILES: usize = 7;
 
 fn main() -> ExitCode {
+    snip_win::mark_test_hooks!();
     let started = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let launch = match parse_command(&args) {

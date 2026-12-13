@@ -4,6 +4,12 @@
 //! variables are read only with each crate's `test-hooks` feature, which leaves their names
 //! out of the program altogether; so the guard builds the programs the installer's way and
 //! looks for any `SNIP_` name in their bytes, as UTF-8 and as UTF-16 (a wide string literal).
+//!
+//! A name's absence alone proves little (the optimiser may fold a short literal into
+//! instructions), so every program built with the hooks also holds
+//! [`snip_win::TEST_HOOKS_MARKER`] ([`has_hooks_marker`]): `cargo xtask check` builds the
+//! programs both ways and wants the marker in the tools' build and not in the shipped one,
+//! and the tools refuse to start a test copy whose programs lack it.
 
 /// The shipped programs the guard scans, in the release folder.
 pub const PROGRAMS: [&str; 3] = ["facet.exe", "facet-ui.exe", "facet-video.exe"];
@@ -57,6 +63,12 @@ pub fn snip_names(bytes: &[u8]) -> Vec<String> {
     names
 }
 
+/// Whether `bytes` (a program) holds [`snip_win::TEST_HOOKS_MARKER`]: it was built with
+/// its crate's `test-hooks` feature.
+pub fn has_hooks_marker(bytes: &[u8]) -> bool {
+    find(bytes, snip_win::TEST_HOOKS_MARKER.as_bytes()).is_some()
+}
+
 /// Where `needle` first occurs in `haystack`.
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
@@ -76,6 +88,17 @@ mod tests {
             snip_names(&bytes),
             ["SNIP_DATA_DIR", "SNIP_UI_MEASURE", "SNIP_X1_Y"]
         );
+    }
+
+    #[test]
+    fn the_marker_is_found_only_whole() {
+        let marker = snip_win::TEST_HOOKS_MARKER.as_bytes();
+        let mut bytes = b"\0\x90code".to_vec();
+        bytes.extend(marker);
+        bytes.extend(b"more");
+        assert!(has_hooks_marker(&bytes));
+        assert!(!has_hooks_marker(&marker[..marker.len() - 1]));
+        assert!(!has_hooks_marker(b""));
     }
 
     #[test]
