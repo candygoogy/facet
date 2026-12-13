@@ -1081,7 +1081,6 @@ impl State {
     pub(super) fn end_step_up_hold(&mut self, now: Instant) {
         let Some(s) = &mut self.session else { return };
         s.zones.step_up = None;
-        let _ = s.zones.pace.tick(now);
         let Some((p, _)) = s.zones.rest else { return };
         let follows = s.zones.following();
         if !follows || !self.session.as_ref().is_some_and(|s| self.zones_on(s)) {
