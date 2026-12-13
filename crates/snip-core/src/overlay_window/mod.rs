@@ -3348,7 +3348,7 @@ impl Overlay {
             waits.push(timer.handle());
         }
         if need_clock
-            && let Some(h) = snip_render::window::transient::request_frame_handle()
+            && let Some(&h) = snip_render::window::transient::request_frame().first()
             && !waits.contains(&h)
         {
             waits.push(h);
