@@ -30,6 +30,226 @@ use crate::encode::unpremultiply;
 /// The longest side of a drag image, in pixels: about the size Explorer drags a thumbnail.
 pub const DRAG_IMAGE_SIDE: u32 = 240;
 
+/// Maximum pixel count per drag thumbnail pixel for which the 54-bit ceiling reciprocal
+/// `(s * ceil(2^54 / n)) >> 54` is exact for all `0 <= s <= 255 * n`.
+const MAX_DRAG_RECIP_COUNT: u64 = 8_000_000;
+
+/// Minimum source pixel area (`w * h`) before [`drag_thumbnail`] fans output bands across
+/// worker threads via [`snip_win::split`].
+const DRAG_SPLIT_MIN_PIXELS: u64 = 512 * 1024;
+
+#[inline]
+fn drag_div_channel(sum: u64, n: u64) -> u8 {
+    if (1..=MAX_DRAG_RECIP_COUNT).contains(&n) {
+        let recip = (1u64 << 54).div_ceil(n);
+        ((sum * recip) >> 54) as u8
+    } else {
+        (sum / n.max(1)) as u8
+    }
+}
+
+/// Sums `rows` (1..=255 slices of equal length `dst.len()`) vertically into `dst`,
+/// overwriting `dst` directly without requiring a prior zero-fill.
+fn sum_rows_u16(rows: &[&[u8]], dst: &mut [u16]) {
+    if rows.is_empty() {
+        dst.fill(0);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-checked AVX2 support above.
+            unsafe { sum_rows_u16_avx2(rows, dst) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: runtime-checked SSE2 support above.
+            unsafe { sum_rows_u16_sse2(rows, dst) };
+            return;
+        }
+    }
+    sum_rows_u16_scalar(rows, dst);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sum_rows_u16_avx2(rows: &[&[u8]], dst: &mut [u16]) {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm_loadu_si128, _mm256_add_epi16, _mm256_cvtepu8_epi16,
+        _mm256_loadu_si256, _mm256_storeu_si256,
+    };
+
+    let len = dst.len();
+    let blocks = len / 16;
+    let dst_ptr = dst.as_mut_ptr();
+    let mut first = true;
+    let (quads, rem) = rows.as_chunks::<4>();
+
+    for &[r0, r1, r2, r3] in quads {
+        debug_assert!(r0.len() >= len && r1.len() >= len && r2.len() >= len && r3.len() >= len);
+        let (p0, p1, p2, p3) = (r0.as_ptr(), r1.as_ptr(), r2.as_ptr(), r3.as_ptr());
+        if first {
+            for k in 0..blocks {
+                let off = k * 16;
+                // SAFETY: `off + 16 <= len <= r*.len()` and `dst.len()`.
+                unsafe {
+                    let s01 = _mm256_add_epi16(
+                        _mm256_cvtepu8_epi16(_mm_loadu_si128(p0.add(off).cast::<__m128i>())),
+                        _mm256_cvtepu8_epi16(_mm_loadu_si128(p1.add(off).cast::<__m128i>())),
+                    );
+                    let s23 = _mm256_add_epi16(
+                        _mm256_cvtepu8_epi16(_mm_loadu_si128(p2.add(off).cast::<__m128i>())),
+                        _mm256_cvtepu8_epi16(_mm_loadu_si128(p3.add(off).cast::<__m128i>())),
+                    );
+                    _mm256_storeu_si256(
+                        dst_ptr.add(off).cast::<__m256i>(),
+                        _mm256_add_epi16(s01, s23),
+                    );
+                }
+            }
+            for i in blocks * 16..len {
+                dst[i] = u16::from(r0[i]) + u16::from(r1[i]) + u16::from(r2[i]) + u16::from(r3[i]);
+            }
+            first = false;
+        } else {
+            for k in 0..blocks {
+                let off = k * 16;
+                // SAFETY: `off + 16 <= len <= r*.len()` and `dst.len()`.
+                unsafe {
+                    let s01 = _mm256_add_epi16(
+                        _mm256_cvtepu8_epi16(_mm_loadu_si128(p0.add(off).cast::<__m128i>())),
+                        _mm256_cvtepu8_epi16(_mm_loadu_si128(p1.add(off).cast::<__m128i>())),
+                    );
+                    let s23 = _mm256_add_epi16(
+                        _mm256_cvtepu8_epi16(_mm_loadu_si128(p2.add(off).cast::<__m128i>())),
+                        _mm256_cvtepu8_epi16(_mm_loadu_si128(p3.add(off).cast::<__m128i>())),
+                    );
+                    let cur = _mm256_loadu_si256(dst_ptr.add(off).cast::<__m256i>());
+                    _mm256_storeu_si256(
+                        dst_ptr.add(off).cast::<__m256i>(),
+                        _mm256_add_epi16(cur, _mm256_add_epi16(s01, s23)),
+                    );
+                }
+            }
+            for i in blocks * 16..len {
+                dst[i] += u16::from(r0[i]) + u16::from(r1[i]) + u16::from(r2[i]) + u16::from(r3[i]);
+            }
+        }
+    }
+
+    for &r in rem {
+        debug_assert!(r.len() >= len);
+        let p = r.as_ptr();
+        if first {
+            for k in 0..blocks {
+                let off = k * 16;
+                // SAFETY: `off + 16 <= len <= r.len()` and `dst.len()`.
+                unsafe {
+                    let v = _mm256_cvtepu8_epi16(_mm_loadu_si128(p.add(off).cast::<__m128i>()));
+                    _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), v);
+                }
+            }
+            for i in blocks * 16..len {
+                dst[i] = u16::from(r[i]);
+            }
+            first = false;
+        } else {
+            for k in 0..blocks {
+                let off = k * 16;
+                // SAFETY: `off + 16 <= len <= r.len()` and `dst.len()`.
+                unsafe {
+                    let v = _mm256_cvtepu8_epi16(_mm_loadu_si128(p.add(off).cast::<__m128i>()));
+                    let cur = _mm256_loadu_si256(dst_ptr.add(off).cast::<__m256i>());
+                    _mm256_storeu_si256(
+                        dst_ptr.add(off).cast::<__m256i>(),
+                        _mm256_add_epi16(cur, v),
+                    );
+                }
+            }
+            for i in blocks * 16..len {
+                dst[i] += u16::from(r[i]);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn sum_rows_u16_sse2(rows: &[&[u8]], dst: &mut [u16]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi16, _mm_loadu_si128, _mm_setzero_si128, _mm_storeu_si128,
+        _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+    };
+
+    let len = dst.len();
+    let blocks = len / 16;
+    let dst_ptr = dst.as_mut_ptr();
+    let zero = _mm_setzero_si128();
+    let mut first = true;
+
+    for &r in rows {
+        debug_assert!(r.len() >= len);
+        let p = r.as_ptr();
+        if first {
+            for k in 0..blocks {
+                let off = k * 16;
+                // SAFETY: `off + 16 <= len <= r.len()` and `dst.len()`.
+                unsafe {
+                    let v = _mm_loadu_si128(p.add(off).cast::<__m128i>());
+                    _mm_storeu_si128(
+                        dst_ptr.add(off).cast::<__m128i>(),
+                        _mm_unpacklo_epi8(v, zero),
+                    );
+                    _mm_storeu_si128(
+                        dst_ptr.add(off + 8).cast::<__m128i>(),
+                        _mm_unpackhi_epi8(v, zero),
+                    );
+                }
+            }
+            for i in blocks * 16..len {
+                dst[i] = u16::from(r[i]);
+            }
+            first = false;
+        } else {
+            for k in 0..blocks {
+                let off = k * 16;
+                // SAFETY: `off + 16 <= len <= r.len()` and `dst.len()`.
+                unsafe {
+                    let v = _mm_loadu_si128(p.add(off).cast::<__m128i>());
+                    let lo = _mm_add_epi16(
+                        _mm_loadu_si128(dst_ptr.add(off).cast::<__m128i>()),
+                        _mm_unpacklo_epi8(v, zero),
+                    );
+                    let hi = _mm_add_epi16(
+                        _mm_loadu_si128(dst_ptr.add(off + 8).cast::<__m128i>()),
+                        _mm_unpackhi_epi8(v, zero),
+                    );
+                    _mm_storeu_si128(dst_ptr.add(off).cast::<__m128i>(), lo);
+                    _mm_storeu_si128(dst_ptr.add(off + 8).cast::<__m128i>(), hi);
+                }
+            }
+            for i in blocks * 16..len {
+                dst[i] += u16::from(r[i]);
+            }
+        }
+    }
+}
+
+fn sum_rows_u16_scalar(rows: &[&[u8]], dst: &mut [u16]) {
+    let Some((&first, rest)) = rows.split_first() else {
+        dst.fill(0);
+        return;
+    };
+    for (c, &v) in dst.iter_mut().zip(first) {
+        *c = u16::from(v);
+    }
+    for &r in rest {
+        for (c, &v) in dst.iter_mut().zip(r) {
+            *c += u16::from(v);
+        }
+    }
+}
+
 /// `picture` (premultiplied BGRA) scaled down to fit [`DRAG_IMAGE_SIDE`] (each pixel the
 /// mean of the ones it covers), or as it is when it already fits: the drag image of a pin.
 pub fn drag_thumbnail(picture: &Bitmap) -> Bitmap {
@@ -54,40 +274,73 @@ pub fn drag_thumbnail(picture: &Bitmap) -> Bitmap {
         let to = ((u64::from(i + 1) * u64::from(of)).div_ceil(u64::from(n)) as u32).max(from + 1);
         from as usize..to.min(of) as usize
     };
-    // Each row of the picture is walked once, left to right, adding its pixels to the sums
-    // of the drag image's pixels they fall in (their columns worked out once): the whole
-    // picture goes by in the order it lies in memory, a slice of a row at a time.
     let cols: Vec<std::ops::Range<usize>> = (0..size.w).map(|x| span(x, size.w, w)).collect();
-    let mut sums = vec![[0u64; 4]; cols.len()];
-    for (y, out_row) in out.bgra.chunks_exact_mut(cols.len() * 4).enumerate() {
-        let rows = span(y as u32, size.h, h);
-        sums.fill([0; 4]);
-        for row in picture.bgra[rows.start * stride..rows.end * stride].chunks_exact(stride) {
-            for (sum, cols) in sums.iter_mut().zip(&cols) {
-                // 65536 pixels at a time, whose sum fits 32 bits.
-                for piece in row[cols.start * 4..cols.end * 4].chunks(4 << 16) {
-                    let mut part = [0u32; 4];
-                    for px in piece.as_chunks::<4>().0 {
-                        for (p, &v) in part.iter_mut().zip(px) {
-                            *p += u32::from(v);
-                        }
+    let out_stride = cols.len() * 4;
+
+    let render_band = |band: &mut [u8], first_y: usize| {
+        let mut columns_u16 = vec![0u16; stride];
+        let mut columns_u32 = Vec::new();
+        let mut row_ptrs: Vec<&[u8]> = Vec::new();
+
+        for (dy, out_row) in band.chunks_exact_mut(out_stride).enumerate() {
+            let y = (first_y + dy) as u32;
+            let rows = span(y, size.h, h);
+            let ry = rows.len();
+            row_ptrs.clear();
+            for row in picture.bgra[rows.start * stride..rows.end * stride].chunks_exact(stride) {
+                row_ptrs.push(row);
+            }
+            if row_ptrs.len() <= 255 {
+                sum_rows_u16(&row_ptrs, &mut columns_u16);
+                for (d, col) in out_row.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
+                    let mut sum = [0u32; 4];
+                    for px in columns_u16[col.start * 4..col.end * 4].as_chunks::<4>().0 {
+                        sum[0] += u32::from(px[0]);
+                        sum[1] += u32::from(px[1]);
+                        sum[2] += u32::from(px[2]);
+                        sum[3] += u32::from(px[3]);
                     }
-                    for (s, p) in sum.iter_mut().zip(part) {
-                        *s += u64::from(p);
+                    let n = ((ry * col.len()) as u64).max(1);
+                    *d = sum.map(|s| drag_div_channel(u64::from(s), n));
+                }
+            } else {
+                columns_u32.resize(stride, 0);
+                columns_u32.fill(0);
+                for chunk in row_ptrs.chunks(255) {
+                    sum_rows_u16(chunk, &mut columns_u16);
+                    for (acc, &v) in columns_u32.iter_mut().zip(&columns_u16) {
+                        *acc += u32::from(v);
                     }
+                }
+                for (d, col) in out_row.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
+                    let mut sum = [0u64; 4];
+                    for px in columns_u32[col.start * 4..col.end * 4].as_chunks::<4>().0 {
+                        sum[0] += u64::from(px[0]);
+                        sum[1] += u64::from(px[1]);
+                        sum[2] += u64::from(px[2]);
+                        sum[3] += u64::from(px[3]);
+                    }
+                    let n = ((ry * col.len()) as u64).max(1);
+                    *d = sum.map(|s| drag_div_channel(s, n));
                 }
             }
         }
-        for ((d, sum), cols) in out_row
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(&sums)
-            .zip(&cols)
-        {
-            let n = ((rows.len() * cols.len()) as u64).max(1);
-            *d = sum.map(|s| (s / n) as u8);
-        }
+    };
+
+    if u64::from(w) * u64::from(h) < DRAG_SPLIT_MIN_PIXELS || size.h < 16 {
+        render_band(&mut out.bgra, 0);
+    } else {
+        let band_rows = (size.h as usize).div_ceil(16).max(4);
+        let bands: Vec<std::sync::Mutex<&mut [u8]>> = out
+            .bgra
+            .chunks_mut(out_stride * band_rows)
+            .map(std::sync::Mutex::new)
+            .collect();
+        snip_win::split(bands.len(), &|i| {
+            if let Ok(mut band) = bands[i].lock() {
+                render_band(&mut band, i * band_rows);
+            }
+        });
     }
     out
 }
@@ -336,6 +589,8 @@ mod tests {
             (250, 1000),
             (3000, 1),
             (1, 777),
+            (1201, 701),
+            (33, 600),
         ] {
             let mut seed = 0x2545_F491u32;
             let bgra = (0..w as usize * h as usize * 4)
