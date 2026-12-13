@@ -413,14 +413,14 @@ impl ZoneTree {
         // the order of the chain does not matter.
         let grid = Grid::new(window, count);
         let mut heads = vec![usize::MAX; grid.side * grid.side];
+        // Zones that cover every cell are listed once here instead of in each cell.
+        let mut everywhere: Vec<u32> = Vec::new();
         let mut links: Vec<(u32, usize)> = Vec::with_capacity(count * 2);
         for (i, zone) in input {
             let r = &zone.rect;
             let mut parent = 0usize;
             let mut best = None;
-            let mut l = heads[grid.cell(r.left, r.top)];
-            while let Some(&(c, next)) = links.get(l) {
-                let c = c as usize;
+            let mut consider = |c: usize| {
                 if holds(&zones[c].rect, r) {
                     let key = (zones[c].depth, order[c]);
                     if best.is_none_or(|b| key > b) {
@@ -428,6 +428,13 @@ impl ZoneTree {
                         parent = c;
                     }
                 }
+            };
+            for &c in &everywhere {
+                consider(c as usize);
+            }
+            let mut l = heads[grid.cell(r.left, r.top)];
+            while let Some(&(c, next)) = links.get(l) {
+                consider(c as usize);
                 l = next;
             }
             if scale.near(&zones[parent].rect, r) {
@@ -443,6 +450,10 @@ impl ZoneTree {
             parents.push(parent as u32);
             let (c0, r0) = grid.col_row(r.left, r.top);
             let (c1, r1) = grid.col_row(r.right - 1, r.bottom - 1);
+            if (c0, r0, c1, r1) == (0, 0, grid.side - 1, grid.side - 1) {
+                everywhere.push(id);
+                continue;
+            }
             for row in r0..=r1 {
                 for head in &mut heads[row * grid.side + c0..=row * grid.side + c1] {
                     links.push((id, *head));
