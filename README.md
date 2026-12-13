@@ -6,26 +6,41 @@ A free, open-source replacement for Windows 11's Snipping Tool, written in Rust.
   <img src="docs/images/hero.gif" width="800" alt="Win+Shift+S over a desktop with a document window: the screen dims, a rectangle is dragged over the document, a red arrow is drawn on its chart with Quick markup, and Enter copies it, with a 'Screenshot copied to clipboard' notice.">
 </p>
 
-**Status:** version 0.2.0, by one person. Download the installer from [Releases](https://github.com/candygoogy/facet/releases) or [build it from source](#build-from-source). Windows 11 22H2 or later, x64 only. MIT or Apache-2.0.
+**Status:** version 0.3.0, by one person. Download the installer from [Releases](https://github.com/candygoogy/facet/releases) or [build it from source](#build-from-source). Windows 11 22H2 or later, x64 only. MIT or Apache-2.0.
 
 ## Why Facet
 
 What I like about Snipping Tool is that it does what I ask and nothing else. What annoys me is that it is sometimes slow. So I made the same simple tool, with the same keys and the same quick editing, that doesn't make me wait. Where Snipping Tool falls short, I tried to do a little better.
 
 - Facet runs in the background with its renderer loaded and a hidden capture window for each monitor already made, so a key press only has to paint the frozen screen into them and show them. While you hold Win+Shift, it gets the screen copy ready for the S that usually follows.
-- On the PC below, Facet's capture screen is up 7.6 ms after Win+Shift+S (~40× faster than Snipping Tool's 302 ms, and less than half a frame at 60 Hz).
-- The screen is frozen at the key press, so open menus and tooltips stay in the shot, and you can select inside the Start menu, Search and the notification centre.
+- On the PC below, Facet's capture screen is up 6.7 ms after Win+Shift+S (~45× faster than Snipping Tool's 302 ms, and less than half a frame at 60 Hz).
+- The screen is frozen at the key press, so open menus, tooltips and notifications stay in the shot, and you can select inside the Start menu, Search and the notification centre. Facet's own notification leaves the screen once the capture screen is up, and a notification from another app no longer takes your click: you can start a selection right on it.
 - Facet never goes online. It has no update check, telemetry or account, and the code is here to read ([Privacy](#privacy)).
 - Every Windows setting Facet changes is recorded with its old value and put back when you switch the feature off or uninstall. Snipping Tool stays installed and untouched.
 
-| Metric (4K, 240 Hz, idle PC) | **Facet 0.2.0** | Snipping Tool 11.2610.22.0 |
+| Metric (4K, 240 Hz, idle PC) | **Facet 0.3.0** | Snipping Tool 11.2610.22.0 |
 |---|---:|---:|
-| **Win+Shift+S → capture screen visible** (warm, 40 presses) | **7.6 ms** *(p95 12.8 ms)* | 302 ms *(p95 321 ms)* |
-| **Win+Shift+S → capture screen visible** (after 15 s idle, 20 presses) | **9.2 ms** *(p95 12.8 ms)* | 318 ms *(p95 326 ms)* |
-| **Confirm selection → image on clipboard** (warm / after 15 s idle) | **1.4 ms** / **1.2 ms** *(p95 2.2 / 1.4 ms)* | 48.5 ms / 47.3 ms *(p95 49.7 / 48.8 ms)* |
-| **240 Hz drag & draw pacing** (`cargo xtask smooth`, 41 scenarios) | **41/41 pass** · **0.35 ms** paint · **4.3 ms** gap p95 · **5.6 ms** input-to-screen | - |
+| **Win+Shift+S → capture screen visible** (warm, 60 presses) | **6.7 ms** *(p95 9.3 ms)* | 302 ms *(p95 321 ms)* |
+| **Win+Shift+S → capture screen visible** (after 15 s idle, 30 presses) | **6.4 ms** *(p95 12.4 ms)* | 318 ms *(p95 326 ms)* |
+| **Confirm selection → image on clipboard** (warm / after 15 s idle) | **0.94 ms** / **0.96 ms** *(p95 1.3 / 1.3 ms)* | 48.5 ms / 47.3 ms *(p95 49.7 / 48.8 ms)* |
+| **240 Hz drag & draw pacing** (`cargo xtask smooth`, 53 scenarios) | **53/53 pass** · **0 late frames** · **4.3 ms** gap p95 · **5.6 ms** input-to-screen | - |
 
-Both tools were measured with `cargo xtask bench`, which sends `Win+Shift+S` with `SendInput`, stops the open timer when Desktop Duplication delivers the first dimmed frame, then drags a rectangle and times until the capture lands on the clipboard. Both ran at normal priority on all cores on the same idle PC (AMD Ryzen 7 9800X3D, Radeon RX 9070 XT, one 4K monitor at 240 Hz, Windows 11 build 26300), completing a capture on every press (40 warm runs and 20 runs with 15 s idle gaps, 0 missed; Snipping Tool in Rectangle mode with Quick markup off and auto-copy on; Facet 0.2.0 with idle GPU/Direct2D memory trim enabled by default).
+Both tools were measured with `cargo xtask bench`, which sends `Win+Shift+S` with `SendInput`, stops the open timer when Desktop Duplication delivers the first dimmed frame, then drags a rectangle and times until the capture lands on the clipboard. Both ran at normal priority on all cores on the same idle PC (AMD Ryzen 7 9800X3D, Radeon RX 9070 XT, one 4K monitor at 240 Hz, Windows 11 build 26300), completing a capture on every press (Facet: three rounds of 20 warm runs and 10 runs with 15 s idle gaps, pooled; Snipping Tool: 40 warm and 20 idle runs; 0 missed; Snipping Tool in Rectangle mode with Quick markup off and auto-copy on; Facet with its default settings).
+
+<details>
+<summary>0.3.0 compared with 0.2.0</summary>
+
+Both versions measured on the same PC in the same session, alternating, with the shipped builds at normal priority (4 rounds for the capture screen and the drags, 3 for the clipboard):
+
+| Metric | 0.2.0 | **0.3.0** | Change |
+|---|---:|---:|---:|
+| **Capture screen visible, warm** (median / p95) | 7.4 ms / 12.9 ms | **6.8 ms** / **11.6 ms** | **8%** / **10%** faster |
+| **Capture screen visible, after 15 s idle** (median / p95) | 9.2 ms / 17.3 ms | **6.5 ms** / **9.5 ms** | **30%** / **45%** faster |
+| **Image on clipboard, warm** (median / p95) | 1.42 ms / 2.44 ms | **0.94 ms** / **1.32 ms** | **34%** / **46%** faster |
+| **Image on clipboard, after 15 s idle** (median / p95) | 1.14 ms / 2.52 ms | **0.96 ms** / **1.27 ms** | **16%** / **50%** faster |
+| **Late frames in 36 drag and sweep scenarios** (sum of 4 rounds) | 113 | **1** | |
+
+</details>
 
 <details>
 <summary>More benchmarks: 4K export, peak memory and hot paths (0.1.2 → 0.1.3)</summary>
@@ -93,7 +108,7 @@ The animations were filmed by `cargo xtask demo` over a made-up desktop it draws
 
 ### Screenshots
 
-Capture a rectangle, a window, a whole screen or a freeform shape. In Rectangle mode, the window or the part of a window under the pointer (a panel, a sidebar, a button) lights up before you press: click to take it, drag to draw your own rectangle, or scroll to pick a larger or smaller part. A rectangle has resize handles and a size label, and holding Ctrl brings up a magnifier (×4, ×6 or ×10) on the exact pixel under the corner you are placing (Settings also offers opt-in border snapping and a combined capture mode that lets you select an area first, then copy, mark up, scan text or start recording it without switching modes). The capture goes to the clipboard and, unless you turn that off, to your Screenshots folder as PNG or JPEG. A Windows notification follows, or a card in the corner of the screen if you prefer. From the Home window you can delay a capture by 3, 5 or 10 seconds.
+Capture a rectangle, a window, a whole screen or a freeform shape. In Rectangle mode, the window or the part of a window under the pointer (a panel, a sidebar, a button, a card on a web page) lights up before you press: click to take it, drag to draw your own rectangle, or scroll to pick a larger or smaller part. A rectangle has resize handles and a size label, and holding Ctrl brings up a magnifier (×4, ×6 or ×10) on the exact pixel under the corner you are placing (Settings also offers opt-in border snapping and a combined capture mode that lets you select an area first, then copy, mark up, scan text or start recording it without switching modes). The capture goes to the clipboard and, unless you turn that off, to your Screenshots folder as PNG or JPEG. A Windows notification follows, or a card in the corner of the screen if you prefer. From the Home window you can delay a capture by 3, 5 or 10 seconds.
 
 <p align="center">
   <picture>
@@ -121,7 +136,7 @@ Clicking the notification opens the capture in an editor window, which adds crop
 
 ### Pin to screen
 
-The Pin button on the Quick markup toolbar, or Ctrl+T, keeps a capture on top of your other windows, right where you selected it. Drag it anywhere, Ctrl+scroll to zoom, Shift+scroll to make it see-through, and right-click for copy, save, open in the editor or close. Double-click or Esc closes it. Pins are captured like any other window, and they go when Facet quits. The editor's "…" menu and Ctrl+T pin from there too.
+The Pin button on the Quick markup toolbar, or Ctrl+T, keeps a capture on top of your other windows, right where you selected it. Drag it anywhere, Ctrl+scroll to zoom (up to the size of its screen), Shift+scroll to make it see-through, and right-click for copy, save, open in the editor or close. Double-click or Esc closes it. Pins are captured like any other window, and they go when Facet quits. The editor's "…" menu and Ctrl+T pin from there too.
 
 ### Text
 
