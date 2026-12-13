@@ -27,7 +27,7 @@ use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Instant;
 
-use crate::mp4box::{Malformed, Reader, children, header_timescale, only};
+use crate::mp4box::{Malformed, Reader, children, for_each_child, header_timescale, only};
 
 /// Why the pass did not finish the file.
 #[derive(Debug)]
@@ -174,22 +174,62 @@ fn finish_until(
         .filter(|t| t.kind == *b"mdat" && t.start > frag_moov.start && t.end <= append_at)
         .map(|t| (t.body, t.end))
         .collect();
-    let mut tracks: Vec<Samples> = head.tracks.iter().map(|_| Samples::default()).collect();
-    let mut fragments = 0usize;
-    for t in tops
+    let mut tracks: Vec<Samples> = head
+        .tracks
         .iter()
-        .filter(|t| t.kind == *b"moof" && t.end <= append_at)
-    {
-        let moof = read_box(&f, *t)?;
-        read_moof(t.start, &moof[t.header_len()..], &head, &mdats, &mut tracks)?;
+        .map(|h| Samples::new(h.nal_length.is_some()))
+        .collect();
+    let mut fragments = 0usize;
+    let mut moof_buf = Vec::new();
+    let mut nal_buf = [0u8; 256];
+    let mut checked_sync = vec![0usize; tracks.len()];
+    // 16-byte max mdat header plus the 256-byte NAL peek window: one read covers both the
+    // fragment header and the first video sync sample that normally sits at the start of mdat.
+    const PEEK_AFTER_MOOF: u64 = 16 + 256;
+    for (ti, t) in tops.iter().enumerate() {
+        if t.kind != *b"moof" || t.end > append_at {
+            continue;
+        }
+        let moof_len = t.end - t.start;
+        if moof_len > MAX_HEADER_BOX {
+            return refuse("a header box over 64 MB");
+        }
+        let extra = match tops.get(ti + 1) {
+            Some(next) if next.kind == *b"mdat" && next.start == t.end && next.end <= append_at => {
+                (next.end - next.start).min(PEEK_AFTER_MOOF) as usize
+            }
+            _ => 0,
+        };
+        let moof_len = moof_len as usize;
+        moof_buf.resize(moof_len + extra, 0);
+        read_exact_at(&f, &mut moof_buf, t.start)
+            .map_err(|e| InPlace::Refused(format!("cannot read: {e}")))?;
+        read_moof(
+            t.start,
+            &moof_buf[t.header_len()..moof_len],
+            &head,
+            &mdats,
+            &mut tracks,
+        )?;
+        let peek = &moof_buf[moof_len..];
+        let peek_start = t.end;
+        let peek_end = peek_start + extra as u64;
+        for ((h, s), checked) in head.tracks.iter().zip(&mut tracks).zip(&mut checked_sync) {
+            if let Some(n) = h.nal_length {
+                *checked = s.keep_sync_on_idr_only_from(
+                    &f,
+                    n,
+                    *checked,
+                    (peek, peek_start, peek_end),
+                    &mut nal_buf,
+                )?;
+            }
+        }
         fragments += 1;
     }
-    for (h, s) in head.tracks.iter().zip(&mut tracks) {
+    for s in &tracks {
         if s.sizes.is_empty() {
             return refuse("a track without samples");
-        }
-        if let Some(n) = h.nal_length {
-            s.keep_sync_on_idr_only(&f, n)?;
         }
     }
     let parsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -403,10 +443,11 @@ impl Layout {
     }
 }
 
+const MAX_HEADER_BOX: u64 = 64 << 20;
+
 fn read_box(f: &File, t: Top) -> Result<Vec<u8>, InPlace> {
-    const MAX: u64 = 64 << 20;
     let n = t.end - t.start;
-    if n > MAX {
+    if n > MAX_HEADER_BOX {
         return refuse("a header box over 64 MB");
     }
     let mut b = vec![0u8; n as usize];
@@ -621,16 +662,86 @@ fn sample_entry(stsd: &[u8], video: bool) -> Result<Option<usize>, InPlace> {
 /// A track's samples gathered from its fragments.
 #[derive(Debug, Default)]
 struct Samples {
-    durations: Vec<u32>,
+    /// Run-length encoded sample durations `(count, duration)` for `stts`.
+    duration_runs: Vec<(u32, u32)>,
     sizes: Vec<u32>,
-    offsets: Vec<u64>,
-    sync: Vec<bool>,
-    /// Composition time offsets.
-    cto: Vec<i32>,
+    /// `(0-based sample index, file offset)` for sync samples. Always tracked when
+    /// `track_offsets` is true (video tracks needing IDR verification), and lazily backfilled
+    /// on non-video tracks only if a non-sync sample appears.
+    sync_samples: Vec<(u32, u64)>,
+    track_offsets: bool,
+    has_non_sync: bool,
+    /// Run-length encoded composition time offsets `(count, offset)`; empty while all are 0.
+    cto_runs: Vec<(u32, i32)>,
+    has_negative_cto: bool,
     /// One chunk per `trun`: its offset and samples.
     chunks: Vec<(u64, u32)>,
     /// The decode time after the last sample.
     time: u64,
+}
+
+impl Samples {
+    fn new(track_offsets: bool) -> Samples {
+        Samples {
+            track_offsets,
+            ..Samples::default()
+        }
+    }
+
+    #[inline]
+    fn push_duration(&mut self, count: u32, d: u32) {
+        if count == 0 {
+            return;
+        }
+        match self.duration_runs.last_mut() {
+            Some((n, last)) if *last == d => *n += count,
+            _ => self.duration_runs.push((count, d)),
+        }
+    }
+
+    #[inline]
+    fn push_cto(&mut self, sample_idx: u32, count: u32, cto: i32) {
+        if count == 0 {
+            return;
+        }
+        if cto == 0 {
+            if let Some((n, last)) = self.cto_runs.last_mut() {
+                if *last == 0 {
+                    *n += count;
+                } else {
+                    self.cto_runs.push((count, 0));
+                }
+            }
+            return;
+        }
+        if self.cto_runs.is_empty() && sample_idx > 0 {
+            self.cto_runs.push((sample_idx, 0));
+        }
+        if cto < 0 {
+            self.has_negative_cto = true;
+        }
+        match self.cto_runs.last_mut() {
+            Some((n, last)) if *last == cto => *n += count,
+            _ => self.cto_runs.push((count, cto)),
+        }
+    }
+
+    #[inline]
+    fn note_sync(&mut self, sample_idx: u32, at: u64, is_sync: bool) {
+        if is_sync {
+            if self.track_offsets || self.has_non_sync {
+                self.sync_samples.push((sample_idx, at));
+            }
+        } else if !self.has_non_sync {
+            self.has_non_sync = true;
+            if !self.track_offsets && sample_idx > 0 {
+                self.sync_samples.reserve(sample_idx as usize);
+                for i in 0..sample_idx {
+                    self.sync_samples.push((i, 0));
+                }
+            }
+        }
+    }
 }
 
 const NON_SYNC: u32 = 0x0001_0000;
@@ -642,14 +753,11 @@ fn read_moof(
     mdats: &[(u64, u64)],
     tracks: &mut [Samples],
 ) -> Result<(), InPlace> {
-    for c in children(body)? {
-        match &c.kind {
-            b"mfhd" => {}
-            b"traf" => read_traf(moof_start, c.body, head, mdats, tracks)?,
-            _ => return refuse("an unknown box in moof"),
-        }
-    }
-    Ok(())
+    for_each_child(body, |c| match &c.kind {
+        b"mfhd" => Ok(()),
+        b"traf" => read_traf(moof_start, c.body, head, mdats, tracks),
+        _ => refuse("an unknown box in moof"),
+    })
 }
 
 fn read_traf(
@@ -659,8 +767,18 @@ fn read_traf(
     mdats: &[(u64, u64)],
     tracks: &mut [Samples],
 ) -> Result<(), InPlace> {
-    let kids = children(body)?;
-    let mut r = Reader::new(&only(&kids, b"tfhd")?[8..]);
+    let mut tfhd: Option<&[u8]> = None;
+    for_each_child(body, |c| {
+        if c.kind == *b"tfhd" {
+            if tfhd.is_some() {
+                return refuse("not exactly one tfhd box");
+            }
+            tfhd = Some(c.whole);
+        }
+        Ok(())
+    })?;
+    let tfhd = tfhd.ok_or_else(|| InPlace::Refused("not exactly one tfhd box".into()))?;
+    let mut r = Reader::new(&tfhd[8..]);
     let (_, flags) = r.full()?;
     const KNOWN: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x2_0000;
     if flags & !KNOWN != 0 {
@@ -698,31 +816,30 @@ fn read_traf(
     };
     let s = &mut tracks[i];
     let mut next = base;
-    for c in &kids {
-        match &c.kind {
-            b"tfhd" => {}
-            b"tfdt" => {
-                let mut r = Reader::new(c.body);
-                let t = match r.full()?.0 {
-                    0 => u64::from(r.u32()?),
-                    1 => r.u64()?,
-                    _ => return refuse("an unknown tfdt version"),
-                };
-                if t != s.time {
-                    return refuse("a fragment's decode time apart from its samples'");
-                }
+    for_each_child(body, |c| match &c.kind {
+        b"tfhd" => Ok(()),
+        b"tfdt" => {
+            let mut r = Reader::new(c.body);
+            let t = match r.full()?.0 {
+                0 => u64::from(r.u32()?),
+                1 => r.u64()?,
+                _ => return refuse("an unknown tfdt version"),
+            };
+            if t != s.time {
+                return refuse("a fragment's decode time apart from its samples'");
             }
-            b"trun" => {
-                let start;
-                (start, next) = read_trun(c.body, base, next, (duration, size, sample_flags), s)?;
-                if next > start && !inside_mdat(mdats, start, next) {
-                    return refuse("samples outside the media data");
-                }
-            }
-            _ => return refuse("an unknown box in traf"),
+            Ok(())
         }
-    }
-    Ok(())
+        b"trun" => {
+            let start;
+            (start, next) = read_trun(c.body, base, next, (duration, size, sample_flags), s)?;
+            if next > start && !inside_mdat(mdats, start, next) {
+                return refuse("samples outside the media data");
+            }
+            Ok(())
+        }
+        _ => refuse("an unknown box in traf"),
+    })
 }
 
 /// Adds one `trun`'s samples to `s`; gives where their data starts and ends.
@@ -760,44 +877,69 @@ fn read_trun(
     if (count as usize).saturating_mul(per_sample) > r.rest() {
         return refuse("a trun shorter than its samples");
     }
+    let base_idx =
+        u32::try_from(s.sizes.len()).map_err(|_| InPlace::Refused("over 2^32 samples".into()))?;
+    if base_idx.checked_add(count).is_none() {
+        return refuse("over 2^32 samples");
+    }
     let start = at;
     if count > 0 {
         s.chunks.push((at, count));
     }
+    s.sizes.reserve(count as usize);
+    let has_dur = flags & 0x100 != 0;
+    let has_size = flags & 0x200 != 0;
+    let has_flags = flags & 0x400 != 0;
+    let has_cto = flags & 0x800 != 0;
+    if !has_dur {
+        s.push_duration(count, duration);
+        s.time += u64::from(duration) * u64::from(count);
+    }
+    if !has_cto {
+        s.push_cto(base_idx, count, 0);
+    }
+    if !has_dur
+        && has_size
+        && !has_flags
+        && !has_cto
+        && first_flags.is_none()
+        && sample_flags & NON_SYNC == 0
+        && !s.track_offsets
+        && !s.has_non_sync
+    {
+        for _ in 0..count {
+            let n = r.u32()?;
+            s.sizes.push(n);
+            at += u64::from(n);
+        }
+        return Ok((start, at));
+    }
     for k in 0..count {
-        let d = if flags & 0x100 != 0 {
-            r.u32()?
-        } else {
-            duration
-        };
-        let n = if flags & 0x200 != 0 { r.u32()? } else { size };
-        let mut fl = if flags & 0x400 != 0 {
-            r.u32()?
-        } else {
-            sample_flags
-        };
+        let idx = base_idx + k;
+        if has_dur {
+            let d = r.u32()?;
+            s.push_duration(1, d);
+            s.time += u64::from(d);
+        }
+        let n = if has_size { r.u32()? } else { size };
+        let mut fl = if has_flags { r.u32()? } else { sample_flags };
         if k == 0
             && let Some(f) = first_flags
         {
             fl = f;
         }
-        let cto = if flags & 0x800 != 0 {
+        if has_cto {
             let v = r.u32()?;
-            if version == 0 {
+            let cto = if version == 0 {
                 i32::try_from(v)
                     .map_err(|_| InPlace::Refused("a composition offset over 2^31".into()))?
             } else {
                 v as i32
-            }
-        } else {
-            0
-        };
-        s.durations.push(d);
+            };
+            s.push_cto(idx, 1, cto);
+        }
         s.sizes.push(n);
-        s.offsets.push(at);
-        s.sync.push(fl & NON_SYNC == 0);
-        s.cto.push(cto);
-        s.time += u64::from(d);
+        s.note_sync(idx, at, fl & NON_SYNC == 0);
         at += u64::from(n);
     }
     Ok((start, at))
@@ -810,25 +952,42 @@ fn inside_mdat(mdats: &[(u64, u64)], start: u64, end: u64) -> bool {
 }
 
 impl Samples {
-    /// Clears the sync mark of a frame whose first slice is not an IDR picture, as the copy
-    /// does (`remux::keep_key_flag_on_idr_only`); a frame this cannot read keeps its mark.
-    fn keep_sync_on_idr_only(&mut self, f: &File, nal_length: usize) -> Result<(), InPlace> {
-        let mut buf = [0u8; 256];
-        for i in 0..self.sizes.len() {
-            if !self.sync[i] {
-                continue;
-            }
-            let (at, size) = (self.offsets[i], u64::from(self.sizes[i]));
-            let n = size.min(buf.len() as u64) as usize;
-            read_exact_at(f, &mut buf[..n], at)
-                .map_err(|e| InPlace::Refused(format!("cannot read: {e}")))?;
-            let first = first_slice(f, &buf[..n], at, size, nal_length)
+    /// Clears the sync mark of newly added frames (from `from` onwards) whose first slice is
+    /// not an IDR picture, as the copy does (`remux::keep_key_flag_on_idr_only`); a frame this
+    /// cannot read keeps its mark. Uses `peek` when the sample head was already read with its
+    /// `moof`, avoiding an extra positioned file read.
+    fn keep_sync_on_idr_only_from(
+        &mut self,
+        f: &File,
+        nal_length: usize,
+        from: usize,
+        (peek, peek_start, peek_end): (&[u8], u64, u64),
+        buf: &mut [u8; 256],
+    ) -> Result<usize, InPlace> {
+        let mut write = from;
+        for read in from..self.sync_samples.len() {
+            let (idx, at) = self.sync_samples[read];
+            let size = u64::from(self.sizes[idx as usize]);
+            let n = size.min(buf.len() as u64);
+            let head = if at >= peek_start && at.saturating_add(n) <= peek_end {
+                let off = (at - peek_start) as usize;
+                &peek[off..off + n as usize]
+            } else {
+                read_exact_at(f, &mut buf[..n as usize], at)
+                    .map_err(|e| InPlace::Refused(format!("cannot read: {e}")))?;
+                &buf[..n as usize]
+            };
+            let first = first_slice(f, head, at, size, nal_length)
                 .map_err(|e| InPlace::Refused(format!("cannot read: {e}")))?;
             if first.is_some_and(|t| t != crate::remux::IDR_SLICE) {
-                self.sync[i] = false;
+                self.has_non_sync = true;
+            } else {
+                self.sync_samples[write] = (idx, at);
+                write += 1;
             }
         }
-        Ok(())
+        self.sync_samples.truncate(write);
+        Ok(write)
     }
 }
 
@@ -893,26 +1052,34 @@ fn put32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
-/// A copy of the header box `b` (`mvhd`, `tkhd`, `mdhd`) with its duration set; the field is
-/// at `v0` (32-bit) or `v1` (64-bit) bytes into the contents after version and flags.
-fn with_duration(b: &[u8], v0: usize, v1: usize, duration: u64) -> Result<Vec<u8>, InPlace> {
+/// Appends a copy of the header box `b` (`mvhd`, `tkhd`, `mdhd`) with its duration set into
+/// `out`; the field is at `v0` (32-bit) or `v1` (64-bit) bytes into the contents after version
+/// and flags.
+fn append_with_duration(
+    out: &mut Vec<u8>,
+    b: &[u8],
+    v0: usize,
+    v1: usize,
+    duration: u64,
+) -> Result<(), InPlace> {
     if b.len() < 12 || b[..4] == 1u32.to_be_bytes() {
         return refuse("a header box with a 64-bit size");
     }
-    let mut out = b.to_vec();
-    let at = 12 + if b.get(8) == Some(&1) { v1 } else { v0 };
+    let at = 12 + if b[8] == 1 { v1 } else { v0 };
+    let width = if b[8] == 1 { 8 } else { 4 };
+    if at + width > b.len() {
+        return refuse("a short header box");
+    }
+    let start = out.len();
+    out.extend_from_slice(b);
     if b[8] == 1 {
-        out.get_mut(at..at + 8)
-            .ok_or_else(|| InPlace::Refused("a short header box".into()))?
-            .copy_from_slice(&duration.to_be_bytes());
+        out[start + at..start + at + 8].copy_from_slice(&duration.to_be_bytes());
     } else {
         let d = u32::try_from(duration)
             .map_err(|_| InPlace::Refused("a duration over 32 bits".into()))?;
-        out.get_mut(at..at + 4)
-            .ok_or_else(|| InPlace::Refused("a short header box".into()))?
-            .copy_from_slice(&d.to_be_bytes());
+        out[start + at..start + at + 4].copy_from_slice(&d.to_be_bytes());
     }
-    Ok(out)
+    Ok(())
 }
 
 fn build_moov(head: &MoovHead<'_>, tracks: &[Samples]) -> Result<Vec<u8>, InPlace> {
@@ -928,14 +1095,14 @@ fn build_moov(head: &MoovHead<'_>, tracks: &[Samples]) -> Result<Vec<u8>, InPlac
         Vec::with_capacity(4096 + tracks.iter().map(|s| s.sizes.len() * 6).sum::<usize>());
     let moov = open(&mut out, b"moov");
     // mvhd: duration after creation and modification times and the timescale.
-    out.extend_from_slice(&with_duration(head.mvhd, 12, 20, longest)?);
+    append_with_duration(&mut out, head.mvhd, 12, 20, longest)?;
     for (t, s) in head.tracks.iter().zip(tracks) {
         let trak = open(&mut out, b"trak");
         // tkhd: after the times, the track ID and a reserved word.
         let d = u64::try_from(movie(t, s)).unwrap_or(u64::MAX);
-        out.extend_from_slice(&with_duration(t.tkhd, 16, 24, d)?);
+        append_with_duration(&mut out, t.tkhd, 16, 24, d)?;
         let mdia = open(&mut out, b"mdia");
-        out.extend_from_slice(&with_duration(t.mdhd, 12, 20, s.time)?);
+        append_with_duration(&mut out, t.mdhd, 12, 20, s.time)?;
         out.extend_from_slice(t.hdlr);
         let minf = open(&mut out, b"minf");
         out.extend_from_slice(t.media_header);
@@ -952,55 +1119,52 @@ fn build_moov(head: &MoovHead<'_>, tracks: &[Samples]) -> Result<Vec<u8>, InPlac
     Ok(out)
 }
 
-/// Run-length pairs of `values`.
-fn runs<T: Copy + PartialEq>(values: impl IntoIterator<Item = T>) -> Vec<(u32, T)> {
-    let mut out: Vec<(u32, T)> = Vec::new();
-    for v in values {
-        match out.last_mut() {
-            Some((n, last)) if *last == v => *n += 1,
-            _ => out.push((1, v)),
-        }
-    }
-    out
-}
-
 /// `stts`, `ctts`, `stsc`, `stsz`, `stco` or `co64`, and `stss`, in the copy's order.
 fn sample_tables(out: &mut Vec<u8>, s: &Samples) -> Result<(), InPlace> {
     let count =
         u32::try_from(s.sizes.len()).map_err(|_| InPlace::Refused("over 2^32 samples".into()))?;
-    let stts = runs(s.durations.iter().copied());
     let at = full_box(out, b"stts", 0, 0);
-    put32(out, stts.len() as u32);
-    for (n, d) in stts {
+    put32(out, s.duration_runs.len() as u32);
+    out.reserve(s.duration_runs.len() * 8);
+    for &(n, d) in &s.duration_runs {
         put32(out, n);
         put32(out, d);
     }
     close(out, at)?;
-    if s.cto.iter().any(|&c| c != 0) {
-        let negative = s.cto.iter().any(|&c| c < 0);
-        let ctts = runs(s.cto.iter().copied());
-        let at = full_box(out, b"ctts", u8::from(negative), 0);
-        put32(out, ctts.len() as u32);
-        for (n, c) in ctts {
+    if !s.cto_runs.is_empty() {
+        let at = full_box(out, b"ctts", u8::from(s.has_negative_cto), 0);
+        put32(out, s.cto_runs.len() as u32);
+        out.reserve(s.cto_runs.len() * 8);
+        for &(n, c) in &s.cto_runs {
             put32(out, n);
             put32(out, c as u32);
         }
         close(out, at)?;
     }
-    let stsc = runs(s.chunks.iter().map(|&(_, n)| n));
     let at = full_box(out, b"stsc", 0, 0);
-    put32(out, stsc.len() as u32);
+    let count_at = out.len();
+    put32(out, 0);
+    let mut stsc_runs = 0u32;
     let mut chunk = 1u32;
-    for (chunks, per_chunk) in stsc {
+    let mut iter = s.chunks.iter().map(|&(_, n)| n).peekable();
+    while let Some(per_chunk) = iter.next() {
+        let mut chunks = 1u32;
+        while iter.peek() == Some(&per_chunk) {
+            iter.next();
+            chunks += 1;
+        }
         put32(out, chunk);
         put32(out, per_chunk);
         put32(out, 1);
         chunk += chunks;
+        stsc_runs += 1;
     }
+    out[count_at..count_at + 4].copy_from_slice(&stsc_runs.to_be_bytes());
     close(out, at)?;
     let at = full_box(out, b"stsz", 0, 0);
     put32(out, 0);
     put32(out, count);
+    out.reserve(s.sizes.len() * 4);
     for &n in &s.sizes {
         put32(out, n);
     }
@@ -1008,19 +1172,22 @@ fn sample_tables(out: &mut Vec<u8>, s: &Samples) -> Result<(), InPlace> {
     let wide = s.chunks.iter().any(|&(o, _)| o > u64::from(u32::MAX));
     let at = full_box(out, if wide { b"co64" } else { b"stco" }, 0, 0);
     put32(out, s.chunks.len() as u32);
-    for &(o, _) in &s.chunks {
-        if wide {
+    out.reserve(s.chunks.len() * if wide { 8 } else { 4 });
+    if wide {
+        for &(o, _) in &s.chunks {
             out.extend_from_slice(&o.to_be_bytes());
-        } else {
+        }
+    } else {
+        for &(o, _) in &s.chunks {
             put32(out, o as u32);
         }
     }
     close(out, at)?;
-    if s.sync.contains(&false) {
+    if s.has_non_sync {
         let at = full_box(out, b"stss", 0, 0);
-        let keys: Vec<u32> = (0..count).filter(|&i| s.sync[i as usize]).collect();
-        put32(out, keys.len() as u32);
-        for k in keys {
+        put32(out, s.sync_samples.len() as u32);
+        out.reserve(s.sync_samples.len() * 4);
+        for &(k, _) in &s.sync_samples {
             put32(out, k + 1);
         }
         close(out, at)?;
@@ -1228,15 +1395,14 @@ mod tests {
     #[test]
     fn chunks_past_4_gb_get_64_bit_offsets() {
         let five_gb = 5u64 << 30;
-        let s = Samples {
-            durations: vec![1000; 3],
-            sizes: vec![10, 20, 30],
-            offsets: vec![100, five_gb, five_gb + 20],
-            sync: vec![true, false, true],
-            cto: vec![0; 3],
-            chunks: vec![(100, 1), (five_gb, 2)],
-            time: 3000,
-        };
+        let mut s = Samples::new(true);
+        s.push_duration(3, 1000);
+        s.sizes = vec![10, 20, 30];
+        s.note_sync(0, 100, true);
+        s.note_sync(1, five_gb, false);
+        s.note_sync(2, five_gb + 20, true);
+        s.chunks = vec![(100, 1), (five_gb, 2)];
+        s.time = 3000;
         let mut out = Vec::new();
         sample_tables(&mut out, &s).unwrap();
         let kids = children(&out).unwrap();
@@ -1252,9 +1418,312 @@ mod tests {
     }
 
     #[test]
-    fn runs_merge_equal_neighbours() {
-        assert_eq!(runs([5, 5, 6, 5]), vec![(2, 5), (1, 6), (1, 5)]);
-        assert!(runs(Vec::<u32>::new()).is_empty());
+    fn runs_merge_equal_neighbours_and_match_reference_tables() {
+        let mut s = Samples::new(false);
+        for (i, &d) in [5u32, 5, 6, 5].iter().enumerate() {
+            s.push_duration(1, d);
+            s.sizes.push(10 + i as u32);
+        }
+        assert_eq!(s.duration_runs, vec![(2, 5), (1, 6), (1, 5)]);
+
+        // Lazy CTO backfill: leading zeros, positive run, trailing zero, negative value.
+        for (i, &c) in [0i32, 0, 100, 100, 0, -50].iter().enumerate() {
+            s.push_cto(i as u32, 1, c);
+        }
+        assert_eq!(s.cto_runs, vec![(2, 0), (2, 100), (1, 0), (1, -50)]);
+        assert!(s.has_negative_cto);
+
+        // Lazy sync backfill on a non-video track when a non-sync sample appears late.
+        let mut audio = Samples::new(false);
+        for (i, &sync) in [true, true, false, true].iter().enumerate() {
+            audio.sizes.push(32);
+            audio.push_duration(1, 1024);
+            audio.note_sync(i as u32, 0, sync);
+        }
+        audio.chunks = vec![(100, 2), (164, 2)];
+        let mut out = Vec::new();
+        sample_tables(&mut out, &audio).unwrap();
+        let kids = children(&out).unwrap();
+        let stss = kids.iter().find(|c| c.kind == *b"stss").unwrap().body;
+        assert_eq!(stss[4..8], 3u32.to_be_bytes());
+        assert_eq!(stss[8..20], [0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 4]);
+    }
+
+    #[test]
+    fn incremental_sample_tables_match_per_sample_reference_across_trun_cases() {
+        // Sweep constant/variable durations, positive/negative/zero CTOs, video/audio sync
+        // flags and chunk boundaries against a flat per-sample reference table builder.
+        for (track_offsets, ctos, syncs, durs, chunks) in [
+            (
+                true,
+                vec![0, 0, 0, 0, 0],
+                vec![true, false, false, true, false],
+                vec![1000, 1000, 1000, 1000, 1000],
+                vec![(100u64, 3u32), (400, 2)],
+            ),
+            (
+                false,
+                vec![0, 0, 0, 0],
+                vec![true, true, true, true],
+                vec![1024, 1024, 1024, 1024],
+                vec![(200u64, 2u32), (300, 2)],
+            ),
+            (
+                true,
+                vec![0, 500, 500, 0, -250],
+                vec![true, false, true, false, false],
+                vec![1000, 1001, 1001, 999, 1000],
+                vec![(500u64, 1u32), (600, 2), (800, 2)],
+            ),
+            (
+                false,
+                vec![10, 10, 0, 0],
+                vec![true, false, true, false],
+                vec![512, 512, 1024, 1024],
+                vec![(5u64 << 30, 2u32), (5u64 << 30 | 64, 2)],
+            ),
+        ] {
+            let mut s = Samples::new(track_offsets);
+            for i in 0..durs.len() {
+                s.push_duration(1, durs[i]);
+                s.push_cto(i as u32, 1, ctos[i]);
+                s.sizes.push(40 + i as u32 * 4);
+                s.note_sync(i as u32, 1000 + i as u64 * 40, syncs[i]);
+            }
+            s.chunks = chunks.clone();
+            let mut got = Vec::new();
+            sample_tables(&mut got, &s).unwrap();
+
+            // Reference builder using flat Vecs and naive run-length encoding.
+            let mut expected = Vec::new();
+            let naive_runs = |vals: &[i64]| -> Vec<(u32, i64)> {
+                let mut r: Vec<(u32, i64)> = Vec::new();
+                for &v in vals {
+                    match r.last_mut() {
+                        Some((n, last)) if *last == v => *n += 1,
+                        _ => r.push((1, v)),
+                    }
+                }
+                r
+            };
+            let d_runs = naive_runs(&durs.iter().map(|&d| i64::from(d)).collect::<Vec<_>>());
+            let at = full_box(&mut expected, b"stts", 0, 0);
+            put32(&mut expected, d_runs.len() as u32);
+            for (n, d) in d_runs {
+                put32(&mut expected, n);
+                put32(&mut expected, d as u32);
+            }
+            close(&mut expected, at).unwrap();
+            if ctos.iter().any(|&c| c != 0) {
+                let neg = ctos.iter().any(|&c| c < 0);
+                let c_runs = naive_runs(&ctos.iter().map(|&c| i64::from(c)).collect::<Vec<_>>());
+                let at = full_box(&mut expected, b"ctts", u8::from(neg), 0);
+                put32(&mut expected, c_runs.len() as u32);
+                for (n, c) in c_runs {
+                    put32(&mut expected, n);
+                    put32(&mut expected, c as i32 as u32);
+                }
+                close(&mut expected, at).unwrap();
+            }
+            let ch_runs = naive_runs(
+                &chunks
+                    .iter()
+                    .map(|&(_, n)| i64::from(n))
+                    .collect::<Vec<_>>(),
+            );
+            let at = full_box(&mut expected, b"stsc", 0, 0);
+            put32(&mut expected, ch_runs.len() as u32);
+            let mut chunk = 1u32;
+            for (cnt, per) in ch_runs {
+                put32(&mut expected, chunk);
+                put32(&mut expected, per as u32);
+                put32(&mut expected, 1);
+                chunk += cnt;
+            }
+            close(&mut expected, at).unwrap();
+            let at = full_box(&mut expected, b"stsz", 0, 0);
+            put32(&mut expected, 0);
+            put32(&mut expected, s.sizes.len() as u32);
+            for &sz in &s.sizes {
+                put32(&mut expected, sz);
+            }
+            close(&mut expected, at).unwrap();
+            let wide = chunks.iter().any(|&(o, _)| o > u64::from(u32::MAX));
+            let at = full_box(&mut expected, if wide { b"co64" } else { b"stco" }, 0, 0);
+            put32(&mut expected, chunks.len() as u32);
+            for &(o, _) in &chunks {
+                if wide {
+                    expected.extend_from_slice(&o.to_be_bytes());
+                } else {
+                    put32(&mut expected, o as u32);
+                }
+            }
+            close(&mut expected, at).unwrap();
+            if syncs.contains(&false) {
+                let keys: Vec<u32> = (0..syncs.len() as u32)
+                    .filter(|&i| syncs[i as usize])
+                    .collect();
+                let at = full_box(&mut expected, b"stss", 0, 0);
+                put32(&mut expected, keys.len() as u32);
+                for k in keys {
+                    put32(&mut expected, k + 1);
+                }
+                close(&mut expected, at).unwrap();
+            }
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn finish_in_place_checks_idr_inside_and_outside_moof_peek() {
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ));
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(format!("finish-idr-peek-{}.mp4", std::process::id()));
+        struct Gone(std::path::PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _gone = Gone(path.clone());
+
+        // Build a minimal valid fragmented MP4 with ftyp, pdin, moov (1 video track, avc1,
+        // 4-byte NAL lengths), and 2 fragments:
+        // - frag 1: sample 0 = IDR inside mdat peek, sample 1 = non-sync, sample 2 = non-IDR
+        //   marked sync lying past the 256-byte peek window (forces fallback seek_read).
+        // - frag 2: sample 0 = non-IDR marked sync inside mdat peek (cleared using peek).
+        let mut f = Vec::new();
+        let at = open(&mut f, b"ftyp");
+        f.extend_from_slice(b"isom\0\0\x02\0isom");
+        close(&mut f, at).unwrap();
+        let at = open(&mut f, b"pdin");
+        f.extend_from_slice(&[0u8; 12]);
+        close(&mut f, at).unwrap();
+
+        let moov = open(&mut f, b"moov");
+        let mvhd = full_box(&mut f, b"mvhd", 0, 0);
+        put32(&mut f, 0);
+        put32(&mut f, 0);
+        put32(&mut f, 1000);
+        put32(&mut f, 0);
+        f.extend_from_slice(&[0u8; 80]);
+        close(&mut f, mvhd).unwrap();
+
+        let mvex = open(&mut f, b"mvex");
+        let trex = full_box(&mut f, b"trex", 0, 0);
+        put32(&mut f, 1);
+        put32(&mut f, 1);
+        put32(&mut f, 1000);
+        put32(&mut f, 0);
+        put32(&mut f, NON_SYNC);
+        close(&mut f, trex).unwrap();
+        close(&mut f, mvex).unwrap();
+
+        let trak = open(&mut f, b"trak");
+        let tkhd = full_box(&mut f, b"tkhd", 0, 3);
+        put32(&mut f, 0);
+        put32(&mut f, 0);
+        put32(&mut f, 1);
+        put32(&mut f, 0);
+        put32(&mut f, 0);
+        f.extend_from_slice(&[0u8; 60]);
+        close(&mut f, tkhd).unwrap();
+        let mdia = open(&mut f, b"mdia");
+        let mdhd = full_box(&mut f, b"mdhd", 0, 0);
+        put32(&mut f, 0);
+        put32(&mut f, 0);
+        put32(&mut f, 30_000);
+        put32(&mut f, 0);
+        put32(&mut f, 0);
+        close(&mut f, mdhd).unwrap();
+        let hdlr = full_box(&mut f, b"hdlr", 0, 0);
+        put32(&mut f, 0);
+        f.extend_from_slice(b"vide");
+        f.extend_from_slice(&[0u8; 13]);
+        close(&mut f, hdlr).unwrap();
+        let minf = open(&mut f, b"minf");
+        let vmhd = full_box(&mut f, b"vmhd", 0, 1);
+        f.extend_from_slice(&[0u8; 8]);
+        close(&mut f, vmhd).unwrap();
+        let dinf = open(&mut f, b"dinf");
+        let dref = full_box(&mut f, b"dref", 0, 0);
+        put32(&mut f, 1);
+        let url = full_box(&mut f, b"url ", 0, 1);
+        close(&mut f, url).unwrap();
+        close(&mut f, dref).unwrap();
+        close(&mut f, dinf).unwrap();
+        let stbl = open(&mut f, b"stbl");
+        let stsd = full_box(&mut f, b"stsd", 0, 0);
+        put32(&mut f, 1);
+        let avc1 = open(&mut f, b"avc1");
+        f.extend_from_slice(&[0u8; 78]);
+        let avcc = open(&mut f, b"avcC");
+        f.extend_from_slice(&[1, 0x64, 0, 0x28, 0xff]); // lengthSizeMinusOne = 3 -> 4 bytes
+        close(&mut f, avcc).unwrap();
+        close(&mut f, avc1).unwrap();
+        close(&mut f, stsd).unwrap();
+        close(&mut f, stbl).unwrap();
+        close(&mut f, minf).unwrap();
+        close(&mut f, mdia).unwrap();
+        close(&mut f, trak).unwrap();
+        close(&mut f, moov).unwrap();
+
+        let append_frag = |f: &mut Vec<u8>, seq: u32, samples: &[(u32, u32, u8)]| {
+            let mut moof = Vec::new();
+            let m = open(&mut moof, b"moof");
+            let mfhd = full_box(&mut moof, b"mfhd", 0, 0);
+            put32(&mut moof, seq);
+            close(&mut moof, mfhd).unwrap();
+            let traf = open(&mut moof, b"traf");
+            let tfhd = full_box(&mut moof, b"tfhd", 0, 0x2_0000);
+            put32(&mut moof, 1);
+            close(&mut moof, tfhd).unwrap();
+            let trun = full_box(&mut moof, b"trun", 0, 0x1 | 0x200 | 0x400);
+            put32(&mut moof, samples.len() as u32);
+            let off_at = moof.len();
+            put32(&mut moof, 0);
+            for &(sz, fl, _) in samples {
+                put32(&mut moof, sz);
+                put32(&mut moof, fl);
+            }
+            close(&mut moof, trun).unwrap();
+            close(&mut moof, traf).unwrap();
+            close(&mut moof, m).unwrap();
+            let mdat_off = (moof.len() + 8) as u32;
+            moof[off_at..off_at + 4].copy_from_slice(&mdat_off.to_be_bytes());
+            f.extend_from_slice(&moof);
+
+            let mdat = open(f, b"mdat");
+            for &(sz, _, nal_header) in samples {
+                let mut payload = vec![0u8; sz as usize];
+                payload[..4].copy_from_slice(&(sz - 4).to_be_bytes());
+                payload[4] = nal_header;
+                f.extend_from_slice(&payload);
+            }
+            close(f, mdat).unwrap();
+        };
+
+        // Frag 1: IDR (inside peek), non-sync (300 B pushes sample 2 past 256-byte peek),
+        // non-IDR falsely marked sync (past peek).
+        append_frag(
+            &mut f,
+            1,
+            &[(32, 0, 0x65), (300, NON_SYNC, 0x41), (32, 0, 0x41)],
+        );
+        // Frag 2: non-IDR falsely marked sync (inside peek), IDR past peek.
+        append_frag(&mut f, 2, &[(300, 0, 0x41), (32, 0, 0x65)]);
+
+        std::fs::write(&path, &f).unwrap();
+        assert!(!already_plain(&path));
+        finish_in_place(&path, &|_| true, &|| false).unwrap();
+        assert!(already_plain(&path));
+        let tables = plain_tables(&path).unwrap();
+        assert_eq!(tables.len(), 1);
+        let syncs: Vec<bool> = tables[0].samples.iter().map(|s| s.sync).collect();
+        assert_eq!(syncs, vec![true, false, false, false, true]);
     }
 
     #[test]
