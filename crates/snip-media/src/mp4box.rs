@@ -18,32 +18,45 @@ pub(crate) struct Child<'a> {
     pub(crate) body: &'a [u8],
 }
 
-/// The boxes that make up `b` (a box's contents), which they must fill exactly.
-pub(crate) fn children(b: &[u8]) -> Result<Vec<Child<'_>>, Malformed> {
-    let mut out = Vec::new();
+/// Visits every child box that makes up `b` (a box's contents), which they must fill exactly.
+pub(crate) fn for_each_child<'a, E: From<Malformed>>(
+    b: &'a [u8],
+    mut visit: impl FnMut(Child<'a>) -> Result<(), E>,
+) -> Result<(), E> {
     let mut at = 0usize;
     while at < b.len() {
         let mut r = Reader::new(&b[at..]);
         let size = r.u32()?;
         let kind = r.kind()?;
         let (size, header) = match size {
-            0 => return malformed("a box that runs to the end of its parent"),
+            0 => return Err(Malformed("a box that runs to the end of its parent".into()).into()),
             1 => (usize::try_from(r.u64()?).unwrap_or(usize::MAX), 16),
             s => (s as usize, 8),
         };
         if size < header || size > b.len() - at {
-            return malformed(format!(
+            return Err(Malformed(format!(
                 "a {} box past the end of its parent",
                 String::from_utf8_lossy(&kind)
-            ));
+            ))
+            .into());
         }
-        out.push(Child {
+        visit(Child {
             kind,
             whole: &b[at..at + size],
             body: &b[at + header..at + size],
-        });
+        })?;
         at += size;
     }
+    Ok(())
+}
+
+/// The boxes that make up `b` (a box's contents), which they must fill exactly.
+pub(crate) fn children(b: &[u8]) -> Result<Vec<Child<'_>>, Malformed> {
+    let mut out = Vec::new();
+    for_each_child(b, |c| -> Result<(), Malformed> {
+        out.push(c);
+        Ok(())
+    })?;
     Ok(out)
 }
 

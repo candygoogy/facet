@@ -98,7 +98,31 @@ impl MicLevel {
 
 /// The largest absolute sample of `samples`, held to 0.0 to 1.0.
 fn peak_of(samples: &[f32]) -> f32 {
-    samples.iter().fold(0.0f32, |m, &v| m.max(v.abs())).min(1.0)
+    // Accumulate across 8 independent lanes so the compiler vectorises the loop; `a > m`
+    // matches `m.max(a)` for non-negative `m` and `a = v.abs()`, ignoring NaNs identically.
+    let mut acc = [0.0f32; 8];
+    let (chunks, tail) = samples.as_chunks::<8>();
+    for chunk in chunks {
+        for (m, &v) in acc.iter_mut().zip(chunk) {
+            let a = v.abs();
+            if a > *m {
+                *m = a;
+            }
+        }
+    }
+    let mut best = 0.0f32;
+    for m in acc {
+        if m > best {
+            best = m;
+        }
+    }
+    for &v in tail {
+        let a = v.abs();
+        if a > best {
+            best = a;
+        }
+    }
+    best.min(1.0)
 }
 
 /// A sound source.
@@ -272,6 +296,11 @@ impl Lane {
         let from = self.head + ((pos + skip - base) * ch) as usize;
         let usable = (frames * ch) as usize;
         let src = &p.samples[(skip * ch) as usize..usable];
+        // Most packets join the previous one. Only gaps need silence.
+        if from == self.buf.len() {
+            self.buf.extend_from_slice(src);
+            return;
+        }
         let to = from + src.len();
         if self.buf.len() < to {
             self.buf.resize(to, 0.0);
@@ -294,31 +323,10 @@ impl Lane {
         }
     }
 
-    /// Copies up to `out.len()` buffered samples into `out` (the tail stays zero) and
-    /// removes them from the lane. Returns how many samples were written.
-    fn take_into(&mut self, out: &mut [f32]) -> usize {
-        let have = out.len().min(self.buf.len() - self.head);
-        if have > 0 {
-            out[..have].copy_from_slice(&self.buf[self.head..self.head + have]);
-            self.consume(have);
-        }
-        have
-    }
-
-    /// Adds up to `out.len()` buffered samples into `out` and removes them from the lane.
-    /// Returns how many samples were added.
-    fn add_into(&mut self, out: &mut [f32]) -> usize {
-        let have = out.len().min(self.buf.len() - self.head);
-        if have > 0 {
-            for (d, &s) in out[..have]
-                .iter_mut()
-                .zip(&self.buf[self.head..self.head + have])
-            {
-                *d += s;
-            }
-            self.consume(have);
-        }
-        have
+    /// Returns up to `max` unread buffered samples without consuming them.
+    fn peek(&self, max: usize) -> &[f32] {
+        let have = max.min(self.buf.len() - self.head);
+        &self.buf[self.head..self.head + have]
     }
 }
 
@@ -442,11 +450,33 @@ impl AudioCapture {
         if len == 0 {
             return;
         }
-        out.resize(len, 0.0);
-        let have0 = self.lanes[0].take_into(out);
-        let have1 = self.lanes[1].add_into(out);
-        for v in &mut out[..have0.max(have1)] {
-            *v = v.clamp(-1.0, 1.0);
+        out.reserve(len);
+        let s0 = self.lanes[0].peek(len);
+        let s1 = self.lanes[1].peek(len);
+        let (have0, have1) = (s0.len(), s1.len());
+        let both = have0.min(have1);
+        if both > 0 {
+            out.extend(
+                s0[..both]
+                    .iter()
+                    .zip(&s1[..both])
+                    .map(|(&a, &b)| (a + b).clamp(-1.0, 1.0)),
+            );
+        }
+        if have0 > both {
+            out.extend(s0[both..have0].iter().map(|&v| v.clamp(-1.0, 1.0)));
+        } else if have1 > both {
+            out.extend(s1[both..have1].iter().map(|&v| v.clamp(-1.0, 1.0)));
+        }
+        let written = have0.max(have1);
+        if written < len {
+            out.resize(len, 0.0);
+        }
+        if have0 > 0 {
+            self.lanes[0].consume(have0);
+        }
+        if have1 > 0 {
+            self.lanes[1].consume(have1);
         }
     }
 
@@ -1466,6 +1496,106 @@ mod tests {
         }
         assert_eq!(a.system_state(), AudioSourceState::Silent(Silent::NoDevice));
         assert!(a.lost_sound());
+    }
+
+    #[test]
+    fn peak_of_matches_scalar_fold_across_tail_lengths_and_special_floats() {
+        let specials = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            0.0,
+            -0.5,
+            0.75,
+            -1.5,
+            0.25,
+        ];
+        for len in 0..=40 {
+            let samples: Vec<f32> = (0..len)
+                .map(|i| specials[(i * 5 + len) % specials.len()])
+                .collect();
+            let expected = samples.iter().fold(0.0f32, |m, &v| m.max(v.abs())).min(1.0);
+            assert_eq!(peak_of(&samples).to_bits(), expected.to_bits(), "len={len}");
+        }
+        // Only NaNs and negative zeros still yield +0.0.
+        assert_eq!(
+            peak_of(&[f32::NAN, -0.0, f32::NAN]).to_bits(),
+            0.0f32.to_bits()
+        );
+    }
+
+    #[test]
+    fn read_into_single_pass_matches_zero_fill_mix_and_clamp() {
+        let vals = [-1.5f32, -1.0, -0.4, 0.0, 0.35, 0.9, 1.25];
+        for n0 in [0usize, 2, 6, 10] {
+            for n1 in [0usize, 2, 6, 10] {
+                for want_frames in [0i64, 2, 4, 8] {
+                    let (e, script) = stub(Mic::Works);
+                    let mut a = AudioCapture::open_with(e, true, true);
+                    let p0: Vec<f32> = (0..n0).map(|i| vals[i % vals.len()]).collect();
+                    let p1: Vec<f32> = (0..n1).map(|i| vals[(i * 3 + 1) % vals.len()]).collect();
+                    if !p0.is_empty() {
+                        script.feed.lock().unwrap().push_back(Packet {
+                            time: Some(0),
+                            samples: p0.clone(),
+                        });
+                    }
+                    if !p1.is_empty() {
+                        script.mic_feed.lock().unwrap().push_back(Packet {
+                            time: Some(0),
+                            samples: p1.clone(),
+                        });
+                    }
+                    let until =
+                        (want_frames * TICKS_PER_SECOND + i64::from(RATE) - 1) / i64::from(RATE);
+                    script.clock.store(until, Ordering::SeqCst);
+                    let mut out = vec![99.0; 3];
+                    a.read_into(until, &mut out);
+
+                    let len = (want_frames * i64::from(CHANNELS)) as usize;
+                    let mut expected = vec![0.0f32; len];
+                    let h0 = len.min(p0.len());
+                    expected[..h0].copy_from_slice(&p0[..h0]);
+                    let h1 = len.min(p1.len());
+                    for (d, &s) in expected[..h1].iter_mut().zip(&p1[..h1]) {
+                        *d += s;
+                    }
+                    for v in &mut expected[..h0.max(h1)] {
+                        *v = v.clamp(-1.0, 1.0);
+                    }
+                    assert_eq!(out, expected, "n0={n0} n1={n1} frames={want_frames}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn placing_a_packet_preserves_unread_samples_and_skips_partial_frames() {
+        for head in [0, 4] {
+            for existing in [0, 2, 8] {
+                for pos in -4i64..=5 {
+                    let mut lane = Lane::new(Source::SystemSound);
+                    lane.head = head;
+                    lane.buf = vec![0.5; head + existing];
+                    let p = Packet {
+                        time: None,
+                        samples: vec![-0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+                    };
+                    let mut expected = lane.buf.clone();
+                    for (i, pair) in p.samples.as_chunks::<2>().0.iter().enumerate() {
+                        if let Ok(frame) = usize::try_from(pos + i as i64) {
+                            let at = head + 2 * frame;
+                            expected.resize(expected.len().max(at + 2), 0.0);
+                            expected[at..at + 2].copy_from_slice(pair);
+                        }
+                    }
+                    lane.place(&p, Some(pos), 0);
+                    assert_eq!(lane.buf, expected);
+                    assert_eq!(lane.next, Some(pos + 3));
+                }
+            }
+        }
     }
 
     #[test]

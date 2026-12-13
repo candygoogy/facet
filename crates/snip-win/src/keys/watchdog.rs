@@ -56,6 +56,9 @@ struct Dog {
     shared: Arc<HookShared>,
     on_reinstall: Box<dyn Fn() + Send>,
     locked: bool,
+    /// `WTSRegisterSessionNotification` succeeded, so `WTS_SESSION_UNLOCK` will arrive when
+    /// the session unlocks and the 30 s timer can be stopped while locked.
+    session_notices: bool,
     /// A self-test is out: the seen-counter before it was sent.
     pending: Option<u32>,
     /// The hook's other events counted at the last self-test time ([`HookShared::events_seen`]).
@@ -81,6 +84,7 @@ impl Watchdog {
             // Not assumed unlocked: a snip started on the lock screen gets no WTS_SESSION_LOCK,
             // and its self-test key would wake the display every 30 s (2026-11-26).
             locked: session_is_locked(),
+            session_notices: false,
             pending: None,
             events_at_tick: 0,
         };
@@ -148,11 +152,35 @@ impl Drop for Watchdog {
     }
 }
 
+/// Whether the 30 s self-test timer should run: off while the session is locked and Windows
+/// is delivering session-change notices (so the watchdog wakes zero times while locked, and
+/// restarts on `WTS_SESSION_UNLOCK`). When registration failed, the timer stays on as a
+/// fallback.
+fn selftest_timer_wanted(locked: bool, session_notices: bool) -> bool {
+    !locked || !session_notices
+}
+
+fn sync_selftest_timer(hwnd: HWND, locked: bool, session_notices: bool) {
+    if selftest_timer_wanted(locked, session_notices) {
+        // SAFETY: `hwnd` is this thread's window; no callback, so WM_TIMER is posted.
+        unsafe { SetTimer(Some(hwnd), TIMER_SELFTEST, SELFTEST_EVERY_MS, None) };
+    } else {
+        // SAFETY: `hwnd` is this thread's window; killing an unset timer fails harmlessly.
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_SELFTEST);
+            let _ = KillTimer(Some(hwnd), TIMER_CHECK);
+        }
+    }
+}
+
 fn start_watching(hwnd: HWND) {
     // SAFETY: `hwnd` is this thread's window. Failure only means no session notices.
-    let _ = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) };
-    // SAFETY: `hwnd` is this thread's window; no callback, so WM_TIMER is posted.
-    unsafe { SetTimer(Some(hwnd), TIMER_SELFTEST, SELFTEST_EVERY_MS, None) };
+    let notices = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
+    let locked = with_dog(|d| {
+        d.session_notices = notices;
+        d.locked
+    });
+    sync_selftest_timer(hwnd, locked, notices);
 }
 
 unsafe extern "system" fn watchdog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -167,9 +195,20 @@ unsafe extern "system" fn watchdog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_WTSSESSION_CHANGE => {
             match wp.0 as u32 {
-                WTS_SESSION_LOCK => with_dog(|d| d.locked = true),
+                WTS_SESSION_LOCK => {
+                    let notices = with_dog(|d| {
+                        d.locked = true;
+                        d.pending = None;
+                        d.session_notices
+                    });
+                    sync_selftest_timer(hwnd, true, notices);
+                }
                 WTS_SESSION_UNLOCK => {
-                    with_dog(|d| d.locked = false);
+                    let notices = with_dog(|d| {
+                        d.locked = false;
+                        d.session_notices
+                    });
+                    sync_selftest_timer(hwnd, false, notices);
                     reinstall(hwnd);
                 }
                 _ => {}
@@ -431,6 +470,15 @@ fn locked_from_flags(flags: i32) -> bool {
 mod tests {
     use super::*;
     use windows::Win32::System::RemoteDesktop::WTS_SESSIONSTATE_UNLOCK;
+
+    #[test]
+    fn selftest_timer_pauses_while_locked_when_session_notices_are_active() {
+        assert!(selftest_timer_wanted(false, true));
+        assert!(!selftest_timer_wanted(true, true));
+        // Without WTS session notifications, keep polling so unlock is still noticed.
+        assert!(selftest_timer_wanted(true, false));
+        assert!(selftest_timer_wanted(false, false));
+    }
 
     /// A snip started on the lock screen must know it is locked, or its self-test key wakes
     /// the display every 30 s (2026-11-26). Windows reports the state in `SessionFlags`.

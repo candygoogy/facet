@@ -66,7 +66,12 @@ struct Edge<'a> {
 pub fn check(metadata_json: &str) -> Result<Vec<Violation>, String> {
     let metadata: Value = serde_json::from_str(metadata_json)
         .map_err(|e| format!("cargo metadata output is not valid JSON: {e}"))?;
+    check_value(&metadata)
+}
 
+/// Like [`check`], operating on an already-parsed `cargo metadata` JSON value so callers
+/// that run multiple metadata checks avoid parsing the metadata DOM twice.
+pub fn check_value(metadata: &Value) -> Result<Vec<Violation>, String> {
     let packages = metadata
         .get("packages")
         .and_then(Value::as_array)

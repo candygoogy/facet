@@ -68,10 +68,14 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        ["licences"] => report(workspace_root().and_then(|root| check_licences(&cargo(), &root))),
-        ["boundaries"] => {
-            report(workspace_root().and_then(|root| check_boundaries(&cargo(), &root)))
-        }
+        ["licences"] => report(workspace_root().and_then(|root| {
+            let metadata = cargo_metadata_value(&cargo(), &root)?;
+            check_licences(&metadata)
+        })),
+        ["boundaries"] => report(workspace_root().and_then(|root| {
+            let metadata = cargo_metadata_value(&cargo(), &root)?;
+            check_boundaries(&metadata)
+        })),
         ["paths"] => report(workspace_root().and_then(|root| check_paths(&root))),
         ["shipped"] => report(workspace_root().and_then(|root| check_shipped(&cargo(), &root))),
         ["bench-diff", rest @ ..] => report(bench_diff::run(&to_strings(rest))),
@@ -198,6 +202,9 @@ fn check() -> Result<(), String> {
     let root = workspace_root()?;
     let cargo = cargo();
     let all = Instant::now();
+    // Licences and boundaries both inspect the same `cargo metadata` output; fetch and parse
+    // it once on first need rather than spawning cargo and building the JSON DOM twice.
+    let mut metadata_cache: Option<serde_json::Value> = None;
     for (number, (name, step)) in STEPS.iter().enumerate() {
         let label = format!("step {}/{} ({name})", number + 1, STEPS.len());
         println!("xtask: {label}");
@@ -205,8 +212,14 @@ fn check() -> Result<(), String> {
         let result = match step {
             Step::Cargo(args) => run_cargo(&cargo, &root, args),
             Step::Tests => run_tests(&cargo, &root),
-            Step::Licences => check_licences(&cargo, &root),
-            Step::Boundaries => check_boundaries(&cargo, &root),
+            Step::Licences => {
+                cached_metadata(&mut metadata_cache, || cargo_metadata_value(&cargo, &root))
+                    .and_then(check_licences)
+            }
+            Step::Boundaries => {
+                cached_metadata(&mut metadata_cache, || cargo_metadata_value(&cargo, &root))
+                    .and_then(check_boundaries)
+            }
             Step::Paths => check_paths(&root),
             Step::Hooks => check_hooks(&cargo, &root),
             Step::Shipped => check_shipped(&cargo, &root),
@@ -296,9 +309,27 @@ fn cargo_metadata(cargo: &OsString, root: &Path) -> Result<String, String> {
         .map_err(|e| format!("`cargo metadata` output is not UTF-8: {e}"))
 }
 
-fn check_licences(cargo: &OsString, root: &Path) -> Result<(), String> {
+/// The parsed `cargo metadata` in `cache`, fetched by `fetch` on first use. A failed fetch
+/// is returned (not kept), so it becomes the result of the step that needed it.
+fn cached_metadata(
+    cache: &mut Option<serde_json::Value>,
+    fetch: impl FnOnce() -> Result<serde_json::Value, String>,
+) -> Result<&serde_json::Value, String> {
+    if cache.is_none() {
+        *cache = Some(fetch()?);
+    }
+    cache
+        .as_ref()
+        .ok_or_else(|| "cargo metadata was not kept".to_owned())
+}
+
+fn cargo_metadata_value(cargo: &OsString, root: &Path) -> Result<serde_json::Value, String> {
     let json = cargo_metadata(cargo, root)?;
-    let failed = licences::failures(&json, licences::ALLOWED)?;
+    serde_json::from_str(&json).map_err(|e| format!("cargo metadata output is not valid JSON: {e}"))
+}
+
+fn check_licences(metadata: &serde_json::Value) -> Result<(), String> {
+    let failed = licences::failures_in_value(metadata, licences::ALLOWED)?;
     if failed.is_empty() {
         return Ok(());
     }
@@ -317,9 +348,8 @@ fn check_licences(cargo: &OsString, root: &Path) -> Result<(), String> {
     ))
 }
 
-fn check_boundaries(cargo: &OsString, root: &Path) -> Result<(), String> {
-    let json = cargo_metadata(cargo, root)?;
-    let violations = boundaries::check(&json)?;
+fn check_boundaries(metadata: &serde_json::Value) -> Result<(), String> {
+    let violations = boundaries::check_value(metadata)?;
     if violations.is_empty() {
         return Ok(());
     }
@@ -349,12 +379,12 @@ fn check_hooks(cargo: &OsString, root: &Path) -> Result<(), String> {
 /// ([`shipped::snip_names`]).
 fn check_shipped(cargo: &OsString, root: &Path) -> Result<(), String> {
     let dir = e2e::build_shipped(cargo, root, false)?;
-    e2e::verify_hooks(&dir, false)?;
     let mut found = 0;
     for program in shipped::PROGRAMS {
         let path = dir.join(program);
         let bytes =
             std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        e2e::verify_hooks_bytes(&path, &bytes, false)?;
         let names = shipped::snip_names(&bytes);
         for name in &names {
             eprintln!("  {program}: {name}");
@@ -386,4 +416,28 @@ fn check_paths(root: &Path) -> Result<(), String> {
         "{} local workspace path leak(s) in tracked files",
         leaks.len()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failed `cargo metadata` must come back as the step's own result, so `check` names
+    /// the step that failed; a fetched one is kept for the next step.
+    #[test]
+    fn metadata_is_fetched_once_and_a_failed_fetch_is_the_step_s_result() {
+        let mut cache = None;
+        let failed = cached_metadata(&mut cache, || Err("no cargo".to_owned()));
+        assert_eq!(failed.err(), Some("no cargo".to_owned()));
+        assert!(cache.is_none());
+        let mut fetches = 0;
+        for _ in 0..2 {
+            let got = cached_metadata(&mut cache, || {
+                fetches += 1;
+                Ok(serde_json::json!({ "packages": [] }))
+            });
+            assert_eq!(got.ok(), Some(&serde_json::json!({ "packages": [] })));
+        }
+        assert_eq!(fetches, 1);
+    }
 }

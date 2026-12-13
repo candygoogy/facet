@@ -84,6 +84,25 @@ const CPU_BUFFERS: usize = CPU_QUEUE as usize + 2;
 /// Longest block of silence `finish` writes at once.
 const SILENCE_BLOCK: usize = AUDIO_RATE as usize;
 
+/// Interleaved float samples to signed little-endian PCM. The baseline x64 build
+/// otherwise calls rintf for every sample (96,000 times a second for stereo).
+fn write_pcm(samples: &[f32], out: &mut [u8]) {
+    // In [2^23, 2^24) adjacent f32 values are one apart. Adding the midpoint
+    // keeps every clamped sample in that interval and rounds ties to even.
+    // Its bits (0x4b40_0000) end in 16 zeros, so the low half gives the signed
+    // offset directly. As with a float-to-integer cast, NaN gives silence.
+    const BIAS: f32 = 12_582_912.0;
+    for (o, &v) in out.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
+        let scaled = v.clamp(-1.0, 1.0) * 32767.0;
+        let s = if v.is_nan() {
+            0
+        } else {
+            (scaled + BIAS).to_bits() as i16
+        };
+        *o = s.to_le_bytes();
+    }
+}
+
 /// Which encoder a writer uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderKind {
@@ -1068,12 +1087,7 @@ impl VideoWriter {
                 return Err(MediaError::Audio("sound buffer pointer was null".into()));
             }
             let out = std::slice::from_raw_parts_mut(p, bytes);
-            for (o, &v) in out.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
-                // `round_ties_even` compiles to inline hardware `roundss`/SIMD rather than a
-                // per-sample `libm roundf` call (96,000 samples/s at 48 kHz stereo).
-                let s = (v.clamp(-1.0, 1.0) * 32767.0).round_ties_even() as i16;
-                o.copy_from_slice(&s.to_le_bytes());
-            }
+            write_pcm(samples, out);
             buf.Unlock().map_err(mf("Unlock"))?;
             buf.SetCurrentLength(len).map_err(mf("SetCurrentLength"))?;
             let s = MFCreateSample().map_err(mf("MFCreateSample"))?;
@@ -1318,6 +1332,35 @@ impl VideoWriter {
                     Ok(Some(s))
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pcm_matches_ties_even_at_every_half_step_and_its_neighbours() {
+        let mut samples = vec![
+            f32::NAN,
+            f32::from_bits(0xff80_0042),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            0.0,
+            -1.0,
+            1.0,
+        ];
+        for i in -32768..32768 {
+            let half = (i as f32 + 0.5) / 32767.0;
+            samples.extend([half.next_down(), half, half.next_up()]);
+        }
+        let mut bytes = vec![0; samples.len() * 2];
+        write_pcm(&samples, &mut bytes);
+        for (&v, &pair) in samples.iter().zip(bytes.as_chunks::<2>().0) {
+            let expected = (v.clamp(-1.0, 1.0) * 32767.0).round_ties_even() as i16;
+            assert_eq!(i16::from_le_bytes(pair), expected, "sample {v}");
         }
     }
 }

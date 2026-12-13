@@ -133,6 +133,23 @@ pub fn build_shipped(cargo: &OsString, root: &Path, hooks: bool) -> Result<PathB
     Ok(dir.join("release"))
 }
 
+/// Checks that the loaded program `bytes` (at `path`) were built with the test hooks
+/// (`hooks`) or without them, by [`xtask::shipped::has_hooks_marker`].
+pub fn verify_hooks_bytes(path: &Path, bytes: &[u8], hooks: bool) -> Result<(), String> {
+    match (xtask::shipped::has_hooks_marker(bytes), hooks) {
+        (true, true) | (false, false) => Ok(()),
+        (false, true) => Err(format!(
+            "{} was built without the test hooks: a test copy would ignore \
+             SNIP_DATA_DIR and use the user's own data folder; not started",
+            path.display()
+        )),
+        (true, false) => Err(format!(
+            "{} holds the test hooks, which the shipped program must not",
+            path.display()
+        )),
+    }
+}
+
 /// Checks that the three programs in `dir` were built with the test hooks (`hooks`) or
 /// without them, by [`xtask::shipped::has_hooks_marker`].
 pub fn verify_hooks(dir: &Path, hooks: bool) -> Result<(), String> {
@@ -140,22 +157,7 @@ pub fn verify_hooks(dir: &Path, hooks: bool) -> Result<(), String> {
         let path = dir.join(program);
         let bytes =
             std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        match (xtask::shipped::has_hooks_marker(&bytes), hooks) {
-            (true, true) | (false, false) => {}
-            (false, true) => {
-                return Err(format!(
-                    "{} was built without the test hooks: a test copy would ignore \
-                     SNIP_DATA_DIR and use the user's own data folder; not started",
-                    path.display()
-                ));
-            }
-            (true, false) => {
-                return Err(format!(
-                    "{} holds the test hooks, which the shipped program must not",
-                    path.display()
-                ));
-            }
-        }
+        verify_hooks_bytes(&path, &bytes, hooks)?;
     }
     Ok(())
 }

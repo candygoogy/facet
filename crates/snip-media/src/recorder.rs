@@ -637,12 +637,8 @@ impl<F> Default for Primed<F> {
 /// waiting for the timer's tick; `PRIME_WAIT_MS` only bounds a wait nobody ends.
 fn prime<F: Feed>(feed: &mut F, ready: impl Fn() -> bool) -> Primed<F::Frame> {
     let mut p = Primed::default();
-    while !ready() {
-        if p.gone.is_some() {
-            // The source says so again on every call at once: no longer polled.
-            std::thread::sleep(Duration::from_millis(1));
-            continue;
-        }
+    // A lost source has no more frames. The caller joins the encoder thread next.
+    while p.gone.is_none() && !ready() {
         match feed.next(PRIME_WAIT_MS) {
             Some(Event::Frame(f)) => p.held = Some(f),
             Some(Event::Closed) => p.gone = Some(StopReason::TargetClosed),
@@ -671,13 +667,12 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
     // The target closed or its display went during the countdown. The source says so again
     // on every call at once, so it is no longer polled; the recording stops at the start.
     let mut gone: Option<StopReason> = primed.gone;
-    let wait = Duration::from_millis(u64::from(timeout_ms));
     let (start, on_stop) = loop {
         let msg = if gone.is_some() {
-            match ctx.rx.recv_timeout(wait) {
+            // Only a message (or disconnection) can advance this countdown now.
+            match ctx.rx.recv() {
                 Ok(m) => Some(m),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return Ok(Ended::Discarded),
+                Err(_) => return Ok(Ended::Discarded),
             }
         } else {
             match ctx.rx.try_recv() {
@@ -1269,6 +1264,16 @@ fn fit_inside(src: Size, max: Size) -> Size {
     }
 }
 
+#[inline]
+fn div_round_u8(sum: u32, half: u32, c: u32, recip: u64) -> u8 {
+    // For c < 4096 and sum <= 255 * c, (sum + c/2) * ceil(2^32 / c) >> 32 equals (sum + c/2) / c.
+    if c < 4096 {
+        ((u64::from(sum + half) * recip) >> 32) as u8
+    } else {
+        ((sum + half) / c) as u8
+    }
+}
+
 /// `p` scaled to `to` (not larger than `p`) as RGB rows: each pixel the average of the
 /// pixels it covers.
 fn downscale_rgb(p: &Picture, to: Size) -> Vec<u8> {
@@ -1286,37 +1291,66 @@ fn downscale_rgb(p: &Picture, to: Size) -> Vec<u8> {
     }
     if sw == dw && sh == dh {
         // Fast 1:1 BGRA -> RGB swizzle (GPU-downscaled or already small enough).
-        for y in 0..dh {
-            let line = &p.bgra[y * p.stride..y * p.stride + dw * 4];
-            for px in line.as_chunks::<4>().0 {
-                out.extend_from_slice(&[px[2], px[1], px[0]]);
+        out.resize(dw * dh * 3, 0);
+        for (src, dst) in p.bgra.chunks(p.stride).zip(out.chunks_exact_mut(dw * 3)) {
+            let pixels = src.as_chunks::<4>().0;
+            for (px, rgb) in pixels.iter().zip(dst.as_chunks_mut::<3>().0) {
+                *rgb = [px[2], px[1], px[0]];
             }
         }
         return out;
     }
+    out.resize(dw * dh * 3, 0);
     let span = |i: usize, n: usize, len: usize| {
         let a = i * len / n;
         (a, ((i + 1) * len / n).max(a + 1).min(len))
     };
     let x_spans: Vec<(usize, usize)> = (0..dw).map(|x| span(x, dw, sw)).collect();
+    let min_xw = x_spans.iter().map(|&(a, b)| b - a).min().unwrap_or(1) as u32;
+    let max_xw = x_spans.iter().map(|&(a, b)| b - a).max().unwrap_or(1) as u32;
     let mut sums = vec![[0u32; 3]; dw];
-    for y in 0..dh {
+    for (y, dst_row) in out.chunks_exact_mut(dw * 3).enumerate() {
         let (y0, y1) = span(y, dh, sh);
         sums.fill([0; 3]);
         for row in y0..y1 {
-            let line = &p.bgra[row * p.stride..];
+            let pixels = p.bgra[row * p.stride..row * p.stride + sw * 4]
+                .as_chunks::<4>()
+                .0;
             for (s, &(x0, x1)) in sums.iter_mut().zip(&x_spans) {
-                for px in line[x0 * 4..x1 * 4].as_chunks::<4>().0 {
-                    s[0] += u32::from(px[2]);
-                    s[1] += u32::from(px[1]);
-                    s[2] += u32::from(px[0]);
+                let (mut r, mut g, mut b) = (s[0], s[1], s[2]);
+                for px in &pixels[x0..x1] {
+                    r += u32::from(px[2]);
+                    g += u32::from(px[1]);
+                    b += u32::from(px[0]);
                 }
+                *s = [r, g, b];
             }
         }
         let rows = (y1 - y0) as u32;
-        for (s, &(x0, x1)) in sums.iter().zip(&x_spans) {
-            let c = ((x1 - x0) as u32 * rows).max(1);
-            out.extend(s.iter().map(|v| ((v + c / 2) / c) as u8));
+        let c_lo = (min_xw * rows).max(1);
+        let c_hi = (max_xw * rows).max(1);
+        let r_lo = (1u64 << 32).div_ceil(u64::from(c_lo));
+        let r_hi = (1u64 << 32).div_ceil(u64::from(c_hi));
+        for ((s, &(x0, x1)), rgb) in sums
+            .iter()
+            .zip(&x_spans)
+            .zip(dst_row.as_chunks_mut::<3>().0)
+        {
+            let xw = (x1 - x0) as u32;
+            let (c, recip) = if xw == min_xw {
+                (c_lo, r_lo)
+            } else if xw == max_xw {
+                (c_hi, r_hi)
+            } else {
+                let c = (xw * rows).max(1);
+                (c, (1u64 << 32).div_ceil(u64::from(c)))
+            };
+            let half = c / 2;
+            *rgb = [
+                div_round_u8(s[0], half, c, recip),
+                div_round_u8(s[1], half, c, recip),
+                div_round_u8(s[2], half, c, recip),
+            ];
         }
     }
     out
@@ -2537,6 +2571,81 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_source_ends_priming_and_handles_start_and_cancellation() {
+        for (lost, reason) in [
+            (Step::Closed, StopReason::TargetClosed),
+            (Step::DisplayLost, StopReason::DisplayLost),
+        ] {
+            // Priming stops as soon as the source reports loss and keeps the last frame.
+            let r = rig(u64::MAX);
+            let mut feed = Script {
+                steps: [Step::Frame(42), lost].into(),
+                tx: r.tx.clone(),
+            };
+            let checks = std::cell::Cell::new(0);
+            let primed = prime(&mut feed, || {
+                checks.set(checks.get() + 1);
+                checks.get() > 2
+            });
+            assert_eq!(checks.get(), 2);
+            assert_eq!(primed.held, Some(42));
+            assert_eq!(primed.gone, Some(reason));
+
+            // Discard after SoundDone cancels cleanly without calling the stop callback or
+            // polling the lost source again.
+            let calls = Arc::new(AtomicI64::new(0));
+            let mut closed_feed = Closed(Arc::clone(&calls));
+            r.tx.send(ToFrames::SoundDone(false)).unwrap();
+            r.tx.send(ToFrames::Discard).unwrap();
+            let ended = run(&mut closed_feed, &mut Written::default(), &r.ctx, primed).unwrap();
+            assert!(matches!(ended, Ended::Discarded));
+            assert!(r.stops.lock().unwrap().is_empty());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+            // Stop or owner disconnect during the armed wait also discards without polling.
+            for send_stop in [true, false] {
+                let r = rig(u64::MAX);
+                let calls = Arc::new(AtomicI64::new(0));
+                let mut closed_feed = Closed(Arc::clone(&calls));
+                let primed = Primed {
+                    held: Some(42),
+                    gone: Some(reason),
+                };
+                if send_stop {
+                    r.tx.send(ToFrames::Stop(audio::now())).unwrap();
+                } else {
+                    drop(r.tx);
+                }
+                let ended = run(&mut closed_feed, &mut Written::default(), &r.ctx, primed).unwrap();
+                assert!(matches!(ended, Ended::Discarded));
+                assert!(r.stops.lock().unwrap().is_empty());
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+            }
+
+            // Start after a priming loss stops at the start with the original reason and
+            // preserves message order (SoundDone before Start), without polling the source.
+            let r = rig(u64::MAX);
+            let calls = Arc::new(AtomicI64::new(0));
+            let mut closed_feed = Closed(Arc::clone(&calls));
+            let primed = Primed {
+                held: Some(42),
+                gone: Some(reason),
+            };
+            r.tx.send(ToFrames::SoundDone(false)).unwrap();
+            let stops = Arc::clone(&r.stops);
+            r.tx.send(ToFrames::Start(
+                audio::now(),
+                Box::new(move |why| stops.lock().unwrap().push(why)),
+            ))
+            .unwrap();
+            let ended = run(&mut closed_feed, &mut Written::default(), &r.ctx, primed).unwrap();
+            assert!(matches!(ended, Ended::TooShort));
+            assert_eq!(*r.stops.lock().unwrap(), vec![reason]);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
     fn a_window_closed_during_the_countdown_is_not_polled_and_stops_at_the_start() {
         let r = rig(u64::MAX);
         let calls = Arc::new(AtomicI64::new(0));
@@ -2647,6 +2756,99 @@ mod tests {
         assert_eq!(classify(&enc, true, true), StopReason::DiskFull);
         assert_eq!(classify(&enc, false, false), StopReason::WriteFailed);
         assert_eq!(classify(&enc, false, true), StopReason::EncoderFailed);
+    }
+
+    #[test]
+    fn downscale_box_filter_and_reciprocal_match_reference() {
+        for c in (1u32..=128).chain([255, 256, 511, 512, 1023, 1024, 2047, 2048, 4094, 4095, 4096])
+        {
+            let recip = (1u64 << 32).div_ceil(u64::from(c));
+            let half = c / 2;
+            for q in [0u32, 1, 127, 254, 255] {
+                for delta in [0u32, half.saturating_sub(1), half, c - 1] {
+                    let sum = (q * c + delta).min(255 * c);
+                    assert_eq!(
+                        div_round_u8(sum, half, c, recip),
+                        ((sum + half) / c) as u8,
+                        "c={c} sum={sum}"
+                    );
+                }
+            }
+        }
+        for &(sw, sh, dw, dh, pad) in &[
+            (137usize, 89usize, 53usize, 31usize, 7usize),
+            (64, 36, 16, 9, 0),
+            (17, 11, 31, 19, 4),
+            (1, 5, 1, 2, 13),
+        ] {
+            let stride = sw * 4 + pad;
+            let p = Picture {
+                size: Size {
+                    w: sw as u32,
+                    h: sh as u32,
+                },
+                stride,
+                bgra: (0..sh * stride - pad)
+                    .map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8)
+                    .collect(),
+            };
+            let span = |i: usize, n: usize, len: usize| {
+                let a = i * len / n;
+                (a, ((i + 1) * len / n).max(a + 1).min(len))
+            };
+            let mut expected = Vec::with_capacity(dw * dh * 3);
+            for y in 0..dh {
+                let (y0, y1) = span(y, dh, sh);
+                for x in 0..dw {
+                    let (x0, x1) = span(x, dw, sw);
+                    let mut sum = [0u32; 3];
+                    for row in y0..y1 {
+                        for col in x0..x1 {
+                            let at = row * stride + col * 4;
+                            sum[0] += u32::from(p.bgra[at + 2]);
+                            sum[1] += u32::from(p.bgra[at + 1]);
+                            sum[2] += u32::from(p.bgra[at]);
+                        }
+                    }
+                    let c = ((x1 - x0) * (y1 - y0)) as u32;
+                    expected.extend(sum.iter().map(|v| ((v + c / 2) / c) as u8));
+                }
+            }
+            assert_eq!(
+                downscale_rgb(
+                    &p,
+                    Size {
+                        w: dw as u32,
+                        h: dh as u32
+                    }
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn thumbnail_rgb_matches_a_pixel_walk_with_and_without_row_padding() {
+        for w in 1..=65 {
+            for pad in [0, 1, 4, 17] {
+                let stride = w * 4 + pad;
+                let size = Size { w: w as u32, h: 3 };
+                let p = Picture {
+                    size,
+                    stride,
+                    // The last row need not include its padding.
+                    bgra: (0..3 * stride - pad).map(|i| (i * 43) as u8).collect(),
+                };
+                let mut expected = Vec::new();
+                for y in 0..3 {
+                    for x in 0..w {
+                        let at = y * stride + x * 4;
+                        expected.extend(p.bgra[at..at + 3].iter().rev().copied());
+                    }
+                }
+                assert_eq!(downscale_rgb(&p, size), expected);
+            }
+        }
     }
 
     #[test]

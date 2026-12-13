@@ -25,6 +25,11 @@ const WORK_SUFFIX: &[u8] = b"space";
 /// Returns `(line_number, trimmed_line)` for every line in `text` that contains a local
 /// drive-letter workspace path (case-insensitive, with `\` or `/`).
 pub fn scan_text(text: &str) -> Vec<(usize, String)> {
+    // Most source files have no drive separator. Rule those out in bulk before
+    // splitting lines and checking the drive letter and folder name.
+    if !text.contains(":/") && !text.contains(":\\") {
+        return Vec::new();
+    }
     let mut hits = Vec::new();
     for (idx, line) in text.lines().enumerate() {
         if line_has_leak(line.as_bytes()) {
@@ -108,4 +113,25 @@ fn line_has_leak(bytes: &[u8]) -> bool {
         i += 1;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_filter_matches_the_line_scan_for_each_separator() {
+        for separator in ["/", "\\", "//", "\\/", "/\\", "", " ", "\n/"] {
+            for drive in ["d:", "D:", "C:", "D"] {
+                let text = format!("text\r\n  {drive}{separator}WoRkSpAcE  \nend");
+                let expected: Vec<_> = text
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, line)| line_has_leak(line.as_bytes()))
+                    .map(|(i, line)| (i + 1, line.trim().to_owned()))
+                    .collect();
+                assert_eq!(scan_text(&text), expected);
+            }
+        }
+    }
 }
