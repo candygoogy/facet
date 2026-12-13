@@ -33,22 +33,6 @@ pub(crate) fn is_valid(b: &Bitmap) -> bool {
     b.size.w > 0 && b.size.h > 0 && expected == Some(b.bgra.len())
 }
 
-/// True when every BGRA pixel in `bgra` has alpha 255.
-///
-/// Checks 512-pixel blocks with a contiguous 64-bit bitwise AND so the inner loop
-/// auto-vectorises cleanly while still stopping early on pictures with transparency.
-pub(crate) fn is_opaque(bgra: &[u8]) -> bool {
-    const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
-    bgra.chunks(2048).all(|chunk| {
-        let (pairs, rem) = chunk.as_chunks::<8>();
-        let mut acc = ALPHA_MASK;
-        for pair in pairs {
-            acc &= u64::from_le_bytes(*pair);
-        }
-        acc == ALPHA_MASK && rem.as_chunks::<4>().0.iter().all(|px| px[3] == 255)
-    })
-}
-
 /// Ceiling reciprocals `ceil(2^24 / a)` for `1 <= a <= 254` so `(c.min(a) * 255 + a / 2) / a`
 /// computes identically without an integer division (`((n * RECIP[a]) >> 24)` fits `u32` and
 /// is exact for every `n <= 254 * 255 + 127 = 64_897` since `64_897 * 253 < 2^24`).
