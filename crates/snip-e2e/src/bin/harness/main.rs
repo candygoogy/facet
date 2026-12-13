@@ -1184,6 +1184,13 @@ fn e2e_cases(args: &Args) -> Result<bool, String> {
     let menu_pattern = ctx.start_pattern(&["--menu"])?;
     report("open menu".to_owned(), run_menu_case(&ctx, snip.pid()));
     drop(menu_pattern);
+    // The pointer inside the selection, taken out of the picture over its part only.
+    let plain_pattern = ctx.start_pattern(&[])?;
+    report(
+        "pointer inside the selection, pointer-only clean patch".to_owned(),
+        run_pointer_patch_case(&ctx, snip.pid()),
+    );
+    drop(plain_pattern);
     // The text tools, on the pattern's patch of text.
     match text::patch(&ctx) {
         Ok(patch) => {
@@ -1363,6 +1370,98 @@ fn run_menu_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
         return Err("the pattern outside the menu is changed".to_owned());
     }
     Ok(())
+}
+
+/// Facet's log line for each monitor's pointer-free picture, with how it was used (`fit=`).
+const CLEAN_PICTURE: &[&str] = &["overlay clean picture"];
+
+/// The pointer drawn into the frozen picture, inside the selection, is taken out over its
+/// part only: the clipboard holds the pattern everywhere (no pointer pixel, no seam at the
+/// part's edge), and Facet logs the pointer-only path. Runs after the recording cases: the
+/// helper ended mid-recording leaves Windows drawing the pointer into Desktop Duplication's
+/// picture for the rest of the run, which puts every capture on the pointer-free path.
+fn run_pointer_patch_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
+    ctx.write_settings("rectangle", false)?;
+    wait_idle(pid);
+    let cleans_before = ctx.log.count(CLEAN_PICTURE);
+    // The pointer rests at (100,100) of the primary monitor from the key on.
+    trigger_and_wait_for_overlay(ctx, pid, true)?;
+    let p = ctx.primary().bounds;
+    let sel = Rect {
+        left: p.left + 20,
+        top: p.top + 20,
+        right: p.left + 420,
+        bottom: p.top + 320,
+    };
+    drag(&line((sel.left, sel.top), (sel.right - 1, sel.bottom - 1)))?;
+    if !sys::wait_for(Duration::from_secs(2), || !sys::any_visible(pid, OVERLAY)) {
+        sys::press_key(0x1B);
+        return Err("the overlay did not close".to_owned());
+    }
+    let clip = clipboard_picture(CLIPBOARD_LIMIT);
+    let _ = take_saved_file(ctx);
+    let clip = clip?;
+    let line = ctx
+        .log
+        .wait_for_more(CLEAN_PICTURE, cleans_before, wait::LIMIT)
+        .map_err(|e| format!("no pointer-free picture: Windows drew the pointer apart ({e})"))?;
+    let part = pointer_part(&line)
+        .ok_or_else(|| format!("not the pointer-only path: {}", fit_of(&line)))?;
+    // The part, on the primary monitor (its own pixels), lies wholly in the selection, so
+    // the check below covers the pointer, its margin and the part's edges.
+    let part = part.translate(p.left, p.top);
+    if part.intersect(&sel) != Some(part) {
+        return Err(format!(
+            "the pointer's part {part:?} is not inside the selection {sel:?}"
+        ));
+    }
+    if clip.size != sel.size() {
+        return Err(format!("size {:?}", clip.size));
+    }
+    let mut wrong = Vec::new();
+    for y in sel.top..sel.bottom {
+        for x in sel.left..sel.right {
+            let got = clip.pixel((x - sel.left) as u32, (y - sel.top) as u32);
+            if got != Some(ctx.expected(x, y)) {
+                wrong.push((x, y));
+            }
+        }
+    }
+    if let (Some(first), Some(last)) = (wrong.first(), wrong.last()) {
+        return Err(format!(
+            "{} pixels differ from the pattern, {first:?} to {last:?} (pointer part {part:?})",
+            wrong.len()
+        ));
+    }
+    Ok(())
+}
+
+/// The first part of `fit=Some(Pointer([Rect { left: .., top: .., right: .., bottom: .. }, ..]))`
+/// in a clean-picture log line; `None` for any other fit.
+fn pointer_part(line: &str) -> Option<Rect> {
+    let rest = &line[line.find("fit=Some(Pointer([Rect {")? + 24..];
+    let num = |key: &str| -> Option<i32> {
+        let at = rest.find(key)? + key.len();
+        let digits: String = rest[at..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        digits.parse().ok()
+    };
+    let r = Rect {
+        left: num("left: ")?,
+        top: num("top: ")?,
+        right: num("right: ")?,
+        bottom: num("bottom: ")?,
+    };
+    (!r.is_empty()).then_some(r)
+}
+
+/// The `fit=` field of a clean-picture log line, for the failure message.
+fn fit_of(line: &str) -> &str {
+    line.find("fit=")
+        .map(|at| line[at..].split(" pointer_in_picture").next().unwrap_or(""))
+        .unwrap_or("no fit= field")
 }
 
 // ---------- Quick markup ----------
@@ -2902,6 +3001,26 @@ fn delete_new_screenshots(folder: &Path, before: &[PathBuf]) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pointer_part_is_read_from_the_clean_picture_line() {
+        let line = "INFO overlay clean picture monitor=0 method=GraphicsCapture clean_ms=13.5 \
+                    replaced=true fit=Some(Pointer([Rect { left: 36, top: 36, right: 165, bottom: 165 }, \
+                    Rect { left: 0, top: 0, right: 0, bottom: 0 }])) pointer_in_picture=false";
+        assert_eq!(
+            pointer_part(line),
+            Some(Rect {
+                left: 36,
+                top: 36,
+                right: 165,
+                bottom: 165
+            })
+        );
+        let whole = "INFO overlay clean picture replaced=true fit=Some(Whole(\"HDR monitor\")) \
+                     pointer_in_picture=false";
+        assert_eq!(pointer_part(whole), None);
+        assert_eq!(fit_of(whole), "fit=Some(Whole(\"HDR monitor\"))");
+    }
 
     /// The smooth run's editor: a 2401 x 1401 capture at 150 % opens in a window of the
     /// picture at 100 % (2545 x 1617 client pixels on a 4K work area), where it shows
