@@ -2123,3 +2123,64 @@ fn keyboard_selection_disables_zone_hover_and_switching_to_rectangle_prefetches(
         "switching to Rectangle mode must prefetch window parts"
     );
 }
+
+#[test]
+fn space_unmute_after_moving_while_muted_lights_where_the_pointer_rested() {
+    // Muted before first move (or while travelling fast), then moved onto button and rested:
+    // pressing Space to unmute must light the button immediately, not stay dead.
+    let overlay = settled_overlay_at(false, || Some(at(100, 100)));
+    overlay.state.borrow_mut().pointer_now = || None;
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert!(overlay.state.borrow().session.as_ref().unwrap().zones.warm() == false);
+    // Move to the button while muted, long enough ago to count as rested.
+    {
+        let mut state = overlay.state.borrow_mut();
+        let past = Instant::now() - FIRST_TUNE.rest - Duration::from_millis(20);
+        state.session.as_mut().unwrap().last_pointer = Some(ON_BUTTON);
+        state.hover_zone_at(ON_BUTTON, past);
+    }
+    assert_eq!(lit(&overlay), None, "still muted");
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert_eq!(
+        lit(&overlay),
+        Some(button()),
+        "unmuting with Space after resting on a target must light it at once"
+    );
+}
+
+#[test]
+fn magnetic_snap_targets_update_when_parts_arrive_under_a_resting_pointer() {
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let source = app_zones(ZoneTree::new(window(), []), Some(app_tree(true)));
+    let overlay = zones_shown_with(
+        overlay,
+        layout,
+        true,
+        RectangleZones::Parts,
+        true,
+        ZonesLight::Settled,
+        source,
+    );
+    // Hover over the window before its parts arrive, then rest until it lights.
+    let press = at(203, 203);
+    overlay.state.borrow_mut().on_move(press, false);
+    overlay
+        .state
+        .borrow_mut()
+        .on_loupe_timer(Instant::now() + Duration::from_secs(1));
+    assert_eq!(lit(&overlay), Some(window()));
+    // Parts arrive while the pointer stays completely still.
+    overlay.state.borrow_mut().take_zones();
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .magnetic
+            .window_rects
+            .contains(&button()),
+        "late parts arriving under a resting pointer must join magnetic snap targets"
+    );
+}

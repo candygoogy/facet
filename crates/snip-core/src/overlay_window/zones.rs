@@ -633,11 +633,36 @@ impl State {
         if s.press.is_some() || !self.zones_allowed(s) {
             return false;
         }
+        let now = Instant::now();
         let Some(s) = &mut self.session else {
             return false;
         };
         s.zones.muted = !s.zones.muted;
         s.zones.cool();
+        if !s.zones.muted
+            && self.zones_light == ZonesLight::Settled
+            && let Some(p) = s.last_pointer
+        {
+            if s.zones.opened_at.is_some_and(|at| at != p) {
+                s.zones.opened_at = None;
+            }
+            if s.zones.opened_at.is_none() && !s.zones.pace.shown() {
+                if s.zones.rest.is_some_and(|(_, since)| {
+                    now.saturating_duration_since(since) >= FIRST_TUNE.rest
+                }) || s.zones.pace.tick(now)
+                {
+                    s.zones.pace.nudge();
+                } else {
+                    if let Some((at, since)) = s.zones.rest {
+                        let scale = self.layout.nearest(at).scale_percent;
+                        if let Some(s) = &mut self.session {
+                            s.zones.pace.sample(at, scale, since);
+                        }
+                    }
+                    self.arm_lens_timer(now);
+                }
+            }
+        }
         self.refresh_zone();
         true
     }
@@ -663,6 +688,7 @@ impl State {
             }
             self.prefetch_zones();
             self.zones_came();
+            self.zones_to_snap();
         }
         self.poll_panels();
     }
@@ -807,6 +833,9 @@ impl State {
         // takes it, and a zone lights only while it reads settled.
         if !self.session.as_ref().is_some_and(|s| self.zones_on(s)) {
             if let Some(s) = &mut self.session {
+                if s.zones.opened_at.is_some_and(|at| at != p) {
+                    s.zones.opened_at = None;
+                }
                 s.zones.cool();
             }
             return self.light_zone(None, p, now);
@@ -1011,6 +1040,7 @@ impl State {
     pub(super) fn end_step_up_hold(&mut self, now: Instant) {
         let Some(s) = &mut self.session else { return };
         s.zones.step_up = None;
+        let _ = s.zones.pace.tick(now);
         let Some((p, _)) = s.zones.rest else { return };
         let follows = s.zones.following();
         if !follows || !self.session.as_ref().is_some_and(|s| self.zones_on(s)) {
