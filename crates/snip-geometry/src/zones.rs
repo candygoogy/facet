@@ -309,7 +309,7 @@ const CONTROL_TYPES: [&str; 41] = [
     "Title bar",
     "Separator",
     "Zoom view",
-    "Bar",
+    "App bar",
 ];
 
 /// The everyday name of UI Automation ControlType `id`; "Area" for one outside

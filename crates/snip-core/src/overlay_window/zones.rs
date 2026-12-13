@@ -593,12 +593,12 @@ impl ZoneHover {
 }
 
 /// The breadcrumb of `chain` (largest first) with `picked` its picked level, in everyday
-/// words: each zone's name ([`Zone::name`]; the window level by its app, from `title`)
-/// joined by "›", levels of the same kind in a row numbered ("Section 2"), then the
-/// picked zone's `size` in pixels, what the click takes. Returns the text and the byte
-/// range of the picked name, for [`snip_render::Tooltip::bold`]. A chain longer than five
-/// levels keeps the window, the picked level and its neighbours and the smallest, and
-/// leaves out the others as "…".
+/// words: each zone's name ([`Zone::name`]; the window level by its app when its `title`
+/// names one, [`app_name`]) joined by "›", and beside the picked name the `size` in pixels
+/// of what the click takes, so each wheel step shows what changed. Returns the text and
+/// the byte range of the picked name, for [`snip_render::Tooltip::bold`]. A chain longer
+/// than five levels keeps the window, the picked level and its neighbours and the
+/// smallest, and leaves out the others as "…".
 pub(super) fn breadcrumb(
     chain: &[Zone],
     picked: usize,
@@ -609,8 +609,15 @@ pub(super) fn breadcrumb(
     const ALL: usize = 5;
     let last = chain.len().saturating_sub(1);
     let shows = |i: usize| chain.len() <= ALL || i == 0 || i == last || i.abs_diff(picked) <= 1;
+    let app = app_name(title);
+    // A document is a page in a browser; elsewhere (an editor, a mail) its content.
+    let page = if app.is_some_and(is_browser) {
+        "Page"
+    } else {
+        "Content"
+    };
     // At most five names, two gaps and the size: one allocation for a wheel step.
-    let slot = "Column header 99".len() + CRUMB_SEP.len();
+    let slot = "Column header".len() + CRUMB_SEP.len();
     let mut text = String::with_capacity((ALL + 2) * slot + APP_MOST * 3 + 24);
     let mut bold = (0, 0);
     let mut gap = false;
@@ -628,55 +635,69 @@ pub(super) fn breadcrumb(
             text.push_str(CRUMB_SEP);
         }
         let start = text.len();
-        if zone.kind == ZoneKind::Window {
-            push_app_name(&mut text, title);
-        } else {
-            let name = zone.name();
-            text.push_str(name);
-            // Numbered within a run of the same name: its place, when the run has two or more.
-            let same = |z: &Zone| z.kind != ZoneKind::Window && z.name() == name;
-            let before = chain[..i].iter().rev().take_while(|z| same(z)).count();
-            let after = chain[i + 1..].iter().take_while(|z| same(z)).count();
-            if before + after > 0 {
-                let _ = write!(text, " {}", before + 1);
-            }
+        match (zone.kind, zone.control) {
+            (ZoneKind::Window, _) => match app {
+                Some(name) => push_app_name(&mut text, name),
+                None => text.push_str("Window"),
+            },
+            (ZoneKind::Part, DOCUMENT) => text.push_str(page),
+            _ => text.push_str(zone.name()),
         }
         if i == picked {
             let at = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
             bold = (at(start), at(text.len()));
+            let _ = write!(text, " ({} \u{d7} {})", size.0, size.1);
         }
     }
-    let _ = write!(text, " \u{b7} {} \u{d7} {}", size.0, size.1);
     (text, bold)
 }
 
-/// At most this many characters of an app's name in the breadcrumb.
-const APP_MOST: usize = 24;
+/// UI Automation's `UIA_DocumentControlTypeId`.
+const DOCUMENT: u16 = 50_030;
 
-/// The window level's name for the breadcrumb: the app, as the last part of window title
-/// `title` ("notes.txt - Notepad" gives "Notepad"; apps put their own name last), without
-/// invisible characters (Edge writes "Microsoft\u{200b}Edge"), cut at [`APP_MOST`]
-/// characters; "Window" for a window with no title.
-fn push_app_name(text: &mut String, title: &str) {
+/// At most this many characters of an app's name in the breadcrumb.
+const APP_MOST: usize = 18;
+
+/// The app a window title names: its last part after a separator ("notes.txt - Notepad"
+/// gives "Notepad"; apps put their own name last), as it stands in the title (see
+/// [`push_app_name`]). `None` for a title with no separator, which is a document's or a
+/// folder's name ("Downloads", "Inbox (3)"), not the app's, or for an empty last part.
+fn app_name(title: &str) -> Option<&str> {
     let from = [" - ", " \u{2013} ", " \u{2014} ", " | "]
         .iter()
         .filter_map(|sep| title.rfind(sep).map(|i| i + sep.len()))
-        .max()
-        .unwrap_or(0);
-    let shown = |c: &char| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}' | '\u{2060}');
+        .max()?;
     let name = title[from..].trim();
+    name.chars()
+        .any(|c| shown_char(c) && !c.is_whitespace())
+        .then_some(name)
+}
+
+/// Not an invisible character (Edge writes "Microsoft\u{200b} Edge").
+fn shown_char(c: char) -> bool {
+    !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}' | '\u{2060}')
+}
+
+/// Writes app name `name` ([`app_name`]) into `text` without its invisible characters, cut
+/// at [`APP_MOST`] characters with "…"; no allocation of its own.
+fn push_app_name(text: &mut String, name: &str) {
+    let mut chars = name.chars().filter(|&c| shown_char(c));
     let start = text.len();
-    let mut chars = name.chars().filter(shown);
     text.extend(chars.by_ref().take(APP_MOST));
     if chars.next().is_some() {
-        let cut = text[start..].trim_end().len();
-        text.truncate(start + cut);
+        let kept = text[start..].trim_end().len();
+        text.truncate(start + kept);
         text.push('\u{2026}');
     }
-    if text[start..].trim().is_empty() {
-        text.truncate(start);
-        text.push_str("Window");
-    }
+}
+
+/// Whether `app` (from [`app_name`]) is a web browser, whose documents are pages.
+fn is_browser(app: &str) -> bool {
+    [
+        "Edge", "Chrome", "Firefox", "Brave", "Opera", "Vivaldi", "Chromium",
+    ]
+    .iter()
+    .any(|b| app.contains(b))
 }
 
 /// With [`ZonesLight::Settled`], `zone` just lit (or none) at `now`: when it is the window
