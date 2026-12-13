@@ -55,33 +55,171 @@ impl Job {
         if opaque {
             return Some(part);
         }
-        let transparent = |px: &[u8; 4]| px[3] == 0;
         match &mut part {
             Cow::Owned(owned) => {
                 // Already owned from cropping: whiten transparent pixels in a single pass.
-                for px in owned.bgra.as_chunks_mut::<4>().0 {
-                    if transparent(px) {
-                        *px = [0xff; 4];
-                    }
-                }
+                whiten_transparent(&mut owned.bgra);
             }
             Cow::Borrowed(borrowed) => {
-                if let Some(first) = borrowed
-                    .bgra
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .position(transparent)
-                {
-                    for px in &mut part.to_mut().bgra.as_chunks_mut::<4>().0[first..] {
-                        if transparent(px) {
-                            *px = [0xff; 4];
-                        }
-                    }
+                if let Some(first) = first_transparent_pixel(&borrowed.bgra) {
+                    whiten_transparent(&mut part.to_mut().bgra[first * 4..]);
                 }
             }
         }
         Some(part)
+    }
+}
+
+/// Index (in pixels) of the first BGRA pixel whose alpha byte is 0, or `None`.
+fn first_transparent_pixel(bgra: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-checked AVX2 support above.
+            return unsafe { first_transparent_pixel_avx2(bgra) };
+        }
+        if std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: runtime-checked SSE2 support above.
+            return unsafe { first_transparent_pixel_sse2(bgra) };
+        }
+    }
+    first_transparent_pixel_scalar(bgra)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn first_transparent_pixel_avx2(bgra: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_setzero_si256,
+    };
+
+    const ALPHA_MASK: u32 = 0x8888_8888;
+    let blocks = bgra.len() / 32;
+    let zero = _mm256_setzero_si256();
+    let ptr = bgra.as_ptr();
+    for k in 0..blocks {
+        // SAFETY: `k < blocks` guarantees `k * 32 + 32 <= bgra.len()`.
+        let mask = unsafe {
+            let v = _mm256_loadu_si256(ptr.add(k * 32).cast::<__m256i>());
+            _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)) as u32 & ALPHA_MASK
+        };
+        if mask != 0 {
+            return Some(k * 8 + (mask.trailing_zeros() / 4) as usize);
+        }
+    }
+    first_transparent_pixel_scalar(&bgra[blocks * 32..]).map(|i| blocks * 8 + i)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn first_transparent_pixel_sse2(bgra: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_setzero_si128,
+    };
+
+    const ALPHA_MASK: i32 = 0x8888;
+    let blocks = bgra.len() / 16;
+    let zero = _mm_setzero_si128();
+    let ptr = bgra.as_ptr();
+    for k in 0..blocks {
+        // SAFETY: `k < blocks` guarantees `k * 16 + 16 <= bgra.len()`.
+        let mask = unsafe {
+            let v = _mm_loadu_si128(ptr.add(k * 16).cast::<__m128i>());
+            (_mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) & ALPHA_MASK) as u32
+        };
+        if mask != 0 {
+            return Some(k * 4 + (mask.trailing_zeros() / 4) as usize);
+        }
+    }
+    first_transparent_pixel_scalar(&bgra[blocks * 16..]).map(|i| blocks * 4 + i)
+}
+
+fn first_transparent_pixel_scalar(bgra: &[u8]) -> Option<usize> {
+    bgra.as_chunks::<4>().0.iter().position(|px| px[3] == 0)
+}
+
+/// Replaces every BGRA pixel with alpha 0 in `bgra` by opaque white `[0xff; 4]`.
+fn whiten_transparent(bgra: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-checked AVX2 support above.
+            unsafe { whiten_transparent_avx2(bgra) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: runtime-checked SSSE3 support above.
+            unsafe { whiten_transparent_ssse3(bgra) };
+            return;
+        }
+    }
+    whiten_transparent_scalar(bgra);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn whiten_transparent_avx2(bgra: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
+        _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_storeu_si256,
+    };
+
+    const ALPHA_MASK: u32 = 0x8888_8888;
+    let blocks = bgra.len() / 32;
+    let zero = _mm256_setzero_si256();
+    let shuf_a = _mm256_setr_epi8(
+        3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15, 3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11,
+        11, 15, 15, 15, 15,
+    );
+    let ptr = bgra.as_mut_ptr();
+    for k in 0..blocks {
+        let off = k * 32;
+        // SAFETY: `k < blocks` guarantees `off + 32 <= bgra.len()`.
+        unsafe {
+            let v = _mm256_loadu_si256(ptr.add(off).cast::<__m256i>());
+            let eq = _mm256_cmpeq_epi8(v, zero);
+            if (_mm256_movemask_epi8(eq) as u32 & ALPHA_MASK) != 0 {
+                let mask = _mm256_shuffle_epi8(eq, shuf_a);
+                _mm256_storeu_si256(ptr.add(off).cast::<__m256i>(), _mm256_or_si256(v, mask));
+            }
+        }
+    }
+    whiten_transparent_scalar(&mut bgra[blocks * 32..]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn whiten_transparent_ssse3(bgra: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_setr_epi8,
+        _mm_setzero_si128, _mm_shuffle_epi8, _mm_storeu_si128,
+    };
+
+    const ALPHA_MASK: i32 = 0x8888;
+    let blocks = bgra.len() / 16;
+    let zero = _mm_setzero_si128();
+    let shuf_a = _mm_setr_epi8(3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15);
+    let ptr = bgra.as_mut_ptr();
+    for k in 0..blocks {
+        let off = k * 16;
+        // SAFETY: `k < blocks` guarantees `off + 16 <= bgra.len()`.
+        unsafe {
+            let v = _mm_loadu_si128(ptr.add(off).cast::<__m128i>());
+            let eq = _mm_cmpeq_epi8(v, zero);
+            if (_mm_movemask_epi8(eq) & ALPHA_MASK) != 0 {
+                let mask = _mm_shuffle_epi8(eq, shuf_a);
+                _mm_storeu_si128(ptr.add(off).cast::<__m128i>(), _mm_or_si128(v, mask));
+            }
+        }
+    }
+    whiten_transparent_scalar(&mut bgra[blocks * 16..]);
+}
+
+fn whiten_transparent_scalar(bgra: &mut [u8]) {
+    for px in bgra.as_chunks_mut::<4>().0 {
+        if px[3] == 0 {
+            *px = [0xff; 4];
+        }
     }
 }
 
@@ -332,5 +470,36 @@ mod tests {
         });
         assert!(done.text.is_ok());
         assert!(same_arc.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn simd_transparency_scan_and_whiten_match_scalar_for_all_positions_and_tails() {
+        for pixels in [0usize, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 67] {
+            // All opaque -> None
+            let mut opaque = vec![0u8; pixels * 4];
+            for (i, px) in opaque.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *px = [0, (i * 7) as u8, 0, ((i % 255) + 1) as u8];
+            }
+            assert_eq!(first_transparent_pixel(&opaque), None, "pixels={pixels}");
+            let mut w_got = opaque.clone();
+            whiten_transparent(&mut w_got);
+            assert_eq!(w_got, opaque, "opaque whiten pixels={pixels}");
+
+            // Single transparent pixel at every position (with non-zero colour bytes too).
+            for pos in 0..pixels {
+                let mut buf = opaque.clone();
+                buf[pos * 4..pos * 4 + 4].copy_from_slice(&[10, 20, 30, 0]);
+                assert_eq!(
+                    first_transparent_pixel(&buf),
+                    Some(pos),
+                    "pixels={pixels} pos={pos}"
+                );
+                let mut want = buf.clone();
+                whiten_transparent_scalar(&mut want);
+                let mut got = buf;
+                whiten_transparent(&mut got);
+                assert_eq!(got, want, "whiten pixels={pixels} pos={pos}");
+            }
+        }
     }
 }
