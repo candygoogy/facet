@@ -1045,7 +1045,13 @@ mod tests {
 
         for scale in [100u32, 125, 150, 200] {
             let w = hint_runs_width(&r, text, crumb, scale).unwrap();
-            let mut tip = hint_beside(Cow::Borrowed(text), w, Point { x: 100, y: 80 }, bounds, scale);
+            let mut tip = hint_beside(
+                Cow::Borrowed(text),
+                w,
+                Point { x: 100, y: 80 },
+                bounds,
+                scale,
+            );
             tip.crumb = Some(crumb);
             let reach = hint_shadow_reach_px(scale);
             let clip_rect = RectF::from(Rect {
@@ -1124,16 +1130,36 @@ mod tests {
         };
         let steps = [
             mk("Edge \u{203a} Button 92 \u{d7} 32", "Button", "92"),
-            mk("Edge \u{203a} \u{2026} \u{203a} List \u{203a} Item \u{203a} Button 340 \u{d7} 64", "Item", "340"),
-            mk("Microsoft Edge \u{203a} Page \u{203a} Section \u{203a} List \u{203a} \u{2026} \u{203a} Button 1280 \u{d7} 760", "Section", "1280"),
+            mk(
+                "Edge \u{203a} \u{2026} \u{203a} List \u{203a} Item \u{203a} Button 340 \u{d7} 64",
+                "Item",
+                "340",
+            ),
+            mk(
+                "Microsoft Edge \u{203a} Page \u{203a} Section \u{203a} List \u{203a} \u{2026} \u{203a} Button 1280 \u{d7} 760",
+                "Section",
+                "1280",
+            ),
         ];
         let poly = |h: Rect| {
             let f = RectF::from(h);
             [
-                PointF { x: f.left, y: f.top },
-                PointF { x: f.right, y: f.top },
-                PointF { x: f.right, y: f.bottom },
-                PointF { x: f.left, y: f.bottom },
+                PointF {
+                    x: f.left,
+                    y: f.top,
+                },
+                PointF {
+                    x: f.right,
+                    y: f.top,
+                },
+                PointF {
+                    x: f.right,
+                    y: f.bottom,
+                },
+                PointF {
+                    x: f.left,
+                    y: f.bottom,
+                },
             ]
         };
 
@@ -1174,11 +1200,26 @@ mod tests {
 
                     let holes = [
                         // Outside hole (dimmed only)
-                        poly(Rect { left: 10, top: 10, right: 80, bottom: 80 }),
+                        poly(Rect {
+                            left: 10,
+                            top: 10,
+                            right: 80,
+                            bottom: 80,
+                        }),
                         // Straddling hole (both plain and dimmed)
-                        poly(Rect { left: ptr.x - 100, top: ptr.y, right: ptr.x + 120, bottom: ptr.y + 42 }),
+                        poly(Rect {
+                            left: ptr.x - 100,
+                            top: ptr.y,
+                            right: ptr.x + 120,
+                            bottom: ptr.y + 42,
+                        }),
                         // Wholly inside hole (plain only)
-                        poly(Rect { left: 0, top: 0, right: w_img as i32, bottom: h_img as i32 }),
+                        poly(Rect {
+                            left: 0,
+                            top: 0,
+                            right: w_img as i32,
+                            bottom: h_img as i32,
+                        }),
                     ];
 
                     for (i, &(text, crumb)) in steps.iter().enumerate() {
@@ -1196,7 +1237,16 @@ mod tests {
                             dim,
                             hole: &holes[i],
                         };
-                        paint_hint_with(&mut p, &tip, dark, accent, scale, 1.0, &b_strip, Some(&u_strip));
+                        paint_hint_with(
+                            &mut p,
+                            &tip,
+                            dark,
+                            accent,
+                            scale,
+                            1.0,
+                            &b_strip,
+                            Some(&u_strip),
+                        );
                         p.finish().unwrap();
                         let actual = t_strip.read_back().unwrap();
 
@@ -1225,7 +1275,16 @@ mod tests {
                         ));
                         p.clear([0, 0, 0, 0]);
                         // Because `b_exact` already holds exact `tip.rect`, containment hit reuses it!
-                        paint_hint_with(&mut p, &tip, dark, accent, scale, 1.0, &b_exact, Some(&u_exact));
+                        paint_hint_with(
+                            &mut p,
+                            &tip,
+                            dark,
+                            accent,
+                            scale,
+                            1.0,
+                            &b_exact,
+                            Some(&u_exact),
+                        );
                         p.finish().unwrap();
                         let expected = t_exact.read_back().unwrap();
 
@@ -1270,10 +1329,23 @@ mod tests {
                             dim,
                             hole: &holes[i],
                         };
-                        paint_hint_with(&mut p, &tip, dark, accent, scale, 1.0, &b_strip, Some(&u_strip));
+                        paint_hint_with(
+                            &mut p,
+                            &tip,
+                            dark,
+                            accent,
+                            scale,
+                            1.0,
+                            &b_strip,
+                            Some(&u_strip),
+                        );
                         p.finish().unwrap();
                     }
-                    assert_eq!(b_strip.made(), after_up, "wheeling back down must hit cache");
+                    assert_eq!(
+                        b_strip.made(),
+                        after_up,
+                        "wheeling back down must hit cache"
+                    );
                     // Re-painting the capture bar must still hit its cached surface (never evicted).
                     {
                         let mut p = t_strip.begin().unwrap();
@@ -1294,7 +1366,11 @@ mod tests {
                         ));
                         p.finish().unwrap();
                     }
-                    assert_eq!(b_strip.made(), after_up, "capture bar backdrop must stay cached");
+                    assert_eq!(
+                        b_strip.made(),
+                        after_up,
+                        "capture bar backdrop must stay cached"
+                    );
                 }
             }
         }
@@ -1349,28 +1425,85 @@ mod tests {
         };
         // 5 consecutive wheel steps of a deep chain (varying lengths and widths).
         let steps = [
-            mk("Edge \u{203a} \u{2026} \u{203a} Item \u{203a} Button 92 \u{d7} 32", "Button", "92"),
-            mk("Edge \u{203a} \u{2026} \u{203a} List \u{203a} Item \u{203a} Button 340 \u{d7} 64", "Item", "340"),
-            mk("Edge \u{203a} \u{2026} \u{203a} Section \u{203a} List \u{203a} Item \u{203a} \u{2026} \u{203a} Button 520 \u{d7} 480", "List", "520"),
-            mk("Edge \u{203a} Page \u{203a} Section \u{203a} List \u{203a} \u{2026} \u{203a} Button 1280 \u{d7} 760", "Section", "1280"),
-            mk("Microsoft Edge \u{203a} Page \u{203a} Section \u{203a} \u{2026} \u{203a} Button 1920 \u{d7} 1040", "Microsoft Edge", "1920"),
+            mk(
+                "Edge \u{203a} \u{2026} \u{203a} Item \u{203a} Button 92 \u{d7} 32",
+                "Button",
+                "92",
+            ),
+            mk(
+                "Edge \u{203a} \u{2026} \u{203a} List \u{203a} Item \u{203a} Button 340 \u{d7} 64",
+                "Item",
+                "340",
+            ),
+            mk(
+                "Edge \u{203a} \u{2026} \u{203a} Section \u{203a} List \u{203a} Item \u{203a} \u{2026} \u{203a} Button 520 \u{d7} 480",
+                "List",
+                "520",
+            ),
+            mk(
+                "Edge \u{203a} Page \u{203a} Section \u{203a} List \u{203a} \u{2026} \u{203a} Button 1280 \u{d7} 760",
+                "Section",
+                "1280",
+            ),
+            mk(
+                "Microsoft Edge \u{203a} Page \u{203a} Section \u{203a} \u{2026} \u{203a} Button 1920 \u{d7} 1040",
+                "Microsoft Edge",
+                "1920",
+            ),
         ];
         // Holes corresponding to each zone level: steps 0..1 put the hint outside or straddling,
         // steps 2..4 put the hint wholly inside.
         let holes: [[PointF; 4]; 5] = [
-            Rect { left: 360, top: 270, right: 452, bottom: 302 },
-            Rect { left: 320, top: 260, right: 660, bottom: 324 },
-            Rect { left: 260, top: 180, right: 780, bottom: 660 },
-            Rect { left: 100, top: 80, right: 1380, bottom: 840 },
-            Rect { left: 0, top: 0, right: 1920, bottom: 1040 },
+            Rect {
+                left: 360,
+                top: 270,
+                right: 452,
+                bottom: 302,
+            },
+            Rect {
+                left: 320,
+                top: 260,
+                right: 660,
+                bottom: 324,
+            },
+            Rect {
+                left: 260,
+                top: 180,
+                right: 780,
+                bottom: 660,
+            },
+            Rect {
+                left: 100,
+                top: 80,
+                right: 1380,
+                bottom: 840,
+            },
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            },
         ]
         .map(|h| {
             let f = RectF::from(h);
             [
-                PointF { x: f.left, y: f.top },
-                PointF { x: f.right, y: f.top },
-                PointF { x: f.right, y: f.bottom },
-                PointF { x: f.left, y: f.bottom },
+                PointF {
+                    x: f.left,
+                    y: f.top,
+                },
+                PointF {
+                    x: f.right,
+                    y: f.top,
+                },
+                PointF {
+                    x: f.right,
+                    y: f.bottom,
+                },
+                PointF {
+                    x: f.left,
+                    y: f.bottom,
+                },
             ]
         });
 
@@ -1435,7 +1568,16 @@ mod tests {
                     dim,
                     hole: &holes[2],
                 };
-                paint_hint_with(&mut p, &tips[2], true, accent, scale, 1.0, &b_warm, Some(&under));
+                paint_hint_with(
+                    &mut p,
+                    &tips[2],
+                    true,
+                    accent,
+                    scale,
+                    1.0,
+                    &b_warm,
+                    Some(&under),
+                );
                 p.finish().unwrap();
             }
             let mut fade_us = Vec::with_capacity(rounds);
@@ -1450,7 +1592,16 @@ mod tests {
                         dim,
                         hole: &holes[2],
                     };
-                    paint_hint_with(&mut p, &tips[2], true, accent, scale, 0.5, &b_warm, Some(&under));
+                    paint_hint_with(
+                        &mut p,
+                        &tips[2],
+                        true,
+                        accent,
+                        scale,
+                        0.5,
+                        &b_warm,
+                        Some(&under),
+                    );
                     p.finish().unwrap();
                 }
                 fade_us.push(t0.elapsed().as_secs_f64() * 1e6 / 20.0);

@@ -18,10 +18,9 @@ use crate::controls::capture_bar;
 use crate::controls::toast::{BarToast, paint_bar_toast_in};
 use crate::controls::{
     Bar, Chip, Control, ControlId, ExtractorGlow, FLYOUT_SLIDE_DIP, Flyout, KeyTips,
-    LABEL_SHADOW_PX, LensView,
-    LightFade, MagnifierView, MarksGhost, Motion, RecordAction, SelectionMotion,
-    TEXT_LAYER_REACH_PX, TOOLBAR_SLIDE_DIP, TextTools, ToolbarKind, Tooltip, WordLines,
-    glow_reach_px, label_rect, markup_toolbar, paint_bar_moving, paint_chip_in,
+    LABEL_SHADOW_PX, LensView, LightFade, MagnifierView, MarksGhost, Motion, RecordAction,
+    SelectionMotion, TEXT_LAYER_REACH_PX, TOOLBAR_SLIDE_DIP, TextTools, ToolbarKind, Tooltip,
+    WordLines, glow_reach_px, label_rect, markup_toolbar, paint_bar_moving, paint_chip_in,
     paint_extractor_glow, paint_flyout_in, paint_hint_with, paint_key_tips, paint_main_bar,
     paint_passing_label, paint_record_morph, paint_strip_morph, paint_text_highlights,
     paint_tooltip_with, place_toolbar,
@@ -2499,10 +2498,9 @@ fn bar_acrylic_areas(view: &OverlayView<'_>, shape: &Shape<'_>) -> [Option<Rect>
             .toolbar_morph
             .as_ref()
             .map_or(strip.rect, |mo| outer(mo.panel(strip)));
-        let dy = m
-            .toolbar_entrance
-            .as_ref()
-            .map_or(0, |e| toolbar_offset(strip, clip, e.slide).abs().ceil() as i32);
+        let dy = m.toolbar_entrance.as_ref().map_or(0, |e| {
+            toolbar_offset(strip, clip, e.slide).abs().ceil() as i32
+        });
         pad_y(rect, dy, dy > 0)
     });
     let slot_flyout = view.markup.flyout.map(|f| {
@@ -5309,7 +5307,10 @@ mod tests {
         let far_below = rect(200, 400, 900, 700);
         let near_below = rect(200, bar.rect.bottom + 10, 1400, 800);
         assert_eq!(
-            changed_parts(Some(&fp(Some(far_below), true)), &fp(Some(near_below), true)),
+            changed_parts(
+                Some(&fp(Some(far_below), true)),
+                &fp(Some(near_below), true)
+            ),
             Changed::Parts(Vec::new()),
             "zone inside bar shadow but outside bar acrylic must not dirty bar"
         );
@@ -5319,14 +5320,22 @@ mod tests {
         let outer_win = rect(0, 0, 1920, 1080);
         let inner_pane = rect(0, 0, 1920, 1000);
         assert_eq!(
-            changed_parts(Some(&fp(Some(outer_win), true)), &fp(Some(inner_pane), true)),
+            changed_parts(
+                Some(&fp(Some(outer_win), true)),
+                &fp(Some(inner_pane), true)
+            ),
             Changed::Parts(Vec::new()),
             "nested zones both covering capture bar must not dirty bar"
         );
 
         // 3. Zone crossing the capture bar's acrylic interior dirties the exact intersected slice
         //    when transparency is enabled, and nothing when transparency is off.
-        let crossing = rect(bar.rect.left - 40, bar.rect.top + 10, bar.rect.right + 40, 600);
+        let crossing = rect(
+            bar.rect.left - 40,
+            bar.rect.top + 10,
+            bar.rect.right + 40,
+            600,
+        );
         let expected_slice = crossing.intersect(&bar.rect).unwrap();
         assert_eq!(
             changed_parts(Some(&fp(Some(far_below), true)), &fp(Some(crossing), true)),
@@ -5334,7 +5343,10 @@ mod tests {
             "zone crossing bar acrylic must dirty only the intersected acrylic slice"
         );
         assert_eq!(
-            changed_parts(Some(&fp(Some(far_below), false)), &fp(Some(crossing), false)),
+            changed_parts(
+                Some(&fp(Some(far_below), false)),
+                &fp(Some(crossing), false)
+            ),
             Changed::Parts(Vec::new()),
             "with transparency off, solid bar never depends on the hole"
         );
