@@ -18,7 +18,8 @@
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// The variable that turns the measurement on.
+/// The variable that turns the measurement on; read only with the `test-hooks` feature.
+#[cfg(feature = "test-hooks")]
 pub(crate) const MEASURE_VAR: &str = "SNIP_UI_MEASURE";
 
 /// How an open began.
@@ -46,7 +47,12 @@ static RECORD: Mutex<Record> = Mutex::new(Record {
 pub(crate) fn close_after() -> Option<Duration> {
     static AFTER: OnceLock<Option<Duration>> = OnceLock::new();
     *AFTER.get_or_init(|| {
-        let ms: u64 = std::env::var(MEASURE_VAR).ok()?.trim().parse().ok()?;
+        let ms: u64 = snip_win::test_var_os!(MEASURE_VAR)?
+            .into_string()
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
         Some(Duration::from_millis(ms))
     })
 }

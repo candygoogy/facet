@@ -79,6 +79,10 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # The shipped programs' code without the tests' `test-hooks` feature.
+      - name: cargo clippy (shipped programs)
+        run: cargo clippy -p snip-core -p snip-ui -p snip-video --locked -- -D warnings
+
       # Every dependency's licence is on the permissive list in xtask/src/licences.rs.
       - name: cargo xtask licences
         run: cargo xtask licences
@@ -151,6 +155,10 @@ jobs:
       - name: Build the installer
         shell: pwsh
         run: .\installer\build.ps1 -SkipCheck
+
+      # The programs just built hold no developer or test variable (reuses that build).
+      - name: cargo xtask shipped
+        run: cargo xtask shipped
 
       - name: Smoke-test silent install and uninstall
         shell: pwsh

@@ -13,7 +13,8 @@ use tracing::{info, warn};
 /// When set, the settings file lives in this folder instead of `%APPDATA%\Facet`, and the
 /// pipe and the single instance are that folder's own: Core's `SNIP_DATA_DIR`
 /// (`snip_core::DATA_DIR_VAR`), read the same way, so a test copy of snip-ui talks to the
-/// test copy of Core and writes the test's settings file only.
+/// test copy of Core and writes the test's settings file only. Read only with the
+/// `test-hooks` feature.
 pub const DATA_DIR_VAR: &str = "SNIP_DATA_DIR";
 
 /// How long one request to Core may take, the wait for a free pipe instance included.
@@ -27,7 +28,7 @@ const CORE_EXE: &str = "facet.exe";
 
 /// The folder `SNIP_DATA_DIR` names, if it is set and not empty.
 pub fn data_dir_override() -> Option<PathBuf> {
-    std::env::var_os(DATA_DIR_VAR)
+    snip_win::test_var_os!(DATA_DIR_VAR)
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
 }

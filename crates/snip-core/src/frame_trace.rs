@@ -72,9 +72,12 @@ use snip_render::SwapSample;
 use tracing::warn;
 
 /// The environment variable that turns the trace on: the path of the file it appends to.
+/// Read only in builds with the `test-hooks` feature, as [`COMPOSITOR_VAR`].
+#[cfg(feature = "test-hooks")]
 pub(crate) const TRACE_VAR: &str = "SNIP_FRAME_TRACE";
 /// The environment variable that, set to `1` beside [`TRACE_VAR`], fills the
 /// `comp_next_frame_qpc` column.
+#[cfg(feature = "test-hooks")]
 pub(crate) const COMPOSITOR_VAR: &str = "SNIP_FRAME_TRACE_COMPOSITOR";
 /// The column line.
 pub(crate) const COLUMNS: &str = "window,frame,signal_qpc,guard_next_vblank_qpc,\
@@ -89,9 +92,9 @@ const RESERVE: usize = 16_384;
 fn path() -> Option<&'static Path> {
     static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
     PATH.get_or_init(|| {
-        let path = trace_path(std::env::var_os(TRACE_VAR));
+        let path = trace_path(snip_win::test_var_os!(TRACE_VAR));
         if path.is_some() {
-            warn!("overlay: the frame trace is on ({TRACE_VAR})");
+            warn!("overlay: the frame trace is on");
         }
         path
     })
@@ -112,7 +115,7 @@ pub(crate) fn on() -> bool {
 /// is on and [`COMPOSITOR_VAR`] is `1`. Read once.
 pub(crate) fn compositor_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| on() && compositor_wanted(std::env::var_os(COMPOSITOR_VAR)))
+    *ON.get_or_init(|| on() && compositor_wanted(snip_win::test_var_os!(COMPOSITOR_VAR)))
 }
 
 /// Whether the compositor variable's value (`None` when unset) asks for its column.

@@ -78,6 +78,14 @@ Before merging UI changes in `snip-ui`, verify the Home, Settings and first-run 
 
 ## Environment variables
 
+The variables that change what `facet.exe`, `facet-ui.exe` or `facet-video.exe` do
+(`SNIP_DATA_DIR`, `SNIP_NO_SYSTEM_CHANGES`, `SNIP_DEMO_SHOW_CHROME`, `SNIP_FRAME_TRACE`,
+`SNIP_FRAME_TRACE_COMPOSITOR`, `SNIP_UI_MEASURE`, `SNIP_UI_LINGER_MS` and the tests' own) are
+read only in builds with the crates' `test-hooks` feature: `cargo test`, nextest and every
+`cargo xtask` command that builds the programs turn it on; the installer's build leaves it
+off, and `cargo xtask check` (or `cargo xtask shipped` alone) fails if a variable's name is
+found in the programs built that way. Read a new one with `snip_win::test_var_os!`.
+
 | Variable | Effect |
 |---|---|
 | `SNIP_DATA_DIR` | Settings, journal and logs go in this folder instead of `%APPDATA%\Facet` and `%LOCALAPPDATA%\Facet` |

@@ -6,6 +6,13 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# Developer and test environment variables (`SNIP_DATA_DIR`, `SNIP_NO_SYSTEM_CHANGES`, ...):
+# read only with this feature. On for every build the tools make (`cargo test`, nextest,
+# `cargo xtask e2e|bench|smooth|demo|soak|rec-test`); off in the installer's build, so the
+# shipped program behaves as with every one of them unset (`cargo xtask check` scans it).
+test-hooks = []
+
 [dependencies]
 snip-geometry = { path = "../snip-geometry" }
 snip-settings = { path = "../snip-settings" }
@@ -55,6 +62,8 @@ features = [
 
 [dev-dependencies]
 proptest.workspace = true
+# This crate's own tests with the test hooks on.
+snip-win = { path = ".", features = ["test-hooks"] }
 
 [lints]
 workspace = true

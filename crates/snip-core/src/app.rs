@@ -127,7 +127,8 @@ const FRAME_WAIT_LIMIT_MS: u32 = 50;
 const TOAST_LATE: Duration = Duration::from_millis(250);
 
 /// When set, the settings file, the journal and the logs live in this folder instead of
-/// `%APPDATA%\Facet` and `%LOCALAPPDATA%\Facet`.
+/// `%APPDATA%\Facet` and `%LOCALAPPDATA%\Facet`. This variable and the two below are read
+/// only in builds with the `test-hooks` feature ([`snip_win::test_var_os`]).
 pub const DATA_DIR_VAR: &str = "SNIP_DATA_DIR";
 /// When set to `1`, Core changes no Windows setting and logs what it would have changed.
 pub const NO_SYSTEM_CHANGES_VAR: &str = "SNIP_NO_SYSTEM_CHANGES";
@@ -143,12 +144,12 @@ pub const TEST_REGISTRY_VAR: &str = "SNIP_TEST_REGISTRY";
 
 /// The test store [`TEST_REGISTRY_VAR`] names, if it is set and not empty and
 /// [`DATA_DIR_VAR`] names a data folder of its own.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "test-hooks"))]
 pub fn test_registry() -> Option<TestRegistryStore> {
-    let tag = std::env::var(TEST_REGISTRY_VAR)
-        .ok()
+    let tag = snip_win::test_var_os!(TEST_REGISTRY_VAR)
+        .and_then(|tag| tag.into_string().ok())
         .filter(|tag| !tag.is_empty())?;
-    let dir = std::env::var_os(DATA_DIR_VAR).filter(|d| !d.is_empty())?;
+    let dir = snip_win::test_var_os!(DATA_DIR_VAR).filter(|d| !d.is_empty())?;
     let usual: Vec<PathBuf> = ["LOCALAPPDATA", "APPDATA"]
         .iter()
         .filter_map(std::env::var_os)
@@ -157,8 +158,9 @@ pub fn test_registry() -> Option<TestRegistryStore> {
     (!is_one_of(Path::new(&dir), &usual)).then(|| TestRegistryStore::new(&tag))
 }
 
-/// The test store [`TEST_REGISTRY_VAR`] names: never in a release build.
-#[cfg(not(debug_assertions))]
+/// The test store [`TEST_REGISTRY_VAR`] names: never in a release build, nor without the
+/// `test-hooks` feature.
+#[cfg(not(all(debug_assertions, feature = "test-hooks")))]
 pub fn test_registry() -> Option<TestRegistryStore> {
     None
 }
@@ -186,7 +188,7 @@ fn is_one_of(dir: &Path, folders: &[PathBuf]) -> bool {
 /// Whether [`DATA_DIR_VAR`] names a data folder of this copy's own (tests, the end-to-end
 /// harness), not the user's `%LOCALAPPDATA%\Facet` (or snip's `%LOCALAPPDATA%\snip`).
 fn own_data_folder() -> bool {
-    let Some(dir) = std::env::var_os(DATA_DIR_VAR).filter(|d| !d.is_empty()) else {
+    let Some(dir) = snip_win::test_var_os!(DATA_DIR_VAR).filter(|d| !d.is_empty()) else {
         return false;
     };
     let usual: Vec<PathBuf> = std::env::var_os("LOCALAPPDATA")
@@ -384,7 +386,7 @@ impl Options {
     ///
     /// A test copy ([`TEST_REGISTRY_VAR`]) gets [`Options::headless`] over its test store.
     pub fn core() -> Options {
-        let skip = std::env::var(NO_SYSTEM_CHANGES_VAR).is_ok_and(|v| v == "1");
+        let skip = snip_win::test_var_os!(NO_SYSTEM_CHANGES_VAR).is_some_and(|v| v == "1");
         if let Some(store) = test_registry() {
             let mut options = Options::headless(Box::new(store));
             options.system_changes = !skip;
@@ -2076,7 +2078,7 @@ impl App {
             }
         };
         if !system_changes {
-            info!("{NO_SYSTEM_CHANGES_VAR}=1: no Windows setting is changed");
+            info!("system changes off: no Windows setting is changed");
         }
         // Step 3 of the start-up order (main.rs): the entries the copy named snip recorded
         // under its names are put back to their originals and dropped, BEFORE

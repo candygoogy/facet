@@ -7,7 +7,9 @@
 //! The optimised build is the shipped one: the three programs are built exactly as
 //! `installer/build.ps1` builds them (its flags, [`shipped_rustflags`], its invocations,
 //! [`SHIPPED_INVOCATIONS`], into `target\crt-static`), so every bench and smoothness number
-//! comes from the binary users install. The harness and `pattern.exe` are built after them,
+//! comes from the binary users install, with one difference: the tools turn the programs'
+//! `test-hooks` feature on (the harness points them at its data folder, its frame trace...),
+//! which the installer leaves off. The harness and `pattern.exe` are built after them,
 //! in an invocation of their own, so `snip-e2e`'s features never reach the programs. Every
 //! overlay opens focused, as in real use, and a case fails if one does not; `--unfocused` has
 //! every overlay open as over a full-screen program, without the focus. It takes over the screen,
@@ -95,39 +97,63 @@ fn run_build(
     }
 }
 
-/// The arguments of one optimised build of `packages` into `target_dir`.
-fn release_args<'a>(target_dir: &'a str, packages: &[&'a str]) -> Vec<&'a str> {
-    let mut args = vec!["build", "--release", "--locked", "--target-dir", target_dir];
+/// The `--features` value that turns the `test-hooks` feature of each of `packages` on.
+fn test_hooks(packages: &[&str]) -> String {
+    let features: Vec<String> = packages.iter().map(|p| format!("{p}/test-hooks")).collect();
+    features.join(",")
+}
+
+/// The arguments of one optimised build of `packages` into `target_dir`, with their
+/// `test-hooks` feature when `hooks`.
+fn release_args(target_dir: &str, packages: &[&str], hooks: bool) -> Vec<String> {
+    let mut args: Vec<String> = ["build", "--release", "--locked", "--target-dir", target_dir]
+        .map(str::to_owned)
+        .to_vec();
     for p in packages {
-        args.extend(["-p", p]);
+        args.extend(["-p".to_owned(), (*p).to_owned()]);
+    }
+    if hooks {
+        args.extend(["--features".to_owned(), test_hooks(packages)]);
     }
     args
+}
+
+/// Builds the three shipped programs as the installer does (see the module's note) into
+/// `target\crt-static`, with their `test-hooks` feature when `hooks` (the tools) or without
+/// it (as shipped, for `cargo xtask check`'s scan); returns the folder they are in.
+pub fn build_shipped(cargo: &OsString, root: &Path, hooks: bool) -> Result<PathBuf, String> {
+    let dir = root.join("target").join("crt-static");
+    let dir_arg = dir.to_string_lossy().into_owned();
+    let flags = shipped_rustflags(root, &cargo_home());
+    for packages in SHIPPED_INVOCATIONS {
+        let args = release_args(&dir_arg, packages, hooks);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_build(cargo, root, &args, Some(&flags))?;
+    }
+    Ok(dir.join("release"))
 }
 
 /// Builds the programs a run needs and returns them; the recording helper and the windows
 /// helper land beside `facet.exe`, where Core starts them. Optimised (`release`): the
 /// shipped build of the three programs, then the harness, both into `target\crt-static`
-/// (see the module's note). Otherwise one debug build of all four packages.
+/// (see the module's note). Otherwise one debug build of all four packages. The programs
+/// have their `test-hooks` feature either way.
 pub fn build(cargo: &OsString, root: &Path, release: bool) -> Result<Programs, String> {
     let target = if release {
-        let dir = root.join("target").join("crt-static");
-        let dir_arg = dir.to_string_lossy().into_owned();
+        let dir = build_shipped(cargo, root, true)?;
         let flags = shipped_rustflags(root, &cargo_home());
-        for packages in SHIPPED_INVOCATIONS {
-            run_build(cargo, root, &release_args(&dir_arg, packages), Some(&flags))?;
-        }
-        run_build(
-            cargo,
-            root,
-            &release_args(&dir_arg, &["snip-e2e"]),
-            Some(&flags),
-        )?;
-        dir.join("release")
+        let target_dir = root.join("target").join("crt-static");
+        let args = release_args(&target_dir.to_string_lossy(), &["snip-e2e"], false);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_build(cargo, root, &args, Some(&flags))?;
+        dir
     } else {
+        let features = test_hooks(SHIPPED);
         let mut args = vec!["build"];
         for p in SHIPPED.iter().chain(&["snip-e2e"]) {
             args.extend(["-p", p]);
         }
+        args.extend(["--features", features.as_str()]);
         run_build(cargo, root, &args, None)?;
         std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
@@ -240,8 +266,9 @@ mod tests {
         let mut built: Vec<&str> = SHIPPED_INVOCATIONS.concat();
         built.sort_unstable();
         assert_eq!(built, SHIPPED, "every program built once");
+        // As the installer builds them: no test hooks.
         assert_eq!(
-            release_args("t", SHIPPED_INVOCATIONS[0]),
+            release_args("t", SHIPPED_INVOCATIONS[0], false),
             [
                 "build",
                 "--release",
@@ -253,6 +280,15 @@ mod tests {
                 "-p",
                 "snip-video"
             ]
+        );
+        assert!(
+            !script.contains("test-hooks"),
+            "the installer turns no test hook on"
+        );
+        // The tools' build: the same, with each program's test hooks.
+        assert_eq!(
+            release_args("t", SHIPPED_INVOCATIONS[0], true)[9..],
+            ["--features", "snip-core/test-hooks,snip-video/test-hooks"]
         );
     }
 

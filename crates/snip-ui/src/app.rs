@@ -49,7 +49,9 @@ use snip_settings::Settings;
 pub const LINGER: Duration = Duration::from_secs(3 * 60);
 /// How long a copy started with `warm` waits for its first window.
 pub const WARM_LINGER: Duration = Duration::from_secs(15);
-/// The variable that replaces [`LINGER`], in milliseconds.
+/// The variable that replaces [`LINGER`], in milliseconds; read only with the `test-hooks`
+/// feature.
+#[cfg(feature = "test-hooks")]
 const LINGER_VAR: &str = "SNIP_UI_LINGER_MS";
 
 /// What reaches GPUI's thread from other threads.
@@ -279,15 +281,17 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
 }
 
 /// `SNIP_UI_WARM_HEADLESS=1`: a warm start waits headless for its first window, which then
-/// makes the GPU's device after the click (the behaviour before 2026-12-10).
+/// makes the GPU's device after the click (the behaviour before 2026-12-10). Only with the
+/// `test-hooks` feature.
 fn warm_starts_headless() -> bool {
-    std::env::var("SNIP_UI_WARM_HEADLESS").is_ok_and(|v| v.trim() == "1")
+    snip_win::test_var_os!("SNIP_UI_WARM_HEADLESS")
+        .is_some_and(|v| v.to_str().map(str::trim) == Some("1"))
 }
 
-/// `SNIP_UI_LINGER_MS`, else [`LINGER`].
+/// `SNIP_UI_LINGER_MS` (only with the `test-hooks` feature), else [`LINGER`].
 fn linger_from_env() -> Duration {
-    std::env::var(LINGER_VAR)
-        .ok()
+    snip_win::test_var_os!(LINGER_VAR)
+        .and_then(|v| v.into_string().ok())
         .and_then(|v| v.trim().parse().ok())
         .map_or(LINGER, Duration::from_millis)
 }
