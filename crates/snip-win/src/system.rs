@@ -689,6 +689,38 @@ pub fn scale_percent_of(r: Rect) -> u32 {
     ((dpi_x * 100 + 48) / 96).clamp(100, 500)
 }
 
+/// The bounds of the monitor that holds the most of `r` (the nearest one when none does),
+/// in physical pixels; `None` when Windows cannot tell. Two cheap calls with no lock or
+/// allocation, for the window list.
+pub fn monitor_bounds_of(r: Rect) -> Option<Rect> {
+    let rc = RECT {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    };
+    // SAFETY: `rc` is a valid RECT for the call's duration.
+    let monitor = unsafe { MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `monitor` came from Windows; `info` is a live local with its size set.
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return None;
+    }
+    let m = info.rcMonitor;
+    Some(Rect {
+        left: m.left,
+        top: m.top,
+        right: m.right,
+        bottom: m.bottom,
+    })
+}
+
 fn monitors_uncached() -> Result<Layout, WinError> {
     let mut handles: Vec<HMONITOR> = Vec::new();
     // SAFETY: the callback only pushes to `handles`, which outlives the call.
