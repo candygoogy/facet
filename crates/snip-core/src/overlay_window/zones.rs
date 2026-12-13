@@ -234,8 +234,6 @@ pub(super) struct ZoneHover {
     /// The occluded, collapsed chain under the pointer at the last hit test, largest first;
     /// kept so a hover frame allocates nothing.
     chain: Vec<Zone>,
-    /// Unoccluded chain scratch buffer from the tree, reused per hit test.
-    raw_chain: Vec<Zone>,
     /// Bounds of the windows above `occluders_for` in Z order that overlap it, reused.
     occluders: Vec<Rect>,
     /// Which `(window_index, window_id, window_bounds)` `occluders` was collected for.
@@ -310,7 +308,6 @@ impl ZoneHover {
     /// frame), so the first hover frames allocate nothing either.
     fn reserve(&mut self) {
         self.chain.reserve(CHAIN_ROOM);
-        self.raw_chain.reserve(CHAIN_ROOM);
         self.occluders.reserve(OCCLUDERS_ROOM);
         self.occlude_tmp.reserve(CHAIN_ROOM);
         self.occlude_cache.reserve(OCCLUDE_CACHE_ROOM);
@@ -369,9 +366,6 @@ impl ZoneHover {
         is_window: bool,
         p: Point,
     ) -> Option<Rect> {
-        if self.occluders.is_empty() {
-            return zone_rect.contains(p).then_some(zone_rect);
-        }
         let key = (window_id, zone_rect, is_window);
         let entry = *self.occlude_cache.entry(key).or_insert_with(|| {
             let exact = occlude_rects(
@@ -998,10 +992,10 @@ impl State {
         // `near`: where the walk ended, inside a row it picked across a gap beside `p`.
         let tree = if parts { src.get(id) } else { None };
         let near = match tree {
-            Some(tree) => tree.chain_into(p, &mut s.zones.raw_chain),
+            Some(tree) => tree.chain_into(p, &mut s.zones.chain),
             None => {
-                s.zones.raw_chain.clear();
-                s.zones.raw_chain.push(Zone {
+                s.zones.chain.clear();
+                s.zones.chain.push(Zone {
                     rect: bounds,
                     kind: ZoneKind::Window,
                     depth: 0,
@@ -1010,31 +1004,39 @@ impl State {
                 p
             }
         };
-        // Child windows and parts are clipped to the monitor under the pointer (the window
-        // keeps its frame, as in Window mode), then every level is trimmed by the windows
-        // above; a child or part that is too small, mostly covered or covered at the pointer
-        // goes, while the window's level stays wherever the pointer is on a visible part.
-        // A level picked across a gap is tested where the walk ended inside it.
-        s.zones.chain.clear();
-        for i in 0..s.zones.raw_chain.len() {
-            let zone = s.zones.raw_chain[i];
-            let rect = if zone.kind == ZoneKind::Window {
-                zone.rect
-            } else {
-                let Some(r) = monitor.map_or(Some(zone.rect), |(m, _)| zone.rect.intersect(&m))
-                else {
-                    continue;
-                };
-                if !zone_large_enough(&r) {
-                    continue;
+        // A chain is nested inside its root. Only a window spanning a monitor
+        // edge needs clipping. A level reached across a gap must still hold the
+        // pointer or the end of the walk after the clip.
+        if let Some((m, _)) = monitor
+            && bounds.intersect(&m) != Some(bounds)
+        {
+            s.zones.chain.retain_mut(|z| {
+                if z.kind == ZoneKind::Window {
+                    return true;
                 }
-                r
-            };
-            let is_window = zone.kind == ZoneKind::Window;
-            let at = if rect.contains(p) { p } else { near };
-            if let Some(rect) = s.zones.occlude_zone(id, rect, is_window, at) {
-                s.zones.chain.push(Zone { rect, ..zone });
+                let Some(r) = z.rect.intersect(&m) else {
+                    return false;
+                };
+                z.rect = r;
+                zone_large_enough(&r) && (r.contains(p) || r.contains(near))
+            });
+        }
+        // Unclipped levels already meet the worker's size floor. Trim in
+        // place, checking bridged levels at the nearest pixel inside them.
+        if !s.zones.occluders.is_empty() {
+            let mut kept = 0;
+            for i in 0..s.zones.chain.len() {
+                let zone = s.zones.chain[i];
+                let at = if zone.rect.contains(p) { p } else { near };
+                if let Some(rect) =
+                    s.zones
+                        .occlude_zone(id, zone.rect, zone.kind == ZoneKind::Window, at)
+                {
+                    s.zones.chain[kept] = Zone { rect, ..zone };
+                    kept += 1;
+                }
             }
+            s.zones.chain.truncate(kept);
         }
         let scale = ZoneScale::new(monitor.map_or(100, |(_, scale)| scale));
         s.zones

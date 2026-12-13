@@ -693,6 +693,42 @@ fn a_move_within_the_same_window_reuses_its_desktop_check_until_delivery() {
 }
 
 #[test]
+fn a_part_crossing_monitors_is_clipped_again_on_each_side() {
+    let layout = Layout::new(vec![
+        Monitor {
+            id: MonitorId(1),
+            bounds: rect(-1020, 0, 260, 720),
+            scale_percent: 100,
+            hdr: false,
+        },
+        Monitor {
+            id: MonitorId(2),
+            bounds: rect(260, 0, 1540, 720),
+            scale_percent: 150,
+            hdr: false,
+        },
+    ])
+    .unwrap();
+    let (overlay, layout) = hidden_overlay_on(layout, false);
+    let overlay = zones_shown(
+        overlay,
+        layout,
+        false,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Always,
+    );
+    for (x, expected) in [
+        (259, rect(200, 200, 260, 310)),
+        (260, rect(260, 200, 320, 310)),
+        (259, rect(200, 200, 260, 310)),
+    ] {
+        overlay.state.borrow_mut().on_move(at(x, 230), false);
+        assert_eq!(lit(&overlay), Some(expected));
+    }
+}
+
+#[test]
 fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_zones_light(ZonesLight::Always);
