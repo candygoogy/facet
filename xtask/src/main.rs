@@ -349,12 +349,12 @@ fn check_hooks(cargo: &OsString, root: &Path) -> Result<(), String> {
 /// ([`shipped::snip_names`]).
 fn check_shipped(cargo: &OsString, root: &Path) -> Result<(), String> {
     let dir = e2e::build_shipped(cargo, root, false)?;
-    e2e::verify_hooks(&dir, false)?;
     let mut found = 0;
     for program in shipped::PROGRAMS {
         let path = dir.join(program);
         let bytes =
             std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        e2e::verify_hooks_bytes(&path, &bytes, false)?;
         let names = shipped::snip_names(&bytes);
         for name in &names {
             eprintln!("  {program}: {name}");

@@ -16,6 +16,8 @@ pub const PROGRAMS: [&str; 3] = ["facet.exe", "facet-ui.exe", "facet-video.exe"]
 
 /// The prefix every developer or test variable's name starts with.
 const PREFIX: &str = "SNIP_";
+/// [`PREFIX`] encoded as UTF-16LE.
+const WIDE_PREFIX: &[u8; 10] = b"S\0N\0I\0P\0_\0";
 
 /// A character a variable's name may go on with after [`PREFIX`].
 fn name_char(c: u8) -> bool {
@@ -27,36 +29,37 @@ fn name_char(c: u8) -> bool {
 /// next to each other without a separator, so a name may run on into the next literal's
 /// first capitals; it is reported all the same.
 pub fn snip_names(bytes: &[u8]) -> Vec<String> {
+    use std::io::BufRead;
     let mut names = Vec::new();
     let prefix = PREFIX.as_bytes();
-    // UTF-8 (and ASCII).
-    let mut i = 0;
-    while let Some(at) = find(&bytes[i..], prefix) {
-        let start = i + at;
-        let mut end = start + prefix.len();
-        while end < bytes.len() && name_char(bytes[end]) {
-            end += 1;
+    // Both UTF-8 and UTF-16LE prefixes start with 'S', so one pass over the binary finds
+    // both encodings without allocating a second wide-prefix buffer or rescanning.
+    let mut unread = bytes;
+    while unread.len() >= prefix.len() {
+        if unread.skip_until(prefix[0]).is_err() {
+            break;
         }
-        if end > start + prefix.len() {
-            names.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+        let start = bytes.len() - unread.len() - 1;
+        let rest = &bytes[start..];
+        if rest.starts_with(prefix) {
+            let mut end = start + prefix.len();
+            while end < bytes.len() && name_char(bytes[end]) {
+                end += 1;
+            }
+            if end > start + prefix.len() {
+                names.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+            }
+        } else if rest.starts_with(WIDE_PREFIX) {
+            let mut end = start + WIDE_PREFIX.len();
+            let mut name = PREFIX.to_owned();
+            while end + 1 < bytes.len() && bytes[end + 1] == 0 && name_char(bytes[end]) {
+                name.push(char::from(bytes[end]));
+                end += 2;
+            }
+            if name.len() > PREFIX.len() {
+                names.push(name);
+            }
         }
-        i = start + 1;
-    }
-    // UTF-16LE: each character followed by a zero byte.
-    let wide: Vec<u8> = prefix.iter().flat_map(|&c| [c, 0]).collect();
-    let mut i = 0;
-    while let Some(at) = find(&bytes[i..], &wide) {
-        let start = i + at;
-        let mut end = start + wide.len();
-        let mut name = PREFIX.to_owned();
-        while end + 1 < bytes.len() && bytes[end + 1] == 0 && name_char(bytes[end]) {
-            name.push(char::from(bytes[end]));
-            end += 2;
-        }
-        if name.len() > PREFIX.len() {
-            names.push(name);
-        }
-        i = start + 1;
     }
     names.sort_unstable();
     names.dedup();
@@ -92,6 +95,54 @@ mod tests {
     use proptest::prelude::*;
 
     proptest! {
+        #[test]
+        fn single_pass_snip_names_matches_separate_utf8_and_utf16_scans(
+            parts in prop::collection::vec(
+                prop_oneof![
+                    prop::collection::vec(any::<u8>(), 0..24),
+                    Just(b"SNIP_".to_vec()),
+                    Just(b"S\0N\0I\0P\0_\0".to_vec()),
+                    Just(b"A1_".to_vec()),
+                    Just(b"B\0_\x002\0".to_vec()),
+                    Just(b"SNIP_SNIP_X".to_vec()),
+                ],
+                0..16,
+            )
+        ) {
+            let bytes: Vec<u8> = parts.into_iter().flatten().collect();
+            let mut expected = Vec::new();
+            let prefix = PREFIX.as_bytes();
+            let mut i = 0;
+            while let Some(at) = find(&bytes[i..], prefix) {
+                let start = i + at;
+                let mut end = start + prefix.len();
+                while end < bytes.len() && name_char(bytes[end]) {
+                    end += 1;
+                }
+                if end > start + prefix.len() {
+                    expected.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+                }
+                i = start + 1;
+            }
+            let mut i = 0;
+            while let Some(at) = find(&bytes[i..], WIDE_PREFIX) {
+                let start = i + at;
+                let mut end = start + WIDE_PREFIX.len();
+                let mut name = PREFIX.to_owned();
+                while end + 1 < bytes.len() && bytes[end + 1] == 0 && name_char(bytes[end]) {
+                    name.push(char::from(bytes[end]));
+                    end += 2;
+                }
+                if name.len() > PREFIX.len() {
+                    expected.push(name);
+                }
+                i = start + 1;
+            }
+            expected.sort_unstable();
+            expected.dedup();
+            prop_assert_eq!(snip_names(&bytes), expected);
+        }
+
         #[test]
         fn search_agrees_with_a_byte_walk(
             before in prop::collection::vec(any::<u8>(), 0..128),
