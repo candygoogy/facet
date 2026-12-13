@@ -223,14 +223,35 @@ enum OccludeEntry {
     Complex,
 }
 
+/// Key of [`ZoneHover::occlude_cache`]: hashes in three `write_u64` calls (packing each
+/// pair of `i32` edges into a `u64`) instead of six sequential tuple field hashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OccludeKey {
+    window: u64,
+    rect: Rect,
+    is_window: bool,
+}
+
+impl std::hash::Hash for OccludeKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let p0 = ((self.rect.left as u32 as u64) << 32) | (self.rect.top as u32 as u64);
+        let p1 = ((self.rect.right as u32 as u64) << 32) | (self.rect.bottom as u32 as u64);
+        state.write_u64(self.window ^ u64::from(self.is_window));
+        state.write_u64(p0);
+        state.write_u64(p1);
+    }
+}
+
 /// Only used for fixed-size window and rectangle keys in one frozen snapshot.
 /// The map still compares the whole key, including the window-level flag.
 #[derive(Default)]
 struct ZoneHasher(u64);
 
 impl std::hash::Hasher for ZoneHasher {
+    #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        self.0.rotate_left(26)
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -239,10 +260,12 @@ impl std::hash::Hasher for ZoneHasher {
         }
     }
 
+    #[inline]
     fn write_u64(&mut self, value: u64) {
         self.0 = (self.0.rotate_left(17) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
 
+    #[inline]
     fn write_u32(&mut self, value: u32) {
         self.write_u64(u64::from(value));
     }
@@ -274,8 +297,7 @@ pub(super) struct ZoneHover {
     /// the windows above, so they hold until the window list changes. A worker's delivery
     /// keeps only the hovered window's, and only while the windows above it stay the same,
     /// which bounds their number.
-    occlude_cache:
-        HashMap<(u64, Rect, bool), OccludeEntry, std::hash::BuildHasherDefault<ZoneHasher>>,
+    occlude_cache: HashMap<OccludeKey, OccludeEntry, std::hash::BuildHasherDefault<ZoneHasher>>,
     /// Flat arena of cached maximal uncovered rectangles referenced by `occlude_cache`.
     occlude_rects: Vec<Rect>,
     /// `(ptr, len)` of the window list the occlusion cache was built against.
@@ -458,7 +480,7 @@ impl ZoneHover {
             // Entries of other windows were computed against windows above them that may
             // have changed. Their rectangles stay in the arena until the next clear.
             let id = hit.1;
-            self.occlude_cache.retain(|key, _| key.0 == id);
+            self.occlude_cache.retain(|key, _| key.window == id);
         } else {
             self.clear_occlusion();
         }
@@ -476,7 +498,11 @@ impl ZoneHover {
         is_window: bool,
         p: Point,
     ) -> Option<Rect> {
-        let key = (window_id, zone_rect, is_window);
+        let key = OccludeKey {
+            window: window_id,
+            rect: zone_rect,
+            is_window,
+        };
         let entry = *self.occlude_cache.entry(key).or_insert_with(|| {
             let exact = occlude_rects(
                 zone_rect,
