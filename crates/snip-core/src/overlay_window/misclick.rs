@@ -37,29 +37,37 @@ impl State {
 
     /// Shows `text` beside the pointer at `p` in WinUI's ToolTip look for `shows`, or until
     /// any key or press. It fades in, unless it replaces a hint still shown.
-    pub(super) fn show_hint(&mut self, text: Cow<'static, str>, p: Point, shows: Duration) {
-        self.show_hint_runs(text, None, p, shows);
+    pub(super) fn show_hint(&mut self, text: Cow<'static, str>, p: Point, shows: Duration) -> bool {
+        self.show_hint_runs(text, None, p, shows)
     }
 
     /// [`State::show_hint`] for the zones' breadcrumb, its runs `crumb`
-    /// ([`snip_render::Tooltip::crumb`]).
+    /// ([`snip_render::Tooltip::crumb`]). Returns true when it called [`State::redraw`];
+    /// false when the exact same hint is already shown and only its timer was extended.
     pub(super) fn show_hint_runs(
         &mut self,
         text: Cow<'static, str>,
         crumb: Option<Crumb>,
         p: Point,
         shows: Duration,
-    ) {
+    ) -> bool {
         if self.session.is_none() {
-            return;
+            return false;
         }
         let monitor = self.layout.nearest(p);
         let (bounds, scale) = (monitor.bounds, monitor.scale_percent);
         let text_px = self.hint_width(&text, crumb, scale);
-        let Some(s) = &mut self.session else { return };
+        let Some(s) = &mut self.session else {
+            return false;
+        };
         let now = Instant::now();
         let mut hint = hint_beside(text, text_px, p, bounds, scale);
         hint.crumb = crumb;
+        let same_shown = s.hint.as_ref().is_some_and(|(cur, _)| *cur == hint)
+            && s.hint_leaving.is_none()
+            && s.tip.shown.is_none()
+            && !s.armed
+            && s.feedback_at.is_none();
         // One tooltip at a time: the bar's goes, and its control's comes back only once the
         // pointer has moved to another.
         s.tip.shown = None;
@@ -76,7 +84,11 @@ impl State {
             // again replaces it.
             unsafe { SetTimer(Some(first.hwnd), HINT_TIMER, ms, None) };
         }
+        if same_shown {
+            return false;
+        }
         self.redraw();
+        true
     }
 
     /// The width of a hint's `text` at `scale` in pixels, measured once and kept; 0 when it
