@@ -361,7 +361,7 @@ impl ZoneHover {
     }
 
     /// Warm, following the pointer at any speed.
-    fn following(&self) -> bool {
+    pub(super) fn following(&self) -> bool {
         self.warm
     }
 

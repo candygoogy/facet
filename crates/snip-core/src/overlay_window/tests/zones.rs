@@ -2222,3 +2222,50 @@ fn magnetic_edges_never_break_a_lit_or_unseen_zone_click() {
         "release-time magnetic snap must not turn a lit-zone click into a tiny drag"
     );
 }
+
+#[test]
+fn hover_latch_stays_off_in_rectangle_mode_when_zones_are_off_muted_or_cold() {
+    use crate::pointer_watch::PointerWatch;
+    let watch = || {
+        let t0 = Instant::now();
+        let mut w = PointerWatch::new(at(0, 100), t0);
+        w.message(at(1000, 100), t0 + Duration::from_millis(10));
+        w
+    };
+    // 1. Zones Off: hover_latches must be false in Rectangle mode.
+    let mut off = overlay_with_zones(false, RectangleZones::Off);
+    off.state.borrow_mut().paint().unwrap();
+    end_fades(&mut off);
+    off.state.borrow_mut().hover_watch = Some(watch());
+    assert!(
+        !off.state.borrow().hover_latches(),
+        "Rectangle mode with zones off must not late-latch frames"
+    );
+
+    // 2. Settled and cold (nothing lit yet, travelling): hover_latches must be false.
+    let mut cold = settled_overlay(false);
+    cold.state.borrow_mut().paint().unwrap();
+    end_fades(&mut cold);
+    cold.state.borrow_mut().hover_watch = Some(watch());
+    assert!(
+        !cold.state.borrow().hover_latches(),
+        "cold Settled Rectangle mode cannot light while sweeping and must not late-latch"
+    );
+
+    // 3. Once warm (following) and painted, hover_latches turns on; Space mute turns it off.
+    let t0 = Instant::now();
+    first_light(&cold, t0);
+    cold.state.borrow_mut().paint().unwrap();
+    cold.state.borrow_mut().hover_watch = Some(watch());
+    assert!(
+        cold.state.borrow().hover_latches(),
+        "warm following Rectangle mode may late-latch ahead of a crossing"
+    );
+    cold.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    cold.state.borrow_mut().paint().unwrap();
+    cold.state.borrow_mut().hover_watch = Some(watch());
+    assert!(
+        !cold.state.borrow().hover_latches(),
+        "muted zones must not late-latch"
+    );
+}

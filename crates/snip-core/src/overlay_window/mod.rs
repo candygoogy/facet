@@ -5763,7 +5763,9 @@ impl State {
         self.session.as_ref().is_some_and(|s| {
             !matches!(s.stage, Stage::Entering { .. })
                 && s.press.is_none()
-                && matches!(s.selection.mode(), Mode::Window | Mode::Rectangle)
+                && (s.selection.mode() == Mode::Window
+                    || (self.zones_on(s)
+                        && (self.zones_light == ZonesLight::Always || s.zones.following())))
                 && !s.is_picker()
                 && s.highlight_shown == Some(s.selection.hover_rect())
                 && target_may_change(s.selection.hover_rect(), watch)
