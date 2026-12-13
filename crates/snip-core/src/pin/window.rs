@@ -1746,6 +1746,9 @@ fn destroyed(s: &PinState) {
 
 /// A message's own handling; `None` for the default.
 fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if snip_win::invalidate_monitors_if_changed(msg, wp.0) {
+        s.screens.replace(None);
+    }
     let id = s.id.get();
     if is_close_request(msg, wp) {
         // The spare (no pin yet) and a closing pin have nothing to close.
@@ -2906,5 +2909,32 @@ mod tests {
         if had_boost {
             assert!(s.drag_boost.take().is_none(), "reset must drop drag_boost");
         }
+    }
+
+    /// Secondary-monitor DPI changes and taskbar work-area changes (`SPI_SETWORKAREA`) must
+    /// clear the pin's cached monitor layout so subsequent drags/zooms do not use stale bounds.
+    #[test]
+    fn dpi_and_work_area_changes_clear_cached_pin_screens() {
+        use windows::Win32::UI::WindowsAndMessaging::SPI_SETWORKAREA;
+        let (_pins, hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
+        assert!(s.screens.borrow().is_some());
+        send(hwnd, WM_DPICHANGED, (144 << 16) | 144, Point::default());
+        assert!(
+            s.screens.borrow().is_none(),
+            "WM_DPICHANGED must clear cached pin screens"
+        );
+
+        fake_screen(&s);
+        assert!(s.screens.borrow().is_some());
+        send(
+            hwnd,
+            WM_SETTINGCHANGE,
+            SPI_SETWORKAREA.0 as usize,
+            Point::default(),
+        );
+        assert!(
+            s.screens.borrow().is_none(),
+            "WM_SETTINGCHANGE(SPI_SETWORKAREA) must clear cached pin screens"
+        );
     }
 }

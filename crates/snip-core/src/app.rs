@@ -83,9 +83,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MsgWaitForMultipleObjectsEx, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW,
     PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SetTimer, SetWindowTextW,
     TranslateMessage, WM_APP, WM_CLIPBOARDUPDATE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT,
-    WM_MOUSEMOVE, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_SETCURSOR, WM_TIMER,
-    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WTS_CONSOLE_DISCONNECT,
-    WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
+    WM_MOUSEMOVE, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
 };
 use windows::core::{PCWSTR, w};
 
@@ -8224,6 +8224,11 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
             });
             LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            snip_win::invalidate_monitors_if_changed(msg, wp.0);
+            // SAFETY: the default handling with the message's own arguments.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         WM_WTSSESSION_CHANGE | WM_POWERBROADCAST | WM_DISPLAYCHANGE => {
             // Often sent rather than posted, so the loop does not see them: the event goes

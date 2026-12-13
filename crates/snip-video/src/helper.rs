@@ -1235,6 +1235,9 @@ impl App {
                 reason: ALREADY_RUNNING.into(),
             };
         }
+        // Refresh cached monitor/HDR state in case HDR or displays changed while idle with no
+        // top-level windows open.
+        snip_win::invalidate_monitors_cache();
         let Some(data) = link::data_dir() else {
             return VideoReply::Refused {
                 reason: "Facet's data folder is unknown".into(),

@@ -1549,6 +1549,7 @@ fn grow(r: Rect, by: i32) -> Rect {
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    snip_win::invalidate_monitors_if_changed(msg, wp.0);
     // SAFETY: GWLP_USERDATA is 0 or the pointer `ClipWindow` stored: its `RefCell<State>`,
     // which outlives the window's use of it (cleared before the window is destroyed and the
     // state freed). All of this runs on the thread that owns both.

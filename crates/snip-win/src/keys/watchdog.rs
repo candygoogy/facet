@@ -245,6 +245,7 @@ unsafe extern "system" fn watchdog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             LRESULT(1)
         }
         WM_DISPLAYCHANGE => {
+            crate::invalidate_monitors_cache();
             reinstall(hwnd);
             LRESULT(0)
         }
