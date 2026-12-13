@@ -47,6 +47,15 @@
 //!   buffer acquired) and was finished (drawn and flushed), before its present; empty when
 //!   that layer drew nothing. With `paint_start_qpc` and `present_done_qpc` they tell a slow
 //!   frame's acquire, drawing and present apart.
+//! - `highlight`: 1 on the frame that brings a highlight other than the one shown (Window
+//!   mode, Rectangle mode's zones: the pointer crossed into another window or zone).
+//! - `layers_only`: 1 on a frame where no layer presented or was due, and only the
+//!   compositor's layers changed (the zone line and the light's bands in flight, or a
+//!   crossing while the bars' acrylic holds the light): it presented nothing, and
+//!   `paint_start_qpc` and `commit_done_qpc` are when its commit was called and returned.
+//!   Traced since 2026-12-13: `cargo xtask smooth`'s window sweeps had no trace of the
+//!   frames that show a crossing, so a crossing the recorder fetched late could not be told
+//!   from one Facet committed late. These rows share no present with the swap chain's.
 //!
 //! The Text extractor's "no text" toast is painted in the marks layer, so its frames during
 //! a press are traced with the press's. snip's own transient windows (the "copied" toast,
@@ -71,7 +80,7 @@ pub(crate) const COMPOSITOR_VAR: &str = "SNIP_FRAME_TRACE_COMPOSITOR";
 pub(crate) const COLUMNS: &str = "window,frame,signal_qpc,guard_next_vblank_qpc,\
 guard_check_qpc,guard_waited,guard_until_qpc,paint_start_qpc,present_done_qpc,\
 commit_done_qpc,present_id,present_count,present_refresh_count,sync_refresh_count,sync_qpc,\
-comp_next_frame_qpc,kind,marks_begun_qpc,marks_painted_qpc";
+comp_next_frame_qpc,kind,marks_begun_qpc,marks_painted_qpc,highlight,layers_only";
 /// Lines kept ready for a session, so a press's frames seldom grow the buffer: about a
 /// minute of dragging at 240 Hz.
 const RESERVE: usize = 16_384;
@@ -164,6 +173,8 @@ pub(crate) struct TraceRow {
     pub kind: TraceKind,
     pub marks_begun_qpc: Option<i64>,
     pub marks_painted_qpc: Option<i64>,
+    pub highlight: bool,
+    pub layers_only: bool,
 }
 
 impl TraceRow {
@@ -197,6 +208,8 @@ impl TraceRow {
         field(out, Some(self.kind.name()));
         field(out, self.marks_begun_qpc);
         field(out, self.marks_painted_qpc);
+        field(out, Some(u8::from(self.highlight)));
+        field(out, Some(u8::from(self.layers_only)));
         out.push('\n');
     }
 }
@@ -317,12 +330,14 @@ mod tests {
             kind: TraceKind::Markup,
             marks_begun_qpc: Some(1_403),
             marks_painted_qpc: Some(1_404),
+            highlight: false,
+            layers_only: false,
         };
         let mut line = String::new();
         row.write_line(&mut line);
         assert_eq!(
             line,
-            "1,7,1000,1400,1010,1,1401,1402,1405,,42,41,300,301,1399,,markup,1403,1404\n"
+            "1,7,1000,1400,1010,1,1401,1402,1405,,42,41,300,301,1399,,markup,1403,1404,0,0\n"
         );
         // The kind follows the older file's columns.
         assert!(COLUMNS.contains(",comp_next_frame_qpc,kind,"));
@@ -350,8 +365,8 @@ mod tests {
         .write_line(&mut through);
         assert_eq!(
             through,
-            "0,0,,,5,0,,0,,,,,,,,,select,,\n0,0,,,,0,,0,,,,,,,,,select,,\n0,0,,,,0,,0,,,,,,,,,other,,\n\
-             0,0,,,,0,,0,,,,,,,,,free,,\n"
+            "0,0,,,5,0,,0,,,,,,,,,select,,,0,0\n0,0,,,,0,,0,,,,,,,,,select,,,0,0\n\
+             0,0,,,,0,,0,,,,,,,,,other,,,0,0\n0,0,,,,0,,0,,,,,,,,,free,,,0,0\n"
         );
         // Off by default: unset or empty names no file.
         assert_eq!(trace_path(None), None);
