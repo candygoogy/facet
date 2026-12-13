@@ -420,7 +420,9 @@ fn after_a_pause_in_a_drag_a_move_presents_at_once() {
     overlay.on_frame(Some(h));
     assert_eq!(paints(&overlay), paused);
     assert!(overlay.state.borrow().windows[0].signal_taken);
-    let clock: Vec<HANDLE> = snip_render::window::transient::request_frame();
+    let clock: Vec<HANDLE> = snip_render::window::transient::request_frame()
+        .into_iter()
+        .collect();
     assert_eq!(overlay.frame_waits(), Some(clock));
     // The next move presents at once instead of waiting for a signal.
     overlay.state.borrow_mut().on_move(at(320, 210), true);

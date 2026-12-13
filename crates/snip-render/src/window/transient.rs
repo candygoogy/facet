@@ -358,17 +358,49 @@ fn clock_thread(request: isize, tick: isize) {
     }
 }
 
-/// The handles a transient window that needs a frame gives the loop to wait on: the frame
-/// clock's, after asking it for the next tick; none without a clock (the loop then wakes
+/// Zero or one waitable handle returned by [`request_frame`] without heap allocation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameWaits(Option<HANDLE>);
+
+impl FrameWaits {
+    /// The handle slice (`0` or `1` element), for `MsgWaitForMultipleObjectsEx`.
+    pub fn as_slice(&self) -> &[HANDLE] {
+        self.0.as_slice()
+    }
+
+    /// Number of handles (`0` or `1`).
+    pub fn len(&self) -> usize {
+        usize::from(self.0.is_some())
+    }
+
+    /// True when no frame clock handle is available.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// The frame clock handle, if available.
+    pub fn first(&self) -> Option<&HANDLE> {
+        self.0.as_ref()
+    }
+}
+
+impl IntoIterator for FrameWaits {
+    type Item = HANDLE;
+    type IntoIter = std::option::IntoIter<HANDLE>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+/// The handle a transient window that needs a frame gives the loop to wait on: the frame
+/// clock's, after asking it for the next tick; empty without a clock (the loop then wakes
 /// at its time limit).
-pub fn request_frame() -> Vec<HANDLE> {
-    FrameClock::get()
-        .map(|c| {
-            c.request();
-            c.handle()
-        })
-        .into_iter()
-        .collect()
+pub fn request_frame() -> FrameWaits {
+    FrameWaits(FrameClock::get().map(|c| {
+        c.request();
+        c.handle()
+    }))
 }
 
 /// Whether a turn woken by `signalled` is a frame for the transient windows: the frame
