@@ -1391,18 +1391,21 @@ impl State {
 
     /// The wheel stepped a level: the hint about it is done with for good (its count
     /// becomes [`ZONES_HINT_TIMES`], for Core to write), and the breadcrumb of the chain
-    /// under the pointer shows beside it, in the hint's place, for [`CRUMB_SHOWS`].
-    fn show_crumbs(&mut self, picked: Option<Zone>) {
+    /// under the pointer shows beside it, in the hint's place, for [`CRUMB_SHOWS`]. Returns
+    /// true when the hint was shown (which already calls [`State::redraw`]).
+    fn show_crumbs(&mut self, picked: Option<Zone>) -> bool {
         if self.zones_hint_shown < ZONES_HINT_TIMES {
             self.zones_hint_shown = ZONES_HINT_TIMES;
             self.zones_hint_changed = Some(ZONES_HINT_TIMES);
         }
-        let Some(s) = &mut self.session else { return };
+        let Some(s) = &mut self.session else {
+            return false;
+        };
         let (Some(picked), Some(p)) = (picked, s.last_pointer) else {
-            return;
+            return false;
         };
         let Some(at) = s.zones.chain.iter().position(|z| *z == picked) else {
-            return;
+            return false;
         };
         // What the click takes: the zone as the selection holds it (cut to the screen).
         let rect = s.selection.zone().unwrap_or(picked.rect);
@@ -1422,6 +1425,7 @@ impl State {
             .map_or("", |w| w.title.as_str());
         let (text, crumb) = breadcrumb(&s.zones.chain, at, title, size);
         self.show_hint_runs(Cow::Owned(text), Some(crumb), p, CRUMB_SHOWS);
+        true
     }
 
     /// The window under the pointer at `p` that may light a zone, as `(index in the list,
@@ -1705,9 +1709,10 @@ impl State {
             return true;
         }
         s.zones.wheel_part -= notches * NOTCH;
+        let mut changed = false;
         if let Some((zone, p)) = first {
             s.zones.opened_at = None;
-            self.light_zone(Some(zone), p, Instant::now());
+            changed = self.light_zone(Some(zone), p, Instant::now());
         }
         let Some(s) = &mut self.session else {
             return false;
@@ -1747,10 +1752,13 @@ impl State {
             Some(r) => s.zones.level.wheel_from(&s.zones.chain, r, notches),
             None => None,
         };
-        if s.selection.set_zone(picked.map(|z| z.rect)) {
+        changed |= s.selection.set_zone(picked.map(|z| z.rect));
+        // `show_crumbs` calls `show_hint_runs` -> `redraw`, painting both the new zone and
+        // its breadcrumb in one frame instead of presenting an intermediate frame with the
+        // old hint.
+        if !self.show_crumbs(picked) && changed {
             self.redraw();
         }
-        self.show_crumbs(picked);
         true
     }
 
