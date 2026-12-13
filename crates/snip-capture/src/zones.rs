@@ -290,7 +290,15 @@ fn page_surface(w: Rect, z: &Zone) -> bool {
 /// buttons before it exposes the first page control. Worker threads only.
 fn sparse(tree: &ZoneTree) -> bool {
     let w = tree.window().rect;
-    if let Some(page) = tree.zones().skip(1).find(|z| page_surface(w, z)) {
+    // Zones are placed largest first. No page surface can be smaller than
+    // half the window (at least 7/8 of its width and 3/4 of its height).
+    let half = u64::from(w.width()) * u64::from(w.height()) / 2;
+    if let Some(page) = tree
+        .zones()
+        .skip(1)
+        .take_while(|z| u64::from(z.rect.width()) * u64::from(z.rect.height()) >= half)
+        .find(|z| page_surface(w, z))
+    {
         return !tree.zones().any(|z| {
             z.rect
                 .intersect(&page.rect)

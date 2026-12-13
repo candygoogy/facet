@@ -543,7 +543,8 @@ impl ZoneTree {
         self.nodes.len()
     }
 
-    /// Every zone of the tree, the window first, in no particular order after it.
+    /// Every zone of the tree, the window first, in descending order of area.
+    /// Equal areas follow placement order.
     pub fn zones(&self) -> impl Iterator<Item = Zone> + '_ {
         self.placed.iter().map(|&k| self.nodes[k as usize].zone)
     }
@@ -1016,6 +1017,20 @@ mod tests {
         right: 1000,
         bottom: 800,
     };
+
+    #[test]
+    fn zones_run_from_largest_to_smallest_even_across_branches() {
+        let tree = ZoneTree::new(
+            WINDOW,
+            [
+                zone(ZoneKind::Child, rect(760, 0, 900, 200)),
+                zone(ZoneKind::Part, rect(100, 100, 600, 500)),
+                zone(ZoneKind::Part, rect(-10, -20, 700, 700)),
+            ],
+        );
+        let areas: Vec<_> = tree.zones().map(|z| area(&z.rect)).collect();
+        assert_eq!(areas, [800_000, 490_000, 200_000, 28_000]);
+    }
 
     /// A window with a child pane, a button inside it and a part inside the button, given
     /// smallest first to show input order does not decide nesting.
