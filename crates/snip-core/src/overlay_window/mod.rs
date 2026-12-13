@@ -6699,8 +6699,6 @@ impl State {
             }
             return;
         }
-        // A zone held though the pointer has left it is not under this press: it goes first.
-        self.end_zone_hold();
         let Some(s) = &mut self.session else { return };
         // A press on a lit zone is a click until it moves: its start snaps only once it is a
         // drag ([`State::let_go_zone`]).
