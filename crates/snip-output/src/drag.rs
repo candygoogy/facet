@@ -55,6 +55,12 @@ fn sum_rows_u16(rows: &[&[u8]], dst: &mut [u16]) {
         dst.fill(0);
         return;
     }
+    // The SIMD levels read `dst.len()` bytes of every row unchecked: a shorter row must stop
+    // here, in release too, rather than be read past its end.
+    assert!(
+        rows.len() <= 255 && rows.iter().all(|r| r.len() >= dst.len()),
+        "sum_rows_u16: at most 255 rows, each at least as long as the sums"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -336,11 +342,17 @@ pub fn drag_thumbnail(picture: &Bitmap) -> Bitmap {
             .chunks_mut(out_stride * band_rows)
             .map(std::sync::Mutex::new)
             .collect();
-        snip_win::split(bands.len(), &|i| {
+        let whole = snip_win::split(bands.len(), &|i| {
             if let Ok(mut band) = bands[i].lock() {
                 render_band(&mut band, i * band_rows);
             }
         });
+        drop(bands);
+        if !whole {
+            // A task panicked and may have left its band unwritten: do all of it here, as before
+            // the work was split, so the result is whole or the panic surfaces as it did.
+            render_band(&mut out.bgra, 0);
+        }
     }
     out
 }
@@ -610,5 +622,67 @@ mod tests {
                 "{w} x {h}"
             );
         }
+    }
+
+    /// Each SIMD level of `sum_rows_u16`, called directly (so a PC without AVX2 runs code
+    /// these tests have run too), gives the plain column sums, for 1 to 9 rows and for 255
+    /// rows of 255 (the most a `u16` holds), at lengths around every vector width.
+    #[test]
+    fn every_simd_level_of_sum_rows_u16_gives_the_column_sums() {
+        type Sum = fn(&[&[u8]], &mut [u16]);
+        let mut levels: Vec<(&str, Sum)> =
+            vec![("scalar", sum_rows_u16_scalar), ("dispatch", sum_rows_u16)];
+        #[cfg(target_arch = "x86_64")]
+        {
+            fn sse2(rows: &[&[u8]], dst: &mut [u16]) {
+                // SAFETY: SSE2 is part of x86_64.
+                unsafe { sum_rows_u16_sse2(rows, dst) }
+            }
+            levels.push(("sse2", sse2));
+            if std::arch::is_x86_feature_detected!("avx2") {
+                fn avx2(rows: &[&[u8]], dst: &mut [u16]) {
+                    // SAFETY: the caller checked for AVX2.
+                    unsafe { sum_rows_u16_avx2(rows, dst) }
+                }
+                levels.push(("avx2", avx2));
+            }
+        }
+        let mut seed = 0x2545_F491u32;
+        let data: Vec<u8> = (0..255 * 300)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed >> 24) as u8
+            })
+            .collect();
+        let full = vec![255u8; 300];
+        for (name, f) in levels {
+            for len in (0..=40).chain([47, 48, 49, 63, 64, 65, 300]) {
+                let mut cases: Vec<Vec<&[u8]>> = (1..=9)
+                    .map(|n| (0..n).map(|r| &data[r * 300..r * 300 + len]).collect())
+                    .collect();
+                cases.push(vec![&full[..len]; 255]);
+                cases.push((0..255).map(|r| &data[r * 300..r * 300 + len]).collect());
+                for rows in cases {
+                    let want: Vec<u16> = (0..len)
+                        .map(|i| rows.iter().map(|r| u16::from(r[i])).sum())
+                        .collect();
+                    let mut got = vec![0xA5A5; len];
+                    f(&rows, &mut got);
+                    assert_eq!(got, want, "{name}: len {len}, {} rows", rows.len());
+                }
+            }
+        }
+    }
+
+    /// More rows than a `u16` sum holds, or a row shorter than the sums, is refused (the
+    /// SIMD levels would wrap silently or read past the row), in release too.
+    #[test]
+    #[should_panic(expected = "sum_rows_u16")]
+    fn sum_rows_u16_refuses_more_than_255_rows() {
+        let row = [255u8; 16];
+        let mut sums = [0u16; 16];
+        sum_rows_u16(&[&row[..]; 256], &mut sums);
     }
 }

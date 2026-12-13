@@ -502,4 +502,79 @@ mod tests {
             }
         }
     }
+
+    /// Each SIMD level of the transparency scan and of the whitening, called directly (so a
+    /// PC without AVX2 runs code these tests have run too), agrees with the scalar ones for
+    /// one or two clear pixels at every place of rows of every length up to 67.
+    #[test]
+    fn every_simd_level_of_the_transparency_scan_and_whitening_matches_scalar() {
+        type Scan = fn(&[u8]) -> Option<usize>;
+        type Whiten = fn(&mut [u8]);
+        let mut scans: Vec<(&str, Scan)> = vec![
+            ("scalar", first_transparent_pixel_scalar),
+            ("dispatch", first_transparent_pixel),
+        ];
+        let mut whitens: Vec<(&str, Whiten)> = vec![
+            ("scalar", whiten_transparent_scalar),
+            ("dispatch", whiten_transparent),
+        ];
+        #[cfg(target_arch = "x86_64")]
+        {
+            fn scan_sse2(b: &[u8]) -> Option<usize> {
+                // SAFETY: SSE2 is part of x86_64.
+                unsafe { first_transparent_pixel_sse2(b) }
+            }
+            scans.push(("sse2", scan_sse2));
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                fn whiten_ssse3(b: &mut [u8]) {
+                    // SAFETY: the caller checked for SSSE3.
+                    unsafe { whiten_transparent_ssse3(b) }
+                }
+                whitens.push(("ssse3", whiten_ssse3));
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                fn scan_avx2(b: &[u8]) -> Option<usize> {
+                    // SAFETY: the caller checked for AVX2.
+                    unsafe { first_transparent_pixel_avx2(b) }
+                }
+                fn whiten_avx2(b: &mut [u8]) {
+                    // SAFETY: the caller checked for AVX2.
+                    unsafe { whiten_transparent_avx2(b) }
+                }
+                scans.push(("avx2", scan_avx2));
+                whitens.push(("avx2", whiten_avx2));
+            }
+        }
+        for pixels in 0usize..=67 {
+            // Opaque and translucent pixels, colour bytes of 0 among them (only alpha counts).
+            let base: Vec<u8> = (0..pixels)
+                .flat_map(|i| [0, (i * 7) as u8, 0, (i % 255 + 1) as u8])
+                .collect();
+            let mut bufs = vec![base.clone()];
+            for p in 0..pixels {
+                for q in [p, p + 3, p + 9] {
+                    let mut b = base.clone();
+                    for at in [p, q] {
+                        if at < pixels {
+                            b[at * 4..at * 4 + 4].copy_from_slice(&[10, 0, 30, 0]);
+                        }
+                    }
+                    bufs.push(b);
+                }
+            }
+            for buf in &bufs {
+                let want_at = first_transparent_pixel_scalar(buf);
+                let mut want = buf.clone();
+                whiten_transparent_scalar(&mut want);
+                for (name, scan) in &scans {
+                    assert_eq!(scan(buf), want_at, "scan {name}: {pixels} pixels");
+                }
+                for (name, whiten) in &whitens {
+                    let mut got = buf.clone();
+                    whiten(&mut got);
+                    assert_eq!(got, want, "whiten {name}: {pixels} pixels");
+                }
+            }
+        }
+    }
 }

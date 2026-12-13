@@ -1691,11 +1691,17 @@ fn decode_dib(b: &[u8]) -> Option<Bitmap> {
             .chunks_mut(stride * SPLIT_ROWS)
             .map(Mutex::new)
             .collect();
-        snip_win::split(bands.len(), &|i| {
+        let whole = snip_win::split(bands.len(), &|i| {
             if let Ok(mut band) = bands[i].lock() {
                 convert_band(&mut band, i * SPLIT_ROWS);
             }
         });
+        drop(bands);
+        if !whole {
+            // A task panicked and may have left its band unwritten: do all of it here, as before
+            // the work was split, so the result is whole or the panic surfaces as it did.
+            convert_band(&mut bgra, 0);
+        }
     }
     Some(Bitmap {
         size: Size { w, h },
@@ -1737,11 +1743,17 @@ fn decode_dib24(b: &[u8]) -> Option<Bitmap> {
             .chunks_mut(dst_stride * SPLIT_ROWS)
             .map(Mutex::new)
             .collect();
-        snip_win::split(bands.len(), &|i| {
+        let whole = snip_win::split(bands.len(), &|i| {
             if let Ok(mut band) = bands[i].lock() {
                 convert_band(&mut band, i * SPLIT_ROWS);
             }
         });
+        drop(bands);
+        if !whole {
+            // A task panicked and may have left its band unwritten: do all of it here, as before
+            // the work was split, so the result is whole or the panic surfaces as it did.
+            convert_band(&mut bgra, 0);
+        }
     }
     Some(Bitmap {
         size: Size { w, h },
@@ -2144,6 +2156,119 @@ mod tests {
                         &dec24.bgra[d..d + 4],
                         &[raw24[s], raw24[s + 1], raw24[s + 2], 255]
                     );
+                }
+            }
+        }
+    }
+
+    /// Each SIMD level of each DIB row converter, called directly (so a PC without AVX2 or
+    /// SSSE3 runs code these tests have run too), gives what the per-pixel definition gives.
+    #[test]
+    fn every_simd_level_of_every_dib_row_converter_matches_the_per_pixel_definition() {
+        use crate::encode::tests::{alpha_corpus, check_rows};
+        let corpus = alpha_corpus();
+        let opaque = |[b, g, r, _]: [u8; 4]| [b, g, r, 255];
+        check_rows(
+            "straight scalar",
+            &corpus,
+            &copy_row_straight_scalar,
+            &unpremultiply,
+        );
+        check_rows("straight", &corpus, &copy_row_straight, &unpremultiply);
+        check_rows("opaque scalar", &corpus, &copy_row_opaque_scalar, &opaque);
+        check_rows("opaque", &corpus, &copy_row_opaque, &opaque);
+        check_rows(
+            "premul scalar",
+            &corpus,
+            &copy_row_premultiplied_scalar,
+            &premultiply,
+        );
+        check_rows("premul", &corpus, &copy_row_premultiplied, &premultiply);
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: SSE2 is part of x86_64.
+            let f = |s: &[u8], d: &mut [u8]| unsafe { copy_row_opaque_sse2(s, d) };
+            check_rows("opaque sse2", &corpus, &f, &opaque);
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                // SAFETY: SSSE3 is there (checked above).
+                let f = |s: &[u8], d: &mut [u8]| unsafe { copy_row_straight_ssse3(s, d) };
+                check_rows("straight ssse3", &corpus, &f, &unpremultiply);
+                // SAFETY: as above.
+                let f = |s: &[u8], d: &mut [u8]| unsafe { copy_row_premultiplied_ssse3(s, d) };
+                check_rows("premul ssse3", &corpus, &f, &premultiply);
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 is there (checked above).
+                let f = |s: &[u8], d: &mut [u8]| unsafe { copy_row_straight_avx2(s, d) };
+                check_rows("straight avx2", &corpus, &f, &unpremultiply);
+                // SAFETY: as above.
+                let f = |s: &[u8], d: &mut [u8]| unsafe { copy_row_opaque_avx2(s, d) };
+                check_rows("opaque avx2", &corpus, &f, &opaque);
+                // SAFETY: as above.
+                let f = |s: &[u8], d: &mut [u8]| unsafe { copy_row_premultiplied_avx2(s, d) };
+                check_rows("premul avx2", &corpus, &f, &premultiply);
+            }
+        }
+
+        // 24-bit rows: 3 bytes in, 4 out.
+        type Row = fn(&[u8], &mut [u8]);
+        let mut levels: Vec<(&str, Row)> = vec![
+            ("scalar", bgr_to_bgra_opaque_scalar),
+            ("dispatch", bgr_to_bgra_opaque),
+        ];
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            fn bgr_ssse3(s: &[u8], d: &mut [u8]) {
+                // SAFETY: the caller checked for SSSE3.
+                unsafe { bgr_to_bgra_opaque_ssse3(s, d) }
+            }
+            levels.push(("ssse3", bgr_ssse3));
+        }
+        for (name, f) in levels {
+            for (start, len) in (0..=70).map(|l| (l * 13, l)).chain([(0, corpus.len() / 3)]) {
+                // A row as the DIB has it: exactly `3 len` bytes, nothing after them.
+                let src = &corpus[start * 3..(start + len) * 3];
+                let mut got = vec![0xA5; len * 4];
+                f(src, &mut got);
+                let want: Vec<u8> = src
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .flat_map(|&[b, g, r]| [b, g, r, 255])
+                    .collect();
+                assert_eq!(got, want, "bgr to bgra {name}: len {len}");
+            }
+        }
+    }
+
+    /// A 32-bit DIB large enough to be shared among the copy helpers, with alpha (straight,
+    /// every value) and without, both ways up: every pixel is what the definition gives.
+    #[test]
+    fn a_large_32_bit_dib_decodes_every_pixel_like_the_definition() {
+        let (w, h) = (700usize, 400usize);
+        let corpus = crate::encode::tests::alpha_corpus();
+        let raw: Vec<u8> = corpus.iter().copied().cycle().take(w * h * 4).collect();
+        let no_alpha: Vec<u8> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[b, g, r, _]| [b, g, r, 0])
+            .collect();
+        for height in [-(h as i32), h as i32] {
+            for (pixels, with_alpha) in [(&raw[..], true), (&no_alpha[..], false)] {
+                let got = decode_dib(&dib(w as i32, height, 32, pixels)).unwrap();
+                for y in 0..h {
+                    let from = if height < 0 { y } else { h - 1 - y };
+                    let src = &pixels[from * w * 4..(from + 1) * w * 4];
+                    let dst = &got.bgra[y * w * 4..(y + 1) * w * 4];
+                    for (d, &s) in dst.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0) {
+                        let want = if with_alpha {
+                            premultiply(s)
+                        } else {
+                            [s[0], s[1], s[2], 255]
+                        };
+                        assert_eq!(*d, want, "height {height} alpha {with_alpha} row {y}");
+                    }
                 }
             }
         }

@@ -1443,4 +1443,161 @@ pub(crate) mod tests {
             assert_eq!(got_bgr, want_bgr, "bgra_to_bgr_over_white pixels={pixels}");
         }
     }
+
+    /// Every `(c, a)` pair once (colours above alpha included), with runs of 1 to 40 opaque
+    /// or fully transparent pixels (the transparent ones with colour left in them) in
+    /// between, so that every kind of SIMD block (all opaque, all clear, mixed) turns up at
+    /// every alignment.
+    pub(crate) fn alpha_corpus() -> Vec<u8> {
+        let mut seed = 0x2545_F491u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut out = Vec::new();
+        for a in 0u8..=255 {
+            for c in 0u8..=255 {
+                out.extend_from_slice(&[c, c.wrapping_mul(7), c ^ 0x5A, a]);
+                if c % 32 == 31 {
+                    let n = next();
+                    let alpha = if n & 0x100 == 0 { 255 } else { 0 };
+                    for _ in 0..n % 40 + 1 {
+                        let v = next();
+                        out.extend_from_slice(&[v as u8, (v >> 8) as u8, (v >> 16) as u8, alpha]);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Runs `f` (one row of BGRA in, one of the same length out) on all of `corpus` and on
+    /// slices of it of many lengths and alignments, and checks every pixel against `want`.
+    pub(crate) fn check_rows(
+        name: &str,
+        corpus: &[u8],
+        f: &dyn Fn(&[u8], &mut [u8]),
+        want: &dyn Fn([u8; 4]) -> [u8; 4],
+    ) {
+        let pixels = corpus.len() / 4;
+        let mut slices = vec![(0, pixels)];
+        let lens = (0..=40).chain([63, 64, 65, 127, 128, 129]);
+        for start in (0..pixels.saturating_sub(200)).step_by(4099) {
+            for off in 0..8 {
+                slices.extend(lens.clone().map(|len| (start + off, len)));
+            }
+        }
+        for (start, len) in slices {
+            let src = &corpus[start * 4..(start + len) * 4];
+            let mut got = vec![0xA5; src.len()];
+            f(src, &mut got);
+            for (i, (g, s)) in got
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(src.as_chunks::<4>().0)
+                .enumerate()
+            {
+                assert_eq!(
+                    *g,
+                    want(*s),
+                    "{name}: start {start} len {len} pixel {i} of {s:?}"
+                );
+            }
+        }
+    }
+
+    /// Each SIMD level of each converter, called directly (so a PC without AVX2 or SSSE3
+    /// runs code these tests have run too), gives what the per-pixel definition gives.
+    #[test]
+    fn every_simd_level_of_every_converter_matches_the_per_pixel_definition() {
+        let corpus = alpha_corpus();
+        let straight_rgba = |p: [u8; 4]| {
+            let [b, g, r, a] = unpremultiply(p);
+            [r, g, b, a]
+        };
+        let premul_bgra = |p: [u8; 4]| premultiply([p[2], p[1], p[0], p[3]]);
+        let in_place = |g: fn(&mut [u8])| {
+            move |src: &[u8], dst: &mut [u8]| {
+                dst.copy_from_slice(src);
+                g(dst);
+            }
+        };
+        check_rows("to_rgba scalar", &corpus, &to_rgba_scalar, &straight_rgba);
+        check_rows("to_rgba", &corpus, &to_rgba, &straight_rgba);
+        let rgba_scalar = in_place(rgba_to_bgra_in_place_scalar);
+        check_rows("rgba_to_bgra scalar", &corpus, &rgba_scalar, &premul_bgra);
+        let rgba_any = in_place(rgba_to_bgra_in_place);
+        check_rows("rgba_to_bgra", &corpus, &rgba_any, &premul_bgra);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                // SAFETY: SSSE3 is there (checked above).
+                let f = |s: &[u8], d: &mut [u8]| unsafe { to_rgba_ssse3(s, d) };
+                check_rows("to_rgba ssse3", &corpus, &f, &straight_rgba);
+                // SAFETY: as above.
+                let f = in_place(|p| unsafe { rgba_to_bgra_in_place_ssse3(p) });
+                check_rows("rgba_to_bgra ssse3", &corpus, &f, &premul_bgra);
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 is there (checked above).
+                let f = |s: &[u8], d: &mut [u8]| unsafe { to_rgba_avx2(s, d) };
+                check_rows("to_rgba avx2", &corpus, &f, &straight_rgba);
+                // SAFETY: as above.
+                let f = in_place(|p| unsafe { rgba_to_bgra_in_place_avx2(p) });
+                check_rows("rgba_to_bgra avx2", &corpus, &f, &premul_bgra);
+            }
+        }
+
+        // Over white, 4 bytes in and 3 out; RGB to BGRA in place, 3 in and 4 out.
+        let over = |[b, g, r, a]: [u8; 4]| [b, g, r].map(|c| c.saturating_add(255 - a));
+        type Row = fn(&[u8], &mut [u8]);
+        type InPlace = fn(&mut [u8]);
+        let mut levels: Vec<(&str, Row, InPlace)> = vec![(
+            "scalar",
+            bgra_to_bgr_over_white_scalar,
+            rgb_to_bgra_in_place_scalar,
+        )];
+        levels.push(("dispatch", bgra_to_bgr_over_white, rgb_to_bgra_in_place));
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            fn over_ssse3(s: &[u8], d: &mut [u8]) {
+                // SAFETY: the caller checked for SSSE3.
+                unsafe { bgra_to_bgr_over_white_ssse3(s, d) }
+            }
+            fn rgb_ssse3(p: &mut [u8]) {
+                // SAFETY: the caller checked for SSSE3.
+                unsafe { rgb_to_bgra_in_place_ssse3(p) }
+            }
+            levels.push(("ssse3", over_ssse3, rgb_ssse3));
+        }
+        let pixels = corpus.len() / 4;
+        for (name, to_bgr, rgb_to_bgra) in levels {
+            for (start, len) in (0..=70).map(|l| (l * 13, l)).chain([(0, pixels)]) {
+                let src = &corpus[start * 4..(start + len) * 4];
+                let mut bgr = vec![0xA5; len * 3];
+                to_bgr(src, &mut bgr);
+                let want: Vec<u8> = src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|&p| over(p))
+                    .collect();
+                assert_eq!(bgr, want, "over white {name}: len {len}");
+
+                let mut px = vec![0xA5; len * 4];
+                px[..len * 3].copy_from_slice(&src[..len * 3]);
+                rgb_to_bgra(&mut px);
+                let want: Vec<u8> = src[..len * 3]
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .flat_map(|&[r, g, b]| [b, g, r, 255])
+                    .collect();
+                assert_eq!(px, want, "rgb to bgra {name}: len {len}");
+            }
+        }
+    }
 }

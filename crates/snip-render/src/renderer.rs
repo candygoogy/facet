@@ -3281,6 +3281,14 @@ unsafe fn copy_rows(
                 bgra.extend_from_slice(unsafe {
                     std::slice::from_raw_parts(src.data.add(y * row), band * row)
                 });
+            } else if !straight {
+                for y in y..y + band {
+                    // SAFETY: while mapped, `src.data` holds `rows` rows `pitch` apart, each
+                    // at least `row` bytes long. Copied, not zeroed first.
+                    bgra.extend_from_slice(unsafe {
+                        std::slice::from_raw_parts(src.data.add(y * src.pitch), row)
+                    });
+                }
             } else {
                 bgra.resize(start + band * row, 0);
                 copy_band(&mut bgra[start..], y);
@@ -3299,7 +3307,7 @@ unsafe fn copy_rows(
         .chunks_mut(band_bytes)
         .map(std::sync::Mutex::new)
         .collect();
-    snip_win::split(bands.len(), &|i| {
+    let whole = snip_win::split(bands.len(), &|i| {
         if stopped.load(Ordering::Relaxed) || stop() {
             stopped.store(true, Ordering::Relaxed);
             return;
@@ -3308,8 +3316,14 @@ unsafe fn copy_rows(
             copy_band(&mut band, i * BAND);
         }
     });
+    drop(bands);
     if stopped.load(Ordering::Relaxed) {
         return None;
+    }
+    if !whole {
+        // A task panicked and may have left its band unwritten: copy all of it here, as
+        // before the copy was split, so the picture is whole or the panic surfaces as it did.
+        copy_band(&mut bgra, 0);
     }
     Some(bgra)
 }
