@@ -252,71 +252,73 @@ impl Zone {
         }
     }
 
-    /// What the zone is, in plain English, for the breadcrumb the wheel shows: "Window",
-    /// "Pane" for a child window (UI Automation's word for a window inside a window), the
-    /// ControlType's name for a part ("Part" for one it does not know).
+    /// What the zone is, in everyday words, for the breadcrumb the wheel shows: "Window",
+    /// "Panel" for a child window, a plain name for a part's ControlType ("Page" for a
+    /// Document, "Section" for a Group; "Area" for one it does not know).
     pub fn name(&self) -> &'static str {
         match self.kind {
             ZoneKind::Window => "Window",
-            ZoneKind::Child => "Pane",
+            ZoneKind::Child => "Panel",
             ZoneKind::Part => control_type_name(self.control),
         }
     }
 }
 
 /// UI Automation's ControlType ids from 50000 (`UIA_ButtonControlTypeId`) to 50040
-/// (`UIA_AppBarControlTypeId`), in plain English.
+/// (`UIA_AppBarControlTypeId`), in everyday words: what a person would call the thing,
+/// not the accessibility API's term ("Text box" for Edit, "Page" for Document, "Section"
+/// for Group).
 const CONTROL_TYPES: [&str; 41] = [
     "Button",
     "Calendar",
     "Check box",
-    "Combo box",
-    "Edit",
+    "Drop-down",
+    "Text box",
     "Link",
     "Image",
-    "List item",
+    "Item",
     "List",
     "Menu",
     "Menu bar",
     "Menu item",
     "Progress bar",
-    "Radio button",
+    "Option",
     "Scroll bar",
     "Slider",
-    "Spinner",
+    "Number box",
     "Status bar",
-    "Tab bar",
-    "Tab item",
+    "Tabs",
+    "Tab",
     "Text",
-    "Tool bar",
+    "Toolbar",
     "Tooltip",
     "Tree",
-    "Tree item",
-    "Part",
-    "Group",
-    "Thumb",
-    "Data grid",
-    "Data item",
-    "Document",
-    "Split button",
+    "Item",
+    "Area",
+    "Section",
+    "Handle",
+    "Grid",
+    "Row",
+    "Page",
+    "Button",
     "Window",
-    "Pane",
+    "Panel",
     "Header",
-    "Header item",
+    "Column header",
     "Table",
     "Title bar",
     "Separator",
-    "Semantic zoom",
-    "App bar",
+    "Zoom view",
+    "Bar",
 ];
 
-/// The plain English name of UI Automation ControlType `id`; "Part" for one outside
+/// The everyday name of UI Automation ControlType `id`; "Area" for one outside
 /// [`CONTROL_TYPES`] (and for Custom).
 fn control_type_name(id: u16) -> &'static str {
     id.checked_sub(50_000)
         .and_then(|i| CONTROL_TYPES.get(usize::from(i)))
         .copied()
-        .unwrap_or("Part")
+        .unwrap_or("Area")
 }
 
 /// No node: the end of a list.

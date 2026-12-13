@@ -524,8 +524,8 @@ fn zone_wheel_step_shows_the_chain_as_a_breadcrumb_with_the_picked_level_bold() 
     assert_eq!(
         hint(&overlay),
         Some((
-            "Window \u{203a} Pane \u{203a} Image".to_owned(),
-            Some("Pane".to_owned())
+            "App \u{203a} Panel \u{203a} Image \u{b7} 350 \u{d7} 350".to_owned(),
+            Some("Panel".to_owned())
         ))
     );
     // A long chain keeps the window, the picked level with its neighbours and the
@@ -542,12 +542,72 @@ fn zone_wheel_step_shows_the_chain_as_a_breadcrumb_with_the_picked_level_bold() 
     }];
     // Pane, Group, List, List item, Text, Image.
     chain.extend([50_033, 50_026, 50_008, 50_007, 50_020, 50_006].map(level));
-    let (text, (a, b)) = breadcrumb(&chain, 3);
+    let (text, (a, b)) = breadcrumb(
+        &chain,
+        3,
+        "Page - Personal - Microsoft\u{200b} Edge",
+        (800, 500),
+    );
     assert_eq!(
         text,
-        "Window \u{203a} \u{2026} \u{203a} Group \u{203a} List \u{203a} List item \u{203a} \u{2026} \u{203a} Image"
+        "Microsoft Edge \u{203a} \u{2026} \u{203a} Section \u{203a} List \u{203a} Item \u{203a} \u{2026} \u{203a} Image \u{b7} 800 \u{d7} 500"
     );
     assert_eq!(&text[usize::from(a)..usize::from(b)], "List");
+}
+
+/// Wrappers of the same kind in a row are numbered, so each wheel step still moves one
+/// name and the names differ.
+#[test]
+fn zone_breadcrumb_numbers_levels_of_the_same_kind_in_a_row() {
+    let level = |control| Zone {
+        rect: window(),
+        kind: ZoneKind::Part,
+        depth: 0,
+        control,
+    };
+    let mut chain = vec![Zone {
+        kind: ZoneKind::Window,
+        ..level(0)
+    }];
+    // Document, Group, Group, Group, Image.
+    chain.extend([50_030, 50_026, 50_026, 50_026, 50_006].map(level));
+    let (text, (a, b)) = breadcrumb(&chain, 4, "App", (640, 360));
+    assert_eq!(
+        text,
+        "App \u{203a} \u{2026} \u{203a} Section 2 \u{203a} Section 3 \u{203a} Image \u{b7} 640 \u{d7} 360"
+    );
+    assert_eq!(&text[usize::from(a)..usize::from(b)], "Section 3");
+    let (text, _) = breadcrumb(&chain[..3], 1, "App", (640, 360));
+    assert_eq!(
+        text,
+        "App \u{203a} Page \u{203a} Section \u{b7} 640 \u{d7} 360"
+    );
+}
+
+/// The window level says which app it is: the last part of its title (where apps put
+/// their own name), without invisible characters, kept short; "Window" with no title.
+#[test]
+fn zone_breadcrumb_names_the_window_by_its_app() {
+    let chain = [Zone {
+        rect: window(),
+        kind: ZoneKind::Window,
+        depth: 0,
+        control: 0,
+    }];
+    let first = |title: &str| {
+        let (text, (a, b)) = breadcrumb(&chain, 0, title, (1, 1));
+        text[usize::from(a)..usize::from(b)].to_owned()
+    };
+    assert_eq!(first(""), "Window");
+    assert_eq!(first("  \u{200b} "), "Window");
+    assert_eq!(first("notes.txt - Notepad"), "Notepad");
+    assert_eq!(first("Inbox \u{2014} Mail"), "Mail");
+    assert_eq!(first("Downloads - File Explorer"), "File Explorer");
+    assert_eq!(first("Calculator"), "Calculator");
+    assert_eq!(
+        first("A very long window title with no separator at all"),
+        "A very long window title\u{2026}"
+    );
 }
 
 #[test]

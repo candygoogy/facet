@@ -37,6 +37,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -591,19 +592,26 @@ impl ZoneHover {
     }
 }
 
-/// The breadcrumb of `chain` (largest first) with `picked` its picked level: each zone's
-/// name ([`Zone::name`]) joined by "›", and the byte range of the picked one, for
-/// [`snip_render::Tooltip::bold`]. A chain longer than five levels keeps the window, the
-/// picked level and its neighbours and the smallest, and leaves out the others as "…".
-pub(super) fn breadcrumb(chain: &[Zone], picked: usize) -> (String, (u16, u16)) {
+/// The breadcrumb of `chain` (largest first) with `picked` its picked level, in everyday
+/// words: each zone's name ([`Zone::name`]; the window level by its app, from `title`)
+/// joined by "›", levels of the same kind in a row numbered ("Section 2"), then the
+/// picked zone's `size` in pixels, what the click takes. Returns the text and the byte
+/// range of the picked name, for [`snip_render::Tooltip::bold`]. A chain longer than five
+/// levels keeps the window, the picked level and its neighbours and the smallest, and
+/// leaves out the others as "…".
+pub(super) fn breadcrumb(
+    chain: &[Zone],
+    picked: usize,
+    title: &str,
+    size: (i32, i32),
+) -> (String, (u16, u16)) {
     /// Up to this many levels all show.
     const ALL: usize = 5;
     let last = chain.len().saturating_sub(1);
     let shows = |i: usize| chain.len() <= ALL || i == 0 || i == last || i.abs_diff(picked) <= 1;
-    // At most five names and two gaps. Budget the longest name for each
-    // visible slot so a wheel step builds its text in one allocation.
-    let slot = "Semantic zoom".len() + CRUMB_SEP.len();
-    let mut text = String::with_capacity(chain.len().min(ALL + 2) * slot);
+    // At most five names, two gaps and the size: one allocation for a wheel step.
+    let slot = "Column header 99".len() + CRUMB_SEP.len();
+    let mut text = String::with_capacity((ALL + 2) * slot + APP_MOST * 3 + 24);
     let mut bold = (0, 0);
     let mut gap = false;
     for (i, zone) in chain.iter().enumerate() {
@@ -620,13 +628,55 @@ pub(super) fn breadcrumb(chain: &[Zone], picked: usize) -> (String, (u16, u16)) 
             text.push_str(CRUMB_SEP);
         }
         let start = text.len();
-        text.push_str(zone.name());
+        if zone.kind == ZoneKind::Window {
+            push_app_name(&mut text, title);
+        } else {
+            let name = zone.name();
+            text.push_str(name);
+            // Numbered within a run of the same name: its place, when the run has two or more.
+            let same = |z: &Zone| z.kind != ZoneKind::Window && z.name() == name;
+            let before = chain[..i].iter().rev().take_while(|z| same(z)).count();
+            let after = chain[i + 1..].iter().take_while(|z| same(z)).count();
+            if before + after > 0 {
+                let _ = write!(text, " {}", before + 1);
+            }
+        }
         if i == picked {
             let at = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
             bold = (at(start), at(text.len()));
         }
     }
+    let _ = write!(text, " \u{b7} {} \u{d7} {}", size.0, size.1);
     (text, bold)
+}
+
+/// At most this many characters of an app's name in the breadcrumb.
+const APP_MOST: usize = 24;
+
+/// The window level's name for the breadcrumb: the app, as the last part of window title
+/// `title` ("notes.txt - Notepad" gives "Notepad"; apps put their own name last), without
+/// invisible characters (Edge writes "Microsoft\u{200b}Edge"), cut at [`APP_MOST`]
+/// characters; "Window" for a window with no title.
+fn push_app_name(text: &mut String, title: &str) {
+    let from = [" - ", " \u{2013} ", " \u{2014} ", " | "]
+        .iter()
+        .filter_map(|sep| title.rfind(sep).map(|i| i + sep.len()))
+        .max()
+        .unwrap_or(0);
+    let shown = |c: &char| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}' | '\u{2060}');
+    let name = title[from..].trim();
+    let start = text.len();
+    let mut chars = name.chars().filter(shown);
+    text.extend(chars.by_ref().take(APP_MOST));
+    if chars.next().is_some() {
+        let cut = text[start..].trim_end().len();
+        text.truncate(start + cut);
+        text.push('\u{2026}');
+    }
+    if text[start..].trim().is_empty() {
+        text.truncate(start);
+        text.push_str("Window");
+    }
 }
 
 /// With [`ZonesLight::Settled`], `zone` just lit (or none) at `now`: when it is the window
@@ -1251,7 +1301,20 @@ impl State {
         let Some(at) = s.zones.chain.iter().position(|z| *z == picked) else {
             return;
         };
-        let (text, bold) = breadcrumb(&s.zones.chain, at);
+        // What the click takes: the zone as the selection holds it (cut to the screen).
+        let rect = s.selection.zone().unwrap_or(picked.rect);
+        let size = (rect.right - rect.left, rect.bottom - rect.top);
+        let id = s.zones.window;
+        let title = id
+            .and_then(|id| {
+                let src = self.zone_source.as_ref()?;
+                src.windows()
+                    .unwrap_or_else(|| s.selection.windows())
+                    .iter()
+                    .find(|w| w.id == id)
+            })
+            .map_or("", |w| w.title.as_str());
+        let (text, bold) = breadcrumb(&s.zones.chain, at, title, size);
         self.show_hint_runs(Cow::Owned(text), Some(bold), p, CRUMB_SHOWS);
     }
 
