@@ -38,7 +38,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -613,11 +612,8 @@ pub(super) fn breadcrumb(
     let shows = |i: usize| chain.len() <= ALL || i == 0 || i == last || i.abs_diff(picked) <= 1;
     let app = app_name(title);
     // A document is a page in a browser; elsewhere (an editor, a mail) its content.
-    let page = if app.is_some_and(is_browser) {
-        "Page"
-    } else {
-        "Content"
-    };
+    // Computed lazily so chains without a document skip the browser check.
+    let mut page: Option<&'static str> = None;
     // At most five names, two gaps and the size: one allocation for a wheel step.
     let slot = "Column header".len() + CRUMB_SEP.len();
     let mut text = String::with_capacity((ALL + 2) * slot + APP_MOST * 3 + 24);
@@ -642,7 +638,16 @@ pub(super) fn breadcrumb(
                 Some(name) => push_app_name(&mut text, name),
                 None => text.push_str("Window"),
             },
-            (ZoneKind::Part, DOCUMENT) => text.push_str(page),
+            (ZoneKind::Part, DOCUMENT) => {
+                let label = *page.get_or_insert_with(|| {
+                    if app.is_some_and(is_browser) {
+                        "Page"
+                    } else {
+                        "Content"
+                    }
+                });
+                text.push_str(label);
+            }
             _ => text.push_str(zone.name()),
         }
         if i == picked {
@@ -652,13 +657,36 @@ pub(super) fn breadcrumb(
     // The size of what the click takes, last, as its own field ([`Crumb`]).
     text.push(' ');
     let size_from = text.len();
-    let _ = write!(text, "{} \u{d7} {}", size.0, size.1);
+    push_i32(&mut text, size.0);
+    text.push_str(" \u{d7} ");
+    push_i32(&mut text, size.1);
     let at = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
     let crumb = Crumb {
         picked: (at(picked_at.0), at(picked_at.1)),
         size_from: at(size_from),
     };
     (text, crumb)
+}
+
+/// Appends decimal `n` to `text` without `core::fmt` overhead.
+fn push_i32(text: &mut String, n: i32) {
+    if n < 0 {
+        text.push('-');
+    }
+    let mut v = n.unsigned_abs();
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if let Ok(digits) = std::str::from_utf8(&buf[i..]) {
+        text.push_str(digits);
+    }
 }
 
 /// UI Automation's `UIA_DocumentControlTypeId`.
@@ -672,11 +700,35 @@ const APP_MOST: usize = 18;
 /// [`push_app_name`]). `None` for a title with no separator, which is a document's or a
 /// folder's name ("Downloads", "Inbox (3)"), not the app's, or for an empty last part.
 fn app_name(title: &str) -> Option<&str> {
-    let from = [" - ", " \u{2013} ", " \u{2014} ", " | "]
-        .iter()
-        .filter_map(|sep| title.rfind(sep).map(|i| i + sep.len()))
-        .max()?;
-    let name = title[from..].trim();
+    // One reverse byte scan finds the rightmost of " - ", " | ", " – " (E2 80 93) or
+    // " — " (E2 80 94), stopping at the first match instead of scanning four times.
+    let b = title.as_bytes();
+    let mut from = None;
+    let mut i = b.len();
+    while i >= 3 {
+        i -= 1;
+        if b[i] != b' ' {
+            continue;
+        }
+        let prev = b[i - 1];
+        if (prev == b'-' || prev == b'|') && b[i - 2] == b' ' {
+            from = Some(i + 1);
+            break;
+        }
+        if i >= 4
+            && (prev == 0x93 || prev == 0x94)
+            && b[i - 2] == 0x80
+            && b[i - 3] == 0xE2
+            && b[i - 4] == b' '
+        {
+            from = Some(i + 1);
+            break;
+        }
+    }
+    let name = title[from?..].trim();
+    if name.is_ascii() {
+        return (!name.is_empty()).then_some(name);
+    }
     name.chars()
         .any(|c| shown_char(c) && !c.is_whitespace())
         .then_some(name)
@@ -690,6 +742,15 @@ fn shown_char(c: char) -> bool {
 /// Writes app name `name` ([`app_name`]) into `text` without its invisible characters, cut
 /// at [`APP_MOST`] characters with "…"; no allocation of its own.
 fn push_app_name(text: &mut String, name: &str) {
+    if name.is_ascii() {
+        if name.len() <= APP_MOST {
+            text.push_str(name);
+        } else {
+            text.push_str(name[..APP_MOST].trim_end());
+            text.push('\u{2026}');
+        }
+        return;
+    }
     let mut chars = name.chars().filter(|&c| shown_char(c));
     let start = text.len();
     text.extend(chars.by_ref().take(APP_MOST));
@@ -702,11 +763,23 @@ fn push_app_name(text: &mut String, name: &str) {
 
 /// Whether `app` (from [`app_name`]) is a web browser, whose documents are pages.
 fn is_browser(app: &str) -> bool {
-    [
-        "Edge", "Chrome", "Firefox", "Brave", "Opera", "Vivaldi", "Chromium",
-    ]
-    .iter()
-    .any(|b| app.contains(b))
+    let b = app.as_bytes();
+    for (i, &c) in b.iter().enumerate() {
+        let rest = &b[i..];
+        let matched = match c {
+            b'E' => rest.starts_with(b"Edge"),
+            b'C' => rest.starts_with(b"Chrome") || rest.starts_with(b"Chromium"),
+            b'F' => rest.starts_with(b"Firefox"),
+            b'B' => rest.starts_with(b"Brave"),
+            b'O' => rest.starts_with(b"Opera"),
+            b'V' => rest.starts_with(b"Vivaldi"),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 /// With [`ZonesLight::Settled`], `zone` just lit (or none) at `now`: when it is the window
@@ -1338,10 +1411,13 @@ impl State {
         let title = id
             .and_then(|id| {
                 let src = self.zone_source.as_ref()?;
-                src.windows()
-                    .unwrap_or_else(|| s.selection.windows())
-                    .iter()
-                    .find(|w| w.id == id)
+                let list = src.windows().unwrap_or_else(|| s.selection.windows());
+                s.zones
+                    .occluders_for
+                    .filter(|&(_, wid, _)| wid == id)
+                    .and_then(|(idx, _, _)| list.get(idx))
+                    .filter(|w| w.id == id)
+                    .or_else(|| list.iter().find(|w| w.id == id))
             })
             .map_or("", |w| w.title.as_str());
         let (text, crumb) = breadcrumb(&s.zones.chain, at, title, size);
