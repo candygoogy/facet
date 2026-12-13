@@ -1896,3 +1896,416 @@ fn zone_line_has_one_drawer_through_every_hand_off() {
     assert_eq!(w.line.placed(), None, "no pixels kept");
     assert_eq!(w.stack.highlight_set(), MarksSet::Held(0.0));
 }
+
+#[test]
+fn off_screen_window_steps_cleanly_by_wheel_and_never_self_holds() {
+    let off = rect(-200, 100, 900, 600);
+    let visible = rect(0, 100, 900, 600);
+    let inner_pane = rect(0, 150, 500, 500);
+    let btn = button();
+    let zone = |r, kind, control| Zone {
+        rect: r,
+        kind,
+        depth: 0,
+        control,
+    };
+    let tree = ZoneTree::new(
+        off,
+        [
+            zone(inner_pane, ZoneKind::Child, 0),
+            zone(btn, ZoneKind::Part, 50_006),
+        ],
+    );
+    let mut source = app_zones(tree, None);
+    source.windows[0].bounds = off;
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let overlay = zones_shown_with(
+        overlay,
+        layout,
+        false,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Always,
+        source,
+    );
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), Some(btn));
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(inner_pane));
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(visible));
+    // Wheel down from the clipped window must step to inner_pane, not skip to button.
+    assert!(overlay.state.borrow_mut().zone_wheel(-120));
+    assert_eq!(
+        lit(&overlay),
+        Some(inner_pane),
+        "wheel down from an off-screen window must reach its child pane"
+    );
+
+    // Warm follow fast move on the off-screen window must never trigger a self step-up hold.
+    let mut source2 = app_zones(ZoneTree::new(off, []), None);
+    source2.windows[0].bounds = off;
+    let (overlay2, layout2) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let overlay2 = zones_shown_with(
+        overlay2,
+        layout2,
+        false,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Settled,
+        source2,
+    );
+    let t0 = Instant::now();
+    let crawl = glide(&overlay2, t0, 0, at(100, 230), 1, 20);
+    assert_eq!(crawl.last(), Some(&Some(visible)));
+    assert!(warm(&overlay2));
+    let fast = glide(&overlay2, t0, 160, at(140, 230), 40, 6);
+    assert_eq!(fast, [Some(visible); 6]);
+    assert_eq!(
+        overlay2.state.borrow().zones_hold_due(),
+        None,
+        "an off-screen window must not arm a step-up hold against its own clipped rect"
+    );
+}
+
+#[test]
+fn zone_wheel_level_resets_after_bare_desktop_selection_or_mute() {
+    // 1. Leaving onto bare desktop must release a wheel-held parent level.
+    let overlay = overlay_with_zones(false, RectangleZones::Parts);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(pane()));
+    overlay.state.borrow_mut().on_move(at(1000, 650), false);
+    assert_eq!(lit(&overlay), None);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(
+        lit(&overlay),
+        Some(button()),
+        "returning from bare desktop must pick the default level, not the old wheel-held pane"
+    );
+
+    // 2. Settled mode: selecting a zone (Quick markup) then starting over with right-click
+    // must not stay stuck on the wheel-held level from before the selection.
+    let overlay = settled_overlay(true);
+    let t0 = Instant::now();
+    first_light(&overlay, t0);
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(pane()));
+    overlay.state.borrow_mut().on_down(ON_BUTTON);
+    overlay.state.borrow_mut().on_up(ON_BUTTON);
+    overlay.state.borrow_mut().on_right_down(ON_BUTTON);
+    let after = glide(&overlay, t0, 300, at(250, 230), 1, 20);
+    assert_eq!(
+        after.last(),
+        Some(&Some(button())),
+        "after a selection and right-click start-over, default level must return"
+    );
+
+    // 3. Settled mode: muting and unmuting with Space must release a wheel-held level.
+    let overlay = settled_overlay(false);
+    let t0 = Instant::now();
+    first_light(&overlay, t0);
+    overlay
+        .state
+        .borrow_mut()
+        .session
+        .as_mut()
+        .unwrap()
+        .last_pointer = Some(ON_BUTTON);
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(pane()));
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert_eq!(lit(&overlay), None);
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert_eq!(
+        lit(&overlay),
+        Some(button()),
+        "unmuting with Space must not stay stuck on the old wheel-held pane"
+    );
+}
+
+#[test]
+fn zone_wheel_during_a_step_up_hold_steps_to_the_parent_and_never_grows_on_scroll_down() {
+    let t0 = Instant::now();
+    // 1. Scroll up 1 notch during the 80 ms hold must land on the parent pane, not skip to window.
+    let overlay = two_parts_lit(t0);
+    // Move fast into wide_pane (gap > 12 DIP from left_part): starts the step-up hold.
+    let _ = glide(&overlay, t0, 160, at(290, 230), 40, 2);
+    assert_eq!(lit(&overlay), Some(left_part()));
+    assert!(overlay.state.borrow().zones_hold_due().is_some());
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(
+        lit(&overlay),
+        Some(wide_pane()),
+        "one notch up from a held child must land on its parent pane"
+    );
+    assert_eq!(overlay.state.borrow().zones_hold_due(), None);
+
+    // 2. Scroll down during the 80 ms hold must never grow from left_part to wide_pane.
+    let overlay2 = two_parts_lit(t0);
+    let _ = glide(&overlay2, t0, 160, at(290, 230), 40, 2);
+    assert_eq!(lit(&overlay2), Some(left_part()));
+    assert!(overlay2.state.borrow_mut().zone_wheel(-120));
+    assert_eq!(
+        lit(&overlay2),
+        Some(left_part()),
+        "scrolling down during a step-up hold must not grow to the parent"
+    );
+}
+
+#[test]
+fn opening_the_mode_menu_by_keyboard_clears_the_lit_zone_and_blocks_the_wheel() {
+    let overlay = overlay_with_zones(false, RectangleZones::Parts);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), Some(button()));
+    // Alt+A opens the mode drop-down while the pointer sits on the button.
+    let alt = Mods {
+        ctrl: false,
+        shift: false,
+        alt: true,
+    };
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'A'), alt));
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .bar
+            .menu_open()
+    );
+    assert_eq!(
+        lit(&overlay),
+        None,
+        "opening the mode menu by keyboard must clear the lit zone"
+    );
+    assert!(
+        !overlay.state.borrow_mut().zone_wheel(120),
+        "wheel must not step zones while the mode menu is open"
+    );
+    // Esc closes the menu and brings the zone back where the pointer rests.
+    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
+    assert!(
+        !overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .bar
+            .menu_open()
+    );
+    assert_eq!(lit(&overlay), Some(button()));
+}
+
+#[test]
+fn keyboard_selection_disables_zone_hover_and_switching_to_rectangle_prefetches() {
+    // 1. Keyboard selection owns Rectangle mode: zones_on becomes false.
+    let overlay = overlay_with_zones(true, RectangleZones::Parts);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), Some(button()));
+    assert!(overlay.state.borrow_mut().on_key(VK_RETURN.0, NO_MODS));
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .selection
+            .keyboard_rect()
+            .is_some()
+    );
+    assert!(
+        !overlay
+            .state
+            .borrow()
+            .zones_on(overlay.state.borrow().session.as_ref().unwrap()),
+        "keyboard selection must disable zone hover"
+    );
+
+    // 2. Opening in Window mode and switching to Rectangle mode prefetches window parts.
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let source = app_zones(app_tree(true), None);
+    let ahead = Rc::clone(&source.ahead);
+    let windows = source.windows.clone();
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.rectangle_zones = RectangleZones::Parts;
+        state.zone_source = Some(Box::new(source));
+    }
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(frozen, windows, Mode::Window, false, Activation::Focused)
+        .unwrap();
+    settle_frames(&mut overlay);
+    assert!(
+        ahead.borrow().is_empty(),
+        "Window mode does not prefetch parts"
+    );
+    overlay
+        .state
+        .borrow_mut()
+        .activate(snip_render::ControlId::ModeRectangle);
+    assert_eq!(
+        *ahead.borrow(),
+        [77],
+        "switching to Rectangle mode must prefetch window parts"
+    );
+}
+
+#[test]
+fn space_unmute_after_moving_while_muted_lights_where_the_pointer_rested() {
+    // Muted before first move (or while travelling fast), then moved onto button and rested:
+    // pressing Space to unmute must light the button immediately, not stay dead.
+    let overlay = settled_overlay_at(false, || Some(at(100, 100)));
+    overlay.state.borrow_mut().pointer_now = || None;
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert!(
+        !overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .zones
+            .warm()
+    );
+    // Move to the button while muted, long enough ago to count as rested.
+    {
+        let mut state = overlay.state.borrow_mut();
+        let past = Instant::now() - FIRST_TUNE.rest - Duration::from_millis(20);
+        state.session.as_mut().unwrap().last_pointer = Some(ON_BUTTON);
+        state.hover_zone_at(ON_BUTTON, past);
+    }
+    assert_eq!(lit(&overlay), None, "still muted");
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert_eq!(
+        lit(&overlay),
+        Some(button()),
+        "unmuting with Space after resting on a target must light it at once"
+    );
+}
+
+#[test]
+fn magnetic_snap_targets_update_when_parts_arrive_under_a_resting_pointer() {
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let source = app_zones(ZoneTree::new(window(), []), Some(app_tree(true)));
+    let overlay = zones_shown_with(
+        overlay,
+        layout,
+        true,
+        RectangleZones::Parts,
+        true,
+        ZonesLight::Settled,
+        source,
+    );
+    // Hover over the window before its parts arrive, then rest until it lights.
+    let press = at(203, 203);
+    overlay.state.borrow_mut().on_move(press, false);
+    overlay
+        .state
+        .borrow_mut()
+        .on_loupe_timer(Instant::now() + Duration::from_secs(1));
+    assert_eq!(lit(&overlay), Some(window()));
+    // Parts arrive while the pointer stays completely still.
+    overlay.state.borrow_mut().take_zones();
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .magnetic
+            .window_rects
+            .contains(&button()),
+        "late parts arriving under a resting pointer must join magnetic snap targets"
+    );
+}
+
+#[test]
+fn magnetic_edges_never_break_a_lit_or_unseen_zone_click() {
+    // 1. Unseen zone click (Settled + Quick markup + Magnetic edges): pressing 5 px from the
+    // button's corner snaps the drag anchor to (200, 200), which is past the 4 DIP click slop
+    // from the release point (205, 205). A stationary click must still take the button, not a
+    // 5x5 rectangle.
+    let overlay = overlay_lit(true, RectangleZones::Parts, true, ZonesLight::Settled);
+    let corner_near = at(205, 205);
+    overlay.state.borrow_mut().on_move(corner_near, false);
+    assert_eq!(lit(&overlay), None, "not settled yet");
+    overlay.state.borrow_mut().on_down(corner_near);
+    overlay.state.borrow_mut().on_up(corner_near);
+    let (region, _, _) = selection_and_strip(&overlay);
+    assert_eq!(
+        region,
+        Some(Region::Rect(button())),
+        "a stationary click near a snapped corner must take the unseen zone, not a 5x5 box"
+    );
+
+    // 2. Lit zone click with Magnetic edges that slips 3 px (within 4 DIP slop) toward a
+    // button edge: release-time magnetic snap must not pull the release past click slop.
+    let overlay2 = overlay_with(true, RectangleZones::Parts, true);
+    let press = at(208, 208);
+    let slip = at(205, 205);
+    overlay2.state.borrow_mut().on_move(press, false);
+    assert_eq!(lit(&overlay2), Some(button()));
+    overlay2.state.borrow_mut().on_down(press);
+    overlay2.state.borrow_mut().on_move(slip, true);
+    assert_eq!(lit(&overlay2), Some(button()), "still within click slop");
+    overlay2.state.borrow_mut().on_up(slip);
+    let (region2, _, _) = selection_and_strip(&overlay2);
+    assert_eq!(
+        region2,
+        Some(Region::Rect(button())),
+        "release-time magnetic snap must not turn a lit-zone click into a tiny drag"
+    );
+}
+
+#[test]
+fn hover_latch_stays_off_in_rectangle_mode_when_zones_are_off_muted_or_cold() {
+    use crate::pointer_watch::PointerWatch;
+    let watch = || {
+        let t0 = Instant::now();
+        let mut w = PointerWatch::new(at(0, 100), t0);
+        w.message(at(1000, 100), t0 + Duration::from_millis(10));
+        w
+    };
+    // 1. Zones Off: hover_latches must be false in Rectangle mode.
+    let mut off = overlay_with_zones(false, RectangleZones::Off);
+    off.state.borrow_mut().paint().unwrap();
+    end_fades(&mut off);
+    off.state.borrow_mut().hover_watch = Some(watch());
+    assert!(
+        !off.state.borrow().hover_latches(),
+        "Rectangle mode with zones off must not late-latch frames"
+    );
+
+    // 2. Settled and cold (nothing lit yet, travelling): hover_latches must be false.
+    let mut cold = settled_overlay(false);
+    cold.state.borrow_mut().paint().unwrap();
+    end_fades(&mut cold);
+    cold.state.borrow_mut().hover_watch = Some(watch());
+    assert!(
+        !cold.state.borrow().hover_latches(),
+        "cold Settled Rectangle mode cannot light while sweeping and must not late-latch"
+    );
+
+    // 3. Once warm (following) and painted, hover_latches turns on; Space mute turns it off.
+    let t0 = Instant::now();
+    first_light(&cold, t0);
+    cold.state.borrow_mut().paint().unwrap();
+    cold.state.borrow_mut().hover_watch = Some(watch());
+    assert!(
+        cold.state.borrow().hover_latches(),
+        "warm following Rectangle mode may late-latch ahead of a crossing"
+    );
+    cold.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    cold.state.borrow_mut().paint().unwrap();
+    cold.state.borrow_mut().hover_watch = Some(watch());
+    assert!(
+        !cold.state.borrow().hover_latches(),
+        "muted zones must not late-latch"
+    );
+}

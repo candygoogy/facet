@@ -1918,4 +1918,46 @@ mod tests {
             "row to icon, never the panel, the bar or the sidebar"
         );
     }
+
+    #[test]
+    fn zone_gap_pixel_picks_what_its_nearest_pixel_inside_the_part_picks() {
+        // Recorded Edge dashboard at 150 % (bridge 18 px): a button 12 px inside its
+        // group's right edge. Right of the group, a pixel within the bridge lights what the
+        // group's own edge pixel lights, the button, so leaving the button lights the page
+        // next and never the 1315 x 1162 group for a 13 px band in between.
+        let part = |r: Rect, control: u16| Zone {
+            rect: r,
+            kind: ZoneKind::Part,
+            depth: 0,
+            control,
+        };
+        let scale = ZoneScale::new(150);
+        let doc = rect(131, 240, 2030, 1640);
+        let group = rect(423, 240, 1738, 1402);
+        let button = rect(1583, 252, 1726, 299);
+        let tree = ZoneTree::at_scale(
+            rect(129, 120, 2031, 1641),
+            [
+                part(doc, 50_030),
+                part(group, 50_026),
+                part(rect(423, 240, 1738, 312), 50_020),
+                part(button, 50_000),
+            ],
+            scale,
+        );
+        let mut level = ZoneLevel::default();
+        let mut pick = |x: i32| {
+            let mut chain = tree.chain(Point { x, y: 280 });
+            level.build(&mut chain, scale).map(|z| z.rect)
+        };
+        assert_eq!(pick(1737), Some(button), "the group's edge pixel");
+        for x in 1738..=1755 {
+            assert_eq!(
+                pick(x),
+                Some(button),
+                "x = {x} picks as its nearest pixel does"
+            );
+        }
+        assert_eq!(pick(1756), Some(doc), "past the bridge, the page");
+    }
 }

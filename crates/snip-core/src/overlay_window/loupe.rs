@@ -137,6 +137,8 @@ struct Sample {
 pub(super) struct Pace {
     /// The latest positions, oldest first, keeping one anchor at or before `now - FAST_SPAN`.
     samples: VecDeque<Sample>,
+    /// Latest index in `samples` with `time <= now - SLOW_SPAN`, maintained in O(1) amortized.
+    slow_anchor: usize,
     /// Since when the pointer has been under [`SLOW_DIP_S`]; `None` while it is not.
     slow_since: Option<Instant>,
     /// Where the pointer settled (or last moved slowly) while the lens is shown, for
@@ -172,6 +174,7 @@ impl Pace {
             .map_or(0.0, |prev| dist_dip(prev.at, at, scale_percent));
         if self.samples.len() == KEEP {
             self.samples.pop_front();
+            self.slow_anchor = self.slow_anchor.saturating_sub(1);
         }
         self.samples.push_back(Sample {
             at,
@@ -187,6 +190,7 @@ impl Pace {
                 .is_some_and(|second| now.saturating_duration_since(second.time) >= FAST_SPAN)
         {
             self.samples.pop_front();
+            self.slow_anchor = self.slow_anchor.saturating_sub(1);
         }
         if self.shown {
             let anchor = *self.settled_at.get_or_insert(at);
@@ -258,6 +262,7 @@ impl Pace {
     /// The positions so far are forgotten, so the nudge's own move reads as no speed.
     pub(super) fn nudge(&mut self) {
         self.samples.clear();
+        self.slow_anchor = 0;
         self.slow_since = None;
         self.settled_at = None;
         self.shown = true;
@@ -265,7 +270,7 @@ impl Pace {
 
     /// Path-length speed in DIPs a second over the last `span` ending at `now`; `None`
     /// with fewer than two positions or too short a span.
-    fn path_speed(&self, span: Duration, now: Instant) -> Option<f32> {
+    fn path_speed(&mut self, span: Duration, now: Instant) -> Option<f32> {
         let first = self.samples.front()?;
         if self.samples.len() < 2 {
             return None;
@@ -275,13 +280,31 @@ impl Pace {
             return None;
         }
         if elapsed <= span {
+            // Summed in `f32` in order: a running `f64` total rounds differently and
+            // can flip a decision at a threshold.
             let path: f32 = self.samples.iter().skip(1).map(|s| s.step_dip).sum();
             return Some(path / elapsed.as_secs_f32());
         }
         let cutoff = now.checked_sub(span)?;
-        let anchor = self.samples.iter().rposition(|s| s.time <= cutoff)?;
-        let before = self.samples.get(anchor)?;
-        let after = self.samples.get(anchor + 1)?;
+        if self
+            .samples
+            .get(self.slow_anchor)
+            .is_none_or(|s| s.time > cutoff)
+        {
+            self.slow_anchor = 0;
+            if self.samples.front()?.time > cutoff {
+                return None;
+            }
+        }
+        while self
+            .samples
+            .get(self.slow_anchor + 1)
+            .is_some_and(|s| s.time <= cutoff)
+        {
+            self.slow_anchor += 1;
+        }
+        let before = self.samples.get(self.slow_anchor)?;
+        let after = self.samples.get(self.slow_anchor + 1)?;
         let seg_dt = after.time.saturating_duration_since(before.time);
         let first_part = if seg_dt > PAUSE_GAP || seg_dt.is_zero() {
             after.step_dip
@@ -292,7 +315,7 @@ impl Pace {
         let rest: f32 = self
             .samples
             .iter()
-            .skip(anchor + 2)
+            .skip(self.slow_anchor + 2)
             .map(|s| s.step_dip)
             .sum();
         Some((first_part + rest) / span.as_secs_f32())
@@ -314,7 +337,11 @@ impl Pace {
             return Some(dist_dip(first.at, last.at, scale_percent) / elapsed.as_secs_f32());
         }
         let cutoff = now.checked_sub(span)?;
-        let anchor = self.samples.iter().rposition(|s| s.time <= cutoff)?;
+        let anchor = if self.samples.get(1).is_some_and(|s| s.time > cutoff) {
+            0
+        } else {
+            self.samples.iter().rposition(|s| s.time <= cutoff)?
+        };
         let before = self.samples.get(anchor)?;
         let after = self.samples.get(anchor + 1)?;
         let seg_dt = after.time.saturating_duration_since(before.time);
@@ -329,16 +356,20 @@ impl Pace {
             )
         };
         let scale = scale_percent.max(1) as f32 / 100.0;
-        let dist = (last.at.x as f32 - sx).hypot(last.at.y as f32 - sy) / scale;
+        let dx = f64::from(last.at.x as f32 - sx);
+        let dy = f64::from(last.at.y as f32 - sy);
+        let dist = (dx * dx + dy * dy).sqrt() as f32 / scale;
         Some(dist / span.as_secs_f32())
     }
 }
 
 /// Straight-line distance between `a` and `b` (physical pixels) in DIPs at `scale_percent`.
+#[inline]
 fn dist_dip(a: Point, b: Point, scale_percent: u32) -> f32 {
-    let (dx, dy) = ((b.x - a.x) as f32, (b.y - a.y) as f32);
+    let dx = f64::from(b.x) - f64::from(a.x);
+    let dy = f64::from(b.y) - f64::from(a.y);
     let scale = scale_percent.max(1) as f32 / 100.0;
-    dx.hypot(dy) / scale
+    (dx * dx + dy * dy).sqrt() as f32 / scale
 }
 
 /// Ctrl as the lens reads it: held, since when, and whether it shows the lens.
