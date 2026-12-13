@@ -214,7 +214,7 @@ impl PanelJob {
         let client = self
             .native
             .iter()
-            .filter(|z| fills_client(window, z.rect))
+            .filter(|z| fills_client(window, z.rect) || page_surface(window, z))
             .fold(window, |r, z| r.intersect(&z.rect).unwrap_or(r));
         let panes = crate::panels::panels(&self.grid, self.bounds, client, scale, &self.above);
         if panes.is_empty() {
@@ -273,11 +273,30 @@ fn fills_client(w: Rect, r: Rect) -> bool {
     r.width() >= w.width() - w.width() / 8 && r.height() >= w.height() - w.height() / 8
 }
 
+/// A broad document under the browser controls can occupy less than
+/// seven eighths of a short window. Use the same size limits as the
+/// renderer lookup, and require it to reach the foot of the window.
+fn page_surface(w: Rect, z: &Zone) -> bool {
+    let r = z.rect;
+    z.control == 50_030
+        && r.height() < w.height() - w.height() / 8
+        && r.width() >= w.width() - w.width() / 8
+        && r.height() >= w.height() - w.height() / 4
+        && r.bottom.abs_diff(w.bottom) <= w.height() / 16
+}
+
 /// Ignore title-bar controls and near-full client surfaces when deciding
 /// whether an app exposes its layout. Chromium can have dozens of toolbar
 /// buttons before it exposes the first page control. Worker threads only.
 fn sparse(tree: &ZoneTree) -> bool {
     let w = tree.window().rect;
+    if let Some(page) = tree.zones().skip(1).find(|z| page_surface(w, z)) {
+        return !tree.zones().any(|z| {
+            z.rect
+                .intersect(&page.rect)
+                .is_some_and(|r| r.width() >= 48 && r.height() >= 48 && !fills_client(page.rect, r))
+        });
+    }
     !tree.zones().skip(1).any(|z| {
         let r = z.rect;
         r.width() >= 48
@@ -1443,6 +1462,46 @@ mod tests {
             depth: 3,
         });
         assert!(!sparse(&ZoneTree::new(w, parts)));
+    }
+
+    #[test]
+    fn a_short_browser_with_only_chrome_and_a_document_still_needs_page_parts() {
+        // A 120 px header in a 720 px window exceeds the top eighth.
+        // Neither the header nor the empty page is evidence of page content.
+        let w = rect(-1200, 0, 0, 720);
+        let page = rect(-1200, 120, 0, 720);
+        let part = |rect, control| Zone {
+            rect,
+            control,
+            depth: 1,
+            kind: ZoneKind::Part,
+        };
+        let mut native = vec![
+            part(rect(-1200, 0, 0, 120), 50_040),
+            part(rect(-1200, 60, 0, 120), 50_021),
+            part(rect(-1190, 66, -1142, 114), 50_000),
+            part(page, 50_030),
+        ];
+        assert!(sparse(&ZoneTree::new(w, native.iter().copied())));
+        let job = PanelJob {
+            grid: Arc::new(LumaGrid {
+                size: w.size(),
+                luma: (0..1200 * 720)
+                    .map(|p| if p % 1200 < 300 { 24 } else { 28 })
+                    .collect(),
+            }),
+            bounds: w,
+            above: vec![],
+            native: Arc::from(native.as_slice()),
+        };
+        let Outcome::Tree(tree) = job.detect(w, 100) else {
+            panic!("no panels")
+        };
+        let inside = tree.chain(Point { x: -1100, y: 300 });
+        assert_eq!(inside[1].rect, page);
+        assert_eq!(inside[2].rect, rect(-1200, 120, -900, 720));
+        native.push(part(rect(-1160, 150, -850, 330), 50_026));
+        assert!(!sparse(&ZoneTree::new(w, native)));
     }
 
     #[test]
