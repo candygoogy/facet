@@ -219,33 +219,69 @@ pub(crate) fn paint_objects(
         }
         return;
     }
-    // Kept from an earlier frame when every blur shown and everything under it is as it
-    // was: then nothing is blurred again.
+    // Kept from an earlier frame per blur when that blur and everything before it is as it
+    // was: an unstamped object in progress only invalidates blurs at or after it, never
+    // earlier blurs.
     let under = backing.map(|b| b.image.bitmap.clone());
     let keys = blur_keys(objects, &shown, backing);
-    let kept: Option<Vec<Obscured>> = keys.as_ref().and_then(|keys| {
-        keys.iter()
-            .zip(&shown)
-            .map(|(&k, s)| p.kept_blur(k, under.as_ref(), s.out))
-            .collect()
-    });
-    let fresh = kept.is_none();
-    let made = kept.map_or_else(
-        || under_pass(p, backing, objects, &shown),
-        |k| k.into_iter().map(Some).collect(),
-    );
-    let mut results = made.into_iter().enumerate();
-    let mut next = shown.iter().peekable();
+    let mut results: Vec<Option<Obscured>> = Vec::with_capacity(shown.len());
+    let mut from_cache: Vec<bool> = Vec::with_capacity(shown.len());
+    let mut any_missing = false;
+    for (s, &key) in shown.iter().zip(&keys) {
+        if let Some(k) = key
+            && let Some(hit) = p.kept_blur(k, under.as_ref(), s.out)
+        {
+            results.push(Some(hit));
+            from_cache.push(true);
+        } else {
+            results.push(None);
+            from_cache.push(false);
+            any_missing = true;
+        }
+    }
+    if any_missing {
+        // Fast path: any missing blur over plain backing with no prior object (or earlier
+        // blur) touching its input area reads directly from the backing bitmap, avoiding a
+        // scratch bitmap allocation, clear, and copy.
+        if let Some(b) = backing {
+            let mut backing_img: Option<ID2D1Image> = None;
+            for (j, s) in shown.iter().enumerate() {
+                if results[j].is_some() {
+                    continue;
+                }
+                let Object::Blur(blur) = objects[s.index].object else {
+                    continue;
+                };
+                if prior_touches_input(p, &objects[..s.index], s.input) {
+                    continue;
+                }
+                let img = match &backing_img {
+                    Some(i) => i,
+                    None => match b.image.bitmap.cast::<ID2D1Image>() {
+                        Ok(i) => backing_img.insert(i),
+                        Err(e) => {
+                            p.fail(win("render: blur input")(e));
+                            break;
+                        }
+                    },
+                };
+                results[j] = paint_obscured(p, img, b.origin, blur, s.out);
+            }
+        }
+        if results.iter().any(Option::is_none) {
+            under_pass(p, backing, objects, &shown, &mut results);
+        }
+    }
+    let mut next = shown.iter().enumerate().peekable();
     for (i, &d) in objects.iter().enumerate() {
-        if next.peek().is_some_and(|s| s.index == i) {
-            next.next();
-            if let Some((j, Some(r))) = results.next() {
+        if let Some((j, _)) = next.next_if(|(_, s)| s.index == i) {
+            if let Some(r) = results[j].take() {
                 p.draw_obscured(&r);
-                match keys.as_ref().filter(|_| fresh) {
-                    Some(keys) => p.keep_blur(keys[j], under.clone(), r),
-                    None if fresh => r.release(p),
-                    // A kept result: its bitmap stays kept.
-                    None => {}
+                if !from_cache[j] {
+                    match keys[j] {
+                        Some(k) => p.keep_blur(k, under.clone(), r),
+                        None => r.release(p),
+                    }
                 }
             }
         } else if !matches!(d.object, Object::Blur(_)) && reaches(p, d) {
@@ -254,15 +290,24 @@ pub(crate) fn paint_objects(
     }
 }
 
-/// For each blur of `shown`, a key naming it and everything under it: its stamp, the
-/// stamps of the objects before it, the picture under them and where it lies. `None` when
-/// one of them has no stamp (an object being drawn or moved): it changes from frame to
-/// frame, and nothing is kept.
+/// True when any object in `prior` could paint pixels inside `input`.
+fn prior_touches_input(p: &mut Painter<'_>, prior: &[Drawn<'_>], input: Rect) -> bool {
+    let input_f = RectF::from(input);
+    prior.iter().any(|&d| match d.object {
+        Object::Blur(b) => paint_rect(b).is_some_and(|pr| pr.intersect(&input).is_some()),
+        _ => touches(bounds_of(p, d), input_f),
+    })
+}
+
+/// For each blur of `shown`, a key naming it and everything before it: its stamp, the
+/// stamps of the objects before it, the picture under them and where it lies. Once an
+/// unstamped object (being drawn or moved) appears, that blur and any blurs after it get
+/// `None`; earlier blurs still keep their keys.
 fn blur_keys(
     objects: &[Drawn<'_>],
     shown: &[Shown],
     backing: Option<&Backing<'_>>,
-) -> Option<Vec<u64>> {
+) -> Vec<Option<u64>> {
     use std::hash::{Hash, Hasher};
     // Each successive key extends the same sequence of fixed-width stamps.
     // Finish a snapshot of the hash at each visible blur, then continue with
@@ -271,15 +316,22 @@ fn blur_keys(
     let origin = backing.map(|b| (b.origin.x, b.origin.y));
     origin.hash(&mut h);
     let mut start = 0;
+    let mut stamped = true;
     let mut keys = Vec::with_capacity(shown.len());
     for s in shown {
         for d in &objects[start..=s.index] {
-            d.stamp?.hash(&mut h);
+            if let Some(st) = d.stamp {
+                if stamped {
+                    st.hash(&mut h);
+                }
+            } else {
+                stamped = false;
+            }
         }
-        keys.push(h.finish());
+        keys.push(stamped.then(|| h.finish()));
         start = s.index + 1;
     }
-    Some(keys)
+    keys
 }
 
 /// The blurs that show in the painter's visible area, front to back worked out (a blur
@@ -307,58 +359,47 @@ fn shown_blurs(p: &Painter<'_>, objects: &[Drawn<'_>]) -> Vec<Shown> {
     shown
 }
 
-/// The first pass: the picture and the objects under the blurs of `shown`, into a scratch
-/// bitmap, each blur made in turn. One result per blur of `shown`, `None` where it failed
-/// (reported by [`Painter::finish`]).
+/// The first pass: the picture and the objects under the still-missing blurs of `shown`,
+/// into a scratch bitmap sized only to those missing blurs' inputs. Already-cached or
+/// direct-from-backing earlier blurs are drawn into the scratch bitmap without recomputing
+/// them when they intersect `area`.
 fn under_pass(
     p: &mut Painter<'_>,
     backing: Option<&Backing<'_>>,
     objects: &[Drawn<'_>],
     shown: &[Shown],
-) -> Vec<Option<Obscured>> {
-    let mut results: Vec<Option<Obscured>> = Vec::new();
-    // Fast path: a single blur over plain backing with no prior non-blur objects touching
-    // its input area reads directly from the backing bitmap, avoiding a scratch bitmap
-    // allocation, clear, and full-area GPU copy.
-    if let [s] = shown
-        && let Some(b) = backing
-        && let Object::Blur(blur) = objects[s.index].object
-    {
-        let input_f = RectF::from(s.input);
-        let any_prior = objects[..s.index]
-            .iter()
-            .any(|&d| !matches!(d.object, Object::Blur(_)) && touches(bounds_of(p, d), input_f));
-        if !any_prior {
-            let under: ID2D1Image = match b.image.bitmap.cast() {
-                Ok(i) => i,
-                Err(e) => {
-                    p.fail(win("render: blur input")(e));
-                    return vec![None];
-                }
-            };
-            let made = paint_obscured(p, &under, b.origin, blur, s.out);
-            return vec![made];
+    results: &mut [Option<Obscured>],
+) {
+    let mut area: Option<Rect> = None;
+    let mut last_missing: Option<usize> = None;
+    for (j, s) in shown.iter().enumerate() {
+        if results[j].is_none() {
+            area = Some(match area {
+                Some(a) => a.union(&s.input),
+                None => s.input,
+            });
+            last_missing = Some(j);
         }
     }
-    let Some(area) = shown.iter().map(|s| s.input).reduce(|a, b| a.union(&b)) else {
-        return results;
+    let (Some(area), Some(last_j)) = (area, last_missing) else {
+        return;
     };
     let Some(bitmap) = p.scratch(area.size()) else {
-        return results;
+        return;
     };
     let under: ID2D1Image = match bitmap.cast() {
         Ok(i) => i,
         Err(e) => {
             p.fail(win("render: blur input")(e));
             p.give_back(bitmap);
-            return results;
+            return;
         }
     };
     let at = Point {
         x: area.left,
         y: area.top,
     };
-    let last = shown.last().map_or(0, |s| s.index);
+    let last_obj = shown[last_j].index;
     p.offscreen(&bitmap, at, |p| {
         if let Some(b) = backing {
             let size = b.image.size();
@@ -377,27 +418,32 @@ fn under_pass(
                 );
             }
         }
-        let mut next = shown.iter().peekable();
-        let area = RectF::from(area);
-        for (i, &d) in objects.iter().enumerate().take(last + 1) {
-            if let Some(s) = next.next_if(|s| s.index == i) {
+        let mut next = shown.iter().enumerate().peekable();
+        let area_f = RectF::from(area);
+        for (i, &d) in objects.iter().enumerate().take(last_obj + 1) {
+            if let Some((j, s)) = next.next_if(|(_, s)| s.index == i) {
+                if let Some(existing) = results[j].as_ref() {
+                    if j < last_j && s.out.intersect(&area).is_some() {
+                        p.draw_obscured(existing);
+                    }
+                    continue;
+                }
                 let Object::Blur(b) = d.object else {
-                    results.push(None);
                     continue;
                 };
                 let made = paint_obscured(p, &under, at, b, s.out);
-                if let Some(r) = &made {
+                if j < last_j
+                    && let Some(r) = &made
+                {
                     p.draw_obscured(r);
                 }
-                results.push(made);
-            } else if !matches!(d.object, Object::Blur(_)) && touches(bounds_of(p, d), area) {
+                results[j] = made;
+            } else if !matches!(d.object, Object::Blur(_)) && touches(bounds_of(p, d), area_f) {
                 paint_in_picture(p, d);
             }
         }
     });
     p.give_back(bitmap);
-    results.resize_with(shown.len(), || None);
-    results
 }
 
 /// Whether `a` (an object's bounds) reaches into `area`, with a pixel for smoothed edges.
@@ -573,5 +619,169 @@ fn paint_in_picture(p: &mut Painter<'_>, d: Drawn<'_>) {
         Object::Redaction(r) => p.fill_rect(r.rect, [0, 0, 0, 255]),
         // Painted from what is under it, by `paint_objects`.
         Object::Blur(_) => {}
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::renderer::{Backend, Renderer};
+    use snip_draw::{Blur, BlurLook, Stroke};
+    use snip_geometry::{Bitmap, Size};
+
+    fn patterned_bitmap(w: u32, h: u32) -> Bitmap {
+        let mut b = Bitmap::new(Size { w, h });
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                b.bgra[i] = ((x * 5 + y * 3) & 0xff) as u8;
+                b.bgra[i + 1] = ((x * 2 + y * 7) & 0xff) as u8;
+                b.bgra[i + 2] = (((x * 11) ^ (y * 13)) & 0xff) as u8;
+                b.bgra[i + 3] = 255;
+            }
+        }
+        b
+    }
+
+    fn blur_obj(left: f32, top: f32, right: f32, bottom: f32, look: BlurLook) -> Object {
+        Object::Blur(Blur {
+            rect: RectF {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            look,
+            strength: 5,
+        })
+    }
+
+    fn render_doc(
+        r: &Renderer,
+        target: &mut crate::renderer::Target,
+        bg_img: &Image,
+        doc: &Document,
+        in_progress: Option<&Object>,
+        hidden: Option<ObjectId>,
+    ) -> Bitmap {
+        let _ = r;
+        let backing = Backing {
+            image: bg_img,
+            origin: Point { x: 0, y: 0 },
+        };
+        let sz = bg_img.size();
+        {
+            let mut p = target.begin().unwrap();
+            p.clear([0, 0, 0, 255]);
+            p.bitmap(
+                bg_img,
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: sz.w as i32,
+                    bottom: sz.h as i32,
+                },
+                RectF {
+                    left: 0.0,
+                    top: 0.0,
+                    right: sz.w as f32,
+                    bottom: sz.h as f32,
+                },
+            );
+            paint_document(
+                &mut p,
+                Some(&backing),
+                doc,
+                in_progress,
+                hidden,
+                ViewTransform::IDENTITY,
+            );
+            p.finish().unwrap();
+        }
+        target.read_back().unwrap()
+    }
+
+    #[test]
+    fn disjoint_blurs_skip_union_scratch_and_keep_first_blur_cached_while_dragging_second() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let bg = patterned_bitmap(640, 480);
+        let bg_img = r.image(&bg).unwrap();
+        let mut target = r.offscreen(bg.size).unwrap();
+
+        let mut doc = Document::new(bg.size);
+        let _id1 = doc.add(blur_obj(20.0, 20.0, 120.0, 100.0, BlurLook::Blur));
+        let id2 = doc.add(blur_obj(480.0, 340.0, 580.0, 420.0, BlurLook::Blur));
+
+        // Frame 1: two disjoint blurs over plain backing. Each blur allocates only its own
+        // output scratch bitmap (2 total), with zero union scratch bitmap.
+        let frame1 = render_doc(&r, &mut target, &bg_img, &doc, None, None);
+        assert_eq!(target.res.scratch.made(), 2);
+        assert_eq!(target.res.scratch.created(), 2);
+
+        // Frame 2: dragging blur #2 (unstamped `in_progress`, `hidden = Some(id2)`).
+        // Blur #1 must stay cached (`made` rises by 1, not 2), and pixels must match a fresh
+        // uncached render bit-for-bit.
+        let moved2 = blur_obj(460.0, 320.0, 560.0, 400.0, BlurLook::Blur);
+        let frame2 = render_doc(&r, &mut target, &bg_img, &doc, Some(&moved2), Some(id2));
+        assert_eq!(
+            target.res.scratch.made(),
+            3,
+            "blur #1 must hit cache while blur #2 is dragged"
+        );
+        // Fresh uncached target must produce identical pixels.
+        let mut fresh = r.offscreen(bg.size).unwrap();
+        let frame2_fresh = render_doc(&r, &mut fresh, &bg_img, &doc, Some(&moved2), Some(id2));
+        assert_eq!(frame2.bgra, frame2_fresh.bgra);
+
+        // Frame 1 pixels match fresh render too.
+        let mut fresh1 = r.offscreen(bg.size).unwrap();
+        let frame1_fresh = render_doc(&r, &mut fresh1, &bg_img, &doc, None, None);
+        assert_eq!(frame1.bgra, frame1_fresh.bgra);
+    }
+
+    #[test]
+    fn overlapping_and_stroke_backed_blurs_keep_earlier_blur_cached_with_exact_pixels() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let bg = patterned_bitmap(480, 360);
+        let bg_img = r.image(&bg).unwrap();
+        let mut target = r.offscreen(bg.size).unwrap();
+
+        let mut doc = Document::new(bg.size);
+        let _id1 = doc.add(blur_obj(40.0, 40.0, 180.0, 160.0, BlurLook::Pixelate));
+        let _stroke_id = doc.add(Object::Stroke(Stroke {
+            points: vec![PointF { x: 100.0, y: 100.0 }, PointF { x: 300.0, y: 220.0 }],
+            color: Color {
+                r: 230,
+                g: 40,
+                b: 30,
+                a: 255,
+            },
+            width: 12.0,
+            highlighter: false,
+        }));
+        let id2 = doc.add(blur_obj(120.0, 100.0, 260.0, 220.0, BlurLook::Blur));
+
+        // Frame 1: Blur #1 direct-from-backing + Blur #2 over Blur #1 and the stroke.
+        let f1 = render_doc(&r, &mut target, &bg_img, &doc, None, None);
+        assert_eq!(target.res.scratch.made(), 2);
+
+        // Frame 2: Drag Blur #2 while still overlapping both Blur #1 and the stroke.
+        // Blur #1 must stay cached (`made` rises by 1, not 2).
+        let moved2 = blur_obj(135.0, 110.0, 275.0, 230.0, BlurLook::Blur);
+        let f2 = render_doc(&r, &mut target, &bg_img, &doc, Some(&moved2), Some(id2));
+        assert_eq!(
+            target.res.scratch.made(),
+            3,
+            "blur #1 must stay cached when overlapping blur #2 moves"
+        );
+
+        let mut fresh1 = r.offscreen(bg.size).unwrap();
+        let f1_ref = render_doc(&r, &mut fresh1, &bg_img, &doc, None, None);
+        assert_eq!(f1.bgra, f1_ref.bgra);
+
+        let mut fresh2 = r.offscreen(bg.size).unwrap();
+        let f2_ref = render_doc(&r, &mut fresh2, &bg_img, &doc, Some(&moved2), Some(id2));
+        assert_eq!(f2.bgra, f2_ref.bgra);
     }
 }

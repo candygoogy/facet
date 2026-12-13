@@ -299,7 +299,9 @@ fn a_held_no_text_toast_takes_no_frames_and_its_leaving_rides_a_held_drags_frame
     overlay.state.borrow_mut().on_extract_timer();
     assert_eq!(paints(&overlay), held);
     assert!(overlay.state.borrow().windows[0].stale);
-    let clock: Vec<HANDLE> = snip_render::window::transient::request_frame();
+    let clock: Vec<HANDLE> = snip_render::window::transient::request_frame()
+        .into_iter()
+        .collect();
     assert_eq!(overlay.frame_waits(), Some(clock.clone()));
     overlay.on_frame(clock.first().copied());
     assert_eq!(paints(&overlay), held + 1);

@@ -132,13 +132,13 @@ impl Scratch {
     }
 
     /// How many blur results were made.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn made(&self) -> usize {
         self.made
     }
 
     /// How many scratch bitmaps were made.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn created(&self) -> usize {
         self.created
     }

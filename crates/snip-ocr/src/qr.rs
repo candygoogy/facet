@@ -10,17 +10,42 @@ use crate::QrHit;
 /// The smallest code is 21 modules a side, so a shorter side holds none.
 const SMALLEST_SIDE: u32 = 21;
 
-/// The QR codes in `b`, with their rectangles in `b`'s pixels. Reads luma directly from
-/// `b` without allocating a full-frame greyscale buffer, and runs an inverted pass (for
-/// light codes on a dark background) only when the normal pass found no codes. A code that
-/// does not decode is left out. Blocks for a moment on a large picture, so the app calls it
-/// through [`crate::submit`].
+/// Minimum pixel count for running the normal and inverted QR passes in parallel.
+const PARALLEL_PIXELS: usize = 256 * 1024;
+
+/// The QR codes in `b`, with their rectangles in `b`'s pixels. On large pictures the normal
+/// and inverted passes (for light codes on a dark background) run in parallel, preferring the
+/// normal pass's hits when it finds any. A code that does not decode is left out. Blocks for
+/// a moment on a large picture, so the app calls it through [`crate::submit`].
 pub fn read_qr(b: &Bitmap) -> Vec<QrHit> {
     crate::thread::count_call();
     let Some((w, h)) = check_bitmap(b) else {
         return Vec::new();
     };
     let luma = bgra_to_luma(&b.bgra);
+    if w * h >= PARALLEL_PIXELS {
+        let normal = std::sync::Mutex::new(None);
+        let inverted = std::sync::Mutex::new(None);
+        let _ = snip_win::split(2, &|i| {
+            let flip = if i == 0 { 0 } else { 255 };
+            let hits = read_pass(&luma, w, h, flip);
+            let slot = if i == 0 { &normal } else { &inverted };
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hits);
+        });
+        let hits = normal
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(|| read_pass(&luma, w, h, 0));
+        if !hits.is_empty() {
+            return hits;
+        }
+        return inverted
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(|| read_pass(&luma, w, h, 255));
+    }
     let hits = read_pass(&luma, w, h, 0);
     if !hits.is_empty() {
         return hits;
@@ -52,14 +77,37 @@ fn luma(&[b, g, r, a]: &[u8; 4]) -> u8 {
     ((r * 77 + g * 150 + b * 29 + 128) >> 8) as u8
 }
 
-/// Converts premultiplied BGRA pixels laid over white to 8-bit BT.601 luma in one pass.
+/// Converts premultiplied BGRA pixels laid over white to 8-bit BT.601 luma in one pass,
+/// splitting large pictures across worker threads.
 fn bgra_to_luma(bgra: &[u8]) -> Vec<u8> {
     let pixels = bgra.len() / 4;
     let mut out = Vec::with_capacity(pixels);
-    // SAFETY: `fill_luma` writes every byte of `spare[..pixels]`.
+    // SAFETY: every byte of `spare[..pixels]` is written before `set_len(pixels)`.
     unsafe {
-        let spare = out.spare_capacity_mut();
-        fill_luma(bgra, &mut spare[..pixels]);
+        let spare = &mut out.spare_capacity_mut()[..pixels];
+        if pixels >= PARALLEL_PIXELS {
+            let chunks = 4usize;
+            let stride = pixels.div_ceil(chunks);
+            let dst_addr = spare.as_mut_ptr() as usize;
+            let ok = snip_win::split(chunks, &|i| {
+                let start = (i * stride).min(pixels);
+                let end = ((i + 1) * stride).min(pixels);
+                if start < end {
+                    // SAFETY: each `i` writes a disjoint `[start..end]` subslice of
+                    // `spare[..pixels]`; `snip_win::split` joins all workers before returning.
+                    let dst = std::slice::from_raw_parts_mut(
+                        (dst_addr as *mut std::mem::MaybeUninit<u8>).add(start),
+                        end - start,
+                    );
+                    fill_luma(&bgra[start * 4..end * 4], dst);
+                }
+            });
+            if !ok {
+                fill_luma(bgra, spare);
+            }
+        } else {
+            fill_luma(bgra, spare);
+        }
         out.set_len(pixels);
     }
     out
@@ -196,10 +244,13 @@ unsafe fn fill_luma_ssse3(bgra: &[u8], out: &mut [std::mem::MaybeUninit<u8>]) {
 /// bit-for-bit.
 ///
 /// `rqrr`'s `prepare` runs `avg = avg * (s - 1) / s + px` and `px < row_avg * 95 / (200 * s)`
-/// (three runtime 64-bit integer divisions per pixel). Using the exact identity
-/// `avg * (s - 1) / s == avg - (avg + s - 1) / s` with a precomputed ceiling reciprocal
-/// for `/ s` and replacing the threshold division with `(px + 1) * (200 * s) <= row_avg * 95`
-/// removes every division from the per-pixel loop while producing identical pixels.
+/// (three runtime 64-bit integer divisions per pixel). Since `0 <= avg <= 255 * s` by
+/// induction, multiplying directly by `ceil(2^32 * (s - 1) / s)` for `2 <= s < 4096`
+/// (`255 * 4095 * 4094 < 2^32`) or `ceil(2^64 * (s - 1) / s)` for `4096 <= s < 2^28`
+/// (`255 * s * (s - 1) < 2^64`) gives the exact quotient `avg * (s - 1) / s` in a single
+/// multiply-shift (`imul -> shr -> add`, 5-cycle recurrence instead of 7), and replacing the
+/// threshold division with `(px + 1) * (200 * s) <= row_avg * 95` removes every division
+/// from the per-pixel loop while producing identical pixels.
 ///
 /// For widths up to 32,767 (`2 <= s <= 4095`), the 32-bit reciprocal fits in `u64`
 /// (`imul r64, r64`, no `rax:rdx` serialization between the two parallel sweeps) and
@@ -207,10 +258,10 @@ unsafe fn fill_luma_ssse3(bgra: &[u8], out: &mut [std::mem::MaybeUninit<u8>]) {
 struct AdaptiveThreshold {
     s: u64,
     s_minus_1: u64,
-    /// `ceil(2^32 / s)` when `2 <= s < 4096` (fast `imul r64` path).
-    magic32: Option<u64>,
-    /// `ceil(2^64 / s)` when `4096 <= s < 2^28`.
-    magic64: Option<u64>,
+    /// `ceil(2^32 * (s - 1) / s)` when `2 <= s < 4096` (fast 5-cycle `imul r64` path).
+    decay32: Option<u64>,
+    /// `ceil(2^64 * (s - 1) / s)` when `4096 <= s < 2^28`.
+    decay64: Option<u64>,
     denom: u64,
     row_average_u32: Vec<u32>,
     row_average_u64: Vec<u64>,
@@ -223,23 +274,24 @@ impl AdaptiveThreshold {
     fn new(w: usize) -> Self {
         let s = (w / 8).max(1) as u64;
         let s_minus_1 = s - 1;
-        let magic32 = (2..4096)
+        let decay32 = (2..4096)
             .contains(&s)
-            .then(|| ((1u64 << 32) + s_minus_1) / s);
-        let magic64 = (magic32.is_none() && (2..(1u64 << 28)).contains(&s))
-            .then(|| (((1u128 << 64) + u128::from(s_minus_1)) / u128::from(s)) as u64);
+            .then(|| ((s_minus_1 << 32) + s_minus_1) / s);
+        let decay64 = (decay32.is_none() && (2..(1u64 << 28)).contains(&s)).then(|| {
+            (((u128::from(s_minus_1) << 64) + u128::from(s_minus_1)) / u128::from(s)) as u64
+        });
         Self {
             s,
             s_minus_1,
-            magic32,
-            magic64,
+            decay32,
+            decay64,
             denom: 200 * s,
-            row_average_u32: if magic32.is_some() {
+            row_average_u32: if decay32.is_some() {
                 vec![0; w]
             } else {
                 Vec::new()
             },
-            row_average_u64: if magic32.is_some() {
+            row_average_u64: if decay32.is_some() {
                 Vec::new()
             } else {
                 vec![0; w]
@@ -266,8 +318,7 @@ impl AdaptiveThreshold {
         let half = w / 2;
         let mid_off = w - half;
 
-        if let Some(m) = self.magic32 {
-            let s1 = self.s_minus_1 as u32;
+        if let Some(m) = self.decay32 {
             let denom = self.denom as u32;
             let mut f = fwd as u32;
             let mut b = bwd as u32;
@@ -282,19 +333,15 @@ impl AdaptiveThreshold {
             {
                 let pl = u32::from(rl ^ flip);
                 let pr = u32::from(rr ^ flip);
-                let ql = ((u64::from(f + s1) * m) >> 32) as u32;
-                let qr = ((u64::from(b + s1) * m) >> 32) as u32;
-                f = f - ql + pl;
-                b = b - qr + pr;
+                f = ((u64::from(f) * m) >> 32) as u32 + pl;
+                b = ((u64::from(b) * m) >> 32) as u32 + pr;
                 *al = f;
                 *ar = b;
             }
             if w & 1 == 1 {
                 let pm = u32::from(row[half] ^ flip);
-                let qf = ((u64::from(f + s1) * m) >> 32) as u32;
-                let qb = ((u64::from(b + s1) * m) >> 32) as u32;
-                f = f - qf + pm;
-                b = b - qb + pm;
+                f = ((u64::from(f) * m) >> 32) as u32 + pm;
+                b = ((u64::from(b) * m) >> 32) as u32 + pm;
                 self.row_black[half] = (pm + 1) * denom <= (f + b) * 95;
             }
             let (blk_l, blk_tail) = self.row_black.split_at_mut(half);
@@ -309,10 +356,8 @@ impl AdaptiveThreshold {
             {
                 let pl = u32::from(rr ^ flip);
                 let pr = u32::from(rl ^ flip);
-                let ql = ((u64::from(f + s1) * m) >> 32) as u32;
-                let qr = ((u64::from(b + s1) * m) >> 32) as u32;
-                f = f - ql + pl;
-                b = b - qr + pr;
+                f = ((u64::from(f) * m) >> 32) as u32 + pl;
+                b = ((u64::from(b) * m) >> 32) as u32 + pr;
                 *br = (pl + 1) * denom <= (ar + f) * 95;
                 *bl = (pr + 1) * denom <= (al + b) * 95;
             }
@@ -354,10 +399,9 @@ impl AdaptiveThreshold {
                 }};
             }
 
-            if let Some(m) = self.magic64 {
+            if let Some(m) = self.decay64 {
                 run_row!(|avg: u64, px: u64| {
-                    let q = ((u128::from(avg + s_minus_1) * u128::from(m)) >> 64) as u64;
-                    avg - q + px
+                    ((u128::from(avg) * u128::from(m)) >> 64) as u64 + px
                 });
             } else if s == 1 {
                 run_row!(|_avg: u64, px: u64| px);
@@ -432,7 +476,22 @@ mod tests {
 
     #[test]
     fn simd_luma_matches_scalar_for_opaque_transparent_and_all_tail_lengths() {
-        for len in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 257] {
+        for len in [
+            0usize,
+            1,
+            3,
+            7,
+            8,
+            9,
+            15,
+            16,
+            17,
+            31,
+            32,
+            33,
+            257,
+            PARALLEL_PIXELS + 17,
+        ] {
             let mut seed = 0x9E37_79B9u32 ^ (len as u32);
             let mut bgra = vec![0u8; len * 4];
             for px in bgra.as_chunks_mut::<4>().0 {
@@ -508,5 +567,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn decay_reciprocals_match_integer_division_at_boundary_widths() {
+        for s in [
+            2u64, 3, 5, 7, 15, 16, 17, 100, 240, 480, 1023, 1024, 4094, 4095,
+        ] {
+            let t = AdaptiveThreshold::new((s * 8) as usize);
+            let m = t.decay32.expect("2..4096 uses decay32");
+            let max_f = 255 * s;
+            // Test every `k * s - 1`, `k * s`, and `k * s + 1` across the full reachable range.
+            for k in 0..=255 {
+                let base = k * s;
+                for f in [base.saturating_sub(1), base, (base + 1).min(max_f)] {
+                    let got = (f * m) >> 32;
+                    let want = f * (s - 1) / s;
+                    assert_eq!(got, want, "decay32 mismatch s={s} f={f}");
+                }
+            }
+        }
+        for s in [4096u64, 4097, 8192, 65_535] {
+            let t = AdaptiveThreshold::new((s * 8) as usize);
+            let m = t.decay64.expect("4096..2^28 uses decay64");
+            let max_f = 255 * s;
+            for k in 0..=255 {
+                let base = k * s;
+                for f in [base.saturating_sub(1), base, (base + 1).min(max_f)] {
+                    let got = ((u128::from(f) * u128::from(m)) >> 64) as u64;
+                    let want = f * (s - 1) / s;
+                    assert_eq!(got, want, "decay64 mismatch s={s} f={f}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_qr_prefers_normal_pass_and_finds_inverted_on_large_bitmap() {
+        use qrcodegen::{QrCode, QrCodeEcc};
+        use snip_geometry::Size;
+
+        let paint_code = |b: &mut Bitmap, text: &str, left: i32, top: i32, dark: [u8; 4]| {
+            let code = QrCode::encode_text(text, QrCodeEcc::Medium).unwrap();
+            let n = code.size();
+            let module = 4;
+            for y in 0..n * module {
+                for x in 0..n * module {
+                    if code.get_module(x / module, y / module) {
+                        let i = ((top + y) as usize * b.size.w as usize + (left + x) as usize) * 4;
+                        b.bgra[i..i + 4].copy_from_slice(&dark);
+                    }
+                }
+            }
+        };
+
+        // 640x512 = 327,680 >= PARALLEL_PIXELS.
+        let (w, h) = (640u32, 512u32);
+        let mut dark_bg = Bitmap {
+            size: Size { w, h },
+            bgra: [0, 0, 0, 255].repeat(w as usize * h as usize),
+        };
+        paint_code(
+            &mut dark_bg,
+            "https://example.com/inv-par",
+            80,
+            80,
+            [255; 4],
+        );
+        let hits = read_qr(&dark_bg);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].text, "https://example.com/inv-par");
+
+        let mut light_bg = Bitmap {
+            size: Size { w, h },
+            bgra: [255; 4].repeat(w as usize * h as usize),
+        };
+        paint_code(
+            &mut light_bg,
+            "https://example.com/norm-par",
+            80,
+            80,
+            [0, 0, 0, 255],
+        );
+        let hits = read_qr(&light_bg);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].text, "https://example.com/norm-par");
     }
 }

@@ -1596,16 +1596,17 @@ fn keep(
             unconverted: None,
         })
     } else if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-        keep_half_float(gpu, src, w, h, sdr_white_nits(screen), wait)
+        keep_half_float(gpu, src, w, h, sdr_white_nits(screen), wait, ahead)
     } else {
         Err(CaptureError::Unsupported)
     }
 }
 
 /// Keeps a half-float HDR frame (`w` x `h`) in normal colours with `nits` as SDR white. On
-/// the context's own thread it is converted at once; elsewhere (the clean worker) it is only
-/// copied, as shader work there could interleave with the owner's Direct2D drawing, and the
-/// owner converts the copy when it takes the picture ([`finish_shot`]). `wait` as in [`keep`].
+/// the context's own thread it is converted at once (reusing `ahead` when it fits as a
+/// render target); elsewhere (the clean worker) it is only copied, as shader work there
+/// could interleave with the owner's Direct2D drawing, and the owner converts the copy when
+/// it takes the picture ([`finish_shot`]). `wait` as in [`keep`].
 pub(crate) fn keep_half_float(
     gpu: &Gpu<'_>,
     src: &ID3D11Texture2D,
@@ -1613,9 +1614,10 @@ pub(crate) fn keep_half_float(
     h: u32,
     nits: f32,
     wait: bool,
+    ahead: &mut Option<ID3D11Texture2D>,
 ) -> Result<Shot, CaptureError> {
     let (texture, unconverted) = if gpu.owns_context {
-        (hdr_to_sdr(gpu, src, w, h, nits, wait)?, None)
+        (hdr_to_sdr(gpu, src, w, h, nits, wait, ahead)?, None)
     } else {
         let copy = gpu.texture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, Use::Shown, None)?;
         // SAFETY: both textures are on our device, of the same size and format.
@@ -1649,7 +1651,15 @@ pub(crate) fn finish_shot(gpu: &Gpu<'_>, shot: Shot) -> Result<Shot, CaptureErro
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: `desc` is a valid out pointer.
     unsafe { shot.texture.GetDesc(&mut desc) };
-    let texture = hdr_to_sdr(gpu, &shot.texture, desc.Width, desc.Height, nits, false)?;
+    let texture = hdr_to_sdr(
+        gpu,
+        &shot.texture,
+        desc.Width,
+        desc.Height,
+        nits,
+        false,
+        &mut None,
+    )?;
     Ok(Shot {
         texture,
         unconverted: None,
@@ -1668,8 +1678,9 @@ fn hdr_to_sdr(
     h: u32,
     nits: f32,
     wait: bool,
+    ahead: &mut Option<ID3D11Texture2D>,
 ) -> Result<ID3D11Texture2D, CaptureError> {
-    if let Some(texture) = crate::hdr_gpu::convert_hdr_to_sdr(gpu, src, w, h, nits, wait) {
+    if let Some(texture) = crate::hdr_gpu::convert_hdr_to_sdr(gpu, src, w, h, nits, wait, ahead) {
         return Ok(texture);
     }
     let area = D3D11_BOX {

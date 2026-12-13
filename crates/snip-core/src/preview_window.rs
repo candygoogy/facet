@@ -718,11 +718,11 @@ impl Preview {
         clicked(&self.shared, PreviewAction::Dismissed);
     }
 
-    /// While the card moves, waits for its picture or has something to repaint, the
-    /// handles to wait on for its next frame (the frame clock's, asked for its next tick;
-    /// empty without one, then wait a short while); `None` when it is still. Wait on them
-    /// with the message queue, then call [`Preview::on_frame`].
-    pub fn frame_waits(&self) -> Option<Vec<HANDLE>> {
+    /// While the card moves, waits for its picture or has something to repaint, the handle
+    /// to wait on for its next frame (the frame clock's, asked for its next tick; empty
+    /// without one, then wait a short while); `None` when it is still. Wait on it with the
+    /// message queue, then call [`Preview::on_frame`].
+    pub fn frame_waits(&self) -> Option<transient::FrameWaits> {
         self.frame_due().then(transient::request_frame)
     }
 

@@ -783,11 +783,11 @@ impl Toast {
         self.host.is_some()
     }
 
-    /// While the toast moves, has something to repaint or is due to close, the handles to
-    /// wait on for its next frame (the frame clock's, asked for its next tick; empty
-    /// without one, then wait a short while); `None` while it holds or once it is closed.
-    /// Wait on them with the message queue, then call [`Toast::on_frame`].
-    pub fn frame_waits(&self) -> Option<Vec<HANDLE>> {
+    /// While the toast moves, has something to repaint or is due to close, the handle to
+    /// wait on for its next frame (the frame clock's, asked for its next tick; empty without
+    /// one, then wait a short while); `None` while it holds or once it is closed. Wait on it
+    /// with the message queue, then call [`Toast::on_frame`].
+    pub fn frame_waits(&self) -> Option<transient::FrameWaits> {
         let gone = self.gone.as_ref().is_some_and(|g| g.frame_due());
         (self.frame_due() || gone).then(transient::request_frame)
     }

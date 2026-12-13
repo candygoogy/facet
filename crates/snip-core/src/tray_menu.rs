@@ -701,17 +701,17 @@ impl TrayMenuWindow {
     }
 
     /// While the menu, or the one it opened over, moves or has something to repaint, the
-    /// handles to wait on for its next frame; `None` when it is still.
-    pub fn frame_waits(&self) -> Option<Vec<HANDLE>> {
+    /// handle to wait on for its next frame; `None` when it is still.
+    pub fn frame_waits(&self) -> Option<transient::FrameWaits> {
         let under = self.under.borrow().as_ref().and_then(|m| m.frame_waits());
         match (self.own_frame_waits(), under) {
             (None, None) => None,
-            (own, under) => Some(own.into_iter().chain(under).flatten().collect()),
+            (Some(h), _) | (None, Some(h)) => Some(h),
         }
     }
 
     /// [`TrayMenuWindow::frame_waits`] for this menu alone.
-    fn own_frame_waits(&self) -> Option<Vec<HANDLE>> {
+    fn own_frame_waits(&self) -> Option<transient::FrameWaits> {
         if self.shared.done.get() || self.shared.hwnd.get().is_none() {
             return None;
         }

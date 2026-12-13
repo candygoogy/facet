@@ -112,12 +112,12 @@ impl WarmDuplication {
         }
     }
 
-    /// Makes, for each normal-colour monitor of `layout` with a session, the texture the
-    /// freeze copies its frame into, and has the graphics card write one pixel of it: a new
-    /// texture's first use costs the card about 1.4 ms at 4K (2026-12-11, provisional), which
-    /// the overlay's first frame would otherwise wait for. An HDR monitor's frame is converted
-    /// into a texture of its own. They go with the sessions. Call it on the thread that
-    /// freezes with the device. How many it made.
+    /// Makes, for each monitor of `layout` with a session, the texture the freeze copies or
+    /// tone-maps its frame into (`Use::Shown` for normal colour, `Use::Target` for HDR), and
+    /// has the graphics card write one pixel of it: a new texture's first use costs the card
+    /// about 1.4 ms at 4K (2026-12-11, provisional), which the overlay's first frame would
+    /// otherwise wait for. They go with the sessions. Call it on the thread that freezes with
+    /// the device. How many it made.
     pub fn make_pictures(&mut self, layout: &Layout) -> usize {
         let started = Instant::now();
         // SAFETY: a plain getter on a live device.
@@ -129,14 +129,13 @@ impl WarmDuplication {
             context: &context,
             owns_context: true,
         };
-        let wanted: Vec<(isize, Rect)> = self
+        let wanted: Vec<(isize, Rect, Use)> = self
             .sessions
             .keys()
-            .filter(|(_, bounds)| {
-                layout
-                    .monitors()
-                    .iter()
-                    .any(|m| m.bounds == *bounds && !m.hdr)
+            .filter_map(|(monitor, bounds)| {
+                let m = layout.monitors().iter().find(|m| m.bounds == bounds)?;
+                let usage = if m.hdr { Use::Target } else { Use::Shown };
+                Some((monitor, bounds, usage))
             })
             .collect();
         let pixel = D3D11_BOX {
@@ -148,12 +147,12 @@ impl WarmDuplication {
             back: 1,
         };
         let black = [0u8; 4];
-        for (monitor, bounds) in wanted {
+        for (monitor, bounds, usage) in wanted {
             let Ok(texture) = gpu.texture(
                 bounds.width(),
                 bounds.height(),
                 DXGI_FORMAT_B8G8R8A8_UNORM,
-                Use::Shown,
+                usage,
                 None,
             ) else {
                 continue;

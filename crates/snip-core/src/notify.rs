@@ -6,6 +6,7 @@
 //! needs the thread. The worker makes the small picture, writes it, builds the XML and asks
 //! Windows to show it.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -809,6 +810,129 @@ fn hero_png(hero: &Bitmap) -> Vec<u8> {
     snip_output::encode::encode_png_fast(hero, || false).unwrap_or_default()
 }
 
+/// Cached blurred shadow alpha bytes for one fitted picture size `(pw, ph)`, covering only
+/// the non-zero row band `[row_lo..row_hi)` of [`HERO`]. At most `728 * 364` bytes (~259 KiB),
+/// reused across repeated captures of the same aspect ratio (every full-screen shot).
+struct CachedShadow {
+    size: Size,
+    row_lo: usize,
+    row_hi: usize,
+    alpha: Vec<u8>,
+}
+
+thread_local! {
+    static HERO_SHADOW: RefCell<Option<CachedShadow>> = const { RefCell::new(None) };
+}
+
+/// Computes the rounded-rect shadow alpha bytes for a `pic_size` (`pw` x `ph`) thumbnail
+/// placed at `(x0, y0)` inside [`HERO`].
+fn build_shadow_alpha(pic_size: Size, x0: u32, y0: u32, coverage: &Coverage) -> CachedShadow {
+    let (pw, ph) = (pic_size.w, pic_size.h);
+    let (w, h) = (HERO.w as usize, HERO.h as usize);
+    let mut shadow = vec![0f32; w * h];
+    let corner = (coverage.r.ceil() as u32).min(pw).min(ph);
+    let mid_y_start = corner;
+    let mid_y_end = ph.saturating_sub(corner);
+    let mid_x_start = corner;
+    let mid_x_end = pw.saturating_sub(corner);
+    let mut row_lo = h;
+    let mut row_hi = 0usize;
+    for y in 0..ph {
+        let sy = (y0 + y + SHADOW_DROP) as usize;
+        if sy >= h {
+            break;
+        }
+        row_lo = row_lo.min(sy);
+        row_hi = row_hi.max(sy + 1);
+        let row = &mut shadow[sy * w + x0 as usize..][..pw as usize];
+        if y >= mid_y_start && y < mid_y_end {
+            row.fill(1.0);
+        } else if mid_x_start < mid_x_end {
+            for x in 0..mid_x_start {
+                row[x as usize] = coverage.at(x, y);
+            }
+            row[mid_x_start as usize..mid_x_end as usize].fill(1.0);
+            for x in mid_x_end..pw {
+                row[x as usize] = coverage.at(x, y);
+            }
+        } else {
+            for (x, s) in (0..pw).zip(row) {
+                *s = coverage.at(x, y);
+            }
+        }
+    }
+    if row_lo >= row_hi {
+        return CachedShadow {
+            size: pic_size,
+            row_lo: 0,
+            row_hi: 0,
+            alpha: Vec::new(),
+        };
+    }
+    let mut tmp = vec![0f32; w * h];
+    let mut col_sum = vec![0f32; w];
+    for _ in 0..3 {
+        (row_lo, row_hi) = box_blur_active(
+            &mut shadow,
+            &mut tmp,
+            &mut col_sum,
+            w,
+            h,
+            SHADOW_BLUR,
+            row_lo,
+            row_hi,
+        );
+    }
+    let alpha = shadow[row_lo * w..row_hi * w]
+        .iter()
+        .map(|&a| round_to_u8(a * SHADOW_ALPHA))
+        .collect();
+    CachedShadow {
+        size: pic_size,
+        row_lo,
+        row_hi,
+        alpha,
+    }
+}
+
+/// Blends `pic_row` over `out_row` with full corner coverage (`c == 1.0`), fast-pathing
+/// opaque pixels.
+#[inline]
+fn composite_full_coverage(out_row: &mut [u8], pic_row: &[u8]) {
+    for (d, s) in out_row
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(pic_row.as_chunks::<4>().0)
+    {
+        if s[3] == 255 {
+            *d = *s;
+            continue;
+        }
+        let keep = 1.0 - f32::from(s[3]) / 255.0;
+        for (d, &s) in d.iter_mut().zip(s) {
+            *d = round_to_u8(f32::from(s) + f32::from(*d) * keep);
+        }
+    }
+}
+
+/// Blends one pixel at `(x, y)` with rounded-corner `coverage`.
+#[inline]
+fn composite_corner_pixel(d: &mut [u8; 4], s: &[u8; 4], c: f32) {
+    if c <= 0.0 {
+        return;
+    }
+    if c == 1.0 && s[3] == 255 {
+        *d = *s;
+        return;
+    }
+    let src_a = f32::from(s[3]) / 255.0 * c;
+    let keep = 1.0 - src_a;
+    for (d, &s) in d.iter_mut().zip(s) {
+        *d = round_to_u8(f32::from(s) * c + f32::from(*d) * keep);
+    }
+}
+
 /// The notification's picture: `capture` fitted into [`HERO`] inside its margins, never
 /// enlarged, centred across and in the space between the top and bottom margins, its corners
 /// rounded, over a soft shadow, on transparency. Premultiplied BGRA, as [`Bitmap`]. Pure.
@@ -820,55 +944,68 @@ pub(crate) fn hero_picture(capture: &Bitmap) -> Bitmap {
     let pic = thumbnail(capture, fit);
     let (pw, ph) = (pic.size.w, pic.size.h);
     let (x0, y0) = ((HERO.w - pw) / 2, HERO_TOP + (fit.h - ph) / 2);
-    let (w, h) = (HERO.w as usize, HERO.h as usize);
+    let w = HERO.w as usize;
     let coverage = Coverage::new(pw, ph);
-    // The shadow's coverage: the capture's rounded shape, dropped and blurred.
-    let mut shadow = vec![0f32; w * h];
-    for y in 0..ph {
-        let sy = (y0 + y + SHADOW_DROP) as usize;
-        if sy >= h {
-            break;
-        }
-        let row = &mut shadow[sy * w + x0 as usize..][..pw as usize];
-        for (x, s) in (0..pw).zip(row) {
-            *s = coverage.at(x, y);
-        }
-    }
-    let mut tmp = vec![0f32; w * h];
-    let mut col_sum = vec![0f32; w];
-    for _ in 0..3 {
-        box_blur(&mut shadow, &mut tmp, &mut col_sum, w, h, SHADOW_BLUR);
-    }
     let mut out = Bitmap::new(HERO);
-    for (px, a) in out.bgra.as_chunks_mut::<4>().0.iter_mut().zip(&shadow) {
-        px[3] = round_to_u8(a * SHADOW_ALPHA);
-    }
-    // The capture over it, premultiplied "over", its corners rounded.
+    // The shadow's coverage depends only on `(pw, ph)`: reuse the blurred alpha mask across
+    // repeated captures of the same aspect ratio (every full-screen shot).
+    HERO_SHADOW.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let cached = match guard.as_ref() {
+            Some(c) if c.size == pic.size => c,
+            _ => guard.insert(build_shadow_alpha(pic.size, x0, y0, &coverage)),
+        };
+        if cached.row_lo < cached.row_hi {
+            let dst = &mut out.bgra[cached.row_lo * w * 4..cached.row_hi * w * 4];
+            for (px, &a) in dst.as_chunks_mut::<4>().0.iter_mut().zip(&cached.alpha) {
+                px[3] = a;
+            }
+        }
+    });
+    // The capture over it, premultiplied "over", its corners rounded. Only the four corner
+    // squares of radius `coverage.r` have coverage below 1.0.
+    let corner = (coverage.r.ceil() as u32).min(pw).min(ph);
+    let mid_y_start = corner;
+    let mid_y_end = ph.saturating_sub(corner);
+    let mid_x_start = corner;
+    let mid_x_end = pw.saturating_sub(corner);
     let pic_rows = pic.bgra.chunks_exact(pw as usize * 4);
     for (y, pic_row) in (0..ph).zip(pic_rows) {
         let d0 = ((y0 + y) as usize * w + x0 as usize) * 4;
         let out_row = &mut out.bgra[d0..d0 + pw as usize * 4];
-        let pixels = out_row
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(pic_row.as_chunks::<4>().0);
-        for (x, (d, s)) in (0..pw).zip(pixels) {
-            let c = coverage.at(x, y);
-            if c <= 0.0 {
-                continue;
+        if y >= mid_y_start && y < mid_y_end {
+            composite_full_coverage(out_row, pic_row);
+        } else if mid_x_start < mid_x_end {
+            let lx = mid_x_start as usize * 4;
+            let rx = mid_x_end as usize * 4;
+            for (x, (d, s)) in (0..mid_x_start).zip(
+                out_row[..lx]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(pic_row[..lx].as_chunks::<4>().0),
+            ) {
+                composite_corner_pixel(d, s, coverage.at(x, y));
             }
-            // Fully covered and opaque: "over" gives the capture's pixel exactly (its alpha
-            // is 1.0, the shadow under it is multiplied by 0.0).
-            if c == 1.0 && s[3] == 255 {
-                *d = *s;
-                continue;
+            composite_full_coverage(&mut out_row[lx..rx], &pic_row[lx..rx]);
+            for (x, (d, s)) in (mid_x_end..pw).zip(
+                out_row[rx..]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(pic_row[rx..].as_chunks::<4>().0),
+            ) {
+                composite_corner_pixel(d, s, coverage.at(x, y));
             }
-            let src_a = f32::from(s[3]) / 255.0 * c;
-            for (d, &s) in d.iter_mut().zip(s) {
-                let src = f32::from(s) * c;
-                let dst = f32::from(*d);
-                *d = round_to_u8(src + dst * (1.0 - src_a));
+        } else {
+            for (x, (d, s)) in (0..pw).zip(
+                out_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(pic_row.as_chunks::<4>().0),
+            ) {
+                composite_corner_pixel(d, s, coverage.at(x, y));
             }
         }
     }
@@ -1056,10 +1193,120 @@ fn corner_coverage(x: u32, y: u32, w: u32, h: u32) -> f32 {
     (r - dist + 0.5).clamp(0.0, 1.0)
 }
 
+/// One box blur pass of radius `r` over the non-zero row band `[row_lo..row_hi)` of `a`
+/// (`w` x `h`), returning the expanded non-zero row band `(out_lo, out_hi)`.
+///
+/// Skips empty rows outside the active band, copies consecutive bit-identical interior rows
+/// in the horizontal pass without re-blurring, and fuses the vertical sliding-window update
+/// and multiply into one pass per row (preserving the exact IEEE-754 operation order of
+/// [`box_blur`]).
+#[allow(clippy::too_many_arguments)]
+fn box_blur_active(
+    a: &mut [f32],
+    tmp: &mut [f32],
+    col_sum: &mut [f32],
+    w: usize,
+    h: usize,
+    r: usize,
+    row_lo: usize,
+    row_hi: usize,
+) -> (usize, usize) {
+    if w == 0 || h == 0 || row_lo >= row_hi {
+        return (row_lo, row_hi);
+    }
+    let inv_n = 1.0 / (2 * r + 1) as f32;
+    for y in row_lo..row_hi {
+        let row = &a[y * w..(y + 1) * w];
+        if y > row_lo && row == &a[(y - 1) * w..y * w] {
+            let (prev_part, cur_part) = tmp.split_at_mut(y * w);
+            cur_part[..w].copy_from_slice(&prev_part[(y - 1) * w..]);
+            continue;
+        }
+        let dst = &mut tmp[y * w..(y + 1) * w];
+        let mut sum: f32 = row[..=r.min(w - 1)].iter().sum();
+        dst[0] = sum * inv_n;
+        if w > 2 * r + 1 {
+            for x in 1..=r {
+                sum += row[x + r];
+                dst[x] = sum * inv_n;
+            }
+            for x in (r + 1)..(w - r) {
+                sum += row[x + r] - row[x - r - 1];
+                dst[x] = sum * inv_n;
+            }
+            for x in (w - r)..w {
+                sum -= row[x - r - 1];
+                dst[x] = sum * inv_n;
+            }
+        } else {
+            for x in 1..w {
+                if let Some(&add) = row.get(x + r) {
+                    sum += add;
+                }
+                if x > r {
+                    sum -= row[x - r - 1];
+                }
+                dst[x] = sum * inv_n;
+            }
+        }
+    }
+    let out_lo = row_lo.saturating_sub(r);
+    let out_hi = (row_hi + r).min(h);
+    let cols = &mut col_sum[..w];
+    cols.fill(0.0);
+    let init_lo = row_lo.max(out_lo.saturating_sub(r));
+    let init_hi = (out_lo + r + 1).min(row_hi);
+    for yy in init_lo..init_hi {
+        let row = &tmp[yy * w..(yy + 1) * w];
+        for (s, &v) in cols.iter_mut().zip(row) {
+            *s += v;
+        }
+    }
+    for (d, &s) in a[out_lo * w..(out_lo + 1) * w].iter_mut().zip(cols.iter()) {
+        *d = s * inv_n;
+    }
+    for y in (out_lo + 1)..out_hi {
+        let has_add = y + r < row_hi;
+        let has_sub = y > r && (y - r - 1) >= row_lo;
+        let dst = &mut a[y * w..(y + 1) * w];
+        match (has_add, has_sub) {
+            (true, true) => {
+                let add_row = &tmp[(y + r) * w..(y + r + 1) * w];
+                let sub_row = &tmp[(y - r - 1) * w..(y - r) * w];
+                for (((s, &add), &sub), d) in cols.iter_mut().zip(add_row).zip(sub_row).zip(dst) {
+                    *s += add;
+                    *s -= sub;
+                    *d = *s * inv_n;
+                }
+            }
+            (true, false) => {
+                let add_row = &tmp[(y + r) * w..(y + r + 1) * w];
+                for ((s, &add), d) in cols.iter_mut().zip(add_row).zip(dst) {
+                    *s += add;
+                    *d = *s * inv_n;
+                }
+            }
+            (false, true) => {
+                let sub_row = &tmp[(y - r - 1) * w..(y - r) * w];
+                for ((s, &sub), d) in cols.iter_mut().zip(sub_row).zip(dst) {
+                    *s -= sub;
+                    *d = *s * inv_n;
+                }
+            }
+            (false, false) => {
+                for (d, &s) in dst.iter_mut().zip(cols.iter()) {
+                    *d = s * inv_n;
+                }
+            }
+        }
+    }
+    (out_lo, out_hi)
+}
+
 /// One box blur pass of radius `r` over `a` (`w` x `h`), across then down, in `O(w * h)`
 /// using a sliding window sum and caller-supplied scratch buffers `tmp` (`w * h`) and
-/// `col_sum` (`w`). Both passes stream in row-major order so the vertical pass stays in L1
-/// cache and auto-vectorises cleanly.
+/// `col_sum` (`w`). Kept for the reference test.
+#[cfg(test)]
 fn box_blur(a: &mut [f32], tmp: &mut [f32], col_sum: &mut [f32], w: usize, h: usize, r: usize) {
     if w == 0 || h == 0 {
         return;
@@ -1616,6 +1863,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn shadow_cache_reuses_mask_and_updates_on_size_change() {
+        let make = |w: u32, h: u32, v: u8| {
+            let mut b = Bitmap::new(Size { w, h });
+            for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let c = v.wrapping_add((i % 97) as u8);
+                *px = [c, c / 2, 255 - c, 255];
+            }
+            b
+        };
+        let a1 = make(640, 340, 10);
+        let a2 = make(640, 340, 90);
+        let b1 = make(400, 300, 50);
+
+        // Cold fill -> warm hit (same size) -> size change -> warm hit (new size).
+        HERO_SHADOW.with(|s| *s.borrow_mut() = None);
+        assert_eq!(hero_picture(&a1).bgra, hero_picture_reference(&a1).bgra);
+        HERO_SHADOW.with(|s| assert_eq!(s.borrow().as_ref().map(|c| c.size), Some(a1.size)));
+        assert_eq!(hero_picture(&a2).bgra, hero_picture_reference(&a2).bgra);
+        assert_eq!(hero_picture(&b1).bgra, hero_picture_reference(&b1).bgra);
+        HERO_SHADOW.with(|s| assert_eq!(s.borrow().as_ref().map(|c| c.size), Some(b1.size)));
     }
 
     /// The notification's PNG holds the same pixels as the file encoder's PNG of the same

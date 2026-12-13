@@ -12,7 +12,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use snip_geometry::Rect;
 use tracing::{info, warn};
@@ -166,32 +166,16 @@ fn run(job: &Job) {
         let set = SetForegroundWindow(target).as_bool();
         let set_ms = ms_since(started);
         let handed = GetForegroundWindow() == target;
-        // Set from another thread, the switch may end only once the program's own thread
-        // has taken it: for the log, when it did (up to `SETTLE`), and what Windows then
-        // says of notifications (5 = `QUNS_ACCEPTS_NOTIFICATIONS`).
-        let mut handed_after_ms = handed.then_some(0.0);
-        while handed_after_ms.is_none() && started.elapsed() < SETTLE {
-            std::thread::sleep(Duration::from_millis(1));
-            if GetForegroundWindow() == target {
-                handed_after_ms = Some(ms_since(started));
-            }
-        }
-        let quns = snip_win::notification::user_notification_state();
         info!(
             waited_ms,
             set_ms,
             after_confirm_ms = ms_since(job.asked),
             set,
             handed,
-            handed_after_ms,
-            quns,
             "overlay: foreground handed back"
         );
     }
 }
-
-/// How long the helper watches for the switch to end, for the log.
-const SETTLE: Duration = Duration::from_millis(50);
 
 fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3

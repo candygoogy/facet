@@ -797,11 +797,12 @@ impl App {
             let now = Instant::now();
             let turn_started = now;
             let animating = self.needs_frame(now);
-            let handles: Vec<HANDLE> = if animating {
+            let waits = if animating {
                 transient::request_frame()
             } else {
-                Vec::new()
+                transient::FrameWaits::default()
             };
+            let handles = waits.as_slice();
             // The first turn of a helper that warms does not wait: a job already there is
             // begun at once, otherwise the warm-up comes before the wait for it.
             let timeout = if self.warm_due {
@@ -817,7 +818,7 @@ impl App {
             // SAFETY: the handles live through the call (the frame clock's, never closed).
             let woke: WAIT_EVENT = unsafe {
                 MsgWaitForMultipleObjectsEx(
-                    (!handles.is_empty()).then_some(handles.as_slice()),
+                    (!handles.is_empty()).then_some(handles),
                     timeout,
                     QS_ALLINPUT,
                     MWMO_INPUTAVAILABLE,
@@ -2612,7 +2613,8 @@ mod tests {
     fn should_run_frame_gates_win32_message_wakeups_while_animating() {
         use windows::Win32::Foundation::WAIT_OBJECT_0;
 
-        let handles = transient::request_frame();
+        let waits = transient::request_frame();
+        let handles = waits.as_slice();
         let handles_len = handles.len();
         let msg_woke = WAIT_EVENT(WAIT_OBJECT_0.0 + handles_len as u32);
         // Win32 message wakeup (`WAIT_OBJECT_0 + handles_len`) must NEVER bypass FrameClock.
