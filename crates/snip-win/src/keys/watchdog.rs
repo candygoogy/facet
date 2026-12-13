@@ -193,9 +193,16 @@ fn start_watching(hwnd: HWND) {
     );
     with_dog(|d| {
         d.session_notices = notices;
-        d.locked = locked;
+        d.locked = locked_flag_at_start(notices, locked);
     });
     sync_selftest_timer(hwnd, locked, notices);
+}
+
+/// The watchdog's own locked flag at start: the state read now, but only while session
+/// notices come to clear it at unlock. Without them it would stay set after an unlock and
+/// skip every self-test; the self-test gate asks Windows for the lock state each time anyway.
+fn locked_flag_at_start(notices: bool, locked: bool) -> bool {
+    notices && locked
 }
 
 unsafe extern "system" fn watchdog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -485,6 +492,16 @@ fn locked_from_flags(flags: i32) -> bool {
 mod tests {
     use super::*;
     use windows::Win32::System::RemoteDesktop::WTS_SESSIONSTATE_UNLOCK;
+
+    /// Started on the lock screen with no session notices, nothing would clear the flag at
+    /// unlock: it is left clear, and the gate's live lock check keeps the key back meanwhile.
+    #[test]
+    fn a_lock_read_at_start_without_session_notices_leaves_the_flag_clear() {
+        assert!(locked_flag_at_start(true, true));
+        assert!(!locked_flag_at_start(true, false));
+        assert!(!locked_flag_at_start(false, true));
+        assert!(!locked_flag_at_start(false, false));
+    }
 
     #[test]
     fn selftest_timer_pauses_while_locked_when_session_notices_are_active() {
