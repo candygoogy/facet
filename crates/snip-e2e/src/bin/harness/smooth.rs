@@ -63,12 +63,13 @@
 //! highlight change shown before the next. A change over the latency mark whose first
 //! recorded frame merged presents (a present at every refresh since the frame before) is
 //! judged from snip's frame trace (`snip_e2e::smooth::crossing_shown_by_trace`, since
-//! 2026-12-13): it counts as shown at the first of those presents at or after snip's next
-//! frame after the one that brought the new highlight, when that one was handed to the
-//! compositor at least 0.5 ms before the next began (or, where the screen stood still
-//! before the crossing, as before a sweep's first, at the latest its first present can have
-//! come). The trace has the frames that only
-//! commit the zone line and bands for this (snip-core's `layers_only` rows). In the window
+//! 2026-12-13): it counts as shown at the first of those presents at or after the start of
+//! snip's first frame begun at least 0.5 ms after the one that brought the new highlight was
+//! handed to the compositor: its very next frame, unless that began sooner (a frame handed
+//! over just before the compositor's tick misses it). Where the screen stood still before
+//! the crossing, as before a sweep's first, it counts at the latest its first present can
+//! have come. The trace has the frames that only commit the zone line and bands for this
+//! (snip-core's `layers_only` rows). In the window
 //! sweeps the recorder fetched no frame for ~10 ms now and then while snip committed each
 //! of its frames on time, so a crossing shown a refresh after it was read a refresh late.
 //! The judged time is never before snip's own frame was handed over, nor before the
@@ -2420,11 +2421,15 @@ fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo:
                         ));
                         *value = at - t;
                     }
-                    None => details.push(format!(
-                        "crossing at {t:.1} ms: {:.1} ms, its frame merged {merged} presents; \
-                         Facet's frame trace does not place it earlier: counted as recorded",
-                        *value
-                    )),
+                    None => {
+                        details.push(format!(
+                            "crossing at {t:.1} ms: {:.1} ms, its frame merged {merged} \
+                             presents; Facet's frame trace does not place it earlier: counted \
+                             as recorded",
+                            *value
+                        ));
+                        details.push(crossing_evidence(t, (prev, ft), times, frames, &facet));
+                    }
                 }
             }
             if missed > 0 {
@@ -2659,6 +2664,54 @@ fn unconfirmed_line(
         at(longest(&first.runs)),
         at(below)
     ))
+}
+
+/// What a window-sweep crossing over the mark that Facet's trace did not place earlier was
+/// judged from, for a reader to tell Facet's late frame from the recorder's: the recorded
+/// frames from the one before it (`prev`, ms) to the one that showed it (`frame`), with the
+/// presents each merged, and Facet's traced frames from 2 ms before the crossing to 2 ms
+/// after that frame: start, handed over (`done`), `H` where it brought a new highlight,
+/// and its window.
+fn crossing_evidence(
+    crossing: f64,
+    (prev, frame): (f64, f64),
+    times: &[f64],
+    frames: &[snip_e2e::recorder::Frame],
+    facet: &[an::FacetFrame],
+) -> String {
+    let recorded: Vec<String> = times
+        .iter()
+        .zip(frames)
+        .filter(|(t, _)| (prev..=frame).contains(*t))
+        .map(|(t, f)| format!("{t:.2} x{}", f.accumulated))
+        .collect();
+    let traced: Vec<String> = facet
+        .iter()
+        .filter(|f| f.done >= crossing - 2.0 && f.start <= frame + 2.0)
+        .map(|f| {
+            format!(
+                "{:.2}-{:.2}{} w{}",
+                f.start,
+                f.done,
+                if f.highlight { " H" } else { "" },
+                f.window
+            )
+        })
+        .collect();
+    format!(
+        "  recorded frames {prev:.2}..{frame:.2} (ms, presents merged): {}; Facet's frames \
+         (start-handed over): {}",
+        if recorded.is_empty() {
+            "none".to_owned()
+        } else {
+            recorded.join(", ")
+        },
+        if traced.is_empty() {
+            "none".to_owned()
+        } else {
+            traced.join(", ")
+        }
+    )
 }
 
 /// The most stretches of slow frames described per scenario.
@@ -3177,10 +3230,11 @@ fn report(
          latency is over 2 intervals and whose first recorded frame merged N presents (at \
          every interval of the span from the frame before it, rounded) counts as shown at \
          the first of those presents, spread evenly over the span, that comes at or after \
-         the start of Facet's next traced frame after the one that brought the new \
-         highlight, when that next frame began at least {:.1} ms after the first was handed \
-         to the compositor (its commit or present returned): the compositor's frame the next \
-         one went out on took it (recorder merged, Facet on time); where the span is longer \
+         the start of Facet's first traced frame begun at least {:.1} ms after the one that \
+         brought the new highlight was handed to the compositor (its commit or present \
+         returned): the compositor's frame that one went out on took it (recorder merged, \
+         Facet on time; a frame handed over closer to Facet's very next one may have missed \
+         that compositor frame); where the span is longer \
          than its presents (the screen stood still before, as before a sweep's first \
          crossing, the span then from the recording's start) and Facet handed over no frame \
          in it before the crossing's, at the latest the first of the N presents can have \
