@@ -137,53 +137,59 @@ impl Client {
         if start.elapsed() > DEADLINE {
             return None;
         }
-        let max_elements = usize::try_from(MAX_ELEMENTS).unwrap_or(0);
-        let mut raw: Vec<RawPart> = Vec::new();
-        let mut stack: Vec<(IUIAutomationElement, Option<usize>)> = Vec::new();
-        push_cached_children(&root, None, &mut stack);
-        while let Some((elem, parent)) = stack.pop() {
-            if raw.len() >= max_elements {
-                break;
-            }
-            // SAFETY: cached reads stay in this process on the same MTA thread.
-            let (rect, offscreen, control) = unsafe {
-                (
-                    elem.CachedBoundingRectangle(),
-                    elem.CachedIsOffscreen(),
-                    elem.CachedControlType(),
-                )
-            };
-            let is_offscreen = offscreen.is_ok_and(|b| b.as_bool());
-            let is_tooltip = control
-                .as_ref()
-                .is_ok_and(|c| *c == UIA_ToolTipControlTypeId);
-            if is_offscreen || is_tooltip {
-                continue;
-            }
-            // Only the type, for the breadcrumb's word: 0 (a plain "Part") when unread.
-            let control = control.map_or(0, |c| u16::try_from(c.0).unwrap_or(0));
-            let rect = match rect {
-                Ok(r) => Rect {
-                    left: r.left,
-                    top: r.top,
-                    right: r.right,
-                    bottom: r.bottom,
-                },
-                Err(_) => Rect::default(),
-            };
-            let idx = raw.len();
-            raw.push(RawPart {
-                rect,
-                parent,
-                control,
-                skip: false,
-            });
-            if raw.len() < max_elements {
-                push_cached_children(&elem, Some(idx), &mut stack);
-            }
-        }
-        Some(raw)
+        Some(walk(&root))
     }
+}
+
+/// The parts under `root`'s cached subtree in pre-order with their parents, at most
+/// [`MAX_ELEMENTS`]; offscreen parts and tooltips are left out with their subtrees.
+fn walk(root: &IUIAutomationElement) -> Vec<RawPart> {
+    let max_elements = usize::try_from(MAX_ELEMENTS).unwrap_or(0);
+    let mut raw: Vec<RawPart> = Vec::new();
+    let mut stack: Vec<(IUIAutomationElement, Option<usize>)> = Vec::new();
+    push_cached_children(root, None, &mut stack);
+    while let Some((elem, parent)) = stack.pop() {
+        if raw.len() >= max_elements {
+            break;
+        }
+        // Each cached read is a call of a few hundred nanoseconds: read what leaves a
+        // part out first, and its rectangle only once it stays.
+        // SAFETY: cached reads stay in this process on the same MTA thread.
+        if unsafe { elem.CachedIsOffscreen() }.is_ok_and(|b| b.as_bool()) {
+            continue;
+        }
+        // SAFETY: as above.
+        let control = unsafe { elem.CachedControlType() };
+        if control
+            .as_ref()
+            .is_ok_and(|c| *c == UIA_ToolTipControlTypeId)
+        {
+            continue;
+        }
+        // Only the type, for the breadcrumb's word: 0 (a plain "Part") when unread.
+        let control = control.map_or(0, |c| u16::try_from(c.0).unwrap_or(0));
+        // SAFETY: as above.
+        let rect = match unsafe { elem.CachedBoundingRectangle() } {
+            Ok(r) => Rect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            },
+            Err(_) => Rect::default(),
+        };
+        let idx = raw.len();
+        raw.push(RawPart {
+            rect,
+            parent,
+            control,
+            skip: false,
+        });
+        if raw.len() < max_elements {
+            push_cached_children(&elem, Some(idx), &mut stack);
+        }
+    }
+    raw
 }
 
 /// A div around a single line can span the whole card. Keep only substantial

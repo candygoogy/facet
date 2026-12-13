@@ -92,11 +92,14 @@ impl Picture<'_> {
             const BLOCK: usize = 16;
             for start in (1..w).step_by(BLOCK) {
                 if start + BLOCK <= w {
+                    let left = &row[start - 1..][..BLOCK];
+                    let right = &row[start..][..BLOCK];
+                    let (above, below) = (&above[start..][..BLOCK], &below[start..][..BLOCK]);
                     let mut any = false;
-                    for i in start..start + BLOCK {
-                        any |= (row[i - 1].abs_diff(row[i]) >= 2)
-                            & (row[i] == above[i])
-                            & (row[i] == below[i]);
+                    for i in 0..BLOCK {
+                        any |= (left[i].abs_diff(right[i]) >= 2)
+                            & (right[i] == above[i])
+                            & (right[i] == below[i]);
                     }
                     if !any {
                         continue;
@@ -243,6 +246,32 @@ impl Picture<'_> {
         }
     }
 
+    /// How many of the samples on each vertical candidate line `first..=last`
+    /// step across it either way (by at least 3, repeated on its own side): a
+    /// line with fewer than its support in total cannot have that many in one
+    /// direction. The samples are rows, so all lines are counted at once along
+    /// each sampled row, in a loop the compiler turns into vector code.
+    fn vertical_edge_votes(
+        &self,
+        origin: usize,
+        offsets: &[usize; SAMPLES],
+        first: u32,
+        last: u32,
+    ) -> Vec<u8> {
+        let n = (last - first + 1) as usize;
+        let mut votes = vec![0u8; n];
+        for offset in offsets {
+            // Line `first + k` reads the pixels `first + k - 2 ..= first + k + 1`.
+            let line = &self.pixels[origin + offset + first as usize - 2..][..n + 3];
+            let (w0, w1, w2, w3) = (&line[..n], &line[1..=n], &line[2..n + 2], &line[3..]);
+            for k in 0..n {
+                let (a, b) = (w1[k], w2[k]);
+                votes[k] += u8::from((a.abs_diff(b) >= 3) & ((w0[k] == a) | (w3[k] == b)));
+            }
+        }
+        votes
+    }
+
     /// Score and desktop coordinate. Leave enough room on each side for a
     /// sidebar or a horizontal toolbar. Ignore densely ruled lists and grids.
     fn best_cut(&self, r: Rect, vertical: bool) -> (usize, i32) {
@@ -259,6 +288,8 @@ impl Picture<'_> {
         let origin = self.origin(r);
         let offsets: [usize; SAMPLES] =
             std::array::from_fn(|i| ((2 * i + 1) * span as usize / (2 * SAMPLES)) * along);
+        let votes =
+            vertical.then(|| self.vertical_edge_votes(origin, &offsets, margin, length - margin));
         // Keep only the strongest edge of each narrow divider.
         let mut cuts: Vec<(u32, usize, bool)> = Vec::new();
         let mut last = 0;
@@ -271,6 +302,14 @@ impl Picture<'_> {
             } else {
                 SUPPORT
             };
+            // Most lines are flat. Reject them before reading every sample:
+            // by the votes, or once too many samples have missed.
+            if votes
+                .as_ref()
+                .is_some_and(|v| (v[(d - margin) as usize] as usize) < support)
+            {
+                continue;
+            }
             let mut up = 0u32;
             let mut down = 0u32;
             let mut misses = 0;
@@ -287,7 +326,6 @@ impl Picture<'_> {
                         down |= 1 << i;
                     }
                 } else {
-                    // Most lines are flat. Reject them before counting bits.
                     misses += 1;
                     if misses > SAMPLES - support {
                         continue 'candidate;
@@ -472,6 +510,44 @@ mod tests {
             1,
             "no invented margin pane"
         );
+    }
+
+    #[test]
+    fn vertical_votes_count_every_sample_that_steps_across_its_column() {
+        // Tones 1, 2 or 3 apart, so steps on both sides of the threshold, repeats and
+        // ties all occur, in a rectangle inset in the picture, as for a card.
+        let screen = rect(-30, -20, 410, 300);
+        let grid = image(screen, |x, y| {
+            let hash = (x as u32).wrapping_mul(0x9e37_79b9) ^ (y as u32).wrapping_mul(0x85eb_ca6b);
+            [30, 32, 33, 36][(hash.wrapping_mul(0xc2b2_ae35) >> 30) as usize]
+        });
+        let picture = Picture {
+            pixels: &grid.luma,
+            bounds: screen,
+            above: &[],
+            scale: 100,
+            cards: Vec::new(),
+        };
+        let r = rect(-11, -3, 389, 280);
+        let (stride, span) = (screen.width() as usize, r.height() as usize);
+        let offsets: [usize; SAMPLES] =
+            std::array::from_fn(|i| ((2 * i + 1) * span / (2 * SAMPLES)) * stride);
+        let (first, last) = (48, r.width() - 48);
+        let origin = picture.origin(r);
+        let votes = picture.vertical_edge_votes(origin, &offsets, first, last);
+        assert_eq!(votes.len(), (last - first + 1) as usize);
+        for (d, &got) in (first..=last).zip(&votes) {
+            let want = offsets
+                .iter()
+                .filter(|&&offset| {
+                    let at = origin + d as usize + offset;
+                    let (a, b) = (grid.luma[at - 1], grid.luma[at]);
+                    a.abs_diff(b) >= 3 && (grid.luma[at - 2] == a || grid.luma[at + 1] == b)
+                })
+                .count();
+            assert_eq!(usize::from(got), want, "column {d}");
+        }
+        assert!(votes.iter().any(|&v| v > 0));
     }
 
     #[test]

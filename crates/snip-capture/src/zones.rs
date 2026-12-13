@@ -11,6 +11,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
@@ -49,7 +50,7 @@ fn child_zones_in(hwnd: HWND, window: Rect) -> Vec<Zone> {
     let mut state = ChildState {
         top: hwnd,
         window,
-        clips: HashMap::new(),
+        clips: IdMap::default(),
         zones: Vec::new(),
     };
     // SAFETY: the callback only accesses `state`, which outlives the call. A failed
@@ -92,7 +93,7 @@ struct ChildState {
     top: HWND,
     window: Rect,
     /// Only visible, nonempty clips can contribute to a descendant.
-    clips: HashMap<isize, Rect>,
+    clips: IdMap<isize, Rect>,
     zones: Vec<Zone>,
 }
 
@@ -134,6 +135,39 @@ fn is_own_window(hwnd: HWND) -> bool {
     let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
     thread != 0 && pid == std::process::id()
 }
+
+/// Hashes window handles for the maps the overlay reads on every pointer move. Handles
+/// come from Windows, not from an attacker, so std's SipHash buys nothing here and costs
+/// most of each lookup. A multiply per word, as in Firefox's and rustc's hashers; the
+/// rotation brings the well mixed high bits to where the table takes its bucket index.
+#[derive(Default, Clone, Copy)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0xf135_7aea_2e62_a9c5);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+
+type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
 
 /// Wakes the overlay when a worker has something new: the overlay posts itself a message
 /// and calls [`ZoneSource::poll`] from it. Called on a worker thread; keep it short.
@@ -263,13 +297,13 @@ pub struct ZoneSource {
     /// The current session; the workers skip jobs of an older one.
     session: Arc<AtomicU64>,
     wake: Option<Wake>,
-    cache: HashMap<u64, Entry>,
+    cache: IdMap<u64, Entry>,
     /// The top-level windows of this session, once listed.
     windows: Option<Vec<WindowInfo>>,
     windows_asked: bool,
     /// Which top-level windows are the shell's desktop ([`ZoneSource::is_desktop`]), as
     /// looked up this session.
-    desktop: RefCell<HashMap<u64, bool>>,
+    desktop: RefCell<IdMap<u64, bool>>,
 }
 
 impl ZoneSource {
@@ -282,9 +316,13 @@ impl ZoneSource {
         let (parts_tx, parts_rx) = channel::<Job>();
         {
             let (done_tx, session) = (done_tx.clone(), Arc::clone(&session));
+            // In COM's multithreaded apartment for the UI Automation look at what
+            // frameless popups show, when the window list has one.
             std::thread::Builder::new()
                 .name("zones-children".into())
-                .spawn(move || children_worker(&children_rx, &done_tx, &session))?;
+                .spawn(move || {
+                    snip_win::with_mta(|| children_worker(&children_rx, &done_tx, &session));
+                })?;
         }
         {
             let session = Arc::clone(&session);
@@ -303,10 +341,10 @@ impl ZoneSource {
             done,
             session,
             wake: None,
-            cache: HashMap::new(),
+            cache: IdMap::default(),
             windows: None,
             windows_asked: false,
-            desktop: RefCell::new(HashMap::new()),
+            desktop: RefCell::default(),
         })
     }
 
@@ -339,10 +377,10 @@ impl ZoneSource {
         if self.wake.is_some() {
             return;
         }
-        self.cache = HashMap::new();
+        self.cache = IdMap::default();
         self.windows = None;
         self.windows_asked = false;
-        *self.desktop.get_mut() = HashMap::new();
+        *self.desktop.get_mut() = IdMap::default();
         while self.done.try_recv().is_ok() {}
     }
 
@@ -657,12 +695,18 @@ fn finish(done: &Sender<Done>, job: &Job, stage: Stage, outcome: Outcome) -> boo
 }
 
 fn children_worker(jobs: &Receiver<Job>, done: &Sender<Done>, session: &AtomicU64) {
+    // Kept for the next session's window list ([`crate::Hug::run_on`]).
+    let mut hug_client = None;
     while let Ok(job) = jobs.recv() {
         if job.session != session.load(Ordering::Relaxed) {
             continue;
         }
         if job.stage == Stage::Windows {
-            let list = crate::window_snapshot();
+            // As `crate::window_snapshot` lists them.
+            let (mut list, hug) = crate::window_snapshot_quick();
+            if let Some(hug) = hug {
+                hug.run_on(&mut hug_client).apply(&mut list);
+            }
             if !finish(done, &job, Stage::Windows, Outcome::Windows(list)) {
                 return;
             }
@@ -1218,10 +1262,10 @@ mod tests {
             done,
             session: Arc::new(AtomicU64::new(0)),
             wake: None,
-            cache: HashMap::new(),
+            cache: IdMap::default(),
             windows: None,
             windows_asked: false,
-            desktop: RefCell::new(HashMap::new()),
+            desktop: RefCell::default(),
         };
         source.begin_session(Arc::new(|| {}));
         let window = rect(0, 0, 1200, 900);
@@ -1342,10 +1386,10 @@ mod tests {
             done,
             session: Arc::new(AtomicU64::new(0)),
             wake: None,
-            cache: HashMap::new(),
+            cache: IdMap::default(),
             windows: None,
             windows_asked: false,
-            desktop: RefCell::new(HashMap::new()),
+            desktop: RefCell::default(),
         };
         source.begin_session(Arc::new(|| {}));
         let bounds = rect(0, 0, 800, 600);
@@ -1417,10 +1461,10 @@ mod tests {
             done,
             session: Arc::new(AtomicU64::new(0)),
             wake: None,
-            cache: HashMap::new(),
+            cache: IdMap::default(),
             windows: None,
             windows_asked: false,
-            desktop: RefCell::new(HashMap::new()),
+            desktop: RefCell::default(),
         };
         source.begin_session(Arc::new(|| {}));
         let bounds = rect(0, 0, 800, 600);
@@ -1688,10 +1732,10 @@ mod tests {
             done,
             session: Arc::new(AtomicU64::new(0)),
             wake: None,
-            cache: HashMap::new(),
+            cache: IdMap::default(),
             windows: None,
             windows_asked: false,
-            desktop: RefCell::new(HashMap::new()),
+            desktop: RefCell::default(),
         };
         let wakes = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&wakes);
@@ -1734,10 +1778,10 @@ mod tests {
             done,
             session: Arc::new(AtomicU64::new(0)),
             wake: None,
-            cache: HashMap::new(),
+            cache: IdMap::default(),
             windows: None,
             windows_asked: false,
-            desktop: RefCell::new(HashMap::new()),
+            desktop: RefCell::default(),
         };
         source.begin_session(Arc::new(|| {}));
         let (a, b, c) = (
@@ -1784,10 +1828,10 @@ mod tests {
             done,
             session: Arc::new(AtomicU64::new(0)),
             wake: None,
-            cache: HashMap::new(),
+            cache: IdMap::default(),
             windows: None,
             windows_asked: false,
-            desktop: RefCell::new(HashMap::new()),
+            desktop: RefCell::default(),
         };
         source.begin_session(Arc::new(|| {}));
         let a = rect(0, 0, 400, 300);
@@ -1816,10 +1860,10 @@ mod tests {
             done,
             session: Arc::new(AtomicU64::new(0)),
             wake: None,
-            cache: HashMap::new(),
+            cache: IdMap::default(),
             windows: None,
             windows_asked: false,
-            desktop: RefCell::new(HashMap::new()),
+            desktop: RefCell::default(),
         };
         source.begin_session(Arc::new(|| {}));
         let a = rect(0, 0, 400, 300);
