@@ -14,7 +14,7 @@ use windows::Win32::UI::Accessibility::{
     AutomationElementMode_None, CUIAutomation8, IUIAutomation, IUIAutomation2,
     IUIAutomationCacheRequest, IUIAutomationElement, TreeScope_Subtree,
     UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_GroupControlTypeId,
-    UIA_IsOffscreenPropertyId, UIA_ToolTipControlTypeId,
+    UIA_IsOffscreenPropertyId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
 };
 use windows::core::Interface;
 
@@ -67,13 +67,20 @@ impl Client {
             // Cached values only: no live references back into the application.
             cache.SetAutomationElementMode(AutomationElementMode_None)?;
             // Chromium's cards and the taskbar's app strip can be non-control
-            // Groups. Include those without fetching the entire raw view.
+            // Groups. Include those without fetching the entire raw view. Edge's
+            // hidden favourites bar is a non-control ToolBar: fetched, it hides
+            // the stale bounds of its contents (see `clip_parts_to_ancestors`).
             let group_cache = cache.Clone()?;
             let group = uia.CreatePropertyCondition(
                 UIA_ControlTypePropertyId,
                 &UIA_GroupControlTypeId.0.into(),
             )?;
-            group_cache.SetTreeFilter(&uia.CreateOrCondition(&view, &group)?)?;
+            let toolbar = uia.CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &UIA_ToolBarControlTypeId.0.into(),
+            )?;
+            let extra = uia.CreateOrCondition(&group, &toolbar)?;
+            group_cache.SetTreeFilter(&uia.CreateOrCondition(&view, &extra)?)?;
             Ok(Client {
                 uia,
                 cache,

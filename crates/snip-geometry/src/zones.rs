@@ -157,13 +157,22 @@ pub struct RawPart {
     pub skip: bool,
 }
 
+/// UI Automation's bars: Menu, Menu bar, Status bar, Tab, Tool bar, Title bar and App bar.
+/// One with no bounds is hidden.
+fn is_bar(control: u16) -> bool {
+    matches!(
+        control,
+        50_009 | 50_010 | 50_017 | 50_018 | 50_021 | 50_037 | 50_040
+    )
+}
+
 /// Clips UI Automation parts in pre-order (`parent < index`) to every ancestor's rectangle
 /// and to `root_clip` (the top-level window's visible frame / monitor clip), dropping
 /// skipped subtrees, scrolled-out elements and parts that fail [`zone_large_enough`].
 ///
 /// An unskipped element with an empty bounding rectangle is not emitted itself, but passes
 /// its parent's clip down to its children so purely structural wrappers do not wipe out
-/// visible descendants.
+/// visible descendants; a bar ([`is_bar`]) with no bounds hides its subtree.
 pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
     if root_clip.is_empty() || raw.is_empty() {
         return Vec::new();
@@ -187,7 +196,9 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
             continue;
         };
         if part.rect.is_empty() {
-            clips.push(Some(pclip));
+            // A bar with no bounds is hidden (Edge's favourites bar off the new-tab page),
+            // and its contents keep stale bounds; a plain wrapper with none is structure.
+            clips.push((!is_bar(part.control)).then_some(pclip));
             continue;
         }
         let clipped = part.rect.intersect(&pclip);
@@ -1642,6 +1653,54 @@ mod tests {
             level.build(&mut chain, ZoneScale::new(150)).map(|z| z.rect),
             Some(pane)
         );
+    }
+
+    #[test]
+    fn a_hidden_toolbar_leaves_no_slivers_of_its_buttons_over_the_address_field() {
+        // Edge at 150 % off the new-tab page (recorded 2026-12-12): the favourites bar is
+        // a toolbar with no bounds whose contents keep stale bounds across the bottom of
+        // the address field. Cut to the band, they lay over the field's lower rows.
+        // A plain wrapper with no bounds still passes its clip down.
+        let raw = |rect, parent, control| RawPart {
+            rect,
+            parent,
+            control,
+            skip: false,
+        };
+        let edit = rect(327, 192, 1814, 228);
+        let parts = [
+            raw(rect(131, 120, 2030, 240), None, 50_033),
+            raw(rect(131, 180, 2030, 240), Some(0), 50_021),
+            raw(rect(245, 186, 1862, 234), Some(1), 50_026),
+            raw(edit, Some(2), 50_004),
+            raw(Rect::default(), Some(0), 50_021),
+            raw(rect(140, 219, 188, 261), Some(4), 50_021),
+            raw(rect(437, 219, 1040, 261), Some(4), 50_020),
+            raw(rect(1046, 219, 1240, 261), Some(4), 50_005),
+            raw(Rect::default(), Some(1), 50_033),
+            raw(rect(1868, 186, 1916, 234), Some(8), 50_000),
+        ];
+        let window = rect(129, 120, 2031, 1641);
+        let zones = clip_parts_to_ancestors(window, &parts);
+        assert_eq!(
+            rects(&zones),
+            [
+                rect(131, 120, 2030, 240),
+                rect(131, 180, 2030, 240),
+                rect(245, 186, 1862, 234),
+                edit,
+                rect(1868, 186, 1916, 234),
+            ]
+        );
+        let scale = ZoneScale::new(150);
+        let tree = ZoneTree::at_scale(window, zones, scale);
+        for y in edit.top..edit.bottom {
+            for x in [500, 1100] {
+                let mut chain = tree.chain(Point { x, y });
+                let picked = ZoneLevel::default().build(&mut chain, scale);
+                assert_eq!(picked.map(|z| z.rect), Some(edit), "at ({x}, {y})");
+            }
+        }
     }
 
     #[test]
