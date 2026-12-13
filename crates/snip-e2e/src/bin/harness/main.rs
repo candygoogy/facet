@@ -60,6 +60,7 @@ mod rec_test;
 mod record;
 mod smooth;
 mod soak;
+mod startup;
 mod text;
 mod wait;
 
@@ -394,7 +395,7 @@ struct Ctx {
     pattern_pid: std::cell::Cell<u32>,
     /// `--unfocused`: the pattern's main window holds the foreground.
     unfocused: bool,
-    /// snip's process while it runs, otherwise 0: settings written then are waited for.
+    /// Set only once the test copy has confirmed isolation. Zero forbids settings writes.
     snip_pid: std::cell::Cell<u32>,
     /// The settings file as last written.
     settings: std::cell::RefCell<String>,
@@ -419,7 +420,11 @@ impl Ctx {
                 )
             })?;
         }
-        let _ = std::fs::remove_dir_all(&args.dir);
+        if let Err(e) = std::fs::remove_dir_all(&args.dir)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("clear scratch folder {}: {e}", args.dir.display()));
+        }
         let data = args.dir.join("data");
         let shots = args.dir.join("Screenshots");
         for d in [&data, &shots] {
@@ -510,12 +515,19 @@ impl Ctx {
             text.push_str(&r.toml());
         }
         text.push_str("[text]\nenabled = true\n");
+        self.apply_settings(text)
+    }
+
+    fn apply_settings(&self, text: String) -> Result<(), String> {
+        if self.snip_pid.get() == 0 {
+            return Err("cannot write settings before verifying the Facet test copy".to_owned());
+        }
         let changed = *self.settings.borrow() != text;
         let before = self.log.count(SETTINGS_APPLIED);
         let path = self.data.join("settings.toml");
         std::fs::write(&path, &text).map_err(|e| format!("write {}: {e}", path.display()))?;
         *self.settings.borrow_mut() = text;
-        if changed && self.snip_pid.get() != 0 {
+        if changed {
             self.log
                 .wait_for_more(SETTINGS_APPLIED, before, wait::LIMIT)
                 .map_err(|e| format!("Facet did not take the new settings in: {e}"))?;
@@ -709,57 +721,6 @@ impl Ctx {
         } else {
             Err("the pattern window is gone; stopping before anything else is captured".to_owned())
         }
-    }
-
-    fn snip_command(&self) -> Command {
-        let mut c = Command::new(&self.snip);
-        c.env("SNIP_DATA_DIR", &self.data)
-            .env("SNIP_NO_SYSTEM_CHANGES", "1");
-        c
-    }
-
-    fn start_snip(&self) -> Result<Proc, String> {
-        self.start_snip_with(self.snip_command())
-    }
-
-    /// [`Ctx::start_snip`] with snip's frame trace on, appended to `trace`
-    /// (`SNIP_FRAME_TRACE`, snip-core's `frame_trace`).
-    fn start_snip_traced(&self, trace: &Path) -> Result<Proc, String> {
-        let mut c = self.snip_command();
-        c.env("SNIP_FRAME_TRACE", trace);
-        self.start_snip_with(c)
-    }
-
-    fn start_snip_with(&self, mut command: Command) -> Result<Proc, String> {
-        let child = command
-            .spawn()
-            .map_err(|e| format!("start {}: {e}", self.snip.display()))?;
-        let p = Proc(child);
-        let ready = sys::wait_for(Duration::from_secs(15), || {
-            sys::windows_of(p.pid(), "snip-core")
-                .into_iter()
-                .any(|h| sys::title(h) == "snip ready")
-        });
-        record::note_core(p.pid());
-        if !ready {
-            return Err("Facet did not get ready".to_owned());
-        }
-        self.snip_pid.set(p.pid());
-        Ok(p)
-    }
-
-    fn stop_snip(&self, mut snip: Proc) {
-        self.snip_pid.set(0);
-        let _ = self.snip_command().arg("quit").status();
-        let end = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < end {
-            if matches!(snip.0.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        eprintln!("harness: Facet did not quit; ending it");
-        drop(snip);
     }
 }
 
@@ -1030,9 +991,11 @@ impl Case {
 /// Runs the cases; whatever happens, a panic included, the clipboard is emptied and the
 /// scratch folder, with every capture in it, deleted.
 fn e2e(args: &Args) -> Result<bool, String> {
+    let ctx = Ctx::new(args)?;
+    let snip = ctx.start_snip(args)?;
     snip_e2e::rec_guard::run_then_clean(
         &mut Vec::new(),
-        |_| e2e_cases(args),
+        |_| e2e_cases(ctx, snip),
         || {
             sys::empty_clipboard();
             remove_scratch(&args.dir);
@@ -1099,11 +1062,9 @@ fn remove_scratch(dir: &Path) {
     }
 }
 
-fn e2e_cases(args: &Args) -> Result<bool, String> {
-    let ctx = Ctx::new(args)?;
+fn e2e_cases(ctx: Ctx, snip: Proc) -> Result<bool, String> {
     ctx.write_settings("rectangle", false)?;
     let pattern = ctx.start_pattern(&[])?;
-    let snip = ctx.start_snip()?;
     let mut all_passed = true;
     let mut report = |name: String, result: Result<(), String>| match result {
         Ok(()) => println!("PASS {name}"),
@@ -2372,12 +2333,19 @@ fn differs(a: [u8; 4], b: [u8; 4]) -> bool {
 /// stays with `SNIP_E2E_KEEP`), and the pattern captures Snipping Tool saved in the
 /// Screenshots folder removed.
 fn bench(args: &Args) -> Result<bool, String> {
+    validate_bench(args)?;
+    let ctx = Ctx::new(args)?;
+    let snip = if args.snipping_tool {
+        None
+    } else {
+        Some(ctx.start_snip(args)?)
+    };
     let real_shots = snip_win::screenshots_folder().ok();
     let shots_before = real_shots.as_deref().map(list_files).unwrap_or_default();
     let mut notes = Vec::new();
     let result = snip_e2e::rec_guard::run_then_clean(
         &mut Vec::new(),
-        |_| bench_runs(args),
+        |_| bench_runs(args, ctx, snip),
         || {
             sys::empty_clipboard();
             keep_only_logs(&args.dir);
@@ -2422,22 +2390,8 @@ fn bench(args: &Args) -> Result<bool, String> {
     Ok(passed)
 }
 
-/// The runs and the idle sampling: the result text and whether no key press was missed.
-fn bench_runs(args: &Args) -> Result<(String, bool), String> {
-    let header = sys::header();
-    let (class, pm, sm) = sys::own_priority();
-    if is_provisional(class, pm, sm) {
-        eprintln!(
-            "harness: not at Normal priority on every core; the results are marked provisional. \
-             Run `cargo xtask bench` from your own terminal for numbers that count."
-        );
-    }
+fn validate_bench(args: &Args) -> Result<(), String> {
     args.out.as_ref().ok_or("bench needs --out")?;
-    let tool = if args.snipping_tool {
-        "snipping-tool"
-    } else {
-        "snip"
-    };
     if let Some((exe, _)) = sys::find_core() {
         return Err(format!(
             "{exe} runs: its hook would take the key. Quit it first."
@@ -2459,22 +2413,34 @@ fn bench_runs(args: &Args) -> Result<(String, bool), String> {
                 .to_owned(),
         );
     }
-    let ctx = Ctx::new(args)?;
+    if args.full_screen && args.snipping_tool {
+        return Err("--region full measures Facet only".to_owned());
+    }
+    Ok(())
+}
+
+/// The runs and the idle sampling: the result text and whether no key press was missed.
+fn bench_runs(args: &Args, ctx: Ctx, snip: Option<Proc>) -> Result<(String, bool), String> {
+    let header = sys::header();
+    let (class, pm, sm) = sys::own_priority();
+    if is_provisional(class, pm, sm) {
+        eprintln!(
+            "harness: not at Normal priority on every core; the results are marked provisional. \
+             Run `cargo xtask bench` from your own terminal for numbers that count."
+        );
+    }
+    let tool = if args.snipping_tool {
+        "snipping-tool"
+    } else {
+        "snip"
+    };
     if args.full_screen {
-        if args.snipping_tool {
-            return Err("--region full measures Facet only".to_owned());
-        }
         // PrtScn takes the whole screen at once and the file is saved, as by default.
         ctx.write_settings_with("rectangle", false, true, true)?;
-    } else {
+    } else if snip.is_some() {
         ctx.write_settings("rectangle", false)?;
     }
     let pattern = ctx.start_pattern(&[])?;
-    let snip = if args.snipping_tool {
-        None
-    } else {
-        Some(ctx.start_snip()?)
-    };
     let snip = match snip {
         Some(s) if args.full_screen => {
             let result = full_screen_runs(args, &ctx, s.pid());
