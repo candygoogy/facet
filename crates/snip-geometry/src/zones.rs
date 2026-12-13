@@ -177,35 +177,32 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
     if root_clip.is_empty() || raw.is_empty() {
         return Vec::new();
     }
-    let mut clips: Vec<Option<Rect>> = Vec::with_capacity(raw.len());
-    let mut depths: Vec<u16> = Vec::with_capacity(raw.len());
+    // Per element: the clip it passes to its children (empty for none) and its depth.
+    let mut clips: Vec<(Rect, u16)> = Vec::with_capacity(raw.len());
     let mut out = Vec::with_capacity(raw.len());
+    let none = Rect::default();
     for (i, part) in raw.iter().enumerate() {
-        let (parent_clip, depth) = match part.parent {
-            None => (Some(root_clip), 1u16),
-            Some(p) if p < i => (clips[p], depths[p].saturating_add(1)),
-            Some(_) => (None, 1u16),
+        let (pclip, depth) = match part.parent {
+            None => (root_clip, 1u16),
+            Some(p) if p < i => (clips[p].0, clips[p].1.saturating_add(1)),
+            Some(_) => (none, 1u16),
         };
-        depths.push(depth);
-        if part.skip {
-            clips.push(None);
+        if part.skip || pclip.is_empty() {
+            clips.push((none, depth));
             continue;
         }
-        let Some(pclip) = parent_clip else {
-            clips.push(None);
-            continue;
-        };
         if part.rect.is_empty() {
             // A bar with no bounds is hidden (Edge's favourites bar off the new-tab page),
             // and its contents keep stale bounds; a plain wrapper with none is structure.
-            clips.push((!is_bar(part.control)).then_some(pclip));
+            clips.push((if is_bar(part.control) { none } else { pclip }, depth));
             continue;
         }
-        let clipped = part.rect.intersect(&pclip);
-        clips.push(clipped);
-        if let Some(rect) = clipped
-            && zone_large_enough(&rect)
-        {
+        let Some(rect) = part.rect.intersect(&pclip) else {
+            clips.push((none, depth));
+            continue;
+        };
+        clips.push((rect, depth));
+        if zone_large_enough(&rect) {
             out.push(Zone {
                 rect,
                 kind: ZoneKind::Part,
