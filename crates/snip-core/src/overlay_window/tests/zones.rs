@@ -1896,3 +1896,74 @@ fn zone_line_has_one_drawer_through_every_hand_off() {
     assert_eq!(w.line.placed(), None, "no pixels kept");
     assert_eq!(w.stack.highlight_set(), MarksSet::Held(0.0));
 }
+
+#[test]
+fn off_screen_window_steps_cleanly_by_wheel_and_never_self_holds() {
+    let off = rect(-200, 100, 900, 600);
+    let visible = rect(0, 100, 900, 600);
+    let inner_pane = rect(0, 150, 500, 500);
+    let btn = button();
+    let zone = |r, kind, control| Zone {
+        rect: r,
+        kind,
+        depth: 0,
+        control,
+    };
+    let tree = ZoneTree::new(
+        off,
+        [
+            zone(inner_pane, ZoneKind::Child, 0),
+            zone(btn, ZoneKind::Part, 50_006),
+        ],
+    );
+    let mut source = app_zones(tree, None);
+    source.windows[0].bounds = off;
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let overlay = zones_shown_with(
+        overlay,
+        layout,
+        false,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Always,
+        source,
+    );
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), Some(btn));
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(inner_pane));
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(visible));
+    // Wheel down from the clipped window must step to inner_pane, not skip to button.
+    assert!(overlay.state.borrow_mut().zone_wheel(-120));
+    assert_eq!(
+        lit(&overlay),
+        Some(inner_pane),
+        "wheel down from an off-screen window must reach its child pane"
+    );
+
+    // Warm follow fast move on the off-screen window must never trigger a self step-up hold.
+    let mut source2 = app_zones(ZoneTree::new(off, []), None);
+    source2.windows[0].bounds = off;
+    let (overlay2, layout2) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let overlay2 = zones_shown_with(
+        overlay2,
+        layout2,
+        false,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Settled,
+        source2,
+    );
+    let t0 = Instant::now();
+    let crawl = glide(&overlay2, t0, 0, at(100, 230), 1, 20);
+    assert_eq!(crawl.last(), Some(&Some(visible)));
+    assert!(warm(&overlay2));
+    let fast = glide(&overlay2, t0, 160, at(140, 230), 40, 6);
+    assert_eq!(fast, [Some(visible); 6]);
+    assert_eq!(
+        overlay2.state.borrow().zones_hold_due(),
+        None,
+        "an off-screen window must not arm a step-up hold against its own clipped rect"
+    );
+}

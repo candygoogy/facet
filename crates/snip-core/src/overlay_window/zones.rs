@@ -1182,15 +1182,23 @@ impl State {
             }
         };
         // A chain is nested inside its root (the tree's window, which need not be the
-        // listed frame). Only a root spanning a monitor edge needs clipping. A level
+        // listed frame). Only a root spanning a monitor edge needs clipping: parts clip to
+        // the pointer's monitor, while the top-level window clips to the virtual desktop
+        // (matching `Selection::set_zone`, so off-screen windows stay consistent with the
+        // lit rect for wheel steps, near-collapse, occlusion and step-up holds). A level
         // reached across a gap must still hold the pointer or the end of the walk after
         // the clip.
         if let Some((m, _)) = monitor
             && let Some(root) = s.zones.chain.first().map(|z| z.rect)
             && root.intersect(&m) != Some(root)
         {
+            let vb = self.layout.virtual_bounds();
             s.zones.chain.retain_mut(|z| {
                 if z.kind == ZoneKind::Window {
+                    let Some(r) = z.rect.intersect(&vb) else {
+                        return false;
+                    };
+                    z.rect = r;
                     return true;
                 }
                 let Some(r) = z.rect.intersect(&m) else {
