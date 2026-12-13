@@ -1585,6 +1585,8 @@ struct Session {
     /// True once `scan_hidden` finished across all monitors and found no display-affinity
     /// window, so `App::on_read` can skip its redundant UI-thread confirm scan.
     hidden_scan_clear: bool,
+    /// A small copy gets one nonblocking poll before the last Windows calls of the exit.
+    copy_exit_pending: bool,
     /// The banner-click hook, until it comes in ([`WM_OVERLAY_BANNER`]).
     banner_rx: Option<mpsc::Receiver<snip_win::BannerClick>>,
     /// The banner-click hook, while a notification banner showed at the open; dropped with
@@ -2991,6 +2993,7 @@ impl Overlay {
     /// How the overlay ended, with the frozen screen to read the region from, once; `None`
     /// while it is open or after the result was taken.
     pub fn take_result(&mut self) -> Option<(OverlayResult, Frozen)> {
+        self.finish_copy_exit();
         self.take_delivery()
             .map(|(result, source)| (result, source.frozen))
     }
@@ -4176,6 +4179,7 @@ impl State {
             hidden: None,
             hidden_scan: None,
             hidden_scan_clear: false,
+            copy_exit_pending: false,
             banner_rx: None,
             banner_click: None,
             fed_press: false,

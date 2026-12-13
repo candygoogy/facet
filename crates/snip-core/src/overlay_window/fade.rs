@@ -67,6 +67,22 @@ const STRIP_SHOW_FLAGS: SET_WINDOW_POS_FLAGS =
 const CLEAR_WAIT: Duration = Duration::from_millis(4);
 
 impl Overlay {
+    /// Finish the copy's exit on the same turn, whether the first poll had pixels or not.
+    /// True if this call took the pending exit.
+    pub(crate) fn finish_copy_exit(&mut self) -> bool {
+        let mut state = self.state.borrow_mut();
+        if let Some(exit) = &mut state.exit
+            && std::mem::take(&mut exit.session.copy_exit_pending)
+        {
+            state.stop_session_input();
+            if state.paint_exit().is_err() {
+                state.end_exit(false);
+            }
+            return true;
+        }
+        false
+    }
+
     /// The result of a confirm whose fade keeps the foreground is delivered (on the
     /// clipboard, or a pin shown): the fading windows go non-activating and a helper
     /// thread gives the foreground back to the program the overlay opened over
@@ -86,6 +102,18 @@ impl State {
     /// Closes the overlay, if open, with `result`, which goes to the caller at once with the
     /// frozen screen. Then the windows fade out or hide at once, as [`fades_out`] decides.
     pub(super) fn close_as(&mut self, result: OverlayResult, how: Closing) {
+        let Some(s) = &mut self.session else { return };
+        let fade = !s.windows_hidden && fades_out(how, &result, s.animations, self.record_fades);
+        // Submit before releasing the pointer. Only a settled, unmarked picture is final.
+        let read = match (&result, &s.frozen) {
+            (OverlayResult::Copy(region, None), Some(frozen)) if !frozen.clean_pending() => {
+                Some(snip_capture::start_read(frozen, region))
+            }
+            _ => None,
+        };
+        s.copy_exit_pending = fade
+            && matches!(result, OverlayResult::Copy(Region::Rect(_), None))
+            && matches!(&read, Some(Ok(r)) if !r.off_thread());
         let Some(mut session) = self.end_session() else {
             return;
         };
@@ -94,8 +122,6 @@ impl State {
             // previous app right before it.
             session.shown_over = 0;
         }
-        let fade = !session.windows_hidden
-            && fades_out(how, &result, session.animations, self.record_fades);
         let restore_now = !matches!(
             result,
             OverlayResult::Copy(..)
@@ -106,15 +132,6 @@ impl State {
         // A pin is made before the windows let clicks through ([`crate::pin::first`]).
         let click_through_now = !(matches!(result, OverlayResult::Pin(..)) && crate::pin::first());
         if let Some(frozen) = session.frozen.take() {
-            // Let the GPU copy the selection while we set up the exit. A drawing
-            // must be flattened first, and a pending clean picture can still
-            // replace the frozen pixels. App::deliver handles both of those.
-            let read = match &result {
-                OverlayResult::Copy(region, None) if !frozen.clean_pending() => {
-                    Some(snip_capture::start_read(&frozen, region))
-                }
-                _ => None,
-            };
             self.result = Some((result, super::CaptureSource { frozen, read }));
         }
         if fade {
@@ -330,7 +347,7 @@ impl State {
         self.end_zones(&mut session);
         // Restore client-area animations at once instead of holding them across the exit fade.
         session.shell_anim = None;
-        self.end_slow_pointer();
+        self.release_slow();
         self.hover_watch = None;
         self.reset_latches();
         // Its words go with it; a result still to come is dropped.
@@ -380,6 +397,19 @@ impl State {
         }
         crate::turn_watch::stop();
         self.stop_fade_timer();
+        if !session.copy_exit_pending {
+            self.stop_session_input();
+        }
+        // SAFETY: plain call; releasing a capture we do not hold does nothing.
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        Some(session)
+    }
+
+    /// Unregister raw input and stop the session's timers before pumping messages again.
+    fn stop_session_input(&mut self) {
+        self.raw_input.remove();
         for w in &self.windows {
             // SAFETY: our own window. Killing a timer it does not have fails harmlessly.
             unsafe {
@@ -394,11 +424,6 @@ impl State {
         if let Some(clock) = &mut self.lens_clock {
             clock.disarm();
         }
-        // SAFETY: plain call; releasing a capture we do not hold does nothing.
-        unsafe {
-            let _ = ReleaseCapture();
-        }
-        Some(session)
     }
 
     /// Hides the windows and lets their pictures go; the device's GPU priority and, with
@@ -536,6 +561,7 @@ impl State {
         let leaving = (held.is_some() && leave_bar && session.animations)
             .then(|| (std::sync::Arc::new(session.bar.clone()), now));
         let marks_exit = (held.is_some() && fade_marks && session.animations).then_some(now);
+        let copy_pending = session.copy_exit_pending;
         self.exit = Some(Exit {
             session,
             from,
@@ -555,7 +581,8 @@ impl State {
                 w.fade = None;
             }
         }
-        if self.paint_exit().is_err() {
+        // A ready small bitmap can go to the clipboard thread while we commit the fade.
+        if !copy_pending && self.paint_exit().is_err() {
             self.end_exit(false);
         }
     }
@@ -650,6 +677,9 @@ impl State {
         let Some(mut exit) = self.exit.take() else {
             return false;
         };
+        if exit.session.copy_exit_pending {
+            self.stop_session_input();
+        }
         if let Some(p) = exit.session.pacing.take() {
             log_fade("exit", EXIT_TIME, &p, complete);
         }

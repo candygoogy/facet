@@ -4893,6 +4893,10 @@ impl App {
             }
             OverlayResult::Copy(region, drawing) => {
                 self.deliver(region, drawing, false, source, true, skip_hidden_scan);
+                // The GPU may still be busy or have failed. Never wait for it to start fading.
+                if let Some(o) = &mut self.overlay {
+                    o.finish_copy_exit();
+                }
             }
             OverlayResult::SaveAs(region, drawing) => {
                 self.deliver(region, drawing, true, source, true, skip_hidden_scan);
@@ -5533,6 +5537,9 @@ impl App {
                 })
             }
         };
+        // The clipboard thread can work during the exit. Start the fade before any file
+        // or window queries, which may take much longer.
+        let copied_before_exit = self.overlay.as_mut().is_some_and(Overlay::finish_copy_exit);
         // Where an auto-save goes, known before the toast says whether it saves.
         let plan = file_plan(r.save_as, self.settings.screenshots.auto_save, || {
             self.screenshots_folder()
@@ -5544,6 +5551,11 @@ impl App {
             r.bounds,
             ToastSays::screenshot(matches!(plan, FilePlan::AutoInto(_))),
         ));
+        // The reply can already be in the queue after the exit work. Prepare the hidden
+        // toast before draining it, as show_waiting does while a later reply is on its way.
+        if copied_before_exit {
+            self.stage_toast();
+        }
         // After an overlay the old card goes (one still leaving over it plays its leave to
         // the end); PrtScn's leaves it for the new card to take its place
         // ([`App::show_card`]): a click on it meanwhile is for the old capture, which
