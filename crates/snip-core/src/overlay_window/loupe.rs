@@ -124,6 +124,8 @@ struct Sample {
     time: Instant,
     /// Distance in DIPs from the previous sample (0.0 for the first).
     step_dip: f32,
+    /// Running sum of `step_dip` in `f64`, so window path lengths are O(1).
+    cum_dip: f64,
 }
 
 /// Whether the magnifier shows, by the pointer's speed during a drag: hidden while it moves
@@ -137,6 +139,8 @@ struct Sample {
 pub(super) struct Pace {
     /// The latest positions, oldest first, keeping one anchor at or before `now - FAST_SPAN`.
     samples: VecDeque<Sample>,
+    /// Latest index in `samples` with `time <= now - SLOW_SPAN`, maintained in O(1) amortized.
+    slow_anchor: usize,
     /// Since when the pointer has been under [`SLOW_DIP_S`]; `None` while it is not.
     slow_since: Option<Instant>,
     /// Where the pointer settled (or last moved slowly) while the lens is shown, for
@@ -166,17 +170,22 @@ impl Pace {
 
     /// The pointer at `at` (physical pixels, on a monitor at `scale_percent`) at `now`.
     pub(super) fn sample(&mut self, at: Point, scale_percent: u32, now: Instant) {
-        let step_dip = self
-            .samples
-            .back()
-            .map_or(0.0, |prev| dist_dip(prev.at, at, scale_percent));
+        let (step_dip, cum_dip) = match self.samples.back() {
+            Some(prev) => {
+                let d = dist_dip(prev.at, at, scale_percent);
+                (d, prev.cum_dip + f64::from(d))
+            }
+            None => (0.0, 0.0),
+        };
         if self.samples.len() == KEEP {
             self.samples.pop_front();
+            self.slow_anchor = self.slow_anchor.saturating_sub(1);
         }
         self.samples.push_back(Sample {
             at,
             time: now,
             step_dip,
+            cum_dip,
         });
         // Keep one sample at or before `now - FAST_SPAN` as the window's left anchor, and
         // drop anything strictly older than that anchor.
@@ -187,6 +196,7 @@ impl Pace {
                 .is_some_and(|second| now.saturating_duration_since(second.time) >= FAST_SPAN)
         {
             self.samples.pop_front();
+            self.slow_anchor = self.slow_anchor.saturating_sub(1);
         }
         if self.shown {
             let anchor = *self.settled_at.get_or_insert(at);
@@ -258,6 +268,7 @@ impl Pace {
     /// The positions so far are forgotten, so the nudge's own move reads as no speed.
     pub(super) fn nudge(&mut self) {
         self.samples.clear();
+        self.slow_anchor = 0;
         self.slow_since = None;
         self.settled_at = None;
         self.shown = true;
@@ -265,8 +276,9 @@ impl Pace {
 
     /// Path-length speed in DIPs a second over the last `span` ending at `now`; `None`
     /// with fewer than two positions or too short a span.
-    fn path_speed(&self, span: Duration, now: Instant) -> Option<f32> {
+    fn path_speed(&mut self, span: Duration, now: Instant) -> Option<f32> {
         let first = self.samples.front()?;
+        let last = self.samples.back()?;
         if self.samples.len() < 2 {
             return None;
         }
@@ -275,13 +287,25 @@ impl Pace {
             return None;
         }
         if elapsed <= span {
-            let path: f32 = self.samples.iter().skip(1).map(|s| s.step_dip).sum();
+            let path = (last.cum_dip - first.cum_dip) as f32;
             return Some(path / elapsed.as_secs_f32());
         }
         let cutoff = now.checked_sub(span)?;
-        let anchor = self.samples.iter().rposition(|s| s.time <= cutoff)?;
-        let before = self.samples.get(anchor)?;
-        let after = self.samples.get(anchor + 1)?;
+        if self.samples.get(self.slow_anchor).is_none_or(|s| s.time > cutoff) {
+            self.slow_anchor = 0;
+            if self.samples.front()?.time > cutoff {
+                return None;
+            }
+        }
+        while self
+            .samples
+            .get(self.slow_anchor + 1)
+            .is_some_and(|s| s.time <= cutoff)
+        {
+            self.slow_anchor += 1;
+        }
+        let before = self.samples.get(self.slow_anchor)?;
+        let after = self.samples.get(self.slow_anchor + 1)?;
         let seg_dt = after.time.saturating_duration_since(before.time);
         let first_part = if seg_dt > PAUSE_GAP || seg_dt.is_zero() {
             after.step_dip
@@ -289,12 +313,7 @@ impl Pace {
             let inside = after.time.saturating_duration_since(cutoff);
             after.step_dip * (inside.as_secs_f32() / seg_dt.as_secs_f32())
         };
-        let rest: f32 = self
-            .samples
-            .iter()
-            .skip(anchor + 2)
-            .map(|s| s.step_dip)
-            .sum();
+        let rest = (last.cum_dip - after.cum_dip) as f32;
         Some((first_part + rest) / span.as_secs_f32())
     }
 
@@ -314,7 +333,11 @@ impl Pace {
             return Some(dist_dip(first.at, last.at, scale_percent) / elapsed.as_secs_f32());
         }
         let cutoff = now.checked_sub(span)?;
-        let anchor = self.samples.iter().rposition(|s| s.time <= cutoff)?;
+        let anchor = if self.samples.get(1).is_some_and(|s| s.time > cutoff) {
+            0
+        } else {
+            self.samples.iter().rposition(|s| s.time <= cutoff)?
+        };
         let before = self.samples.get(anchor)?;
         let after = self.samples.get(anchor + 1)?;
         let seg_dt = after.time.saturating_duration_since(before.time);
