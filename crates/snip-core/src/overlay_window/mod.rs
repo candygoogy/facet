@@ -57,10 +57,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_INPUT,
     WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSCOLORCHANGE,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WindowFromPoint,
+    WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
+    WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCHAR,
+    WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -2929,10 +2930,13 @@ impl Overlay {
             shift: key.shift,
             alt: key.alt,
         };
-        // Ctrl itself never comes from the hook (it passes to the program in front): as
-        // the key's modifiers say it is.
-        state.on_ctrl(key.ctrl);
+        // The hook passes Ctrl itself through. Take the painted target before
+        // syncing the modifier, and only on the first chord of this hold.
         state.key_from_hook = true;
+        if key.ctrl && !key.ctrl_used && !key.shift && state.image_key(key.vk) {
+            state.hold_zone_shortcut();
+        }
+        state.on_ctrl(key.ctrl);
         state.on_key(key.vk, mods);
         state.key_from_hook = false;
         // The hook sees no key's end: each key says the size it left.
@@ -5087,6 +5091,7 @@ impl State {
     /// and takes the wheel from the program in front, or gives it back, to match
     /// ([`State::sync_wheel_sink`]).
     fn notify_activation(&mut self, activation: Activation) {
+        self.cancel_zone_shortcut();
         if let Some(cb) = self.on_activation_change.as_ref() {
             cb(activation);
         }
@@ -5994,6 +5999,7 @@ impl State {
             WM_GETOBJECT => return self.uia_object(hwnd, wp, lp),
             crate::uia::WM_UIA_ACT => {
                 if let Some(act) = crate::uia::Act::of(wp.0) {
+                    self.cancel_zone_shortcut();
                     self.uia_act(act, lp.0 as i32);
                 }
                 return Some(LRESULT(0));
@@ -6008,6 +6014,7 @@ impl State {
             // The slow pointer lets go for good in this Ctrl hold: the focus went, a mode
             // was cancelled (a dialog, a system menu), or the monitors' scale changed.
             WM_KILLFOCUS | WM_DPICHANGED => {
+                self.cancel_zone_shortcut();
                 if msg == WM_DPICHANGED {
                     snip_win::invalidate_monitors_cache();
                 }
@@ -6016,6 +6023,7 @@ impl State {
                 return None;
             }
             WM_CANCELMODE => {
+                self.cancel_zone_shortcut();
                 self.suspend_slow();
                 self.hide_key_tips();
                 if self.session.as_ref().is_some_and(|s| s.press.is_some()) {
@@ -6248,13 +6256,20 @@ impl State {
             WM_RBUTTONUP => Some(LRESULT(0)),
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = wp.0 as u16;
+                // Bit 30 also covers a letter already down when the overlay opened.
+                let repeat = lp.0 & (1 << 30) != 0;
                 if is_ctrl(vk) {
-                    self.mouse_ctrl = true;
-                    self.on_ctrl(true);
+                    if !repeat {
+                        self.on_ctrl(true);
+                    }
+                } else if self.image_key(vk)
+                    && (repeat || key_down(VK_MENU.0) || key_down(VK_LWIN.0) || key_down(VK_RWIN.0))
+                {
+                    // Alt with Ctrl can arrive as WM_KEYDOWN too.
+                    self.cancel_zone_shortcut();
                 }
                 if is_alt(vk) {
-                    // Bit 30: the key was already down (an auto-repeat).
-                    self.on_alt_down(lp.0 & (1 << 30) != 0);
+                    self.on_alt_down(repeat);
                 }
                 let mods = Mods {
                     ctrl: key_down(VK_CONTROL.0),
@@ -6268,7 +6283,6 @@ impl State {
             // Windows enters no menu mode.
             WM_KEYUP | WM_SYSKEYUP => {
                 if is_ctrl(wp.0 as u16) {
-                    self.mouse_ctrl = false;
                     self.on_ctrl(false);
                 }
                 (is_alt(wp.0 as u16) && self.on_alt_up()).then_some(LRESULT(0))
@@ -6291,7 +6305,13 @@ impl State {
                 self.on_wheel(snip_win::wheel_delta(wp.0), ctrl);
                 Some(LRESULT(0))
             }
-            WM_OVERLAY_HWHEEL => Some(LRESULT(0)),
+            WM_OVERLAY_HWHEEL | WM_MOUSEHWHEEL => {
+                let ctrl = (msg == WM_MOUSEHWHEEL).then_some(wp.0 & MK_CONTROL.0 as usize != 0);
+                if self.clear_zone_for_pointer(ctrl) {
+                    self.redraw();
+                }
+                (msg == WM_OVERLAY_HWHEEL).then_some(LRESULT(0))
+            }
             _ => None,
         }
     }
@@ -6300,8 +6320,16 @@ impl State {
     /// otherwise the zones' level ([`State::zone_wheel`]). True when taken.
     fn on_wheel(&mut self, delta: i32, ctrl: bool) -> bool {
         if ctrl {
-            self.lens_wheel(delta)
+            let cleared = self.clear_zone_for_pointer(Some(true));
+            let zoom = self.lens_zoom;
+            let used = self.lens_wheel(delta);
+            // A zoom change already painted the departing line.
+            if cleared && self.lens_zoom == zoom {
+                self.redraw();
+            }
+            used
         } else {
+            self.cancel_zone_shortcut();
             self.zone_wheel(delta)
         }
     }
@@ -6437,14 +6465,13 @@ impl State {
         msg_ctrl: Option<bool>,
         now: Instant,
     ) {
-        // When unfocused, the overlay receives no key messages so poll Ctrl directly. When
-        // focused on a real `WM_MOUSEMOVE`, `MK_CONTROL` in `wParam` gives the live Ctrl state
-        // without calling `GetAsyncKeyState`; direct test calls (`msg_ctrl == None`) still sync.
+        // An unfocused lens polls Ctrl directly. With the lens off or focus ours,
+        // MK_CONTROL supplies Ctrl without a keyboard query on each move.
         let unfocused = self
             .session
             .as_ref()
             .is_some_and(|s| s.activation == Activation::Unfocused);
-        if unfocused {
+        if unfocused && self.selection_magnifier != MagnifierMode::Off {
             self.sync_ctrl();
         } else if let Some(ctrl) = msg_ctrl {
             self.mouse_ctrl = ctrl;
@@ -6753,6 +6780,7 @@ impl State {
     }
 
     fn on_down(&mut self, p: Point) {
+        self.clear_zone_for_pointer(None);
         self.hide_tip();
         self.hide_hint();
         self.hide_key_tips();
@@ -7645,6 +7673,7 @@ impl State {
     /// a stroke it drops the stroke. On the bar or the toolbar, while the menu is open, and
     /// during a press on them, it does nothing: they take only the main button.
     fn on_right_down(&mut self, p: Point) {
+        self.cancel_zone_shortcut();
         self.hide_key_tips();
         let Some(s) = &mut self.session else { return };
         // The selection waits unseen while the colour picker is open.
@@ -7728,6 +7757,7 @@ impl State {
     /// The middle button went down at `p`: it starts nothing on the overlay; with something
     /// drawn, outside the selection it shows the press was held back, as the main button's.
     fn on_middle_down(&mut self, p: Point) {
+        self.cancel_zone_shortcut();
         self.hide_tip();
         self.hide_hint();
         self.hide_key_tips();
@@ -7792,8 +7822,17 @@ impl State {
         }
     }
 
+    /// The keys that can finish a snip with Ctrl.
+    fn image_key(&self, vk: u16) -> bool {
+        vk == u16::from(b'C') || vk == u16::from(b'S') || (vk == u16::from(b'T') && self.pins)
+    }
+
     /// A key press with the modifiers `mods`; true when the overlay used it.
     fn on_key(&mut self, vk: u16, mods: Mods) -> bool {
+        let image_key = mods.ctrl && self.image_key(vk);
+        if !is_ctrl(vk) && (!image_key || mods.shift || mods.alt) {
+            self.cancel_zone_shortcut();
+        }
         self.hide_tip();
         self.hide_hint();
         // A shortcut with Ctrl (not an arrow: those nudge with it) shows no lens for that
@@ -7975,25 +8014,27 @@ impl State {
                     || v == u16::from(b'E')
                     || v == u16::from(b'Z')
                     || v == u16::from(b'Y')) => {}
-            v if ctrl && v == u16::from(b'C') => {
-                if let Some(region) = region {
-                    let drawing = capture_drawing(s);
-                    self.finish(OverlayResult::Copy(region, drawing));
-                }
-            }
-            v if ctrl && v == u16::from(b'S') => {
-                if let Some(region) = region {
-                    let drawing = capture_drawing(s);
-                    self.finish(OverlayResult::SaveAs(region, drawing));
-                }
-            }
-            // Ctrl+T pins the standing selection ("Pin to screen (Ctrl + T)"), while Pin to
-            // screen is on.
-            v if ctrl && v == u16::from(b'T') && self.pins => {
-                if let Some(region) = region {
-                    let drawing = capture_drawing(s);
-                    self.finish(OverlayResult::Pin(region, drawing));
-                }
+            v if image_key => {
+                let (region, drawing) = if let Some(region) = region {
+                    (region, capture_drawing(s))
+                } else if s.zones.ctrl_at.take().is_some()
+                    && s.press.is_none()
+                    && s.focus.is_none()
+                    && !menu_open
+                    && s.is_snip()
+                    && let Some(rect) = s.selection.zone()
+                {
+                    (Region::Rect(rect), None)
+                } else {
+                    return true;
+                };
+                self.finish(if v == u16::from(b'C') {
+                    OverlayResult::Copy(region, drawing)
+                } else if v == u16::from(b'S') {
+                    OverlayResult::SaveAs(region, drawing)
+                } else {
+                    OverlayResult::Pin(region, drawing)
+                });
             }
             v if ctrl && v == u16::from(b'E') => self.toggle_quick_markup(),
             // Ctrl+U chooses Blur ("Blur (Ctrl + U)"), with the toolbar shown.
@@ -8236,6 +8277,20 @@ impl State {
     fn activate(&mut self, id: ControlId) {
         let Some(s) = &mut self.session else { return };
         let region = s.selection.region().cloned();
+        // A frame from a different mode must never arm a Rectangle shortcut.
+        if id.mode().is_some()
+            || matches!(
+                id,
+                ControlId::Photo
+                    | ControlId::Video
+                    | ControlId::ToolColorPicker
+                    | ControlId::ToolTextExtractor
+                    | ControlId::Back
+            )
+        {
+            s.highlight_shown = None;
+            s.zones.ctrl_at = None;
+        }
         if let Some(mode) = id.mode() {
             // The menu already made `mode` the bar's.
             s.markup.toolbar = None;

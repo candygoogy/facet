@@ -480,16 +480,308 @@ fn zones_off_light_nothing_and_a_click_takes_nothing() {
     assert!(overlay.take_result().is_none());
 }
 
-#[test]
-fn zone_goes_while_ctrl_places_by_hand() {
-    let overlay = overlay_with_zones(false, RectangleZones::Parts);
+fn painted_button(quick_markup: bool) -> Overlay {
+    painted_button_with(quick_markup, |_| {})
+}
+
+fn painted_button_with(quick_markup: bool, configure: impl FnOnce(&mut Overlay)) -> Overlay {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    configure(&mut overlay);
+    let mut overlay = zones_shown(
+        overlay,
+        layout,
+        quick_markup,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Always,
+    );
     overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    settle_frames(&mut overlay);
     assert_eq!(lit(&overlay), Some(button()));
+    overlay
+}
+
+fn zone_ctrl(overlay: &Overlay, down: bool) {
+    CTRL_HELD.set(down);
+    let msg = if down { WM_KEYDOWN } else { WM_KEYUP };
+    if down {
+        crate::win_input::hold_keys_for_tests(&[VK_CONTROL.0]);
+    } else {
+        crate::win_input::hold_keys_for_tests(&[]);
+    }
+    zone_key_message(overlay, msg, VK_CONTROL.0, false);
+}
+
+fn zone_key_message(overlay: &Overlay, msg: u32, vk: u16, repeat: bool) {
+    let mut state = overlay.state.borrow_mut();
+    let hwnd = state.windows[0].hwnd;
+    state.handle_message(
+        hwnd,
+        msg,
+        WPARAM(vk.into()),
+        LPARAM(isize::from(repeat) << 30),
+    );
+}
+
+fn zone_shortcut(overlay: &Overlay, letter: u8) {
+    zone_ctrl(overlay, true);
+    zone_key_message(overlay, WM_KEYDOWN, letter.into(), false);
+    zone_ctrl(overlay, false);
+}
+
+#[test]
+fn ctrl_c_copies_the_painted_wheel_level_without_entering_markup() {
+    let mut overlay = painted_button(true);
+    assert!(overlay.state.borrow_mut().on_wheel(120, false));
+    settle_frames(&mut overlay);
+    zone_shortcut(&overlay, b'C');
+    assert_eq!(copied(&mut overlay), Some(Region::Rect(pane())));
+}
+
+#[test]
+fn ctrl_c_copies_a_zone_with_markup_and_magnifier_off() {
+    let mut overlay = painted_button(false);
+    overlay.set_selection_magnifier(snip_settings::MagnifierMode::Off);
+    zone_shortcut(&overlay, b'C');
+    assert_eq!(copied(&mut overlay), Some(Region::Rect(button())));
+}
+
+#[test]
+fn ctrl_s_saves_the_lit_zone_directly() {
+    let mut overlay = painted_button(true);
+    zone_shortcut(&overlay, b'S');
+    assert!(matches!(overlay.take_result(),
+        Some((OverlayResult::SaveAs(Region::Rect(r), None), _)) if r == button()));
+}
+
+#[test]
+fn ctrl_t_pins_the_lit_zone_only_when_enabled() {
+    let mut overlay = painted_button(true);
+    overlay.set_pins(false);
+    zone_shortcut(&overlay, b'T');
+    assert!(overlay.take_result().is_none());
+    overlay.set_pins(true);
+    settle_frames(&mut overlay);
+    zone_shortcut(&overlay, b'T');
+    assert!(matches!(overlay.take_result(),
+        Some((OverlayResult::Pin(Region::Rect(r), None), _)) if r == button()));
+}
+
+#[test]
+fn combined_snip_copies_a_lit_zone_without_a_standing_selection() {
+    let mut overlay = painted_button_with(false, |o| o.set_unified_overlay(true));
+    zone_shortcut(&overlay, b'C');
+    assert_eq!(copied(&mut overlay), Some(Region::Rect(button())));
+}
+
+#[test]
+fn record_ignores_image_shortcuts_over_a_lit_zone() {
+    let mut overlay = painted_button_with(false, |o| o.set_video(true, true));
+    for letter in *b"CST" {
+        assert_eq!(lit(&overlay), Some(button()));
+        zone_shortcut(&overlay, letter);
+        assert!(overlay.is_open() && overlay.take_result().is_none());
+    }
+}
+
+#[test]
+fn a_zone_must_have_been_painted_before_ctrl_goes_down() {
+    let mut overlay = settled_overlay(true);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    zone_shortcut(&overlay, b'C');
+    // Let the dwell compute its hit without submitting the frame yet.
+    assert!(
+        overlay
+            .state
+            .borrow_mut()
+            .settle_zone(Instant::now() + Duration::from_secs(1))
+    );
+    assert_eq!(lit(&overlay), Some(button()));
+    zone_shortcut(&overlay, b'C');
+    settle_frames(&mut overlay);
+    assert!(overlay.is_open() && overlay.take_result().is_none());
+    key(&overlay, VK_SPACE.0, NO_MODS);
+    assert_eq!(lit(&overlay), None);
+    zone_shortcut(&overlay, b'C');
+    assert!(overlay.is_open() && overlay.take_result().is_none());
+}
+
+#[test]
+fn ctrl_ignores_an_unpainted_child_and_late_parts_even_after_lens_onset() {
+    for before_ctrl in [true, false] {
+        let (mut overlay, lit_at) = window_lit_while_gathering();
+        settle_frames(&mut overlay);
+        let delivery = lit_at + Duration::from_millis(120);
+        if before_ctrl {
+            // Compute the hit without the worker handler's immediate redraw.
+            let mut state = overlay.state.borrow_mut();
+            assert!(state.zone_source.as_mut().unwrap().poll());
+            state.hover_zone_at(ON_BUTTON, delivery);
+            drop(state);
+            assert_eq!(lit(&overlay), Some(button()));
+        }
+        zone_ctrl(&overlay, true);
+        if !before_ctrl {
+            overlay.state.borrow_mut().take_zones_at(delivery);
+        }
+        overlay
+            .state
+            .borrow_mut()
+            .on_loupe_timer(lit_at + Duration::from_secs(1));
+        assert_eq!(lit(&overlay), Some(window()));
+        key(&overlay, b'C'.into(), CTRL);
+        zone_ctrl(&overlay, false);
+        assert_eq!(copied(&mut overlay), Some(Region::Rect(window())));
+    }
+}
+
+#[test]
+fn ctrl_keeps_the_painted_child_past_the_step_up_deadline() {
+    let t0 = Instant::now() + Duration::from_secs(1);
+    let mut overlay = two_parts_lit(t0);
+    for (ms, y) in [(168, 300), (176, 312), (184, 324), (192, 336)] {
+        overlay
+            .state
+            .borrow_mut()
+            .on_move_at(at(250, y), false, t0 + Duration::from_millis(ms));
+    }
+    let due = overlay.state.borrow().zones_hold_due().unwrap();
+    overlay.state.borrow_mut().redraw();
+    settle_frames(&mut overlay);
+    zone_ctrl(&overlay, true);
+    overlay.state.borrow_mut().on_lens_clock(due);
+    key(&overlay, b'C'.into(), CTRL);
+    zone_ctrl(&overlay, false);
+    assert_eq!(copied(&mut overlay), Some(Region::Rect(left_part())));
+}
+
+#[test]
+fn ctrl_drag_places_by_hand_even_before_the_first_move() {
+    let mut overlay = painted_button(false);
+    zone_ctrl(&overlay, true);
+    overlay.state.borrow_mut().on_down(ON_BUTTON);
+    assert_eq!(lit(&overlay), None);
+    let end = at(500, 400);
+    overlay.state.borrow_mut().on_move(end, true);
+    overlay.state.borrow_mut().on_up(end);
+    zone_ctrl(&overlay, false);
+    assert_eq!(
+        copied(&mut overlay),
+        Some(Region::Rect(Rect::from_points(ON_BUTTON, end)))
+    );
+}
+
+#[test]
+fn a_repeat_or_another_shortcut_cannot_take_a_zone_in_the_same_ctrl_hold() {
+    let mut overlay = painted_button(true);
+    for (first, extra) in [
+        (b'C', None),
+        (b'E', None),
+        (b'T', Some(VK_SHIFT)),
+        (b'S', Some(VK_LWIN)),
+        (b'C', Some(VK_MENU)),
+    ] {
+        zone_ctrl(&overlay, true);
+        if let Some(modifier) = extra {
+            crate::win_input::hold_keys_for_tests(&[VK_CONTROL.0, modifier.0]);
+        }
+        zone_key_message(
+            &overlay,
+            WM_KEYDOWN,
+            first.into(),
+            first == b'C' && extra.is_none(),
+        );
+        crate::win_input::hold_keys_for_tests(&[VK_CONTROL.0]);
+        zone_key_message(&overlay, WM_KEYDOWN, VK_CONTROL.0, true);
+        zone_key_message(&overlay, WM_KEYDOWN, b'C'.into(), false);
+        zone_ctrl(&overlay, false);
+        assert!(overlay.is_open() && overlay.take_result().is_none());
+        settle_frames(&mut overlay);
+    }
+    overlay.state.borrow_mut().on_move(at(400, 400), false);
+    settle_frames(&mut overlay);
+    zone_shortcut(&overlay, b'C');
+    assert_eq!(copied(&mut overlay), Some(Region::Rect(pane())));
+}
+
+#[test]
+fn unfocused_ctrl_move_without_a_lens_still_places_by_hand() {
+    let (mut overlay, _) = game_overlay(true, ZonesLight::Always);
+    overlay.set_selection_magnifier(snip_settings::MagnifierMode::Off);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    settle_frames(&mut overlay);
     CTRL_HELD.set(true);
-    overlay.state.borrow_mut().on_ctrl(true);
+    overlay
+        .state
+        .borrow_mut()
+        .on_move_with_ctrl(at(251, 230), false, Some(true));
     assert_eq!(lit(&overlay), None);
     CTRL_HELD.set(false);
-    overlay.state.borrow_mut().on_ctrl(false);
+    overlay
+        .state
+        .borrow_mut()
+        .on_move_with_ctrl(ON_BUTTON, false, Some(false));
+    assert_eq!(lit(&overlay), Some(button()));
+}
+
+#[test]
+fn unfocused_ctrl_wheel_and_press_cancel_the_zone_before_any_key_is_routed() {
+    for msg in [WM_LBUTTONDOWN, WM_OVERLAY_WHEEL, WM_OVERLAY_HWHEEL] {
+        let (mut overlay, _) = game_overlay(true, ZonesLight::Always);
+        overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+        settle_frames(&mut overlay);
+        CTRL_HELD.set(true);
+        if msg == WM_LBUTTONDOWN {
+            overlay.state.borrow_mut().on_down(ON_BUTTON);
+            overlay.state.borrow_mut().on_up(ON_BUTTON);
+            assert_eq!(selection_and_strip(&overlay).0, None);
+        } else {
+            let mut state = overlay.state.borrow_mut();
+            let hwnd = state.windows[0].hwnd;
+            state.handle_message(hwnd, msg, WPARAM(120 << 16), LPARAM(0));
+        }
+        CTRL_HELD.set(false);
+        assert_eq!(lit(&overlay), None);
+    }
+}
+
+#[test]
+fn only_a_painted_game_opt_in_can_be_copied_by_the_hook() {
+    let (mut overlay, _) = game_overlay(true, ZonesLight::Always);
+    let copy = snip_win::OverlayKey {
+        vk: b'C'.into(),
+        ctrl: true,
+        ctrl_used: false,
+        shift: false,
+        alt: false,
+    };
+    overlay.state.borrow_mut().on_move(ON_GAME, false);
+    overlay.on_hook_key(copy);
+    assert!(overlay.is_open() && overlay.take_result().is_none());
+    overlay.on_hook_key(snip_win::OverlayKey {
+        vk: VK_SPACE.0,
+        ctrl: false,
+        ..copy
+    });
+    settle_frames(&mut overlay);
+    overlay.on_hook_key(copy);
+    assert_eq!(
+        copied(&mut overlay),
+        Some(Region::Rect(rect(900, 0, 1280, 720)))
+    );
+}
+
+#[test]
+fn zone_goes_while_ctrl_places_by_hand() {
+    let mut overlay = painted_button(false);
+    zone_ctrl(&overlay, true);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), Some(button()));
+    overlay.state.borrow_mut().on_move(at(251, 230), false);
+    assert_eq!(lit(&overlay), None);
+    key(&overlay, b'C'.into(), CTRL);
+    assert!(overlay.take_result().is_none());
+    zone_ctrl(&overlay, false);
     assert_eq!(lit(&overlay), Some(button()));
 }
 
@@ -2196,11 +2488,10 @@ fn opening_the_mode_menu_by_keyboard_clears_the_lit_zone_and_blocks_the_wheel() 
 #[test]
 fn keyboard_selection_disables_zone_hover_and_switching_to_rectangle_prefetches() {
     // 1. Keyboard selection owns Rectangle mode: zones_on becomes false.
-    let overlay = overlay_with_zones(true, RectangleZones::Parts);
-    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
-    assert_eq!(lit(&overlay), Some(button()));
+    let mut overlay = painted_button(true);
     assert!(overlay.state.borrow_mut().on_key(VK_RETURN.0, NO_MODS));
-    assert!(
+    assert!(key(&overlay, VK_DOWN.0, SHIFT));
+    assert_eq!(
         overlay
             .state
             .borrow()
@@ -2208,8 +2499,8 @@ fn keyboard_selection_disables_zone_hover_and_switching_to_rectangle_prefetches(
             .as_ref()
             .unwrap()
             .selection
-            .keyboard_rect()
-            .is_some()
+            .keyboard_rect(),
+        Some(rect(320, 180, 960, 541))
     );
     assert!(
         !overlay
@@ -2218,6 +2509,9 @@ fn keyboard_selection_disables_zone_hover_and_switching_to_rectangle_prefetches(
             .zones_on(overlay.state.borrow().session.as_ref().unwrap()),
         "keyboard selection must disable zone hover"
     );
+    zone_shortcut(&overlay, b'C');
+    assert!(key(&overlay, VK_ESCAPE.0, NO_MODS));
+    assert!(overlay.is_open() && overlay.take_result().is_none());
 
     // 2. Opening in Window mode and switching to Rectangle mode prefetches window parts.
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);

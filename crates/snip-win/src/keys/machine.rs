@@ -41,6 +41,8 @@ pub struct OverlayKey {
     pub vk: u16,
     /// Ctrl was held, either side.
     pub ctrl: bool,
+    /// Another key already used this hold of Ctrl, even if it went to the foreground app.
+    pub ctrl_used: bool,
     /// Shift was held, either side.
     pub shift: bool,
     /// Alt was held, either side.
@@ -134,11 +136,11 @@ fn modifier_bit(vk: u16) -> Option<u8> {
 /// Whether the overlay acts on `vk` pressed with the modifiers `held` (see `on_key` in
 /// snip-core's overlay): Esc, Enter, Space, Tab and Shift+Tab, the arrows without Ctrl or
 /// Alt (the mode menu, the pointer's nudge in Rectangle and Freeform modes, keyboard
-/// selection) and Alt+Down, Ctrl+C, Ctrl+S and Ctrl+E, and Quick markup's Ctrl+Z, Ctrl+Y,
+/// selection) and Alt+Down, Ctrl+C, Ctrl+S, Ctrl+T (pins on), Ctrl+E and Quick markup's Ctrl+Z, Ctrl+Y,
 /// Ctrl+U (Blur), Ctrl+W (Select) and Delete. With `selecting` (the overlay's keyboard
 /// selection runs) Ctrl+arrows too, its 10 px steps. Never with Win held (Windows' own
 /// shortcuts), and not Tab with Alt held (Alt+Tab stays Windows').
-fn is_overlay_key(vk: u16, held: u8, selecting: bool) -> bool {
+fn is_overlay_key(vk: u16, held: u8, selecting: bool, pins: bool) -> bool {
     let (win, ctrl, alt) = (held & WIN != 0, held & CTRL != 0, held & ALT != 0);
     if win {
         return false;
@@ -151,6 +153,7 @@ fn is_overlay_key(vk: u16, held: u8, selecting: bool) -> bool {
         VK_LEFT | VK_UP | VK_RIGHT => (!ctrl || selecting) && !alt,
         VK_DOWN => !ctrl || (selecting && !alt),
         VK_TAB => !alt,
+        _ if vk == u16::from(b'T') => pins && ctrl && !alt && held & SHIFT == 0,
         _ if ctrl && !alt => b"CSEZYUW".iter().any(|c| u16::from(*c) == vk),
         _ => false,
     }
@@ -167,7 +170,7 @@ pub(crate) fn is_modifier(vk: u16) -> bool {
 /// key-down and the matching key-up are swallowed, and so are auto-repeat key-downs in
 /// between, without a second trigger. After a Win binding fired, the next Win key-up gets
 /// [`Decision::PassAfterDummy`]. While routing is on ([`KeyMachine::set_routing`]), a press
-/// of a key the overlay uses is swallowed and forwarded, its auto-repeats too, and its key-up
+/// of a key the overlay uses is swallowed and forwarded, its repeats too except C/S/T, and its key-up
 /// swallowed. A fresh Alt+PrtScn that no binding takes passes as
 /// [`Decision::PassWindowCopy`]. Events we injected ourselves always pass, and so does
 /// everything else.
@@ -187,6 +190,8 @@ pub struct KeyMachine {
     escape_only: bool,
     /// The overlay's keyboard selection runs: while routing, Ctrl+arrows are its too.
     keyboard_selection: bool,
+    pins: bool,
+    ctrl_used: bool,
     /// Other keys whose key-down was handed on and whose key-up has not come yet: their
     /// auto-repeats are handed on too, also once routing starts.
     passed: Vec<u16>,
@@ -205,6 +210,8 @@ impl KeyMachine {
             routing: false,
             escape_only: false,
             keyboard_selection: false,
+            pins: false,
+            ctrl_used: false,
             passed: Vec::new(),
             prefix: false,
         }
@@ -259,14 +266,21 @@ impl KeyMachine {
         self.keyboard_selection = on;
     }
 
+    /// Whether plain Ctrl+T belongs to the overlay while routing.
+    pub fn set_pins(&mut self, on: bool) {
+        self.pins = on;
+    }
+
     /// The press of `vk` for the overlay, when routing is on and the overlay uses it (or
     /// Esc, while only Esc is taken).
-    fn for_overlay(&self, vk: u16) -> Option<OverlayKey> {
+    fn for_overlay(&self, vk: u16, ctrl_used: bool) -> Option<OverlayKey> {
         let escape = self.escape_only && vk == VK_ESCAPE && self.held & WIN == 0;
-        ((self.routing && is_overlay_key(vk, self.held, self.keyboard_selection)) || escape)
+        ((self.routing && is_overlay_key(vk, self.held, self.keyboard_selection, self.pins))
+            || escape)
             .then_some(OverlayKey {
                 vk,
                 ctrl: self.held & CTRL != 0,
+                ctrl_used,
                 shift: self.held & SHIFT != 0,
                 alt: self.held & ALT != 0,
             })
@@ -279,10 +293,16 @@ impl KeyMachine {
         }
         if let Some(bit) = modifier_bit(ev.vk) {
             if ev.down {
+                if bit & CTRL == 0 && self.held & CTRL != 0 {
+                    self.ctrl_used = true;
+                }
                 self.held |= bit;
                 return Decision::Pass;
             }
             self.held &= !bit;
+            if self.held & CTRL == 0 {
+                self.ctrl_used = false;
+            }
             if bit & WIN != 0 && self.win_fired {
                 self.win_fired = false;
                 return Decision::PassAfterDummy;
@@ -299,9 +319,13 @@ impl KeyMachine {
                 None => Decision::Pass,
             };
         }
+        let ctrl_used = std::mem::replace(&mut self.ctrl_used, self.held & CTRL != 0);
         if self.swallowing.contains(&ev.vk) {
+            if b"CST".iter().any(|&letter| ev.vk == u16::from(letter)) {
+                return Decision::Swallow;
+            }
             // An auto-repeat: the overlay gets it too (holding Tab or Down moves on).
-            return match self.for_overlay(ev.vk) {
+            return match self.for_overlay(ev.vk, ctrl_used) {
                 Some(key) => Decision::SwallowAndForward(key),
                 None => Decision::Swallow,
             };
@@ -313,7 +337,7 @@ impl KeyMachine {
         }
         let Some(&(shortcut, trigger)) = self.bindings.iter().find(|(s, _)| self.matches(s, ev.vk))
         else {
-            return match self.for_overlay(ev.vk) {
+            return match self.for_overlay(ev.vk, ctrl_used) {
                 Some(key) => {
                     self.swallowing.push(ev.vk);
                     Decision::SwallowAndForward(key)
@@ -352,6 +376,9 @@ impl KeyMachine {
             .fold(0, |acc, (_, bit)| acc | bit);
         if self.held & WIN == 0 {
             self.win_fired = false;
+        }
+        if self.held & CTRL == 0 {
+            self.ctrl_used = false;
         }
     }
 
@@ -683,6 +710,7 @@ mod tests {
         OverlayKey {
             vk,
             ctrl,
+            ctrl_used: false,
             shift,
             alt,
         }
@@ -774,6 +802,63 @@ mod tests {
                 Pass,
                 SwallowAndForward(key(VK_LEFT, false, true, false)),
                 Swallow
+            ]
+        );
+    }
+
+    #[test]
+    fn image_shortcuts_forward_only_the_first_down_but_arrows_repeat() {
+        let mut m = routed();
+        let arrow = SwallowAndForward(key(VK_LEFT, false, false, false));
+        assert_eq!(
+            run(&mut m, &[down(VK_LEFT), down(VK_LEFT), up(VK_LEFT)]),
+            [arrow, arrow, Swallow]
+        );
+        for vk in [C, S, u16::from(b'T')] {
+            let mut m = routed();
+            m.set_pins(true);
+            assert_eq!(
+                run(&mut m, &[down(VK_LCONTROL), down(vk), down(vk), up(vk)]),
+                [
+                    Pass,
+                    SwallowAndForward(key(vk, true, false, false)),
+                    Swallow,
+                    Swallow
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_previous_chord_counts_even_when_it_was_not_routed() {
+        let mut m = routed();
+        let t = u16::from(b'T');
+        assert_eq!(
+            run(&mut m, &[down(VK_LCONTROL), down(t), up(t)]),
+            [Pass, Pass, Pass]
+        );
+        m.set_pins(true);
+        assert_eq!(
+            run(&mut m, &[down(VK_LSHIFT), down(t), up(t), up(VK_LSHIFT)]),
+            [Pass, Pass, Pass, Pass]
+        );
+        assert_eq!(
+            m.on_event(down(C)),
+            SwallowAndForward(OverlayKey {
+                ctrl_used: true,
+                ..key(C, true, false, false)
+            })
+        );
+        assert_eq!(
+            run(
+                &mut m,
+                &[up(C), up(VK_LCONTROL), down(VK_RCONTROL), down(t)]
+            ),
+            [
+                Swallow,
+                Pass,
+                Pass,
+                SwallowAndForward(key(t, true, false, false))
             ]
         );
     }
@@ -871,7 +956,10 @@ mod tests {
             run(&mut m, &[down(VK_LSHIFT), down(DOWN), up(DOWN)]),
             [
                 Pass,
-                SwallowAndForward(key(DOWN, true, true, false)),
+                SwallowAndForward(OverlayKey {
+                    ctrl_used: true,
+                    ..key(DOWN, true, true, false)
+                }),
                 Swallow
             ]
         );

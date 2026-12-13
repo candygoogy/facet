@@ -52,7 +52,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetTimer, WM_APP};
 
 use super::loupe::{Pace, PaceTune};
-use super::{HINT_SHOWS, MagneticPixels, Press, Session, State, over_controls};
+use super::{Activation, HINT_SHOWS, MagneticPixels, Press, Session, State, over_controls};
 
 /// Posted to the first window by a zone worker: something new came in
 /// ([`State::take_zones`]).
@@ -316,6 +316,8 @@ pub(super) struct ZoneHover {
     cache_list_key: Option<(usize, usize)>,
     /// The level the wheel stepped to.
     level: ZoneLevel,
+    /// Ctrl froze the last painted zone here. A real move resumes manual placement.
+    pub(super) ctrl_at: Option<Point>,
     /// Where the press that holds a lit zone went down (the pointer itself, never snapped).
     press_at: Option<Point>,
     /// How far that press may slip and still click, in pixels ([`click_slop_px`]).
@@ -825,6 +827,63 @@ impl State {
             && s.selection.keyboard_rect().is_none()
     }
 
+    /// Freeze the logical target of the last submitted frame, even if a newer hit
+    /// is waiting to paint. Neither a spring position nor an unseen click qualifies.
+    pub(super) fn hold_zone_shortcut(&mut self) {
+        let Some(s) = &self.session else { return };
+        if !self.zones_on(s)
+            || !s.is_snip()
+            || s.press.is_some()
+            || s.focus.is_some()
+            || s.bar.menu_open()
+            || s.selection.zone().is_none()
+        {
+            return;
+        }
+        let (Some(p), Some(Some(shown))) = (s.last_pointer, s.highlight_shown) else {
+            return;
+        };
+        let Some(s) = &mut self.session else { return };
+        s.zones.ctrl_at = Some(p);
+        s.zones.step_up = None;
+        s.zones.late = None;
+        s.selection.set_zone(Some(shown));
+    }
+
+    /// A different action used this Ctrl hold.
+    pub(super) fn cancel_zone_shortcut(&mut self) {
+        if let Some(s) = &mut self.session
+            && s.zones.ctrl_at.take().is_some()
+            && s.selection.set_zone(None)
+        {
+            self.redraw();
+        }
+    }
+
+    /// A press or wheel can be the first indication of Ctrl without focus. The
+    /// message supplies its state when available. The press paints its own
+    /// frame, so let the caller decide whether a redraw is needed.
+    pub(super) fn clear_zone_for_pointer(&mut self, ctrl: Option<bool>) -> bool {
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        if s.zones.ctrl_at.take().is_none() {
+            if s.activation != Activation::Unfocused
+                || !s.is_snip()
+                || s.selection.zone().is_none()
+                || !ctrl.unwrap_or_else(self.ctrl_now)
+            {
+                return false;
+            }
+            // Block the unseen click fallback as well as the visible zone.
+            self.mouse_ctrl = true;
+            if self.selection_magnifier != MagnifierMode::Off {
+                s.ctrl.set(true, Instant::now());
+            }
+        }
+        s.selection.set_zone(None)
+    }
+
     /// Ctrl places by hand ([`State::magnetic_snap_point`] reads it the same way): no zone.
     fn ctrl_by_hand(&self, s: &Session) -> bool {
         if self.selection_magnifier == MagnifierMode::Off {
@@ -1155,7 +1214,15 @@ impl State {
     /// shows. A press that holds a lit zone lets it go once the pointer is
     /// [`MIN_DRAG_PX`] from where it went down on either axis.
     pub(super) fn hover_zone(&mut self, p: Point) -> bool {
-        let Some(s) = &self.session else { return false };
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        if let Some(at) = s.zones.ctrl_at {
+            if p == at {
+                return false;
+            }
+            s.zones.ctrl_at = None;
+        }
         if s.press == Some(Press::Selection) {
             return self.let_go_zone(p);
         }
@@ -1309,7 +1376,11 @@ impl State {
             return None;
         }
         let s = self.session.as_ref()?;
-        if s.press.is_some() || !self.zones_on(s) || s.zones.following() {
+        if s.press.is_some()
+            || !self.zones_on(s)
+            || s.zones.following()
+            || s.zones.ctrl_at.is_some()
+        {
             return None;
         }
         s.zones.pace.due()
@@ -1667,6 +1738,9 @@ impl State {
     /// pointer has settled since it moved, and one that may not show goes.
     pub(super) fn refresh_zone(&mut self) {
         let Some(s) = &self.session else { return };
+        if s.zones.ctrl_at.is_some() {
+            return;
+        }
         let Some(p) = s.last_pointer else { return };
         let changed = if self.zones_light == ZonesLight::Always || s.press.is_some() {
             self.hover_zone(p)

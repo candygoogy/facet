@@ -685,11 +685,17 @@ impl State {
     /// it is pressed (any other key hides a hint at once).
     pub(super) fn on_ctrl(&mut self, down: bool) {
         if down {
+            if !self.mouse_ctrl && !self.key_from_hook {
+                self.hold_zone_shortcut();
+            }
             self.drag_ended();
+        } else if let Some(s) = &mut self.session {
+            s.zones.ctrl_at = None;
         }
+        self.mouse_ctrl = down;
         self.set_ctrl(down, Instant::now());
         self.refresh_magnetic_drag();
-        // Ctrl places by hand: the lit zone goes while it is held, and comes back after.
+        // A stationary Ctrl hold keeps the painted zone until a command or a move.
         self.refresh_zone();
     }
 

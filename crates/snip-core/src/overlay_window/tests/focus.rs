@@ -232,6 +232,7 @@ fn esc_says_whether_it_came_from_the_hook_or_the_window() {
     let esc = snip_win::OverlayKey {
         vk: VK_ESCAPE.0,
         ctrl: false,
+        ctrl_used: false,
         shift: false,
         alt: false,
     };
@@ -498,6 +499,7 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
     overlay.on_hook_key(snip_win::OverlayKey {
         vk: VK_ESCAPE.0,
         ctrl: false,
+        ctrl_used: false,
         shift: false,
         alt: false,
     });

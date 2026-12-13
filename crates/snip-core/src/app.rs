@@ -3845,6 +3845,10 @@ impl App {
             info!("keyboard hook: one for routing only");
             self.hook_with(Vec::new());
         }
+        // The pin setting can change without reinstalling the hook.
+        if wanted && let Some(r) = &self.keys.routing {
+            r.set_pins(self.settings.screenshots.pins);
+        }
         let routing = self.keys.routing.as_ref().map(|r| r as &dyn RouteKeys);
         if self.routing.sync(routing, wanted, escape_only) {
             warn!("overlay without the focus, but no keyboard hook: no keys");
