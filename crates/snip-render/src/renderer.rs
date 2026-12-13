@@ -3281,6 +3281,14 @@ unsafe fn copy_rows(
                 bgra.extend_from_slice(unsafe {
                     std::slice::from_raw_parts(src.data.add(y * row), band * row)
                 });
+            } else if !straight {
+                for y in y..y + band {
+                    // SAFETY: while mapped, `src.data` holds `rows` rows `pitch` apart, each
+                    // at least `row` bytes long. Copied, not zeroed first.
+                    bgra.extend_from_slice(unsafe {
+                        std::slice::from_raw_parts(src.data.add(y * src.pitch), row)
+                    });
+                }
             } else {
                 bgra.resize(start + band * row, 0);
                 copy_band(&mut bgra[start..], y);
