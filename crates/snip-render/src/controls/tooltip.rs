@@ -5,12 +5,14 @@
 
 use std::borrow::Cow;
 
-use snip_geometry::{Point, Rect, RectF, Size, dip_to_px};
+use snip_geometry::{Point, Rect, RectF, dip_to_px};
 use snip_win::WinError;
 
-use super::paint::{shadow_layers, theme};
+use super::paint::{Theme, shadow_layers, theme};
 use super::{Bar, COPIED_TIP, Control, ControlId};
-use crate::painter::{Backdrop, Painter, TextAlign, TextStyle, Under, measure_width};
+use crate::painter::{
+    Backdrop, Painter, RunDivider, TextAlign, TextRun, TextStyle, Under, measure_width,
+};
 use crate::renderer::Renderer;
 
 /// Segoe UI Variable at the Caption size's optical size.
@@ -216,6 +218,7 @@ fn run_style(scale_percent: u32, run: Run) -> TextStyle {
 
 /// The advance of `run` of kind `kind` in `p`'s fonts at `scale_percent`, the size's digits
 /// tabular.
+#[cfg(test)]
 fn run_advance(p: &mut Painter<'_>, run: &str, kind: Run, scale_percent: u32) -> f32 {
     let style = run_style(scale_percent, kind);
     if kind == Run::Size {
@@ -223,6 +226,14 @@ fn run_advance(p: &mut Painter<'_>, run: &str, kind: Run, scale_percent: u32) ->
     } else {
         p.text_advance(run, &style)
     }
+}
+
+/// Height of the text box inside a tooltip panel at `scale_percent`, matching
+/// `text.bottom - text.top` in [`paint_hint_body`] so [`hint_runs_width`] and painting share
+/// the same cached DirectWrite layout.
+fn hint_line_height(scale_percent: u32) -> f32 {
+    let px = |dip: f32| dip_to_px(dip, scale_percent);
+    (panel_size(0, scale_percent).1 - px(HINT_PAD_TOP_DIP) - px(HINT_PAD_BOTTOM_DIP)) as f32
 }
 
 /// The hairline and its gaps before a breadcrumb's size, in pixels at `scale_percent`.
@@ -239,17 +250,12 @@ pub fn hint_runs_width(
     crumb: Crumb,
     scale_percent: u32,
 ) -> Result<f32, WinError> {
-    let mut target = renderer.offscreen(Size { w: 1, h: 1 })?;
-    let mut p = target.begin()?;
     let parts = runs(text, crumb);
-    let mut width: f32 = parts
-        .iter()
-        .map(|&(run, kind)| run_advance(&mut p, run, kind, scale_percent))
-        .sum();
+    let styled = parts.map(|(run, kind)| (run, run_style(scale_percent, kind), kind == Run::Size));
+    let mut width = renderer.text_runs_advance(&styled, hint_line_height(scale_percent), true)?;
     if !parts[3].0.is_empty() {
         width += crumb_line_room(scale_percent);
     }
-    p.finish()?;
     Ok(width)
 }
 
@@ -260,11 +266,7 @@ pub fn hint_text_width(
     text: &str,
     scale_percent: u32,
 ) -> Result<f32, WinError> {
-    let mut target = renderer.offscreen(Size { w: 1, h: 1 })?;
-    let mut p = target.begin()?;
-    let width = p.text_width(text, &hint_text_style(scale_percent));
-    p.finish()?;
-    Ok(width)
+    renderer.text_width(text, &hint_text_style(scale_percent))
 }
 
 /// Paints the tooltip or hint `t` at `opacity` (0.0 to 1.0) in WinUI's ToolTip look: the
@@ -313,104 +315,17 @@ fn paint_hint_in(
         return;
     }
     let paint = |p: &mut Painter<'_>| {
-        let theme = theme(dark);
-        let px = |dip: f32| dip_to_px(dip, scale_percent) as f32;
-        let r = RectF::from(t.rect);
-        let radius = px(HINT_RADIUS_DIP);
-        p.soft_shadow(
+        paint_hint_body(
+            p,
+            t,
+            theme(dark),
+            dark,
+            accent,
+            scale_percent,
             backdrop,
-            r,
-            radius,
-            &shadow_layers(theme.shadow, scale_percent),
-            1.0,
+            under,
+            tabular,
         );
-        let sigma = theme.acrylic.blur_dip * scale_percent as f32 / 100.0;
-        let acrylic = under.is_some_and(|u| p.acrylic(u, r, radius, t.rect, &theme.acrylic, sigma));
-        if !acrylic {
-            p.fill_round_rect(r, radius, theme.solid);
-        }
-        let w = super::paint::edge_px(theme, scale_percent);
-        let stroke = if theme.contrast.is_some() {
-            theme.stroke
-        } else if dark {
-            HINT_STROKE_DARK
-        } else {
-            HINT_STROKE_LIGHT
-        };
-        p.stroke_round_rect(r.grow(-w / 2.0), radius - w / 2.0, w, stroke);
-        // Centred across the whole panel, which is the padded box for a tooltip sized by
-        // its text; a smaller panel (a key tip) keeps its letters centred.
-        let text = RectF {
-            left: r.left,
-            top: r.top + px(HINT_PAD_TOP_DIP),
-            right: r.right,
-            bottom: r.bottom - px(HINT_PAD_BOTTOM_DIP),
-        };
-        let Some(crumb) = t.crumb else {
-            let style = hint_text_style(scale_percent);
-            if tabular {
-                p.text_tabular(&t.text, text, &style, theme.icon);
-            } else {
-                p.text(&t.text, text, &style, theme.icon);
-            }
-            return;
-        };
-        // Run by run from the left, centred across as one line; a contrast theme keeps its
-        // own text colour for all of them, the weights still telling them apart.
-        let contrast = theme.contrast.is_some();
-        let trail = match (contrast, dark) {
-            (true, _) => theme.icon,
-            (false, true) => CRUMB_TRAIL_DARK,
-            (false, false) => theme.icon_secondary,
-        };
-        let size_colour = if contrast {
-            theme.icon
-        } else {
-            crate::contrast::accent(accent)
-        };
-        let parts = runs(&t.text, crumb)
-            .map(|(run, kind)| (run, kind, run_advance(p, run, kind, scale_percent)));
-        let room = if parts[3].0.is_empty() {
-            0.0
-        } else {
-            crumb_line_room(scale_percent)
-        };
-        let total: f32 = parts.iter().map(|(_, _, w)| w).sum::<f32>() + room;
-        let mut x = ((text.left + text.right - total) / 2.0).round();
-        for &(run, kind, w) in &parts {
-            if run.is_empty() {
-                continue;
-            }
-            if kind == Run::Size {
-                let gap = px(CRUMB_LINE_GAP_DIP);
-                let line_w = px(CRUMB_LINE_DIP).max(1.0);
-                let high = px(CRUMB_LINE_HIGH_DIP);
-                let mid = ((text.top + text.bottom) / 2.0).round();
-                let top = (mid - high / 2.0).round();
-                p.fill_rect(
-                    RectF {
-                        left: x + gap,
-                        top,
-                        right: x + gap + line_w,
-                        bottom: top + high,
-                    },
-                    theme.divider_strong,
-                );
-                x += room;
-            }
-            let style = run_style(scale_percent, kind);
-            let r = RectF {
-                left: x,
-                right: x + w + px(1.0),
-                ..text
-            };
-            match kind {
-                Run::Trail => p.text(run, r, &style, trail),
-                Run::Picked => p.text(run, r, &style, theme.icon),
-                Run::Size => p.text_tabular(run, r, &style, size_colour),
-            }
-            x += w;
-        }
     };
     if opacity >= 1.0 {
         paint(p);
@@ -418,6 +333,97 @@ fn paint_hint_in(
         let bounds = RectF::from(t.rect).grow(dip_to_px(48.0, scale_percent) as f32);
         p.opacity_within(bounds, opacity, paint);
     }
+}
+
+/// Inner body of [`paint_hint_in`] for a resolved `theme`.
+#[allow(clippy::too_many_arguments)]
+fn paint_hint_body(
+    p: &mut Painter<'_>,
+    t: &Tooltip,
+    theme: &Theme,
+    dark: bool,
+    accent: [u8; 4],
+    scale_percent: u32,
+    backdrop: &Backdrop,
+    under: Option<&Under<'_>>,
+    tabular: bool,
+) {
+    let px = |dip: f32| dip_to_px(dip, scale_percent) as f32;
+    let r = RectF::from(t.rect);
+    let radius = px(HINT_RADIUS_DIP);
+    p.soft_shadow(
+        backdrop,
+        r,
+        radius,
+        &shadow_layers(theme.shadow, scale_percent),
+        1.0,
+    );
+    let sigma = theme.acrylic.blur_dip * scale_percent as f32 / 100.0;
+    let acrylic = under.is_some_and(|u| p.acrylic(u, r, radius, t.rect, &theme.acrylic, sigma));
+    if !acrylic {
+        p.fill_round_rect(r, radius, theme.solid);
+    }
+    let w = super::paint::edge_px(theme, scale_percent);
+    let stroke = if theme.contrast.is_some() {
+        theme.stroke
+    } else if dark {
+        HINT_STROKE_DARK
+    } else {
+        HINT_STROKE_LIGHT
+    };
+    p.stroke_round_rect(r.grow(-w / 2.0), radius - w / 2.0, w, stroke);
+    // Centred across the whole panel, which is the padded box for a tooltip sized by
+    // its text; a smaller panel (a key tip) keeps its letters centred.
+    let text = RectF {
+        left: r.left,
+        top: r.top + px(HINT_PAD_TOP_DIP),
+        right: r.right,
+        bottom: r.bottom - px(HINT_PAD_BOTTOM_DIP),
+    };
+    let Some(crumb) = t.crumb else {
+        let style = hint_text_style(scale_percent);
+        if tabular {
+            p.text_tabular(&t.text, text, &style, theme.icon);
+        } else {
+            p.text(&t.text, text, &style, theme.icon);
+        }
+        return;
+    };
+    // Run by run from the left, centred across as one line; a contrast theme keeps its
+    // own text colour for all of them, the weights still telling them apart.
+    let contrast = theme.contrast.is_some();
+    let trail = match (contrast, dark) {
+        (true, _) => theme.icon,
+        (false, true) => CRUMB_TRAIL_DARK,
+        (false, false) => theme.icon_secondary,
+    };
+    let size_colour = if contrast {
+        theme.icon
+    } else {
+        crate::contrast::accent(accent)
+    };
+    let parts = runs(&t.text, crumb).map(|(run, kind)| {
+        let bgra = match kind {
+            Run::Trail => trail,
+            Run::Picked => theme.icon,
+            Run::Size => size_colour,
+        };
+        TextRun {
+            text: run,
+            style: run_style(scale_percent, kind),
+            bgra,
+            tabular: kind == Run::Size,
+        }
+    });
+    let divider = RunDivider {
+        before: 3,
+        room: crumb_line_room(scale_percent),
+        gap: px(CRUMB_LINE_GAP_DIP),
+        width: px(CRUMB_LINE_DIP).max(1.0),
+        height: px(CRUMB_LINE_HIGH_DIP),
+        bgra: theme.divider_strong,
+    };
+    p.text_runs(parts, text, Some(divider));
 }
 
 /// The tooltip of `hovered` on `bar`, centred 6 DIPs below it (above it when it does not
@@ -547,8 +553,15 @@ pub fn paint_tooltip_tabular(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
+    use snip_geometry::Size;
+    use windows::core::Interface;
+
     use super::*;
+    use crate::contrast::NIGHT_SKY;
+    use crate::controls::paint::contrast_theme;
+    use crate::renderer::Backend;
 
     /// The breadcrumb's four runs: the trail around the picked level, the picked level,
     /// and the size, the space before the size left to the hairline's gap.
@@ -575,5 +588,391 @@ mod tests {
             size_from: 3,
         };
         assert_eq!(runs(text, broken)[0], (text, Run::Trail));
+    }
+
+    /// Verifies that direct DirectWrite measuring and [`Painter::text_runs`] produce exact
+    /// float widths and bit-for-bit identical pixels to d0dd3ea's per-run `run_advance` +
+    /// hairline + `text`/`text_tabular` drawing across light, dark, contrast, scales and
+    /// plain hints.
+    #[test]
+    fn hint_runs_width_and_paint_match_reference_pixels() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 120,
+        };
+        let accent = [0xd4, 0x78, 0x00, 0xff];
+        let mk = |text: &'static str, pick: &str, sz: &str| {
+            let p = text.find(pick).unwrap() as u16;
+            let s = text.rfind(sz).unwrap() as u16;
+            Crumb {
+                picked: (p, p + pick.len() as u16),
+                size_from: s,
+            }
+        };
+        let t_mid = "Window \u{203a} Panel \u{203a} Image 350 \u{d7} 350";
+        let t_start = "Microsoft Edge \u{203a} Page \u{203a} Section 1920 \u{d7} 1080";
+        let t_long = "Google Chrome \u{203a} \u{2026} \u{203a} Section \u{203a} List \u{203a} Item \u{203a} \u{2026} \u{203a} Image 800 \u{d7} 500";
+        let t_end = "Window \u{203a} Panel \u{203a} Image 120 \u{d7} 110";
+        let cases = [
+            (
+                t_mid,
+                Some(mk(t_mid, "Panel", "350 \u{d7}")),
+                100,
+                true,
+                false,
+            ),
+            (
+                t_start,
+                Some(mk(t_start, "Microsoft Edge", "1920")),
+                125,
+                false,
+                false,
+            ),
+            (t_long, Some(mk(t_long, "List", "800")), 150, true, false),
+            (t_end, Some(mk(t_end, "Image", "120")), 100, false, false),
+            (
+                t_mid,
+                Some(mk(t_mid, "Panel", "350 \u{d7}")),
+                125,
+                true,
+                true,
+            ),
+            (
+                "Scroll to pick a larger or smaller part",
+                None,
+                100,
+                true,
+                false,
+            ),
+            ("Copied", None, 125, false, false),
+        ];
+        let contrast_th = contrast_theme(NIGHT_SKY);
+        let mut target = r.offscreen(Size { w: 640, h: 120 }).unwrap();
+        for (i, &(text, crumb, scale, dark, is_contrast)) in cases.iter().enumerate() {
+            let w = match crumb {
+                Some(c) => hint_runs_width(&r, text, c, scale).unwrap(),
+                None => hint_text_width(&r, text, scale).unwrap(),
+            };
+            let ref_w: f32 = {
+                let mut p = target.begin().unwrap();
+                let val = match crumb {
+                    Some(c) => {
+                        let parts = runs(text, c);
+                        let mut sum: f32 = parts
+                            .iter()
+                            .map(|&(run, kind)| run_advance(&mut p, run, kind, scale))
+                            .sum();
+                        if !parts[3].0.is_empty() {
+                            sum += crumb_line_room(scale);
+                        }
+                        sum
+                    }
+                    None => p.text_width(text, &hint_text_style(scale)),
+                };
+                p.finish().unwrap();
+                val
+            };
+            assert_eq!(w.to_bits(), ref_w.to_bits(), "width mismatch in case {i}");
+
+            let mut tip = hint_beside(
+                Cow::Borrowed(text),
+                w,
+                Point { x: 20, y: 20 },
+                bounds,
+                scale,
+            );
+            tip.crumb = crumb;
+
+            // Actual render.
+            let backdrop = Backdrop::new(0.0);
+            let mut p = target.begin().unwrap();
+            p.clear([0, 0, 0, 0]);
+            if is_contrast {
+                paint_hint_body(
+                    &mut p,
+                    &tip,
+                    &contrast_th,
+                    dark,
+                    accent,
+                    scale,
+                    &backdrop,
+                    None,
+                    false,
+                );
+            } else {
+                paint_hint_with(&mut p, &tip, dark, accent, scale, 1.0, &backdrop, None);
+            }
+            p.finish().unwrap();
+            let actual = target.read_back().unwrap();
+
+            // Reference render (d0dd3ea's per-run drawing over the identical panel).
+            let th = if is_contrast {
+                &contrast_th
+            } else {
+                theme(dark)
+            };
+            let backdrop_ref = Backdrop::new(0.0);
+            let mut p = target.begin().unwrap();
+            p.clear([0, 0, 0, 0]);
+            let empty_tip = Tooltip {
+                text: Cow::Borrowed(""),
+                rect: tip.rect,
+                crumb: None,
+            };
+            paint_hint_body(
+                &mut p,
+                &empty_tip,
+                th,
+                dark,
+                accent,
+                scale,
+                &backdrop_ref,
+                None,
+                false,
+            );
+            let px = |dip: f32| dip_to_px(dip, scale) as f32;
+            let tr = RectF::from(tip.rect);
+            let text_box = RectF {
+                left: tr.left,
+                top: tr.top + px(HINT_PAD_TOP_DIP),
+                right: tr.right,
+                bottom: tr.bottom - px(HINT_PAD_BOTTOM_DIP),
+            };
+            if let Some(c) = crumb {
+                let contrast = th.contrast.is_some();
+                let trail = match (contrast, dark) {
+                    (true, _) => th.icon,
+                    (false, true) => CRUMB_TRAIL_DARK,
+                    (false, false) => th.icon_secondary,
+                };
+                let size_colour = if contrast {
+                    th.icon
+                } else {
+                    crate::contrast::accent(accent)
+                };
+                let parts = runs(&tip.text, c)
+                    .map(|(run, kind)| (run, kind, run_advance(&mut p, run, kind, scale)));
+                let room = if parts[3].0.is_empty() {
+                    0.0
+                } else {
+                    crumb_line_room(scale)
+                };
+                let total: f32 = parts.iter().map(|(_, _, rw)| rw).sum::<f32>() + room;
+                let mut x = ((text_box.left + text_box.right - total) / 2.0).round();
+                for &(run, kind, rw) in &parts {
+                    if run.is_empty() {
+                        continue;
+                    }
+                    if kind == Run::Size {
+                        let gap = px(CRUMB_LINE_GAP_DIP);
+                        let line_w = px(CRUMB_LINE_DIP).max(1.0);
+                        let high = px(CRUMB_LINE_HIGH_DIP);
+                        let mid = ((text_box.top + text_box.bottom) / 2.0).round();
+                        let top = (mid - high / 2.0).round();
+                        p.fill_rect(
+                            RectF {
+                                left: x + gap,
+                                top,
+                                right: x + gap + line_w,
+                                bottom: top + high,
+                            },
+                            th.divider_strong,
+                        );
+                        x += room;
+                    }
+                    let style = run_style(scale, kind);
+                    let rr = RectF {
+                        left: x,
+                        right: x + rw + px(1.0),
+                        ..text_box
+                    };
+                    match kind {
+                        Run::Trail => p.text(run, rr, &style, trail),
+                        Run::Picked => p.text(run, rr, &style, th.icon),
+                        Run::Size => p.text_tabular(run, rr, &style, size_colour),
+                    }
+                    x += rw;
+                }
+            } else {
+                p.text(&tip.text, text_box, &hint_text_style(scale), th.icon);
+            }
+            p.finish().unwrap();
+            let expected = target.read_back().unwrap();
+            assert_eq!(actual.bgra, expected.bgra, "pixel mismatch in case {i}");
+        }
+    }
+
+    /// Measuring a 4-run breadcrumb (including its tabular size run) and painting it reuse
+    /// the exact same passing-cache layouts without touching steady `layouts`.
+    #[test]
+    fn hint_runs_reuse_measured_layouts_in_passing_cache() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let mut target = r.offscreen(Size { w: 480, h: 100 }).unwrap();
+        let steady_w = r.text_width("Copy", &hint_text_style(100)).unwrap();
+        assert!(steady_w > 0.0);
+        assert_eq!(r.cached_layout_counts(), (1, 0));
+
+        let text = "Window \u{203a} Panel \u{203a} Image 350 \u{d7} 350";
+        let p = text.find("Panel").unwrap() as u16;
+        let crumb = Crumb {
+            picked: (p, p + "Panel".len() as u16),
+            size_from: text.find("350").unwrap() as u16,
+        };
+        let w = hint_runs_width(&r, text, crumb, 100).unwrap();
+        assert_eq!(
+            r.cached_layout_counts(),
+            (1, 4),
+            "4 runs (including tabular size) cached in passing, steady layouts untouched"
+        );
+        let measured_ptrs: Vec<usize> = r
+            .passing_layout_ptrs()
+            .into_iter()
+            .map(|l| l.as_raw() as usize)
+            .collect();
+
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 480,
+            bottom: 100,
+        };
+        let mut tip = hint_beside(Cow::Borrowed(text), w, Point { x: 10, y: 10 }, bounds, 100);
+        tip.crumb = Some(crumb);
+        let backdrop = Backdrop::new(0.0);
+        let mut p = target.begin().unwrap();
+        paint_hint_with(
+            &mut p,
+            &tip,
+            true,
+            [0xd4, 0x78, 0x00, 0xff],
+            100,
+            1.0,
+            &backdrop,
+            None,
+        );
+        p.finish().unwrap();
+
+        assert_eq!(
+            r.cached_layout_counts(),
+            (1, 4),
+            "painting creates no extra layouts"
+        );
+        let painted_ptrs: Vec<usize> = r
+            .passing_layout_ptrs()
+            .into_iter()
+            .map(|l| l.as_raw() as usize)
+            .collect();
+        assert_eq!(
+            painted_ptrs, measured_ptrs,
+            "paint reused the exact 4 layouts created during measurement"
+        );
+    }
+
+    /// Headless WARP micro-bench of hint measurement and painting (release only):
+    /// `cargo test --release -p snip-render --lib -- controls::tooltip::tests::tooltip_bench_hint_runs --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench: run in release with --ignored"]
+    fn tooltip_bench_hint_runs() {
+        use std::time::Instant;
+
+        let r = Renderer::new(Backend::Software).unwrap();
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 120,
+        };
+        let (scale, accent, ptr, rounds) = (
+            125u32,
+            [0xd4, 0x78, 0x00, 0xff],
+            Point { x: 20, y: 20 },
+            21usize,
+        );
+        let crumbs: Vec<(String, Crumb)> = (0..32)
+            .map(|i| {
+                let s = format!(
+                    "Microsoft Edge \u{203a} \u{2026} \u{203a} Section \u{203a} List \u{203a} Item \u{203a} \u{2026} \u{203a} Image {} \u{d7} {}",
+                    800 + i * 7,
+                    500 + i * 5
+                );
+                let p = s.find("List").unwrap() as u16;
+                let sz = s.rfind("Image ").unwrap() as u16 + 6;
+                (s, Crumb { picked: (p, p + 4), size_from: sz })
+            })
+            .collect();
+        let plain: Vec<String> = (0..80)
+            .map(|i| format!("Copied {i}x{} to clipboard", 100 + i))
+            .collect();
+        let mut target = r.offscreen(Size { w: 640, h: 120 }).unwrap();
+        let backdrop = Backdrop::new(0.0);
+        fn bench(rounds: usize, label: &str, reps: usize, mut f: impl FnMut()) {
+            let mut v = Vec::with_capacity(rounds);
+            for _ in 0..rounds {
+                let t = Instant::now();
+                f();
+                v.push(t.elapsed().as_nanos() as f64 / reps as f64);
+            }
+            v.sort_by(f64::total_cmp);
+            eprintln!(
+                "tooltip, {label}: median {:.2} us (p10 {:.2}, p90 {:.2})",
+                v[rounds / 2] / 1000.0,
+                v[rounds / 10] / 1000.0,
+                v[rounds - 1 - rounds / 10] / 1000.0
+            );
+        }
+        bench(rounds, "hint_runs_width (cold)", crumbs.len(), || {
+            for (text, crumb) in &crumbs {
+                std::hint::black_box(hint_runs_width(&r, text, *crumb, scale).unwrap());
+            }
+        });
+        let (warm_text, warm_crumb) = &crumbs[0];
+        let warm_w = hint_runs_width(&r, warm_text, *warm_crumb, scale).unwrap();
+        bench(rounds, "hint_runs_width (warm)", 500, || {
+            for _ in 0..500 {
+                std::hint::black_box(hint_runs_width(&r, warm_text, *warm_crumb, scale).unwrap());
+            }
+        });
+        bench(
+            rounds,
+            "hint_text_width (cold, >LAYOUTS)",
+            plain.len(),
+            || {
+                for text in &plain {
+                    std::hint::black_box(hint_text_width(&r, text, scale).unwrap());
+                }
+            },
+        );
+        bench(
+            rounds,
+            "measure + paint frame 1 (cold)",
+            crumbs.len(),
+            || {
+                for (text, crumb) in &crumbs {
+                    let w = hint_runs_width(&r, text, *crumb, scale).unwrap();
+                    let mut tip = hint_beside(Cow::Owned(text.clone()), w, ptr, bounds, scale);
+                    tip.crumb = Some(*crumb);
+                    let mut p = target.begin().unwrap();
+                    paint_hint_with(&mut p, &tip, true, accent, scale, 1.0, &backdrop, None);
+                    p.finish().unwrap();
+                }
+            },
+        );
+        let mut warm_tip = hint_beside(Cow::Owned(warm_text.clone()), warm_w, ptr, bounds, scale);
+        warm_tip.crumb = Some(*warm_crumb);
+        {
+            let mut p = target.begin().unwrap();
+            paint_hint_with(&mut p, &warm_tip, true, accent, scale, 1.0, &backdrop, None);
+            p.finish().unwrap();
+        }
+        bench(rounds, "paint_hint_with (warm repaint)", 32, || {
+            for _ in 0..32 {
+                let mut p = target.begin().unwrap();
+                paint_hint_with(&mut p, &warm_tip, true, accent, scale, 1.0, &backdrop, None);
+                p.finish().unwrap();
+            }
+        });
     }
 }

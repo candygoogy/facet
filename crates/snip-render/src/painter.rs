@@ -191,15 +191,41 @@ pub(crate) fn measure_width(s: &str, style: &TextStyle) -> Option<f32> {
             .ok()?;
             *cache = Some(SharedFormats::new(dwrite));
         }
-        let layout = cache
+        let (width, _) = cache
             .as_mut()?
-            .layout(s, style, None, (f32::MAX, f32::MAX), true)
+            .text_metrics(s, style, (f32::MAX, f32::MAX), true, false)
             .ok()?;
-        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
-        // SAFETY: `metrics` is a live local the call fills in.
-        unsafe { layout.GetMetrics(&mut metrics) }.ok()?;
-        Some(metrics.width)
+        Some(width)
     })
+}
+
+/// One cached DirectWrite text layout and its lazily measured `(width, advance)`.
+struct CachedLayout {
+    key: LayoutKey,
+    layout: IDWriteTextLayout,
+    /// `(metrics.width, metrics.widthIncludingTrailingWhitespace)` once measured.
+    metrics: Option<(f32, f32)>,
+    used: u64,
+}
+
+/// One run passed to [`Painter::text_runs`].
+pub(crate) struct TextRun<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) style: TextStyle,
+    pub(crate) bgra: [u8; 4],
+    pub(crate) tabular: bool,
+}
+
+/// A vertical hairline drawn in a `room`-wide gap before one non-empty run in
+/// [`Painter::text_runs`].
+#[derive(Clone, Copy)]
+pub(crate) struct RunDivider {
+    pub(crate) before: usize,
+    pub(crate) room: f32,
+    pub(crate) gap: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) bgra: [u8; 4],
 }
 
 /// Device-independent DirectWrite formats/layouts and Direct2D stroke styles/geometries
@@ -215,10 +241,10 @@ pub(crate) struct SharedFormats {
     /// Stroke styles for [`Painter::polyline_dashed`].
     dashed: Vec<([u32; 3], ID2D1StrokeStyle)>,
     /// Text laid out for [`Painter::text`] and its kin, zero-shift LRU via `tick`.
-    layouts: Vec<(LayoutKey, IDWriteTextLayout, u64)>,
+    layouts: Vec<CachedLayout>,
     /// Text laid out for [`Painter::text_passing`], zero-shift LRU via `tick`: kept
     /// apart, so a value passing by each frame never pushes out a bar's label.
-    passing: Vec<(LayoutKey, IDWriteTextLayout, u64)>,
+    passing: Vec<CachedLayout>,
     /// Geometries of [`Painter::geometry`], zero-shift LRU via `tick`.
     geometries: Vec<(GeometryKey, ID2D1Geometry, u64)>,
     /// Cached OpenType `tnum` typography shared across every `tabular` layout.
@@ -249,6 +275,16 @@ impl SharedFormats {
         self.passing.clear();
     }
 
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.layouts.len(), self.passing.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn passing_layouts(&self) -> Vec<IDWriteTextLayout> {
+        self.passing.iter().map(|e| e.layout.clone()).collect()
+    }
+
     /// The layout of `s` in `style` in a box of `max_w` by `max_h` pixels: on one line
     /// (`fit` `None`, as [`Painter::text`]) or fitted (as [`Painter::text_lines`]). Made
     /// once and kept while it is used: among the [`PASSING`] texts that change from frame
@@ -271,10 +307,80 @@ impl SharedFormats {
         s: &str,
         style: &TextStyle,
         fit: Option<Fit>,
-        (max_w, max_h): (f32, f32),
+        max: (f32, f32),
         passing: bool,
         tabular: bool,
     ) -> Result<IDWriteTextLayout, WinError> {
+        let idx = self.layout_index(s, style, fit, max, passing, tabular)?;
+        let list = if passing {
+            &self.passing
+        } else {
+            &self.layouts
+        };
+        Ok(list[idx].layout.clone())
+    }
+
+    /// The cached `(width, widthIncludingTrailingWhitespace)` of `s` in `style` with box
+    /// `max`, measured once on demand.
+    pub(crate) fn text_metrics(
+        &mut self,
+        s: &str,
+        style: &TextStyle,
+        max: (f32, f32),
+        passing: bool,
+        tabular: bool,
+    ) -> Result<(f32, f32), WinError> {
+        let idx = self.layout_index(s, style, None, max, passing, tabular)?;
+        let list = if passing {
+            &mut self.passing
+        } else {
+            &mut self.layouts
+        };
+        Self::entry_metrics(&mut list[idx])
+    }
+
+    /// The cached `(layout, widthIncludingTrailingWhitespace)` of `s` in `style` with box
+    /// `max`, measured once on demand.
+    fn layout_with_advance(
+        &mut self,
+        s: &str,
+        style: &TextStyle,
+        max: (f32, f32),
+        passing: bool,
+        tabular: bool,
+    ) -> Result<(IDWriteTextLayout, f32), WinError> {
+        let idx = self.layout_index(s, style, None, max, passing, tabular)?;
+        let list = if passing {
+            &mut self.passing
+        } else {
+            &mut self.layouts
+        };
+        let entry = &mut list[idx];
+        let (_, advance) = Self::entry_metrics(entry)?;
+        Ok((entry.layout.clone(), advance))
+    }
+
+    fn entry_metrics(entry: &mut CachedLayout) -> Result<(f32, f32), WinError> {
+        if let Some(m) = entry.metrics {
+            return Ok(m);
+        }
+        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+        // SAFETY: `metrics` is a live local the call fills in.
+        unsafe { entry.layout.GetMetrics(&mut metrics) }.map_err(win("render: text metrics"))?;
+        let pair = (metrics.width, metrics.widthIncludingTrailingWhitespace);
+        entry.metrics = Some(pair);
+        Ok(pair)
+    }
+
+    fn layout_index(
+        &mut self,
+        s: &str,
+        style: &TextStyle,
+        fit: Option<Fit>,
+        (max_w, max_h): (f32, f32),
+        passing: bool,
+        tabular: bool,
+    ) -> Result<usize, WinError> {
         let max = [max_w.to_bits(), max_h.to_bits()];
         self.tick = self.tick.wrapping_add(1);
         let now_tick = self.tick;
@@ -283,18 +389,22 @@ impl SharedFormats {
         } else {
             (&mut self.layouts, LAYOUTS)
         };
-        let found = list.iter().position(|(k, _, _)| {
-            k.text == s && k.style == *style && k.fit == fit && k.max == max && k.tabular == tabular
+        let found = list.iter().position(|e| {
+            e.key.text == s
+                && e.key.style == *style
+                && e.key.fit == fit
+                && e.key.max == max
+                && e.key.tabular == tabular
         });
         if let Some(i) = found {
-            list[i].2 = now_tick;
-            return Ok(list[i].1.clone());
+            list[i].used = now_tick;
+            return Ok(i);
         }
         let format = match fit {
             None => self.get(style)?,
             Some((lines, height)) => self.get_fitted(style, lines, f32::from_bits(height))?,
         };
-        let mut stack_wide = [0u16; 64];
+        let mut stack_wide = [0u16; 128];
         let heap_wide: Vec<u16>;
         let wide: &[u16] = if s.len() <= stack_wide.len() {
             let mut n = 0;
@@ -343,25 +453,38 @@ impl SharedFormats {
         } else {
             &mut self.layouts
         };
-        let key = LayoutKey {
-            text: s.to_owned(),
-            style: *style,
-            fit,
-            max,
-            tabular,
-        };
-        let entry = (key, layout.clone(), now_tick);
         if list.len() >= keep {
             let evict = list
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, (_, _, used))| *used)
+                .min_by_key(|(_, e)| e.used)
                 .map_or(0, |(i, _)| i);
-            list[evict] = entry;
+            let slot = &mut list[evict];
+            slot.key.text.clear();
+            slot.key.text.push_str(s);
+            slot.key.style = *style;
+            slot.key.fit = fit;
+            slot.key.max = max;
+            slot.key.tabular = tabular;
+            slot.layout = layout;
+            slot.metrics = None;
+            slot.used = now_tick;
+            Ok(evict)
         } else {
-            list.push(entry);
+            list.push(CachedLayout {
+                key: LayoutKey {
+                    text: s.to_owned(),
+                    style: *style,
+                    fit,
+                    max,
+                    tabular,
+                },
+                layout,
+                metrics: None,
+                used: now_tick,
+            });
+            Ok(list.len() - 1)
         }
-        Ok(layout)
     }
 
     /// The geometry of `key`, made by `make` when it is not kept.
@@ -2434,18 +2557,109 @@ impl<'a> Painter<'a> {
         self.measure_width(s, style, true)
     }
 
+    /// Draws up to four single-line `runs` side by side, centred horizontally as one line
+    /// inside `r` and vertically inside `r`'s height, with an optional hairline `divider`
+    /// before one non-empty run.
+    ///
+    /// Each non-empty run's layout and advance come from the passing cache with
+    /// `(f32::MAX, r.height())`, matching [`crate::Renderer::text_runs_advance`], so measuring
+    /// a breadcrumb and painting it share one DirectWrite layout per run without evicting
+    /// steady bar labels.
+    pub(crate) fn text_runs(
+        &mut self,
+        runs: [TextRun<'_>; 4],
+        r: RectF,
+        divider: Option<RunDivider>,
+    ) {
+        // Glyphs may reach a little past their box (overhangs, accents).
+        if !self.visible(r.grow(runs[0].style.size)) {
+            return;
+        }
+        let max_h = (r.bottom - r.top).max(0.0);
+        let mut laid: [Option<(IDWriteTextLayout, f32, [u8; 4])>; 4] = [None, None, None, None];
+        let mut total = 0.0f32;
+        let mut err = None;
+        {
+            let mut shared = self.target.res.formats.shared.borrow_mut();
+            for (slot, run) in laid.iter_mut().zip(runs) {
+                if run.text.is_empty() {
+                    continue;
+                }
+                match shared.layout_with_advance(
+                    run.text,
+                    &run.style,
+                    (f32::MAX, max_h),
+                    true,
+                    run.tabular,
+                ) {
+                    Ok((layout, w)) => {
+                        total += w;
+                        *slot = Some((layout, w, run.bgra));
+                    }
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(e) = err {
+            self.fail(e);
+            return;
+        }
+        if let Some(div) = divider
+            && laid.get(div.before).is_some_and(Option::is_some)
+        {
+            total += div.room;
+        }
+        let mut x = ((r.left + r.right - total) / 2.0).round();
+        for (i, item) in laid.into_iter().enumerate() {
+            let Some((layout, w, bgra)) = item else {
+                continue;
+            };
+            if let Some(div) = divider
+                && i == div.before
+            {
+                let mid = ((r.top + r.bottom) / 2.0).round();
+                let top = (mid - div.height / 2.0).round();
+                self.fill_rect(
+                    RectF {
+                        left: x + div.gap,
+                        top,
+                        right: x + div.gap + div.width,
+                        bottom: top + div.height,
+                    },
+                    div.bgra,
+                );
+                x += div.room;
+            }
+            self.set_color(bgra);
+            let res = &self.target.res;
+            // SAFETY: `layout` outlives the call; drawing between BeginDraw and EndDraw.
+            unsafe {
+                res.ctx.DrawTextLayout(
+                    vec2!(x, r.top),
+                    &layout,
+                    &res.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                )
+            };
+            x += w;
+        }
+    }
+
     fn measure_width(&mut self, s: &str, style: &TextStyle, passing: bool) -> f32 {
-        let Some(layout) = self.layout_of(s, style, None, (f32::MAX, f32::MAX), (passing, false))
-        else {
-            return 0.0;
-        };
-        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
-        // SAFETY: `metrics` is a live local the call fills in.
-        let measured = unsafe { layout.GetMetrics(&mut metrics) };
+        let measured = self.target.res.formats.shared.borrow_mut().text_metrics(
+            s,
+            style,
+            (f32::MAX, f32::MAX),
+            passing,
+            false,
+        );
         match measured {
-            Ok(()) => metrics.width,
+            Ok((w, _)) => w,
             Err(e) => {
-                self.fail(win("render: text_width")(e));
+                self.fail(e);
                 0.0
             }
         }
@@ -2468,17 +2682,17 @@ impl<'a> Painter<'a> {
         if s.is_empty() {
             return 0.0;
         }
-        let Some(layout) = self.layout_of(s, style, None, (f32::MAX, f32::MAX), (false, tabular))
-        else {
-            return 0.0;
-        };
-        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
-        // SAFETY: `metrics` is a live local the call fills in.
-        let measured = unsafe { layout.GetMetrics(&mut metrics) };
+        let measured = self.target.res.formats.shared.borrow_mut().text_metrics(
+            s,
+            style,
+            (f32::MAX, f32::MAX),
+            false,
+            tabular,
+        );
         match measured {
-            Ok(()) => metrics.widthIncludingTrailingWhitespace,
+            Ok((_, adv)) => adv,
             Err(e) => {
-                self.fail(win("render: text_advance")(e));
+                self.fail(e);
                 0.0
             }
         }
@@ -2721,7 +2935,7 @@ mod tests {
                 .borrow()
                 .passing
                 .iter()
-                .map(|(_, l, _)| l.clone())
+                .map(|e| e.layout.clone())
                 .collect::<Vec<_>>()
         };
         let before = layouts();

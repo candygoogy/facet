@@ -463,6 +463,57 @@ impl Renderer {
             .clamp(1, lines))
     }
 
+    /// The width in pixels of `s` on one line in `style`, measured directly with DirectWrite
+    /// without creating an offscreen D2D target.
+    pub(crate) fn text_width(
+        &self,
+        s: &str,
+        style: &crate::painter::TextStyle,
+    ) -> Result<f32, WinError> {
+        let (width, _) = self.shared_formats.borrow_mut().text_metrics(
+            s,
+            style,
+            (f32::MAX, f32::MAX),
+            false,
+            false,
+        )?;
+        Ok(width)
+    }
+
+    /// The summed advance width in pixels of `runs` (`(text, style, tabular)`) on one line of
+    /// height `max_h`, measured directly with DirectWrite without creating an offscreen D2D
+    /// target. Caching in `passing` with `(f32::MAX, max_h)` lets [`crate::Painter::text_runs`]
+    /// reuse the exact same layouts on paint.
+    pub(crate) fn text_runs_advance(
+        &self,
+        runs: &[(&str, crate::painter::TextStyle, bool)],
+        max_h: f32,
+        passing: bool,
+    ) -> Result<f32, WinError> {
+        let mut shared = self.shared_formats.borrow_mut();
+        let mut total = 0.0f32;
+        for &(s, ref style, tabular) in runs {
+            if s.is_empty() {
+                continue;
+            }
+            let (_, adv) = shared.text_metrics(s, style, (f32::MAX, max_h), passing, tabular)?;
+            total += adv;
+        }
+        Ok(total)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_layout_counts(&self) -> (usize, usize) {
+        self.shared_formats.borrow().counts()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn passing_layout_ptrs(
+        &self,
+    ) -> Vec<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout> {
+        self.shared_formats.borrow().passing_layouts()
+    }
+
     /// The backend in use: `Software` after a fallback from `Hardware`.
     pub fn backend(&self) -> Backend {
         self.used.get()
