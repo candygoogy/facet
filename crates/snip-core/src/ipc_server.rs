@@ -17,7 +17,7 @@ use snip_win::screenclip::AlwaysStatus;
 use tracing::{error, info};
 use windows::Win32::Foundation::E_FAIL;
 
-use crate::app::{App, AppHandle};
+use crate::app::{App, AppHandle, SETTINGS_GEN_RETRIES};
 use crate::command::{Command, Switch, mode_from_name, name_from_mode};
 
 /// How often [`keep_ipc`] tries again to listen.
@@ -209,7 +209,17 @@ pub fn answer(app: &AppHandle, request: Request) -> Reply {
             app.post(|a| a.on_command(Command::Quit));
             Reply::Ok
         }
+        // Answered once the file's settings are applied, so the `Status` asked next reads
+        // them: a read that a write of Core's overtook is read again.
         Request::SettingsChanged => {
+            for _ in 0..SETTINGS_GEN_RETRIES {
+                let loaded = app.reload_settings_off_thread();
+                match app.call(move |a| a.apply_current_settings(loaded)) {
+                    Some(true) => return Reply::Ok,
+                    Some(false) => {}
+                    None => return refused(CLOSING),
+                }
+            }
             let loaded = app.reload_settings_off_thread();
             ok(app.call(move |a| a.apply_reloaded_settings(loaded)))
         }

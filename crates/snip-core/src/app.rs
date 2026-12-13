@@ -602,7 +602,7 @@ const CALL_GIVEN_UP: u8 = 2;
 /// Longest an off-thread settings reload waits for pending Core writes to flush to disk.
 const SETTINGS_FLUSH_WAIT: Duration = Duration::from_secs(2);
 /// Maximum write-generation re-read loops if Core writes again mid-reload.
-const SETTINGS_GEN_RETRIES: u8 = 4;
+pub(crate) const SETTINGS_GEN_RETRIES: u8 = 4;
 
 /// Flushes pending Core writes and reads + parses the settings file off Core's UI thread.
 #[derive(Clone)]
@@ -613,7 +613,7 @@ pub(crate) struct SettingsReloader {
 }
 
 impl SettingsReloader {
-    /// Waits for pending Core writes (up to [`SETTINGS_FLUSH_WAIT`]), then reads and parses
+    /// Waits for pending Core writes (in steps of [`SETTINGS_FLUSH_WAIT`]), then reads and parses
     /// `settings.toml` with retries on transient I/O errors. Returns `(write_gen, Settings)`
     /// so Core's UI thread can reject snapshots superseded by a later `write_setting`.
     pub(crate) fn load(&self, stop: Option<&AtomicBool>) -> Option<(u64, Settings)> {
@@ -624,9 +624,11 @@ impl SettingsReloader {
                 return None;
             }
             let write_gen = self.write_gen.load(Ordering::Acquire);
+            // A slow disk holds the reload back, never drops it: it waits on, looking
+            // at `stop` (Core's exit) between waits.
             if !self.flusher.flush_within(SETTINGS_FLUSH_WAIT) {
-                warn!("settings: timed out waiting for pending writes before reload");
-                return None;
+                warn!("settings: still waiting for pending writes before reload");
+                continue;
             }
             match std::fs::read_to_string(&self.path) {
                 Ok(text) => match snip_settings::parse(&text) {
@@ -2740,14 +2742,13 @@ impl App {
         let _ = unsafe { KillTimer(Some(self.hwnd), WARM_TIMER) };
     }
 
-    /// Reads the settings file again and applies it ([`App::apply`]): the folder watcher and
-    /// snip-ui's `SettingsChanged` both come here. On any error (half-written, garbage,
-    /// locked, gone) the last good settings stay; a file that cannot be opened is tried
-    /// again a few times.
+    /// Reads the settings file again and applies it, on this thread, by the path the folder
+    /// watcher and snip-ui's `SettingsChanged` take off it ([`SettingsReloader::load`], then
+    /// [`App::apply_reloaded_settings`]). On any error (half-written, garbage, locked, gone)
+    /// the last good settings stay; a file that cannot be opened is tried again a few times.
     pub fn on_settings_file_changed(&mut self) {
-        self.settings_retries = 0;
-        self.reload_settings();
-        self.retry_failed_keys();
+        let loaded = self.settings_reloader().load(None);
+        self.apply_reloaded_settings(loaded);
     }
 
     /// Registers again each hotkey another program held when it was last tried, so a key
@@ -7191,6 +7192,18 @@ impl App {
     /// ([`SettingsReloader::load`]). If Core queued a newer `write_setting` while the snapshot
     /// was in flight, drops the stale snapshot and schedules a fresh off-thread reload instead
     /// of reverting Core's newer in-memory choice.
+    /// [`App::apply_reloaded_settings`] for the pipe, whose `Ok` means applied: false, with
+    /// nothing done, when Core wrote a setting after `loaded` was read (read it again).
+    pub(crate) fn apply_current_settings(&mut self, loaded: Option<(u64, Settings)>) -> bool {
+        if loaded.as_ref().is_some_and(|(write_gen, _)| {
+            *write_gen != self.settings_write_gen.load(Ordering::Acquire)
+        }) {
+            return false;
+        }
+        self.apply_reloaded_settings(loaded);
+        true
+    }
+
     pub(crate) fn apply_reloaded_settings(&mut self, loaded: Option<(u64, Settings)>) {
         self.settings_retries = 0;
         if let Some((write_gen, new)) = loaded {
@@ -11111,6 +11124,37 @@ enabled = false
         let expected_auto_copy = fresh.screenshots.auto_copy_edits;
         app.apply_reloaded_settings(Some((1, fresh)));
         assert_eq!(app.settings.screenshots.auto_copy_edits, expected_auto_copy);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The pipe's `SettingsChanged` answers `Ok` only for settings applied: a read that a
+    /// write of Core's overtook is refused untouched (the pipe reads again), never applied
+    /// later behind its back.
+    #[test]
+    fn apply_current_settings_refuses_a_stale_read_and_applies_a_current_one() {
+        let dir = scratch_dir("current-gen");
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[screenshots]\ncopied_toast = true\n").unwrap();
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app = App::start_with(path.clone(), dir.join("data"), options).unwrap();
+        app.settings.screenshots.copied_toast = false;
+        app.write_setting("screenshots", "copied_toast", "false", |s| {
+            !s.screenshots.copied_toast
+        });
+
+        let mut stale = Settings::default();
+        stale.screenshots.copied_toast = true;
+        assert!(!app.apply_current_settings(Some((0, stale))));
+        assert!(!app.settings.screenshots.copied_toast);
+        assert!(!app.settings_reload_pending, "the pipe reads again itself");
+
+        let mut fresh = Settings::default();
+        fresh.screenshots.auto_copy_edits = !app.settings.screenshots.auto_copy_edits;
+        let expected = fresh.screenshots.auto_copy_edits;
+        assert!(app.apply_current_settings(Some((1, fresh))));
+        assert_eq!(app.settings.screenshots.auto_copy_edits, expected);
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
