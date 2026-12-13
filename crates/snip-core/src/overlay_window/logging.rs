@@ -2,11 +2,10 @@
 
 use std::time::Duration;
 
-use snip_geometry::Rect;
 use tracing::info;
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 
-use super::{LateLatch, Shape, State, Window, cursor_pos, system_cursor};
+use super::{Shape, State, cursor_pos, system_cursor};
 use crate::compositor_stats::CompositorSample;
 use crate::frame_pacing::{DragFrames, FadeFrames, FadeGap, HighlightTiming};
 
@@ -131,10 +130,6 @@ pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FadeFrames, 
 /// Logs how the frames of a drag of the selection came (button down to up, on every
 /// monitor): how many, over how long, the longest time between two, and what painting and
 /// presenting one took (`paint_ms`, on the UI thread) and how many pixels it changed.
-/// With late latching ([`late_latch`]; `late_latch` false when it is off): how many frames
-/// were late latched, how many refreshes went without a new frame while it latched
-/// (`missed`, from the frame statistics), the margin at the end (`latch_margin_ms`), and
-/// whether the drag gave up late latching as misses kept coming (`latch_gave_up`).
 ///
 /// Then which of the displays' refreshes showed a new frame, from the marks layers' frame
 /// statistics after each frame ([`crate::frame_pacing::RefreshCount`], every monitor added
@@ -174,7 +169,7 @@ pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FadeFrames, 
 /// that display's vblanks (`display_refreshes`), by DirectComposition's statistics
 /// ([`crate::compositor_stats`]): at 240 Hz about 240 vblanks a second whatever the
 /// presents; far fewer means the display ran at a variable rate.
-pub(super) fn log_drag(drag: Option<DragFrames>, latch: &LateLatch) {
+pub(super) fn log_drag(drag: Option<DragFrames>) {
     if let Some(s) = drag.as_ref().and_then(DragFrames::summary) {
         let to_ms = |d: Duration| d.as_secs_f64() * 1000.0;
         let w = s.worst_gap;
@@ -194,11 +189,6 @@ pub(super) fn log_drag(drag: Option<DragFrames>, latch: &LateLatch) {
             paint_ms_p50 = s.paint_ms_p50,
             paint_ms_p95 = s.paint_ms_p95,
             dirty_px_p95 = s.dirty_px_p95,
-            late_latch = latch.timer.is_some(),
-            latch_margin_ms = to_ms(latch.margin.get()),
-            latched = latch.margin.latched,
-            missed = latch.margin.missed,
-            latch_gave_up = latch.margin.gave_up(),
             dxgi_refreshes = r.refreshes,
             dxgi_new_frames = r.new_frames,
             dxgi_missed = r.missed,
@@ -271,58 +261,6 @@ pub(super) fn log_highlight(
             delay_us_max = t.delay_us_max,
             hover_latched,
             "overlay highlight"
-        );
-    }
-}
-
-/// A `diag:` line for the zone line (Window mode's line, Rectangle mode's zones): `event`
-/// (`show`, `move`, `fade_in`, `fade_out`, `hide`, `repaint`, `failed`, `exit`, `lit`,
-/// `forget`, `hidden`; of Rectangle mode's warm snap: `warm`, `cold`, `hold`) for `reason`
-/// (of `lit`: [`super::zones::ZoneHover::why`]), on `layer` (`line`: the zone line, its one
-/// drawer, on the window over `monitor`; `marks`: the marks layer's exit; `session`: what the
-/// frames lit), from the window or zone it went to, `from`, to the one it goes to, `to`,
-/// with what the pointer lights (`hover`) and the opacity it goes to (`opacity_to`). At
-/// events only, never for the steps of a flight.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn diag_zone(
-    event: &str,
-    reason: &str,
-    layer: &str,
-    monitor: Option<Rect>,
-    from: Option<Rect>,
-    to: Option<Rect>,
-    hover: Option<Rect>,
-    opacity_to: Option<f32>,
-) {
-    use crate::diag::R;
-    let r = |r: Option<Rect>| r.map_or("none".to_owned(), |r| R(r).to_string());
-    info!(
-        "diag: zone {event} reason={reason} layer={layer} monitor={} from={} to={} hover={} \
-         opacity_to={}",
-        r(monitor),
-        r(from),
-        r(to),
-        r(hover),
-        opacity_to.map_or("none".to_owned(), |o| format!("{o:.2}"))
-    );
-}
-
-impl Window {
-    /// [`diag_zone`] for this window's highlight layer as `event` happens to it for
-    /// `reason`, logged only while the layer shows a line (or is to repaint one).
-    pub(super) fn diag_line(&self, event: &str, reason: &str) {
-        if self.line.shown().is_none() && !self.line.repaints() {
-            return;
-        }
-        diag_zone(
-            event,
-            reason,
-            "line",
-            Some(self.monitor.bounds),
-            self.line.shown().map(|v| v.target),
-            None,
-            None,
-            None,
         );
     }
 }

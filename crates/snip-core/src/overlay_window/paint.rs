@@ -19,7 +19,7 @@ use super::extractor::{
     extraction_moving, extractor_view, notice_view, scan_glow_view, toast_view,
 };
 use super::fade::{entrance_curve, exit_curve, over_opacity};
-use super::line::{LineDiag, LineLook};
+use super::line::LineLook;
 use super::loupe;
 use super::misclick::bar_away;
 
@@ -62,11 +62,10 @@ impl State {
         self.paint_windows(Taker::Input, |_| true, |_, _, _, _| Go::Always)
     }
 
-    /// Paints the windows while they are still hidden, as a show begins: a picture surface
-    /// keeps this capture's picture once its window shows, so it is painted now, and the
-    /// dim's bands are set. Nothing else: a frame a swap chain presents while its window is
-    /// hidden is never shown (flip model), so the marks layer (and a picture swap chain)
-    /// paints its first frame once the windows are visible, with no 4K frame of the marks
+    /// Paints the windows while they are still hidden, as a show begins: the picture's
+    /// surface keeps this capture's picture once its window shows, so it is painted now, and
+    /// the dim's bands are set. Nothing else: a frame a swap chain presents while its window
+    /// is hidden is never shown (flip model), so the marks layer paints its first frame once the windows are visible, with no 4K frame of the marks
     /// queued on the graphics card before it.
     pub(super) fn paint_hidden(&mut self) -> Result<(), WinError> {
         self.pictures_only = true;
@@ -104,11 +103,9 @@ impl State {
     /// at their next signal. A signal `ready` takes is tagged with `taker`, the caller's
     /// path ([`Window::took`]), for the log of highlight changes that wait.
     ///
-    /// During a drag, a window whose late-latched frame waits for its time ([`Window::latch`])
-    /// presents nothing until it is due. After each frame of the drag the swap chain's
-    /// frame statistics are counted ([`crate::frame_pacing::DragFrames::record_swap`]);
-    /// while late latching, they also set the latch's margin
-    /// ([`crate::late_latch::Margin::observe`]).
+    /// A window whose late-latched frame waits for its time ([`Window::latch`]) presents
+    /// nothing until it is due. After each frame of a drag the swap chain's frame statistics
+    /// are counted ([`crate::frame_pacing::DragFrames::record_swap`]).
     pub(super) fn paint_windows(
         &mut self,
         taker: Taker,
@@ -138,8 +135,6 @@ impl State {
         let shown_check = self.shown_check;
         let frame_drawn_now = self.frame_drawn;
         let pictures_only = self.pictures_only;
-        // The misses this drag's frames show feed the late latch's margin.
-        let latching = self.latches() && self.latch.timer.is_some();
         let lens_at = self.lens_at_time(now);
         // The lens while selecting as this frame shows it (its dim set per window), and the
         // size label's fade as it steps aside for it.
@@ -465,13 +460,6 @@ impl State {
         // The zone line, for its one drawer on each window's highlight layer
         // ([`super::Window::put_line`]); none while the colour picker shows.
         let zone = motion.marks.zone.filter(|_| !picking);
-        // For the `diag:` lines of the zone line ([`super::logging::diag_zone`]): what the
-        // pointer lights.
-        let diag_hover = selection.hover_rect();
-        let line_diag = LineDiag {
-            hover: diag_hover,
-            reason: None,
-        };
         let scale = s.bar.scale_percent;
         // What every window's frame key shares, hashed once for this pass at the first
         // window that needs a key ([`frame_key_shared`]).
@@ -525,7 +513,7 @@ impl State {
                 )
             });
             let key = frame_key_finish(shared, markup.lens.as_ref(), dim);
-            let picture_due = !w.picture_shown && (!pictures_only || w.picture.is_surface());
+            let picture_due = !w.picture_shown;
             // At the exit the marks layer keeps its last frame (bars, selection, toolbar,
             // flyout) and the compositor fades it out: no frames of ours. Not
             // while the Text extractor's glow holds the windows: its "Text copied" toast
@@ -851,13 +839,8 @@ impl State {
                     let deferred = w.deferred.take();
                     let prev_latch = w.latch.take();
                     latch_cleared |= prev_latch.is_some();
-                    let latch = prev_latch.filter(|l| l.due && latch_active);
-                    if latch.is_some() && latching {
-                        self.latch.margin.latched();
-                    }
                     if s.drag.is_some() {
                         let paint = painting.elapsed();
-                        self.latch.margin.record_paint(paint);
                         let presented = marks_presented.unwrap_or(painting);
                         let times = FrameTimes {
                             signal: w.signal_seen,
@@ -935,7 +918,7 @@ impl State {
                 dim,
                 dark: s.dark,
             };
-            let done = w.put_line(&self.renderer, want, look, line_diag)?;
+            let done = w.put_line(&self.renderer, want, look)?;
             if done.changed {
                 commit = true;
                 // The line changed on screen, though the marks may not.
@@ -1029,21 +1012,7 @@ impl State {
                     } else {
                         w.stack.fade_marks(&marks_leave())?;
                     }
-                    super::logging::diag_zone(
-                        "exit",
-                        if painted_dim {
-                            "fade_with_dim"
-                        } else {
-                            "marks_leave"
-                        },
-                        "marks",
-                        Some(origin),
-                        None,
-                        None,
-                        diag_hover,
-                        None,
-                    );
-                    w.line_exit(line_diag)?;
+                    w.line_exit()?;
                 } else {
                     // The entrance: begun a frame back, so the dim's first visible step
                     // comes with the capture bar's first frame.
@@ -1154,12 +1123,9 @@ impl State {
                 w.vblank.observe(sample);
             }
             if let Some(drag) = drag {
-                let stretch = drag.record_swap(index, sample);
+                drag.record_swap(index, sample);
                 if trace_on || drag.should_sample_mode() {
                     drag.record_mode(w.marks.target.presentation_mode());
-                }
-                if let Some(stretch) = stretch.filter(|_| latching) {
-                    self.latch.margin.observe(stretch);
                 }
             }
         }
@@ -1168,18 +1134,6 @@ impl State {
                 s.last_marks_at = Some((at, frame_turns));
             }
             if let Some(h) = highlight_now {
-                if s.highlight_shown != Some(h) {
-                    super::logging::diag_zone(
-                        "lit",
-                        s.zones.why(),
-                        "session",
-                        None,
-                        s.highlight_shown.flatten(),
-                        h,
-                        diag_hover,
-                        None,
-                    );
-                }
                 s.highlight_shown = Some(h);
             }
         }

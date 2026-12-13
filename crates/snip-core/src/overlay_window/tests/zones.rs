@@ -12,8 +12,8 @@ use snip_render::MarksSet;
 use snip_settings::{RectangleZones, ZonesLight};
 
 use super::super::zones::{
-    CLICK_SLOP_DIP, CRUMB_SHOWS, FIRST_TUNE, WarmSnap, ZONE_HOLD, ZONES_HINT, ZONES_HINT_REST,
-    ZONES_HINT_TIMES, breadcrumb, click_slop_px,
+    CLICK_SLOP_DIP, CRUMB_SHOWS, FIRST_TUNE, ZONES_HINT, ZONES_HINT_REST, ZONES_HINT_TIMES,
+    breadcrumb, click_slop_px,
 };
 use super::*;
 
@@ -110,19 +110,14 @@ fn settled_overlay(quick_markup: bool) -> Overlay {
 fn settled_overlay_at(quick_markup: bool, pointer: fn() -> Option<Point>) -> Overlay {
     let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.state.borrow_mut().pointer_now = pointer;
-    let overlay = zones_shown(
+    zones_shown(
         overlay,
         layout,
         quick_markup,
         RectangleZones::Parts,
         false,
         ZonesLight::Settled,
-    );
-    // Warm snap as it ships, whatever the environment says.
-    if let Some(s) = overlay.state.borrow_mut().session.as_mut() {
-        s.zones.set_warm_snap(true, ZONE_HOLD, true);
-    }
-    overlay
+    )
 }
 
 fn overlay_lit(
@@ -736,43 +731,6 @@ fn glide(
 }
 
 #[test]
-fn zone_settled_lights_nothing_while_travelling_and_lights_once_the_pointer_settles() {
-    // Follow off (`SNIP_ZONE_FOLLOW=0`): the lens's settle, and the speed gate once warm.
-    let overlay = settled_overlay(false);
-    overlay
-        .state
-        .borrow_mut()
-        .session
-        .as_mut()
-        .unwrap()
-        .zones
-        .set_warm_snap(true, ZONE_HOLD, false);
-    let t0 = Instant::now();
-    // 4 px a report at 100 % is 500 DIP/s: travelling across the pane and the button.
-    let travel = glide(&overlay, t0, 0, at(160, 230), 4, 25);
-    assert!(travel.iter().all(Option::is_none), "{travel:?}");
-    // 1 px a report (125 DIP/s) on the button: lit once slow (from the fourth slow
-    // report, 32 ms of them) for the dwell (110 ms).
-    let slow = glide(&overlay, t0, 200, at(250, 230), 1, 20);
-    let first = slow.iter().position(Option::is_some);
-    assert_eq!(first, Some(18), "{slow:?}");
-    assert_eq!(slow.last(), Some(&Some(button())));
-    // Away fast (40 px a report): the zone goes as the pointer leaves it, and nothing
-    // else lights on the way.
-    let away = glide(&overlay, t0, 360, at(290, 230), 40, 8);
-    assert_eq!(away[0], Some(button()), "kept while the pointer is in it");
-    assert!(away[1..].iter().all(Option::is_none), "{away:?}");
-    // A rest lights where the pointer stopped (in the window, past the pane), by the
-    // lens's timer alone.
-    let last = t0 + Duration::from_millis(360 + 8 * 7);
-    overlay
-        .state
-        .borrow_mut()
-        .on_loupe_timer(last + Duration::from_millis(140));
-    assert_eq!(lit(&overlay), Some(window()));
-}
-
-#[test]
 fn zone_settled_lens_clock_is_set_for_the_dwell_itself() {
     const REST_DWELL: Duration = FIRST_TUNE.rest;
     let armed = |o: &Overlay| {
@@ -924,21 +882,16 @@ fn zone_settled_changes_nothing_under_a_resting_pointer() {
     assert_eq!(lit(&overlay), Some(button()));
 }
 
-/// [`settled_overlay`] with warm snap's switches as given, follow off (`SNIP_ZONE_FOLLOW=0`,
-/// the speed gate), and Windows' animations on as far as the hover goes: a zone the pointer
-/// leaves is held for its flight.
-fn warm_overlay(quick_markup: bool, on: bool, hold: Duration) -> Overlay {
-    snap_overlay(quick_markup, on, hold, false)
-}
-
-fn snap_overlay(quick_markup: bool, on: bool, hold: Duration, follow: bool) -> Overlay {
+/// [`settled_overlay`] as it ships, with Windows' animations on.
+fn follow_overlay(quick_markup: bool) -> Overlay {
     let overlay = settled_overlay(quick_markup);
-    {
-        let mut state = overlay.state.borrow_mut();
-        let s = state.session.as_mut().unwrap();
-        s.animations = true;
-        s.zones.set_warm_snap(on, hold, follow);
-    }
+    overlay
+        .state
+        .borrow_mut()
+        .session
+        .as_mut()
+        .unwrap()
+        .animations = true;
     overlay
 }
 
@@ -951,182 +904,11 @@ fn first_light(overlay: &Overlay, t0: Instant) {
     assert_eq!(crawl.last(), Some(&Some(button())));
 }
 
-/// The hover's warm snap: whether it is warm, whether the lit zone is held, and why what
-/// is lit last changed.
-fn snap(overlay: &Overlay) -> (bool, bool, &'static str) {
+/// The hover's warm snap: whether it is warm, and whether the lit zone is held.
+fn snap(overlay: &Overlay) -> (bool, bool) {
     let state = overlay.state.borrow();
     let zones = &state.session.as_ref().unwrap().zones;
-    (zones.warm(), zones.held(), zones.why())
-}
-
-#[test]
-fn zone_warm_holds_the_zone_the_pointer_leaves_and_changes_to_the_one_it_lands_on() {
-    let overlay = warm_overlay(false, true, ZONE_HOLD);
-    let t0 = Instant::now();
-    first_light(&overlay, t0);
-    assert_eq!(snap(&overlay), (true, false, "settle"));
-    // Away fast into the pane (40 px a report, 5000 DIP/s): the button stays lit, held.
-    let away = glide(&overlay, t0, 160, at(290, 230), 40, 5);
-    assert_eq!(away, [Some(button()); 5]);
-    assert_eq!(snap(&overlay), (true, true, "settle"));
-    // It lands (2 px a report): the pane lights at the first report whose speed over 32 ms
-    // is under 600 DIP/s, the fourth, with no dwell and straight from the button: one
-    // change from zone to zone, which the marks fly.
-    let land = glide(&overlay, t0, 200, at(452, 230), 2, 6);
-    assert_eq!(land[..3], [Some(button()); 3], "{land:?}");
-    assert_eq!(land[3..], [Some(pane()); 3], "{land:?}");
-    assert_eq!(snap(&overlay), (true, false, "warm_flight"));
-}
-
-#[test]
-fn zone_warm_hold_runs_out_and_the_next_zone_still_lights_where_the_pointer_lands() {
-    let overlay = warm_overlay(false, true, ZONE_HOLD);
-    let t0 = Instant::now();
-    first_light(&overlay, t0);
-    // A long way at 25 px a report: the third report (176 ms) leaves the button, which is
-    // held from then for 160 ms.
-    let away = glide(&overlay, t0, 160, at(290, 230), 25, 22);
-    assert_eq!(away, [Some(button()); 22]);
-    // The lens's clock is set for the hold's end, and takes the zone away then with no
-    // move: nothing is lit while the pointer travels on.
-    let end = t0 + Duration::from_millis(176) + ZONE_HOLD;
-    assert_eq!(overlay.state.borrow().zones_light_due(), Some(end));
-    overlay.state.borrow_mut().on_loupe_timer(end);
-    assert_eq!(lit(&overlay), None);
-    assert_eq!(snap(&overlay), (true, false, "hold_end"));
-    // Still warm: the window lights where the pointer lands, at the fourth slow report,
-    // not after a dwell.
-    let land = glide(&overlay, t0, 336, at(817, 230), 2, 6);
-    assert_eq!(land[..3], [None; 3], "{land:?}");
-    assert_eq!(land[3..], [Some(window()); 3], "{land:?}");
-    assert_eq!(snap(&overlay), (true, false, "warm"));
-}
-
-#[test]
-fn zone_warm_cools_600_ms_after_the_last_zone_went_on_space_and_at_a_press() {
-    let overlay = warm_overlay(false, true, ZONE_HOLD);
-    let t0 = Instant::now();
-    let hover = |p: Point, ms: u64| {
-        overlay
-            .state
-            .borrow_mut()
-            .hover_zone_at(p, t0 + Duration::from_millis(ms));
-        overlay
-            .state
-            .borrow_mut()
-            .session
-            .as_mut()
-            .unwrap()
-            .last_pointer = Some(p);
-    };
-    first_light(&overlay, t0);
-    // Onto bare desktop: nothing is held there, the zone goes at once.
-    hover(at(1000, 650), 160);
-    assert_eq!(lit(&overlay), None);
-    assert_eq!(snap(&overlay), (true, false, "nowhere"));
-    // Warm for 600 ms with nothing lit, then cold: the next light waits for the dwell
-    // again (lit at the 19th report of a crawl, as the first light of a capture is).
-    hover(at(1001, 650), 752);
-    assert!(snap(&overlay).0, "warm 592 ms after");
-    hover(at(1002, 650), 760);
-    assert!(!snap(&overlay).0, "cold 600 ms after");
-    let crawl = glide(&overlay, t0, 800, at(250, 230), 1, 20);
-    assert_eq!(
-        crawl.iter().position(Option::is_some),
-        Some(18),
-        "{crawl:?}"
-    );
-    assert_eq!(snap(&overlay), (true, false, "settle"));
-    // Space: muted and cold; Space again lights the zone under the settled pointer, warm.
-    hover(at(270, 230), 960);
-    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
-    assert_eq!(lit(&overlay), None);
-    assert!(!snap(&overlay).0, "cold on Space");
-    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
-    assert_eq!(lit(&overlay), Some(button()));
-    assert!(snap(&overlay).0);
-    // A press: cold, whatever it becomes.
-    overlay.state.borrow_mut().on_down(at(270, 230));
-    assert!(!snap(&overlay).0, "cold at a press");
-}
-
-#[test]
-fn zone_held_is_neither_clicked_nor_stepped_a_press_and_the_wheel_end_the_hold_first() {
-    let held = |quick_markup: bool| {
-        let overlay = warm_overlay(quick_markup, true, ZONE_HOLD);
-        let t0 = Instant::now();
-        first_light(&overlay, t0);
-        glide(&overlay, t0, 160, at(290, 230), 40, 5);
-        assert_eq!(lit(&overlay), Some(button()));
-        assert!(snap(&overlay).1, "held, the pointer in the pane");
-        overlay
-    };
-    // Quick markup: a click during the hold takes the zone under the press (unseen, as with
-    // nothing lit), never the held one the pointer has left.
-    let overlay = held(true);
-    let p = at(450, 230);
-    overlay.state.borrow_mut().on_down(p);
-    assert_eq!(lit(&overlay), None, "the held zone went before the press");
-    overlay.state.borrow_mut().on_up(p);
-    let (region, _, _) = selection_and_strip(&overlay);
-    assert_eq!(region, Some(Region::Rect(pane())));
-    // The wheel during the hold: the zone goes, and the wheel is not the overlay's.
-    let overlay = held(false);
-    assert!(!overlay.state.borrow_mut().zone_wheel(120));
-    assert_eq!(lit(&overlay), None);
-    assert_eq!(snap(&overlay), (true, false, "hold_cut"));
-}
-
-#[test]
-fn zone_warm_switched_off_waits_for_the_settle_each_time_and_a_hold_of_0_holds_nothing() {
-    let ms = Duration::from_millis;
-    assert_eq!(
-        WarmSnap::parse(None, None, None),
-        WarmSnap {
-            on: true,
-            hold: ZONE_HOLD,
-            follow: true,
-        }
-    );
-    assert_eq!(
-        WarmSnap::parse(Some("0"), Some("120"), Some("off")),
-        WarmSnap {
-            on: false,
-            hold: ms(120),
-            follow: false,
-        }
-    );
-    assert_eq!(
-        WarmSnap::parse(Some("1"), Some("soon"), None).hold,
-        ZONE_HOLD
-    );
-    // The same hop as with warm snap on, by what lights after each report.
-    let hop = |on: bool, hold: Duration| {
-        let overlay = warm_overlay(false, on, hold);
-        let t0 = Instant::now();
-        first_light(&overlay, t0);
-        let away = glide(&overlay, t0, 160, at(290, 230), 40, 5);
-        let land = glide(&overlay, t0, 200, at(452, 230), 2, 20);
-        (away, land.iter().position(Option::is_some), snap(&overlay))
-    };
-    let left = [Some(button()), None, None, None, None];
-    // Off: the zone goes as the pointer leaves it, and the pane lights after the dwell
-    // (110 ms from the fourth slow report).
-    assert_eq!(
-        hop(false, ZONE_HOLD),
-        (left.to_vec(), Some(17), (false, false, "settle"))
-    );
-    // On with no hold: the zone goes as the pointer leaves it, and the pane lights where
-    // the pointer lands, from nothing.
-    assert_eq!(
-        hop(true, Duration::ZERO),
-        (left.to_vec(), Some(3), (true, false, "warm"))
-    );
-}
-
-/// [`settled_overlay`] as it ships (follow on), with Windows' animations on.
-fn follow_overlay(quick_markup: bool) -> Overlay {
-    snap_overlay(quick_markup, true, ZONE_HOLD, true)
+    (zones.warm(), zones.held())
 }
 
 #[test]
@@ -1137,7 +919,7 @@ fn zone_follow_lights_after_a_short_dwell_then_follows_at_any_speed_for_the_whol
     // 60 ms after the pace first reads slow at the second; the lens's measure takes 110.
     let crawl = glide(&overlay, t0, 0, at(250, 230), 1, 20);
     assert_eq!(crawl.iter().position(Option::is_some), Some(9), "{crawl:?}");
-    assert_eq!(snap(&overlay), (true, false, "settle"));
+    assert_eq!(snap(&overlay), (true, false));
     // Away at 5000 DIP/s (40 px a report): each zone lights in the move that reaches it,
     // the button, the pane, the window; nothing held, nothing for the clock to do. (Each
     // report past the button and the pane is more than 12 DIP from them, where a gap would
@@ -1147,17 +929,17 @@ fn zone_follow_lights_after_a_short_dwell_then_follows_at_any_speed_for_the_whol
     want.extend([Some(pane()); 5]);
     want.extend([Some(window()); 2]);
     assert_eq!(away, want);
-    assert_eq!(snap(&overlay), (true, false, "follow"));
+    assert_eq!(snap(&overlay), (true, false));
     assert_eq!(overlay.state.borrow().zones_light_due(), None);
     // Onto bare desktop: nothing lit there; back on the window 1.7 s later, still warm: it
     // lights in that move, no dwell.
     assert_eq!(glide(&overlay, t0, 300, at(1000, 650), 0, 1), [None]);
-    assert_eq!(snap(&overlay), (true, false, "nowhere"));
+    assert_eq!(snap(&overlay), (true, false));
     assert_eq!(
         glide(&overlay, t0, 2000, at(850, 230), 0, 1),
         [Some(window())]
     );
-    assert_eq!(snap(&overlay), (true, false, "warm"));
+    assert_eq!(snap(&overlay), (true, false));
 }
 
 #[test]
@@ -1275,9 +1057,6 @@ fn zones_bench_hover_per_move() {
         .collect();
     let t0 = Instant::now();
     // The last one warm: its first light, by a crawl, before the clock starts.
-    if let Some(s) = overlays[4].state.borrow_mut().session.as_mut() {
-        s.zones.set_warm_snap(true, ZONE_HOLD, true);
-    }
     glide(&overlays[4], t0, 0, at(250, 230), 1, 20);
     assert!(lit(&overlays[4]).is_some());
     let mut tick = 200u64;
@@ -1471,68 +1250,57 @@ fn assert_between(r: Rect, a: Rect, b: Rect, step: &str) {
     );
 }
 
-/// A warm hop, with follow: the line flies to the pane in the move that reaches it, at
-/// speed, from where it is. With follow off: it stays through the hold, then flies to the
-/// zone the pointer lands on.
+/// A warm hop: the line flies to the pane in the move that reaches it, at speed, from
+/// where it is.
 #[test]
 fn zone_warm_hop_flies_the_one_line_to_where_the_pointer_lands() {
-    for follow in [true, false] {
-        let mut overlay = zones_animated();
-        overlay.set_zones_light(ZonesLight::Settled);
-        if let Some(s) = overlay.state.borrow_mut().session.as_mut() {
-            s.zones.set_warm_snap(true, ZONE_HOLD, follow);
-        }
-        let t0 = Instant::now();
-        let hover = |overlay: &mut Overlay, x: i32, ms: u64| {
-            {
-                let mut state = overlay.state.borrow_mut();
-                if state.hover_zone_at(at(x, 230), t0 + Duration::from_millis(ms)) {
-                    state.redraw();
-                }
-            }
-            turn(overlay);
-            line(overlay)
-        };
-        let flies = |overlay: &Overlay, step: &str| {
-            let v = overlay.state.borrow().windows[0].line.shown().unwrap();
-            assert_eq!(v.entrance, None, "{step}");
-            assert_between(v.rect, button(), pane(), step);
-        };
-        // The first light, after the dwell: the button's line comes in.
-        for i in 0..20 {
-            hover(&mut overlay, 250 + i, 8 * u64::try_from(i).unwrap());
-        }
-        settles_on(&mut overlay, "first light", Some(button()));
-        // Away fast (40 px a report), the second report 20 px past the button (within
-        // 12 DIP of it, a gap would still pick it).
-        for i in 0..5 {
-            let l = hover(
-                &mut overlay,
-                300 + 40 * i,
-                160 + 8 * u64::try_from(i).unwrap(),
-            );
-            let want = if follow && i > 0 { pane() } else { button() };
-            assert_eq!(l, Some((want, 1.0)), "away {i}, follow {follow}");
-            if follow && i == 1 {
-                flies(&overlay, "flies at speed");
+    let mut overlay = zones_animated();
+    overlay.set_zones_light(ZonesLight::Settled);
+    let t0 = Instant::now();
+    let hover = |overlay: &mut Overlay, x: i32, ms: u64| {
+        {
+            let mut state = overlay.state.borrow_mut();
+            if state.hover_zone_at(at(x, 230), t0 + Duration::from_millis(ms)) {
+                state.redraw();
             }
         }
-        // Landing: with follow off, at the fourth slow report the line goes to the pane,
-        // from where it is.
-        for i in 0..6 {
-            let l = hover(
-                &mut overlay,
-                452 + 2 * i,
-                200 + 8 * u64::try_from(i).unwrap(),
-            );
-            let want = if follow || i >= 3 { pane() } else { button() };
-            assert_eq!(l, Some((want, 1.0)), "land {i}, follow {follow}");
-            if !follow && i == 3 {
-                flies(&overlay, "flies from there");
-            }
-        }
-        settles_on(&mut overlay, "landed", Some(pane()));
+        turn(overlay);
+        line(overlay)
+    };
+    let flies = |overlay: &Overlay, step: &str| {
+        let v = overlay.state.borrow().windows[0].line.shown().unwrap();
+        assert_eq!(v.entrance, None, "{step}");
+        assert_between(v.rect, button(), pane(), step);
+    };
+    // The first light, after the dwell: the button's line comes in.
+    for i in 0..20 {
+        hover(&mut overlay, 250 + i, 8 * u64::try_from(i).unwrap());
     }
+    settles_on(&mut overlay, "first light", Some(button()));
+    // Away fast (40 px a report), the second report 20 px past the button (within
+    // 12 DIP of it, a gap would still pick it).
+    for i in 0..5 {
+        let l = hover(
+            &mut overlay,
+            300 + 40 * i,
+            160 + 8 * u64::try_from(i).unwrap(),
+        );
+        let want = if i > 0 { pane() } else { button() };
+        assert_eq!(l, Some((want, 1.0)), "away {i}");
+        if i == 1 {
+            flies(&overlay, "flies at speed");
+        }
+    }
+    // Landing: the pane stays lit.
+    for i in 0..6 {
+        let l = hover(
+            &mut overlay,
+            452 + 2 * i,
+            200 + 8 * u64::try_from(i).unwrap(),
+        );
+        assert_eq!(l, Some((pane(), 1.0)), "land {i}");
+    }
+    settles_on(&mut overlay, "landed", Some(pane()));
 }
 
 /// A zone lit while the last one's line still fades: that line turns back and flies there.

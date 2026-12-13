@@ -22,7 +22,6 @@ use snip_win::WinError;
 use tracing::warn;
 
 use super::Window;
-use super::logging::diag_zone;
 
 /// One window's zone line and what it shows.
 pub(super) struct HighlightLine {
@@ -41,13 +40,6 @@ pub(super) struct LineLook {
     pub(super) scale: u32,
     pub(super) dim: f32,
     pub(super) dark: bool,
-}
-
-/// For the `diag:` line of a change: what the pointer lights, and why.
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct LineDiag {
-    pub(super) hover: Option<Rect>,
-    pub(super) reason: Option<&'static str>,
 }
 
 /// What a [`Window::put_line`] did.
@@ -78,6 +70,7 @@ impl HighlightLine {
     }
 
     /// Whether what it shows is painted again at the next frame.
+    #[cfg(test)]
     pub(super) fn repaints(&self) -> bool {
         self.repaint
     }
@@ -97,14 +90,12 @@ impl Window {
     /// nothing), as [`snip_render::SelectionAnimations::zone_line`] has it at this frame.
     /// Only what differs from what it shows is set: its pieces where it is now, the
     /// compositor's closing in when it comes in, its opacity's curve. A line that does not
-    /// reach this window shows nothing here. One `diag:` line for each change of what it
-    /// goes to or of its opacity's end, none for the steps of a flight.
+    /// reach this window shows nothing here.
     pub(super) fn put_line(
         &mut self,
         renderer: &Renderer,
         want: Option<ZoneLineView>,
         look: LineLook,
-        diag: LineDiag,
     ) -> Result<LineDone, WinError> {
         let origin = self.monitor.bounds;
         let out = line_template(look.scale).out;
@@ -122,21 +113,8 @@ impl Window {
             return Ok(LineDone::default());
         }
         let now = Instant::now();
-        let log = |event: &str, reason: &str, to: Option<&ZoneLineView>| {
-            diag_zone(
-                event,
-                diag.reason.unwrap_or(reason),
-                "line",
-                Some(origin),
-                from.map(|f| f.target),
-                to.map(|t| t.target),
-                diag.hover,
-                to.map(|t| t.opacity.to),
-            );
-        };
         let Some(v) = want else {
             if from.is_some() {
-                log("hide", "gone", None);
                 self.stack.hide_highlight()?;
                 self.line.shown = None;
                 return Ok(LineDone { changed: true });
@@ -145,27 +123,12 @@ impl Window {
         };
         match self.show_line(renderer, from, &v, look, now) {
             Ok(()) => {
-                let event = match from {
-                    None => Some(("show", "hover")),
-                    Some(f) if f.target != v.target => Some(("move", "hover")),
-                    Some(f) if f.opacity.to != v.opacity.to => Some(if v.opacity.to > 0.0 {
-                        ("fade_in", "back")
-                    } else {
-                        ("fade_out", "leave")
-                    }),
-                    Some(_) if self.line.repaint => Some(("repaint", "forgotten")),
-                    Some(_) => None,
-                };
-                if let Some((event, reason)) = event {
-                    log(event, reason, Some(&v));
-                }
                 self.line.repaint = false;
                 self.line.shown = Some(v);
             }
             Err(e) => {
                 // Nothing else draws it: the light shows alone until the next change.
                 warn!("overlay: the zone line failed: {e}");
-                log("failed", "paint", Some(&v));
                 self.line.repaint = false;
                 self.line.shown = None;
                 let _ = self.stack.hide_highlight();
@@ -223,7 +186,7 @@ impl Window {
 
     /// The exit's fade began: the line leaves where it is as marks that go, from the
     /// opacity it has.
-    pub(super) fn line_exit(&mut self, diag: LineDiag) -> Result<LineDone, WinError> {
+    pub(super) fn line_exit(&mut self) -> Result<LineDone, WinError> {
         let Some(mut v) = self.line.shown else {
             return Ok(LineDone::default());
         };
@@ -233,16 +196,6 @@ impl Window {
             to: 0.0,
             since: now,
         };
-        diag_zone(
-            "exit",
-            diag.reason.unwrap_or("marks_leave"),
-            "line",
-            Some(self.monitor.bounds),
-            Some(v.target),
-            None,
-            diag.hover,
-            Some(0.0),
-        );
         self.stack
             .fade_highlight(&v.opacity.curve(), Duration::ZERO)?;
         self.line.shown = Some(v);
@@ -251,18 +204,6 @@ impl Window {
 
     /// The overlay hid: the line shows nothing, and its pixels' memory goes.
     pub(super) fn line_hidden(&mut self) -> Result<(), WinError> {
-        if self.line.shown.is_some() {
-            diag_zone(
-                "hidden",
-                "overlay_hide",
-                "line",
-                Some(self.monitor.bounds),
-                self.line.shown.map(|v| v.target),
-                None,
-                None,
-                None,
-            );
-        }
         self.line.shown = None;
         self.line.repaint = false;
         self.stack.hide_highlight()?;

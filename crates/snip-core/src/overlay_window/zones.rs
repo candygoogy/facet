@@ -20,7 +20,7 @@
 //! unseen; a drag never shows one. `"always"` lights the zone under every move from the
 //! first.
 //!
-//! Warm snap ([`WarmSnap`], with `"settled"`): that settle is for the first light, a quick
+//! Warm snap (with `"settled"`): that settle is for the first light, a quick
 //! one ([`FIRST_TUNE`]). A zone lit makes the hover *warm*, for the rest of the capture:
 //! from then on the zone under the pointer lights at every move, at any speed (follow,
 //! ShareX's way), and a change from one zone to another is the zone line's flight: line and
@@ -29,14 +29,9 @@
 //! one outline following, never a fade between. Cold again at a press, on Space and where
 //! zones may not show.
 //!
-//! `SNIP_ZONE_FOLLOW=0` keeps the speed gate of before instead (the on-screen A/B): the
-//! first light after the lens's settle; warm, the pace reads settled with no dwell
-//! ([`WARM_SLOW_DIP_S`], or [`WARM_REST`] with no move), so the next zone lights where the
-//! pointer lands; a lit zone the pointer leaves on its way is held up to [`ZONE_HOLD`], so
-//! that the zone it lands on is a flight; over the bars, with Ctrl or on bare desktop
-//! nothing is held; cold again also [`ZONE_COOL`] after the last zone went. A zone held is
-//! not under the pointer: a press and the wheel end the hold first
-//! ([`State::end_zone_hold`]).
+//! Warm but where zones may not show, a lit zone the pointer leaves may be held up to
+//! [`ZONE_HOLD`] ([`State::settled_zone`]). A zone held is not under the pointer: a press
+//! and the wheel end the hold first ([`State::end_zone_hold`]).
 //!
 //! With parts, the windows the pointer may go to are asked for ahead once the window list
 //! is in ([`State::prefetch_zones`]), so their parts are there when it arrives.
@@ -46,7 +41,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use snip_capture::{LumaGrid, Wake, ZoneSource};
@@ -58,7 +53,6 @@ use snip_settings::{MagnifierMode, RectangleZones, ZonesLight};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetTimer, WM_APP};
 
-use super::logging::diag_zone;
 use super::loupe::{Pace, PaceTune};
 use super::{HINT_SHOWS, MagneticPixels, Press, Session, State, over_controls};
 
@@ -108,14 +102,14 @@ const CRUMB_GAP: &str = "\u{2026}";
 pub(super) const WARM_SLOW_DIP_S: f32 = 600.0;
 /// Warm: with no report for this long the pointer has landed (5 reports of a 125 Hz mouse).
 pub(super) const WARM_REST: Duration = Duration::from_millis(40);
-/// The pace's measure while warm: no dwell.
+/// The pace's measure while warm (which then follows the pointer): no dwell.
 const WARM_TUNE: PaceTune = PaceTune {
     slow_dip_s: WARM_SLOW_DIP_S,
     dwell: Duration::ZERO,
     rest: WARM_REST,
     fast_dip_s: super::loupe::FAST_DIP_S,
 };
-/// The first light's measure with follow on: settled under 400 DIP/s (3.2 DIP a report of a
+/// The first light's measure: settled under 400 DIP/s (3.2 DIP a report of a
 /// 125 Hz mouse, where a hand decelerating onto a target spends its last 100 ms or more,
 /// and a hand on its way between windows is far over) for 60 ms, or 70 ms with no report
 /// (over 2 of the pace's 24 ms pauses, so a hitch in a sweep is no stop); ended over
@@ -129,86 +123,12 @@ pub(super) const FIRST_TUNE: PaceTune = PaceTune {
     fast_dip_s: 1200.0,
 };
 /// How long a lit zone is held once the pointer has left it on its way, while warm: within
-/// it the zone the pointer lands on is reached by a flight. `SNIP_ZONE_HOLD_MS` sets
-/// another.
+/// it the zone the pointer lands on is reached by a flight.
 pub(super) const ZONE_HOLD: Duration = Duration::from_millis(160);
-/// The longest hold the environment may ask for.
-const ZONE_HOLD_MOST: Duration = Duration::from_millis(1000);
-/// Warm ends this long after the last zone went with none lit since.
-pub(super) const ZONE_COOL: Duration = Duration::from_millis(600);
-/// `0`, `off` or `false`: no warm snap, every light waits for the settle and a zone goes
-/// the moment the pointer leaves it (for the on-screen A/B). On by default.
-const WARM_VAR: &str = "SNIP_ZONE_WARM";
-/// The hold in milliseconds, 0 for none (for the on-screen A/B). [`ZONE_HOLD`] by default.
-const HOLD_VAR: &str = "SNIP_ZONE_HOLD_MS";
-/// `0`, `off` or `false`: warm snap as shipped in v0.3.0 (the speed gate, the hold, the
-/// cooling and the lens's first light) instead of follow, for the on-screen A/B. On by
-/// default.
-const FOLLOW_VAR: &str = "SNIP_ZONE_FOLLOW";
-/// `0`, `off` or `false`: no window's parts are asked for ahead (for the on-screen A/B).
-const PREFETCH_VAR: &str = "SNIP_ZONE_PREFETCH";
 /// At most this many windows are asked for ahead, front to back.
 const PREFETCH_MOST: usize = 8;
 /// A window smaller than this on either side is not asked for ahead, in pixels.
 const PREFETCH_MIN_PX: u32 = 64;
-
-/// Warm snap's switches ([`WARM_VAR`], [`HOLD_VAR`], [`FOLLOW_VAR`]), read once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct WarmSnap {
-    pub(super) on: bool,
-    pub(super) hold: Duration,
-    pub(super) follow: bool,
-}
-
-impl WarmSnap {
-    /// From the three variables' values.
-    pub(super) fn parse(warm: Option<&str>, hold: Option<&str>, follow: Option<&str>) -> WarmSnap {
-        let hold = hold
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(ZONE_HOLD, |ms| {
-                Duration::from_millis(ms).min(ZONE_HOLD_MOST)
-            });
-        WarmSnap {
-            on: crate::warm::switch_on(warm),
-            hold,
-            follow: crate::warm::switch_on(follow),
-        }
-    }
-
-    /// Warm follows the pointer at any speed.
-    fn follows(self) -> bool {
-        self.on && self.follow
-    }
-
-    /// The pace's measure while cold: the quick first light with follow, the lens's without.
-    fn cold_tune(self) -> PaceTune {
-        if self.follows() {
-            FIRST_TUNE
-        } else {
-            PaceTune::SETTLE
-        }
-    }
-}
-
-impl Default for WarmSnap {
-    fn default() -> WarmSnap {
-        static SNAP: OnceLock<WarmSnap> = OnceLock::new();
-        *SNAP.get_or_init(|| {
-            let var = |name| std::env::var(name).ok();
-            WarmSnap::parse(
-                var(WARM_VAR).as_deref(),
-                var(HOLD_VAR).as_deref(),
-                var(FOLLOW_VAR).as_deref(),
-            )
-        })
-    }
-}
-
-/// Whether windows' parts are asked for ahead ([`PREFETCH_VAR`]), read once.
-fn prefetch_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::warm::switch_on(std::env::var(PREFETCH_VAR).ok().as_deref()))
-}
 
 /// Where the overlay gets its zones: [`ZoneSource`], or a stand-in in tests. Every call is
 /// made on the overlay's thread and never waits for another process.
@@ -345,18 +265,11 @@ pub(super) struct ZoneHover {
     /// [`ZonesLight::Settled`] nothing lights before that. `None` once it has moved (or
     /// when not known).
     opened_at: Option<Point>,
-    /// Warm snap's switches.
-    snap: WarmSnap,
     /// Warm: a zone has lit by the settle, and the hover has not cooled since
-    /// ([`ZoneHover::cool`]). It then follows the pointer, or with follow off the pace reads
-    /// by [`WARM_TUNE`].
+    /// ([`ZoneHover::cool`]). It then follows the pointer.
     warm: bool,
-    /// While warm: since when nothing is lit.
-    dark_since: Option<Instant>,
     /// The lit zone is held though the pointer has left it, until then.
     hold_until: Option<Instant>,
-    /// Why what is lit last changed, for the `diag:` line ([`ZoneHover::why`]).
-    why: &'static str,
     /// The windows' parts were asked for ahead in this session ([`State::prefetch_zones`]).
     prefetched: bool,
 }
@@ -388,23 +301,7 @@ impl ZoneHover {
         self.occlude_scratch.reserve();
         self.pace.reserve();
         if !self.warm {
-            self.pace.set_tune(self.snap.cold_tune());
-        }
-    }
-
-    /// Why what is lit last changed, for the `diag:` line of the frame that shows it:
-    /// `settle` (the first light, after the dwell), `follow` (warm, from one zone to the
-    /// one under the pointer, at any speed: a flight), `warm` (warm, lit from nothing:
-    /// where the pointer landed, or back from bare desktop), `warm_flight` (follow off:
-    /// lit where the pointer landed from a zone held, a flight), `hover` (under a move, as
-    /// in Window mode), `wheel`, `left` (the pointer left it), `hold_end` (held, and
-    /// nothing lit in time), `hold_cut` (held, and a press or the wheel came), `nowhere`
-    /// (nothing to light there), `off`.
-    pub(super) fn why(&self) -> &'static str {
-        if self.why.is_empty() {
-            "hover"
-        } else {
-            self.why
+            self.pace.set_tune(FIRST_TUNE);
         }
     }
 
@@ -420,55 +317,25 @@ impl ZoneHover {
         self.hold_until.is_some()
     }
 
-    /// Warm snap's switches as a test wants them.
-    #[cfg(test)]
-    pub(super) fn set_warm_snap(&mut self, on: bool, hold: Duration, follow: bool) {
-        self.snap = WarmSnap { on, hold, follow };
-        if !self.warm {
-            self.pace.set_tune(self.snap.cold_tune());
-        }
-    }
-
     /// Warm, following the pointer at any speed.
     fn following(&self) -> bool {
-        self.warm && self.snap.follows()
+        self.warm
     }
 
-    /// Cold again, for `reason`: nothing is held, and the next light waits for the settle.
-    fn cool(&mut self, reason: &'static str) {
+    /// Cold again: nothing is held, and the next light waits for the settle.
+    fn cool(&mut self) {
         self.hold_until = None;
-        self.dark_since = None;
         if std::mem::take(&mut self.warm) {
-            self.pace.set_tune(self.snap.cold_tune());
-            diag_zone("cold", reason, "session", None, None, None, None, None);
-        }
-    }
-
-    /// Cold again once nothing has been lit for [`ZONE_COOL`]; following, warm stays.
-    fn cool_if_due(&mut self, now: Instant) {
-        if !self.snap.follows()
-            && self
-                .dark_since
-                .is_some_and(|since| now.saturating_duration_since(since) >= ZONE_COOL)
-        {
-            self.cool("cooled");
+            self.pace.set_tune(FIRST_TUNE);
         }
     }
 
     /// A zone is lit (`lit`) or none is, at `now`; `settled`: with
     /// [`ZonesLight::Settled`], where a zone lit makes the hover warm.
-    fn lit_is(&mut self, lit: Option<Rect>, settled: bool, now: Instant) {
-        if lit.is_none() {
-            if self.warm && self.dark_since.is_none() {
-                self.dark_since = Some(now);
-            }
-            return;
-        }
-        self.dark_since = None;
-        if settled && self.snap.on && !self.warm {
+    fn lit_is(&mut self, lit: Option<Rect>, settled: bool) {
+        if lit.is_some() && settled && !self.warm {
             self.warm = true;
             self.pace.set_tune(WARM_TUNE);
-            diag_zone("warm", "lit", "session", None, None, lit, None, None);
         }
     }
 
@@ -671,7 +538,7 @@ impl State {
             return false;
         };
         s.zones.muted = !s.zones.muted;
-        s.zones.cool("space");
+        s.zones.cool();
         self.refresh_zone();
         true
     }
@@ -708,7 +575,6 @@ impl State {
     /// while no hover waits, and drop them at the session's end. Nothing allocates.
     pub(super) fn prefetch_zones(&mut self) {
         if self.rectangle_zones != RectangleZones::Parts
-            || !prefetch_on()
             || !self
                 .session
                 .as_ref()
@@ -824,7 +690,7 @@ impl State {
     pub(super) fn hover_zone_at(&mut self, p: Point, now: Instant) -> bool {
         if self.zones_light == ZonesLight::Always {
             let zone = self.zone_at(p);
-            return self.light_zone(zone, "hover", p, now);
+            return self.light_zone(zone, p, now);
         }
         // Settled: where zones may not show at all (another mode, a selection standing,
         // muted, or before the provider's session, which makes room for the pace) the move
@@ -832,9 +698,9 @@ impl State {
         // takes it, and a zone lights only while it reads settled.
         if !self.session.as_ref().is_some_and(|s| self.zones_on(s)) {
             if let Some(s) = &mut self.session {
-                s.zones.cool("off");
+                s.zones.cool();
             }
-            return self.light_zone(None, "off", p, now);
+            return self.light_zone(None, p, now);
         }
         let scale = self.layout.nearest(p).scale_percent;
         let Some(s) = &mut self.session else {
@@ -848,98 +714,65 @@ impl State {
             }
             s.zones.opened_at = None;
         }
-        s.zones.cool_if_due(now);
         // The pace keeps its samples while following too, for after Space or a press.
         s.zones.pace.sample(p, scale, now);
         if s.zones.following() {
-            let (zone, why) = self.follow_zone(p);
-            return self.light_zone(zone, why, p, now);
+            let zone = self.follow_zone(p);
+            return self.light_zone(zone, p, now);
         }
         let settled = s.zones.pace.shown();
-        let (zone, why) = self.settled_zone(p, settled, now);
-        let changed = self.light_zone(zone, why, p, now);
+        let zone = self.settled_zone(p, settled, now);
+        let changed = self.light_zone(zone, p, now);
         if !settled {
             self.arm_lens_timer(now);
         }
         changed
     }
 
-    /// Warm with follow: the zone under the pointer at `p`, as [`State::zone_at`] finds it,
-    /// and why ([`ZoneHover::why`]).
-    fn follow_zone(&mut self, p: Point) -> (Option<Rect>, &'static str) {
-        let lit = self.session.as_ref().and_then(|s| s.selection.zone());
-        let zone = self.zone_at(p);
-        let why = match (lit, zone) {
-            (_, None) => "nowhere",
-            (Some(_), Some(_)) => "follow",
-            (None, Some(_)) => "warm",
-        };
-        (zone, why)
+    /// Warm with follow: the zone under the pointer at `p`, as [`State::zone_at`] finds it.
+    fn follow_zone(&mut self, p: Point) -> Option<Rect> {
+        self.zone_at(p)
     }
 
-    /// The zone the pointer at `p` lights at `now` with [`ZonesLight::Settled`], and why
-    /// (as [`ZoneHover::why`]): when `settled`, the one under it as [`State::zone_at`]
+    /// The zone the pointer at `p` lights at `now` with [`ZonesLight::Settled`]: when `settled`, the one under it as [`State::zone_at`]
     /// finds it; otherwise nothing new, only the zone already lit: while the pointer is
-    /// still in it and, warm, for [`WarmSnap::hold`] after it left, where something could
+    /// still in it and, warm, for [`ZONE_HOLD`] after it left, where something could
     /// light (the window under the pointer is still hit, so its zones are asked for before
     /// it settles there). With Windows' "Animation effects" off nothing is held: there is
     /// no flight to hold it for.
-    fn settled_zone(
-        &mut self,
-        p: Point,
-        settled: bool,
-        now: Instant,
-    ) -> (Option<Rect>, &'static str) {
-        let Some(s) = &mut self.session else {
-            return (None, "off");
-        };
+    fn settled_zone(&mut self, p: Point, settled: bool, now: Instant) -> Option<Rect> {
+        let s = self.session.as_mut()?;
         let lit = s.selection.zone();
         if settled {
-            let held = s.zones.hold_until.take().is_some();
-            let warm = s.zones.warm;
-            let zone = self.zone_at(p);
-            let why = match (lit, zone) {
-                (_, None) => "nowhere",
-                (Some(_), Some(_)) if held => "warm_flight",
-                (Some(_), Some(_)) => "hover",
-                (None, Some(_)) if warm => "warm",
-                (None, Some(_)) => "settle",
-            };
-            return (zone, why);
+            s.zones.hold_until = None;
+            return self.zone_at(p);
         }
         let hit = self.zone_hit(p).is_some();
-        let Some(s) = &mut self.session else {
-            return (None, "off");
-        };
+        let s = self.session.as_mut()?;
         if !hit {
             s.zones.hold_until = None;
-            return (None, "nowhere");
+            return None;
         }
-        let Some(zone) = lit else {
-            return (None, "left");
-        };
+        let zone = lit?;
         if zone.contains(p) {
             s.zones.hold_until = None;
-            return (lit, "hover");
+            return lit;
         }
         let hold = if s.zones.warm && s.animations {
-            s.zones.snap.hold
+            ZONE_HOLD
         } else {
             Duration::ZERO
         };
         let until = match s.zones.hold_until {
             Some(until) => until,
-            None if hold.is_zero() => return (None, "left"),
-            None => {
-                diag_zone("hold", "left", "session", None, lit, None, None, None);
-                *s.zones.hold_until.insert(now + hold)
-            }
+            None if hold.is_zero() => return None,
+            None => *s.zones.hold_until.insert(now + hold),
         };
         if now < until {
-            (lit, "hover")
+            lit
         } else {
             s.zones.hold_until = None;
-            (None, "hold_end")
+            None
         }
     }
 
@@ -955,26 +788,17 @@ impl State {
         }
         // The chain was that zone's.
         s.zones.chain.clear();
-        if s.selection.set_zone(None) {
-            s.zones.why = "hold_cut";
-        }
-        s.zones.lit_is(s.selection.zone(), false, Instant::now());
+        s.selection.set_zone(None);
         if zones_hint_shows(s) {
             self.end_hint(true);
         }
         true
     }
 
-    /// Lights `zone` (or none), for `why` ([`ZoneHover::why`]), for the pointer at `p` at
+    /// Lights `zone` (or none), for the pointer at `p` at
     /// `now`; true when that changed what shows. The wheel's hint follows the rest; the
     /// breadcrumb goes where nothing is lit.
-    fn light_zone(
-        &mut self,
-        zone: Option<Rect>,
-        why: &'static str,
-        p: Point,
-        now: Instant,
-    ) -> bool {
+    fn light_zone(&mut self, zone: Option<Rect>, p: Point, now: Instant) -> bool {
         let settled = self.zones_light == ZonesLight::Settled;
         let Some(s) = &mut self.session else {
             return false;
@@ -983,10 +807,7 @@ impl State {
             s.zones.rest = Some((p, now));
         }
         let changed = s.selection.set_zone(zone);
-        if changed {
-            s.zones.why = why;
-        }
-        s.zones.lit_is(s.selection.zone(), settled, now);
+        s.zones.lit_is(s.selection.zone(), settled);
         if zone.is_none() && zones_hint_shows(s) {
             self.end_hint(true);
         }
@@ -1063,13 +884,12 @@ impl State {
         if s.zones.following() {
             return;
         }
-        s.zones.cool_if_due(now);
         let settled = s.zones.pace.tick(now);
         if !settled && s.zones.hold_until.is_none_or(|until| now < until) {
             return;
         }
-        let (zone, why) = self.settled_zone(p, settled, now);
-        self.light_zone(zone, why, p, now);
+        let zone = self.settled_zone(p, settled, now);
+        self.light_zone(zone, p, now);
     }
 
     /// When the hint about the wheel is due, if the pointer rests till then: while it has
@@ -1271,13 +1091,13 @@ impl State {
         let changed = if self.zones_light == ZonesLight::Always || s.press.is_some() {
             self.hover_zone(p)
         } else if s.zones.following() && self.zones_on(s) {
-            let (zone, why) = self.follow_zone(p);
-            self.light_zone(zone, why, p, Instant::now())
+            let zone = self.follow_zone(p);
+            self.light_zone(zone, p, Instant::now())
         } else {
             let settled = s.zones.opened_at.is_none() && s.zones.pace.shown();
             let now = Instant::now();
-            let (zone, why) = self.settled_zone(p, settled, now);
-            self.light_zone(zone, why, p, now)
+            let zone = self.settled_zone(p, settled, now);
+            self.light_zone(zone, p, now)
         };
         if changed {
             self.redraw();
@@ -1295,7 +1115,7 @@ impl State {
         self.end_zone_hold();
         let Some(s) = &mut self.session else { return };
         // A click takes a zone or a drag starts: either way the hover starts cold after.
-        s.zones.cool("press");
+        s.zones.cool();
         s.zones.unseen = None;
         s.zones.slop = slop;
         s.selection.set_zone_slop(slop);
@@ -1359,7 +1179,6 @@ impl State {
         };
         let picked = lit.and_then(|r| s.zones.level.wheel_from(&s.zones.chain, r, notches));
         if s.selection.set_zone(picked.map(|z| z.rect)) {
-            s.zones.why = "wheel";
             self.redraw();
         }
         self.show_crumbs(picked);

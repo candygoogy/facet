@@ -7,9 +7,8 @@
 //! The overlay opens focused, as in real use; `--unfocused` has it open as over a
 //! full-screen program, without the focus (as earlier runs did).
 //! `--gap-seconds N` leaves N idle seconds, with no input, before each key press, so each
-//! press comes after Core's idle trim (10 s after the last drawing) when it is on: the trim
-//! is on by default (`SNIP_IDLE_TRIM=0` turns it off for A/B comparison). `--pause-s N` is
-//! the same option under another name.
+//! press comes after Core's idle trim (10 s after the last drawing). `--pause-s N` is the
+//! same option under another name.
 //! `--prefix-lead-ms N` holds Win+Shift N ms before the S (default 5, as every earlier run;
 //! real presses hold them about 80 to 500 ms, `cargo xtask uselog`), so work Facet does at
 //! the prefix shows. `--grant-foreground` has the pattern, in front, let Facet take the

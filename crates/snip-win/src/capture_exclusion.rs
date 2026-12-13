@@ -6,8 +6,10 @@
 //! own windows capturable, so a screen recording of Facet at work (`cargo xtask demo`)
 //! shows its recording bar, border, card and toast. It never touches another program's
 //! windows: it only stops Facet from setting the flag on its own. Off by default; any other
-//! value, or none, is off.
+//! value, or none, is off. Read only in builds with the `test-hooks` feature: the shipped
+//! program always leaves its windows out.
 
+#[cfg(feature = "test-hooks")]
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::HWND;
@@ -22,6 +24,14 @@ pub fn show_chrome_from(value: Option<&str>) -> bool {
 }
 
 /// Whether this process runs with the demo switch on ([`DEMO_SHOW_CHROME_VAR`]), read once.
+/// Never without the `test-hooks` feature.
+#[cfg(not(feature = "test-hooks"))]
+pub fn demo_show_chrome() -> bool {
+    false
+}
+
+/// Whether this process runs with the demo switch on ([`DEMO_SHOW_CHROME_VAR`]), read once.
+#[cfg(feature = "test-hooks")]
 pub fn demo_show_chrome() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {

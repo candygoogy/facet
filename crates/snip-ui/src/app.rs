@@ -15,8 +15,7 @@
 //! its first frame as Windows tells it the window is about to show (`WM_SHOWWINDOW`), so no
 //! empty Mica window is ever seen, and DWM plays Windows' open animation over that frame
 //! (it plays it only for a window's first show, never for an uncloak or a show after a
-//! hide). `SNIP_UI_SHOW_EARLY=1` lets GPUI show it as it is made, before its first frame, as
-//! before 2026-12-11.
+//! hide).
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -50,7 +49,9 @@ use snip_settings::Settings;
 pub const LINGER: Duration = Duration::from_secs(3 * 60);
 /// How long a copy started with `warm` waits for its first window.
 pub const WARM_LINGER: Duration = Duration::from_secs(15);
-/// The variable that replaces [`LINGER`], in milliseconds.
+/// The variable that replaces [`LINGER`], in milliseconds; read only with the `test-hooks`
+/// feature.
+#[cfg(feature = "test-hooks")]
 const LINGER_VAR: &str = "SNIP_UI_LINGER_MS";
 
 /// What reaches GPUI's thread from other threads.
@@ -280,21 +281,17 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
 }
 
 /// `SNIP_UI_WARM_HEADLESS=1`: a warm start waits headless for its first window, which then
-/// makes the GPU's device after the click (the behaviour before 2026-12-10).
+/// makes the GPU's device after the click (the behaviour before 2026-12-10). Only with the
+/// `test-hooks` feature.
 fn warm_starts_headless() -> bool {
-    std::env::var("SNIP_UI_WARM_HEADLESS").is_ok_and(|v| v.trim() == "1")
+    snip_win::test_var_os!("SNIP_UI_WARM_HEADLESS")
+        .is_some_and(|v| v.to_str().map(str::trim) == Some("1"))
 }
 
-/// `SNIP_UI_SHOW_EARLY=1`: a new window comes on the screen as it is made, before its first
-/// frame (the behaviour before 2026-12-11), for an A/B of the open.
-fn shows_early() -> bool {
-    std::env::var("SNIP_UI_SHOW_EARLY").is_ok_and(|v| v.trim() == "1")
-}
-
-/// `SNIP_UI_LINGER_MS`, else [`LINGER`].
+/// `SNIP_UI_LINGER_MS` (only with the `test-hooks` feature), else [`LINGER`].
 fn linger_from_env() -> Duration {
-    std::env::var(LINGER_VAR)
-        .ok()
+    snip_win::test_var_os!(LINGER_VAR)
+        .and_then(|v| v.into_string().ok())
         .and_then(|v| v.trim().parse().ok())
         .map_or(LINGER, Duration::from_millis)
 }
@@ -676,9 +673,7 @@ fn open_window(
     let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
     let mut main = None;
     let backdrop = window_backdrop(cx.global::<State>().theme);
-    // Made hidden, the window is shown once it is made ([`show_once_made`]); early, GPUI
-    // shows it as it is made.
-    let early = shows_early();
+    // Made hidden, the window is shown once it is made ([`show_once_made`]).
     let shown = Rc::new(Cell::new(true));
     let handle = cx
         .open_window(
@@ -689,8 +684,8 @@ fn open_window(
                     appears_transparent: crate::widgets::title_bar::NATIVE_CAPTION,
                     ..Default::default()
                 }),
-                focus: early,
-                show: early,
+                focus: false,
+                show: false,
                 is_resizable: resizable,
                 // Home's size; Settings' navigation and a page beside it fit in it too.
                 window_min_size: resizable.then(main_window::min_size),
@@ -705,7 +700,7 @@ fn open_window(
             |window, cx| {
                 measure::stamp("window_made");
                 // On GPUI's test platform (no window handle) nothing shows it.
-                if !early && let Some(hwnd) = hwnd(window) {
+                if let Some(hwnd) = hwnd(window) {
                     shown.set(false);
                     let rect = client_rect_of(bounds, snip_win::primary_scale());
                     let show = Box::new(move || {

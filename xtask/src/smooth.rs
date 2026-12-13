@@ -50,9 +50,7 @@ window sweep (slow and fast), and pin zoom (Ctrl+wheel in and out). Slow is 500 
 Pass mark per scenario: no late frame (at most one among its first two frames), latency
 p95 at most two refresh intervals. Exit code 0 only if every scenario passes. Beside them
 the report shows, not judged, Facet's own count of each drag's refreshes that showed no new
-frame, from its swap chains' frame statistics (DXGI). Facet inherits the environment:
-`SNIP_LATE_LATCH=1` turns its late latching of drags on for the run (the report says
-which).
+frame, from its swap chains' frame statistics (DXGI).
 
   --only <names>  only the scenarios whose names contain one of these (comma-separated,
                   `-` for a space), such as `resize,new-rect-large`

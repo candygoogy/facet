@@ -1,0 +1,86 @@
+//! `cargo xtask check`'s guard on the shipped programs: no developer or test environment
+//! variable (`SNIP_DATA_DIR`, `SNIP_NO_SYSTEM_CHANGES`, `SNIP_FRAME_TRACE`...) may be read
+//! by `facet.exe`, `facet-ui.exe` or `facet-video.exe` as the installer builds them. Those
+//! variables are read only with each crate's `test-hooks` feature, which leaves their names
+//! out of the program altogether; so the guard builds the programs the installer's way and
+//! looks for any `SNIP_` name in their bytes, as UTF-8 and as UTF-16 (a wide string literal).
+
+/// The shipped programs the guard scans, in the release folder.
+pub const PROGRAMS: [&str; 3] = ["facet.exe", "facet-ui.exe", "facet-video.exe"];
+
+/// The prefix every developer or test variable's name starts with.
+const PREFIX: &str = "SNIP_";
+
+/// A character a variable's name may go on with after [`PREFIX`].
+fn name_char(c: u8) -> bool {
+    c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_'
+}
+
+/// Every `SNIP_` name in `bytes` (the prefix followed by at least one upper-case letter,
+/// digit or underscore), as UTF-8 or as UTF-16LE, once each, sorted. String literals sit
+/// next to each other without a separator, so a name may run on into the next literal's
+/// first capitals; it is reported all the same.
+pub fn snip_names(bytes: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    let prefix = PREFIX.as_bytes();
+    // UTF-8 (and ASCII).
+    let mut i = 0;
+    while let Some(at) = find(&bytes[i..], prefix) {
+        let start = i + at;
+        let mut end = start + prefix.len();
+        while end < bytes.len() && name_char(bytes[end]) {
+            end += 1;
+        }
+        if end > start + prefix.len() {
+            names.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+        }
+        i = start + 1;
+    }
+    // UTF-16LE: each character followed by a zero byte.
+    let wide: Vec<u8> = prefix.iter().flat_map(|&c| [c, 0]).collect();
+    let mut i = 0;
+    while let Some(at) = find(&bytes[i..], &wide) {
+        let start = i + at;
+        let mut end = start + wide.len();
+        let mut name = PREFIX.to_owned();
+        while end + 1 < bytes.len() && bytes[end + 1] == 0 && name_char(bytes[end]) {
+            name.push(char::from(bytes[end]));
+            end += 2;
+        }
+        if name.len() > PREFIX.len() {
+            names.push(name);
+        }
+        i = start + 1;
+    }
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// Where `needle` first occurs in `haystack`.
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_found_as_utf8_and_as_utf16() {
+        let mut bytes = b"\0\0abcSNIP_DATA_DIRsettings.toml\0SNIP_\0SNIP_X1_Y".to_vec();
+        for c in "zzSNIP_UI_MEASURE.".encode_utf16() {
+            bytes.extend(c.to_le_bytes());
+        }
+        assert_eq!(
+            snip_names(&bytes),
+            ["SNIP_DATA_DIR", "SNIP_UI_MEASURE", "SNIP_X1_Y"]
+        );
+    }
+
+    #[test]
+    fn a_program_without_them_has_none() {
+        assert!(snip_names(b"facet.exe snip-core snip ready SNIP_ Snip_DATA").is_empty());
+        assert!(snip_names(b"").is_empty());
+    }
+}

@@ -17,7 +17,7 @@ use snip_win::screenclip::AlwaysStatus;
 use tracing::{error, info};
 use windows::Win32::Foundation::E_FAIL;
 
-use crate::app::{App, AppHandle, DATA_DIR_VAR};
+use crate::app::{App, AppHandle};
 use crate::command::{Command, Switch, mode_from_name, name_from_mode};
 
 /// How often [`keep_ipc`] tries again to listen.
@@ -27,7 +27,7 @@ const LISTEN_RETRY: Duration = Duration::from_secs(3);
 /// `SNIP_DATA_DIR` names, if any: a test copy's pipe is its own, and a test's `snip quit`
 /// never reaches the user's Core.
 pub fn core_pipe_name() -> Result<String, WinError> {
-    let dir = std::env::var_os(DATA_DIR_VAR).filter(|d| !d.is_empty());
+    let dir = snip_win::test_var_os!(crate::app::DATA_DIR_VAR).filter(|d| !d.is_empty());
     session_pipe_name(dir.as_deref().map(Path::new))
         .map_err(|e| win_error("pipe: find this session's user", e))
 }

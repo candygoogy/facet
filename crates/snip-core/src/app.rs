@@ -100,7 +100,7 @@ use crate::notify::{
 };
 use crate::overlay_window::{
     Activation, CaptureSource, CloseReason, ExtractorOptions, FrameTurn, Overlay, OverlayResult,
-    WarmShow, paints_first,
+    paints_first,
 };
 use crate::pin::{PinEvent, PinId, PinManager, PinOptions, PinRequest};
 use crate::prefix_warm::{self, PrefixWarm};
@@ -127,7 +127,8 @@ const FRAME_WAIT_LIMIT_MS: u32 = 50;
 const TOAST_LATE: Duration = Duration::from_millis(250);
 
 /// When set, the settings file, the journal and the logs live in this folder instead of
-/// `%APPDATA%\Facet` and `%LOCALAPPDATA%\Facet`.
+/// `%APPDATA%\Facet` and `%LOCALAPPDATA%\Facet`. This variable and the two below are read
+/// only in builds with the `test-hooks` feature ([`snip_win::test_var_os`]).
 pub const DATA_DIR_VAR: &str = "SNIP_DATA_DIR";
 /// When set to `1`, Core changes no Windows setting and logs what it would have changed.
 pub const NO_SYSTEM_CHANGES_VAR: &str = "SNIP_NO_SYSTEM_CHANGES";
@@ -143,12 +144,12 @@ pub const TEST_REGISTRY_VAR: &str = "SNIP_TEST_REGISTRY";
 
 /// The test store [`TEST_REGISTRY_VAR`] names, if it is set and not empty and
 /// [`DATA_DIR_VAR`] names a data folder of its own.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "test-hooks"))]
 pub fn test_registry() -> Option<TestRegistryStore> {
-    let tag = std::env::var(TEST_REGISTRY_VAR)
-        .ok()
+    let tag = snip_win::test_var_os!(TEST_REGISTRY_VAR)
+        .and_then(|tag| tag.into_string().ok())
         .filter(|tag| !tag.is_empty())?;
-    let dir = std::env::var_os(DATA_DIR_VAR).filter(|d| !d.is_empty())?;
+    let dir = snip_win::test_var_os!(DATA_DIR_VAR).filter(|d| !d.is_empty())?;
     let usual: Vec<PathBuf> = ["LOCALAPPDATA", "APPDATA"]
         .iter()
         .filter_map(std::env::var_os)
@@ -157,8 +158,9 @@ pub fn test_registry() -> Option<TestRegistryStore> {
     (!is_one_of(Path::new(&dir), &usual)).then(|| TestRegistryStore::new(&tag))
 }
 
-/// The test store [`TEST_REGISTRY_VAR`] names: never in a release build.
-#[cfg(not(debug_assertions))]
+/// The test store [`TEST_REGISTRY_VAR`] names: never in a release build, nor without the
+/// `test-hooks` feature.
+#[cfg(not(all(debug_assertions, feature = "test-hooks")))]
 pub fn test_registry() -> Option<TestRegistryStore> {
     None
 }
@@ -186,7 +188,7 @@ fn is_one_of(dir: &Path, folders: &[PathBuf]) -> bool {
 /// Whether [`DATA_DIR_VAR`] names a data folder of this copy's own (tests, the end-to-end
 /// harness), not the user's `%LOCALAPPDATA%\Facet` (or snip's `%LOCALAPPDATA%\snip`).
 fn own_data_folder() -> bool {
-    let Some(dir) = std::env::var_os(DATA_DIR_VAR).filter(|d| !d.is_empty()) else {
+    let Some(dir) = snip_win::test_var_os!(DATA_DIR_VAR).filter(|d| !d.is_empty()) else {
         return false;
     };
     let usual: Vec<PathBuf> = std::env::var_os("LOCALAPPDATA")
@@ -384,7 +386,7 @@ impl Options {
     ///
     /// A test copy ([`TEST_REGISTRY_VAR`]) gets [`Options::headless`] over its test store.
     pub fn core() -> Options {
-        let skip = std::env::var(NO_SYSTEM_CHANGES_VAR).is_ok_and(|v| v == "1");
+        let skip = snip_win::test_var_os!(NO_SYSTEM_CHANGES_VAR).is_some_and(|v| v == "1");
         if let Some(store) = test_registry() {
             let mut options = Options::headless(Box::new(store));
             options.system_changes = !skip;
@@ -1434,10 +1436,10 @@ fn overlay_activation(check: &FullScreenCheck) -> Activation {
 }
 
 /// Whether holding the screenshot prefix (`Win+Shift`) may open Desktop Duplication ahead
-/// of `S`: only when enabled and no full-screen app or game is in front, so holding
-/// `Win+Shift` in a game never disturbs Independent Flip or causes a frame hitch.
-fn should_warm_duplication(env_enabled: bool, full_screen_app: bool) -> bool {
-    env_enabled && !full_screen_app
+/// of `S`: only when no full-screen app or game is in front, so holding `Win+Shift` in a
+/// game never disturbs Independent Flip or causes a frame hitch.
+fn should_warm_duplication(full_screen_app: bool) -> bool {
+    !full_screen_app
 }
 
 /// Whether freezing the screen may schedule a deferred live-screen WGC capture to scrub a
@@ -2076,7 +2078,7 @@ impl App {
             }
         };
         if !system_changes {
-            info!("{NO_SYSTEM_CHANGES_VAR}=1: no Windows setting is changed");
+            info!("system changes off: no Windows setting is changed");
         }
         // Step 3 of the start-up order (main.rs): the entries the copy named snip recorded
         // under its names are put back to their originals and dropped, BEFORE
@@ -2361,9 +2363,8 @@ impl App {
     /// Desktop Duplication sessions for every monitor are made now, on this thread, which
     /// owns the device; no frame is taken, so the freeze at S still gets the screen as it is
     /// then. Not while a capture is under way or Core is paused, not on the lock screen,
-    /// not over a full-screen app, and not with `SNIP_WARM_DUPLICATION=0`. Under the same
-    /// rules, after a quiet spell, the overlay's first frame is painted ahead off-screen
-    /// ([`prefix_warm`]; not with `SNIP_PREFIX_WARM=0`).
+    /// and not over a full-screen app. Under the same rules, after a quiet spell, the
+    /// overlay's first frame is painted ahead off-screen ([`prefix_warm`]).
     fn on_prefix(&mut self, held: bool) {
         if !held {
             self.drop_warm(DropReason::Released);
@@ -2382,7 +2383,6 @@ impl App {
             }
             return;
         }
-        let env_enabled = warm::enabled();
         let ready = !self.paused
             && !self.busy()
             && self.overlay.is_some()
@@ -2391,17 +2391,15 @@ impl App {
             // SAFETY: plain Win32 query returning the current foreground HWND (or null).
             unsafe { GetForegroundWindow() }.0 as isize
         };
-        let warm_paint = prefix_warm::enabled();
-        let check = ((env_enabled || warm_paint) && ready).then(self.full_screen_check);
+        let check = ready.then(self.full_screen_check);
         let full_screen_app = check
             .as_ref()
             .is_some_and(FullScreenCheck::is_full_screen_app);
         if full_screen_app {
             debug!("warm duplication skipped: full-screen app in front");
         }
-        let allowed = ready && should_warm_duplication(env_enabled, full_screen_app);
-        let paint =
-            warm_paint && ready && !full_screen_app && self.prefix_warm.on_prefix(Instant::now());
+        let allowed = ready && should_warm_duplication(full_screen_app);
+        let paint = ready && !full_screen_app && self.prefix_warm.on_prefix(Instant::now());
         let overlay = &mut self.overlay;
         let made = self.warm.on_held(allowed, Instant::now(), || {
             let layout = snip_win::monitors().ok()?;
@@ -2450,7 +2448,6 @@ impl App {
         // The pins' chromes lent to the overlay's hidden windows now, off the open's path.
         if ready
             && self.pins.count() > 0
-            && crate::pin::cover_on()
             && let Some(o) = self
                 .overlay
                 .as_ref()
@@ -2483,9 +2480,8 @@ impl App {
     /// Does ahead what the first capture after Core starts, or after a display change,
     /// would otherwise do cold, off any capture's path: the queries
     /// the capture and its show make, one set of Desktop Duplication sessions made and
-    /// dropped (no frame taken; not with `SNIP_WARM_DUPLICATION=0`), and the overlay's
-    /// windows shown once unseen ([`Overlay::warm_up`]; `SNIP_WARM_OVERLAY`). One log line
-    /// says what it cost.
+    /// dropped (no frame taken), and the overlay's queries warmed ([`Overlay::warm_up`]).
+    /// One log line says what it cost.
     fn warm_overlay(&mut self, why: &'static str) {
         if self.busy() || !snip_win::desktop_is_interactive() {
             info!(
@@ -2502,8 +2498,8 @@ impl App {
         let check_ms = ms_since(started);
         let duplication = Instant::now();
         let (layout, device) = (snip_win::monitors(), overlay.device());
-        let sessions = match (warm::enabled(), &layout, &device) {
-            (true, Ok(layout), Ok(device)) => WarmDuplication::make(device, layout).len(),
+        let sessions = match (&layout, &device) {
+            (Ok(layout), Ok(device)) => WarmDuplication::make(device, layout).len(),
             _ => 0,
         };
         let duplication_ms = ms_since(duplication);
@@ -2517,7 +2513,7 @@ impl App {
             _ => None,
         };
         let hdr_ms = ms_since(hdr);
-        let done = overlay.warm_up(WarmShow::from_env());
+        let done = overlay.warm_up();
         info!(
             why,
             queries_ms = check_ms + done.queries_ms,
@@ -2525,11 +2521,6 @@ impl App {
             sessions,
             hdr_converter,
             hdr_ms,
-            windows_ms = done.windows_ms,
-            windows_shown = done.shown,
-            how = ?done.how,
-            skipped = done.skipped,
-            foreground_kept = done.foreground_kept,
             total_ms = ms_since(started),
             "warm-up: overlay"
         );
@@ -3496,7 +3487,7 @@ impl App {
     fn schedule_idle_trim(&mut self) {
         let in_use = self.renderer_in_use();
         self.prefix_warm.on_turn(in_use, Instant::now);
-        if self.renderer.is_none() || !idle_trim::enabled() {
+        if self.renderer.is_none() {
             return;
         }
         match self.idle_trim.on_turn(in_use) {
@@ -4594,7 +4585,6 @@ impl App {
         // menus), and the first frame is painted ahead while they wait for the compositor's
         // first frame; the freeze then takes it from them ([`prefix_warm::cold_open_overlaps`]).
         let overlap = prefix_warm::cold_open_overlaps(
-            prefix_warm::enabled() && warm::enabled(),
             warm.is_some(),
             check.is_some(),
             check
@@ -4727,7 +4717,7 @@ impl App {
         offer_video(overlay, &self.settings, start);
         // Windows the show would make again (a new monitor layout or device) are made now, so
         // the pins, the toast and the card are lent to the windows that show.
-        let lends = (self.pins.count() > 0 && crate::pin::cover_on())
+        let lends = self.pins.count() > 0
             || self.toast.is_some()
             || self.preview.as_ref().is_some_and(Preview::is_open);
         if lends && let Err(e) = overlay.ready_windows(frozen.layout()) {
@@ -4735,7 +4725,7 @@ impl App {
         }
         // The frozen picture leaves the pins' chromes out: lent to the overlay's windows, they
         // stay above them as they show, then fade out instead of vanishing.
-        if self.pins.count() > 0 && crate::pin::cover_on() {
+        if self.pins.count() > 0 {
             self.pins.cover(&overlay.windows_for(frozen.layout()));
         }
         // So are the toast and the corner card: lent the same way, they leave there (the
@@ -6348,7 +6338,7 @@ impl App {
 
     /// Pins the capture of `region`, Quick markup's `drawing` painted in: the pin shows at
     /// once in the selection's place, its picture copied on the graphics card from the
-    /// frozen monitors, over the overlay's closing windows ([`crate::pin::land_on`]): the
+    /// frozen monitors, on top of every topmost window, over the overlay's closing windows: the
     /// same pixels as their frozen picture there (and the drawing, which fades out with
     /// their marks), so what is seen is the pin landing, its ring settling, its shadow
     /// rising and its badge coming, while the dim fades out round it. Under them, their
@@ -6365,7 +6355,8 @@ impl App {
     ) {
         let started = Instant::now();
         // The pointer's shape before and after, for the log: a change while the pin's windows
-        // show is the suspected cause of a pin's rare 9.4 ms more ([`crate::pin::first`]).
+        // show is the suspected cause of a pin's rare 9.4 ms more (so the closing overlay
+        // lets clicks through only after the pin is made, [`Overlay::hand_back_now`]).
         let pointer = snip_win::cursor_state().map(|c| c.handle);
         // As for a copy: never the pointer in the picture.
         if frozen.clean_pending() {
@@ -6374,11 +6365,6 @@ impl App {
         let pinned = match self.overlay.as_ref() {
             Some(overlay) => {
                 let renderer = overlay.renderer();
-                let below = if crate::pin::land_on() {
-                    Vec::new()
-                } else {
-                    overlay.window_handles()
-                };
                 let bounds = region_bounds(&region);
                 let mut images = Vec::new();
                 let mut failed = None;
@@ -6403,7 +6389,7 @@ impl App {
                     None => {
                         let parts: Vec<_> = images.iter().map(|(i, at)| (i, *at)).collect();
                         self.pins
-                            .pin(&renderer, &parts, drawing.as_ref(), &region, &below)
+                            .pin(&renderer, &parts, drawing.as_ref(), &region, &[])
                     }
                 }
             }
@@ -8623,10 +8609,8 @@ mod tests {
 
     #[test]
     fn warm_duplication_is_skipped_over_full_screen_app() {
-        assert!(!should_warm_duplication(true, true));
-        assert!(should_warm_duplication(true, false));
-        assert!(!should_warm_duplication(false, false));
-        assert!(!should_warm_duplication(false, true));
+        assert!(!should_warm_duplication(true));
+        assert!(should_warm_duplication(false));
     }
 
     #[test]

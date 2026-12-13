@@ -1,13 +1,16 @@
 //! `cargo xtask`: project automation.
 //!
-//! `cargo xtask check` runs the formatter check, the lints, the tests, the licence
-//! check, the boundary check and the local-path check, in that order, and stops at the
-//! first failure. The tests run under cargo-nextest
+//! `cargo xtask check` runs the formatter check, the lints (the workspace's every target,
+//! then the shipped programs without their tests' `test-hooks` feature), the tests, the
+//! licence check, the boundary check, the local-path check and the shipped-programs check
+//! (`shipped.rs`: built as the installer builds them, they hold no developer or test
+//! variable's name), in that order, and stops at the first failure. The tests run under cargo-nextest
 //! (one process per test, in parallel) when it is installed, else under `cargo test`; doc
 //! tests are skipped either way, as the workspace has none.
 //!
 //! `cargo xtask boundaries` checks crate dependency boundaries (`boundaries.rs`),
-//! `cargo xtask paths` scans tracked files for local workspace paths (`paths.rs`), and
+//! `cargo xtask paths` scans tracked files for local workspace paths (`paths.rs`),
+//! `cargo xtask shipped` runs the shipped-programs check alone (`shipped.rs`), and
 //! `cargo xtask bench-diff <base> <new> [--fail-pct <N>]` compares two benchmark reports
 //! (`bench_diff.rs`).
 //!
@@ -37,9 +40,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
-use xtask::{bench_diff, boundaries, licences, paths, regsnap, uselog};
+use xtask::{bench_diff, boundaries, licences, paths, regsnap, shipped, uselog};
 
-const USAGE: &str = "usage: cargo xtask check | licences | boundaries | paths | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--dir <folder>] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] [--grant-foreground] [--region full] 
+const USAGE: &str = "usage: cargo xtask check | licences | boundaries | paths | shipped | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--dir <folder>] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] [--grant-foreground] [--region full] 
                      [--out <file>] [--dir <folder>] | uselog [--since <date>] [--log <path>] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--countdown-runs N] [--out <file>] [--dir <folder>] [--help] 
                      | soak --active|--passive --hours N [--interval-minutes M] 
                      [--with-recording] [--with-ui] [--with-editor] [--out <file>] [--help] 
@@ -68,6 +71,7 @@ fn main() -> ExitCode {
             report(workspace_root().and_then(|root| check_boundaries(&cargo(), &root)))
         }
         ["paths"] => report(workspace_root().and_then(|root| check_paths(&root))),
+        ["shipped"] => report(workspace_root().and_then(|root| check_shipped(&cargo(), &root))),
         ["bench-diff", rest @ ..] => report(bench_diff::run(&to_strings(rest))),
         ["e2e", rest @ ..] => report(workspace_root().and_then(|root| {
             e2e::e2e(
@@ -131,6 +135,7 @@ enum Step {
     Licences,
     Boundaries,
     Paths,
+    Shipped,
 }
 
 const STEPS: &[(&str, Step)] = &[
@@ -146,10 +151,28 @@ const STEPS: &[(&str, Step)] = &[
             "warnings",
         ]),
     ),
+    // The shipped programs' code as the installer builds it: lib and bins only, so no
+    // dev-dependency turns the `test-hooks` feature on (the step above lints with it on).
+    (
+        "clippy-shipped",
+        Step::Cargo(&[
+            "clippy",
+            "-p",
+            "snip-core",
+            "-p",
+            "snip-ui",
+            "-p",
+            "snip-video",
+            "--",
+            "-D",
+            "warnings",
+        ]),
+    ),
     ("test", Step::Tests),
     ("licences", Step::Licences),
     ("boundaries", Step::Boundaries),
     ("paths", Step::Paths),
+    ("shipped", Step::Shipped),
 ];
 
 /// The tests under cargo-nextest: only slow and failing tests are listed, then a summary.
@@ -181,6 +204,7 @@ fn check() -> Result<(), String> {
             Step::Licences => check_licences(&cargo, &root),
             Step::Boundaries => check_boundaries(&cargo, &root),
             Step::Paths => check_paths(&root),
+            Step::Shipped => check_shipped(&cargo, &root),
         };
         result.map_err(|e| format!("{label} failed: {e}"))?;
         println!(
@@ -300,6 +324,34 @@ fn check_boundaries(cargo: &OsString, root: &Path) -> Result<(), String> {
     Err(format!(
         "{} dependency boundary violation(s) found",
         violations.len()
+    ))
+}
+
+/// Builds the shipped programs as the installer does (no `test-hooks`) and fails when one
+/// of them holds a developer or test variable's name ([`shipped::snip_names`]).
+fn check_shipped(cargo: &OsString, root: &Path) -> Result<(), String> {
+    let dir = e2e::build_shipped(cargo, root, false)?;
+    let mut found = 0;
+    for program in shipped::PROGRAMS {
+        let path = dir.join(program);
+        let bytes =
+            std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let names = shipped::snip_names(&bytes);
+        for name in &names {
+            eprintln!("  {program}: {name}");
+        }
+        found += names.len();
+    }
+    if found == 0 {
+        println!(
+            "xtask: no developer or test variable in {}",
+            shipped::PROGRAMS.join(", ")
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "{found} developer or test variable name(s) in the shipped programs: read them only \
+         with the crate's `test-hooks` feature (`snip_win::test_var_os!`)"
     ))
 }
 

@@ -3,6 +3,24 @@
 //!
 //! Thin safe wrappers over Windows calls. Every unsafe block states why it is sound.
 
+/// The value of the developer or test environment variable `$name`, as
+/// [`std::env::var_os`] gives it, in builds of the calling crate with its `test-hooks`
+/// feature; `None`, as if it were unset, without it, where the name is not even compiled into
+/// the program. The `cfg` is checked where the macro is used, so each crate that reads such a
+/// variable has a `test-hooks` feature of its own (the shipped programs leave all of them off;
+/// `cargo xtask check` scans them).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! test_var_os {
+    ($name:expr) => {{
+        #[cfg(feature = "test-hooks")]
+        let value = ::std::env::var_os($name);
+        #[cfg(not(feature = "test-hooks"))]
+        let value: ::std::option::Option<::std::ffi::OsString> = ::std::option::Option::None;
+        value
+    }};
+}
+
 pub mod announce;
 mod banner_click;
 mod capture_exclusion;

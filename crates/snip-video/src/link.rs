@@ -14,6 +14,7 @@ use snip_ipc::{RecState, Request};
 use tracing::{info, warn};
 
 /// Core's `SNIP_DATA_DIR`: when set, Core's settings, data and pipe are that folder's own.
+/// Read only with the `test-hooks` feature.
 pub const DATA_DIR_VAR: &str = "SNIP_DATA_DIR";
 /// How often a failed report is tried again.
 pub const RETRY: Duration = Duration::from_secs(2);
@@ -22,7 +23,7 @@ const SEND_TIMEOUT_MS: u32 = 1000;
 
 /// The folder `SNIP_DATA_DIR` names, if set and not empty.
 pub fn data_dir_override() -> Option<PathBuf> {
-    std::env::var_os(DATA_DIR_VAR)
+    snip_win::test_var_os!(DATA_DIR_VAR)
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
 }

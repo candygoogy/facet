@@ -4,7 +4,6 @@ mod app;
 pub mod cleanup;
 mod command;
 mod compositor_stats;
-mod diag;
 mod editor;
 mod editor_window;
 mod frame_pacing;

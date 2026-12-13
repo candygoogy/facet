@@ -40,9 +40,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use snip_core::logging::CrashLog;
 use snip_core::{
-    App, Command, DATA_DIR_VAR, Options, Switch, USAGE, cleanup, core_pipe_name, helper_path,
-    keep_ipc, logging, parse_command, ran_before, request_for, start_ui, system_store,
-    test_registry, video_helper_path, warm_capture_sound,
+    App, Command, Options, Switch, USAGE, cleanup, core_pipe_name, helper_path, keep_ipc, logging,
+    parse_command, ran_before, request_for, start_ui, system_store, test_registry,
+    video_helper_path, warm_capture_sound,
 };
 use snip_ipc::{IpcError, Reply, Request, data_dir_instance};
 use snip_win::legacy::{self, FolderMove};
@@ -80,7 +80,8 @@ const RESTART_SETTLE: Duration = Duration::from_millis(300);
 const HELPER_WAIT: Duration = Duration::from_secs(2);
 /// Set to 1, a test copy's `uninstall-cleanup` ends the helpers beside it as the installed
 /// program's does. A test copy otherwise leaves them: other tests run `facet-ui.exe` and
-/// `facet-video.exe` from the same folder.
+/// `facet-video.exe` from the same folder. Read only with the `test-hooks` feature.
+#[cfg(feature = "test-hooks")]
 const END_HELPERS_VAR: &str = "SNIP_TEST_END_HELPERS";
 /// Core's program files: only a process of one of these names is ended. `snip.exe` is the
 /// copy installed under the working name, which an upgrade may find still running.
@@ -316,7 +317,7 @@ fn uninstall_cleanup(journal_dirs: &[PathBuf], instance: &str) -> ExitCode {
     let test = test_registry().is_some();
     // A test copy leaves the helpers alone unless asked ([`END_HELPERS_VAR`]): other tests
     // run them from the same folder.
-    let end_helpers = !test || std::env::var(END_HELPERS_VAR).is_ok_and(|v| v == "1");
+    let end_helpers = !test || snip_win::test_var_os!(END_HELPERS_VAR).is_some_and(|v| v == "1");
     if end_helpers {
         end_helper();
     }
@@ -560,7 +561,8 @@ impl Folders {
     /// The folders: `SNIP_DATA_DIR` for all three files, else `%APPDATA%\Facet` and
     /// `%LOCALAPPDATA%\Facet`. `None` when the variables are not set. Looks at no file.
     fn find() -> Option<Folders> {
-        if let Some(dir) = std::env::var_os(DATA_DIR_VAR).filter(|d| !d.is_empty()) {
+        if let Some(dir) = snip_win::test_var_os!(snip_core::DATA_DIR_VAR).filter(|d| !d.is_empty())
+        {
             let dir = PathBuf::from(dir);
             return Some(Folders {
                 settings_file: dir.join("settings.toml"),

@@ -14,6 +14,11 @@ path = "src/main.rs"
 # `snip --crash-test panic|exception` (or `SNIP_CRASH_TEST`) crashes Core 1 s after it starts,
 # for `tests/crash.rs`. Never in the shipped program.
 crash-test = []
+# Developer and test environment variables (`SNIP_DATA_DIR`, `SNIP_NO_SYSTEM_CHANGES`, ...):
+# read only with this feature. On for every build the tools make (`cargo test`, nextest,
+# `cargo xtask e2e|bench|smooth|demo|soak|rec-test`); off in the installer's build, so the
+# shipped program behaves as with every one of them unset (`cargo xtask check` scans it).
+test-hooks = ["snip-win/test-hooks"]
 
 # Starts real facet.exe processes that crash; needs the feature above.
 [[test]]
@@ -74,6 +79,8 @@ embed-resource.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+# This crate's own tests, and the facet.exe they start, with the test hooks on.
+snip-core = { path = ".", features = ["test-hooks"] }
 snip-capture = { path = "../snip-capture", features = ["test-support"] }
 # `calls`: tests check that no recognition ran.
 snip-ocr = { path = "../snip-ocr", features = ["test-support"] }

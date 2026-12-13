@@ -153,8 +153,7 @@ const SETTLE_SLOW: f64 = 125.0;
 const SETTLE_CREEP_MS: f64 = 400.0;
 /// snip-core's first light (`zones::FIRST_TUNE`, the `loupe` pace's span) the light's
 /// delay is judged by: the slow speed (DIP/s), the span it is measured over, the dwell
-/// under it and the dwell at rest (ms). With `SNIP_ZONE_FOLLOW=0` they are the lens's 250,
-/// 110 and 130.
+/// under it and the dwell at rest (ms).
 const ZONES_SLOW_DIP_S: f64 = 400.0;
 const ZONES_SLOW_SPAN_MS: f64 = 32.0;
 const ZONES_DWELL_MS: f64 = 60.0;
@@ -3190,11 +3189,6 @@ fn report(
         opt(dwm),
         opt(cadence)
     );
-    let _ = writeln!(
-        t,
-        "- {}",
-        late_latch_note(std::env::var("SNIP_LATE_LATCH").ok())
-    );
     let _ = writeln!(t, "- {}", activation_note(ctx.unfocused));
     if !recorder {
         return report_log_only(t, rows, outcomes, planned);
@@ -3320,21 +3314,6 @@ fn report(
     }
     details(&mut t, rows, outcomes);
     t
-}
-
-/// The report's line on snip's late latching, which follows `SNIP_LATE_LATCH` (`value`,
-/// `None` when unset) as snip inherits it from this run: on for `1`, `on` or `true`, as
-/// snip reads it.
-fn late_latch_note(value: Option<String>) -> String {
-    let on = value.as_deref().is_some_and(|v| {
-        let v = v.trim();
-        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-    });
-    if on {
-        "Late latching **on** (`SNIP_LATE_LATCH` set for this run)".to_owned()
-    } else {
-        "Late latching off (`SNIP_LATE_LATCH=1` in the environment turns it on)".to_owned()
-    }
 }
 
 /// The report's line on how the overlays open: focused unless `unfocused`.

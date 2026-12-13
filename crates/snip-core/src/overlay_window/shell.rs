@@ -4,50 +4,18 @@
 //! user could not select inside it. Snipping Tool has the same limit; snip dismisses the
 //! surface once the overlay shows, off the first frame's path, then takes the foreground.
 //!
-//! How (`SNIP_START_DISMISS`, for comparing them on a real Start menu):
-//! - `esc` (the default): an Esc, sent only while the shell surface is the foreground window
-//!   and Win, Ctrl and Alt are up (so it is no shortcut), tagged so snip's hook hands it on.
-//!   Every one of those surfaces closes on Esc. Taking the foreground is tried meanwhile, as
-//!   it costs nothing and would let the surface close by itself.
-//! - `focus`: only taking the foreground again, so the surface closes as it does when
-//!   another window is activated.
-//! - `off`: nothing; the overlay takes its keys from the hook, as before.
+//! How: an Esc, sent only while the shell surface is the foreground window and Win, Ctrl
+//! and Alt are up (so it is no shortcut), tagged so snip's hook hands it on. Every one of
+//! those surfaces closes on Esc. Taking the foreground is tried meanwhile, as it costs
+//! nothing and would let the surface close by itself.
 
-use std::sync::OnceLock;
 use std::time::Duration;
-
-/// How a shell surface is dismissed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DismissMethod {
-    Off,
-    Focus,
-    Esc,
-}
-
-impl DismissMethod {
-    /// From `SNIP_START_DISMISS`'s value: `off`, `focus` or `esc`; anything else (or none)
-    /// is the default, `esc`.
-    pub(super) fn parse(value: Option<&str>) -> DismissMethod {
-        match value.map(str::trim) {
-            Some(v) if v.eq_ignore_ascii_case("off") => DismissMethod::Off,
-            Some(v) if v.eq_ignore_ascii_case("focus") => DismissMethod::Focus,
-            _ => DismissMethod::Esc,
-        }
-    }
-
-    pub(super) fn from_env() -> DismissMethod {
-        static METHOD: OnceLock<DismissMethod> = OnceLock::new();
-        *METHOD.get_or_init(|| {
-            DismissMethod::parse(std::env::var("SNIP_START_DISMISS").ok().as_deref())
-        })
-    }
-}
 
 /// How often the dismissal looks again, while it runs.
 pub(super) const DISMISS_EVERY_MS: u32 = 10;
 /// The longest it runs: after that the overlay stays as it is, its keys from the hook.
 const DISMISS_FOR: Duration = Duration::from_secs(2);
-/// How many times the foreground is taken while the surface is up, in the `esc` method.
+/// How many times the foreground is taken while the surface is up and a modifier is held.
 const FOCUS_TRIES: u32 = 3;
 /// How many Esc presses at most: a second one in case the first only cleared Search's
 /// text or went back a page in Start.
@@ -58,7 +26,6 @@ const ESCAPE_GAP: Duration = Duration::from_millis(400);
 /// What the dismissal knows on one of its ticks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DismissView {
-    pub(super) method: DismissMethod,
     /// Since the dismissal started.
     pub(super) elapsed: Duration,
     /// Since the last Esc was sent, if one was.
@@ -91,12 +58,12 @@ pub(super) enum DismissStep {
 }
 
 /// The dismissal's decision on one tick. Once the surface has gone (another window in
-/// front) the overlay takes the foreground, whatever the method.
+/// front) the overlay takes the foreground.
 pub(super) fn dismiss_step(v: DismissView) -> DismissStep {
     if v.ours {
         return DismissStep::Done;
     }
-    if v.elapsed >= DISMISS_FOR || v.method == DismissMethod::Off {
+    if v.elapsed >= DISMISS_FOR {
         return DismissStep::GiveUp;
     }
     if v.none {
@@ -105,19 +72,17 @@ pub(super) fn dismiss_step(v: DismissView) -> DismissStep {
     if !v.shell {
         return DismissStep::TakeForeground;
     }
-    match v.method {
-        DismissMethod::Off => DismissStep::GiveUp,
-        DismissMethod::Focus => DismissStep::TakeForeground,
-        DismissMethod::Esc if v.modifiers && v.focus_tries < FOCUS_TRIES => {
+    if v.modifiers {
+        return if v.focus_tries < FOCUS_TRIES {
             DismissStep::TakeForeground
-        }
-        DismissMethod::Esc if v.modifiers => DismissStep::Wait,
-        DismissMethod::Esc
-            if v.escapes < ESCAPES && v.since_escape.is_none_or(|d| d >= ESCAPE_GAP) =>
-        {
-            DismissStep::SendEscape
-        }
-        DismissMethod::Esc => DismissStep::Wait,
+        } else {
+            DismissStep::Wait
+        };
+    }
+    if v.escapes < ESCAPES && v.since_escape.is_none_or(|d| d >= ESCAPE_GAP) {
+        DismissStep::SendEscape
+    } else {
+        DismissStep::Wait
     }
 }
 
@@ -169,7 +134,6 @@ pub(super) enum ShellCheck {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ShellDismiss {
     pub(super) surface: snip_win::ShellSurface,
-    pub(super) method: DismissMethod,
     pub(super) target: isize,
     pub(super) started: std::time::Instant,
     pub(super) escapes: u32,

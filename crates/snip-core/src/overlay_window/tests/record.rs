@@ -948,7 +948,6 @@ fn unified_overlay_win_shift_r_with_fullscreen_mode_skips_showing_overlay() {
 
     // Never leaves a half-initialized session or triggers mid-show teardown.
     assert!(!overlay.is_open());
-    assert!(!overlay.state.borrow().has_shown);
     match overlay.take_result() {
         Some((
             OverlayResult::Record(crate::record_flow::RecordSelection::Zone { zone, monitors }),

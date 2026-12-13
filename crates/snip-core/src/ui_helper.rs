@@ -14,7 +14,6 @@ use snip_win::WinError;
 use tracing::{debug, warn};
 use windows::Win32::Foundation::E_FAIL;
 
-use crate::app::DATA_DIR_VAR;
 use crate::command::UiWindow;
 
 /// The helper's file name, beside facet.exe.
@@ -131,7 +130,7 @@ fn spawn(window: UiWindow) -> Result<(), WinError> {
 /// The data folder `SNIP_DATA_DIR` names, which the helper inherits and names its single
 /// instance after; `None` for the user's own.
 fn data_dir() -> Option<PathBuf> {
-    std::env::var_os(DATA_DIR_VAR)
+    snip_win::test_var_os!(crate::app::DATA_DIR_VAR)
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
 }

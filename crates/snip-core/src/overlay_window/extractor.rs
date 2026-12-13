@@ -476,7 +476,6 @@ impl State {
         self.arm_tip(None);
         self.arm_extract_timer(Instant::now());
         for w in &mut self.windows {
-            w.diag_line("forget", "extractor");
             w.forget_marks();
         }
         let pointer = (self.pointer_now)();
@@ -547,7 +546,6 @@ impl State {
         self.reset_latches();
         self.arm_extract_timer(Instant::now());
         for w in &mut self.windows {
-            w.diag_line("forget", "extractor");
             w.forget_marks();
         }
         let pointer = (self.pointer_now)();

@@ -10,28 +10,10 @@
 //! [`Warm`] keeps them and applies these rules; it knows nothing of Direct3D, so the rules are
 //! tested with plain values.
 
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// The longest sessions made ahead are kept: Win+Shift held longer is not on its way to S.
 pub(crate) const LIFE: Duration = Duration::from_secs(2);
-
-/// The environment variable that turns the sessions made ahead off: `0`, `off` or `false`.
-pub(crate) const SWITCH_VAR: &str = "SNIP_WARM_DUPLICATION";
-
-/// Whether sessions are made ahead ([`SWITCH_VAR`]); read once.
-pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch_on(std::env::var(SWITCH_VAR).ok().as_deref()))
-}
-
-/// On unless the variable says off.
-pub(crate) fn switch_on(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        let v = v.trim();
-        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
-    })
-}
 
 /// Why sessions made ahead were dropped, for the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +90,7 @@ impl<T> Warm<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::OnceLock;
 
     fn at(ms: u64) -> Instant {
         // One base for every test value; only differences matter.
@@ -166,15 +149,5 @@ mod tests {
         assert!(!w.on_held(true, at(0), || None));
         assert_eq!(w.deadline(), None);
         assert!(w.on_held(true, at(100), || Some(2)));
-    }
-
-    #[test]
-    fn the_switch_is_on_unless_it_says_off() {
-        assert!(switch_on(None));
-        assert!(switch_on(Some("1")));
-        assert!(switch_on(Some("")));
-        for off in ["0", "off", "OFF", "false", " False "] {
-            assert!(!switch_on(Some(off)), "{off:?}");
-        }
     }
 }

@@ -24,10 +24,10 @@ use snip_geometry::{Layout, Mode, Monitor, Point, PointF, Pointer, Rect, Region,
 use snip_render::{
     Backdrop, Backend, Bar, BarAnimations, BarResponse, Chip, ColorFormat, CompositorClock,
     ControlId, ControlState, CopiedCheck, DIM_DARK_CENTER, FlyoutLooks, Footprint, Image, Layers,
-    LensMotion, LensZoom, MarkupView, MenuKey, Motion, OverlayView, PictureLayer, Presence,
-    RecordAction, Renderer, START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations,
-    SnapGuides, TIP, Target, Tooltip, capture_bar, dim_for_theme, extractor_bar, prepare_flyout,
-    prepare_overlay_with, warm_up,
+    LensMotion, LensZoom, MarkupView, MenuKey, Motion, OverlayView, Presence, RecordAction,
+    Renderer, START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations, SnapGuides, TIP, Target,
+    Tooltip, capture_bar, dim_for_theme, extractor_bar, prepare_flyout, prepare_overlay_with,
+    warm_up,
 };
 use snip_settings::{MagnifierMode, PickerCopyFormat, RectangleZones, ZonesLight};
 use snip_text::QR_TEXT_COPIED;
@@ -36,7 +36,7 @@ use snip_win::{MovePoint, OverlayKey, PriorityBoost, WinError};
 use tracing::{info, warn};
 use windows::Win32::Foundation::{E_INVALIDARG, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmFlush, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::MK_CONTROL;
@@ -52,22 +52,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HCURSOR, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW,
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsWindowVisible, KillTimer,
     LoadCursorW, MA_NOACTIVATE, PostMessageW, QS_INPUT, RegisterClassExW, SET_WINDOW_POS_FLAGS,
-    SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP,
-    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WindowFromPoint,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE,
+    WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_INPUT,
+    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSCOLORCHANGE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WindowFromPoint,
 };
-use windows::core::{BOOL, PCWSTR, w};
+use windows::core::{PCWSTR, w};
 
 use crate::frame_pacing::{DragFrames, FadeFrames, HighlightTiming};
 use crate::frame_trace::{self, FrameTrace, GuardLook};
-use crate::late_latch::{self, LatchTimer, Margin, Plan};
+use crate::late_latch::{self, LatchTimer, Plan};
 use crate::markup::{InkTrail, Markup, PointerKind, Route, StripStep, strip_step, text_tools_for};
 use crate::picker::Picker;
 use crate::pointer_watch::{Look, PointerWatch};
@@ -101,8 +100,7 @@ mod scan;
 mod shell;
 mod slow_pointer;
 use shell::{
-    DismissMethod, DismissStep, DismissView, Handover, ShellAnimHold, ShellCheck, ShellDismiss,
-    dismiss_step,
+    DismissStep, DismissView, Handover, ShellAnimHold, ShellCheck, ShellDismiss, dismiss_step,
 };
 mod access_keys;
 mod toolbar_keys;
@@ -244,69 +242,6 @@ pub enum Activation {
     Unfocused,
 }
 
-/// The environment variable that brings back the picture layer's swap chain
-/// ([`PictureLayer::SwapChain`]) in place of its surface: `1`, `on` or `true`. For one
-/// release, to compare the two on screen.
-pub(crate) const PICTURE_SWAPCHAIN_VAR: &str = "SNIP_PICTURE_SWAPCHAIN";
-
-/// What the windows' picture layer is made of ([`PICTURE_SWAPCHAIN_VAR`]); read once.
-fn picture_layer() -> PictureLayer {
-    static KIND: OnceLock<PictureLayer> = OnceLock::new();
-    *KIND.get_or_init(|| {
-        let kind = picture_layer_from(std::env::var(PICTURE_SWAPCHAIN_VAR).ok().as_deref());
-        if kind == PictureLayer::SwapChain {
-            warn!("overlay: the picture layer is a swap chain ({PICTURE_SWAPCHAIN_VAR})");
-        }
-        kind
-    })
-}
-
-/// A surface unless the variable's value (`None` when unset) says `1`, `on` or `true`.
-fn picture_layer_from(value: Option<&str>) -> PictureLayer {
-    let swap_chain = value.is_some_and(|v| {
-        let v = v.trim();
-        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-    });
-    if swap_chain {
-        PictureLayer::SwapChain
-    } else {
-        PictureLayer::Surface
-    }
-}
-
-/// The environment variable that says when a focused open paints its first visible frame
-/// ([`FirstFrame::from_env`]): `after` for the order before 2026-12-10, for an on-screen A/B.
-pub const FIRST_FRAME_VAR: &str = "SNIP_FIRST_FRAME";
-
-/// When a focused open paints its first visible frame, relative to taking the foreground
-/// ([`snip_win::take_foreground`], which waits for the program in front to let go: 2.8 ms
-/// at the median and 6.4 ms at p95 of a 7.6 ms show, the user's bench of 2026-12-09).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FirstFrame {
-    /// Painted right after the windows show, then the foreground is taken. Nothing in that
-    /// frame depends on the switch: the focus only feeds the watch, the cursor clip and the
-    /// shell surface's held entrance, and that path keeps the old order (a shell surface in
-    /// front, a deferred show) as do unfocused opens, which take no foreground. The default.
-    BeforeForeground,
-    /// Painted after the foreground switch (`SNIP_FIRST_FRAME=after`).
-    AfterForeground,
-}
-
-impl FirstFrame {
-    /// From [`FIRST_FRAME_VAR`]: `after` for [`FirstFrame::AfterForeground`], anything else
-    /// (or nothing) for [`FirstFrame::BeforeForeground`].
-    pub(crate) fn from_env() -> FirstFrame {
-        FirstFrame::parse(std::env::var(FIRST_FRAME_VAR).ok().as_deref())
-    }
-
-    fn parse(value: Option<&str>) -> FirstFrame {
-        match value.map(str::trim) {
-            Some(v) if v.eq_ignore_ascii_case("after") => FirstFrame::AfterForeground,
-            _ => FirstFrame::BeforeForeground,
-        }
-    }
-}
-
 // During the entrance, a pointer that moves as the overlay opens is followed on the
 // compositor's clock from the show on ([`State::watch_from_show`]), not only after a first
 // move message, whose turn of the loop handles the activation and the overlay's own posted
@@ -323,7 +258,7 @@ impl FirstFrame {
 const HOVER_AHEAD: Duration = Duration::from_millis(10);
 
 /// How a show places one window. Only the focused open's own window, when its first frame
-/// is not early ([`FirstFrame`]), is activated inside the show; every other window, and
+/// is not early (a shell surface in front, a deferred show), is activated inside the show; every other window, and
 /// that one when its frame is early, shows without activation, and
 /// [`snip_win::take_foreground`] after the first frame does the switch. Activated in the
 /// show, Windows mostly made the switch (and the program in front letting go) there, before
@@ -373,62 +308,11 @@ struct ForegroundPending {
     since: Instant,
 }
 
-/// The environment variable that says how [`Overlay::warm_up`] shows the windows
-/// ([`WarmShow::from_env`]).
-pub const WARM_SHOW_VAR: &str = "SNIP_WARM_OVERLAY";
-
-/// How [`Overlay::warm_up`] shows the windows once, so that the desktop compositor has
-/// seen them before the first capture.
-///
-/// Off by default: a window shown and hidden this way (never activated)
-/// left other programs' pop-ups unable to open until snip ended (Windows
-/// Terminal's new-tab menu and right-click paste, File Explorer's address bar). Reproduced
-/// with Windows Terminal's new-tab menu after either show below, not with `Off` nor after
-/// a real capture; the first capture opens as fast without it (13.6 ms shown).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WarmShow {
-    /// Not shown: only the queries a show makes are warmed. The default.
-    Off,
-    /// Shown cloaked (`DWMWA_CLOAK`): the compositor draws none of it.
-    Cloaked,
-    /// Shown uncloaked, with nothing presented and the dim and marks at 0, so there is
-    /// nothing to draw either; for an on-screen comparison with [`WarmShow::Cloaked`]. Once
-    /// the windows have shown a capture, its last frames may still be in their swap
-    /// chains: they are then shown cloaked.
-    Clear,
-}
-
-impl WarmShow {
-    /// From [`WARM_SHOW_VAR`], for tests on screen: `cloaked` for [`WarmShow::Cloaked`],
-    /// `clear` for [`WarmShow::Clear`], anything else (or nothing) for [`WarmShow::Off`].
-    pub fn from_env() -> WarmShow {
-        WarmShow::parse(std::env::var(WARM_SHOW_VAR).ok().as_deref())
-    }
-
-    fn parse(value: Option<&str>) -> WarmShow {
-        match value.map(str::trim) {
-            Some(v) if v.eq_ignore_ascii_case("cloaked") => WarmShow::Cloaked,
-            Some(v) if v.eq_ignore_ascii_case("clear") => WarmShow::Clear,
-            _ => WarmShow::Off,
-        }
-    }
-}
-
 /// What [`Overlay::warm_up`] did, for the log.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WarmedUp {
-    /// How the windows were shown ([`WarmShow::Clear`] may have become cloaked).
-    pub how: WarmShow,
-    /// Why the windows were not shown, when they were not.
-    pub skipped: Option<&'static str>,
-    /// How many windows were shown and hidden again.
-    pub shown: usize,
-    /// The foreground window was the same before and after.
-    pub foreground_kept: bool,
     /// The queries a show makes (theme, accent, transparency, priorities), ms.
     pub queries_ms: f64,
-    /// Showing and hiding the windows, ms (with one wait for the compositor's frame).
-    pub windows_ms: f64,
 }
 
 /// Where one show of the overlay spent its time, from [`State::show`]'s start to its end,
@@ -460,7 +344,9 @@ pub(crate) struct ShowSteps {
     pub(crate) bars_ms: f64,
     /// From the show's start to the first visible frame presented.
     pub(crate) first_frame_ms: f64,
-    /// That frame was painted before the foreground switch ([`FirstFrame`]).
+    /// That frame was painted before the foreground switch: a focused open with no shell
+    /// surface in front paints it right after the windows show, then takes the foreground
+    /// ([`snip_win::take_foreground`], which waits for the program in front to let go).
     pub(crate) first_frame_early: bool,
     /// Windows activated the focus window inside the show's `SetWindowPos`: it was in front
     /// when the switch began. Read so, not from `take_foreground_ms`, which is short too
@@ -605,13 +491,6 @@ const BANNER_FEED: snip_win::FeedMessages = snip_win::FeedMessages {
     up: WM_OVERLAY_FED_UP,
     moved: WM_OVERLAY_FED_MOVE,
 };
-
-/// Whether presses on another program's notification banner go to the overlay
-/// ([`snip_win::BannerClick`]); `SNIP_BANNER_CLICK=0` turns it off (trial).
-fn banner_click_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SNIP_BANNER_CLICK").map_or(true, |v| v.trim() != "0"))
-}
 
 /// Looks for another program's notification banner and, when one shows, starts the
 /// banner-click hook for the overlay's window `hwnd`, which goes to the overlay through `tx`
@@ -803,11 +682,12 @@ struct Window {
     /// The loop's wait took this window's frame signal and no frame was presented since:
     /// the display can take a frame now, though the signal is gone.
     signal_taken: bool,
-    /// During a drag, the late-latched frame this window waits to paint ([`late_latch`]):
-    /// its frame signal was taken, and moves only mark it stale until the latch timer fires.
+    /// The late-latched frame of a Window-mode hover this window waits to paint
+    /// ([`late_latch`]): its frame signal was taken, and moves only mark it stale until the
+    /// latch timer fires.
     latch: Option<Latch>,
     /// The refresh rate of this window's monitor (`None` inside when Windows cannot say),
-    /// looked up at the first late latch of each drag; `None` until then.
+    /// looked up at its first late latch; `None` until then.
     refresh_hz: Option<Option<f64>>,
     /// What took this window's frame signal since the marks layer last presented, and
     /// when; `None` when nothing did. For the log of highlight changes that wait.
@@ -844,7 +724,7 @@ struct Window {
     strip_shown: bool,
 }
 
-/// A late-latched frame of a drag, waiting for its time.
+/// A late-latched frame of a hover, waiting for its time.
 #[derive(Debug, Clone, Copy)]
 struct Latch {
     /// When it is painted: its margin before the compositor's next frame.
@@ -858,20 +738,16 @@ struct Latch {
 /// window-sweep response latency by ~1.5-2.0 ms without risking missed refreshes.
 const HOVER_LATCH_MARGIN: Duration = Duration::from_millis(2);
 
-/// Late latching of drags (`SNIP_LATE_LATCH`) and active Window-mode hover springs
-/// ([`HOVER_LATCH_MARGIN`]): the shared high-resolution waitable timer and adaptive drag margin.
+/// Late latching of active Window-mode hover springs ([`HOVER_LATCH_MARGIN`]): its
+/// high-resolution waitable timer.
 struct LateLatch {
     timer: Option<LatchTimer>,
-    drag_enabled: bool,
-    margin: Margin,
 }
 
 impl LateLatch {
     fn new() -> LateLatch {
         LateLatch {
             timer: LatchTimer::new(),
-            drag_enabled: late_latch::enabled(),
-            margin: Margin::default(),
         }
     }
 }
@@ -996,7 +872,7 @@ fn target_may_change(lit: Option<Rect>, watch: &PointerWatch) -> bool {
     lit.is_none_or(|r| !r.contains(watch.ahead(HOVER_AHEAD)))
 }
 
-/// The late latch of a drag's frame on `w`, whose frame signal was just taken
+/// The late latch of a hover's frame on `w`, whose frame signal was just taken
 /// ([`late_latch`]): painted `margin` before the compositor's next frame (`clock`, from the
 /// window's DirectComposition device). `None`, and the frame is painted now as without late
 /// latching, when the compositor cannot say when its next frame comes, when the window's
@@ -2140,9 +2016,6 @@ struct State {
     /// A confirm's fade waits for Core to deliver its result before the foreground is
     /// handed back ([`Overlay::hand_back_now`]).
     hand_back_due: bool,
-    /// The hand-back makes the fading windows a pixel shorter, so Windows no longer holds
-    /// the notification back for them (`SNIP_HANDBACK_SHRINK=0` does not, for the A/B).
-    hand_back_shrink: bool,
     /// Releases any active cursor clip rectangle ([`release_cursor_clip`]; tests replace it).
     free_clip: fn(),
     /// Called whenever an open session's [`Activation`] changes (`Unfocused` <-> `Focused`),
@@ -2155,9 +2028,6 @@ struct State {
     /// Whether a window is shown ([`window_shown`]; tests replace it, their windows never
     /// show): a frame it presents while hidden is never seen.
     shown_check: fn(HWND) -> bool,
-    /// Whether the windows have shown a capture since they were made: their layers may
-    /// still hold its last frames ([`WarmShow::Clear`] then shows them cloaked).
-    has_shown: bool,
     /// The time spent in presents since [`State::show`] last reset it, for
     /// [`ShowSteps::present_ms`].
     presenting: Duration,
@@ -2174,8 +2044,6 @@ struct State {
     frame_drawn: fn(&mut Target) -> bool,
     /// Where the last show's time went ([`ShowSteps`]).
     show_steps: Option<ShowSteps>,
-    /// When a focused open paints its first visible frame ([`FIRST_FRAME_VAR`]).
-    first_frame: FirstFrame,
     /// The window with the keyboard focus on this thread (`GetFocus`; tests replace it).
     focus_now: fn() -> isize,
     /// Sets the keyboard focus on one of the overlay's windows (`SetFocus`; tests replace it).
@@ -2236,7 +2104,7 @@ struct State {
     /// [`State::hide`] retired the windows: Core has yet to hear it
     /// ([`Overlay::take_retired`]).
     retire_noted: bool,
-    /// Late latching of drags.
+    /// Late latching of hover springs.
     latch: LateLatch,
     /// The lens's moments ([`State::lens_due`]: its dwells, Ctrl's hold, the zones' light
     /// under a settled pointer) as a high resolution timer the loop waits on beside the
@@ -2490,19 +2358,16 @@ impl Overlay {
             restore_foreground: restore_foreground_window,
             hand_back: hand_back::hand_back,
             hand_back_due: false,
-            hand_back_shrink: hand_back::shrink_from_env(),
             free_clip: release_cursor_clip,
             on_activation_change: None,
             place: place_window,
             shown_check: window_shown,
-            has_shown: false,
             presenting: Duration::ZERO,
             pictures_only: false,
             unveil_wait: Duration::ZERO,
             first_parts: FirstParts::default(),
             frame_drawn,
             show_steps: None,
-            first_frame: FirstFrame::from_env(),
             focus_now,
             set_focus,
             input_waiting,
@@ -3243,14 +3108,13 @@ impl Overlay {
     }
 
     /// Does once, ahead of the first capture, what that capture's show would otherwise do
-    /// cold (the first overlay after Core starts showed in 18 to
-    /// 62 ms, later ones in 7 to 12, measured 2026-11-26): the queries a show makes, and, as `how` says, each
-    /// window shown once and hidden again so that the desktop compositor has seen it. Shown,
-    /// a window is cloaked (or has nothing to draw, [`WarmShow::Clear`]), left out of
-    /// captures, and not activated; it is a tool window, in neither the taskbar nor Alt+Tab.
-    /// Nothing happens to the windows while the overlay is open or fading out.
-    pub fn warm_up(&mut self, how: WarmShow) -> WarmedUp {
-        self.state.borrow_mut().warm_up(how)
+    /// cold (the first overlay after Core starts showed in 18 to 62 ms, later ones in 7 to
+    /// 12, measured 2026-11-26): the queries a show makes. The windows are not shown: a
+    /// window shown and hidden unseen (never activated) left other programs' pop-ups unable
+    /// to open until snip ended (Windows Terminal's new-tab menu and right-click paste, File
+    /// Explorer's address bar), and the first capture opens as fast without it.
+    pub fn warm_up(&mut self) -> WarmedUp {
+        self.state.borrow_mut().warm_up()
     }
 
     /// Whether the windows are retired: closed and hidden, but left out of captures for a
@@ -3647,20 +3511,6 @@ fn restore_foreground_window(hwnd: isize) {
     }
 }
 
-/// How [`State::warm_up`] shows a window: topmost over `at`, as a capture shows it, but
-/// without activating it.
-const WARM_SHOW_FLAGS: SET_WINDOW_POS_FLAGS =
-    SET_WINDOW_POS_FLAGS(SWP_SHOWWINDOW.0 | SWP_NOACTIVATE.0 | SWP_NOOWNERZORDER.0);
-/// How [`State::warm_up`] hides it again: nothing else changes.
-const WARM_HIDE_FLAGS: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(
-    SWP_HIDEWINDOW.0
-        | SWP_NOACTIVATE.0
-        | SWP_NOMOVE.0
-        | SWP_NOSIZE.0
-        | SWP_NOZORDER.0
-        | SWP_NOOWNERZORDER.0,
-);
-
 /// `SetWindowPos` on `hwnd`, topmost over `at` with `flags`. True when it worked.
 fn place_window(hwnd: HWND, at: Rect, flags: SET_WINDOW_POS_FLAGS) -> bool {
     // SAFETY: our own window, on its thread; plain values.
@@ -3682,22 +3532,6 @@ fn place_window(hwnd: HWND, at: Rect, flags: SET_WINDOW_POS_FLAGS) -> bool {
 fn window_shown(hwnd: HWND) -> bool {
     // SAFETY: a plain query on our own window.
     unsafe { IsWindowVisible(hwnd) }.as_bool()
-}
-
-/// Cloaks `hwnd` (`DWMWA_CLOAK`: shown, it is still not drawn), or uncloaks it. True when
-/// it worked.
-fn set_cloak(hwnd: HWND, on: bool) -> bool {
-    let value = BOOL::from(on);
-    // SAFETY: our own window; the attribute takes a BOOL, passed with its size.
-    unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAK,
-            (&raw const value).cast(),
-            size_of::<BOOL>() as u32,
-        )
-    }
-    .is_ok()
 }
 
 fn region_bounds(region: &Region) -> Rect {
@@ -3739,11 +3573,10 @@ impl State {
             // monitor. An opaque swap chain covering a whole monitor gets independent flip
             // instead, where the compositor sleeps: on some systems the pointer then stops
             // being drawn where it is while input goes on. The picture is a surface (one
-            // buffer) unless the switch brings back its swap chain (two).
-            let kind = picture_layer();
+            // buffer).
             let made = self
                 .renderer
-                .for_layered_window(hwnd.0 as isize, DIM_DARK_CENTER, kind);
+                .for_layered_window(hwnd.0 as isize, DIM_DARK_CENTER);
             let (picture, marks, stack) = match made {
                 Ok(t) => t,
                 Err(e) => {
@@ -3752,7 +3585,7 @@ impl State {
                     return Err(e);
                 }
             };
-            info!(multiply = stack.multiplies(), picture = ?kind, "overlay layers");
+            info!(multiply = stack.multiplies(), "overlay layers");
             let strip = hand_back::make_strip(&stack, b);
             // SAFETY: `ptr` points to the state that owns this window (see `window_proc`).
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr) };
@@ -3854,7 +3687,6 @@ impl State {
             }
         }
         self.capture_excluded = false;
-        self.has_shown = false;
         self.system_look = None;
     }
 
@@ -3897,7 +3729,7 @@ impl State {
     }
 
     /// [`Overlay::warm_up`].
-    fn warm_up(&mut self, how: WarmShow) -> WarmedUp {
+    fn warm_up(&mut self) -> WarmedUp {
         let started = Instant::now();
         // What a show asks Windows: the first UISettings costs 2.4 to 3.1 ms, the next ones
         // 1 µs (review A); MMCSS and the priorities are joined and left at once. Caching the
@@ -3910,86 +3742,9 @@ impl State {
         if let Some(p) = self.renderer.gpu_priority() {
             let _ = self.renderer.set_gpu_priority(p);
         }
-        let queries_ms = snip_capture::ms(started.elapsed());
-        let shown_at = Instant::now();
-        let how = if how == WarmShow::Clear && self.has_shown {
-            WarmShow::Cloaked
-        } else {
-            how
-        };
-        let foreground = (self.foreground)();
-        let (skipped, shown) = match self.warm_windows(how) {
-            Ok(shown) => (None, shown),
-            Err(why) => (Some(why), 0),
-        };
         WarmedUp {
-            how,
-            skipped,
-            shown,
-            foreground_kept: (self.foreground)() == foreground,
-            queries_ms,
-            windows_ms: snip_capture::ms(shown_at.elapsed()),
+            queries_ms: snip_capture::ms(started.elapsed()),
         }
-    }
-
-    /// Shows each window once as `how` says, without activating it, waits for the
-    /// compositor's next frame, and hides it again; then everything is as before. The
-    /// display affinity is left alone: set to `WDA_EXCLUDEFROMCAPTURE` around
-    /// the show and back to `WDA_NONE` after it, it left other programs' pop-ups unable to
-    /// open; a cloaked window, or one with nothing to draw, shows nothing to a capture
-    /// anyway. The number of windows shown, or why none was.
-    fn warm_windows(&mut self, how: WarmShow) -> Result<usize, &'static str> {
-        if how == WarmShow::Off {
-            return Err("off");
-        }
-        if self.session.is_some() || self.exit.is_some() {
-            return Err("the overlay is in use");
-        }
-        // Nothing to draw: no dim, no marks (a show sets both again).
-        for w in &self.windows {
-            w.stack
-                .set_dim(0.0)
-                .and_then(|()| w.stack.set_marks(0.0))
-                .and_then(|()| w.stack.commit())
-                .map_err(|_| "the layers cannot be cleared")?;
-        }
-        let mut placed = Vec::with_capacity(self.windows.len());
-        for w in &self.windows {
-            let cloaked = how == WarmShow::Cloaked && set_cloak(w.hwnd, true);
-            if how == WarmShow::Cloaked && !cloaked {
-                continue;
-            }
-            // SAFETY: our own window, on its thread.
-            let style = unsafe { GetWindowLongPtrW(w.hwnd, GWL_EXSTYLE) };
-            // Not activated by a click either, should one come while it is shown.
-            set_no_activate(w.hwnd, true);
-            if (self.place)(w.hwnd, w.monitor.bounds, WARM_SHOW_FLAGS) {
-                placed.push((w.hwnd, style, cloaked));
-            } else {
-                set_no_activate(w.hwnd, style & WS_EX_NOACTIVATE.0 as isize != 0);
-                if cloaked {
-                    set_cloak(w.hwnd, false);
-                }
-            }
-        }
-        if !placed.is_empty() {
-            // SAFETY: plain call. On failure the windows are only shown for less time.
-            let _ = unsafe { DwmFlush() };
-        }
-        for &(hwnd, style, cloaked) in &placed {
-            if !(self.place)(hwnd, Rect::default(), WARM_HIDE_FLAGS) {
-                // SAFETY: our own window, on its thread.
-                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-            }
-            set_no_activate(hwnd, style & WS_EX_NOACTIVATE.0 as isize != 0);
-            if cloaked {
-                set_cloak(hwnd, false);
-            }
-        }
-        if placed.is_empty() {
-            return Err("no window could be shown cloaked");
-        }
-        Ok(placed.len())
     }
 
     #[allow(
@@ -4058,7 +3813,6 @@ impl State {
         }
         self.await_clean(&mut frozen);
         for w in &mut self.windows {
-            w.diag_line("forget", "show");
             w.forget_frames();
             w.fade = None;
             let texture = frozen
@@ -4171,15 +3925,14 @@ impl State {
             MagneticState::default()
         };
         let unfocused = activation == Activation::Unfocused;
-        let shell_before =
-            (!unfocused && !self.test_mode && DismissMethod::from_env() != DismissMethod::Off)
-                .then(|| {
-                    let fg_before = (self.foreground)();
-                    (fg_before != 0)
-                        .then(|| snip_win::shell_surface_of(fg_before))
-                        .flatten()
-                })
-                .flatten();
+        let shell_before = (!unfocused && !self.test_mode)
+            .then(|| {
+                let fg_before = (self.foreground)();
+                (fg_before != 0)
+                    .then(|| snip_win::shell_surface_of(fg_before))
+                    .flatten()
+            })
+            .flatten();
         // When opening under a shell surface (Start, Search, Quick Settings), hold the dim
         // and capture bar back at Stage::Before until the live surface snaps away, so the
         // entire desktop including the frozen shell surface dims together instead of leaving
@@ -4267,9 +4020,8 @@ impl State {
                 // The light fades with the line ([`snip_render::LightFade`]); on the screen
                 // (2026-12-11, session 19) no later frame or latency than without.
                 m.set_light_fade(true);
-                // With warm snap ([`zones::WarmSnap`]; its switch turns both off for the
-                // on-screen A/B): a highlight back while the last still fades flies on.
-                m.set_fly_on(zones::WarmSnap::default().on);
+                // With warm snap: a highlight back while the last still fades flies on.
+                m.set_fly_on(true);
                 m
             },
             marks_lead,
@@ -4326,8 +4078,7 @@ impl State {
         }
         // Before the windows appear only what a hidden window keeps is painted: the picture
         // into its surface, and the dim's bands. The marks layer, a flip-model swap chain,
-        // shows nothing presented while its window is hidden (nor does a picture swap chain):
-        // its first frame is painted once the windows are visible.
+        // shows nothing presented while its window is hidden: its first frame is painted once the windows are visible.
         self.paint_hidden()?;
         if let Some(s) = &mut self.session {
             s.pacing = animating.then(|| FadeFrames::shown_at(started));
@@ -4378,12 +4129,10 @@ impl State {
         let mut foreground_at = showing;
         let mut hold_entrance = deferred_show;
         // Focused with no shell surface in front: the first visible frame goes before the
-        // foreground switch ([`FirstFrame`]). Its entrance can't be held then: only a shell
-        // surface holds it.
-        let mut early = !deferred_show
-            && !unfocused
-            && shell_before.is_none()
-            && self.first_frame == FirstFrame::BeforeForeground;
+        // foreground switch: nothing in that frame depends on the switch (the focus only
+        // feeds the watch, the cursor clip and the shell surface's held entrance). Its
+        // entrance can't be held then: only a shell surface holds it.
+        let mut early = !deferred_show && !unfocused && shell_before.is_none();
         // What the first frame's selection made of the pointer, when learned before the
         // foreground switch but held until after it.
         let mut first_outcome = None;
@@ -4521,7 +4270,6 @@ impl State {
                 painted_at = Some((foreground_done, Instant::now()));
             }
         }
-        self.has_shown = true;
         if let (Some(_), false, Some((paint_from, presented))) =
             (&self.session, deferred_show, painted_at)
         {
@@ -4680,8 +4428,7 @@ impl State {
         };
         let Some(s) = &mut self.session else { return };
         let hidden = !s.is_extractor();
-        let banner = banner_click_on();
-        if self.test_mode || !(hidden || banner) {
+        if self.test_mode {
             return;
         }
         let Some(worker) = hidden_scan_worker() else {
@@ -4695,11 +4442,13 @@ impl State {
             s.hidden_scan = Some(rx);
             tx
         });
-        let banner = banner.then(|| {
+        // Presses on another program's notification banner go to the overlay
+        // ([`snip_win::BannerClick`]).
+        let banner = {
             let (tx, rx) = mpsc::channel();
             s.banner_rx = Some(rx);
-            tx
-        });
+            Some(tx)
+        };
         let job = HiddenScanJob {
             monitors,
             hwnd,
@@ -4956,7 +4705,6 @@ impl State {
                 Ok(image) => {
                     w.image = Some(image);
                     w.backdrop.clear();
-                    w.diag_line("forget", "swap_clean");
                     w.forget_frames();
                     replaced = true;
                 }
@@ -5103,7 +4851,6 @@ impl State {
                 w.commit_pending = true;
             }
             w.backdrop.set_dim(base_dim);
-            w.diag_line("forget", "theme");
             w.forget_marks();
         }
         self.redraw();
@@ -5610,14 +5357,7 @@ impl State {
                 let surface = (!ours)
                     .then(|| snip_win::shell_surface_of(foreground))
                     .flatten();
-                let method = DismissMethod::from_env();
-                let Some(surface) = surface.filter(|_| method != DismissMethod::Off) else {
-                    if let Some(surface) = surface {
-                        info!(
-                            surface = surface.name(),
-                            "overlay: over a shell surface; dismissal off"
-                        );
-                    }
+                let Some(surface) = surface else {
                     let was_hidden = s.windows_hidden;
                     s.shell = ShellCheck::Idle;
                     s.shell_anim = None;
@@ -5654,7 +5394,6 @@ impl State {
                 }
                 info!(
                     surface = surface.name(),
-                    ?method,
                     anim_suppressed = s.shell_anim.is_some(),
                     windows_hidden = s.windows_hidden,
                     "overlay: opened under a shell surface; dismissing it"
@@ -5669,7 +5408,6 @@ impl State {
                 pending_surface = true;
                 ShellDismiss {
                     surface,
-                    method,
                     target,
                     started: now,
                     escapes: 0,
@@ -5688,7 +5426,6 @@ impl State {
             d.gone = Some(now);
         }
         let view = DismissView {
-            method: d.method,
             elapsed: now.saturating_duration_since(d.started),
             since_escape: d.last_escape.map(|t| now.saturating_duration_since(t)),
             escapes: d.escapes,
@@ -5792,7 +5529,6 @@ impl State {
                     }
                     info!(
                         surface = d.surface.name(),
-                        method = ?d.method,
                         escapes = d.escapes,
                         focus_tries = d.focus_tries,
                         gone_ms = ms(d.gone),
@@ -5812,7 +5548,6 @@ impl State {
                     stop();
                     info!(
                         surface = d.surface.name(),
-                        method = ?d.method,
                         still_shell = shell,
                         escapes = d.escapes,
                         focus_tries = d.focus_tries,
@@ -5985,16 +5720,6 @@ impl State {
         })
     }
 
-    /// Whether a drag's frames are late latched ([`late_latch`]): only the selection's,
-    /// whose paint times the latch's margin learns from, when `SNIP_LATE_LATCH` is on.
-    fn drag_latches(&self) -> bool {
-        self.latch.drag_enabled
-            && self
-                .session
-                .as_ref()
-                .is_some_and(|s| s.press == Some(Press::Selection) && s.selection.follows_pointer())
-    }
-
     /// Whether an active Window-mode hover animation late-latches its spring ticks so fast
     /// window sweeps sample the live pointer 2.0 ms before the compositor's refresh instead
     /// of at the very start of the interval.
@@ -6035,20 +5760,9 @@ impl State {
         self.frame_driven() || self.hover_latches()
     }
 
-    /// Whether adaptive drag late-latching is active (`Margin::observe` / `record_paint`).
-    pub(super) fn latches(&self) -> bool {
-        self.drag_latches()
-    }
-
-    /// Margin before the compositor's next frame for the active late-latching mode, if any.
+    /// Margin before the compositor's next frame while a hover late-latches, if it does.
     fn latch_margin(&self) -> Option<Duration> {
-        if self.drag_latches() && !self.latch.margin.gave_up() {
-            Some(self.latch.margin.get())
-        } else if self.hover_latches() {
-            Some(HOVER_LATCH_MARGIN)
-        } else {
-            None
-        }
+        self.hover_latches().then_some(HOVER_LATCH_MARGIN)
     }
 
     /// Whether a drag's frame catches the pointer up when it is painted
@@ -7018,7 +6732,6 @@ impl State {
         let outcome = s.selection.on_pointer(Pointer::Down(start_pt));
         self.start_loupe_pace(p);
         self.reset_latches();
-        self.latch.margin.begin_drag();
         self.apply(outcome);
     }
 
@@ -7098,7 +6811,7 @@ impl State {
                 s.magnetic.end_drag();
                 s.markup
                     .route_pointer(&s.selection, effective, PointerKind::Up, mods);
-                log_drag(s.drag.take(), &self.latch);
+                log_drag(s.drag.take());
                 let outcome = s.selection.on_pointer(Pointer::Up(effective));
                 self.reset_latches();
                 self.drag_ended();
@@ -7853,7 +7566,7 @@ impl State {
             s.nudged_until = None;
             s.magnetic.end_drag();
             s.markup.lost_release(p);
-            log_drag(s.drag.take(), &self.latch);
+            log_drag(s.drag.take());
             flush_trace(&mut s.trace);
             self.reset_latches();
         }
@@ -7914,7 +7627,7 @@ impl State {
                 s.nudged_until = None;
                 s.magnetic.end_drag();
                 s.markup.lost_release(p);
-                log_drag(s.drag.take(), &self.latch);
+                log_drag(s.drag.take());
                 let outcome = s.selection.on_pointer(Pointer::Up(p));
                 self.reset_latches();
                 self.drag_ended();
@@ -8175,13 +7888,11 @@ impl State {
     /// A turn of the loop's wait for frames: `signalled` is the handle that woke it, `None`
     /// when it timed out.
     ///
-    /// During a drag with late latching on ([`late_latch`]), a window whose frame signal
-    /// comes with a frame to paint does not paint it now: it waits for the latch timer, set
-    /// for the compositor's next frame less the margin ([`latch_window`]); moves
-    /// meanwhile only mark it stale. When the timer fires, the pointer is sampled and the
-    /// frame painted. The swap chain's frame statistics after each frame tell whether the
-    /// frames make their refreshes, which widens or narrows the margin, or gives up late
-    /// latching for the rest of the drag ([`Margin::observe`]).
+    /// While a Window-mode hover late-latches ([`late_latch`], [`State::hover_latches`]), a
+    /// window whose frame signal comes with a frame to paint does not paint it now: it waits
+    /// for the latch timer, set for the compositor's next frame less the margin
+    /// ([`latch_window`]); moves meanwhile only mark it stale. When the timer fires, the
+    /// pointer is sampled and the frame painted.
     fn on_frame(&mut self, signalled: Option<HANDLE>) {
         // The lens's clock, waited on with the frame signals while something animates: its
         // moment, and nothing else of a frame's turn.
@@ -8233,10 +7944,7 @@ impl State {
                 held_now |= w.latch.is_some();
             }
         }
-        if held_now
-            && !self.drag_latches()
-            && let Some(s) = &mut self.session
-        {
+        if held_now && let Some(s) = &mut self.session {
             s.hover_latched = s.hover_latched.saturating_add(1);
         }
         // Late-latched frames whose time has come: the timer fired (or the wait timed out).
