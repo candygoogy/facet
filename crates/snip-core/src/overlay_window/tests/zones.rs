@@ -2764,3 +2764,54 @@ fn space_with_nothing_lit_lights_the_zone_under_the_pointer_then_mutes() {
     overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
     assert_eq!(lit(&overlay), Some(button()), "and the next brings it back");
 }
+
+#[test]
+fn wheel_past_chain_end_and_early_lens_clock_do_not_trigger_redundant_paints() {
+    let overlay = overlay_with_zones(false, RectangleZones::Parts);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), Some(button()));
+
+    // Step to pane, then window (top of the chain).
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(pane()));
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(window()));
+    let at_top = paints(&overlay);
+    let expiry_before = overlay
+        .state
+        .borrow()
+        .session
+        .as_ref()
+        .and_then(|s| s.hint.as_ref().map(|(_, until)| *until))
+        .unwrap();
+
+    // Scrolling further up at the top of the chain keeps the same breadcrumb and extends
+    // its timer without repainting.
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(window()));
+    assert_eq!(paints(&overlay), at_top, "no repaint past top of chain");
+    let expiry_after = overlay
+        .state
+        .borrow()
+        .session
+        .as_ref()
+        .and_then(|s| s.hint.as_ref().map(|(_, until)| *until))
+        .unwrap();
+    assert!(expiry_after >= expiry_before);
+
+    // An early lens clock firing during pointer travel (nothing settled) skips redraw.
+    let settled = settled_overlay(false);
+    let t0 = Instant::now();
+    let _ = glide(&settled, t0, 0, at(160, 230), 4, 10);
+    let before_clock = paints(&settled);
+    settled
+        .state
+        .borrow_mut()
+        .on_lens_clock(t0 + FIRST_TUNE.rest);
+    assert_eq!(lit(&settled), None);
+    assert_eq!(
+        paints(&settled),
+        before_clock,
+        "early lens clock with no state change must not repaint"
+    );
+}

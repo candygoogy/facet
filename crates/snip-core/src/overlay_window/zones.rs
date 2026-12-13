@@ -1316,18 +1316,22 @@ impl State {
     }
 
     /// The lens's timer at `now` found the zones' moment due: once the pace reads settled,
-    /// the zone under the resting pointer lights.
-    pub(super) fn settle_zone(&mut self, now: Instant) {
-        let Some(s) = &mut self.session else { return };
-        let Some((p, _)) = s.zones.rest else { return };
+    /// the zone under the resting pointer lights. Returns true when the lit zone changed.
+    pub(super) fn settle_zone(&mut self, now: Instant) -> bool {
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        let Some((p, _)) = s.zones.rest else {
+            return false;
+        };
         if s.zones.following() {
-            return;
+            return false;
         }
         if !s.zones.pace.tick(now) {
-            return;
+            return false;
         }
         let zone = self.zone_at(p);
-        self.light_zone(zone, p, now);
+        self.light_zone(zone, p, now)
     }
 
     /// Warm with follow: what lights when `zone` is under the pointer at `now`. A step up
@@ -1388,17 +1392,21 @@ impl State {
     }
 
     /// The lens's timer at `now` found a held step up due: the zone under the resting
-    /// pointer lights.
-    pub(super) fn end_step_up_hold(&mut self, now: Instant) {
-        let Some(s) = &mut self.session else { return };
+    /// pointer lights. Returns true when the lit zone changed.
+    pub(super) fn end_step_up_hold(&mut self, now: Instant) -> bool {
+        let Some(s) = &mut self.session else {
+            return false;
+        };
         s.zones.step_up = None;
-        let Some((p, _)) = s.zones.rest else { return };
+        let Some((p, _)) = s.zones.rest else {
+            return false;
+        };
         let follows = s.zones.following();
         if !follows || !self.session.as_ref().is_some_and(|s| self.zones_on(s)) {
-            return;
+            return false;
         }
         let zone = self.zone_at(p);
-        self.light_zone(zone, p, now);
+        self.light_zone(zone, p, now)
     }
 
     /// When the hint about the wheel is due, if the pointer rests till then: while it has
@@ -1421,13 +1429,17 @@ impl State {
 
     /// The hint about the wheel shows beside the resting pointer, once in this capture; its
     /// count goes up by one, for Core to write.
-    pub(super) fn show_zones_hint(&mut self) {
-        let Some(s) = &mut self.session else { return };
-        let Some((p, _)) = s.zones.rest else { return };
+    pub(super) fn show_zones_hint(&mut self) -> bool {
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        let Some((p, _)) = s.zones.rest else {
+            return false;
+        };
         s.zones.hint_shown = true;
         self.zones_hint_shown = self.zones_hint_shown.saturating_add(1);
         self.zones_hint_changed = Some(self.zones_hint_shown);
-        self.show_hint(ZONES_HINT.into(), p, HINT_SHOWS);
+        self.show_hint(ZONES_HINT.into(), p, HINT_SHOWS)
     }
 
     /// The wheel stepped a level: the hint about it is done with for good (its count
@@ -1465,8 +1477,7 @@ impl State {
             })
             .map_or("", |w| w.title.as_str());
         let (text, crumb) = breadcrumb(&s.zones.chain, at, title, size);
-        self.show_hint_runs(Cow::Owned(text), Some(crumb), p, CRUMB_SHOWS);
-        true
+        self.show_hint_runs(Cow::Owned(text), Some(crumb), p, CRUMB_SHOWS)
     }
 
     /// The window under the pointer at `p` that may light a zone, as `(index in the list,

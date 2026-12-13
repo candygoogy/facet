@@ -330,9 +330,46 @@ fn paint_hint_in(
     if opacity >= 1.0 {
         paint(p);
     } else {
-        let bounds = RectF::from(t.rect).grow(dip_to_px(48.0, scale_percent) as f32);
+        let bounds = RectF::from(t.rect).grow(hint_shadow_reach_px(scale_percent) as f32);
         p.opacity_within(bounds, opacity, paint);
     }
+}
+
+/// Fixed horizontal acrylic strip width for zones breadcrumbs, in DIPs. One blurred
+/// horizontal strip covers growing, shrinking, and right-edge-flipped wheel steps at the
+/// same pointer row without rebuilding the Gaussian blur or evicting other panels' backdrops.
+const CRUMB_STRIP_DIP: f32 = 520.0;
+
+/// Backdrop area to cache for a zones breadcrumb at `panel`: a fixed-width horizontal strip
+/// anchored to `panel.left` (or pinned to the monitor's right edge when near it) so wheel
+/// steps of varying widths share one cached blurred surface and recycle one texture size.
+fn crumb_backdrop_area(panel: Rect, under: &Under<'_>, scale_percent: u32) -> Rect {
+    let size = under.image.size();
+    let pic_left = under.origin.x;
+    let pic_right = pic_left.saturating_add(i32::try_from(size.w).unwrap_or(i32::MAX));
+    let pic_w = pic_right.saturating_sub(pic_left);
+    let panel_w = panel.right.saturating_sub(panel.left);
+    let strip_w = dip_to_px(CRUMB_STRIP_DIP, scale_percent)
+        .max(panel_w)
+        .min(pic_w);
+    let left = if panel.left.saturating_add(strip_w) <= pic_right {
+        panel.left.max(pic_left)
+    } else {
+        pic_right.saturating_sub(strip_w).max(pic_left)
+    };
+    Rect {
+        left,
+        top: panel.top,
+        right: left.saturating_add(strip_w).min(pic_right),
+        bottom: panel.bottom,
+    }
+}
+
+/// Shadow reach of a hint/tooltip panel (`theme.shadow`: `dy = 8`, `sigma = 8` DIP ->
+/// `3 * sigma + dy = 32` DIP, plus `1` px shadow bitmap pad and `1` px safety). Hints
+/// never slide or show focus rings, so their painted pixels stay strictly within this reach.
+pub(crate) fn hint_shadow_reach_px(scale_percent: u32) -> i32 {
+    (32.0 * scale_percent as f32 / 100.0).ceil() as i32 + 2
 }
 
 /// Inner body of [`paint_hint_in`] for a resolved `theme`.
@@ -359,7 +396,14 @@ fn paint_hint_body(
         1.0,
     );
     let sigma = theme.acrylic.blur_dip * scale_percent as f32 / 100.0;
-    let acrylic = under.is_some_and(|u| p.acrylic(u, r, radius, t.rect, &theme.acrylic, sigma));
+    let acrylic = under.is_some_and(|u| {
+        let area = if t.crumb.is_some() {
+            crumb_backdrop_area(t.rect, u, scale_percent)
+        } else {
+            t.rect
+        };
+        p.acrylic(u, r, radius, area, &theme.acrylic, sigma)
+    });
     if !acrylic {
         p.fill_round_rect(r, radius, theme.solid);
     }
@@ -974,5 +1018,599 @@ mod tests {
                 p.finish().unwrap();
             }
         });
+    }
+
+    /// Clipping a hint (opaque or fading) to `hint_shadow_reach_px` must match an unclipped
+    /// full-canvas render bit-for-bit across scales.
+    #[test]
+    fn hint_shadow_reach_covers_all_hint_pixels_bit_for_bit() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let canvas = Size { w: 720, h: 260 };
+        let mut t_full = r.offscreen(canvas).unwrap();
+        let mut t_clipped = r.offscreen(canvas).unwrap();
+        let accent = [0xd4, 0x78, 0x00, 0xff];
+        let text = "Edge \u{203a} Panel \u{203a} Button 320 \u{d7} 48";
+        let pick = text.find("Button").unwrap() as u16;
+        let size_from = text.rfind("320").unwrap() as u16;
+        let crumb = Crumb {
+            picked: (pick, pick + "Button".len() as u16),
+            size_from,
+        };
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: canvas.w as i32,
+            bottom: canvas.h as i32,
+        };
+
+        for scale in [100u32, 125, 150, 200] {
+            let w = hint_runs_width(&r, text, crumb, scale).unwrap();
+            let mut tip = hint_beside(
+                Cow::Borrowed(text),
+                w,
+                Point { x: 100, y: 80 },
+                bounds,
+                scale,
+            );
+            tip.crumb = Some(crumb);
+            let reach = hint_shadow_reach_px(scale);
+            let clip_rect = RectF::from(Rect {
+                left: tip.rect.left - reach,
+                top: tip.rect.top - reach,
+                right: tip.rect.right + reach,
+                bottom: tip.rect.bottom + reach,
+            });
+            let backdrop = Backdrop::new(0.0);
+            for opacity in [1.0f32, 0.5] {
+                let mut p = t_full.begin().unwrap();
+                p.clear([0, 0, 0, 0]);
+                paint_hint_with(&mut p, &tip, true, accent, scale, opacity, &backdrop, None);
+                p.finish().unwrap();
+                let full = t_full.read_back().unwrap();
+
+                let mut p = t_clipped.begin().unwrap();
+                p.clear([0, 0, 0, 0]);
+                p.clip(clip_rect, |p| {
+                    paint_hint_with(p, &tip, true, accent, scale, opacity, &backdrop, None);
+                });
+                p.finish().unwrap();
+                let clipped = t_clipped.read_back().unwrap();
+
+                assert_eq!(
+                    full.bgra, clipped.bgra,
+                    "hint_shadow_reach_px clipped a visible pixel at scale={scale}% opacity={opacity}"
+                );
+            }
+        }
+    }
+
+    /// Breadcrumb acrylic strip caching must match exact panel-rect acrylic across scales,
+    /// themes, hole positions, and right-edge flips, while building only one backdrop across
+    /// wheel steps and never evicting the capture bar.
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn crumb_acrylic_strip_matches_exact_rect_and_reuses_across_steps() {
+        use snip_geometry::{Bitmap, PointF};
+
+        use crate::backdrop::dim_for_theme;
+
+        let r = Renderer::new(Backend::Software).unwrap();
+        let (w_img, h_img) = (1920u32, 1080u32);
+        let mut bmp = Bitmap::new(Size { w: w_img, h: h_img });
+        for (i, px) in bmp.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i as u32 % w_img, i as u32 / w_img);
+            *px = [
+                ((x.wrapping_mul(3) ^ y) & 0xff) as u8,
+                ((y.wrapping_mul(5) ^ x) & 0xff) as u8,
+                (((x + y).wrapping_mul(7)) & 0xff) as u8,
+                0xff,
+            ];
+        }
+        let img = r.image(&bmp).unwrap();
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: w_img as i32,
+            bottom: h_img as i32,
+        };
+        let accent = [0xd4, 0x78, 0x00, 0xff];
+        let mut t_strip = r.offscreen(Size { w: w_img, h: h_img }).unwrap();
+        let mut t_exact = r.offscreen(Size { w: w_img, h: h_img }).unwrap();
+
+        let mk = |text: &'static str, pick: &str, sz: &str| {
+            let p = text.find(pick).unwrap() as u16;
+            let s = text.rfind(sz).unwrap() as u16;
+            (
+                text,
+                Crumb {
+                    picked: (p, p + pick.len() as u16),
+                    size_from: s,
+                },
+            )
+        };
+        let steps = [
+            mk("Edge \u{203a} Button 92 \u{d7} 32", "Button", "92"),
+            mk(
+                "Edge \u{203a} \u{2026} \u{203a} List \u{203a} Item \u{203a} Button 340 \u{d7} 64",
+                "Item",
+                "340",
+            ),
+            mk(
+                "Microsoft Edge \u{203a} Page \u{203a} Section \u{203a} List \u{203a} \u{2026} \u{203a} Button 1280 \u{d7} 760",
+                "Section",
+                "1280",
+            ),
+        ];
+        let poly = |h: Rect| {
+            let f = RectF::from(h);
+            [
+                PointF {
+                    x: f.left,
+                    y: f.top,
+                },
+                PointF {
+                    x: f.right,
+                    y: f.top,
+                },
+                PointF {
+                    x: f.right,
+                    y: f.bottom,
+                },
+                PointF {
+                    x: f.left,
+                    y: f.bottom,
+                },
+            ]
+        };
+
+        for scale in [100u32, 125, 150] {
+            for dark in [true, false] {
+                let dim = dim_for_theme(dark);
+                for ptr in [Point { x: 400, y: 290 }, Point { x: 1700, y: 290 }] {
+                    let b_strip = Backdrop::new(dim);
+                    // Pre-cache a capture bar backdrop and ensure wheel steps never evict it.
+                    let bar_rect = Rect {
+                        left: 760,
+                        top: 12,
+                        right: 1160,
+                        bottom: 60,
+                    };
+                    let bar_theme = theme(dark);
+                    let bar_sigma = bar_theme.acrylic.blur_dip * scale as f32 / 100.0;
+                    {
+                        let mut p = t_strip.begin().unwrap();
+                        let u = Under {
+                            image: &img,
+                            origin: Point { x: 0, y: 0 },
+                            backdrop: &b_strip,
+                            dim,
+                            hole: &[],
+                        };
+                        assert!(p.acrylic(
+                            &u,
+                            RectF::from(bar_rect),
+                            8.0,
+                            bar_rect,
+                            &bar_theme.acrylic,
+                            bar_sigma,
+                        ));
+                        p.finish().unwrap();
+                    }
+                    assert_eq!(b_strip.made(), 1);
+
+                    let holes = [
+                        // Outside hole (dimmed only)
+                        poly(Rect {
+                            left: 10,
+                            top: 10,
+                            right: 80,
+                            bottom: 80,
+                        }),
+                        // Straddling hole (both plain and dimmed)
+                        poly(Rect {
+                            left: ptr.x - 100,
+                            top: ptr.y,
+                            right: ptr.x + 120,
+                            bottom: ptr.y + 42,
+                        }),
+                        // Wholly inside hole (plain only)
+                        poly(Rect {
+                            left: 0,
+                            top: 0,
+                            right: w_img as i32,
+                            bottom: h_img as i32,
+                        }),
+                    ];
+
+                    for (i, &(text, crumb)) in steps.iter().enumerate() {
+                        let w = hint_runs_width(&r, text, crumb, scale).unwrap();
+                        let mut tip = hint_beside(Cow::Borrowed(text), w, ptr, bounds, scale);
+                        tip.crumb = Some(crumb);
+
+                        // Strip-cached render (with crumb set).
+                        let mut p = t_strip.begin().unwrap();
+                        p.clear([0, 0, 0, 0]);
+                        let u_strip = Under {
+                            image: &img,
+                            origin: Point { x: 0, y: 0 },
+                            backdrop: &b_strip,
+                            dim,
+                            hole: &holes[i],
+                        };
+                        paint_hint_with(
+                            &mut p,
+                            &tip,
+                            dark,
+                            accent,
+                            scale,
+                            1.0,
+                            &b_strip,
+                            Some(&u_strip),
+                        );
+                        p.finish().unwrap();
+                        let actual = t_strip.read_back().unwrap();
+
+                        // Exact-rect reference render (using `p.acrylic` with `area = tip.rect` directly).
+                        let b_exact = Backdrop::new(dim);
+                        let mut p = t_exact.begin().unwrap();
+                        p.clear([0, 0, 0, 0]);
+                        let u_exact = Under {
+                            image: &img,
+                            origin: Point { x: 0, y: 0 },
+                            backdrop: &b_exact,
+                            dim,
+                            hole: &holes[i],
+                        };
+                        // Pre-populate exact `tip.rect` surface so `p.acrylic` uses exact rect,
+                        // then paint via a fresh `Backdrop` with `crumb_backdrop_area` bypassed:
+                        let exact_sigma = bar_theme.acrylic.blur_dip * scale as f32 / 100.0;
+                        let exact_radius = dip_to_px(HINT_RADIUS_DIP, scale) as f32;
+                        assert!(p.acrylic(
+                            &u_exact,
+                            RectF::from(tip.rect),
+                            exact_radius,
+                            tip.rect,
+                            &bar_theme.acrylic,
+                            exact_sigma,
+                        ));
+                        p.clear([0, 0, 0, 0]);
+                        // Because `b_exact` already holds exact `tip.rect`, containment hit reuses it!
+                        paint_hint_with(
+                            &mut p,
+                            &tip,
+                            dark,
+                            accent,
+                            scale,
+                            1.0,
+                            &b_exact,
+                            Some(&u_exact),
+                        );
+                        p.finish().unwrap();
+                        let expected = t_exact.read_back().unwrap();
+
+                        let max_diff = actual
+                            .bgra
+                            .iter()
+                            .zip(&expected.bgra)
+                            .map(|(&a, &e)| a.abs_diff(e))
+                            .max()
+                            .unwrap_or(0);
+                        // Direct2D's `CLSID_D2D1GaussianBlur` (`OPTIMIZATION_BALANCED`) chooses
+                        // an internal downscale grid based on the requested `from` rect, causing
+                        // <= 1 LSB (<= 2 LSB after light-theme saturation + luminosity blend on
+                        // high-frequency noise) rounding variation between rects of different widths.
+                        assert!(
+                            max_diff <= 2,
+                            "strip acrylic max_diff={max_diff} > 2 at scale={scale}% dark={dark} ptr={ptr:?} step={i} tip={:?}",
+                            tip.rect
+                        );
+                    }
+                    // Capture bar (1) + single breadcrumb strip (1) at normal positions;
+                    // a wide right-edge flip that spans >520 DIP left+right of the pointer
+                    // builds at most one extra strip, and wheeling back reuses both.
+                    let max_made = if ptr.x == 400 { 2 } else { 3 };
+                    assert!(
+                        b_strip.made() <= max_made,
+                        "expected <= {max_made} backdrops (1 bar + crumb strip) at scale={scale}% dark={dark} ptr={ptr:?}, got {}",
+                        b_strip.made()
+                    );
+                    let after_up = b_strip.made();
+                    // Wheeling back down steps 1 -> 0 must build 0 new backdrops.
+                    for i in [1usize, 0] {
+                        let (text, crumb) = steps[i];
+                        let w = hint_runs_width(&r, text, crumb, scale).unwrap();
+                        let mut tip = hint_beside(Cow::Borrowed(text), w, ptr, bounds, scale);
+                        tip.crumb = Some(crumb);
+                        let mut p = t_strip.begin().unwrap();
+                        let u_strip = Under {
+                            image: &img,
+                            origin: Point { x: 0, y: 0 },
+                            backdrop: &b_strip,
+                            dim,
+                            hole: &holes[i],
+                        };
+                        paint_hint_with(
+                            &mut p,
+                            &tip,
+                            dark,
+                            accent,
+                            scale,
+                            1.0,
+                            &b_strip,
+                            Some(&u_strip),
+                        );
+                        p.finish().unwrap();
+                    }
+                    assert_eq!(
+                        b_strip.made(),
+                        after_up,
+                        "wheeling back down must hit cache"
+                    );
+                    // Re-painting the capture bar must still hit its cached surface (never evicted).
+                    {
+                        let mut p = t_strip.begin().unwrap();
+                        let u = Under {
+                            image: &img,
+                            origin: Point { x: 0, y: 0 },
+                            backdrop: &b_strip,
+                            dim,
+                            hole: &[],
+                        };
+                        assert!(p.acrylic(
+                            &u,
+                            RectF::from(bar_rect),
+                            8.0,
+                            bar_rect,
+                            &bar_theme.acrylic,
+                            bar_sigma,
+                        ));
+                        p.finish().unwrap();
+                    }
+                    assert_eq!(
+                        b_strip.made(),
+                        after_up,
+                        "capture bar backdrop must stay cached"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Headless WARP micro-bench of realistic wheel steps with acrylic (`under = Some`) and
+    /// varying breadcrumb widths (release only):
+    /// `cargo test --release --features test-support -p snip-render --lib -- controls::tooltip::tests::tooltip_bench_wheel_acrylic --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench: run in release with --ignored"]
+    #[cfg(feature = "test-support")]
+    fn tooltip_bench_wheel_acrylic() {
+        use std::time::Instant;
+
+        use snip_geometry::{Bitmap, PointF};
+
+        use crate::backdrop::dim_for_theme;
+
+        let r = Renderer::new(Backend::Software).unwrap();
+        let (w_img, h_img) = (1920u32, 1080u32);
+        let mut bmp = Bitmap::new(Size { w: w_img, h: h_img });
+        for (i, px) in bmp.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i as u32 % w_img, i as u32 / w_img);
+            *px = [
+                ((x.wrapping_mul(3) ^ y) & 0xff) as u8,
+                ((y.wrapping_mul(5) ^ x) & 0xff) as u8,
+                (((x + y).wrapping_mul(7)) & 0xff) as u8,
+                0xff,
+            ];
+        }
+        let img = r.image(&bmp).unwrap();
+        let mut target = r.offscreen(Size { w: w_img, h: h_img }).unwrap();
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: w_img as i32,
+            bottom: h_img as i32,
+        };
+        let accent = [0xd4, 0x78, 0x00, 0xff];
+        let dim = dim_for_theme(true);
+
+        let mk = |text: &'static str, pick: &str, sz: &str| {
+            let p = text.find(pick).unwrap() as u16;
+            let s = text.rfind(sz).unwrap() as u16;
+            (
+                text,
+                Crumb {
+                    picked: (p, p + pick.len() as u16),
+                    size_from: s,
+                },
+            )
+        };
+        // 5 consecutive wheel steps of a deep chain (varying lengths and widths).
+        let steps = [
+            mk(
+                "Edge \u{203a} \u{2026} \u{203a} Item \u{203a} Button 92 \u{d7} 32",
+                "Button",
+                "92",
+            ),
+            mk(
+                "Edge \u{203a} \u{2026} \u{203a} List \u{203a} Item \u{203a} Button 340 \u{d7} 64",
+                "Item",
+                "340",
+            ),
+            mk(
+                "Edge \u{203a} \u{2026} \u{203a} Section \u{203a} List \u{203a} Item \u{203a} \u{2026} \u{203a} Button 520 \u{d7} 480",
+                "List",
+                "520",
+            ),
+            mk(
+                "Edge \u{203a} Page \u{203a} Section \u{203a} List \u{203a} \u{2026} \u{203a} Button 1280 \u{d7} 760",
+                "Section",
+                "1280",
+            ),
+            mk(
+                "Microsoft Edge \u{203a} Page \u{203a} Section \u{203a} \u{2026} \u{203a} Button 1920 \u{d7} 1040",
+                "Microsoft Edge",
+                "1920",
+            ),
+        ];
+        // Holes corresponding to each zone level: steps 0..1 put the hint outside or straddling,
+        // steps 2..4 put the hint wholly inside.
+        let holes: [[PointF; 4]; 5] = [
+            Rect {
+                left: 360,
+                top: 270,
+                right: 452,
+                bottom: 302,
+            },
+            Rect {
+                left: 320,
+                top: 260,
+                right: 660,
+                bottom: 324,
+            },
+            Rect {
+                left: 260,
+                top: 180,
+                right: 780,
+                bottom: 660,
+            },
+            Rect {
+                left: 100,
+                top: 80,
+                right: 1380,
+                bottom: 840,
+            },
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            },
+        ]
+        .map(|h| {
+            let f = RectF::from(h);
+            [
+                PointF {
+                    x: f.left,
+                    y: f.top,
+                },
+                PointF {
+                    x: f.right,
+                    y: f.top,
+                },
+                PointF {
+                    x: f.right,
+                    y: f.bottom,
+                },
+                PointF {
+                    x: f.left,
+                    y: f.bottom,
+                },
+            ]
+        });
+
+        for scale in [100u32, 150u32] {
+            let ptr = Point { x: 400, y: 290 };
+            let tips: Vec<Tooltip> = steps
+                .iter()
+                .map(|&(text, crumb)| {
+                    let w = hint_runs_width(&r, text, crumb, scale).unwrap();
+                    let mut tip = hint_beside(Cow::Borrowed(text), w, ptr, bounds, scale);
+                    tip.crumb = Some(crumb);
+                    tip
+                })
+                .collect();
+
+            // Count backdrop blurs & shadow builds across the 5 wheel steps.
+            let backdrop = Backdrop::new(dim);
+            let mut step_us = [0.0f64; 5];
+            let rounds = 9usize;
+            let mut per_step: [Vec<f64>; 5] = Default::default();
+            let mut last_made = 0;
+            let mut last_shadows = 0;
+            for _ in 0..rounds {
+                backdrop.clear();
+                // Fresh backdrop per round (shadows also reset for cold-session count).
+                let b = Backdrop::new(dim);
+                for (i, tip) in tips.iter().enumerate() {
+                    let t0 = Instant::now();
+                    let mut p = target.begin().unwrap();
+                    let under = Under {
+                        image: &img,
+                        origin: Point { x: 0, y: 0 },
+                        backdrop: &b,
+                        dim,
+                        hole: &holes[i],
+                    };
+                    paint_hint_with(&mut p, tip, true, accent, scale, 1.0, &b, Some(&under));
+                    p.finish().unwrap();
+                    per_step[i].push(t0.elapsed().as_secs_f64() * 1e6);
+                }
+                last_made = b.made();
+                last_shadows = b.shadows_made();
+            }
+            for i in 0..5 {
+                per_step[i].sort_by(f64::total_cmp);
+                step_us[i] = per_step[i][rounds / 2];
+            }
+            let sum_2_to_5: f64 = step_us[1..].iter().sum();
+            eprintln!(
+                "wheel acrylic scale={scale}%: made={last_made}, shadows_made={last_shadows}, step1={:.1} us, steps2..5={:.1} us ({:.1}/{:.1}/{:.1}/{:.1} us)",
+                step_us[0], sum_2_to_5, step_us[1], step_us[2], step_us[3], step_us[4]
+            );
+
+            // Fade frame (opacity = 0.5) on a warm backdrop.
+            let b_warm = Backdrop::new(dim);
+            {
+                let mut p = target.begin().unwrap();
+                let under = Under {
+                    image: &img,
+                    origin: Point { x: 0, y: 0 },
+                    backdrop: &b_warm,
+                    dim,
+                    hole: &holes[2],
+                };
+                paint_hint_with(
+                    &mut p,
+                    &tips[2],
+                    true,
+                    accent,
+                    scale,
+                    1.0,
+                    &b_warm,
+                    Some(&under),
+                );
+                p.finish().unwrap();
+            }
+            let mut fade_us = Vec::with_capacity(rounds);
+            for _ in 0..rounds {
+                let t0 = Instant::now();
+                for _ in 0..20 {
+                    let mut p = target.begin().unwrap();
+                    let under = Under {
+                        image: &img,
+                        origin: Point { x: 0, y: 0 },
+                        backdrop: &b_warm,
+                        dim,
+                        hole: &holes[2],
+                    };
+                    paint_hint_with(
+                        &mut p,
+                        &tips[2],
+                        true,
+                        accent,
+                        scale,
+                        0.5,
+                        &b_warm,
+                        Some(&under),
+                    );
+                    p.finish().unwrap();
+                }
+                fade_us.push(t0.elapsed().as_secs_f64() * 1e6 / 20.0);
+            }
+            fade_us.sort_by(f64::total_cmp);
+            eprintln!(
+                "fade frame (opacity=0.5) scale={scale}%: median {:.1} us",
+                fade_us[rounds / 2]
+            );
+        }
     }
 }

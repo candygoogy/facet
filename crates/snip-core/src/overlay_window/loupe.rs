@@ -725,9 +725,9 @@ impl State {
     /// Ctrl began to show the lens: in *Ctrl* mode, where it shows, the hint about it is
     /// done with for good (its count becomes [`HINT_TIMES`], for Core to write) and fades out
     /// if it shows.
-    fn ctrl_showed(&mut self) {
+    fn ctrl_showed(&mut self) -> bool {
         if self.selection_magnifier != MagnifierMode::Ctrl || self.ctrl_target().is_none() {
-            return;
+            return false;
         }
         if self.magnifier_hint_shown < HINT_TIMES {
             self.magnifier_hint_shown = HINT_TIMES;
@@ -742,6 +742,7 @@ impl State {
             self.end_hint(true);
         }
         self.redraw();
+        true
     }
 
     /// Ctrl+wheel (`delta` in Windows' wheel units, up positive) while the lens shows:
@@ -882,44 +883,54 @@ impl State {
             self.sync_ctrl();
         }
         let paced = self.paced_target().is_some();
+        let lens_before = self.lens_at_time(now);
         let Some(s) = &mut self.session else { return };
         s.lens_timer = None;
+        let mut need_redraw = false;
         if paced && self.selection_magnifier == MagnifierMode::Auto {
-            s.loupe_pace.tick(now);
+            need_redraw |= s.loupe_pace.tick(now);
         }
         if s.nudged_until.is_some_and(|until| now >= until) {
             s.nudged_until = None;
+            need_redraw = true;
         }
-        if s.ctrl.tick(now) {
-            self.ctrl_showed();
+        if s.ctrl.tick(now) && self.ctrl_showed() {
+            need_redraw = false;
         }
-        if self.hint_due().is_some_and(|due| now >= due) {
-            self.show_ctrl_hint();
+        if self.lens_at_time(now) != lens_before {
+            need_redraw = true;
+        }
+        if self.hint_due().is_some_and(|due| now >= due) && self.show_ctrl_hint() {
+            need_redraw = false;
         }
         if self.zones_light_due().is_some_and(|due| now >= due) {
-            self.settle_zone(now);
+            need_redraw |= self.settle_zone(now);
         }
         if self.zones_hold_due().is_some_and(|due| now >= due) {
-            self.end_step_up_hold(now);
+            need_redraw |= self.end_step_up_hold(now);
         }
-        if self.zones_hint_due().is_some_and(|due| now >= due) {
-            self.show_zones_hint();
+        if self.zones_hint_due().is_some_and(|due| now >= due) && self.show_zones_hint() {
+            need_redraw = false;
         }
-        self.redraw();
+        if need_redraw {
+            self.redraw();
+        }
         self.arm_lens_timer(now);
     }
 
     /// The hint about Ctrl shows beside the pointer, once in this capture; its count goes
     /// up by one, for Core to write.
-    fn show_ctrl_hint(&mut self) {
-        let Some(s) = &mut self.session else { return };
+    fn show_ctrl_hint(&mut self) -> bool {
+        let Some(s) = &mut self.session else {
+            return false;
+        };
         let Some(p) = s.selection.pointer() else {
-            return;
+            return false;
         };
         s.ctrl_hint_shown = true;
         self.magnifier_hint_shown = self.magnifier_hint_shown.saturating_add(1);
         self.magnifier_hint_changed = Some(self.magnifier_hint_shown);
-        self.show_hint(CTRL_HINT.into(), p, HINT_SHOWS);
+        self.show_hint(CTRL_HINT.into(), p, HINT_SHOWS)
     }
 
     /// The hint about Ctrl, if it shows, fades out: Ctrl was pressed, or the drag it was
