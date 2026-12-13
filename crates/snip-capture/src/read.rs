@@ -858,21 +858,154 @@ pub fn read_region(frozen: &Frozen, region: &Region) -> Result<Bitmap, CaptureEr
 /// True when every pixel is black (alpha is not looked at), as protected content and a
 /// screen that is off come out. True for an empty bitmap.
 pub fn is_all_black(b: &Bitmap) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-checked AVX2 support above.
+            return unsafe { is_all_black_avx2(&b.bgra) };
+        }
+        if std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: runtime-checked SSE2 support above.
+            return unsafe { is_all_black_sse2(&b.bgra) };
+        }
+    }
+    is_all_black_scalar(&b.bgra)
+}
+
+#[inline]
+fn is_all_black_scalar(bgra: &[u8]) -> bool {
     const RGB_MASK: u32 = 0x00ff_ffff;
-    b.bgra
-        .as_chunks::<4>()
+    bgra.as_chunks::<4>()
         .0
         .iter()
         .all(|p| u32::from_le_bytes(*p) & RGB_MASK == 0)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn is_all_black_avx2(bgra: &[u8]) -> bool {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi32, _mm256_testz_si256,
+    };
+
+    let rgb_mask = _mm256_set1_epi32(0x00ff_ffff);
+    let ptr = bgra.as_ptr();
+    let chunks = bgra.len() / 64;
+    for k in 0..chunks {
+        // SAFETY: `k < chunks` ensures `k * 64 + 64 <= bgra.len()`.
+        let all_zero = unsafe {
+            let v0 = _mm256_loadu_si256(ptr.add(k * 64).cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(ptr.add(k * 64 + 32).cast::<__m256i>());
+            _mm256_testz_si256(_mm256_or_si256(v0, v1), rgb_mask) != 0
+        };
+        if !all_zero {
+            return false;
+        }
+    }
+    is_all_black_scalar(&bgra[chunks * 64..])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn is_all_black_sse2(bgra: &[u8]) -> bool {
+    use std::arch::x86_64::{
+        __m128i, _mm_and_si128, _mm_cmpeq_epi32, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+        _mm_set1_epi32, _mm_setzero_si128,
+    };
+
+    let rgb_mask = _mm_set1_epi32(0x00ff_ffff);
+    let zero = _mm_setzero_si128();
+    let ptr = bgra.as_ptr();
+    let chunks = bgra.len() / 32;
+    for k in 0..chunks {
+        // SAFETY: `k < chunks` ensures `k * 32 + 32 <= bgra.len()`.
+        let all_zero = unsafe {
+            let v0 = _mm_loadu_si128(ptr.add(k * 32).cast::<__m128i>());
+            let v1 = _mm_loadu_si128(ptr.add(k * 32 + 16).cast::<__m128i>());
+            let rgb = _mm_and_si128(_mm_or_si128(v0, v1), rgb_mask);
+            _mm_movemask_epi8(_mm_cmpeq_epi32(rgb, zero)) == 0xffff
+        };
+        if !all_zero {
+            return false;
+        }
+    }
+    is_all_black_scalar(&bgra[chunks * 32..])
+}
+
 /// Copies `src` (a slice of 4-byte BGRA pixels) into uninitialised `dst` (same length),
-/// forcing alpha to `0xFF` and, with `CHECK`, returning the OR of all source pixels. Unrolled 4
-/// pixels per iteration with independent accumulators so LLVM emits wide SIMD loads/OR/stores.
+/// forcing alpha to `0xFF` and, with `CHECK`, returning the OR of all source pixels.
 #[inline]
 fn copy_opaque_row<const CHECK: bool>(dst: &mut [MaybeUninit<u8>], src: &[u8]) -> u32 {
+    assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-checked AVX2 support and `dst.len() == src.len()` above.
+            return unsafe { copy_opaque_row_avx2::<CHECK>(dst, src) };
+        }
+    }
+    copy_opaque_row_scalar::<CHECK>(dst, src)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_opaque_row_avx2<const CHECK: bool>(dst: &mut [MaybeUninit<u8>], src: &[u8]) -> u32 {
+    use std::arch::x86_64::{
+        __m256i, _mm_cvtsi128_si32, _mm_or_si128, _mm_shuffle_epi32, _mm256_castsi256_si128,
+        _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi32,
+        _mm256_setzero_si256, _mm256_storeu_si256,
+    };
+
+    let n = src.len().min(dst.len());
+    let chunks = n / 64;
+    let alpha = _mm256_set1_epi32(0xff00_0000u32 as i32);
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
+
+    for k in 0..chunks {
+        // SAFETY: `k < chunks` guarantees `k * 64 + 64 <= src.len()` and `<= dst.len()`.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src_ptr.add(k * 64).cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(src_ptr.add(k * 64 + 32).cast::<__m256i>());
+            if CHECK {
+                acc0 = _mm256_or_si256(acc0, v0);
+                acc1 = _mm256_or_si256(acc1, v1);
+            }
+            _mm256_storeu_si256(
+                dst_ptr.add(k * 64).cast::<__m256i>(),
+                _mm256_or_si256(v0, alpha),
+            );
+            _mm256_storeu_si256(
+                dst_ptr.add(k * 64 + 32).cast::<__m256i>(),
+                _mm256_or_si256(v1, alpha),
+            );
+        }
+    }
+
+    let mut colour = if CHECK {
+        let combined = _mm256_or_si256(acc0, acc1);
+        let hi = _mm256_extracti128_si256(combined, 1);
+        let lo = _mm256_castsi256_si128(combined);
+        let x128 = _mm_or_si128(lo, hi);
+        let x64 = _mm_or_si128(x128, _mm_shuffle_epi32(x128, 0x4E));
+        let x32 = _mm_or_si128(x64, _mm_shuffle_epi32(x64, 0xB1));
+        _mm_cvtsi128_si32(x32) as u32
+    } else {
+        0
+    };
+    let tail = chunks * 64;
+    if tail < n {
+        colour |= copy_opaque_row_scalar::<CHECK>(&mut dst[tail..n], &src[tail..n]);
+    }
+    colour
+}
+
+#[inline]
+fn copy_opaque_row_scalar<const CHECK: bool>(dst: &mut [MaybeUninit<u8>], src: &[u8]) -> u32 {
     const ALPHA: u32 = 0xff00_0000;
-    let pixels = src.len() / 4;
+    let pixels = src.len().min(dst.len()) / 4;
     let mut c0 = 0u32;
     let mut c1 = 0u32;
     let mut c2 = 0u32;
@@ -881,7 +1014,7 @@ fn copy_opaque_row<const CHECK: bool>(dst: &mut [MaybeUninit<u8>], src: &[u8]) -
     let mut src_ptr = src.as_ptr();
     let mut dst_ptr = dst.as_mut_ptr();
     for _ in 0..chunks {
-        // SAFETY: `chunks * 16 <= pixels * 4 <= src.len() == dst.len()`, so all 4 unaligned
+        // SAFETY: `chunks * 16 <= pixels * 4 <= src.len().min(dst.len())`, so all 4 unaligned
         // 32-bit reads and writes stay strictly within `src` and `dst`.
         unsafe {
             let v0 = src_ptr.cast::<u32>().read_unaligned();
@@ -904,7 +1037,7 @@ fn copy_opaque_row<const CHECK: bool>(dst: &mut [MaybeUninit<u8>], src: &[u8]) -
     }
     let mut colour = c0 | c1 | c2 | c3;
     for _ in (chunks * 4)..pixels {
-        // SAFETY: remaining pixels stay strictly within `pixels * 4 <= src.len() == dst.len()`.
+        // SAFETY: remaining pixels stay strictly within `pixels * 4 <= src.len().min(dst.len())`.
         unsafe {
             let v = src_ptr.cast::<u32>().read_unaligned();
             if CHECK {
@@ -1506,6 +1639,112 @@ mod tests {
                     unsafe { luma_slice_avx2(&mut got, &src) };
                     assert_eq!(got, expected, "avx2 len={len}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn simd_is_all_black_matches_scalar_across_positions_and_tails() {
+        for len in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65] {
+            // All-black with varied non-zero alpha bytes.
+            let mut bgra = vec![0u8; len * 4];
+            for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                px[3] = ((i * 37) & 0xff) as u8;
+            }
+            assert!(is_all_black_scalar(&bgra), "scalar black len={len}");
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("sse2") {
+                    // SAFETY: runtime-checked SSE2 support above.
+                    assert!(unsafe { is_all_black_sse2(&bgra) }, "sse2 black len={len}");
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: runtime-checked AVX2 support above.
+                    assert!(unsafe { is_all_black_avx2(&bgra) }, "avx2 black len={len}");
+                }
+            }
+            // Single non-zero channel at first, middle, and last pixel.
+            let positions: Vec<usize> = if len == 0 {
+                Vec::new()
+            } else {
+                vec![0, len / 2, len - 1]
+            };
+            for pos in positions {
+                for ch in 0..3 {
+                    bgra[pos * 4 + ch] = 1;
+                    assert!(!is_all_black_scalar(&bgra));
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if std::arch::is_x86_feature_detected!("sse2") {
+                            // SAFETY: runtime-checked SSE2 support above.
+                            let black = unsafe { is_all_black_sse2(&bgra) };
+                            assert!(!black, "sse2 lit len={len} pos={pos} ch={ch}");
+                        }
+                        if std::arch::is_x86_feature_detected!("avx2") {
+                            // SAFETY: runtime-checked AVX2 support above.
+                            let black = unsafe { is_all_black_avx2(&bgra) };
+                            assert!(!black, "avx2 lit len={len} pos={pos} ch={ch}");
+                        }
+                    }
+                    bgra[pos * 4 + ch] = 0;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simd_copy_opaque_row_matches_scalar_across_lengths_and_check_modes() {
+        for len in [0usize, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 65] {
+            let mut seed = 0xDEAD_BEEFu32 ^ (len as u32);
+            let mut src = vec![0u8; len * 4];
+            for px in src.as_chunks_mut::<4>().0 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *px = [
+                    (seed >> 1) as u8,
+                    (seed >> 9) as u8,
+                    (seed >> 17) as u8,
+                    (seed >> 25) as u8,
+                ];
+            }
+            let run = |f: fn(&mut [MaybeUninit<u8>], &[u8]) -> u32| -> (Vec<u8>, u32) {
+                let mut out = vec![MaybeUninit::new(0x55u8); src.len()];
+                let or = f(&mut out, &src);
+                // SAFETY: `f` initialized all `src.len()` bytes.
+                let bytes = out
+                    .into_iter()
+                    .map(|m| unsafe { m.assume_init() })
+                    .collect();
+                (bytes, or)
+            };
+            let (exp_c, exp_or) = run(copy_opaque_row_scalar::<true>);
+            let (exp_n, exp_zero) = run(copy_opaque_row_scalar::<false>);
+            assert_eq!(exp_c, exp_n);
+            assert_eq!(exp_zero, 0);
+
+            assert_eq!(run(copy_opaque_row::<true>), (exp_c.clone(), exp_or));
+            assert_eq!(run(copy_opaque_row::<false>), (exp_n.clone(), 0));
+
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut out_c = vec![MaybeUninit::new(0x55u8); src.len()];
+                // SAFETY: runtime-checked AVX2 support above.
+                let or_c = unsafe { copy_opaque_row_avx2::<true>(&mut out_c, &src) };
+                // SAFETY: `copy_opaque_row_avx2` initialized all bytes.
+                let got_c: Vec<u8> = out_c
+                    .into_iter()
+                    .map(|m| unsafe { m.assume_init() })
+                    .collect();
+                assert_eq!((got_c, or_c), (exp_c, exp_or), "avx2 CHECK=true len={len}");
+
+                let mut out_n = vec![MaybeUninit::new(0x55u8); src.len()];
+                // SAFETY: runtime-checked AVX2 support above.
+                let or_n = unsafe { copy_opaque_row_avx2::<false>(&mut out_n, &src) };
+                // SAFETY: `copy_opaque_row_avx2` initialized all bytes.
+                let got_n: Vec<u8> = out_n
+                    .into_iter()
+                    .map(|m| unsafe { m.assume_init() })
+                    .collect();
+                assert_eq!((got_n, or_n), (exp_n, 0), "avx2 CHECK=false len={len}");
             }
         }
     }
