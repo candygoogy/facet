@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 
 use crate::freeze::{Gpu, Screen, Shot, WgcCache, clean_shot};
+use crate::patch::{PointerAt, pointer_parts};
 use crate::{CaptureError, Method};
 
 /// Called on the worker thread when a slot is filled.
@@ -105,8 +106,13 @@ impl<T> Slot<T> {
     }
 }
 
-/// Where the worker puts one monitor's pointer-free picture, or why there is none.
-pub(crate) type CleanSlot = Slot<Result<(Method, Shot), CaptureError>>;
+/// The parts of a monitor (its own pixels) to take from its pointer-free picture, the second
+/// empty when one is enough; or why the whole picture must be taken.
+pub(crate) type CleanParts = Result<[Rect; 2], &'static str>;
+
+/// Where the worker puts one monitor's pointer-free picture, with the parts of it to take,
+/// or why there is none.
+pub(crate) type CleanSlot = Slot<Result<(Method, Shot, CleanParts), CaptureError>>;
 
 /// One monitor to capture again, with the methods left to try in order.
 pub(crate) struct Job {
@@ -119,6 +125,8 @@ pub(crate) struct Job {
     pub(crate) hdr: bool,
     /// Windows drew a pointer on this monitor when it was frozen.
     pub(crate) drawn_here: bool,
+    /// That pointer, to take only it out; or why it cannot be told.
+    pub(crate) pointer: Result<PointerAt, &'static str>,
     pub(crate) methods: Vec<Method>,
     /// Dropped by the frozen screen when nobody wants the picture any more: the job is
     /// skipped if it has not started.
@@ -191,10 +199,24 @@ fn run(rx: Receiver<Work>) {
                     &job.methods,
                     &mut cache,
                 );
+                // Off the open's path: the pointer's size takes a few system calls.
+                let shot = shot.map(|(method, shot)| (method, shot, parts(&job)));
                 slot.put(shot);
             }
         }
     }
+}
+
+/// The parts of `job`'s monitor its pointer can cover ([`pointer_parts`]); the whole picture
+/// on a monitor in HDR, whose two pictures come through different colour conversions.
+fn parts(job: &Job) -> CleanParts {
+    if job.hdr {
+        return Err("HDR monitor");
+    }
+    let pointer = job.pointer?;
+    let extent =
+        snip_win::pointer_extent(pointer.handle, job.monitor).ok_or("pointer size unknown")?;
+    pointer_parts(&pointer, job.bounds, extent)
 }
 
 #[cfg(test)]

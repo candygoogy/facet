@@ -431,3 +431,40 @@ fn without_a_pointer_free_picture_the_first_one_stays() {
     let picture = read_region(&frozen, &Region::Rect(rect(10, 10, 11, 11))).unwrap();
     assert_eq!(picture.pixel(0, 0), Some([10, 10, 50, 255]));
 }
+
+/// With the pointer's part told, only that part of the pointer-free picture is copied in:
+/// the rest stays as it was at the key (an open menu that closed in between, say).
+#[test]
+fn only_the_pointers_part_of_the_pointer_free_picture_is_taken() {
+    use snip_capture::{CleanFit, CleanPicture};
+    let layout = layout();
+    let mut frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
+    let clean = clean_pictures(&layout).remove(1);
+    // Monitor 2 starts at desktop x 64; the part is in its own pixels.
+    let part = rect(4, 4, 12, 10);
+    frozen
+        .clean_later_over(1, clean, Duration::ZERO, part)
+        .unwrap();
+    assert_eq!(frozen.settle(), vec![MonitorId(2)]);
+    let note = frozen.notes()[1];
+    assert!(matches!(note.clean(), CleanPicture::Replaced(_)));
+    assert_eq!(
+        note.clean_fit(),
+        Some(CleanFit::Pointer([part, Rect::default()]))
+    );
+    assert!(!note.pointer_in_picture() && note.pointer_avoided());
+    let at = |x, y| {
+        read_region(&frozen, &Region::Rect(rect(x, y, x + 1, y + 1)))
+            .unwrap()
+            .pixel(0, 0)
+    };
+    // Inside the part, its corners included: the pointer-free picture.
+    assert_eq!(at(64 + 4, 4), Some([200, 4, 100, 255]));
+    assert_eq!(at(64 + 11, 9), Some([200, 9, 100, 255]));
+    // Just outside it, and far from it: the first picture, untouched.
+    assert_eq!(at(64 + 12, 9), Some([76, 9, 100, 255]));
+    assert_eq!(at(64 + 3, 4), Some([67, 4, 100, 255]));
+    assert_eq!(at(64 + 30, 20), Some([94, 20, 100, 255]));
+    // The other monitor needed nothing.
+    assert_eq!(at(10, 10), Some([10, 10, 50, 255]));
+}

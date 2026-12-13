@@ -15,6 +15,7 @@ mod freeze;
 mod hdr;
 mod hdr_gpu;
 mod panels;
+mod patch;
 mod read;
 mod uia;
 mod warm;
@@ -27,6 +28,7 @@ pub use freeze::{
     freeze_quick, freeze_quick_with_defer, freeze_with, ms, sdr_white_level, trim_idle, warm_hdr,
 };
 pub use hdr::scrgb_to_srgb8;
+pub use patch::CleanFit;
 pub use read::{
     LumaGrid, LumaReadback, Picture, Readback, Tap, is_all_black, read_region, start_luma_read,
     start_read,

@@ -58,8 +58,9 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::core::{IInspectable, Interface};
 
-use crate::clean::{self, CleanSlot, Job, Notify};
+use crate::clean::{self, CleanParts, CleanSlot, Job, Notify};
 use crate::hdr::HalfToSrgb8;
+use crate::patch::{CleanFit, PointerAt, copy_parts};
 use crate::warm::{WarmDuplication, WarmSet};
 use crate::{CaptureError, Method};
 
@@ -111,6 +112,8 @@ struct FrozenMonitor {
     pointer_in_picture: bool,
     pointer_avoided: bool,
     clean: Clean,
+    /// How the pointer-free picture was used, once it was.
+    clean_fit: Option<CleanFit>,
     timing: FreezeTiming,
 }
 
@@ -216,11 +219,18 @@ impl FrozenMonitor {
             },
             Some(until) => slot.wait_take(until),
         };
-        let outcome =
-            outcome.map(|r| r.and_then(|(method, shot)| Ok((method, finish_shot(gpu, shot)?))));
+        let outcome = outcome.map(|r| {
+            r.and_then(|(method, shot, parts)| Ok((method, finish_shot(gpu, shot)?, parts)))
+        });
         match outcome {
-            Some(Ok((method, shot))) => {
-                self.texture = shot.texture;
+            Some(Ok((method, shot, parts))) => {
+                // Only the pointer's parts when they are known, so everything else stays as it
+                // was at the key; else the whole picture, as before.
+                let fit = self.fit_clean(gpu, &shot.texture, parts);
+                if matches!(fit, CleanFit::Whole(_)) {
+                    self.texture = shot.texture;
+                }
+                self.clean_fit = Some(fit);
                 self.method = method;
                 self.hdr |= shot.hdr;
                 self.pointer_in_picture = false;
@@ -231,6 +241,23 @@ impl FrozenMonitor {
             Some(Err(_)) | None => self.clean = Clean::NotDelivered,
         }
         true
+    }
+}
+
+impl FrozenMonitor {
+    /// Copies `parts` of `clean` into this monitor's picture; the reason it did not, for the
+    /// whole picture to be taken instead.
+    fn fit_clean(&self, gpu: &Gpu<'_>, clean: &ID3D11Texture2D, parts: CleanParts) -> CleanFit {
+        let copied = parts.and_then(|parts| {
+            if self.hdr {
+                return Err("HDR monitor");
+            }
+            copy_parts(gpu.context, &self.texture, clean, &parts).map(|()| parts)
+        });
+        match copied {
+            Ok(parts) => CleanFit::Pointer(parts),
+            Err(why) => CleanFit::Whole(why),
+        }
     }
 }
 
@@ -261,6 +288,7 @@ impl Frozen {
                 pointer_in_picture: m.pointer_in_picture,
                 pointer_avoided: m.pointer_avoided,
                 clean: m.clean_note(),
+                clean_fit: m.clean_fit,
                 timing: m.timing,
             })
             .collect()
@@ -419,6 +447,7 @@ impl Frozen {
                 pointer_in_picture: false,
                 pointer_avoided: false,
                 clean: Clean::NotNeeded,
+                clean_fit: None,
                 timing: FreezeTiming::default(),
             });
         }
@@ -439,6 +468,28 @@ impl Frozen {
         index: usize,
         clean: Option<snip_geometry::Bitmap>,
         after: Duration,
+    ) -> Result<(), CaptureError> {
+        self.clean_later_with(index, clean, after, Err("no pointer told"))
+    }
+
+    /// [`Frozen::clean_later`] for a pointer that covered `part` (the monitor's own
+    /// pixels): only that part of `clean` is copied in, as for a pointer Windows drew.
+    pub fn clean_later_over(
+        &mut self,
+        index: usize,
+        clean: snip_geometry::Bitmap,
+        after: Duration,
+        part: Rect,
+    ) -> Result<(), CaptureError> {
+        self.clean_later_with(index, Some(clean), after, Ok([part, Rect::default()]))
+    }
+
+    fn clean_later_with(
+        &mut self,
+        index: usize,
+        clean: Option<snip_geometry::Bitmap>,
+        after: Duration,
+        parts: CleanParts,
     ) -> Result<(), CaptureError> {
         let m = self
             .monitors
@@ -475,6 +526,7 @@ impl Frozen {
                         cursor_drawn: false,
                         unconverted: None,
                     },
+                    parts,
                 ))
             });
             filler.put(shot);
@@ -741,6 +793,7 @@ fn freeze_methods(
                             }
                             PointerAction::DeferToWorker => {
                                 let slot = CleanSlot::new();
+                                let pointer = drawn_pointer(live, duplication_pointer, m.bounds);
                                 let job = Job {
                                     device: device.clone(),
                                     context: context.clone(),
@@ -749,6 +802,7 @@ fn freeze_methods(
                                     bounds: m.bounds,
                                     hdr: m.hdr,
                                     drawn_here,
+                                    pointer,
                                     methods: rest.to_vec(),
                                     slot: Arc::downgrade(&slot),
                                 };
@@ -793,6 +847,7 @@ fn freeze_methods(
             pointer_in_picture,
             pointer_avoided,
             clean,
+            clean_fit: None,
             timing,
         });
     }
@@ -803,6 +858,35 @@ fn freeze_methods(
         device: device.clone(),
         context,
         monitors,
+    })
+}
+
+/// The pointer Windows drew into a monitor's picture (`bounds`), to take only it out: where
+/// `GetCursorInfo` put it as the freeze began (`live`), with where Desktop Duplication's
+/// frames put it when they said. Read once more now: a pointer that moved in between may sit
+/// in the picture anywhere along its way, so the whole picture is taken then.
+fn drawn_pointer(
+    live: Option<snip_win::CursorState>,
+    duplication: Option<DuplicationPointer>,
+    bounds: Rect,
+) -> Result<PointerAt, &'static str> {
+    let live = live.ok_or("pointer not told")?;
+    let now = snip_win::cursor_state().ok_or("pointer not told")?;
+    if (now.x, now.y, now.handle) != (live.x, live.y, live.handle) {
+        return Err("pointer moving at the freeze");
+    }
+    Ok(PointerAt {
+        handle: live.handle,
+        at: snip_geometry::Point {
+            x: live.x,
+            y: live.y,
+        },
+        duplication: duplication
+            .filter(|p| p.updated)
+            .map(|p| snip_geometry::Point {
+                x: bounds.left + p.x,
+                y: bounds.top + p.y,
+            }),
     })
 }
 
@@ -919,10 +1003,17 @@ pub struct FreezeNote {
     pointer_in_picture: bool,
     pointer_avoided: bool,
     clean: CleanPicture,
+    clean_fit: Option<CleanFit>,
     timing: FreezeTiming,
 }
 
 impl FreezeNote {
+    /// How the pointer-free picture was used once it came: only over the pointer, or in
+    /// place of the whole picture and why. `None` while there is none.
+    pub fn clean_fit(&self) -> Option<CleanFit> {
+        self.clean_fit
+    }
+
     /// Where this monitor's freeze spent its time.
     pub fn timing(&self) -> FreezeTiming {
         self.timing
