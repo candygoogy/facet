@@ -882,13 +882,18 @@ impl State {
     /// Space with no control focused and no menu open: where zones may show, mutes them for
     /// the rest of this capture (the lit zone leaves with its usual fade, the breadcrumb
     /// and the hint with it), or brings them back (lit at once where the pointer has
-    /// settled). True when it did either.
+    /// settled). With zones on and nothing lit yet (no move since the open, or still
+    /// settling) it lights the zone under the pointer instead, as the wheel's first notch
+    /// does: Space then always does what the screen shows. True when it did any of these.
     pub(super) fn toggle_zones_mute(&mut self) -> bool {
         let Some(s) = &self.session else { return false };
         if s.press.is_some() || !self.zones_allowed(s) {
             return false;
         }
         let now = Instant::now();
+        if !s.zones.muted && s.selection.zone().is_none() && self.space_lights(now) {
+            return true;
+        }
         let Some(s) = &mut self.session else {
             return false;
         };
@@ -925,6 +930,42 @@ impl State {
             }
         }
         self.refresh_zone();
+        // Brought back with nothing lit by the settle (the pointer has not moved since the
+        // open, or only while muted): lit at once under the pointer all the same.
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.zones.muted && s.selection.zone().is_none())
+        {
+            self.space_lights(now);
+        }
+        true
+    }
+
+    /// [`State::toggle_zones_mute`] with zones on and nothing lit: lights the zone under the
+    /// pointer's last position at `now` (over a full-screen game's window too, which it lets
+    /// light from then on). False when no zone is there (bare desktop, the bars): Space then
+    /// mutes as before.
+    fn space_lights(&mut self, now: Instant) -> bool {
+        let Some(p) = self.session.as_ref().and_then(|s| s.last_pointer) else {
+            return false;
+        };
+        let dark = self.session.as_ref().map_or(0, |s| s.zones.dark);
+        if let Some(s) = &mut self.session {
+            s.zones.dark = 0;
+        }
+        let Some(zone) = self.zone_at(p) else {
+            if let Some(s) = &mut self.session {
+                s.zones.dark = dark;
+            }
+            return false;
+        };
+        if let Some(s) = &mut self.session {
+            s.zones.opened_at = None;
+        }
+        if self.light_zone(Some(zone), p, now) {
+            self.redraw();
+        }
         true
     }
 

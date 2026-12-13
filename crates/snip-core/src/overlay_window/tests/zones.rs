@@ -2255,6 +2255,8 @@ fn space_unmute_after_moving_while_muted_lights_where_the_pointer_rested() {
     // pressing Space to unmute must light the button immediately, not stay dead.
     let overlay = settled_overlay_at(false, || Some(at(100, 100)));
     overlay.state.borrow_mut().pointer_now = || None;
+    // The first Space lights the window under the pointer, the second mutes.
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
     overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
     assert!(
         !overlay
@@ -2625,8 +2627,10 @@ fn a_wheel_notch_before_the_first_light_lights_the_zone_and_steps_from_it() {
     assert_eq!(lit(&overlay), None, "half a notch lights nothing");
     assert!(overlay.state.borrow_mut().zone_wheel(60));
     assert_eq!(lit(&overlay), Some(pane()));
-    // Muted, or with the mode menu open: the wheel is not the zones'.
+    // Muted, or with the mode menu open: the wheel is not the zones'. (The first Space
+    // lights, the second mutes.)
     let overlay = settled_overlay_at(false, || Some(ON_BUTTON));
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
     overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
     assert!(!overlay.state.borrow_mut().zone_wheel(120));
     assert_eq!(lit(&overlay), None, "muted");
@@ -2743,4 +2747,20 @@ fn the_wheel_taken_from_the_game_steps_the_zones_as_the_overlay_s_own() {
     overlay.state.borrow_mut().on_move(ON_GAME, false);
     assert_eq!(fed(WM_OVERLAY_WHEEL, 120), Some(LRESULT(0)));
     assert_eq!(lit(&overlay), None);
+}
+
+/// Space with nothing lit is a zone's intent, as the wheel's first notch: it lights the
+/// zone under the resting pointer, even before the first move of the capture. Space over a
+/// lit zone then mutes them. (A new capture lit nothing before a move, so Space there
+/// muted zones that only looked off, and a second press was needed.)
+#[test]
+fn space_with_nothing_lit_lights_the_zone_under_the_pointer_then_mutes() {
+    let overlay = settled_overlay_at(false, || Some(ON_BUTTON));
+    assert_eq!(lit(&overlay), None, "nothing lit before a move");
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert_eq!(lit(&overlay), Some(button()), "one press lights");
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert_eq!(lit(&overlay), None, "the next press mutes");
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert_eq!(lit(&overlay), Some(button()), "and the next brings it back");
 }
