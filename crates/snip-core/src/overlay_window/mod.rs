@@ -4916,6 +4916,14 @@ impl State {
         let dim = dim_for_theme(dark);
         let scale = s.bar.scale_percent;
         let bar_window = s.bar_window;
+        // The line shows Window mode's window and Rectangle mode's zones, never in a mode or
+        // a picker without them (it is made on its first use if the mode changes).
+        let line_shows = !s.is_picker()
+            && match s.selection.mode() {
+                Mode::Window => true,
+                Mode::Rectangle => self.rectangle_zones != RectangleZones::Off,
+                _ => false,
+            };
         let line_look = line::LineLook { scale, dim, dark };
         let nowhere = snip_geometry::RectF {
             left: 0.0,
@@ -4927,16 +4935,23 @@ impl State {
             if other.image.is_none() {
                 continue;
             }
-            let _ = other.prepare_line(&self.renderer, line_look);
+            if line_shows {
+                let _ = other.prepare_line(&self.renderer, line_look);
+            }
             let _ = other.prepare_hint_layer(&self.renderer);
             if i == bar_window {
                 continue;
             }
-            let mut p = other.marks.target.begin()?;
-            p.clip(nowhere, |p| {
-                snip_render::prepare_hint(p, scale, dark, &other.backdrop);
+            // One monitor that cannot draw now leaves the others' warm-up done.
+            let warmed = other.marks.target.begin().and_then(|mut p| {
+                p.clip(nowhere, |p| {
+                    snip_render::prepare_hint(p, scale, dark, &other.backdrop);
+                });
+                p.finish()
             });
-            p.finish()?;
+            if let Err(e) = warmed {
+                warn!(window = i, "overlay hint shadow not prepared: {e}");
+            }
         }
         info!(
             ms = started.elapsed().as_secs_f64() * 1000.0,

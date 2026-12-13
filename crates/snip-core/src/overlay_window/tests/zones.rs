@@ -3139,6 +3139,25 @@ fn wheel_past_chain_end_and_early_lens_clock_do_not_trigger_redundant_paints() {
     );
 }
 
+/// With Rectangle zones off nothing can show the line: the entrance's warm-up makes none.
+#[test]
+fn zone_line_is_not_prewarmed_with_rectangle_zones_off() {
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
+    let mut overlay = zones_shown(
+        overlay,
+        layout,
+        false,
+        RectangleZones::Off,
+        false,
+        ZonesLight::Always,
+    );
+    let unveiled = run_until(&mut overlay, Duration::from_secs(1), |o| {
+        o.state.borrow().windows[0].stack.marks_set() == MarksSet::Held(1.0)
+    });
+    assert!(unveiled, "the marks came");
+    assert!(!overlay.state.borrow().windows[0].line.prepared());
+}
+
 #[test]
 fn zone_line_is_prewarmed_in_prepare_bars_kept_across_hide_and_released_on_trim_idle() {
     let mut overlay = zones_animated();
