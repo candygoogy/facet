@@ -145,6 +145,10 @@ pub(crate) trait ZoneProvider {
     fn begin_session(&mut self, wake: Wake);
     /// The session ends: everything of it goes.
     fn end_session(&mut self);
+    /// The key press of a capture, before any session: the top-level windows are listed
+    /// now, for the session about to begin, so one that closes as the overlay shows (a
+    /// menu, a flyout, a tooltip) is among them. Never waits.
+    fn windows_ahead(&mut self) {}
     /// Asks once per session for the top-level windows.
     fn request_windows(&mut self);
     /// The top-level windows, front to back, once listed.
@@ -173,6 +177,9 @@ impl ZoneProvider for ZoneSource {
     }
     fn end_session(&mut self) {
         ZoneSource::end_session(self);
+    }
+    fn windows_ahead(&mut self) {
+        ZoneSource::windows_ahead(self);
     }
     fn request_windows(&mut self) {
         ZoneSource::request_windows(self);

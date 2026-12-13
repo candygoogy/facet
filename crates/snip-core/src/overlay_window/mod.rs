@@ -3005,6 +3005,19 @@ impl Overlay {
         self.state.borrow_mut().zone_source = Some(source);
     }
 
+    /// The key press of a capture that may show zones, before the freeze: the zone
+    /// source lists the top-level windows now ([`ZoneProvider::windows_ahead`]). Never
+    /// waits; nothing while the overlay is open.
+    pub(crate) fn zone_windows_ahead(&self) {
+        let mut state = self.state.borrow_mut();
+        if state.session.is_some() {
+            return;
+        }
+        if let Some(zones) = state.zone_source.as_mut() {
+            zones.windows_ahead();
+        }
+    }
+
     /// Whether a zone source was given ([`Overlay::set_zone_source`]).
     pub(crate) fn has_zone_source(&self) -> bool {
         self.state.borrow().zone_source.is_some()

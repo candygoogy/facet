@@ -31,11 +31,16 @@ struct FakeZones {
     moves: Option<(usize, Rect)>,
     /// The windows asked for ahead, in order.
     ahead: Rc<RefCell<Vec<u64>>>,
+    /// How many times the window list was asked for at a key press.
+    lists_ahead: Rc<Cell<u32>>,
 }
 
 impl ZoneProvider for FakeZones {
     fn begin_session(&mut self, _wake: Wake) {}
     fn end_session(&mut self) {}
+    fn windows_ahead(&mut self) {
+        self.lists_ahead.set(self.lists_ahead.get() + 1);
+    }
     fn request_windows(&mut self) {
         self.windows_requested.set(true);
     }
@@ -222,6 +227,7 @@ fn app_zones(tree: ZoneTree, later: Option<ZoneTree>) -> FakeZones {
         later: later.map(|t| (77, t)),
         moves: None,
         ahead: Rc::default(),
+        lists_ahead: Rc::default(),
     }
 }
 
@@ -638,6 +644,7 @@ fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
             later: None,
             moves: None,
             ahead: Rc::default(),
+            lists_ahead: Rc::default(),
         }));
     }
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -977,6 +984,7 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
             later: None,
             moves: None,
             ahead: Rc::default(),
+            lists_ahead: Rc::default(),
         }));
     }
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -1455,6 +1463,31 @@ fn zone_parts_are_asked_for_ahead_once_front_to_back_for_windows_worth_it() {
     // A worker's delivery asks for nothing more: once a session.
     overlay.state.borrow_mut().take_zones();
     assert_eq!(*ahead.borrow(), [77, 80, 82]);
+}
+
+#[test]
+fn the_window_list_is_asked_for_at_the_key_press_and_never_while_the_overlay_is_open() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    // No source yet: nothing to ask.
+    overlay.zone_windows_ahead();
+    let source = app_zones(app_tree(true), None);
+    let asked = Rc::clone(&source.lists_ahead);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.rectangle_zones = RectangleZones::Parts;
+        state.zone_source = Some(Box::new(source));
+    }
+    // The key press, before the freeze and the show.
+    overlay.zone_windows_ahead();
+    assert_eq!(asked.get(), 1);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with_lazy_windows(frozen, Mode::Rectangle, false, Activation::Focused)
+        .unwrap();
+    settle_frames(&mut overlay);
+    // Open: the session's list stands.
+    overlay.zone_windows_ahead();
+    assert_eq!(asked.get(), 1);
 }
 
 #[test]

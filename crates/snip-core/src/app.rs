@@ -1450,6 +1450,23 @@ fn should_defer_clean(check: Option<&FullScreenCheck>) -> bool {
     !check.is_some_and(FullScreenCheck::is_full_screen_app)
 }
 
+/// Whether the capture `start` opens asks the zones' worker for the top-level windows at
+/// the key press ([`Overlay::zone_windows_ahead`]): the overlay opens (Snip or Record side)
+/// with zones on, in a mode that brings no window list of its own. `remembered` is the
+/// mode of the last capture of this run, `saved` the settings' one. Window mode lists
+/// the windows itself before it shows; the tools opened by their own key show no zones.
+fn lists_windows_ahead(
+    start: Start,
+    remembered: Option<Mode>,
+    saved: Mode,
+    zones: RectangleZones,
+) -> bool {
+    let (Start::Overlay(mode) | Start::Record(mode)) = start else {
+        return false;
+    };
+    zones != RectangleZones::Off && mode.or(remembered).unwrap_or(saved) != Mode::Window
+}
+
 /// The game monitor to start recording immediately (skipping the freeze, overlay and
 /// countdown) when `Start::Record(_)` fires while a full-screen game is in front and
 /// `[recording] game_mode` is on.
@@ -4554,6 +4571,19 @@ impl App {
         self.tray_menu = None;
         self.pin_menu = None;
         self.waiting.toast = None;
+        // The windows as they are now, for Rectangle mode's zones: the zones' worker lists
+        // them during the freeze (one send here). A menu, a flyout or a tooltip is in the
+        // frozen picture but closes as the overlay takes the foreground, and a list made
+        // after the first frame has lost it.
+        if lists_windows_ahead(
+            start,
+            self.remembered.map(|(mode, _)| mode),
+            mode_from_name(self.settings.screenshots.mode),
+            self.settings.screenshots.rectangle_zones,
+        ) && let Some(overlay) = &self.overlay
+        {
+            overlay.zone_windows_ahead();
+        }
         if let Some(monitor) = instant_game_record_monitor(
             start,
             check.as_ref(),
@@ -10212,6 +10242,77 @@ enabled = false
         assert!(should_defer_clean(Some(&check(AcceptsNotifications, true))));
         assert!(should_defer_clean(Some(&check(Busy, false))));
         assert!(should_defer_clean(None));
+    }
+
+    #[test]
+    fn the_window_list_is_asked_at_the_key_press_only_where_zones_may_show() {
+        use RectangleZones::{Off, Parts, Windows};
+        let (rectangle, window) = (Mode::Rectangle, Mode::Window);
+        // The overlay in the remembered or saved mode, Snip and Record side.
+        assert!(lists_windows_ahead(
+            Start::Overlay(None),
+            None,
+            rectangle,
+            Parts
+        ));
+        assert!(lists_windows_ahead(
+            Start::Record(None),
+            None,
+            rectangle,
+            Windows
+        ));
+        assert!(lists_windows_ahead(
+            Start::Overlay(None),
+            None,
+            Mode::Freeform,
+            Parts
+        ));
+        // The mode asked for wins over the remembered one, which wins over the saved one.
+        assert!(lists_windows_ahead(
+            Start::Overlay(Some(rectangle)),
+            Some(window),
+            window,
+            Parts
+        ));
+        assert!(lists_windows_ahead(
+            Start::Overlay(None),
+            Some(rectangle),
+            window,
+            Parts
+        ));
+        // Window mode lists its own windows before it shows.
+        assert!(!lists_windows_ahead(
+            Start::Overlay(Some(window)),
+            None,
+            rectangle,
+            Parts
+        ));
+        assert!(!lists_windows_ahead(
+            Start::Overlay(None),
+            Some(window),
+            rectangle,
+            Parts
+        ));
+        assert!(!lists_windows_ahead(
+            Start::Record(None),
+            None,
+            window,
+            Parts
+        ));
+        // Zones off, no overlay, or a tool opened by its own key: nothing to list for.
+        assert!(!lists_windows_ahead(
+            Start::Overlay(None),
+            None,
+            rectangle,
+            Off
+        ));
+        for start in [
+            Start::FullScreenNow,
+            Start::TextExtractor,
+            Start::ColorPicker,
+        ] {
+            assert!(!lists_windows_ahead(start, None, rectangle, Parts));
+        }
     }
 
     #[test]
