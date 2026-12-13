@@ -102,6 +102,8 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.miniz_oxide]
 opt-level = 3
+[profile.dev.package.zlib-rs]
+opt-level = 3
 [profile.dev.package.crc32fast]
 opt-level = 3
 
