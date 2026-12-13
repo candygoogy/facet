@@ -12,7 +12,7 @@ use snip_render::MarksSet;
 use snip_settings::{RectangleZones, ZonesLight};
 
 use super::super::zones::{
-    CLICK_SLOP_DIP, CRUMB_SHOWS, FIRST_TUNE, STEP_UP_HOLD, ZONES_HINT, ZONES_HINT_REST,
+    CLICK_SLOP_DIP, CRUMB_SHOWS, FIRST_TUNE, LATE_PARTS, STEP_UP_HOLD, ZONES_HINT, ZONES_HINT_REST,
     ZONES_HINT_TIMES, breadcrumb, click_slop_px,
 };
 use super::*;
@@ -1143,8 +1143,10 @@ fn zone_wheel_can_enter_late_parts_without_a_pointer_move() {
         Some(app_tree(true)),
     )));
     state.on_move(ON_BUTTON, false);
-    state.on_loupe_timer(Instant::now() + Duration::from_secs(1));
-    state.take_zones();
+    let lit_at = Instant::now() + Duration::from_secs(1);
+    state.on_loupe_timer(lit_at);
+    // Past the late parts' moment: they change nothing under the resting pointer.
+    state.take_zones_at(lit_at + LATE_PARTS + Duration::from_millis(50));
     assert_eq!(
         state.session.as_ref().unwrap().selection.zone(),
         Some(window())
@@ -1184,8 +1186,10 @@ fn zone_settled_changes_nothing_under_a_resting_pointer() {
     overlay.state.borrow_mut().on_move(at(251, 230), false);
     after(&overlay, 1000);
     assert_eq!(lit(&overlay), Some(pane()));
-    // The part comes in under the resting pointer: nothing changes; the next move picks
-    // with it.
+    // The part comes in under the resting pointer at once: nothing changes, as a part (the
+    // pane) never swaps for another at rest (only the window level may, once:
+    // `late_parts_light_the_part_under_a_resting_pointer_once`); the next move picks with
+    // it.
     overlay.state.borrow_mut().take_zones();
     assert_eq!(lit(&overlay), Some(pane()), "nothing changes at rest");
     overlay.state.borrow_mut().on_move(at(252, 230), false);
@@ -2562,4 +2566,62 @@ fn a_wheel_notch_before_the_first_light_lights_the_zone_and_steps_from_it() {
     overlay.state.borrow_mut().on_move(ON_GAME, false);
     assert!(!overlay.state.borrow_mut().zone_wheel(120));
     assert_eq!(lit(&overlay), None, "over the game");
+}
+
+/// A settled overlay whose window lit while its parts were on their way: the pointer rests
+/// on the button and the window level lit at the instant returned; the parts come at the
+/// next delivery.
+fn window_lit_while_gathering() -> (Overlay, Instant) {
+    let overlay = settled_overlay(false);
+    overlay.state.borrow_mut().zone_source = Some(Box::new(app_zones(
+        ZoneTree::new(window(), []),
+        Some(app_tree(true)),
+    )));
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    let lit_at = Instant::now() + Duration::from_secs(1);
+    overlay.state.borrow_mut().on_loupe_timer(lit_at);
+    assert_eq!(lit(&overlay), Some(window()));
+    (overlay, lit_at)
+}
+
+#[test]
+fn late_parts_light_the_part_under_a_resting_pointer_once() {
+    let (overlay, lit_at) = window_lit_while_gathering();
+    overlay
+        .state
+        .borrow_mut()
+        .take_zones_at(lit_at + Duration::from_millis(120));
+    assert_eq!(lit(&overlay), Some(button()), "window to part, once");
+    // Once: the wheel to the pane, and parts coming again change nothing.
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(pane()));
+    overlay.state.borrow_mut().zone_source =
+        Some(Box::new(app_zones(app_tree(false), Some(app_tree(true)))));
+    overlay
+        .state
+        .borrow_mut()
+        .take_zones_at(lit_at + Duration::from_millis(150));
+    assert_eq!(lit(&overlay), Some(pane()));
+}
+
+#[test]
+fn late_parts_after_250_ms_change_nothing() {
+    let (overlay, lit_at) = window_lit_while_gathering();
+    overlay
+        .state
+        .borrow_mut()
+        .take_zones_at(lit_at + LATE_PARTS + Duration::from_millis(1));
+    assert_eq!(lit(&overlay), Some(window()), "read by then: nothing moves");
+}
+
+#[test]
+fn late_parts_after_a_wheel_step_change_nothing() {
+    let (overlay, lit_at) = window_lit_while_gathering();
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(window()), "the largest already");
+    overlay
+        .state
+        .borrow_mut()
+        .take_zones_at(lit_at + Duration::from_millis(120));
+    assert_eq!(lit(&overlay), Some(window()), "the wheel picked it");
 }
