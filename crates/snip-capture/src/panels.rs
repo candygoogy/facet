@@ -84,40 +84,65 @@ impl Picture<'_> {
         let mut until = vec![0; w];
         for y in (gap..h.saturating_sub(gap)).step_by(gap) {
             let row = &pixels[y * stride..y * stride + w];
-            for x in 1..w {
-                let (a, b) = (row[x - 1], row[x]);
-                if a.abs_diff(b) < 2 || y < until[x] {
-                    continue;
+            let above = &pixels[(y - gap) * stride..][..w];
+            let below = &pixels[(y + gap) * stride..][..w];
+            // The right pixel of any side must repeat on all three sample
+            // rows. Check blocks without branching so the compiler can
+            // compare 16 columns at once. Scan a short tail as usual.
+            const BLOCK: usize = 16;
+            for start in (1..w).step_by(BLOCK) {
+                if start + BLOCK <= w {
+                    let mut any = false;
+                    for i in start..start + BLOCK {
+                        any |= (row[i - 1].abs_diff(row[i]) >= 2)
+                            & (row[i] == above[i])
+                            & (row[i] == below[i]);
+                    }
+                    if !any {
+                        continue;
+                    }
                 }
-                let same = |line: usize| {
-                    let at = line * stride + x;
-                    pixels[at - 1] == a && pixels[at] == b
-                };
-                if !same(y - gap) || !same(y + gap) {
-                    continue;
+                for x in start..(start + BLOCK).min(w) {
+                    let (a, b) = (row[x - 1], row[x]);
+                    if a.abs_diff(b) < 2 || y < until[x] {
+                        continue;
+                    }
+                    let same = |line: usize| {
+                        let at = line * stride + x;
+                        pixels[at - 1] == a && pixels[at] == b
+                    };
+                    if !same(y - gap) || !same(y + gap) {
+                        continue;
+                    }
+                    let (mut top, mut bottom) = (y, y + 1);
+                    while top > 0 && same(top - 1) {
+                        top -= 1;
+                    }
+                    // A short run cannot reach the minimum height if its last
+                    // required pixel is missing, even when the samples line up.
+                    let last = top + gap * 2 - 1;
+                    if last >= h || (last > y && !same(last)) {
+                        continue;
+                    }
+                    while bottom < h && same(bottom) {
+                        bottom += 1;
+                    }
+                    until[x] = bottom;
+                    if top == 0 || bottom == h || bottom - top < gap * 2 {
+                        continue;
+                    }
+                    if sides.len() == MAX_SIDES {
+                        // Repeated patterns are a poor source of individual cards.
+                        return Vec::new();
+                    }
+                    sides.push(Side {
+                        x,
+                        top,
+                        bottom,
+                        outside: a,
+                        inside: b,
+                    });
                 }
-                let (mut top, mut bottom) = (y, y + 1);
-                while top > 0 && same(top - 1) {
-                    top -= 1;
-                }
-                while bottom < h && same(bottom) {
-                    bottom += 1;
-                }
-                until[x] = bottom;
-                if top == 0 || bottom == h || bottom - top < gap * 2 {
-                    continue;
-                }
-                if sides.len() == MAX_SIDES {
-                    // Repeated patterns are a poor source of individual cards.
-                    return Vec::new();
-                }
-                sides.push(Side {
-                    x,
-                    top,
-                    bottom,
-                    outside: a,
-                    inside: b,
-                });
             }
         }
         sides.sort_unstable_by_key(|s| s.x);
@@ -447,6 +472,25 @@ mod tests {
             1,
             "no invented margin pane"
         );
+    }
+
+    #[test]
+    fn card_edges_survive_every_block_offset_and_short_tail() {
+        for left in 1..=16 {
+            for tail in 0..16 {
+                let screen = rect(0, 0, 129 + tail, 128);
+                let card = rect(left, 16, screen.right - 1, 96);
+                let grid = image(screen, |x, y| {
+                    if card.contains(Point { x, y }) {
+                        32
+                    } else {
+                        30
+                    }
+                });
+                let zones = panels(&grid, screen, screen, 100, &[]);
+                assert_eq!(zones.first().map(|z| z.rect), Some(card));
+            }
+        }
     }
 
     #[test]
