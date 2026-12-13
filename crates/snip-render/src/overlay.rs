@@ -430,18 +430,39 @@ impl<'a> Shape<'a> {
 
 /// The undimmed area's polygon: a rectangle's corners without a copy on the heap, or a
 /// shape's points.
-enum Hole {
+pub(crate) enum Hole {
     Corners([PointF; 4]),
     Points(Vec<PointF>),
 }
 
 impl Hole {
-    fn points(&self) -> &[PointF] {
+    pub(crate) fn points(&self) -> &[PointF] {
         match self {
             Hole::Corners(c) => c,
             Hole::Points(p) => p,
         }
     }
+}
+
+/// The undimmed hole that marks-layer acrylic sees for `selection` with `moving`
+/// (`SelectionMotion::SETTLED` for the Text extractor), plus the rectangle itself when
+/// rectangular (for fast hint-overlap checks).
+pub(crate) fn marks_hole(
+    selection: &Selection,
+    moving: &SelectionMotion,
+    extractor: bool,
+) -> (Hole, Option<Rect>) {
+    let m = if extractor {
+        SelectionMotion::SETTLED
+    } else {
+        *moving
+    };
+    let shape = Shape::of(selection).lit_marks(&m);
+    let rect = match &shape {
+        Shape::Rect(r, _) | Shape::Window(r) => Some(*r),
+        Shape::None | Shape::Path(..) | Shape::Drawing(..) => None,
+    };
+    (shape.hole(), rect)
 }
 
 fn corners(r: Rect) -> [PointF; 4] {
@@ -1861,6 +1882,8 @@ pub fn prepare_overlay_with(
         crate::controls::prepare_magnifier(p, monitor.scale_percent, view.dark, view.backdrop);
         // The lens while selecting shows from the opening on (Ctrl held): its shadow.
         crate::controls::prepare_lens(p, monitor.scale_percent, view.dark, view.backdrop);
+        // Hints, tooltips, and zone breadcrumbs all share one horizontal 3-slice shadow.
+        crate::controls::prepare_hint(p, monitor.scale_percent, view.dark, view.backdrop);
         // The colour picker's bar, with its format menu, over the undimmed screen it shows
         // on: its first frame (entering while the capture bar fades out) then makes nothing.
         let mut picker = crate::controls::color_picker_bar(

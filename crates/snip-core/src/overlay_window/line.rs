@@ -69,6 +69,14 @@ impl HighlightLine {
         self.pieces.as_ref().and_then(snip_render::ZoneLine::placed)
     }
 
+    /// Whether its template is painted and ready to place without drawing.
+    #[cfg(test)]
+    pub(super) fn prepared(&self) -> bool {
+        self.pieces
+            .as_ref()
+            .is_some_and(snip_render::ZoneLine::is_painted)
+    }
+
     /// Whether what it shows is painted again at the next frame.
     #[cfg(test)]
     pub(super) fn repaints(&self) -> bool {
@@ -202,12 +210,38 @@ impl Window {
         Ok(LineDone { changed: true })
     }
 
-    /// The overlay hid: the line shows nothing, and its pixels' memory goes.
+    /// Pre-creates the zone line's visuals and paints its small template off the open
+    /// critical path (leaving the highlight layer hidden at opacity 0) so the first zone
+    /// light only places transforms and commits.
+    pub(super) fn prepare_line(
+        &mut self,
+        renderer: &Renderer,
+        look: LineLook,
+    ) -> Result<(), WinError> {
+        if self.line.pieces.is_none() {
+            self.line.pieces = Some(renderer.zone_line(&self.stack)?);
+        }
+        if let Some(pieces) = self.line.pieces.as_mut() {
+            pieces.paint(renderer, &self.stack, look.scale, look.dim, look.dark)?;
+        }
+        Ok(())
+    }
+
+    /// The overlay hid: the line shows nothing, keeping its small template warm for the next
+    /// capture until [`Window::line_release`] trims it on idle.
     pub(super) fn line_hidden(&mut self) -> Result<(), WinError> {
         self.line.shown = None;
         self.line.repaint = false;
         self.stack.hide_highlight()?;
         self.stack.scale_highlight(None)?;
+        if let Some(p) = &mut self.line.pieces {
+            p.hide();
+        }
+        Ok(())
+    }
+
+    /// Releases the zone line template's virtual surface memory when the overlay goes idle.
+    pub(super) fn line_release(&mut self) -> Result<(), WinError> {
         if let Some(p) = &mut self.line.pieces {
             p.release()?;
         }

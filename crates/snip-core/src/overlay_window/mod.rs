@@ -83,6 +83,7 @@ mod cursor_trap;
 mod extractor;
 mod fade;
 mod hand_back;
+mod hint;
 mod hug;
 mod keyboard;
 mod line;
@@ -674,6 +675,11 @@ struct Window {
     /// What this window shows is not final: something was moving when it was last painted,
     /// or the overlay changed since. It gets animation frames until it is final.
     stale: bool,
+    /// Whether the next frame for this window needs the `marks` swap chain (bar/selection
+    /// animation, deferred marks paint, or pending unveil). When false, only DirectComposition
+    /// layers (zone line flight / light cover) are moving, so `push_frame_waits` paces on the
+    /// compositor clock and never stalls behind `marks`'s swap-chain waitable handle.
+    marks_waiting: bool,
     /// When the compositor's fade of the dim (the entrance's, or the exit's) started on this
     /// window; `None` while none runs.
     fade: Option<Instant>,
@@ -681,6 +687,9 @@ struct Window {
     /// on the highlight layer, changed only through [`Window::put_line`] (and at the exit
     /// and the hide).
     line: line::HighlightLine,
+    /// The overlay's hint / zones breadcrumb layer on DirectComposition (`Layers::hint`),
+    /// animated in and out natively without painting into the 4K `marks` swap chain.
+    hint: hint::OverlayHint,
     /// The marks are held at 0 until a frame is presented while the window is shown: its
     /// layer may still hold an earlier capture's last frame, and a frame presented while
     /// the window is hidden is never shown (flip model).
@@ -773,16 +782,21 @@ impl Window {
     }
 
     /// What the layers show is unknown (the window was hidden, or the picture
-    /// changed): the next frame paints both whole.
+    /// changed): the next frame paints both whole. The zone line's template does not depend
+    /// on the frozen picture and stays warm across captures until [`Overlay::trim_idle`].
     fn forget_frames(&mut self) {
         self.picture_shown = false;
-        self.forget_marks();
+        self.marks.presented = None;
+        self.marks.shown_key = None;
+        self.drawing_dirty.clear();
+        self.hint.forget();
     }
 
     /// What the marks layer shows is unknown: its next frame paints it whole.
     fn forget_marks(&mut self) {
         // The zone line is painted again too (a theme's change), where it is.
         self.line.forget();
+        self.hint.forget();
         self.marks.presented = None;
         self.marks.shown_key = None;
         self.drawing_dirty.clear();
@@ -3278,8 +3292,10 @@ impl Overlay {
     /// zones, once the renderer goes idle.
     pub fn trim_idle(&self) {
         let mut state = self.state.borrow_mut();
-        for w in &state.windows {
+        for w in &mut state.windows {
             w.backdrop.trim_idle();
+            let _ = w.line_release();
+            let _ = w.hint_release();
         }
         if let Some(zones) = state.zone_source.as_mut() {
             zones.trim_idle();
@@ -3298,11 +3314,13 @@ impl Overlay {
         }
         let latch_active = state.latch_active();
         let watching = state.watching();
+        let frame_driven = state.frame_driven();
         let polling = state.catches_up();
         if !state.animating() && !watching && !polling {
             return false;
         }
         let mut latched = false;
+        let mut need_clock = watching;
         for w in &state.windows {
             let held = latch_active && w.latch.is_some();
             latched |= held;
@@ -3310,15 +3328,12 @@ impl Overlay {
             if !needs {
                 continue;
             }
-            // A signal taken with no frame since will not come again until one is presented:
-            // such a window (an animation whose last turn had nothing new for it) waits for
-            // the compositor's next frame instead of the loop's time limit.
-            if w.signal_taken {
-                for h in snip_render::window::transient::request_frame() {
-                    if !waits.contains(&h) {
-                        waits.push(h);
-                    }
-                }
+            // A signal taken with no frame since will not come again until one is presented,
+            // and a window animating only DirectComposition layers (zone-line flight / light
+            // cover) needs no marks swap-chain present: pace both on the compositor clock so
+            // they never stall behind the marks swap chain under GPU load.
+            if w.signal_taken || (!frame_driven && !w.marks_waiting) {
+                need_clock = true;
             } else if let Some(h) = w.pacer().frame_waitable()
                 && !waits.contains(&h)
             {
@@ -3332,13 +3347,11 @@ impl Overlay {
         {
             waits.push(timer.handle());
         }
-        // The pointer moves in Window mode: it is read again at the compositor's next frame.
-        if watching {
-            for h in snip_render::window::transient::request_frame() {
-                if !waits.contains(&h) {
-                    waits.push(h);
-                }
-            }
+        if need_clock
+            && let Some(h) = snip_render::window::transient::request_frame_handle()
+            && !waits.contains(&h)
+        {
+            waits.push(h);
         }
         true
     }
@@ -3672,8 +3685,10 @@ impl State {
                 image: None,
                 backdrop: Backdrop::new(DIM_DARK_CENTER),
                 stale: false,
+                marks_waiting: false,
                 fade: None,
                 line: line::HighlightLine::new(),
+                hint: hint::OverlayHint::new(),
                 veiled: false,
                 unveil_tries: 0,
                 unveil_waited: Duration::ZERO,
@@ -4897,6 +4912,32 @@ impl State {
             prepare_overlay_with(p, image, &view, record);
         });
         p.finish()?;
+        let dark = s.dark;
+        let dim = dim_for_theme(dark);
+        let scale = s.bar.scale_percent;
+        let bar_window = s.bar_window;
+        let line_look = line::LineLook { scale, dim, dark };
+        let nowhere = snip_geometry::RectF {
+            left: 0.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        for (i, other) in self.windows.iter_mut().enumerate() {
+            if other.image.is_none() {
+                continue;
+            }
+            let _ = other.prepare_line(&self.renderer, line_look);
+            let _ = other.prepare_hint_layer(&self.renderer);
+            if i == bar_window {
+                continue;
+            }
+            let mut p = other.marks.target.begin()?;
+            p.clip(nowhere, |p| {
+                snip_render::prepare_hint(p, scale, dark, &other.backdrop);
+            });
+            p.finish()?;
+        }
         info!(
             ms = started.elapsed().as_secs_f64() * 1000.0,
             "overlay bars prepared"
@@ -5868,7 +5909,7 @@ impl State {
                 && !s.is_picker()
                 && s.highlight_shown == Some(s.selection.hover_rect())
                 && target_may_change(s.selection.hover_rect(), watch)
-                && !s.motion.running(Instant::now())
+                && !s.motion.running_without_hint(Instant::now())
         })
     }
 
@@ -8113,22 +8154,32 @@ impl State {
         let woke = self.turn.map(|t| t.woke);
         let woke_qpc = self.turn.and_then(|t| t.woke_qpc);
         let trace_on = frame_trace::on();
+        let clock_signalled =
+            signalled.is_some() && snip_render::window::transient::is_frame(signalled);
         for w in &mut self.windows {
             // The wait took this signal: the display can take a frame, whether or not this
             // window paints one now (the next input may paint it at once).
-            if signalled.is_none() || w.pacer().frame_waitable() != signalled {
-                continue;
-            }
-            w.signal_taken = true;
-            let seen = Instant::now();
-            w.took = Some((Taker::LoopWait, seen));
-            w.signal_seen = Some(woke.unwrap_or(seen));
-            if trace_on {
-                w.signal_qpc = Some(woke_qpc.unwrap_or_else(vblank_guard::qpc_now));
-                w.guard_look = None;
-            }
-            if let Some(margin) = latch_margin
+            if signalled.is_some() && w.pacer().frame_waitable() == signalled {
+                w.signal_taken = true;
+                let seen = Instant::now();
+                w.took = Some((Taker::LoopWait, seen));
+                w.signal_seen = Some(woke.unwrap_or(seen));
+                if trace_on {
+                    w.signal_qpc = Some(woke_qpc.unwrap_or_else(vblank_guard::qpc_now));
+                    w.guard_look = None;
+                }
+                if let Some(margin) = latch_margin
+                    && w.stale
+                    && w.latch.is_none()
+                {
+                    let clock = w.stack.compositor_clock();
+                    w.latch = latch_window(w, clock, margin);
+                    held_now |= w.latch.is_some();
+                }
+            } else if clock_signalled
+                && let Some(margin) = latch_margin
                 && w.stale
+                && !w.marks_waiting
                 && w.latch.is_none()
             {
                 let clock = w.stack.compositor_clock();

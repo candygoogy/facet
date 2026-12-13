@@ -8,7 +8,7 @@ use snip_geometry::{Layout, Mode, Point, Rect, RectF, Region, Selection};
 use snip_render::marks_leave;
 use snip_render::{
     Bar, Changed, Chip, ChipsView, ControlId, DrawingView, Entrance, Footprint, Highlights,
-    LensView, MarkupView, Motion, OverlayView, Target, TextView, Tooltip, changed_parts, dim_bands,
+    LensView, MarkupView, Motion, OverlayView, Target, TextView, changed_parts, dim_bands,
     dim_for_theme, footprint, paint_marks, paint_marks_parts, paint_picture, size_label_at,
 };
 use snip_win::WinError;
@@ -183,7 +183,7 @@ impl State {
             _ => None,
         };
         let mut marks_sample_at: Option<Instant> = None;
-        let (motion, moving) = if exiting {
+        let (motion, moving, marks_animating) = if exiting {
             let moving = leaving.is_some() || morph_moving || marks_fade.is_some();
             let motion = Motion {
                 bar_ghost: leaving.map(|(bar, opacity)| {
@@ -197,7 +197,7 @@ impl State {
                 exiting_marks_fade: marks_fade,
                 ..Motion::SETTLED
             };
-            (motion, moving)
+            (motion, moving, moving)
         } else {
             let picking = s.is_picker();
             // The copy buttons shown: the bar's, and the QR chips' in Scan text mode.
@@ -299,20 +299,28 @@ impl State {
             }
             // The key-opened picker's magnifier fading in where it first appears.
             let magnifier_moving = s.mode.picker().is_some_and(|p| p.magnifier_moving(now));
-            (
-                motion,
-                s.motion.running(now)
-                    || lens_moving
-                    || looks_moving
-                    || marks_moving
-                    || start_gliding
-                    || magnetic_moving
-                    || magnifier_moving,
-            )
+            let bar_moving = s.motion.running_without_hint(now);
+            let marks_needs_swap = marks_moving
+                && (motion.marks.ghost.is_some()
+                    || motion.marks.gap.is_some()
+                    || motion.marks.step.is_some()
+                    || motion.marks.handles.is_some()
+                    || motion.marks.label_fade.is_some()
+                    || motion.marks.closing.is_some());
+            let marks_animating = bar_moving
+                || lens_moving
+                || looks_moving
+                || marks_needs_swap
+                || start_gliding
+                || magnetic_moving
+                || magnifier_moving;
+            (motion, marks_animating || marks_moving, marks_animating)
         };
         // The Text extractor's glow turns on while it is held after the overlay closed;
         // once the fade starts it stands still and leaves with the marks, with no frames.
-        let moving = moving || ((!exiting || held) && extraction_moving(s, now));
+        let extract_moving = (!exiting || held) && extraction_moving(s, now);
+        let moving = moving || extract_moving;
+        let marks_animating = marks_animating || extract_moving;
         // The fade each window starts once it has presented both layers.
         let curve = match (exit, s.stage) {
             (Some(_), _) if held => None,
@@ -405,7 +413,7 @@ impl State {
                 return MarkupView {
                     magnifier: p.view(now),
                     tooltip: s.tip.shown.as_ref(),
-                    hint: shown_hint(&s.hint, &s.hint_leaving, &motion),
+                    hint: None,
                     toast,
                     ..MarkupView::default()
                 };
@@ -427,7 +435,7 @@ impl State {
                 magnifier: None,
                 lens: lens_shown,
                 label_fade,
-                hint: shown_hint(&s.hint, &s.hint_leaving, &motion),
+                hint: None,
                 text,
                 chips: chips.filter(|c| !c.chips.is_empty()),
                 extractor,
@@ -463,6 +471,19 @@ impl State {
         // The zone line, for its one drawer on each window's highlight layer
         // ([`super::Window::put_line`]); none while the colour picker shows.
         let zone = motion.marks.zone.filter(|_| !picking);
+        // The hint / zones breadcrumb, rendered on each window's DirectComposition hint layer
+        // ([`super::Window::put_hint`]) so fades and wheel steps never paint into `marks`.
+        if !exiting && s.hint.is_none() && s.motion.hint_opacity(now).is_none() {
+            s.hint_leaving = None;
+        }
+        let is_extractor = s.is_extractor();
+        let hint_want = if exiting {
+            None
+        } else {
+            let opacity = s.motion.hint_opacity(now);
+            let tip = s.hint.as_ref().map(|(t, _)| t).or(s.hint_leaving.as_ref());
+            tip.zip(opacity)
+        };
         let scale = s.bar.scale_percent;
         // What every window's frame key shares, hashed once for this pass at the first
         // window that needs a key ([`frame_key_shared`]).
@@ -538,6 +559,8 @@ impl State {
             let mut traced: Option<TraceRow> = None;
             // Whether this window's marks layer presented a frame on this pass.
             let mut presented_marks = false;
+            // Whether a highlight change was already recorded for this window in the marks pass.
+            let mut highlight_recorded = false;
             // For the frame that brings the marks: when its present returned, and its wait
             // for the graphics card on this pass ([`super::FirstParts::layers_ms`]).
             let mut unveil_returned: Option<Instant> = None;
@@ -589,10 +612,15 @@ impl State {
             // A window where no layer needs a frame needs no frames for now (input that
             // changes something marks it stale again); its frame signal is left for the
             // frame that changes something.
+            let latch_held = latch_active && w.latch.is_some_and(|l| !l.due);
+            if !picture_due && !marks_due && latch_held {
+                w.stale = true;
+                continue;
+            }
             if picture_due || marks_due {
                 let shown_yet = w.picture_shown || w.marks.presented.is_some();
                 let taken = w.signal_taken;
-                let held = latch_active && w.latch.is_some_and(|l| !l.due);
+                let held = latch_held;
                 let signals = w.marks.target.signals_taken();
                 let go = if held {
                     Go::Wait
@@ -634,6 +662,7 @@ impl State {
                         );
                     }
                     w.stale = true;
+                    w.marks_waiting = true;
                     continue;
                 }
                 let size_label = if exiting {
@@ -819,19 +848,6 @@ impl State {
                 if let Some(at) = marks_presented {
                     w.took = None;
                     w.presented_at = Some(at);
-                    if w.marks
-                        .presented
-                        .as_ref()
-                        .is_some_and(Footprint::shows_hint)
-                        && let Some(since) = s.feedback_at.take()
-                    {
-                        info!(
-                            window = index,
-                            by = taker.name(),
-                            ms = at.saturating_duration_since(since).as_secs_f64() * 1000.0,
-                            "overlay: a held-back press's hint presented"
-                        );
-                    }
                 }
                 // A highlight change whose marks had nothing to repaint (the bars' acrylic
                 // holds the light where it was while it flies) still shows now: the line and
@@ -870,6 +886,7 @@ impl State {
                     if let (Some(h), Some(shown)) = (highlight_now, s.highlight_shown)
                         && h != shown
                     {
+                        highlight_recorded = true;
                         s.highlight.record(now, painting.elapsed(), dirty);
                         s.highlight_whole += u32::from(whole);
                         let at = marks_presented.unwrap_or(now);
@@ -927,10 +944,50 @@ impl State {
                 // The line changed on screen, though the marks may not.
                 highlight_painted = true;
             }
+            let mut hint_shown = false;
+            if !exiting {
+                let hint_done = w.put_hint(
+                    &self.renderer,
+                    &super::hint::HintPass {
+                        want: hint_want,
+                        selection,
+                        marks_motion: &motion.marks,
+                        extractor: is_extractor,
+                        dark: s.dark,
+                        accent: s.accent,
+                        scale_percent: scale,
+                        dim,
+                        transparency: s.transparency,
+                        now,
+                    },
+                )?;
+                if hint_done.changed {
+                    commit = true;
+                }
+                hint_shown = hint_done.shown;
+            }
             // The dim moves with the marks' frame just presented: committed right after it.
             if bands_due {
                 w.stack.set_bands(bands.as_ref())?;
                 commit = true;
+            }
+            // A highlight crossing whose marks frame key stayed identical (e.g. `bars_light`
+            // held acrylic steady while the zone line started flying) bypassed the marks
+            // swap chain completely: clear any armed latch/deferral and record its timing.
+            if !highlight_recorded && changes_highlight && (done.changed || bands_due) {
+                let deferred = w.deferred.take();
+                let prev_latch = w.latch.take();
+                latch_cleared |= prev_latch.is_some();
+                highlight_painted = true;
+                s.highlight.record(now, Duration::ZERO, 0);
+                let (how, from) = match deferred {
+                    Some(d) => (deferred_name(d.took), d.moved),
+                    None => ("compositor", move_at.unwrap_or(now)),
+                };
+                let delay = now.saturating_duration_since(from);
+                let by_clock = deferred.map_or(by_clock, |d| d.by_clock);
+                s.highlight_timing
+                    .record(how, deferred.is_none(), by_clock, delay);
             }
             // The light coming in or going: the compositor fades its cover in the same
             // commit as the bands it lies in, with no frame of ours meanwhile. At the exit
@@ -993,6 +1050,11 @@ impl State {
             w.stale = moving
                 || (painted_dim && (rising || picker_running))
                 || (w.veiled && w.unveil_tries > 0);
+            w.marks_waiting = marks_animating
+                || !w.picture_shown
+                || w.marks.presented.is_none()
+                || (painted_dim && (rising || picker_running))
+                || (w.veiled && w.unveil_tries > 0);
             // Both layers show what the fade needs: the compositor takes it from here.
             if let Some(curve) = &curve
                 && w.fade.is_none()
@@ -1010,12 +1072,14 @@ impl State {
                     // stayed in sight over a screen that already looked undimmed. A dim
                     // painted into the marks fades as the dim. At the entrance they are
                     // there already.
-                    if painted_dim {
-                        w.stack.fade_marks(curve)?;
+                    let exit_marks_curve = if painted_dim {
+                        curve.clone()
                     } else {
-                        w.stack.fade_marks(&marks_leave())?;
-                    }
+                        marks_leave()
+                    };
+                    w.stack.fade_marks(&exit_marks_curve)?;
                     w.line_exit()?;
+                    w.hint_exit(&exit_marks_curve)?;
                 } else {
                     // The entrance: begun a frame back, so the dim's first visible step
                     // comes with the capture bar's first frame.
@@ -1050,6 +1114,14 @@ impl State {
                 let committing = Instant::now();
                 w.stack.commit()?;
                 commit_took = committing.elapsed();
+                if hint_shown && let Some(since) = s.feedback_at.take() {
+                    info!(
+                        window = index,
+                        by = taker.name(),
+                        ms = since.elapsed().as_secs_f64() * 1000.0,
+                        "overlay: a held-back press's hint presented"
+                    );
+                }
                 if unveiling {
                     self.first_parts.add(|p| &mut p.commit_ms, commit_took);
                     tail_from = Some(Instant::now());
@@ -1206,6 +1278,9 @@ impl State {
                     && !input_due
             });
             if all_wait {
+                for w in &mut self.windows {
+                    w.marks_waiting = true;
+                }
                 if let Some(s) = self.session.as_mut() {
                     s.motion.set_bar_away(bar_away(s), now);
                 }
@@ -1371,7 +1446,27 @@ fn frame_key_shared(
         m.hash_into(&mut h);
     }
     markup.label_fade.map(f32::to_bits).hash(&mut h);
-    selection.revision().hash(&mut h);
+    // In pure hover / empty state, `paint_marks` reads only `Shape::lit_marks` (which holds
+    // `bars_light` steady while the zone line flies). Hashing that effective marks hole instead
+    // of `selection.revision()` keeps `marks_due == false` on frame 1 of every hover crossing
+    // and wheel step, skipping `footprint()`, `changed_parts()`, and `ready()`.
+    if selection.region().is_none()
+        && selection.dragging_rect().is_none()
+        && selection.drawing_points().is_none()
+    {
+        0u8.hash(&mut h);
+        let marks_hole = selection.hover_rect().map(|r| {
+            if markup.extractor.is_some() {
+                r
+            } else {
+                motion.marks.bars_light.or(motion.marks.light).unwrap_or(r)
+            }
+        });
+        marks_hole.hash(&mut h);
+    } else {
+        1u8.hash(&mut h);
+        selection.revision().hash(&mut h);
+    }
     bar.hash(&mut h);
     strip.hash(&mut h);
     markup.drawing.map(|d| d.revision).hash(&mut h);
@@ -1385,8 +1480,10 @@ fn frame_key_shared(
     snip_render::motion_hash(motion, &mut h);
     snip_render::scan_motion_hash(motion, &mut h);
     motion.border_flash.map(f32::to_bits).hash(&mut h);
-    motion.hint_fade.map(f32::to_bits).hash(&mut h);
-    motion.marks.hash_into(&mut h);
+    if markup.hint.is_some() {
+        motion.hint_fade.map(f32::to_bits).hash(&mut h);
+    }
+    motion.marks.hash_marks_into(&mut h);
     markup.extractor.is_some().hash(&mut h);
     if let Some(e) = &markup.extractor {
         e.glow
@@ -1403,18 +1500,6 @@ fn frame_key_shared(
     }
     exiting.hash(&mut h);
     h
-}
-
-/// The hint a frame shows with `motion`: the one up now, or the one whose time is up while
-/// it fades out.
-fn shown_hint<'s>(
-    hint: &'s Option<(Tooltip, Instant)>,
-    leaving: &'s Option<Tooltip>,
-    motion: &Motion,
-) -> Option<&'s Tooltip> {
-    hint.as_ref()
-        .map(|(t, _)| t)
-        .or_else(|| leaving.as_ref().filter(|_| motion.hint_fade.is_some()))
 }
 
 /// The lens of `s` as it looks at `now` ([`snip_render::LensMotion::look`]), placed on the
@@ -1526,5 +1611,82 @@ mod key_tests {
         assert_eq!(frame_key_finish(&shared, None, 0.5), alone(0.5));
         assert_eq!(frame_key_finish(&shared, None, 0.3), alone(0.3));
         assert_ne!(alone(0.5), alone(0.3));
+    }
+
+    /// On frame 1 of a zone-to-zone hover crossing, `bars_light` holds bar acrylic steady on
+    /// the old zone while the zone line starts flying to the new one, so the marks layer's
+    /// frame key stays unchanged even though `selection.revision()` incremented.
+    #[test]
+    fn hover_crossing_in_flight_keeps_frame_key_unchanged() {
+        let monitor = Monitor {
+            id: MonitorId(1),
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            scale_percent: 150,
+            hdr: false,
+        };
+        let layout = Layout::new(vec![monitor.clone()]).unwrap();
+        let mut selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 8);
+        let bar = snip_render::capture_bar(&monitor, Mode::Rectangle, true, true, false, true);
+        let markup = MarkupView::default();
+        let zone_a = Rect {
+            left: 100,
+            top: 200,
+            right: 500,
+            bottom: 600,
+        };
+        let zone_b = Rect {
+            left: 600,
+            top: 200,
+            right: 1000,
+            bottom: 600,
+        };
+        assert!(selection.set_zone(Some(zone_a)));
+        let before = frame_key(
+            &selection,
+            &bar,
+            None,
+            &markup,
+            None,
+            0.5,
+            &Motion::SETTLED,
+            false,
+            false,
+        );
+        assert!(selection.set_zone(Some(zone_b)));
+        let mut in_flight = Motion::SETTLED;
+        in_flight.marks.light = Some(Rect {
+            left: 200,
+            top: 200,
+            right: 600,
+            bottom: 600,
+        });
+        in_flight.marks.bars_light = Some(zone_a);
+        let during_flight = frame_key(
+            &selection, &bar, None, &markup, None, 0.5, &in_flight, false, false,
+        );
+        assert_eq!(
+            before, during_flight,
+            "marks frame key must stay constant while bars_light holds the old zone"
+        );
+        let after_landing = frame_key(
+            &selection,
+            &bar,
+            None,
+            &markup,
+            None,
+            0.5,
+            &Motion::SETTLED,
+            false,
+            false,
+        );
+        assert_ne!(
+            before, after_landing,
+            "marks frame key must update once the flight lands on zone_b"
+        );
     }
 }

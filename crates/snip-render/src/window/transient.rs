@@ -358,17 +358,20 @@ fn clock_thread(request: isize, tick: isize) {
     }
 }
 
+/// The frame clock's handle after asking it for the next compositor tick; `None` without a
+/// clock. Avoids allocating a `Vec<HANDLE>` on every 240 Hz frame turn.
+pub fn request_frame_handle() -> Option<HANDLE> {
+    FrameClock::get().map(|c| {
+        c.request();
+        c.handle()
+    })
+}
+
 /// The handles a transient window that needs a frame gives the loop to wait on: the frame
 /// clock's, after asking it for the next tick; none without a clock (the loop then wakes
 /// at its time limit).
 pub fn request_frame() -> Vec<HANDLE> {
-    FrameClock::get()
-        .map(|c| {
-            c.request();
-            c.handle()
-        })
-        .into_iter()
-        .collect()
+    request_frame_handle().into_iter().collect()
 }
 
 /// Whether a turn woken by `signalled` is a frame for the transient windows: the frame

@@ -320,7 +320,7 @@ fn a_real_press_outside_a_drawn_on_4k_selection_presents_the_flash_and_the_hint(
     assert_eq!(objects(&overlay), 1);
     assert!(hint_shown(&overlay) && flashing(&overlay));
     turn(&mut overlay);
-    assert!(presented(&overlay, Footprint::shows_hint));
+    assert!(overlay.state.borrow().windows[0].hint.shown());
     assert!(run_until(&mut overlay, Duration::from_millis(500), |o| {
         presented(o, Footprint::shows_flash)
     }));

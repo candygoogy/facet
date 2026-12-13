@@ -517,15 +517,13 @@ impl SelectionMotion {
         ]
     }
 
-    /// Hashes what the marks layer shows into `h`, for a frame's key: not the zone line,
-    /// which is the compositor's, and not `light` while `bars_light` holds the marks layer's
-    /// hole steady in flight (`Shape::lit_marks` reads `bars_light.or(light)`).
-    pub fn hash_into(&self, h: &mut impl Hasher) {
+    /// Hashes the marks-only fields of [`SelectionMotion`] into `h`, excluding the
+    /// compositor-owned zone line, `light_fade` cover, and hover light (which the caller
+    /// hashes as the single effective marks hover hole so frame 1 of a flight matches the
+    /// settled frame before it).
+    pub fn hash_marks_into(&self, h: &mut impl Hasher) {
         self.look().hash(h);
         self.label_fade.map(f32::to_bits).hash(h);
-        self.bars_light.or(self.light).hash(h);
-        // Not its opacity: the compositor runs it, frames do not.
-        self.light_fade.map(|f| (f.rect, f.since)).hash(h);
         self.ghost
             .map(|(g, o)| {
                 let kind = match g {
@@ -535,6 +533,16 @@ impl SelectionMotion {
                 (kind, edges(g.rect()).map(f32::to_bits), o.to_bits())
             })
             .hash(h);
+    }
+
+    /// Hashes what the marks layer shows into `h`, for a frame's key: not the zone line,
+    /// which is the compositor's, and not `light` while `bars_light` holds the marks layer's
+    /// hole steady in flight (`Shape::lit_marks` reads `bars_light.or(light)`).
+    pub fn hash_into(&self, h: &mut impl Hasher) {
+        self.hash_marks_into(h);
+        self.bars_light.or(self.light).hash(h);
+        // Not its opacity: the compositor runs it, frames do not.
+        self.light_fade.map(|f| (f.rect, f.since)).hash(h);
     }
 }
 
