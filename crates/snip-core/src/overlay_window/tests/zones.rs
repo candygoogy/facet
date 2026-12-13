@@ -632,6 +632,39 @@ fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
 }
 
 #[test]
+fn cached_occlusion_picks_the_visible_piece_at_each_side_of_a_cover() {
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let mut source = app_zones(app_tree(true), None);
+    let cover = rect(245, 100, 265, 600);
+    source.windows.insert(
+        0,
+        WindowInfo {
+            id: 99,
+            bounds: cover,
+            title: String::new(),
+        },
+    );
+    let overlay = zones_shown_with(
+        overlay,
+        layout,
+        false,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Always,
+        source,
+    );
+    for (x, expected) in [
+        (220, rect(200, 200, 245, 310)),
+        (280, rect(265, 200, 320, 310)),
+        (250, cover),
+        (220, rect(200, 200, 245, 310)),
+    ] {
+        overlay.state.borrow_mut().on_move(at(x, 230), false);
+        assert_eq!(lit(&overlay), Some(expected));
+    }
+}
+
+#[test]
 fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_zones_light(ZonesLight::Always);

@@ -201,6 +201,31 @@ enum OccludeEntry {
     Complex,
 }
 
+/// Only used for fixed-size window and rectangle keys in one frozen snapshot.
+/// The map still compares the whole key, including the window-level flag.
+#[derive(Default)]
+struct ZoneHasher(u64);
+
+impl std::hash::Hasher for ZoneHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(17) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+}
+
 /// A session's zone hover.
 #[derive(Debug, Default)]
 pub(super) struct ZoneHover {
@@ -224,7 +249,8 @@ pub(super) struct ZoneHover {
     /// Cached occlusion results per `(window_id, clipped_zone_rect, is_window)`: they depend only on
     /// the windows above, so they hold until the window list changes (cleared also when a
     /// worker delivers, which bounds their number).
-    occlude_cache: HashMap<(u64, Rect, bool), OccludeEntry>,
+    occlude_cache:
+        HashMap<(u64, Rect, bool), OccludeEntry, std::hash::BuildHasherDefault<ZoneHasher>>,
     /// Flat arena of cached maximal uncovered rectangles referenced by `occlude_cache`.
     occlude_rects: Vec<Rect>,
     /// `(ptr, len)` of the window list the occlusion cache was built against.
@@ -347,9 +373,7 @@ impl ZoneHover {
             return zone_rect.contains(p).then_some(zone_rect);
         }
         let key = (window_id, zone_rect, is_window);
-        let entry = if let Some(&entry) = self.occlude_cache.get(&key) {
-            entry
-        } else {
+        let entry = *self.occlude_cache.entry(key).or_insert_with(|| {
             let exact = occlude_rects(
                 zone_rect,
                 &self.occluders,
@@ -357,7 +381,7 @@ impl ZoneHover {
                 &mut self.occlude_scratch,
                 &mut self.occlude_tmp,
             );
-            let entry = if exact {
+            if exact {
                 match (
                     u32::try_from(self.occlude_rects.len()).ok(),
                     u16::try_from(self.occlude_tmp.len()).ok(),
@@ -370,10 +394,8 @@ impl ZoneHover {
                 }
             } else {
                 OccludeEntry::Complex
-            };
-            self.occlude_cache.insert(key, entry);
-            entry
-        };
+            }
+        });
         match entry {
             OccludeEntry::Rects { start, len } => {
                 let s = start as usize;
