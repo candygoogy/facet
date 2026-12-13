@@ -355,6 +355,16 @@ impl Painter<'_> {
             recipe: *recipe,
             sigma,
         };
+        let shape_px = Rect {
+            left: shape.left.floor() as i32,
+            top: shape.top.floor() as i32,
+            right: shape.right.ceil() as i32,
+            bottom: shape.bottom.ceil() as i32,
+        };
+        let needed_area = shape_px
+            .intersect(&picture)
+            .unwrap_or(area)
+            .translate(-under.origin.x, -under.origin.y);
         let backdrop = under.backdrop;
         let backdrop_dim = backdrop.dim.get();
         let at = (area.left as f32, area.top as f32);
@@ -391,6 +401,7 @@ impl Painter<'_> {
                     &mut s,
                     &under.image.bitmap,
                     key,
+                    needed_area,
                     backdrop_dim,
                     need_plain,
                     need_dimmed,
@@ -877,12 +888,16 @@ fn use_downscaled_blur(key: SurfaceKey) -> bool {
 }
 
 /// The backdrop of `key`, ensuring the needed (`plain` / `dimmed`) variants are built from
-/// `source` lazily on first use.
+/// `source` lazily on first use. For full-resolution panels, also reuses any cached
+/// full-resolution surface with the same recipe and blur sigma whose area contains
+/// `needed_area`, since `D2D1Border(Mirror)` mirrors the entire `source` bitmap and every
+/// interior sample is identical.
 #[allow(clippy::type_complexity)]
 fn surface(
     s: &mut State,
     source: &ID2D1Bitmap1,
     key: SurfaceKey,
+    needed_area: Rect,
     dim: f32,
     need_plain: bool,
     need_dimmed: bool,
@@ -903,7 +918,17 @@ fn surface(
     // slot, not the backdrop of one that stays.
     s.tick = s.tick.wrapping_add(1);
     let now_tick = s.tick;
-    let idx = if let Some(i) = s.surfaces.iter().position(|x| x.key == key) {
+    let found = s.surfaces.iter().position(|x| x.key == key).or_else(|| {
+        (!use_downscaled_blur(key)).then(|| {
+            s.surfaces.iter().position(|x| {
+                x.scale == 1.0
+                    && x.key.recipe == key.recipe
+                    && x.key.sigma == key.sigma
+                    && x.key.area.intersect(&needed_area) == Some(needed_area)
+            })
+        })?
+    });
+    let idx = if let Some(i) = found {
         s.surfaces[i].used = now_tick;
         i
     } else {
@@ -939,6 +964,7 @@ fn surface(
     let build_plain = need_plain && s.surfaces[idx].plain.is_none();
     let build_dimmed = need_dimmed && s.surfaces[idx].dimmed.is_none();
     if build_plain || build_dimmed {
+        let entry_key = s.surfaces[idx].key;
         let ctx = own_context(s)?;
         let fx = acrylic_effects(s, &ctx)?;
         let (plain, dimmed, scale, offset) = build_surface_variants(
@@ -946,7 +972,7 @@ fn surface(
             &fx,
             &mut s.pool,
             source,
-            key,
+            entry_key,
             dim,
             build_plain,
             build_dimmed,
@@ -963,11 +989,13 @@ fn surface(
         }
     }
     let entry = &s.surfaces[idx];
+    let shift_x = (entry.key.area.left - key.area.left) as f32;
+    let shift_y = (entry.key.area.top - key.area.top) as f32;
     Ok((
         entry.plain.as_ref().map(|t| t.brush.clone()),
         entry.dimmed.as_ref().map(|t| t.brush.clone()),
         entry.scale,
-        entry.offset,
+        (entry.offset.0 + shift_x, entry.offset.1 + shift_y),
     ))
 }
 
