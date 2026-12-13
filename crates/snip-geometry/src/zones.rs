@@ -407,19 +407,30 @@ impl ZoneTree {
         order.push(0usize);
         let mut parents = Vec::with_capacity(count + 1);
         parents.push(NONE);
-        // Each grid cell lists the placed zones that cover part of it. A zone's parent
-        // holds its top-left pixel, so only the zones of that pixel's cell are candidates:
-        // the deepest that holds it whole, the topmost among equals, else the window.
+        // Each grid cell lists the placed zones that cover part of it, as a chain through
+        // `links` (zone, next link) from `heads`. A zone's parent holds its top-left pixel,
+        // so only the zones of that pixel's cell are candidates: the deepest that holds it
+        // whole, the topmost among equals, else the window. Input orders are distinct, so
+        // the order of the chain does not matter.
         let grid = Grid::new(window, count);
-        let mut cells: Vec<Vec<u32>> = vec![Vec::new(); grid.side * grid.side];
+        let mut heads = vec![usize::MAX; grid.side * grid.side];
+        let mut links: Vec<(u32, usize)> = Vec::with_capacity(count * 2);
         for (i, zone) in input {
             let r = &zone.rect;
-            let parent = cells[grid.cell(r.left, r.top)]
-                .iter()
-                .copied()
-                .filter(|&c| holds(&zones[c as usize].rect, r))
-                .max_by_key(|&c| (zones[c as usize].depth, order[c as usize]))
-                .map_or(0, |c| c as usize);
+            let mut parent = 0usize;
+            let mut best = None;
+            let mut l = heads[grid.cell(r.left, r.top)];
+            while let Some(&(c, next)) = links.get(l) {
+                let c = c as usize;
+                if holds(&zones[c].rect, r) {
+                    let key = (zones[c].depth, order[c]);
+                    if best.is_none_or(|b| key > b) {
+                        best = Some(key);
+                        parent = c;
+                    }
+                }
+                l = next;
+            }
             if scale.near(&zones[parent].rect, r) {
                 zones[parent].merge_inner(zone);
                 continue;
@@ -434,8 +445,9 @@ impl ZoneTree {
             let (c0, r0) = grid.col_row(r.left, r.top);
             let (c1, r1) = grid.col_row(r.right - 1, r.bottom - 1);
             for row in r0..=r1 {
-                for cell in &mut cells[row * grid.side + c0..=row * grid.side + c1] {
-                    cell.push(id);
+                for head in &mut heads[row * grid.side + c0..=row * grid.side + c1] {
+                    links.push((id, *head));
+                    *head = links.len() - 1;
                 }
             }
         }
