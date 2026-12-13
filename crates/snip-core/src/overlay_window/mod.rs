@@ -4928,7 +4928,6 @@ impl State {
             if i == bar_window {
                 continue;
             }
-            let scale = other.monitor.scale_percent;
             let mut p = other.marks.target.begin()?;
             p.clip(nowhere, |p| {
                 snip_render::prepare_hint(p, scale, dark, &other.backdrop);
