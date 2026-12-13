@@ -46,6 +46,11 @@ pub const NEAR_LEVEL_PERCENT: u32 = 4;
 /// The default level is at least this many DIP on its shorter side...
 pub const DEFAULT_LEVEL_SIDE_DIP: u32 = 20;
 
+/// ...except a bar ([`is_bar`]), a whole part of its window at whatever height Windows
+/// gives it: a classic menu bar is one pixel under [`DEFAULT_LEVEL_SIDE_DIP`] at every
+/// scale (`SM_CYMENU` less its bottom line).
+pub const BAR_LEVEL_SIDE_DIP: u32 = 16;
+
 /// A 32 × 32 DIP action, such as a browser toolbar button, can light.
 pub const DEFAULT_LEVEL_AREA_DIP2: u64 = 1_024;
 /// Keep small images and decorative containers on the wheel.
@@ -68,6 +73,8 @@ pub struct ZoneScale {
     near_px: u32,
     /// [`DEFAULT_LEVEL_SIDE_DIP`], rounded up.
     default_side_px: u32,
+    /// [`BAR_LEVEL_SIDE_DIP`], rounded up.
+    bar_side_px: u32,
     /// [`DEFAULT_LEVEL_AREA_DIP2`], rounded up.
     default_area_px: u64,
     content_area_px: u64,
@@ -85,6 +92,7 @@ impl ZoneScale {
             min_side_px: (MIN_LEVEL_SIDE_DIP as u64 * s).div_ceil(100) as u32,
             near_px: (NEAR_LEVEL_DIP as u64 * s / 100) as u32,
             default_side_px: (DEFAULT_LEVEL_SIDE_DIP as u64 * s).div_ceil(100) as u32,
+            bar_side_px: (BAR_LEVEL_SIDE_DIP as u64 * s).div_ceil(100) as u32,
             default_area_px: (DEFAULT_LEVEL_AREA_DIP2 * s * s).div_ceil(100 * 100),
             content_area_px: (CONTENT_AREA_DIP2 * s * s).div_ceil(100 * 100),
         }
@@ -118,12 +126,13 @@ impl ZoneScale {
     }
 
     /// True when `z` may be the default level: its shorter side at least
-    /// [`DEFAULT_LEVEL_SIDE_DIP`], its area at least [`DEFAULT_LEVEL_AREA_DIP2`].
+    /// [`DEFAULT_LEVEL_SIDE_DIP`] ([`BAR_LEVEL_SIDE_DIP`] for a bar), its area at least
+    /// [`DEFAULT_LEVEL_AREA_DIP2`].
     /// Leave progress bars, scroll bars, text labels, thumbs and separators to the
     /// wheel so a row or button stays lit across its contents.
     pub fn worth_default(&self, z: &Zone) -> bool {
         let r = &z.rect;
-        let min_area = match z.control {
+        let (min_side, min_area) = match z.control {
             50_012 | 50_014 | 50_020 | 50_027 | 50_038 => return false,
             // Buttons, selectable items, links and compact input controls.
             50_000
@@ -135,10 +144,11 @@ impl ZoneScale {
             | 50_024
             | 50_029
             | 50_031
-            | 50_035 => self.default_area_px,
-            _ => self.content_area_px,
+            | 50_035 => (self.default_side_px, self.default_area_px),
+            control if is_bar(control) => (self.bar_side_px, self.content_area_px),
+            _ => (self.default_side_px, self.content_area_px),
         };
-        r.width().min(r.height()) >= self.default_side_px && area(r) >= min_area
+        r.width().min(r.height()) >= min_side && area(r) >= min_area
     }
 }
 
@@ -1334,6 +1344,44 @@ mod tests {
             Some(rect(0, 0, 2400, 90)),
             "the toolbar by wheel up"
         );
+    }
+
+    #[test]
+    fn a_classic_menu_bar_lights_at_the_height_windows_gives_it() {
+        // Windows' menu bar is `SM_CYMENU` less its bottom line: 19, 24, 29 and 38 px at
+        // 100, 125, 150 and 200 %, one pixel under the default level's side each time.
+        for (scale, bar_height) in [(100, 19), (125, 24), (150, 29), (200, 38)] {
+            let rules = ZoneScale::new(scale);
+            let part = |r: Rect, control: u16| Zone {
+                rect: r,
+                kind: ZoneKind::Part,
+                depth: 0,
+                control,
+            };
+            let px = |dip: i32| dip * scale as i32 / 100;
+            let window = rect(0, 0, px(800), px(600));
+            let bar = rect(0, px(31), px(800), px(31) + bar_height);
+            let item = Rect {
+                right: px(37),
+                ..bar
+            };
+            let tree = ZoneTree::at_scale(window, [part(bar, 50_010), part(item, 50_011)], rules);
+            let mut level = ZoneLevel::default();
+            let mut chain = tree.chain(Point {
+                x: px(10),
+                y: px(40),
+            });
+            assert_eq!(chain.len(), 3, "{scale}: the item stays on the wheel");
+            assert_eq!(
+                level.build(&mut chain, rules).map(|z| z.rect),
+                Some(bar),
+                "{scale}: the menu bar lights, not the window"
+            );
+            // A bar still has a floor, and other parts keep theirs.
+            let thin = part(rect(0, 0, px(800), px(16) - 1), 50_010);
+            assert!(!rules.worth_default(&thin), "{scale}");
+            assert!(!rules.worth_default(&part(bar, 50_033)), "{scale}");
+        }
     }
 
     #[test]
