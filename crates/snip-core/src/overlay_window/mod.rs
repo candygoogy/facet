@@ -2116,6 +2116,10 @@ struct State {
     lens_clock: Option<LatchTimer>,
     /// While a pointer move is handled: when its handling began ([`State::on_move`]).
     move_at: Option<Instant>,
+    /// While a pointer move is handled: it is a foreground game's snap-back of the pointer
+    /// ([`cursor_trap::CursorTrap::snapped_back`]), no move of the hand, so no pace takes
+    /// it.
+    move_warped: bool,
     /// While a pointer move is handled: the compositor's clock caught it, not a message.
     move_by_clock: bool,
     /// Window mode with no button held: the pointer is read at each compositor frame while
@@ -2392,6 +2396,7 @@ impl Overlay {
             latch: LateLatch::new(),
             lens_clock: LatchTimer::new(),
             move_at: None,
+            move_warped: false,
             move_by_clock: false,
             hover_watch: None,
             turn: None,
@@ -5141,8 +5146,19 @@ impl State {
             .and_then(|s| s.cursor_trap.as_mut())
             .is_some_and(|trap| trap.on_raw_delta(dx, dy, pos, now));
         if triggered {
-            self.promote_to_focused();
+            self.trap_broken();
         }
+    }
+
+    /// A foreground game's cursor trap was found: the paces forget the moves of the trap
+    /// (the first real move after starts afresh), then the overlay takes the focus
+    /// ([`State::promote_to_focused`]).
+    fn trap_broken(&mut self) {
+        if let Some(s) = &mut self.session {
+            s.zones.forget_pace();
+            s.loupe_pace.forget();
+        }
+        self.promote_to_focused();
     }
 
     /// Hands the foreground switch for `target` to the helper thread, so the UI thread keeps
@@ -6325,8 +6341,23 @@ impl State {
         self.on_move_with_ctrl(p, button_down, None);
     }
 
+    /// [`State::on_move`] with the move's handling beginning at `now`.
+    #[cfg(test)]
+    fn on_move_at(&mut self, p: Point, button_down: bool, now: Instant) {
+        self.on_move_handled(p, button_down, None, now);
+    }
+
     fn on_move_with_ctrl(&mut self, p: Point, button_down: bool, msg_ctrl: Option<bool>) {
-        let now = Instant::now();
+        self.on_move_handled(p, button_down, msg_ctrl, Instant::now());
+    }
+
+    fn on_move_handled(
+        &mut self,
+        p: Point,
+        button_down: bool,
+        msg_ctrl: Option<bool>,
+        now: Instant,
+    ) {
         // When unfocused, the overlay receives no key messages so poll Ctrl directly. When
         // focused on a real `WM_MOUSEMOVE`, `MK_CONTROL` in `wParam` gives the live Ctrl state
         // without calling `GetAsyncKeyState`; direct test calls (`msg_ctrl == None`) still sync.
@@ -6344,19 +6375,24 @@ impl State {
         } else {
             self.sync_ctrl();
         }
-        if self
+        // A game pinning the pointer snaps it back each frame: those moves are no pace's.
+        let (warped, broke) = self
             .session
             .as_mut()
             .filter(|s| s.activation == Activation::Unfocused)
             .and_then(|s| s.cursor_trap.as_mut())
-            .is_some_and(|trap| trap.on_move(p, now))
-        {
-            self.promote_to_focused();
+            .map_or((false, false), |trap| {
+                let broke = trap.on_move(p, now);
+                (trap.snapped_back(), broke)
+            });
+        if broke {
+            self.trap_broken();
             if self.session.is_none() {
                 return;
             }
         }
         self.move_at = Some(now);
+        self.move_warped = warped;
         let before = self.session.as_ref().and_then(|s| s.last_pointer);
         let read = (!button_down && self.hovering())
             .then(|| (self.pointer_now)())
@@ -6364,6 +6400,7 @@ impl State {
         let p = read.unwrap_or(p);
         self.handle_move(p, button_down);
         self.move_at = None;
+        self.move_warped = false;
         let watch = read.is_some() && self.hovering();
         match (&mut self.hover_watch, watch) {
             (_, false) => self.hover_watch = None,

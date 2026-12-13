@@ -373,6 +373,12 @@ impl ZoneHover {
         self
     }
 
+    /// A foreground game's cursor trap was found: the moves so far were its snap-backs as
+    /// much as the hand's, so the pace starts afresh at the next move.
+    pub(super) fn forget_pace(&mut self) {
+        self.pace.forget();
+    }
+
     /// Whether window `id` is the game's ([`ZoneHover::over_game`]).
     #[inline]
     fn is_game(&self, id: u64) -> bool {
@@ -398,6 +404,12 @@ impl ZoneHover {
     #[cfg(test)]
     pub(super) fn cached(&self) -> usize {
         self.occlude_cache.len()
+    }
+
+    /// The pace of the pointer with no button held.
+    #[cfg(test)]
+    pub(super) fn pace(&self) -> &Pace {
+        &self.pace
     }
 
     /// Whether the hover is warm.
@@ -895,7 +907,8 @@ impl State {
         if s.press.is_some() {
             return false;
         }
-        self.hover_zone_at(p, Instant::now())
+        let now = self.move_at.unwrap_or_else(Instant::now);
+        self.hover_zone_at(p, now)
     }
 
     /// [`State::hover_zone`] with no button held, the move at `now`.
@@ -929,8 +942,11 @@ impl State {
             }
             s.zones.opened_at = None;
         }
-        // The pace keeps its samples while following too, for after Space or a press.
-        s.zones.pace.sample(p, scale, now);
+        // The pace keeps its samples while following too, for after Space or a press. A
+        // game's snap-back of the pointer is no move of the hand.
+        if !self.move_warped {
+            s.zones.pace.sample(p, scale, now);
+        }
         if s.zones.following() {
             let zone = self.follow_zone(p);
             let zone = self.held_step_up(zone, now);

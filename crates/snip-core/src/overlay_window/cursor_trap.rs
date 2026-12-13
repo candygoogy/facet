@@ -38,6 +38,9 @@ const RAW_MIN_EVENTS: u32 = 3;
 pub(super) struct CursorTrap {
     snap: Option<SnapState>,
     raw: Option<RawState>,
+    /// The last [`CursorTrap::on_move`] came back to the anchor after an excursion: a
+    /// game's `SetCursorPos` snap-back, not a move of the hand.
+    snapped_back: bool,
 }
 
 #[derive(Debug)]
@@ -115,6 +118,7 @@ impl CursorTrap {
     /// Records a cursor position observed during `WM_MOUSEMOVE`; returns `true` once a
     /// foreground game's `SetCursorPos(center)` snap-back loop is detected.
     pub(super) fn on_move(&mut self, pos: Point, now: Instant) -> bool {
+        self.snapped_back = false;
         let Some(s) = self.snap.as_mut() else {
             self.snap = Some(SnapState::start(pos, now));
             return false;
@@ -139,6 +143,7 @@ impl CursorTrap {
             }
             if s.away {
                 s.away = false;
+                self.snapped_back = true;
                 return s.record_return(now) >= SNAP_RETURN_COUNT;
             }
             return false;
@@ -202,6 +207,13 @@ impl CursorTrap {
         }
     }
 
+    /// Whether the last [`CursorTrap::on_move`] was a snap-back to the anchor (the move
+    /// that breaks out included): the pointer warped there, the hand did not move it, so
+    /// the overlay's paces leave it out.
+    pub(super) fn snapped_back(&self) -> bool {
+        self.snapped_back
+    }
+
     /// Clears all accumulated snap-back and raw-motion state.
     #[allow(
         dead_code,
@@ -210,6 +222,7 @@ impl CursorTrap {
     pub(super) fn reset(&mut self) {
         self.snap = None;
         self.raw = None;
+        self.snapped_back = false;
     }
 }
 
@@ -397,5 +410,44 @@ mod tests {
         assert!(trap.on_move(pt(960, 540), ms(220)));
         assert!(!trap.on_move(pt(985, 540), ms(290)));
         assert!(trap.on_move(pt(960, 540), ms(360)));
+    }
+
+    #[test]
+    fn only_the_returns_to_the_anchor_are_snap_backs() {
+        let mut trap = CursorTrap::new();
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut marks = Vec::new();
+        for (p, t) in [
+            (pt(960, 540), 0),
+            (pt(985, 540), 8),
+            (pt(960, 540), 16),
+            (pt(990, 545), 24),
+            (pt(961, 539), 32),
+            (pt(982, 540), 40),
+            (pt(960, 540), 48),
+        ] {
+            let broke = trap.on_move(p, ms(t));
+            marks.push((trap.snapped_back(), broke));
+        }
+        assert_eq!(
+            marks,
+            [
+                (false, false),
+                (false, false),
+                (true, false),
+                (false, false),
+                (true, false),
+                (false, false),
+                (true, true),
+            ],
+            "the hand's excursions are no snap-backs; the breakout's return is one"
+        );
+        // A plain drag has none.
+        trap.reset();
+        for step in 0..20 {
+            let _ = trap.on_move(pt(100 + step * 10, 200), ms(100 + step as u64 * 8));
+            assert!(!trap.snapped_back(), "step {step}");
+        }
     }
 }

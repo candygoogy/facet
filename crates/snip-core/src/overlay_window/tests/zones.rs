@@ -2468,3 +2468,60 @@ fn space_lets_the_game_window_light_as_its_window_alone() {
     click_at(&mut overlay, ON_GAME);
     assert_eq!(copied(&mut overlay), Some(Region::Rect(uncovered)));
 }
+
+#[test]
+fn a_game_s_snap_backs_never_reach_the_paces_and_a_breakout_starts_them_afresh() {
+    use super::super::loupe::Pace;
+    let (overlay, _) = game_overlay(false, ZonesLight::Settled);
+    let t0 = Instant::now();
+    let ms = |n: u64| t0 + Duration::from_millis(n);
+    let mv = |p: Point, t: Instant, down: bool| overlay.state.borrow_mut().on_move_at(p, down, t);
+    let zones_pace = |o: &Overlay, check: &dyn Fn(&Pace)| {
+        let state = o.state.borrow();
+        check(state.session.as_ref().unwrap().zones.pace());
+    };
+    // A game pins the pointer at A and snaps it back each frame; the hand moves it away.
+    let a = at(1000, 400);
+    mv(a, ms(0), false);
+    mv(at(1025, 400), ms(8), false);
+    mv(a, ms(16), false);
+    mv(at(1030, 402), ms(24), false);
+    mv(at(1001, 401), ms(32), false);
+    let mut want = Pace::default();
+    want.set_tune(FIRST_TUNE);
+    for (p, t) in [(a, 0), (at(1025, 400), 8), (at(1030, 402), 24)] {
+        want.sample(p, 100, ms(t));
+    }
+    zones_pace(&overlay, &|pace| {
+        assert_eq!(*pace, want, "as without the snap-backs")
+    });
+    // The third return breaks out: the overlay takes the focus and the pace starts afresh,
+    // the breakout's own return left out too.
+    mv(at(1026, 400), ms(40), false);
+    mv(a, ms(48), false);
+    assert_eq!(
+        overlay.state.borrow().session.as_ref().unwrap().activation,
+        Activation::Focused
+    );
+    let mut fresh = Pace::default();
+    fresh.set_tune(FIRST_TUNE);
+    zones_pace(&overlay, &|pace| assert_eq!(*pace, fresh));
+    mv(at(1010, 410), ms(56), false);
+    fresh.sample(at(1010, 410), 100, ms(56));
+    zones_pace(&overlay, &|pace| assert_eq!(*pace, fresh, "a fresh anchor"));
+
+    // The lens's pace during a press leaves them out the same way.
+    let (overlay, _) = game_overlay(false, ZonesLight::Settled);
+    let mv = |p: Point, t: Instant, down: bool| overlay.state.borrow_mut().on_move_at(p, down, t);
+    mv(a, ms(0), false);
+    overlay.state.borrow_mut().on_down(a);
+    mv(at(1025, 400), ms(8), true);
+    mv(a, ms(16), true);
+    mv(at(1030, 402), ms(24), true);
+    mv(at(1001, 401), ms(32), true);
+    let state = overlay.state.borrow();
+    assert_eq!(
+        state.session.as_ref().unwrap().loupe_pace.points(),
+        [a, at(1025, 400), at(1030, 402)]
+    );
+}
