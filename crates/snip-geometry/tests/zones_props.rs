@@ -3,8 +3,8 @@
 
 use proptest::prelude::*;
 use snip_geometry::{
-    DEFAULT_LEVEL_AREA_DIP2, DEFAULT_LEVEL_SIDE_DIP, MIN_LEVEL_SIDE_DIP, Point, Rect, Zone,
-    ZoneKind, ZoneLevel, ZoneScale, ZoneTree,
+    BAR_LEVEL_SIDE_DIP, DEFAULT_LEVEL_AREA_DIP2, DEFAULT_LEVEL_SIDE_DIP, MIN_LEVEL_SIDE_DIP, Point,
+    Rect, Zone, ZoneKind, ZoneLevel, ZoneScale, ZoneTree,
 };
 
 const SCALES: [u32; 8] = [100, 125, 150, 175, 200, 225, 250, 300];
@@ -117,7 +117,14 @@ proptest! {
         }
         if default > 0 {
             let r = levels[default].rect;
-            prop_assert!(at_least_dip(r.width().min(r.height()), DEFAULT_LEVEL_SIDE_DIP, scale));
+            // A bar (menu, menu bar, status bar, tab, tool bar, title bar, app bar) lights
+            // from its own, lower side.
+            let bar = matches!(
+                levels[default].control,
+                50009 | 50010 | 50017 | 50018 | 50021 | 50037 | 50040
+            );
+            let side = if bar { BAR_LEVEL_SIDE_DIP } else { DEFAULT_LEVEL_SIDE_DIP };
+            prop_assert!(at_least_dip(r.width().min(r.height()), side, scale));
             prop_assert!(
                 u64::from(r.width()) * u64::from(r.height()) * 10_000
                     >= DEFAULT_LEVEL_AREA_DIP2 * u64::from(scale) * u64::from(scale)

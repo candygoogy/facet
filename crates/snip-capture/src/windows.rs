@@ -9,7 +9,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetSystemMetrics, GetWindowLongW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    WS_CAPTION, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP, WS_THICKFRAME,
+    WS_CAPTION, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_THICKFRAME,
 };
 use windows::core::BOOL;
 
@@ -246,6 +247,13 @@ fn describe(h: HWND, virtual_screen: Option<Rect>) -> Option<(Rect, Rect)> {
     if !rect_on_virtual_screen(raw_bounds, virtual_screen) {
         return None;
     }
+    // SAFETY: plain read-only query on the enumerated handle.
+    let ex_style = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32;
+    if is_overlay(ex_style, raw_bounds, || {
+        snip_win::monitor_bounds_of(raw_bounds)
+    }) {
+        return None;
+    }
     if is_cloaked(h) {
         return None;
     }
@@ -254,6 +262,16 @@ fn describe(h: HWND, virtual_screen: Option<Rect>) -> Option<(Rect, Rect)> {
         return None;
     }
     Some((raw_bounds, bounds))
+}
+
+/// True for an overlay: a layered window that lets the pointer through to the windows
+/// under it (`WS_EX_LAYERED` with `WS_EX_TRANSPARENT`) and covers the whole of `monitor`
+/// (looked up only for such a window), as a graphics driver's does while showing nothing.
+/// It cannot be pointed at, and in the list it would be the window under every pointer on
+/// its monitor. A smaller window of that style (a tooltip) is one to pick.
+fn is_overlay(ex_style: u32, bounds: Rect, monitor: impl FnOnce() -> Option<Rect>) -> bool {
+    let through = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+    ex_style & through == through && monitor().is_some_and(|m| bounds.intersect(&m) == Some(m))
 }
 
 /// True for the style of a frameless popup drawn only through composition (no redirection
@@ -414,6 +432,26 @@ mod tests {
     /// The overflow's window as recorded (3386,1917 to 3737,2088 at 150 %), with its XAML
     /// island spanning all of it: the highlight takes the panel, not the clear margin left
     /// of and above it.
+    #[test]
+    fn a_click_through_window_over_a_whole_monitor_is_an_overlay_not_a_window() {
+        let (layered, through) = (WS_EX_LAYERED.0, WS_EX_TRANSPARENT.0);
+        let monitor = rect(0, 0, 3840, 2160);
+        let on = || Some(monitor);
+        // Layered, click-through, topmost, never activated, over the monitor (or more).
+        assert!(is_overlay(layered | through | 0x0800_0008, monitor, on));
+        assert!(is_overlay(layered | through, rect(-8, -8, 3848, 2168), on));
+        // A tooltip has the same style: still a window to pick.
+        let tip = rect(900, 700, 1180, 760);
+        assert!(!is_overlay(layered | through | 0x0800_0088, tip, on));
+        assert!(!is_overlay(layered | through, monitor, || None));
+        // Layered alone (many ordinary windows, maximized or not), the paint-order flag
+        // alone, the overflow of hidden icons, a UWP frame and the taskbar as recorded:
+        // none is one, and none costs the look at its monitor.
+        for ex_style in [layered, through, 0x0020_0088, 0x0020_0100, 0x0000_0088] {
+            assert!(!is_overlay(ex_style, monitor, || unreachable!()));
+        }
+    }
+
     #[test]
     fn a_flyout_is_narrowed_to_the_panel_it_shows() {
         let window = rect(3386, 1917, 3737, 2088);
