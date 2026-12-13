@@ -6570,16 +6570,16 @@ impl State {
             if to_selection && s.press == Some(Press::Selection) && s.selection.zone().is_none() {
                 self.magnetic_snap_point(p, SnapTrigger::Move)
             } else if s.press.is_none() {
-            let allow = to_selection
-                && !s.is_picker()
-                && !holds_back(s, p)
-                && s.selection.mode() == Mode::Rectangle
-                && s.selection.zone().is_none()
-                && (s.selection.region().is_none() || s.selection.press_restarts(p));
-            (p, self.magnetic_snap_hover(p, allow))
-        } else {
-            (p, false)
-        };
+                let allow = to_selection
+                    && !s.is_picker()
+                    && !holds_back(s, p)
+                    && s.selection.mode() == Mode::Rectangle
+                    && s.selection.zone().is_none()
+                    && (s.selection.region().is_none() || s.selection.press_restarts(p));
+                (p, self.magnetic_snap_hover(p, allow))
+            } else {
+                (p, false)
+            };
         hover_changed |= guides_changed;
         let Some(s) = &mut self.session else { return };
         let outcome = if to_selection {

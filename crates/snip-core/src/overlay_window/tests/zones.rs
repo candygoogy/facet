@@ -2065,7 +2065,16 @@ fn opening_the_mode_menu_by_keyboard_clears_the_lit_zone_and_blocks_the_wheel() 
         alt: true,
     };
     assert!(overlay.state.borrow_mut().on_key(u16::from(b'A'), alt));
-    assert!(overlay.state.borrow().session.as_ref().unwrap().bar.menu_open());
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .bar
+            .menu_open()
+    );
     assert_eq!(
         lit(&overlay),
         None,
@@ -2077,7 +2086,16 @@ fn opening_the_mode_menu_by_keyboard_clears_the_lit_zone_and_blocks_the_wheel() 
     );
     // Esc closes the menu and brings the zone back where the pointer rests.
     assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
-    assert!(!overlay.state.borrow().session.as_ref().unwrap().bar.menu_open());
+    assert!(
+        !overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .bar
+            .menu_open()
+    );
     assert_eq!(lit(&overlay), Some(button()));
 }
 
@@ -2088,7 +2106,17 @@ fn keyboard_selection_disables_zone_hover_and_switching_to_rectangle_prefetches(
     overlay.state.borrow_mut().on_move(ON_BUTTON, false);
     assert_eq!(lit(&overlay), Some(button()));
     assert!(overlay.state.borrow_mut().on_key(VK_RETURN.0, NO_MODS));
-    assert!(overlay.state.borrow().session.as_ref().unwrap().selection.keyboard_rect().is_some());
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .selection
+            .keyboard_rect()
+            .is_some()
+    );
     assert!(
         !overlay
             .state
@@ -2112,7 +2140,10 @@ fn keyboard_selection_disables_zone_hover_and_switching_to_rectangle_prefetches(
         .show_with(frozen, windows, Mode::Window, false, Activation::Focused)
         .unwrap();
     settle_frames(&mut overlay);
-    assert!(ahead.borrow().is_empty(), "Window mode does not prefetch parts");
+    assert!(
+        ahead.borrow().is_empty(),
+        "Window mode does not prefetch parts"
+    );
     overlay
         .state
         .borrow_mut()
@@ -2131,7 +2162,16 @@ fn space_unmute_after_moving_while_muted_lights_where_the_pointer_rested() {
     let overlay = settled_overlay_at(false, || Some(at(100, 100)));
     overlay.state.borrow_mut().pointer_now = || None;
     overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
-    assert!(overlay.state.borrow().session.as_ref().unwrap().zones.warm() == false);
+    assert!(
+        !overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .zones
+            .warm()
+    );
     // Move to the button while muted, long enough ago to count as rested.
     {
         let mut state = overlay.state.borrow_mut();

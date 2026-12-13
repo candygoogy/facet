@@ -291,7 +291,11 @@ impl Pace {
             return Some(path / elapsed.as_secs_f32());
         }
         let cutoff = now.checked_sub(span)?;
-        if self.samples.get(self.slow_anchor).is_none_or(|s| s.time > cutoff) {
+        if self
+            .samples
+            .get(self.slow_anchor)
+            .is_none_or(|s| s.time > cutoff)
+        {
             self.slow_anchor = 0;
             if self.samples.front()?.time > cutoff {
                 return None;
