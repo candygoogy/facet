@@ -238,6 +238,10 @@ pub(super) struct ZoneHover {
     occluders: Vec<Rect>,
     /// Which `(window_index, window_id, window_bounds)` `occluders` was collected for.
     occluders_for: Option<(usize, u64, Rect)>,
+    /// What `occluders` was collected for before a worker delivered ([`ZoneHover::delivered`]):
+    /// the hit test then collects them again, and the cached occlusion stays only for that
+    /// window found again with the same windows above it.
+    recheck: Option<(usize, u64, Rect)>,
     /// Ask for browser controls on leaving the loaded page's interior.
     page: Option<Rect>,
     /// Scratch buffers for rectangle subtraction, reused across hover frames.
@@ -245,8 +249,9 @@ pub(super) struct ZoneHover {
     /// Scratch output for one `occlude_rects` call, reused across hover frames.
     occlude_tmp: Vec<Rect>,
     /// Cached occlusion results per `(window_id, clipped_zone_rect, is_window)`: they depend only on
-    /// the windows above, so they hold until the window list changes (cleared also when a
-    /// worker delivers, which bounds their number).
+    /// the windows above, so they hold until the window list changes. A worker's delivery
+    /// keeps only the hovered window's, and only while the windows above it stay the same,
+    /// which bounds their number.
     occlude_cache:
         HashMap<(u64, Rect, bool), OccludeEntry, std::hash::BuildHasherDefault<ZoneHasher>>,
     /// Flat arena of cached maximal uncovered rectangles referenced by `occlude_cache`.
@@ -319,6 +324,12 @@ impl ZoneHover {
         }
     }
 
+    /// How many occlusion results are cached.
+    #[cfg(test)]
+    pub(super) fn cached(&self) -> usize {
+        self.occlude_cache.len()
+    }
+
     /// Whether the hover is warm.
     #[cfg(test)]
     pub(super) fn warm(&self) -> bool {
@@ -349,9 +360,66 @@ impl ZoneHover {
     /// Clears cached occlusion results while keeping allocated capacity for the session.
     fn invalidate_occlude_cache(&mut self) {
         self.occluders_for = None;
+        self.recheck = None;
+        self.clear_occlusion();
+        self.cache_list_key = None;
+    }
+
+    /// Forgets every cached occlusion result.
+    fn clear_occlusion(&mut self) {
         self.occlude_cache.clear();
         self.occlude_rects.clear();
-        self.cache_list_key = None;
+    }
+
+    /// A worker delivered: the next hit test runs in full (it asks the provider again and
+    /// collects the windows above again), and [`State::zone_hit`] then keeps the cached
+    /// occlusion of the window it finds only if those windows are the same as before. Two
+    /// deliveries before a hit test keep the first one's window.
+    fn delivered(&mut self) {
+        if let Some(was) = self.occluders_for.take() {
+            self.recheck = Some(was);
+        }
+    }
+
+    /// Collects the bounds of `above` into `occluders` for the hit window `hit`. After a
+    /// delivery ([`ZoneHover::delivered`]), the cached occlusion stays for `hit` alone when
+    /// it is the window collected for before with exactly the same windows above it (they
+    /// alone decide its results). Anything else, a list changed in place included, clears
+    /// it.
+    fn collect_occluders(&mut self, hit: (usize, u64, Rect), above: impl Iterator<Item = Rect>) {
+        let Some(was) = self.recheck.take() else {
+            self.occluders.clear();
+            self.occluders.extend(above);
+            self.occluders_for = Some(hit);
+            return;
+        };
+        // Overwrite in place, noting any difference from what was there.
+        let mut same = was == hit;
+        let mut n = 0;
+        for r in above {
+            match self.occluders.get_mut(n) {
+                Some(old) => {
+                    same &= *old == r;
+                    *old = r;
+                }
+                None => {
+                    same = false;
+                    self.occluders.push(r);
+                }
+            }
+            n += 1;
+        }
+        same &= n == self.occluders.len();
+        self.occluders.truncate(n);
+        self.occluders_for = Some(hit);
+        if same && n > 0 {
+            // Entries of other windows were computed against windows above them that may
+            // have changed. Their rectangles stay in the arena until the next clear.
+            let id = hit.1;
+            self.occlude_cache.retain(|key, _| key.0 == id);
+        } else {
+            self.clear_occlusion();
+        }
     }
 
     /// Trims `zone_rect` against `self.occluders` (windows above `window_id` in Z order),
@@ -563,7 +631,7 @@ impl State {
         let changed = self.zone_source.as_mut().is_some_and(|src| src.poll());
         if changed {
             if let Some(s) = &mut self.session {
-                s.zones.invalidate_occlude_cache();
+                s.zones.delivered();
             }
             self.prefetch_zones();
             self.zones_came();
@@ -961,8 +1029,8 @@ impl State {
         // when the hit window (or the list) changed, and its zones are asked for then (a
         // request again for the same window and frame changes nothing).
         if s.zones.occluders_for != Some((win_idx, id, bounds)) {
-            s.zones.occluders.clear();
-            s.zones.occluders.extend(
+            s.zones.collect_occluders(
+                (win_idx, id, bounds),
                 list[..win_idx]
                     .iter()
                     .filter(|w| {
@@ -972,7 +1040,6 @@ impl State {
                     })
                     .map(|w| w.bounds),
             );
-            s.zones.occluders_for = Some((win_idx, id, bounds));
             // "Windows only" asks for no tree: the top-level window is the one level.
             if parts {
                 s.zones.page = src.request_at(id, bounds, p);

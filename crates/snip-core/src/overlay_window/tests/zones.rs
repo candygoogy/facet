@@ -26,6 +26,9 @@ struct FakeZones {
     desktop_checks: Option<Rc<RefCell<Vec<u64>>>>,
     /// A tree a worker delivers at the next poll.
     later: Option<(u64, ZoneTree)>,
+    /// A window of `windows` whose bounds that poll changes in place: the list keeps its
+    /// address and length.
+    moves: Option<(usize, Rect)>,
     /// The windows asked for ahead, in order.
     ahead: Rc<RefCell<Vec<u64>>>,
 }
@@ -52,6 +55,9 @@ impl ZoneProvider for FakeZones {
         self.ahead.borrow_mut().push(id);
     }
     fn poll(&mut self) -> bool {
+        if let Some((i, bounds)) = self.moves.take() {
+            self.windows[i].bounds = bounds;
+        }
         self.later
             .take()
             .map(|(id, tree)| self.trees.insert(id, tree))
@@ -214,6 +220,7 @@ fn app_zones(tree: ZoneTree, later: Option<ZoneTree>) -> FakeZones {
         desktop: vec![DESKTOP],
         desktop_checks: None,
         later: later.map(|t| (77, t)),
+        moves: None,
         ahead: Rc::default(),
     }
 }
@@ -629,6 +636,7 @@ fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
             desktop: vec![DESKTOP],
             desktop_checks: None,
             later: None,
+            moves: None,
             ahead: Rc::default(),
         }));
     }
@@ -743,6 +751,96 @@ fn a_cover_narrowed_by_the_hug_trims_zones_by_what_it_shows() {
     overlay.state.borrow_mut().take_hug();
     overlay.state.borrow_mut().on_move(at(225, 230), false);
     assert_eq!(lit(&overlay), Some(rect(200, 200, 300, 310)));
+}
+
+/// A delivery keeps the hovered window's cached occlusion only while the windows above it
+/// stay the same: a cover that moved in a list of the same address and length (the same
+/// list to the hit test) trims the zones where it went.
+#[test]
+fn a_delivery_with_a_cover_moved_in_place_trims_zones_where_it_went() {
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let mut source = app_zones(app_tree(true), Some(app_tree(true)));
+    source.windows.insert(
+        0,
+        WindowInfo {
+            id: 99,
+            bounds: rect(240, 100, 400, 600),
+            title: String::new(),
+        },
+    );
+    source.moves = Some((0, rect(300, 100, 400, 600)));
+    let overlay = zones_shown_with(
+        overlay,
+        layout,
+        false,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Always,
+        source,
+    );
+    overlay.state.borrow_mut().on_move(at(220, 230), false);
+    assert_eq!(lit(&overlay), Some(rect(200, 200, 240, 310)));
+    overlay.state.borrow_mut().take_zones();
+    assert_eq!(lit(&overlay), Some(rect(200, 200, 300, 310)));
+}
+
+/// A delivery for any window leaves the hovered window's cached occlusion in place while
+/// the windows above it stay the same, and the hover finds the same zones with it.
+#[test]
+fn a_delivery_keeps_the_occlusion_of_a_window_whose_covers_stayed() {
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    // A second image beside the button, in the pane.
+    let zone = |rect, kind, control| Zone {
+        rect,
+        kind,
+        depth: 0,
+        control,
+    };
+    let image = rect(340, 200, 460, 310);
+    let tree = || {
+        ZoneTree::new(
+            window(),
+            [
+                zone(pane(), ZoneKind::Child, 0),
+                zone(button(), ZoneKind::Part, 50_006),
+                zone(image, ZoneKind::Part, 50_006),
+            ],
+        )
+    };
+    let mut source = app_zones(tree(), Some(tree()));
+    let cover = rect(245, 100, 265, 600);
+    source.windows.insert(
+        0,
+        WindowInfo {
+            id: 99,
+            bounds: cover,
+            title: String::new(),
+        },
+    );
+    let overlay = zones_shown_with(
+        overlay,
+        layout,
+        false,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Always,
+        source,
+    );
+    overlay.state.borrow_mut().on_move(at(220, 230), false);
+    overlay.state.borrow_mut().on_move(at(400, 230), false);
+    assert_eq!(lit(&overlay), Some(image));
+    let cached = |o: &Overlay| o.state.borrow().session.as_ref().unwrap().zones.cached();
+    // The window, the pane and both images.
+    assert_eq!(cached(&overlay), 4);
+    overlay.state.borrow_mut().take_zones();
+    assert_eq!(lit(&overlay), Some(image));
+    assert_eq!(
+        cached(&overlay),
+        4,
+        "the button's stays though the pointer left it"
+    );
+    overlay.state.borrow_mut().on_move(at(220, 230), false);
+    assert_eq!(lit(&overlay), Some(rect(200, 200, 245, 310)));
 }
 
 /// The monitor clip is skipped only when the tree's own window lies on one monitor: a
@@ -877,6 +975,7 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
             desktop: vec![DESKTOP],
             desktop_checks: None,
             later: None,
+            moves: None,
             ahead: Rc::default(),
         }));
     }
