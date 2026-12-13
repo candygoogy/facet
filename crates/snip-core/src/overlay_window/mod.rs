@@ -1110,13 +1110,16 @@ impl MagneticState {
     }
 
     fn set_window_rects(&mut self, mut rects: Vec<Rect>, layout: &Layout) {
+        let zones = self
+            .zone_start
+            .map(|start| &self.window_rects[start.min(self.window_rects.len())..]);
+        if let Some(zones) = zones {
+            rects.reserve(layout.monitors().len() + zones.len());
+        }
         rects.extend(layout.monitors().iter().map(|m| m.bounds));
-        if let Some(start) = self.zone_start.take() {
-            let zones = self
-                .window_rects
-                .split_off(start.min(self.window_rects.len()));
+        if let Some(zones) = zones {
             self.zone_start = Some(rects.len());
-            rects.extend(zones);
+            rects.extend_from_slice(zones);
         }
         self.window_rects = rects;
         self.rects_deferred = false;

@@ -360,6 +360,24 @@ fn zone_drag_past_the_threshold_draws_a_rectangle_from_the_press() {
 }
 
 #[test]
+fn deferred_windows_keep_zone_targets_after_the_monitors_until_the_next_tree() {
+    let monitor = rect(0, 0, 1280, 720);
+    let layout = Layout::new(vec![Monitor {
+        id: MonitorId(1),
+        bounds: monitor,
+        scale_percent: 100,
+        hdr: false,
+    }])
+    .unwrap();
+    let mut magnetic = MagneticState::for_windows(&[], &layout, true);
+    magnetic.set_zone_rects([pane(), button()].into_iter());
+    magnetic.set_window_rects(vec![window()], &layout);
+    assert_eq!(magnetic.window_rects, [window(), monitor, pane(), button()]);
+    magnetic.set_zone_rects([button()].into_iter());
+    assert_eq!(magnetic.window_rects, [window(), monitor, button()]);
+}
+
+#[test]
 fn zone_drag_from_a_lit_zone_snaps_its_start_corner_as_without_one() {
     let overlay = overlay_with(true, RectangleZones::Parts, true);
     // On the button, 3 px in from its top-left corner: the zone is lit, the corner's
