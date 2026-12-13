@@ -106,9 +106,12 @@ impl State {
         let fade = !s.windows_hidden && fades_out(how, &result, s.animations, self.record_fades);
         // Submit before releasing the pointer. Only a settled, unmarked picture is final.
         let read = match (&result, &s.frozen) {
-            (OverlayResult::Copy(region, None), Some(frozen)) if !frozen.clean_pending() => {
-                Some(snip_capture::start_read(frozen, region))
-            }
+            (OverlayResult::Copy(region, None), Some(frozen)) if !frozen.clean_pending() => Some(
+                s.drag_read
+                    .take()
+                    .and_then(|d| d.for_region(region))
+                    .map_or_else(|| snip_capture::start_read(frozen, region), Ok),
+            ),
             _ => None,
         };
         s.copy_exit_pending = fade
