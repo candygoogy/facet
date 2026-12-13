@@ -304,6 +304,9 @@ pub struct ZoneSource {
     /// Which top-level windows are the shell's desktop ([`ZoneSource::is_desktop`]), as
     /// looked up this session.
     desktop: RefCell<IdMap<u64, bool>>,
+    /// The session whose window list was asked for at the key press
+    /// ([`ZoneSource::windows_ahead`]), until that session begins.
+    ahead: Option<u64>,
 }
 
 impl ZoneSource {
@@ -345,19 +348,36 @@ impl ZoneSource {
             windows: None,
             windows_asked: false,
             desktop: RefCell::default(),
+            ahead: None,
         })
     }
 
     /// Starts an overlay session: forgets every window's zones (kept since the last session
     /// ended) and whatever the workers still had queued, and wakes the overlay with `wake`
     /// when new zones are ready.
+    ///
+    /// A window list asked for at the key press ([`ZoneSource::windows_ahead`]) is this
+    /// session's: when it is in already, [`ZoneSource::windows`] has it at once and
+    /// [`ZoneSource::request_windows`] asks for nothing.
     pub fn begin_session(&mut self, wake: Wake) {
-        self.end_session();
+        let session = self.session.load(Ordering::Relaxed);
+        let ahead = self.ahead.take() == Some(session) && self.wake.is_none();
+        if !ahead {
+            self.end_session();
+        }
         self.cache.clear();
         self.windows = None;
         self.windows_asked = false;
         self.desktop.get_mut().clear();
-        while self.done.try_recv().is_ok() {}
+        while let Ok(done) = self.done.try_recv() {
+            if ahead
+                && done.session == session
+                && let Outcome::Windows(list) = done.outcome
+            {
+                self.windows = Some(list);
+                self.windows_asked = true;
+            }
+        }
         self.wake = Some(wake);
     }
 
@@ -501,6 +521,33 @@ impl ZoneSource {
         };
     }
 
+    /// Asks for the top-level windows now, at the key press, for the session about to
+    /// begin: a worker lists them while the screen is frozen, so the list shows what the
+    /// frozen picture shows. A menu, a flyout or a tooltip closes as the overlay takes the
+    /// foreground, and a list made after that has lost it. Never waits (one send); does
+    /// nothing while a session is open. [`ZoneSource::begin_session`] takes the list in.
+    pub fn windows_ahead(&mut self) {
+        if self.wake.is_some() {
+            return;
+        }
+        // The session starts here for the workers: what the last one left queued is
+        // skipped from now on, and this job is the new one's first.
+        let session = self.session.fetch_add(1, Ordering::Relaxed) + 1;
+        self.windows = None;
+        self.windows_asked = false;
+        self.ahead = Some(session);
+        let _ = self.children.send(Job {
+            stage: Stage::Windows,
+            pointer: None,
+            session,
+            id: 0,
+            window: Rect::default(),
+            wake: None,
+            picture: None,
+            ahead: false,
+        });
+    }
+
     /// Asks once per session for the top-level windows, listed on a worker thread as
     /// [`crate::window_snapshot`] does (Rectangle mode opens without them, so its first
     /// frame never waits for `EnumWindows`). [`ZoneSource::windows`] has them after a
@@ -549,8 +596,12 @@ impl ZoneSource {
                 continue;
             }
             if let Outcome::Windows(list) = done.outcome {
-                self.windows = Some(list);
-                changed = true;
+                // A session's first list stands: one asked for at the key press that
+                // comes in late was still made before any asked for since.
+                if self.windows.is_none() {
+                    self.windows = Some(list);
+                    changed = true;
+                }
                 continue;
             }
             let Some(entry) = self.cache.get_mut(&done.id) else {
@@ -1266,6 +1317,7 @@ mod tests {
             windows: None,
             windows_asked: false,
             desktop: RefCell::default(),
+            ahead: None,
         };
         source.begin_session(Arc::new(|| {}));
         let window = rect(0, 0, 1200, 900);
@@ -1390,6 +1442,7 @@ mod tests {
             windows: None,
             windows_asked: false,
             desktop: RefCell::default(),
+            ahead: None,
         };
         source.begin_session(Arc::new(|| {}));
         let bounds = rect(0, 0, 800, 600);
@@ -1465,6 +1518,7 @@ mod tests {
             windows: None,
             windows_asked: false,
             desktop: RefCell::default(),
+            ahead: None,
         };
         source.begin_session(Arc::new(|| {}));
         let bounds = rect(0, 0, 800, 600);
@@ -1736,6 +1790,7 @@ mod tests {
             windows: None,
             windows_asked: false,
             desktop: RefCell::default(),
+            ahead: None,
         };
         let wakes = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&wakes);
@@ -1782,6 +1837,7 @@ mod tests {
             windows: None,
             windows_asked: false,
             desktop: RefCell::default(),
+            ahead: None,
         };
         source.begin_session(Arc::new(|| {}));
         let (a, b, c) = (
@@ -1832,6 +1888,7 @@ mod tests {
             windows: None,
             windows_asked: false,
             desktop: RefCell::default(),
+            ahead: None,
         };
         source.begin_session(Arc::new(|| {}));
         let a = rect(0, 0, 400, 300);
@@ -1846,6 +1903,132 @@ mod tests {
         // Asked again in the new session.
         source.request(1, a, false);
         assert_eq!(children_jobs.try_recv().map(|j| j.id).ok(), Some(1));
+    }
+
+    /// A source with no workers: the test takes the jobs and sends what they came to.
+    fn source_without_workers() -> (ZoneSource, Receiver<Job>, Sender<Done>) {
+        let (children, children_jobs) = channel();
+        let (parts, _parts_jobs) = channel();
+        let (done_tx, done) = channel();
+        let source = ZoneSource {
+            children,
+            parts,
+            done,
+            session: Arc::new(AtomicU64::new(0)),
+            wake: None,
+            cache: IdMap::default(),
+            windows: None,
+            windows_asked: false,
+            desktop: RefCell::default(),
+            ahead: None,
+        };
+        (source, children_jobs, done_tx)
+    }
+
+    /// The window list a worker made for `job`: one window, `id`.
+    fn listed(job: &Job, id: u64) -> Done {
+        Done {
+            session: job.session,
+            id: 0,
+            window: Rect::default(),
+            stage: Stage::Windows,
+            outcome: Outcome::Windows(vec![WindowInfo {
+                id,
+                bounds: rect(0, 0, 400, 300),
+                title: String::new(),
+            }]),
+            panel_native: None,
+        }
+    }
+
+    fn listed_ids(source: &ZoneSource) -> Option<Vec<u64>> {
+        source
+            .windows()
+            .map(|list| list.iter().map(|w| w.id).collect())
+    }
+
+    /// Asked at the key press, the window list is the session's from its start: a menu
+    /// open then is in it, though it closes as the overlay takes the foreground.
+    #[test]
+    fn windows_listed_at_the_key_press_are_the_session_s_from_its_start() {
+        let (mut source, jobs, done) = source_without_workers();
+        // An earlier session's list is not this one's.
+        source.begin_session(Arc::new(|| {}));
+        source.request_windows();
+        done.send(listed(&jobs.try_recv().unwrap(), 1)).unwrap();
+        assert!(source.poll());
+        source.end_session();
+
+        source.windows_ahead();
+        assert_eq!(listed_ids(&source), None, "the last session's list is gone");
+        let job = jobs.try_recv().expect("asked at the key press");
+        assert_eq!(job.stage, Stage::Windows);
+        // The worker lists (window 7, a menu) while the screen is frozen, before the
+        // overlay shows.
+        done.send(listed(&job, 7)).unwrap();
+        source.begin_session(Arc::new(|| {}));
+        assert_eq!(listed_ids(&source), Some(vec![7]), "there with no poll");
+        // Not listed again once the overlay is up, when the menu has closed.
+        source.request_windows();
+        assert!(jobs.try_recv().is_err());
+        // A request works in that session: its job is the session's.
+        source.request(7, rect(0, 0, 400, 300), false);
+        assert_eq!(jobs.try_recv().unwrap().session, job.session);
+    }
+
+    /// The worker may be slower than the open: the overlay asks again, and the list of the
+    /// key press still stands when both come in.
+    #[test]
+    fn a_window_list_of_the_key_press_that_comes_late_stands_over_a_later_one() {
+        let (mut source, jobs, done) = source_without_workers();
+        source.windows_ahead();
+        let early = jobs.try_recv().unwrap();
+        source.begin_session(Arc::new(|| {}));
+        assert_eq!(listed_ids(&source), None);
+        source.request_windows();
+        let late = jobs
+            .try_recv()
+            .expect("asked again, with the overlay's wake");
+        assert!(late.wake.is_some());
+        assert_eq!(late.session, early.session);
+        // Both lists come in, the worker's order: the key press's (window 7), then the
+        // later one, which has lost it.
+        done.send(listed(&early, 7)).unwrap();
+        done.send(listed(&late, 8)).unwrap();
+        assert!(source.poll());
+        assert_eq!(listed_ids(&source), Some(vec![7]));
+    }
+
+    /// A key press that opens no overlay leaves nothing behind, and one during an open
+    /// session changes nothing.
+    #[test]
+    fn a_window_list_asked_ahead_never_reaches_another_session() {
+        let (mut source, jobs, done) = source_without_workers();
+        // Asked, then no overlay; asked again for the capture that does open.
+        source.windows_ahead();
+        let stale = jobs.try_recv().unwrap();
+        source.windows_ahead();
+        let fresh = jobs.try_recv().unwrap();
+        assert_ne!(stale.session, fresh.session);
+        done.send(listed(&stale, 1)).unwrap();
+        done.send(listed(&fresh, 2)).unwrap();
+        source.begin_session(Arc::new(|| {}));
+        assert_eq!(listed_ids(&source), Some(vec![2]));
+        // During the session: nothing is asked, and its jobs stay valid.
+        source.windows_ahead();
+        assert!(jobs.try_recv().is_err());
+        source.request(2, rect(0, 0, 400, 300), false);
+        assert_eq!(jobs.try_recv().unwrap().session, fresh.session);
+        // The next session without a key press's list starts empty and asks as before.
+        source.end_session();
+        source.begin_session(Arc::new(|| {}));
+        assert_eq!(listed_ids(&source), None);
+        source.request_windows();
+        let job = jobs.try_recv().unwrap();
+        assert_ne!(job.session, fresh.session);
+        done.send(listed(&job, 3)).unwrap();
+        assert!(source.poll());
+        assert_eq!(listed_ids(&source), Some(vec![3]));
     }
 
     /// The idle trim frees the last session's trees, and leaves an open session's alone.
@@ -1864,6 +2047,7 @@ mod tests {
             windows: None,
             windows_asked: false,
             desktop: RefCell::default(),
+            ahead: None,
         };
         source.begin_session(Arc::new(|| {}));
         let a = rect(0, 0, 400, 300);

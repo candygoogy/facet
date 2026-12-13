@@ -12,8 +12,8 @@ use snip_render::MarksSet;
 use snip_settings::{RectangleZones, ZonesLight};
 
 use super::super::zones::{
-    CLICK_SLOP_DIP, CRUMB_SHOWS, FIRST_TUNE, ZONES_HINT, ZONES_HINT_REST, ZONES_HINT_TIMES,
-    breadcrumb, click_slop_px,
+    CLICK_SLOP_DIP, CRUMB_SHOWS, FIRST_TUNE, STEP_UP_HOLD, ZONES_HINT, ZONES_HINT_REST,
+    ZONES_HINT_TIMES, breadcrumb, click_slop_px,
 };
 use super::*;
 
@@ -31,11 +31,16 @@ struct FakeZones {
     moves: Option<(usize, Rect)>,
     /// The windows asked for ahead, in order.
     ahead: Rc<RefCell<Vec<u64>>>,
+    /// How many times the window list was asked for at a key press.
+    lists_ahead: Rc<Cell<u32>>,
 }
 
 impl ZoneProvider for FakeZones {
     fn begin_session(&mut self, _wake: Wake) {}
     fn end_session(&mut self) {}
+    fn windows_ahead(&mut self) {
+        self.lists_ahead.set(self.lists_ahead.get() + 1);
+    }
     fn request_windows(&mut self) {
         self.windows_requested.set(true);
     }
@@ -222,6 +227,7 @@ fn app_zones(tree: ZoneTree, later: Option<ZoneTree>) -> FakeZones {
         later: later.map(|t| (77, t)),
         moves: None,
         ahead: Rc::default(),
+        lists_ahead: Rc::default(),
     }
 }
 
@@ -638,6 +644,7 @@ fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
             later: None,
             moves: None,
             ahead: Rc::default(),
+            lists_ahead: Rc::default(),
         }));
     }
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -977,6 +984,7 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
             later: None,
             moves: None,
             ahead: Rc::default(),
+            lists_ahead: Rc::default(),
         }));
     }
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -1209,17 +1217,21 @@ fn zone_follow_lights_after_a_short_dwell_then_follows_at_any_speed_for_the_whol
     let crawl = glide(&overlay, t0, 0, at(250, 230), 1, 20);
     assert_eq!(crawl.iter().position(Option::is_some), Some(9), "{crawl:?}");
     assert!(warm(&overlay));
-    // Away at 5000 DIP/s (40 px a report): each zone lights in the move that reaches it,
-    // the button, the pane, the window; nothing held, nothing for the clock to do. (Each
-    // report past the button and the pane is more than 12 DIP from them, where a gap would
-    // still pick them.)
+    // Away at 5000 DIP/s (40 px a report), over the pane and on over the window: both
+    // hold the button, and a step up is held back while the pointer travels
+    // ([`STEP_UP_HOLD`]), so the button stays lit. (Each report past the button and the
+    // pane is more than 12 DIP from them, where a gap would still pick them.)
     let away = glide(&overlay, t0, 160, at(300, 230), 40, 8);
-    let mut want = vec![Some(button())];
-    want.extend([Some(pane()); 5]);
-    want.extend([Some(window()); 2]);
-    assert_eq!(away, want);
+    assert_eq!(away, [Some(button()); 8]);
+    // Still travelling when the hold ends, 80 ms after the first report off the button
+    // (168 ms): the window under the pointer lights in that move.
+    assert_eq!(
+        glide(&overlay, t0, 248, at(620, 230), 40, 1),
+        [Some(window())]
+    );
     assert!(warm(&overlay));
     assert_eq!(overlay.state.borrow().zones_light_due(), None);
+    assert_eq!(overlay.state.borrow().zones_hold_due(), None);
     // Onto bare desktop: nothing lit there; back on the window 1.7 s later, still warm: it
     // lights in that move, no dwell.
     assert_eq!(glide(&overlay, t0, 300, at(1000, 650), 0, 1), [None]);
@@ -1229,6 +1241,154 @@ fn zone_follow_lights_after_a_short_dwell_then_follows_at_any_speed_for_the_whol
         [Some(window())]
     );
     assert!(warm(&overlay));
+}
+
+/// Two parts side by side in a wide pane, 80 px apart: `left_part` and `right_part`.
+fn left_part() -> Rect {
+    rect(200, 200, 300, 310)
+}
+
+fn right_part() -> Rect {
+    rect(380, 200, 480, 310)
+}
+
+fn wide_pane() -> Rect {
+    rect(150, 150, 700, 500)
+}
+
+/// A following overlay over [`left_part`] and [`right_part`] in [`wide_pane`], warm, the
+/// left part lit by a crawl that ends at `t0` + 152 ms at x = 269.
+fn two_parts_lit(t0: Instant) -> Overlay {
+    let zone = |rect, kind, control| Zone {
+        rect,
+        kind,
+        depth: 0,
+        control,
+    };
+    let tree = ZoneTree::new(
+        window(),
+        [
+            zone(wide_pane(), ZoneKind::Child, 0),
+            zone(left_part(), ZoneKind::Part, 50_006),
+            zone(right_part(), ZoneKind::Part, 50_006),
+        ],
+    );
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let overlay = zones_shown_with(
+        overlay,
+        layout,
+        false,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Settled,
+        app_zones(tree, None),
+    );
+    overlay
+        .state
+        .borrow_mut()
+        .session
+        .as_mut()
+        .unwrap()
+        .animations = true;
+    let crawl = glide(&overlay, t0, 0, at(250, 230), 1, 20);
+    assert_eq!(crawl.last(), Some(&Some(left_part())));
+    assert!(warm(&overlay));
+    overlay
+}
+
+/// A hover move at `p`, `ms` after `t0`: what is lit after it.
+fn hover(overlay: &Overlay, t0: Instant, ms: u64, p: Point) -> Option<Rect> {
+    overlay
+        .state
+        .borrow_mut()
+        .hover_zone_at(p, t0 + Duration::from_millis(ms));
+    lit(overlay)
+}
+
+#[test]
+fn a_fast_sweep_between_two_parts_never_lights_their_parent() {
+    let t0 = Instant::now();
+    let overlay = two_parts_lit(t0);
+    // 5000 DIP/s across the 80 px between them: one report lands in the gap, more than
+    // 12 DIP from either part, where the pane is what is under the pointer.
+    let sweep = glide(&overlay, t0, 160, at(290, 230), 40, 4);
+    assert_eq!(
+        sweep,
+        [
+            Some(left_part()),
+            Some(left_part()),
+            Some(right_part()),
+            Some(right_part())
+        ],
+        "the pane flashed between the parts"
+    );
+    // Sideways and down are never held: the right part lit in the move that reached it,
+    // and so does the left one on the way back, and nothing is left for the clock.
+    assert_eq!(hover(&overlay, t0, 200, at(250, 230)), Some(left_part()));
+    assert_eq!(overlay.state.borrow().zones_hold_due(), None);
+}
+
+#[test]
+fn a_slow_move_out_of_a_part_lights_its_parent_in_that_move() {
+    let t0 = Instant::now();
+    let overlay = two_parts_lit(t0);
+    // 250 DIP/s (2 px a report) out of the left part: it stays lit up to 12 DIP past its
+    // edge (x = 311), and the pane lights in the first move beyond, with no hold.
+    let crawl = glide(&overlay, t0, 160, at(290, 230), 2, 16);
+    let want: Vec<Option<Rect>> = (0..16)
+        .map(|i| {
+            Some(if 290 + 2 * i <= 311 {
+                left_part()
+            } else {
+                wide_pane()
+            })
+        })
+        .collect();
+    assert_eq!(crawl, want);
+    assert_eq!(overlay.state.borrow().zones_hold_due(), None);
+}
+
+#[test]
+fn a_fast_exit_that_stays_in_the_parent_lights_it_when_the_hold_ends() {
+    let t0 = Instant::now();
+    let overlay = two_parts_lit(t0);
+    let hold = u64::try_from(STEP_UP_HOLD.as_millis()).unwrap();
+    // Down out of the left part at 1500 DIP/s (12 px a report) and on through the pane.
+    // The second report is still within 12 DIP of the part; the third (184 ms) is the
+    // step up, held from then.
+    let down = |i: u64| at(250, 300 + 12 * i32::try_from(i).unwrap());
+    for i in 0..2 {
+        assert_eq!(hover(&overlay, t0, 168 + 8 * i, down(i)), Some(left_part()));
+    }
+    let from = 184;
+    let mut i = 2;
+    while 168 + 8 * i < from + hold {
+        assert_eq!(
+            hover(&overlay, t0, 168 + 8 * i, down(i)),
+            Some(left_part()),
+            "held at {} ms",
+            168 + 8 * i - from
+        );
+        i += 1;
+    }
+    assert_eq!(
+        overlay.state.borrow().zones_hold_due(),
+        Some(t0 + Duration::from_millis(from + hold))
+    );
+    // The first move at the hold's end lights the pane.
+    assert_eq!(hover(&overlay, t0, 168 + 8 * i, down(i)), Some(wide_pane()));
+    assert_eq!(overlay.state.borrow().zones_hold_due(), None);
+
+    // The same exit, then the pointer stops in the pane: the clock lights it.
+    let overlay = two_parts_lit(t0);
+    for i in 0..4 {
+        assert_eq!(hover(&overlay, t0, 168 + 8 * i, down(i)), Some(left_part()));
+    }
+    let due = t0 + Duration::from_millis(from + hold);
+    assert_eq!(overlay.state.borrow().zones_hold_due(), Some(due));
+    overlay.state.borrow_mut().on_lens_clock(due);
+    assert_eq!(lit(&overlay), Some(wide_pane()));
+    assert_eq!(overlay.state.borrow().zones_hold_due(), None);
 }
 
 #[test]
@@ -1270,7 +1430,7 @@ fn zone_parts_are_asked_for_ahead_once_front_to_back_for_windows_worth_it() {
         .insert(1, window(78, rect(200, 200, 400, 400)));
     source
         .windows
-        .insert(2, window(79, rect(950, 100, 990, 140)));
+        .insert(2, window(79, rect(950, 100, 989, 139)));
     source
         .windows
         .insert(3, window(80, rect(950, 150, 1250, 500)));
@@ -1303,6 +1463,60 @@ fn zone_parts_are_asked_for_ahead_once_front_to_back_for_windows_worth_it() {
     // A worker's delivery asks for nothing more: once a session.
     overlay.state.borrow_mut().take_zones();
     assert_eq!(*ahead.borrow(), [77, 80, 82]);
+}
+
+#[test]
+fn the_window_list_is_asked_for_at_the_key_press_and_never_while_the_overlay_is_open() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    // No source yet: nothing to ask.
+    overlay.zone_windows_ahead();
+    let source = app_zones(app_tree(true), None);
+    let asked = Rc::clone(&source.lists_ahead);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.rectangle_zones = RectangleZones::Parts;
+        state.zone_source = Some(Box::new(source));
+    }
+    // The key press, before the freeze and the show.
+    overlay.zone_windows_ahead();
+    assert_eq!(asked.get(), 1);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with_lazy_windows(frozen, Mode::Rectangle, false, Activation::Focused)
+        .unwrap();
+    settle_frames(&mut overlay);
+    // Open: the session's list stands.
+    overlay.zone_windows_ahead();
+    assert_eq!(asked.get(), 1);
+}
+
+#[test]
+fn the_taskbar_at_100_percent_is_asked_for_ahead() {
+    // The taskbar is 48 px tall at 100 % and 60 px at 125 %. A 39 px sliver stays out.
+    let window = |id: u64, bounds: Rect| WindowInfo {
+        id,
+        bounds,
+        title: String::new(),
+    };
+    let mut source = app_zones(app_tree(true), None);
+    source
+        .windows
+        .insert(1, window(90, rect(0, 672, 1280, 720)));
+    source
+        .windows
+        .insert(2, window(91, rect(950, 100, 989, 400)));
+    let ahead = Rc::clone(&source.ahead);
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let _overlay = zones_shown_with(
+        overlay,
+        layout,
+        false,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Settled,
+        source,
+    );
+    assert_eq!(*ahead.borrow(), [77, 90]);
 }
 
 /// The cost of one hover move over zones, as the move handler pays it (the clock read
@@ -1539,8 +1753,9 @@ fn assert_between(r: Rect, a: Rect, b: Rect, step: &str) {
     );
 }
 
-/// A warm hop: the line flies to the pane in the move that reaches it, at speed, from
-/// where it is.
+/// A warm hop out of the button onto its pane: the line stays on the button while the
+/// pointer travels (a step up is held back), and flies to the pane, from where it is, in
+/// the move that lands there.
 #[test]
 fn zone_warm_hop_flies_the_one_line_to_where_the_pointer_lands() {
     let mut overlay = zones_animated();
@@ -1566,29 +1781,32 @@ fn zone_warm_hop_flies_the_one_line_to_where_the_pointer_lands() {
         hover(&mut overlay, 250 + i, 8 * u64::try_from(i).unwrap());
     }
     settles_on(&mut overlay, "first light", Some(button()));
-    // Away fast (40 px a report), the second report 20 px past the button (within
-    // 12 DIP of it, a gap would still pick it).
+    // Away fast (40 px a report) over the pane: the button's line stays.
     for i in 0..5 {
         let l = hover(
             &mut overlay,
             300 + 40 * i,
             160 + 8 * u64::try_from(i).unwrap(),
         );
-        let want = if i > 0 { pane() } else { button() };
-        assert_eq!(l, Some((want, 1.0)), "away {i}");
-        if i == 1 {
-            flies(&overlay, "flies at speed");
-        }
+        assert_eq!(l, Some((button(), 1.0)), "away {i}");
     }
-    // Landing: the pane stays lit.
+    // Landing (2 px a report): once the pace reads slow, before the hold is over (248 ms),
+    // the pane lights in that move and the line flies there; then it stays.
+    let mut landed = None;
     for i in 0..6 {
         let l = hover(
             &mut overlay,
             452 + 2 * i,
             200 + 8 * u64::try_from(i).unwrap(),
         );
-        assert_eq!(l, Some((pane(), 1.0)), "land {i}");
+        if landed.is_none() && l == Some((pane(), 1.0)) {
+            landed = Some(i);
+            flies(&overlay, "flies as it lands");
+        }
+        let want = if landed.is_some() { pane() } else { button() };
+        assert_eq!(l, Some((want, 1.0)), "land {i}");
     }
+    assert!(landed.is_some(), "the pane lit while landing");
     settles_on(&mut overlay, "landed", Some(pane()));
 }
 

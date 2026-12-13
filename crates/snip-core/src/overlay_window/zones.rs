@@ -118,10 +118,25 @@ pub(super) const FIRST_TUNE: PaceTune = PaceTune {
     rest: Duration::from_millis(70),
     fast_dip_s: 1200.0,
 };
+/// Warm: how long a step up from the lit zone to one that holds it (its parent, or a
+/// level further out) is held back while the pointer travels. Between two parts lies their
+/// parent's own space (a gap wider than the 12 DIP that still picks a part, a heading, a
+/// row that is no zone): a sweep across it lit the whole parent for a frame or two, and
+/// the line flew out to it and back. In the real-use log of 2026-12-12, of 131 steps up
+/// that went back down into the parent's contents the parent stayed lit under 70 ms in
+/// 80 and between 70 and 80 ms in none; the 51 longer ones spread evenly up to seconds
+/// (the pointer rested there). 80 ms is that gap: 10 reports of a 125 Hz mouse.
+///
+/// Only that step is held, and only while the pace reads travelling: a slow move or a
+/// rest lights the parent in the same move, and a step down or sideways (another part,
+/// another window, nothing) always lights at once.
+pub(super) const STEP_UP_HOLD: Duration = Duration::from_millis(80);
 /// At most this many windows are asked for ahead, front to back.
 const PREFETCH_MOST: usize = 8;
-/// A window smaller than this on either side is not asked for ahead, in pixels.
-const PREFETCH_MIN_PX: u32 = 64;
+/// A window smaller than this on either side is not asked for ahead, in pixels. Under the
+/// taskbar's height at 100 % (48 px; 60 px at 125 %), whose parts should be there when
+/// the pointer arrives.
+const PREFETCH_MIN_PX: u32 = 40;
 
 /// Where the overlay gets its zones: [`ZoneSource`], or a stand-in in tests. Every call is
 /// made on the overlay's thread and never waits for another process.
@@ -130,6 +145,10 @@ pub(crate) trait ZoneProvider {
     fn begin_session(&mut self, wake: Wake);
     /// The session ends: everything of it goes.
     fn end_session(&mut self);
+    /// The key press of a capture, before any session: the top-level windows are listed
+    /// now, for the session about to begin, so one that closes as the overlay shows (a
+    /// menu, a flyout, a tooltip) is among them. Never waits.
+    fn windows_ahead(&mut self) {}
     /// Asks once per session for the top-level windows.
     fn request_windows(&mut self);
     /// The top-level windows, front to back, once listed.
@@ -158,6 +177,9 @@ impl ZoneProvider for ZoneSource {
     }
     fn end_session(&mut self) {
         ZoneSource::end_session(self);
+    }
+    fn windows_ahead(&mut self) {
+        ZoneSource::windows_ahead(self);
     }
     fn request_windows(&mut self) {
         ZoneSource::request_windows(self);
@@ -292,6 +314,8 @@ pub(super) struct ZoneHover {
     warm: bool,
     /// The windows' parts were asked for ahead in this session ([`State::prefetch_zones`]).
     prefetched: bool,
+    /// Since when a step up from the lit zone is held back ([`STEP_UP_HOLD`]).
+    step_up: Option<Instant>,
 }
 
 /// Room made at the session's start in [`ZoneHover`]'s buffers: levels of a chain, windows
@@ -343,6 +367,7 @@ impl ZoneHover {
 
     /// Cold again: the next light waits for the settle.
     fn cool(&mut self) {
+        self.step_up = None;
         if std::mem::take(&mut self.warm) {
             self.pace.set_tune(FIRST_TUNE);
         }
@@ -799,6 +824,7 @@ impl State {
         s.zones.pace.sample(p, scale, now);
         if s.zones.following() {
             let zone = self.follow_zone(p);
+            let zone = self.held_step_up(zone, now);
             return self.light_zone(zone, p, now);
         }
         let settled = s.zones.pace.shown();
@@ -914,6 +940,77 @@ impl State {
             return;
         }
         if !s.zones.pace.tick(now) {
+            return;
+        }
+        let zone = self.zone_at(p);
+        self.light_zone(zone, p, now);
+    }
+
+    /// Warm with follow: what lights when `zone` is under the pointer at `now`. A step up
+    /// from the lit zone to one that holds it waits out [`STEP_UP_HOLD`] while the pace
+    /// reads travelling, the lit zone staying lit; anything else is `zone` itself.
+    #[inline]
+    fn held_step_up(&mut self, zone: Option<Rect>, now: Instant) -> Option<Rect> {
+        let Some(s) = &self.session else {
+            return zone;
+        };
+        let lit = s.selection.zone();
+        // The usual move: what is lit is still what is under the pointer.
+        if zone == lit && s.zones.step_up.is_none() {
+            return zone;
+        }
+        self.step_up_from(lit, zone, now)
+    }
+
+    /// [`State::held_step_up`] where the zone under the pointer is not the lit one `lit`,
+    /// or a hold is under way.
+    fn step_up_from(
+        &mut self,
+        lit: Option<Rect>,
+        zone: Option<Rect>,
+        now: Instant,
+    ) -> Option<Rect> {
+        let Some(s) = &mut self.session else {
+            return zone;
+        };
+        let up = matches!(
+            (lit, zone),
+            (Some(lit), Some(zone)) if zone != lit && zone.intersect(&lit) == Some(lit)
+        );
+        if !up || s.zones.pace.shown() {
+            s.zones.step_up = None;
+            return zone;
+        }
+        let Some(since) = s.zones.step_up else {
+            // The clock is set once, as the hold starts: its moment does not move.
+            s.zones.step_up = Some(now);
+            self.arm_lens_timer(now);
+            return lit;
+        };
+        if now.saturating_duration_since(since) >= STEP_UP_HOLD {
+            s.zones.step_up = None;
+            return zone;
+        }
+        lit
+    }
+
+    /// When a held step up lights, if the pointer does nothing till then.
+    pub(super) fn zones_hold_due(&self) -> Option<Instant> {
+        let s = self.session.as_ref()?;
+        if s.press.is_some() {
+            return None;
+        }
+        s.zones.step_up.map(|since| since + STEP_UP_HOLD)
+    }
+
+    /// The lens's timer at `now` found a held step up due: the zone under the resting
+    /// pointer lights.
+    pub(super) fn end_step_up_hold(&mut self, now: Instant) {
+        let Some(s) = &mut self.session else { return };
+        s.zones.step_up = None;
+        let Some((p, _)) = s.zones.rest else { return };
+        let follows = s.zones.following();
+        if !follows || !self.session.as_ref().is_some_and(|s| self.zones_on(s)) {
             return;
         }
         let zone = self.zone_at(p);
@@ -1137,8 +1234,10 @@ impl State {
         let changed = if self.zones_light == ZonesLight::Always || s.press.is_some() {
             self.hover_zone(p)
         } else if s.zones.following() && self.zones_on(s) {
+            let now = Instant::now();
             let zone = self.follow_zone(p);
-            self.light_zone(zone, p, Instant::now())
+            let zone = self.held_step_up(zone, now);
+            self.light_zone(zone, p, now)
         } else {
             let settled = s.zones.opened_at.is_none() && s.zones.pace.shown();
             let zone = self.settled_zone(p, settled);
@@ -1202,6 +1301,8 @@ impl State {
             return true;
         }
         s.zones.wheel_part -= notches * NOTCH;
+        // The wheel picks its level outright: nothing is held back after it.
+        s.zones.step_up = None;
         let lit = s.selection.zone();
         // A delivery invalidates the hit test but leaves the resting light alone.
         // Rebuild on an explicit step so even a late part is reachable right away.

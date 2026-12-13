@@ -762,8 +762,9 @@ impl State {
     /// When something about the lens is next due at `now`: *Auto*'s pace showing it after a
     /// rest, Ctrl's hold showing it, a nudge's linger ending, the hint about Ctrl showing,
     /// or Ctrl read again over an overlay without the focus; or the hint about the wheel
-    /// over zones showing ([`State::zones_hint_due`]), or a zone lighting under a pointer
-    /// that came to rest ([`State::zones_light_due`]). `None` for nothing.
+    /// over zones showing ([`State::zones_hint_due`]), a zone lighting under a pointer
+    /// that came to rest ([`State::zones_light_due`]), or a held step up to a parent
+    /// lighting ([`State::zones_hold_due`]). `None` for nothing.
     pub(super) fn lens_due(&self, now: Instant) -> Option<Instant> {
         let s = self.session.as_ref()?;
         let paced = match self.selection_magnifier {
@@ -782,6 +783,7 @@ impl State {
             poll,
             self.zones_hint_due(),
             self.zones_light_due(),
+            self.zones_hold_due(),
         ]
         .into_iter()
         .flatten()
@@ -843,6 +845,9 @@ impl State {
         }
         if self.zones_light_due().is_some_and(|due| now >= due) {
             self.settle_zone(now);
+        }
+        if self.zones_hold_due().is_some_and(|due| now >= due) {
+            self.end_step_up_hold(now);
         }
         if self.zones_hint_due().is_some_and(|due| now >= due) {
             self.show_zones_hint();
