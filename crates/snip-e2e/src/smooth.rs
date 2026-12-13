@@ -1580,10 +1580,12 @@ pub fn frame_trace(text: &str) -> Vec<TraceSession> {
     out
 }
 
-/// How long before snip's next frame, ms, its frame for a crossing must have been handed to
-/// the compositor for [`crossing_shown_by_trace`] to count it taken by the compositor's
-/// frame that next one went out on: snip wakes for that frame a little after the
-/// compositor's own clock.
+/// How long before a later frame of snip's, ms, its frame for a crossing must have been
+/// handed to the compositor for [`crossing_shown_by_trace`] to count it taken by the
+/// compositor's frame that later one went out on: snip wakes for that frame a little after
+/// the compositor's own clock. On a 240 Hz screen (`fix-sweep3`, 208 crossings) a frame
+/// handed over 0.15 ms or more before snip's next frame began was always shown with it,
+/// one 0.02 to 0.04 ms before never: the compositor's frame after took it.
 pub const CROSSING_HANDED_MARGIN_MS: f64 = 0.5;
 /// How far before the pointer's crossing, ms, snip's frame for it may begin: the crossing
 /// is timed when the move's `SendInput` call returned, and snip may take the move sooner.
@@ -1603,9 +1605,11 @@ const PRESENT_SPACING: f64 = 0.9;
 ///   places evenly over the span, as it splits a late gap closed by a merged frame;
 /// - snip's trace (`facet`, its frames in order) has the frame that brought the new
 ///   highlight, begun from 1 ms before `crossing` and before `frame`, and a later frame of
-///   the same window, begun at least [`CROSSING_HANDED_MARGIN_MS`] after the first was handed
-///   to the compositor (its present or commit returned): the compositor's frame that later
-///   one went out on took the crossing's;
+///   the same window, the first begun at least [`CROSSING_HANDED_MARGIN_MS`] after the first
+///   was handed to the compositor (its present or commit returned): the compositor's frame
+///   that later one went out on took the crossing's (where snip's very next frame began
+///   sooner, the crossing's may have missed the compositor's frame it went out on, so the
+///   one after counts);
 /// - one of the span's presents before `frame` comes at or after that later frame's start.
 ///
 /// Then the change counts as shown at the first such present. It is never earlier than snip
@@ -1641,10 +1645,7 @@ pub fn crossing_shown_by_trace(
     }
     let next = facet[i + 1..]
         .iter()
-        .find(|f| f.window == h.window && f.start > h.done)?;
-    if next.start < h.done + CROSSING_HANDED_MARGIN_MS {
-        return None;
-    }
+        .find(|f| f.window == h.window && f.start >= h.done + CROSSING_HANDED_MARGIN_MS)?;
     if covered {
         let step = span / f64::from(merged);
         return (1..merged)
@@ -1935,7 +1936,8 @@ mod tests {
             crossing_shown_by_trace(580.22, (579.85, 588.39, 2), &late, r),
             None
         );
-        // Handed over too close to the next tick to be sure the compositor's frame took it.
+        // Handed over too close to the next tick to be sure the compositor's frame took it,
+        // and no later frame of snip's to judge from.
         let close = [f(580.30, 582.90, true), f(583.20, 583.21, false)];
         assert_eq!(
             crossing_shown_by_trace(580.22, (579.85, 588.39, 2), &close, r),
@@ -1958,6 +1960,41 @@ mod tests {
             crossing_shown_by_trace(580.22, (0.0, 588.39, 3), first, r),
             None
         );
+    }
+
+    #[test]
+    fn a_crossing_handed_over_just_before_the_next_tick_is_judged_from_the_frame_after() {
+        // `fix-sweep3-runs/p9`, window sweep slow: the pointer crossed at 3019.15 ms, snip
+        // handed the new highlight over at 3019.25, 0.03 ms before its next frame's tick
+        // (3019.28): too close for that compositor frame, which missed it; the one at
+        // 3023.45 took it (recorded 5.4 ms). In `final-short/now-smooth-2` the same, with the
+        // recorder merging that present into the next: 9.7 ms, the sweep's first crossing.
+        let f = |start: f64, done: f64, highlight: bool| FacetFrame {
+            window: 0,
+            start,
+            done,
+            highlight,
+        };
+        let r = 4.1667;
+        let facet = [
+            f(3019.23, 3019.25, true),
+            f(3019.28, 3019.28, false),
+            f(3023.45, 3023.46, false),
+            f(3027.57, 3027.57, false),
+        ];
+        // The screen stood still before: the first of the 2 merged presents came no later
+        // than a present's least spacing before the stamp, after 3023.45.
+        let stamp = 3028.85;
+        let at = crossing_shown_by_trace(3019.15, (0.0, stamp, 2), &facet, r).unwrap();
+        assert!((at - (stamp - 0.9 * r)).abs() < 0.01, "{at}");
+        // Never before the frame that surely took it: a stamp too early for that is not judged.
+        assert_eq!(
+            crossing_shown_by_trace(3019.15, (0.0, 3026.0, 2), &facet, r),
+            None
+        );
+        // A present at every refresh: the first at or after 3023.45 counts.
+        let at = crossing_shown_by_trace(3019.15, (3020.52, 3028.85, 2), &facet, r).unwrap();
+        assert!((at - 3024.685).abs() < 0.01, "{at}");
     }
 
     #[test]
