@@ -710,6 +710,47 @@ fn a_move_within_the_same_window_reuses_its_desktop_check_until_delivery() {
     );
 }
 
+/// The monitor clip is skipped only when the tree's own window lies on one monitor: a
+/// provider's tree is not bound to the frame the window list gives.
+#[test]
+fn a_part_crossing_monitors_is_clipped_even_when_the_listed_frame_is_on_one() {
+    let layout = Layout::new(vec![
+        Monitor {
+            id: MonitorId(1),
+            bounds: rect(-1020, 0, 600, 720),
+            scale_percent: 100,
+            hdr: false,
+        },
+        Monitor {
+            id: MonitorId(2),
+            bounds: rect(600, 0, 1880, 720),
+            scale_percent: 100,
+            hdr: false,
+        },
+    ])
+    .unwrap();
+    let (overlay, layout) = hidden_overlay_on(layout, false);
+    let part = Zone {
+        rect: rect(500, 200, 700, 310),
+        kind: ZoneKind::Part,
+        depth: 0,
+        control: 50_006,
+    };
+    let mut source = app_zones(ZoneTree::new(window(), [part]), None);
+    source.windows[0].bounds = rect(100, 100, 580, 600);
+    let overlay = zones_shown_with(
+        overlay,
+        layout,
+        false,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Always,
+        source,
+    );
+    overlay.state.borrow_mut().on_move(at(550, 230), false);
+    assert_eq!(lit(&overlay), Some(rect(500, 200, 600, 310)));
+}
+
 #[test]
 fn a_part_crossing_monitors_is_clipped_again_on_each_side() {
     let layout = Layout::new(vec![
