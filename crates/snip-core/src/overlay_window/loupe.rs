@@ -124,8 +124,6 @@ struct Sample {
     time: Instant,
     /// Distance in DIPs from the previous sample (0.0 for the first).
     step_dip: f32,
-    /// Running sum of `step_dip` in `f64`, so window path lengths are O(1).
-    cum_dip: f64,
 }
 
 /// Whether the magnifier shows, by the pointer's speed during a drag: hidden while it moves
@@ -170,13 +168,10 @@ impl Pace {
 
     /// The pointer at `at` (physical pixels, on a monitor at `scale_percent`) at `now`.
     pub(super) fn sample(&mut self, at: Point, scale_percent: u32, now: Instant) {
-        let (step_dip, cum_dip) = match self.samples.back() {
-            Some(prev) => {
-                let d = dist_dip(prev.at, at, scale_percent);
-                (d, prev.cum_dip + f64::from(d))
-            }
-            None => (0.0, 0.0),
-        };
+        let step_dip = self
+            .samples
+            .back()
+            .map_or(0.0, |prev| dist_dip(prev.at, at, scale_percent));
         if self.samples.len() == KEEP {
             self.samples.pop_front();
             self.slow_anchor = self.slow_anchor.saturating_sub(1);
@@ -185,7 +180,6 @@ impl Pace {
             at,
             time: now,
             step_dip,
-            cum_dip,
         });
         // Keep one sample at or before `now - FAST_SPAN` as the window's left anchor, and
         // drop anything strictly older than that anchor.
@@ -278,7 +272,6 @@ impl Pace {
     /// with fewer than two positions or too short a span.
     fn path_speed(&mut self, span: Duration, now: Instant) -> Option<f32> {
         let first = self.samples.front()?;
-        let last = self.samples.back()?;
         if self.samples.len() < 2 {
             return None;
         }
@@ -287,7 +280,9 @@ impl Pace {
             return None;
         }
         if elapsed <= span {
-            let path = (last.cum_dip - first.cum_dip) as f32;
+            // Summed in `f32` in order: a running `f64` total rounds differently and
+            // can flip a decision at a threshold.
+            let path: f32 = self.samples.iter().skip(1).map(|s| s.step_dip).sum();
             return Some(path / elapsed.as_secs_f32());
         }
         let cutoff = now.checked_sub(span)?;
@@ -317,7 +312,12 @@ impl Pace {
             let inside = after.time.saturating_duration_since(cutoff);
             after.step_dip * (inside.as_secs_f32() / seg_dt.as_secs_f32())
         };
-        let rest = (last.cum_dip - after.cum_dip) as f32;
+        let rest: f32 = self
+            .samples
+            .iter()
+            .skip(self.slow_anchor + 2)
+            .map(|s| s.step_dip)
+            .sum();
         Some((first_part + rest) / span.as_secs_f32())
     }
 
