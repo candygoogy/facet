@@ -1314,13 +1314,14 @@ impl State {
 
     /// The release of a press that remembered an unseen zone, not let go since: the
     /// selection takes it as a click on a lit zone ([`Selection::hold_zone`]).
-    pub(super) fn take_unseen_zone(&mut self) {
+    pub(super) fn take_unseen_zone(&mut self, p: Point) {
         let Some(s) = &mut self.session else { return };
         let Some(zone) = s.zones.unseen.take() else {
             return;
         };
         s.zones.press_at = None;
         if s.press == Some(Press::Selection) {
+            let _ = s.selection.on_pointer(snip_geometry::Pointer::Move(p));
             s.selection.hold_zone(zone);
         }
     }

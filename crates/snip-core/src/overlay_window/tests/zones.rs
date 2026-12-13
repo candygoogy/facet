@@ -2184,3 +2184,41 @@ fn magnetic_snap_targets_update_when_parts_arrive_under_a_resting_pointer() {
         "late parts arriving under a resting pointer must join magnetic snap targets"
     );
 }
+
+#[test]
+fn magnetic_edges_never_break_a_lit_or_unseen_zone_click() {
+    // 1. Unseen zone click (Settled + Quick markup + Magnetic edges): pressing 5 px from the
+    // button's corner snaps the drag anchor to (200, 200), which is past the 4 DIP click slop
+    // from the release point (205, 205). A stationary click must still take the button, not a
+    // 5x5 rectangle.
+    let overlay = overlay_lit(true, RectangleZones::Parts, true, ZonesLight::Settled);
+    let corner_near = at(205, 205);
+    overlay.state.borrow_mut().on_move(corner_near, false);
+    assert_eq!(lit(&overlay), None, "not settled yet");
+    overlay.state.borrow_mut().on_down(corner_near);
+    overlay.state.borrow_mut().on_up(corner_near);
+    let (region, _, _) = selection_and_strip(&overlay);
+    assert_eq!(
+        region,
+        Some(Region::Rect(button())),
+        "a stationary click near a snapped corner must take the unseen zone, not a 5x5 box"
+    );
+
+    // 2. Lit zone click with Magnetic edges that slips 3 px (within 4 DIP slop) toward a
+    // button edge: release-time magnetic snap must not pull the release past click slop.
+    let overlay2 = overlay_with(true, RectangleZones::Parts, true);
+    let press = at(208, 208);
+    let slip = at(205, 205);
+    overlay2.state.borrow_mut().on_move(press, false);
+    assert_eq!(lit(&overlay2), Some(button()));
+    overlay2.state.borrow_mut().on_down(press);
+    overlay2.state.borrow_mut().on_move(slip, true);
+    assert_eq!(lit(&overlay2), Some(button()), "still within click slop");
+    overlay2.state.borrow_mut().on_up(slip);
+    let (region2, _, _) = selection_and_strip(&overlay2);
+    assert_eq!(
+        region2,
+        Some(Region::Rect(button())),
+        "release-time magnetic snap must not turn a lit-zone click into a tiny drag"
+    );
+}

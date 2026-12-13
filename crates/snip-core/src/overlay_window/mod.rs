@@ -6564,9 +6564,10 @@ impl State {
         hover_changed |= self.hover_zone(p);
         self.zones_to_snap();
         let Some(s) = &mut self.session else { return };
-        let (effective, guides_changed) = if to_selection && s.press == Some(Press::Selection) {
-            self.magnetic_snap_point(p, SnapTrigger::Move)
-        } else if s.press.is_none() {
+        let (effective, guides_changed) =
+            if to_selection && s.press == Some(Press::Selection) && s.selection.zone().is_none() {
+                self.magnetic_snap_point(p, SnapTrigger::Move)
+            } else if s.press.is_none() {
             let allow = to_selection
                 && !s.is_picker()
                 && !holds_back(s, p)
@@ -6764,7 +6765,7 @@ impl State {
         // A release past the drag threshold from a press on a lit zone is a drag; within
         // it, a zone remembered unseen at the press is taken as a lit one would be.
         self.let_go_zone(p);
-        self.take_unseen_zone();
+        self.take_unseen_zone(p);
         let Some(s) = &mut self.session else { return };
         s.ink = None;
         let press = s.press.take();
@@ -6820,7 +6821,11 @@ impl State {
                 // A nudge's lens ends with the drag: on the selection that stands, the lens
                 // shows only for the arrows' own moves of it.
                 s.nudged_until = None;
-                let (effective, _) = self.magnetic_snap_point(p, SnapTrigger::Release);
+                let (effective, _) = if s.selection.zone().is_some() {
+                    (p, false)
+                } else {
+                    self.magnetic_snap_point(p, SnapTrigger::Release)
+                };
                 let Some(s) = &mut self.session else { return };
                 s.magnetic.end_drag();
                 s.markup
