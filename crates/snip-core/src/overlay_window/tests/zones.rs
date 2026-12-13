@@ -511,8 +511,8 @@ fn hint(overlay: &Overlay) -> Option<(String, Option<String>)> {
     let state = overlay.state.borrow();
     let (t, _) = state.session.as_ref().unwrap().hint.as_ref()?;
     let bold = t
-        .bold
-        .map(|(a, b)| t.text[usize::from(a)..usize::from(b)].to_owned());
+        .crumb
+        .map(|c| t.text[usize::from(c.picked.0)..usize::from(c.picked.1)].to_owned());
     Some((t.text.to_string(), bold))
 }
 
@@ -524,7 +524,7 @@ fn zone_wheel_step_shows_the_chain_as_a_breadcrumb_with_the_picked_level_bold() 
     assert_eq!(
         hint(&overlay),
         Some((
-            "Window \u{203a} Panel (350 \u{d7} 350) \u{203a} Image".to_owned(),
+            "Window \u{203a} Panel \u{203a} Image 350 \u{d7} 350".to_owned(),
             Some("Panel".to_owned())
         ))
     );
@@ -542,7 +542,7 @@ fn zone_wheel_step_shows_the_chain_as_a_breadcrumb_with_the_picked_level_bold() 
     }];
     // Pane, Group, List, List item, Text, Image.
     chain.extend([50_033, 50_026, 50_008, 50_007, 50_020, 50_006].map(level));
-    let (text, (a, b)) = breadcrumb(
+    let (text, crumb) = breadcrumb(
         &chain,
         3,
         "Page - Personal - Microsoft\u{200b} Edge",
@@ -550,9 +550,12 @@ fn zone_wheel_step_shows_the_chain_as_a_breadcrumb_with_the_picked_level_bold() 
     );
     assert_eq!(
         text,
-        "Microsoft Edge \u{203a} \u{2026} \u{203a} Section \u{203a} List (800 \u{d7} 500) \u{203a} Item \u{203a} \u{2026} \u{203a} Image"
+        "Microsoft Edge \u{203a} \u{2026} \u{203a} Section \u{203a} List \u{203a} Item \u{203a} \u{2026} \u{203a} Image 800 \u{d7} 500"
     );
-    assert_eq!(&text[usize::from(a)..usize::from(b)], "List");
+    assert_eq!(
+        &text[usize::from(crumb.picked.0)..usize::from(crumb.picked.1)],
+        "List"
+    );
 }
 
 /// Wrappers of the same kind in a row keep their plain name (a number would read as their
@@ -572,21 +575,24 @@ fn zone_breadcrumb_repeats_plain_names_and_says_page_only_in_a_browser() {
     }];
     // Document, Group, Group, Group, Image.
     chain.extend([50_030, 50_026, 50_026, 50_026, 50_006].map(level));
-    let (text, (a, b)) = breadcrumb(&chain, 4, "News - Google Chrome", (640, 360));
+    let (text, crumb) = breadcrumb(&chain, 4, "News - Google Chrome", (640, 360));
     assert_eq!(
         text,
-        "Google Chrome \u{203a} \u{2026} \u{203a} Section \u{203a} Section (640 \u{d7} 360) \u{203a} Image"
+        "Google Chrome \u{203a} \u{2026} \u{203a} Section \u{203a} Section \u{203a} Image 640 \u{d7} 360"
     );
-    assert_eq!(&text[usize::from(a)..usize::from(b)], "Section");
+    assert_eq!(
+        &text[usize::from(crumb.picked.0)..usize::from(crumb.picked.1)],
+        "Section"
+    );
     let (text, _) = breadcrumb(&chain[..3], 1, "News - Google Chrome", (640, 360));
     assert_eq!(
         text,
-        "Google Chrome \u{203a} Page (640 \u{d7} 360) \u{203a} Section"
+        "Google Chrome \u{203a} Page \u{203a} Section 640 \u{d7} 360"
     );
     let (text, _) = breadcrumb(&chain[..3], 1, "Reply - Mail", (640, 360));
     assert_eq!(
         text,
-        "Mail \u{203a} Content (640 \u{d7} 360) \u{203a} Section"
+        "Mail \u{203a} Content \u{203a} Section 640 \u{d7} 360"
     );
 }
 
@@ -602,8 +608,8 @@ fn zone_breadcrumb_names_the_window_by_its_app() {
         control: 0,
     }];
     let first = |title: &str| {
-        let (text, (a, b)) = breadcrumb(&chain, 0, title, (1, 1));
-        text[usize::from(a)..usize::from(b)].to_owned()
+        let (text, crumb) = breadcrumb(&chain, 0, title, (1, 1));
+        text[usize::from(crumb.picked.0)..usize::from(crumb.picked.1)].to_owned()
     };
     assert_eq!(first(""), "Window");
     assert_eq!(first("Downloads"), "Window");

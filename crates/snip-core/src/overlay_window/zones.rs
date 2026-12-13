@@ -6,7 +6,8 @@
 //! it has.
 //!
 //! Each wheel step shows the chain under the pointer as a breadcrumb beside it ("Window ›
-//! Pane › List", the picked level semibold) for [`CRUMB_SHOWS`]; the first
+//! Panel › List | 420 × 300", the picked level bold, the size in the accent) for
+//! [`CRUMB_SHOWS`]; the first
 //! [`ZONES_HINT_TIMES`] times a zone with levels rests [`ZONES_HINT_REST`], "Scroll to pick
 //! a larger or smaller part" shows instead, never again once the wheel has stepped. Both are
 //! the overlay's hint ([`State::show_hint`]): WinUI's ToolTip look and fade, one at a time,
@@ -46,6 +47,7 @@ use snip_geometry::{
     MIN_DRAG_PX, Mode, OccludeScratch, Point, Rect, WindowInfo, Zone, ZoneKind, ZoneLevel,
     ZoneScale, ZoneTree, occlude_rect_at, occlude_rects, zone_large_enough,
 };
+use snip_render::Crumb;
 use snip_settings::{MagnifierMode, RectangleZones, ZonesLight};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetTimer, WM_APP};
@@ -594,9 +596,9 @@ impl ZoneHover {
 
 /// The breadcrumb of `chain` (largest first) with `picked` its picked level, in everyday
 /// words: each zone's name ([`Zone::name`]; the window level by its app when its `title`
-/// names one, [`app_name`]) joined by "›", and beside the picked name the `size` in pixels
-/// of what the click takes, so each wheel step shows what changed. Returns the text and
-/// the byte range of the picked name, for [`snip_render::Tooltip::bold`]. A chain longer
+/// names one, [`app_name`]) joined by "›", then the `size` in pixels of what the click
+/// takes, so each wheel step shows what changed. Returns the text and where its picked
+/// name and its size are, for [`snip_render::Tooltip::crumb`]. A chain longer
 /// than five levels keeps the window, the picked level and its neighbours and the
 /// smallest, and leaves out the others as "…".
 pub(super) fn breadcrumb(
@@ -604,7 +606,7 @@ pub(super) fn breadcrumb(
     picked: usize,
     title: &str,
     size: (i32, i32),
-) -> (String, (u16, u16)) {
+) -> (String, Crumb) {
     /// Up to this many levels all show.
     const ALL: usize = 5;
     let last = chain.len().saturating_sub(1);
@@ -619,7 +621,7 @@ pub(super) fn breadcrumb(
     // At most five names, two gaps and the size: one allocation for a wheel step.
     let slot = "Column header".len() + CRUMB_SEP.len();
     let mut text = String::with_capacity((ALL + 2) * slot + APP_MOST * 3 + 24);
-    let mut bold = (0, 0);
+    let mut picked_at = (0, 0);
     let mut gap = false;
     for (i, zone) in chain.iter().enumerate() {
         if !shows(i) {
@@ -644,12 +646,19 @@ pub(super) fn breadcrumb(
             _ => text.push_str(zone.name()),
         }
         if i == picked {
-            let at = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
-            bold = (at(start), at(text.len()));
-            let _ = write!(text, " ({} \u{d7} {})", size.0, size.1);
+            picked_at = (start, text.len());
         }
     }
-    (text, bold)
+    // The size of what the click takes, last, as its own field ([`Crumb`]).
+    text.push(' ');
+    let size_from = text.len();
+    let _ = write!(text, "{} \u{d7} {}", size.0, size.1);
+    let at = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    let crumb = Crumb {
+        picked: (at(picked_at.0), at(picked_at.1)),
+        size_from: at(size_from),
+    };
+    (text, crumb)
 }
 
 /// UI Automation's `UIA_DocumentControlTypeId`.
@@ -721,7 +730,7 @@ fn arm_late_parts(s: &mut Session, zone: Option<Rect>, parts: bool, now: Instant
 fn zones_hint_shows(s: &Session) -> bool {
     s.hint
         .as_ref()
-        .is_some_and(|(t, _)| t.bold.is_some() || t.text.as_ref() == ZONES_HINT)
+        .is_some_and(|(t, _)| t.crumb.is_some() || t.text.as_ref() == ZONES_HINT)
 }
 
 impl State {
@@ -1335,8 +1344,8 @@ impl State {
                     .find(|w| w.id == id)
             })
             .map_or("", |w| w.title.as_str());
-        let (text, bold) = breadcrumb(&s.zones.chain, at, title, size);
-        self.show_hint_runs(Cow::Owned(text), Some(bold), p, CRUMB_SHOWS);
+        let (text, crumb) = breadcrumb(&s.zones.chain, at, title, size);
+        self.show_hint_runs(Cow::Owned(text), Some(crumb), p, CRUMB_SHOWS);
     }
 
     /// The window under the pointer at `p` that may light a zone, as `(index in the list,

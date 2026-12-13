@@ -132,8 +132,9 @@ pub use toolbar::{
 };
 pub(crate) use tooltip::paint_hint_with;
 pub use tooltip::{
-    START_OVER_AGAIN_HINT, START_OVER_HINT, Tooltip, hint_beside, hint_runs_width, hint_text_width,
-    paint_tooltip, paint_tooltip_tabular, paint_tooltip_with, tooltip_above, tooltip_for,
+    Crumb, START_OVER_AGAIN_HINT, START_OVER_HINT, Tooltip, hint_beside, hint_runs_width,
+    hint_text_width, paint_tooltip, paint_tooltip_tabular, paint_tooltip_with, tooltip_above,
+    tooltip_for,
 };
 pub use tray_menu::{
     TRAY_MENU_GAP_DIP, TRAY_MENU_TITLE, TrayItem, TrayKey, TrayMenu, TrayMenuContent, TrayMenuView,

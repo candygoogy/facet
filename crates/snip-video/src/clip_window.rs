@@ -3780,7 +3780,7 @@ impl State {
         let local = Tooltip {
             text: t.text.clone(),
             rect: t.rect.translate(-window.left, -window.top),
-            bold: t.bold,
+            crumb: t.crumb,
         };
         let (dark, scale, backdrop) = (self.dark, self.scale, &self.tip_backdrop);
         layer.paint(|p| paint_tooltip_with(p, &local, dark, scale, 1.0, backdrop))?;

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Mode, Point};
-use snip_render::{START_OVER_HINT, hint_beside, hint_runs_width, hint_text_width};
+use snip_render::{Crumb, START_OVER_HINT, hint_beside, hint_runs_width, hint_text_width};
 
 use tracing::info;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
@@ -41,12 +41,12 @@ impl State {
         self.show_hint_runs(text, None, p, shows);
     }
 
-    /// [`State::show_hint`], the run `bold` of `text` (byte offsets) semibold and the rest
-    /// dimmer ([`snip_render::Tooltip::bold`]).
+    /// [`State::show_hint`] for the zones' breadcrumb, its runs `crumb`
+    /// ([`snip_render::Tooltip::crumb`]).
     pub(super) fn show_hint_runs(
         &mut self,
         text: Cow<'static, str>,
-        bold: Option<(u16, u16)>,
+        crumb: Option<Crumb>,
         p: Point,
         shows: Duration,
     ) {
@@ -55,11 +55,11 @@ impl State {
         }
         let monitor = self.layout.nearest(p);
         let (bounds, scale) = (monitor.bounds, monitor.scale_percent);
-        let text_px = self.hint_width(&text, bold, scale);
+        let text_px = self.hint_width(&text, crumb, scale);
         let Some(s) = &mut self.session else { return };
         let now = Instant::now();
         let mut hint = hint_beside(text, text_px, p, bounds, scale);
-        hint.bold = bold;
+        hint.crumb = crumb;
         // One tooltip at a time: the bar's goes, and its control's comes back only once the
         // pointer has moved to another.
         s.tip.shown = None;
@@ -81,27 +81,27 @@ impl State {
 
     /// The width of a hint's `text` at `scale` in pixels, measured once and kept; 0 when it
     /// cannot be measured ([`hint_beside`] then estimates it).
-    pub(super) fn hint_width(&mut self, text: &str, bold: Option<(u16, u16)>, scale: u32) -> f32 {
+    pub(super) fn hint_width(&mut self, text: &str, crumb: Option<Crumb>, scale: u32) -> f32 {
         /// Enough for the start-over hints at each scale, a few "Copied" notes and the
         /// zones' breadcrumbs of a wheel's steps.
         const KEEP: usize = 16;
         if let Some(&(_, _, _, w)) = self
             .hint_widths
             .iter()
-            .find(|(t, b, s, _)| t == text && *b == bold && *s == scale)
+            .find(|(t, c, s, _)| t == text && *c == crumb && *s == scale)
         {
             return w;
         }
-        let measured = match bold {
+        let measured = match crumb {
             None => hint_text_width(&self.renderer, text, scale),
-            Some(_) => hint_runs_width(&self.renderer, text, bold, scale),
+            Some(crumb) => hint_runs_width(&self.renderer, text, crumb, scale),
         };
         match measured {
             Ok(w) => {
                 if self.hint_widths.len() >= KEEP {
                     self.hint_widths.remove(0);
                 }
-                self.hint_widths.push((text.to_owned(), bold, scale, w));
+                self.hint_widths.push((text.to_owned(), crumb, scale, w));
                 w
             }
             Err(e) => {

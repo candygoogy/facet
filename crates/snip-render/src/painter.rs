@@ -2014,7 +2014,7 @@ impl<'a> Painter<'a> {
 
     /// Draws `s` on one line in `r`, centred vertically, placed by `style.align`.
     ///
-    /// The layout is made once and kept by the target ([`Painter::text_layout`]), so the
+    /// The layout is made once and kept by the target ([`Painter::layout_of`]), so the
     /// same text in the same style and box costs only its drawing the next time. Text
     /// wholly outside the clip is skipped.
     pub fn text(&mut self, s: &str, r: RectF, style: &TextStyle, bgra: [u8; 4]) {
@@ -2072,6 +2072,7 @@ impl<'a> Painter<'a> {
     /// `max_h` pixels. Kept by the target while it is used, so asking again for the same
     /// costs no new layout. `None` when it cannot be made (reported by
     /// [`Painter::finish`]).
+    #[cfg(test)]
     pub(crate) fn text_layout(
         &mut self,
         s: &str,
@@ -2454,10 +2455,21 @@ impl<'a> Painter<'a> {
     /// the next run of text starts. 0 when it cannot be measured (reported by
     /// [`Painter::finish`]).
     pub fn text_advance(&mut self, s: &str, style: &TextStyle) -> f32 {
+        self.advance_of(s, style, false)
+    }
+
+    /// [`Painter::text_advance`] with its digits in tabular figures, as
+    /// [`Painter::text_tabular`] draws them.
+    pub fn text_advance_tabular(&mut self, s: &str, style: &TextStyle) -> f32 {
+        self.advance_of(s, style, true)
+    }
+
+    fn advance_of(&mut self, s: &str, style: &TextStyle, tabular: bool) -> f32 {
         if s.is_empty() {
             return 0.0;
         }
-        let Some(layout) = self.text_layout(s, style, f32::MAX, f32::MAX) else {
+        let Some(layout) = self.layout_of(s, style, None, (f32::MAX, f32::MAX), (false, tabular))
+        else {
             return 0.0;
         };
         let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();

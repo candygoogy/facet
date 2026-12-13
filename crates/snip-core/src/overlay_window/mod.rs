@@ -434,9 +434,9 @@ const EXTRACT_TIMER: usize = 0x534E_5845;
 const LOUPE_TIMER: usize = 0x534E_4C50;
 /// How long that hint shows.
 const HINT_SHOWS: Duration = Duration::from_secs(2);
-/// A hint's text, its semibold run ([`snip_render::Tooltip::bold`]), the monitor's scale
-/// and the text's measured width in pixels.
-type HintWidth = (String, Option<(u16, u16)>, u32, f32);
+/// A hint's text, its breadcrumb runs ([`snip_render::Tooltip::crumb`]), the monitor's
+/// scale and the text's measured width in pixels.
+type HintWidth = (String, Option<snip_render::Crumb>, u32, f32);
 /// Scan text's toast once text is copied: the QR chip's words for every text copy, so it tells from a capture's.
 const TEXT_COPIED: &str = QR_TEXT_COPIED;
 /// How far from a selection edge a handle can be grabbed, in DIPs.

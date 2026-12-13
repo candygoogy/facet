@@ -1412,7 +1412,16 @@ fn paint_overlay_in(
             );
         }
         if let Some(t) = hint {
-            paint_hint_with(p, t, view.dark, scale, hint_opacity, view.backdrop, under);
+            paint_hint_with(
+                p,
+                t,
+                view.dark,
+                view.accent,
+                scale,
+                hint_opacity,
+                view.backdrop,
+                under,
+            );
         }
         return;
     }
@@ -1563,7 +1572,16 @@ fn paint_overlay_in(
         paint_tooltip_with(p, t, view.dark, scale, opacity, view.backdrop);
     }
     if let Some(t) = hint {
-        paint_hint_with(p, t, view.dark, scale, hint_opacity, view.backdrop, under);
+        paint_hint_with(
+            p,
+            t,
+            view.dark,
+            view.accent,
+            scale,
+            hint_opacity,
+            view.backdrop,
+            under,
+        );
     }
 }
 
@@ -5225,12 +5243,12 @@ mod tests {
         let tip_a = Tooltip {
             text: std::borrow::Cow::Borrowed("Copy"),
             rect: rect(1200, 800, 1260, 828),
-            bold: None,
+            crumb: None,
         };
         let tip_b = Tooltip {
             text: std::borrow::Cow::Borrowed("Save"),
             rect: rect(1300, 800, 1360, 828),
-            bold: None,
+            crumb: None,
         };
         let backdrop = Backdrop::new(0.48);
         let fp = |tip: &Tooltip| {

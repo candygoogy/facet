@@ -2291,7 +2291,7 @@ impl PinChrome {
                 right: pad + w,
                 bottom: pad + h,
             },
-            bold: None,
+            crumb: None,
         };
         let size = Size {
             w: (w + 2 * pad) as u32,

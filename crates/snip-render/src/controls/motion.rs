@@ -2483,7 +2483,7 @@ mod tests {
                 right: 60,
                 bottom: 40,
             },
-            bold: None,
+            crumb: None,
         };
         a.set_tooltip(Some(&tip), now);
         let fade = |a: &BarAnimations, ms: u64| a.motion(now + Duration::from_millis(ms));

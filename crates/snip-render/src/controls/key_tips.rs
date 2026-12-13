@@ -200,7 +200,7 @@ pub fn paint_key_tips(
         let tip = Tooltip {
             text: Cow::Borrowed(t.keys),
             rect: t.rect,
-            bold: None,
+            crumb: None,
         };
         paint_tooltip_with(p, &tip, dark, t.scale_percent, opacity, backdrop);
     }

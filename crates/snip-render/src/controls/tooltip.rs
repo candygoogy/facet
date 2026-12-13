@@ -26,11 +26,41 @@ pub struct Tooltip {
     pub text: Cow<'static, str>,
     /// The panel.
     pub rect: Rect,
-    /// A run of `text` (byte offsets, start and end) drawn semibold in the primary text
-    /// colour, the rest in the secondary one: the picked level of the zones' breadcrumb.
-    /// `None` for plain text.
-    pub bold: Option<(u16, u16)>,
+    /// The zones' breadcrumb's runs, `None` for plain text ([`Crumb`]).
+    pub crumb: Option<Crumb>,
 }
+
+/// Where the runs of the zones' breadcrumb are in a hint's text (byte offsets): the picked
+/// level, drawn bold in the primary text colour over a dimmer trail, and the size of what
+/// the click takes, from `size_from` to the end, drawn semibold in the accent with tabular
+/// digits behind a hairline. The one space before the size is not drawn: the hairline's
+/// gap stands for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Crumb {
+    /// The picked level's name, start and end.
+    pub picked: (u16, u16),
+    /// Where the size starts; the text's length for none.
+    pub size_from: u16,
+}
+
+/// A run of a breadcrumb ([`Crumb`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Run {
+    /// The levels around the picked one, the separators and "…".
+    Trail,
+    Picked,
+    Size,
+}
+
+/// The hairline between a breadcrumb's trail and its size, and the room on each side of
+/// it, in DIPs.
+const CRUMB_LINE_DIP: f32 = 1.0;
+const CRUMB_LINE_HIGH_DIP: f32 = 12.0;
+const CRUMB_LINE_GAP_DIP: f32 = 8.0;
+/// A dark breadcrumb's trail: white at 61 %, a step further back than
+/// `TextFillColorSecondary` (78 %) so the bold picked name stands out at 12 DIP. Light's
+/// secondary text is already at 61 %.
+const CRUMB_TRAIL_DARK: [u8; 4] = [0xff, 0xff, 0xff, 0x9b];
 
 /// The hint shown beside the pointer when a press outside a selection with a drawing on it
 /// is held back. snip's own string: Snipping Tool has no
@@ -100,7 +130,7 @@ pub fn hint_beside(
             right: x + w,
             bottom: y + h,
         },
-        bold: None,
+        crumb: None,
     }
 }
 
@@ -136,45 +166,89 @@ fn hint_text_style(scale_percent: u32) -> TextStyle {
     }
 }
 
-/// The runs of `text` with its semibold run `bold` ([`Tooltip::bold`]): before it, it, and
-/// after it, each with whether it is the bold one. A range that does not fit `text` (or
-/// does not fall on character boundaries) makes the whole text one plain run.
-fn runs(text: &str, bold: Option<(u16, u16)>) -> [(&str, bool); 3] {
-    let plain = [(text, false), ("", true), ("", false)];
-    let Some((a, b)) = bold else {
+/// The runs of breadcrumb `text` ([`Crumb`]): the trail before the picked level, the
+/// picked level, the trail after it (without the space before the size) and the size. A
+/// crumb that does not fit `text` (or does not fall on character boundaries) makes the
+/// whole text one trail run.
+fn runs(text: &str, crumb: Crumb) -> [(&str, Run); 4] {
+    let plain = [
+        (text, Run::Trail),
+        ("", Run::Picked),
+        ("", Run::Trail),
+        ("", Run::Size),
+    ];
+    let (a, b) = (usize::from(crumb.picked.0), usize::from(crumb.picked.1));
+    let c = usize::from(crumb.size_from);
+    if !(a <= b && b <= c) {
         return plain;
-    };
-    let (a, b) = (usize::from(a), usize::from(b));
-    match (text.get(..a), text.get(a..b), text.get(b..)) {
-        (Some(before), Some(run), Some(after)) => [(before, false), (run, true), (after, false)],
+    }
+    match (text.get(..a), text.get(a..b), text.get(b..c), text.get(c..)) {
+        (Some(before), Some(picked), Some(after), Some(size)) => [
+            (before, Run::Trail),
+            (picked, Run::Picked),
+            (
+                if size.is_empty() {
+                    after
+                } else {
+                    after.trim_end()
+                },
+                Run::Trail,
+            ),
+            (size, Run::Size),
+        ],
         _ => plain,
     }
 }
 
-/// A run's text style: [`hint_text_style`] from its start, semibold when `bold`.
-fn run_style(scale_percent: u32, bold: bool) -> TextStyle {
+/// A run's text style: [`hint_text_style`] from its start, bold for the picked level,
+/// semibold for the size.
+fn run_style(scale_percent: u32, run: Run) -> TextStyle {
     TextStyle {
-        weight: if bold { 600 } else { 400 },
+        weight: match run {
+            Run::Trail => 400,
+            Run::Picked => 700,
+            Run::Size => 600,
+        },
         align: TextAlign::Start,
         ..hint_text_style(scale_percent)
     }
 }
 
-/// The width in pixels of a hint's `text` with its semibold run `bold`
-/// ([`Tooltip::bold`]) at `scale_percent`, measured with `renderer`'s fonts, for
-/// [`hint_beside`].
+/// The advance of `run` of kind `kind` in `p`'s fonts at `scale_percent`, the size's digits
+/// tabular.
+fn run_advance(p: &mut Painter<'_>, run: &str, kind: Run, scale_percent: u32) -> f32 {
+    let style = run_style(scale_percent, kind);
+    if kind == Run::Size {
+        p.text_advance_tabular(run, &style)
+    } else {
+        p.text_advance(run, &style)
+    }
+}
+
+/// The hairline and its gaps before a breadcrumb's size, in pixels at `scale_percent`.
+fn crumb_line_room(scale_percent: u32) -> f32 {
+    let px = |dip: f32| dip_to_px(dip, scale_percent) as f32;
+    2.0 * px(CRUMB_LINE_GAP_DIP) + px(CRUMB_LINE_DIP).max(1.0)
+}
+
+/// The width in pixels of breadcrumb `text` with its runs `crumb` ([`Tooltip::crumb`]) at
+/// `scale_percent`, measured with `renderer`'s fonts, for [`hint_beside`].
 pub fn hint_runs_width(
     renderer: &Renderer,
     text: &str,
-    bold: Option<(u16, u16)>,
+    crumb: Crumb,
     scale_percent: u32,
 ) -> Result<f32, WinError> {
     let mut target = renderer.offscreen(Size { w: 1, h: 1 })?;
     let mut p = target.begin()?;
-    let width = runs(text, bold)
+    let parts = runs(text, crumb);
+    let mut width: f32 = parts
         .iter()
-        .map(|&(run, b)| p.text_advance(run, &run_style(scale_percent, b)))
+        .map(|&(run, kind)| run_advance(&mut p, run, kind, scale_percent))
         .sum();
+    if !parts[3].0.is_empty() {
+        width += crumb_line_room(scale_percent);
+    }
     p.finish()?;
     Ok(width)
 }
@@ -198,16 +272,28 @@ pub fn hint_text_width(
 /// `SurfaceStrokeColorFlyout` border, 4-DIP corners, the flyout shadow, and the text in
 /// `TextFillColorPrimary`, centred across. Its shadow and blurred backdrop are kept in
 /// `backdrop` between frames.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_hint_with(
     p: &mut Painter<'_>,
     t: &Tooltip,
     dark: bool,
+    accent: [u8; 4],
     scale_percent: u32,
     opacity: f32,
     backdrop: &Backdrop,
     under: Option<&Under<'_>>,
 ) {
-    paint_hint_in(p, t, dark, scale_percent, opacity, backdrop, under, false);
+    paint_hint_in(
+        p,
+        t,
+        dark,
+        accent,
+        scale_percent,
+        opacity,
+        backdrop,
+        under,
+        false,
+    );
 }
 
 /// [`paint_hint_with`], its digits in tabular figures when `tabular`.
@@ -216,6 +302,7 @@ fn paint_hint_in(
     p: &mut Painter<'_>,
     t: &Tooltip,
     dark: bool,
+    accent: [u8; 4],
     scale_percent: u32,
     opacity: f32,
     backdrop: &Backdrop,
@@ -259,7 +346,7 @@ fn paint_hint_in(
             right: r.right,
             bottom: r.bottom - px(HINT_PAD_BOTTOM_DIP),
         };
-        if t.bold.is_none() {
+        let Some(crumb) = t.crumb else {
             let style = hint_text_style(scale_percent);
             if tabular {
                 p.text_tabular(&t.text, text, &style, theme.icon);
@@ -267,25 +354,61 @@ fn paint_hint_in(
                 p.text(&t.text, text, &style, theme.icon);
             }
             return;
-        }
-        // Run by run from the left, centred across as one line.
-        let parts = runs(&t.text, t.bold).map(|(run, b)| {
-            let style = run_style(scale_percent, b);
-            (run, b, p.text_advance(run, &style), style)
-        });
-        let total: f32 = parts.iter().map(|(_, _, w, _)| w).sum();
+        };
+        // Run by run from the left, centred across as one line; a contrast theme keeps its
+        // own text colour for all of them, the weights still telling them apart.
+        let contrast = theme.contrast.is_some();
+        let trail = match (contrast, dark) {
+            (true, _) => theme.icon,
+            (false, true) => CRUMB_TRAIL_DARK,
+            (false, false) => theme.icon_secondary,
+        };
+        let size_colour = if contrast {
+            theme.icon
+        } else {
+            crate::contrast::accent(accent)
+        };
+        let parts = runs(&t.text, crumb)
+            .map(|(run, kind)| (run, kind, run_advance(p, run, kind, scale_percent)));
+        let room = if parts[3].0.is_empty() {
+            0.0
+        } else {
+            crumb_line_room(scale_percent)
+        };
+        let total: f32 = parts.iter().map(|(_, _, w)| w).sum::<f32>() + room;
         let mut x = ((text.left + text.right - total) / 2.0).round();
-        for (run, b, w, style) in &parts {
+        for &(run, kind, w) in &parts {
             if run.is_empty() {
                 continue;
             }
-            let colour = if *b { theme.icon } else { theme.icon_secondary };
+            if kind == Run::Size {
+                let gap = px(CRUMB_LINE_GAP_DIP);
+                let line_w = px(CRUMB_LINE_DIP).max(1.0);
+                let high = px(CRUMB_LINE_HIGH_DIP);
+                let mid = ((text.top + text.bottom) / 2.0).round();
+                let top = (mid - high / 2.0).round();
+                p.fill_rect(
+                    RectF {
+                        left: x + gap,
+                        top,
+                        right: x + gap + line_w,
+                        bottom: top + high,
+                    },
+                    theme.divider_strong,
+                );
+                x += room;
+            }
+            let style = run_style(scale_percent, kind);
             let r = RectF {
                 left: x,
                 right: x + w + px(1.0),
                 ..text
             };
-            p.text(run, r, style, colour);
+            match kind {
+                Run::Trail => p.text(run, r, &style, trail),
+                Run::Picked => p.text(run, r, &style, theme.icon),
+                Run::Size => p.text_tabular(run, r, &style, size_colour),
+            }
             x += w;
         }
     };
@@ -331,7 +454,7 @@ pub(crate) fn tooltip_below(c: &Control, scale: u32, bounds: Rect) -> Option<Too
             right: x + w,
             bottom: y + h,
         },
-        bold: None,
+        crumb: None,
     })
 }
 
@@ -370,7 +493,7 @@ pub fn tooltip_above(
             right: x + w,
             bottom: y + h,
         },
-        bold: None,
+        crumb: None,
     }
 }
 
@@ -396,7 +519,7 @@ pub fn paint_tooltip_with(
     opacity: f32,
     backdrop: &Backdrop,
 ) {
-    paint_hint_with(p, t, dark, scale_percent, opacity, backdrop, None);
+    paint_hint_with(p, t, dark, [0; 4], scale_percent, opacity, backdrop, None);
 }
 
 /// [`paint_tooltip_with`] for a chip that shows a number that changes (the editor's zoom
@@ -410,5 +533,47 @@ pub fn paint_tooltip_tabular(
     opacity: f32,
     backdrop: &Backdrop,
 ) {
-    paint_hint_in(p, t, dark, scale_percent, opacity, backdrop, None, true);
+    paint_hint_in(
+        p,
+        t,
+        dark,
+        [0; 4],
+        scale_percent,
+        opacity,
+        backdrop,
+        None,
+        true,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The breadcrumb's four runs: the trail around the picked level, the picked level,
+    /// and the size, the space before the size left to the hairline's gap.
+    #[test]
+    fn a_breadcrumb_splits_into_trail_picked_trail_and_size() {
+        let text = "Window \u{203a} Panel \u{203a} Image 350 \u{d7} 350";
+        let picked_from = text.find("Panel").unwrap();
+        let crumb = Crumb {
+            picked: (picked_from as u16, (picked_from + "Panel".len()) as u16),
+            size_from: text.find("350").unwrap() as u16,
+        };
+        assert_eq!(
+            runs(text, crumb),
+            [
+                ("Window \u{203a} ", Run::Trail),
+                ("Panel", Run::Picked),
+                (" \u{203a} Image", Run::Trail),
+                ("350 \u{d7} 350", Run::Size),
+            ]
+        );
+        // A crumb that does not fit the text leaves it one plain run.
+        let broken = Crumb {
+            picked: (5, 2),
+            size_from: 3,
+        };
+        assert_eq!(runs(text, broken)[0], (text, Run::Trail));
+    }
 }

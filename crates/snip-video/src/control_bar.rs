@@ -1811,7 +1811,7 @@ impl ControlBar {
                 let local = Tooltip {
                     text: t.text.clone(),
                     rect: t.rect.translate(-window.left, -window.top),
-                    bold: t.bold,
+                    crumb: t.crumb,
                 };
                 let (dark, scale, backdrop) = (self.dark, self.scale_percent, &self.tip_backdrop);
                 layer.paint(|p| paint_tooltip_with(p, &local, dark, scale, 1.0, backdrop))?;
@@ -3004,7 +3004,7 @@ mod tests {
             Tooltip {
                 text: "".into(),
                 rect: tip_window,
-                bold: None,
+                crumb: None,
             },
             layer,
         ));
