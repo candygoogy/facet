@@ -93,13 +93,10 @@ impl Spring {
 
     /// Sends it to `to` from `now`, from where it is and with the speed it has.
     pub fn retarget(&mut self, to: RectF, now: Instant) {
-        let seated = self.seated(now);
+        let sample = self.moving_edges(now);
         let to = edges(to);
         for i in 0..4 {
-            let (mut x, mut v) = self.edge(i, now);
-            if seated {
-                (x, v) = (self.to[i], 0.0);
-            }
+            let (x, mut v) = sample.map_or((self.to[i], 0.0), |edges| edges[i]);
             let d = to[i] - x;
             // Keep momentum when continuing toward the new target, but zero opposing
             // velocity on mid-flight reversals so fast Window-mode sweeps turn immediately
@@ -126,10 +123,12 @@ impl Spring {
 
     /// Where it is at `now`: on its target once seated.
     pub fn at(&self, now: Instant) -> RectF {
-        if self.seated(now) {
-            return rect(self.to);
-        }
-        rect([0, 1, 2, 3].map(|i| self.edge(i, now).0))
+        self.moving_at(now).unwrap_or_else(|| self.target())
+    }
+
+    fn moving_at(&self, now: Instant) -> Option<RectF> {
+        self.moving_edges(now)
+            .map(|edges| rect(edges.map(|(x, _)| x)))
     }
 
     /// Where it goes.
@@ -139,20 +138,32 @@ impl Spring {
 
     /// Whether it has come to rest on its target by `now`.
     pub fn seated(&self, now: Instant) -> bool {
-        (0..4).all(|i| {
-            let (x, v) = self.edge(i, now);
-            (x - self.to[i]).abs() <= SEATED_PX && v.abs() <= SEATED_PX * self.omega
-        })
+        self.moving_edges(now).is_none()
     }
 
-    /// Edge `i`'s place and speed at `now`: at rest on its target once it got there.
-    fn edge(&self, i: usize, now: Instant) -> (f32, f32) {
+    /// Position and speed together, or None once all four edges have landed.
+    fn moving_edges(&self, now: Instant) -> Option<[(f32, f32); 4]> {
+        let edges = self.edges_at(now);
+        let seated = edges
+            .iter()
+            .zip(self.to)
+            .all(|(&(x, v), to)| (x - to).abs() <= SEATED_PX && v.abs() <= SEATED_PX * self.omega);
+        (!seated).then_some(edges)
+    }
+
+    /// The elapsed time and exponential decay are common to all four edges.
+    fn edges_at(&self, now: Instant) -> [(f32, f32); 4] {
         let t = now.saturating_duration_since(self.since).as_secs_f32();
+        let e = (-self.omega * t).exp();
+        [0, 1, 2, 3].map(|i| self.edge(i, t, e))
+    }
+
+    /// Edge `i`'s position and speed after `t` seconds, at rest once it reaches its target.
+    fn edge(&self, i: usize, t: f32, e: f32) -> (f32, f32) {
         let w = self.omega;
         let (to, aim) = (self.to[i], self.aim[i]);
         let c1 = self.from[i] - aim;
         let c2 = self.speed[i] + w * c1;
-        let e = (-w * t).exp();
         let x = aim + (c1 + c2 * t) * e;
         let v = (c2 - w * (c1 + c2 * t)) * e;
         // It nears its aim without passing it, so it reaches its target once and stops there,
@@ -673,17 +684,16 @@ impl SelectionAnimations {
     /// what the last one at that moment drew from the same frame before, and one at an
     /// earlier moment (a change set off in the past) the spring's place.
     fn flying(&self, now: Instant) -> Option<RectF> {
-        let Some(l) = self
-            .line
-            .filter(|l| l.entrance.is_none() && !l.spring.seated(now))
-        else {
+        let Some(l) = self.line.filter(|l| l.entrance.is_none()) else {
             self.drawn.set(None);
-            if let Some(l) = self.line.filter(|l| l.entrance.is_none()) {
-                self.landed_at(&l, now);
-            }
             return None;
         };
-        let spring = edges(on_pixels(l.spring.at(now)));
+        let Some(at) = l.spring.moving_at(now) else {
+            self.drawn.set(None);
+            self.landed_at(&l, now);
+            return None;
+        };
+        let spring = edges(on_pixels(at));
         let before = match self.drawn.get() {
             None => None,
             Some(d) if d.at == now => d.before,
@@ -718,11 +728,8 @@ impl SelectionAnimations {
     /// Where the zone line is drawn at `now` while it is not coming in: in flight
     /// ([`Self::flying`]), on its target once landed there, or where its spring rests.
     fn line_at(&self, l: &LineState, now: Instant) -> RectF {
-        match self.flying(now) {
-            Some(r) => r,
-            None if l.spring.seated(now) => on_pixels(l.spring.at(now)),
-            None => on_pixels(l.spring.target()),
-        }
+        self.flying(now)
+            .unwrap_or_else(|| on_pixels(l.spring.target()))
     }
 
     /// The selection shows `to` from `now`.
@@ -1219,7 +1226,7 @@ mod tests {
         let now = Instant::now();
         let mut s = Spring::new(table::SPRING_PER_S, r(0.0, 0.0, 10.0, 10.0), now);
         s.retarget(r(1000.0, 0.0, 1010.0, 10.0), now);
-        s.edge(0, now + t).0 / 1000.0
+        s.edges_at(now + t)[0].0 / 1000.0
     }
 
     #[test]
@@ -1296,11 +1303,11 @@ mod tests {
         // 1.5 / ω in, the left edge is past 200 at any ω (about 305): the turn is back.
         let w = table::SPRING_PER_S;
         let turn = now + Duration::from_secs_f32(1.5 / w);
-        let before = s.edge(0, turn);
+        let before = s.edges_at(turn)[0];
         assert!(before.0 > 200.0 && before.1 > 0.0, "{before:?}");
         // Back the other way: from where it is, with the speed it had capped.
         s.retarget(r(200.0, 0.0, 300.0, 100.0), turn);
-        assert_eq!(s.edge(0, turn).0, before.0);
+        assert_eq!(s.edges_at(turn)[0].0, before.0);
         let mut last = before.0;
         for n in 1..400u32 {
             let t = FRAME * n;
@@ -1318,9 +1325,9 @@ mod tests {
         let mut at = now;
         for (k, goal) in targets.into_iter().enumerate() {
             s.retarget(r(goal, 0.0, goal + 100.0, 100.0), at);
-            let side = (s.edge(0, at).0 - goal).signum();
+            let side = (s.edges_at(at)[0].0 - goal).signum();
             for n in 1..200u32 {
-                let x = s.edge(0, at + FRAME * n).0;
+                let x = s.edges_at(at + FRAME * n)[0].0;
                 assert!(
                     (x - goal) * side >= -1e-3,
                     "turn {k}, frame {n}: {x} past {goal}"
@@ -1667,7 +1674,7 @@ mod tests {
         let mut s = Spring::new(table::SPRING_PER_S, r(0.0, 0.0, 100.0, 100.0), now);
         s.retarget(r(1000.0, 0.0, 1100.0, 100.0), now);
         let turn = now + Duration::from_millis(25);
-        let at_turn = s.edge(0, turn).0;
+        let at_turn = s.edges_at(turn)[0].0;
         assert!(at_turn > 300.0, "moving right before reversal: {at_turn}");
         s.retarget(r(200.0, 0.0, 300.0, 100.0), turn);
         let next = s.at(turn + FRAME).left;
