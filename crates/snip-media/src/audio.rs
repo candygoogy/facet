@@ -299,31 +299,10 @@ impl Lane {
         }
     }
 
-    /// Copies up to `out.len()` buffered samples into `out` (the tail stays zero) and
-    /// removes them from the lane. Returns how many samples were written.
-    fn take_into(&mut self, out: &mut [f32]) -> usize {
-        let have = out.len().min(self.buf.len() - self.head);
-        if have > 0 {
-            out[..have].copy_from_slice(&self.buf[self.head..self.head + have]);
-            self.consume(have);
-        }
-        have
-    }
-
-    /// Adds up to `out.len()` buffered samples into `out` and removes them from the lane.
-    /// Returns how many samples were added.
-    fn add_into(&mut self, out: &mut [f32]) -> usize {
-        let have = out.len().min(self.buf.len() - self.head);
-        if have > 0 {
-            for (d, &s) in out[..have]
-                .iter_mut()
-                .zip(&self.buf[self.head..self.head + have])
-            {
-                *d += s;
-            }
-            self.consume(have);
-        }
-        have
+    /// Returns up to `max` unread buffered samples without consuming them.
+    fn peek(&self, max: usize) -> &[f32] {
+        let have = max.min(self.buf.len() - self.head);
+        &self.buf[self.head..self.head + have]
     }
 }
 
@@ -447,11 +426,33 @@ impl AudioCapture {
         if len == 0 {
             return;
         }
-        out.resize(len, 0.0);
-        let have0 = self.lanes[0].take_into(out);
-        let have1 = self.lanes[1].add_into(out);
-        for v in &mut out[..have0.max(have1)] {
-            *v = v.clamp(-1.0, 1.0);
+        out.reserve(len);
+        let s0 = self.lanes[0].peek(len);
+        let s1 = self.lanes[1].peek(len);
+        let (have0, have1) = (s0.len(), s1.len());
+        let both = have0.min(have1);
+        if both > 0 {
+            out.extend(
+                s0[..both]
+                    .iter()
+                    .zip(&s1[..both])
+                    .map(|(&a, &b)| (a + b).clamp(-1.0, 1.0)),
+            );
+        }
+        if have0 > both {
+            out.extend(s0[both..have0].iter().map(|&v| v.clamp(-1.0, 1.0)));
+        } else if have1 > both {
+            out.extend(s1[both..have1].iter().map(|&v| v.clamp(-1.0, 1.0)));
+        }
+        let written = have0.max(have1);
+        if written < len {
+            out.resize(len, 0.0);
+        }
+        if have0 > 0 {
+            self.lanes[0].consume(have0);
+        }
+        if have1 > 0 {
+            self.lanes[1].consume(have1);
         }
     }
 
@@ -1471,6 +1472,51 @@ mod tests {
         }
         assert_eq!(a.system_state(), AudioSourceState::Silent(Silent::NoDevice));
         assert!(a.lost_sound());
+    }
+
+    #[test]
+    fn read_into_single_pass_matches_zero_fill_mix_and_clamp() {
+        let vals = [-1.5f32, -1.0, -0.4, 0.0, 0.35, 0.9, 1.25];
+        for n0 in [0usize, 2, 6, 10] {
+            for n1 in [0usize, 2, 6, 10] {
+                for want_frames in [0i64, 2, 4, 8] {
+                    let (e, script) = stub(Mic::Works);
+                    let mut a = AudioCapture::open_with(e, true, true);
+                    let p0: Vec<f32> = (0..n0).map(|i| vals[i % vals.len()]).collect();
+                    let p1: Vec<f32> = (0..n1).map(|i| vals[(i * 3 + 1) % vals.len()]).collect();
+                    if !p0.is_empty() {
+                        script.feed.lock().unwrap().push_back(Packet {
+                            time: Some(0),
+                            samples: p0.clone(),
+                        });
+                    }
+                    if !p1.is_empty() {
+                        script.mic_feed.lock().unwrap().push_back(Packet {
+                            time: Some(0),
+                            samples: p1.clone(),
+                        });
+                    }
+                    let until =
+                        (want_frames * TICKS_PER_SECOND + i64::from(RATE) - 1) / i64::from(RATE);
+                    script.clock.store(until, Ordering::SeqCst);
+                    let mut out = vec![99.0; 3];
+                    a.read_into(until, &mut out);
+
+                    let len = (want_frames * i64::from(CHANNELS)) as usize;
+                    let mut expected = vec![0.0f32; len];
+                    let h0 = len.min(p0.len());
+                    expected[..h0].copy_from_slice(&p0[..h0]);
+                    let h1 = len.min(p1.len());
+                    for (d, &s) in expected[..h1].iter_mut().zip(&p1[..h1]) {
+                        *d += s;
+                    }
+                    for v in &mut expected[..h0.max(h1)] {
+                        *v = v.clamp(-1.0, 1.0);
+                    }
+                    assert_eq!(out, expected, "n0={n0} n1={n1} frames={want_frames}");
+                }
+            }
+        }
     }
 
     #[test]
