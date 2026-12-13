@@ -56,18 +56,23 @@ fn alpha8(a: f32) -> u8 {
     (a.min(1.0) * 255.0).round() as u8
 }
 
-/// IEEE half float bits to `f32`, exactly.
+/// IEEE half float bits to `f32`, exactly, via bit manipulation (no `powi`).
+#[inline]
 fn half_to_f32(h: u16) -> f32 {
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exponent = i32::from((h >> 10) & 0x1f);
-    let mantissa = f32::from(h & 0x3ff);
-    let magnitude = match exponent {
-        0 => mantissa * 2f32.powi(-24),
-        0x1f if mantissa == 0.0 => f32::INFINITY,
+    let sign = u32::from(h & 0x8000) << 16;
+    let exp = u32::from((h >> 10) & 0x1f);
+    let mant = u32::from(h & 0x3ff);
+    match exp {
+        0 => {
+            // Subnormal (or signed zero): `sign * mant * 2^-24`.
+            const TWO_POW_NEG24: f32 = f32::from_bits(0x3380_0000);
+            let mag = (mant as f32) * TWO_POW_NEG24;
+            if sign != 0 { -mag } else { mag }
+        }
+        0x1f if mant == 0 => f32::from_bits(sign | 0x7f80_0000),
         0x1f => f32::NAN,
-        e => (1.0 + mantissa / 1024.0) * 2f32.powi(e - 15),
-    };
-    sign * magnitude
+        e => f32::from_bits(sign | ((e + 112) << 23) | (mant << 13)),
+    }
 }
 
 /// [`scrgb_to_srgb8`] for every half-float value at once, for converting whole frames fast.
@@ -76,15 +81,23 @@ pub(crate) struct HalfToSrgb8 {
     alpha: &'static [u8; 65_536],
 }
 
+fn build_alpha_table() -> Box<[u8; 65_536]> {
+    // Negative half floats (`0x8000..=0xFFFF`) and positive NaNs (`0x7C01..=0x7FFF`) all map to 0;
+    // `[1.0, +inf]` (`0x3C00..=0x7C00`) all map to 255.
+    let mut v = vec![0u8; 65_536];
+    for h in 0x0000u16..0x3c00 {
+        v[usize::from(h)] = alpha8(half_to_f32(h));
+    }
+    v[0x3c00..=0x7c00].fill(255);
+    // SAFETY-FREE: `v` has length 65_536.
+    v.into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!())
+}
+
 fn alpha_table() -> &'static [u8; 65_536] {
     static ALPHA: OnceLock<Box<[u8; 65_536]>> = OnceLock::new();
-    ALPHA.get_or_init(|| {
-        let v: Vec<u8> = (0..=u16::MAX).map(|h| alpha8(half_to_f32(h))).collect();
-        // SAFETY-FREE: `0..=u16::MAX` has length 65_536.
-        v.into_boxed_slice()
-            .try_into()
-            .unwrap_or_else(|_| unreachable!())
-    })
+    ALPHA.get_or_init(build_alpha_table)
 }
 
 impl HalfToSrgb8 {
@@ -110,9 +123,18 @@ impl HalfToSrgb8 {
     /// The tables for one SDR white level.
     pub(crate) fn new(sdr_white_nits: f32) -> Self {
         let white = white_scale(sdr_white_nits);
-        let v: Vec<u8> = (0..=u16::MAX)
-            .map(|h| encode(half_to_f32(h) / white))
-            .collect();
+        // Negative half floats (`0x8000..=0xFFFF`) and positive NaNs (`0x7C01..=0x7FFF`) all
+        // map to 0. Positive half floats (`0x0000..=0x7C00`) are strictly monotonic, so once
+        // `half_to_f32(h) / white >= 1.0`, every remaining entry up to `+inf` clips to 255.
+        let mut v = vec![0u8; 65_536];
+        for h in 0x0000u16..=0x7c00 {
+            let linear = half_to_f32(h) / white;
+            if linear >= 1.0 {
+                v[usize::from(h)..=0x7c00].fill(255);
+                break;
+            }
+            v[usize::from(h)] = encode(linear);
+        }
         let colour: Box<[u8; 65_536]> = v
             .into_boxed_slice()
             .try_into()
@@ -208,5 +230,45 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &b));
         let c = HalfToSrgb8::for_white_level(240.0);
         assert!(!Arc::ptr_eq(&a, &c));
+    }
+
+    #[test]
+    fn bit_half_decode_and_tables_match_powi_reference_for_all_65536_values() {
+        fn half_to_f32_ref(h: u16) -> f32 {
+            let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+            let exponent = i32::from((h >> 10) & 0x1f);
+            let mantissa = f32::from(h & 0x3ff);
+            let magnitude = match exponent {
+                0 => mantissa * 2f32.powi(-24),
+                0x1f if mantissa == 0.0 => f32::INFINITY,
+                0x1f => f32::NAN,
+                e => (1.0 + mantissa / 1024.0) * 2f32.powi(e - 15),
+            };
+            sign * magnitude
+        }
+
+        for h in 0..=u16::MAX {
+            let got = half_to_f32(h);
+            let want = half_to_f32_ref(h);
+            if want.is_nan() {
+                assert!(got.is_nan(), "h={h:#06x}");
+            } else {
+                assert_eq!(got.to_bits(), want.to_bits(), "h={h:#06x}");
+            }
+            assert_eq!(
+                alpha_table()[usize::from(h)],
+                alpha8(want),
+                "alpha h={h:#06x}"
+            );
+        }
+
+        for nits in [80.0, 200.0, 400.0, 0.001, 10_000.0, f32::NAN] {
+            let white = white_scale(nits);
+            let table = HalfToSrgb8::new(nits);
+            for h in 0..=u16::MAX {
+                let want = encode(half_to_f32_ref(h) / white);
+                assert_eq!(table.colour[usize::from(h)], want, "nits={nits} h={h:#06x}");
+            }
+        }
     }
 }

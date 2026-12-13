@@ -33,31 +33,31 @@ pub(crate) fn is_valid(b: &Bitmap) -> bool {
     b.size.w > 0 && b.size.h > 0 && expected == Some(b.bgra.len())
 }
 
-/// True when every BGRA pixel in `bgra` has alpha 255.
-///
-/// Checks 512-pixel blocks with a contiguous 64-bit bitwise AND so the inner loop
-/// auto-vectorises cleanly while still stopping early on pictures with transparency.
-pub(crate) fn is_opaque(bgra: &[u8]) -> bool {
-    const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
-    bgra.chunks(2048).all(|chunk| {
-        let (pairs, rem) = chunk.as_chunks::<8>();
-        let mut acc = ALPHA_MASK;
-        for pair in pairs {
-            acc &= u64::from_le_bytes(*pair);
-        }
-        acc == ALPHA_MASK && rem.as_chunks::<4>().0.iter().all(|px| px[3] == 255)
-    })
-}
+/// Ceiling reciprocals `ceil(2^24 / a)` for `1 <= a <= 254` so `(c.min(a) * 255 + a / 2) / a`
+/// computes identically without an integer division (`((n * RECIP[a]) >> 24)` fits `u32` and
+/// is exact for every `n <= 254 * 255 + 127 = 64_897` since `64_897 * 253 < 2^24`).
+const UNPREMUL_RECIP: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut a = 1u32;
+    while a < 255 {
+        table[a as usize] = (1u32 << 24).div_ceil(a);
+        a += 1;
+    }
+    table
+};
 
 /// One premultiplied BGRA pixel with straight alpha. Fully transparent pixels become all zero.
+#[inline]
 pub(crate) fn unpremultiply([b, g, r, a]: [u8; 4]) -> [u8; 4] {
     match a {
         0 => [0, 0, 0, 0],
         255 => [b, g, r, 255],
         _ => {
             let a32 = u32::from(a);
+            let half = a32 >> 1;
+            let recip = UNPREMUL_RECIP[a32 as usize];
             // Rounded to the nearest value; a colour above alpha (invalid input) is capped.
-            let f = |c: u8| ((u32::from(c.min(a)) * 255 + a32 / 2) / a32) as u8;
+            let f = |c: u8| (((u32::from(c.min(a)) * 255 + half) * recip) >> 24) as u8;
             [f(b), f(g), f(r), a]
         }
     }
@@ -152,33 +152,123 @@ fn to_rgb_scalar(bgra: &[u8], rgb: &mut [u8]) -> bool {
 
 /// Writes the premultiplied BGRA pixels of `bgra` into `rgba` with straight alpha.
 fn to_rgba(bgra: &[u8], rgba: &mut [u8]) {
-    if is_opaque(bgra) {
-        let (src4, src_rem) = bgra.as_chunks::<16>();
-        let (dst4, dst_rem) = rgba.as_chunks_mut::<16>();
-        for (to, s) in dst4.iter_mut().zip(src4) {
-            *to = [
-                s[2], s[1], s[0], 255, s[6], s[5], s[4], 255, s[10], s[9], s[8], 255, s[14], s[13],
-                s[12], 255,
-            ];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-checked AVX2 support above.
+            unsafe { to_rgba_avx2(bgra, rgba) };
+            return;
         }
-        for (to, &[b, g, r, _]) in dst_rem
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(src_rem.as_chunks::<4>().0)
-        {
-            *to = [r, g, b, 255];
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: runtime-checked SSSE3 support above.
+            unsafe { to_rgba_ssse3(bgra, rgba) };
+            return;
         }
-        return;
     }
+    to_rgba_scalar(bgra, rgba);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn to_rgba_avx2(bgra: &[u8], rgba: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+        _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_storeu_si256,
+    };
+
+    const ALPHA_MASK: u32 = 0x8888_8888;
+    let blocks = bgra.len().min(rgba.len()) / 32;
+    let shuf_rb = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11,
+        14, 13, 12, 15,
+    );
+    let all_ff = _mm256_set1_epi8(-1);
+    let zero = _mm256_setzero_si256();
+    let src_ptr = bgra.as_ptr();
+    let dst_ptr = rgba.as_mut_ptr();
+
+    for k in 0..blocks {
+        let off = k * 32;
+        // SAFETY: `k < blocks` ensures `off + 32 <= bgra.len().min(rgba.len())`.
+        unsafe {
+            let v = _mm256_loadu_si256(src_ptr.add(off).cast::<__m256i>());
+            let opaque_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, all_ff)) as u32;
+            if opaque_mask & ALPHA_MASK == ALPHA_MASK {
+                _mm256_storeu_si256(
+                    dst_ptr.add(off).cast::<__m256i>(),
+                    _mm256_shuffle_epi8(v, shuf_rb),
+                );
+            } else {
+                let zero_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)) as u32;
+                if zero_mask & ALPHA_MASK == ALPHA_MASK {
+                    _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), zero);
+                } else {
+                    to_rgba_scalar_exact(&bgra[off..off + 32], &mut rgba[off..off + 32]);
+                }
+            }
+        }
+    }
+    to_rgba_scalar_exact(&bgra[blocks * 32..], &mut rgba[blocks * 32..]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn to_rgba_ssse3(bgra: &[u8], rgba: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8, _mm_setr_epi8,
+        _mm_setzero_si128, _mm_shuffle_epi8, _mm_storeu_si128,
+    };
+
+    const ALPHA_MASK: i32 = 0x8888;
+    let blocks = bgra.len().min(rgba.len()) / 16;
+    let shuf_rb = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    let all_ff = _mm_set1_epi8(-1);
+    let zero = _mm_setzero_si128();
+    let src_ptr = bgra.as_ptr();
+    let dst_ptr = rgba.as_mut_ptr();
+
+    for k in 0..blocks {
+        let off = k * 16;
+        // SAFETY: `k < blocks` ensures `off + 16 <= bgra.len().min(rgba.len())`.
+        unsafe {
+            let v = _mm_loadu_si128(src_ptr.add(off).cast::<__m128i>());
+            let opaque_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, all_ff));
+            if opaque_mask & ALPHA_MASK == ALPHA_MASK {
+                _mm_storeu_si128(
+                    dst_ptr.add(off).cast::<__m128i>(),
+                    _mm_shuffle_epi8(v, shuf_rb),
+                );
+            } else {
+                let zero_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero));
+                if zero_mask & ALPHA_MASK == ALPHA_MASK {
+                    _mm_storeu_si128(dst_ptr.add(off).cast::<__m128i>(), zero);
+                } else {
+                    to_rgba_scalar_exact(&bgra[off..off + 16], &mut rgba[off..off + 16]);
+                }
+            }
+        }
+    }
+    to_rgba_scalar_exact(&bgra[blocks * 16..], &mut rgba[blocks * 16..]);
+}
+
+#[inline]
+fn to_rgba_scalar_exact(bgra: &[u8], rgba: &mut [u8]) {
+    for (to, &px) in rgba
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(bgra.as_chunks::<4>().0)
+    {
+        let [b, g, r, a] = unpremultiply(px);
+        *to = [r, g, b, a];
+    }
+}
+
+fn to_rgba_scalar(bgra: &[u8], rgba: &mut [u8]) {
     // A band with transparency is mostly runs of opaque and of fully transparent pixels (a
     // freeform cut, a gap between monitors): four pixels at a time, those only swap red and
     // blue or are zero, as `unpremultiply` gives for each of them; the others (an edge, a
     // shadow) go one by one.
-    let one = |to: &mut [u8; 4], px: [u8; 4]| {
-        let [b, g, r, a] = unpremultiply(px);
-        *to = [r, g, b, a];
-    };
     let (src4, src_rem) = bgra.as_chunks::<16>();
     let (dst4, dst_rem) = rgba.as_chunks_mut::<16>();
     for (to, s) in dst4.iter_mut().zip(src4) {
@@ -190,24 +280,10 @@ fn to_rgba(bgra: &[u8], rgba: &mut [u8]) {
         } else if s[3] | s[7] | s[11] | s[15] == 0 {
             *to = [0; 16];
         } else {
-            for (to, &px) in to
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(s.as_chunks::<4>().0)
-            {
-                one(to, px);
-            }
+            to_rgba_scalar_exact(s, to);
         }
     }
-    for (to, &px) in dst_rem
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(src_rem.as_chunks::<4>().0)
-    {
-        one(to, px);
-    }
+    to_rgba_scalar_exact(src_rem, dst_rem);
 }
 
 /// Rows converted and handed to the encoder at a time by [`encode_png`] and
@@ -416,9 +492,107 @@ pub fn decode_png(bytes: &[u8]) -> Option<Bitmap> {
     Some(Bitmap { size, bgra })
 }
 
-/// Straight RGBA pixels into premultiplied BGRA, in place; four opaque pixels in a row
-/// only swap red and blue.
+/// Straight RGBA pixels into premultiplied BGRA, in place; opaque runs only swap red and blue.
 fn rgba_to_bgra_in_place(px: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-checked AVX2 support above.
+            unsafe { rgba_to_bgra_in_place_avx2(px) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: runtime-checked SSSE3 support above.
+            unsafe { rgba_to_bgra_in_place_ssse3(px) };
+            return;
+        }
+    }
+    rgba_to_bgra_in_place_scalar(px);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rgba_to_bgra_in_place_avx2(px: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+        _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_storeu_si256,
+    };
+
+    const ALPHA_MASK: u32 = 0x8888_8888;
+    let blocks = px.len() / 32;
+    let shuf_rb = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11,
+        14, 13, 12, 15,
+    );
+    let all_ff = _mm256_set1_epi8(-1);
+    let zero = _mm256_setzero_si256();
+    let ptr = px.as_mut_ptr();
+
+    for k in 0..blocks {
+        let off = k * 32;
+        // SAFETY: `k < blocks` ensures `off + 32 <= px.len()`.
+        unsafe {
+            let v = _mm256_loadu_si256(ptr.add(off).cast::<__m256i>());
+            let opaque_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, all_ff)) as u32;
+            if opaque_mask & ALPHA_MASK == ALPHA_MASK {
+                _mm256_storeu_si256(
+                    ptr.add(off).cast::<__m256i>(),
+                    _mm256_shuffle_epi8(v, shuf_rb),
+                );
+            } else {
+                let zero_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)) as u32;
+                if zero_mask & ALPHA_MASK == ALPHA_MASK {
+                    _mm256_storeu_si256(ptr.add(off).cast::<__m256i>(), zero);
+                } else {
+                    for p in px[off..off + 32].as_chunks_mut::<4>().0 {
+                        *p = premultiply([p[2], p[1], p[0], p[3]]);
+                    }
+                }
+            }
+        }
+    }
+    rgba_to_bgra_in_place_scalar(&mut px[blocks * 32..]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn rgba_to_bgra_in_place_ssse3(px: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8, _mm_setr_epi8,
+        _mm_setzero_si128, _mm_shuffle_epi8, _mm_storeu_si128,
+    };
+
+    const ALPHA_MASK: i32 = 0x8888;
+    let blocks = px.len() / 16;
+    let shuf_rb = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    let all_ff = _mm_set1_epi8(-1);
+    let zero = _mm_setzero_si128();
+    let ptr = px.as_mut_ptr();
+
+    for k in 0..blocks {
+        let off = k * 16;
+        // SAFETY: `k < blocks` ensures `off + 16 <= px.len()`.
+        unsafe {
+            let v = _mm_loadu_si128(ptr.add(off).cast::<__m128i>());
+            let opaque_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, all_ff));
+            if opaque_mask & ALPHA_MASK == ALPHA_MASK {
+                _mm_storeu_si128(ptr.add(off).cast::<__m128i>(), _mm_shuffle_epi8(v, shuf_rb));
+            } else {
+                let zero_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero));
+                if zero_mask & ALPHA_MASK == ALPHA_MASK {
+                    _mm_storeu_si128(ptr.add(off).cast::<__m128i>(), zero);
+                } else {
+                    for p in px[off..off + 16].as_chunks_mut::<4>().0 {
+                        *p = premultiply([p[2], p[1], p[0], p[3]]);
+                    }
+                }
+            }
+        }
+    }
+    rgba_to_bgra_in_place_scalar(&mut px[blocks * 16..]);
+}
+
+fn rgba_to_bgra_in_place_scalar(px: &mut [u8]) {
     let (quads, rest) = px.as_chunks_mut::<16>();
     for q in quads {
         let s = *q;
@@ -441,6 +615,48 @@ fn rgba_to_bgra_in_place(px: &mut [u8]) {
 /// RGB pixels packed at the start of `px` into opaque BGRA filling all of it, in place:
 /// from the last pixel back, as pixel `i` lands at `4 i`, never below its own `3 i`.
 fn rgb_to_bgra_in_place(px: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: runtime-checked SSSE3 support above.
+        unsafe { rgb_to_bgra_in_place_ssse3(px) };
+        return;
+    }
+    rgb_to_bgra_in_place_scalar(px);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn rgb_to_bgra_in_place_ssse3(px: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_setr_epi8, _mm_shuffle_epi8,
+        _mm_storeu_si128,
+    };
+
+    let mut i = px.len() / 4;
+    while !i.is_multiple_of(4) {
+        i -= 1;
+        let [r, g, b] = [px[3 * i], px[3 * i + 1], px[3 * i + 2]];
+        px[4 * i..4 * i + 4].copy_from_slice(&[b, g, r, 255]);
+    }
+    let shuf = _mm_setr_epi8(2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1);
+    let alpha_ff = _mm_set1_epi32(0xff00_0000u32 as i32);
+    let ptr = px.as_mut_ptr();
+    // Each step loads 16 bytes at `3 * i` (using only `0..12`, all strictly inside `px` since
+    // `3 * i + 16 <= 4 * (i + 4) <= px.len()`) and writes 16 bytes at `4 * i` (`>= 3 * i`).
+    while i > 0 {
+        i -= 4;
+        // SAFETY: `i + 4 <= px.len() / 4`, so `4 * i + 16 <= px.len()` and
+        // `3 * i + 16 <= 4 * i + 16 <= px.len()`. Load completes before store; earlier
+        // iterations wrote at offsets `>= 4 * (i + 4) = 4 * i + 16 >= 3 * i + 16`.
+        unsafe {
+            let v = _mm_loadu_si128(ptr.add(3 * i).cast::<__m128i>());
+            let bgra = _mm_or_si128(_mm_shuffle_epi8(v, shuf), alpha_ff);
+            _mm_storeu_si128(ptr.add(4 * i).cast::<__m128i>(), bgra);
+        }
+    }
+}
+
+fn rgb_to_bgra_in_place_scalar(px: &mut [u8]) {
     let mut i = px.len() / 4;
     while !i.is_multiple_of(4) {
         i -= 1;
@@ -491,24 +707,49 @@ fn failed() -> Error {
 
 /// Writes premultiplied BGRA pixels of `bgra` composited over white into `bgr` (3 bytes each).
 fn bgra_to_bgr_over_white(bgra: &[u8], bgr: &mut [u8]) {
-    if is_opaque(bgra) {
-        let (src4, src_rem) = bgra.as_chunks::<16>();
-        let (dst4, dst_rem) = bgr.as_chunks_mut::<12>();
-        for (to, s) in dst4.iter_mut().zip(src4) {
-            *to = [
-                s[0], s[1], s[2], s[4], s[5], s[6], s[8], s[9], s[10], s[12], s[13], s[14],
-            ];
-        }
-        for (to, &[b, g, r, _]) in dst_rem
-            .as_chunks_mut::<3>()
-            .0
-            .iter_mut()
-            .zip(src_rem.as_chunks::<4>().0)
-        {
-            *to = [b, g, r];
-        }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: runtime-checked SSSE3 support above.
+        unsafe { bgra_to_bgr_over_white_ssse3(bgra, bgr) };
         return;
     }
+    bgra_to_bgr_over_white_scalar(bgra, bgr);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn bgra_to_bgr_over_white_ssse3(bgra: &[u8], bgr: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_adds_epu8, _mm_loadu_si128, _mm_set1_epi8, _mm_setr_epi8, _mm_shuffle_epi8,
+        _mm_storeu_si128, _mm_sub_epi8,
+    };
+
+    // `_mm_storeu_si128` writes 16 bytes at `k * 12`, so keep `k * 12 + 16 <= bgr.len()`.
+    let quads = if bgr.len() >= 16 && bgra.len() >= 16 {
+        ((bgr.len() - 16) / 12 + 1).min(bgra.len() / 16)
+    } else {
+        0
+    };
+    let all_ff = _mm_set1_epi8(-1);
+    let shuf_a = _mm_setr_epi8(3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15);
+    let shuf_bgr = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+    let src_ptr = bgra.as_ptr();
+    let dst_ptr = bgr.as_mut_ptr();
+    for k in 0..quads {
+        // SAFETY: `k < quads` guarantees `k * 16 + 16 <= bgra.len()` and `k * 12 + 16 <= bgr.len()`.
+        unsafe {
+            let v = _mm_loadu_si128(src_ptr.add(k * 16).cast::<__m128i>());
+            // Premultiplied over white: `c.saturating_add(255 - a)` (identity when `a == 255`).
+            let white = _mm_sub_epi8(all_ff, _mm_shuffle_epi8(v, shuf_a));
+            let over = _mm_adds_epu8(v, white);
+            let packed = _mm_shuffle_epi8(over, shuf_bgr);
+            _mm_storeu_si128(dst_ptr.add(k * 12).cast::<__m128i>(), packed);
+        }
+    }
+    bgra_to_bgr_over_white_scalar(&bgra[quads * 16..], &mut bgr[quads * 12..]);
+}
+
+fn bgra_to_bgr_over_white_scalar(bgra: &[u8], bgr: &mut [u8]) {
     // Premultiplied colour over white: c + (255 - a).
     for (to, &[pb, pg, pr, pa]) in bgr
         .as_chunks_mut::<3>()
@@ -538,7 +779,6 @@ fn jpg_bytes(b: &Bitmap, quality: u8) -> WinResult<Vec<u8>> {
     if u32::try_from(band_bgr_bytes).is_err() {
         return Err(failed());
     }
-    let mut bgr = vec![0u8; band_bgr_bytes];
 
     let _com = Com::init(COINIT_MULTITHREADED)?;
     // SAFETY: COM is initialised on this thread for the whole function (`_com`). Every
@@ -582,12 +822,15 @@ fn jpg_bytes(b: &Bitmap, quality: u8) -> WinResult<Vec<u8>> {
         if format != GUID_WICPixelFormat24bppBGR {
             return Err(failed());
         }
-        for band in b.bgra.chunks(band_bgra) {
-            let rows = u32::try_from(band.len() / row_bgra).map_err(|_| failed())?;
-            let out_len = band.len() / 4 * 3;
-            bgra_to_bgr_over_white(band, &mut bgr[..out_len]);
-            frame.WritePixels(rows, stride, &bgr[..out_len])?;
-        }
+        with_band_scratch(band_bgr_bytes, |bgr| -> WinResult<()> {
+            for band in b.bgra.chunks(band_bgra) {
+                let rows = u32::try_from(band.len() / row_bgra).map_err(|_| failed())?;
+                let out_len = band.len() / 4 * 3;
+                bgra_to_bgr_over_white(band, &mut bgr[..out_len]);
+                frame.WritePixels(rows, stride, &bgr[..out_len])?;
+            }
+            Ok(())
+        })?;
         frame.Commit()?;
         encoder.Commit()?;
         stream_bytes(&stream)
@@ -1117,6 +1360,87 @@ pub(crate) mod tests {
             assert_eq!(jpg.get(..2), Some(&[0xFF, 0xD8][..]));
             let dec = crate::encode::decode_with_wic(&jpg).unwrap();
             assert_eq!(dec.size, one.size);
+        }
+    }
+
+    /// The reciprocal table in `unpremultiply` matches exact integer division for every
+    /// `(c, a)` pair in `0..=255 x 0..=255`, including invalid out-of-range `c > a`.
+    #[test]
+    fn unpremultiply_matches_division_for_every_channel_and_alpha() {
+        for a in 0u8..=255 {
+            for c in 0u8..=255 {
+                let want = match a {
+                    0 => 0,
+                    255 => c,
+                    _ => {
+                        let a32 = u32::from(a);
+                        ((u32::from(c.min(a)) * 255 + a32 / 2) / a32) as u8
+                    }
+                };
+                assert_eq!(
+                    unpremultiply([c, c, c, a]),
+                    [want, want, want, a],
+                    "c={c}, a={a}"
+                );
+            }
+        }
+    }
+
+    /// SIMD pixel converters match their scalar implementations bit-for-bit across all
+    /// alpha regimes (opaque, transparent, mixed, invalid `c > a`) and tail lengths.
+    #[test]
+    fn simd_pixel_converters_match_scalar_across_regimes_and_tails() {
+        let mut base = Vec::new();
+        for i in 0u32..160 {
+            let px = match i % 24 {
+                0..=7 => [(i * 37) as u8, (i * 53) as u8, (i * 97) as u8, 255],
+                8..=15 => [0, 0, 0, 0],
+                16 => [9, 8, 7, 0],
+                17 => [200, 150, 100, 50],
+                _ => {
+                    let a = ((i * 29) % 254 + 1) as u8;
+                    let b = ((i * 13) as u8).min(a);
+                    let g = ((i * 17) as u8).min(a);
+                    let r = ((i * 23) as u8).min(a);
+                    [b, g, r, a]
+                }
+            };
+            base.extend_from_slice(&px);
+        }
+
+        for pixels in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 157, 160] {
+            let bgra = &base[..pixels * 4];
+
+            // to_rgba
+            let mut want_rgba = vec![0xCC; bgra.len()];
+            let mut got_rgba = vec![0x55; bgra.len()];
+            to_rgba_scalar(bgra, &mut want_rgba);
+            to_rgba(bgra, &mut got_rgba);
+            assert_eq!(got_rgba, want_rgba, "to_rgba pixels={pixels}");
+
+            // rgba_to_bgra_in_place
+            let mut want_in_place = bgra.to_vec();
+            let mut got_in_place = bgra.to_vec();
+            rgba_to_bgra_in_place_scalar(&mut want_in_place);
+            rgba_to_bgra_in_place(&mut got_in_place);
+            assert_eq!(got_in_place, want_in_place, "rgba_to_bgra pixels={pixels}");
+
+            // rgb_to_bgra_in_place
+            let mut want_rgb = vec![0xAA; pixels * 4];
+            for (i, byte) in want_rgb[..pixels * 3].iter_mut().enumerate() {
+                *byte = (i.wrapping_mul(41) ^ (i >> 2)) as u8;
+            }
+            let mut got_rgb = want_rgb.clone();
+            rgb_to_bgra_in_place_scalar(&mut want_rgb);
+            rgb_to_bgra_in_place(&mut got_rgb);
+            assert_eq!(got_rgb, want_rgb, "rgb_to_bgra pixels={pixels}");
+
+            // bgra_to_bgr_over_white
+            let mut want_bgr = vec![0xEE; pixels * 3];
+            let mut got_bgr = vec![0x33; pixels * 3];
+            bgra_to_bgr_over_white_scalar(bgra, &mut want_bgr);
+            bgra_to_bgr_over_white(bgra, &mut got_bgr);
+            assert_eq!(got_bgr, want_bgr, "bgra_to_bgr_over_white pixels={pixels}");
         }
     }
 }

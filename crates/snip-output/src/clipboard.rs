@@ -39,9 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::encode::{
-    decodable, decode_png, encode_png_fast, is_opaque, is_valid, premultiply, unpremultiply,
-};
+use crate::encode::{decodable, decode_png, encode_png_fast, is_valid, premultiply, unpremultiply};
 
 /// Why a copy failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -1250,49 +1248,367 @@ fn write_dibv5_pixels(b: &Bitmap, pixels: &mut [u8]) -> bool {
     })
 }
 
-/// Copies one premultiplied BGRA row into `dst` as straight-alpha BGRA in a single pass for
-/// opaque blocks (testing alpha while copying), fixing up only blocks with transparency.
+/// Copies one premultiplied BGRA row into `dst` as straight-alpha BGRA in a single pass:
+/// opaque runs copy directly, fully transparent runs zero directly, and only mixed blocks
+/// unpremultiply pixel by pixel.
 fn copy_row_straight(src: &[u8], dst: &mut [u8]) {
-    const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
-    for (s_block, d_block) in src.chunks(1024).zip(dst.chunks_mut(1024)) {
-        let (s8, s_rem) = s_block.as_chunks::<8>();
-        let (d8, d_rem) = d_block.as_chunks_mut::<8>();
-        let mut acc = ALPHA_MASK;
-        for (d, s) in d8.iter_mut().zip(s8) {
-            acc &= u64::from_le_bytes(*s);
-            *d = *s;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-checked AVX2 support above.
+            unsafe { copy_row_straight_avx2(src, dst) };
+            return;
         }
-        if acc != ALPHA_MASK {
-            // Two pixels at a time: both opaque stay as copied and both fully transparent
-            // are zero, as `unpremultiply` gives for each (the inside and the outside of a
-            // freeform cut); only the others (an edge, a shadow) go one by one.
-            for (d, s) in d8.iter_mut().zip(s8) {
-                let alphas = u64::from_le_bytes(*s) & ALPHA_MASK;
-                if alphas == ALPHA_MASK {
-                    continue;
-                }
-                if alphas == 0 {
-                    *d = [0; 8];
-                    continue;
-                }
-                for (d, s) in d
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(s.as_chunks::<4>().0)
-                {
-                    *d = unpremultiply(*s);
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: runtime-checked SSSE3 support above.
+            unsafe { copy_row_straight_ssse3(src, dst) };
+            return;
+        }
+    }
+    copy_row_straight_scalar(src, dst);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_row_straight_avx2(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+        _mm256_setzero_si256, _mm256_storeu_si256,
+    };
+
+    const ALPHA_MASK: u32 = 0x8888_8888;
+    let blocks = src.len().min(dst.len()) / 32;
+    let all_ff = _mm256_set1_epi8(-1);
+    let zero = _mm256_setzero_si256();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+
+    for k in 0..blocks {
+        let off = k * 32;
+        // SAFETY: `k < blocks` ensures `off + 32 <= src.len().min(dst.len())`.
+        unsafe {
+            let v = _mm256_loadu_si256(src_ptr.add(off).cast::<__m256i>());
+            let opaque_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, all_ff)) as u32;
+            if opaque_mask & ALPHA_MASK == ALPHA_MASK {
+                _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), v);
+            } else {
+                let zero_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)) as u32;
+                if zero_mask & ALPHA_MASK == ALPHA_MASK {
+                    _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), zero);
+                } else {
+                    copy_row_straight_exact(&src[off..off + 32], &mut dst[off..off + 32]);
                 }
             }
         }
-        for (d, s) in d_rem
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(s_rem.as_chunks::<4>().0)
-        {
-            *d = unpremultiply(*s);
+    }
+    copy_row_straight_exact(&src[blocks * 32..], &mut dst[blocks * 32..]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn copy_row_straight_ssse3(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+        _mm_setzero_si128, _mm_storeu_si128,
+    };
+
+    const ALPHA_MASK: i32 = 0x8888;
+    let blocks = src.len().min(dst.len()) / 16;
+    let all_ff = _mm_set1_epi8(-1);
+    let zero = _mm_setzero_si128();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+
+    for k in 0..blocks {
+        let off = k * 16;
+        // SAFETY: `k < blocks` ensures `off + 16 <= src.len().min(dst.len())`.
+        unsafe {
+            let v = _mm_loadu_si128(src_ptr.add(off).cast::<__m128i>());
+            let opaque_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, all_ff));
+            if opaque_mask & ALPHA_MASK == ALPHA_MASK {
+                _mm_storeu_si128(dst_ptr.add(off).cast::<__m128i>(), v);
+            } else {
+                let zero_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero));
+                if zero_mask & ALPHA_MASK == ALPHA_MASK {
+                    _mm_storeu_si128(dst_ptr.add(off).cast::<__m128i>(), zero);
+                } else {
+                    copy_row_straight_exact(&src[off..off + 16], &mut dst[off..off + 16]);
+                }
+            }
         }
+    }
+    copy_row_straight_exact(&src[blocks * 16..], &mut dst[blocks * 16..]);
+}
+
+#[inline]
+fn copy_row_straight_exact(src: &[u8], dst: &mut [u8]) {
+    for (d, s) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        *d = unpremultiply(*s);
+    }
+}
+
+fn copy_row_straight_scalar(src: &[u8], dst: &mut [u8]) {
+    const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
+    let (s8, s_rem) = src.as_chunks::<8>();
+    let (d8, d_rem) = dst.as_chunks_mut::<8>();
+    for (d, s) in d8.iter_mut().zip(s8) {
+        let alphas = u64::from_le_bytes(*s) & ALPHA_MASK;
+        if alphas == ALPHA_MASK {
+            *d = *s;
+        } else if alphas == 0 {
+            *d = [0; 8];
+        } else {
+            copy_row_straight_exact(s, d);
+        }
+    }
+    copy_row_straight_exact(s_rem, d_rem);
+}
+
+/// True when any BGRA pixel in `data` has a non-zero alpha byte.
+fn has_any_alpha(data: &[u8]) -> bool {
+    const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
+    data.chunks(2048).any(|chunk| {
+        let (pairs, rem) = chunk.as_chunks::<8>();
+        let mut acc = 0u64;
+        for pair in pairs {
+            acc |= u64::from_le_bytes(*pair);
+        }
+        (acc & ALPHA_MASK) != 0 || rem.as_chunks::<4>().0.iter().any(|p| p[3] != 0)
+    })
+}
+
+/// Copies a 32-bit BGRA row into `dst`, forcing every alpha byte to 255.
+fn copy_row_opaque(src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-checked AVX2 support above.
+            unsafe { copy_row_opaque_avx2(src, dst) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: runtime-checked SSE2 support above.
+            unsafe { copy_row_opaque_sse2(src, dst) };
+            return;
+        }
+    }
+    copy_row_opaque_scalar(src, dst);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_row_opaque_avx2(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi32, _mm256_storeu_si256,
+    };
+
+    let blocks = src.len().min(dst.len()) / 32;
+    let alpha_ff = _mm256_set1_epi32(0xff00_0000u32 as i32);
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    for k in 0..blocks {
+        let off = k * 32;
+        // SAFETY: `k < blocks` ensures `off + 32 <= src.len().min(dst.len())`.
+        unsafe {
+            let v = _mm256_loadu_si256(src_ptr.add(off).cast::<__m256i>());
+            _mm256_storeu_si256(
+                dst_ptr.add(off).cast::<__m256i>(),
+                _mm256_or_si256(v, alpha_ff),
+            );
+        }
+    }
+    copy_row_opaque_scalar(&src[blocks * 32..], &mut dst[blocks * 32..]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn copy_row_opaque_sse2(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_storeu_si128,
+    };
+
+    let blocks = src.len().min(dst.len()) / 16;
+    let alpha_ff = _mm_set1_epi32(0xff00_0000u32 as i32);
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    for k in 0..blocks {
+        let off = k * 16;
+        // SAFETY: `k < blocks` ensures `off + 16 <= src.len().min(dst.len())`.
+        unsafe {
+            let v = _mm_loadu_si128(src_ptr.add(off).cast::<__m128i>());
+            _mm_storeu_si128(
+                dst_ptr.add(off).cast::<__m128i>(),
+                _mm_or_si128(v, alpha_ff),
+            );
+        }
+    }
+    copy_row_opaque_scalar(&src[blocks * 16..], &mut dst[blocks * 16..]);
+}
+
+fn copy_row_opaque_scalar(src: &[u8], dst: &mut [u8]) {
+    for (to, &[b, g, r, _]) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        *to = [b, g, r, 255];
+    }
+}
+
+/// Copies a straight-alpha BGRA row into `dst` as premultiplied BGRA in a single pass.
+fn copy_row_premultiplied(src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-checked AVX2 support above.
+            unsafe { copy_row_premultiplied_avx2(src, dst) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: runtime-checked SSSE3 support above.
+            unsafe { copy_row_premultiplied_ssse3(src, dst) };
+            return;
+        }
+    }
+    copy_row_premultiplied_scalar(src, dst);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_row_premultiplied_avx2(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+        _mm256_setzero_si256, _mm256_storeu_si256,
+    };
+
+    const ALPHA_MASK: u32 = 0x8888_8888;
+    let blocks = src.len().min(dst.len()) / 32;
+    let all_ff = _mm256_set1_epi8(-1);
+    let zero = _mm256_setzero_si256();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    for k in 0..blocks {
+        let off = k * 32;
+        // SAFETY: `k < blocks` ensures `off + 32 <= src.len().min(dst.len())`.
+        unsafe {
+            let v = _mm256_loadu_si256(src_ptr.add(off).cast::<__m256i>());
+            let opaque_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, all_ff)) as u32;
+            if opaque_mask & ALPHA_MASK == ALPHA_MASK {
+                _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), v);
+            } else {
+                let zero_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)) as u32;
+                if zero_mask & ALPHA_MASK == ALPHA_MASK {
+                    _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), zero);
+                } else {
+                    copy_row_premultiplied_scalar(&src[off..off + 32], &mut dst[off..off + 32]);
+                }
+            }
+        }
+    }
+    copy_row_premultiplied_scalar(&src[blocks * 32..], &mut dst[blocks * 32..]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn copy_row_premultiplied_ssse3(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+        _mm_setzero_si128, _mm_storeu_si128,
+    };
+
+    const ALPHA_MASK: i32 = 0x8888;
+    let blocks = src.len().min(dst.len()) / 16;
+    let all_ff = _mm_set1_epi8(-1);
+    let zero = _mm_setzero_si128();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    for k in 0..blocks {
+        let off = k * 16;
+        // SAFETY: `k < blocks` ensures `off + 16 <= src.len().min(dst.len())`.
+        unsafe {
+            let v = _mm_loadu_si128(src_ptr.add(off).cast::<__m128i>());
+            let opaque_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, all_ff));
+            if opaque_mask & ALPHA_MASK == ALPHA_MASK {
+                _mm_storeu_si128(dst_ptr.add(off).cast::<__m128i>(), v);
+            } else {
+                let zero_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero));
+                if zero_mask & ALPHA_MASK == ALPHA_MASK {
+                    _mm_storeu_si128(dst_ptr.add(off).cast::<__m128i>(), zero);
+                } else {
+                    copy_row_premultiplied_scalar(&src[off..off + 16], &mut dst[off..off + 16]);
+                }
+            }
+        }
+    }
+    copy_row_premultiplied_scalar(&src[blocks * 16..], &mut dst[blocks * 16..]);
+}
+
+#[inline]
+fn copy_row_premultiplied_scalar(src: &[u8], dst: &mut [u8]) {
+    for (to, &p) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        *to = premultiply(p);
+    }
+}
+
+/// Expands a 24-bit BGR row into opaque 32-bit BGRA (`dst.len() == pixels * 4`, `src.len() >= pixels * 3`).
+fn bgr_to_bgra_opaque(src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: runtime-checked SSSE3 support above.
+        unsafe { bgr_to_bgra_opaque_ssse3(src, dst) };
+        return;
+    }
+    bgr_to_bgra_opaque_scalar(src, dst);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn bgr_to_bgra_opaque_ssse3(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_setr_epi8, _mm_shuffle_epi8,
+        _mm_storeu_si128,
+    };
+
+    // `_mm_loadu_si128` reads 16 bytes at `k * 12`, so keep `k * 12 + 16 <= src.len()`.
+    let quads = if src.len() >= 16 && dst.len() >= 16 {
+        ((src.len() - 16) / 12 + 1).min(dst.len() / 16)
+    } else {
+        0
+    };
+    let shuf = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
+    let alpha_ff = _mm_set1_epi32(0xff00_0000u32 as i32);
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    for k in 0..quads {
+        // SAFETY: `k < quads` guarantees `k * 12 + 16 <= src.len()` and `k * 16 + 16 <= dst.len()`.
+        unsafe {
+            let v = _mm_loadu_si128(src_ptr.add(k * 12).cast::<__m128i>());
+            let bgra = _mm_or_si128(_mm_shuffle_epi8(v, shuf), alpha_ff);
+            _mm_storeu_si128(dst_ptr.add(k * 16).cast::<__m128i>(), bgra);
+        }
+    }
+    bgr_to_bgra_opaque_scalar(&src[quads * 12..], &mut dst[quads * 16..]);
+}
+
+fn bgr_to_bgra_opaque_scalar(src: &[u8], dst: &mut [u8]) {
+    for (to, &[pb, pg, pr]) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<3>().0)
+    {
+        *to = [pb, pg, pr, 255];
     }
 }
 
@@ -1353,32 +1669,33 @@ fn decode_dib(b: &[u8]) -> Option<Bitmap> {
     }
     offset = offset.checked_add(colours.checked_mul(4)?)?;
     let data = b.get(offset..)?.get(..len)?;
-    let alpha_used = has_alpha_mask || data.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
+    let alpha_used = has_alpha_mask || has_any_alpha(data);
     let mut bgra = vec![0; data.len()];
-    for (y, dst) in bgra.chunks_exact_mut(stride).enumerate() {
-        let from = if height < 0 { y } else { h as usize - 1 - y } * stride;
-        let row = &data[from..from + stride];
-        if !alpha_used {
-            for (to, &[b, g, r, _]) in dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(row.as_chunks::<4>().0)
-            {
-                *to = [b, g, r, 255];
-            }
-        } else if is_opaque(row) {
-            dst.copy_from_slice(row);
-        } else {
-            for (to, &p) in dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(row.as_chunks::<4>().0)
-            {
-                *to = premultiply(p);
+    let top_down = height < 0;
+    let convert_band = |band: &mut [u8], first_y: usize| {
+        for (i, dst) in band.chunks_exact_mut(stride).enumerate() {
+            let y = first_y + i;
+            let from = if top_down { y } else { h as usize - 1 - y } * stride;
+            let row = &data[from..from + stride];
+            if !alpha_used {
+                copy_row_opaque(row, dst);
+            } else {
+                copy_row_premultiplied(row, dst);
             }
         }
+    };
+    if data.len() < SPLIT_MIN || h as usize <= SPLIT_ROWS {
+        convert_band(&mut bgra, 0);
+    } else {
+        let bands: Vec<Mutex<&mut [u8]>> = bgra
+            .chunks_mut(stride * SPLIT_ROWS)
+            .map(Mutex::new)
+            .collect();
+        snip_win::split(bands.len(), &|i| {
+            if let Ok(mut band) = bands[i].lock() {
+                convert_band(&mut band, i * SPLIT_ROWS);
+            }
+        });
     }
     Some(Bitmap {
         size: Size { w, h },
@@ -1403,16 +1720,28 @@ fn decode_dib24(b: &[u8]) -> Option<Bitmap> {
     let row = (w as usize).checked_mul(3)?;
     let stride = row.checked_add(3)? & !3;
     let data = b.get(offset..)?.get(..stride.checked_mul(h as usize)?)?;
-    let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    let mut push_row = |line: &[u8]| {
-        for &[pb, pg, pr] in line[..row].as_chunks::<3>().0 {
-            bgra.extend_from_slice(&[pb, pg, pr, 255]);
+    let dst_stride = (w as usize) * 4;
+    let mut bgra = vec![0u8; dst_stride * (h as usize)];
+    let top_down = height < 0;
+    let convert_band = |band: &mut [u8], first_y: usize| {
+        for (i, dst) in band.chunks_exact_mut(dst_stride).enumerate() {
+            let y = first_y + i;
+            let from = if top_down { y } else { h as usize - 1 - y } * stride;
+            bgr_to_bgra_opaque(&data[from..from + row], dst);
         }
     };
-    if height < 0 {
-        data.chunks_exact(stride).for_each(&mut push_row);
+    if bgra.len() < SPLIT_MIN || h as usize <= SPLIT_ROWS {
+        convert_band(&mut bgra, 0);
     } else {
-        data.chunks_exact(stride).rev().for_each(&mut push_row);
+        let bands: Vec<Mutex<&mut [u8]>> = bgra
+            .chunks_mut(dst_stride * SPLIT_ROWS)
+            .map(Mutex::new)
+            .collect();
+        snip_win::split(bands.len(), &|i| {
+            if let Ok(mut band) = bands[i].lock() {
+                convert_band(&mut band, i * SPLIT_ROWS);
+            }
+        });
     }
     Some(Bitmap {
         size: Size { w, h },
@@ -1742,5 +2071,81 @@ mod tests {
             decode_dib(&dibv5(&one_transparent)).as_ref(),
             Some(&one_transparent)
         );
+    }
+
+    #[test]
+    fn simd_clipboard_row_converters_match_scalar_across_regimes_and_tails() {
+        let mut base = Vec::new();
+        for i in 0u32..160 {
+            let px = match i % 24 {
+                0..=7 => [(i * 37) as u8, (i * 53) as u8, (i * 97) as u8, 255],
+                8..=15 => [0, 0, 0, 0],
+                16 => [9, 8, 7, 0],
+                17 => [200, 150, 100, 50],
+                _ => {
+                    let a = ((i * 29) % 254 + 1) as u8;
+                    let b = ((i * 13) as u8).min(a);
+                    let g = ((i * 17) as u8).min(a);
+                    let r = ((i * 23) as u8).min(a);
+                    [b, g, r, a]
+                }
+            };
+            base.extend_from_slice(&px);
+        }
+        for pixels in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 157, 160] {
+            let src = &base[..pixels * 4];
+
+            let mut want = vec![0xAA; src.len()];
+            let mut got = vec![0x55; src.len()];
+            copy_row_straight_scalar(src, &mut want);
+            copy_row_straight(src, &mut got);
+            assert_eq!(got, want, "copy_row_straight pixels={pixels}");
+
+            copy_row_opaque_scalar(src, &mut want);
+            copy_row_opaque(src, &mut got);
+            assert_eq!(got, want, "copy_row_opaque pixels={pixels}");
+
+            copy_row_premultiplied_scalar(src, &mut want);
+            copy_row_premultiplied(src, &mut got);
+            assert_eq!(got, want, "copy_row_premultiplied pixels={pixels}");
+
+            let bgr: Vec<u8> = (0..pixels * 3)
+                .map(|i| (i.wrapping_mul(41) ^ (i >> 2)) as u8)
+                .collect();
+            bgr_to_bgra_opaque_scalar(&bgr, &mut want);
+            bgr_to_bgra_opaque(&bgr, &mut got);
+            assert_eq!(got, want, "bgr_to_bgra_opaque pixels={pixels}");
+        }
+        // Large 24-bit and 32-bit DIBs crossing SPLIT_MIN (both orientations).
+        for height in [-400i32, 400] {
+            let w = 700usize;
+            let h = 400usize;
+            let row24 = w * 3;
+            let stride24 = (row24 + 3) & !3;
+            let mut raw24 = vec![0u8; stride24 * h];
+            for (i, b) in raw24.iter_mut().enumerate() {
+                *b = (i.wrapping_mul(31) ^ (i >> 4)) as u8;
+            }
+            let bytes24 = dib(w as i32, height, 24, &raw24);
+            let dec24 = decode_dib(&bytes24).unwrap();
+            assert_eq!(
+                dec24.size,
+                Size {
+                    w: w as u32,
+                    h: h as u32
+                }
+            );
+            for y in [0, 1, 200, h - 1] {
+                let src_y = if height < 0 { y } else { h - 1 - y };
+                for x in [0, 1, 3, 4, 7, w - 1] {
+                    let s = src_y * stride24 + x * 3;
+                    let d = (y * w + x) * 4;
+                    assert_eq!(
+                        &dec24.bgra[d..d + 4],
+                        &[raw24[s], raw24[s + 1], raw24[s + 2], 255]
+                    );
+                }
+            }
+        }
     }
 }

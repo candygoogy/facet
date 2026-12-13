@@ -401,12 +401,111 @@ fn paint_into(
     Ok(target)
 }
 
-/// Turns premultiplied pixels into straight ones (only partly transparent pixels change).
-pub(crate) fn unpremultiply_slice(bgra: &mut [u8]) {
-    // Sixteen pixels at a time are looked at as 64-bit words (alpha is each pixel's top
-    // byte): a block of opaque pixels, nearly all of a capture, is skipped whole.
+/// Ceiling reciprocals `ceil(2^24 / a)` for `1 <= a <= 254` so
+/// `((c.min(a) * 255 + a / 2) * RECIP[a]) >> 24` equals `((c * 255 + a / 2) / a).min(255)`
+/// without an integer division.
+const UNPREMUL_RECIP: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut a = 1u32;
+    while a < 255 {
+        table[a as usize] = (1u32 << 24).div_ceil(a);
+        a += 1;
+    }
+    table
+};
+
+/// Copies a premultiplied BGRA row into `dst` as straight-alpha BGRA in a single pass,
+/// preserving opaque (`a == 255`) and transparent (`a == 0`) pixels verbatim.
+pub(crate) fn copy_row_straight(src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-checked AVX2 support above.
+            unsafe { copy_row_straight_avx2(src, dst) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: runtime-checked SSE2 support above.
+            unsafe { copy_row_straight_sse2(src, dst) };
+            return;
+        }
+    }
+    copy_row_straight_scalar(src, dst);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_row_straight_avx2(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
+        _mm256_set1_epi8, _mm256_setzero_si256, _mm256_storeu_si256,
+    };
+
+    const ALPHA_MASK: u32 = 0x8888_8888;
+    let blocks = src.len().min(dst.len()) / 32;
+    let all_ff = _mm256_set1_epi8(-1);
+    let zero = _mm256_setzero_si256();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+
+    for k in 0..blocks {
+        let off = k * 32;
+        // SAFETY: `k < blocks` ensures `off + 32 <= src.len().min(dst.len())`.
+        unsafe {
+            let v = _mm256_loadu_si256(src_ptr.add(off).cast::<__m256i>());
+            _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), v);
+            let done = _mm256_or_si256(_mm256_cmpeq_epi8(v, all_ff), _mm256_cmpeq_epi8(v, zero));
+            if (_mm256_movemask_epi8(done) as u32 & ALPHA_MASK) != ALPHA_MASK {
+                dst[off..off + 32]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .for_each(unpremultiply_pixel);
+            }
+        }
+    }
+    copy_row_straight_scalar(&src[blocks * 32..], &mut dst[blocks * 32..]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn copy_row_straight_sse2(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+        _mm_setzero_si128, _mm_storeu_si128,
+    };
+
+    const ALPHA_MASK: i32 = 0x8888;
+    let blocks = src.len().min(dst.len()) / 16;
+    let all_ff = _mm_set1_epi8(-1);
+    let zero = _mm_setzero_si128();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+
+    for k in 0..blocks {
+        let off = k * 16;
+        // SAFETY: `k < blocks` ensures `off + 16 <= src.len().min(dst.len())`.
+        unsafe {
+            let v = _mm_loadu_si128(src_ptr.add(off).cast::<__m128i>());
+            _mm_storeu_si128(dst_ptr.add(off).cast::<__m128i>(), v);
+            let done = _mm_or_si128(_mm_cmpeq_epi8(v, all_ff), _mm_cmpeq_epi8(v, zero));
+            if (_mm_movemask_epi8(done) & ALPHA_MASK) != ALPHA_MASK {
+                dst[off..off + 16]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .for_each(unpremultiply_pixel);
+            }
+        }
+    }
+    copy_row_straight_scalar(&src[blocks * 16..], &mut dst[blocks * 16..]);
+}
+
+fn copy_row_straight_scalar(src: &[u8], dst: &mut [u8]) {
+    let n = src.len().min(dst.len());
+    dst[..n].copy_from_slice(&src[..n]);
     const ALPHA: u64 = 0xff00_0000_ff00_0000;
-    let (blocks, rest) = bgra.as_chunks_mut::<64>();
+    let (blocks, rest) = dst[..n].as_chunks_mut::<64>();
     for block in blocks {
         let alphas = block
             .as_chunks::<8>()
@@ -429,14 +528,20 @@ pub(crate) fn unpremultiply_slice(bgra: &mut [u8]) {
 
 #[cfg(test)]
 fn unpremultiply(b: &mut Bitmap) {
-    unpremultiply_slice(&mut b.bgra);
+    let mut dst = vec![0u8; b.bgra.len()];
+    copy_row_straight(&b.bgra, &mut dst);
+    b.bgra = dst;
 }
 
+#[inline]
 fn unpremultiply_pixel(px: &mut [u8; 4]) {
-    let a = u32::from(px[3]);
+    let a = px[3];
     if a != 0 && a != 255 {
+        let a32 = u32::from(a);
+        let half = a32 >> 1;
+        let recip = UNPREMUL_RECIP[a32 as usize];
         for c in &mut px[..3] {
-            *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            *c = (((u32::from((*c).min(a)) * 255 + half) * recip) >> 24) as u8;
         }
     }
 }
