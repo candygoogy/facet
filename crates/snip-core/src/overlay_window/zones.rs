@@ -1435,20 +1435,32 @@ impl State {
     }
 
     /// The wheel (`delta` in Windows' wheel units, up positive) with no button held over a
-    /// lit zone: one level larger per notch up, smaller down. False when no zone is lit
-    /// (the wheel is not the overlay's then).
+    /// lit zone: one level larger per notch up, smaller down. With nothing lit yet (the
+    /// first light still settling, or no move since the open), the wheel is a zone's intent
+    /// all the same: its notch lights the zone at the pointer's last position, warms the
+    /// hover and steps from it in the same motion. False when no zone is or can be lit
+    /// there (the wheel is not the overlay's then).
     pub(super) fn zone_wheel(&mut self, delta: i32) -> bool {
         let Some(s) = &self.session else {
             return false;
         };
-        if s.press.is_some()
-            || s.selection.zone().is_none()
-            || s.zones.chain.is_empty()
-            || s.bar.menu_open()
-            || !self.zones_on(s)
-        {
+        if s.press.is_some() || s.bar.menu_open() || !self.zones_on(s) {
             return false;
         }
+        let unlit = s.selection.zone().is_none();
+        if !unlit && s.zones.chain.is_empty() {
+            return false;
+        }
+        // Nothing lit: the zone the notch lights, where the pointer last was (none over the
+        // bars, with Ctrl, on bare desktop or over a full-screen game's window).
+        let first = match (unlit, s.last_pointer) {
+            (false, _) => None,
+            (true, Some(p)) => match self.zone_at(p) {
+                Some(zone) => Some((zone, p)),
+                None => return false,
+            },
+            (true, None) => return false,
+        };
         let Some(s) = &mut self.session else {
             return false;
         };
@@ -1462,6 +1474,13 @@ impl State {
             return true;
         }
         s.zones.wheel_part -= notches * NOTCH;
+        if let Some((zone, p)) = first {
+            s.zones.opened_at = None;
+            self.light_zone(Some(zone), p, Instant::now());
+        }
+        let Some(s) = &mut self.session else {
+            return false;
+        };
         // The wheel picks its level outright: nothing is held back after it.
         let held_step_up = s.zones.step_up.take().is_some();
         let lit = s.selection.zone();

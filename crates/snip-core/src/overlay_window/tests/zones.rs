@@ -2525,3 +2525,41 @@ fn a_game_s_snap_backs_never_reach_the_paces_and_a_breakout_starts_them_afresh()
         [a, at(1025, 400), at(1030, 402)]
     );
 }
+
+#[test]
+fn a_wheel_notch_before_the_first_light_lights_the_zone_and_steps_from_it() {
+    // Still settling on the button: the notch up lights it and steps to the pane at once.
+    let overlay = settled_overlay(false);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), None, "not settled yet");
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(pane()));
+    assert!(warm(&overlay), "the hover follows from here");
+    assert!(overlay.state.borrow_mut().zone_wheel(-120));
+    assert_eq!(lit(&overlay), Some(button()));
+    // No move since the open: the zone where the pointer opened, half a notch at a time.
+    let overlay = settled_overlay_at(false, || Some(ON_BUTTON));
+    assert!(overlay.state.borrow_mut().zone_wheel(60));
+    assert_eq!(lit(&overlay), None, "half a notch lights nothing");
+    assert!(overlay.state.borrow_mut().zone_wheel(60));
+    assert_eq!(lit(&overlay), Some(pane()));
+    // Muted, or with the mode menu open: the wheel is not the zones'.
+    let overlay = settled_overlay_at(false, || Some(ON_BUTTON));
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert!(!overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), None, "muted");
+    let overlay = settled_overlay_at(false, || Some(ON_BUTTON));
+    let alt = Mods {
+        ctrl: false,
+        shift: false,
+        alt: true,
+    };
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'A'), alt));
+    assert!(!overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), None, "menu open");
+    // Over a full-screen game's window nothing lights by the wheel either.
+    let (overlay, _) = game_overlay(false, ZonesLight::Settled);
+    overlay.state.borrow_mut().on_move(ON_GAME, false);
+    assert!(!overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), None, "over the game");
+}
