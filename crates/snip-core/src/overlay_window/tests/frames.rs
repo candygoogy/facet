@@ -167,6 +167,11 @@ fn a_plain_copy_is_already_reading_the_final_selection_when_the_fade_starts() {
     overlay.state.borrow_mut().on_move(at(130, 140), true);
     overlay.state.borrow_mut().on_up(at(229, 189));
     assert!(overlay.is_fading());
+    let pending = |overlay: &Overlay| {
+        let state = overlay.state.borrow();
+        state.exit.as_ref().unwrap().session.copy_exit_pending
+    };
+    assert!(pending(&overlay));
     let (result, source) = overlay.take_delivery().unwrap();
     let expected = rect(30, 100, 230, 190);
     assert!(matches!(result, OverlayResult::Copy(Region::Rect(r), None) if r == expected));
@@ -174,6 +179,11 @@ fn a_plain_copy_is_already_reading_the_final_selection_when_the_fade_starts() {
         .read
         .expect("the exit overlaps the readback")
         .unwrap();
+    assert!(overlay.finish_copy_exit());
+    assert!(!overlay.finish_copy_exit());
+    assert!(!pending(&overlay));
+    settle_frames(&mut overlay);
+    assert!(overlay.state.borrow().windows[0].fade.is_some());
     let picture = read.wait().unwrap();
     assert_eq!(picture.bitmap.size, expected.size());
     assert_eq!(picture.bitmap.pixel(0, 0), Some([0x80, 0x80, 0x80, 0xff]));
