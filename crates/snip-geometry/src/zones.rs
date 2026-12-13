@@ -542,7 +542,13 @@ impl ZoneLevel {
                 && chain[..self.default - 1]
                     .iter()
                     .any(|z| z.control == 50_030 && area(&outer.rect) <= area(&z.rect) / 2);
-            if row_action || card_image {
+            // Empty space in a full-width row picks the combined app bar.
+            // A real control in that row keeps its own default.
+            let bare_row = outer.control == 50_040
+                && matches!(inner.control, 50_010 | 50_018 | 50_021 | 50_037)
+                && outer.rect.left == inner.rect.left
+                && outer.rect.right == inner.rect.right;
+            if row_action || card_image || bare_row {
                 self.default -= 1;
             }
         }
@@ -1010,6 +1016,32 @@ mod tests {
         let mut chain = sample().chain(p);
         level.build(&mut chain, ZoneScale::new(100));
         chain
+    }
+
+    #[test]
+    fn bare_app_bar_rows_light_the_whole_band_with_the_row_one_step_down() {
+        let part = |control, r| Zone {
+            control,
+            ..zone(ZoneKind::Part, r)
+        };
+        let tree = ZoneTree::new(
+            WINDOW,
+            [
+                part(50_040, rect(0, 0, 1000, 80)),
+                part(50_018, rect(0, 0, 1000, 40)),
+                part(50_019, rect(40, 0, 200, 40)),
+                part(50_021, rect(0, 40, 1000, 80)),
+            ],
+        );
+        let mut level = ZoneLevel::default();
+        for y in [20, 60] {
+            let mut chain = tree.chain(Point { x: 500, y });
+            level.reset();
+            assert_eq!(level.build(&mut chain, ZoneScale::new(100)), Some(chain[1]));
+            assert_eq!(level.wheel(&chain, -1), Some(chain[2]));
+        }
+        let mut tab = tree.chain(Point { x: 100, y: 20 });
+        assert_eq!(level.build(&mut tab, ZoneScale::new(100)), Some(tab[3]));
     }
 
     #[test]

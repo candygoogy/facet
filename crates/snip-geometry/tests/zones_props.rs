@@ -95,14 +95,17 @@ proptest! {
         for pair in levels.windows(2) {
             prop_assert!(!rules.near(&pair[0].rect, &pair[1].rect));
         }
-        // An inset action or a card's illustration can yield to its parent.
+        // Inset actions, card illustrations and app bar rows can yield to their parent.
         let last_worth = levels.iter().rposition(|z| rules.worth_default(z)).unwrap_or(0);
         let default = levels.iter().position(|z| Some(*z) == picked).unwrap();
         if default != last_worth {
             prop_assert_eq!(default + 1, last_worth);
             let row = levels[default].rect;
             let action = levels[last_worth].rect;
-            if levels[default].control == 50026 {
+            if levels[default].control == 50040 {
+                prop_assert!(matches!(levels[last_worth].control, 50010 | 50018 | 50021 | 50037));
+                prop_assert_eq!((action.left, action.right), (row.left, row.right));
+            } else if levels[default].control == 50026 {
                 prop_assert_eq!(levels[last_worth].control, 50006);
                 prop_assert!(action.width() * action.height() * 2 <= row.width() * row.height());
                 prop_assert!(levels[..default].iter().any(|z| z.control == 50030));

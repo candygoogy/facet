@@ -689,17 +689,27 @@ fn children_worker(jobs: &Receiver<Job>, done: &Sender<Done>, session: &AtomicU6
     }
 }
 
-/// Chromium may initially return just its window controls while bringing up
-/// its accessibility provider. Other sparse apps, notably GPUI, stay sparse.
-fn chromium(hwnd: HWND) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowKind {
+    Chromium,
+    Taskbar,
+    Other,
+}
+
+/// Decide which windows need non-control Groups in the same class query
+/// that identifies Chromium for the sparse retry.
+fn window_kind(hwnd: HWND) -> WindowKind {
     let mut class = [0; 64];
     // SAFETY: the name goes into the supplied slice. A closed window yields zero.
     let n = unsafe { GetClassNameW(hwnd, &mut class) };
-    n > 0
-        && class[..n as usize]
-            .iter()
-            .copied()
-            .eq("Chrome_WidgetWin_1".encode_utf16())
+    let is = |name: &str| n > 0 && class[..n as usize].iter().copied().eq(name.encode_utf16());
+    if is("Chrome_WidgetWin_1") {
+        WindowKind::Chromium
+    } else if is("Shell_TrayWnd") || is("Shell_SecondaryTrayWnd") {
+        WindowKind::Taskbar
+    } else {
+        WindowKind::Other
+    }
 }
 
 /// The page area a whole-window tree gives, so the page snaps to the same rectangle
@@ -756,6 +766,7 @@ impl BrowserPage {
         if controls.is_empty() {
             return None;
         }
+        crate::bands::top(window, &mut controls, self.scale, Some(self.bounds.top));
         // As in a whole-window tree: child windows, then the controls above them.
         let (native, page) = self.zones.split_at(self.native_count);
         let zones = native
@@ -962,7 +973,8 @@ fn parts_worker(
             }
             continue;
         }
-        let is_chromium = chromium(hwnd);
+        let kind = window_kind(hwnd);
+        let is_chromium = kind == WindowKind::Chromium;
         if is_chromium
             && let Some(client) = client
             && !is_own_window(hwnd)
@@ -991,8 +1003,13 @@ fn parts_worker(
             let client = client.filter(|_| !is_own_window(hwnd))?;
             let scale = snip_win::scale_percent_of(job.window);
             let mut zones = child_zones_in(hwnd, job.window);
-            let parts = client.snapshot(hwnd, clip, &zones, scale, is_chromium)?;
+            let parts = client.snapshot(hwnd, clip, &zones, scale, kind != WindowKind::Other)?;
             zones.extend(parts);
+            if kind == WindowKind::Taskbar {
+                crate::bands::taskbar(job.window, &mut zones);
+            } else {
+                crate::bands::top(job.window, &mut zones, scale, None);
+            }
             Some(ZoneTree::at_scale(job.window, zones, ZoneScale::new(scale)))
         };
         let tree = snapshot();
@@ -1080,6 +1097,39 @@ mod tests {
     }
 
     #[test]
+    fn prefetched_browser_includes_the_favourites_row_up_to_the_delivered_page() {
+        let window = rect(0, 0, 2000, 1300);
+        let part = |control, rect| Zone {
+            kind: ZoneKind::Part,
+            control,
+            rect,
+            depth: 1,
+        };
+        let bounds = rect(0, 117, 2000, 1300);
+        let page = BrowserPage {
+            bounds,
+            zones: vec![part(50_030, bounds)],
+            native_count: 0,
+            scale: 100,
+        };
+        let tree = page
+            .with_controls(
+                window,
+                vec![
+                    part(50_018, rect(4, 0, 1862, 42)),
+                    part(50_021, rect(0, 42, 2000, 82)),
+                    part(50_000, rect(66, 85, 147, 114)),
+                ],
+            )
+            .unwrap();
+        let chain = tree.chain(Point { x: 90, y: 98 });
+        assert_eq!(chain[1].rect, rect(0, 0, 2000, 117));
+        assert_eq!(chain[2].rect, rect(0, 82, 2000, 117));
+        assert_eq!(chain[3].control, 50_000);
+        assert_eq!(tree.chain(Point { x: 90, y: 117 })[1].rect, bounds);
+    }
+
+    #[test]
     fn browser_controls_leave_every_chain_inside_the_page_as_it_was() {
         // Edge at 150 %: the client child window, the page area around the renderer,
         // the document collapsing into it, a card with a button.
@@ -1119,7 +1169,9 @@ mod tests {
             part(rect(423, 300, 850, 489), 50_026),
         ];
         let late = page.with_controls(window, controls).unwrap();
-        assert_eq!(late.len(), early.len() + 4);
+        // A tab item and a toolbar are enough to recover the missing strip.
+        assert_eq!(late.chain(Point { x: 900, y: 145 })[2].control, 50_018);
+        assert_eq!(late.len(), early.len() + 5);
         for y in (240..1640).step_by(7) {
             for x in (131..2030).step_by(7) {
                 let p = Point { x, y };

@@ -10,6 +10,7 @@
 //! the worker that fetches pointer-free pictures ([`freeze_quick`]) uses it from another
 //! thread, and only on a device whose context is protected for that.
 
+mod bands;
 mod clean;
 mod freeze;
 mod hdr;

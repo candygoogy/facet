@@ -33,7 +33,7 @@ pub const MIN_PART_PX: u32 = snip_geometry::MIN_ZONE_SIDE_PX;
 pub(crate) struct Client {
     uia: IUIAutomation,
     cache: IUIAutomationCacheRequest,
-    web_cache: IUIAutomationCacheRequest,
+    group_cache: IUIAutomationCacheRequest,
 }
 
 impl Client {
@@ -66,18 +66,18 @@ impl Client {
             cache.SetTreeFilter(&view)?;
             // Cached values only: no live references back into the application.
             cache.SetAutomationElementMode(AutomationElementMode_None)?;
-            // Chromium exposes plain divs as non-control Groups. Include just
-            // those alongside the controls, without fetching the entire raw view.
-            let web_cache = cache.Clone()?;
+            // Chromium's cards and the taskbar's app strip can be non-control
+            // Groups. Include those without fetching the entire raw view.
+            let group_cache = cache.Clone()?;
             let group = uia.CreatePropertyCondition(
                 UIA_ControlTypePropertyId,
                 &UIA_GroupControlTypeId.0.into(),
             )?;
-            web_cache.SetTreeFilter(&uia.CreateOrCondition(&view, &group)?)?;
+            group_cache.SetTreeFilter(&uia.CreateOrCondition(&view, &group)?)?;
             Ok(Client {
                 uia,
                 cache,
-                web_cache,
+                group_cache,
             })
         }
     }
@@ -93,17 +93,17 @@ impl Client {
         clip: Rect,
         children: &[Zone],
         scale: u32,
-        chromium: bool,
+        include_groups: bool,
     ) -> Option<Vec<Zone>> {
-        let cache = if chromium {
-            &self.web_cache
+        let cache = if include_groups {
+            &self.group_cache
         } else {
             &self.cache
         };
         let mut raw = self.raw_parts(hwnd, cache)?;
         correct_host_bounds(&mut raw, clip, children, scale);
         let mut parts = clip_parts_to_ancestors(clip, &raw);
-        if chromium {
+        if include_groups {
             filter_web_groups(&mut parts, scale);
         }
         Some(parts)
