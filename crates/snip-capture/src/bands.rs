@@ -246,9 +246,11 @@ fn title_row(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<i32>)
                 .any(|inner| inner.rect != *r && inner.rect.intersect(r) == Some(inner.rect))
         })
         .collect();
-    zones.retain(|z| {
-        !in_row(z.rect, bottom)
-            || !(matches!(z.control, 50_018 | 50_037) || empty.contains(&z.rect))
+    // A real control can exactly fill its host pane. Only discard the host.
+    zones.retain(|z| match z.control {
+        50_018 | 50_037 => !in_row(z.rect, bottom),
+        0 | 50_033 => !empty.contains(&z.rect),
+        _ => true,
     });
     zones.push(Zone {
         rect: strip,
@@ -433,6 +435,32 @@ mod tests {
             assert_eq!(chain.last().unwrap().control, control);
         }
         assert_eq!(tree.chain(Point { x: 2600, y: 600 }), [tree.window(), body]);
+    }
+
+    #[test]
+    fn a_title_row_keeps_a_button_that_fills_its_native_pane() {
+        let w = rect(0, 0, 1200, 800);
+        let button = part(50_000, rect(1152, 0, 1200, 40));
+        let mut zones = vec![
+            part(50_018, rect(0, 0, 600, 40)),
+            part(50_033, rect(600, 0, 1152, 40)),
+            Zone {
+                kind: ZoneKind::Child,
+                ..part(0, button.rect)
+            },
+            button,
+        ];
+        top(w, &mut zones, 100, None);
+        let tree = ZoneTree::new(w, zones);
+        let strip = (50_018, rect(0, 0, 1200, 40));
+        assert_eq!(
+            levels(&tree.chain(Point { x: 1180, y: 20 })),
+            [(0, w), strip, (button.control, button.rect)]
+        );
+        assert_eq!(
+            levels(&tree.chain(Point { x: 850, y: 20 })),
+            [(0, w), strip]
+        );
     }
 
     #[test]
