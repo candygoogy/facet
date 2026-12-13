@@ -98,7 +98,31 @@ impl MicLevel {
 
 /// The largest absolute sample of `samples`, held to 0.0 to 1.0.
 fn peak_of(samples: &[f32]) -> f32 {
-    samples.iter().fold(0.0f32, |m, &v| m.max(v.abs())).min(1.0)
+    // Accumulate across 8 independent lanes so the compiler vectorises the loop; `a > m`
+    // matches `m.max(a)` for non-negative `m` and `a = v.abs()`, ignoring NaNs identically.
+    let mut acc = [0.0f32; 8];
+    let (chunks, tail) = samples.as_chunks::<8>();
+    for chunk in chunks {
+        for (m, &v) in acc.iter_mut().zip(chunk) {
+            let a = v.abs();
+            if a > *m {
+                *m = a;
+            }
+        }
+    }
+    let mut best = 0.0f32;
+    for m in acc {
+        if m > best {
+            best = m;
+        }
+    }
+    for &v in tail {
+        let a = v.abs();
+        if a > best {
+            best = a;
+        }
+    }
+    best.min(1.0)
 }
 
 /// A sound source.
@@ -1472,6 +1496,33 @@ mod tests {
         }
         assert_eq!(a.system_state(), AudioSourceState::Silent(Silent::NoDevice));
         assert!(a.lost_sound());
+    }
+
+    #[test]
+    fn peak_of_matches_scalar_fold_across_tail_lengths_and_special_floats() {
+        let specials = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            0.0,
+            -0.5,
+            0.75,
+            -1.5,
+            0.25,
+        ];
+        for len in 0..=40 {
+            let samples: Vec<f32> = (0..len)
+                .map(|i| specials[(i * 5 + len) % specials.len()])
+                .collect();
+            let expected = samples.iter().fold(0.0f32, |m, &v| m.max(v.abs())).min(1.0);
+            assert_eq!(peak_of(&samples).to_bits(), expected.to_bits(), "len={len}");
+        }
+        // Only NaNs and negative zeros still yield +0.0.
+        assert_eq!(
+            peak_of(&[f32::NAN, -0.0, f32::NAN]).to_bits(),
+            0.0f32.to_bits()
+        );
     }
 
     #[test]
