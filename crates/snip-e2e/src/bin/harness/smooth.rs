@@ -60,8 +60,18 @@
 //! `AccumulatedFrames`) counts as N gaps of a Nth each: Windows showed every one of those
 //! frames, the recorder only fetched the last. The Window sweeps, whose picture changes
 //! only when the pointer enters another window, are judged by latency alone, with every
-//! highlight change shown before the next. The exit code is 0 only if every scenario
-//! passes.
+//! highlight change shown before the next. A change over the latency mark whose first
+//! recorded frame merged presents (a present at every refresh since the frame before) is
+//! judged from snip's frame trace (`snip_e2e::smooth::crossing_shown_by_trace`, since
+//! 2026-12-13): it counts as shown at the first of those presents at or after snip's next
+//! frame after the one that brought the new highlight, when that one was handed to the
+//! compositor at least 0.5 ms before the next began. The trace has the frames that only
+//! commit the zone line and bands for this (snip-core's `layers_only` rows). In the window
+//! sweeps the recorder fetched no frame for ~10 ms now and then while snip committed each
+//! of its frames on time, so a crossing shown a refresh after it was read a refresh late.
+//! The judged time is never before snip's own frame was handed over, nor before the
+//! compositor's next frame after it, so a late frame of snip's stays late. The exit code is
+//! 0 only if every scenario passes.
 //!
 //! Beside the late frames the report counts **missed refreshes** on the refresh grid
 //! (`snip_e2e::smooth::refresh_grid`), which stamp jitter alone does not make, and lists
@@ -2371,12 +2381,48 @@ fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo:
                 })
                 .collect();
             let exp: Vec<(f64, usize)> = expected.iter().map(|&(t, s)| (ms(t), s)).collect();
-            let Transitions { values, missed } =
-                an::transition_response_latency(&exp, &targets, &shown, *initial, tol);
+            let Transitions {
+                mut values,
+                missed,
+                shown: responses,
+            } = an::transition_response_latency(&exp, &targets, &shown, *initial, tol);
             details.push(format!(
                 "{} highlight changes, {missed} not shown before the next",
                 exp.len()
             ));
+            // A crossing over the mark whose first frame merged presents the recorder did
+            // not fetch: judged from Facet's frame trace ([`an::crossing_shown_by_trace`]).
+            let facet: Vec<an::FacetFrame> =
+                o.trace.iter().flat_map(|t| t.facet_frames(ms)).collect();
+            let limit = 2.0 * refresh;
+            for (value, &(t, ft)) in values.iter_mut().zip(&responses) {
+                if *value <= limit {
+                    continue;
+                }
+                let Some(i) = times.iter().position(|&x| x == ft).filter(|&i| i > 0) else {
+                    continue;
+                };
+                let merged = frames[i].accumulated;
+                let judged =
+                    an::crossing_shown_by_trace(t, (times[i - 1], ft, merged), &facet, refresh);
+                match judged {
+                    Some(at) => {
+                        details.push(format!(
+                            "crossing at {t:.1} ms: recorded {:.1} ms, its frame merged {merged} \
+                             presents; Facet's frame trace shows the crossing's frame handed to \
+                             the compositor before its next frame: judged {:.1} ms",
+                            *value,
+                            at - t
+                        ));
+                        *value = at - t;
+                    }
+                    None => details.push(format!(
+                        "crossing at {t:.1} ms: {:.1} ms, its frame merged {merged} presents; \
+                         Facet's frame trace does not place it earlier: counted as recorded",
+                        *value
+                    )),
+                }
+            }
             if missed > 0 {
                 reasons.push(format!(
                     "{missed} highlight changes not shown before the next"
@@ -2982,12 +3028,13 @@ fn trace_counts(sessions: &[TraceSession]) -> String {
     let rows = || sessions.iter().flat_map(|s| &s.rows);
     let of = |k: TraceKind| rows().filter(|r| r.kind == k).count();
     format!(
-        "{} frames (select {}, markup {}, other {}, free {})",
+        "{} frames (select {}, markup {}, other {}, free {}; {} of the layers alone)",
         rows().count(),
         of(TraceKind::Select),
         of(TraceKind::Markup),
         of(TraceKind::Other),
-        of(TraceKind::Free)
+        of(TraceKind::Free),
+        rows().filter(|r| r.layers_only).count()
     )
 }
 
@@ -3122,7 +3169,16 @@ fn report(
          pin's moves, which the compositor makes; where it has no frame near a gap, or its statistics there are not to be \
          trusted (a refresh count that jumped, a present not traced or not known shown, its \
          refresh interval over 10 % off), the late frame counts. Window \
-         sweeps: latency only, every highlight change shown before the next. A frame is late \
+         sweeps: latency only, every highlight change shown before the next; a change whose \
+         latency is over 2 intervals and whose first recorded frame merged N presents (at \
+         every interval of the span from the frame before it, rounded) counts as shown at \
+         the first of those presents, spread evenly over the span, that comes at or after \
+         the start of Facet's next traced frame after the one that brought the new \
+         highlight, when that next frame began at least {:.1} ms after the first was handed \
+         to the compositor (its commit or present returned): the compositor's frame the next \
+         one went out on took it (recorder merged, Facet on time). Never earlier than \
+         Facet's own frame, so a frame Facet handed over late stays late; otherwise the \
+         recorded time counts. A frame is late \
          when the gap before it, while the picture changes, is longer \
          than the input allows plus half an interval: 1.5 intervals ({:.2} ms) wherever the \
          pointer moves at least once per refresh (1000 and 8000 moves per s) and for \
@@ -3134,6 +3190,7 @@ fn report(
          by a recorded frame that merged N presents (Windows showed N frames, the recorder \
          fetched one) counts as N gaps of a Nth each.",
         2.0 * refresh,
+        an::CROSSING_HANDED_MARGIN_MS,
         1.5 * refresh,
         (f64::from(office_k) + 0.5) * refresh
     );

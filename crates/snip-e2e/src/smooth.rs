@@ -1093,6 +1093,9 @@ pub struct Transitions {
     pub values: Vec<f64>,
     /// Changes no frame showed before a later state appeared (or at all).
     pub missed: usize,
+    /// For each of `values`: when the state changed and the time of the frame that showed it
+    /// (ms; filled by [`transition_response_latency`] only).
+    pub shown: Vec<(f64, f64)>,
 }
 
 /// Latency of a highlight that jumps between states (the window under the pointer in
@@ -1218,7 +1221,10 @@ pub fn transition_response_latency(
             last_span = span;
         }
         match found {
-            Some(ft) => out.values.push(ft - t),
+            Some(ft) => {
+                out.values.push(ft - t);
+                out.shown.push((t, ft));
+            }
             None => out.missed += 1,
         }
     }
@@ -1368,6 +1374,13 @@ pub struct TraceRow {
     pub present_id: Option<u32>,
     /// The swap chain's statistics sampled after the frame, when it had them.
     pub sample: Option<TraceSample>,
+    /// When the layers' commit returned, if the frame committed.
+    pub commit_done_qpc: Option<i64>,
+    /// The frame brought a highlight other than the one shown (`highlight` 1).
+    pub highlight: bool,
+    /// The frame presented nothing: its commit of the compositor's layers alone carried it
+    /// (`layers_only` 1). Such frames share no present with the swap chain's.
+    pub layers_only: bool,
 }
 
 /// A swap chain's frame statistics as the trace sampled them.
@@ -1416,13 +1429,50 @@ pub struct TracedShown {
     pub sync_at: f64,
 }
 
+/// One of snip's traced frames as [`crossing_shown_by_trace`] reads it, times in ms.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FacetFrame {
+    /// Its overlay window.
+    pub window: usize,
+    /// When its paint (or, for a frame of the layers alone, its commit) began.
+    pub start: f64,
+    /// When it was handed to the compositor: the later of its present's and its commit's
+    /// return (its start when neither is known).
+    pub done: f64,
+    /// It brought a new highlight.
+    pub highlight: bool,
+}
+
 impl TraceSession {
+    /// Every traced frame of the session, frames of the layers alone included, in the order
+    /// snip wrote them, times converted to ms by `ms`.
+    pub fn facet_frames(&self, ms: impl Fn(i64) -> f64) -> Vec<FacetFrame> {
+        self.rows
+            .iter()
+            .map(|r| {
+                let start = ms(r.paint_start_qpc);
+                let done = [r.present_done_qpc, r.commit_done_qpc]
+                    .into_iter()
+                    .flatten()
+                    .map(&ms)
+                    .fold(start, f64::max);
+                FacetFrame {
+                    window: r.window,
+                    start,
+                    done,
+                    highlight: r.highlight,
+                }
+            })
+            .collect()
+    }
+
     /// The session's frames per swap chain (one per window, in window order), times
     /// converted to ms by `ms`. Every kind of a window's frames goes in its chain: they
-    /// share its marks layer's swap chain and the numbering of its presents.
+    /// share its marks layer's swap chain and the numbering of its presents. Frames of the
+    /// compositor's layers alone ([`TraceRow::layers_only`]) do not: they present nothing.
     pub fn chains(&self, ms: impl Fn(i64) -> f64) -> Vec<Vec<TracedFrame>> {
         let mut out: Vec<Vec<TracedFrame>> = Vec::new();
-        for r in &self.rows {
+        for r in self.rows.iter().filter(|r| !r.layers_only) {
             if out.len() <= r.window {
                 out.resize_with(r.window + 1, Vec::new);
             }
@@ -1477,6 +1527,11 @@ pub fn frame_trace(text: &str) -> Vec<TraceSession> {
         return Vec::new();
     };
     let kind = col("kind");
+    // Columns of newer files, empty (unknown, 0) in older ones.
+    let commit = col("commit_done_qpc");
+    let highlight = col("highlight");
+    let layers_only = col("layers_only");
+    let flag = |f: &[&str], c: Option<usize>| c.is_some_and(|c| f[c] == "1");
     let mut out: Vec<TraceSession> = Vec::new();
     for line in lines {
         let line = line.trim();
@@ -1517,9 +1572,69 @@ pub fn frame_trace(text: &str) -> Vec<TraceSession> {
             present_done_qpc: f[present].parse().ok(),
             present_id: f[id].parse().ok(),
             sample,
+            commit_done_qpc: commit.and_then(|c| f[c].parse().ok()),
+            highlight: flag(&f, highlight),
+            layers_only: flag(&f, layers_only),
         });
     }
     out
+}
+
+/// How long before snip's next frame, ms, its frame for a crossing must have been handed to
+/// the compositor for [`crossing_shown_by_trace`] to count it taken by the compositor's
+/// frame that next one went out on: snip wakes for that frame a little after the
+/// compositor's own clock.
+pub const CROSSING_HANDED_MARGIN_MS: f64 = 0.5;
+/// How far before the pointer's crossing, ms, snip's frame for it may begin: the crossing
+/// is timed when the move's `SendInput` call returned, and snip may take the move sooner.
+const CROSSING_EARLY_MS: f64 = 1.0;
+
+/// When the window sweep's highlight change at `crossing` (ms) was shown, judged from snip's
+/// frame trace, where the recorder's frame that first shows it (`frame`, ms, after the one
+/// at `prev`) merged `merged` presents: Windows showed that many frames between the two and
+/// the recorder fetched only the last, so the change may have been on screen a refresh or
+/// more before the recorder's stamp. `None` (the recorder's time stands) unless all of:
+///
+/// - `merged` is at least 2, and the span from `prev` to `frame` is `merged` refreshes
+///   (`refresh`, ms) long, rounded: a present at every refresh of it, which the analysis
+///   places evenly over the span, as it splits a late gap closed by a merged frame;
+/// - snip's trace (`facet`, its frames in order) has the frame that brought the new
+///   highlight, begun from 1 ms before `crossing` and before `frame`, and a later frame of
+///   the same window, begun at least [`CROSSING_HANDED_MARGIN_MS`] after the first was handed
+///   to the compositor (its present or commit returned): the compositor's frame that later
+///   one went out on took the crossing's;
+/// - one of the span's presents before `frame` comes at or after that later frame's start.
+///
+/// Then the change counts as shown at the first such present. It is never earlier than snip
+/// handed the frame over, nor than the compositor's next frame after that: a frame snip
+/// handed over late moves it just as late, so it hides no late frame of snip's.
+pub fn crossing_shown_by_trace(
+    crossing: f64,
+    (prev, frame, merged): (f64, f64, u32),
+    facet: &[FacetFrame],
+    refresh: f64,
+) -> Option<f64> {
+    let span = frame - prev;
+    if merged < 2 || !(refresh > 0.0 && span > 0.0) || (span / refresh).round() as u32 != merged {
+        return None;
+    }
+    let (i, h) = facet
+        .iter()
+        .enumerate()
+        .find(|(_, f)| f.highlight && f.start >= crossing - CROSSING_EARLY_MS)?;
+    if h.start >= frame {
+        return None;
+    }
+    let next = facet[i + 1..]
+        .iter()
+        .find(|f| f.window == h.window && f.start > h.done)?;
+    if next.start < h.done + CROSSING_HANDED_MARGIN_MS {
+        return None;
+    }
+    let step = span / f64::from(merged);
+    (1..merged)
+        .map(|k| prev + step * f64::from(k))
+        .find(|&at| at >= next.start)
 }
 
 /// How far around a late gap, in refreshes, a swap chain's traced frames make it one the
@@ -1762,6 +1877,75 @@ mod tests {
             (1, 1, vec![9])
         );
         assert!(!p.passes());
+    }
+
+    #[test]
+    fn a_crossing_the_recorder_merged_is_judged_from_the_commit_it_followed() {
+        // `cargo xtask smooth`, window sweep fast, 2026-12-13 (`fix-sweep2-runs/p1`): the
+        // pointer crossed at 580.22 ms, snip committed the new highlight at 580.33 and its
+        // next frame (the compositor's tick) began at 583.20; the recorder's frame at
+        // 579.85 still showed the old one, its next, at 588.39, merged 2 presents.
+        let f = |start: f64, done: f64, highlight: bool| FacetFrame {
+            window: 0,
+            start,
+            done,
+            highlight,
+        };
+        let r = 4.1667;
+        let facet = [
+            f(578.99, 579.00, false),
+            f(580.30, 580.33, true),
+            f(583.20, 583.21, false),
+            f(587.31, 587.32, false),
+        ];
+        let at = crossing_shown_by_trace(580.22, (579.85, 588.39, 2), &facet, r).unwrap();
+        assert!((at - 584.12).abs() < 0.01, "{at}");
+        // The recorder fetched every present: its time stands.
+        assert_eq!(
+            crossing_shown_by_trace(580.22, (579.85, 588.39, 1), &facet, r),
+            None
+        );
+        // snip handed its frame over only after its next frame's tick (late): the merged
+        // present before the stamp came too early to be its, so the stamp stands.
+        let late = [
+            f(578.99, 579.00, false),
+            f(583.40, 583.45, true),
+            f(587.31, 587.32, false),
+        ];
+        assert_eq!(
+            crossing_shown_by_trace(580.22, (579.85, 588.39, 2), &late, r),
+            None
+        );
+        // Handed over too close to the next tick to be sure the compositor's frame took it.
+        let close = [f(580.30, 582.90, true), f(583.20, 583.21, false)];
+        assert_eq!(
+            crossing_shown_by_trace(580.22, (579.85, 588.39, 2), &close, r),
+            None
+        );
+        // A span shorter than its merged presents need (the compositor missed refreshes).
+        assert_eq!(
+            crossing_shown_by_trace(580.22, (583.00, 588.39, 2), &facet, r),
+            None
+        );
+    }
+
+    #[test]
+    fn frames_of_the_layers_alone_are_read_but_vouch_for_no_swap_chain() {
+        let text = format!(
+            "{TRACE_COLUMNS},kind,marks_begun_qpc,marks_painted_qpc,highlight,layers_only\n\
+             # session qpc_freq={TRACE_FREQ}\n\
+             0,0,1000,,,0,,1000,1200,,7,6,500,500,990,,free,,,0,0\n\
+             0,1,,,,0,,2000,,2050,,6,500,500,990,,free,,,1,1\n"
+        );
+        let sessions = frame_trace(&text);
+        let ms = |q: i64| q as f64 * 1000.0 / TRACE_FREQ as f64;
+        let frames = sessions[0].facet_frames(ms);
+        assert_eq!(frames.len(), 2);
+        assert!(frames[1].highlight && !frames[0].highlight);
+        assert!((frames[1].done - 0.205).abs() < 1e-9);
+        let chains = sessions[0].chains(ms);
+        assert_eq!(chains.len(), 1);
+        assert_eq!(chains[0].len(), 1);
     }
 
     /// snip's trace column line, as snip-core's `frame_trace` writes it.
