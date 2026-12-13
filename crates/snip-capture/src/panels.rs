@@ -243,6 +243,32 @@ impl Picture<'_> {
         }
     }
 
+    /// How many of the samples on each vertical candidate line `first..=last`
+    /// step across it either way (by at least 3, repeated on its own side): a
+    /// line with fewer than its support in total cannot have that many in one
+    /// direction. The samples are rows, so all lines are counted at once along
+    /// each sampled row, in a loop the compiler turns into vector code.
+    fn vertical_edge_votes(
+        &self,
+        origin: usize,
+        offsets: &[usize; SAMPLES],
+        first: u32,
+        last: u32,
+    ) -> Vec<u8> {
+        let n = (last - first + 1) as usize;
+        let mut votes = vec![0u8; n];
+        for offset in offsets {
+            // Line `first + k` reads the pixels `first + k - 2 ..= first + k + 1`.
+            let line = &self.pixels[origin + offset + first as usize - 2..][..n + 3];
+            let (w0, w1, w2, w3) = (&line[..n], &line[1..=n], &line[2..n + 2], &line[3..]);
+            for k in 0..n {
+                let (a, b) = (w1[k], w2[k]);
+                votes[k] += u8::from((a.abs_diff(b) >= 3) & ((w0[k] == a) | (w3[k] == b)));
+            }
+        }
+        votes
+    }
+
     /// Score and desktop coordinate. Leave enough room on each side for a
     /// sidebar or a horizontal toolbar. Ignore densely ruled lists and grids.
     fn best_cut(&self, r: Rect, vertical: bool) -> (usize, i32) {
@@ -259,6 +285,8 @@ impl Picture<'_> {
         let origin = self.origin(r);
         let offsets: [usize; SAMPLES] =
             std::array::from_fn(|i| ((2 * i + 1) * span as usize / (2 * SAMPLES)) * along);
+        let votes =
+            vertical.then(|| self.vertical_edge_votes(origin, &offsets, margin, length - margin));
         // Keep only the strongest edge of each narrow divider.
         let mut cuts: Vec<(u32, usize, bool)> = Vec::new();
         let mut last = 0;
@@ -271,6 +299,14 @@ impl Picture<'_> {
             } else {
                 SUPPORT
             };
+            // Most lines are flat. Reject them before reading every sample:
+            // by the votes, or once too many samples have missed.
+            if votes
+                .as_ref()
+                .is_some_and(|v| (v[(d - margin) as usize] as usize) < support)
+            {
+                continue;
+            }
             let mut up = 0u32;
             let mut down = 0u32;
             let mut misses = 0;
@@ -287,7 +323,6 @@ impl Picture<'_> {
                         down |= 1 << i;
                     }
                 } else {
-                    // Most lines are flat. Reject them before counting bits.
                     misses += 1;
                     if misses > SAMPLES - support {
                         continue 'candidate;
