@@ -204,7 +204,8 @@ enum Outcome {
     /// Nothing, for good: the window is gone, is Facet's own, or its application was too
     /// slow.
     Nothing,
-    /// Not done because a newer request came first; ask again when the pointer is back.
+    /// Not done yet: a newer request came first, or a browser's controls could not be
+    /// read in the background. Ask again when the pointer is back (or nears the controls).
     Later,
 }
 
@@ -558,7 +559,13 @@ impl ZoneSource {
                     if entry.page.is_some() && entry.children == State::NotAsked {
                         entry.children = State::Done;
                     }
-                    entry.parts = State::Done;
+                    // A page's browser controls are already on their way: the worker queues
+                    // them right after the page.
+                    entry.parts = if entry.page.is_some() {
+                        State::Waiting
+                    } else {
+                        State::Done
+                    };
                     entry.parts_ahead = false;
                     entry.panel_native = done.panel_native;
                     entry.tree = tree;
@@ -695,6 +702,90 @@ fn chromium(hwnd: HWND) -> bool {
             .eq("Chrome_WidgetWin_1".encode_utf16())
 }
 
+/// The page area a whole-window tree gives, so the page snaps to the same rectangle
+/// before and after the browser's controls load. Edge insets its renderer from the pane
+/// around it by the same amount on the left, right and bottom; the whole-window walk
+/// collapses the renderer's document into that pane, which is flush with the client child
+/// window (whose right and bottom can round a pixel inward). Anything else keeps the
+/// renderer's own `area`.
+fn page_bounds(area: Rect, clip: Rect, children: &[Zone], scale: u32) -> Rect {
+    let rules = ZoneScale::new(scale);
+    for child in children {
+        let client = child.rect;
+        if client.top >= area.top || client.left >= area.left {
+            continue;
+        }
+        let inset = area.left.abs_diff(client.left);
+        let pane = Rect {
+            left: client.left,
+            top: area.top,
+            right: area.right.saturating_add_unsigned(inset),
+            bottom: area.bottom.saturating_add_unsigned(inset),
+        };
+        if rules.near(&pane, &area)
+            && pane.right.abs_diff(client.right) <= 1
+            && pane.bottom.abs_diff(client.bottom) <= 1
+        {
+            return pane.intersect(&clip).unwrap_or(area);
+        }
+    }
+    area
+}
+
+/// A delivered page, kept on the worker until the whole browser is read: its native child
+/// windows first, then its own zones (the page area and its parts) with the exact
+/// rectangles and order of the page's snapshot.
+struct BrowserPage {
+    bounds: Rect,
+    zones: Vec<Zone>,
+    native_count: usize,
+    scale: u32,
+}
+
+impl BrowserPage {
+    fn native(&self) -> &[Zone] {
+        &self.zones[..self.native_count]
+    }
+
+    /// The page's tree plus the browser's `controls` (a whole-window snapshot) outside the
+    /// page area. The browser may show different content by this second read, so nothing
+    /// of it inside the page counts: no added zone touches the page area, and the chain
+    /// under every point of the page stays the one the page's tree gave.
+    fn with_controls(&self, window: Rect, mut controls: Vec<Zone>) -> Option<ZoneTree> {
+        controls.retain(|z| z.rect.intersect(&self.bounds).is_none());
+        if controls.is_empty() {
+            return None;
+        }
+        // As in a whole-window tree: child windows, then the controls above them.
+        let (native, page) = self.zones.split_at(self.native_count);
+        let zones = native
+            .iter()
+            .copied()
+            .chain(controls)
+            .chain(page.iter().copied());
+        Some(ZoneTree::at_scale(
+            window,
+            zones,
+            ZoneScale::new(self.scale),
+        ))
+    }
+}
+
+/// Reads the browser's controls of a delivered page next: after every waiting hover, before
+/// the other windows asked for ahead.
+fn queue_browser(ahead: &mut VecDeque<Job>, page: &Job) {
+    ahead.push_front(Job {
+        stage: Stage::Browser,
+        pointer: None,
+        session: page.session,
+        id: page.id,
+        window: page.window,
+        wake: page.wake.clone(),
+        picture: None,
+        ahead: true,
+    });
+}
+
 /// The renderer exposes the document directly. Walking the browser above it
 /// would also visit hundreds of controls in the title bar and toolbars.
 fn browser_page(
@@ -702,7 +793,7 @@ fn browser_page(
     hwnd: HWND,
     job: &Job,
     clip: Rect,
-) -> Option<(ZoneTree, Rect)> {
+) -> Option<(ZoneTree, Rect, BrowserPage)> {
     let window = job.window;
     let mut previous = None;
     let mut renderer = None;
@@ -732,7 +823,7 @@ fn browser_page(
     {
         return None;
     }
-    // Start gathering tabs and toolbar buttons before the pointer gets there.
+    // A hover outside the page (near the browser's controls) reads the whole window at once.
     let page = Rect {
         left: area.left + inset,
         top: area.top + inset,
@@ -751,9 +842,28 @@ fn browser_page(
     {
         return None;
     }
+    let native_count = zones.len();
+    let bounds = page_bounds(area, clip, &zones, scale);
+    if bounds != area {
+        zones.push(Zone {
+            rect: bounds,
+            kind: ZoneKind::Part,
+            control: 50_033,
+            depth: 1,
+        });
+    }
     zones.extend(parts);
-    let tree = ZoneTree::at_scale(window, zones, ZoneScale::new(scale));
-    (!sparse(&tree)).then_some((tree, page))
+    let tree = ZoneTree::at_scale(window, zones.iter().copied(), ZoneScale::new(scale));
+    (!sparse(&tree)).then_some((
+        tree,
+        page,
+        BrowserPage {
+            bounds,
+            zones,
+            native_count,
+            scale,
+        },
+    ))
 }
 
 /// The parts worker's next job: of the requests queued, only the newest counts (the
@@ -804,6 +914,8 @@ fn parts_worker(
     // The windows (id and frame) snapshot in `taken.0`'s session, whose outcome went out
     // already: a request for one asked for ahead meanwhile, or the reverse, is done with.
     let mut taken: (u64, HashSet<(u64, Rect)>) = (0, HashSet::new());
+    // The pages delivered this session whose browser controls are still to be read.
+    let mut pages: HashMap<(u64, Rect), BrowserPage> = HashMap::new();
     while let Some(job) = next_parts_job(jobs, done, &mut queued, &mut ahead) {
         let now = session.load(Ordering::Relaxed);
         if job.session != now {
@@ -811,17 +923,47 @@ fn parts_worker(
         }
         if taken.0 != now {
             taken = (now, HashSet::new());
+            pages.clear();
         }
         if job.stage != Stage::Browser && !taken.1.insert((job.id, job.window)) {
             continue;
         }
         let hwnd = hwnd_of(job.id);
-        let is_chromium = chromium(hwnd);
         let clip = virtual_screen_bounds()
             .and_then(|vs| job.window.intersect(&vs))
             .unwrap_or(job.window);
+        if job.stage == Stage::Browser {
+            let key = (job.id, job.window);
+            let tree = pages.get(&key).and_then(|page| {
+                let parts = client.filter(|_| !is_own_window(hwnd))?.snapshot(
+                    hwnd,
+                    clip,
+                    page.native(),
+                    page.scale,
+                    true,
+                )?;
+                page.with_controls(job.window, parts)
+            });
+            if job.session != session.load(Ordering::Relaxed) {
+                continue;
+            }
+            // A failed read in the background is tried again when the pointer nears the
+            // controls; a failed one then leaves the page as it is.
+            let outcome = match tree {
+                Some(tree) => Outcome::Tree(tree),
+                None if job.ahead && pages.contains_key(&key) => Outcome::Later,
+                None => Outcome::Nothing,
+            };
+            if !matches!(outcome, Outcome::Later) {
+                pages.remove(&key);
+            }
+            if !finish(done, &job, Stage::Browser, outcome) {
+                return;
+            }
+            continue;
+        }
+        let is_chromium = chromium(hwnd);
         if is_chromium
-            && job.stage == Stage::Parts
             && let Some(client) = client
             && !is_own_window(hwnd)
         {
@@ -830,10 +972,12 @@ fn parts_worker(
             if job.session != session.load(Ordering::Relaxed) {
                 continue;
             }
-            if let Some((tree, page)) = page {
+            if let Some((tree, page, inputs)) = page {
                 if !finish(done, &job, Stage::Parts, Outcome::Page(tree, page)) {
                     return;
                 }
+                pages.insert((job.id, job.window), inputs);
+                queue_browser(&mut ahead, &job);
                 continue;
             }
             if start.elapsed() >= crate::uia::DEADLINE {
@@ -853,16 +997,6 @@ fn parts_worker(
         };
         let tree = snapshot();
         if job.session != session.load(Ordering::Relaxed) {
-            continue;
-        }
-        if job.stage == Stage::Browser {
-            // A failed or still-loading browser must not erase the working page.
-            let outcome = tree
-                .filter(|t| !sparse(t) && t.zones().any(|z| z.control == 50_030))
-                .map_or(Outcome::Nothing, Outcome::Tree);
-            if !finish(done, &job, job.stage, outcome) {
-                return;
-            }
             continue;
         }
         let retry = is_chromium && tree.as_ref().is_some_and(sparse);
@@ -927,6 +1061,105 @@ mod tests {
     use super::*;
 
     #[test]
+    fn page_bounds_match_the_full_tree_even_with_fractional_client_rounding() {
+        let frame = rect(129, 120, 2031, 1641);
+        let client = Zone {
+            rect: rect(131, 120, 2029, 1639),
+            kind: ZoneKind::Child,
+            control: 0,
+            depth: 1,
+        };
+        let renderer = rect(137, 240, 2024, 1634);
+        let pane = rect(131, 240, 2030, 1640);
+        assert_eq!(page_bounds(renderer, frame, &[client], 150), pane);
+        let sidebar = Rect {
+            left: 320,
+            ..renderer
+        };
+        assert_eq!(page_bounds(sidebar, frame, &[client], 150), sidebar);
+    }
+
+    #[test]
+    fn browser_controls_leave_every_chain_inside_the_page_as_it_was() {
+        // Edge at 150 %: the client child window, the page area around the renderer,
+        // the document collapsing into it, a card with a button.
+        let window = rect(129, 120, 2031, 1641);
+        let part = |rect, control| Zone {
+            rect,
+            kind: ZoneKind::Part,
+            control,
+            depth: 1,
+        };
+        let page = BrowserPage {
+            bounds: rect(131, 240, 2030, 1640),
+            zones: vec![
+                Zone {
+                    rect: rect(131, 120, 2029, 1639),
+                    kind: ZoneKind::Child,
+                    control: 0,
+                    depth: 1,
+                },
+                part(rect(131, 240, 2030, 1640), 50_033),
+                part(rect(137, 240, 2024, 1634), 50_030),
+                part(rect(423, 312, 850, 501), 50_026),
+                part(rect(447, 409, 560, 450), 50_000),
+            ],
+            native_count: 1,
+            scale: 150,
+        };
+        let early = ZoneTree::at_scale(window, page.zones.iter().copied(), ZoneScale::new(150));
+        let controls = vec![
+            // The browser's root pane holds the page: left out.
+            part(rect(131, 120, 2030, 1640), 50_033),
+            part(rect(131, 120, 2030, 240), 50_033),
+            part(rect(131, 180, 2030, 240), 50_021),
+            part(rect(143, 186, 197, 234), 50_000),
+            part(rect(179, 120, 563, 182), 50_019),
+            // A second read of the page, scrolled: left out.
+            part(rect(423, 300, 850, 489), 50_026),
+        ];
+        let late = page.with_controls(window, controls).unwrap();
+        assert_eq!(late.len(), early.len() + 4);
+        for y in (240..1640).step_by(7) {
+            for x in (131..2030).step_by(7) {
+                let p = Point { x, y };
+                assert_eq!(late.chain(p), early.chain(p), "at {p:?}");
+            }
+        }
+        let back = late.chain(Point { x: 160, y: 205 });
+        assert_eq!(back.last().unwrap().control, 50_000);
+    }
+
+    #[test]
+    fn browser_controls_are_read_after_hovers_and_before_other_windows() {
+        let (tx, jobs) = channel();
+        let (done, _results) = channel();
+        let job = |id, ahead| Job {
+            stage: Stage::Parts,
+            pointer: None,
+            session: 0,
+            id,
+            window: rect(0, 0, 800, 600),
+            wake: None,
+            picture: None,
+            ahead,
+        };
+        let mut queued = None;
+        let mut ahead = VecDeque::from([job(2, true)]);
+        queue_browser(&mut ahead, &job(1, false));
+        tx.send(job(3, false)).unwrap();
+        let mut order = Vec::new();
+        for _ in 0..3 {
+            let next = next_parts_job(&jobs, &done, &mut queued, &mut ahead).unwrap();
+            order.push((next.id, next.stage));
+        }
+        assert_eq!(
+            order,
+            [(3, Stage::Parts), (1, Stage::Browser), (2, Stage::Parts)]
+        );
+    }
+
+    #[test]
     fn a_prefetched_page_stays_available_while_browser_controls_load() {
         let (children, native) = channel();
         let (parts, requests) = channel();
@@ -971,9 +1204,7 @@ mod tests {
                 None
             );
         }
-        let browser = requests.try_recv().unwrap();
-        assert_eq!(browser.stage, Stage::Browser);
-        assert!(requests.try_recv().is_err());
+        assert!(requests.try_recv().is_err(), "already loading the browser");
         finish(
             &done_tx,
             &native.try_recv().unwrap(),
@@ -990,14 +1221,37 @@ mod tests {
             control: 50_019,
             ..card
         };
-        finish(
-            &done_tx,
-            &browser,
-            Stage::Browser,
-            Outcome::Tree(ZoneTree::new(window, [tab, card])),
-        );
+        // The 64 DIP approach is still a fallback if the first fetch fails.
+        finish(&done_tx, &ahead, Stage::Browser, Outcome::Later);
+        source.poll();
+        source.request_at(77, window, Point { x: 200, y: 130 });
+        let browser = requests.try_recv().unwrap();
+        assert_eq!(browser.stage, Stage::Browser);
+        let page = BrowserPage {
+            bounds: rect(0, 80, 1200, 900),
+            zones: vec![card],
+            native_count: 0,
+            scale: 100,
+        };
+        let moved = Zone {
+            rect: rect(180, 195, 470, 325),
+            ..card
+        };
+        let tree = page.with_controls(window, vec![tab, moved]).unwrap();
+        assert_eq!(tree.chain(body).last().unwrap().rect, card.rect);
+        finish(&done_tx, &browser, Stage::Browser, Outcome::Tree(tree));
         assert!(source.poll());
         assert_eq!(source.get(77).unwrap().len(), 3);
+        assert_eq!(
+            source
+                .get(77)
+                .unwrap()
+                .chain(Point { x: 70, y: 20 })
+                .last()
+                .unwrap()
+                .rect,
+            tab.rect
+        );
         assert_eq!(source.request_at(77, window, body), None);
         assert!(requests.try_recv().is_err());
     }
