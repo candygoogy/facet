@@ -177,35 +177,32 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
     if root_clip.is_empty() || raw.is_empty() {
         return Vec::new();
     }
-    let mut clips: Vec<Option<Rect>> = Vec::with_capacity(raw.len());
-    let mut depths: Vec<u16> = Vec::with_capacity(raw.len());
+    // Per element: the clip it passes to its children (empty for none) and its depth.
+    let mut clips: Vec<(Rect, u16)> = Vec::with_capacity(raw.len());
     let mut out = Vec::with_capacity(raw.len());
+    let none = Rect::default();
     for (i, part) in raw.iter().enumerate() {
-        let (parent_clip, depth) = match part.parent {
-            None => (Some(root_clip), 1u16),
-            Some(p) if p < i => (clips[p], depths[p].saturating_add(1)),
-            Some(_) => (None, 1u16),
+        let (pclip, depth) = match part.parent {
+            None => (root_clip, 1u16),
+            Some(p) if p < i => (clips[p].0, clips[p].1.saturating_add(1)),
+            Some(_) => (none, 1u16),
         };
-        depths.push(depth);
-        if part.skip {
-            clips.push(None);
+        if part.skip || pclip.is_empty() {
+            clips.push((none, depth));
             continue;
         }
-        let Some(pclip) = parent_clip else {
-            clips.push(None);
-            continue;
-        };
         if part.rect.is_empty() {
             // A bar with no bounds is hidden (Edge's favourites bar off the new-tab page),
             // and its contents keep stale bounds; a plain wrapper with none is structure.
-            clips.push((!is_bar(part.control)).then_some(pclip));
+            clips.push((if is_bar(part.control) { none } else { pclip }, depth));
             continue;
         }
-        let clipped = part.rect.intersect(&pclip);
-        clips.push(clipped);
-        if let Some(rect) = clipped
-            && zone_large_enough(&rect)
-        {
+        let Some(rect) = part.rect.intersect(&pclip) else {
+            clips.push((none, depth));
+            continue;
+        };
+        clips.push((rect, depth));
+        if zone_large_enough(&rect) {
             out.push(Zone {
                 rect,
                 kind: ZoneKind::Part,
@@ -310,21 +307,30 @@ fn control_type_name(id: u16) -> &'static str {
         .unwrap_or("Part")
 }
 
-/// A node of the tree: the zone and its children, topmost last.
-#[derive(Debug, Clone)]
+/// No node: the end of a list.
+const NONE: u32 = u32::MAX;
+
+/// A zone of the tree and where its children are.
+#[derive(Debug, Clone, Copy)]
 struct Node {
     zone: Zone,
-    /// Indexes into `ZoneTree::nodes`, in input order (later is on top).
-    children: Vec<u32>,
+    /// The children are `ZoneTree::nodes[first..end]`, in input order (later is on top).
+    first: u32,
+    end: u32,
 }
 
 /// The zones of one top-level window, nested by containment, for hit tests on every hover
 /// frame. Build it off the UI thread: building is `O(n · siblings)`, a hit test only walks
 /// one branch.
+///
+/// The nodes are stored level by level, the children of each zone side by side, so a
+/// hover scans one contiguous run per level.
 #[derive(Debug, Clone)]
 pub struct ZoneTree {
     /// `nodes[0]` is the window.
     nodes: Vec<Node>,
+    /// The node of each zone in the order zones were placed, for [`ZoneTree::zones`].
+    placed: Vec<u32>,
     /// [`MIN_LEVEL_SIDE_DIP`] at the tree's scale: how far outside a child the pointer
     /// still picks it when no child holds the pointer.
     bridge_px: u32,
@@ -334,6 +340,19 @@ impl ZoneTree {
     /// [`ZoneTree::at_scale`] at 100 %.
     pub fn new(window: Rect, inner: impl IntoIterator<Item = Zone>) -> ZoneTree {
         ZoneTree::at_scale(window, inner, ZoneScale::new(100))
+    }
+
+    /// The window alone.
+    fn bare(window: Zone, bridge_px: u32) -> ZoneTree {
+        ZoneTree {
+            nodes: vec![Node {
+                zone: window,
+                first: 1,
+                end: 1,
+            }],
+            placed: vec![0],
+            bridge_px,
+        }
     }
 
     /// The tree of the window `window` and the zones `inner` (child windows and parts), with
@@ -351,20 +370,17 @@ impl ZoneTree {
         inner: impl IntoIterator<Item = Zone>,
         scale: ZoneScale,
     ) -> ZoneTree {
-        let mut nodes = vec![Node {
-            zone: Zone {
-                rect: window,
-                kind: ZoneKind::Window,
-                depth: 0,
-                control: 0,
-            },
-            children: Vec::new(),
-        }];
+        let root = Zone {
+            rect: window,
+            kind: ZoneKind::Window,
+            depth: 0,
+            control: 0,
+        };
         let bridge_px = scale.min_side_px;
         if window.is_empty() {
-            return ZoneTree { nodes, bridge_px };
+            return ZoneTree::bare(root, bridge_px);
         }
-        let mut zones: Vec<(usize, Zone)> = inner
+        let mut input: Vec<(usize, Zone)> = inner
             .into_iter()
             .filter_map(|z| {
                 let rect = z.rect.intersect(&window)?;
@@ -374,53 +390,131 @@ impl ZoneTree {
             .collect();
         // The first hover seeds the cache with just the window. Avoid
         // allocating and dropping the grid on the overlay thread.
-        if zones.is_empty() {
-            return ZoneTree { nodes, bridge_px };
+        if input.is_empty() {
+            return ZoneTree::bare(root, bridge_px);
         }
+        let count = input.len();
         // Larger first, so every parent is placed before its children; among equals, outer
-        // kind and shallower source depth come first, then input order.
-        zones.sort_by_key(|(i, z)| (std::cmp::Reverse(area(&z.rect)), z.kind, z.depth, *i));
-        // Input order of each placed node, to keep children in it.
-        let mut order = vec![0usize];
-        // Each grid cell lists the placed zones that cover part of it. A zone's parent
-        // holds its top-left pixel, so only the zones of that pixel's cell are candidates:
-        // the deepest that holds it whole, the topmost among equals, else the window.
-        let grid = Grid::new(window, zones.len());
-        let mut cells: Vec<Vec<u32>> = vec![Vec::new(); grid.side * grid.side];
-        for (i, zone) in zones {
+        // kind and shallower source depth come first, then input order. Input orders are
+        // distinct, so an unstable sort gives the same order.
+        input
+            .sort_unstable_by_key(|(i, z)| (std::cmp::Reverse(area(&z.rect)), z.kind, z.depth, *i));
+        let mut zones = Vec::with_capacity(count + 1);
+        zones.push(root);
+        // Per placed zone: its input order (to keep children in it) and its parent.
+        let mut order = Vec::with_capacity(count + 1);
+        order.push(0u32);
+        let mut parents = Vec::with_capacity(count + 1);
+        parents.push(NONE);
+        // Each grid cell lists the placed zones that cover part of it, as a chain through
+        // `links` (zone, next link) from `heads`. A zone's parent holds its top-left pixel,
+        // so only the zones of that pixel's cell are candidates: the deepest that holds it
+        // whole, the topmost among equals, else the window. Input orders are distinct, so
+        // the order of the chain does not matter.
+        let grid = Grid::new(window, count);
+        let mut heads = vec![usize::MAX; grid.side * grid.side];
+        // Zones that cover every cell are listed once here instead of in each cell.
+        let mut everywhere: Vec<u32> = Vec::new();
+        let mut links: Vec<(u32, usize)> = Vec::with_capacity(count * 2);
+        for (i, zone) in input {
             let r = &zone.rect;
-            let parent = cells[grid.cell(r.left, r.top)]
-                .iter()
-                .copied()
-                .filter(|&c| holds(&nodes[c as usize].zone.rect, r))
-                .max_by_key(|&c| (nodes[c as usize].zone.depth, order[c as usize]))
-                .map_or(0, |c| c as usize);
-            if scale.near(&nodes[parent].zone.rect, r) {
-                nodes[parent].zone.merge_inner(zone);
+            let mut parent = 0usize;
+            let mut best = None;
+            let mut consider = |c: usize| {
+                if holds(&zones[c].rect, r) {
+                    let key = (zones[c].depth, order[c]);
+                    if best.is_none_or(|b| key > b) {
+                        best = Some(key);
+                        parent = c;
+                    }
+                }
+            };
+            for &c in &everywhere {
+                consider(c as usize);
+            }
+            let mut l = heads[grid.cell(r.left, r.top)];
+            while let Some(&(c, next)) = links.get(l) {
+                consider(c as usize);
+                l = next;
+            }
+            if scale.near(&zones[parent].rect, r) {
+                zones[parent].merge_inner(zone);
                 continue;
             }
-            let Ok(id) = u32::try_from(nodes.len()) else {
+            let Ok(id) = u32::try_from(zones.len()) else {
                 break;
             };
-            let depth = nodes[parent].zone.depth.saturating_add(1);
-            nodes.push(Node {
-                zone: Zone { depth, ..zone },
-                children: Vec::new(),
-            });
-            order.push(i);
-            nodes[parent].children.push(id);
+            let depth = zones[parent].depth.saturating_add(1);
+            zones.push(Zone { depth, ..zone });
+            order.push(i as u32);
+            parents.push(parent as u32);
             let (c0, r0) = grid.col_row(r.left, r.top);
             let (c1, r1) = grid.col_row(r.right - 1, r.bottom - 1);
+            if (c0, r0, c1, r1) == (0, 0, grid.side - 1, grid.side - 1) {
+                everywhere.push(id);
+                continue;
+            }
             for row in r0..=r1 {
-                for cell in &mut cells[row * grid.side + c0..=row * grid.side + c1] {
-                    cell.push(id);
+                for head in &mut heads[row * grid.side + c0..=row * grid.side + c1] {
+                    links.push((id, *head));
+                    *head = links.len() - 1;
                 }
             }
         }
-        for node in &mut nodes {
-            node.children.sort_unstable_by_key(|&c| order[c as usize]);
+        // Group the children by parent, each group in input order: count, then place the
+        // zones by rising input order, each parent's cursor moving from its start to the
+        // next parent's start.
+        let n = zones.len();
+        let mut first = vec![0u32; n + 1];
+        for &p in &parents[1..] {
+            first[p as usize + 1] += 1;
         }
-        ZoneTree { nodes, bridge_px }
+        for i in 0..n {
+            first[i + 1] += first[i];
+        }
+        let mut by_input = vec![NONE; count];
+        for (id, &i) in order.iter().enumerate().skip(1) {
+            by_input[i as usize] = id as u32;
+        }
+        let mut kids = vec![0u32; n - 1];
+        for id in by_input.into_iter().filter(|&id| id != NONE) {
+            let cursor = &mut first[parents[id as usize] as usize];
+            kids[*cursor as usize] = id;
+            *cursor += 1;
+        }
+        // Each cursor now holds the next parent's start: shift them back.
+        first.copy_within(0..n, 1);
+        first[0] = 0;
+        // Lay the nodes out level by level: each node's children follow one another. Until
+        // a node's children are laid out, its `first` holds its placed zone.
+        let mut nodes = Vec::with_capacity(n);
+        let mut placed = vec![0u32; n];
+        nodes.push(Node {
+            zone: zones[0],
+            first: 0,
+            end: 0,
+        });
+        let mut k = 0;
+        while k < nodes.len() {
+            let id = nodes[k].first as usize;
+            let start = nodes.len() as u32;
+            for &c in &kids[first[id] as usize..first[id + 1] as usize] {
+                placed[c as usize] = nodes.len() as u32;
+                nodes.push(Node {
+                    zone: zones[c as usize],
+                    first: c,
+                    end: 0,
+                });
+            }
+            nodes[k].first = start;
+            nodes[k].end = nodes.len() as u32;
+            k += 1;
+        }
+        ZoneTree {
+            nodes,
+            placed,
+            bridge_px,
+        }
     }
 
     /// The window's zone.
@@ -435,7 +529,7 @@ impl ZoneTree {
 
     /// Every zone of the tree, the window first, in no particular order after it.
     pub fn zones(&self) -> impl Iterator<Item = Zone> + '_ {
-        self.nodes.iter().map(|n| n.zone)
+        self.placed.iter().map(|&k| self.nodes[k as usize].zone)
     }
 
     /// Always false: the window is always there.
@@ -461,23 +555,23 @@ impl ZoneTree {
             return p;
         }
         loop {
-            out.push(self.nodes[at].zone);
-            let children = &self.nodes[at].children;
-            if let Some(&c) = children
-                .iter()
+            let node = &self.nodes[at];
+            out.push(node.zone);
+            let (start, end) = (node.first as usize, node.end as usize);
+            if let Some(c) = (start..end)
                 .rev()
-                .find(|&&c| self.nodes[c as usize].zone.rect.contains(p))
+                .find(|&c| self.nodes[c].zone.rect.contains(p))
             {
-                at = c as usize;
+                at = c;
                 continue;
             }
             // Topmost first; a strictly nearer child replaces it.
             let mut near: Option<(u32, usize, Point)> = None;
-            for &c in children.iter().rev() {
-                let q = nearest_inside(&self.nodes[c as usize].zone.rect, p);
+            for c in (start..end).rev() {
+                let q = nearest_inside(&self.nodes[c].zone.rect, p);
                 let d = p.x.abs_diff(q.x).max(p.y.abs_diff(q.y));
                 if d <= self.bridge_px && near.is_none_or(|(best, _, _)| d < best) {
-                    near = Some((d, c as usize, q));
+                    near = Some((d, c, q));
                 }
             }
             match near {

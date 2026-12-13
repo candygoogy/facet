@@ -155,4 +155,42 @@ proptest! {
             }
         }
     }
+    #[test]
+    fn tree_chains_step_one_level_at_a_time_into_held_zones_of_the_tree(
+        zones in prop::collection::vec(
+            (0i32..900, 0i32..700, 1i32..400, 1i32..400, any::<bool>(), 50_000u16..50_041),
+            0..80,
+        ),
+        scale in prop::sample::select(&SCALES[..]),
+        points in prop::collection::vec((-20i32..1020, -20i32..820), 1..16),
+    ) {
+        let window = Rect { left: 0, top: 0, right: 1000, bottom: 800 };
+        let inner = zones.into_iter().map(|(x, y, w, h, child, control)| {
+            zone(Rect { left: x, top: y, right: x + w, bottom: y + h }, child, control)
+        });
+        let tree = ZoneTree::at_scale(window, inner, ZoneScale::new(scale));
+        let all: Vec<Zone> = tree.zones().collect();
+        prop_assert_eq!(all.len(), tree.len());
+        prop_assert_eq!(all[0], tree.window());
+        for (x, y) in points {
+            let p = Point { x, y };
+            let mut chain = Vec::new();
+            let end = tree.chain_into(p, &mut chain);
+            if !window.contains(p) {
+                prop_assert!(chain.is_empty());
+                continue;
+            }
+            prop_assert_eq!(chain[0], tree.window());
+            for pair in chain.windows(2) {
+                prop_assert_eq!(pair[1].depth, pair[0].depth + 1);
+                let (o, i) = (pair[0].rect, pair[1].rect);
+                prop_assert!(o.left <= i.left && o.top <= i.top && o.right >= i.right && o.bottom >= i.bottom);
+            }
+            for z in &chain {
+                prop_assert!(all.contains(z));
+            }
+            let last = chain[chain.len() - 1].rect;
+            prop_assert!(last.contains(p) || last.contains(end));
+        }
+    }
 }
