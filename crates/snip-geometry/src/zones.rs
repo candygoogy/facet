@@ -392,14 +392,18 @@ impl ZoneTree {
         if window.is_empty() {
             return ZoneTree::bare(root, bridge_px);
         }
-        let mut input: Vec<(usize, Zone)> = inner
-            .into_iter()
-            .filter_map(|z| {
-                let rect = z.rect.intersect(&window)?;
-                scale.large_enough(&rect).then_some(Zone { rect, ..z })
-            })
-            .enumerate()
-            .collect();
+        let inner = inner.into_iter();
+        // Keep the worker's collected length across filtering. Most zones
+        // survive the floor. Bound the reserve for arbitrary iterators.
+        let mut input = Vec::with_capacity(inner.size_hint().0.min(4096));
+        input.extend(
+            inner
+                .filter_map(|z| {
+                    let rect = z.rect.intersect(&window)?;
+                    scale.large_enough(&rect).then_some(Zone { rect, ..z })
+                })
+                .enumerate(),
+        );
         // The first hover seeds the cache with just the window. Avoid
         // allocating and dropping the grid on the overlay thread.
         if input.is_empty() {
