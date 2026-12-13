@@ -1553,7 +1553,9 @@ pub(crate) mod tests {
 
         // Over white, 4 bytes in and 3 out; RGB to BGRA in place, 3 in and 4 out.
         let over = |[b, g, r, a]: [u8; 4]| [b, g, r].map(|c| c.saturating_add(255 - a));
-        let mut levels: Vec<(&str, fn(&[u8], &mut [u8]), fn(&mut [u8]))> = vec![(
+        type Row = fn(&[u8], &mut [u8]);
+        type InPlace = fn(&mut [u8]);
+        let mut levels: Vec<(&str, Row, InPlace)> = vec![(
             "scalar",
             bgra_to_bgr_over_white_scalar,
             rgb_to_bgra_in_place_scalar,

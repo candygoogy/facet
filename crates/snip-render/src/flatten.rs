@@ -727,7 +727,8 @@ mod tests {
                 }
             }
         }
-        let mut levels: Vec<(&str, fn(&[u8], &mut [u8]))> = vec![
+        type Row = fn(&[u8], &mut [u8]);
+        let mut levels: Vec<(&str, Row)> = vec![
             ("scalar", copy_row_straight_scalar),
             ("dispatch", copy_row_straight),
         ];

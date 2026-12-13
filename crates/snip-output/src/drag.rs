@@ -623,7 +623,8 @@ mod tests {
     /// rows of 255 (the most a `u16` holds), at lengths around every vector width.
     #[test]
     fn every_simd_level_of_sum_rows_u16_gives_the_column_sums() {
-        let mut levels: Vec<(&str, fn(&[&[u8]], &mut [u16]))> =
+        type Sum = fn(&[&[u8]], &mut [u16]);
+        let mut levels: Vec<(&str, Sum)> =
             vec![("scalar", sum_rows_u16_scalar), ("dispatch", sum_rows_u16)];
         #[cfg(target_arch = "x86_64")]
         {

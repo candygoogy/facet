@@ -2186,7 +2186,7 @@ mod tests {
         check_rows("premul", &corpus, &copy_row_premultiplied, &premultiply);
         #[cfg(target_arch = "x86_64")]
         {
-            // SAFETY (all three): SSE2 is part of x86_64.
+            // SAFETY: SSE2 is part of x86_64.
             let f = |s: &[u8], d: &mut [u8]| unsafe { copy_row_opaque_sse2(s, d) };
             check_rows("opaque sse2", &corpus, &f, &opaque);
             if std::arch::is_x86_feature_detected!("ssse3") {
@@ -2211,7 +2211,8 @@ mod tests {
         }
 
         // 24-bit rows: 3 bytes in, 4 out.
-        let mut levels: Vec<(&str, fn(&[u8], &mut [u8]))> = vec![
+        type Row = fn(&[u8], &mut [u8]);
+        let mut levels: Vec<(&str, Row)> = vec![
             ("scalar", bgr_to_bgra_opaque_scalar),
             ("dispatch", bgr_to_bgra_opaque),
         ];

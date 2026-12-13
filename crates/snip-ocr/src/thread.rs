@@ -508,11 +508,13 @@ mod tests {
     /// one or two clear pixels at every place of rows of every length up to 67.
     #[test]
     fn every_simd_level_of_the_transparency_scan_and_whitening_matches_scalar() {
-        let mut scans: Vec<(&str, fn(&[u8]) -> Option<usize>)> = vec![
+        type Scan = fn(&[u8]) -> Option<usize>;
+        type Whiten = fn(&mut [u8]);
+        let mut scans: Vec<(&str, Scan)> = vec![
             ("scalar", first_transparent_pixel_scalar),
             ("dispatch", first_transparent_pixel),
         ];
-        let mut whitens: Vec<(&str, fn(&mut [u8]))> = vec![
+        let mut whitens: Vec<(&str, Whiten)> = vec![
             ("scalar", whiten_transparent_scalar),
             ("dispatch", whiten_transparent),
         ];
