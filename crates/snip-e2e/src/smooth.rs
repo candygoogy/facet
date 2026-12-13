@@ -1588,6 +1588,9 @@ pub const CROSSING_HANDED_MARGIN_MS: f64 = 0.5;
 /// How far before the pointer's crossing, ms, snip's frame for it may begin: the crossing
 /// is timed when the move's `SendInput` call returned, and snip may take the move sooner.
 const CROSSING_EARLY_MS: f64 = 1.0;
+/// The least time between two of the compositor's presents, in refreshes, for
+/// [`crossing_shown_by_trace`]: one a refresh, less the recorder's stamp jitter.
+const PRESENT_SPACING: f64 = 0.9;
 
 /// When the window sweep's highlight change at `crossing` (ms) was shown, judged from snip's
 /// frame trace, where the recorder's frame that first shows it (`frame`, ms, after the one
@@ -1608,6 +1611,16 @@ const CROSSING_EARLY_MS: f64 = 1.0;
 /// Then the change counts as shown at the first such present. It is never earlier than snip
 /// handed the frame over, nor than the compositor's next frame after that: a frame snip
 /// handed over late moves it just as late, so it hides no late frame of snip's.
+///
+/// Where the span is longer than its presents (the screen stood still before the crossing:
+/// the first crossing of a sweep, whose first recorded frame is the one that shows it, with
+/// `prev` the recording's start, since the recorder takes every waiting frame then), the
+/// change is judged instead when snip's trace shows no frame of snip's handed over within
+/// the span before the crossing's: then every one of the `merged` presents came at or after
+/// the compositor's frame that took the crossing's (the later frame's start, as above), and,
+/// a present coming at least [`PRESENT_SPACING`] refreshes after the one before, the first
+/// came no later than `merged - 1` such steps before `frame`. It counts as shown then (the
+/// latest it can have been), and only when that is not before the later frame's start.
 pub fn crossing_shown_by_trace(
     crossing: f64,
     (prev, frame, merged): (f64, f64, u32),
@@ -1615,9 +1628,10 @@ pub fn crossing_shown_by_trace(
     refresh: f64,
 ) -> Option<f64> {
     let span = frame - prev;
-    if merged < 2 || !(refresh > 0.0 && span > 0.0) || (span / refresh).round() as u32 != merged {
+    if merged < 2 || !(refresh > 0.0 && span > 0.0) {
         return None;
     }
+    let covered = (span / refresh).round() as u32 == merged;
     let (i, h) = facet
         .iter()
         .enumerate()
@@ -1631,10 +1645,15 @@ pub fn crossing_shown_by_trace(
     if next.start < h.done + CROSSING_HANDED_MARGIN_MS {
         return None;
     }
-    let step = span / f64::from(merged);
-    (1..merged)
-        .map(|k| prev + step * f64::from(k))
-        .find(|&at| at >= next.start)
+    if covered {
+        let step = span / f64::from(merged);
+        return (1..merged)
+            .map(|k| prev + step * f64::from(k))
+            .find(|&at| at >= next.start);
+    }
+    let still = !facet[..i].iter().any(|f| f.done > prev);
+    let first = frame - f64::from(merged - 1) * PRESENT_SPACING * refresh;
+    (still && first >= next.start).then_some(first)
 }
 
 /// How far around a late gap, in refreshes, a swap chain's traced frames make it one the
@@ -1922,9 +1941,21 @@ mod tests {
             crossing_shown_by_trace(580.22, (579.85, 588.39, 2), &close, r),
             None
         );
-        // A span shorter than its merged presents need (the compositor missed refreshes).
+        // A long span with snip's frames in it before the crossing's: they may have made
+        // the merged presents, so the stamp stands.
         assert_eq!(
-            crossing_shown_by_trace(580.22, (583.00, 588.39, 2), &facet, r),
+            crossing_shown_by_trace(580.22, (500.0, 588.39, 2), &facet, r),
+            None
+        );
+        // The first crossing of a sweep: the screen stood still since the recording began
+        // (time 0), so both merged presents came from the compositor's frame at 583.20 on,
+        // the first no later than a present's least spacing before the stamp.
+        let first = &facet[1..];
+        let at = crossing_shown_by_trace(580.22, (0.0, 588.39, 2), first, r).unwrap();
+        assert!((at - (588.39 - 0.9 * r)).abs() < 0.01, "{at}");
+        // Three merged presents cannot all have come after 583.20 by then: not judged.
+        assert_eq!(
+            crossing_shown_by_trace(580.22, (0.0, 588.39, 3), first, r),
             None
         );
     }

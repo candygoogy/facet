@@ -65,7 +65,9 @@
 //! judged from snip's frame trace (`snip_e2e::smooth::crossing_shown_by_trace`, since
 //! 2026-12-13): it counts as shown at the first of those presents at or after snip's next
 //! frame after the one that brought the new highlight, when that one was handed to the
-//! compositor at least 0.5 ms before the next began. The trace has the frames that only
+//! compositor at least 0.5 ms before the next began (or, where the screen stood still
+//! before the crossing, as before a sweep's first, at the latest its first present can have
+//! come). The trace has the frames that only
 //! commit the zone line and bands for this (snip-core's `layers_only` rows). In the window
 //! sweeps the recorder fetched no frame for ~10 ms now and then while snip committed each
 //! of its frames on time, so a crossing shown a refresh after it was read a refresh late.
@@ -2399,12 +2401,14 @@ fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo:
                 if *value <= limit {
                     continue;
                 }
-                let Some(i) = times.iter().position(|&x| x == ft).filter(|&i| i > 0) else {
+                let Some(i) = times.iter().position(|&x| x == ft) else {
                     continue;
                 };
+                // Before the recording's first frame: the frames the recorder took when it
+                // began (time 0).
+                let prev = if i == 0 { 0.0 } else { times[i - 1] };
                 let merged = frames[i].accumulated;
-                let judged =
-                    an::crossing_shown_by_trace(t, (times[i - 1], ft, merged), &facet, refresh);
+                let judged = an::crossing_shown_by_trace(t, (prev, ft, merged), &facet, refresh);
                 match judged {
                     Some(at) => {
                         details.push(format!(
@@ -3176,9 +3180,13 @@ fn report(
          the start of Facet's next traced frame after the one that brought the new \
          highlight, when that next frame began at least {:.1} ms after the first was handed \
          to the compositor (its commit or present returned): the compositor's frame the next \
-         one went out on took it (recorder merged, Facet on time). Never earlier than \
-         Facet's own frame, so a frame Facet handed over late stays late; otherwise the \
-         recorded time counts. A frame is late \
+         one went out on took it (recorder merged, Facet on time); where the span is longer \
+         than its presents (the screen stood still before, as before a sweep's first \
+         crossing, the span then from the recording's start) and Facet handed over no frame \
+         in it before the crossing's, at the latest the first of the N presents can have \
+         come, N - 1 times 0.9 intervals before the recorded frame, if not before that next \
+         frame. Never earlier than Facet's own frame, so a frame Facet handed over late \
+         stays late; otherwise the recorded time counts. A frame is late \
          when the gap before it, while the picture changes, is longer \
          than the input allows plus half an interval: 1.5 intervals ({:.2} ms) wherever the \
          pointer moves at least once per refresh (1000 and 8000 moves per s) and for \
