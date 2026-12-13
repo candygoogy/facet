@@ -2808,32 +2808,25 @@ impl Target {
         )?;
         let row = self.size.w as usize * 4;
         let rows = self.size.h as usize;
-        // Filled by the copy below, not zeroed first.
-        let mut bgra = Vec::with_capacity(row * rows);
         // SAFETY: `cpu` has the target's size; while mapped, `bits` points at `h` rows of
         // `pitch >= w * 4` bytes, read only before `Unmap`.
-        unsafe {
+        let bgra = unsafe {
             cpu.CopyFromBitmap(None, &self.bitmap, None)
                 .map_err(win("render: CopyFromBitmap"))?;
             let map = cpu
                 .Map(D2D1_MAP_OPTIONS_READ)
                 .map_err(win("render: ID2D1Bitmap1::Map"))?;
             let pitch = map.pitch as usize;
-            if !straight && pitch == row {
-                let src = std::slice::from_raw_parts(map.bits, row * rows);
-                bgra.extend_from_slice(src);
-            } else {
-                for y in 0..rows {
-                    let start = bgra.len();
-                    let src = std::slice::from_raw_parts(map.bits.add(y * pitch), row);
-                    bgra.extend_from_slice(src);
-                    if straight {
-                        crate::flatten::unpremultiply_slice(&mut bgra[start..]);
-                    }
-                }
-            }
+            let mapped = MappedRows {
+                data: map.bits,
+                pitch,
+                row,
+                rows,
+            };
+            let bgra = copy_rows(mapped, straight, &|| false).unwrap_or_default();
             cpu.Unmap().map_err(win("render: ID2D1Bitmap1::Unmap"))?;
-        }
+            bgra
+        };
         self.dev.count(false);
         Ok(Bitmap {
             size: self.size,
@@ -3225,46 +3218,98 @@ struct MappedRows {
 // is allowed (only Map and Unmap belong to the context's thread). The `ReadBack` that sends
 // it keeps the texture mapped until the reading thread is done.
 unsafe impl Send for MappedRows {}
+// SAFETY: mapped staging rows are read-only while mapped and every worker reads disjoint rows.
+unsafe impl Sync for MappedRows {}
 
 /// The pixels of `src` as one block of rows with no gap, straight alpha when `straight`;
 /// `None` once `stop` says so (looked at every [`BAND`] rows).
 ///
 /// # Safety
 /// `src` stays mapped until this returns: `rows` rows of `row` bytes, `pitch` apart.
-unsafe fn copy_rows(src: MappedRows, straight: bool, stop: &dyn Fn() -> bool) -> Option<Vec<u8>> {
-    let MappedRows {
-        data,
-        pitch,
-        row,
-        rows,
-    } = src;
-    // Filled by the copy, not zeroed first.
-    let mut bgra = Vec::with_capacity(row * rows);
-    let mut y = 0;
-    while y < rows {
-        if stop() {
-            return None;
-        }
-        let band = BAND.min(rows - y);
-        if !straight && pitch == row {
-            // SAFETY: while mapped (the caller's promise), `data` holds `rows` rows of `row`
-            // bytes with no gap between them (`pitch == row`).
-            bgra.extend_from_slice(unsafe {
-                std::slice::from_raw_parts(data.add(y * row), band * row)
-            });
+unsafe fn copy_rows(
+    src: MappedRows,
+    straight: bool,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<u8>> {
+    let row = src.row;
+    let rows = src.rows;
+    let total = row * rows;
+    if total == 0 {
+        return Some(Vec::new());
+    }
+    let copy_band = |dst_band: &mut [u8], y0: usize| {
+        // Capture `src` whole (`MappedRows: Sync`) rather than the bare `*const u8`.
+        let mapped = &src;
+        if !straight && mapped.pitch == mapped.row {
+            // SAFETY: while mapped (the caller's promise), `mapped.data` holds `rows` rows of
+            // `row` bytes with no gap between them (`pitch == row`), and `dst_band.len()` is
+            // a whole number of rows inside `y0..rows`.
+            let src_slice = unsafe {
+                std::slice::from_raw_parts(mapped.data.add(y0 * mapped.row), dst_band.len())
+            };
+            dst_band.copy_from_slice(src_slice);
         } else {
-            for y in y..y + band {
-                let start = bgra.len();
-                // SAFETY: while mapped (the caller's promise), `data` holds `rows` rows
+            for (dy, dst_row) in dst_band.chunks_exact_mut(mapped.row).enumerate() {
+                // SAFETY: while mapped (the caller's promise), `mapped.data` holds `rows` rows
                 // `pitch` apart, each at least `row` bytes long.
-                let line = unsafe { std::slice::from_raw_parts(data.add(y * pitch), row) };
-                bgra.extend_from_slice(line);
+                let line = unsafe {
+                    std::slice::from_raw_parts(
+                        mapped.data.add((y0 + dy) * mapped.pitch),
+                        mapped.row,
+                    )
+                };
                 if straight {
-                    crate::flatten::unpremultiply_slice(&mut bgra[start..]);
+                    crate::flatten::copy_row_straight(line, dst_row);
+                } else {
+                    dst_row.copy_from_slice(line);
                 }
             }
         }
-        y += band;
+    };
+
+    if total < OFF_THREAD_MIN || rows <= BAND {
+        let mut bgra = Vec::with_capacity(total);
+        let mut y = 0;
+        while y < rows {
+            if stop() {
+                return None;
+            }
+            let band = BAND.min(rows - y);
+            let start = bgra.len();
+            if !straight && src.pitch == row {
+                // SAFETY: while mapped, `src.data` holds `rows` contiguous rows of `row` bytes.
+                bgra.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(src.data.add(y * row), band * row)
+                });
+            } else {
+                bgra.resize(start + band * row, 0);
+                copy_band(&mut bgra[start..], y);
+            }
+            y += band;
+        }
+        return Some(bgra);
+    }
+
+    // Large capture (>= 1 MiB): `vec![0; total]` obtains demand-zero pages from the OS without
+    // touching them, and `snip_win::split` faults and writes bands across worker threads.
+    let mut bgra = vec![0u8; total];
+    let stopped = AtomicBool::new(false);
+    let band_bytes = BAND * row;
+    let bands: Vec<std::sync::Mutex<&mut [u8]>> = bgra
+        .chunks_mut(band_bytes)
+        .map(std::sync::Mutex::new)
+        .collect();
+    snip_win::split(bands.len(), &|i| {
+        if stopped.load(Ordering::Relaxed) || stop() {
+            stopped.store(true, Ordering::Relaxed);
+            return;
+        }
+        if let Ok(mut band) = bands[i].lock() {
+            copy_band(&mut band, i * BAND);
+        }
+    });
+    if stopped.load(Ordering::Relaxed) {
+        return None;
     }
     Some(bgra)
 }
@@ -3316,5 +3361,87 @@ mod begin_tests {
             super::begin_time(1_000_000, 10_000_000, (0, 1), 1),
             1_000_000
         );
+    }
+}
+
+#[cfg(test)]
+mod copy_rows_tests {
+    use super::*;
+
+    fn unpremultiply_pixel_ref(px: &mut [u8; 4]) {
+        let a = u32::from(px[3]);
+        if a != 0 && a != 255 {
+            for c in &mut px[..3] {
+                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+
+    #[test]
+    fn copy_rows_and_unpremultiply_match_reference_across_sizes_pitches_and_alphas() {
+        // Exhaustive 65,536 (c, a) pairs for flatten::unpremultiply_slice & copy_row_straight.
+        let mut all = Vec::with_capacity(65_536 * 4);
+        for a in 0u8..=255 {
+            for c in 0u8..=255 {
+                all.extend_from_slice(&[c, c.wrapping_add(7), c.wrapping_sub(13), a]);
+            }
+        }
+        let mut want = all.clone();
+        for px in want.as_chunks_mut::<4>().0 {
+            unpremultiply_pixel_ref(px);
+        }
+        let mut got_copy = vec![0xAA; all.len()];
+        crate::flatten::copy_row_straight(&all, &mut got_copy);
+        assert_eq!(got_copy, want);
+
+        // Both small (< OFF_THREAD_MIN) and large (>= OFF_THREAD_MIN), tight and padded pitch,
+        // straight and premultiplied.
+        for &(w, h, pad) in &[
+            (13usize, 5usize, 0usize),
+            (13, 5, 16),
+            (600, 500, 0),
+            (600, 500, 64),
+        ] {
+            let row = w * 4;
+            let pitch = row + pad;
+            let mut src = vec![0u8; pitch * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = y * pitch + x * 4;
+                    let a = match (x + y) % 5 {
+                        0 => 255,
+                        1 => 0,
+                        _ => ((x * 17 + y * 31) % 254 + 1) as u8,
+                    };
+                    src[off..off + 4].copy_from_slice(&[
+                        ((x * 7) as u8).min(a.max(5)),
+                        ((y * 11) as u8).min(a),
+                        ((x ^ y) as u8),
+                        a,
+                    ]);
+                }
+            }
+            for straight in [false, true] {
+                let mut expected = Vec::with_capacity(row * h);
+                for y in 0..h {
+                    let start = expected.len();
+                    expected.extend_from_slice(&src[y * pitch..y * pitch + row]);
+                    if straight {
+                        for px in expected[start..].as_chunks_mut::<4>().0 {
+                            unpremultiply_pixel_ref(px);
+                        }
+                    }
+                }
+                let mapped = MappedRows {
+                    data: src.as_ptr(),
+                    pitch,
+                    row,
+                    rows: h,
+                };
+                // SAFETY: `src` is alive for the duration of `copy_rows`.
+                let got = unsafe { copy_rows(mapped, straight, &|| false) }.unwrap();
+                assert_eq!(got, expected, "w={w} h={h} pad={pad} straight={straight}");
+            }
+        }
     }
 }
