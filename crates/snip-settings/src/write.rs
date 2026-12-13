@@ -56,35 +56,33 @@ pub enum WriteError {
 /// Applies `edits` to the settings file at `path` and writes it atomically. The file is
 /// read just before writing (a missing file counts as empty), every other line, comment and
 /// unknown key stays, and the result must parse and satisfy `ok`, else nothing is written.
-/// Returns the settings as written.
+/// A program that writes the file without the lock (an editor, a test harness) while the
+/// copy is flushed keeps its write: the file is read again before the rename, and if it
+/// changed the edits go onto what is there now (or nothing is written, if that would not
+/// read back). Returns the settings as written.
 pub fn write_values(
     path: &Path,
     edits: &[Edit],
     ok: impl Fn(&Settings) -> bool,
 ) -> Result<Settings, WriteError> {
+    write_values_with(path, edits, ok, || ())
+}
+
+/// How many times an outside write seen before the rename has the edits made again on it;
+/// past that, the last copy is renamed over it anyway.
+const OUTSIDE_RETRIES: u32 = 3;
+
+/// [`write_values`], calling `flushed` each time the temporary copy is on disk, right
+/// before the file is read again (where a test writes it from outside).
+fn write_values_with(
+    path: &Path,
+    edits: &[Edit],
+    ok: impl Fn(&Settings) -> bool,
+    mut flushed: impl FnMut(),
+) -> Result<Settings, WriteError> {
     let _lock = crate::lock::take(path);
-    let (original, existed) = match std::fs::read_to_string(path) {
-        Ok(text) => (text, true),
-        Err(e) if e.kind() == ErrorKind::NotFound => (String::new(), false),
-        Err(e) => return Err(WriteError::Unreadable(e)),
-    };
-    let mut edited: Option<String> = None;
-    for edit in edits {
-        let current = edited.as_deref().unwrap_or(original.as_str());
-        edited = Some(match edit {
-            Edit::Set {
-                section,
-                key,
-                value,
-            } => set_value(current, section, key, value),
-            Edit::Remove { section, key } => remove_value(current, section, key),
-        });
-    }
-    let text = edited.as_deref().unwrap_or(original.as_str());
-    let settings = match parse(text) {
-        Ok(s) if ok(&s) => s,
-        _ => return Err(WriteError::WouldNotRead),
-    };
+    let (mut original, existed) = read_text(path)?;
+    let (mut text, mut settings) = edited(&original, edits, &ok)?;
     // Skip temp-file creation, fsync, and atomic rename when the file already exists on disk
     // with identical bytes.
     if existed && text == original {
@@ -105,13 +103,68 @@ pub fn write_values(
         COUNT.fetch_add(1, Ordering::Relaxed)
     ));
     let tmp = path.with_file_name(tmp_name);
-    let result = write_flushed(&tmp, text).and_then(|()| rename_over(&tmp, path));
+    let mut again = 0;
+    let result = loop {
+        if let Err(e) = write_flushed(&tmp, &text) {
+            break Err(WriteError::Io(e));
+        }
+        flushed();
+        // The fsync can take hundreds of milliseconds on a busy disk, long enough for a
+        // whole write by a program that does not take the lock to land in between.
+        let now = match read_text(path) {
+            Ok((now, _)) if now != original && again < OUTSIDE_RETRIES => now,
+            _ => break rename_over(&tmp, path).map_err(WriteError::Io),
+        };
+        again += 1;
+        match edited(&now, edits, &ok) {
+            Ok((t, s)) if t == now => {
+                // What is there now already holds the edits.
+                let _ = std::fs::remove_file(&tmp);
+                return Ok(s);
+            }
+            Ok((t, s)) => (text, settings, original) = (t, s, now),
+            Err(e) => break Err(e),
+        }
+    };
     match result {
         Ok(()) => Ok(settings),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
-            Err(WriteError::Io(e))
+            Err(e)
         }
+    }
+}
+
+/// The settings file's text, and whether it exists (a missing file reads as empty).
+fn read_text(path: &Path) -> Result<(String, bool), WriteError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok((text, true)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok((String::new(), false)),
+        Err(e) => Err(WriteError::Unreadable(e)),
+    }
+}
+
+/// `original` with `edits` made, and the settings it reads back as; an error when it does
+/// not read back or `ok` refuses it.
+fn edited(
+    original: &str,
+    edits: &[Edit],
+    ok: &impl Fn(&Settings) -> bool,
+) -> Result<(String, Settings), WriteError> {
+    let mut text = original.to_owned();
+    for edit in edits {
+        text = match edit {
+            Edit::Set {
+                section,
+                key,
+                value,
+            } => set_value(&text, section, key, value),
+            Edit::Remove { section, key } => remove_value(&text, section, key),
+        };
+    }
+    match parse(&text) {
+        Ok(s) if ok(&s) => Ok((text, s)),
+        _ => Err(WriteError::WouldNotRead),
     }
 }
 
@@ -363,6 +416,33 @@ mod tests {
         let r = write_values(&file, &[set("recording", "fps", "60")], |_| false);
         assert!(matches!(r, Err(WriteError::WouldNotRead)));
         assert_eq!(std::fs::read_to_string(&file).expect("read"), before);
+    }
+
+    /// A whole-file write by a program without the lock (an editor, the e2e harness) that
+    /// lands while the copy is flushed is kept, with the edit made on it: the rename used to
+    /// put the copy read before it back over it, and Core then saw no change.
+    #[test]
+    fn an_outside_write_during_the_flush_is_kept() {
+        let dir = scratch("outside");
+        let file = dir.join("settings.toml");
+        std::fs::write(&file, "[screenshots]\nmode = \"rectangle\"\n").expect("seed");
+        let outside = "[screenshots]\nmode = \"window\"\nquick_markup = false\n";
+        let mut once = Some(());
+        let got = write_values_with(
+            &file,
+            &[set("screenshots", "last_tool", "\"pen\"")],
+            |_| true,
+            || {
+                if once.take().is_some() {
+                    std::fs::write(&file, outside).expect("outside write");
+                }
+            },
+        )
+        .expect("written");
+        let after = std::fs::read_to_string(&file).expect("read back");
+        assert_eq!(after, format!("{outside}last_tool = \"pen\"\n"));
+        assert_eq!(got.screenshots.mode, ModeName::Window);
+        assert_eq!(files(&dir), ["settings.toml"], "no temporary file left");
     }
 
     /// Two writers at the same time (Core and `snip-ui`, here two threads) lose none of
