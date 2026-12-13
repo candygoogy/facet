@@ -261,7 +261,15 @@ impl MainWindow {
         if let Some(home) = &self.home {
             return home.clone();
         }
-        let store = self.first_store.take().unwrap_or_else(|| (self.load)());
+        let store = self
+            .first_store
+            .take()
+            .or_else(|| {
+                self.settings
+                    .as_ref()
+                    .map(|s| s.read(cx).store_snapshot(cx))
+            })
+            .unwrap_or_else(|| (self.load)());
         let core = Arc::clone(&self.core);
         let me = cx.weak_entity();
         let home = cx.new(|cx| {
@@ -301,7 +309,11 @@ impl MainWindow {
         if let Some(settings) = &self.settings {
             return settings.clone();
         }
-        let store = self.first_store.take().unwrap_or_else(|| (self.load)());
+        let store = self
+            .first_store
+            .take()
+            .or_else(|| self.home.as_ref().map(|h| h.read(cx).store_snapshot()))
+            .unwrap_or_else(|| (self.load)());
         let core = Arc::clone(&self.core);
         let me = cx.weak_entity();
         let settings = cx.new(|cx| {

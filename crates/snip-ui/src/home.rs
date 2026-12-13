@@ -438,6 +438,12 @@ impl Home {
         self
     }
 
+    /// Snapshot of Home's already-loaded settings store so Settings can be created without a
+    /// redundant synchronous disk read on the UI thread.
+    pub(crate) fn store_snapshot(&self) -> SettingsStore {
+        self.store.clone_snapshot()
+    }
+
     /// Asks `has_picture` instead of the clipboard whether it holds a picture (tests, which
     /// never look at the user's clipboard).
     pub fn clipboard_with(mut self, has_picture: impl Fn() -> bool + 'static) -> Home {

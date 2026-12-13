@@ -130,33 +130,59 @@ fn logs_dir() -> Option<PathBuf> {
 }
 
 fn open_logs(model: &Entity<Model>, cx: &mut App) {
-    let note = match logs_dir() {
-        Some(dir) if dir.is_dir() => {
-            cx.open_with_system(&dir);
-            None
-        }
-        Some(_) => Some("No logs yet"),
-        None => Some("The log folder is unknown"),
-    };
-    model.update(cx, |m, cx| {
-        m.logs_note = note.map(SharedString::from);
-        cx.notify();
-    });
+    let model = model.downgrade();
+    cx.spawn(async move |cx| {
+        let dir = cx
+            .background_executor()
+            .spawn(async {
+                match logs_dir() {
+                    Some(dir) if dir.is_dir() => Ok(dir),
+                    Some(_) => Err("No logs yet"),
+                    None => Err("The log folder is unknown"),
+                }
+            })
+            .await;
+        let note = match dir {
+            Ok(dir) => {
+                cx.update(|cx| cx.open_with_system(&dir));
+                None
+            }
+            Err(msg) => Some(msg),
+        };
+        let _ = model.update(cx, |m, cx| {
+            m.logs_note = note.map(SharedString::from);
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 fn open_licences(model: &Entity<Model>, cx: &mut App) {
-    let file = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join(LICENCES_FILE)));
-    let note = match file {
-        Some(file) if file.is_file() => {
-            cx.open_with_system(&file);
-            None
-        }
-        _ => Some(format!("{LICENCES_FILE} isn\u{2019}t beside facet-ui.exe")),
-    };
-    model.update(cx, |m, cx| {
-        m.licences_note = note.map(SharedString::from);
-        cx.notify();
-    });
+    let model = model.downgrade();
+    cx.spawn(async move |cx| {
+        let file = cx
+            .background_executor()
+            .spawn(async {
+                let file = std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| Some(exe.parent()?.join(LICENCES_FILE)));
+                match file {
+                    Some(file) if file.is_file() => Ok(file),
+                    _ => Err(format!("{LICENCES_FILE} isn\u{2019}t beside facet-ui.exe")),
+                }
+            })
+            .await;
+        let note = match file {
+            Ok(file) => {
+                cx.update(|cx| cx.open_with_system(&file));
+                None
+            }
+            Err(msg) => Some(msg),
+        };
+        let _ = model.update(cx, |m, cx| {
+            m.licences_note = note.map(SharedString::from);
+            cx.notify();
+        });
+    })
+    .detach();
 }

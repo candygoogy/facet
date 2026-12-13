@@ -913,6 +913,12 @@ impl SettingsWindow {
         self.own_title_bar = own;
     }
 
+    /// Snapshot of Settings's already-loaded settings store so Home can be created without a
+    /// redundant synchronous disk read on the UI thread.
+    pub(crate) fn store_snapshot(&self, cx: &App) -> SettingsStore {
+        self.model.read(cx).store.clone_snapshot()
+    }
+
     /// The window turned to this view again: the settings file and Core's state are read
     /// again, as on the window's activation, and the focus goes to the page's item.
     pub(crate) fn entered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
