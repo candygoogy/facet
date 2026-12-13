@@ -372,6 +372,30 @@ pub(crate) fn hint_shadow_reach_px(scale_percent: u32) -> i32 {
     (32.0 * scale_percent as f32 / 100.0).ceil() as i32 + 2
 }
 
+/// Pre-warms the horizontal 3-slice soft-shadow template shared by all hints, breadcrumbs,
+/// and tooltips at `scale_percent` and theme `dark` into `backdrop`. Call inside an empty
+/// clip (as in [`crate::prepare_overlay_with`]) so nothing is drawn on the target.
+pub fn prepare_hint(p: &mut Painter<'_>, scale_percent: u32, dark: bool, backdrop: &Backdrop) {
+    let t = theme(dark);
+    let radius = dip_to_px(HINT_RADIUS_DIP, scale_percent) as f32;
+    let (_, h) = panel_size(0, scale_percent);
+    // Wide enough to hit the horizontal 3-slice template (`2 * cap + 4`) at every scale.
+    let w = dip_to_px(120.0, scale_percent).max(1) as f32;
+    let r = RectF {
+        left: 0.0,
+        top: 0.0,
+        right: w,
+        bottom: h as f32,
+    };
+    p.soft_shadow(
+        backdrop,
+        r,
+        radius,
+        &shadow_layers(t.shadow, scale_percent),
+        1.0,
+    );
+}
+
 /// Inner body of [`paint_hint_in`] for a resolved `theme`.
 #[allow(clippy::too_many_arguments)]
 fn paint_hint_body(
@@ -1373,6 +1397,95 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn prepare_overlay_warms_hint_shadow_so_first_breadcrumb_builds_zero_shadows() {
+        use snip_geometry::{Bitmap, Layout, Mode, Monitor, MonitorId, Selection};
+
+        use crate::controls::capture_bar;
+        use crate::controls::motion::Motion;
+        use crate::overlay::{MarkupView, OverlayView, prepare_overlay};
+
+        let r = Renderer::new(Backend::Software).unwrap();
+        let size = Size { w: 800, h: 600 };
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        let mut bmp = Bitmap::new(size);
+        bmp.bgra.fill(0x80);
+        let img = r.image(&bmp).unwrap();
+        let mut t = r.offscreen(size).unwrap();
+
+        for scale in [100u32, 150] {
+            let monitor = Monitor {
+                id: MonitorId(1),
+                bounds,
+                scale_percent: scale,
+                hdr: false,
+            };
+            let layout = Layout::new(vec![monitor.clone()]).unwrap();
+            let selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 8);
+            let bar = capture_bar(&monitor, Mode::Rectangle, true, true, false, true);
+            let backdrop = Backdrop::new(0.4);
+            let view = OverlayView {
+                selection: &selection,
+                bar: &bar,
+                strip: None,
+                focus: None,
+                monitor: bounds,
+                dim: 0.4,
+                size_label: None,
+                dark: true,
+                accent: [0xd4, 0x78, 0x00, 0xff],
+                motion: &Motion::SETTLED,
+                backdrop: &backdrop,
+                transparency: true,
+                exiting: false,
+                markup: MarkupView::default(),
+            };
+            let mut p = t.begin().unwrap();
+            prepare_overlay(&mut p, &img, &view);
+            p.finish().unwrap();
+            let after_prepare = backdrop.shadows_made();
+
+            let text = "Edge \u{203a} Page \u{203a} Section 1280 \u{d7} 760";
+            let crumb = Crumb {
+                picked: (14, 21),
+                size_from: 22,
+            };
+            let w = hint_runs_width(&r, text, crumb, scale).unwrap();
+            let mut tip = hint_beside(
+                Cow::Borrowed(text),
+                w,
+                Point { x: 200, y: 200 },
+                bounds,
+                scale,
+            );
+            tip.crumb = Some(crumb);
+
+            let mut p = t.begin().unwrap();
+            paint_hint_with(
+                &mut p,
+                &tip,
+                true,
+                [0xd4, 0x78, 0x00, 0xff],
+                scale,
+                1.0,
+                &backdrop,
+                None,
+            );
+            p.finish().unwrap();
+            assert_eq!(
+                backdrop.shadows_made(),
+                after_prepare,
+                "first breadcrumb at {scale}% must reuse the pre-warmed 3-slice shadow"
+            );
         }
     }
 

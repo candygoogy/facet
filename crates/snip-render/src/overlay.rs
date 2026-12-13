@@ -1861,6 +1861,8 @@ pub fn prepare_overlay_with(
         crate::controls::prepare_magnifier(p, monitor.scale_percent, view.dark, view.backdrop);
         // The lens while selecting shows from the opening on (Ctrl held): its shadow.
         crate::controls::prepare_lens(p, monitor.scale_percent, view.dark, view.backdrop);
+        // Hints, tooltips, and zone breadcrumbs all share one horizontal 3-slice shadow.
+        crate::controls::prepare_hint(p, monitor.scale_percent, view.dark, view.backdrop);
         // The colour picker's bar, with its format menu, over the undimmed screen it shows
         // on: its first frame (entering while the capture bar fades out) then makes nothing.
         let mut picker = crate::controls::color_picker_bar(

@@ -4893,6 +4893,25 @@ impl State {
             prepare_overlay_with(p, image, &view, record);
         });
         p.finish()?;
+        let dark = s.dark;
+        let bar_window = s.bar_window;
+        let nowhere = snip_geometry::RectF {
+            left: 0.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        for (i, other) in self.windows.iter_mut().enumerate() {
+            if i == bar_window || other.image.is_none() {
+                continue;
+            }
+            let scale = other.monitor.scale_percent;
+            let mut p = other.marks.target.begin()?;
+            p.clip(nowhere, |p| {
+                snip_render::prepare_hint(p, scale, dark, &other.backdrop);
+            });
+            p.finish()?;
+        }
         info!(
             ms = started.elapsed().as_secs_f64() * 1000.0,
             "overlay bars prepared"

@@ -132,8 +132,8 @@ pub use toolbar::{
 };
 pub use tooltip::{
     Crumb, START_OVER_AGAIN_HINT, START_OVER_HINT, Tooltip, hint_beside, hint_runs_width,
-    hint_text_width, paint_tooltip, paint_tooltip_tabular, paint_tooltip_with, tooltip_above,
-    tooltip_for,
+    hint_text_width, paint_tooltip, paint_tooltip_tabular, paint_tooltip_with, prepare_hint,
+    tooltip_above, tooltip_for,
 };
 pub(crate) use tooltip::{hint_shadow_reach_px, paint_hint_with};
 pub use tray_menu::{
