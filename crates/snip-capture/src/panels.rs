@@ -92,11 +92,14 @@ impl Picture<'_> {
             const BLOCK: usize = 16;
             for start in (1..w).step_by(BLOCK) {
                 if start + BLOCK <= w {
+                    let left = &row[start - 1..][..BLOCK];
+                    let right = &row[start..][..BLOCK];
+                    let (above, below) = (&above[start..][..BLOCK], &below[start..][..BLOCK]);
                     let mut any = false;
-                    for i in start..start + BLOCK {
-                        any |= (row[i - 1].abs_diff(row[i]) >= 2)
-                            & (row[i] == above[i])
-                            & (row[i] == below[i]);
+                    for i in 0..BLOCK {
+                        any |= (left[i].abs_diff(right[i]) >= 2)
+                            & (right[i] == above[i])
+                            & (right[i] == below[i]);
                     }
                     if !any {
                         continue;
