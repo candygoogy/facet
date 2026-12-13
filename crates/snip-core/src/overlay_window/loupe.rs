@@ -692,7 +692,11 @@ impl State {
         } else if let Some(s) = &mut self.session {
             s.zones.ctrl_at = None;
         }
-        self.mouse_ctrl = down;
+        // The hook forwards Ctrl with each key but never its release: only a Ctrl the
+        // overlay's own messages report counts as held by hand.
+        if !self.key_from_hook {
+            self.mouse_ctrl = down;
+        }
         self.set_ctrl(down, Instant::now());
         self.refresh_magnetic_drag();
         // A stationary Ctrl hold keeps the painted zone until a command or a move.

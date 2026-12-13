@@ -745,6 +745,25 @@ fn unfocused_ctrl_wheel_and_press_cancel_the_zone_before_any_key_is_routed() {
     }
 }
 
+/// A Ctrl shortcut the hook forwards (no Ctrl-up ever follows) leaves the lit zone lit, with
+/// the lens off as with it on: only Ctrl seen with the mouse places by hand.
+#[test]
+fn unfocused_ctrl_shortcut_without_a_lens_keeps_the_zone_lit() {
+    let (mut overlay, _) = game_overlay(true, ZonesLight::Always);
+    overlay.set_selection_magnifier(snip_settings::MagnifierMode::Off);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    settle_frames(&mut overlay);
+    assert_eq!(lit(&overlay), Some(button()));
+    overlay.on_hook_key(snip_win::OverlayKey {
+        vk: b'E'.into(),
+        ctrl: true,
+        ctrl_used: false,
+        shift: false,
+        alt: false,
+    });
+    assert_eq!(lit(&overlay), Some(button()));
+}
+
 #[test]
 fn only_a_painted_game_opt_in_can_be_copied_by_the_hook() {
     let (mut overlay, _) = game_overlay(true, ZonesLight::Always);
