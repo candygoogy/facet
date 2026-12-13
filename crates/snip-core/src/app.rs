@@ -1546,7 +1546,8 @@ impl Stage {
 /// closing with its exit's frame not yet presented on every monitor. Its exit fade does not
 /// hold them: the compositor runs it with no frames of ours, and they show over it the
 /// moment the clipboard has the picture. Else the toast first, then the corner card on a
-/// later turn, so each turn does little.
+/// later turn, so each turn does little (a Windows notification, only handed to its thread,
+/// goes in the toast's turn: [`App::show_waiting`]).
 fn next_show(toast: bool, card: bool, held: bool, overlay_busy: bool) -> Option<Show> {
     if overlay_busy || held {
         None
@@ -3215,15 +3216,16 @@ impl App {
                     d.toast = self.toast.is_some().then(|| (at, ms_since(started)));
                     d.toast_steps = self.toast.as_ref().map(|t| (t.show_steps(), staged));
                 }
-            }
-            Some(Show::Card) => {
-                self.waiting.card = false;
-                let shown = self.show_card();
-                if let (Some(d), Some(at)) = (self.waiting.timing.as_mut(), at) {
-                    d.card = shown.then(|| (at, ms_since(started)));
+                // A Windows notification is only handed to its thread (no window of ours to
+                // paint on this turn): it goes now, beside the toast, instead of a turn later,
+                // which the toast's animation made a frame's wait (median 5 ms in the logs,
+                // up to 28 ms).
+                if self.waiting.card && self.uses_notification() {
+                    let at = self.waiting.timing.as_ref().map(|d| ms_since(d.confirmed));
+                    self.show_waiting_card(at, Instant::now());
                 }
-                self.forget_finished_capture();
             }
+            Some(Show::Card) => self.show_waiting_card(at, started),
             None => self.stage_toast(),
         }
         if self.waiting.toast.is_none()
@@ -3233,6 +3235,18 @@ impl App {
         {
             d.log();
         }
+    }
+
+    /// Shows the waiting corner card, or hands over the Windows notification
+    /// ([`App::show_card`]), for [`App::show_waiting`]: `at` is when, after the confirm, and
+    /// `started` the moment it began, for the capture's timing line.
+    fn show_waiting_card(&mut self, at: Option<f64>, started: Instant) {
+        self.waiting.card = false;
+        let shown = self.show_card();
+        if let (Some(d), Some(at)) = (self.waiting.timing.as_mut(), at) {
+            d.card = shown.then(|| (at, ms_since(started)));
+        }
+        self.forget_finished_capture();
     }
 
     /// While a screenshot's copy runs and the overlay no longer needs the UI thread, makes
@@ -9005,6 +9019,69 @@ mod tests {
                 want,
                 "toast {toast}, card {card}, held {held}, busy {busy}"
             );
+        }
+    }
+
+    /// A Windows notification is handed to its thread in the toast's turn, not a turn (a
+    /// frame, while the toast animates) later; the corner card still waits for its own turn.
+    /// Headless: no toast window, the notifier a fake that records what it was handed.
+    #[test]
+    fn a_windows_notification_goes_in_the_toasts_turn_and_a_card_waits() {
+        #[derive(Clone, Default)]
+        struct Handed(Rc<RefCell<Vec<u64>>>);
+        impl Notifier for Handed {
+            fn available(&self) -> bool {
+                true
+            }
+            fn show(&mut self, notice: Notice) {
+                self.0.borrow_mut().push(notice.capture);
+            }
+            fn withdraw(&mut self, _: u64) {}
+        }
+        for (card_setting, handed_in_toast_turn) in [("windows", true), ("card", false)] {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/tmp")
+                .join(format!(
+                    "snip-core-notify-turn-{card_setting}-{}",
+                    std::process::id()
+                ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("settings.toml"),
+                format!("[screenshots]\nnotification = \"{card_setting}\"\n"),
+            )
+            .unwrap();
+            let handed = Handed::default();
+            let mut options = Options::headless(Box::new(Values::default()));
+            let fake = handed.clone();
+            options.notifier = Box::new(move |_, _, _, _| Some(Box::new(fake)));
+            let mut app =
+                App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+            let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 4, h: 4 }));
+            app.last = Some(LastCapture::new(7, picture, false, false, true));
+            app.waiting.toast = Some((Rect::default(), ToastSays::Copied));
+            app.waiting.card = true;
+            app.show_waiting();
+            assert!(
+                app.waiting.toast.is_none(),
+                "{card_setting}: the toast's turn"
+            );
+            assert_eq!(
+                (handed.0.borrow().clone(), app.waiting.card),
+                if handed_in_toast_turn {
+                    (vec![7], false)
+                } else {
+                    (vec![], true)
+                },
+                "{card_setting}: after the toast's turn"
+            );
+            // The next turn shows the card (or has nothing left to do).
+            app.show_waiting();
+            assert!(!app.waiting.card, "{card_setting}: after the next turn");
+            assert_eq!(handed.0.borrow().len(), usize::from(handed_in_toast_turn));
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
