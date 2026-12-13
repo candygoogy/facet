@@ -132,7 +132,7 @@ impl ZoneScale {
     /// wheel so a row or button stays lit across its contents.
     pub fn worth_default(&self, z: &Zone) -> bool {
         let r = &z.rect;
-        let (min_side, min_area) = match z.control {
+        let min_area = match z.control {
             50_012 | 50_014 | 50_020 | 50_027 | 50_038 => return false,
             // Buttons, selectable items, links and compact input controls.
             50_000
@@ -144,11 +144,13 @@ impl ZoneScale {
             | 50_024
             | 50_029
             | 50_031
-            | 50_035 => (self.default_side_px, self.default_area_px),
-            control if is_bar(control) => (self.bar_side_px, self.content_area_px),
-            _ => (self.default_side_px, self.content_area_px),
+            | 50_035 => self.default_area_px,
+            _ => self.content_area_px,
         };
-        r.width().min(r.height()) >= min_side && area(r) >= min_area
+        // Only a zone under the usual side pays for the look at its type.
+        let side = r.width().min(r.height());
+        (side >= self.default_side_px || (side >= self.bar_side_px && is_bar(z.control)))
+            && area(r) >= min_area
     }
 }
 
