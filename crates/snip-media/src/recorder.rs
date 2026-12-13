@@ -1286,10 +1286,11 @@ fn downscale_rgb(p: &Picture, to: Size) -> Vec<u8> {
     }
     if sw == dw && sh == dh {
         // Fast 1:1 BGRA -> RGB swizzle (GPU-downscaled or already small enough).
-        for y in 0..dh {
-            let line = &p.bgra[y * p.stride..y * p.stride + dw * 4];
-            for px in line.as_chunks::<4>().0 {
-                out.extend_from_slice(&[px[2], px[1], px[0]]);
+        out.resize(dw * dh * 3, 0);
+        for (src, dst) in p.bgra.chunks(p.stride).zip(out.chunks_exact_mut(dw * 3)) {
+            let pixels = src.as_chunks::<4>().0;
+            for (px, rgb) in pixels.iter().zip(dst.as_chunks_mut::<3>().0) {
+                *rgb = [px[2], px[1], px[0]];
             }
         }
         return out;
@@ -2647,6 +2648,30 @@ mod tests {
         assert_eq!(classify(&enc, true, true), StopReason::DiskFull);
         assert_eq!(classify(&enc, false, false), StopReason::WriteFailed);
         assert_eq!(classify(&enc, false, true), StopReason::EncoderFailed);
+    }
+
+    #[test]
+    fn thumbnail_rgb_matches_a_pixel_walk_with_and_without_row_padding() {
+        for w in 1..=65 {
+            for pad in [0, 1, 4, 17] {
+                let stride = w * 4 + pad;
+                let size = Size { w: w as u32, h: 3 };
+                let p = Picture {
+                    size,
+                    stride,
+                    // The last row need not include its padding.
+                    bgra: (0..3 * stride - pad).map(|i| (i * 43) as u8).collect(),
+                };
+                let mut expected = Vec::new();
+                for y in 0..3 {
+                    for x in 0..w {
+                        let at = y * stride + x * 4;
+                        expected.extend(p.bgra[at..at + 3].iter().rev().copied());
+                    }
+                }
+                assert_eq!(downscale_rgb(&p, size), expected);
+            }
+        }
     }
 
     #[test]
