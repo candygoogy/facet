@@ -429,26 +429,16 @@ impl ZoneSource {
 
     /// Only after both native results, once per window in this session.
     pub fn needs_panels(&self, id: u64) -> bool {
-        self.cache.get(&id).is_some_and(|e| {
-            e.children == State::Done
-                && e.parts == State::Done
-                && e.panels == State::NotAsked
-                && e.window.width() >= 200
-                && e.window.height() >= 120
-                && e.panel_native.is_some()
-        })
+        self.cache.get(&id).and_then(Entry::panel_input).is_some()
     }
 
     /// Shares the session's frozen pixels with the child-window worker. Called
     /// on readback completion, never from a mouse move.
     pub fn request_panels(&mut self, id: u64, bounds: Rect, grid: &Arc<LumaGrid>, above: &[Rect]) {
-        if !self.needs_panels(id) {
-            return;
-        }
         let Some(entry) = self.cache.get_mut(&id) else {
             return;
         };
-        let Some(native) = &entry.panel_native else {
+        let Some(native) = entry.panel_input() else {
             return;
         };
         let job = Job {
@@ -606,6 +596,16 @@ impl ZoneSource {
 }
 
 impl Entry {
+    fn panel_input(&self) -> Option<&Arc<[Zone]>> {
+        let native = self.panel_native.as_ref()?;
+        (self.children == State::Done
+            && self.parts == State::Done
+            && self.panels == State::NotAsked
+            && self.window.width() >= 200
+            && self.window.height() >= 120)
+            .then_some(native)
+    }
+
     fn new(window: Rect) -> Entry {
         Entry {
             window,
