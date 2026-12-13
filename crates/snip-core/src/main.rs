@@ -156,8 +156,6 @@ fn main() -> ExitCode {
         // is still its own. Past the wait another copy runs, and this launch goes to it.
         let _ = wait_for_instance_free(&instance, RESTART_WAIT);
     }
-    // Windows' contrast theme, read once here and again only on its change messages.
-    snip_render::contrast::refresh();
     let guard = match single_instance(&instance, &args) {
         Ok(Launch::Forwarded) => {
             if let Command::Screenclip(switch) = command {
@@ -186,6 +184,10 @@ fn main() -> ExitCode {
         // Nothing runs that could be ended.
         return ExitCode::SUCCESS;
     }
+    // Windows' contrast theme, read once here (only for the process that actually runs Core,
+    // not forwarded CLI / `--uri` launches that exit right after `single_instance`) and again
+    // only on its change messages.
+    snip_render::contrast::refresh();
     // ---------- The start-up order ----------
     // 1. The folders. Holding the instance, so no other Core runs (an old snip.exe Core
     //    shares it): the folders of the copy named snip become Facet's, BEFORE anything
