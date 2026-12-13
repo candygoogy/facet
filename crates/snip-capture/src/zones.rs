@@ -695,6 +695,36 @@ fn chromium(hwnd: HWND) -> bool {
             .eq("Chrome_WidgetWin_1".encode_utf16())
 }
 
+/// The page area a whole-window tree gives, so the page snaps to the same rectangle
+/// before and after the browser's controls load. Edge insets its renderer from the pane
+/// around it by the same amount on the left, right and bottom; the whole-window walk
+/// collapses the renderer's document into that pane, which is flush with the client child
+/// window (whose right and bottom can round a pixel inward). Anything else keeps the
+/// renderer's own `area`.
+fn page_bounds(area: Rect, clip: Rect, children: &[Zone], scale: u32) -> Rect {
+    let rules = ZoneScale::new(scale);
+    for child in children {
+        let client = child.rect;
+        if client.top >= area.top || client.left >= area.left {
+            continue;
+        }
+        let inset = area.left.abs_diff(client.left);
+        let pane = Rect {
+            left: client.left,
+            top: area.top,
+            right: area.right.saturating_add_unsigned(inset),
+            bottom: area.bottom.saturating_add_unsigned(inset),
+        };
+        if rules.near(&pane, &area)
+            && pane.right.abs_diff(client.right) <= 1
+            && pane.bottom.abs_diff(client.bottom) <= 1
+        {
+            return pane.intersect(&clip).unwrap_or(area);
+        }
+    }
+    area
+}
+
 /// The renderer exposes the document directly. Walking the browser above it
 /// would also visit hundreds of controls in the title bar and toolbars.
 fn browser_page(
@@ -750,6 +780,15 @@ fn browser_page(
         || !parts.iter().any(|z| !fills_client(area, z.rect))
     {
         return None;
+    }
+    let bounds = page_bounds(area, clip, &zones, scale);
+    if bounds != area {
+        zones.push(Zone {
+            rect: bounds,
+            kind: ZoneKind::Part,
+            control: 50_033,
+            depth: 1,
+        });
     }
     zones.extend(parts);
     let tree = ZoneTree::at_scale(window, zones, ZoneScale::new(scale));
@@ -925,6 +964,25 @@ mod tests {
     use windows::core::{PCWSTR, w};
 
     use super::*;
+
+    #[test]
+    fn page_bounds_match_the_full_tree_even_with_fractional_client_rounding() {
+        let frame = rect(129, 120, 2031, 1641);
+        let client = Zone {
+            rect: rect(131, 120, 2029, 1639),
+            kind: ZoneKind::Child,
+            control: 0,
+            depth: 1,
+        };
+        let renderer = rect(137, 240, 2024, 1634);
+        let pane = rect(131, 240, 2030, 1640);
+        assert_eq!(page_bounds(renderer, frame, &[client], 150), pane);
+        let sidebar = Rect {
+            left: 320,
+            ..renderer
+        };
+        assert_eq!(page_bounds(sidebar, frame, &[client], 150), sidebar);
+    }
 
     #[test]
     fn a_prefetched_page_stays_available_while_browser_controls_load() {
