@@ -2815,3 +2815,43 @@ fn wheel_past_chain_end_and_early_lens_clock_do_not_trigger_redundant_paints() {
         "early lens clock with no state change must not repaint"
     );
 }
+
+#[test]
+fn zone_line_is_prewarmed_in_prepare_bars_kept_across_hide_and_released_on_trim_idle() {
+    let mut overlay = zones_animated();
+    {
+        let s = overlay.state.borrow();
+        let w = &s.windows[0];
+        assert!(
+            w.line.prepared(),
+            "prepare_bars must pre-paint the zone line template before the first light"
+        );
+        assert_eq!(w.line.placed(), None, "pre-warmed line must stay hidden");
+        assert_eq!(w.stack.highlight_set(), MarksSet::Held(0.0));
+    }
+
+    // Light a zone, then close and hide the overlay: the template stays warm across captures.
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    turn(&mut overlay);
+    assert_eq!(lit(&overlay), Some(button()));
+    overlay.state.borrow_mut().cancel_by(Cancel::CloseButton);
+    overlay.end_exit();
+    {
+        let s = overlay.state.borrow();
+        let w = &s.windows[0];
+        assert_eq!(w.line.shown(), None);
+        assert_eq!(w.line.placed(), None);
+        assert_eq!(w.stack.highlight_set(), MarksSet::Held(0.0));
+        assert!(
+            w.line.prepared(),
+            "small zone line template stays warm across captures until trim_idle"
+        );
+    }
+
+    // Idle trim releases the virtual surface memory.
+    overlay.trim_idle();
+    assert!(
+        !overlay.state.borrow().windows[0].line.prepared(),
+        "trim_idle must release the zone line template"
+    );
+}

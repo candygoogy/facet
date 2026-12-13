@@ -772,10 +772,13 @@ impl Window {
     }
 
     /// What the layers show is unknown (the window was hidden, or the picture
-    /// changed): the next frame paints both whole.
+    /// changed): the next frame paints both whole. The zone line's template does not depend
+    /// on the frozen picture and stays warm across captures until [`Overlay::trim_idle`].
     fn forget_frames(&mut self) {
         self.picture_shown = false;
-        self.forget_marks();
+        self.marks.presented = None;
+        self.marks.shown_key = None;
+        self.drawing_dirty.clear();
     }
 
     /// What the marks layer shows is unknown: its next frame paints it whole.
@@ -3274,8 +3277,9 @@ impl Overlay {
     /// zones, once the renderer goes idle.
     pub fn trim_idle(&self) {
         let mut state = self.state.borrow_mut();
-        for w in &state.windows {
+        for w in &mut state.windows {
             w.backdrop.trim_idle();
+            let _ = w.line_release();
         }
         if let Some(zones) = state.zone_source.as_mut() {
             zones.trim_idle();
@@ -4894,7 +4898,10 @@ impl State {
         });
         p.finish()?;
         let dark = s.dark;
+        let dim = dim_for_theme(dark);
+        let scale = s.bar.scale_percent;
         let bar_window = s.bar_window;
+        let line_look = line::LineLook { scale, dim, dark };
         let nowhere = snip_geometry::RectF {
             left: 0.0,
             top: 0.0,
@@ -4902,7 +4909,11 @@ impl State {
             bottom: 0.0,
         };
         for (i, other) in self.windows.iter_mut().enumerate() {
-            if i == bar_window || other.image.is_none() {
+            if other.image.is_none() {
+                continue;
+            }
+            let _ = other.prepare_line(&self.renderer, line_look);
+            if i == bar_window {
                 continue;
             }
             let scale = other.monitor.scale_percent;

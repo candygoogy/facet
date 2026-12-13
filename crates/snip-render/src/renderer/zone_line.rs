@@ -186,6 +186,17 @@ impl ZoneLine {
         self.placed
     }
 
+    /// Whether the template is currently painted for some look (ready to place without drawing).
+    pub fn is_painted(&self) -> bool {
+        self.template.as_ref().is_some_and(|t| t.look.is_some())
+    }
+
+    /// Clears placement while keeping the small painted template warm across captures until
+    /// [`ZoneLine::release`] trims it on idle.
+    pub fn hide(&mut self) {
+        self.placed = None;
+    }
+
     /// What the template holds is unknown (a theme's change): it is painted again before it
     /// shows next.
     pub fn forget(&mut self) {
