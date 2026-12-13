@@ -1004,11 +1004,13 @@ impl State {
                 p
             }
         };
-        // A chain is nested inside its root. Only a window spanning a monitor
-        // edge needs clipping. A level reached across a gap must still hold the
-        // pointer or the end of the walk after the clip.
+        // A chain is nested inside its root (the tree's window, which need not be the
+        // listed frame). Only a root spanning a monitor edge needs clipping. A level
+        // reached across a gap must still hold the pointer or the end of the walk after
+        // the clip.
         if let Some((m, _)) = monitor
-            && bounds.intersect(&m) != Some(bounds)
+            && let Some(root) = s.zones.chain.first().map(|z| z.rect)
+            && root.intersect(&m) != Some(root)
         {
             s.zones.chain.retain_mut(|z| {
                 if z.kind == ZoneKind::Window {
