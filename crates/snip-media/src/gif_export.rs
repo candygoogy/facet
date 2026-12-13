@@ -432,10 +432,10 @@ fn encode_on<W: Write + Send>(
                 )
             })
         };
-        drop((job_tx, done_tx));
         if decoded.is_err() {
-            stop.store(true, Ordering::Relaxed);
+            stop.store(true, Ordering::Release);
         }
+        drop((job_tx, done_tx));
         let mut panicked = false;
         for h in pool {
             panicked |= h.join().is_err();
@@ -723,6 +723,9 @@ fn quantise(
     stop: &AtomicBool,
 ) {
     loop {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         let job = match jobs.lock() {
             Ok(rx) => rx.recv(),
             Err(_) => return,
@@ -730,7 +733,7 @@ fn quantise(
         let Ok((seq, mut px, delay)) = job else {
             return;
         };
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             return;
         }
         let mut frame = if let Some(exact) = exact_palette_from_bgra(w, h, &px) {
@@ -750,6 +753,9 @@ fn quantise(
             && pool.len() < max_pool
         {
             pool.push(px);
+        }
+        if stop.load(Ordering::Acquire) {
+            return;
         }
         frame.make_lzw_pre_encoded();
         if done.send((seq, Some(frame), delay)).is_err() {
@@ -1689,5 +1695,25 @@ mod tests {
         let last = bgra.len() - 4;
         bgra[last..].copy_from_slice(&[1, 1, 1, 255]);
         assert!(exact_palette_from_bgra(w, h, &bgra).is_none());
+    }
+
+    #[test]
+    fn quantise_skips_queued_frames_immediately_when_stop_is_set() {
+        let (job_tx, job_rx) = sync_channel(2);
+        let (done_tx, done_rx) = sync_channel(2);
+        job_tx.send((0, vec![255; 16], 4)).unwrap();
+        job_tx.send((1, vec![128; 16], 4)).unwrap();
+        drop(job_tx);
+
+        let jobs = Mutex::new(job_rx);
+        let buf_pool = Mutex::new(Vec::new());
+        let stop = AtomicBool::new(true);
+        quantise(&jobs, &done_tx, &buf_pool, 2, 2, 2, &stop);
+        drop(done_tx);
+
+        assert!(
+            done_rx.try_recv().is_err(),
+            "quantise must not process queued frames once stop is set"
+        );
     }
 }
