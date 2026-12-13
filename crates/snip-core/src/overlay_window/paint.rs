@@ -551,6 +551,8 @@ impl State {
             let mut traced: Option<TraceRow> = None;
             // Whether this window's marks layer presented a frame on this pass.
             let mut presented_marks = false;
+            // Whether a highlight change was already recorded for this window in the marks pass.
+            let mut highlight_recorded = false;
             // For the frame that brings the marks: when its present returned, and its wait
             // for the graphics card on this pass ([`super::FirstParts::layers_ms`]).
             let mut unveil_returned: Option<Instant> = None;
@@ -870,6 +872,7 @@ impl State {
                     if let (Some(h), Some(shown)) = (highlight_now, s.highlight_shown)
                         && h != shown
                     {
+                        highlight_recorded = true;
                         s.highlight.record(now, painting.elapsed(), dirty);
                         s.highlight_whole += u32::from(whole);
                         let at = marks_presented.unwrap_or(now);
@@ -953,6 +956,24 @@ impl State {
             if bands_due {
                 w.stack.set_bands(bands.as_ref())?;
                 commit = true;
+            }
+            // A highlight crossing whose marks frame key stayed identical (e.g. `bars_light`
+            // held acrylic steady while the zone line started flying) bypassed the marks
+            // swap chain completely: clear any armed latch/deferral and record its timing.
+            if !highlight_recorded && changes_highlight && (done.changed || bands_due) {
+                let deferred = w.deferred.take();
+                let prev_latch = w.latch.take();
+                latch_cleared |= prev_latch.is_some();
+                highlight_painted = true;
+                s.highlight.record(now, Duration::ZERO, 0);
+                let (how, from) = match deferred {
+                    Some(d) => (deferred_name(d.took), d.moved),
+                    None => ("compositor", move_at.unwrap_or(now)),
+                };
+                let delay = now.saturating_duration_since(from);
+                let by_clock = deferred.map_or(by_clock, |d| d.by_clock);
+                s.highlight_timing
+                    .record(how, deferred.is_none(), by_clock, delay);
             }
             // The light coming in or going: the compositor fades its cover in the same
             // commit as the bands it lies in, with no frame of ours meanwhile. At the exit
@@ -1403,7 +1424,27 @@ fn frame_key_shared(
         m.hash_into(&mut h);
     }
     markup.label_fade.map(f32::to_bits).hash(&mut h);
-    selection.revision().hash(&mut h);
+    // In pure hover / empty state, `paint_marks` reads only `Shape::lit_marks` (which holds
+    // `bars_light` steady while the zone line flies). Hashing that effective marks hole instead
+    // of `selection.revision()` keeps `marks_due == false` on frame 1 of every hover crossing
+    // and wheel step, skipping `footprint()`, `changed_parts()`, and `ready()`.
+    if selection.region().is_none()
+        && selection.dragging_rect().is_none()
+        && selection.drawing_points().is_none()
+    {
+        0u8.hash(&mut h);
+        let marks_hole = selection.hover_rect().map(|r| {
+            if markup.extractor.is_some() {
+                r
+            } else {
+                motion.marks.bars_light.or(motion.marks.light).unwrap_or(r)
+            }
+        });
+        marks_hole.hash(&mut h);
+    } else {
+        1u8.hash(&mut h);
+        selection.revision().hash(&mut h);
+    }
     bar.hash(&mut h);
     strip.hash(&mut h);
     markup.drawing.map(|d| d.revision).hash(&mut h);
@@ -1420,7 +1461,7 @@ fn frame_key_shared(
     if markup.hint.is_some() {
         motion.hint_fade.map(f32::to_bits).hash(&mut h);
     }
-    motion.marks.hash_into(&mut h);
+    motion.marks.hash_marks_into(&mut h);
     markup.extractor.is_some().hash(&mut h);
     if let Some(e) = &markup.extractor {
         e.glow
@@ -1548,5 +1589,82 @@ mod key_tests {
         assert_eq!(frame_key_finish(&shared, None, 0.5), alone(0.5));
         assert_eq!(frame_key_finish(&shared, None, 0.3), alone(0.3));
         assert_ne!(alone(0.5), alone(0.3));
+    }
+
+    /// On frame 1 of a zone-to-zone hover crossing, `bars_light` holds bar acrylic steady on
+    /// the old zone while the zone line starts flying to the new one, so the marks layer's
+    /// frame key stays unchanged even though `selection.revision()` incremented.
+    #[test]
+    fn hover_crossing_in_flight_keeps_frame_key_unchanged() {
+        let monitor = Monitor {
+            id: MonitorId(1),
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            scale_percent: 150,
+            hdr: false,
+        };
+        let layout = Layout::new(vec![monitor.clone()]).unwrap();
+        let mut selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 8);
+        let bar = snip_render::capture_bar(&monitor, Mode::Rectangle, true, true, false, true);
+        let markup = MarkupView::default();
+        let zone_a = Rect {
+            left: 100,
+            top: 200,
+            right: 500,
+            bottom: 600,
+        };
+        let zone_b = Rect {
+            left: 600,
+            top: 200,
+            right: 1000,
+            bottom: 600,
+        };
+        assert!(selection.set_zone(Some(zone_a)));
+        let before = frame_key(
+            &selection,
+            &bar,
+            None,
+            &markup,
+            None,
+            0.5,
+            &Motion::SETTLED,
+            false,
+            false,
+        );
+        assert!(selection.set_zone(Some(zone_b)));
+        let mut in_flight = Motion::SETTLED;
+        in_flight.marks.light = Some(Rect {
+            left: 200,
+            top: 200,
+            right: 600,
+            bottom: 600,
+        });
+        in_flight.marks.bars_light = Some(zone_a);
+        let during_flight = frame_key(
+            &selection, &bar, None, &markup, None, 0.5, &in_flight, false, false,
+        );
+        assert_eq!(
+            before, during_flight,
+            "marks frame key must stay constant while bars_light holds the old zone"
+        );
+        let after_landing = frame_key(
+            &selection,
+            &bar,
+            None,
+            &markup,
+            None,
+            0.5,
+            &Motion::SETTLED,
+            false,
+            false,
+        );
+        assert_ne!(
+            before, after_landing,
+            "marks frame key must update once the flight lands on zone_b"
+        );
     }
 }
