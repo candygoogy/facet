@@ -71,9 +71,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic, MSG, PostMessageW,
     RegisterClassW, SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_GETMOUSEHOVERTIME,
-    SW_RESTORE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, WNDCLASSW, WNDPROC, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPED,
+    SPI_SETWORKAREA, SW_RESTORE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetForegroundWindow, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_SETTINGCHANGE, WNDCLASSW, WNDPROC, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{BOOL, GUID, HSTRING, IInspectable, PCWSTR, PWSTR, w};
 
@@ -620,9 +620,23 @@ static MONITORS_EPOCH: AtomicU64 = AtomicU64::new(0);
 static MONITORS_CACHE: Mutex<Option<CachedMonitors>> = Mutex::new(None);
 
 /// Invalidates the cached monitor [`Layout`] returned by [`monitors`]. Call this on
-/// `WM_DISPLAYCHANGE`, `WM_DPICHANGED`, or whenever display HDR settings may have changed.
+/// `WM_DISPLAYCHANGE`, `WM_DPICHANGED`, `WM_SETTINGCHANGE` (`SPI_SETWORKAREA`), or whenever
+/// display HDR settings may have changed.
 pub fn invalidate_monitors_cache() {
     MONITORS_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Invalidates the cached monitor [`Layout`] when a window message indicates a display,
+/// HDR, per-monitor DPI, or work-area change (`WM_DISPLAYCHANGE`, `WM_DPICHANGED`, or
+/// `WM_SETTINGCHANGE` with `SPI_SETWORKAREA`). Returns `true` when the cache was invalidated.
+pub fn invalidate_monitors_if_changed(msg: u32, wparam: usize) -> bool {
+    let changed = msg == WM_DISPLAYCHANGE
+        || msg == WM_DPICHANGED
+        || (msg == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA.0 as usize);
+    if changed {
+        invalidate_monitors_cache();
+    }
+    changed
 }
 
 fn monitor_fingerprint() -> MonitorFingerprint {
@@ -1906,6 +1920,29 @@ mod tests {
         assert!(MONITORS_EPOCH.load(Ordering::Acquire) > epoch_before);
         let third = monitors().unwrap();
         assert_eq!(first, third);
+    }
+
+    #[test]
+    fn invalidate_monitors_if_changed_handles_display_dpi_and_work_area() {
+        let before = MONITORS_EPOCH.load(Ordering::Acquire);
+        assert!(invalidate_monitors_if_changed(WM_DISPLAYCHANGE, 0));
+        let after_display = MONITORS_EPOCH.load(Ordering::Acquire);
+        assert!(after_display > before);
+
+        assert!(invalidate_monitors_if_changed(WM_DPICHANGED, 0));
+        let after_dpi = MONITORS_EPOCH.load(Ordering::Acquire);
+        assert!(after_dpi > after_display);
+
+        assert!(invalidate_monitors_if_changed(
+            WM_SETTINGCHANGE,
+            SPI_SETWORKAREA.0 as usize
+        ));
+        let after_work = MONITORS_EPOCH.load(Ordering::Acquire);
+        assert!(after_work > after_dpi);
+
+        assert!(!invalidate_monitors_if_changed(WM_SETTINGCHANGE, 0));
+        assert!(!invalidate_monitors_if_changed(0, 0));
+        assert_eq!(MONITORS_EPOCH.load(Ordering::Acquire), after_work);
     }
 
     #[test]

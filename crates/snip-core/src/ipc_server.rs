@@ -209,7 +209,10 @@ pub fn answer(app: &AppHandle, request: Request) -> Reply {
             app.post(|a| a.on_command(Command::Quit));
             Reply::Ok
         }
-        Request::SettingsChanged => ok(app.call(App::on_settings_file_changed)),
+        Request::SettingsChanged => {
+            let loaded = app.reload_settings_off_thread();
+            ok(app.call(move |a| a.apply_reloaded_settings(loaded)))
+        }
         Request::Screenclip { on } => app
             .call(move |a| {
                 let switch = if on { Switch::On } else { Switch::Off };

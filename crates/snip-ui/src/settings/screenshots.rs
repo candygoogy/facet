@@ -493,30 +493,42 @@ fn folder_more(
         .into_any_element()
 }
 
-/// Opens the save folder in Explorer, making it first if it isn't there yet (Facet would
-/// at the first save); one that can't be made says so.
+/// Opens the save folder in Explorer, making it first off the UI thread if it isn't there yet
+/// (Facet would at the first save); one that can't be made says so.
 fn open_folder(model: &Entity<Model>, path: &Path, cx: &mut App) {
-    match std::fs::create_dir_all(path) {
-        Ok(()) => cx.open_with_system(path),
-        Err(e) => {
-            tracing::warn!("settings: cannot make {}: {e}", path.display());
-            let message = match Cause::of(&e) {
-                Cause::NoAccess => "Facet can\u{2019}t create it there. Choose another folder.",
-                Cause::DiskFull => DISK_FULL,
-                Cause::InUse | Cause::Unknown => SEE_THE_LOG,
-            };
-            model.update(cx, |m, cx| {
-                m.problem = Some((
-                    Problem {
-                        title: "Couldn\u{2019}t open the folder",
-                        message,
-                    },
-                    false,
-                ));
-                cx.notify();
-            });
+    let path = path.to_path_buf();
+    let model = model.downgrade();
+    cx.spawn(async move |cx| {
+        let dir = path.clone();
+        let created = cx
+            .background_executor()
+            .spawn(async move { std::fs::create_dir_all(&dir) })
+            .await;
+        match created {
+            Ok(()) => {
+                cx.update(|cx| cx.open_with_system(&path));
+            }
+            Err(e) => {
+                tracing::warn!("settings: cannot make {}: {e}", path.display());
+                let message = match Cause::of(&e) {
+                    Cause::NoAccess => "Facet can\u{2019}t create it there. Choose another folder.",
+                    Cause::DiskFull => DISK_FULL,
+                    Cause::InUse | Cause::Unknown => SEE_THE_LOG,
+                };
+                let _ = model.update(cx, |m, cx| {
+                    m.problem = Some((
+                        Problem {
+                            title: "Couldn\u{2019}t open the folder",
+                            message,
+                        },
+                        false,
+                    ));
+                    cx.notify();
+                });
+            }
         }
-    }
+    })
+    .detach();
 }
 
 /// A Facet drop-down bound to one setting, opening directly over its field. Items are built

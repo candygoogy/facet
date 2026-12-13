@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use async_channel::{Sender, unbounded};
+use async_channel::{Receiver, Sender, unbounded};
 use gpui::{
     AnyView, App, AppContext as _, Bounds, Context, Global, GraphicalEnvironment, IntoElement,
     ParentElement as _, QuitMode, Render, Styled as _, Task, TitlebarOptions, WeakEntity, Window,
@@ -85,6 +85,8 @@ struct State {
     /// Waiting for a newly opened main window's initial `core.status()` reply to decide
     /// whether to show Welcome (avoids issuing a duplicate `Request::Status` pipe call).
     check_welcome_on_status: bool,
+    /// Kept alive here once [`watch_colours`] finishes initializing off-thread.
+    colour_watch: Option<ColourWatch>,
     /// True once [`ColourWatch`] is running and delivering colour/theme changes via
     /// [`Event::Colours`], so window activation can skip synchronous WinRT `UISettings` calls.
     colour_watch_alive: bool,
@@ -238,46 +240,61 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
             // The GPU stays for the count: the window it is warm for may come any moment.
             Ask::Warm | Ask::Cool => count_down(WARM_LINGER, cx),
         }
-        cx.spawn(async move |cx| {
-            // Kept, and so watching, for as long as the program runs.
-            let _watch = watch.await;
-            if _watch.is_some() {
-                cx.update(|cx| {
-                    cx.global_mut::<State>().colour_watch_alive = true;
-                });
-            }
-            while let Ok(event) = rx.recv().await {
-                match event {
-                    Event::Ask(ask) => {
-                        let Some((open, attach)) = cx.update(|cx| take_ask(ask, cx)) else {
-                            continue;
-                        };
-                        let settings = if let Some(attach) = attach {
-                            let read = cx.background_executor().spawn(async {
-                                let read = SettingsStore::read_ahead();
-                                measure::stamp("settings_read");
-                                read
-                            });
-                            if let Err(e) = attach.await {
-                                warn!("window: cannot take the GPU back: {e:#}");
-                            }
-                            measure::stamp("gpu_attached");
-                            Some(read.await)
-                        } else {
-                            None
-                        };
-                        cx.update(|cx| show(open, measure, settings, cx));
-                    }
-                    Event::Colours => cx.update(|cx| {
-                        follow_theme(cx);
-                        crate::widgets::motion::apply_system_reduce_motion(cx);
-                        crate::widgets::tooltip::refresh_tip_delay();
-                    }),
-                }
-            }
-        })
-        .detach();
+        spawn_event_loop(watch, rx, measure, cx);
     });
+}
+
+/// Keeps the background [`ColourWatch`] task alive without blocking the `rx` event loop: an
+/// immediate `Event::Ask` after a warm start is serviced right away instead of waiting behind
+/// cold WinRT `UISettings` initialization.
+fn spawn_event_loop(
+    watch: Task<Option<ColourWatch>>,
+    rx: Receiver<Event>,
+    measure: Option<Duration>,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        if let Some(watch) = watch.await {
+            cx.update(|cx| {
+                let state = cx.global_mut::<State>();
+                state.colour_watch = Some(watch);
+                state.colour_watch_alive = true;
+            });
+        }
+    })
+    .detach();
+    cx.spawn(async move |cx| {
+        while let Ok(event) = rx.recv().await {
+            match event {
+                Event::Ask(ask) => {
+                    let Some((open, attach)) = cx.update(|cx| take_ask(ask, cx)) else {
+                        continue;
+                    };
+                    let settings = if let Some(attach) = attach {
+                        let read = cx.background_executor().spawn(async {
+                            let read = SettingsStore::read_ahead();
+                            measure::stamp("settings_read");
+                            read
+                        });
+                        if let Err(e) = attach.await {
+                            warn!("window: cannot take the GPU back: {e:#}");
+                        }
+                        measure::stamp("gpu_attached");
+                        Some(read.await)
+                    } else {
+                        None
+                    };
+                    cx.update(|cx| show(open, measure, settings, cx));
+                }
+                Event::Colours => cx.update(|cx| {
+                    follow_theme(cx);
+                    crate::widgets::motion::apply_system_reduce_motion(cx);
+                    crate::widgets::tooltip::refresh_tip_delay();
+                }),
+            }
+        }
+    })
+    .detach();
 }
 
 /// `SNIP_UI_WARM_HEADLESS=1`: a warm start waits headless for its first window, which then
@@ -319,6 +336,7 @@ fn install(
         idle: None,
         ending: false,
         check_welcome_on_status: false,
+        colour_watch: None,
         colour_watch_alive: false,
     });
     cx.on_window_closed(|cx, closed_id| {
@@ -1084,5 +1102,27 @@ mod tests {
             assert_eq!(current.accent, sentinel.accent);
             assert_eq!(current.high_contrast, snip_win::high_contrast_colors());
         });
+    }
+
+    #[gpui::test]
+    fn event_loop_processes_asks_without_waiting_for_colour_watch(cx: &mut TestAppContext) {
+        let (_hold_tx, hold_rx) = async_channel::bounded::<()>(1);
+        let (tx, rx) = unbounded();
+        cx.update(|cx| {
+            install(theme_from_system(), test_core(), STAY, true, true, cx);
+            let pending_watch = cx.background_spawn(async move {
+                let _ = hold_rx.recv().await;
+                None
+            });
+            spawn_event_loop(pending_watch, rx, None, cx);
+        });
+        assert_eq!(state(cx), (true, false, false));
+        tx.try_send(Event::Ask(Ask::Cool)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            state(cx),
+            (false, false, false),
+            "Event::Ask must be processed immediately even while watch_colours is still pending"
+        );
     }
 }

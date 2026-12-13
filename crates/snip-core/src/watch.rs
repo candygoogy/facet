@@ -2,6 +2,8 @@
 //! notification, so an editor's several writes give one re-read.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -20,14 +22,20 @@ const SETTLE: Duration = Duration::from_millis(100);
 pub struct SettingsWatcher {
     /// The stop event, as a number so it can cross threads.
     stop: isize,
+    /// Set before signalling `stop` so an in-flight callback can abort retries immediately.
+    stopping: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl SettingsWatcher {
     /// Starts watching `folder` (not its subfolders). `on_change` runs on the watching
-    /// thread once the folder has been quiet for 100 ms after a change. `None` when the
-    /// folder cannot be watched.
-    pub fn start(folder: &Path, on_change: impl Fn() + Send + 'static) -> Option<SettingsWatcher> {
+    /// thread once the folder has been quiet for 100 ms after a change, receiving a flag
+    /// that turns `true` as soon as the watcher is being dropped. `None` when the folder
+    /// cannot be watched.
+    pub fn start(
+        folder: &Path,
+        on_change: impl Fn(&AtomicBool) + Send + 'static,
+    ) -> Option<SettingsWatcher> {
         let name: Vec<u16> = folder
             .as_os_str()
             .to_string_lossy()
@@ -55,17 +63,20 @@ impl SettingsWatcher {
             }
         };
         let (change_n, stop_n) = (change.0 as isize, stop.0 as isize);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let thread_stopping = Arc::clone(&stopping);
         let spawned = std::thread::Builder::new()
             .name("snip-settings-watch".into())
             .spawn(move || {
                 let (change, stop) = (HANDLE(change_n as *mut _), HANDLE(stop_n as *mut _));
-                watch(change, stop, &on_change);
+                watch(change, stop, &thread_stopping, &on_change);
                 // SAFETY: the notification handle is this thread's alone from here.
                 let _ = unsafe { FindCloseChangeNotification(change) };
             });
         match spawned {
             Ok(thread) => Some(SettingsWatcher {
                 stop: stop_n,
+                stopping,
                 thread: Some(thread),
             }),
             Err(_) => {
@@ -82,6 +93,7 @@ impl SettingsWatcher {
 
 impl Drop for SettingsWatcher {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
         let stop = HANDLE(self.stop as *mut _);
         // SAFETY: the event lives until it is closed below, after the thread has ended.
         let _ = unsafe { SetEvent(stop) };
@@ -94,7 +106,7 @@ impl Drop for SettingsWatcher {
 }
 
 /// The watching loop: waits for a change, then for 100 ms without one, then reports.
-fn watch(change: HANDLE, stop: HANDLE, on_change: &dyn Fn()) {
+fn watch(change: HANDLE, stop: HANDLE, stopping: &AtomicBool, on_change: &dyn Fn(&AtomicBool)) {
     let handles = [stop, change];
     let settle_ms = u32::try_from(SETTLE.as_millis()).unwrap_or(100);
     loop {
@@ -117,7 +129,10 @@ fn watch(change: HANDLE, stop: HANDLE, on_change: &dyn Fn()) {
                 return;
             }
         }
-        on_change();
+        if stopping.load(Ordering::Acquire) {
+            return;
+        }
+        on_change(stopping);
     }
 }
 

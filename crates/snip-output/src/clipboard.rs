@@ -12,7 +12,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -106,7 +106,7 @@ pub fn copy_image_then(
 /// sender goes first). `done` and the order of copies are as [`copy_image_then`] has them.
 pub fn copy_dib_then(
     block: DibBlock,
-    picture: Receiver<Arc<Bitmap>>,
+    picture: PictureReceiver,
     done: impl FnOnce(Result<(), ClipError>) + Send + 'static,
 ) -> ClipPng {
     let png = ClipPng::default();
@@ -388,19 +388,100 @@ struct Request {
     started_owner: bool,
 }
 
+struct LaterState {
+    bitmap: Option<Arc<Bitmap>>,
+    closed: bool,
+    cancelled: bool,
+}
+
+/// One-shot sender for a picture delivered after its CF_DIBV5 block is already on the
+/// clipboard ([`copy_dib_then`]). Dropping it without sending wakes the waiting PNG worker.
+pub struct PictureSender(Arc<(Mutex<LaterState>, Condvar)>);
+
+impl PictureSender {
+    /// Delivers `bitmap` to the waiting PNG worker unless the delayed PNG was already cancelled.
+    pub fn send(self, bitmap: Arc<Bitmap>) {
+        let mut s = lock(&self.0.0);
+        if !s.cancelled {
+            s.bitmap = Some(bitmap);
+        }
+        s.closed = true;
+        self.0.1.notify_all();
+    }
+}
+
+impl Drop for PictureSender {
+    fn drop(&mut self) {
+        let mut s = lock(&self.0.0);
+        if !s.closed {
+            s.closed = true;
+            self.0.1.notify_all();
+        }
+    }
+}
+
+/// Receiving half of [`picture_channel`]: wakeable on cancellation so a superseded delayed
+/// copy never stalls the shared PNG worker thread for [`PICTURE_WAIT`].
+pub struct PictureReceiver(Arc<(Mutex<LaterState>, Condvar)>);
+
+impl PictureReceiver {
+    /// Waits up to `timeout` for the picture, returning immediately on delivery, sender drop,
+    /// or cancellation.
+    fn recv_timeout(&self, timeout: Duration) -> Option<Arc<Bitmap>> {
+        let deadline = Instant::now() + timeout;
+        let mut s = lock(&self.0.0);
+        while s.bitmap.is_none() && !s.closed && !s.cancelled {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let (guard, wait) = self
+                .0
+                .1
+                .wait_timeout(s, rem)
+                .unwrap_or_else(PoisonError::into_inner);
+            s = guard;
+            if wait.timed_out() {
+                break;
+            }
+        }
+        if s.cancelled { None } else { s.bitmap.take() }
+    }
+
+    /// True once the sender has delivered a picture or been dropped.
+    pub fn is_closed(&self) -> bool {
+        lock(&self.0.0).closed
+    }
+}
+
+/// Creates a wakeable one-shot channel for [`copy_dib_then`].
+pub fn picture_channel() -> (PictureSender, PictureReceiver) {
+    let inner = Arc::new((
+        Mutex::new(LaterState {
+            bitmap: None,
+            closed: false,
+            cancelled: false,
+        }),
+        Condvar::new(),
+    ));
+    (PictureSender(Arc::clone(&inner)), PictureReceiver(inner))
+}
+
 /// A copied picture's CF_DIBV5.
 enum Dib {
     /// Written from the picture on the owner thread, which also makes the PNG from it.
     Of(Arc<Bitmap>),
     /// Written already; the picture for the PNG comes through the receiver.
-    Made(DibBlock, Receiver<Arc<Bitmap>>),
+    Made(DibBlock, PictureReceiver),
 }
 
 /// The picture a PNG is made from.
 enum PngSource {
     Ready(Arc<Bitmap>),
-    /// Still on its way ([`copy_dib_then`]); `None` if it never comes.
-    Later(Receiver<Arc<Bitmap>>),
+    /// Still on its way ([`copy_dib_then`]); `None` if it never comes or is cancelled.
+    Later(PictureReceiver),
 }
 
 /// How long a PNG waits for a picture still on its way ([`PngSource::Later`]). It comes a
@@ -418,7 +499,7 @@ impl PngSource {
     fn picture(self) -> Option<Arc<Bitmap>> {
         match self {
             PngSource::Ready(b) => Some(b),
-            PngSource::Later(rx) => rx.recv_timeout(PICTURE_WAIT).ok(),
+            PngSource::Later(rx) => rx.recv_timeout(PICTURE_WAIT),
         }
     }
 }
@@ -469,6 +550,9 @@ static OWNER: Mutex<Option<Owner>> = Mutex::new(None);
 struct PendingPng {
     /// Set when the PNG is not wanted any more; the encoder checks it between bands of rows.
     stop: Arc<AtomicBool>,
+    /// Shared condvar for a delayed [`PngSource::Later`] bitmap so dropping cancels the wait
+    /// immediately instead of blocking the shared PNG worker for [`PICTURE_WAIT`].
+    cancel: Option<Arc<(Mutex<LaterState>, Condvar)>>,
     /// `None` only once [`PendingPng::bytes`] has taken it.
     job: Option<PngJob>,
 }
@@ -506,9 +590,14 @@ fn png_worker() -> Option<&'static mpsc::Sender<PngWork>> {
                             shared,
                             reply,
                         } = job;
-                        // A picture still on its way is waited for here, off the owner thread.
-                        let source = source.picture();
-                        let png = if stop.load(Ordering::Relaxed) {
+                        // A picture still on its way is waited for here, off the owner thread;
+                        // skip waiting altogether if this job was already cancelled in the queue.
+                        let source = if stop.load(Ordering::Acquire) {
+                            None
+                        } else {
+                            source.picture()
+                        };
+                        let png = if stop.load(Ordering::Acquire) {
                             None
                         } else if let Some(source) = &source {
                             // A panic in the encoder leaves the clipboard without its PNG;
@@ -541,6 +630,10 @@ impl PendingPng {
     /// once made.
     fn start(source: PngSource, shared: ClipPng) -> PendingPng {
         let stop = Arc::new(AtomicBool::new(false));
+        let cancel = match &source {
+            PngSource::Ready(_) => None,
+            PngSource::Later(rx) => Some(Arc::clone(&rx.0)),
+        };
         let (reply, rx) = mpsc::sync_channel(1);
         let job = match png_worker() {
             Some(tx) => match tx.send(PngWork {
@@ -556,6 +649,7 @@ impl PendingPng {
         };
         PendingPng {
             stop,
+            cancel,
             job: Some(job),
         }
     }
@@ -582,7 +676,13 @@ impl PendingPng {
 
 impl Drop for PendingPng {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        if let Some(later) = &self.cancel {
+            let mut s = lock(&later.0);
+            s.cancelled = true;
+            s.bitmap = None;
+            later.1.notify_all();
+        }
     }
 }
 
@@ -1989,23 +2089,49 @@ mod tests {
             dibv5(&opaque).as_slice()
         );
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = picture_channel();
         let shared = ClipPng::default();
         let pending = PendingPng::start(PngSource::Later(rx), shared.clone());
-        tx.send(Arc::new(opaque.clone())).unwrap();
+        tx.send(Arc::new(opaque.clone()));
         assert_eq!(decode_png(&pending.bytes()).as_ref(), Some(&opaque));
         assert!(shared.get().is_some());
         // The picture never comes: no PNG, and nothing waits for ever.
-        let (tx, rx) = mpsc::channel::<Arc<Bitmap>>();
+        let (tx, rx) = picture_channel();
         let pending = PendingPng::start(PngSource::Later(rx), ClipPng::default());
         drop(tx);
         assert!(pending.bytes().is_empty());
         // Its sender is kept but never sends (the UI thread is stuck at the session's end):
         // the wait gives up instead of holding the clipboard open for ever.
-        let (tx, rx) = mpsc::channel::<Arc<Bitmap>>();
+        let (tx, rx) = picture_channel();
         let pending = PendingPng::start(PngSource::Later(rx), ClipPng::default());
         assert!(pending.bytes().is_empty());
         drop(tx);
+    }
+
+    #[test]
+    fn cancelled_later_picture_wakes_waiter_without_waiting_for_timeout() {
+        let (_tx, rx) = picture_channel();
+        let cancel = Arc::clone(&rx.0);
+        let started = Instant::now();
+        let waiter = std::thread::spawn(move || rx.recv_timeout(Duration::from_secs(10)));
+        {
+            let mut s = lock(&cancel.0);
+            s.cancelled = true;
+            cancel.1.notify_all();
+        }
+        assert!(waiter.join().unwrap().is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancellation must wake the waiter immediately rather than waiting out the timeout"
+        );
+
+        // Dropping a superseded `Later` PendingPng unblocks `png_worker` for the next copy.
+        let (_stuck_tx, stuck_rx) = picture_channel();
+        let older = PendingPng::start(PngSource::Later(stuck_rx), ClipPng::default());
+        let b = Arc::new(crate::encode::tests::pattern(16, 16));
+        let newer = PendingPng::start(PngSource::Ready(Arc::clone(&b)), ClipPng::default());
+        drop(older);
+        assert!(!newer.bytes().is_empty());
     }
 
     #[test]

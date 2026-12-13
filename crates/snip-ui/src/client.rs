@@ -271,7 +271,7 @@ pub struct SettingsStore {
     saved: Settings,
     /// Metadata stamp of the file as last read or written (`None` if unreadable/unparsed).
     stamp: Option<FileStamp>,
-    core: Box<dyn Tell>,
+    core: Arc<dyn Tell>,
 }
 
 impl SettingsStore {
@@ -328,7 +328,20 @@ impl SettingsStore {
             saved: current.clone(),
             current,
             stamp,
-            core,
+            core: Arc::from(core),
+        }
+    }
+
+    /// Clones the in-memory settings snapshot and Core notifier without reading the settings
+    /// file from disk again (used when creating the sibling view in
+    /// [`crate::main_window::MainWindow`]).
+    pub(crate) fn clone_snapshot(&self) -> SettingsStore {
+        SettingsStore {
+            path: self.path.clone(),
+            current: self.current.clone(),
+            saved: self.saved.clone(),
+            stamp: self.stamp,
+            core: Arc::clone(&self.core),
         }
     }
 
@@ -606,6 +619,26 @@ mod tests {
         assert!(store.reload());
         assert!(!store.get().general.tray_icon);
         assert!(store.get().screenshots.sound);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clone_snapshot_reuses_loaded_settings_and_stamp_without_reading_disk() {
+        let dir = scratch("clone-snapshot");
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[general]\ntray_icon = true\n").unwrap();
+        let core = FakeCore::default();
+        let store = SettingsStore::open(Some(path.clone()), Box::new(core.clone()));
+        assert!(store.get().general.tray_icon);
+
+        let mut cloned = store.clone_snapshot();
+        assert_eq!(cloned.get(), store.get());
+        assert_eq!(cloned.saved(), store.saved());
+        assert_eq!(cloned.path(), store.path());
+        // The cloned store keeps the same FileStamp so an immediate reload skips disk reads.
+        assert!(!cloned.reload());
+        cloned.tell_changed();
+        assert_eq!(*core.0.lock().unwrap(), vec![Request::SettingsChanged]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

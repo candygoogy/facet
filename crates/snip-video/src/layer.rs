@@ -335,6 +335,7 @@ unsafe extern "system" fn layer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     if let Some(r) = transient::frame_message(hwnd, msg) {
         return r;
     }
+    snip_win::invalidate_monitors_if_changed(msg, wp.0);
     note_theme_change(msg, lp.0);
     // SAFETY: the default handling of our own window's message.
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
