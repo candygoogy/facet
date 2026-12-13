@@ -102,6 +102,26 @@ pub fn vignette_alpha(u: f32, v: f32, center: f32, edge: f32) -> f32 {
 }
 
 /// Premultiplied BGRA bitmap of `(size.w + 2 * pad) × (size.h + 2 * pad)` holding the
+/// Premultiplied BGRA pixel for every 8-bit alpha value under [`DIM_RGB`].
+fn dim_premul_lut() -> &'static [[u8; 4]; 256] {
+    static LUT: std::sync::OnceLock<[[u8; 4]; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let [r_base, g_base, b_base] = [
+            f32::from(DIM_RGB[0]) / 255.0,
+            f32::from(DIM_RGB[1]) / 255.0,
+            f32::from(DIM_RGB[2]) / 255.0,
+        ];
+        std::array::from_fn(|a| {
+            let a_u8 = a as u8;
+            let af = f32::from(a_u8);
+            let r = ((r_base * af).round() as u8).min(a_u8);
+            let g = ((g_base * af).round() as u8).min(a_u8);
+            let b = ((b_base * af).round() as u8).min(a_u8);
+            [b, g, r, a_u8]
+        })
+    })
+}
+
 /// Studio Vignette gradient.
 ///
 /// The inner `size` region samples pixel centers `(x + 0.5) / size.w`,
@@ -124,11 +144,13 @@ pub fn vignette_bitmap(size: Size, center: f32, edge: f32, pad: u32) -> Bitmap {
     let pad_usize = pad as usize;
     let w_usize = size.w as usize;
     let h_usize = size.h as usize;
-    let [r_base, g_base, b_base] = [
-        f32::from(DIM_RGB[0]) / 255.0,
-        f32::from(DIM_RGB[1]) / 255.0,
-        f32::from(DIM_RGB[2]) / 255.0,
-    ];
+    let premul = dim_premul_lut();
+
+    if !finite_params {
+        // Non-finite parameters produce base_a = 0.0; only the Bayer dither can move alpha
+        // above 0, which still rounds to 0 since |BAYER_DITHER| < 0.5 / 255.0.
+        return bitmap;
+    }
 
     // Precompute horizontal normalized ellipse coordinates once across all rows.
     let dx2: Vec<f32> = (0..w_usize)
@@ -150,16 +172,18 @@ pub fn vignette_bitmap(size: Size, center: f32, edge: f32, pad: u32) -> Bitmap {
         // it as its mirror on the left: where the two squared distances are the same bit
         // for bit (at the dim's width, all of them), the root and the power are worked out
         // once for the pair, which halves the cost of the bitmap.
-        if finite_params {
-            for ix in 0..w_usize {
-                let mirror = w_usize - 1 - ix;
-                curve[ix] = if mirror < ix && dx2[mirror].to_bits() == dx2[ix].to_bits() {
-                    curve[mirror]
+        for ix in 0..w_usize {
+            let mirror = w_usize - 1 - ix;
+            curve[ix] = if mirror < ix && dx2[mirror].to_bits() == dx2[ix].to_bits() {
+                curve[mirror]
+            } else {
+                let d2 = dx2[ix] + dy2;
+                if d2 >= 1.0 {
+                    1.0
                 } else {
-                    let d = (dx2[ix] + dy2).sqrt();
-                    d.clamp(0.0, 1.0).powf(VIGNETTE_GAMMA)
-                };
-            }
+                    d2.sqrt().powf(VIGNETTE_GAMMA)
+                }
+            };
         }
         let bayer_row = &BAYER_DITHER[iy & 3];
         let row_start = (pad_usize + iy) * stride;
@@ -177,18 +201,10 @@ pub fn vignette_bitmap(size: Size, center: f32, edge: f32, pad: u32) -> Bitmap {
                 .zip(&curve)
                 .enumerate()
             {
-                let base_a = if finite_params {
-                    (center + span * t).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                let base_a = (center + span * t).clamp(0.0, 1.0);
                 let a_f = (base_a + bayer_row[ix & 3]).clamp(0.0, 1.0);
                 let a = (a_f * 255.0).round() as u8;
-                let af = f32::from(a);
-                let r = ((r_base * af).round() as u8).min(a);
-                let g = ((g_base * af).round() as u8).min(a);
-                let b = ((b_base * af).round() as u8).min(a);
-                *px = [b, g, r, a];
+                *px = premul[usize::from(a)];
             }
             if pad_usize > 0 {
                 let first = [inner[0], inner[1], inner[2], inner[3]];
