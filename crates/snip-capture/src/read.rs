@@ -713,9 +713,7 @@ fn paste_luma(
             if stop() {
                 return None;
             }
-            for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
-                *d = luma_bgra(*s);
-            }
+            luma_slice(dst, src);
         }
         return Some(());
     }
@@ -730,11 +728,120 @@ fn paste_luma(
         ) else {
             break;
         };
-        for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
-            *d = luma_bgra(*s);
-        }
+        luma_slice(dst, src);
     }
     Some(())
+}
+
+/// Converts BGRA pixels in `src` (`4 * dst.len()` bytes) into BT.709 luma bytes in `dst`,
+/// matching [`luma_bgra`] bit for bit.
+fn luma_slice(dst: &mut [u8], src: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-checked AVX2 support above.
+            unsafe { luma_slice_avx2(dst, src) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: runtime-checked SSSE3 support above.
+            unsafe { luma_slice_ssse3(dst, src) };
+            return;
+        }
+    }
+    luma_slice_scalar(dst, src);
+}
+
+#[inline]
+fn luma_slice_scalar(dst: &mut [u8], src: &[u8]) {
+    for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+        *d = luma_bgra(*s);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn luma_slice_avx2(dst: &mut [u8], src: &[u8]) {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm_packus_epi16, _mm_storeu_si128, _mm256_add_epi32,
+        _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_hadd_epi32, _mm256_loadu_si256,
+        _mm256_madd_epi16, _mm256_packus_epi32, _mm256_permute4x64_epi64, _mm256_set1_epi32,
+        _mm256_setr_epi16, _mm256_srli_epi32, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+    };
+
+    let n = dst.len().min(src.len() / 4);
+    let blocks = n / 16;
+    let zero = _mm256_set1_epi32(0);
+    let c128 = _mm256_set1_epi32(128);
+    // BT.709 weights `[b=19, g=183, r=54, a=0]` matching `snip_geometry::luma_bgra`.
+    let weights = _mm256_setr_epi16(
+        19, 183, 54, 0, 19, 183, 54, 0, 19, 183, 54, 0, 19, 183, 54, 0,
+    );
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+
+    for k in 0..blocks {
+        // SAFETY: `k < blocks` ensures `k * 64 + 64 <= src.len()` and `k * 16 + 16 <= dst.len()`.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src_ptr.add(k * 64).cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(src_ptr.add(k * 64 + 32).cast::<__m256i>());
+
+            let lo0 = _mm256_madd_epi16(_mm256_unpacklo_epi8(v0, zero), weights);
+            let hi0 = _mm256_madd_epi16(_mm256_unpackhi_epi8(v0, zero), weights);
+            let y0 = _mm256_srli_epi32(_mm256_add_epi32(_mm256_hadd_epi32(lo0, hi0), c128), 8);
+
+            let lo1 = _mm256_madd_epi16(_mm256_unpacklo_epi8(v1, zero), weights);
+            let hi1 = _mm256_madd_epi16(_mm256_unpackhi_epi8(v1, zero), weights);
+            let y1 = _mm256_srli_epi32(_mm256_add_epi32(_mm256_hadd_epi32(lo1, hi1), c128), 8);
+
+            let p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(y0, y1), 0xD8);
+            let p8 = _mm_packus_epi16(
+                _mm256_castsi256_si128(p16),
+                _mm256_extracti128_si256(p16, 1),
+            );
+            _mm_storeu_si128(dst_ptr.add(k * 16).cast::<__m128i>(), p8);
+        }
+    }
+    luma_slice_scalar(&mut dst[blocks * 16..], &src[blocks * 64..]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn luma_slice_ssse3(dst: &mut [u8], src: &[u8]) {
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_hadd_epi32, _mm_loadu_si128, _mm_madd_epi16, _mm_packs_epi32,
+        _mm_packus_epi16, _mm_set1_epi32, _mm_setr_epi16, _mm_srli_epi32, _mm_storel_epi64,
+        _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+    };
+
+    let n = dst.len().min(src.len() / 4);
+    let blocks = n / 8;
+    let zero = _mm_set1_epi32(0);
+    let c128 = _mm_set1_epi32(128);
+    let weights = _mm_setr_epi16(19, 183, 54, 0, 19, 183, 54, 0);
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+
+    for k in 0..blocks {
+        // SAFETY: `k < blocks` ensures `k * 32 + 32 <= src.len()` and `k * 8 + 8 <= dst.len()`.
+        unsafe {
+            let v0 = _mm_loadu_si128(src_ptr.add(k * 32).cast::<__m128i>());
+            let v1 = _mm_loadu_si128(src_ptr.add(k * 32 + 16).cast::<__m128i>());
+
+            let lo0 = _mm_madd_epi16(_mm_unpacklo_epi8(v0, zero), weights);
+            let hi0 = _mm_madd_epi16(_mm_unpackhi_epi8(v0, zero), weights);
+            let y0 = _mm_srli_epi32(_mm_add_epi32(_mm_hadd_epi32(lo0, hi0), c128), 8);
+
+            let lo1 = _mm_madd_epi16(_mm_unpacklo_epi8(v1, zero), weights);
+            let hi1 = _mm_madd_epi16(_mm_unpackhi_epi8(v1, zero), weights);
+            let y1 = _mm_srli_epi32(_mm_add_epi32(_mm_hadd_epi32(lo1, hi1), c128), 8);
+
+            let p16 = _mm_packs_epi32(y0, y1);
+            let p8 = _mm_packus_epi16(p16, zero);
+            _mm_storel_epi64(dst_ptr.add(k * 8).cast::<__m128i>(), p8);
+        }
+    }
+    luma_slice_scalar(&mut dst[blocks * 8..], &src[blocks * 32..]);
 }
 
 /// The pixels under `region`, opaque, in normal colours and 8 bits per channel (HDR monitors
@@ -1359,5 +1466,47 @@ mod tests {
         assert!(!lit);
         assert!(is_all_black(&black));
         assert!(black.bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn simd_luma_matches_luma_bgra_across_patterns_and_tails() {
+        for len in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 257] {
+            let mut seed = 0x517C_C1B7u32 ^ (len as u32);
+            let mut src = vec![0u8; len * 4];
+            for px in src.as_chunks_mut::<4>().0 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *px = [
+                    (seed >> 1) as u8,
+                    (seed >> 9) as u8,
+                    (seed >> 17) as u8,
+                    (seed >> 25) as u8,
+                ];
+            }
+            let expected: Vec<u8> = src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&p| luma_bgra(p))
+                .collect();
+            let mut got = vec![0xAAu8; len];
+            luma_slice(&mut got, &src);
+            assert_eq!(got, expected, "dispatch len={len}");
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("ssse3") {
+                    got.fill(0xAA);
+                    // SAFETY: runtime-checked SSSE3 support above.
+                    unsafe { luma_slice_ssse3(&mut got, &src) };
+                    assert_eq!(got, expected, "ssse3 len={len}");
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    got.fill(0xAA);
+                    // SAFETY: runtime-checked AVX2 support above.
+                    unsafe { luma_slice_avx2(&mut got, &src) };
+                    assert_eq!(got, expected, "avx2 len={len}");
+                }
+            }
+        }
     }
 }
