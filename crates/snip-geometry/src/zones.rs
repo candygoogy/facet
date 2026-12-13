@@ -398,8 +398,10 @@ impl ZoneTree {
         }
         let count = input.len();
         // Larger first, so every parent is placed before its children; among equals, outer
-        // kind and shallower source depth come first, then input order.
-        input.sort_by_key(|(i, z)| (std::cmp::Reverse(area(&z.rect)), z.kind, z.depth, *i));
+        // kind and shallower source depth come first, then input order. Input orders are
+        // distinct, so an unstable sort gives the same order.
+        input
+            .sort_unstable_by_key(|(i, z)| (std::cmp::Reverse(area(&z.rect)), z.kind, z.depth, *i));
         let mut zones = Vec::with_capacity(count + 1);
         zones.push(root);
         // Per placed zone: its input order (to keep children in it) and its parent.
