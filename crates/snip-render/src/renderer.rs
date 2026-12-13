@@ -3299,7 +3299,7 @@ unsafe fn copy_rows(
         .chunks_mut(band_bytes)
         .map(std::sync::Mutex::new)
         .collect();
-    snip_win::split(bands.len(), &|i| {
+    let whole = snip_win::split(bands.len(), &|i| {
         if stopped.load(Ordering::Relaxed) || stop() {
             stopped.store(true, Ordering::Relaxed);
             return;
@@ -3308,8 +3308,14 @@ unsafe fn copy_rows(
             copy_band(&mut band, i * BAND);
         }
     });
+    drop(bands);
     if stopped.load(Ordering::Relaxed) {
         return None;
+    }
+    if !whole {
+        // A task panicked and may have left its band unwritten: copy all of it here, as
+        // before the copy was split, so the picture is whole or the panic surfaces as it did.
+        copy_band(&mut bgra, 0);
     }
     Some(bgra)
 }

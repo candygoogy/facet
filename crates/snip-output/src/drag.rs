@@ -336,11 +336,17 @@ pub fn drag_thumbnail(picture: &Bitmap) -> Bitmap {
             .chunks_mut(out_stride * band_rows)
             .map(std::sync::Mutex::new)
             .collect();
-        snip_win::split(bands.len(), &|i| {
+        let whole = snip_win::split(bands.len(), &|i| {
             if let Ok(mut band) = bands[i].lock() {
                 render_band(&mut band, i * band_rows);
             }
         });
+        drop(bands);
+        if !whole {
+            // A task panicked and may have left its band unwritten: do all of it here, as before
+            // the work was split, so the result is whole or the panic surfaces as it did.
+            render_band(&mut out.bgra, 0);
+        }
     }
     out
 }

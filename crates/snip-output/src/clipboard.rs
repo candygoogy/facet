@@ -1691,11 +1691,17 @@ fn decode_dib(b: &[u8]) -> Option<Bitmap> {
             .chunks_mut(stride * SPLIT_ROWS)
             .map(Mutex::new)
             .collect();
-        snip_win::split(bands.len(), &|i| {
+        let whole = snip_win::split(bands.len(), &|i| {
             if let Ok(mut band) = bands[i].lock() {
                 convert_band(&mut band, i * SPLIT_ROWS);
             }
         });
+        drop(bands);
+        if !whole {
+            // A task panicked and may have left its band unwritten: do all of it here, as before
+            // the work was split, so the result is whole or the panic surfaces as it did.
+            convert_band(&mut bgra, 0);
+        }
     }
     Some(Bitmap {
         size: Size { w, h },
@@ -1737,11 +1743,17 @@ fn decode_dib24(b: &[u8]) -> Option<Bitmap> {
             .chunks_mut(dst_stride * SPLIT_ROWS)
             .map(Mutex::new)
             .collect();
-        snip_win::split(bands.len(), &|i| {
+        let whole = snip_win::split(bands.len(), &|i| {
             if let Ok(mut band) = bands[i].lock() {
                 convert_band(&mut band, i * SPLIT_ROWS);
             }
         });
+        drop(bands);
+        if !whole {
+            // A task panicked and may have left its band unwritten: do all of it here, as before
+            // the work was split, so the result is whole or the panic surfaces as it did.
+            convert_band(&mut bgra, 0);
+        }
     }
     Some(Bitmap {
         size: Size { w, h },
