@@ -661,6 +661,7 @@ impl State {
                     traced = Some(TraceRow {
                         paint_start_qpc: vblank_guard::qpc_now(),
                         kind: s.press.map_or(TraceKind::Free, trace_kind),
+                        highlight: changes_highlight,
                         ..TraceRow::default()
                     });
                 }
@@ -1063,6 +1064,17 @@ impl State {
                 self.first_parts.add(|p| &mut p.layers_ms, layers);
             }
             if commit {
+                // A frame of the compositor's layers alone (no layer was due): traced too, so
+                // a crossing the line and bands show is in the trace ([`frame_trace`]).
+                if trace_on && traced.is_none() {
+                    traced = Some(TraceRow {
+                        paint_start_qpc: vblank_guard::qpc_now(),
+                        kind: s.press.map_or(TraceKind::Free, trace_kind),
+                        highlight: changes_highlight,
+                        layers_only: true,
+                        ..TraceRow::default()
+                    });
+                }
                 let committing = Instant::now();
                 w.stack.commit()?;
                 commit_took = committing.elapsed();
@@ -1114,13 +1126,18 @@ impl State {
                 let freq = vblank_guard::qpc_freq();
                 row.window = index;
                 row.frame = trace.next_frame(index);
-                row.signal_qpc = w.signal_qpc;
-                // The clock as it was at the signal: during a drag of the selection it learns
-                // this frame's sample below.
-                row.guard_next_vblank_qpc =
-                    w.signal_qpc.and_then(|q| w.vblank.next_refresh(q, freq));
-                row.guard = w.guard_look.take();
-                row.present_id = w.marks.target.last_present_count();
+                // A frame of the layers alone went out on no frame signal and presented
+                // nothing: those columns stay empty, and the signal's guard look waits for
+                // the frame that presents.
+                if !row.layers_only {
+                    row.signal_qpc = w.signal_qpc;
+                    // The clock as it was at the signal: during a drag of the selection it
+                    // learns this frame's sample below.
+                    row.guard_next_vblank_qpc =
+                        w.signal_qpc.and_then(|q| w.vblank.next_refresh(q, freq));
+                    row.guard = w.guard_look.take();
+                    row.present_id = w.marks.target.last_present_count();
+                }
                 row.sample = sample;
                 // One more call per frame: only when asked for ([`frame_trace`]).
                 row.comp_next_frame_qpc = frame_trace::compositor_on()
