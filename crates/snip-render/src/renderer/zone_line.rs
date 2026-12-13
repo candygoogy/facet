@@ -169,8 +169,13 @@ impl ZoneLine {
             return Ok(false);
         };
         let pieces = line_pieces(&t.at, rect);
-        for (visual, piece) in self.pieces.iter().zip(&pieces) {
-            set_piece(visual, piece).map_err(win("render: ZoneLine::place"))?;
+        // An edge usually stretches with the very same clip. Derive the
+        // old pieces from the last successful placement. If a call fails
+        // midway, the next placement must set every property again.
+        let previous = self.placed.take().map(|r| line_pieces(&t.at, r));
+        for (i, (visual, piece)) in self.pieces.iter().zip(&pieces).enumerate() {
+            set_piece(visual, piece, previous.as_ref().map(|old| &old[i]))
+                .map_err(win("render: ZoneLine::place"))?;
         }
         self.placed = Some(rect);
         Ok(true)
@@ -201,7 +206,11 @@ impl ZoneLine {
 }
 
 /// One piece of the line shows its part of the template where [`LinePiece`] puts it.
-fn set_piece(visual: &IDCompositionVisual, piece: &LinePiece) -> windows::core::Result<()> {
+fn set_piece(
+    visual: &IDCompositionVisual,
+    piece: &LinePiece,
+    previous: Option<&LinePiece>,
+) -> windows::core::Result<()> {
     let c = piece.clip;
     let clip = D2D_RECT_F {
         left: c.left as f32,
@@ -219,7 +228,12 @@ fn set_piece(visual: &IDCompositionVisual, piece: &LinePiece) -> windows::core::
     // SAFETY: plain calls on a live visual; the clip is in its content's pixels, and the
     // transform moves both.
     unsafe {
-        visual.SetClip2(&clip)?;
-        visual.SetTransform2(&m)
+        if previous.is_none_or(|old| old.clip != piece.clip) {
+            visual.SetClip2(&clip)?;
+        }
+        if previous.is_none_or(|old| old.offset != piece.offset || old.scale != piece.scale) {
+            visual.SetTransform2(&m)?;
+        }
     }
+    Ok(())
 }
