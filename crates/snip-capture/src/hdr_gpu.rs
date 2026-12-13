@@ -52,11 +52,11 @@ use std::sync::{Mutex, PoisonError};
 
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device,
-    ID3D11Device1, ID3D11DeviceContext1, ID3D11Multithread, ID3D11PixelShader,
-    ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
-    ID3DDeviceContextState,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BUFFER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_VIEWPORT, ID3D11Buffer, ID3D11Device, ID3D11Device1, ID3D11DeviceContext1,
+    ID3D11Multithread, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11VertexShader, ID3DDeviceContextState,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -364,13 +364,26 @@ fn source_view(gpu: &Gpu<'_>, src: &ID3D11Texture2D) -> Option<ID3D11ShaderResou
     view
 }
 
-/// Converts `src` (`DXGI_FORMAT_R16G16B16A16_FLOAT`, `w` x `h`) into a new
+/// Whether `t` is a `w` x `h` `B8G8R8A8_UNORM` texture bound as both shader resource and
+/// render target, ready to receive the HDR-to-SDR draw.
+fn fits_target(t: &ID3D11Texture2D, w: u32, h: u32) -> bool {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `desc` is a valid out pointer.
+    unsafe { t.GetDesc(&mut desc) };
+    let needed = D3D11_BIND_SHADER_RESOURCE.0 as u32 | D3D11_BIND_RENDER_TARGET.0 as u32;
+    (desc.Width, desc.Height, desc.Format) == (w, h, DXGI_FORMAT_B8G8R8A8_UNORM)
+        && desc.BindFlags & needed == needed
+}
+
+/// Converts `src` (`DXGI_FORMAT_R16G16B16A16_FLOAT`, `w` x `h`) into a
 /// `DXGI_FORMAT_B8G8R8A8_UNORM` texture on `gpu.device` with one draw on `gpu.context`,
-/// isolated from the caller's state (see the module notes). With `wait`, the graphics card
-/// has finished when this returns; otherwise the draw is only sent (`Flush`), as the SDR
-/// copy in `freeze::keep`. Returns `None` if GPU conversion is unavailable (caller falls back
-/// to CPU [`crate::hdr::HalfToSrgb8`]) or this thread does not own the context
-/// ([`Gpu::owns_context`]: the D3D lock does not protect the owner's Direct2D drawing).
+/// isolated from the caller's state (see the module notes). Reuses `ahead` (taken) when it
+/// was pre-allocated for this size with render-target + shader-resource binding, else creates
+/// a new texture. With `wait`, the graphics card has finished when this returns; otherwise
+/// the draw is only sent (`Flush`), as the SDR copy in `freeze::keep`. Returns `None` if GPU
+/// conversion is unavailable (caller falls back to CPU [`crate::hdr::HalfToSrgb8`]) or this
+/// thread does not own the context ([`Gpu::owns_context`]: the D3D lock does not protect the
+/// owner's Direct2D drawing).
 pub(crate) fn convert_hdr_to_sdr(
     gpu: &Gpu<'_>,
     src: &ID3D11Texture2D,
@@ -378,15 +391,19 @@ pub(crate) fn convert_hdr_to_sdr(
     h: u32,
     sdr_white_nits: f32,
     wait: bool,
+    ahead: &mut Option<ID3D11Texture2D>,
 ) -> Option<ID3D11Texture2D> {
     if w == 0 || h == 0 || !gpu.owns_context {
         return None;
     }
     let mut guard = CONVERTER.lock().unwrap_or_else(PoisonError::into_inner);
     let conv = converter_for(&mut guard, gpu)?;
-    let out = gpu
-        .texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Target, None)
-        .ok()?;
+    let out = match ahead.take_if(|t| fits_target(t, w, h)) {
+        Some(t) => t,
+        None => gpu
+            .texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Target, None)
+            .ok()?,
+    };
     let mut rtv: Option<ID3D11RenderTargetView> = None;
     // SAFETY: `out` is a live render-target texture on `gpu.device`; a default view.
     unsafe {
@@ -486,7 +503,9 @@ pub(crate) fn warm(device: &ID3D11Device) -> bool {
             Some(&black),
         )
         .ok()
-        .and_then(|src| convert_hdr_to_sdr(&gpu, &src, WARM_SIDE, WARM_SIDE, 80.0, false))
+        .and_then(|src| {
+            convert_hdr_to_sdr(&gpu, &src, WARM_SIDE, WARM_SIDE, 80.0, false, &mut None)
+        })
         .is_some()
 }
 
@@ -577,8 +596,11 @@ mod tests {
     /// through the copy made for a frame without shader binding. The conversion is only sent;
     /// the read-back's map waits for it with no deadline, so a loaded machine where the card
     /// takes longer than `GPU_WAIT` slows the test down instead of failing it.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
     fn gpu_hdr_to_sdr_matches_cpu_within_one_lsb() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         let Some((dev, ctx)) = hardware_device() else {
             return;
         };
@@ -655,7 +677,7 @@ mod tests {
             (unbound.as_ref().unwrap(), 240.0),
             (readable.as_ref().unwrap(), 400.0),
         ] {
-            let out = convert_hdr_to_sdr(&gpu, src, w, h, nits, false)
+            let out = convert_hdr_to_sdr(&gpu, src, w, h, nits, false, &mut None)
                 .expect("hardware HDR-to-SDR conversion should succeed");
             let area = D3D11_BOX {
                 left: 0,
@@ -704,6 +726,7 @@ mod tests {
     /// it found it: what Direct2D bound before is still bound after.
     #[test]
     fn conversion_keeps_the_callers_context_state() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         let Some((dev, ctx)) = hardware_device() else {
             return;
         };
@@ -765,7 +788,7 @@ mod tests {
             ctx.RSSetViewports(Some(&[my_viewport]));
         }
 
-        let out = convert_hdr_to_sdr(&gpu, src.as_ref().unwrap(), 32, 8, 200.0, false);
+        let out = convert_hdr_to_sdr(&gpu, src.as_ref().unwrap(), 32, 8, 200.0, false, &mut None);
         assert!(
             out.is_some(),
             "the conversion should run on the caller's device"
@@ -805,6 +828,7 @@ mod tests {
     /// is waited for with a deadline (the read-back's map waits), as in the test above.
     #[test]
     fn worker_copies_hdr_and_the_owner_converts_it() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         let Some((dev, ctx)) = hardware_device() else {
             return;
         };
@@ -835,7 +859,8 @@ mod tests {
             )
             .unwrap();
 
-        let shot = crate::freeze::keep_half_float(&worker, &src, w, h, 200.0, false).unwrap();
+        let shot =
+            crate::freeze::keep_half_float(&worker, &src, w, h, 200.0, false, &mut None).unwrap();
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: `desc` is a valid out pointer.
         unsafe { shot.texture().GetDesc(&mut desc) };
@@ -845,7 +870,8 @@ mod tests {
         );
 
         let finished = crate::freeze::finish_shot(&owner, shot).unwrap();
-        let direct = crate::freeze::keep_half_float(&owner, &src, w, h, 200.0, false).unwrap();
+        let direct =
+            crate::freeze::keep_half_float(&owner, &src, w, h, 200.0, false, &mut None).unwrap();
         let area = D3D11_BOX {
             left: 0,
             top: 0,
@@ -870,10 +896,103 @@ mod tests {
         assert_eq!(read(finished.texture()), read(direct.texture()));
     }
 
+    #[test]
+    fn convert_hdr_to_sdr_reuses_warm_target_texture_and_rejects_mismatched_one() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((dev, ctx)) = hardware_device() else {
+            return;
+        };
+        let gpu = Gpu {
+            device: &dev,
+            context: &ctx,
+            owns_context: true,
+        };
+        let (w, h) = (16u32, 4u32);
+        let half: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let v = i as f32 / 16.0;
+                [v, v * 0.5, 1.5, 1.0]
+            })
+            .flat_map(|c| f32_to_half_bits(c).to_le_bytes())
+            .collect();
+        let src = gpu
+            .texture(
+                w,
+                h,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                Use::Shown,
+                Some(&half),
+            )
+            .unwrap();
+        let fresh = convert_hdr_to_sdr(&gpu, &src, w, h, 200.0, false, &mut None).unwrap();
+
+        // Matching warm render-target texture is taken and reused in-place.
+        let warm = gpu
+            .texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Target, None)
+            .unwrap();
+        let warm_raw = warm.as_raw();
+        let mut ahead = Some(warm);
+        let reused = convert_hdr_to_sdr(&gpu, &src, w, h, 200.0, false, &mut ahead).unwrap();
+        assert!(ahead.is_none(), "warm render target must be consumed");
+        assert_eq!(
+            reused.as_raw(),
+            warm_raw,
+            "warm render target must be reused without allocating a new texture"
+        );
+
+        // A shader-resource-only (`Use::Shown`) texture lacks RENDER_TARGET and is left alone.
+        let shown_only = gpu
+            .texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Shown, None)
+            .unwrap();
+        let shown_raw = shown_only.as_raw();
+        let mut wrong_bind = Some(shown_only);
+        let fallback = convert_hdr_to_sdr(&gpu, &src, w, h, 200.0, false, &mut wrong_bind).unwrap();
+        assert!(wrong_bind.is_some(), "non-target texture must not be taken");
+        assert_ne!(fallback.as_raw(), shown_raw);
+
+        // Wrong dimensions are also rejected cleanly.
+        let wrong_sz_tex = gpu
+            .texture(w + 4, h, DXGI_FORMAT_B8G8R8A8_UNORM, Use::Target, None)
+            .unwrap();
+        let wrong_sz_raw = wrong_sz_tex.as_raw();
+        let mut wrong_sz = Some(wrong_sz_tex);
+        let fallback_sz =
+            convert_hdr_to_sdr(&gpu, &src, w, h, 200.0, false, &mut wrong_sz).unwrap();
+        assert!(wrong_sz.is_some(), "wrong-sized texture must not be taken");
+        assert_ne!(fallback_sz.as_raw(), wrong_sz_raw);
+
+        // Reused texture holds identical pixels to fresh conversion.
+        let area = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: w,
+            bottom: h,
+            back: 1,
+        };
+        let read = |t: &ID3D11Texture2D| {
+            gpu.stage(t, &area, DXGI_FORMAT_B8G8R8A8_UNORM)
+                .unwrap()
+                .unwrap()
+                .map_rows(true, |data, pitch| {
+                    (0..h as usize)
+                        .flat_map(|y| data[y * pitch..y * pitch + (w * 4) as usize].to_vec())
+                        .collect::<Vec<u8>>()
+                })
+                .unwrap()
+                .unwrap()
+        };
+        let want = read(&fresh);
+        assert_eq!(read(&reused), want);
+        assert_eq!(read(&fallback), want);
+        assert_eq!(read(&fallback_sz), want);
+    }
+
     /// The warm-up makes the converter on the device it is given (replacing one on another
     /// device), so the first HDR capture on it finds it made.
     #[test]
     fn warm_makes_the_converter_on_the_device() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         let (Some((first, _)), Some((second, _))) = (hardware_device(), hardware_device()) else {
             return;
         };
