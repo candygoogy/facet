@@ -26,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, w};
 
 use crate::LumaGrid;
+use crate::uia::View;
 use crate::windows::{frame_bounds, is_cloaked, is_shell_desktop, virtual_screen_bounds};
 
 /// The smallest child window offered, in pixels on each side.
@@ -943,7 +944,13 @@ fn browser_page(
         return None;
     }
     let mut zones = child_zones_in(hwnd, window);
-    let parts = client.snapshot(renderer, clip.intersect(&area)?, &zones, scale, true)?;
+    let parts = client.snapshot(
+        renderer,
+        clip.intersect(&area)?,
+        &zones,
+        scale,
+        View::Groups,
+    )?;
     if !parts
         .iter()
         .any(|z| z.control == 50_030 && fills_client(area, z.rect))
@@ -1049,7 +1056,7 @@ fn parts_worker(
                     clip,
                     page.native(),
                     page.scale,
-                    true,
+                    View::Browser(page.bounds),
                 )?;
                 page.with_controls(job.window, parts)
             });
@@ -1101,7 +1108,11 @@ fn parts_worker(
             let client = client.filter(|_| !is_own_window(hwnd))?;
             let scale = snip_win::scale_percent_of(job.window);
             let mut zones = child_zones_in(hwnd, job.window);
-            let parts = client.snapshot(hwnd, clip, &zones, scale, kind != WindowKind::Other)?;
+            let view = match kind {
+                WindowKind::Chromium | WindowKind::Taskbar => View::Groups,
+                WindowKind::Other => View::Controls,
+            };
+            let parts = client.snapshot(hwnd, clip, &zones, scale, view)?;
             zones.extend(parts);
             if kind == WindowKind::Taskbar {
                 crate::bands::taskbar(job.window, &mut zones);
@@ -1733,7 +1744,7 @@ mod tests {
                 let mut runs = Vec::new();
                 for _ in 0..3 {
                     let start = Instant::now();
-                    let parts = client.snapshot(hwnd, bounds, &[], 100, false);
+                    let parts = client.snapshot(hwnd, bounds, &[], 100, View::Controls);
                     runs.push((start.elapsed(), parts));
                 }
                 let _ = tx.send(runs);

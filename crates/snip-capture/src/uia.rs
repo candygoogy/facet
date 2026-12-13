@@ -28,6 +28,13 @@ pub const MAX_ELEMENTS: i32 = 4000;
 /// The smallest part offered, in pixels on each side.
 pub const MIN_PART_PX: u32 = snip_geometry::MIN_ZONE_SIDE_PX;
 
+/// Which parts a snapshot needs. A browser upgrade already has the page.
+pub(crate) enum View {
+    Controls,
+    Groups,
+    Browser(Rect),
+}
+
 /// A UI Automation client, made once on a thread in COM's multithreaded apartment and used
 /// only there.
 pub(crate) struct Client {
@@ -100,14 +107,19 @@ impl Client {
         clip: Rect,
         children: &[Zone],
         scale: u32,
-        include_groups: bool,
+        view: View,
     ) -> Option<Vec<Zone>> {
+        let include_groups = !matches!(view, View::Controls);
         let cache = if include_groups {
             &self.group_cache
         } else {
             &self.cache
         };
-        let mut raw = self.raw_parts(hwnd, cache)?;
+        let page = match view {
+            View::Browser(bounds) => Some(bounds),
+            _ => None,
+        };
+        let mut raw = self.raw_parts(hwnd, cache, page)?;
         correct_host_bounds(&mut raw, clip, children, scale);
         let mut parts = clip_parts_to_ancestors(clip, &raw);
         if include_groups {
@@ -122,14 +134,19 @@ impl Client {
     /// for [`Client::snapshot`].
     pub(crate) fn part_rects(&self, hwnd: HWND) -> Option<impl Iterator<Item = Rect>> {
         Some(
-            self.raw_parts(hwnd, &self.cache)?
+            self.raw_parts(hwnd, &self.cache, None)?
                 .into_iter()
                 .map(|p| p.rect),
         )
     }
 
     /// The parts of `hwnd` in pre-order with their parents, unclipped.
-    fn raw_parts(&self, hwnd: HWND, cache: &IUIAutomationCacheRequest) -> Option<Vec<RawPart>> {
+    fn raw_parts(
+        &self,
+        hwnd: HWND,
+        cache: &IUIAutomationCacheRequest,
+        page: Option<Rect>,
+    ) -> Option<Vec<RawPart>> {
         let start = Instant::now();
         // SAFETY: plain COM call on the thread that made the client; the handle is only
         // passed on, and a closed window makes the call fail.
@@ -137,46 +154,28 @@ impl Client {
         if start.elapsed() > DEADLINE {
             return None;
         }
-        Some(walk(&root))
+        Some(walk(&root, page, push_cached_children, cached_part))
     }
 }
 
 /// The parts under `root`'s cached subtree in pre-order with their parents, at most
 /// [`MAX_ELEMENTS`]; offscreen parts and tooltips are left out with their subtrees.
-fn walk(root: &IUIAutomationElement) -> Vec<RawPart> {
+fn walk<T>(
+    root: &T,
+    page: Option<Rect>,
+    children: impl Fn(&T, Option<usize>, &mut Vec<(T, Option<usize>)>),
+    read: impl Fn(&T) -> Option<(u16, Rect)>,
+) -> Vec<RawPart> {
     let max_elements = usize::try_from(MAX_ELEMENTS).unwrap_or(0);
-    let mut raw: Vec<RawPart> = Vec::new();
-    let mut stack: Vec<(IUIAutomationElement, Option<usize>)> = Vec::new();
-    push_cached_children(root, None, &mut stack);
+    let mut raw = Vec::new();
+    let mut stack = Vec::new();
+    children(root, None, &mut stack);
     while let Some((elem, parent)) = stack.pop() {
         if raw.len() >= max_elements {
             break;
         }
-        // Each cached read is a call of a few hundred nanoseconds: read what leaves a
-        // part out first, and its rectangle only once it stays.
-        // SAFETY: cached reads stay in this process on the same MTA thread.
-        if unsafe { elem.CachedIsOffscreen() }.is_ok_and(|b| b.as_bool()) {
+        let Some((control, rect)) = read(&elem) else {
             continue;
-        }
-        // SAFETY: as above.
-        let control = unsafe { elem.CachedControlType() };
-        if control
-            .as_ref()
-            .is_ok_and(|c| *c == UIA_ToolTipControlTypeId)
-        {
-            continue;
-        }
-        // Only the type, for the breadcrumb's word: 0 (a plain "Part") when unread.
-        let control = control.map_or(0, |c| u16::try_from(c.0).unwrap_or(0));
-        // SAFETY: as above.
-        let rect = match unsafe { elem.CachedBoundingRectangle() } {
-            Ok(r) => Rect {
-                left: r.left,
-                top: r.top,
-                right: r.right,
-                bottom: r.bottom,
-            },
-            Err(_) => Rect::default(),
         };
         let idx = raw.len();
         raw.push(RawPart {
@@ -185,11 +184,48 @@ fn walk(root: &IUIAutomationElement) -> Vec<RawPart> {
             control,
             skip: false,
         });
-        if raw.len() < max_elements {
-            push_cached_children(&elem, Some(idx), &mut stack);
+        // BrowserPage keeps only controls disjoint from the delivered page.
+        // Clipping confines all descendants to this rectangle, except that
+        // correct_host_bounds can still enlarge a root pane. Don't spend the
+        // element budget on a second copy of the page before reaching the tabs.
+        let inside_page = page.is_some_and(|p| {
+            (parent.is_some() || control != 50_033) && rect.intersect(&p) == Some(rect)
+        });
+        if raw.len() < max_elements && !inside_page {
+            children(&elem, Some(idx), &mut stack);
         }
     }
     raw
+}
+
+fn cached_part(elem: &IUIAutomationElement) -> Option<(u16, Rect)> {
+    // Each cached read is a call of a few hundred nanoseconds: read what leaves a
+    // part out first, and its rectangle only once it stays.
+    // SAFETY: cached reads stay in this process on the same MTA thread.
+    if unsafe { elem.CachedIsOffscreen() }.is_ok_and(|b| b.as_bool()) {
+        return None;
+    }
+    // SAFETY: as above.
+    let control = unsafe { elem.CachedControlType() };
+    if control
+        .as_ref()
+        .is_ok_and(|c| *c == UIA_ToolTipControlTypeId)
+    {
+        return None;
+    }
+    // Only the type, for the breadcrumb's word: 0 (a plain "Part") when unread.
+    let control = control.map_or(0, |c| u16::try_from(c.0).unwrap_or(0));
+    // SAFETY: as above.
+    let rect = match unsafe { elem.CachedBoundingRectangle() } {
+        Ok(r) => Rect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        },
+        Err(_) => Rect::default(),
+    };
+    Some((control, rect))
 }
 
 /// A div around a single line can span the whole card. Keep only substantial
@@ -265,6 +301,47 @@ fn push_cached_children(
 mod tests {
     use super::*;
     use snip_geometry::ZoneKind;
+
+    #[test]
+    fn a_delivered_page_cannot_exhaust_the_browser_walk_before_the_tabs() {
+        // As in Edge, the tab strip follows the page in tree order. A pane
+        // at the root may still have its bounds corrected, and a wrapper
+        // with no bounds must still pass through to its children.
+        let page = Rect {
+            left: 0,
+            top: 80,
+            right: 1200,
+            bottom: 900,
+        };
+        let strip = Rect {
+            top: 0,
+            bottom: 40,
+            ..page
+        };
+        let children = |&id: &i32, parent, stack: &mut Vec<_>| match id {
+            0 => stack.push((1, parent)),
+            1 => stack.extend([(3, parent), (2, parent)]),
+            2 => stack.extend((5..5 + MAX_ELEMENTS).map(|i| (i, parent))),
+            3 => stack.push((4, parent)),
+            _ => {}
+        };
+        let read = |&id: &i32| {
+            Some(match id {
+                1 => (50_033, page),
+                2 => (50_030, page),
+                3 => (50_033, Rect::default()),
+                4 => (50_018, strip),
+                _ => (50_026, page),
+            })
+        };
+        let full = walk(&0, None, children, read);
+        assert_eq!(full.len(), MAX_ELEMENTS as usize);
+        assert_eq!(full.last().unwrap().control, 50_026);
+        let browser = walk(&0, Some(page), children, read);
+        assert_eq!(browser.len(), 4);
+        assert_eq!(browser[3].rect, strip);
+        assert_eq!(browser[3].parent, Some(2));
+    }
 
     #[test]
     fn concurrent_workers_can_initialize_their_control_views() {
