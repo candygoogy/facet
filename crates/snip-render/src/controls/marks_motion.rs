@@ -518,12 +518,12 @@ impl SelectionMotion {
     }
 
     /// Hashes what the marks layer shows into `h`, for a frame's key: not the zone line,
-    /// which is the compositor's.
+    /// which is the compositor's, and not `light` while `bars_light` holds the marks layer's
+    /// hole steady in flight (`Shape::lit_marks` reads `bars_light.or(light)`).
     pub fn hash_into(&self, h: &mut impl Hasher) {
         self.look().hash(h);
         self.label_fade.map(f32::to_bits).hash(h);
-        self.light.hash(h);
-        self.bars_light.hash(h);
+        self.bars_light.or(self.light).hash(h);
         // Not its opacity: the compositor runs it, frames do not.
         self.light_fade.map(|f| (f.rect, f.since)).hash(h);
         self.ghost
@@ -1666,6 +1666,55 @@ mod tests {
         let m = a.motion(landed);
         assert!(m.light.is_some(), "the new flight shows");
         assert_eq!(m.bars_light, Some(RIGHT));
+    }
+
+    /// While a zone flight holds `bars_light` constant, the marks layer's hash stays
+    /// identical across every in-flight frame so `paint_windows` skips `footprint`,
+    /// `changed_parts`, and swap-chain pacing checks, then changes once on landing.
+    #[test]
+    fn flight_keeps_marks_hash_constant_until_landing() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::Hasher;
+
+        let hash_of = |m: &SelectionMotion| {
+            let mut h = DefaultHasher::new();
+            m.hash_into(&mut h);
+            h.finish()
+        };
+        let now = Instant::now();
+        let mut a = SelectionAnimations::new(true);
+        a.show(Truth::Hover(LEFT), 150, now);
+        let moved = now + Duration::from_secs(1);
+        a.show(Truth::Hover(RIGHT), 150, moved);
+
+        let first = a.motion(moved + FRAME);
+        assert!(first.light.is_some());
+        assert_eq!(first.bars_light, Some(LEFT));
+        let flight_hash = hash_of(&first);
+
+        let mut in_flight_frames = 0u32;
+        let mut n = 1;
+        loop {
+            let m = a.motion(moved + FRAME * n);
+            if m.light.is_none() {
+                assert_eq!(m.bars_light, None);
+                assert_ne!(
+                    hash_of(&m),
+                    flight_hash,
+                    "landing must change the marks hash so bar acrylic updates"
+                );
+                break;
+            }
+            assert_eq!(
+                hash_of(&m),
+                flight_hash,
+                "frame {n} in flight must keep the marks hash constant"
+            );
+            in_flight_frames += 1;
+            n += 1;
+            assert!(n < 240, "flight did not land");
+        }
+        assert!(in_flight_frames >= 5, "expected multi-frame flight");
     }
 
     #[test]
