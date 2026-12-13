@@ -71,12 +71,46 @@ pub fn has_hooks_marker(bytes: &[u8]) -> bool {
 
 /// Where `needle` first occurs in `haystack`.
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+    use std::io::BufRead;
+    let first = *needle.first()?;
+    let mut unread = haystack;
+    while unread.len() >= needle.len() {
+        // Skip a whole run without the first byte. At EOF skip_until can also
+        // finish without a match, so check the candidate including that byte.
+        unread.skip_until(first).ok()?;
+        let at = haystack.len() - unread.len() - 1;
+        if haystack[at..].starts_with(needle) {
+            return Some(at);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn search_agrees_with_a_byte_walk(
+            before in prop::collection::vec(any::<u8>(), 0..128),
+            needle in prop::collection::vec(any::<u8>(), 1..64),
+            after in prop::collection::vec(any::<u8>(), 0..32),
+        ) {
+            let mut bytes = before;
+            // Same ends, different middle, followed by a real match at any alignment.
+            let mut near = needle.clone();
+            let middle = near.len() / 2;
+            near[middle] ^= 1;
+            bytes.extend_from_slice(&near);
+            let reference = |s: &[u8]| s.windows(needle.len()).position(|w| w == needle);
+            prop_assert_eq!(find(&bytes, &needle), reference(&bytes));
+            bytes.extend_from_slice(&needle);
+            bytes.extend_from_slice(&after);
+            prop_assert_eq!(find(&bytes, &needle), reference(&bytes));
+        }
+    }
 
     #[test]
     fn names_are_found_as_utf8_and_as_utf16() {
