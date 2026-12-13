@@ -1489,6 +1489,244 @@ mod tests {
         }
     }
 
+    /// Verifies that painting a breadcrumb into a tight surface with `HintLayer`'s exact
+    /// `(area, local, translate(-area.left, -area.top))` coordinates produces bit-for-bit
+    /// identical pixels to painting into a full-monitor `marks` canvas with
+    /// `translate(-monitor.left, -monitor.top)`, and that multiplying the premultiplied
+    /// surface by `opacity` (as `DCOMPOSITION_OPACITY_MODE_MULTIPLY` does) matches D2D's
+    /// `PushLayer(opacity)` within 1 LSB across themes, scales, and non-zero monitor origins.
+    #[test]
+    #[cfg(feature = "test-support")]
+    fn hint_layer_transform_and_multiply_opacity_match_full_canvas_paint() {
+        use snip_geometry::{Bitmap, PointF};
+
+        use crate::backdrop::dim_for_theme;
+
+        let r = Renderer::new(Backend::Software).unwrap();
+        let monitor = Rect {
+            left: 1920,
+            top: -200,
+            right: 1920 + 720,
+            bottom: -200 + 260,
+        };
+        let mon_size = Size {
+            w: monitor.width(),
+            h: monitor.height(),
+        };
+        let mut bmp = Bitmap::new(mon_size);
+        for y in 0..mon_size.h {
+            for x in 0..mon_size.w {
+                let i = ((y * mon_size.w + x) * 4) as usize;
+                bmp.bgra[i] = ((x * 3 + y) % 256) as u8;
+                bmp.bgra[i + 1] = ((x + y * 5) % 256) as u8;
+                bmp.bgra[i + 2] = ((x * 7 + y * 2) % 256) as u8;
+                bmp.bgra[i + 3] = 0xff;
+            }
+        }
+        let img = r.image(&bmp).unwrap();
+        let accent = [0xd4, 0x78, 0x00, 0xff];
+        let text = "Edge \u{203a} Panel \u{203a} Button 320 \u{d7} 48";
+        let pick = text.find("Button").unwrap() as u16;
+        let size_from = text.rfind("320").unwrap() as u16;
+        let crumb = Crumb {
+            picked: (pick, pick + "Button".len() as u16),
+            size_from,
+        };
+        let hole_rect = Rect {
+            left: monitor.left + 120,
+            top: monitor.top + 60,
+            right: monitor.left + 320,
+            bottom: monitor.top + 180,
+        };
+        let hf = RectF::from(hole_rect);
+        let hole = [
+            PointF {
+                x: hf.left,
+                y: hf.top,
+            },
+            PointF {
+                x: hf.right,
+                y: hf.top,
+            },
+            PointF {
+                x: hf.right,
+                y: hf.bottom,
+            },
+            PointF {
+                x: hf.left,
+                y: hf.bottom,
+            },
+        ];
+
+        for dark in [true, false] {
+            let dim = dim_for_theme(dark);
+            for scale in [100u32, 150] {
+                let w = hint_runs_width(&r, text, crumb, scale).unwrap();
+                let mut tip = hint_beside(
+                    Cow::Borrowed(text),
+                    w,
+                    Point {
+                        x: monitor.left + 140,
+                        y: monitor.top + 100,
+                    },
+                    monitor,
+                    scale,
+                );
+                tip.crumb = Some(crumb);
+                let reach = hint_shadow_reach_px(scale);
+                let area = Rect {
+                    left: tip.rect.left - reach,
+                    top: tip.rect.top - reach,
+                    right: tip.rect.right + reach,
+                    bottom: tip.rect.bottom + reach,
+                }
+                .intersect(&monitor)
+                .unwrap();
+                let local = area.translate(-monitor.left, -monitor.top);
+
+                let backdrop_full = Backdrop::new(dim);
+                let backdrop_layer = Backdrop::new(dim);
+                let mut t_full = r.offscreen(mon_size).unwrap();
+                let mut t_layer = r
+                    .offscreen(Size {
+                        w: local.width(),
+                        h: local.height(),
+                    })
+                    .unwrap();
+
+                let mut p = t_full.begin().unwrap();
+                p.clear([0, 0, 0, 0]);
+                p.translate(-monitor.left as f32, -monitor.top as f32, |p| {
+                    let under = Under {
+                        image: &img,
+                        origin: Point {
+                            x: monitor.left,
+                            y: monitor.top,
+                        },
+                        backdrop: &backdrop_full,
+                        dim,
+                        hole: &hole,
+                    };
+                    paint_hint_with(
+                        p,
+                        &tip,
+                        dark,
+                        accent,
+                        scale,
+                        1.0,
+                        &backdrop_full,
+                        Some(&under),
+                    );
+                });
+                p.finish().unwrap();
+                let full_opaque = t_full.read_back().unwrap();
+
+                let mut p = t_layer.begin().unwrap();
+                p.clear([0, 0, 0, 0]);
+                p.translate(-area.left as f32, -area.top as f32, |p| {
+                    let under = Under {
+                        image: &img,
+                        origin: Point {
+                            x: monitor.left,
+                            y: monitor.top,
+                        },
+                        backdrop: &backdrop_layer,
+                        dim,
+                        hole: &hole,
+                    };
+                    paint_hint_with(
+                        p,
+                        &tip,
+                        dark,
+                        accent,
+                        scale,
+                        1.0,
+                        &backdrop_layer,
+                        Some(&under),
+                    );
+                });
+                p.finish().unwrap();
+                let layer_opaque = t_layer.read_back().unwrap();
+
+                // Every pixel outside `local` on the full monitor canvas must be transparent,
+                // and every pixel inside `local` must match `HintLayer` bit-for-bit (0 LSB).
+                for y in 0..mon_size.h {
+                    for x in 0..mon_size.w {
+                        let fi = ((y * mon_size.w + x) * 4) as usize;
+                        let inside = x >= local.left as u32
+                            && x < local.right as u32
+                            && y >= local.top as u32
+                            && y < local.bottom as u32;
+                        if inside {
+                            let lx = x - local.left as u32;
+                            let ly = y - local.top as u32;
+                            let li = ((ly * local.width() + lx) * 4) as usize;
+                            assert_eq!(
+                                &full_opaque.bgra[fi..fi + 4],
+                                &layer_opaque.bgra[li..li + 4],
+                                "pixel mismatch at ({x},{y}) dark={dark} scale={scale}%"
+                            );
+                        } else {
+                            assert_eq!(
+                                &full_opaque.bgra[fi..fi + 4],
+                                &[0, 0, 0, 0],
+                                "unexpected pixel outside HintLayer bounds at ({x},{y})"
+                            );
+                        }
+                    }
+                }
+
+                // Compare premultiplied `opacity = 0.5` scaling (DirectComposition
+                // `DCOMPOSITION_OPACITY_MODE_MULTIPLY`) against D2D `PushLayer(0.5)`.
+                let mut p = t_full.begin().unwrap();
+                p.clear([0, 0, 0, 0]);
+                p.translate(-monitor.left as f32, -monitor.top as f32, |p| {
+                    let under = Under {
+                        image: &img,
+                        origin: Point {
+                            x: monitor.left,
+                            y: monitor.top,
+                        },
+                        backdrop: &backdrop_full,
+                        dim,
+                        hole: &hole,
+                    };
+                    paint_hint_with(
+                        p,
+                        &tip,
+                        dark,
+                        accent,
+                        scale,
+                        0.5,
+                        &backdrop_full,
+                        Some(&under),
+                    );
+                });
+                p.finish().unwrap();
+                let full_half = t_full.read_back().unwrap();
+
+                let mut max_diff = 0u8;
+                for ly in 0..local.height() {
+                    for lx in 0..local.width() {
+                        let fi = (((ly + local.top as u32) * mon_size.w + lx + local.left as u32)
+                            * 4) as usize;
+                        let li = ((ly * local.width() + lx) * 4) as usize;
+                        for c in 0..4 {
+                            let expected = (f32::from(layer_opaque.bgra[li + c]) * 0.5)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            max_diff = max_diff.max(full_half.bgra[fi + c].abs_diff(expected));
+                        }
+                    }
+                }
+                assert!(
+                    max_diff <= 1,
+                    "DComp multiply opacity diverged from D2D PushLayer by {max_diff} LSB (dark={dark}, scale={scale}%)"
+                );
+            }
+        }
+    }
+
     /// Headless WARP micro-bench of realistic wheel steps with acrylic (`under = Some`) and
     /// varying breadcrumb widths (release only):
     /// `cargo test --release --features test-support -p snip-render --lib -- controls::tooltip::tests::tooltip_bench_wheel_acrylic --ignored --nocapture`
@@ -1668,6 +1906,47 @@ mod tests {
             eprintln!(
                 "wheel acrylic scale={scale}%: made={last_made}, shadows_made={last_shadows}, step1={:.1} us, steps2..5={:.1} us ({:.1}/{:.1}/{:.1}/{:.1} us)",
                 step_us[0], sum_2_to_5, step_us[1], step_us[2], step_us[3], step_us[4]
+            );
+
+            // Prepared-session cold step 1: `prepare_hint` has already run during
+            // `prepare_bars` (as in a real capture), so the D2D context, noise tile, and
+            // 3-slice shadow are already warm and step 1 only builds the dimmed acrylic strip.
+            let mut prep_step1 = Vec::with_capacity(rounds);
+            let mut prep_shadows_added = 0usize;
+            let nowhere = RectF {
+                left: 0.0,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            };
+            for _ in 0..rounds {
+                let b = Backdrop::new(dim);
+                {
+                    let mut p = target.begin().unwrap();
+                    p.clip(nowhere, |p| {
+                        prepare_hint(p, scale, true, &b);
+                    });
+                    p.finish().unwrap();
+                }
+                let before_shadows = b.shadows_made();
+                let t0 = Instant::now();
+                let mut p = target.begin().unwrap();
+                let under = Under {
+                    image: &img,
+                    origin: Point { x: 0, y: 0 },
+                    backdrop: &b,
+                    dim,
+                    hole: &holes[0],
+                };
+                paint_hint_with(&mut p, &tips[0], true, accent, scale, 1.0, &b, Some(&under));
+                p.finish().unwrap();
+                prep_step1.push(t0.elapsed().as_secs_f64() * 1e6);
+                prep_shadows_added = b.shadows_made() - before_shadows;
+            }
+            prep_step1.sort_by(f64::total_cmp);
+            eprintln!(
+                "prepared cold step1 scale={scale}%: shadows_added={prep_shadows_added}, step1={:.1} us",
+                prep_step1[rounds / 2]
             );
 
             // Fade frame (opacity = 0.5) on a warm backdrop.
