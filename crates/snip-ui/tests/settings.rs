@@ -203,6 +203,20 @@ fn shown(cx: &mut VisualTestContext, page: Page) -> bool {
         .is_some()
 }
 
+/// The folder rows' names are read off the UI thread as the window is made, while the
+/// first page (General) shows none of them: the Screenshots and Recording pages' first
+/// frames then read no known folder.
+#[gpui::test]
+fn the_folder_names_are_read_before_their_pages_show(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (dir, path) = scratch("folders-ahead", None);
+    let (view, cx) = open(cx, &core, &path, None);
+    assert!(shown(cx, Page::General));
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.read(cx).folder_names_read(cx)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[gpui::test]
 fn show_tray_icon_writes_the_file_and_tells_core(cx: &mut TestAppContext) {
     let core = FakeCore::start();
