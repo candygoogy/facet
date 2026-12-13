@@ -699,4 +699,73 @@ mod tests {
         assert_eq!(b.pixel(0, 0), Some([10, 20, 30, 255]));
         assert_eq!(b.pixel(19, 0), Some([10, 20, 30, 255]));
     }
+
+    /// Each SIMD level of `copy_row_straight`, called directly (so a PC without AVX2 runs
+    /// code these tests have run too), gives what dividing each pixel gives, for every
+    /// `(c, a)` pair, between runs of opaque and of clear pixels, at every length and start.
+    #[test]
+    fn every_simd_level_of_copy_row_straight_matches_dividing_each_pixel() {
+        let want = |mut px: [u8; 4]| {
+            let a = u32::from(px[3]);
+            if a != 0 && a != 255 {
+                for c in &mut px[..3] {
+                    *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+            px
+        };
+        let mut corpus = Vec::new();
+        for a in 0u8..=255 {
+            for c in 0u8..=255 {
+                corpus.extend_from_slice(&[c, c.wrapping_mul(7), c ^ 0x5A, a]);
+                if c % 32 == 31 {
+                    let run = usize::from(c / 32 + a % 7) * 3 + 1;
+                    let alpha = if a % 2 == 0 { 255 } else { 0 };
+                    for i in 0..run {
+                        corpus.extend_from_slice(&[i as u8, a, c, alpha]);
+                    }
+                }
+            }
+        }
+        let mut levels: Vec<(&str, fn(&[u8], &mut [u8]))> = vec![
+            ("scalar", copy_row_straight_scalar),
+            ("dispatch", copy_row_straight),
+        ];
+        #[cfg(target_arch = "x86_64")]
+        {
+            fn sse2(s: &[u8], d: &mut [u8]) {
+                // SAFETY: SSE2 is part of x86_64.
+                unsafe { copy_row_straight_sse2(s, d) }
+            }
+            levels.push(("sse2", sse2));
+            if std::arch::is_x86_feature_detected!("avx2") {
+                fn avx2(s: &[u8], d: &mut [u8]) {
+                    // SAFETY: the caller checked for AVX2.
+                    unsafe { copy_row_straight_avx2(s, d) }
+                }
+                levels.push(("avx2", avx2));
+            }
+        }
+        let pixels = corpus.len() / 4;
+        for (name, f) in levels {
+            let mut slices = vec![(0, pixels)];
+            for start in (0..pixels - 200).step_by(4099) {
+                for off in 0..8 {
+                    slices.extend((0..=40).chain([63, 64, 65, 129]).map(|l| (start + off, l)));
+                }
+            }
+            for (start, len) in slices {
+                let src = &corpus[start * 4..(start + len) * 4];
+                let mut got = vec![0xA5; src.len()];
+                f(src, &mut got);
+                let expected: Vec<u8> = src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|&p| want(p))
+                    .collect();
+                assert_eq!(got, expected, "{name}: start {start} len {len}");
+            }
+        }
+    }
 }

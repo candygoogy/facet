@@ -617,4 +617,55 @@ mod tests {
             );
         }
     }
+
+    /// Each SIMD level of `sum_rows_u16`, called directly (so a PC without AVX2 runs code
+    /// these tests have run too), gives the plain column sums, for 1 to 9 rows and for 255
+    /// rows of 255 (the most a `u16` holds), at lengths around every vector width.
+    #[test]
+    fn every_simd_level_of_sum_rows_u16_gives_the_column_sums() {
+        let mut levels: Vec<(&str, fn(&[&[u8]], &mut [u16]))> =
+            vec![("scalar", sum_rows_u16_scalar), ("dispatch", sum_rows_u16)];
+        #[cfg(target_arch = "x86_64")]
+        {
+            fn sse2(rows: &[&[u8]], dst: &mut [u16]) {
+                // SAFETY: SSE2 is part of x86_64.
+                unsafe { sum_rows_u16_sse2(rows, dst) }
+            }
+            levels.push(("sse2", sse2));
+            if std::arch::is_x86_feature_detected!("avx2") {
+                fn avx2(rows: &[&[u8]], dst: &mut [u16]) {
+                    // SAFETY: the caller checked for AVX2.
+                    unsafe { sum_rows_u16_avx2(rows, dst) }
+                }
+                levels.push(("avx2", avx2));
+            }
+        }
+        let mut seed = 0x2545_F491u32;
+        let data: Vec<u8> = (0..255 * 300)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed >> 24) as u8
+            })
+            .collect();
+        let full = vec![255u8; 300];
+        for (name, f) in levels {
+            for len in (0..=40).chain([47, 48, 49, 63, 64, 65, 300]) {
+                let mut cases: Vec<Vec<&[u8]>> = (1..=9)
+                    .map(|n| (0..n).map(|r| &data[r * 300..r * 300 + len]).collect())
+                    .collect();
+                cases.push(vec![&full[..len]; 255]);
+                cases.push((0..255).map(|r| &data[r * 300..r * 300 + len]).collect());
+                for rows in cases {
+                    let want: Vec<u16> = (0..len)
+                        .map(|i| rows.iter().map(|r| u16::from(r[i])).sum())
+                        .collect();
+                    let mut got = vec![0xA5A5; len];
+                    f(&rows, &mut got);
+                    assert_eq!(got, want, "{name}: len {len}, {} rows", rows.len());
+                }
+            }
+        }
+    }
 }
