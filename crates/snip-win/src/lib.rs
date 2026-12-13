@@ -70,6 +70,7 @@ mod shell_surface;
 mod sound;
 mod system;
 mod tray;
+mod wheel_sink;
 pub mod windows_records;
 
 pub use banner_click::{BannerClick, BannerWindow, FeedMessages, find_banner, unpack_point};
@@ -140,6 +141,7 @@ pub use system::{
     transparency_effects_enabled, try_foreground, videos_folder, with_mta,
 };
 pub use tray::{Tray, TrayCommand, app_icon_bitmap, pale_icon_pixels};
+pub use wheel_sink::{WheelMessages, WheelSink, wheel_delta};
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

@@ -350,6 +350,8 @@ impl State {
         let mut session = self.session.take()?;
         self.last_hidden_scan_clear = session.hidden_scan_clear;
         self.end_zones(&mut session);
+        // The wheel goes back to the program in front at once, not after the fade.
+        session.wheel_sink = None;
         // Restore client-area animations at once instead of holding them across the exit fade.
         session.shell_anim = None;
         self.release_slow();

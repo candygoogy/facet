@@ -2625,3 +2625,44 @@ fn late_parts_after_a_wheel_step_change_nothing() {
         .take_zones_at(lit_at + Duration::from_millis(120));
     assert_eq!(lit(&overlay), Some(window()), "the wheel picked it");
 }
+
+#[test]
+fn an_unfocused_overlay_takes_the_wheel_until_it_has_the_focus_or_closes() {
+    let wants = |o: &Overlay| o.state.borrow().wants_wheel_sink();
+    let (mut overlay, _) = game_overlay(false, ZonesLight::Always);
+    assert!(wants(&overlay), "open without the focus over the game");
+    overlay.promote_to_focused_for_tests();
+    assert!(!wants(&overlay), "the focus brings the wheel by itself");
+    let (overlay, _) = game_overlay(false, ZonesLight::Always);
+    overlay.state.borrow_mut().close();
+    assert!(!wants(&overlay), "closed");
+    assert!(
+        !wants(&overlay_with_zones(false, RectangleZones::Parts)),
+        "focused"
+    );
+}
+
+#[test]
+fn the_wheel_taken_from_the_game_steps_the_zones_as_the_overlay_s_own() {
+    let (overlay, _) = game_overlay(false, ZonesLight::Always);
+    let hwnd = overlay.state.borrow().windows[0].hwnd;
+    let fed = |msg: u32, delta: i16| {
+        overlay.state.borrow_mut().handle_message(
+            hwnd,
+            msg,
+            WPARAM((usize::from(delta as u16)) << 16),
+            LPARAM(0),
+        )
+    };
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(fed(WM_OVERLAY_WHEEL, 120), Some(LRESULT(0)));
+    assert_eq!(lit(&overlay), Some(pane()), "one level larger");
+    assert_eq!(fed(WM_OVERLAY_WHEEL, -120), Some(LRESULT(0)));
+    assert_eq!(lit(&overlay), Some(button()));
+    // Swallowed for the overlay even where it means nothing: over the game, sideways.
+    assert_eq!(fed(WM_OVERLAY_HWHEEL, 120), Some(LRESULT(0)));
+    assert_eq!(lit(&overlay), Some(button()));
+    overlay.state.borrow_mut().on_move(ON_GAME, false);
+    assert_eq!(fed(WM_OVERLAY_WHEEL, 120), Some(LRESULT(0)));
+    assert_eq!(lit(&overlay), None);
+}
