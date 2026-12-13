@@ -813,14 +813,17 @@ pub(crate) fn hero_picture(capture: &Bitmap) -> Bitmap {
     let (pw, ph) = (pic.size.w, pic.size.h);
     let (x0, y0) = ((HERO.w - pw) / 2, HERO_TOP + (fit.h - ph) / 2);
     let (w, h) = (HERO.w as usize, HERO.h as usize);
+    let coverage = Coverage::new(pw, ph);
     // The shadow's coverage: the capture's rounded shape, dropped and blurred.
     let mut shadow = vec![0f32; w * h];
     for y in 0..ph {
-        for x in 0..pw {
-            let (sx, sy) = ((x0 + x) as usize, (y0 + y + SHADOW_DROP) as usize);
-            if sy < h {
-                shadow[sy * w + sx] = corner_coverage(x, y, pw, ph);
-            }
+        let sy = (y0 + y + SHADOW_DROP) as usize;
+        if sy >= h {
+            break;
+        }
+        let row = &mut shadow[sy * w + x0 as usize..][..pw as usize];
+        for (x, s) in (0..pw).zip(row) {
+            *s = coverage.at(x, y);
         }
     }
     let mut tmp = vec![0f32; w * h];
@@ -829,27 +832,86 @@ pub(crate) fn hero_picture(capture: &Bitmap) -> Bitmap {
         box_blur(&mut shadow, &mut tmp, &mut col_sum, w, h, SHADOW_BLUR);
     }
     let mut out = Bitmap::new(HERO);
-    for (i, a) in shadow.iter().enumerate() {
-        out.bgra[i * 4 + 3] = (a * SHADOW_ALPHA).round().clamp(0.0, 255.0) as u8;
+    for (px, a) in out.bgra.as_chunks_mut::<4>().0.iter_mut().zip(&shadow) {
+        px[3] = round_to_u8(a * SHADOW_ALPHA);
     }
     // The capture over it, premultiplied "over", its corners rounded.
-    for y in 0..ph {
-        for x in 0..pw {
-            let c = corner_coverage(x, y, pw, ph);
+    let pic_rows = pic.bgra.chunks_exact(pw as usize * 4);
+    for (y, pic_row) in (0..ph).zip(pic_rows) {
+        let d0 = ((y0 + y) as usize * w + x0 as usize) * 4;
+        let out_row = &mut out.bgra[d0..d0 + pw as usize * 4];
+        let pixels = out_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(pic_row.as_chunks::<4>().0);
+        for (x, (d, s)) in (0..pw).zip(pixels) {
+            let c = coverage.at(x, y);
             if c <= 0.0 {
                 continue;
             }
-            let s = ((y * pw + x) * 4) as usize;
-            let d = (((y0 + y) as usize) * w + (x0 + x) as usize) * 4;
-            let src_a = f32::from(pic.bgra[s + 3]) / 255.0 * c;
-            for k in 0..4 {
-                let src = f32::from(pic.bgra[s + k]) * c;
-                let dst = f32::from(out.bgra[d + k]);
-                out.bgra[d + k] = (src + dst * (1.0 - src_a)).round().clamp(0.0, 255.0) as u8;
+            // Fully covered and opaque: "over" gives the capture's pixel exactly (its alpha
+            // is 1.0, the shadow under it is multiplied by 0.0).
+            if c == 1.0 && s[3] == 255 {
+                *d = *s;
+                continue;
+            }
+            let src_a = f32::from(s[3]) / 255.0 * c;
+            for (d, &s) in d.iter_mut().zip(s) {
+                let src = f32::from(s) * c;
+                let dst = f32::from(*d);
+                *d = round_to_u8(src + dst * (1.0 - src_a));
             }
         }
     }
     out
+}
+
+/// `x.round().clamp(0.0, 255.0) as u8`, without the call to the C library's `roundf` that
+/// `f32::round` compiles to on processors without SSE4.1 (the build's baseline): the same
+/// byte for every `x` that is not NaN. Halves round away from zero, as `round` does.
+fn round_to_u8(x: f32) -> u8 {
+    // Negative values, -0.0 and NaN: `round` gives at most -0.0, which clamps to 0.
+    if x.is_nan() || x <= 0.0 {
+        return 0;
+    }
+    if x >= 255.0 {
+        return 255;
+    }
+    // Exact: both are below 2^23, where an f32 holds every integer and every difference.
+    let whole = x as u32;
+    let up = x - whole as f32 >= 0.5;
+    (whole + u32::from(up)) as u8
+}
+
+/// [`corner_coverage`] for one `w` x `h` rectangle, with the inside (where the rounded
+/// corners do not reach) answered without the distance's square root: the same value, 1.0,
+/// that `corner_coverage` gives there.
+struct Coverage {
+    w: u32,
+    h: u32,
+    r: f32,
+}
+
+impl Coverage {
+    fn new(w: u32, h: u32) -> Coverage {
+        Coverage {
+            w,
+            h,
+            r: HERO_RADIUS.min(w as f32 / 2.0).min(h as f32 / 2.0),
+        }
+    }
+
+    fn at(&self, x: u32, y: u32) -> f32 {
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let r = self.r;
+        // `corner_coverage` clamps the point to the inner rectangle; a point already in
+        // it is at distance 0, and `r + 0.5` (r >= 0.5) clamps to 1.0.
+        if px >= r && px <= self.w as f32 - r && py >= r && py <= self.h as f32 - r {
+            return 1.0;
+        }
+        corner_coverage(x, y, self.w, self.h)
+    }
 }
 
 /// The play badge on a recording's picture: the 2026-12-12 board's 40 DIP disc on its
@@ -1081,6 +1143,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
     use snip_win::SaveFailure;
 
     #[test]
@@ -1447,6 +1510,133 @@ mod tests {
             below[3] > 0 && below[0] == 0,
             "a dark, soft shadow under it: {below:?}"
         );
+    }
+
+    /// [`hero_picture`] as it was before the inside of the rounded shape skipped the square
+    /// root, opaque pixels skipped the blend and rounding skipped `roundf`: the reference.
+    fn hero_picture_reference(capture: &Bitmap) -> Bitmap {
+        let fit = Size {
+            w: HERO.w - 2 * HERO_SIDE,
+            h: HERO.h - HERO_TOP - HERO_BOTTOM,
+        };
+        let pic = thumbnail(capture, fit);
+        let (pw, ph) = (pic.size.w, pic.size.h);
+        let (x0, y0) = ((HERO.w - pw) / 2, HERO_TOP + (fit.h - ph) / 2);
+        let (w, h) = (HERO.w as usize, HERO.h as usize);
+        let mut shadow = vec![0f32; w * h];
+        for y in 0..ph {
+            for x in 0..pw {
+                let (sx, sy) = ((x0 + x) as usize, (y0 + y + SHADOW_DROP) as usize);
+                if sy < h {
+                    shadow[sy * w + sx] = corner_coverage(x, y, pw, ph);
+                }
+            }
+        }
+        let mut tmp = vec![0f32; w * h];
+        let mut col_sum = vec![0f32; w];
+        for _ in 0..3 {
+            box_blur(&mut shadow, &mut tmp, &mut col_sum, w, h, SHADOW_BLUR);
+        }
+        let mut out = Bitmap::new(HERO);
+        for (i, a) in shadow.iter().enumerate() {
+            out.bgra[i * 4 + 3] = (a * SHADOW_ALPHA).round().clamp(0.0, 255.0) as u8;
+        }
+        for y in 0..ph {
+            for x in 0..pw {
+                let c = corner_coverage(x, y, pw, ph);
+                if c <= 0.0 {
+                    continue;
+                }
+                let s = ((y * pw + x) * 4) as usize;
+                let d = (((y0 + y) as usize) * w + (x0 + x) as usize) * 4;
+                let src_a = f32::from(pic.bgra[s + 3]) / 255.0 * c;
+                for k in 0..4 {
+                    let src = f32::from(pic.bgra[s + k]) * c;
+                    let dst = f32::from(out.bgra[d + k]);
+                    out.bgra[d + k] = (src + dst * (1.0 - src_a)).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        out
+    }
+
+    /// The notification's picture is byte for byte the reference's, for captures whose
+    /// thumbnails are tiny (the corners' radius clamped to half a side, one-pixel strips),
+    /// exactly the fit, or scaled down, wide or tall, opaque, partly transparent (freeform
+    /// cuts, gaps between monitors) or both.
+    #[test]
+    fn the_picture_is_the_same_as_the_reference_s() {
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let sizes = [
+            (1, 1),
+            (1, 300),
+            (300, 1),
+            (2, 2),
+            (3, 7),
+            (27, 29),
+            (28, 28),
+            (29, 30),
+            (100, 61),
+            (708, 340),
+            (709, 341),
+            (1500, 900),
+            (400, 2000),
+            (2400, 150),
+        ];
+        for (w, h) in sizes {
+            for kind in 0..3 {
+                let mut b = Bitmap::new(Size { w, h });
+                for px in b.bgra.as_chunks_mut::<4>().0 {
+                    let r = next();
+                    let a = match kind {
+                        0 => 255,
+                        1 => [0, 255, 255, 128, 1, 254][(r % 6) as usize],
+                        _ => (r >> 24) as u8,
+                    };
+                    let c = |v: u32| ((v & 0xff) * u32::from(a) / 255) as u8;
+                    *px = [c(r >> 2), c(r >> 9), c(r >> 15), a];
+                }
+                assert!(
+                    hero_picture(&b).bgra == hero_picture_reference(&b).bgra,
+                    "{w} x {h}, kind {kind}"
+                );
+            }
+        }
+    }
+
+    /// `round_to_u8` gives `round().clamp(0, 255) as u8`'s byte: around every integer and
+    /// half (a few ulps either side), past both ends, for negative zero and infinities, and
+    /// for spread values.
+    #[test]
+    fn rounding_to_a_byte_matches_round_and_clamp() {
+        let reference = |x: f32| x.round().clamp(0.0, 255.0) as u8;
+        let mut values = vec![
+            -0.0,
+            0.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MIN_POSITIVE,
+        ];
+        for k in -2..=258 {
+            for centre in [k as f32, k as f32 + 0.5] {
+                for step in -40i32..=40 {
+                    let bits = centre.to_bits() as i64 + i64::from(step);
+                    if let Ok(bits) = u32::try_from(bits) {
+                        values.push(f32::from_bits(bits));
+                    }
+                }
+            }
+        }
+        values.extend((0..200_000).map(|i| i as f32 * 0.001_37 - 3.0));
+        for x in values {
+            assert_eq!(round_to_u8(x), reference(x), "{x:e} ({:#x})", x.to_bits());
+        }
     }
 
     /// A recording's picture carries a play badge in the middle of its frame: a dark disc
