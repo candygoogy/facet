@@ -1264,6 +1264,16 @@ fn fit_inside(src: Size, max: Size) -> Size {
     }
 }
 
+#[inline]
+fn div_round_u8(sum: u32, half: u32, c: u32, recip: u64) -> u8 {
+    // For c < 4096 and sum <= 255 * c, (sum + c/2) * ceil(2^32 / c) >> 32 equals (sum + c/2) / c.
+    if c < 4096 {
+        ((u64::from(sum + half) * recip) >> 32) as u8
+    } else {
+        ((sum + half) / c) as u8
+    }
+}
+
 /// `p` scaled to `to` (not larger than `p`) as RGB rows: each pixel the average of the
 /// pixels it covers.
 fn downscale_rgb(p: &Picture, to: Size) -> Vec<u8> {
@@ -1290,29 +1300,57 @@ fn downscale_rgb(p: &Picture, to: Size) -> Vec<u8> {
         }
         return out;
     }
+    out.resize(dw * dh * 3, 0);
     let span = |i: usize, n: usize, len: usize| {
         let a = i * len / n;
         (a, ((i + 1) * len / n).max(a + 1).min(len))
     };
     let x_spans: Vec<(usize, usize)> = (0..dw).map(|x| span(x, dw, sw)).collect();
+    let min_xw = x_spans.iter().map(|&(a, b)| b - a).min().unwrap_or(1) as u32;
+    let max_xw = x_spans.iter().map(|&(a, b)| b - a).max().unwrap_or(1) as u32;
     let mut sums = vec![[0u32; 3]; dw];
-    for y in 0..dh {
+    for (y, dst_row) in out.chunks_exact_mut(dw * 3).enumerate() {
         let (y0, y1) = span(y, dh, sh);
         sums.fill([0; 3]);
         for row in y0..y1 {
-            let line = &p.bgra[row * p.stride..];
+            let pixels = p.bgra[row * p.stride..row * p.stride + sw * 4]
+                .as_chunks::<4>()
+                .0;
             for (s, &(x0, x1)) in sums.iter_mut().zip(&x_spans) {
-                for px in line[x0 * 4..x1 * 4].as_chunks::<4>().0 {
-                    s[0] += u32::from(px[2]);
-                    s[1] += u32::from(px[1]);
-                    s[2] += u32::from(px[0]);
+                let (mut r, mut g, mut b) = (s[0], s[1], s[2]);
+                for px in &pixels[x0..x1] {
+                    r += u32::from(px[2]);
+                    g += u32::from(px[1]);
+                    b += u32::from(px[0]);
                 }
+                *s = [r, g, b];
             }
         }
         let rows = (y1 - y0) as u32;
-        for (s, &(x0, x1)) in sums.iter().zip(&x_spans) {
-            let c = ((x1 - x0) as u32 * rows).max(1);
-            out.extend(s.iter().map(|v| ((v + c / 2) / c) as u8));
+        let c_lo = (min_xw * rows).max(1);
+        let c_hi = (max_xw * rows).max(1);
+        let r_lo = (1u64 << 32).div_ceil(u64::from(c_lo));
+        let r_hi = (1u64 << 32).div_ceil(u64::from(c_hi));
+        for ((s, &(x0, x1)), rgb) in sums
+            .iter()
+            .zip(&x_spans)
+            .zip(dst_row.as_chunks_mut::<3>().0)
+        {
+            let xw = (x1 - x0) as u32;
+            let (c, recip) = if xw == min_xw {
+                (c_lo, r_lo)
+            } else if xw == max_xw {
+                (c_hi, r_hi)
+            } else {
+                let c = (xw * rows).max(1);
+                (c, (1u64 << 32).div_ceil(u64::from(c)))
+            };
+            let half = c / 2;
+            *rgb = [
+                div_round_u8(s[0], half, c, recip),
+                div_round_u8(s[1], half, c, recip),
+                div_round_u8(s[2], half, c, recip),
+            ];
         }
     }
     out
@@ -2718,6 +2756,75 @@ mod tests {
         assert_eq!(classify(&enc, true, true), StopReason::DiskFull);
         assert_eq!(classify(&enc, false, false), StopReason::WriteFailed);
         assert_eq!(classify(&enc, false, true), StopReason::EncoderFailed);
+    }
+
+    #[test]
+    fn downscale_box_filter_and_reciprocal_match_reference() {
+        for c in (1u32..=128).chain([255, 256, 511, 512, 1023, 1024, 2047, 2048, 4094, 4095, 4096])
+        {
+            let recip = (1u64 << 32).div_ceil(u64::from(c));
+            let half = c / 2;
+            for q in [0u32, 1, 127, 254, 255] {
+                for delta in [0u32, half.saturating_sub(1), half, c - 1] {
+                    let sum = (q * c + delta).min(255 * c);
+                    assert_eq!(
+                        div_round_u8(sum, half, c, recip),
+                        ((sum + half) / c) as u8,
+                        "c={c} sum={sum}"
+                    );
+                }
+            }
+        }
+        for &(sw, sh, dw, dh, pad) in &[
+            (137usize, 89usize, 53usize, 31usize, 7usize),
+            (64, 36, 16, 9, 0),
+            (17, 11, 31, 19, 4),
+            (1, 5, 1, 2, 13),
+        ] {
+            let stride = sw * 4 + pad;
+            let p = Picture {
+                size: Size {
+                    w: sw as u32,
+                    h: sh as u32,
+                },
+                stride,
+                bgra: (0..sh * stride - pad)
+                    .map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8)
+                    .collect(),
+            };
+            let span = |i: usize, n: usize, len: usize| {
+                let a = i * len / n;
+                (a, ((i + 1) * len / n).max(a + 1).min(len))
+            };
+            let mut expected = Vec::with_capacity(dw * dh * 3);
+            for y in 0..dh {
+                let (y0, y1) = span(y, dh, sh);
+                for x in 0..dw {
+                    let (x0, x1) = span(x, dw, sw);
+                    let mut sum = [0u32; 3];
+                    for row in y0..y1 {
+                        for col in x0..x1 {
+                            let at = row * stride + col * 4;
+                            sum[0] += u32::from(p.bgra[at + 2]);
+                            sum[1] += u32::from(p.bgra[at + 1]);
+                            sum[2] += u32::from(p.bgra[at]);
+                        }
+                    }
+                    let c = ((x1 - x0) * (y1 - y0)) as u32;
+                    expected.extend(sum.iter().map(|v| ((v + c / 2) / c) as u8));
+                }
+            }
+            assert_eq!(
+                downscale_rgb(
+                    &p,
+                    Size {
+                        w: dw as u32,
+                        h: dh as u32
+                    }
+                ),
+                expected
+            );
+        }
     }
 
     #[test]
