@@ -4940,6 +4940,7 @@ impl State {
                 method = ?note.method,
                 clean_ms = clean.ms(),
                 replaced = swapped,
+                fit = ?note.clean_fit(),
                 pointer_in_picture = note.pointer_in_picture(),
                 "overlay clean picture"
             );

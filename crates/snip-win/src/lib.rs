@@ -50,7 +50,7 @@ pub use copier::{
     CopyJob, Taken, Wake, background_off_thread, copy_off_thread, split, start_copy_threads,
 };
 pub use cover_window::{COVER_STYLE, hidden_caption};
-pub use cursor::{CursorState, cursor_state};
+pub use cursor::{CursorState, cursor_state, extent_from, pointer_extent};
 pub use dialog::{
     CANCEL_LABEL, CloseChoice, DISCARD_LABEL, SAVE_LABEL, UNSAVED_TEXT, UNSAVED_TITLE, ask_unsaved,
 };
