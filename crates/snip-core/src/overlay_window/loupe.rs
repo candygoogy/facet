@@ -329,16 +329,20 @@ impl Pace {
             )
         };
         let scale = scale_percent.max(1) as f32 / 100.0;
-        let dist = (last.at.x as f32 - sx).hypot(last.at.y as f32 - sy) / scale;
+        let dx = f64::from(last.at.x as f32 - sx);
+        let dy = f64::from(last.at.y as f32 - sy);
+        let dist = (dx * dx + dy * dy).sqrt() as f32 / scale;
         Some(dist / span.as_secs_f32())
     }
 }
 
 /// Straight-line distance between `a` and `b` (physical pixels) in DIPs at `scale_percent`.
+#[inline]
 fn dist_dip(a: Point, b: Point, scale_percent: u32) -> f32 {
-    let (dx, dy) = ((b.x - a.x) as f32, (b.y - a.y) as f32);
+    let dx = f64::from(b.x) - f64::from(a.x);
+    let dy = f64::from(b.y) - f64::from(a.y);
     let scale = scale_percent.max(1) as f32 / 100.0;
-    dx.hypot(dy) / scale
+    (dx * dx + dy * dy).sqrt() as f32 / scale
 }
 
 /// Ctrl as the lens reads it: held, since when, and whether it shows the lens.
