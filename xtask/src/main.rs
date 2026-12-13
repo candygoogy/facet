@@ -68,10 +68,14 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        ["licences"] => report(workspace_root().and_then(|root| check_licences(&cargo(), &root))),
-        ["boundaries"] => {
-            report(workspace_root().and_then(|root| check_boundaries(&cargo(), &root)))
-        }
+        ["licences"] => report(workspace_root().and_then(|root| {
+            let metadata = cargo_metadata_value(&cargo(), &root)?;
+            check_licences(&metadata)
+        })),
+        ["boundaries"] => report(workspace_root().and_then(|root| {
+            let metadata = cargo_metadata_value(&cargo(), &root)?;
+            check_boundaries(&metadata)
+        })),
         ["paths"] => report(workspace_root().and_then(|root| check_paths(&root))),
         ["shipped"] => report(workspace_root().and_then(|root| check_shipped(&cargo(), &root))),
         ["bench-diff", rest @ ..] => report(bench_diff::run(&to_strings(rest))),
@@ -198,6 +202,9 @@ fn check() -> Result<(), String> {
     let root = workspace_root()?;
     let cargo = cargo();
     let all = Instant::now();
+    // Licences and boundaries both inspect the same `cargo metadata` output; fetch and parse
+    // it once on first need rather than spawning cargo and building the JSON DOM twice.
+    let mut metadata_cache: Option<serde_json::Value> = None;
     for (number, (name, step)) in STEPS.iter().enumerate() {
         let label = format!("step {}/{} ({name})", number + 1, STEPS.len());
         println!("xtask: {label}");
@@ -205,8 +212,20 @@ fn check() -> Result<(), String> {
         let result = match step {
             Step::Cargo(args) => run_cargo(&cargo, &root, args),
             Step::Tests => run_tests(&cargo, &root),
-            Step::Licences => check_licences(&cargo, &root),
-            Step::Boundaries => check_boundaries(&cargo, &root),
+            Step::Licences => {
+                let metadata = match metadata_cache.as_ref() {
+                    Some(m) => m,
+                    None => metadata_cache.insert(cargo_metadata_value(&cargo, &root)?),
+                };
+                check_licences(metadata)
+            }
+            Step::Boundaries => {
+                let metadata = match metadata_cache.as_ref() {
+                    Some(m) => m,
+                    None => metadata_cache.insert(cargo_metadata_value(&cargo, &root)?),
+                };
+                check_boundaries(metadata)
+            }
             Step::Paths => check_paths(&root),
             Step::Hooks => check_hooks(&cargo, &root),
             Step::Shipped => check_shipped(&cargo, &root),
@@ -296,9 +315,13 @@ fn cargo_metadata(cargo: &OsString, root: &Path) -> Result<String, String> {
         .map_err(|e| format!("`cargo metadata` output is not UTF-8: {e}"))
 }
 
-fn check_licences(cargo: &OsString, root: &Path) -> Result<(), String> {
+fn cargo_metadata_value(cargo: &OsString, root: &Path) -> Result<serde_json::Value, String> {
     let json = cargo_metadata(cargo, root)?;
-    let failed = licences::failures(&json, licences::ALLOWED)?;
+    serde_json::from_str(&json).map_err(|e| format!("cargo metadata output is not valid JSON: {e}"))
+}
+
+fn check_licences(metadata: &serde_json::Value) -> Result<(), String> {
+    let failed = licences::failures_in_value(metadata, licences::ALLOWED)?;
     if failed.is_empty() {
         return Ok(());
     }
@@ -317,9 +340,8 @@ fn check_licences(cargo: &OsString, root: &Path) -> Result<(), String> {
     ))
 }
 
-fn check_boundaries(cargo: &OsString, root: &Path) -> Result<(), String> {
-    let json = cargo_metadata(cargo, root)?;
-    let violations = boundaries::check(&json)?;
+fn check_boundaries(metadata: &serde_json::Value) -> Result<(), String> {
+    let violations = boundaries::check_value(metadata)?;
     if violations.is_empty() {
         return Ok(());
     }

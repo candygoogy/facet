@@ -68,6 +68,12 @@ pub fn check(metadata_json: &str, allow: &[&str]) -> Result<(), Vec<String>> {
 pub fn failures(metadata_json: &str, allow: &[&str]) -> Result<Vec<Failure>, String> {
     let metadata: Value = serde_json::from_str(metadata_json)
         .map_err(|e| format!("cargo metadata output is not valid JSON: {e}"))?;
+    failures_in_value(&metadata, allow)
+}
+
+/// Like [`failures`], operating on an already-parsed `cargo metadata` JSON value so callers
+/// that run multiple metadata checks avoid parsing the metadata DOM twice.
+pub fn failures_in_value(metadata: &Value, allow: &[&str]) -> Result<Vec<Failure>, String> {
     let packages = metadata
         .get("packages")
         .and_then(Value::as_array)
