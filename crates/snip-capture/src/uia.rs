@@ -48,7 +48,14 @@ impl Client {
                 let _ = uia2.SetConnectionTimeout(ms);
                 let _ = uia2.SetTransactionTimeout(ms);
             }
-            let view = uia.ControlViewCondition()?;
+            // Concurrent first calls in one process can return E_FAIL and
+            // leave a worker without UIA for its lifetime. Only serialize
+            // this initialization call, never a window snapshot.
+            let view = {
+                static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _guard = INIT.lock().unwrap_or_else(|e| e.into_inner());
+                uia.ControlViewCondition()?
+            };
             let cache = uia.CreateCacheRequest()?;
             cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
             cache.AddProperty(UIA_ControlTypePropertyId)?;
@@ -245,6 +252,21 @@ fn push_cached_children(
 mod tests {
     use super::*;
     use snip_geometry::ZoneKind;
+
+    #[test]
+    fn concurrent_workers_can_initialize_their_control_views() {
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    snip_win::with_mta(|| {
+                        start.wait();
+                        Client::new().unwrap();
+                    });
+                });
+            }
+        });
+    }
 
     #[test]
     fn web_cards_survive_without_label_wrappers_or_lost_buttons() {
