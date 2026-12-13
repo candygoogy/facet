@@ -715,15 +715,20 @@ impl Renderer {
             let highlight_scale = device
                 .CreateScaleTransform()
                 .map_err(win("render: CreateScaleTransform"))?;
+            let anim = || {
+                device
+                    .CreateAnimation()
+                    .map_err(win("render: CreateAnimation"))
+            };
+            let (highlight_scale_x_anim, highlight_scale_y_anim, highlight_opacity_anim) =
+                (anim()?, anim()?, anim()?);
             let band_clips = [visual()?, visual()?, visual()?, visual()?];
             let bands = [visual()?, visual()?, visual()?, visual()?];
             let (dim_effect, marks_effect) = (effect()?, effect()?);
             // The light's cover, made once with its opacity's animation, which each fade
             // refills ([`Layers::show_light_cover`]).
             let (cover_clip, cover, cover_effect) = (visual()?, visual()?, effect()?);
-            let cover_animation = device
-                .CreateAnimation()
-                .map_err(win("render: CreateAnimation"))?;
+            let cover_animation = anim()?;
             let dim_ctx = self.context()?;
             let dark_bmp = self.vignette(dim, dim_edge(dim));
             let surface_dark =
@@ -835,6 +840,9 @@ impl Renderer {
                 highlight,
                 highlight_effect,
                 highlight_scale,
+                highlight_scale_x_anim,
+                highlight_scale_y_anim,
+                highlight_opacity_anim,
                 highlight_set: Cell::new(MarksSet::Held(0.0)),
                 window_size: size,
                 picture_content,
@@ -1553,10 +1561,14 @@ pub struct Layers {
     marks_set: Cell<MarksSet>,
     /// Between the dim and the marks: the zone line's pieces ([`Renderer::zone_line`]), its
     /// opacity and its scale about a centre, which the compositor can animate by itself
-    /// ([`Layers::scale_highlight`], [`Layers::fade_highlight`]).
+    /// ([`Layers::scale_highlight`], [`Layers::fade_highlight`]). The animations are made once
+    /// and refilled via `Reset()` so zone appearances allocate no COM objects.
     highlight: IDCompositionVisual,
     highlight_effect: IDCompositionEffectGroup,
     highlight_scale: IDCompositionScaleTransform,
+    highlight_scale_x_anim: IDCompositionAnimation,
+    highlight_scale_y_anim: IDCompositionAnimation,
+    highlight_opacity_anim: IDCompositionAnimation,
     /// How the highlight's opacity was last set ([`Layers::highlight_set`]).
     highlight_set: Cell<MarksSet>,
     /// The window's client size when the layers were made.
@@ -2031,7 +2043,7 @@ impl Layers {
     pub fn scale_highlight(&self, entrance: Option<&HighlightEntrance>) -> Result<(), WinError> {
         let set = || -> windows::core::Result<()> {
             // SAFETY: plain calls on live objects of one device; the animations are copied
-            // by the setters, so they may go after.
+            // by the setters, so refilling them later changes nothing already set.
             unsafe {
                 match entrance {
                     None => {
@@ -2039,12 +2051,14 @@ impl Layers {
                         self.highlight_scale.SetScaleY2(1.0)
                     }
                     Some(e) => {
-                        let scale_x = self.animation(&e.scale_x, e.elapsed)?;
-                        let scale_y = self.animation(&e.scale_y, e.elapsed)?;
+                        let begin = self.begin_for_elapsed(e.elapsed);
+                        fill_animation(&self.highlight_scale_x_anim, &e.scale_x, begin)?;
+                        fill_animation(&self.highlight_scale_y_anim, &e.scale_y, begin)?;
                         self.highlight_scale.SetCenterX2(e.centre.0)?;
                         self.highlight_scale.SetCenterY2(e.centre.1)?;
-                        self.highlight_scale.SetScaleX(&scale_x)?;
-                        self.highlight_scale.SetScaleY(&scale_y)
+                        self.highlight_scale
+                            .SetScaleX(&self.highlight_scale_x_anim)?;
+                        self.highlight_scale.SetScaleY(&self.highlight_scale_y_anim)
                     }
                 }
             }
@@ -2062,10 +2076,14 @@ impl Layers {
             return Ok(());
         }
         // SAFETY: plain calls on live objects of one device; the animation is copied by
-        // SetOpacity, so it may go after.
+        // SetOpacity, so refilling it later changes nothing already set.
         unsafe {
-            self.animation(curve, elapsed)
-                .and_then(|a| self.highlight_effect.SetOpacity(&a))
+            let begin = self.begin_for_elapsed(elapsed);
+            fill_animation(&self.highlight_opacity_anim, curve, begin)
+                .and_then(|()| {
+                    self.highlight_effect
+                        .SetOpacity(&self.highlight_opacity_anim)
+                })
                 .and_then(|()| self.highlight.SetEffect(&self.highlight_effect))
         }
         .map_err(win("render: Layers::fade_highlight"))?;
@@ -2087,28 +2105,16 @@ impl Layers {
         self.highlight_set.get()
     }
 
-    /// An animation of `curve` begun `elapsed` before the compositor's current time.
-    fn animation(
-        &self,
-        curve: &CubicCurve,
-        elapsed: Duration,
-    ) -> windows::core::Result<IDCompositionAnimation> {
-        // SAFETY: plain calls on a live device and the animation it makes. The calls inside
-        // `animation` are the only unsafe ones.
-        unsafe {
-            let animation = self.device.CreateAnimation()?;
-            if let Ok(stats) = self.device.GetFrameStatistics()
-                && stats.timeFrequency > 0
-            {
+    /// Compositor frame clock timestamp `elapsed` before `GetFrameStatistics().currentTime`.
+    fn begin_for_elapsed(&self, elapsed: Duration) -> Option<i64> {
+        // SAFETY: plain call on a live device; only fills in frame statistics.
+        unsafe { self.device.GetFrameStatistics() }
+            .ok()
+            .filter(|stats| stats.timeFrequency > 0)
+            .map(|stats| {
                 let back = (elapsed.as_secs_f64() * stats.timeFrequency as f64) as i64;
-                let _ = animation.SetAbsoluteBeginTime(stats.currentTime - back);
-            }
-            for p in &curve.pieces {
-                animation.AddCubic(p.begin, p.constant, p.linear, p.quadratic, p.cubic)?;
-            }
-            animation.End(curve.duration, curve.end)?;
-            Ok(animation)
-        }
+                stats.currentTime - back
+            })
     }
 
     /// Sends every change since the last commit to the compositor, to show together in one
@@ -2191,6 +2197,27 @@ pub(crate) fn set_opacity(
             effect.SetOpacity2(opacity.max(0.0))?;
             visual.SetEffect(effect)
         }
+    }
+}
+
+/// Refills a reusable DirectComposition `animation` with `curve`, starting at `begin` on the
+/// compositor's clock when given.
+fn fill_animation(
+    animation: &IDCompositionAnimation,
+    curve: &CubicCurve,
+    begin: Option<i64>,
+) -> windows::core::Result<()> {
+    // SAFETY: plain calls on a live animation of this device; callers attach it via a
+    // setter that copies its segments before the next reset.
+    unsafe {
+        animation.Reset()?;
+        if let Some(begin) = begin {
+            let _ = animation.SetAbsoluteBeginTime(begin);
+        }
+        for p in &curve.pieces {
+            animation.AddCubic(p.begin, p.constant, p.linear, p.quadratic, p.cubic)?;
+        }
+        animation.End(curve.duration, curve.end)
     }
 }
 
