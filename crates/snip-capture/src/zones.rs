@@ -180,6 +180,8 @@ enum Stage {
     /// The top-level windows ([`crate::window_snapshot`]); the job's `id` and `window` are
     /// unused.
     Windows,
+    /// Wake the overlay after a preceding key-press list on the same queue.
+    Wake,
     Children,
     Parts,
     /// Upgrade an already loaded web page to the whole browser.
@@ -333,7 +335,7 @@ pub struct ZoneSource {
     /// looked up this session.
     desktop: RefCell<IdMap<u64, bool>>,
     /// The session whose window list was asked for at the key press
-    /// ([`ZoneSource::windows_ahead`]), until that session begins.
+    /// ([`ZoneSource::windows_ahead`]).
     ahead: Option<u64>,
 }
 
@@ -389,7 +391,7 @@ impl ZoneSource {
     /// [`ZoneSource::request_windows`] asks for nothing.
     pub fn begin_session(&mut self, wake: Wake) {
         let session = self.session.load(Ordering::Relaxed);
-        let ahead = self.ahead.take() == Some(session) && self.wake.is_none();
+        let ahead = self.ahead == Some(session) && self.wake.is_none();
         if !ahead {
             self.end_session();
             self.windows = None;
@@ -429,6 +431,7 @@ impl ZoneSource {
             return;
         }
         self.cache = IdMap::default();
+        self.ahead = None;
         self.windows = None;
         self.windows_asked = false;
         *self.desktop.get_mut() = IdMap::default();
@@ -588,10 +591,18 @@ impl ZoneSource {
             return;
         }
         self.windows_asked = true;
+        // The key-press request has no wake yet. The same worker must
+        // have sent its list before it reaches this job, even if a popup
+        // took a long time to answer. Never wait for a second popup read.
+        let session = self.session.load(Ordering::Relaxed);
         let _ = self.children.send(Job {
-            stage: Stage::Windows,
+            stage: if self.ahead == Some(session) {
+                Stage::Wake
+            } else {
+                Stage::Windows
+            },
             pointer: None,
-            session: self.session.load(Ordering::Relaxed),
+            session,
             id: 0,
             window: Rect::default(),
             wake: self.wake.clone(),
@@ -627,8 +638,7 @@ impl ZoneSource {
                 continue;
             }
             if let Outcome::Windows(list) = done.outcome {
-                // A session's first list stands: one asked for at the key press that
-                // comes in late was still made before any asked for since.
+                // A session's first list stands.
                 if self.windows.is_none() {
                     self.windows = Some(list);
                     changed = true;
@@ -659,7 +669,8 @@ impl ZoneSource {
                         changed = true;
                     }
                 }
-                (Stage::Children | Stage::Windows, _) => entry.children = State::Done,
+                (Stage::Children, _) => entry.children = State::Done,
+                (Stage::Windows | Stage::Wake, _) => continue,
                 (Stage::Parts | Stage::Browser, Outcome::Tree(tree) | Outcome::Page(tree, _)) => {
                     // A prefetched page already contains the native children.
                     if entry.page.is_some() && entry.children == State::NotAsked {
@@ -788,6 +799,12 @@ fn children_worker(jobs: &Receiver<Job>, done: &Sender<Done>, session: &AtomicU6
     let mut hug_client = None;
     while let Ok(job) = jobs.recv() {
         if job.session != session.load(Ordering::Relaxed) {
+            continue;
+        }
+        if job.stage == Stage::Wake {
+            if let Some(wake) = job.wake {
+                wake();
+            }
             continue;
         }
         if job.stage == Stage::Windows {
@@ -2099,6 +2116,31 @@ mod tests {
     }
 
     #[test]
+    fn a_late_window_list_needs_only_a_wake_after_the_worker_sends_it() {
+        let (mut source, jobs, done) = source_without_workers();
+        source.windows_ahead();
+        let early = jobs.try_recv().unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&wakes);
+        source.begin_session(Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }));
+        source.request_windows();
+        source.request_windows();
+        let follow = jobs.try_recv().unwrap();
+        assert_eq!(follow.stage, Stage::Wake);
+        assert!(jobs.try_recv().is_err());
+        done.send(listed(&early, 7)).unwrap();
+        let (tx, rx) = channel();
+        tx.send(follow).unwrap();
+        drop(tx);
+        children_worker(&rx, &done, &source.session);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(source.poll());
+        assert_eq!(listed_ids(&source), Some(vec![7]));
+    }
+
+    #[test]
     fn polling_before_the_first_frame_keeps_the_key_press_list() {
         let (mut source, jobs, done) = source_without_workers();
         source.windows_ahead();
@@ -2112,8 +2154,7 @@ mod tests {
         assert!(jobs.try_recv().is_err());
     }
 
-    /// The worker may be slower than the open: the overlay asks again, and the list of the
-    /// key press still stands when both come in.
+    /// Even a duplicate delivery cannot replace the list made at the key press.
     #[test]
     fn a_window_list_of_the_key_press_that_comes_late_stands_over_a_later_one() {
         let (mut source, jobs, done) = source_without_workers();
@@ -2122,13 +2163,10 @@ mod tests {
         source.begin_session(Arc::new(|| {}));
         assert_eq!(listed_ids(&source), None);
         source.request_windows();
-        let late = jobs
-            .try_recv()
-            .expect("asked again, with the overlay's wake");
+        let late = jobs.try_recv().expect("asked for a wake");
         assert!(late.wake.is_some());
         assert_eq!(late.session, early.session);
-        // Both lists come in, the worker's order: the key press's (window 7), then the
-        // later one, which has lost it.
+        // Simulate a later list which has lost the menu.
         done.send(listed(&early, 7)).unwrap();
         done.send(listed(&late, 8)).unwrap();
         assert!(source.poll());
