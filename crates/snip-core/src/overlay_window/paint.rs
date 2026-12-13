@@ -272,11 +272,14 @@ impl State {
             s.marks_motion
                 .update(&s.selection, s.bar.scale_percent, marks_update_at);
             let marks_shown = !picking && !s.is_extractor();
-            let marks_moving = marks_shown && s.marks_motion.running(marks_at);
-            if marks_shown {
-                motion.marks = s.marks_motion.motion(marks_at);
+            let marks_moving = if marks_shown {
+                let (marks, moving) = s.marks_motion.motion_and_running(marks_at);
+                motion.marks = marks;
                 marks_sample_at = Some(marks_at);
-            }
+                moving
+            } else {
+                false
+            };
             // The size label fades in when it first shows, and aside for the lens.
             if let Some(o) = motion.marks.label_fade {
                 label_fade = Some(label_fade.unwrap_or(1.0) * o);

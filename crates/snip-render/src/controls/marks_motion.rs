@@ -399,6 +399,19 @@ struct LineState {
     bars: Option<Rect>,
 }
 
+impl LineState {
+    /// The line and the light share the same whole-pixel rectangle in flight.
+    fn view(&self, flight: Option<Rect>) -> ZoneLineView {
+        let target = whole(self.spring.target());
+        ZoneLineView {
+            rect: flight.unwrap_or(target),
+            target,
+            entrance: self.entrance,
+            opacity: self.opacity,
+        }
+    }
+}
+
 /// A fade of the light under way ([`SelectionAnimations`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct LightRun {
@@ -647,17 +660,11 @@ impl SelectionAnimations {
         if l.opacity.to <= 0.0 && l.opacity.done(now) {
             return None;
         }
-        let target = whole(l.spring.target());
-        let rect = match l.entrance {
-            Some(_) => target,
-            None => whole(self.line_at(&l, now)),
+        let flight = match l.entrance {
+            Some(_) => None,
+            None => self.flying(now).map(whole),
         };
-        Some(ZoneLineView {
-            rect,
-            target,
-            entrance: l.entrance,
-            opacity: l.opacity,
-        })
+        Some(l.view(flight))
     }
 
     /// The zone line where it flies at `now`, on whole pixels; `None` while it comes in,
@@ -896,7 +903,15 @@ impl SelectionAnimations {
     /// The marks at `now`.
     pub fn motion(&self, now: Instant) -> SelectionMotion {
         let mut m = SelectionMotion::SETTLED;
-        m.zone = self.zone_line(now);
+        if self.enabled && matches!(self.truth, Truth::Hover(_)) {
+            // A live hover always has a line heading to full opacity. Sample
+            // its spring once, including the last pixel before landing.
+            m.light = self.flying(now).map(whole);
+            m.zone = self.line.map(|l| l.view(m.light));
+            m.bars_light = m.light.and(self.line.and_then(|l| l.bars));
+        } else {
+            m.zone = self.zone_line(now);
+        }
         if !self.enabled {
             return m;
         }
@@ -908,10 +923,6 @@ impl SelectionAnimations {
             Some(ease(since, length, curve)).filter(|k| *k < 1.0)
         };
         match self.truth {
-            Truth::Hover(_) => {
-                m.light = self.flying(now).map(whole);
-                m.bars_light = m.light.and(self.line.and_then(|l| l.bars));
-            }
             Truth::Selected(_) => {
                 if let Some((t, opens)) = self.commit {
                     if opens {
@@ -928,7 +939,7 @@ impl SelectionAnimations {
                         .map(|lit| (ease(t, MARKS_FADE, decelerate), lit));
                 }
             }
-            Truth::None | Truth::Drag(_) | Truth::Drawing => {}
+            Truth::None | Truth::Hover(_) | Truth::Drag(_) | Truth::Drawing => {}
         }
         if matches!(self.truth, Truth::Drag(_) | Truth::Selected(_)) {
             m.label_fade = self.label_in.and_then(|t| running(t, MARKS_FADE, linear));
@@ -959,10 +970,19 @@ impl SelectionAnimations {
     /// light's coming in; its flight takes a frame a refresh (with the light it lies on), and
     /// a light that goes holds the dim open until its end, which a frame closes.
     pub fn running(&self, now: Instant) -> bool {
-        let mut m = self.motion(now);
+        self.motion_and_running(now).1
+    }
+
+    /// Sample the marks and decide whether to request another frame from the
+    /// same sample. Only the outgoing light needs frames during its fade.
+    pub fn motion_and_running(&self, now: Instant) -> (SelectionMotion, bool) {
+        let motion = self.motion(now);
+        let mut m = motion;
         m.zone = None;
         m.light_fade = m.light_fade.filter(LightFade::goes);
-        m != SelectionMotion::SETTLED || self.flying(now).is_some()
+        let running = m != SelectionMotion::SETTLED
+            || (!matches!(self.truth, Truth::Hover(_)) && self.flying(now).is_some());
+        (motion, running)
     }
 }
 
@@ -1444,6 +1464,34 @@ mod tests {
         assert_eq!(zone(&a, gone + MARKS_FADE / 2).rect, at);
         assert_eq!(a.zone_line(gone + MARKS_FADE), None);
         assert!(!a.running(gone + MARKS_FADE));
+    }
+
+    #[test]
+    fn a_single_frame_sample_matches_checking_then_drawing_the_highlight() {
+        let start = Instant::now();
+        let mut separate = SelectionAnimations::new(true);
+        separate.set_light_fade(true);
+        separate.set_fly_on(true);
+        let mut together = separate.clone();
+        for i in 0..120 {
+            let now = start + FRAME * i;
+            let truth = match i {
+                0..8 | 20..24 => Truth::Hover(LEFT),
+                24..28 | 80.. => Truth::None,
+                _ => Truth::Hover(RIGHT),
+            };
+            separate.show(truth, 150, now);
+            together.show(truth, 150, now);
+            let at = now + FRAME;
+            let moving = separate.running(at);
+            let marks = separate.motion(at);
+            assert_eq!(
+                together.motion_and_running(at),
+                (marks, moving),
+                "frame {i}"
+            );
+            assert_eq!(marks.zone, separate.zone_line(at));
+        }
     }
 
     #[test]
