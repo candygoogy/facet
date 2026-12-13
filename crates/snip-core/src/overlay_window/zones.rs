@@ -368,6 +368,8 @@ impl ZoneHover {
     /// Cold again: the next light waits for the settle.
     fn cool(&mut self) {
         self.step_up = None;
+        self.level.reset();
+        self.wheel_part = 0;
         if std::mem::take(&mut self.warm) {
             self.pace.set_tune(FIRST_TUNE);
         }
@@ -1078,6 +1080,7 @@ impl State {
         let s = self.session.as_mut()?;
         if !shows {
             s.zones.level.reset();
+            s.zones.wheel_part = 0;
             s.zones.chain.clear();
             return None;
         }
@@ -1119,6 +1122,8 @@ impl State {
             });
         s.zones.window = hit.map(|(_, id, _)| id);
         let Some((win_idx, id, bounds)) = hit else {
+            s.zones.level.reset();
+            s.zones.wheel_part = 0;
             s.zones.chain.clear();
             return None;
         };

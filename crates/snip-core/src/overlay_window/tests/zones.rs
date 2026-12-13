@@ -1967,3 +1967,59 @@ fn off_screen_window_steps_cleanly_by_wheel_and_never_self_holds() {
         "an off-screen window must not arm a step-up hold against its own clipped rect"
     );
 }
+
+#[test]
+fn zone_wheel_level_resets_after_bare_desktop_selection_or_mute() {
+    // 1. Leaving onto bare desktop must release a wheel-held parent level.
+    let overlay = overlay_with_zones(false, RectangleZones::Parts);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(pane()));
+    overlay.state.borrow_mut().on_move(at(1000, 650), false);
+    assert_eq!(lit(&overlay), None);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(
+        lit(&overlay),
+        Some(button()),
+        "returning from bare desktop must pick the default level, not the old wheel-held pane"
+    );
+
+    // 2. Settled mode: selecting a zone (Quick markup) then starting over with right-click
+    // must not stay stuck on the wheel-held level from before the selection.
+    let overlay = settled_overlay(true);
+    let t0 = Instant::now();
+    first_light(&overlay, t0);
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(pane()));
+    overlay.state.borrow_mut().on_down(ON_BUTTON);
+    overlay.state.borrow_mut().on_up(ON_BUTTON);
+    overlay.state.borrow_mut().on_right_down(ON_BUTTON);
+    let after = glide(&overlay, t0, 300, at(250, 230), 1, 20);
+    assert_eq!(
+        after.last(),
+        Some(&Some(button())),
+        "after a selection and right-click start-over, default level must return"
+    );
+
+    // 3. Settled mode: muting and unmuting with Space must release a wheel-held level.
+    let overlay = settled_overlay(false);
+    let t0 = Instant::now();
+    first_light(&overlay, t0);
+    overlay
+        .state
+        .borrow_mut()
+        .session
+        .as_mut()
+        .unwrap()
+        .last_pointer = Some(ON_BUTTON);
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(pane()));
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert_eq!(lit(&overlay), None);
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert_eq!(
+        lit(&overlay),
+        Some(button()),
+        "unmuting with Space must not stay stuck on the old wheel-held pane"
+    );
+}
