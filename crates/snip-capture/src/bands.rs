@@ -17,7 +17,7 @@ pub(super) fn top(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<
         .min_by_key(|z| z.rect.top)
         .copied()
     else {
-        return;
+        return title_row(window, zones, scale, page);
     };
     let Some(title) = zones
         .iter()
@@ -30,7 +30,7 @@ pub(super) fn top(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<
         .max_by_key(|z| (z.control == 50_018, z.rect.width()))
         .copied()
     else {
-        return;
+        return title_row(window, zones, scale, page);
     };
     let document = page.or_else(|| {
         zones
@@ -150,6 +150,88 @@ pub(super) fn top(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<
     if let Some(row) = third {
         add(row, 50_021);
     }
+}
+
+/// A title row in pieces becomes one strip across the window. With tabs in the title bar
+/// and no command row under it (Windows Terminal), the tab strip ends where an empty drag
+/// pane begins, and nothing spans the row. Only when a tab strip or title bar at the
+/// window's top and the zones that end at its bottom edge fill the row between them: a
+/// tab strip beside content of another height is left alone. The partial bar and empty
+/// panes of the row go, what they held stays.
+fn title_row(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<i32>) {
+    let px = |dip: u32| (dip * scale).div_ceil(100);
+    // A resize border may sit between the window's top edge and its title's pieces.
+    let (seam, lead) = (px(4), px(12));
+    let wide = |r: Rect| r.width() >= window.width() - window.width() / 8;
+    let in_row = |r: Rect, bottom: i32| {
+        r.top >= window.top
+            && r.top.abs_diff(window.top) <= lead
+            && r.bottom.abs_diff(bottom) <= seam
+    };
+    let Some(title) = zones
+        .iter()
+        .filter(|z| {
+            matches!(z.control, 50_018 | 50_037)
+                && (px(20)..=px(64)).contains(&z.rect.bottom.abs_diff(window.top))
+                && in_row(z.rect, z.rect.bottom)
+        })
+        .max_by_key(|z| z.rect.width())
+        .copied()
+    else {
+        return;
+    };
+    let bottom = title.rect.bottom;
+    let limit = page.or_else(|| {
+        zones
+            .iter()
+            .filter(|z| z.control == 50_030)
+            .map(|z| z.rect.top)
+            .min()
+    });
+    // A row some zone already spans is whole, and one inside a document is the page's.
+    if limit.is_some_and(|limit| bottom > limit)
+        || zones.iter().any(|z| in_row(z.rect, bottom) && wide(z.rect))
+    {
+        return;
+    }
+    // How much of the window's width the row's pieces cover, left to right.
+    let mut pieces: Vec<(i32, i32)> = zones
+        .iter()
+        .filter(|z| in_row(z.rect, bottom))
+        .map(|z| (z.rect.left, z.rect.right))
+        .collect();
+    pieces.sort_unstable();
+    let (mut covered, mut reach) = (0u32, window.left);
+    for (left, right) in pieces {
+        if right > reach {
+            covered += right.abs_diff(left.max(reach));
+            reach = right;
+        }
+    }
+    if covered < window.width() - window.width() / 8 {
+        return;
+    }
+    // Panes of the row that hold nothing: the drag surface beside the tabs.
+    let empty: Vec<Rect> = zones
+        .iter()
+        .filter(|z| matches!(z.control, 0 | 50_033) && in_row(z.rect, bottom))
+        .map(|z| z.rect)
+        .filter(|r| {
+            !zones
+                .iter()
+                .any(|inner| inner.rect != *r && inner.rect.intersect(r) == Some(inner.rect))
+        })
+        .collect();
+    zones.retain(|z| {
+        !in_row(z.rect, bottom)
+            || !(matches!(z.control, 50_018 | 50_037) || empty.contains(&z.rect))
+    });
+    zones.push(Zone {
+        rect: Rect { bottom, ..window },
+        control: title.control,
+        kind: ZoneKind::Part,
+        depth: 1,
+    });
 }
 
 /// The shell still exposes a native pane over just some of the pinned apps,
@@ -281,6 +363,65 @@ mod tests {
             part(50_030, w),
             part(50_018, rect(0, 0, 700, 40)),
             part(50_021, rect(0, 40, 800, 80)),
+        ];
+        let before = zones.clone();
+        top(w, &mut zones, 100, None);
+        assert_eq!(zones, before);
+    }
+
+    #[test]
+    fn a_title_row_in_pieces_becomes_one_strip_across_the_window() {
+        // Windows Terminal at 150 %, as recorded on 2026-12-12: the tab control ends
+        // where the drag pane begins, and nothing spans the title row.
+        let w = rect(1674, 316, 3392, 1254);
+        let child = |r| Zone {
+            kind: ZoneKind::Child,
+            ..part(0, r)
+        };
+        let body = part(50_025, rect(1675, 377, 3391, 1253));
+        let mut zones = vec![
+            child(rect(1675, 317, 3391, 1253)),
+            child(rect(2155, 317, 3391, 377)),
+            part(50_033, rect(2155, 317, 3391, 377)),
+            part(50_033, rect(1675, 317, 3391, 1253)),
+            part(50_018, rect(1675, 329, 2155, 377)),
+            part(50_008, rect(1679, 329, 2059, 377)),
+            part(50_019, rect(1683, 329, 2055, 377)),
+            part(50_031, rect(2059, 335, 2155, 371)),
+            body,
+        ];
+        top(w, &mut zones, 150, None);
+        let tree = ZoneTree::at_scale(w, zones, ZoneScale::new(150));
+        let strip = part(50_018, rect(1674, 316, 3392, 377));
+        // The empty title area, a tab and the new-tab button share the whole row.
+        assert_eq!(
+            tree.chain(Point { x: 2600, y: 345 }),
+            [tree.window(), strip]
+        );
+        for (x, control) in [(1800, 50_019), (2100, 50_031)] {
+            let chain = tree.chain(Point { x, y: 345 });
+            assert_eq!(chain[1].rect, strip.rect);
+            assert_eq!(chain.last().unwrap().control, control);
+        }
+        assert_eq!(tree.chain(Point { x: 2600, y: 600 }), [tree.window(), body]);
+    }
+
+    #[test]
+    fn a_tab_strip_beside_content_of_its_height_is_left_alone() {
+        // A narrow tab strip over a sidebar, with a tall pane beside it: no title row.
+        let w = rect(0, 0, 1200, 800);
+        let mut zones = vec![
+            part(50_018, rect(0, 0, 300, 40)),
+            part(50_033, rect(300, 0, 1200, 800)),
+            part(50_033, rect(0, 40, 300, 800)),
+        ];
+        let before = zones.clone();
+        top(w, &mut zones, 100, None);
+        assert_eq!(zones, before);
+        // Pieces that leave most of the row open make no strip either.
+        let mut zones = vec![
+            part(50_018, rect(0, 0, 300, 40)),
+            part(50_033, rect(1000, 0, 1200, 40)),
         ];
         let before = zones.clone();
         top(w, &mut zones, 100, None);
