@@ -546,24 +546,26 @@ impl ZoneTree {
         loop {
             let node = &self.nodes[at];
             out.push(node.zone);
-            let start = node.first as usize;
-            let kids = &self.nodes[start..node.end as usize];
-            if let Some(j) = kids.iter().rposition(|k| k.zone.rect.contains(p)) {
-                at = start + j;
+            let (start, end) = (node.first as usize, node.end as usize);
+            if let Some(c) = (start..end)
+                .rev()
+                .find(|&c| self.nodes[c].zone.rect.contains(p))
+            {
+                at = c;
                 continue;
             }
             // Topmost first; a strictly nearer child replaces it.
             let mut near: Option<(u32, usize, Point)> = None;
-            for (j, k) in kids.iter().enumerate().rev() {
-                let q = nearest_inside(&k.zone.rect, p);
+            for c in (start..end).rev() {
+                let q = nearest_inside(&self.nodes[c].zone.rect, p);
                 let d = p.x.abs_diff(q.x).max(p.y.abs_diff(q.y));
                 if d <= self.bridge_px && near.is_none_or(|(best, _, _)| d < best) {
-                    near = Some((d, j, q));
+                    near = Some((d, c, q));
                 }
             }
             match near {
-                Some((_, j, q)) => {
-                    at = start + j;
+                Some((_, c, q)) => {
+                    at = c;
                     p = q;
                 }
                 None => return p,
