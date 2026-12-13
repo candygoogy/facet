@@ -55,6 +55,12 @@ fn sum_rows_u16(rows: &[&[u8]], dst: &mut [u16]) {
         dst.fill(0);
         return;
     }
+    // The SIMD levels read `dst.len()` bytes of every row unchecked: a shorter row must stop
+    // here, in release too, rather than be read past its end.
+    assert!(
+        rows.len() <= 255 && rows.iter().all(|r| r.len() >= dst.len()),
+        "sum_rows_u16: at most 255 rows, each at least as long as the sums"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -668,5 +674,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// More rows than a `u16` sum holds, or a row shorter than the sums, is refused (the
+    /// SIMD levels would wrap silently or read past the row), in release too.
+    #[test]
+    #[should_panic(expected = "sum_rows_u16")]
+    fn sum_rows_u16_refuses_more_than_255_rows() {
+        let row = [255u8; 16];
+        let mut sums = [0u16; 16];
+        sum_rows_u16(&[&row[..]; 256], &mut sums);
     }
 }
