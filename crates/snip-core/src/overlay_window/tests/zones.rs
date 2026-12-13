@@ -2777,6 +2777,7 @@ fn wheel_past_chain_end_and_early_lens_clock_do_not_trigger_redundant_paints() {
     assert!(overlay.state.borrow_mut().zone_wheel(120));
     assert_eq!(lit(&overlay), Some(window()));
     let at_top = paints(&overlay);
+    let hint_paints_at_top = overlay.state.borrow().windows[0].hint.paints();
     let expiry_before = overlay
         .state
         .borrow()
@@ -2786,10 +2787,19 @@ fn wheel_past_chain_end_and_early_lens_clock_do_not_trigger_redundant_paints() {
         .unwrap();
 
     // Scrolling further up at the top of the chain keeps the same breadcrumb and extends
-    // its timer without repainting.
+    // its timer without repainting either marks or the hint layer.
     assert!(overlay.state.borrow_mut().zone_wheel(120));
     assert_eq!(lit(&overlay), Some(window()));
-    assert_eq!(paints(&overlay), at_top, "no repaint past top of chain");
+    assert_eq!(
+        paints(&overlay),
+        at_top,
+        "no marks repaint past top of chain"
+    );
+    assert_eq!(
+        overlay.state.borrow().windows[0].hint.paints(),
+        hint_paints_at_top,
+        "no hint repaint past top of chain"
+    );
     let expiry_after = overlay
         .state
         .borrow()
@@ -2854,4 +2864,79 @@ fn zone_line_is_prewarmed_in_prepare_bars_kept_across_hide_and_released_on_trim_
         !overlay.state.borrow().windows[0].line.prepared(),
         "trim_idle must release the zone line template"
     );
+}
+
+#[test]
+fn breadcrumb_wheel_steps_and_fades_never_paint_marks_layer() {
+    let mut overlay = button_lit();
+    let marks_before = paints(&overlay);
+    let hint_before = overlay.state.borrow().windows[0].hint.paints();
+
+    // Step up twice: each wheel step paints only the small DirectComposition hint surface,
+    // never the 4K marks swap chain, and starts the native DComp fade-in.
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(pane()));
+    assert_eq!(
+        paints(&overlay),
+        marks_before,
+        "wheel step 1 must not paint the marks swap chain"
+    );
+    {
+        let s = overlay.state.borrow();
+        let w = &s.windows[0];
+        assert!(w.hint.shown());
+        assert_eq!(w.hint.paints(), hint_before + 1);
+        assert!(matches!(
+            w.stack.hint_set(),
+            MarksSet::Fading { to, .. } if (to - 1.0).abs() < 1e-6
+        ));
+    }
+
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(window()));
+    assert_eq!(
+        paints(&overlay),
+        marks_before,
+        "wheel step 2 must not paint the marks swap chain"
+    );
+    assert_eq!(
+        overlay.state.borrow().windows[0].hint.paints(),
+        hint_before + 2
+    );
+
+    // Let the zone flight settle, then expire the breadcrumb: DComp fades it out with zero
+    // marks paints, zero hint surface repaints, and no UI-thread animation frames needed.
+    settles_on(&mut overlay, "at window", Some(window()));
+    let marks_settled = paints(&overlay);
+    let hint_settled = overlay.state.borrow().windows[0].hint.paints();
+    let expiry = overlay
+        .state
+        .borrow()
+        .session
+        .as_ref()
+        .and_then(|s| s.hint.as_ref().map(|(_, until)| *until))
+        .unwrap();
+    overlay.state.borrow_mut().expire_hint(expiry);
+    assert_eq!(
+        paints(&overlay),
+        marks_settled,
+        "breadcrumb fade-out must not paint marks"
+    );
+    {
+        let s = overlay.state.borrow();
+        let w = &s.windows[0];
+        assert_eq!(
+            w.hint.paints(),
+            hint_settled,
+            "breadcrumb fade-out must reuse the already-painted hint surface"
+        );
+        assert!(matches!(
+            w.stack.hint_set(),
+            MarksSet::Fading { to, .. } if to == 0.0
+        ));
+        assert!(
+            !s.animating(),
+            "DComp hint fade-out must not keep the 240 Hz UI frame loop awake"
+        );
+    }
 }

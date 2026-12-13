@@ -82,6 +82,7 @@ mod cursor_trap;
 mod extractor;
 mod fade;
 mod hand_back;
+mod hint;
 mod hug;
 mod keyboard;
 mod line;
@@ -680,6 +681,9 @@ struct Window {
     /// on the highlight layer, changed only through [`Window::put_line`] (and at the exit
     /// and the hide).
     line: line::HighlightLine,
+    /// The overlay's hint / zones breadcrumb layer on DirectComposition (`Layers::hint`),
+    /// animated in and out natively without painting into the 4K `marks` swap chain.
+    hint: hint::OverlayHint,
     /// The marks are held at 0 until a frame is presented while the window is shown: its
     /// layer may still hold an earlier capture's last frame, and a frame presented while
     /// the window is hidden is never shown (flip model).
@@ -779,12 +783,14 @@ impl Window {
         self.marks.presented = None;
         self.marks.shown_key = None;
         self.drawing_dirty.clear();
+        self.hint.forget();
     }
 
     /// What the marks layer shows is unknown: its next frame paints it whole.
     fn forget_marks(&mut self) {
         // The zone line is painted again too (a theme's change), where it is.
         self.line.forget();
+        self.hint.forget();
         self.marks.presented = None;
         self.marks.shown_key = None;
         self.drawing_dirty.clear();
@@ -3280,6 +3286,7 @@ impl Overlay {
         for w in &mut state.windows {
             w.backdrop.trim_idle();
             let _ = w.line_release();
+            let _ = w.hint_release();
         }
         if let Some(zones) = state.zone_source.as_mut() {
             zones.trim_idle();
@@ -3674,6 +3681,7 @@ impl State {
                 stale: false,
                 fade: None,
                 line: line::HighlightLine::new(),
+                hint: hint::OverlayHint::new(),
                 veiled: false,
                 unveil_tries: 0,
                 unveil_waited: Duration::ZERO,
@@ -4913,6 +4921,7 @@ impl State {
                 continue;
             }
             let _ = other.prepare_line(&self.renderer, line_look);
+            let _ = other.prepare_hint_layer(&self.renderer);
             if i == bar_window {
                 continue;
             }
@@ -5893,7 +5902,7 @@ impl State {
                 && !s.is_picker()
                 && s.highlight_shown == Some(s.selection.hover_rect())
                 && target_may_change(s.selection.hover_rect(), watch)
-                && !s.motion.running(Instant::now())
+                && !s.motion.running_without_hint(Instant::now())
         })
     }
 

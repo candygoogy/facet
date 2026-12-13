@@ -536,6 +536,81 @@ const PULSE_STILL: Duration = Duration::from_millis(table::NORMAL_MS);
 /// `FadeInThemeAnimation` and `FadeOutThemeAnimation` play in its ToolTip template).
 pub const HINT_FADE: Duration = Duration::from_millis(table::FAST_MS);
 
+/// The hint's opacity: linear from `from` at `since` to `to` (0.0 or 1.0) at the rate of
+/// [`HINT_FADE`] for the whole way, which DirectComposition runs without repaints
+/// ([`HintOpacity::curve`]). Two held opacities of the same value are equal whenever they
+/// began.
+#[derive(Debug, Clone, Copy)]
+pub struct HintOpacity {
+    /// Its opacity at `since`.
+    pub from: f32,
+    /// Where it goes and stays.
+    pub to: f32,
+    /// When it set off from `from`.
+    pub since: Instant,
+}
+
+impl PartialEq for HintOpacity {
+    fn eq(&self, other: &HintOpacity) -> bool {
+        self.from.to_bits() == other.from.to_bits()
+            && self.to.to_bits() == other.to.to_bits()
+            && (self.from == self.to || self.since == other.since)
+    }
+}
+
+impl HintOpacity {
+    /// In full from `now`.
+    pub fn full(now: Instant) -> HintOpacity {
+        HintOpacity {
+            from: 1.0,
+            to: 1.0,
+            since: now,
+        }
+    }
+
+    fn length(from: f32, to: f32) -> Duration {
+        HINT_FADE.mul_f32((to - from).abs().min(1.0))
+    }
+
+    /// Its opacity at `now`.
+    pub fn at(&self, now: Instant) -> f32 {
+        let length = Self::length(self.from, self.to).as_secs_f32();
+        let t = now.saturating_duration_since(self.since).as_secs_f32();
+        let k = if length > 0.0 {
+            (t / length).min(1.0)
+        } else {
+            1.0
+        };
+        self.from + (self.to - self.from) * k
+    }
+
+    /// Whether it reached `to` by `now`.
+    pub fn done(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) >= Self::length(self.from, self.to)
+    }
+
+    /// The linear curve DirectComposition runs from `since`: held at `to` when `from == to`.
+    pub fn curve(&self) -> crate::easing::CubicCurve {
+        let length = Self::length(self.from, self.to).as_secs_f64();
+        let pieces = if length > 0.0 {
+            vec![crate::easing::CubicPiece {
+                begin: 0.0,
+                constant: self.from,
+                linear: (self.to - self.from).signum() / HINT_FADE.as_secs_f32(),
+                quadratic: 0.0,
+                cubic: 0.0,
+            }]
+        } else {
+            Vec::new()
+        };
+        crate::easing::CubicCurve {
+            pieces,
+            duration: length,
+            end: self.to,
+        }
+    }
+}
+
 /// `now` moved back by `share` of [`HINT_FADE`]: when a linear fade that has `share` of
 /// its way behind it at `now` began.
 fn back_by(now: Instant, share: f32) -> Instant {
@@ -1132,6 +1207,9 @@ pub struct BarAnimations {
     hint_shown: Option<Instant>,
     /// When the hint began to fade out, until it has.
     hint_hidden: Option<Instant>,
+    /// The hint's opacity curve for DirectComposition, kept in sync with `hint_shown` /
+    /// `hint_hidden` so the overlay's hint layer fades without repaints.
+    hint_opacity: Option<HintOpacity>,
     looks: Vec<Look>,
     /// The drop-down chevrons' dip while their buttons are pressed.
     dips: Dips,
@@ -1174,6 +1252,7 @@ impl BarAnimations {
             flashed: None,
             hint_shown: None,
             hint_hidden: None,
+            hint_opacity: None,
             looks: Vec::new(),
             dips: Dips::new(enabled),
             copies: CopyFades::new(enabled),
@@ -1256,6 +1335,15 @@ impl BarAnimations {
         if self.hint_shown.is_none() {
             let left = self.hint_fade(now).unwrap_or(0.0);
             self.hint_shown = Some(back_by(now, left));
+            self.hint_opacity = Some(if self.enabled {
+                HintOpacity {
+                    from: left,
+                    to: 1.0,
+                    since: now,
+                }
+            } else {
+                HintOpacity::full(now)
+            });
         }
         self.hint_hidden = None;
     }
@@ -1266,6 +1354,21 @@ impl BarAnimations {
         let opacity = self.hint_fade(now).unwrap_or(1.0);
         let shown = self.hint_shown.take().is_some();
         self.hint_hidden = (shown && fade && self.enabled).then(|| back_by(now, 1.0 - opacity));
+        self.hint_opacity = (shown && fade && self.enabled).then_some(HintOpacity {
+            from: opacity,
+            to: 0.0,
+            since: now,
+        });
+    }
+
+    /// The hint's opacity curve at `now` for a DirectComposition hint layer; `None` once
+    /// hidden or after its fade-out has finished.
+    pub fn hint_opacity(&self, now: Instant) -> Option<HintOpacity> {
+        let o = self.hint_opacity?;
+        if o.to <= 0.0 && o.done(now) {
+            return None;
+        }
+        Some(o)
     }
 
     /// The hint's opacity at `now` while it fades in or out; `None` otherwise.
@@ -1583,8 +1686,13 @@ impl BarAnimations {
     /// Whether anything still moves at `now`: keep painting until it is false. The same as
     /// [`BarAnimations::motion`] differing from [`Motion::SETTLED`], without making it.
     pub fn running(&self, now: Instant) -> bool {
+        self.hint_fade(now).is_some() || self.running_without_hint(now)
+    }
+
+    /// Like [`BarAnimations::running`], excluding the hint fade when DirectComposition
+    /// animates the hint layer's opacity without frame repaints.
+    pub fn running_without_hint(&self, now: Instant) -> bool {
         self.border_flash(now).is_some()
-            || self.hint_fade(now).is_some()
             || self.morph(now).is_some()
             || self.strip_morph(now).is_some()
             || self.glyphs.iter().any(|g| {
@@ -2346,6 +2454,43 @@ mod tests {
         assert_eq!(off.motion(now).hint_fade, None);
         off.hide_hint(now, true);
         assert!(!off.running(now));
+    }
+
+    #[test]
+    fn hint_opacity_curve_matches_hint_fade_through_fade_in_out_and_reversal() {
+        let now = Instant::now();
+        let ms = |n: u64| now + Duration::from_millis(n);
+        let mut a = BarAnimations::new(true);
+        a.show_hint(now);
+        assert!(a.running(ms(40)));
+        assert!(!a.running_without_hint(ms(40)));
+        let o = a.hint_opacity(ms(0)).unwrap();
+        assert_eq!((o.from, o.to), (0.0, 1.0));
+        assert!((o.at(ms(83)) - 83.0 / 167.0).abs() < 1e-4);
+        assert!((o.at(ms(167)) - 1.0).abs() < 1e-4);
+
+        // Replacing while shown preserves the same curve without restarting.
+        a.show_hint(ms(500));
+        assert_eq!(a.hint_opacity(ms(500)), Some(o));
+
+        // Mid-fade reversal out then back in matches `hint_fade` at every timestamp.
+        a.hide_hint(ms(1000), true);
+        let out = a.hint_opacity(ms(1000)).unwrap();
+        assert_eq!((out.from, out.to), (1.0, 0.0));
+        assert!((out.at(ms(1083)) - a.hint_fade(ms(1083)).unwrap()).abs() < 1e-4);
+        assert_eq!(a.hint_opacity(ms(1167)), None);
+
+        a.show_hint(ms(2000));
+        a.hide_hint(ms(2083), true);
+        let mid_out = a.hint_opacity(ms(2123)).unwrap();
+        assert!((mid_out.at(ms(2123)) - a.hint_fade(ms(2123)).unwrap()).abs() < 1e-4);
+        a.show_hint(ms(2123));
+        let rev_in = a.hint_opacity(ms(2123)).unwrap();
+        assert!((rev_in.at(ms(2163)) - a.hint_fade(ms(2163)).unwrap()).abs() < 1e-4);
+
+        // Immediate hide clears opacity right away.
+        a.hide_hint(ms(2170), false);
+        assert_eq!(a.hint_opacity(ms(2170)), None);
     }
 
     #[test]

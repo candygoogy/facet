@@ -77,9 +77,11 @@ use crate::easing::CubicCurve;
 
 mod content_fade;
 mod dot;
+mod hint_layer;
 mod zone_line;
 use crate::painter::{FormatCache, InkCache, Painter, Scratch, SharedFormats};
 pub use dot::{Dot, DotOpacity, pulse_opacity};
+pub use hint_layer::{HintLayer, HintView};
 pub use zone_line::ZoneLine;
 
 /// Maps a `windows` error to a [`WinError`] with `context`.
@@ -722,6 +724,9 @@ impl Renderer {
             };
             let (highlight_scale_x_anim, highlight_scale_y_anim, highlight_opacity_anim) =
                 (anim()?, anim()?, anim()?);
+            let hint = visual()?;
+            let hint_effect = effect()?;
+            let hint_opacity_anim = anim()?;
             let band_clips = [visual()?, visual()?, visual()?, visual()?];
             let bands = [visual()?, visual()?, visual()?, visual()?];
             let (dim_effect, marks_effect) = (effect()?, effect()?);
@@ -775,6 +780,12 @@ impl Renderer {
                 .map_err(win("render: highlight setup"))?;
             set_opacity(&highlight, &highlight_effect, 0.0)
                 .map_err(win("render: highlight setup"))?;
+            // The hint/breadcrumb layer sits above marks, hidden at 0 until a hint shows,
+            // with opacity multiplied in as composed so fades need no off-screen pass.
+            let _ = hint
+                .cast::<IDCompositionVisual2>()
+                .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY));
+            set_opacity(&hint, &hint_effect, 0.0).map_err(win("render: hint setup"))?;
             // A child goes in front of its parent's content; added with `insertAbove` false
             // and no reference, in front of the siblings added before (`AddVisual`).
             // Each band uses a clip parent (identity transform, monitor-pixel clip) over a
@@ -812,6 +823,7 @@ impl Renderer {
                 .and_then(|()| root.AddVisual(&dim_group, false, None::<&IDCompositionVisual>))
                 .and_then(|()| root.AddVisual(&highlight, false, None::<&IDCompositionVisual>))
                 .and_then(|()| root.AddVisual(&marks, false, None::<&IDCompositionVisual>))
+                .and_then(|()| root.AddVisual(&hint, false, None::<&IDCompositionVisual>))
                 .and_then(|()| target.SetRoot(&root))
                 .and_then(|()| device.Commit())
                 .map_err(win("render: DirectComposition setup"))?;
@@ -844,6 +856,10 @@ impl Renderer {
                 highlight_scale_y_anim,
                 highlight_opacity_anim,
                 highlight_set: Cell::new(MarksSet::Held(0.0)),
+                hint,
+                hint_effect,
+                hint_opacity_anim,
+                hint_set: Cell::new(MarksSet::Held(0.0)),
                 window_size: size,
                 picture_content,
                 dim_set: RefCell::new(DimSet::Held(1.0)),
@@ -1571,6 +1587,13 @@ pub struct Layers {
     highlight_opacity_anim: IDCompositionAnimation,
     /// How the highlight's opacity was last set ([`Layers::highlight_set`]).
     highlight_set: Cell<MarksSet>,
+    /// Above `marks`: the overlay's hint / zones breadcrumb ([`Renderer::hint_layer`]),
+    /// animated in and out natively by DirectComposition without repaints.
+    hint: IDCompositionVisual,
+    hint_effect: IDCompositionEffectGroup,
+    hint_opacity_anim: IDCompositionAnimation,
+    /// How the hint's opacity was last set ([`Layers::hint_set`]).
+    hint_set: Cell<MarksSet>,
     /// The window's client size when the layers were made.
     window_size: Size,
     /// The root's content: the picture's surface or swap chain, which the edge strip
@@ -2103,6 +2126,41 @@ impl Layers {
     /// How the highlight's opacity was last set: held, or the curve it follows.
     pub fn highlight_set(&self) -> MarksSet {
         self.highlight_set.get()
+    }
+
+    /// The hint layer's opacity follows `curve`, begun `elapsed` before the compositor's
+    /// current time, and holds at the curve's end.
+    pub fn fade_hint(&self, curve: &CubicCurve, elapsed: Duration) -> Result<(), WinError> {
+        if curve.duration <= 0.0 {
+            set_opacity(&self.hint, &self.hint_effect, curve.end)
+                .map_err(win("render: Layers::fade_hint"))?;
+            self.hint_set.set(MarksSet::Held(curve.end));
+            return Ok(());
+        }
+        // SAFETY: plain calls on live objects of one device; the animation is copied by
+        // SetOpacity, so refilling it later changes nothing already set.
+        unsafe {
+            let begin = self.begin_for_elapsed(elapsed);
+            fill_animation(&self.hint_opacity_anim, curve, begin)
+                .and_then(|()| self.hint_effect.SetOpacity(&self.hint_opacity_anim))
+                .and_then(|()| self.hint.SetEffect(&self.hint_effect))
+        }
+        .map_err(win("render: Layers::fade_hint"))?;
+        self.hint_set.set(MarksSet::of(curve));
+        Ok(())
+    }
+
+    /// The hint layer shows nothing from the next commit.
+    pub fn hide_hint(&self) -> Result<(), WinError> {
+        set_opacity(&self.hint, &self.hint_effect, 0.0)
+            .map_err(win("render: Layers::hide_hint"))?;
+        self.hint_set.set(MarksSet::Held(0.0));
+        Ok(())
+    }
+
+    /// How the hint layer's opacity was last set: held, or the curve it follows.
+    pub fn hint_set(&self) -> MarksSet {
+        self.hint_set.get()
     }
 
     /// Compositor frame clock timestamp `elapsed` before `GetFrameStatistics().currentTime`.

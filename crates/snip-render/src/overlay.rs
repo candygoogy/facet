@@ -430,18 +430,39 @@ impl<'a> Shape<'a> {
 
 /// The undimmed area's polygon: a rectangle's corners without a copy on the heap, or a
 /// shape's points.
-enum Hole {
+pub(crate) enum Hole {
     Corners([PointF; 4]),
     Points(Vec<PointF>),
 }
 
 impl Hole {
-    fn points(&self) -> &[PointF] {
+    pub(crate) fn points(&self) -> &[PointF] {
         match self {
             Hole::Corners(c) => c,
             Hole::Points(p) => p,
         }
     }
+}
+
+/// The undimmed hole that marks-layer acrylic sees for `selection` with `moving`
+/// (`SelectionMotion::SETTLED` for the Text extractor), plus the rectangle itself when
+/// rectangular (for fast hint-overlap checks).
+pub(crate) fn marks_hole(
+    selection: &Selection,
+    moving: &SelectionMotion,
+    extractor: bool,
+) -> (Hole, Option<Rect>) {
+    let m = if extractor {
+        SelectionMotion::SETTLED
+    } else {
+        *moving
+    };
+    let shape = Shape::of(selection).lit_marks(&m);
+    let rect = match &shape {
+        Shape::Rect(r, _) | Shape::Window(r) => Some(*r),
+        Shape::None | Shape::Path(..) | Shape::Drawing(..) => None,
+    };
+    (shape.hole(), rect)
 }
 
 fn corners(r: Rect) -> [PointF; 4] {
