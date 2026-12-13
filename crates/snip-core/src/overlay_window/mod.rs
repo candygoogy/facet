@@ -7741,6 +7741,7 @@ impl State {
             v if v == VK_ESCAPE.0 => {
                 if menu_open {
                     s.bar.key(s.focus, MenuKey::Escape);
+                    self.refresh_zone();
                     self.redraw();
                 } else if s.press == Some(Press::Markup) && s.markup.holds_tool() {
                     // A stroke or a shape under way goes; the overlay stays.
@@ -8089,7 +8090,10 @@ impl State {
     fn respond(&mut self, response: BarResponse) {
         match response {
             BarResponse::Activated(id) => self.activate(id),
-            BarResponse::Handled | BarResponse::Ignored => self.redraw(),
+            BarResponse::Handled | BarResponse::Ignored => {
+                self.refresh_zone();
+                self.redraw();
+            }
         }
     }
 
@@ -8123,6 +8127,9 @@ impl State {
                 s.selection.set_mode(mode)
             };
             self.apply(outcome);
+            if mode == Mode::Rectangle {
+                self.prefetch_zones();
+            }
             return;
         }
         if self.activate_video(id) {

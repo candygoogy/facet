@@ -2052,3 +2052,74 @@ fn zone_wheel_during_a_step_up_hold_steps_to_the_parent_and_never_grows_on_scrol
         "scrolling down during a step-up hold must not grow to the parent"
     );
 }
+
+#[test]
+fn opening_the_mode_menu_by_keyboard_clears_the_lit_zone_and_blocks_the_wheel() {
+    let overlay = overlay_with_zones(false, RectangleZones::Parts);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), Some(button()));
+    // Alt+A opens the mode drop-down while the pointer sits on the button.
+    let alt = Mods {
+        ctrl: false,
+        shift: false,
+        alt: true,
+    };
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'A'), alt));
+    assert!(overlay.state.borrow().session.as_ref().unwrap().bar.menu_open());
+    assert_eq!(
+        lit(&overlay),
+        None,
+        "opening the mode menu by keyboard must clear the lit zone"
+    );
+    assert!(
+        !overlay.state.borrow_mut().zone_wheel(120),
+        "wheel must not step zones while the mode menu is open"
+    );
+    // Esc closes the menu and brings the zone back where the pointer rests.
+    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
+    assert!(!overlay.state.borrow().session.as_ref().unwrap().bar.menu_open());
+    assert_eq!(lit(&overlay), Some(button()));
+}
+
+#[test]
+fn keyboard_selection_disables_zone_hover_and_switching_to_rectangle_prefetches() {
+    // 1. Keyboard selection owns Rectangle mode: zones_on becomes false.
+    let overlay = overlay_with_zones(true, RectangleZones::Parts);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), Some(button()));
+    assert!(overlay.state.borrow_mut().on_key(VK_RETURN.0, NO_MODS));
+    assert!(overlay.state.borrow().session.as_ref().unwrap().selection.keyboard_rect().is_some());
+    assert!(
+        !overlay
+            .state
+            .borrow()
+            .zones_on(overlay.state.borrow().session.as_ref().unwrap()),
+        "keyboard selection must disable zone hover"
+    );
+
+    // 2. Opening in Window mode and switching to Rectangle mode prefetches window parts.
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let source = app_zones(app_tree(true), None);
+    let ahead = Rc::clone(&source.ahead);
+    let windows = source.windows.clone();
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.rectangle_zones = RectangleZones::Parts;
+        state.zone_source = Some(Box::new(source));
+    }
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(frozen, windows, Mode::Window, false, Activation::Focused)
+        .unwrap();
+    settle_frames(&mut overlay);
+    assert!(ahead.borrow().is_empty(), "Window mode does not prefetch parts");
+    overlay
+        .state
+        .borrow_mut()
+        .activate(snip_render::ControlId::ModeRectangle);
+    assert_eq!(
+        *ahead.borrow(),
+        [77],
+        "switching to Rectangle mode must prefetch window parts"
+    );
+}

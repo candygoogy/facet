@@ -567,6 +567,7 @@ impl State {
             && (s.is_snip() || s.is_recording())
             && s.selection.mode() == Mode::Rectangle
             && s.selection.region().is_none()
+            && s.selection.keyboard_rect().is_none()
     }
 
     /// Ctrl places by hand ([`State::magnetic_snap_point`] reads it the same way): no zone.
@@ -1298,12 +1299,20 @@ impl State {
     /// lit zone: one level larger per notch up, smaller down. False when no zone is lit
     /// (the wheel is not the overlay's then).
     pub(super) fn zone_wheel(&mut self, delta: i32) -> bool {
+        let Some(s) = &self.session else {
+            return false;
+        };
+        if s.press.is_some()
+            || s.selection.zone().is_none()
+            || s.zones.chain.is_empty()
+            || s.bar.menu_open()
+            || !self.zones_on(s)
+        {
+            return false;
+        }
         let Some(s) = &mut self.session else {
             return false;
         };
-        if s.press.is_some() || s.selection.zone().is_none() || s.zones.chain.is_empty() {
-            return false;
-        }
         // A smooth wheel reports parts of a notch: they add up, and a turn back starts over.
         if (s.zones.wheel_part > 0) != (delta > 0) {
             s.zones.wheel_part = 0;
