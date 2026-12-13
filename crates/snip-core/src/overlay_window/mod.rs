@@ -5763,7 +5763,9 @@ impl State {
         self.session.as_ref().is_some_and(|s| {
             !matches!(s.stage, Stage::Entering { .. })
                 && s.press.is_none()
-                && matches!(s.selection.mode(), Mode::Window | Mode::Rectangle)
+                && (s.selection.mode() == Mode::Window
+                    || (self.zones_on(s)
+                        && (self.zones_light == ZonesLight::Always || s.zones.following())))
                 && !s.is_picker()
                 && s.highlight_shown == Some(s.selection.hover_rect())
                 && target_may_change(s.selection.hover_rect(), watch)
@@ -6564,19 +6566,20 @@ impl State {
         hover_changed |= self.hover_zone(p);
         self.zones_to_snap();
         let Some(s) = &mut self.session else { return };
-        let (effective, guides_changed) = if to_selection && s.press == Some(Press::Selection) {
-            self.magnetic_snap_point(p, SnapTrigger::Move)
-        } else if s.press.is_none() {
-            let allow = to_selection
-                && !s.is_picker()
-                && !holds_back(s, p)
-                && s.selection.mode() == Mode::Rectangle
-                && s.selection.zone().is_none()
-                && (s.selection.region().is_none() || s.selection.press_restarts(p));
-            (p, self.magnetic_snap_hover(p, allow))
-        } else {
-            (p, false)
-        };
+        let (effective, guides_changed) =
+            if to_selection && s.press == Some(Press::Selection) && s.selection.zone().is_none() {
+                self.magnetic_snap_point(p, SnapTrigger::Move)
+            } else if s.press.is_none() {
+                let allow = to_selection
+                    && !s.is_picker()
+                    && !holds_back(s, p)
+                    && s.selection.mode() == Mode::Rectangle
+                    && s.selection.zone().is_none()
+                    && (s.selection.region().is_none() || s.selection.press_restarts(p));
+                (p, self.magnetic_snap_hover(p, allow))
+            } else {
+                (p, false)
+            };
         hover_changed |= guides_changed;
         let Some(s) = &mut self.session else { return };
         let outcome = if to_selection {
@@ -6764,7 +6767,7 @@ impl State {
         // A release past the drag threshold from a press on a lit zone is a drag; within
         // it, a zone remembered unseen at the press is taken as a lit one would be.
         self.let_go_zone(p);
-        self.take_unseen_zone();
+        self.take_unseen_zone(p);
         let Some(s) = &mut self.session else { return };
         s.ink = None;
         let press = s.press.take();
@@ -6820,7 +6823,11 @@ impl State {
                 // A nudge's lens ends with the drag: on the selection that stands, the lens
                 // shows only for the arrows' own moves of it.
                 s.nudged_until = None;
-                let (effective, _) = self.magnetic_snap_point(p, SnapTrigger::Release);
+                let (effective, _) = if s.selection.zone().is_some() {
+                    (p, false)
+                } else {
+                    self.magnetic_snap_point(p, SnapTrigger::Release)
+                };
                 let Some(s) = &mut self.session else { return };
                 s.magnetic.end_drag();
                 s.markup
@@ -7741,6 +7748,7 @@ impl State {
             v if v == VK_ESCAPE.0 => {
                 if menu_open {
                     s.bar.key(s.focus, MenuKey::Escape);
+                    self.refresh_zone();
                     self.redraw();
                 } else if s.press == Some(Press::Markup) && s.markup.holds_tool() {
                     // A stroke or a shape under way goes; the overlay stays.
@@ -8089,7 +8097,10 @@ impl State {
     fn respond(&mut self, response: BarResponse) {
         match response {
             BarResponse::Activated(id) => self.activate(id),
-            BarResponse::Handled | BarResponse::Ignored => self.redraw(),
+            BarResponse::Handled | BarResponse::Ignored => {
+                self.refresh_zone();
+                self.redraw();
+            }
         }
     }
 
@@ -8123,6 +8134,9 @@ impl State {
                 s.selection.set_mode(mode)
             };
             self.apply(outcome);
+            if mode == Mode::Rectangle {
+                self.prefetch_zones();
+            }
             return;
         }
         if self.activate_video(id) {
