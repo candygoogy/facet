@@ -11,7 +11,7 @@ You need Windows 11, [rustup](https://rustup.rs) and the MSVC build tools. `rust
 | Command | Does |
 |---|---|
 | `cargo build --release` | Builds `facet.exe`, `facet-ui.exe` and `facet-video.exe` into `target\release` |
-| `cargo xtask check` | Formatter check, clippy, the tests, the licence check, the boundary check and the local-path check. Must pass before every commit |
+| `cargo xtask check` | Formatter check, clippy (also on the shipped build), the tests, the licence check, the boundary check, the local-path check, and two build checks: the tools' build carries the `test-hooks` marker, and the shipped build carries neither the marker nor any `SNIP_` name. Must pass before every commit |
 | `cargo xtask boundaries` | Verifies pure crates (`snip-geometry`, `snip-draw`, `snip-text`) have no Windows dependencies and no crate pulls network client crates |
 | `cargo xtask paths` | Scans git-tracked text files for local developer workspace paths |
 | `cargo xtask e2e [--dir <folder>]` | Builds `facet.exe`, the test pattern and the harness, then presses the keys and checks the captures |

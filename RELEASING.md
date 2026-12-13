@@ -12,7 +12,7 @@ Set the version in `crates/snip-core/Cargo.toml`; the installer takes it from th
 .\installer\build.ps1
 ```
 
-It runs `cargo xtask check`, builds the three programs in release mode and writes `target\installer\facet-setup-X.Y.Z.exe`. The programs are built in two cargo invocations, `facet-ui.exe` on its own: cargo unifies features across the packages of one invocation, and GPUI's (serde_json's `preserve_order` and others) would otherwise reach `facet.exe` and `facet-video.exe`. `cargo xtask bench`, `smooth` and `e2e` build them the same way (`xtask/src/e2e.rs`, `SHIPPED_INVOCATIONS`). `SNIP_ISCC` (or `-Iscc`) names Inno Setup's `ISCC.exe` if it isn't in the usual place under Program Files (x86).
+It runs `cargo xtask check`, builds the three programs in release mode (without the `test-hooks` feature, so no test environment variable is read; `cargo xtask shipped` confirms it) and writes `target\installer\facet-setup-X.Y.Z.exe`. The programs are built in two cargo invocations, `facet-ui.exe` on its own: cargo unifies features across the packages of one invocation, and GPUI's (serde_json's `preserve_order` and others) would otherwise reach `facet.exe` and `facet-video.exe`. `cargo xtask bench`, `smooth` and `e2e` build them the same way (`xtask/src/e2e.rs`, `SHIPPED_INVOCATIONS`). `SNIP_ISCC` (or `-Iscc`) names Inno Setup's `ISCC.exe` if it isn't in the usual place under Program Files (x86).
 
 Install it, try it, and uninstall it before going on.
 
