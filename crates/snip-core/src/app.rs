@@ -4571,19 +4571,6 @@ impl App {
         self.tray_menu = None;
         self.pin_menu = None;
         self.waiting.toast = None;
-        // The windows as they are now, for Rectangle mode's zones: the zones' worker lists
-        // them during the freeze (one send here). A menu, a flyout or a tooltip is in the
-        // frozen picture but closes as the overlay takes the foreground, and a list made
-        // after the first frame has lost it.
-        if lists_windows_ahead(
-            start,
-            self.remembered.map(|(mode, _)| mode),
-            mode_from_name(self.settings.screenshots.mode),
-            self.settings.screenshots.rectangle_zones,
-        ) && let Some(overlay) = &self.overlay
-        {
-            overlay.zone_windows_ahead();
-        }
         if let Some(monitor) = instant_game_record_monitor(
             start,
             check.as_ref(),
@@ -4617,6 +4604,20 @@ impl App {
                 info!(?why, "record: instant game recording not started");
             }
             return;
+        }
+        // The windows as they are now, for Rectangle mode's zones: the zones' worker lists
+        // them during the freeze (one send here). A menu, a flyout or a tooltip is in the
+        // frozen picture but closes as the overlay takes the foreground, and a list made
+        // after the first frame has lost it. Not for an instant game recording (above),
+        // which opens no overlay.
+        if lists_windows_ahead(
+            start,
+            self.remembered.map(|(mode, _)| mode),
+            mode_from_name(self.settings.screenshots.mode),
+            self.settings.screenshots.rectangle_zones,
+        ) && let Some(overlay) = &self.overlay
+        {
+            overlay.zone_windows_ahead();
         }
         let Some(overlay) = self.overlay.as_mut() else {
             return;
@@ -4661,6 +4662,7 @@ impl App {
             Ok(f) => f,
             Err(e) => {
                 error!("capture: cannot freeze the screen: {e}");
+                overlay.drop_zone_windows_ahead();
                 return;
             }
         };
@@ -4816,6 +4818,7 @@ impl App {
         }
         if let Err(e) = shown {
             error!("capture: cannot show the overlay: {e}");
+            overlay.drop_zone_windows_ahead();
             return;
         }
         self.sync_key_routing();

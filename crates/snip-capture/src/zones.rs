@@ -582,6 +582,18 @@ impl ZoneSource {
         });
     }
 
+    /// The key press's capture opens no overlay after all (an instant game recording, a
+    /// failed freeze): its list ([`ZoneSource::windows_ahead`]) is no later session's, and
+    /// the worker skips the job if it has not run yet. Nothing while a session is open.
+    pub fn drop_ahead(&mut self) {
+        if self.wake.is_some() || self.ahead.take().is_none() {
+            return;
+        }
+        self.session.fetch_add(1, Ordering::Relaxed);
+        self.windows = None;
+        self.windows_asked = false;
+    }
+
     /// Asks once per session for the top-level windows, listed on a worker thread as
     /// [`crate::window_snapshot`] does (Rectangle mode opens without them, so its first
     /// frame never waits for `EnumWindows`). [`ZoneSource::windows`] has them after a
@@ -2171,6 +2183,29 @@ mod tests {
         done.send(listed(&late, 8)).unwrap();
         assert!(source.poll());
         assert_eq!(listed_ids(&source), Some(vec![7]));
+    }
+
+    /// A key press whose capture never opens an overlay (an instant game recording, a
+    /// failed freeze) leaves its list to no later session, even one that asks for none.
+    #[test]
+    fn a_window_list_asked_ahead_and_dropped_reaches_no_later_session() {
+        let (mut source, jobs, done) = source_without_workers();
+        source.windows_ahead();
+        let stale = jobs.try_recv().unwrap();
+        source.drop_ahead();
+        done.send(listed(&stale, 1)).unwrap();
+        source.begin_session(Arc::new(|| {}));
+        assert_eq!(
+            listed_ids(&source),
+            None,
+            "the dropped list is not this session's"
+        );
+        source.request_windows();
+        let job = jobs
+            .try_recv()
+            .expect("the session lists the windows itself");
+        assert_eq!(job.stage, Stage::Windows);
+        assert_ne!(job.session, stale.session);
     }
 
     /// A key press that opens no overlay leaves nothing behind, and one during an open

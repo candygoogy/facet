@@ -149,6 +149,8 @@ pub(crate) trait ZoneProvider {
     /// now, for the session about to begin, so one that closes as the overlay shows (a
     /// menu, a flyout, a tooltip) is among them. Never waits.
     fn windows_ahead(&mut self) {}
+    /// The key press's capture opens no overlay: its list goes to no later session.
+    fn drop_ahead(&mut self) {}
     /// Asks once per session for the top-level windows.
     fn request_windows(&mut self);
     /// The top-level windows, front to back, once listed.
@@ -180,6 +182,9 @@ impl ZoneProvider for ZoneSource {
     }
     fn windows_ahead(&mut self) {
         ZoneSource::windows_ahead(self);
+    }
+    fn drop_ahead(&mut self) {
+        ZoneSource::drop_ahead(self);
     }
     fn request_windows(&mut self) {
         ZoneSource::request_windows(self);

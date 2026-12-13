@@ -3018,6 +3018,19 @@ impl Overlay {
         }
     }
 
+    /// The capture asked for at the key press opens no overlay after all (an instant game
+    /// recording, a failed freeze): the window list of [`Overlay::zone_windows_ahead`] is
+    /// dropped, so no later capture takes it as its own. Nothing while the overlay is open.
+    pub(crate) fn drop_zone_windows_ahead(&self) {
+        let mut state = self.state.borrow_mut();
+        if state.session.is_some() {
+            return;
+        }
+        if let Some(zones) = state.zone_source.as_mut() {
+            zones.drop_ahead();
+        }
+    }
+
     /// Whether a zone source was given ([`Overlay::set_zone_source`]).
     pub(crate) fn has_zone_source(&self) -> bool {
         self.state.borrow().zone_source.is_some()
