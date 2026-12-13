@@ -832,7 +832,8 @@ fn read_traf(
         }
         b"trun" => {
             let start;
-            (start, next) = read_trun(c.body, base, next, (duration, size, sample_flags), s)?;
+            (start, next) =
+                read_trun(c.body, base, next, (duration, size, sample_flags), mdats, s)?;
             if next > start && !inside_mdat(mdats, start, next) {
                 return refuse("samples outside the media data");
             }
@@ -848,6 +849,7 @@ fn read_trun(
     base: u64,
     next: u64,
     (duration, size, sample_flags): (u32, u32, u32),
+    mdats: &[(u64, u64)],
     s: &mut Samples,
 ) -> Result<(u64, u64), InPlace> {
     let mut r = Reader::new(body);
@@ -881,6 +883,11 @@ fn read_trun(
         u32::try_from(s.sizes.len()).map_err(|_| InPlace::Refused("over 2^32 samples".into()))?;
     if base_idx.checked_add(count).is_none() {
         return refuse("over 2^32 samples");
+    }
+    // Without per-sample sizes nothing above bounds `count`, and a corrupted one would build
+    // tables of billions of samples.
+    if flags & 0x200 == 0 && count > 0 && !default_sized_fit(mdats, at, count, size) {
+        return refuse("samples outside the media data");
     }
     let start = at;
     if count > 0 {
@@ -943,6 +950,21 @@ fn read_trun(
         at += u64::from(n);
     }
     Ok((start, at))
+}
+
+/// Whether `count` samples of `size` bytes each, from `at`, can be real: they lie in one
+/// `mdat` (as `read_traf` checks after reading them), or, being empty, number no more than
+/// the file's bytes up to the end of its media data. Cold: recorder files size every sample.
+#[cold]
+#[inline(never)]
+fn default_sized_fit(mdats: &[(u64, u64)], at: u64, count: u32, size: u32) -> bool {
+    if size == 0 {
+        return mdats
+            .last()
+            .is_some_and(|&(_, end)| u64::from(count) <= end);
+    }
+    at.checked_add(u64::from(count) * u64::from(size))
+        .is_some_and(|end| inside_mdat(mdats, at, end))
 }
 
 /// Whether `start..end` lies in the contents of one `mdat` (`mdats` sorted, apart).
@@ -1734,6 +1756,43 @@ mod tests {
         assert!(!inside_mdat(&mdats, 150, 310));
         assert!(!inside_mdat(&mdats, 50, 60));
         assert!(!inside_mdat(&mdats, 390, 401));
+    }
+
+    /// A corrupted trun count without per-sample sizes is refused before any table grows:
+    /// sized samples must fit in their mdat, and empty ones may not outnumber the file's
+    /// bytes up to the end of its media data.
+    #[test]
+    fn a_trun_count_past_its_media_data_is_refused_before_tables_grow() {
+        let mdats = [(100, 1100)];
+        // Version 0, a data offset of 0 from the base, no per-sample fields.
+        let trun = |count: u32| {
+            let mut b = vec![0, 0, 0, 0x1];
+            b.extend_from_slice(&count.to_be_bytes());
+            b.extend_from_slice(&0u32.to_be_bytes());
+            b
+        };
+        for (at, count, size, fits) in [
+            (100, 10, 100, true),
+            (100, 11, 100, false),
+            (100, 1100, 0, true),
+            // Empty samples take no room: at the mdat's end, as before.
+            (1100, 5, 0, true),
+            (100, 1101, 0, false),
+            (100, 1_000_000, 0, false),
+        ] {
+            let mut s = Samples::new(true);
+            let r = read_trun(&trun(count), at, at, (500, size, 0), &mdats, &mut s);
+            if fits {
+                assert!(r.is_ok(), "{count} x {size} B at {at} fits");
+                assert_eq!(s.sizes.len(), count as usize);
+            } else {
+                assert!(
+                    matches!(r, Err(InPlace::Refused(_))),
+                    "{count} x {size} B at {at} refused"
+                );
+                assert_eq!(s.sizes.capacity(), 0, "{count} x {size} B: no table grew");
+            }
+        }
     }
 
     #[test]
