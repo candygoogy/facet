@@ -27,7 +27,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -497,7 +497,9 @@ enum Event {
     Tray(TrayCommand),
     /// A row picked in snip's tray menu, the menu already hidden.
     TrayMenu(TrayCommand),
-    SettingsChanged,
+    /// Settings read and parsed off the UI thread after flushing pending Core writes
+    /// (`None` when an off-thread reload aborted or failed to read/parse).
+    SettingsLoaded(Option<(u64, Box<Settings>)>),
     SettingsRetry,
     DelayOver(Option<Mode>),
     Saved {
@@ -597,14 +599,82 @@ const CALL_WAITING: u8 = 0;
 const CALL_RUNNING: u8 = 1;
 const CALL_GIVEN_UP: u8 = 2;
 
+/// Longest an off-thread settings reload waits for pending Core writes to flush to disk.
+const SETTINGS_FLUSH_WAIT: Duration = Duration::from_secs(2);
+/// Maximum write-generation re-read loops if Core writes again mid-reload.
+const SETTINGS_GEN_RETRIES: u8 = 4;
+
+/// Flushes pending Core writes and reads + parses the settings file off Core's UI thread.
+#[derive(Clone)]
+pub(crate) struct SettingsReloader {
+    path: PathBuf,
+    flusher: snip_settings::Flusher,
+    write_gen: Arc<AtomicU64>,
+}
+
+impl SettingsReloader {
+    /// Waits for pending Core writes (up to [`SETTINGS_FLUSH_WAIT`]), then reads and parses
+    /// `settings.toml` with retries on transient I/O errors. Returns `(write_gen, Settings)`
+    /// so Core's UI thread can reject snapshots superseded by a later `write_setting`.
+    pub(crate) fn load(&self, stop: Option<&AtomicBool>) -> Option<(u64, Settings)> {
+        let mut gen_tries = 0u8;
+        let mut io_retries = 0u8;
+        loop {
+            if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                return None;
+            }
+            let write_gen = self.write_gen.load(Ordering::Acquire);
+            if !self.flusher.flush_within(SETTINGS_FLUSH_WAIT) {
+                warn!("settings: timed out waiting for pending writes before reload");
+                return None;
+            }
+            match std::fs::read_to_string(&self.path) {
+                Ok(text) => match snip_settings::parse(&text) {
+                    Ok(settings) => {
+                        if self.write_gen.load(Ordering::Acquire) != write_gen
+                            && gen_tries < SETTINGS_GEN_RETRIES
+                        {
+                            gen_tries += 1;
+                            continue;
+                        }
+                        return Some((write_gen, settings));
+                    }
+                    Err(e) => {
+                        warn!("settings: {e}; the last good settings stay");
+                        return None;
+                    }
+                },
+                Err(e) => {
+                    warn!("settings: cannot read the file ({e}); the last good settings stay");
+                    if io_retries < SETTINGS_RETRIES
+                        && e.kind() != std::io::ErrorKind::NotFound
+                        && !stop.is_some_and(|s| s.load(Ordering::Acquire))
+                    {
+                        io_retries += 1;
+                        std::thread::sleep(SETTINGS_RETRY_GAP);
+                        continue;
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// Runs closures on Core's UI thread, where the [`App`] lives, from any other thread (the
 /// pipe's connections). Cloneable; it does not keep the App alive.
 #[derive(Clone)]
 pub struct AppHandle {
     mailbox: Mailbox,
+    reloader: SettingsReloader,
 }
 
 impl AppHandle {
+    /// Flushes pending Core writes and reads + parses the settings file on the caller's
+    /// thread (off Core's UI thread).
+    pub(crate) fn reload_settings_off_thread(&self) -> Option<(u64, Settings)> {
+        self.reloader.load(None)
+    }
     /// Runs `f` on the App at the UI thread's next turn and returns its result; `None` once
     /// Core is shutting down (the App is gone, or goes before it runs `f`), or when the UI
     /// thread has not got to `f` within [`CALL_WAIT`] (a modal dialog runs its own loop, for
@@ -1874,6 +1944,12 @@ pub struct App {
     /// Writes Core's remembered choices into the settings file off this thread
     /// ([`App::write_setting`]).
     settings_writer: snip_settings::Writer,
+    /// Incremented after each [`App::write_setting`] enqueue so off-thread reloads never
+    /// overwrite a newer in-memory Core write with a stale snapshot from disk.
+    settings_write_gen: Arc<AtomicU64>,
+    /// True while a fallback off-thread reload (scheduled after dropping a stale snapshot) is
+    /// already in flight, bounding fallback threads to at most one.
+    settings_reload_pending: bool,
     settings: Settings,
     /// The mode and Quick markup state the overlay last closed with.
     remembered: Option<(Mode, bool)>,
@@ -2151,9 +2227,23 @@ impl App {
             (None, None)
         };
 
+        let settings_writer = snip_settings::Writer::start(settings_path.clone());
+        let settings_write_gen = Arc::new(AtomicU64::new(0));
         let watcher = settings_dir.as_deref().and_then(|dir| {
             let mb = mailbox.clone();
-            let w = SettingsWatcher::start(dir, move || mb.send(Event::SettingsChanged));
+            let reloader = SettingsReloader {
+                path: settings_path.clone(),
+                flusher: settings_writer.flusher(),
+                write_gen: Arc::clone(&settings_write_gen),
+            };
+            let w = SettingsWatcher::start(dir, move |stop| {
+                let loaded = reloader
+                    .load(Some(stop))
+                    .map(|(write_gen, settings)| (write_gen, Box::new(settings)));
+                if !stop.load(Ordering::Acquire) {
+                    mb.send(Event::SettingsLoaded(loaded));
+                }
+            });
             if w.is_none() {
                 warn!("settings: the folder cannot be watched; changes need a restart");
             }
@@ -2170,7 +2260,9 @@ impl App {
                 settings.screenshots.last_tool,
             ),
             tool_due: None,
-            settings_writer: snip_settings::Writer::start(settings_path.clone()),
+            settings_writer,
+            settings_write_gen,
+            settings_reload_pending: false,
             settings_path,
             settings,
             remembered: None,
@@ -3916,7 +4008,10 @@ impl App {
                 }
                 self.on_tray(command);
             }
-            Event::SettingsChanged => self.on_settings_file_changed(),
+            Event::SettingsLoaded(loaded) => {
+                self.settings_reload_pending = false;
+                self.apply_reloaded_settings(loaded.map(|(write_gen, s)| (write_gen, *s)));
+            }
             Event::SettingsRetry => self.reload_settings(),
             Event::DelayOver(mode) => {
                 self.delay_pending = false;
@@ -3957,6 +4052,15 @@ impl App {
     pub fn handle(&self) -> AppHandle {
         AppHandle {
             mailbox: self.mailbox.clone(),
+            reloader: self.settings_reloader(),
+        }
+    }
+
+    fn settings_reloader(&self) -> SettingsReloader {
+        SettingsReloader {
+            path: self.settings_path.clone(),
+            flusher: self.settings_writer.flusher(),
+            write_gen: Arc::clone(&self.settings_write_gen),
         }
     }
 
@@ -5168,6 +5272,7 @@ impl App {
             value: value.to_owned(),
         };
         self.settings_writer.write(edit, ok);
+        self.settings_write_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     /// The colour picker's `colour` was copied, from its bar or by a click, at `at`: its
@@ -7081,6 +7186,38 @@ impl App {
     }
 
     // ---------- Settings ----------
+
+    /// Applies settings already flushed, read and parsed off the UI thread
+    /// ([`SettingsReloader::load`]). If Core queued a newer `write_setting` while the snapshot
+    /// was in flight, drops the stale snapshot and schedules a fresh off-thread reload instead
+    /// of reverting Core's newer in-memory choice.
+    pub(crate) fn apply_reloaded_settings(&mut self, loaded: Option<(u64, Settings)>) {
+        self.settings_retries = 0;
+        if let Some((write_gen, new)) = loaded {
+            if write_gen != self.settings_write_gen.load(Ordering::Acquire) {
+                if !self.settings_reload_pending {
+                    self.settings_reload_pending = true;
+                    let reloader = self.settings_reloader();
+                    let mb = self.mailbox.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("snip-settings-reload".into())
+                        .spawn(move || {
+                            let loaded = reloader
+                                .load(None)
+                                .map(|(write_gen, settings)| (write_gen, Box::new(settings)));
+                            mb.send(Event::SettingsLoaded(loaded));
+                        });
+                    if spawned.is_err() {
+                        self.settings_reload_pending = false;
+                    }
+                }
+                self.retry_failed_keys();
+                return;
+            }
+            self.apply(new);
+        }
+        self.retry_failed_keys();
+    }
 
     fn reload_settings(&mut self) {
         // Core's own choices still on their way would read back as undone.
@@ -10875,5 +11012,102 @@ enabled = false
         );
         assert_eq!(pin_key(u16::from(b'T'), true, false), None);
         assert_eq!(pin_key(u16::from(b'C'), false, false), None);
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+        let dir = base.join("tmp").join(format!(
+            "snip-core-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// `SettingsReloader::load` flushes pending Core writes and parses the resulting file off
+    /// the UI thread, and aborts immediately when the watcher's stop flag is set.
+    #[test]
+    fn settings_reloader_flushes_and_honours_stop_flag() {
+        let dir = scratch_dir("reloader");
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "").unwrap();
+        let writer = snip_settings::Writer::start(path.clone());
+        let write_gen = Arc::new(AtomicU64::new(0));
+        let reloader = SettingsReloader {
+            path: path.clone(),
+            flusher: writer.flusher(),
+            write_gen: Arc::clone(&write_gen),
+        };
+
+        let stopped = AtomicBool::new(true);
+        assert!(
+            reloader.load(Some(&stopped)).is_none(),
+            "stop flag must abort before flushing or reading"
+        );
+
+        writer.write(
+            snip_settings::Edit::Set {
+                section: "screenshots",
+                key: "copied_toast",
+                value: "false".to_owned(),
+            },
+            |s| !s.screenshots.copied_toast,
+        );
+        write_gen.fetch_add(1, Ordering::AcqRel);
+
+        let bg_reloader = reloader.clone();
+        let (seen_gen, loaded) = std::thread::spawn(move || bg_reloader.load(None))
+            .join()
+            .unwrap()
+            .expect("reloader must flush the queued write and read settings");
+        assert_eq!(seen_gen, 1);
+        assert!(!loaded.screenshots.copied_toast);
+
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stale off-thread settings snapshot (from an earlier write generation) must never
+    /// overwrite a newer in-memory Core write, while a matching generation applies cleanly.
+    #[test]
+    fn apply_reloaded_settings_rejects_stale_write_generation() {
+        let dir = scratch_dir("stale-gen");
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[screenshots]\ncopied_toast = true\n").unwrap();
+        let options = Options::headless(Box::new(Values::default()));
+        let mut app = App::start_with(path.clone(), dir.join("data"), options).unwrap();
+        assert!(app.settings.screenshots.copied_toast);
+
+        // Simulate Core updating a setting in memory and queueing the write (write_gen -> 1).
+        app.settings.screenshots.copied_toast = false;
+        app.write_setting("screenshots", "copied_toast", "false", |s| {
+            !s.screenshots.copied_toast
+        });
+        assert_eq!(app.settings_write_gen.load(Ordering::Acquire), 1);
+
+        // A stale off-thread snapshot taken at write_gen 0 still says copied_toast = true.
+        let mut stale = Settings::default();
+        stale.screenshots.copied_toast = true;
+        app.apply_reloaded_settings(Some((0, stale)));
+        assert!(
+            !app.settings.screenshots.copied_toast,
+            "stale snapshot must not revert Core's newer in-memory setting"
+        );
+        assert!(app.settings_reload_pending);
+
+        // Once a snapshot matching write_gen 1 arrives, it applies cleanly.
+        let mut fresh = Settings::default();
+        fresh.screenshots.copied_toast = false;
+        fresh.screenshots.auto_copy_edits = !app.settings.screenshots.auto_copy_edits;
+        let expected_auto_copy = fresh.screenshots.auto_copy_edits;
+        app.apply_reloaded_settings(Some((1, fresh)));
+        assert_eq!(app.settings.screenshots.auto_copy_edits, expected_auto_copy);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
