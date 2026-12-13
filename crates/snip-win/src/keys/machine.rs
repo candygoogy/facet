@@ -190,7 +190,10 @@ pub struct KeyMachine {
     escape_only: bool,
     /// The overlay's keyboard selection runs: while routing, Ctrl+arrows are its too.
     keyboard_selection: bool,
+    /// Pin to screen is on: while routing, plain Ctrl+T is the overlay's too.
     pins: bool,
+    /// Another key, wherever it went, was pressed during this hold of Ctrl
+    /// ([`OverlayKey::ctrl_used`]). Cleared as Ctrl goes up.
     ctrl_used: bool,
     /// Other keys whose key-down was handed on and whose key-up has not come yet: their
     /// auto-repeats are handed on too, also once routing starts.
