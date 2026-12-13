@@ -403,7 +403,7 @@ impl ZoneTree {
         zones.push(root);
         // Per placed zone: its input order (to keep children in it) and its parent.
         let mut order = Vec::with_capacity(count + 1);
-        order.push(0usize);
+        order.push(0u32);
         let mut parents = Vec::with_capacity(count + 1);
         parents.push(NONE);
         // Each grid cell lists the placed zones that cover part of it, as a chain through
@@ -439,7 +439,7 @@ impl ZoneTree {
             };
             let depth = zones[parent].depth.saturating_add(1);
             zones.push(Zone { depth, ..zone });
-            order.push(i);
+            order.push(i as u32);
             parents.push(parent as u32);
             let (c0, r0) = grid.col_row(r.left, r.top);
             let (c1, r1) = grid.col_row(r.right - 1, r.bottom - 1);
@@ -451,7 +451,8 @@ impl ZoneTree {
             }
         }
         // Group the children by parent, each group in input order: count, then place the
-        // zones by rising input order.
+        // zones by rising input order, each parent's cursor moving from its start to the
+        // next parent's start.
         let n = zones.len();
         let mut first = vec![0u32; n + 1];
         for &p in &parents[1..] {
@@ -462,16 +463,19 @@ impl ZoneTree {
         }
         let mut by_input = vec![NONE; count];
         for (id, &i) in order.iter().enumerate().skip(1) {
-            by_input[i] = id as u32;
+            by_input[i as usize] = id as u32;
         }
-        let mut next = first.clone();
         let mut kids = vec![0u32; n - 1];
         for id in by_input.into_iter().filter(|&id| id != NONE) {
-            let p = parents[id as usize] as usize;
-            kids[next[p] as usize] = id;
-            next[p] += 1;
+            let cursor = &mut first[parents[id as usize] as usize];
+            kids[*cursor as usize] = id;
+            *cursor += 1;
         }
-        // Lay the nodes out level by level: each node's children follow one another.
+        // Each cursor now holds the next parent's start: shift them back.
+        first.copy_within(0..n, 1);
+        first[0] = 0;
+        // Lay the nodes out level by level: each node's children follow one another. Until
+        // a node's children are laid out, its `first` holds its placed zone.
         let mut nodes = Vec::with_capacity(n);
         let mut placed = vec![0u32; n];
         nodes.push(Node {
@@ -479,19 +483,15 @@ impl ZoneTree {
             first: 0,
             end: 0,
         });
-        // `ids[k]`: the placed zone of `nodes[k]`.
-        let mut ids = Vec::with_capacity(n);
-        ids.push(0u32);
         let mut k = 0;
         while k < nodes.len() {
-            let id = ids[k] as usize;
+            let id = nodes[k].first as usize;
             let start = nodes.len() as u32;
             for &c in &kids[first[id] as usize..first[id + 1] as usize] {
                 placed[c as usize] = nodes.len() as u32;
-                ids.push(c);
                 nodes.push(Node {
                     zone: zones[c as usize],
-                    first: 0,
+                    first: c,
                     end: 0,
                 });
             }
