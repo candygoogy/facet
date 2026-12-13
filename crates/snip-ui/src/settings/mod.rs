@@ -668,29 +668,32 @@ impl Model {
 
     /// The Windows Screenshots folder, for the folder row while `folder` is empty.
     fn windows_folder(&self) -> &str {
-        self.windows_folder.get_or_init(|| {
-            snip_win::screenshots_folder()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|e| {
-                    warn!("settings: no Screenshots folder: {e}");
-                    // Snipping Tool's own words for it (`SettingTitle_AutoSaveScreenshotsSub`).
-                    "Pictures > Screenshots".to_owned()
-                })
-        })
+        self.windows_folder.get_or_init(windows_folder_text)
     }
 
     /// The Screen Recordings folder in Videos, for the folder row while `recording.folder`
     /// is empty. Only where it is: the folder is made by the first save, never here.
     fn recordings_folder(&self) -> &str {
-        self.recordings_folder.get_or_init(|| {
-            snip_win::recordings_path("")
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|e| {
-                    warn!("settings: no Screen Recordings folder: {e}");
-                    // Snipping Tool's folder name (`AutoSaveRecordingsLocation`) in Videos.
-                    "Videos > Screen Recordings".to_owned()
-                })
+        self.recordings_folder.get_or_init(recordings_folder_text)
+    }
+
+    /// Reads both folders' names off the UI thread as the settings window is made, so the
+    /// first frame of the Screenshots or Recording page does not wait for the process's first
+    /// known-folder lookup (about 1.3 ms). A page drawn before they are in reads them itself,
+    /// as before; the same text either way.
+    fn warm_folders(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |model, cx| {
+            let (windows, recordings) = cx
+                .background_executor()
+                .spawn(async move { (windows_folder_text(), recordings_folder_text()) })
+                .await;
+            let _ = model.update(cx, |m, _| {
+                // Already read by a page drawn meanwhile: the same text, kept.
+                let _ = m.windows_folder.set(windows);
+                let _ = m.recordings_folder.set(recordings);
+            });
         })
+        .detach();
     }
 
     /// Cached `(title, path)` for a folder summary card, recomputed only when the folder
@@ -817,6 +820,30 @@ pub struct SettingsWindow {
     _subscriptions: Vec<Subscription>,
 }
 
+/// The Windows Screenshots folder's path as the folder row shows it, or Snipping Tool's own
+/// words for it when Windows does not know it.
+fn windows_folder_text() -> String {
+    snip_win::screenshots_folder()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|e| {
+            warn!("settings: no Screenshots folder: {e}");
+            // Snipping Tool's own words for it (`SettingTitle_AutoSaveScreenshotsSub`).
+            "Pictures > Screenshots".to_owned()
+        })
+}
+
+/// The Screen Recordings folder's path in Videos as the folder row shows it, or Snipping
+/// Tool's folder name when Windows does not know Videos.
+fn recordings_folder_text() -> String {
+    snip_win::recordings_path("")
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|e| {
+            warn!("settings: no Screen Recordings folder: {e}");
+            // Snipping Tool's folder name (`AutoSaveRecordingsLocation`) in Videos.
+            "Videos > Screen Recordings".to_owned()
+        })
+}
+
 impl SettingsWindow {
     /// The window's content, at `page` (General if `None`), with the settings in `store`.
     /// It asks Core's state at once, starting Core if it does not answer.
@@ -846,6 +873,7 @@ impl SettingsWindow {
         model.update(cx, |m, cx| {
             m.ask_status(true, cx);
             m.check_notified(cx);
+            m.warm_folders(cx);
         });
         SettingsWindow {
             model,
@@ -860,6 +888,13 @@ impl SettingsWindow {
             quiet_switches: 0,
             _subscriptions: vec![observe, activation],
         }
+    }
+
+    /// Whether both folder rows' names are read (tests: they are read off the UI thread as
+    /// the window is made, before any page shows them).
+    pub fn folder_names_read(&self, cx: &App) -> bool {
+        let m = self.model.read(cx);
+        m.windows_folder.get().is_some() && m.recordings_folder.get().is_some()
     }
 
     /// Takes the recorder's keys from `source` instead of the keyboard: for tests, which must

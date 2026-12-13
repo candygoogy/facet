@@ -32,15 +32,35 @@ pub fn helper_path() -> Option<PathBuf> {
 ///
 /// [`UiWindow::Warm`] and [`UiWindow::Cool`] (the tray menu opening and closing) are handed
 /// on in order on a thread of their own ([`ahead`]), so the caller never waits for the helper.
+/// A window waits for the hand-over, or the start, and fails with it: for `facet.exe home`
+/// and `facet.exe settings`, whose exit code tells. Core asks with [`start_ui_queued`].
 pub fn start_ui(window: UiWindow) -> Result<(), WinError> {
     let instance = snip_ipc::ui_instance(data_dir().as_deref());
     if matches!(window, UiWindow::Warm | UiWindow::Cool) {
         return ahead(window, instance);
     }
-    let words = [window.word().to_owned()];
-    open(
-        || snip_win::forward_to_running(&instance, &words),
-        || in_front(|| snip_win::allow_foreground(ASFW_ANY), || spawn(window)),
+    hand_on_to(window, &instance)
+}
+
+/// [`start_ui`] for Core: every word, windows too, is handed on on [`ahead`]'s thread, in the
+/// order asked, so Core's UI thread (a tray menu's or an editor menu's click, their fades,
+/// the card and toast animating) never waits for a process to start (5 to 30 ms) or for the
+/// running helper's thread to take the word. The right to the foreground is the process's,
+/// so that thread hands it on as the UI thread would. Fails only when the thread cannot
+/// start; the hand-over's own failure is logged there.
+pub fn start_ui_queued(window: UiWindow) -> Result<(), WinError> {
+    ahead(window, snip_ipc::ui_instance(data_dir().as_deref()))
+}
+
+/// Hands `word` to the helper of single instance `instance` ([`hand_on`]), with the real
+/// forward, grant and start.
+fn hand_on_to(word: UiWindow, instance: &str) -> Result<(), WinError> {
+    let words = [word.word().to_owned()];
+    hand_on(
+        word,
+        || snip_win::forward_to_running(instance, &words),
+        || snip_win::allow_foreground(ASFW_ANY),
+        || spawn(word),
     )
 }
 
@@ -58,8 +78,9 @@ fn in_front<T>(grant: impl FnOnce(), start: impl FnOnce() -> T) -> T {
     start()
 }
 
-/// The thread that hands `warm` and `cool` on, started with the first; it then waits for
-/// the next word (no wake while none comes).
+/// The thread that hands words on ([`start_ui_queued`], and `warm` and `cool` of
+/// [`start_ui`]), started with the first; it then waits for the next word (no wake while
+/// none comes).
 static AHEAD: Mutex<Option<Sender<(UiWindow, String)>>> = Mutex::new(None);
 
 /// Queues `word` for the helper of single instance `instance` on [`AHEAD`]'s thread, in
@@ -78,9 +99,7 @@ fn ahead(word: UiWindow, instance: String) -> Result<(), WinError> {
         .name("facet-ui-ahead".into())
         .spawn(move || {
             while let Ok((word, instance)) = rx.recv() {
-                let words = [word.word().to_owned()];
-                let forward = || snip_win::forward_to_running(&instance, &words);
-                if let Err(e) = hand_on(word, forward, || spawn(word)) {
+                if let Err(e) = hand_on_to(word, &instance) {
                     warn!(?word, "facet-ui: cannot hand it on: {e}");
                 }
             }
@@ -91,20 +110,27 @@ fn ahead(word: UiWindow, instance: String) -> Result<(), WinError> {
     Ok(())
 }
 
-/// `warm` and `cool`: `forward` hands the word to the running helper. `warm` starts one
-/// with `spawn` when none runs (or it is not reached); `cool` never starts one, since a
-/// helper that does not run holds no GPU.
+/// Hands `word` on: `forward` hands it to the running helper. `warm` starts one with
+/// `spawn` when none runs (or it is not reached); `cool` never starts one, since a helper
+/// that does not run holds no GPU; a window starts one too, after `grant` has handed on this
+/// program's right to the foreground ([`in_front`]).
 fn hand_on(
     word: UiWindow,
     forward: impl FnOnce() -> Result<bool, WinError>,
+    grant: impl FnOnce(),
     spawn: impl FnOnce() -> Result<(), WinError>,
 ) -> Result<(), WinError> {
-    if word == UiWindow::Cool {
-        let reached = forward()?;
-        debug!(reached, "facet-ui: cool");
-        return Ok(());
+    match word {
+        UiWindow::Cool => {
+            let reached = forward()?;
+            debug!(reached, "facet-ui: cool");
+            Ok(())
+        }
+        UiWindow::Warm => open(forward, spawn),
+        UiWindow::Home | UiWindow::Settings | UiWindow::FirstRun => {
+            open(forward, || in_front(grant, spawn))
+        }
     }
-    open(forward, spawn)
 }
 
 /// Opens a window: `forward` hands it to the running helper (`Ok(false)` when none runs),
@@ -203,6 +229,7 @@ mod tests {
                     forwarded.set(true);
                     Ok(runs)
                 },
+                || panic!("{word:?} hands on no right to the foreground"),
                 || {
                     spawned.set(true);
                     Ok(())
@@ -214,6 +241,39 @@ mod tests {
                 "{word:?} is offered to a running copy first"
             );
             assert_eq!(spawned.get(), starts, "{word:?}, running: {runs}");
+        }
+    }
+
+    /// A window (home, settings, first run) goes to the running helper as it is, or starts
+    /// one after handing on the right to the foreground; a start that fails is reported.
+    #[test]
+    fn a_window_reaches_a_running_helper_or_starts_one_in_front() {
+        for word in [UiWindow::Home, UiWindow::Settings, UiWindow::FirstRun] {
+            for runs in [Ok(true), Ok(false), Err(failed())] {
+                let starts = !matches!(runs, Ok(true));
+                let steps = std::cell::RefCell::new(Vec::new());
+                let handed = hand_on(
+                    word,
+                    || {
+                        steps.borrow_mut().push("forward");
+                        runs
+                    },
+                    || steps.borrow_mut().push("grant"),
+                    || {
+                        steps.borrow_mut().push("start");
+                        Ok(())
+                    },
+                );
+                assert!(handed.is_ok());
+                let want: &[&str] = if starts {
+                    &["forward", "grant", "start"]
+                } else {
+                    &["forward"]
+                };
+                assert_eq!(*steps.borrow(), want, "{word:?}, running: {runs:?}");
+            }
+            let failed_start = hand_on(word, || Ok(false), || {}, || Err(failed()));
+            assert!(failed_start.is_err(), "{word:?}");
         }
     }
 }

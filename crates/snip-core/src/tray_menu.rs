@@ -457,12 +457,15 @@ fn new_host(renderer: &Renderer, rect: Rect) -> Result<Host, WinError> {
 impl TrayMenuWindow {
     /// Makes the menu's window ahead of its first opening, hidden, sized for the menu at
     /// the primary monitor's scale, and paints a menu into it once, so the first opening
-    /// makes no window, swap chain, text layout or icon. Leaves it in `slot`.
+    /// makes no window, swap chain, text layout or icon. Leaves it in `slot`. The
+    /// accessibility annotation service ([`annotations`]) is made here too, for the tray and
+    /// pin menus alike: made at the first opening, it cost that click 0.8 to 2.2 ms.
     pub(crate) fn prepare(
         renderer: &Renderer,
         slot: &HostSlot,
         settings: &Settings,
     ) -> Result<(), WinError> {
+        drop(annotations());
         if slot.borrow().is_some() {
             return Ok(());
         }
@@ -1197,6 +1200,19 @@ fn poll_unactivated(inner: &mut Inner, hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The annotation service is made once per thread: the one [`TrayMenuWindow::prepare`]
+    /// makes is the one every menu opened later on that thread uses.
+    #[test]
+    fn the_annotation_service_is_made_once_per_thread() {
+        std::thread::spawn(|| {
+            let first = annotations().expect("the service");
+            let later = annotations().expect("the service");
+            assert!(Rc::ptr_eq(&first, &later));
+        })
+        .join()
+        .unwrap();
+    }
 
     /// A menu Windows refused the foreground still closes on a
     /// click elsewhere; a press on the menu itself, or nothing, keeps it.
