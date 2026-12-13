@@ -17,7 +17,8 @@ use crate::backdrop::{DIM_RGB, dim_bgra, dim_edge, dim_for_theme};
 use crate::controls::capture_bar;
 use crate::controls::toast::{BarToast, paint_bar_toast_in};
 use crate::controls::{
-    Bar, Chip, Control, ControlId, ExtractorGlow, Flyout, KeyTips, LABEL_SHADOW_PX, LensView,
+    Bar, Chip, Control, ControlId, ExtractorGlow, FLYOUT_SLIDE_DIP, Flyout, KeyTips,
+    LABEL_SHADOW_PX, LensView,
     LightFade, MagnifierView, MarksGhost, Motion, RecordAction, SelectionMotion,
     TEXT_LAYER_REACH_PX, TOOLBAR_SLIDE_DIP, TextTools, ToolbarKind, Tooltip, WordLines,
     glow_reach_px, label_rect, markup_toolbar, paint_bar_moving, paint_chip_in,
@@ -2428,12 +2429,121 @@ const BAR_SLOT_ACRYLIC: [bool; BAR_AREAS] = [
 struct Bars {
     /// Per-slot `(look_hash, area_with_shadow)` for each of the [`BAR_AREAS`] panel slots.
     slots: [Option<(u64, Rect)>; BAR_AREAS],
+    /// Acrylic panel interiors (no 48-DIP shadow pad; `None` for non-acrylic slots) whose
+    /// pixels depend on the selection's undimmed hole when transparency is enabled.
+    acrylic: [Option<Rect>; BAR_AREAS],
 }
 
-impl Bars {
-    fn areas(&self) -> [Option<Rect>; BAR_AREAS] {
-        self.slots.map(|s| s.map(|(_, r)| r))
+/// Returns `r` expanded vertically by `dy` pixels when `moving` is true.
+fn pad_y(r: Rect, dy: i32, moving: bool) -> Rect {
+    if !moving || dy <= 0 {
+        return r;
     }
+    Rect {
+        top: r.top.saturating_sub(dy),
+        bottom: r.bottom.saturating_add(dy),
+        ..r
+    }
+}
+
+/// Exact painted acrylic interiors for the [`BAR_AREAS`] panel slots (excluding drop shadows
+/// and non-acrylic slots such as tooltips and key tips).
+fn bar_acrylic_areas(view: &OverlayView<'_>, shape: &Shape<'_>) -> [Option<Rect>; BAR_AREAS] {
+    let m = view.motion;
+    let slide = |scale: u32| dip_to_px(TOOLBAR_SLIDE_DIP.max(FLYOUT_SLIDE_DIP), scale);
+    let clip = drawing_clip(shape);
+    let slot_bar_ghost = m
+        .bar_ghost
+        .as_ref()
+        .map(|(g, _)| pad_y(g.rect, slide(g.scale_percent), true));
+    let slot_toolbar_ghost = m.toolbar_ghost.as_ref().map(|(g, e)| {
+        let dy = toolbar_offset(g, clip, e.slide).abs().ceil() as i32;
+        pad_y(g.rect, dy, true)
+    });
+    let slot_record_morph = m.record_morph.as_ref().map(|mo| outer(mo.panel()));
+    if view.exiting {
+        return [
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            slot_bar_ghost,
+            slot_toolbar_ghost,
+            None,
+            None,
+            None,
+            None,
+            slot_record_morph,
+            None,
+        ];
+    }
+    let bar = (!m.bar_away).then_some(view.bar);
+    let bar_sliding = m.bar_entrance.is_some();
+    let bar_slide = slide(view.bar.scale_percent);
+    let slot_bar = bar.map(|b| {
+        let rect = m
+            .bar_morph
+            .as_ref()
+            .filter(|mo| mo.of(b))
+            .map_or(b.rect, |mo| outer(mo.panel(b)));
+        pad_y(rect, bar_slide, bar_sliding)
+    });
+    let slot_menu = bar
+        .filter(|b| b.menu_open())
+        .map(|b| pad_y(b.menu.rect, bar_slide, bar_sliding));
+    let slot_strip = view.strip.map(|strip| {
+        let rect = m
+            .toolbar_morph
+            .as_ref()
+            .map_or(strip.rect, |mo| outer(mo.panel(strip)));
+        let dy = m
+            .toolbar_entrance
+            .as_ref()
+            .map_or(0, |e| toolbar_offset(strip, clip, e.slide).abs().ceil() as i32);
+        pad_y(rect, dy, dy > 0)
+    });
+    let slot_flyout = view.markup.flyout.map(|f| {
+        let dy = dip_to_px(FLYOUT_SLIDE_DIP, f.scale_percent);
+        pad_y(f.rect, dy, m.flyout_slide.is_some())
+    });
+    let slot_menu_ghost = m
+        .menu_ghost
+        .as_ref()
+        .map(|(g, _)| pad_y(g.rect, bar_slide, true));
+    let slot_flyout_ghost = m
+        .flyout_ghost
+        .as_ref()
+        .map(|(f, _)| pad_y(f.rect, dip_to_px(FLYOUT_SLIDE_DIP, f.scale_percent), true));
+    let slot_bar_morph = m
+        .bar_morph
+        .as_ref()
+        .filter(|mo| bar.is_none() || !mo.of(view.bar))
+        .map(|mo| outer(mo.panel(view.bar)));
+    let slot_toolbar_morph = m
+        .toolbar_morph
+        .as_ref()
+        .filter(|_| view.strip.is_none())
+        .map(|mo| mo.from.rect);
+    [
+        slot_bar,
+        slot_menu,
+        slot_strip,
+        slot_flyout,
+        None,
+        None,
+        slot_menu_ghost,
+        slot_bar_ghost,
+        slot_toolbar_ghost,
+        slot_flyout_ghost,
+        None,
+        None,
+        slot_bar_morph,
+        slot_record_morph,
+        slot_toolbar_morph,
+    ]
 }
 
 fn grow_px(r: Rect, by: i32) -> Rect {
@@ -3039,6 +3149,7 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
     let bar_value = bar_value_print(view);
     let bars = Bars {
         slots: bar_slots(view, &shape, bar_value.is_some()),
+        acrylic: bar_acrylic_areas(view, &shape),
     };
     Footprint {
         whole: Whole {
@@ -3233,13 +3344,17 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
         }
     }
     if before.mark != now.mark || before.marks_look != now.marks_look {
-        let bar_rects = now.bars.areas();
+        let acrylic: &[Option<Rect>] = if now.whole.transparency {
+            &now.bars.acrylic
+        } else {
+            &[]
+        };
         mark_parts_bands(
             &before.mark,
             &now.mark,
             reach,
             inner_reach,
-            &bar_rects,
+            acrylic,
             &mut parts,
         );
     }
@@ -3507,8 +3622,12 @@ fn mark_parts_bands(
     if ha == hb {
         return;
     }
+    // A rectangular hole clips acrylic dimmed vs plain on exact integer pixel edges
+    // (`around(shape, hole)` with aliased clip), so only pixels in `(ha \ hb) U (hb \ ha)`
+    // change; expanding by `out_reach`/`inner_reach` falsely dirties bars beside or inside
+    // nested zones. Freeform `Mark::Points` already pushed its grown bounds above.
     let (changed_buf, changed_n) = match (ha, hb) {
-        (Some(ra), Some(rb)) => rect_change_bands(ra, rb, out_reach, inner_reach),
+        (Some(ra), Some(rb)) => rect_change_bands(ra, rb, 0, 0),
         (Some(r), None) | (None, Some(r)) => {
             ([r, Rect::default(), Rect::default(), Rect::default()], 1)
         }
@@ -5150,6 +5269,75 @@ mod tests {
                 assert!(bands[1..].iter().all(Rect::is_empty), "{bands:?}");
             }
         }
+    }
+
+    #[test]
+    fn zone_landing_dirties_bar_only_where_acrylic_panel_actually_changes() {
+        let monitor = Monitor {
+            id: MonitorId(1),
+            bounds: rect(0, 0, 1920, 1080),
+            scale_percent: 150,
+            hdr: false,
+        };
+        let layout = Layout::new(vec![monitor.clone()]).unwrap();
+        let bar = crate::controls::capture_bar(&monitor, Mode::Rectangle, true, true, false, true);
+        let backdrop = Backdrop::new(0.48);
+        let fp = |zone: Option<Rect>, transparency: bool| {
+            let mut selection = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 8);
+            selection.set_zone(zone);
+            let view = OverlayView {
+                selection: &selection,
+                bar: &bar,
+                strip: None,
+                focus: None,
+                monitor: monitor.bounds,
+                dim: 0.48,
+                size_label: None,
+                dark: true,
+                accent: [0xd4, 0x78, 0x00, 0xff],
+                motion: &Motion::SETTLED,
+                backdrop: &backdrop,
+                transparency,
+                exiting: false,
+                markup: MarkupView::default(),
+            };
+            footprint(&view)
+        };
+
+        // 1. Zone lands 10 px below the capture bar (inside its 72 px shadow, outside acrylic):
+        //    no marks layer pixel changes -> empty dirty list.
+        let far_below = rect(200, 400, 900, 700);
+        let near_below = rect(200, bar.rect.bottom + 10, 1400, 800);
+        assert_eq!(
+            changed_parts(Some(&fp(Some(far_below), true)), &fp(Some(near_below), true)),
+            Changed::Parts(Vec::new()),
+            "zone inside bar shadow but outside bar acrylic must not dirty bar"
+        );
+
+        // 2. Nested zones that both cover the capture bar (maximized window -> client area):
+        //    the capture bar's acrylic stays lit in both -> empty dirty list.
+        let outer_win = rect(0, 0, 1920, 1080);
+        let inner_pane = rect(0, 0, 1920, 1000);
+        assert_eq!(
+            changed_parts(Some(&fp(Some(outer_win), true)), &fp(Some(inner_pane), true)),
+            Changed::Parts(Vec::new()),
+            "nested zones both covering capture bar must not dirty bar"
+        );
+
+        // 3. Zone crossing the capture bar's acrylic interior dirties the exact intersected slice
+        //    when transparency is enabled, and nothing when transparency is off.
+        let crossing = rect(bar.rect.left - 40, bar.rect.top + 10, bar.rect.right + 40, 600);
+        let expected_slice = crossing.intersect(&bar.rect).unwrap();
+        assert_eq!(
+            changed_parts(Some(&fp(Some(far_below), true)), &fp(Some(crossing), true)),
+            Changed::Parts(vec![expected_slice]),
+            "zone crossing bar acrylic must dirty only the intersected acrylic slice"
+        );
+        assert_eq!(
+            changed_parts(Some(&fp(Some(far_below), false)), &fp(Some(crossing), false)),
+            Changed::Parts(Vec::new()),
+            "with transparency off, solid bar never depends on the hole"
+        );
     }
 
     #[test]
