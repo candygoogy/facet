@@ -1781,7 +1781,7 @@ struct ClipFeed {
 /// Where a picture goes for the PNG of a block already on the clipboard. The session's end
 /// lets go of it ([`drop_due_picture`]): the clipboard then renders without waiting for a
 /// picture this thread can no longer send.
-type DuePicture = RefCell<Option<mpsc::SyncSender<Arc<Bitmap>>>>;
+type DuePicture = RefCell<Option<snip_output::PictureSender>>;
 
 /// Lets go of the picture the clipboard's PNG waits for, if any, so rendering the clipboard
 /// at the session's end does not wait for this (blocked) thread.
@@ -5536,7 +5536,7 @@ impl App {
             return;
         };
         let id = r.id;
-        let (picture, later) = mpsc::sync_channel(1);
+        let (picture, later) = snip_output::picture_channel();
         let mb = self.mailbox.clone();
         let png = snip_output::copy_dib_then(block, later, move |result| {
             mb.send(Event::Copied {
@@ -5680,7 +5680,7 @@ impl App {
             // The clipboard has its block already: the picture is for its PNG.
             Some((due, png)) => {
                 if let Some(picture) = due.borrow_mut().take() {
-                    let _ = picture.send(Arc::clone(&bitmap));
+                    picture.send(Arc::clone(&bitmap));
                 }
                 png
             }
@@ -9924,11 +9924,11 @@ mod tests {
     /// (which this thread joins) cannot wait for this thread.
     #[test]
     fn the_session_end_lets_go_of_a_picture_still_due() {
-        let (picture, later) = mpsc::sync_channel::<Arc<Bitmap>>(1);
+        let (picture, later) = snip_output::picture_channel();
         let due = Rc::new(RefCell::new(Some(picture)));
         DUE_PICTURE.set(Rc::downgrade(&due));
         drop_due_picture();
-        assert_eq!(later.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert!(later.is_closed());
         // The reading still holds its feed; on_read then sends nothing.
         assert!(due.borrow().is_none());
     }

@@ -3,6 +3,8 @@
 //! placed, whether it holds a picture at all, and where the active window is. Only
 //! [`elevated_window_copy`] opens the clipboard, to read a bitmap's size, never its pixels.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use snip_geometry::Rect;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
@@ -33,8 +35,15 @@ const CF_DIBV5: u32 = 17;
 /// which formats are there; the clipboard is not opened, so it is cheap enough for a menu
 /// that is opening.
 pub fn clipboard_has_picture() -> bool {
-    // SAFETY: a static NUL-terminated name; registering a known name returns its id.
-    let png = unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) };
+    static PNG_FORMAT: AtomicU32 = AtomicU32::new(0);
+    let mut png = PNG_FORMAT.load(Ordering::Relaxed);
+    if png == 0 {
+        // SAFETY: a static NUL-terminated name; registering a known name returns its id.
+        png = unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) };
+        if png != 0 {
+            PNG_FORMAT.store(png, Ordering::Relaxed);
+        }
+    }
     // SAFETY: plain calls; none needs the clipboard open.
     unsafe {
         [CF_BITMAP, CF_DIB, CF_DIBV5, png]
