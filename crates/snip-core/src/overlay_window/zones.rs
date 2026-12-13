@@ -347,11 +347,12 @@ pub(super) struct ZoneHover {
     step_up: Option<Instant>,
     /// The full-screen game's window the overlay opened over without the focus, for the
     /// whole session ([`ZoneHover::over_game`]): none of its parts are asked for, ahead or
-    /// at the pointer, and its picture is never read for panes.
-    game: Option<u64>,
-    /// Space let [`ZoneHover::game`] light, as its window alone; until then nothing lights
-    /// over it and a press there is a plain one.
-    game_shows: bool,
+    /// at the pointer, and its picture is never read for panes. 0 for none: a window id is
+    /// a window handle, never 0, so a move tests it with one compare.
+    game: u64,
+    /// [`ZoneHover::game`] until Space lets it light, as its window alone; 0 after (or
+    /// none). While set, nothing lights over it and a press there is a plain one.
+    dark: u64,
     /// The window level lit with no parts known under the pointer, and when it first lit:
     /// parts coming within [`LATE_PARTS`] may light the part under the resting pointer once.
     /// Gone at any other light, a wheel step, a press or Space.
@@ -378,7 +379,8 @@ impl ZoneHover {
     /// that window until Space, so the dim stays, nothing flashes over the whole monitor and
     /// a press there draws from its first pixel. Other windows keep their zones.
     pub(super) fn over_game(mut self, game: Option<u64>) -> ZoneHover {
-        self.game = game;
+        self.game = game.unwrap_or(0);
+        self.dark = self.game;
         self
     }
 
@@ -386,12 +388,6 @@ impl ZoneHover {
     /// much as the hand's, so the pace starts afresh at the next move.
     pub(super) fn forget_pace(&mut self) {
         self.pace.forget();
-    }
-
-    /// Whether window `id` is the game's ([`ZoneHover::over_game`]).
-    #[inline]
-    fn is_game(&self, id: u64) -> bool {
-        self.game == Some(id)
     }
 
     /// Makes room in the hover's buffers once, as the session begins (after the first
@@ -628,6 +624,22 @@ pub(super) fn breadcrumb(chain: &[Zone], picked: usize) -> (String, (u16, u16)) 
     (text, bold)
 }
 
+/// With [`ZonesLight::Settled`], `zone` just lit (or none) at `now`: when it is the window
+/// level alone in the chain, its parts may still be on their way, and parts coming within
+/// [`LATE_PARTS`] may light the part under the resting pointer ([`State::late_parts`]).
+/// Out of line: a change of zone is the rarer move, and the hover's own path stays small.
+#[cold]
+#[inline(never)]
+fn arm_late_parts(s: &mut Session, zone: Option<Rect>, parts: bool, now: Instant) {
+    let bare = match s.zones.chain.as_slice() {
+        [only] => only.kind == ZoneKind::Window && Some(only.rect) == zone,
+        _ => false,
+    };
+    // As the selection holds it, which [`State::late_parts`] compares with.
+    let lit = s.selection.zone();
+    s.zones.late = lit.filter(|_| bare && parts).map(|z| (z, now));
+}
+
 /// Whether the hint shown is one of the zones' own: the breadcrumb or the hint about the
 /// wheel.
 fn zones_hint_shows(s: &Session) -> bool {
@@ -724,8 +736,8 @@ impl State {
         };
         // Over a full-screen game the first Space lets the game's window light (it was the
         // one place zones were off); after that Space mutes and unmutes as anywhere.
-        if s.zones.game.is_some() && !s.zones.game_shows && !s.zones.muted {
-            s.zones.game_shows = true;
+        if s.zones.dark != 0 && !s.zones.muted {
+            s.zones.dark = 0;
         } else {
             s.zones.muted = !s.zones.muted;
         }
@@ -827,7 +839,7 @@ impl State {
         };
         let game = s.zones.game;
         let counts = |w: &WindowInfo| {
-            game != Some(w.id)
+            game != w.id
                 && !own.iter().any(|o| o.hwnd.0 as usize as u64 == w.id)
                 && !src.is_desktop(w.id)
         };
@@ -881,7 +893,7 @@ impl State {
         let Some(id) = s
             .zones
             .window
-            .filter(|&id| game != Some(id) && src.needs_panels(id))
+            .filter(|&id| game != id && src.needs_panels(id))
         else {
             return;
         };
@@ -1036,14 +1048,9 @@ impl State {
         }
         let changed = s.selection.set_zone(zone);
         s.zones.lit_is(s.selection.zone(), settled);
-        if changed {
-            // The window level alone in the chain: its parts may still be on their way.
-            let bare = match s.zones.chain.as_slice() {
-                [only] => only.kind == ZoneKind::Window && Some(only.rect) == zone,
-                _ => false,
-            };
+        if changed && settled {
             let parts = self.rectangle_zones == RectangleZones::Parts;
-            s.zones.late = zone.filter(|_| settled && bare && parts).map(|z| (z, now));
+            arm_late_parts(s, zone, parts, now);
         }
         if zone.is_none() && zones_hint_shows(s) {
             self.end_hint(true);
@@ -1305,8 +1312,7 @@ impl State {
             return None;
         };
         // The full-screen game's window is only ever its own rectangle: no parts asked for.
-        let game = s.zones.is_game(id);
-        let parts = parts && !game;
+        let parts = parts && id != s.zones.game;
         // The windows above the hit one that overlap it trim its zones; taken again only
         // when the hit window (or the list) changed, and its zones are asked for then (a
         // request again for the same window and frame changes nothing).
@@ -1338,7 +1344,7 @@ impl State {
         }
         // Over the game nothing lights until Space. Its occluders stay collected, so the next
         // move over it takes the fast path above.
-        if game && !s.zones.game_shows {
+        if id == s.zones.dark {
             s.zones.level.reset();
             s.zones.wheel_part = 0;
             s.zones.chain.clear();
@@ -1360,11 +1366,8 @@ impl State {
         let s = self.session.as_mut()?;
         let src = self.zone_source.as_ref()?;
         // `near`: where the walk ended, inside a row it picked across a gap beside `p`.
-        let tree = if parts && !s.zones.is_game(id) {
-            src.get(id)
-        } else {
-            None
-        };
+        // The game's window has no tree: its parts are never asked for ([`State::zone_hit`]).
+        let tree = if parts { src.get(id) } else { None };
         let near = match tree {
             Some(tree) => tree.chain_into(p, &mut s.zones.chain),
             None => {
@@ -1587,7 +1590,7 @@ impl State {
         }
         let Some(s) = &mut self.session else { return };
         let Some(src) = &self.zone_source else { return };
-        let Some(id) = s.zones.window.filter(|&id| !s.zones.is_game(id)) else {
+        let Some(id) = s.zones.window.filter(|&id| id != s.zones.game) else {
             return;
         };
         let Some(tree) = src.get(id) else { return };
