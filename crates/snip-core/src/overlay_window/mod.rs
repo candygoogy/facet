@@ -2201,6 +2201,10 @@ struct State {
     /// Whether the next session opens over a full-screen app/game (and its monitor rect if
     /// known), set by Core from [`snip_win::FullScreenCheck`] right before `show`.
     full_screen_next: Option<Option<Rect>>,
+    /// The full-screen game's window the next session opens over without the focus, set by
+    /// Core from [`snip_win::FullScreenCheck::foreground`] right before `show`: no zone
+    /// lights over it ([`ZoneHover::over_game`]).
+    zone_game_next: Option<u64>,
     /// The next session opens straight in the colour picker ([`Overlay::show_picker`]).
     picker_next: bool,
     /// Whether the most recent `OverlayResult::Record` targets a full-screen game monitor
@@ -2419,6 +2423,7 @@ impl Overlay {
             record_from_start_bar: true,
             record_bar_reveal_delay_ms: 0,
             full_screen_next: None,
+            zone_game_next: None,
             picker_next: false,
             record_quiet_game: false,
             record_countdown_override: None,
@@ -2752,6 +2757,13 @@ impl Overlay {
     /// `RecordJob::quiet_game = true`.
     pub fn set_full_screen_app(&mut self, full_screen_app: Option<Option<Rect>>) {
         self.state.borrow_mut().full_screen_next = full_screen_app;
+    }
+
+    /// Notes the full-screen game's window (its zones id) the next session opens over
+    /// without the focus: for that session no zone lights over it and none of its parts are
+    /// asked for, until Space; `None` otherwise.
+    pub fn set_zone_game(&mut self, window: Option<u64>) {
+        self.state.borrow_mut().zone_game_next = window;
     }
 
     /// Signals that `facet-video.exe` has shown its recording chrome, releasing any active
@@ -3785,6 +3797,7 @@ impl State {
         // answer is dropped, and the watch does not wait for it.
         self.foreground_pending = None;
         let full_screen_app = self.full_screen_next.take();
+        let zone_game = self.zone_game_next.take();
         // Opened by the colour picker's key: no dim, no entrance; the picker replaces the
         // capture bar before the first frame.
         let picker = std::mem::take(&mut self.picker_next) && extractor.is_none();
@@ -3980,7 +3993,7 @@ impl State {
             access: AccessKeys::default(),
             lens: LensMotion::new(self.lens_zoom, animating),
             magnetic,
-            zones: ZoneHover::opened(cursor),
+            zones: ZoneHover::opened(cursor).over_game(zone_game),
             loupe_pace: loupe::Pace::default(),
             ctrl: loupe::CtrlHold::opened(ctrl_at_open, Instant::now()),
             nudged_until: None,

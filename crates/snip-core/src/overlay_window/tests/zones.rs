@@ -33,6 +33,10 @@ struct FakeZones {
     ahead: Rc<RefCell<Vec<u64>>>,
     /// How many times the window list was asked for at a key press.
     lists_ahead: Rc<Cell<u32>>,
+    /// The windows whose zones were asked for at the pointer, in order.
+    requests: Rc<RefCell<Vec<u64>>>,
+    /// The windows whose picture was handed over for panes, in order.
+    panels: Rc<RefCell<Vec<u64>>>,
 }
 
 impl ZoneProvider for FakeZones {
@@ -53,7 +57,8 @@ impl ZoneProvider for FakeZones {
         }
         self.desktop.contains(&id)
     }
-    fn request_at(&mut self, _id: u64, _window: Rect, _p: Point) -> Option<Rect> {
+    fn request_at(&mut self, id: u64, _window: Rect, _p: Point) -> Option<Rect> {
+        self.requests.borrow_mut().push(id);
         None
     }
     fn prefetch(&mut self, id: u64, _window: Rect) {
@@ -77,6 +82,7 @@ impl ZoneProvider for FakeZones {
     fn request_panels(&mut self, id: u64, bounds: Rect, grid: &Arc<LumaGrid>, above: &[Rect]) {
         assert_eq!(bounds.size(), grid.size);
         assert!(above.is_empty());
+        self.panels.borrow_mut().push(id);
         self.later = Some((id, app_tree(true)));
     }
 }
@@ -228,6 +234,8 @@ fn app_zones(tree: ZoneTree, later: Option<ZoneTree>) -> FakeZones {
         moves: None,
         ahead: Rc::default(),
         lists_ahead: Rc::default(),
+        requests: Rc::default(),
+        panels: Rc::default(),
     }
 }
 
@@ -645,6 +653,8 @@ fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
             moves: None,
             ahead: Rc::default(),
             lists_ahead: Rc::default(),
+            requests: Rc::default(),
+            panels: Rc::default(),
         }));
     }
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -985,6 +995,8 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
             moves: None,
             ahead: Rc::default(),
             lists_ahead: Rc::default(),
+            requests: Rc::default(),
+            panels: Rc::default(),
         }));
     }
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -2308,4 +2320,151 @@ fn hover_latch_stays_off_in_rectangle_mode_when_zones_are_off_muted_or_cold() {
         !cold.state.borrow().hover_latches(),
         "muted zones must not late-latch"
     );
+}
+
+/// The full-screen game's window in the game tests: the whole monitor, behind the app.
+const GAME: u64 = 55;
+
+fn game_bounds() -> Rect {
+    rect(0, 0, 1280, 720)
+}
+
+/// Over the game, outside the app on top of it.
+const ON_GAME: Point = Point { x: 1000, y: 650 };
+
+/// An overlay opened without the focus over a full-screen game ([`GAME`], covering the
+/// monitor, its tree only its own frame so far), with the app (window 77) on top of it, as
+/// Core opens it over a game; zones lighting as `light`. Also the windows whose zones were
+/// asked for at the pointer, ahead, and for panes.
+fn game_overlay(quick_markup: bool, light: ZonesLight) -> (Overlay, [Rc<RefCell<Vec<u64>>>; 3]) {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let mut source = app_zones(app_tree(true), None);
+    source.windows.insert(
+        1,
+        WindowInfo {
+            id: GAME,
+            bounds: game_bounds(),
+            title: "Game".into(),
+        },
+    );
+    source.trees.insert(GAME, ZoneTree::new(game_bounds(), []));
+    let seen = [
+        Rc::clone(&source.requests),
+        Rc::clone(&source.ahead),
+        Rc::clone(&source.panels),
+    ];
+    overlay.set_zones_light(light);
+    overlay.set_zone_game(Some(GAME));
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.rectangle_zones = RectangleZones::Parts;
+        state.zone_source = Some(Box::new(source));
+    }
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with_lazy_windows(frozen, Mode::Rectangle, quick_markup, Activation::Unfocused)
+        .unwrap();
+    settle_frames(&mut overlay);
+    (overlay, seen)
+}
+
+/// Hands the frozen picture's grid to the zones as magnetic edges would, and polls for
+/// panes where the pointer is.
+fn poll_panels_now(overlay: &Overlay) {
+    let mut state = overlay.state.borrow_mut();
+    let size = state.layout.virtual_bounds().size();
+    let grid = Arc::new(LumaGrid {
+        size,
+        luma: vec![35; (size.w * size.h) as usize],
+    });
+    state.session.as_mut().unwrap().magnetic.pixels = MagneticPixels::Ready(grid);
+    state.poll_panels();
+}
+
+#[test]
+fn a_full_screen_game_window_never_lights_and_its_zones_are_never_asked_for() {
+    for light in [ZonesLight::Always, ZonesLight::Settled] {
+        let (overlay, [requests, ahead, panels]) = game_overlay(false, light);
+        let rest = |o: &Overlay| {
+            o.state
+                .borrow_mut()
+                .on_loupe_timer(Instant::now() + Duration::from_secs(1));
+        };
+        overlay.state.borrow_mut().on_move(at(990, 640), false);
+        overlay.state.borrow_mut().on_move(ON_GAME, false);
+        rest(&overlay);
+        assert_eq!(
+            lit(&overlay),
+            None,
+            "{light:?}: the dim stays over the game"
+        );
+        poll_panels_now(&overlay);
+        // The app on top of the game keeps its zones, and the game stays dark after it.
+        overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+        rest(&overlay);
+        assert_eq!(lit(&overlay), Some(button()), "{light:?}");
+        overlay.state.borrow_mut().on_move(ON_GAME, false);
+        rest(&overlay);
+        assert_eq!(lit(&overlay), None, "{light:?}");
+        poll_panels_now(&overlay);
+        assert!(!overlay.state.borrow_mut().zone_wheel(120), "{light:?}");
+        assert!(
+            !requests.borrow().contains(&GAME),
+            "{:?}",
+            requests.borrow()
+        );
+        assert_eq!(*ahead.borrow(), [77], "{light:?}: only the app ahead");
+        assert!(
+            panels.borrow().is_empty(),
+            "{light:?}: {:?}",
+            panels.borrow()
+        );
+    }
+}
+
+#[test]
+fn a_press_over_the_game_window_draws_from_its_first_pixel() {
+    let (overlay, _) = game_overlay(true, ZonesLight::Always);
+    // Over a lit zone, a slip under its 4 DIP click slop is a click; over the game it
+    // is the rectangle drawn, as with zones off.
+    let end = at(ON_GAME.x + MIN_DRAG_PX, ON_GAME.y + MIN_DRAG_PX);
+    overlay.state.borrow_mut().on_move(ON_GAME, false);
+    overlay.state.borrow_mut().on_down(ON_GAME);
+    overlay.state.borrow_mut().on_move(end, true);
+    assert_eq!(lit(&overlay), None);
+    overlay.state.borrow_mut().on_up(end);
+    let (region, _, _) = selection_and_strip(&overlay);
+    assert_eq!(region, Some(Region::Rect(Rect::from_points(ON_GAME, end))));
+}
+
+#[test]
+fn space_lets_the_game_window_light_as_its_window_alone() {
+    let (mut overlay, [requests, _, panels]) = game_overlay(false, ZonesLight::Always);
+    overlay.state.borrow_mut().on_move(ON_GAME, false);
+    assert_eq!(lit(&overlay), None);
+    // The game's window where the app on top leaves it, as any covered window lights.
+    let uncovered = rect(900, 0, 1280, 720);
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert_eq!(
+        lit(&overlay),
+        Some(uncovered),
+        "the game's window, lit at once"
+    );
+    poll_panels_now(&overlay);
+    assert!(
+        !requests.borrow().contains(&GAME),
+        "{:?}",
+        requests.borrow()
+    );
+    assert!(panels.borrow().is_empty(), "{:?}", panels.borrow());
+    // The app keeps its parts.
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), Some(button()));
+    // Space again mutes as anywhere.
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    assert_eq!(lit(&overlay), None, "muted");
+    overlay.state.borrow_mut().on_key(VK_SPACE.0, NO_MODS);
+    // A click on the game takes its window.
+    click_at(&mut overlay, ON_GAME);
+    assert_eq!(copied(&mut overlay), Some(Region::Rect(uncovered)));
 }
