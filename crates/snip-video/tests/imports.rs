@@ -53,7 +53,20 @@ fn mfplat_loads_at_start_and_the_occasional_dlls_at_first_use() {
     let image = std::fs::read(env!("CARGO_BIN_EXE_facet-video")).unwrap();
     let (eager, delayed) = imports(&image);
     assert!(eager.iter().any(|d| d == "mfplat.dll"), "{eager:?}");
-    for dll in ["uiautomationcore.dll", "mfreadwrite.dll", "propsys.dll"] {
+    for dll in [
+        "uiautomationcore.dll",
+        "mfreadwrite.dll",
+        "propsys.dll",
+        "winmm.dll",
+        "avrt.dll",
+        "shell32.dll",
+        "d3d11.dll",
+        "dxgi.dll",
+        "d2d1.dll",
+        "dcomp.dll",
+        "dwrite.dll",
+        "dwmapi.dll",
+    ] {
         assert!(
             !eager.iter().any(|d| d == dll) && delayed.iter().any(|d| d == dll),
             "{dll}: at start {eager:?}, delayed {delayed:?}"
