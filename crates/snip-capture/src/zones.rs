@@ -50,7 +50,7 @@ fn child_zones_in(hwnd: HWND, window: Rect) -> Vec<Zone> {
     let mut state = ChildState {
         top: hwnd,
         window,
-        clips: HashMap::new(),
+        clips: IdMap::default(),
         zones: Vec::new(),
     };
     // SAFETY: the callback only accesses `state`, which outlives the call. A failed
@@ -93,7 +93,7 @@ struct ChildState {
     top: HWND,
     window: Rect,
     /// Only visible, nonempty clips can contribute to a descendant.
-    clips: HashMap<isize, Rect>,
+    clips: IdMap<isize, Rect>,
     zones: Vec<Zone>,
 }
 
