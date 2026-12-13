@@ -419,7 +419,10 @@ pub(super) fn breadcrumb(chain: &[Zone], picked: usize) -> (String, (u16, u16)) 
     const ALL: usize = 5;
     let last = chain.len().saturating_sub(1);
     let shows = |i: usize| chain.len() <= ALL || i == 0 || i == last || i.abs_diff(picked) <= 1;
-    let mut text = String::new();
+    // At most five names and two gaps. Budget the longest name for each
+    // visible slot so a wheel step builds its text in one allocation.
+    let slot = "Semantic zoom".len() + CRUMB_SEP.len();
+    let mut text = String::with_capacity(chain.len().min(ALL + 2) * slot);
     let mut bold = (0, 0);
     let mut gap = false;
     for (i, zone) in chain.iter().enumerate() {
