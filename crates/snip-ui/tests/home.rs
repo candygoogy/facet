@@ -584,6 +584,39 @@ fn activation_shows_the_keys_and_the_pause_as_they_are_now(cx: &mut TestAppConte
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// Coming back to the window when nothing changed (the same settings, Core's same answer)
+/// redraws nothing: its content is not told to; a change is (the pause, here).
+#[gpui::test]
+fn activation_with_nothing_changed_redraws_nothing(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let store = settings("activation-quiet", false);
+    let link = core.link();
+    cx.update(snip_ui::init_keyboard);
+    let (home, cx) =
+        cx.add_window_view(move |window, cx| Home::new(link, store, |_, _| {}, window, cx));
+    draw(cx);
+    let told = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&told);
+    cx.update(|_, cx| {
+        cx.observe(&home, move |_, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+        })
+        .detach();
+    });
+
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert_eq!(told.load(Ordering::Relaxed), 0, "nothing changed");
+
+    cx.deactivate_window();
+    core.paused.store(true, Ordering::Relaxed);
+    cx.update(|window, _| window.activate_window());
+    draw(cx);
+    assert!(told.load(Ordering::Relaxed) > 0, "the pause changed");
+    assert!(cx.debug_bounds(home::PAUSED_SELECTOR).is_some());
+}
+
 /// While first run isn't done the setup bar shows, with "Finish setup", over the paused bar;
 /// once Core says it is done, it goes when the window is next active.
 #[gpui::test]

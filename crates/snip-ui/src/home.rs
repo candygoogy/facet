@@ -506,8 +506,15 @@ impl Home {
             let _ = home.update(cx, |home, cx| {
                 home.asking = false;
                 home.show_status(status, cx);
-                // Try again comes back even when nothing else changed.
-                cx.notify();
+                // Try again comes back even when nothing else changed: the one thing drawn
+                // from `asking`, on the "not running" bar wherever it shows (there, fading
+                // out, sliding away). Any other change has redrawn the window already
+                // (`show_status`); with no such bar a reply that changes nothing redraws
+                // nothing (one whole window's frame saved per activation).
+                let not_running = Some(Bar::NotRunning);
+                if home.down || home.bar_leaving == not_running || home.bar_last == not_running {
+                    cx.notify();
+                }
             });
         })
         .detach();
