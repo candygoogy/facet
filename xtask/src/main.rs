@@ -213,18 +213,12 @@ fn check() -> Result<(), String> {
             Step::Cargo(args) => run_cargo(&cargo, &root, args),
             Step::Tests => run_tests(&cargo, &root),
             Step::Licences => {
-                let metadata = match metadata_cache.as_ref() {
-                    Some(m) => m,
-                    None => metadata_cache.insert(cargo_metadata_value(&cargo, &root)?),
-                };
-                check_licences(metadata)
+                cached_metadata(&mut metadata_cache, || cargo_metadata_value(&cargo, &root))
+                    .and_then(check_licences)
             }
             Step::Boundaries => {
-                let metadata = match metadata_cache.as_ref() {
-                    Some(m) => m,
-                    None => metadata_cache.insert(cargo_metadata_value(&cargo, &root)?),
-                };
-                check_boundaries(metadata)
+                cached_metadata(&mut metadata_cache, || cargo_metadata_value(&cargo, &root))
+                    .and_then(check_boundaries)
             }
             Step::Paths => check_paths(&root),
             Step::Hooks => check_hooks(&cargo, &root),
@@ -313,6 +307,20 @@ fn cargo_metadata(cargo: &OsString, root: &Path) -> Result<String, String> {
     }
     String::from_utf8(output.stdout)
         .map_err(|e| format!("`cargo metadata` output is not UTF-8: {e}"))
+}
+
+/// The parsed `cargo metadata` in `cache`, fetched by `fetch` on first use. A failed fetch
+/// is returned (not kept), so it becomes the result of the step that needed it.
+fn cached_metadata(
+    cache: &mut Option<serde_json::Value>,
+    fetch: impl FnOnce() -> Result<serde_json::Value, String>,
+) -> Result<&serde_json::Value, String> {
+    if cache.is_none() {
+        *cache = Some(fetch()?);
+    }
+    cache
+        .as_ref()
+        .ok_or_else(|| "cargo metadata was not kept".to_owned())
 }
 
 fn cargo_metadata_value(cargo: &OsString, root: &Path) -> Result<serde_json::Value, String> {
@@ -408,4 +416,28 @@ fn check_paths(root: &Path) -> Result<(), String> {
         "{} local workspace path leak(s) in tracked files",
         leaks.len()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failed `cargo metadata` must come back as the step's own result, so `check` names
+    /// the step that failed; a fetched one is kept for the next step.
+    #[test]
+    fn metadata_is_fetched_once_and_a_failed_fetch_is_the_step_s_result() {
+        let mut cache = None;
+        let failed = cached_metadata(&mut cache, || Err("no cargo".to_owned()));
+        assert_eq!(failed.err(), Some("no cargo".to_owned()));
+        assert!(cache.is_none());
+        let mut fetches = 0;
+        for _ in 0..2 {
+            let got = cached_metadata(&mut cache, || {
+                fetches += 1;
+                Ok(serde_json::json!({ "packages": [] }))
+            });
+            assert_eq!(got.ok(), Some(&serde_json::json!({ "packages": [] })));
+        }
+        assert_eq!(fetches, 1);
+    }
 }
