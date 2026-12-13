@@ -120,8 +120,10 @@ pub(super) const FIRST_TUNE: PaceTune = PaceTune {
 };
 /// At most this many windows are asked for ahead, front to back.
 const PREFETCH_MOST: usize = 8;
-/// A window smaller than this on either side is not asked for ahead, in pixels.
-const PREFETCH_MIN_PX: u32 = 64;
+/// A window smaller than this on either side is not asked for ahead, in pixels. Under the
+/// taskbar's height at 100 % (48 px; 60 px at 125 %), whose parts should be there when
+/// the pointer arrives.
+const PREFETCH_MIN_PX: u32 = 40;
 
 /// Where the overlay gets its zones: [`ZoneSource`], or a stand-in in tests. Every call is
 /// made on the overlay's thread and never waits for another process.

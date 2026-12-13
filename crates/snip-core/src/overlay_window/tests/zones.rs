@@ -1270,7 +1270,7 @@ fn zone_parts_are_asked_for_ahead_once_front_to_back_for_windows_worth_it() {
         .insert(1, window(78, rect(200, 200, 400, 400)));
     source
         .windows
-        .insert(2, window(79, rect(950, 100, 990, 140)));
+        .insert(2, window(79, rect(950, 100, 989, 139)));
     source
         .windows
         .insert(3, window(80, rect(950, 150, 1250, 500)));
@@ -1303,6 +1303,35 @@ fn zone_parts_are_asked_for_ahead_once_front_to_back_for_windows_worth_it() {
     // A worker's delivery asks for nothing more: once a session.
     overlay.state.borrow_mut().take_zones();
     assert_eq!(*ahead.borrow(), [77, 80, 82]);
+}
+
+#[test]
+fn the_taskbar_at_100_percent_is_asked_for_ahead() {
+    // The taskbar is 48 px tall at 100 % and 60 px at 125 %. A 39 px sliver stays out.
+    let window = |id: u64, bounds: Rect| WindowInfo {
+        id,
+        bounds,
+        title: String::new(),
+    };
+    let mut source = app_zones(app_tree(true), None);
+    source
+        .windows
+        .insert(1, window(90, rect(0, 672, 1280, 720)));
+    source
+        .windows
+        .insert(2, window(91, rect(950, 100, 989, 400)));
+    let ahead = Rc::clone(&source.ahead);
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let _overlay = zones_shown_with(
+        overlay,
+        layout,
+        false,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Settled,
+        source,
+    );
+    assert_eq!(*ahead.borrow(), [77, 90]);
 }
 
 /// The cost of one hover move over zones, as the move handler pays it (the clock read
