@@ -693,7 +693,7 @@ impl Worker {
         let capture = n.capture;
         let started = Instant::now();
         let png = match &n.clip {
-            None => snip_output::encode_png(&hero_picture(&n.picture)),
+            None => hero_png(&hero_picture(&n.picture)),
             // The helper's thumbnail, framed as a capture's picture is, with a play badge.
             Some(ClipNotice::Saved {
                 thumbnail: Some(t), ..
@@ -708,7 +708,7 @@ impl Worker {
                         us = badge.elapsed().as_micros() as u64,
                         "notification: play badge drawn"
                     );
-                    snip_output::encode_png(&hero)
+                    hero_png(&hero)
                 })
                 .unwrap_or_default(),
             Some(_) => Vec::new(),
@@ -799,6 +799,14 @@ fn hide_banners(toasts: &Toasts, banners: &mut Banners<Shown>, why: &'static str
         in_centre = toasts.in_centre().ok(),
         "notification: banners taken off the screen for a capture"
     );
+}
+
+/// The notification's picture as the PNG file Windows reads: fdeflate's fast compression
+/// (the clipboard's encoder), several times quicker than the file encoder's for the same
+/// pixels in a file about a quarter larger, which only Windows reads, once, from the data
+/// folder. Empty if the encoder fails.
+fn hero_png(hero: &Bitmap) -> Vec<u8> {
+    snip_output::encode::encode_png_fast(hero, || false).unwrap_or_default()
 }
 
 /// The notification's picture: `capture` fitted into [`HERO`] inside its margins, never
@@ -1607,6 +1615,26 @@ mod tests {
                     "{w} x {h}, kind {kind}"
                 );
             }
+        }
+    }
+
+    /// The notification's PNG holds the same pixels as the file encoder's PNG of the same
+    /// picture, for a capture's picture and a recording's (with its badge).
+    #[test]
+    fn the_picture_s_png_has_the_file_encoder_s_pixels() {
+        let mut b = Bitmap::new(Size { w: 900, h: 500 });
+        for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let v = (i * 7 % 251) as u8;
+            *px = [v, v / 2, 255 - v, 255];
+        }
+        let mut badged = hero_picture(&b);
+        draw_play_badge(&mut badged);
+        for hero in [hero_picture(&b), badged] {
+            let fast = hero_png(&hero);
+            let file = snip_output::encode_png(&hero);
+            assert!(!fast.is_empty());
+            let decode = |png: &[u8]| snip_output::encode::decode_png(png).unwrap().bgra;
+            assert!(decode(&fast) == decode(&file));
         }
     }
 
