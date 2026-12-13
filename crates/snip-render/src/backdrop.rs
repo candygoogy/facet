@@ -101,7 +101,6 @@ pub fn vignette_alpha(u: f32, v: f32, center: f32, edge: f32) -> f32 {
     }
 }
 
-/// Premultiplied BGRA bitmap of `(size.w + 2 * pad) × (size.h + 2 * pad)` holding the
 /// Premultiplied BGRA pixel for every 8-bit alpha value under [`DIM_RGB`].
 fn dim_premul_lut() -> &'static [[u8; 4]; 256] {
     static LUT: std::sync::OnceLock<[[u8; 4]; 256]> = std::sync::OnceLock::new();
@@ -122,6 +121,7 @@ fn dim_premul_lut() -> &'static [[u8; 4]; 256] {
     })
 }
 
+/// Premultiplied BGRA bitmap of `(size.w + 2 * pad) × (size.h + 2 * pad)` holding the
 /// Studio Vignette gradient.
 ///
 /// The inner `size` region samples pixel centers `(x + 0.5) / size.w`,
