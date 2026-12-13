@@ -74,6 +74,43 @@ impl Hug {
     /// Looks at what each window shows through UI Automation. Blocks, for up to 150 ms per
     /// window: call it off the UI thread.
     pub fn run(mut self) -> Hugged {
+        if !self.keep_others() {
+            return Hugged::default();
+        }
+        // The caller's COM apartment is unknown. Pass just ids and bounds to
+        // the MTA thread, narrowing the same list down to the changed windows.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    snip_win::with_mta(|| match crate::uia::Client::new() {
+                        Ok(client) => self.narrowed(&client),
+                        Err(_) => Hugged::default(),
+                    })
+                })
+                .join()
+                .unwrap_or_default()
+        })
+    }
+
+    /// [`Hug::run`] on a thread already in COM's multithreaded apartment that keeps
+    /// `client` from one call to the next: made here the first time a window needs a
+    /// look (and again after a failure), so the look starts without a new thread and a
+    /// new client each time.
+    pub(crate) fn run_on(mut self, client: &mut Option<crate::uia::Client>) -> Hugged {
+        if !self.keep_others() {
+            return Hugged::default();
+        }
+        if client.is_none() {
+            *client = crate::uia::Client::new().ok();
+        }
+        match client {
+            Some(client) => self.narrowed(client),
+            None => Hugged::default(),
+        }
+    }
+
+    /// Leaves out Facet's own windows and the shell's desktop; true when any is left.
+    fn keep_others(&mut self) -> bool {
         let own = std::process::id();
         self.asked.retain(|&(id, _)| {
             let h = HWND(id as usize as *mut core::ffi::c_void);
@@ -82,23 +119,10 @@ impl Hug {
             unsafe { GetWindowThreadProcessId(h, Some(&raw mut pid)) };
             pid != own && !is_shell_desktop(h)
         });
-        if self.asked.is_empty() {
-            return Hugged::default();
-        }
-        // The caller's COM apartment is unknown. Pass just ids and bounds to
-        // the MTA thread, narrowing the same list down to the changed windows.
-        std::thread::scope(|scope| {
-            scope
-                .spawn(move || snip_win::with_mta(|| self.narrowed()))
-                .join()
-                .unwrap_or_default()
-        })
+        !self.asked.is_empty()
     }
 
-    fn narrowed(mut self) -> Hugged {
-        let Ok(client) = crate::uia::Client::new() else {
-            return Hugged::default();
-        };
+    fn narrowed(mut self, client: &crate::uia::Client) -> Hugged {
         self.asked.retain_mut(|(id, bounds)| {
             let h = HWND(*id as usize as *mut core::ffi::c_void);
             let Some(shown) = client

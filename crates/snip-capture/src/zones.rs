@@ -316,9 +316,13 @@ impl ZoneSource {
         let (parts_tx, parts_rx) = channel::<Job>();
         {
             let (done_tx, session) = (done_tx.clone(), Arc::clone(&session));
+            // In COM's multithreaded apartment for the UI Automation look at what
+            // frameless popups show, when the window list has one.
             std::thread::Builder::new()
                 .name("zones-children".into())
-                .spawn(move || children_worker(&children_rx, &done_tx, &session))?;
+                .spawn(move || {
+                    snip_win::with_mta(|| children_worker(&children_rx, &done_tx, &session));
+                })?;
         }
         {
             let session = Arc::clone(&session);
@@ -691,12 +695,18 @@ fn finish(done: &Sender<Done>, job: &Job, stage: Stage, outcome: Outcome) -> boo
 }
 
 fn children_worker(jobs: &Receiver<Job>, done: &Sender<Done>, session: &AtomicU64) {
+    // Kept for the next session's window list ([`crate::Hug::run_on`]).
+    let mut hug_client = None;
     while let Ok(job) = jobs.recv() {
         if job.session != session.load(Ordering::Relaxed) {
             continue;
         }
         if job.stage == Stage::Windows {
-            let list = crate::window_snapshot();
+            // As `crate::window_snapshot` lists them.
+            let (mut list, hug) = crate::window_snapshot_quick();
+            if let Some(hug) = hug {
+                hug.run_on(&mut hug_client).apply(&mut list);
+            }
             if !finish(done, &job, Stage::Windows, Outcome::Windows(list)) {
                 return;
             }
