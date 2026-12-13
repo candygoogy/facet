@@ -5,12 +5,20 @@ use snip_geometry::{Rect, Zone, ZoneKind};
 /// Join a title or tab strip to the wide command row just below it. Work on
 /// the worker's clipped snapshot only. A page already delivered has priority
 /// over anything the later browser snapshot reports.
+///
+/// A classic window's own bars count as Windows gives them: the title bar starts a sizing
+/// frame below the window's top edge (8 px at 100 %, 11 px at 150 %), and the menu bar is
+/// one pixel under 20 DIP tall (`SM_CYMENU` less its bottom line).
 pub(super) fn top(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<i32>) {
     let px = |dip: u32| (dip * scale).div_ceil(100);
-    let seam = px(4);
+    let (seam, lead) = (px(4), px(12));
     let row = |r: Rect| (px(20)..=px(64)).contains(&r.height());
     let wide = |r: Rect| r.width() >= window.width() - window.width() / 8;
-    let command = |z: &Zone| matches!(z.control, 50_010 | 50_021) && row(z.rect) && wide(z.rect);
+    let command = |z: &Zone| {
+        matches!(z.control, 50_010 | 50_021)
+            && (px(16)..=px(64)).contains(&z.rect.height())
+            && wide(z.rect)
+    };
     let Some(bar) = zones
         .iter()
         .filter(|z| command(z) && (px(20)..=px(64)).contains(&z.rect.top.abs_diff(window.top)))
@@ -24,7 +32,7 @@ pub(super) fn top(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<
         .filter(|z| {
             (z.control == 50_019
                 || (matches!(z.control, 50_018 | 50_037) && z.rect.width() >= window.width() / 2))
-                && z.rect.top.abs_diff(window.top) <= seam
+                && z.rect.top.abs_diff(window.top) <= lead
                 && z.rect.bottom.abs_diff(bar.rect.top) <= seam
         })
         .max_by_key(|z| (z.control == 50_018, z.rect.width()))
@@ -117,7 +125,8 @@ pub(super) fn top(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<
         {
             return false;
         }
-        if same_row(r, strip) {
+        // The strip's own pieces may start a sizing frame below its top edge.
+        if r.top.abs_diff(strip.top) <= lead && r.bottom.abs_diff(strip.bottom) <= seam {
             if matches!(z.control, 50_018 | 50_037)
                 || (z.control == 50_033 && r.right == title.rect.right && r.left > title.rect.left)
             {
@@ -158,6 +167,10 @@ pub(super) fn top(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<
 /// window's top and the zones that end at its bottom edge fill the row between them: a
 /// tab strip beside content of another height is left alone. The partial bar and empty
 /// panes of the row go, what they held stays.
+///
+/// A classic window's title bar spans the row but leaves out the sizing frame above it
+/// and a pixel at each side: it grows to the window's edges, where its buttons already
+/// are.
 fn title_row(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<i32>) {
     let px = |dip: u32| (dip * scale).div_ceil(100);
     // A resize border may sit between the window's top edge and its title's pieces.
@@ -181,6 +194,7 @@ fn title_row(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<i32>)
         return;
     };
     let bottom = title.rect.bottom;
+    let strip = Rect { bottom, ..window };
     let limit = page.or_else(|| {
         zones
             .iter()
@@ -188,10 +202,20 @@ fn title_row(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<i32>)
             .map(|z| z.rect.top)
             .min()
     });
-    // A row some zone already spans is whole, and one inside a document is the page's.
-    if limit.is_some_and(|limit| bottom > limit)
-        || zones.iter().any(|z| in_row(z.rect, bottom) && wide(z.rect))
-    {
+    // A row inside a document is the page's.
+    if limit.is_some_and(|limit| bottom > limit) {
+        return;
+    }
+    if wide(title.rect) {
+        if title.control == 50_037 {
+            for z in zones.iter_mut().filter(|z| **z == title) {
+                z.rect = strip;
+            }
+        }
+        return;
+    }
+    // A row some other zone already spans is whole.
+    if zones.iter().any(|z| in_row(z.rect, bottom) && wide(z.rect)) {
         return;
     }
     // How much of the window's width the row's pieces cover, left to right.
@@ -227,7 +251,7 @@ fn title_row(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<i32>)
             || !(matches!(z.control, 50_018 | 50_037) || empty.contains(&z.rect))
     });
     zones.push(Zone {
-        rect: Rect { bottom, ..window },
+        rect: strip,
         control: title.control,
         kind: ZoneKind::Part,
         depth: 1,
@@ -275,6 +299,11 @@ mod tests {
             depth: 1,
             kind: ZoneKind::Part,
         }
+    }
+
+    /// The control type and rectangle of each level of `chain`.
+    fn levels(chain: &[Zone]) -> Vec<(u16, Rect)> {
+        chain.iter().map(|z| (z.control, z.rect)).collect()
     }
 
     #[test]
@@ -404,6 +433,73 @@ mod tests {
             assert_eq!(chain.last().unwrap().control, control);
         }
         assert_eq!(tree.chain(Point { x: 2600, y: 600 }), [tree.window(), body]);
+    }
+
+    #[test]
+    fn a_classic_title_bar_and_menu_bar_make_one_band_from_the_windows_edges() {
+        // A classic window as Windows' own proxies give it: the title bar starts a
+        // sizing frame below the window's top (8 px at 100 %, 11 px at 150 %) and one
+        // pixel inside its sides, `SM_CYCAPTION` tall; the menu bar under it is
+        // `SM_CYMENU` less its bottom line. The client area's parts come first.
+        for (scale, frame, caption, menu) in [(100, 8, 23, 19), (150, 11, 34, 29)] {
+            let w = rect(100, 100, 1300, 1000);
+            let title = rect(101, 100 + frame, 1299, 100 + frame + caption);
+            let bar = rect(101, title.bottom, 1299, title.bottom + menu);
+            let close = part(50_000, rect(1230, 101, 1299, title.bottom));
+            let file = part(50_011, rect(101, bar.top, 160, bar.bottom));
+            let document = part(50_030, rect(101, bar.bottom, 1299, 970));
+            let status = part(50_017, rect(101, 970, 1299, 999));
+            let mut zones = vec![
+                document,
+                status,
+                part(50_037, title),
+                close,
+                part(50_010, bar),
+                file,
+            ];
+            top(w, &mut zones, scale as u32, None);
+            let rules = ZoneScale::new(scale as u32);
+            let tree = ZoneTree::at_scale(w, zones, rules);
+            let window = (0, w);
+            let band = (50_040, rect(100, 100, 1300, bar.bottom));
+            let strip = (50_037, rect(100, 100, 1300, title.bottom));
+            let tools = (50_010, rect(100, title.bottom, 1300, bar.bottom));
+            let at = |x, y| levels(&tree.chain(Point { x, y }));
+            let own = |z: Zone| (z.control, z.rect);
+            // The sizing frame above the caption and the caption itself are one row.
+            for y in [102, title.top + 5] {
+                assert_eq!(at(600, y), [window, band, strip], "{scale}");
+            }
+            assert_eq!(at(1260, 110), [window, band, strip, own(close)]);
+            assert_eq!(at(120, bar.top + 5), [window, band, tools, own(file)]);
+            assert_eq!(at(600, 500), [window, own(document)]);
+            assert_eq!(at(600, 980), [window, own(status)]);
+            // Resting on either row lights the band; each row is one step down.
+            for y in [title.top + 5, bar.top + 5] {
+                let mut chain = tree.chain(Point { x: 600, y });
+                let pick = snip_geometry::ZoneLevel::default().build(&mut chain, rules);
+                assert_eq!(pick.map(|z| z.rect), Some(band.1), "{scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_classic_title_bar_alone_reaches_the_windows_edges() {
+        // A console or a dialog: no menu bar. The proxy's title bar leaves out the
+        // sizing frame above it, where the caption buttons already are.
+        let w = rect(100, 100, 900, 700);
+        let close = part(50_000, rect(853, 101, 899, 131));
+        let client = part(50_033, rect(101, 131, 899, 699));
+        let mut zones = vec![client, part(50_037, rect(101, 108, 899, 131)), close];
+        top(w, &mut zones, 100, None);
+        let tree = ZoneTree::new(w, zones);
+        let strip = (50_037, rect(100, 100, 900, 131));
+        let at = |x, y| levels(&tree.chain(Point { x, y }));
+        for y in [103, 120] {
+            assert_eq!(at(500, y), [(0, w), strip]);
+        }
+        assert_eq!(at(870, 104), [(0, w), strip, (50_000, close.rect)]);
+        assert_eq!(at(500, 400), [(0, w), (50_033, client.rect)]);
     }
 
     #[test]
