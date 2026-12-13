@@ -384,13 +384,16 @@ impl ZoneSource {
         let ahead = self.ahead.take() == Some(session) && self.wake.is_none();
         if !ahead {
             self.end_session();
+            self.windows = None;
         }
         self.cache.clear();
-        self.windows = None;
-        self.windows_asked = false;
+        // windows_ahead cleared the previous list. A poll between the key
+        // press and the first frame may already have taken in this one.
+        self.windows_asked = self.windows.is_some();
         self.desktop.get_mut().clear();
         while let Ok(done) = self.done.try_recv() {
             if ahead
+                && !self.windows_asked
                 && done.session == session
                 && let Outcome::Windows(list) = done.outcome
             {
@@ -2085,6 +2088,20 @@ mod tests {
         // A request works in that session: its job is the session's.
         source.request(7, rect(0, 0, 400, 300), false);
         assert_eq!(jobs.try_recv().unwrap().session, job.session);
+    }
+
+    #[test]
+    fn polling_before_the_first_frame_keeps_the_key_press_list() {
+        let (mut source, jobs, done) = source_without_workers();
+        source.windows_ahead();
+        let early = jobs.try_recv().unwrap();
+        done.send(listed(&early, 7)).unwrap();
+        // A wake left in the message queue can drain the result before begin_session.
+        assert!(source.poll());
+        source.begin_session(Arc::new(|| {}));
+        source.request_windows();
+        assert_eq!(listed_ids(&source), Some(vec![7]));
+        assert!(jobs.try_recv().is_err());
     }
 
     /// The worker may be slower than the open: the overlay asks again, and the list of the
