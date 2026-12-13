@@ -314,6 +314,8 @@ pub(super) struct ZoneHover {
     warm: bool,
     /// The windows' parts were asked for ahead in this session ([`State::prefetch_zones`]).
     prefetched: bool,
+    /// Cached level rules for the last monitor scale seen, avoiding six divisions per move.
+    scale: Option<(u32, ZoneScale)>,
     /// Since when a step up from the lit zone is held back ([`STEP_UP_HOLD`]).
     step_up: Option<Instant>,
 }
@@ -390,6 +392,19 @@ impl ZoneHover {
         self.recheck = None;
         self.clear_occlusion();
         self.cache_list_key = None;
+    }
+
+    /// Level rules for `percent`, cached across moves on the same monitor.
+    #[inline]
+    fn scale_for(&mut self, percent: u32) -> ZoneScale {
+        match self.scale {
+            Some((p, s)) if p == percent => s,
+            _ => {
+                let s = ZoneScale::new(percent);
+                self.scale = Some((percent, s));
+                s
+            }
+        }
     }
 
     /// Forgets every cached occlusion result.
@@ -1261,7 +1276,7 @@ impl State {
             }
             s.zones.chain.truncate(kept);
         }
-        let scale = ZoneScale::new(monitor.map_or(100, |(_, scale)| scale));
+        let scale = s.zones.scale_for(monitor.map_or(100, |(_, scale)| scale));
         s.zones
             .level
             .build(&mut s.zones.chain, scale)
