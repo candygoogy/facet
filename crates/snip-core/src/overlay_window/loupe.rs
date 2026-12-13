@@ -188,20 +188,25 @@ impl Pace {
         {
             self.samples.pop_front();
         }
-        let slow = self.path_speed(SLOW_SPAN, now);
-        let fast = self.net_speed(FAST_SPAN, scale_percent, now);
         if self.shown {
             let anchor = *self.settled_at.get_or_insert(at);
             let escaped = dist_dip(anchor, at, scale_percent) >= ESCAPE_DIP;
-            if escaped && fast.is_some_and(|v| v > self.tune.fast_dip_s) {
+            if escaped
+                && self
+                    .net_speed(FAST_SPAN, scale_percent, now)
+                    .is_some_and(|v| v > self.tune.fast_dip_s)
+            {
                 self.shown = false;
                 self.slow_since = None;
                 self.settled_at = None;
-            } else if slow.is_some_and(|v| v < self.tune.slow_dip_s) {
+            } else if self
+                .path_speed(SLOW_SPAN, now)
+                .is_some_and(|v| v < self.tune.slow_dip_s)
+            {
                 self.settled_at = Some(at);
             }
         } else {
-            match slow {
+            match self.path_speed(SLOW_SPAN, now) {
                 Some(v) if v < self.tune.slow_dip_s => {
                     self.slow_since.get_or_insert(now);
                 }
