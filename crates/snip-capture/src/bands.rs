@@ -246,10 +246,11 @@ fn title_row(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<i32>)
                 .any(|inner| inner.rect != *r && inner.rect.intersect(r) == Some(inner.rect))
         })
         .collect();
-    // A real control can exactly fill its host pane. Only discard the host.
+    // A real control can exactly fill its host pane: keep it. A bare group
+    // there holds nothing either, so it goes with the host.
     zones.retain(|z| match z.control {
         50_018 | 50_037 => !in_row(z.rect, bottom),
-        0 | 50_033 => !empty.contains(&z.rect),
+        0 | 50_026 | 50_033 => !empty.contains(&z.rect),
         _ => true,
     });
     zones.push(Zone {
@@ -457,6 +458,28 @@ mod tests {
             levels(&tree.chain(Point { x: 1180, y: 20 })),
             [(0, w), strip, (button.control, button.rect)]
         );
+        assert_eq!(
+            levels(&tree.chain(Point { x: 850, y: 20 })),
+            [(0, w), strip]
+        );
+    }
+
+    #[test]
+    fn a_title_row_drops_a_bare_group_that_fills_an_empty_native_pane() {
+        // A wrapper with nothing inside is the same drag surface as its host.
+        let w = rect(0, 0, 1200, 800);
+        let host = rect(600, 0, 1200, 40);
+        let mut zones = vec![
+            part(50_018, rect(0, 0, 600, 40)),
+            Zone {
+                kind: ZoneKind::Child,
+                ..part(0, host)
+            },
+            part(50_026, host),
+        ];
+        top(w, &mut zones, 100, None);
+        let tree = ZoneTree::new(w, zones);
+        let strip = (50_018, rect(0, 0, 1200, 40));
         assert_eq!(
             levels(&tree.chain(Point { x: 850, y: 20 })),
             [(0, w), strip]
