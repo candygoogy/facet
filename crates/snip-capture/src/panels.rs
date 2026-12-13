@@ -513,6 +513,44 @@ mod tests {
     }
 
     #[test]
+    fn vertical_votes_count_every_sample_that_steps_across_its_column() {
+        // Tones 1, 2 or 3 apart, so steps on both sides of the threshold, repeats and
+        // ties all occur, in a rectangle inset in the picture, as for a card.
+        let screen = rect(-30, -20, 410, 300);
+        let grid = image(screen, |x, y| {
+            let hash = (x as u32).wrapping_mul(0x9e37_79b9) ^ (y as u32).wrapping_mul(0x85eb_ca6b);
+            [30, 32, 33, 36][(hash.wrapping_mul(0xc2b2_ae35) >> 30) as usize]
+        });
+        let picture = Picture {
+            pixels: &grid.luma,
+            bounds: screen,
+            above: &[],
+            scale: 100,
+            cards: Vec::new(),
+        };
+        let r = rect(-11, -3, 389, 280);
+        let (stride, span) = (screen.width() as usize, r.height() as usize);
+        let offsets: [usize; SAMPLES] =
+            std::array::from_fn(|i| ((2 * i + 1) * span / (2 * SAMPLES)) * stride);
+        let (first, last) = (48, r.width() - 48);
+        let origin = picture.origin(r);
+        let votes = picture.vertical_edge_votes(origin, &offsets, first, last);
+        assert_eq!(votes.len(), (last - first + 1) as usize);
+        for (d, &got) in (first..=last).zip(&votes) {
+            let want = offsets
+                .iter()
+                .filter(|&&offset| {
+                    let at = origin + d as usize + offset;
+                    let (a, b) = (grid.luma[at - 1], grid.luma[at]);
+                    a.abs_diff(b) >= 3 && (grid.luma[at - 2] == a || grid.luma[at + 1] == b)
+                })
+                .count();
+            assert_eq!(usize::from(got), want, "column {d}");
+        }
+        assert!(votes.iter().any(|&v| v > 0));
+    }
+
+    #[test]
     fn card_edges_survive_every_block_offset_and_short_tail() {
         for left in 1..=16 {
             for tail in 0..16 {
