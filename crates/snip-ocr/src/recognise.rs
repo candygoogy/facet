@@ -509,9 +509,9 @@ fn enlarge_row_sse2(
     out_row: &mut [std::mem::MaybeUninit<u8>],
 ) {
     use std::arch::x86_64::{
-        _mm_add_ps, _mm_cvtepi32_ps, _mm_cvtsi32_si128, _mm_cvtsi128_si32, _mm_cvttps_epi32,
-        _mm_mul_ps, _mm_packs_epi32, _mm_packus_epi16, _mm_set1_ps, _mm_setzero_si128, _mm_sub_ps,
-        _mm_unpacklo_epi8, _mm_unpacklo_epi16,
+        _mm_add_ps, _mm_and_ps, _mm_cmpge_ps, _mm_cvtepi32_ps, _mm_cvtsi32_si128,
+        _mm_cvtsi128_si32, _mm_cvttps_epi32, _mm_mul_ps, _mm_packs_epi32, _mm_packus_epi16,
+        _mm_set1_ps, _mm_setzero_si128, _mm_sub_ps, _mm_unpacklo_epi8, _mm_unpacklo_epi16,
     };
     debug_assert_eq!(out_row.len(), x_map.len() * 4);
     let p0 = row0.as_ptr();
@@ -539,8 +539,13 @@ fn enlarge_row_sse2(
             let d = load_f(p1.add(x1));
             let top = _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(bb, a), vtx));
             let bot = _mm_add_ps(c, _mm_mul_ps(_mm_sub_ps(d, c), vtx));
-            let res = _mm_add_ps(_mm_add_ps(top, _mm_mul_ps(_mm_sub_ps(bot, top), vty)), half);
-            let i32v = _mm_cvttps_epi32(res);
+            let val = _mm_add_ps(top, _mm_mul_ps(_mm_sub_ps(bot, top), vty));
+            // `0.5_f32.next_down() + 0.5` rounds up to `1.0` in IEEE-754 f32 (the unique
+            // value in `[0.0, 255.0]` where `(v + 0.5) as u8 != v.round() as u8`). Zero lanes
+            // below `0.5` before converting so every lane matches `f32::round` bit-for-bit.
+            let ge_half = _mm_cmpge_ps(val, half);
+            let biased = _mm_and_ps(_mm_add_ps(val, half), ge_half);
+            let i32v = _mm_cvttps_epi32(biased);
             let i16v = _mm_packs_epi32(i32v, zero);
             let u8v = _mm_packus_epi16(i16v, zero);
             dst.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(u8v));
@@ -608,7 +613,7 @@ fn enlarge(b: &Bitmap, tile: &Tile) -> Bitmap {
             for k in 0..4 {
                 let top = a[k] as f32 + (bb[k] as f32 - a[k] as f32) * tx;
                 let bottom = c[k] as f32 + (d[k] as f32 - c[k] as f32) * tx;
-                px[k].write((top + (bottom - top) * ty + 0.5) as u8);
+                px[k].write((top + (bottom - top) * ty).round() as u8);
             }
         }
     }
@@ -863,5 +868,45 @@ mod tests {
                 assert_eq!(got.bgra, want.bgra, "{rect:?} scale={scale}");
             }
         }
+    }
+
+    #[test]
+    fn enlarge_matches_scalar_round_at_half_below_boundary() {
+        // 4x4 opaque input with green = row-major index % 3 enlarged 10x produces an interpolated
+        // value equal to `0.5_f32.next_down()` at output (5, 9), where naive `(v + 0.5) as u8`
+        // rounds up to 1.0 instead of 0. Check both the SSE2 in-bounds path and the scalar path.
+        let mut b = Bitmap::new(Size { w: 4, h: 4 });
+        for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = [(i % 2) as u8, (i % 3) as u8, (i * 151) as u8, 255];
+        }
+        let tile = Tile {
+            source: Rect {
+                left: 0,
+                top: 0,
+                right: 4,
+                bottom: 4,
+            },
+            scale: 10.0,
+        };
+        let got = enlarge(&b, &tile);
+        let at = (9 * 40 + 5) * 4 + 1;
+        assert_eq!(got.bgra[at], 0, "output (5, 9) green must round down to 0");
+
+        // Also trigger the out-of-bounds scalar fallback on the same 4x4 content.
+        let oob_tile = Tile {
+            source: Rect {
+                left: 0,
+                top: 0,
+                right: 5,
+                bottom: 4,
+            },
+            scale: 10.0,
+        };
+        let got_oob = enlarge(&b, &oob_tile);
+        let at_oob = (9 * 50 + 5) * 4 + 1;
+        assert_eq!(
+            got_oob.bgra[at_oob], 0,
+            "scalar fallback (5, 9) green must round down to 0"
+        );
     }
 }
