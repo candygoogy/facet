@@ -23,9 +23,11 @@ pub(crate) const MIN_PARALLEL_HEIGHT: usize = 64;
 /// Number of independent row stripes; more than [`snip_win::split_background`]'s 4 threads so uneven
 /// content (UI + photo bands) balances dynamically.
 const STRIPES: usize = 8;
-/// Stripes encoded per wave in `fast` mode so `stop` is polled mid-picture on the caller
-/// thread without requiring `stop: Sync`.
+/// Stripes encoded per wave in callback-only `fast` mode so `stop` is polled mid-picture on
+/// the caller thread without requiring `stop: Sync`.
 const FAST_WAVE_STRIPES: usize = 4;
+/// Rows between worker cancellation checks in atomic-stop `fast` mode.
+const STOP_CHECK_ROWS: usize = 16;
 /// Rows batched into `flate2::Compress` at a time per stripe (L2-resident at 4K).
 const DEFLATE_BATCH_ROWS: usize = 16;
 
@@ -47,8 +49,9 @@ pub(crate) fn encode_parallel(
     fast: bool,
     colour: png::ColorType,
     stop: &impl Fn() -> bool,
+    stop_atomic: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, Halt> {
-    if stop() {
+    if stop_atomic.is_some_and(|s| s.load(Ordering::Relaxed)) || stop() {
         return Err(Halt::Nothing);
     }
     let (w, h) = (b.size.w as usize, b.size.h as usize);
@@ -56,14 +59,24 @@ pub(crate) fn encode_parallel(
     let bpp = if rgb { 3 } else { 4 };
     let row_bytes = w.checked_mul(bpp).ok_or(Halt::Nothing)?;
     let filtered_row = row_bytes.checked_add(1).ok_or(Halt::Nothing)?;
-    let stripes = STRIPES.min(h).max(1);
+    let target_stripes = if fast && stop_atomic.is_none() && h >= 1024 {
+        // 4 waves of 4 stripes on tall images so caller-only `stop()` callbacks poll after
+        // each quarter of the picture without extra allocation overhead on smaller images.
+        16
+    } else {
+        STRIPES
+    };
+    let stripes = target_stripes.min(h).max(1);
 
     let not_opaque = AtomicBool::new(false);
     let failed = AtomicBool::new(false);
     let results: Vec<Mutex<Option<StripeOut>>> = (0..stripes).map(|_| Mutex::new(None)).collect();
 
     let run_stripe = |s: usize| {
-        if not_opaque.load(Ordering::Relaxed) || failed.load(Ordering::Relaxed) {
+        if not_opaque.load(Ordering::Relaxed)
+            || failed.load(Ordering::Relaxed)
+            || stop_atomic.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
             return;
         }
         let y0 = s * h / stripes;
@@ -82,6 +95,7 @@ pub(crate) fn encode_parallel(
                 is_last,
                 rgb,
                 &not_opaque,
+                stop_atomic,
             )
         } else {
             encode_default_stripe(
@@ -109,13 +123,11 @@ pub(crate) fn encode_parallel(
         }
     };
 
-    if fast {
-        // Run in waves of 4 stripes so the caller thread polls `stop()` mid-encode safely.
+    if fast && stop_atomic.is_none() {
+        // Run in waves of 4 stripes so the caller thread polls `stop()` mid-encode safely;
+        // poll #1 already ran above before wave 0, so poll once after each completed wave.
         let mut base = 0;
         while base < stripes {
-            if stop() {
-                return Err(Halt::Nothing);
-            }
             let wave = (stripes - base).min(FAST_WAVE_STRIPES);
             if !snip_win::split_background(wave, &|i| run_stripe(base + i)) {
                 return Err(Halt::Nothing);
@@ -123,13 +135,10 @@ pub(crate) fn encode_parallel(
             if not_opaque.load(Ordering::Acquire) {
                 return Err(Halt::NotOpaque);
             }
-            if failed.load(Ordering::Acquire) {
+            if failed.load(Ordering::Acquire) || stop() {
                 return Err(Halt::Nothing);
             }
             base += wave;
-        }
-        if stop() {
-            return Err(Halt::Nothing);
         }
     } else {
         if !snip_win::split_background(stripes, &run_stripe) {
@@ -138,7 +147,9 @@ pub(crate) fn encode_parallel(
         if not_opaque.load(Ordering::Acquire) {
             return Err(Halt::NotOpaque);
         }
-        if failed.load(Ordering::Acquire) {
+        if failed.load(Ordering::Acquire)
+            || stop_atomic.is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
             return Err(Halt::Nothing);
         }
     }
@@ -279,6 +290,7 @@ fn encode_fast_stripe(
     is_last: bool,
     rgb: bool,
     not_opaque: &AtomicBool,
+    stop_atomic: Option<&AtomicBool>,
 ) -> Result<Option<StripeOut>, ()> {
     let tables = fast_huff_tables();
     let mut prev = vec![0u8; row_bytes];
@@ -314,7 +326,10 @@ fn encode_fast_stripe(
     filtered[0] = 4; // PNG filter type 4 = Paeth.
 
     for y in y0..y1 {
-        if not_opaque.load(Ordering::Relaxed) {
+        if (y - y0).is_multiple_of(STOP_CHECK_ROWS)
+            && (not_opaque.load(Ordering::Relaxed)
+                || stop_atomic.is_some_and(|flag| flag.load(Ordering::Relaxed)))
+        {
             return Ok(None);
         }
         let src = &b.bgra[y * w * 4..(y + 1) * w * 4];
@@ -1269,7 +1284,7 @@ mod tests {
             Some(&late_trans)
         );
 
-        // `stop` returning true on the second check cancels mid-encode.
+        // `stop` returning true on the second check cancels mid-encode after wave 0.
         let calls = Cell::new(0);
         let cancelled = encode_png_fast(&opaque, || {
             calls.set(calls.get() + 1);
@@ -1277,5 +1292,52 @@ mod tests {
         });
         assert_eq!(cancelled, None);
         assert_eq!(calls.get(), 2);
+
+        // Prove wave 0 actually executes between poll 1 and poll 2: a non-opaque pixel in
+        // row 1 must be discovered as `Halt::NotOpaque` by wave 0 before poll 2 cancels.
+        let mut early_trans = opaque.clone();
+        let row1_mid = ((w + w / 2) * 4) as usize;
+        early_trans.bgra[row1_mid..row1_mid + 4].copy_from_slice(&[20, 40, 60, 128]);
+        let calls = Cell::new(0);
+        let res = encode_parallel(
+            &early_trans,
+            true,
+            png::ColorType::Rgb,
+            &|| {
+                calls.set(calls.get() + 1);
+                calls.get() >= 2
+            },
+            None,
+        );
+        assert!(
+            matches!(res, Err(Halt::NotOpaque)),
+            "expected wave 0 to run and detect non-opaque row 1 before poll 2"
+        );
+        assert_eq!(calls.get(), 1);
+
+        // Atomic stop path round-trips when false and cancels immediately when true.
+        let stop = AtomicBool::new(false);
+        let p_atomic = crate::encode::encode_png_fast_atomic(&opaque, &stop).unwrap();
+        assert_eq!(decode_png(&p_atomic).as_ref(), Some(&opaque));
+        stop.store(true, Ordering::Release);
+        assert_eq!(crate::encode::encode_png_fast_atomic(&opaque, &stop), None);
+        // Stripe worker honours `stop_atomic` directly before finishing the stripe.
+        let not_opaque = AtomicBool::new(false);
+        let row_bytes = w as usize * 3;
+        let stopped_stripe = encode_fast_stripe(
+            &opaque,
+            w as usize,
+            3,
+            row_bytes,
+            row_bytes + 1,
+            0,
+            h as usize,
+            true,
+            true,
+            true,
+            &not_opaque,
+            Some(&stop),
+        );
+        assert_eq!(stopped_stripe, Ok(None));
     }
 }

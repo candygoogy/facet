@@ -40,7 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::encode::{
-    UNPREMUL_RECIP, decodable, decode_png, encode_png_fast, is_valid, premultiply, unpremultiply,
+    UNPREMUL_RECIP, decodable, decode_png, encode_png_fast, encode_png_fast_atomic, is_valid,
+    premultiply, unpremultiply,
 };
 
 /// Why a copy failed.
@@ -606,7 +607,7 @@ fn png_worker() -> Option<&'static mpsc::Sender<PngWork>> {
                             // `catch_panic` also tells Core's crash handler that it is handled,
                             // so Core is not restarted for it.
                             snip_win::catch_panic(AssertUnwindSafe(|| {
-                                encode_png_fast(source, || stop.load(Ordering::Relaxed))
+                                encode_png_fast_atomic(source, &stop)
                             }))
                             .ok()
                             .flatten()

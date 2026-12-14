@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::io::{Cursor, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use snip_geometry::{Bitmap, Size};
 use windows::Win32::Foundation::{E_FAIL, HGLOBAL};
@@ -79,7 +80,7 @@ pub(crate) fn premultiply([b, g, r, a]: [u8; 4]) -> [u8; 4] {
 ///
 /// Empty if `b` is not valid (no pixels, or a buffer of the wrong length).
 pub fn encode_png(b: &Bitmap) -> Vec<u8> {
-    png_bytes(b, false, &|| false).unwrap_or_default()
+    png_bytes(b, false, &|| false, None).unwrap_or_default()
 }
 
 /// Writes the premultiplied BGRA pixels of `bgra` into `rgb`, three bytes each, and tells
@@ -318,9 +319,12 @@ fn to_rgba_scalar(bgra: &[u8], rgba: &mut [u8]) {
     to_rgba_scalar_exact(src_rem, dst_rem);
 }
 
-/// Rows converted and handed to the encoder at a time by [`encode_png`] and
-/// [`encode_png_fast`]; between two bands [`encode_png_fast`] asks whether to stop.
+/// Rows converted and handed to the serial encoder at a time by [`encode_png`] and
+/// [`encode_png_fast`]; between two bands the serial fast path asks whether to stop.
 /// 16 rows keeps a 4K RGB band at 184 KiB (L2-resident) while keeping stop checks responsive.
+/// Large pictures use [`crate::png_parallel`], which processes horizontal stripes in parallel
+/// on the background helper lane and polls cancellation between waves (or every 16 rows on the
+/// atomic clipboard path).
 const BAND_ROWS: usize = 16;
 /// Bytes of compressed data per IDAT chunk in [`encode_png`] and [`encode_png_fast`].
 pub(crate) const CHUNK_BYTES: usize = 256 * 1024;
@@ -348,17 +352,29 @@ fn with_band_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
 }
 
 /// `b` as a PNG for the clipboard (and for the captures Core keeps for older notifications):
-/// as [`encode_png`] but with fdeflate's fast compression after the Paeth filter, several
-/// times quicker for a larger file. Converts and encodes a band of rows at a time (no
-/// full-size copy of the picture) and asks `stop` before each band: `None` as soon as it returns true, and
-/// when `b` is not valid.
+/// faster than [`encode_png`] for a slightly larger file, using Paeth filtering with `fdeflate`
+/// on small pictures and parallel AVX2 Paeth + dynamic Huffman zero-RLE stripes on large ones.
+/// Polls `stop` on the calling thread (between 16-row bands on small pictures and between
+/// stripe waves on large ones): returns `None` as soon as it returns true, or when `b` is not
+/// valid.
 ///
 /// Uses the same colour choice as [`encode_png`].
 pub fn encode_png_fast(b: &Bitmap, stop: impl Fn() -> bool) -> Option<Vec<u8>> {
-    png_bytes(b, true, &stop)
+    png_bytes(b, true, &stop, None)
 }
 
-fn png_bytes(b: &Bitmap, fast: bool, stop: &impl Fn() -> bool) -> Option<Vec<u8>> {
+/// As [`encode_png_fast`], sharing an [`AtomicBool`] directly with the parallel stripe workers
+/// so stale clipboard work cancels within 16 rows across every worker thread.
+pub(crate) fn encode_png_fast_atomic(b: &Bitmap, stop: &AtomicBool) -> Option<Vec<u8>> {
+    png_bytes(b, true, &|| stop.load(Ordering::Relaxed), Some(stop))
+}
+
+fn png_bytes(
+    b: &Bitmap,
+    fast: bool,
+    stop: &impl Fn() -> bool,
+    stop_atomic: Option<&AtomicBool>,
+) -> Option<Vec<u8>> {
     if !is_valid(b) {
         return None;
     }
@@ -370,13 +386,13 @@ fn png_bytes(b: &Bitmap, fast: bool, stop: &impl Fn() -> bool) -> Option<Vec<u8>
         .into_iter()
         .all(|i| b.bgra[i] == 255)
     {
-        match encode_png_with(b, fast, png::ColorType::Rgb, stop) {
+        match encode_png_with(b, fast, png::ColorType::Rgb, stop, stop_atomic) {
             Ok(out) => return Some(out),
             Err(Halt::Nothing) => return None,
             Err(Halt::NotOpaque) => {}
         }
     }
-    encode_png_with(b, fast, png::ColorType::Rgba, stop).ok()
+    encode_png_with(b, fast, png::ColorType::Rgba, stop, stop_atomic).ok()
 }
 
 /// Why [`encode_png_with`] gave no PNG.
@@ -399,8 +415,9 @@ impl From<std::io::Error> for Halt {
     }
 }
 
-/// Shared banded PNG encoder for [`encode_png`] (`fast` false: the crate's default zlib
-/// level and adaptive filter) and [`encode_png_fast`] (`fast`: fdeflate after the Paeth filter).
+/// Shared PNG encoder for [`encode_png`] (`fast` false: default zlib level and adaptive
+/// filter) and [`encode_png_fast`] (`fast`: Paeth filter with `fdeflate` on small pictures and
+/// parallel AVX2 Paeth + dynamic Huffman zero-RLE stripes on large pictures).
 ///
 /// Why Paeth for the fast one (perf3, 2026-12-11, headless bench over plain UI, text, photo,
 /// mixed and transparent pictures): fdeflate after Paeth alone was no slower than after the
@@ -412,9 +429,10 @@ fn encode_png_with(
     fast: bool,
     colour: png::ColorType,
     stop: &impl Fn() -> bool,
+    stop_atomic: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, Halt> {
     if crate::png_parallel::should_parallelize(b) {
-        return crate::png_parallel::encode_parallel(b, fast, colour, stop);
+        return crate::png_parallel::encode_parallel(b, fast, colour, stop, stop_atomic);
     }
     let w = b.size.w as usize;
     let band_bgra = w
@@ -1147,7 +1165,7 @@ pub(crate) mod tests {
             })
             .unwrap();
             assert_eq!(bands.get(), h.div_ceil(BAND_ROWS));
-            let rgba = |fast| encode_png_with(&b, fast, png::ColorType::Rgba, &|| false).ok();
+            let rgba = |fast| encode_png_with(&b, fast, png::ColorType::Rgba, &|| false, None).ok();
             assert_eq!(Some(fast), rgba(true));
             assert_eq!(Some(encode_png(&b)), rgba(false));
         }
