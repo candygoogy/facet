@@ -923,7 +923,7 @@ impl State {
             need_redraw = false;
         }
         if need_redraw {
-            self.redraw();
+            self.redraw_timer();
         }
         self.arm_lens_timer(now);
     }

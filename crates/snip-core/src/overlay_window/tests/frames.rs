@@ -1059,6 +1059,7 @@ fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
         w.latch = Some(Latch {
             at: Instant::now() + Duration::from_secs(1),
             due: false,
+            kind: LatchKind::Hover,
         });
         state.arm_latch_timer();
     }

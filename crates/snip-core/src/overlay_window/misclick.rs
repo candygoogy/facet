@@ -188,7 +188,7 @@ impl State {
             return;
         };
         match s.hint.as_ref() {
-            Some((_, until)) if now >= *until => self.end_hint(true),
+            Some((_, until)) if now >= *until => self.end_hint_from(true, super::Taker::Timer),
             Some(_) => {}
             None => self.kill_hint_timer(),
         }
@@ -208,6 +208,10 @@ impl State {
 
     /// The hint goes: fading out (`fade`, its time up) or at once.
     pub(super) fn end_hint(&mut self, fade: bool) {
+        self.end_hint_from(fade, super::Taker::Input);
+    }
+
+    pub(super) fn end_hint_from(&mut self, fade: bool, taker: super::Taker) {
         let Some(s) = &mut self.session else { return };
         s.armed = false;
         if let Some(since) = s.feedback_at.take() {
@@ -222,7 +226,7 @@ impl State {
         s.motion.hide_hint(Instant::now(), fade);
         s.hint_leaving = fade.then_some(hint);
         self.kill_hint_timer();
-        self.redraw();
+        self.redraw_from(taker);
     }
 }
 

@@ -221,6 +221,50 @@ impl Overlay {
             .find(|c| c.id == ControlId::Video)
             .map(|c| c.state == ControlState::Checked)
     }
+
+    /// Installs test foreground and helper-dispatch hooks on the overlay for `app.rs` tests.
+    pub(crate) fn set_foreground_hooks_for_tests(
+        &mut self,
+        foreground: fn() -> isize,
+        take_foreground_on_helper: fn(snip_win::ForegroundRequest) -> bool,
+    ) {
+        let mut state = self.state.borrow_mut();
+        state.foreground = foreground;
+        state.take_foreground_on_helper = take_foreground_on_helper;
+    }
+
+    /// Delivers a simulated helper completion reply (`WM_OVERLAY_FOREGROUND`) in `app.rs` tests.
+    pub(crate) fn finish_foreground_for_tests(&mut self, generation: usize, set: bool) {
+        self.state.borrow_mut().on_foreground_done(generation, set);
+    }
+
+    /// The open session's `full_screen_game` field, for `app.rs` caller tests.
+    pub(crate) fn full_screen_game_for_tests(&self) -> Option<Option<Rect>> {
+        self.state
+            .borrow()
+            .session
+            .as_ref()
+            .and_then(|s| s.full_screen_game)
+    }
+
+    /// The open session's `full_screen_app` (quiet-game recording) field, for `app.rs` caller tests.
+    pub(crate) fn full_screen_app_for_tests(&self) -> Option<Option<Rect>> {
+        self.state
+            .borrow()
+            .session
+            .as_ref()
+            .and_then(|s| s.full_screen_app)
+    }
+
+    /// Installs a test `full_screen_check` hook on the overlay for `app.rs` caller tests.
+    pub(crate) fn set_full_screen_check_for_tests(&mut self, check: fn() -> bool) {
+        self.state.borrow_mut().full_screen_check = check;
+    }
+
+    /// Closes an open test overlay immediately.
+    pub(crate) fn close_for_tests(&mut self) {
+        self.state.borrow_mut().close();
+    }
 }
 
 /// [`hidden_overlay`] over the monitors of `layout`.
@@ -266,6 +310,7 @@ fn hide_from_the_desktop(state: &mut State, animations: bool) {
     state.focus_now = || 0;
     state.set_focus = |_| {};
     state.restore_foreground = |_| {};
+    state.restore_foreground_on_helper = |_| true;
     state.hand_back = |_, _| {};
     state.free_clip = || {};
     // The warm-up's show and hide are recorded, never made.

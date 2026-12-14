@@ -457,6 +457,8 @@ impl State {
             .then(|| selection.hover_rect());
         let mut highlight_painted = false;
         let mut latch_cleared = false;
+        let mut cooldown_armed = false;
+        let monitor_hz = self.monitor_hz;
         // This frame would show a highlight other than the one shown.
         let changes_highlight = matches!(
             (highlight_now, s.highlight_shown),
@@ -649,10 +651,18 @@ impl State {
             }
             let marks_unchanged =
                 matches!(&ahead, Some((_, Changed::Parts(parts))) if parts.is_empty());
+            // Enforce any active immediate-present cooldown on BOTH the input path and the
+            // frame path so a clean signal or early move can never bypass the 1-period gate.
+            let cooldown_until = active_immediate_cooldown(w.immediate_cooldown_until, now);
+            if cooldown_until.is_none() {
+                w.immediate_cooldown_until = None;
+            }
             // A window where no layer needs a frame needs no frames for now (input that
             // changes something marks it stale again); its frame signal is left for the
             // frame that changes something.
-            let latch_held = latch_active && w.latch.is_some_and(|l| !l.due);
+            let latch_held = w
+                .latch
+                .is_some_and(|l| !l.due && (latch_active || l.kind == super::LatchKind::Cooldown));
             if !picture_due && !marks_due && latch_held {
                 w.stale = true;
                 continue;
@@ -660,14 +670,25 @@ impl State {
             if picture_due || marks_due {
                 let shown_yet = w.picture_shown || w.marks.presented.is_some();
                 let taken = w.signal_taken;
-                let held = latch_held;
+                let held = latch_held || cooldown_until.is_some();
+                if let Some(until) = cooldown_until
+                    && w.latch.is_none()
+                {
+                    w.latch = Some(super::Latch {
+                        at: until,
+                        due: false,
+                        kind: super::LatchKind::Cooldown,
+                    });
+                    cooldown_armed = true;
+                }
                 let signals = w.marks.target.signals_taken();
                 let go = if held {
                     Go::Wait
                 } else {
                     let since = w.presented_at.map(|at| now.saturating_duration_since(at));
                     let on_game_output = window_on_game_output(origin, s.full_screen_game);
-                    let input_due = frame_driven
+                    let input_due = taker == Taker::Input
+                        && frame_driven
                         && (w.vblank.input_frame_due(since)
                             || unfocused_game_input_due(
                                 s.activation,
@@ -934,7 +955,11 @@ impl State {
                 if let Some(at) = marks_presented {
                     w.took = None;
                     w.presented_at = Some(at);
-                    w.immediate_presented_at = marks_immediate.then_some(at);
+                    w.immediate_cooldown_until = if marks_immediate {
+                        w.vblank.nominal_period().map(|period| at + period)
+                    } else {
+                        None
+                    };
                 }
                 // A highlight change whose marks had nothing to repaint (the bars' acrylic
                 // holds the light where it was while it flies) still shows now: the line and
@@ -1290,10 +1315,9 @@ impl State {
                 trace.push(row);
             }
             if guard_learns || drag.is_some() {
-                // The monitor's own rate, once, to tell a variable display by.
-                if !self.test_mode && w.vblank.needs_rate() {
-                    let hz = late_latch::monitor_hz(w.hwnd);
-                    w.vblank.set_rate(hz, vblank_guard::qpc_freq());
+                // The monitor's own rate, once, shared via `Window::refresh_hz`.
+                if !self.test_mode {
+                    w.ensure_vblank_rate(vblank_guard::qpc_freq(), monitor_hz);
                 }
                 w.vblank.observe(sample);
             }
@@ -1329,7 +1353,7 @@ impl State {
             }
             self.extend_fade(started + fade_length);
         }
-        if latch_cleared {
+        if latch_cleared || cooldown_armed {
             self.arm_latch_timer();
         }
         if let Some(from) = tail_from {
@@ -1351,6 +1375,17 @@ impl State {
     /// ([`vblank_guard::VblankClock::input_frame_due`]): there the move presents as other
     /// input does, so the display, which refreshes when the frame comes, follows the mouse.
     pub(super) fn redraw(&mut self) {
+        self.redraw_from(Taker::Input);
+    }
+
+    /// Timer-driven redraw (tooltips, lens/zones timers, fade settle, late zone panels):
+    /// behaves like [`State::redraw`] except it is tagged [`Taker::Timer`] so non-input timers
+    /// never trigger unfocused game `SyncInterval = 0` presents or bypass drag pacing.
+    pub(super) fn redraw_timer(&mut self) {
+        self.redraw_from(Taker::Timer);
+    }
+
+    pub(super) fn redraw_from(&mut self, taker: Taker) {
         if !self.cursor_fresh.replace(false) {
             self.refresh_cursor();
         }
@@ -1359,9 +1394,10 @@ impl State {
             w.stale = true;
         }
         // Fast-path during paced drags (`frame_driven`): on 1-8 kHz mice, most `WM_MOUSEMOVE`
-        // calls arrive while every window is waiting for its next frame signal. Skip building
-        // `Motion` snapshots, `dim_bands`, and `frame_key()` hashes when no window can present
-        // now; `on_frame` will paint once at the swap chain signal with the latest state.
+        // calls arrive while every window is waiting for its next frame signal or held on a
+        // post-immediate cooldown. Skip building `Motion` snapshots, `dim_bands`, and
+        // `frame_key()` hashes when no window can present now; `on_frame` will paint once at
+        // the swap chain signal or cooldown deadline with the latest state.
         if frame_driven && !self.windows.is_empty() {
             let now = Instant::now();
             let game_ctx = self
@@ -1370,17 +1406,24 @@ impl State {
                 .map(|s| (s.activation, s.full_screen_game));
             let all_wait = self.windows.iter().all(|w| {
                 let shown_yet = w.picture_shown || w.marks.presented.is_some();
-                let held = w.latch.is_some_and(|l| !l.due);
+                let cooldown = active_immediate_cooldown(w.immediate_cooldown_until, now).is_some();
+                let held = cooldown || w.latch.is_some_and(|l| !l.due);
+                if shown_yet && held {
+                    return true;
+                }
                 let since = w.presented_at.map(|at| now.saturating_duration_since(at));
-                let game_input_due = game_ctx.is_some_and(|(activation, game)| {
-                    unfocused_game_input_due(
-                        activation,
-                        window_on_game_output(w.monitor.bounds, game),
-                        since,
-                        w.vblank.nominal_period(),
-                    )
-                });
-                let input_due = !held && (w.vblank.input_frame_due(since) || game_input_due);
+                let game_input_due = taker == Taker::Input
+                    && game_ctx.is_some_and(|(activation, game)| {
+                        unfocused_game_input_due(
+                            activation,
+                            window_on_game_output(w.monitor.bounds, game),
+                            since,
+                            w.vblank.nominal_period(),
+                        )
+                    });
+                let input_due = !held
+                    && taker == Taker::Input
+                    && (w.vblank.input_frame_due(since) || game_input_due);
                 shown_yet
                     && !w.signal_taken
                     && !w.commit_pending
@@ -1388,8 +1431,22 @@ impl State {
                     && !input_due
             });
             if all_wait {
+                let mut armed_cooldown = false;
                 for w in &mut self.windows {
                     w.marks_waiting = true;
+                    if let Some(until) = active_immediate_cooldown(w.immediate_cooldown_until, now)
+                        && w.latch.is_none()
+                    {
+                        w.latch = Some(super::Latch {
+                            at: until,
+                            due: false,
+                            kind: super::LatchKind::Cooldown,
+                        });
+                        armed_cooldown = true;
+                    }
+                }
+                if armed_cooldown {
+                    self.arm_latch_timer();
                 }
                 if let Some(s) = self.session.as_mut() {
                     s.motion.set_bar_away(bar_away(s), now);
@@ -1398,7 +1455,7 @@ impl State {
             }
         }
         let painted = self.paint_windows(
-            Taker::Input,
+            taker,
             |_| true,
             |t, shown, taken, input_due| {
                 let paced = t.frame_waitable().is_some();
@@ -1716,20 +1773,14 @@ pub(super) fn unfocused_game_input_due(
     since >= period.mul_f64(1.25)
 }
 
-/// When an immediate (`SyncInterval = 0`) present re-signals DXGI's `frame_waitable`
-/// earlier than one nominal refresh later, returns the deadline (`presented_at + period`)
-/// until which the next animation frame should be latched so we never double-present inside
-/// the same refresh.
-pub(super) fn immediate_cooldown_until(
-    immediate_presented_at: Option<Instant>,
-    nominal_period: Option<Duration>,
+/// Returns the remaining per-window cooldown deadline when `now` has not yet reached
+/// `deadline` (within `late_latch::DUE_SLACK`). Callers keep `deadline` on the window
+/// across clean signals until it expires or a non-immediate present replaces it.
+pub(super) fn active_immediate_cooldown(
+    deadline: Option<Instant>,
     now: Instant,
 ) -> Option<Instant> {
-    let (Some(at), Some(period)) = (immediate_presented_at, nominal_period) else {
-        return None;
-    };
-    let until = at + period;
-    (now + late_latch::DUE_SLACK < until).then_some(until)
+    deadline.filter(|&until| now + late_latch::DUE_SLACK < until)
 }
 
 /// Whether the marks swap chain should present with `SyncInterval = 0`
@@ -1918,8 +1969,8 @@ mod key_tests {
             Some(Duration::from_millis(20)),
             hz240
         ));
-        // Animation / frame-signal / exit repaints never repeat SyncInterval=0.
-        for non_input in [Taker::Frame, Taker::LoopWait, Taker::Exit] {
+        // Animation / timer / frame-signal / exit repaints never repeat SyncInterval=0.
+        for non_input in [Taker::Frame, Taker::Timer, Taker::LoopWait, Taker::Exit] {
             assert!(!use_immediate_present(
                 false,
                 non_input,
@@ -2104,23 +2155,20 @@ mod key_tests {
             hz240
         ));
 
-        // After an immediate Present(0), an immediate frame_waitable re-signal (< 1 period)
-        // must hold until 1 nominal period later instead of double-presenting 0.1 ms later.
+        // After an immediate Present(0), an immediate frame_waitable re-signal or early move
+        // (< 1 period) keeps the deadline active until 1 nominal period later.
         let t0 = Instant::now();
+        let deadline = Some(t0 + Duration::from_micros(4_167));
         assert_eq!(
-            immediate_cooldown_until(Some(t0), hz240, t0 + Duration::from_micros(100)),
-            Some(t0 + Duration::from_micros(4_167))
+            active_immediate_cooldown(deadline, t0 + Duration::from_micros(100)),
+            deadline
         );
         assert_eq!(
-            immediate_cooldown_until(Some(t0), hz240, t0 + Duration::from_millis(5)),
+            active_immediate_cooldown(deadline, t0 + Duration::from_millis(5)),
             None
         );
         assert_eq!(
-            immediate_cooldown_until(None, hz240, t0 + Duration::from_micros(100)),
-            None
-        );
-        assert_eq!(
-            immediate_cooldown_until(Some(t0), None, t0 + Duration::from_micros(100)),
+            active_immediate_cooldown(None, t0 + Duration::from_micros(100)),
             None
         );
     }

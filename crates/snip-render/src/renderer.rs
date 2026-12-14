@@ -1163,6 +1163,8 @@ impl Renderer {
             window,
             surface: None,
             signals_taken: 0,
+            immediate_presents: 0,
+            synced_presents: 0,
             fence,
             drawn: None,
             size,
@@ -2479,6 +2481,10 @@ pub struct Target {
     pub(crate) pending: Option<WinError>,
     /// How many frame signals [`Target::frame_ready`] has taken.
     signals_taken: u64,
+    /// How many `SyncInterval = 0` swap-chain presents completed on this target.
+    immediate_presents: u64,
+    /// How many `SyncInterval = 1` swap-chain presents completed on this target.
+    synced_presents: u64,
     /// The event query a window's target ends for [`Target::mark_drawn`] and
     /// [`Target::wait_for_gpu`], made with the target and used again for each mark: making
     /// the device's first query costs ~0.6 ms, each later one ~0.01 ms, on the first
@@ -2667,7 +2673,11 @@ impl Target {
         if is_loss(hr.0) {
             self.dev.mark_lost();
         }
-        hr.ok().map_err(win("render: Present"))
+        let res = hr.ok().map_err(win("render: Present"));
+        if res.is_ok() {
+            self.synced_presents += 1;
+        }
+        res
     }
 
     /// Shows what was painted without waiting for the next vblank (`SyncInterval = 0`).
@@ -2695,7 +2705,11 @@ impl Target {
         if is_loss(hr.0) {
             self.dev.mark_lost();
         }
-        hr.ok().map_err(win("render: Present"))
+        let res = hr.ok().map_err(win("render: Present"));
+        if res.is_ok() {
+            self.immediate_presents += 1;
+        }
+        res
     }
 
     /// Waits, for at most `limit`, until the graphics card has done the work submitted so
@@ -2863,7 +2877,15 @@ impl Target {
         if is_loss(hr.0) {
             self.dev.mark_lost();
         }
-        hr.ok().map_err(win("render: Present1"))
+        let res = hr.ok().map_err(win("render: Present1"));
+        if res.is_ok() {
+            if sync_interval == 0 {
+                self.immediate_presents += 1;
+            } else {
+                self.synced_presents += 1;
+            }
+        }
+        res
     }
 
     /// How the last frames reached the screen, from `IDXGISwapChainMedia::
@@ -2918,6 +2940,16 @@ impl Target {
     /// a caller that compares it before and after a call knows whether that call took one.
     pub fn signals_taken(&self) -> u64 {
         self.signals_taken
+    }
+
+    /// How many `SyncInterval = 0` swap-chain presents completed on this target.
+    pub fn immediate_presents(&self) -> u64 {
+        self.immediate_presents
+    }
+
+    /// How many `SyncInterval = 1` swap-chain presents completed on this target.
+    pub fn synced_presents(&self) -> u64 {
+        self.synced_presents
     }
 
     /// Whether the display has taken the last frame presented, from the swap chain's frame

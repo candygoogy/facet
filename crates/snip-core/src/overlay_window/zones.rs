@@ -1254,7 +1254,7 @@ impl State {
             s.zones.late = None;
         }
         if self.light_zone(Some(part), p, now) {
-            self.redraw();
+            self.redraw_timer();
         }
     }
 

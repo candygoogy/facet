@@ -119,9 +119,9 @@ impl State {
             if shows {
                 // One tooltip at a time: the hint beside the pointer goes at once, as WinUI's
                 // tooltips replace each other.
-                self.end_hint(false);
+                self.end_hint_from(false, super::Taker::Timer);
             }
-            self.redraw();
+            self.redraw_timer();
         }
     }
 

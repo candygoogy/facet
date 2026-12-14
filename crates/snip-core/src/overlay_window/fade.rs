@@ -357,7 +357,7 @@ impl State {
         session.shell_anim = None;
         self.release_slow();
         self.hover_watch = None;
-        self.reset_latches();
+        self.clear_all_latches();
         // Its words go with it; a result still to come is dropped.
         self.text.cancel();
         // The Text extractor's rectangle is not a choice the next capture starts with, nor
@@ -456,7 +456,7 @@ impl State {
                 super::set_no_activate(w.hwnd, true);
             }
         }
-        self.restore_foreground_if_ours(&mut session);
+        self.restore_foreground_if_ours(&mut session, true);
         // The edge strips go first: the dim is out by now (or everything goes at once for a
         // new capture), and the row they cover shows the same picture.
         for w in &mut self.windows {
@@ -562,7 +562,7 @@ impl State {
             for w in &self.windows {
                 super::set_ex_style(w.hwnd, true, true);
             }
-            self.restore_foreground_if_ours(&mut session);
+            self.restore_foreground_if_ours(&mut session, false);
         } else {
             if click_through_now {
                 for w in &self.windows {
@@ -814,7 +814,7 @@ impl State {
             return;
         }
         if painted_dim {
-            self.redraw();
+            self.redraw_timer();
         }
         if let Some(mut p) = pacing {
             if let Some(w) = self.windows.get(bar_window) {
