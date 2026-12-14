@@ -1,6 +1,8 @@
 //! QR code reading with `rqrr`.
 
+use std::mem::MaybeUninit;
 use std::panic::AssertUnwindSafe;
+use std::sync::{Mutex, PoisonError};
 
 use rqrr::{Point, PreparedImage};
 use snip_geometry::{Bitmap, Rect};
@@ -10,8 +12,15 @@ use crate::QrHit;
 /// The smallest code is 21 modules a side, so a shorter side holds none.
 const SMALLEST_SIDE: u32 = 21;
 
-/// Minimum pixel count for running the normal and inverted QR passes in parallel.
+/// Minimum pixel count for running the fused parallel QR pipeline.
 const PARALLEL_PIXELS: usize = 256 * 1024;
+
+/// Minimum row count for splitting a picture into parallel horizontal stripes.
+const PARALLEL_MIN_ROWS: usize = 32;
+
+/// Number of horizontal stripes in the fused parallel threshold pass (matches
+/// `snip_win::split_background`'s 4 threads: caller + 3 helpers).
+const PARALLEL_STRIPES: usize = 4;
 
 /// The QR codes in `b`, with their rectangles in `b`'s pixels. On large pictures the normal
 /// and inverted passes (for light codes on a dark background) run in parallel, preferring the
@@ -22,30 +31,15 @@ pub fn read_qr(b: &Bitmap) -> Vec<QrHit> {
     let Some((w, h)) = check_bitmap(b) else {
         return Vec::new();
     };
-    let luma = bgra_to_luma(&b.bgra);
-    if w * h >= PARALLEL_PIXELS {
-        let normal = std::sync::Mutex::new(None);
-        let inverted = std::sync::Mutex::new(None);
-        let _ = snip_win::split(2, &|i| {
-            let flip = if i == 0 { 0 } else { 255 };
-            let hits = read_pass(&luma, w, h, flip);
-            let slot = if i == 0 { &normal } else { &inverted };
-            *slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hits);
-        });
-        let hits = normal
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unwrap_or_else(|| read_pass(&luma, w, h, 0));
-        if !hits.is_empty() {
-            return hits;
-        }
-        return inverted
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unwrap_or_else(|| read_pass(&luma, w, h, 255));
+    let s = (w / 8).max(1) as u64;
+    if w * h >= PARALLEL_PIXELS
+        && h >= PARALLEL_MIN_ROWS
+        && (2..4096).contains(&s)
+        && let Some(hits) = read_qr_parallel(&b.bgra, w, h)
+    {
+        return hits;
     }
+    let luma = bgra_to_luma(&b.bgra);
     let hits = read_pass(&luma, w, h, 0);
     if !hits.is_empty() {
         return hits;
@@ -89,12 +83,12 @@ fn bgra_to_luma(bgra: &[u8]) -> Vec<u8> {
             let chunks = 4usize;
             let stride = pixels.div_ceil(chunks);
             let dst_addr = spare.as_mut_ptr() as usize;
-            let ok = snip_win::split(chunks, &|i| {
+            let ok = snip_win::split_background(chunks, &|i| {
                 let start = (i * stride).min(pixels);
                 let end = ((i + 1) * stride).min(pixels);
                 if start < end {
                     // SAFETY: each `i` writes a disjoint `[start..end]` subslice of
-                    // `spare[..pixels]`; `snip_win::split` joins all workers before returning.
+                    // `spare[..pixels]`; `snip_win::split_background` joins all workers before returning.
                     let dst = std::slice::from_raw_parts_mut(
                         (dst_addr as *mut std::mem::MaybeUninit<u8>).add(start),
                         end - start,
@@ -420,6 +414,671 @@ impl AdaptiveThreshold {
     }
 }
 
+/// Bit-packed binarised image (`1` bit per pixel, row-padded to whole `u64` words).
+struct BitImage {
+    row_words: usize,
+    words: Vec<u64>,
+}
+
+impl BitImage {
+    #[inline]
+    fn get(&self, x: usize, y: usize) -> bool {
+        let word = self.words[y * self.row_words + (x >> 6)];
+        ((word >> (x & 63)) & 1) != 0
+    }
+}
+
+/// Exact match of `rqrr::LineScanner::test_for_capstone` on five consecutive run lengths
+/// (`black, white, black, white, black`).
+#[inline]
+fn test_11311(lb: &[usize; 5]) -> bool {
+    let avg = (lb[0] + lb[1] + lb[3] + lb[4]) >> 2;
+    let err = (avg * 3) >> 2;
+    let lo = avg - err;
+    let hi = avg + err;
+    let mid = 3 * avg;
+    lb[0] >= lo
+        && lb[0] <= hi
+        && lb[1] >= lo
+        && lb[1] <= hi
+        && lb[2] >= mid - err
+        && lb[2] <= mid + err
+        && lb[3] >= lo
+        && lb[3] <= hi
+        && lb[4] >= lo
+        && lb[4] <= hi
+}
+
+/// Converts one BGRA row into an initialized luma slice using [`fill_luma`].
+#[inline]
+fn fill_luma_row(bgra_row: &[u8], out: &mut [u8]) {
+    // SAFETY: `MaybeUninit<u8>` has identical layout to `u8`, and `fill_luma` only writes
+    // initialized `u8` values into the slice.
+    let uninit = unsafe {
+        std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<u8>>(), out.len())
+    };
+    fill_luma(bgra_row, uninit);
+}
+
+/// Packs `0`/`1` pixel bytes in `row_black` into `out_words` (one bit per pixel, LSB first).
+fn pack_row(row_black: &[u8], out_words: &mut [MaybeUninit<u64>]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime-checked AVX2 support above.
+        unsafe { pack_row_avx2(row_black, out_words) };
+        return;
+    }
+    pack_row_scalar(row_black, out_words);
+}
+
+fn pack_row_scalar(row_black: &[u8], out_words: &mut [MaybeUninit<u64>]) {
+    let w = row_black.len();
+    let full = w / 64;
+    for (k, dst) in out_words.iter_mut().take(full).enumerate() {
+        let mut word = 0u64;
+        let base = k * 64;
+        for i in 0..64 {
+            word |= u64::from(row_black[base + i]) << i;
+        }
+        dst.write(word);
+    }
+    let rem = w - full * 64;
+    if rem > 0 {
+        let mut word = 0u64;
+        for i in 0..rem {
+            word |= u64::from(row_black[full * 64 + i]) << i;
+        }
+        out_words[full].write(word);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_row_avx2(row_black: &[u8], out_words: &mut [MaybeUninit<u64>]) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_slli_epi16};
+    let w = row_black.len();
+    let full = w / 64;
+    let ptr = row_black.as_ptr();
+    for (k, dst) in out_words.iter_mut().take(full).enumerate() {
+        // SAFETY: `k < w / 64` ensures `k * 64 + 64 <= row_black.len()`.
+        let word = unsafe {
+            let v0 = _mm256_loadu_si256(ptr.add(k * 64).cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(ptr.add(k * 64 + 32).cast::<__m256i>());
+            let m0 = _mm256_movemask_epi8(_mm256_slli_epi16(v0, 7)) as u32;
+            let m1 = _mm256_movemask_epi8(_mm256_slli_epi16(v1, 7)) as u32;
+            u64::from(m0) | (u64::from(m1) << 32)
+        };
+        dst.write(word);
+    }
+    let rem = w - full * 64;
+    if rem > 0 {
+        let mut word = 0u64;
+        for i in 0..rem {
+            word |= u64::from(row_black[full * 64 + i]) << i;
+        }
+        out_words[full].write(word);
+    }
+}
+
+/// Counts horizontal `1:1:3:1:1` finder candidates in one bit-packed row, matching
+/// `rqrr::LineScanner` transition-for-transition (including the trailing virtual white pixel at
+/// `x = w`).
+#[inline]
+fn scan_row_words(row: &[u64], w: usize) -> usize {
+    if w == 0 {
+        return 0;
+    }
+    let mut hits = 0usize;
+    let mut lb = [0usize; 5];
+    let mut last_black = (row[0] & 1) != 0;
+    let mut run = 0usize;
+    let mut changes = 0usize;
+    let mut base_x = 0usize;
+
+    let full_words = w / 64;
+    for &word in &row[..full_words] {
+        let uniform = if last_black { u64::MAX } else { 0 };
+        if word == uniform {
+            run += 64;
+            base_x += 64;
+            continue;
+        }
+        let prev = (word << 1) | u64::from(last_black);
+        let mut diff = word ^ prev;
+        let mut cursor = 0usize;
+        while diff != 0 {
+            let tz = diff.trailing_zeros() as usize;
+            run += tz - cursor;
+            if base_x + tz > 0 {
+                last_black = !last_black;
+                lb[0] = lb[1];
+                lb[1] = lb[2];
+                lb[2] = lb[3];
+                lb[3] = lb[4];
+                lb[4] = run;
+                run = 0;
+                changes += 1;
+                if !last_black && changes >= 5 && test_11311(&lb) {
+                    hits += 1;
+                }
+            }
+            cursor = tz;
+            diff &= diff - 1;
+        }
+        run += 64 - cursor;
+        base_x += 64;
+    }
+
+    let rem = w - full_words * 64;
+    if rem > 0 {
+        let mask = (1u64 << rem) - 1;
+        let word = row[full_words] & mask;
+        let prev = ((word << 1) | u64::from(last_black)) & mask;
+        let mut diff = (word ^ prev) & mask;
+        let mut cursor = 0usize;
+        while diff != 0 {
+            let tz = diff.trailing_zeros() as usize;
+            run += tz - cursor;
+            if base_x + tz > 0 {
+                last_black = !last_black;
+                lb[0] = lb[1];
+                lb[1] = lb[2];
+                lb[2] = lb[3];
+                lb[3] = lb[4];
+                lb[4] = run;
+                run = 0;
+                changes += 1;
+                if !last_black && changes >= 5 && test_11311(&lb) {
+                    hits += 1;
+                }
+            }
+            cursor = tz;
+            diff &= diff - 1;
+        }
+        run += rem - cursor;
+    }
+
+    if last_black {
+        lb[0] = lb[1];
+        lb[1] = lb[2];
+        lb[2] = lb[3];
+        lb[3] = lb[4];
+        lb[4] = run;
+        changes += 1;
+        if changes >= 5 && test_11311(&lb) {
+            hits += 1;
+        }
+    }
+    hits
+}
+
+/// Fused normal (`flip = 0`) and inverted (`flip = 255`) adaptive threshold for one row on
+/// the `decay32` fast path: interleaving all four independent recurrence chains (`f0, b0, f1,
+/// b1`) hides multiply-shift latency while reading `row` once from L1 cache.
+#[inline]
+#[allow(clippy::too_many_arguments, reason = "fused two-pass row kernel state")]
+fn threshold_row_both_u32(
+    row: &[u8],
+    y: usize,
+    m: u64,
+    denom: u32,
+    avg0: &mut (u32, u32),
+    avg1: &mut (u32, u32),
+    row_avg0: &mut [u32],
+    row_avg1: &mut [u32],
+    row_black0: &mut [u8],
+    row_black1: &mut [u8],
+) {
+    let w = row.len();
+    let half = w / 2;
+    let mid_off = w - half;
+    let (mut f0, mut b0) = if y & 1 == 0 {
+        (avg0.0, avg0.1)
+    } else {
+        (avg0.1, avg0.0)
+    };
+    let (mut f1, mut b1) = if y & 1 == 0 {
+        (avg1.0, avg1.1)
+    } else {
+        (avg1.1, avg1.0)
+    };
+
+    let (row_l, row_r) = (&row[..half], &row[mid_off..]);
+    let (avg0_l, avg0_tail) = row_avg0.split_at_mut(half);
+    let avg0_r = &mut avg0_tail[mid_off - half..];
+    let (avg1_l, avg1_tail) = row_avg1.split_at_mut(half);
+    let avg1_r = &mut avg1_tail[mid_off - half..];
+
+    for i in 0..half {
+        let ri = half - 1 - i;
+        let rl = u32::from(row_l[i]);
+        let rr = u32::from(row_r[ri]);
+        f0 = ((u64::from(f0) * m) >> 32) as u32 + rl;
+        b0 = ((u64::from(b0) * m) >> 32) as u32 + rr;
+        f1 = ((u64::from(f1) * m) >> 32) as u32 + (rl ^ 255);
+        b1 = ((u64::from(b1) * m) >> 32) as u32 + (rr ^ 255);
+        avg0_l[i] = f0;
+        avg0_r[ri] = b0;
+        avg1_l[i] = f1;
+        avg1_r[ri] = b1;
+    }
+
+    if w & 1 == 1 {
+        let pm0 = u32::from(row[half]);
+        let pm1 = pm0 ^ 255;
+        f0 = ((u64::from(f0) * m) >> 32) as u32 + pm0;
+        b0 = ((u64::from(b0) * m) >> 32) as u32 + pm0;
+        f1 = ((u64::from(f1) * m) >> 32) as u32 + pm1;
+        b1 = ((u64::from(b1) * m) >> 32) as u32 + pm1;
+        row_black0[half] = u8::from((pm0 + 1) * denom <= (f0 + b0) * 95);
+        row_black1[half] = u8::from((pm1 + 1) * denom <= (f1 + b1) * 95);
+    }
+
+    let (blk0_l, blk0_tail) = row_black0.split_at_mut(half);
+    let blk0_r = &mut blk0_tail[mid_off - half..];
+    let (blk1_l, blk1_tail) = row_black1.split_at_mut(half);
+    let blk1_r = &mut blk1_tail[mid_off - half..];
+
+    for i in 0..half {
+        let ri = half - 1 - i;
+        let pl0 = u32::from(row_r[i]);
+        let pr0 = u32::from(row_l[ri]);
+        let pl1 = pl0 ^ 255;
+        let pr1 = pr0 ^ 255;
+        f0 = ((u64::from(f0) * m) >> 32) as u32 + pl0;
+        b0 = ((u64::from(b0) * m) >> 32) as u32 + pr0;
+        f1 = ((u64::from(f1) * m) >> 32) as u32 + pl1;
+        b1 = ((u64::from(b1) * m) >> 32) as u32 + pr1;
+        blk0_r[i] = u8::from((pl0 + 1) * denom <= (avg0_r[i] + f0) * 95);
+        blk0_l[ri] = u8::from((pr0 + 1) * denom <= (avg0_l[ri] + b0) * 95);
+        blk1_r[i] = u8::from((pl1 + 1) * denom <= (avg1_r[i] + f1) * 95);
+        blk1_l[ri] = u8::from((pr1 + 1) * denom <= (avg1_l[ri] + b1) * 95);
+    }
+
+    if y & 1 == 0 {
+        *avg0 = (f0, b0);
+        *avg1 = (f1, b1);
+    } else {
+        *avg0 = (b0, f0);
+        *avg1 = (b1, f1);
+    }
+}
+
+/// Single-pass `decay32` threshold into `row_black` (used only on rare stripe-boundary fixup rows).
+#[inline]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "single-pass fixup row kernel state"
+)]
+fn threshold_row_single_u32(
+    row: &[u8],
+    y: usize,
+    flip: u8,
+    m: u64,
+    denom: u32,
+    avg: &mut (u32, u32),
+    row_avg: &mut [u32],
+    row_black: &mut [u8],
+) {
+    let w = row.len();
+    let half = w / 2;
+    let mid_off = w - half;
+    let (mut f, mut b) = if y & 1 == 0 {
+        (avg.0, avg.1)
+    } else {
+        (avg.1, avg.0)
+    };
+    let (row_l, row_r) = (&row[..half], &row[mid_off..]);
+    let (avg_l, avg_tail) = row_avg.split_at_mut(half);
+    let avg_r = &mut avg_tail[mid_off - half..];
+    for (((&rl, &rr), al), ar) in row_l
+        .iter()
+        .zip(row_r.iter().rev())
+        .zip(avg_l.iter_mut())
+        .zip(avg_r.iter_mut().rev())
+    {
+        let pl = u32::from(rl ^ flip);
+        let pr = u32::from(rr ^ flip);
+        f = ((u64::from(f) * m) >> 32) as u32 + pl;
+        b = ((u64::from(b) * m) >> 32) as u32 + pr;
+        *al = f;
+        *ar = b;
+    }
+    if w & 1 == 1 {
+        let pm = u32::from(row[half] ^ flip);
+        f = ((u64::from(f) * m) >> 32) as u32 + pm;
+        b = ((u64::from(b) * m) >> 32) as u32 + pm;
+        row_black[half] = u8::from((pm + 1) * denom <= (f + b) * 95);
+    }
+    let (blk_l, blk_tail) = row_black.split_at_mut(half);
+    let blk_r = &mut blk_tail[mid_off - half..];
+    for (((((&rr, &rl), &ar), &al), br), bl) in row_r
+        .iter()
+        .zip(row_l.iter().rev())
+        .zip(avg_r.iter())
+        .zip(avg_l.iter().rev())
+        .zip(blk_r.iter_mut())
+        .zip(blk_l.iter_mut().rev())
+    {
+        let pl = u32::from(rr ^ flip);
+        let pr = u32::from(rl ^ flip);
+        f = ((u64::from(f) * m) >> 32) as u32 + pl;
+        b = ((u64::from(b) * m) >> 32) as u32 + pr;
+        *br = u8::from((pl + 1) * denom <= (ar + f) * 95);
+        *bl = u8::from((pr + 1) * denom <= (al + b) * 95);
+    }
+    if y & 1 == 0 {
+        *avg = (f, b);
+    } else {
+        *avg = (b, f);
+    }
+}
+
+/// Advances both `(avg0, avg1)` across a warmup row without materializing binarised pixels.
+#[inline]
+fn warmup_row_both_u32(row: &[u8], y: usize, m: u64, avg0: &mut (u32, u32), avg1: &mut (u32, u32)) {
+    let (mut f0, mut b0) = if y & 1 == 0 {
+        (avg0.0, avg0.1)
+    } else {
+        (avg0.1, avg0.0)
+    };
+    let (mut f1, mut b1) = if y & 1 == 0 {
+        (avg1.0, avg1.1)
+    } else {
+        (avg1.1, avg1.0)
+    };
+    for (&rl, &rr) in row.iter().zip(row.iter().rev()) {
+        let pl = u32::from(rl);
+        let pr = u32::from(rr);
+        f0 = ((u64::from(f0) * m) >> 32) as u32 + pl;
+        b0 = ((u64::from(b0) * m) >> 32) as u32 + pr;
+        f1 = ((u64::from(f1) * m) >> 32) as u32 + (pl ^ 255);
+        b1 = ((u64::from(b1) * m) >> 32) as u32 + (pr ^ 255);
+    }
+    if y & 1 == 0 {
+        *avg0 = (f0, b0);
+        *avg1 = (f1, b1);
+    } else {
+        *avg0 = (b0, f0);
+        *avg1 = (b1, f1);
+    }
+}
+
+struct StripeResult {
+    start_y: usize,
+    end_y: usize,
+    est_start: [(u32, u32); 2],
+    end_state: [(u32, u32); 2],
+    row_starts: [Vec<(u32, u32)>; 2],
+    row_hits: [Vec<usize>; 2],
+    total_hits: [usize; 2],
+}
+
+/// Reconciles any stripe whose 2-row warmup state differed from the preceding stripe's exact
+/// end state, stopping at the first row where `(avg_u, avg_v)` converges. Guarantees
+/// bit-for-bit parity with sequential [`AdaptiveThreshold`] on every possible picture.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "fixup state for one polarity pass"
+)]
+fn fixup_stripe_boundaries(
+    bgra: &[u8],
+    w: usize,
+    pass: usize,
+    flip: u8,
+    m: u64,
+    denom: u32,
+    bits: &mut BitImage,
+    stripes: &mut [StripeResult],
+) -> usize {
+    let row_words = bits.row_words;
+    let mut row_luma = Vec::new();
+    let mut row_avg = Vec::new();
+    let mut row_black = Vec::new();
+    for i in 1..stripes.len() {
+        let mut carry = stripes[i - 1].end_state[pass];
+        let cur = &mut stripes[i];
+        if carry == cur.est_start[pass] {
+            continue;
+        }
+        if row_avg.is_empty() {
+            row_luma.resize(w, 0u8);
+            row_avg.resize(w, 0u32);
+            row_black.resize(w, 0u8);
+        }
+        let mut recompute_hits = false;
+        let mut fixed_all = true;
+        for (idx, y) in (cur.start_y..cur.end_y).enumerate() {
+            if carry == cur.row_starts[pass][idx] {
+                fixed_all = false;
+                break;
+            }
+            fill_luma_row(&bgra[y * w * 4..(y + 1) * w * 4], &mut row_luma);
+            threshold_row_single_u32(
+                &row_luma,
+                y,
+                flip,
+                m,
+                denom,
+                &mut carry,
+                &mut row_avg,
+                &mut row_black,
+            );
+            let dst_words = &mut bits.words[y * row_words..(y + 1) * row_words];
+            // SAFETY: `MaybeUninit<u64>` has identical layout to `u64` and `pack_row`
+            // writes every word in `0..row_words`.
+            let uninit_dst = unsafe {
+                std::slice::from_raw_parts_mut(
+                    dst_words.as_mut_ptr().cast::<MaybeUninit<u64>>(),
+                    row_words,
+                )
+            };
+            pack_row(&row_black, uninit_dst);
+            cur.row_hits[pass][idx] = scan_row_words(dst_words, w);
+            recompute_hits = true;
+        }
+        if fixed_all {
+            cur.end_state[pass] = carry;
+        }
+        if recompute_hits {
+            cur.total_hits[pass] = cur.row_hits[pass].iter().sum();
+        }
+    }
+    stripes.iter().map(|s| s.total_hits[pass]).sum()
+}
+
+/// Computes bit-packed binarised images and horizontal finder candidate counts for both normal
+/// (`flip = 0`) and inverted (`flip = 255`) passes in one fused 4-stripe parallel sweep over
+/// `bgra`, avoiding any full-frame luma allocation. Returns `None` if a worker panicked.
+fn threshold_both_parallel(
+    bgra: &[u8],
+    w: usize,
+    h: usize,
+) -> Option<(BitImage, usize, BitImage, usize)> {
+    let s = (w / 8).max(1) as u64;
+    let s_minus_1 = s - 1;
+    let m = ((s_minus_1 << 32) + s_minus_1) / s;
+    let denom = (200 * s) as u32;
+    let row_words = w.div_ceil(64);
+    let total_words = row_words.checked_mul(h)?;
+
+    let mut words0: Vec<u64> = Vec::with_capacity(total_words);
+    let mut words1: Vec<u64> = Vec::with_capacity(total_words);
+    let stride_h = h.div_ceil(PARALLEL_STRIPES);
+    let addr0 = words0.as_mut_ptr() as usize;
+    let addr1 = words1.as_mut_ptr() as usize;
+    let res: [Mutex<Option<StripeResult>>; PARALLEL_STRIPES] =
+        std::array::from_fn(|_| Mutex::new(None));
+
+    let ok = snip_win::split_background(PARALLEL_STRIPES, &|si| {
+        let y0 = (si * stride_h).min(h);
+        let y1 = ((si + 1) * stride_h).min(h);
+        if y0 >= y1 {
+            return;
+        }
+        let mut row_luma = vec![0u8; w];
+        let mut row_avg0 = vec![0u32; w];
+        let mut row_avg1 = vec![0u32; w];
+        let mut row_black0 = vec![0u8; w];
+        let mut row_black1 = vec![0u8; w];
+        let mut avg0 = (0u32, 0u32);
+        let mut avg1 = (0u32, 0u32);
+        if y0 > 0 {
+            let warm_start = y0.saturating_sub(2);
+            for y in warm_start..y0 {
+                fill_luma_row(&bgra[y * w * 4..(y + 1) * w * 4], &mut row_luma);
+                warmup_row_both_u32(&row_luma, y, m, &mut avg0, &mut avg1);
+            }
+        }
+        let est_start = [avg0, avg1];
+        let rows = y1 - y0;
+        let mut row_starts0 = Vec::with_capacity(rows);
+        let mut row_starts1 = Vec::with_capacity(rows);
+        let mut row_hits0 = Vec::with_capacity(rows);
+        let mut row_hits1 = Vec::with_capacity(rows);
+        let mut total0 = 0usize;
+        let mut total1 = 0usize;
+
+        for y in y0..y1 {
+            row_starts0.push(avg0);
+            row_starts1.push(avg1);
+            fill_luma_row(&bgra[y * w * 4..(y + 1) * w * 4], &mut row_luma);
+            threshold_row_both_u32(
+                &row_luma,
+                y,
+                m,
+                denom,
+                &mut avg0,
+                &mut avg1,
+                &mut row_avg0,
+                &mut row_avg1,
+                &mut row_black0,
+                &mut row_black1,
+            );
+            // SAFETY: stripe `si` owns disjoint rows `y0..y1` of `words0` and `words1` (both
+            // live until `snip_win::split_background` joins), and `pack_row` initializes all `row_words`.
+            let (w0_slice, w1_slice) = unsafe {
+                let u0 = std::slice::from_raw_parts_mut(
+                    (addr0 as *mut MaybeUninit<u64>).add(y * row_words),
+                    row_words,
+                );
+                pack_row(&row_black0, u0);
+                let u1 = std::slice::from_raw_parts_mut(
+                    (addr1 as *mut MaybeUninit<u64>).add(y * row_words),
+                    row_words,
+                );
+                pack_row(&row_black1, u1);
+                (
+                    std::slice::from_raw_parts((addr0 as *const u64).add(y * row_words), row_words),
+                    std::slice::from_raw_parts((addr1 as *const u64).add(y * row_words), row_words),
+                )
+            };
+            let h0 = scan_row_words(w0_slice, w);
+            total0 += h0;
+            row_hits0.push(h0);
+
+            let h1 = scan_row_words(w1_slice, w);
+            total1 += h1;
+            row_hits1.push(h1);
+        }
+
+        *res[si].lock().unwrap_or_else(PoisonError::into_inner) = Some(StripeResult {
+            start_y: y0,
+            end_y: y1,
+            est_start,
+            end_state: [avg0, avg1],
+            row_starts: [row_starts0, row_starts1],
+            row_hits: [row_hits0, row_hits1],
+            total_hits: [total0, total1],
+        });
+    });
+
+    if !ok {
+        return None;
+    }
+
+    // SAFETY: `snip_win::split_background` succeeded and every row `0..h` fell into exactly one stripe
+    // that wrote all `row_words` of `words0` and `words1`.
+    unsafe {
+        words0.set_len(total_words);
+        words1.set_len(total_words);
+    }
+
+    let mut stripes: Vec<StripeResult> = res
+        .into_iter()
+        .filter_map(|m| m.into_inner().unwrap_or_else(PoisonError::into_inner))
+        .collect();
+    let mut bits0 = BitImage {
+        row_words,
+        words: words0,
+    };
+    let mut bits1 = BitImage {
+        row_words,
+        words: words1,
+    };
+    let hits0 = fixup_stripe_boundaries(bgra, w, 0, 0, m, denom, &mut bits0, &mut stripes);
+    let hits1 = fixup_stripe_boundaries(bgra, w, 1, 255, m, denom, &mut bits1, &mut stripes);
+    Some((bits0, hits0, bits1, hits1))
+}
+
+/// Runs `rqrr` over the full-size binarised image `bits`. Feeding the full frame preserves
+/// `rqrr`'s perspective refinement (which scales adjustments by current translation terms, so
+/// cropping or shifting the origin can lose marginal codes or shift their bounds).
+fn detect_full(bits: &BitImage, w: usize, h: usize) -> Vec<QrHit> {
+    snip_win::catch_panic(AssertUnwindSafe(|| {
+        let mut img = PreparedImage::prepare_from_bitmap(w, h, |x, y| bits.get(x, y));
+        img.detect_grids()
+            .into_iter()
+            .filter_map(|grid| {
+                let (_, text) = grid.decode().ok()?;
+                Some(QrHit {
+                    text,
+                    rect: bounds(&grid.bounds, w, h),
+                })
+            })
+            .collect()
+    }))
+    .unwrap_or_default()
+}
+
+/// Fused parallel path for large bitmaps: skips `rqrr` completely when a polarity pass has
+/// fewer than 3 horizontal finder candidates, feeds full-size bitmaps for every qualifying
+/// polarity, and runs both detections in parallel when both qualify.
+fn read_qr_parallel(bgra: &[u8], w: usize, h: usize) -> Option<Vec<QrHit>> {
+    let (bits0, hits0, bits1, hits1) = threshold_both_parallel(bgra, w, h)?;
+    let hits = match (hits0 >= 3, hits1 >= 3) {
+        (false, false) => Vec::new(),
+        (true, false) => detect_full(&bits0, w, h),
+        (false, true) => detect_full(&bits1, w, h),
+        (true, true) => {
+            let normal = Mutex::new(None);
+            let inverted = Mutex::new(None);
+            let _ = snip_win::split_background(2, &|i| {
+                if i == 0 {
+                    *normal.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(detect_full(&bits0, w, h));
+                } else {
+                    *inverted.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(detect_full(&bits1, w, h));
+                }
+            });
+            let h0 = normal
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner)
+                .unwrap_or_else(|| detect_full(&bits0, w, h));
+            if !h0.is_empty() {
+                h0
+            } else {
+                inverted
+                    .into_inner()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .unwrap_or_else(|| detect_full(&bits1, w, h))
+            }
+        }
+    };
+    Some(hits)
+}
+
 /// The codes `rqrr` finds in `luma` (`w`×`h`), each luma value XORed with `flip` first.
 fn read_pass(luma: &[u8], w: usize, h: usize, flip: u8) -> Vec<QrHit> {
     // `rqrr` reads pixels it did not make; should it panic on one, that pass finds nothing
@@ -652,5 +1311,218 @@ mod tests {
         let hits = read_qr(&light_bg);
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].text, "https://example.com/norm-par");
+    }
+
+    #[test]
+    fn parallel_threshold_and_word_scanner_match_reference_bit_for_bit() {
+        // Test non-multiple-of-64 widths, odd/even widths, and a bright-to-constant-grey step
+        // that forces stripe-boundary fixup to reconcile upper vs lower fixed points.
+        for (w, h) in [(63usize, 40usize), (64, 41), (65, 48), (129, 64), (257, 72)] {
+            let mut bgra = vec![0u8; w * h * 4];
+            let mut seed = 0x517C_C1B7u32 ^ (w as u32 * 17) ^ (h as u32);
+            for y in 0..h {
+                for x in 0..w {
+                    let v = if y < h / 3 {
+                        250u8
+                    } else if y < (2 * h) / 3 {
+                        240u8
+                    } else {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        (seed >> 9) as u8
+                    };
+                    let i = (y * w + x) * 4;
+                    bgra[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+                }
+            }
+            let luma = bgra_to_luma(&bgra);
+            let (bits0, hits0, bits1, hits1) = threshold_both_parallel(&bgra, w, h).unwrap();
+
+            for (flip, bits, hits) in [(0u8, &bits0, hits0), (255u8, &bits1, hits1)] {
+                let reference =
+                    PreparedImage::prepare_from_greyscale(w, h, |x, y| luma[y * w + x] ^ flip);
+                let mut ref_hits = 0usize;
+                for y in 0..h {
+                    let mut lb = [0usize; 5];
+                    let mut last = reference.get_pixel_at(0, y) != 0;
+                    let mut run = 1usize;
+                    let mut changes = 0usize;
+                    for x in 0..w {
+                        let want = reference.get_pixel_at(x, y) != 0;
+                        assert_eq!(
+                            bits.get(x, y),
+                            want,
+                            "bit mismatch ({x},{y}) {w}x{h} flip={flip}"
+                        );
+                        if x > 0 {
+                            if want == last {
+                                run += 1;
+                            } else {
+                                last = want;
+                                lb.rotate_left(1);
+                                lb[4] = run;
+                                run = 1;
+                                changes += 1;
+                                if !last && changes >= 5 && test_11311(&lb) {
+                                    ref_hits += 1;
+                                }
+                            }
+                        }
+                    }
+                    if last {
+                        lb.rotate_left(1);
+                        lb[4] = run;
+                        changes += 1;
+                        if changes >= 5 && test_11311(&lb) {
+                            ref_hits += 1;
+                        }
+                    }
+                }
+                assert_eq!(
+                    hits, ref_hits,
+                    "candidate count mismatch {w}x{h} flip={flip}"
+                );
+            }
+        }
+
+        // Also check word scanner explicitly on patterns starting at 0, crossing word 64, and
+        // ending flush at `w` (virtual trailing white pixel).
+        for w in [7usize, 63, 64, 65, 76, 128, 131] {
+            let mut row = vec![0u8; w];
+            for (i, b) in [1u8, 0, 1, 1, 1, 0, 1].into_iter().enumerate() {
+                if i < w {
+                    row[i] = b;
+                }
+                if w >= 7 {
+                    row[w - 7 + i] = b;
+                }
+                if w >= 76 {
+                    row[61 + i] = b;
+                }
+            }
+            let row_words = w.div_ceil(64);
+            let mut scalar_words = vec![MaybeUninit::uninit(); row_words];
+            pack_row_scalar(&row, &mut scalar_words);
+            let scalar_words: Vec<u64> = scalar_words
+                .into_iter()
+                // SAFETY: `pack_row_scalar` initialized all `row_words` entries.
+                .map(|m| unsafe { m.assume_init() })
+                .collect();
+
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut avx_words = vec![MaybeUninit::uninit(); row_words];
+                // SAFETY: runtime-checked AVX2 support above.
+                unsafe { pack_row_avx2(&row, &mut avx_words) };
+                let avx_words: Vec<u64> = avx_words
+                    .into_iter()
+                    // SAFETY: `pack_row_avx2` initialized all `row_words` entries.
+                    .map(|m| unsafe { m.assume_init() })
+                    .collect();
+                assert_eq!(avx_words, scalar_words, "pack_row_avx2 w={w}");
+            }
+
+            let got = scan_row_words(&scalar_words, w);
+            let want = if w >= 76 {
+                3
+            } else if w >= 14 {
+                2
+            } else {
+                1
+            };
+            assert_eq!(got, want, "expected {want} 1:1:3:1:1 hits for w={w}");
+        }
+    }
+
+    #[test]
+    fn parallel_qr_matches_full_frame_coords_including_rotated_and_corner() {
+        use qrcodegen::{QrCode, QrCodeEcc};
+        use snip_geometry::Size;
+
+        let (w, h) = (700u32, 500u32); // 350,000 >= PARALLEL_PIXELS
+        let code = QrCode::encode_text("https://example.com/rot45", QrCodeEcc::Medium).unwrap();
+        let n = code.size() as f64;
+        let mut rotated = Bitmap {
+            size: Size { w, h },
+            bgra: [240, 240, 240, 255].repeat(w as usize * h as usize),
+        };
+        let (cx, cy, module) = (480.0, 270.0, 4.0);
+        let rad = 45.0f64.to_radians();
+        let (ca, sa) = (rad.cos(), rad.sin());
+        for y in 120..420u32 {
+            for x in 330..630u32 {
+                let dx = x as f64 - cx;
+                let dy = y as f64 - cy;
+                let u = (dx * ca + dy * sa) / module + n * 0.5;
+                let v = (-dx * sa + dy * ca) / module + n * 0.5;
+                if u >= -4.0 && u < n + 4.0 && v >= -4.0 && v < n + 4.0 {
+                    let dark = u >= 0.0
+                        && u < n
+                        && v >= 0.0
+                        && v < n
+                        && code.get_module(u.floor() as i32, v.floor() as i32);
+                    let c = if dark { 15u8 } else { 250u8 };
+                    let i = (y as usize * w as usize + x as usize) * 4;
+                    rotated.bgra[i..i + 4].copy_from_slice(&[c, c, c, 255]);
+                }
+            }
+        }
+        let par_hits = read_qr(&rotated);
+        let luma = bgra_to_luma(&rotated.bgra);
+        let seq_hits = read_pass(&luma, w as usize, h as usize, 0);
+        assert_eq!(par_hits.len(), 1);
+        assert_eq!(par_hits, seq_hits);
+    }
+
+    #[test]
+    fn parallel_qr_matches_full_frame_on_marginal_rotated_codes() {
+        use qrcodegen::{QrCode, QrCodeEcc};
+        use snip_geometry::Size;
+
+        let (w, h) = (1024usize, 512usize);
+        let code = QrCode::encode_text("facet test", QrCodeEcc::Medium).unwrap();
+        let n = code.size() as f64;
+        // Astra review cases 48 (normal lost), 35 (inverted lost), and 51 (inverted bounds shift).
+        for (label, cx, cy, angle, module, flip) in [
+            ("case48-normal", 516i32, 248i32, 6.0f64, 2.94f64, 0u8),
+            ("case35-inverted", 745, 225, 55.0, 4.05, 255),
+            ("case51-bounds", 537, 281, 57.0, 4.53, 255),
+        ] {
+            let bg = 240 ^ flip;
+            let fg = 15 ^ flip;
+            let mut b = Bitmap {
+                size: Size {
+                    w: w as u32,
+                    h: h as u32,
+                },
+                bgra: [bg, bg, bg, 255].repeat(w * h),
+            };
+            let (sin, cos) = angle.to_radians().sin_cos();
+            for y in (cy - 110)..(cy + 110) {
+                for x in (cx - 110)..(cx + 110) {
+                    let dx = (x - cx) as f64;
+                    let dy = (y - cy) as f64;
+                    let u = (dx * cos + dy * sin) / module + n * 0.5;
+                    let v = (-dx * sin + dy * cos) / module + n * 0.5;
+                    if u >= 0.0 && v >= 0.0 && u < n && v < n && code.get_module(u as i32, v as i32)
+                    {
+                        let j = (y as usize * w + x as usize) * 4;
+                        b.bgra[j..j + 3].fill(fg);
+                    }
+                }
+            }
+            let par_hits = read_qr(&b);
+            let luma = bgra_to_luma(&b.bgra);
+            let mut seq_hits = read_pass(&luma, w, h, 0);
+            if seq_hits.is_empty() {
+                seq_hits = read_pass(&luma, w, h, 255);
+            }
+            assert_eq!(seq_hits.len(), 1, "{label}: expected reference hit");
+            assert_eq!(
+                par_hits, seq_hits,
+                "{label}: parallel diverged from full-frame"
+            );
+        }
     }
 }

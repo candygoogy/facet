@@ -32,7 +32,8 @@ use windows::Win32::Foundation::E_UNEXPECTED;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_HARD,
     D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F, D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED,
-    D2D1_COMPOSITE_MODE_SOURCE_COPY, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D1_COMPOSITE_MODE_SOURCE_COPY, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
 use windows::Win32::Graphics::Direct2D::{
@@ -54,7 +55,9 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1DeviceContext, ID2D1Effect, ID2D1Image, ID2D1LinearGradientBrush,
     ID2D1RadialGradientBrush, ID2D1RectangleGeometry, ID2D1RenderTarget,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+};
 use windows::core::GUID;
 
 use super::{Painter, rect};
@@ -104,6 +107,8 @@ struct FeatherRes {
 #[derive(Default)]
 pub(crate) struct Scratch {
     free: Vec<ID2D1Bitmap1>,
+    /// Reusable 16-bit float intermediate for [`pixelated`]'s horizontally decimated column means.
+    horiz_f16: Option<ID2D1Bitmap1>,
     effects: Option<Effects>,
     /// Reusable brushes and fill geometry for [`Painter::feather_band`].
     feather: Option<FeatherRes>,
@@ -128,6 +133,7 @@ impl Scratch {
     /// Drops the free bitmaps; the effects stay.
     pub(crate) fn trim(&mut self) {
         self.free.clear();
+        self.horiz_f16 = None;
         self.results.clear();
     }
 
@@ -143,10 +149,10 @@ impl Scratch {
         self.created
     }
 
-    /// How many scratch bitmaps (free pool + cached blur results) are kept.
+    /// How many scratch bitmaps (free pool + cached blur results + pixelate intermediate) are kept.
     #[cfg(feature = "test-support")]
     pub(crate) fn free_count(&self) -> usize {
-        self.free.len() + self.results.len()
+        self.free.len() + self.results.len() + usize::from(self.horiz_f16.is_some())
     }
 }
 
@@ -422,70 +428,175 @@ fn pixelated(
             &floats2(&offset),
         )?;
     }
+    /// Minimum full pixelate rectangle area (in pixels) to use the two-pass strip-decimated
+    /// pipeline instead of shading a full-resolution `means` scratch bitmap. Chosen by the
+    /// object's own `rect` (never the dirty tile `out`) so partial repaints and full flattens
+    /// always take the same pipeline (cropped intermediate sampling can still differ by at most
+    /// one channel level on half-integer ties, matching the pre-existing `means` path).
+    const DECIMATE_PIXELS: u64 = 16_384;
+
+    let (bw, bh) = (g.width() / n as u32, g.height() / n as u32);
+    let area = u64::from(rect.width()) * u64::from(rect.height());
+    if area <= DECIMATE_PIXELS || n <= 1 {
+        // Small boxes have few pixels and favour one effect-graph draw over `bw + bh` strips.
+        // SAFETY: plain calls on live effects of one device.
+        let image = unsafe {
+            fx.across.SetInput(0, &fx.crop.GetOutput()?, false);
+            fx.down.SetInput(0, &fx.across.GetOutput()?, false);
+            fx.opaque.SetInput(0, &fx.down.GetOutput()?, false);
+            fx.opaque.GetOutput()?
+        };
+        let means_at = Point {
+            x: g.left - 1,
+            y: g.top - 1,
+        };
+        let means_size = Size {
+            w: g.width() + 2,
+            h: g.height() + 2,
+        };
+        let Some(means) = p.scratch(means_size) else {
+            return Ok(None);
+        };
+        let drawn = p.paint_bitmap(&means, means_at, |ctx| {
+            draw_image(ctx, &image, at, means_at);
+        });
+        let small = if drawn {
+            p.scratch(Size { w: bw, h: bh })
+        } else {
+            None
+        };
+        let Some(small) = small else {
+            p.give_back(means);
+            return Ok(None);
+        };
+        let first = ((n - 1) / 2 + 1) as f32 + 0.5 - n as f32 / 2.0;
+        let src = D2D_RECT_F {
+            left: first,
+            top: first,
+            right: first + (bw as i32 * n) as f32,
+            bottom: first + (bh as i32 * n) as f32,
+        };
+        let dest = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: bw as f32,
+            bottom: bh as f32,
+        };
+        let drawn = p.paint_bitmap(&small, Point { x: 0, y: 0 }, |ctx| {
+            // SAFETY: drawing a bitmap of this device, not the target, between BeginDraw and
+            // EndDraw.
+            unsafe {
+                ctx.DrawBitmap(
+                    &means,
+                    Some(&dest),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    Some(&src),
+                    None,
+                )
+            };
+        });
+        p.give_back(means);
+        if !drawn {
+            p.give_back(small);
+            return Ok(None);
+        }
+        return Ok(Some(Obscured {
+            bitmap: small,
+            used: Size { w: bw, h: bh },
+            dest: g,
+            shown: out,
+            blocks: true,
+            feather: None,
+        }));
+    }
+
+    let Some(horiz) = p.scratch_f16(Size {
+        w: bw,
+        h: g.height(),
+    }) else {
+        return Ok(None);
+    };
+    let Some(small) = p.scratch(Size { w: bw, h: bh }) else {
+        return Ok(None);
+    };
+    // Pass 1: evaluate `across` ONLY on the `bw` block-centre columns (1 pixel wide each),
+    // packing them contiguously into the `bw x g.height()` 16-bit float intermediate `horiz`.
+    // `paint_bitmap` clears `horiz` to transparent zero first, so disjoint `SOURCE_OVER`
+    // writes each column verbatim without allocating a full-resolution intermediate target.
     // SAFETY: plain calls on live effects of one device.
-    let image = unsafe {
+    let across_out = unsafe {
         fx.across.SetInput(0, &fx.crop.GetOutput()?, false);
-        fx.down.SetInput(0, &fx.across.GetOutput()?, false);
+        fx.across.GetOutput()?
+    };
+    let half = (n - 1) / 2;
+    let y_top = (g.top - at.y) as f32;
+    let y_bot = (g.bottom - at.y) as f32;
+    let mut identity = D2D1_BRUSH_PROPERTIES::default().transform;
+    identity.M11 = 1.0;
+    identity.M22 = 1.0;
+    let drawn_h = p.paint_bitmap(&horiz, Point { x: 0, y: 0 }, |ctx| {
+        // SAFETY: live device context between BeginDraw and EndDraw; disjoint 1-pixel columns.
+        unsafe {
+            ctx.SetTransform(&identity);
+            for i in 0..bw {
+                let xi = ((g.left - at.x) + i as i32 * n + half) as f32;
+                let src = D2D_RECT_F {
+                    left: xi,
+                    top: y_top,
+                    right: xi + 1.0,
+                    bottom: y_bot,
+                };
+                let dst = vec2!(i as f32, 0.0);
+                ctx.DrawImage(
+                    &across_out,
+                    Some(&dst),
+                    Some(&src),
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                );
+            }
+        }
+    });
+    if !drawn_h {
+        p.give_back(small);
+        return Ok(None);
+    }
+
+    // Pass 2: evaluate `down` + `opaque` on the `bw`-wide `horiz` bitmap ONLY on the `bh`
+    // block-centre rows (1 pixel tall each), writing directly into `small` (`bw x bh`).
+    // SAFETY: plain calls on live effects of one device; `horiz` is detached right after.
+    let opaque_out = unsafe {
+        fx.down.SetInput(0, &horiz, false);
         fx.opaque.SetInput(0, &fx.down.GetOutput()?, false);
         fx.opaque.GetOutput()?
     };
-    // The block means, one pixel of room all round so every sample lies inside.
-    let means_at = Point {
-        x: g.left - 1,
-        y: g.top - 1,
-    };
-    let means_size = Size {
-        w: g.width() + 2,
-        h: g.height() + 2,
-    };
-    let (bw, bh) = (g.width() / n as u32, g.height() / n as u32);
-    let Some(means) = p.scratch(means_size) else {
-        return Ok(None);
-    };
-    let drawn = p.paint_bitmap(&means, means_at, |ctx| {
-        draw_image(ctx, &image, at, means_at);
-    });
-    let small = if drawn {
-        p.scratch(Size { w: bw, h: bh })
-    } else {
-        None
-    };
-    let Some(small) = small else {
-        p.give_back(means);
-        return Ok(None);
-    };
-    // Block (i, j)'s mean is at pixel `i * n + (n - 1) / 2` of the grid (and the same
-    // down), which is `+ 1` in `means`. Nearest-neighbour sampling of `n` pixels per
-    // output pixel reads at `left + (i + 0.5) * n`: that is the pixel's centre.
-    let first = ((n - 1) / 2 + 1) as f32 + 0.5 - n as f32 / 2.0;
-    let src = D2D_RECT_F {
-        left: first,
-        top: first,
-        right: first + (bw as i32 * n) as f32,
-        bottom: first + (bh as i32 * n) as f32,
-    };
-    let dest = D2D_RECT_F {
-        left: 0.0,
-        top: 0.0,
-        right: bw as f32,
-        bottom: bh as f32,
-    };
-    let drawn = p.paint_bitmap(&small, Point { x: 0, y: 0 }, |ctx| {
-        // SAFETY: drawing a bitmap of this device, not the target, between BeginDraw and
-        // EndDraw.
+    let drawn_v = p.paint_bitmap(&small, Point { x: 0, y: 0 }, |ctx| {
+        // SAFETY: live device context between BeginDraw and EndDraw; disjoint 1-pixel rows.
         unsafe {
-            ctx.DrawBitmap(
-                &means,
-                Some(&dest),
-                1.0,
-                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                Some(&src),
-                None,
-            )
-        };
+            ctx.SetTransform(&identity);
+            for j in 0..bh {
+                let yj = (j as i32 * n + half) as f32;
+                let src = D2D_RECT_F {
+                    left: 0.0,
+                    top: yj,
+                    right: bw as f32,
+                    bottom: yj + 1.0,
+                };
+                let dst = vec2!(0.0, j as f32);
+                ctx.DrawImage(
+                    &opaque_out,
+                    Some(&dst),
+                    Some(&src),
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                );
+            }
+        }
     });
-    p.give_back(means);
-    if !drawn {
+    // SAFETY: detach `horiz` so the effect graph does not retain the scratch target.
+    unsafe { fx.down.SetInput(0, None::<&ID2D1Image>, false) };
+    if !drawn_v {
         p.give_back(small);
         return Ok(None);
     }
@@ -839,6 +950,54 @@ impl Painter<'_> {
         true
     }
 
+    /// Reusable 16-bit float scratch bitmap of at least `size` for [`pixelated`]'s horizontally
+    /// decimated pass, grown geometrically and dropped on [`Scratch::trim`].
+    fn scratch_f16(&mut self, size: Size) -> Option<ID2D1Bitmap1> {
+        let (w, h) = (size.w.max(1), size.h.max(1));
+        if let Some(existing) = &self.target.res.scratch.horiz_f16 {
+            // SAFETY: a plain query on a live bitmap.
+            let s = unsafe { existing.GetPixelSize() };
+            if s.width >= w && s.height >= h {
+                return Some(existing.clone());
+            }
+        }
+        let prev = self
+            .target
+            .res
+            .scratch
+            .horiz_f16
+            .as_ref()
+            .map_or((0, 0), |b| {
+                // SAFETY: a plain query on a live bitmap.
+                let s = unsafe { b.GetPixelSize() };
+                (s.width, s.height)
+            });
+        let side = |v: u32, have: u32| {
+            let at_least = if v > have {
+                v.max(have.saturating_mul(GROW.0) / GROW.1)
+            } else {
+                have
+            };
+            at_least.min(MAX_SIDE).max(v)
+        };
+        let up = |v: u32, step: u32| v.div_ceil(step).saturating_mul(step);
+        let alloc = D2D_SIZE_U {
+            width: up(side(w, prev.0), 64),
+            height: up(side(h, prev.1), STEP),
+        };
+        match create_target_bitmap(&self.target.res.ctx, alloc, DXGI_FORMAT_R16G16B16A16_FLOAT) {
+            Ok(b) => {
+                self.target.res.scratch.created += 1;
+                self.target.res.scratch.horiz_f16 = Some(b.clone());
+                Some(b)
+            }
+            Err(e) => {
+                self.fail(win("render: pixelate bitmap")(e));
+                None
+            }
+        }
+    }
+
     /// A scratch bitmap of at least `size`. `None` on an error (reported by
     /// [`Painter::finish`]).
     pub(crate) fn scratch(&mut self, size: Size) -> Option<ID2D1Bitmap1> {
@@ -872,23 +1031,11 @@ impl Painter<'_> {
         };
         let (w, h) = (side(w, largest.0), side(h, largest.1));
         let up = |v: u32| v.div_ceil(STEP).saturating_mul(STEP);
-        let props = D2D1_BITMAP_PROPERTIES1 {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
-            ..Default::default()
-        };
         let size = D2D_SIZE_U {
             width: up(w),
             height: up(h),
         };
-        // SAFETY: no initial data; `props` outlives the call.
-        let made = unsafe { self.target.res.ctx.CreateBitmap(size, None, 0, &props) };
-        match made {
+        match create_target_bitmap(&self.target.res.ctx, size, DXGI_FORMAT_B8G8R8A8_UNORM) {
             Ok(b) => {
                 self.target.res.scratch.created += 1;
                 Some(b)
@@ -995,6 +1142,25 @@ fn feather_stops() -> [D2D1_GRADIENT_STOP; FEATHER_STOPS as usize] {
             },
         }
     })
+}
+
+fn create_target_bitmap(
+    ctx: &ID2D1DeviceContext,
+    size: D2D_SIZE_U,
+    format: DXGI_FORMAT,
+) -> windows::core::Result<ID2D1Bitmap1> {
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+        ..Default::default()
+    };
+    // SAFETY: no initial data; `props` outlives the call.
+    unsafe { ctx.CreateBitmap(size, None, 0, &props) }
 }
 
 fn make_effects(ctx: &ID2D1DeviceContext) -> windows::core::Result<Effects> {

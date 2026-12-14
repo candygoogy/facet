@@ -931,3 +931,195 @@ fn a_part_repainted_over_blurs_matches_the_whole() {
         }
     }
 }
+
+#[test]
+fn large_pixelate_averages_blocks_and_matches_partial_repaint() {
+    // Exercises the two-pass strip-decimated pixelate path (rect area > 16_384 px) across
+    // odd, even and maximum block sides with cut right/bottom edges, partial dirty-tile
+    // repaints, and `trim()` releasing the intermediate bitmap.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 400, h: 300 };
+    let base = varied(size);
+    let (left, top, right, bottom) = (23u32, 17u32, 348u32, 262u32);
+    for strength in [1u8, 2, 10] {
+        let n = pixel_block(strength);
+        let d = doc(
+            size,
+            vec![blur(
+                rf(left as f32, top as f32, right as f32, bottom as f32),
+                BlurLook::Pixelate,
+                strength,
+            )],
+        );
+        let f = flat(&r, &base, &d);
+        for by in (top..bottom).step_by(n as usize) {
+            for bx in (left..right).step_by(n as usize) {
+                let x1 = (bx + n).min(right);
+                let y1 = (by + n).min(bottom);
+                let want = mean(&base, bx, by, x1, y1);
+                let first = f.pixel(bx, by).unwrap();
+                assert!(
+                    close(first, want, 1),
+                    "strength {strength} block {bx},{by}: got {first:?}, mean {want:?}"
+                );
+                for y in [by, y1 - 1] {
+                    for x in [bx, x1 - 1] {
+                        assert_eq!(
+                            f.pixel(x, y),
+                            Some(first),
+                            "strength {strength} uniform block {bx},{by} at {x},{y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Cached partial repaint over a large pixelate box matches a full paint, and `trim()`
+    // releases the 16-bit float intermediate bitmap too.
+    let image = r.image(&base).unwrap();
+    let backdrop = Backdrop::new(0.6);
+    let m = Monitor {
+        id: MonitorId(1),
+        bounds: MONITOR,
+        scale_percent: 100,
+        hdr: false,
+    };
+    let bar = capture_bar(&m, Mode::Rectangle, true, false, false, false);
+    let sel = selection(Point { x: 10, y: 10 }, Point { x: 390, y: 290 });
+    let before = doc(
+        size,
+        vec![blur(
+            rf(left as f32, top as f32, right as f32, bottom as f32),
+            BlurLook::Pixelate,
+            4,
+        )],
+    );
+    let mut after = before.clone();
+    after.add(line(p(100.0, 120.0), p(280.0, 120.0), BLUE, 4.0));
+    let part = Rect {
+        left: 96,
+        top: 116,
+        right: 284,
+        bottom: 124,
+    };
+    let mut t = r.offscreen(size).unwrap();
+    let mut pt = t.begin().unwrap();
+    paint_marks(&mut pt, &image, &view(&sel, &bar, &backdrop, &before, None));
+    pt.finish().unwrap();
+    assert!(t.kept().0 > 0);
+    let mut pt = t.begin().unwrap();
+    paint_marks_parts(
+        &mut pt,
+        &image,
+        &view(&sel, &bar, &backdrop, &after, Some(&part)),
+        &[part],
+    );
+    pt.finish().unwrap();
+    let partial = t.read_back().unwrap();
+    t.trim();
+    assert_eq!(t.kept(), (0, 0));
+
+    let mut fresh = r.offscreen(size).unwrap();
+    let mut pt = fresh.begin().unwrap();
+    paint_marks(&mut pt, &image, &view(&sel, &bar, &backdrop, &after, None));
+    pt.finish().unwrap();
+    let whole = fresh.read_back().unwrap();
+    for y in 0..H {
+        for x in 0..W {
+            assert_eq!(
+                partial.pixel(x, y),
+                whole.pixel(x, y),
+                "large pixelate partial vs whole at {x},{y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn large_pixelate_tiled_repaint_from_blank_recomputes_and_matches_flatten() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: W, h: H };
+    let base = varied(size);
+    let image = r.image(&base).unwrap();
+    let backdrop = Backdrop::new(0.6);
+    let m = Monitor {
+        id: MonitorId(1),
+        bounds: MONITOR,
+        scale_percent: 100,
+        hdr: false,
+    };
+    let bar = capture_bar(&m, Mode::Rectangle, true, false, false, false);
+    let sel = selection(Point { x: 10, y: 10 }, Point { x: 390, y: 290 });
+
+    // Record selection chrome so we only compare pixels belonging to the blur itself.
+    let mut chrome_target = r.offscreen(size).unwrap();
+    let mut pt = chrome_target.begin().unwrap();
+    paint_marks(
+        &mut pt,
+        &image,
+        &view(&sel, &bar, &backdrop, &Document::new(size), None),
+    );
+    pt.finish().unwrap();
+    let chrome = chrome_target.read_back().unwrap();
+
+    let (x0, y0, bw, bh) = (29i32, 21i32, 325i32, 245i32); // area = 79,625 > 16,384
+    for strength in [1u8, 4, 10] {
+        let d = doc(
+            size,
+            vec![blur(
+                rf(x0 as f32, y0 as f32, (x0 + bw) as f32, (y0 + bh) as f32),
+                BlurLook::Pixelate,
+                strength,
+            )],
+        );
+        let expected = flat(&r, &base, &d);
+
+        // Start from a fresh blank target so nothing is served from a full-frame blur cache.
+        let mut target = r.offscreen(size).unwrap();
+        let mut pt = target.begin().unwrap();
+        pt.clear([0, 0, 0, 0]);
+        pt.finish().unwrap();
+
+        let mut tiles = 0usize;
+        for left in (x0..x0 + bw).step_by(43) {
+            for top in (y0..y0 + bh).step_by(37) {
+                let part = Rect {
+                    left,
+                    top,
+                    right: (left + 43).min(x0 + bw),
+                    bottom: (top + 37).min(y0 + bh),
+                };
+                let mut pt = target.begin().unwrap();
+                paint_marks_parts(
+                    &mut pt,
+                    &image,
+                    &view(&sel, &bar, &backdrop, &d, Some(&part)),
+                    &[part],
+                );
+                pt.finish().unwrap();
+                tiles += 1;
+            }
+        }
+        assert_eq!(
+            target.blurs_made(),
+            tiles,
+            "strength {strength}: expected every dirty tile to recompute the pixelate effect"
+        );
+        let partial = compose(&target.read_back().unwrap(), &base);
+        for y in y0..y0 + bh {
+            for x in x0..x0 + bw {
+                let idx = ((y * W as i32 + x) * 4) as usize;
+                if chrome.bgra[idx + 3] != 0 {
+                    continue;
+                }
+                let got = partial.pixel(x as u32, y as u32).unwrap();
+                let want = expected.pixel(x as u32, y as u32).unwrap();
+                assert!(
+                    close(got, want, 1),
+                    "strength {strength} tiled vs flatten at ({x},{y}): got {got:?}, want {want:?}"
+                );
+            }
+        }
+    }
+}

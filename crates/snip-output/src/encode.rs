@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::io::{Cursor, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use snip_geometry::{Bitmap, Size};
 use windows::Win32::Foundation::{E_FAIL, HGLOBAL};
@@ -25,6 +26,20 @@ use windows::core::{Error, PWSTR, Result as WinResult};
 
 use crate::com::Com;
 
+/// Maximum valid PNG width or height per the PNG specification (IHDR uses 31-bit unsigned ints).
+pub(crate) const MAX_PNG_DIM: u32 = i32::MAX as u32;
+
+/// True if `size` fits PNG's 31-bit IHDR dimensions and `byte_len` is exactly `w * h * 4`.
+pub(crate) fn valid_png_geometry(size: Size, byte_len: usize) -> bool {
+    if size.w == 0 || size.h == 0 || size.w > MAX_PNG_DIM || size.h > MAX_PNG_DIM {
+        return false;
+    }
+    let expected = (size.w as usize)
+        .checked_mul(size.h as usize)
+        .and_then(|n| n.checked_mul(4));
+    expected == Some(byte_len)
+}
+
 /// True if `b` has pixels and its buffer is exactly `w * h * 4` bytes.
 pub(crate) fn is_valid(b: &Bitmap) -> bool {
     let expected = (b.size.w as usize)
@@ -36,7 +51,7 @@ pub(crate) fn is_valid(b: &Bitmap) -> bool {
 /// Ceiling reciprocals `ceil(2^24 / a)` for `1 <= a <= 254` so `(c.min(a) * 255 + a / 2) / a`
 /// computes identically without an integer division (`((n * RECIP[a]) >> 24)` fits `u32` and
 /// is exact for every `n <= 254 * 255 + 127 = 64_897` since `64_897 * 253 < 2^24`).
-const UNPREMUL_RECIP: [u32; 256] = {
+pub(crate) const UNPREMUL_RECIP: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut a = 1u32;
     while a < 255 {
@@ -79,12 +94,12 @@ pub(crate) fn premultiply([b, g, r, a]: [u8; 4]) -> [u8; 4] {
 ///
 /// Empty if `b` is not valid (no pixels, or a buffer of the wrong length).
 pub fn encode_png(b: &Bitmap) -> Vec<u8> {
-    png_bytes(b, false, &|| false).unwrap_or_default()
+    png_bytes(b, false, &|| false, None).unwrap_or_default()
 }
 
 /// Writes the premultiplied BGRA pixels of `bgra` into `rgb`, three bytes each, and tells
 /// whether every one was opaque. When one was not, `rgb` holds wrong colours for it.
-fn to_rgb(bgra: &[u8], rgb: &mut [u8]) -> bool {
+pub(crate) fn to_rgb(bgra: &[u8], rgb: &mut [u8]) -> bool {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("ssse3") {
         // SAFETY: runtime-checked SSSE3 support above.
@@ -151,7 +166,7 @@ fn to_rgb_scalar(bgra: &[u8], rgb: &mut [u8]) -> bool {
 }
 
 /// Writes the premultiplied BGRA pixels of `bgra` into `rgba` with straight alpha.
-fn to_rgba(bgra: &[u8], rgba: &mut [u8]) {
+pub(crate) fn to_rgba(bgra: &[u8], rgba: &mut [u8]) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -172,8 +187,11 @@ fn to_rgba(bgra: &[u8], rgba: &mut [u8]) {
 #[target_feature(enable = "avx2")]
 unsafe fn to_rgba_avx2(bgra: &[u8], rgba: &mut [u8]) {
     use std::arch::x86_64::{
-        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
-        _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_storeu_si256,
+        __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_blendv_epi8, _mm256_cmpeq_epi8,
+        _mm256_cmpeq_epi32, _mm256_i32gather_epi32, _mm256_loadu_si256, _mm256_min_epi32,
+        _mm256_movemask_epi8, _mm256_mullo_epi32, _mm256_or_si256, _mm256_set1_epi8,
+        _mm256_set1_epi32, _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8,
+        _mm256_slli_epi32, _mm256_srli_epi32, _mm256_storeu_si256, _mm256_sub_epi32,
     };
 
     const ALPHA_MASK: u32 = 0x8888_8888;
@@ -186,10 +204,12 @@ unsafe fn to_rgba_avx2(bgra: &[u8], rgba: &mut [u8]) {
     let zero = _mm256_setzero_si256();
     let src_ptr = bgra.as_ptr();
     let dst_ptr = rgba.as_mut_ptr();
+    let recip_ptr = UNPREMUL_RECIP.as_ptr().cast::<i32>();
 
     for k in 0..blocks {
         let off = k * 32;
-        // SAFETY: `k < blocks` ensures `off + 32 <= bgra.len().min(rgba.len())`.
+        // SAFETY: `k < blocks` ensures `off + 32 <= bgra.len().min(rgba.len())`, and every
+        // gathered alpha index `a` is in `0..=255` (`UNPREMUL_RECIP` has 256 `u32` entries).
         unsafe {
             let v = _mm256_loadu_si256(src_ptr.add(off).cast::<__m256i>());
             let opaque_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, all_ff)) as u32;
@@ -203,7 +223,34 @@ unsafe fn to_rgba_avx2(bgra: &[u8], rgba: &mut [u8]) {
                 if zero_mask & ALPHA_MASK == ALPHA_MASK {
                     _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), zero);
                 } else {
-                    to_rgba_scalar_exact(&bgra[off..off + 32], &mut rgba[off..off + 32]);
+                    let c255 = _mm256_set1_epi32(255);
+                    let mask_ff = _mm256_set1_epi32(0xff);
+                    let a = _mm256_srli_epi32(v, 24);
+                    let half = _mm256_srli_epi32(a, 1);
+                    let is_255 = _mm256_cmpeq_epi32(a, c255);
+                    let recip = _mm256_i32gather_epi32::<4>(recip_ptr, a);
+
+                    let b = _mm256_min_epi32(_mm256_and_si256(v, mask_ff), a);
+                    let g = _mm256_min_epi32(_mm256_and_si256(_mm256_srli_epi32(v, 8), mask_ff), a);
+                    let r =
+                        _mm256_min_epi32(_mm256_and_si256(_mm256_srli_epi32(v, 16), mask_ff), a);
+
+                    // `UNPREMUL_RECIP[0] == 0`, so `a == 0` yields 0 automatically; `a == 255`
+                    // selects `c` verbatim via `is_255`.
+                    let unp = |c: __m256i| -> __m256i {
+                        let num =
+                            _mm256_add_epi32(_mm256_sub_epi32(_mm256_slli_epi32(c, 8), c), half);
+                        let res = _mm256_srli_epi32(_mm256_mullo_epi32(num, recip), 24);
+                        _mm256_blendv_epi8(res, c, is_255)
+                    };
+                    let ur = unp(r);
+                    let ug = unp(g);
+                    let ub = unp(b);
+                    let out = _mm256_or_si256(
+                        _mm256_or_si256(ur, _mm256_slli_epi32(ug, 8)),
+                        _mm256_or_si256(_mm256_slli_epi32(ub, 16), _mm256_slli_epi32(a, 24)),
+                    );
+                    _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), out);
                 }
             }
         }
@@ -286,12 +333,15 @@ fn to_rgba_scalar(bgra: &[u8], rgba: &mut [u8]) {
     to_rgba_scalar_exact(src_rem, dst_rem);
 }
 
-/// Rows converted and handed to the encoder at a time by [`encode_png`] and
-/// [`encode_png_fast`]; between two bands [`encode_png_fast`] asks whether to stop.
+/// Rows converted and handed to the serial encoder at a time by [`encode_png`] and
+/// [`encode_png_fast`]; between two bands the serial fast path asks whether to stop.
 /// 16 rows keeps a 4K RGB band at 184 KiB (L2-resident) while keeping stop checks responsive.
+/// Large pictures use [`crate::png_parallel`], which processes horizontal stripes in parallel
+/// on the background helper lane and polls cancellation between waves (or every 16 rows on the
+/// atomic clipboard path).
 const BAND_ROWS: usize = 16;
 /// Bytes of compressed data per IDAT chunk in [`encode_png`] and [`encode_png_fast`].
-const CHUNK_BYTES: usize = 256 * 1024;
+pub(crate) const CHUNK_BYTES: usize = 256 * 1024;
 /// Maximum retained capacity of the thread-local band scratch buffer so ultra-wide encodes
 /// never park megabytes on an idle thread.
 const MAX_TLS_BAND: usize = 256 * 1024;
@@ -316,18 +366,30 @@ fn with_band_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
 }
 
 /// `b` as a PNG for the clipboard (and for the captures Core keeps for older notifications):
-/// as [`encode_png`] but with fdeflate's fast compression after the Paeth filter, several
-/// times quicker for a larger file. Converts and encodes a band of rows at a time (no
-/// full-size copy of the picture) and asks `stop` before each band: `None` as soon as it returns true, and
-/// when `b` is not valid.
+/// faster than [`encode_png`] for a slightly larger file, using Paeth filtering with `fdeflate`
+/// on small pictures and parallel AVX2 Paeth + dynamic Huffman zero-RLE stripes on large ones.
+/// Polls `stop` on the calling thread (between 16-row bands on small pictures and between
+/// stripe waves on large ones): returns `None` as soon as it returns true, or when `b` is not
+/// valid.
 ///
 /// Uses the same colour choice as [`encode_png`].
 pub fn encode_png_fast(b: &Bitmap, stop: impl Fn() -> bool) -> Option<Vec<u8>> {
-    png_bytes(b, true, &stop)
+    png_bytes(b, true, &stop, None)
 }
 
-fn png_bytes(b: &Bitmap, fast: bool, stop: &impl Fn() -> bool) -> Option<Vec<u8>> {
-    if !is_valid(b) {
+/// As [`encode_png_fast`], sharing an [`AtomicBool`] directly with the parallel stripe workers
+/// so stale clipboard work cancels within 16 rows across every worker thread.
+pub(crate) fn encode_png_fast_atomic(b: &Bitmap, stop: &AtomicBool) -> Option<Vec<u8>> {
+    png_bytes(b, true, &|| stop.load(Ordering::Relaxed), Some(stop))
+}
+
+fn png_bytes(
+    b: &Bitmap,
+    fast: bool,
+    stop: &impl Fn() -> bool,
+    stop_atomic: Option<&AtomicBool>,
+) -> Option<Vec<u8>> {
+    if !valid_png_geometry(b.size, b.bgra.len()) {
         return None;
     }
     // Freeform cuts and gaps between monitors often reach a corner. Even a gap
@@ -338,17 +400,17 @@ fn png_bytes(b: &Bitmap, fast: bool, stop: &impl Fn() -> bool) -> Option<Vec<u8>
         .into_iter()
         .all(|i| b.bgra[i] == 255)
     {
-        match encode_png_with(b, fast, png::ColorType::Rgb, stop) {
+        match encode_png_with(b, fast, png::ColorType::Rgb, stop, stop_atomic) {
             Ok(out) => return Some(out),
             Err(Halt::Nothing) => return None,
             Err(Halt::NotOpaque) => {}
         }
     }
-    encode_png_with(b, fast, png::ColorType::Rgba, stop).ok()
+    encode_png_with(b, fast, png::ColorType::Rgba, stop, stop_atomic).ok()
 }
 
 /// Why [`encode_png_with`] gave no PNG.
-enum Halt {
+pub(crate) enum Halt {
     /// Asked for RGB, and a pixel was not opaque.
     NotOpaque,
     /// Stopped, or the encoder failed.
@@ -367,8 +429,9 @@ impl From<std::io::Error> for Halt {
     }
 }
 
-/// Shared banded PNG encoder for [`encode_png`] (`fast` false: the crate's default zlib
-/// level and adaptive filter) and [`encode_png_fast`] (`fast`: fdeflate after the Paeth filter).
+/// Shared PNG encoder for [`encode_png`] (`fast` false: default zlib level and adaptive
+/// filter) and [`encode_png_fast`] (`fast`: Paeth filter with `fdeflate` on small pictures and
+/// parallel AVX2 Paeth + dynamic Huffman zero-RLE stripes on large pictures).
 ///
 /// Why Paeth for the fast one (perf3, 2026-12-11, headless bench over plain UI, text, photo,
 /// mixed and transparent pictures): fdeflate after Paeth alone was no slower than after the
@@ -380,7 +443,11 @@ fn encode_png_with(
     fast: bool,
     colour: png::ColorType,
     stop: &impl Fn() -> bool,
+    stop_atomic: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, Halt> {
+    if crate::png_parallel::should_parallelize(b, fast) {
+        return crate::png_parallel::encode_parallel(b, fast, colour, stop, stop_atomic);
+    }
     let w = b.size.w as usize;
     let band_bgra = w
         .checked_mul(4)
@@ -514,8 +581,11 @@ fn rgba_to_bgra_in_place(px: &mut [u8]) {
 #[target_feature(enable = "avx2")]
 unsafe fn rgba_to_bgra_in_place_avx2(px: &mut [u8]) {
     use std::arch::x86_64::{
-        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
-        _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_storeu_si256,
+        __m256i, _mm256_add_epi16, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256,
+        _mm256_movemask_epi8, _mm256_mullo_epi16, _mm256_or_si256, _mm256_packus_epi16,
+        _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi8,
+        _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_shufflehi_epi16, _mm256_shufflelo_epi16,
+        _mm256_srli_epi16, _mm256_storeu_si256, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
     };
 
     const ALPHA_MASK: u32 = 0x8888_8888;
@@ -544,9 +614,28 @@ unsafe fn rgba_to_bgra_in_place_avx2(px: &mut [u8]) {
                 if zero_mask & ALPHA_MASK == ALPHA_MASK {
                     _mm256_storeu_si256(ptr.add(off).cast::<__m256i>(), zero);
                 } else {
-                    for p in px[off..off + 32].as_chunks_mut::<4>().0 {
-                        *p = premultiply([p[2], p[1], p[0], p[3]]);
-                    }
+                    // Exact premultiply for all `(c, a)` in `0..=255 x 0..=255`:
+                    // `p = c * a + 128`, `((p + (p >> 8)) >> 8) == (c * a + 127) / 255`.
+                    let c128 = _mm256_set1_epi16(128);
+                    let rgb_mask = _mm256_set1_epi32(0x00ff_ffff);
+                    let a_mask = _mm256_set1_epi32(0xff00_0000u32 as i32);
+                    let bgra = _mm256_shuffle_epi8(v, shuf_rb);
+                    let lo = _mm256_unpacklo_epi8(bgra, zero);
+                    let hi = _mm256_unpackhi_epi8(bgra, zero);
+                    let a_lo = _mm256_shufflehi_epi16::<0xFF>(_mm256_shufflelo_epi16::<0xFF>(lo));
+                    let a_hi = _mm256_shufflehi_epi16::<0xFF>(_mm256_shufflelo_epi16::<0xFF>(hi));
+                    let p_lo = _mm256_add_epi16(_mm256_mullo_epi16(lo, a_lo), c128);
+                    let p_hi = _mm256_add_epi16(_mm256_mullo_epi16(hi, a_hi), c128);
+                    let r_lo =
+                        _mm256_srli_epi16(_mm256_add_epi16(p_lo, _mm256_srli_epi16(p_lo, 8)), 8);
+                    let r_hi =
+                        _mm256_srli_epi16(_mm256_add_epi16(p_hi, _mm256_srli_epi16(p_hi, 8)), 8);
+                    let packed = _mm256_packus_epi16(r_lo, r_hi);
+                    let out = _mm256_or_si256(
+                        _mm256_and_si256(packed, rgb_mask),
+                        _mm256_and_si256(bgra, a_mask),
+                    );
+                    _mm256_storeu_si256(ptr.add(off).cast::<__m256i>(), out);
                 }
             }
         }
@@ -1090,7 +1179,7 @@ pub(crate) mod tests {
             })
             .unwrap();
             assert_eq!(bands.get(), h.div_ceil(BAND_ROWS));
-            let rgba = |fast| encode_png_with(&b, fast, png::ColorType::Rgba, &|| false).ok();
+            let rgba = |fast| encode_png_with(&b, fast, png::ColorType::Rgba, &|| false, None).ok();
             assert_eq!(Some(fast), rgba(true));
             assert_eq!(Some(encode_png(&b)), rgba(false));
         }
@@ -1599,5 +1688,41 @@ pub(crate) mod tests {
                 assert_eq!(px, want, "rgb to bgra {name}: len {len}");
             }
         }
+    }
+
+    /// Mixed 8-pixel AVX2 vectors containing opaque, clear (with non-zero RGB), out-of-range
+    /// (`c > a`), and edge semi-transparent (`a = 1, 128, 254`) pixels together match scalar
+    /// `unpremultiply` and `premultiply` bit-for-bit.
+    #[test]
+    fn mixed_alpha_avx2_blocks_match_scalar_across_all_edge_regimes() {
+        let block: [[u8; 4]; 8] = [
+            [10, 20, 30, 255],
+            [99, 88, 77, 0],
+            [250, 200, 150, 50],
+            [1, 1, 1, 1],
+            [128, 64, 32, 128],
+            [254, 127, 0, 254],
+            [0, 0, 0, 0],
+            [255, 128, 64, 255],
+        ];
+        let src: Vec<u8> = block.into_iter().flatten().collect();
+        let mut got_rgba = vec![0xA5; src.len()];
+        to_rgba(&src, &mut got_rgba);
+        let want_rgba: Vec<u8> = block
+            .into_iter()
+            .flat_map(|p| {
+                let [b, g, r, a] = unpremultiply(p);
+                [r, g, b, a]
+            })
+            .collect();
+        assert_eq!(got_rgba, want_rgba);
+
+        let mut got_premul = src.clone();
+        rgba_to_bgra_in_place(&mut got_premul);
+        let want_premul: Vec<u8> = block
+            .into_iter()
+            .flat_map(|p| premultiply([p[2], p[1], p[0], p[3]]))
+            .collect();
+        assert_eq!(got_premul, want_premul);
     }
 }

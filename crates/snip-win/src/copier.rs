@@ -7,15 +7,20 @@
 //! [`CopyJob::wait`] says the job is over, or [`CopyJob::stop`] has returned: only then is
 //! the job sure to read it no more. [`background_off_thread`] does the same on a second
 //! thread, for work that must never hold up a capture's read back. [`split`] shares one
-//! large copy among the calling thread and a few helper threads.
+//! large copy among the calling thread and a few above-normal helper threads, while
+//! [`split_background`] uses a separate bounded below-normal helper pool and defers while a
+//! capture [`split`] is active so background compression and QR work never compete with capture
+//! read backs or DIB conversion.
 
+use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
 };
 
 /// Called on the copy thread once a job has ended, to wake the thread waiting for it.
@@ -227,10 +232,111 @@ fn worker(lane: Lane) -> Option<&'static Sender<Work>> {
     .as_ref()
 }
 
-/// Helper threads [`split`] runs tasks on besides the calling thread.
+/// Helper threads [`split`] and [`split_background`] each run tasks on besides the calling thread.
 const HELPERS: usize = 3;
+/// Maximum queued [`Split`] notifications per helper inbox. Callers enqueue with non-blocking
+/// `try_send` and drain remaining tasks themselves when a helper's queue is full.
+const HELPER_QUEUE: usize = 8;
+/// Maximum wall-clock time a background job defers to active capture/DIB [`split`] calls before
+/// resuming progress unconditionally, preventing starvation under overlapping copies.
+const MAX_COPY_WAIT: Duration = Duration::from_millis(60);
 
-/// One [`split`] call, shared with the helpers it woke.
+/// Number of latency-sensitive [`split`] calls currently in progress.
+static COPY_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Re-entrancy depth inside [`split`] on the current thread so nested calls cannot self-block.
+    static IN_COPY: Cell<usize> = const { Cell::new(0) };
+    /// Shared copy-deferral deadline of the [`split_background`] job currently executing on this
+    /// thread, if any.
+    static CURRENT_COPY_WAIT: RefCell<Option<Arc<OnceLock<Instant>>>> = const { RefCell::new(None) };
+}
+
+fn in_copy() -> bool {
+    IN_COPY.try_with(Cell::get).unwrap_or(0) > 0
+}
+
+struct CopyActiveGuard;
+
+impl Drop for CopyActiveGuard {
+    fn drop(&mut self) {
+        let _ = IN_COPY.try_with(|depth| depth.set(depth.get().saturating_sub(1)));
+        COPY_ACTIVE.fetch_sub(1, Ordering::Release);
+    }
+}
+
+struct BgWaitGuard(Option<Arc<OnceLock<Instant>>>);
+
+impl BgWaitGuard {
+    fn enter(wait: &Arc<OnceLock<Instant>>) -> Self {
+        let prev = CURRENT_COPY_WAIT
+            .try_with(|slot| slot.borrow_mut().replace(Arc::clone(wait)))
+            .ok()
+            .flatten();
+        Self(prev)
+    }
+}
+
+impl Drop for BgWaitGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        let _ = CURRENT_COPY_WAIT.try_with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Parks the calling background thread while any latency-sensitive capture/DIB [`split`] is
+/// active, up to the current [`split_background`] job's shared deferral deadline. Costs a single
+/// relaxed atomic load when no copy is running and adds zero lock or wakeup overhead to [`split`].
+#[inline]
+pub fn wait_if_copy_active() {
+    if COPY_ACTIVE.load(Ordering::Relaxed) > 0 {
+        wait_for_copy_current();
+    }
+}
+
+/// Defers background work until active capture/DIB [`split`] calls complete or `deadline` expires,
+/// without taking a lock or requiring a wakeup on the latency-sensitive copy thread. Also returns
+/// immediately if `next` shows all tasks in the job have already been claimed.
+#[cold]
+fn wait_for_copy_until(deadline: &OnceLock<Instant>, next: Option<&AtomicUsize>, count: usize) {
+    if in_copy() {
+        return;
+    }
+    let limit = *deadline.get_or_init(|| Instant::now() + MAX_COPY_WAIT);
+    while COPY_ACTIVE.load(Ordering::Acquire) > 0 {
+        if next.is_some_and(|n| n.load(Ordering::Acquire) >= count) {
+            return;
+        }
+        let Some(remaining) = limit.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        if remaining.is_zero() {
+            return;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(1)));
+    }
+}
+
+#[cold]
+fn wait_for_copy_current() {
+    if in_copy() {
+        return;
+    }
+    let shared = CURRENT_COPY_WAIT
+        .try_with(|slot| slot.borrow().clone())
+        .ok()
+        .flatten();
+    if let Some(wait) = shared {
+        wait_for_copy_until(&wait, None, 0);
+    } else {
+        let local = OnceLock::new();
+        wait_for_copy_until(&local, None, 0);
+    }
+}
+
+/// One [`split`] or [`split_background`] call, shared with the helpers it woke.
 struct Split {
     /// The next task not taken yet.
     next: AtomicUsize,
@@ -240,6 +346,8 @@ struct Split {
     task: *const (dyn Fn(usize) + Sync + 'static),
     /// A task panicked.
     failed: AtomicBool,
+    /// Shared deferral deadline on background jobs (`None` on capture [`split`] jobs).
+    copy_wait: Option<Arc<OnceLock<Instant>>>,
     gate: Mutex<Gate>,
     left: Condvar,
 }
@@ -260,7 +368,19 @@ unsafe impl Sync for Split {}
 impl Split {
     /// Takes and runs tasks until none is left.
     fn run(&self) {
+        let _wait_guard = self.copy_wait.as_ref().map(BgWaitGuard::enter);
         loop {
+            if self.next.load(Ordering::Acquire) >= self.count {
+                return;
+            }
+            if let Some(wait) = self.copy_wait.as_deref()
+                && COPY_ACTIVE.load(Ordering::Acquire) > 0
+            {
+                wait_for_copy_until(wait, Some(&self.next), self.count);
+                if self.next.load(Ordering::Acquire) >= self.count {
+                    return;
+                }
+            }
             let i = self.next.fetch_add(1, Ordering::AcqRel);
             if i >= self.count {
                 return;
@@ -298,6 +418,48 @@ impl Split {
 /// wake. `false` when a task panicked. Splitting a copy of fresh memory over threads
 /// divides its page faults among them.
 pub fn split(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
+    let _ = IN_COPY.try_with(|depth| depth.set(depth.get() + 1));
+    COPY_ACTIVE.fetch_add(1, Ordering::Acquire);
+    let _guard = CopyActiveGuard;
+    split_on(helpers(), count, task, None)
+}
+
+/// [`split`] for background CPU work (PNG encoding, QR scanning) that must never occupy the
+/// above-normal copy helpers needed by capture read backs and clipboard DIB conversion. Runs
+/// on a separate bounded below-normal helper pool and defers starting new tasks while a capture
+/// [`split`] is active, up to one shared [`MAX_COPY_WAIT`] deadline per job. If called nested
+/// inside an active [`split`], runs inline on the copy thread so it can never deadlock on a
+/// background helper waiting for the outer copy to end.
+pub fn split_background(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
+    if count == 0 {
+        return true;
+    }
+    if in_copy() {
+        return run_inline(count, task);
+    }
+    let copy_wait = Arc::new(OnceLock::new());
+    if COPY_ACTIVE.load(Ordering::Acquire) > 0 {
+        wait_for_copy_until(&copy_wait, None, 0);
+    }
+    split_on(background_helpers(), count, task, Some(copy_wait))
+}
+
+fn run_inline(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
+    let mut ok = true;
+    for i in 0..count {
+        if catch_unwind(AssertUnwindSafe(|| task(i))).is_err() {
+            ok = false;
+        }
+    }
+    ok
+}
+
+fn split_on(
+    pool: &[SyncSender<Arc<Split>>],
+    count: usize,
+    task: &(dyn Fn(usize) + Sync),
+    copy_wait: Option<Arc<OnceLock<Instant>>>,
+) -> bool {
     // SAFETY: only the lifetime is erased; see `Split::task`.
     let task: *const (dyn Fn(usize) + Sync + 'static) = unsafe { std::mem::transmute(task) };
     let shared = Arc::new(Split {
@@ -305,6 +467,7 @@ pub fn split(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
         count,
         task,
         failed: AtomicBool::new(false),
+        copy_wait,
         gate: Mutex::new(Gate {
             active: 0,
             closed: false,
@@ -312,8 +475,10 @@ pub fn split(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
         left: Condvar::new(),
     });
     if count > 1 {
-        for helper in helpers().iter().take(count - 1) {
-            let _ = helper.send(Arc::clone(&shared));
+        for helper in pool.iter().take(count - 1) {
+            // Non-blocking: if a helper's inbox is already full, the caller (and any free
+            // helpers) drains the work instead of queueing unbounded closed jobs.
+            let _ = helper.try_send(Arc::clone(&shared));
         }
     }
     shared.run();
@@ -328,33 +493,52 @@ pub fn split(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
     !shared.failed.load(Ordering::Acquire)
 }
 
-/// The helpers' inboxes, started on first use (fewer if the PC has fewer cores, or a
-/// thread could not start). Splitting cut a full-screen PrtScn's confirm-to-clipboard from
-/// 24 to 21 ms on the screen (2026-12-11).
-fn helpers() -> &'static [Sender<Arc<Split>>] {
-    static HELPERS_INBOXES: OnceLock<Vec<Sender<Arc<Split>>>> = OnceLock::new();
-    HELPERS_INBOXES.get_or_init(|| {
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        let count = HELPERS.min(cores.saturating_sub(1));
-        (0..count)
-            .filter_map(|n| {
-                let (tx, rx) = mpsc::channel::<Arc<Split>>();
-                std::thread::Builder::new()
-                    .name(format!("snip-copy-help-{n}"))
-                    .spawn(move || {
+/// Starts one bounded pool of [`HELPERS`] worker threads (fewer if the PC has fewer cores,
+/// or a thread could not start).
+fn spawn_helpers(prefix: &str, above_normal: bool) -> Vec<SyncSender<Arc<Split>>> {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let count = HELPERS.min(cores.saturating_sub(1));
+    (0..count)
+        .filter_map(|n| {
+            let (tx, rx) = mpsc::sync_channel::<Arc<Split>>(HELPER_QUEUE);
+            std::thread::Builder::new()
+                .name(format!("{prefix}-{n}"))
+                .spawn(move || {
+                    if above_normal {
+                        // Copy helpers only ever run `split` tasks; mark them in-copy so a
+                        // nested background check can never self-block.
+                        let _ = IN_COPY.try_with(|depth| depth.set(1));
                         // SAFETY: the pseudo-handle of this thread.
                         let _ = unsafe {
                             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)
                         };
-                        for job in rx {
-                            job.help();
-                        }
-                    })
-                    .ok()
-                    .map(|_| tx)
-            })
-            .collect()
-    })
+                    } else {
+                        // SAFETY: the pseudo-handle of this thread.
+                        let _ = unsafe {
+                            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)
+                        };
+                    }
+                    for job in rx {
+                        job.help();
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .collect()
+}
+
+/// The copy helpers' inboxes, started on first use. Splitting cut a full-screen PrtScn's
+/// confirm-to-clipboard from 24 to 21 ms on the screen (2026-12-11).
+fn helpers() -> &'static [SyncSender<Arc<Split>>] {
+    static HELPERS_INBOXES: OnceLock<Vec<SyncSender<Arc<Split>>>> = OnceLock::new();
+    HELPERS_INBOXES.get_or_init(|| spawn_helpers("snip-copy-help", true))
+}
+
+/// Separate below-normal helpers for [`split_background`], started lazily on first use.
+fn background_helpers() -> &'static [SyncSender<Arc<Split>>] {
+    static BG_INBOXES: OnceLock<Vec<SyncSender<Arc<Split>>>> = OnceLock::new();
+    BG_INBOXES.get_or_init(|| spawn_helpers("snip-bg-help", false))
 }
 
 #[cfg(test)]
@@ -456,5 +640,279 @@ mod tests {
             ended.load(Ordering::Acquire),
             "stop returned before the job ended"
         );
+    }
+
+    #[test]
+    fn split_never_waits_behind_split_background() {
+        let bg_count = background_helpers().len() + 1;
+        let active = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let active_bg = Arc::clone(&active);
+        let release_bg = Arc::clone(&release);
+
+        let bg_handle = std::thread::spawn(move || {
+            let ok = split_background(bg_count, &|_| {
+                active_bg.fetch_add(1, Ordering::AcqRel);
+                let (lock, cv) = &*release_bg;
+                let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*done {
+                    let (g, _) = cv
+                        .wait_timeout(done, Duration::from_secs(5))
+                        .unwrap_or_else(PoisonError::into_inner);
+                    done = g;
+                }
+            });
+            assert!(ok);
+        });
+
+        // Wait until all background helpers (plus the background caller) are occupied.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while active.load(Ordering::Acquire) < bg_count && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(active.load(Ordering::Acquire), bg_count);
+
+        // Even with every background helper busy, latency-sensitive `split` still gets its
+        // own copy helpers immediately.
+        let used_threads = Mutex::new(std::collections::HashSet::new());
+        let ok = split(32, &|_| {
+            std::thread::sleep(Duration::from_micros(250));
+            let _ = used_threads
+                .lock()
+                .map(|mut t| t.insert(std::thread::current().id()));
+        });
+        assert!(ok);
+        if !helpers().is_empty() {
+            let used = used_threads.lock().map(|t| t.len()).unwrap_or(0);
+            assert!(
+                used >= 2,
+                "expected copy helpers to stay free while background helpers are busy, got {used}"
+            );
+        }
+
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cv.notify_all();
+        assert!(bg_handle.join().is_ok());
+    }
+
+    #[test]
+    fn helper_queues_stay_bounded_and_caller_drains_when_full() {
+        let (tx, rx) = mpsc::sync_channel::<Arc<Split>>(HELPER_QUEUE);
+        let pool = [tx];
+        let calls = HELPER_QUEUE * 4;
+        for _ in 0..calls {
+            let ran = AtomicUsize::new(0);
+            let ok = split_on(
+                &pool,
+                4,
+                &|_| {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                },
+                Some(Arc::new(OnceLock::new())),
+            );
+            assert!(ok);
+            assert_eq!(ran.load(Ordering::Relaxed), 4);
+        }
+        // Only `HELPER_QUEUE` notifications fit in the stalled inbox; the rest were dropped
+        // non-blockingly and drained by the caller.
+        assert_eq!(rx.try_iter().count(), HELPER_QUEUE);
+    }
+
+    #[test]
+    fn split_background_defers_new_tasks_while_split_is_active() {
+        let copy_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_copy = Arc::new((Mutex::new(false), Condvar::new()));
+        let bg_started = Arc::new(AtomicUsize::new(0));
+
+        let ce = Arc::clone(&copy_entered);
+        let rc = Arc::clone(&release_copy);
+        let copy_handle = std::thread::spawn(move || {
+            let ok = split(1, &|_| {
+                // Re-entrant check on a thread already inside `split` must not self-block.
+                wait_if_copy_active();
+                {
+                    let mut entered = ce.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    *entered = true;
+                    ce.1.notify_all();
+                }
+                let mut rel = rc.0.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*rel {
+                    rel = rc.1.wait(rel).unwrap_or_else(PoisonError::into_inner);
+                }
+            });
+            assert!(ok);
+        });
+
+        {
+            let mut entered = copy_entered
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            while !*entered {
+                entered = copy_entered
+                    .1
+                    .wait(entered)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+
+        let bs = Arc::clone(&bg_started);
+        let bg_handle = std::thread::spawn(move || {
+            let ok = split_background(4, &|_| {
+                bs.fetch_add(1, Ordering::Release);
+            });
+            assert!(ok);
+        });
+
+        // While the capture `split` holds `COPY_ACTIVE`, `split_background` must defer starting
+        // (well inside `MAX_COPY_WAIT`).
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(
+            bg_started.load(Ordering::Acquire),
+            0,
+            "background tasks started while copy split was still active"
+        );
+
+        {
+            let mut rel = release_copy
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *rel = true;
+            release_copy.1.notify_all();
+        }
+        assert!(copy_handle.join().is_ok());
+        assert!(bg_handle.join().is_ok());
+        assert_eq!(bg_started.load(Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn split_background_completes_under_continuous_copies_and_skips_wait_when_exhausted() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let mut copy_threads = Vec::new();
+        for tid in 0..2usize {
+            let stop_c = Arc::clone(&stop);
+            let entered_c = Arc::clone(&entered);
+            copy_threads.push(std::thread::spawn(move || {
+                if tid == 1 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let start = Instant::now();
+                while !stop_c.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(2) {
+                    let ok = split(1, &|_| {
+                        entered_c.fetch_add(1, Ordering::Release);
+                        std::thread::sleep(Duration::from_millis(2));
+                    });
+                    assert!(ok);
+                }
+            }));
+        }
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while entered.load(Ordering::Acquire) < 2 && Instant::now() < wait_deadline {
+            std::thread::yield_now();
+        }
+        assert!(entered.load(Ordering::Acquire) >= 2);
+
+        // Part A: a background job with mid-task `wait_if_copy_active()` must finish within a
+        // bounded timeout even while overlapping copies keep `COPY_ACTIVE > 0` continuously.
+        let (done_tx, done_rx) = channel();
+        let bg_handle = std::thread::spawn(move || {
+            let ran = AtomicUsize::new(0);
+            let ok = split_background(4, &|_| {
+                wait_if_copy_active();
+                ran.fetch_add(1, Ordering::Relaxed);
+            });
+            let _ = done_tx.send((ok, ran.load(Ordering::Relaxed)));
+        });
+        let result = done_rx.recv_timeout(Duration::from_millis(250));
+        assert_eq!(
+            result,
+            Ok((true, 4)),
+            "split_background starved while continuous copies kept COPY_ACTIVE > 0"
+        );
+        assert!(bg_handle.join().is_ok());
+
+        // Part B: a worker entering `Split::run` after all tasks are already claimed must return
+        // immediately without sleeping for `MAX_COPY_WAIT`, even while `COPY_ACTIVE > 0`.
+        fn noop(_: usize) {}
+        let exhausted = Split {
+            next: AtomicUsize::new(4),
+            count: 4,
+            task: &noop as &(dyn Fn(usize) + Sync + 'static),
+            failed: AtomicBool::new(false),
+            copy_wait: Some(Arc::new(OnceLock::new())),
+            gate: Mutex::new(Gate {
+                active: 0,
+                closed: false,
+            }),
+            left: Condvar::new(),
+        };
+        let t0 = Instant::now();
+        exhausted.run();
+        let exhausted_elapsed = t0.elapsed();
+        assert!(
+            exhausted_elapsed < MAX_COPY_WAIT / 2,
+            "exhausted Split::run slept for {exhausted_elapsed:?} instead of returning immediately"
+        );
+
+        stop.store(true, Ordering::Release);
+        for h in copy_threads {
+            assert!(h.join().is_ok());
+        }
+    }
+
+    #[test]
+    fn split_background_nested_inside_split_completes_without_deadlock() {
+        // Warm up background helpers so they would immediately enter `help()` if notified.
+        assert!(split_background(4, &|_| {}));
+
+        let (done_tx, done_rx) = channel();
+        let worker = std::thread::spawn(move || {
+            let ran = AtomicUsize::new(0);
+            let outer_thread = std::thread::current().id();
+            let all_on_outer = AtomicBool::new(true);
+            let ok = split(1, &|_| {
+                let inner = split_background(4, &|i| {
+                    if i == 0 {
+                        // Hold task 0 slightly past `MAX_COPY_WAIT` so any erroneously notified
+                        // background helper would either deadlock on `COPY_ACTIVE` (if unbounded)
+                        // or wake past the cap and claim tasks 1..4 off the copy thread.
+                        std::thread::sleep(MAX_COPY_WAIT + Duration::from_millis(15));
+                    }
+                    if std::thread::current().id() != outer_thread {
+                        all_on_outer.store(false, Ordering::Relaxed);
+                    }
+                    wait_if_copy_active();
+                    ran.fetch_add(1, Ordering::Relaxed);
+                });
+                assert!(inner);
+            });
+            // A subsequent normal background job must also complete with no wedged helpers.
+            let after_ok = split_background(4, &|_| {});
+            let _ = done_tx.send((
+                ok,
+                after_ok,
+                ran.load(Ordering::Relaxed),
+                all_on_outer.load(Ordering::Relaxed),
+            ));
+        });
+
+        let received = done_rx.recv_timeout(Duration::from_millis(500));
+        assert!(
+            received.is_ok(),
+            "nested split(1) -> split_background(4) timed out / deadlocked"
+        );
+        if let Ok((ok, after_ok, ran, all_on_outer)) = received {
+            assert!(ok);
+            assert!(after_ok);
+            assert_eq!(ran, 4);
+            assert!(
+                all_on_outer,
+                "nested split_background must run inline on the copy thread without notifying background helpers"
+            );
+        }
+        assert!(worker.join().is_ok());
     }
 }

@@ -39,7 +39,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-use crate::encode::{decodable, decode_png, encode_png_fast, is_valid, premultiply, unpremultiply};
+use crate::encode::{
+    UNPREMUL_RECIP, decodable, decode_png, encode_png_fast, encode_png_fast_atomic, is_valid,
+    premultiply, unpremultiply,
+};
 
 /// Why a copy failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -604,7 +607,7 @@ fn png_worker() -> Option<&'static mpsc::Sender<PngWork>> {
                             // `catch_panic` also tells Core's crash handler that it is handled,
                             // so Core is not restarted for it.
                             snip_win::catch_panic(AssertUnwindSafe(|| {
-                                encode_png_fast(source, || stop.load(Ordering::Relaxed))
+                                encode_png_fast_atomic(source, &stop)
                             }))
                             .ok()
                             .flatten()
@@ -613,16 +616,31 @@ fn png_worker() -> Option<&'static mpsc::Sender<PngWork>> {
                             None
                         };
                         drop(source);
-                        if let Some(png) = &png {
-                            shared.set(png);
-                        }
-                        let _ = reply.send(png);
+                        publish_png(png, &stop, &shared, reply);
                     }
                 })
                 .ok()
                 .map(|_| tx)
         })
         .as_ref()
+}
+
+/// Publishes a finished background PNG only if `stop` has not flipped in the meantime.
+fn publish_png(
+    png: Option<Arc<Vec<u8>>>,
+    stop: &AtomicBool,
+    shared: &ClipPng,
+    reply: mpsc::SyncSender<Option<Arc<Vec<u8>>>>,
+) {
+    let png = if stop.load(Ordering::Acquire) {
+        None
+    } else {
+        png
+    };
+    if let Some(png) = &png {
+        shared.set(png);
+    }
+    let _ = reply.send(png);
 }
 
 impl PendingPng {
@@ -1372,8 +1390,11 @@ fn copy_row_straight(src: &[u8], dst: &mut [u8]) {
 #[target_feature(enable = "avx2")]
 unsafe fn copy_row_straight_avx2(src: &[u8], dst: &mut [u8]) {
     use std::arch::x86_64::{
-        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
-        _mm256_setzero_si256, _mm256_storeu_si256,
+        __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_blendv_epi8, _mm256_cmpeq_epi8,
+        _mm256_cmpeq_epi32, _mm256_i32gather_epi32, _mm256_loadu_si256, _mm256_min_epi32,
+        _mm256_movemask_epi8, _mm256_mullo_epi32, _mm256_or_si256, _mm256_set1_epi8,
+        _mm256_set1_epi32, _mm256_setzero_si256, _mm256_slli_epi32, _mm256_srli_epi32,
+        _mm256_storeu_si256, _mm256_sub_epi32,
     };
 
     const ALPHA_MASK: u32 = 0x8888_8888;
@@ -1382,10 +1403,12 @@ unsafe fn copy_row_straight_avx2(src: &[u8], dst: &mut [u8]) {
     let zero = _mm256_setzero_si256();
     let src_ptr = src.as_ptr();
     let dst_ptr = dst.as_mut_ptr();
+    let recip_ptr = UNPREMUL_RECIP.as_ptr().cast::<i32>();
 
     for k in 0..blocks {
         let off = k * 32;
-        // SAFETY: `k < blocks` ensures `off + 32 <= src.len().min(dst.len())`.
+        // SAFETY: `k < blocks` ensures `off + 32 <= src.len().min(dst.len())`, and every
+        // gathered alpha index `a` is in `0..=255` (`UNPREMUL_RECIP` has 256 `u32` entries).
         unsafe {
             let v = _mm256_loadu_si256(src_ptr.add(off).cast::<__m256i>());
             let opaque_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, all_ff)) as u32;
@@ -1396,7 +1419,32 @@ unsafe fn copy_row_straight_avx2(src: &[u8], dst: &mut [u8]) {
                 if zero_mask & ALPHA_MASK == ALPHA_MASK {
                     _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), zero);
                 } else {
-                    copy_row_straight_exact(&src[off..off + 32], &mut dst[off..off + 32]);
+                    let c255 = _mm256_set1_epi32(255);
+                    let mask_ff = _mm256_set1_epi32(0xff);
+                    let a = _mm256_srli_epi32(v, 24);
+                    let half = _mm256_srli_epi32(a, 1);
+                    let is_255 = _mm256_cmpeq_epi32(a, c255);
+                    let recip = _mm256_i32gather_epi32::<4>(recip_ptr, a);
+
+                    let b = _mm256_min_epi32(_mm256_and_si256(v, mask_ff), a);
+                    let g = _mm256_min_epi32(_mm256_and_si256(_mm256_srli_epi32(v, 8), mask_ff), a);
+                    let r =
+                        _mm256_min_epi32(_mm256_and_si256(_mm256_srli_epi32(v, 16), mask_ff), a);
+
+                    let unp = |c: __m256i| -> __m256i {
+                        let num =
+                            _mm256_add_epi32(_mm256_sub_epi32(_mm256_slli_epi32(c, 8), c), half);
+                        let res = _mm256_srli_epi32(_mm256_mullo_epi32(num, recip), 24);
+                        _mm256_blendv_epi8(res, c, is_255)
+                    };
+                    let ub = unp(b);
+                    let ug = unp(g);
+                    let ur = unp(r);
+                    let out = _mm256_or_si256(
+                        _mm256_or_si256(ub, _mm256_slli_epi32(ug, 8)),
+                        _mm256_or_si256(_mm256_slli_epi32(ur, 16), _mm256_slli_epi32(a, 24)),
+                    );
+                    _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), out);
                 }
             }
         }
@@ -1583,8 +1631,11 @@ fn copy_row_premultiplied(src: &[u8], dst: &mut [u8]) {
 #[target_feature(enable = "avx2")]
 unsafe fn copy_row_premultiplied_avx2(src: &[u8], dst: &mut [u8]) {
     use std::arch::x86_64::{
-        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
-        _mm256_setzero_si256, _mm256_storeu_si256,
+        __m256i, _mm256_add_epi16, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256,
+        _mm256_movemask_epi8, _mm256_mullo_epi16, _mm256_or_si256, _mm256_packus_epi16,
+        _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setzero_si256,
+        _mm256_shufflehi_epi16, _mm256_shufflelo_epi16, _mm256_srli_epi16, _mm256_storeu_si256,
+        _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
     };
 
     const ALPHA_MASK: u32 = 0x8888_8888;
@@ -1606,7 +1657,25 @@ unsafe fn copy_row_premultiplied_avx2(src: &[u8], dst: &mut [u8]) {
                 if zero_mask & ALPHA_MASK == ALPHA_MASK {
                     _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), zero);
                 } else {
-                    copy_row_premultiplied_scalar(&src[off..off + 32], &mut dst[off..off + 32]);
+                    let c128 = _mm256_set1_epi16(128);
+                    let rgb_mask = _mm256_set1_epi32(0x00ff_ffff);
+                    let a_mask = _mm256_set1_epi32(0xff00_0000u32 as i32);
+                    let lo = _mm256_unpacklo_epi8(v, zero);
+                    let hi = _mm256_unpackhi_epi8(v, zero);
+                    let a_lo = _mm256_shufflehi_epi16::<0xFF>(_mm256_shufflelo_epi16::<0xFF>(lo));
+                    let a_hi = _mm256_shufflehi_epi16::<0xFF>(_mm256_shufflelo_epi16::<0xFF>(hi));
+                    let p_lo = _mm256_add_epi16(_mm256_mullo_epi16(lo, a_lo), c128);
+                    let p_hi = _mm256_add_epi16(_mm256_mullo_epi16(hi, a_hi), c128);
+                    let r_lo =
+                        _mm256_srli_epi16(_mm256_add_epi16(p_lo, _mm256_srli_epi16(p_lo, 8)), 8);
+                    let r_hi =
+                        _mm256_srli_epi16(_mm256_add_epi16(p_hi, _mm256_srli_epi16(p_hi, 8)), 8);
+                    let packed = _mm256_packus_epi16(r_lo, r_hi);
+                    let out = _mm256_or_si256(
+                        _mm256_and_si256(packed, rgb_mask),
+                        _mm256_and_si256(v, a_mask),
+                    );
+                    _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), out);
                 }
             }
         }
@@ -2398,5 +2467,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn late_stop_before_publish_discards_png_and_leaves_shared_empty() {
+        let stop = AtomicBool::new(true);
+        let shared = ClipPng(Arc::new(OnceLock::new()));
+        let (tx, rx) = mpsc::sync_channel(1);
+        publish_png(Some(Arc::new(vec![1, 2, 3, 4])), &stop, &shared, tx);
+        assert!(
+            shared.get().is_none(),
+            "stopped PNG must not populate shared"
+        );
+        assert_eq!(rx.recv().unwrap(), None, "stopped PNG must reply None");
     }
 }
