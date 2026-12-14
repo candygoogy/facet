@@ -61,6 +61,8 @@ mod mica;
 mod mouse_trail;
 pub mod notification;
 pub mod on_top;
+#[cfg(feature = "test-hooks")]
+pub mod overlay_probe;
 mod process;
 mod recycle;
 mod restart;

@@ -148,7 +148,20 @@ pub fn press_win_shift_c(clock: &Qpc) -> Option<i64> {
 /// Turns the mouse wheel by `notches` (positive away from the user) with Ctrl held, one
 /// notch per input, as a notched wheel sends them. Returns when every input was taken.
 pub fn ctrl_wheel(notches: i32) -> bool {
-    let wheel = |delta: i32| INPUT {
+    let step = if notches < 0 { -120 } else { 120 };
+    let mut inputs = vec![key(VK_LCONTROL.0, false)];
+    inputs.extend((0..notches.unsigned_abs()).map(|_| wheel(step)));
+    inputs.push(key(VK_LCONTROL.0, true));
+    send(&inputs)
+}
+
+/// One notch towards a larger zone.
+pub fn wheel_up() -> bool {
+    send(&[wheel(120)])
+}
+
+fn wheel(delta: i32) -> INPUT {
+    INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
@@ -161,12 +174,7 @@ pub fn ctrl_wheel(notches: i32) -> bool {
                 dwExtraInfo: 0,
             },
         },
-    };
-    let step = if notches < 0 { -120 } else { 120 };
-    let mut inputs = vec![key(VK_LCONTROL.0, false)];
-    inputs.extend((0..notches.unsigned_abs()).map(|_| wheel(step)));
-    inputs.push(key(VK_LCONTROL.0, true));
-    send(&inputs)
+    }
 }
 
 /// Presses Win+Shift+R, the recording key. Only while the test copy takes it (a recording
@@ -217,6 +225,11 @@ fn press_win_shift_with(
 /// Presses and releases one key.
 pub fn press_key(vk: u16) -> bool {
     send(&[key(vk, false), key(vk, true)])
+}
+
+/// One half of a Ctrl hold, for pointer movement between the two key presses.
+pub fn ctrl(down: bool) -> bool {
+    send(&[key(VK_LCONTROL.0, !down)])
 }
 
 /// Presses `vk` with Ctrl held (Ctrl+C, Ctrl+Z).
@@ -399,21 +412,30 @@ pub fn windows_of(pid: u32, class: &str) -> Vec<isize> {
 /// `pid` take the foreground ([`crate::PATTERN_GRANT_FOREGROUND`]). True when it did; the
 /// right lasts until the next input not meant for `pid` (`AllowSetForegroundWindow`).
 pub fn ask_grant_foreground(hwnd: isize, pid: u32) -> bool {
+    ask_window(hwnd, crate::PATTERN_GRANT_FOREGROUND, pid as usize, 0) == 1
+}
+
+/// The test overlay's answer, or zero when busy or gone.
+pub fn overlay_probe(hwnd: isize, question: usize, arg: isize) -> usize {
+    ask_window(hwnd, snip_win::overlay_probe::MESSAGE, question, arg)
+}
+
+fn ask_window(hwnd: isize, msg: u32, wp: usize, lp: isize) -> usize {
     let mut result = 0usize;
     // SAFETY: a plain call; the result is written to a live local. A vanished window makes
     // it return 0.
     let sent = unsafe {
         SendMessageTimeoutW(
             HWND(hwnd as *mut _),
-            crate::PATTERN_GRANT_FOREGROUND,
-            WPARAM(pid as usize),
-            LPARAM(0),
+            msg,
+            WPARAM(wp),
+            LPARAM(lp),
             SMTO_ABORTIFHUNG,
             200,
             Some(&raw mut result),
         )
     };
-    sent.0 != 0 && result == 1
+    if sent.0 != 0 { result } else { 0 }
 }
 
 /// Whether window `hwnd` is visible.

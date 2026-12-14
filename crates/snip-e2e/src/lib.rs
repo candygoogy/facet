@@ -138,6 +138,19 @@ pub const PATTERN_READY_TITLE: &str = "snip-e2e-pattern ready";
 /// full-screen program is in front and snip's overlay opens focused, as in real use.
 pub const PATTERN_FOCUS_CLASS: &str = "snip-e2e-pattern-focus";
 
+/// A centred half-size rectangle for the pattern's child and keyboard selection.
+pub fn centred_half(parent: snip_geometry::Rect) -> snip_geometry::Rect {
+    let (w, h) = (parent.width() as i32, parent.height() as i32);
+    let left = parent.left + (w - w / 2) / 2;
+    let top = parent.top + (h - h / 2) / 2;
+    snip_geometry::Rect {
+        left,
+        top,
+        right: left + w / 2,
+        bottom: top + h / 2,
+    }
+}
+
 /// A message to `pattern.exe`'s focus window, which holds the foreground: it calls
 /// `AllowSetForegroundWindow` with the process id in `wParam` and returns 1 when that
 /// worked (`bench --grant-foreground`). `WM_APP + 2`.
