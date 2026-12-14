@@ -9001,8 +9001,10 @@ mod tests {
         const DESKTOP_HWND: isize = 0x5102;
         thread_local! {
             static CAPTURE_IS_GAME: Cell<bool> = const { Cell::new(true) };
+            static CAPTURE_GAME_HWND: Cell<isize> = const { Cell::new(GAME_HWND) };
             static OVERLAY_FG: Cell<isize> = const { Cell::new(0) };
             static OVERLAY_FS_CALLS: Cell<usize> = const { Cell::new(0) };
+            static VIDEO_LAUNCH_CALLS: Cell<usize> = const { Cell::new(0) };
         }
         let bounds = Rect {
             left: 0,
@@ -9040,7 +9042,10 @@ mod tests {
             first_run_page: false,
             ui: Box::new(|_| Ok(())),
             notifier: no_notifier(),
-            video: Box::new(|_| Err(WinError::new("facet-video: none in this test", 1))),
+            video: Box::new(|_| {
+                VIDEO_LAUNCH_CALLS.set(VIDEO_LAUNCH_CALLS.get() + 1);
+                Err(WinError::new("facet-video: none in this test", 1))
+            }),
             core_pipe: String::new(),
             reveal: Box::new(|_| {}),
             copy_file: Box::new(|_| Ok(())),
@@ -9053,7 +9058,7 @@ mod tests {
                         pointer_hidden: false,
                         pointer_clipped: false,
                         non_game_app: false,
-                        foreground: Some(GAME_HWND as u64),
+                        foreground: Some(CAPTURE_GAME_HWND.get() as u64),
                         monitor: Some(Rect {
                             left: 0,
                             top: 0,
@@ -9134,13 +9139,21 @@ mod tests {
         }
 
         // 3. Principle 6: Win+Shift+R instant quiet game recording checks live foreground at
-        //    commit time and cancels if foreground moved to null (0) or another app.
+        //    commit time and cancels if foreground moved to null (0), another app, or Facet
+        //    itself, while still committing when the verified game still owns foreground.
         app.settings.recording.enabled = true;
         app.settings.recording.game_mode = true;
         CAPTURE_IS_GAME.set(true);
+        CAPTURE_GAME_HWND.set(GAME_HWND);
+        VIDEO_LAUNCH_CALLS.set(0);
         for moved_fg in [0isize, DESKTOP_HWND] {
             OVERLAY_FG.set(moved_fg);
             app.capture(Start::Record(None));
+            assert_eq!(
+                VIDEO_LAUNCH_CALLS.get(),
+                0,
+                "Win+Shift+R quiet game recording must not launch video when live foreground is {moved_fg:#x}"
+            );
             assert!(
                 !app.recorder.active(),
                 "Win+Shift+R quiet game recording must not start when live foreground is {moved_fg:#x}"
@@ -9150,6 +9163,26 @@ mod tests {
                 "failed quiet game recording commit must fail closed without opening overlay"
             );
         }
+        // If full_screen_check reported one of Facet's own windows as foreground, fail closed.
+        let own_hwnd = app.overlay.as_ref().unwrap().windows_for(&layout)[0].0;
+        CAPTURE_GAME_HWND.set(own_hwnd);
+        OVERLAY_FG.set(own_hwnd);
+        app.capture(Start::Record(None));
+        assert_eq!(
+            VIDEO_LAUNCH_CALLS.get(),
+            0,
+            "Win+Shift+R quiet game recording must never launch when checked HWND belongs to Facet"
+        );
+        // Positive control: when live foreground matches the verified non-Facet game HWND,
+        // quiet game recording attempts to launch video immediately.
+        CAPTURE_GAME_HWND.set(GAME_HWND);
+        OVERLAY_FG.set(GAME_HWND);
+        app.capture(Start::Record(None));
+        assert_eq!(
+            VIDEO_LAUNCH_CALLS.get(),
+            1,
+            "Win+Shift+R quiet game recording must reach recorder launch when live foreground still matches verified game"
+        );
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
