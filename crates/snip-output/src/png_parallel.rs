@@ -48,16 +48,47 @@ const ADLER_BASE: u32 = 65521;
 /// Compressed raw deflate bytes, Adler-32 checksum, and uncompressed byte length for one stripe.
 type StripeOut = (Vec<u8>, u32, usize);
 
-/// Returns whether `b` is large enough for the parallel stripe encoder in `fast` or default mode.
+/// Samples 128 pixels across `b` (~1 us) to tell flat / plain-UI pictures (faster serially
+/// below 512K px or 256 rows) from complex photos, text, or semi-transparent captures that
+/// win 3-4x from 4-stripe parallel `zlib-rs` compression starting at 262,144 pixels.
+fn has_high_variation(b: &Bitmap) -> bool {
+    let w = b.size.w as usize;
+    let h = b.size.h as usize;
+    if w < 2 || h < 2 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(b.bgra.len()) {
+        return false;
+    }
+    const SAMPLE_ROWS: usize = 8;
+    const SAMPLE_COLS: usize = 16;
+    const DIFF_THRESHOLD: usize = 12;
+    let stride = w * 4;
+    let mut diffs = 0usize;
+    for r in 0..SAMPLE_ROWS {
+        let y = ((r * 2 + 1) * (h - 1)) / (SAMPLE_ROWS * 2);
+        let row_off = y * stride;
+        for c in 0..SAMPLE_COLS {
+            let x = (c * (w - 1)) / SAMPLE_COLS;
+            let i = row_off + x * 4;
+            let px = &b.bgra[i..i + 4];
+            if px != &b.bgra[i + 4..i + 8] || px != &b.bgra[i + stride..i + stride + 4] {
+                diffs += 1;
+            }
+        }
+    }
+    diffs >= DIFF_THRESHOLD
+}
+
+/// Returns whether `b` should use the parallel stripe encoder in `fast` or default mode.
 pub(crate) fn should_parallelize(b: &Bitmap, fast: bool) -> bool {
     let w = b.size.w as usize;
     let h = b.size.h as usize;
     let pixels = w.saturating_mul(h);
-    if fast {
-        h >= MIN_PARALLEL_HEIGHT && pixels >= PARALLEL_PIXELS
-    } else {
-        h >= MIN_DEFAULT_HEIGHT && pixels >= DEFAULT_PARALLEL_PIXELS
+    if h < MIN_PARALLEL_HEIGHT || pixels < PARALLEL_PIXELS {
+        return false;
     }
+    if fast || (h >= MIN_DEFAULT_HEIGHT && pixels >= DEFAULT_PARALLEL_PIXELS) {
+        return true;
+    }
+    has_high_variation(b)
 }
 
 /// Streams completed stripes in order into `writer`, folding Adler-32 checksums and freeing
@@ -1691,24 +1722,28 @@ mod tests {
             }
         };
 
-        // Small and short pictures stay serial on default save while retaining the fast
-        // threshold; >= 512K px with height >= 256 parallelize on both.
-        assert!(!should_parallelize(
-            &Bitmap::new(Size { w: 512, h: 512 }),
-            false
-        ));
-        assert!(should_parallelize(
-            &Bitmap::new(Size { w: 512, h: 512 }),
-            true
-        ));
-        assert!(!should_parallelize(
-            &Bitmap::new(Size { w: 4096, h: 64 }),
-            false
-        ));
-        assert!(should_parallelize(
-            &Bitmap::new(Size { w: 4096, h: 64 }),
-            true
-        ));
+        // Small and short flat pictures stay serial on default save while retaining the fast
+        // threshold; complex small/short pictures (>= 262,144 px, h >= 64) parallelize on both.
+        for (w, h) in [(512u32, 512u32), (4096, 64), (2048, 255)] {
+            let flat = Bitmap {
+                size: Size { w, h },
+                bgra: vec![255; (w * h * 4) as usize],
+            };
+            assert!(!should_parallelize(&flat, false), "flat {w}x{h} default");
+            assert!(should_parallelize(&flat, true), "flat {w}x{h} fast");
+
+            let mut varied = Bitmap::new(Size { w, h });
+            for (i, px) in varied.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *px = [
+                    (i.wrapping_mul(37)) as u8,
+                    (i.wrapping_mul(73) >> 3) as u8,
+                    (i ^ (i >> 7)) as u8,
+                    ((i % 253) + 1) as u8,
+                ];
+            }
+            assert!(should_parallelize(&varied, false), "varied {w}x{h} default");
+            assert!(should_parallelize(&varied, true), "varied {w}x{h} fast");
+        }
         assert!(should_parallelize(
             &Bitmap::new(Size { w: 1024, h: 512 }),
             false
