@@ -20,13 +20,13 @@ use crate::encode::{CHUNK_BYTES, Halt, to_rgb, to_rgba, valid_png_geometry};
 pub(crate) const PARALLEL_PIXELS: usize = 256 * 1024;
 /// Minimum height so every `fast` stripe has multiple rows.
 pub(crate) const MIN_PARALLEL_HEIGHT: usize = 64;
-/// Minimum pixel count to use the parallel stripe encoder in default (`zlib-rs`) mode.
-/// Below ~512K pixels, per-stripe `zlib-rs` compressor setup (~256 KiB each) outweighs
-/// parallel speedup on flat/UI captures.
-pub(crate) const DEFAULT_PARALLEL_PIXELS: usize = 512 * 1024;
-/// Minimum height for default parallel mode so wide short strips (e.g. `4096 x 64`) do not
-/// pay multi-compressor and row-scratch allocation overhead for a handful of rows.
-pub(crate) const MIN_DEFAULT_HEIGHT: usize = 256;
+/// Minimum pixel count to unconditionally use the parallel stripe encoder in default (`zlib-rs`)
+/// mode. Below 384K pixels (down to [`PARALLEL_PIXELS`]), flat captures stay serial while varied
+/// captures parallelize via [`has_high_variation`].
+pub(crate) const DEFAULT_PARALLEL_PIXELS: usize = 384 * 1024;
+/// Minimum height for unconditional default parallel mode so wide short flat strips (e.g.
+/// `4096 x 64`) do not pay multi-compressor and row-scratch allocation overhead for 16 rows/stripe.
+pub(crate) const MIN_DEFAULT_HEIGHT: usize = 128;
 /// Number of independent row stripes for large images; more than [`snip_win::split_background`]'s
 /// 4 threads so uneven content (UI + photo bands) balances dynamically.
 const STRIPES: usize = 8;
@@ -49,7 +49,7 @@ const ADLER_BASE: u32 = 65521;
 type StripeOut = (Vec<u8>, u32, usize);
 
 /// Samples 128 pixels across `b` (~1 us) to tell flat / plain-UI pictures (faster serially
-/// below 512K px or 256 rows) from complex photos, text, or semi-transparent captures that
+/// below 384K px or 128 rows) from complex photos, text, or semi-transparent captures that
 /// win 3-4x from 4-stripe parallel `zlib-rs` compression starting at 262,144 pixels.
 fn has_high_variation(b: &Bitmap) -> bool {
     let w = b.size.w as usize;
@@ -1790,7 +1790,7 @@ mod tests {
 
         // Small and short flat pictures stay serial on default save while retaining the fast
         // threshold; complex small/short pictures (>= 262,144 px, h >= 64) parallelize on both.
-        for (w, h) in [(512u32, 512u32), (4096, 64), (2048, 255)] {
+        for (w, h) in [(512u32, 512u32), (4096, 64), (2048, 128), (4096, 127)] {
             let flat = Bitmap {
                 size: Size { w, h },
                 bgra: vec![255; (w * h * 4) as usize],
@@ -1810,14 +1810,14 @@ mod tests {
             assert!(should_parallelize(&varied, false), "varied {w}x{h} default");
             assert!(should_parallelize(&varied, true), "varied {w}x{h} fast");
         }
-        assert!(should_parallelize(
-            &Bitmap::new(Size { w: 1024, h: 512 }),
-            false
-        ));
-        assert!(should_parallelize(
-            &Bitmap::new(Size { w: 1024, h: 512 }),
-            true
-        ));
+        for (w, h) in [(768u32, 512u32), (4096, 128), (2048, 255), (1024, 512)] {
+            let flat = Bitmap {
+                size: Size { w, h },
+                bgra: vec![255; (w * h * 4) as usize],
+            };
+            assert!(should_parallelize(&flat, false), "flat {w}x{h} default");
+            assert!(should_parallelize(&flat, true), "flat {w}x{h} fast");
+        }
 
         // Straight-sample decode oracle + multi-IDAT verification across edge sizes and alpha.
         let mut rng = 0x1735_9ABDu32;
