@@ -228,8 +228,14 @@ fn the_helper_threads_foreground_switch_is_finished_by_its_answer() {
         } else {
             state.on_foreground_done(generation.wrapping_add(1), true);
             assert_eq!(TAKEN.get(), 0, "an older show's answer");
+            assert!(!state.session.as_ref().unwrap().had_focus);
+            FG.set(hwnd);
             state.on_foreground_done(generation, true);
-            assert_eq!(TAKEN.get(), 1);
+            assert_eq!(
+                TAKEN.get(),
+                0,
+                "never falls back to UI-thread take_foreground"
+            );
             assert!(state.session.as_ref().unwrap().had_focus);
             state.close();
         }
@@ -264,6 +270,111 @@ fn the_helper_threads_foreground_switch_is_finished_by_its_answer() {
     assert_eq!(TAKEN.get(), 0, "session 1's late answer");
     state.close();
     drop(state);
+    settle_frames(&mut overlay);
+}
+
+/// When the helper thread fails to take foreground (e.g. a busy game refused `SetForegroundWindow`),
+/// `on_foreground_done` never falls back to `take_foreground` (`AttachThreadInput`) on the UI
+/// thread: it retries on the helper thread, frees the cursor clip once a retry puts the overlay
+/// in front, and gives up cleanly without calling `take_foreground` if retries are exhausted.
+#[test]
+fn on_foreground_done_retries_on_helper_and_never_calls_take_foreground_on_ui_thread() {
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(0) };
+        static HANDED: Cell<Vec<usize>> = const { Cell::new(Vec::new()) };
+        static TAKEN: Cell<usize> = const { Cell::new(0) };
+        static CLIP_FREED: Cell<usize> = const { Cell::new(0) };
+    }
+    fn hand(_: isize, msg: u32, generation: usize) -> bool {
+        assert_eq!(msg, WM_OVERLAY_FOREGROUND);
+        HANDED.with(|h| {
+            let mut v = h.take();
+            v.push(generation);
+            h.set(v);
+        });
+        true
+    }
+    fn take(_: isize) -> bool {
+        TAKEN.set(TAKEN.get() + 1);
+        true
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.take_foreground_on_helper = hand;
+        state.take_foreground = take;
+        state.foreground = || FG.get();
+        state.free_clip = || CLIP_FREED.set(CLIP_FREED.get() + 1);
+    }
+    let hwnd = overlay.state.borrow().windows[0].hwnd.0 as isize;
+
+    // 1. Helper fails once, retries off the UI thread, and succeeds on the retry.
+    FG.set(GAME);
+    HANDED.set(Vec::new());
+    TAKEN.set(0);
+    CLIP_FREED.set(0);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    let gen1 = HANDED.with(|h| h.take()).pop().expect("initial hand-off");
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.on_foreground_done(gen1, false);
+        assert_eq!(
+            TAKEN.get(),
+            0,
+            "UI thread must never call take_foreground when helper reports set=false"
+        );
+        assert_eq!(CLIP_FREED.get(), 0, "clip stays untouched until in front");
+        assert!(
+            state.foreground_pending.is_some(),
+            "retry stays pending on the helper thread"
+        );
+        let gen2 = HANDED.with(|h| h.take()).pop().expect("helper retry");
+        assert_ne!(gen2, gen1, "retry uses a fresh generation");
+        // Retry brings the overlay to the front.
+        FG.set(hwnd);
+        state.on_foreground_done(gen2, true);
+        assert_eq!(TAKEN.get(), 0, "still never called on UI thread");
+        assert_eq!(CLIP_FREED.get(), 1, "cursor clip released once in front");
+        assert!(state.session.as_ref().unwrap().had_focus);
+        assert!(state.foreground_pending.is_none());
+        state.close();
+    }
+    settle_frames(&mut overlay);
+
+    // 2. Helper fails every attempt: retries stop after FOREGROUND_HELPER_MAX_ATTEMPTS,
+    //    `take_foreground` is still never called on the UI thread, and `had_focus` stays false.
+    FG.set(GAME);
+    HANDED.set(Vec::new());
+    TAKEN.set(0);
+    CLIP_FREED.set(0);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    let mut next_gen = HANDED.with(|h| h.take()).pop().expect("initial hand-off");
+    let mut attempts = 1usize;
+    {
+        let mut state = overlay.state.borrow_mut();
+        loop {
+            state.on_foreground_done(next_gen, false);
+            assert_eq!(TAKEN.get(), 0, "never calls take_foreground on UI thread");
+            if let Some(g) = HANDED.with(|h| h.take()).pop() {
+                next_gen = g;
+                attempts += 1;
+                assert!(attempts <= 5, "retries must be bounded");
+            } else {
+                break;
+            }
+        }
+        assert!(attempts >= 2, "at least one helper retry must happen");
+        assert!(state.foreground_pending.is_none());
+        assert!(!state.session.as_ref().unwrap().had_focus);
+        assert_eq!(CLIP_FREED.get(), 0);
+        state.close();
+    }
     settle_frames(&mut overlay);
 }
 
@@ -674,4 +785,33 @@ fn popups_narrowed_after_the_show_are_hovered_by_what_they_show() {
             .is_none()
     );
     overlay.state.borrow_mut().close();
+}
+
+/// The overlay's root `picture` surface uses `DXGI_ALPHA_MODE_IGNORE` (opaque) so DWM
+/// occludes any full-screen VRR/MPO game swap chain underneath and runs at the display's
+/// full refresh rate, while `marks` stays a premultiplied composition swap chain.
+#[test]
+fn overlay_picture_surface_is_opaque_and_marks_stays_premultiplied() {
+    let (overlay, _) = hidden_overlay(rect(0, 0, 640, 360), false);
+    let mut state = overlay.state.borrow_mut();
+    let w = &mut state.windows[0];
+    assert!(
+        w.picture.is_opaque_surface(),
+        "picture must be opaque for DWM occlusion"
+    );
+    assert!(
+        !w.marks.target.is_opaque_surface(),
+        "marks must stay a premultiplied swap chain"
+    );
+    assert!(
+        w.marks.target.can_present_parts(),
+        "marks must remain flip-sequential"
+    );
+    w.picture
+        .resize(snip_geometry::Size { w: 800, h: 450 })
+        .unwrap();
+    assert!(
+        w.picture.is_opaque_surface(),
+        "picture resize must keep DXGI_ALPHA_MODE_IGNORE"
+    );
 }

@@ -295,6 +295,10 @@ fn arm_shell_check(s: &mut Session, target: HWND) -> bool {
     }
 }
 
+/// How many times the helper thread is asked to take the foreground for one focused show
+/// before giving up (initial hand-off plus retries, all off the UI thread).
+const FOREGROUND_HELPER_MAX_ATTEMPTS: u8 = 3;
+
 /// A foreground switch handed to the helper thread ([`State::foreground_on_helper`]),
 /// until its [`WM_OVERLAY_FOREGROUND`] comes back.
 #[derive(Debug, Clone, Copy)]
@@ -308,6 +312,8 @@ struct ForegroundPending {
     shown_over: isize,
     /// When the switch was handed over.
     since: Instant,
+    /// Attempt count (1 on the initial hand-off, up to [`FOREGROUND_HELPER_MAX_ATTEMPTS`]).
+    attempts: u8,
 }
 
 /// What [`Overlay::warm_up`] did, for the log.
@@ -3653,12 +3659,12 @@ impl State {
                 )
             }
             .map_err(win("CreateWindowExW"))?;
-            // DirectComposition layers with premultiplied alpha (the picture's painted fully
-            // opaque: it covers every pixel), so the desktop compositor keeps composing the
-            // monitor. An opaque swap chain covering a whole monitor gets independent flip
-            // instead, where the compositor sleeps: on some systems the pointer then stops
-            // being drawn where it is while input goes on. The picture is a surface (one
-            // buffer).
+            // DirectComposition layers: `picture` is an opaque surface (`DXGI_ALPHA_MODE_IGNORE`,
+            // painted before the window shows) so DWM occludes any full-screen VRR/MPO game swap
+            // chain underneath and runs the display at its full rate; `marks` stays a premultiplied
+            // composition swap chain so DWM keeps composing the monitor (an opaque swap chain
+            // covering a monitor gets independent flip instead, where the compositor sleeps and
+            // on some systems the pointer stops updating).
             let made = self
                 .renderer
                 .for_layered_window(hwnd.0 as isize, DIM_DARK_CENTER);
@@ -5299,6 +5305,16 @@ impl State {
     /// in `xtask smooth`, Esc right after an open kept: hands-on check 2026-12-11).
     /// False when it could not be handed over: the caller switches as before.
     fn foreground_on_helper(&mut self, target: HWND, shown_over: isize) -> bool {
+        self.queue_foreground_on_helper(target, shown_over, Instant::now(), 1)
+    }
+
+    fn queue_foreground_on_helper(
+        &mut self,
+        target: HWND,
+        shown_over: isize,
+        since: Instant,
+        attempts: u8,
+    ) -> bool {
         self.foreground_generation = self.foreground_generation.wrapping_add(1);
         let generation = self.foreground_generation;
         if !(self.take_foreground_on_helper)(target.0 as isize, WM_OVERLAY_FOREGROUND, generation) {
@@ -5308,15 +5324,17 @@ impl State {
             generation,
             target,
             shown_over,
-            since: Instant::now(),
+            since,
+            attempts,
         });
         true
     }
 
     /// The helper thread's foreground switch numbered `generation` is done (`set`: its
-    /// `SetForegroundWindow` reported success). [`snip_win::take_foreground`] finishes it
-    /// on this thread: at once with the focus when the switch went through, else it tries
-    /// itself, as a show without the helper does; refused, the shell-surface check starts.
+    /// `SetForegroundWindow` reported success). Never calls [`snip_win::take_foreground`]
+    /// (`AttachThreadInput` to a busy game's thread) on the UI thread: if the window is not
+    /// in front yet, retries off the UI thread up to [`FOREGROUND_HELPER_MAX_ATTEMPTS`]
+    /// times, then falls through to the shell-surface / hook check.
     /// A session that ended before the answer gives the foreground back to the program it
     /// opened over, should the switch have brought a hidden overlay window in front.
     fn on_foreground_done(&mut self, generation: usize, set: bool) {
@@ -5351,21 +5369,44 @@ impl State {
         }
         // In front already: the activation on its way gives the focus, no `SetFocus` here
         // (6 to 8 ms off the UI thread after the first frame; hands-on check 2026-12-11).
-        let in_front = set && (self.foreground)() == p.target.0 as isize;
-        let had_focus = in_front || (self.take_foreground)(p.target.0 as isize);
-        if had_focus {
+        let in_front = (self.foreground)() == p.target.0 as isize;
+        if in_front {
             (self.free_clip)();
+            if let Some(s) = self.session.as_mut() {
+                s.had_focus = true;
+            }
+            info!(
+                waited_ms,
+                set,
+                had_focus = true,
+                attempts = p.attempts,
+                "overlay: foreground taken on the helper thread"
+            );
+            return;
+        }
+        if p.attempts < FOREGROUND_HELPER_MAX_ATTEMPTS
+            && self.queue_foreground_on_helper(p.target, p.shown_over, p.since, p.attempts + 1)
+        {
+            info!(
+                waited_ms,
+                set,
+                attempt = p.attempts,
+                "overlay: retrying foreground on the helper thread"
+            );
+            return;
         }
         let test_mode = self.test_mode;
-        if let Some(s) = self.session.as_mut() {
-            s.had_focus |= had_focus;
-            if !had_focus && !test_mode {
-                arm_shell_check(s, p.target);
-            }
+        if let Some(s) = self.session.as_mut()
+            && !test_mode
+        {
+            arm_shell_check(s, p.target);
         }
         info!(
             waited_ms,
-            set, had_focus, "overlay: foreground taken on the helper thread"
+            set,
+            had_focus = false,
+            attempts = p.attempts,
+            "overlay: foreground taken on the helper thread"
         );
     }
 

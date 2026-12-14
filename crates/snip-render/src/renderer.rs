@@ -675,15 +675,18 @@ impl Renderer {
     }
 
     /// The layers of the window `hwnd` (its client area), stacked by DirectComposition,
-    /// bottom to top ([`Layers`]): `picture`, a transparent target that is not paced, for
-    /// what is painted once, a DirectComposition surface (one buffer, shown from the commit
-    /// after each painting, which [`Target::present`] makes); the dim, which the compositor draws by
+    /// bottom to top ([`Layers`]): `picture`, an opaque (`DXGI_ALPHA_MODE_IGNORE`) target that
+    /// is not paced, for what is painted once before the window shows, a DirectComposition
+    /// surface (one buffer, shown from the commit after each painting, which [`Target::present`]
+    /// makes) — opaque so DWM occludes any full-screen VRR/MPO game swap chain underneath and
+    /// keeps the display at its full refresh rate; the dim, which the compositor draws by
     /// itself (four bands clipping a cached Studio Vignette surface stretched across the
     /// window over the parts [`Layers::set_bands`] gives, with `dim` as the dark-theme
-    /// center opacity, 0.0 to 1.0); and `marks`, a paced transparent target, as
-    /// [`Renderer::for_paced_window`] makes one: a composition swap chain. Both layers have
-    /// premultiplied alpha, so the desktop compositor keeps composing them. At first the
-    /// picture is transparent, no band shows, and nothing fades.
+    /// center opacity, 0.0 to 1.0); and `marks`, a paced premultiplied-alpha target, as
+    /// [`Renderer::for_paced_window`] makes one: a composition swap chain, so DWM keeps
+    /// composing the overlay instead of handing it to independent flip. At first the
+    /// picture is opaque black (overwritten before the window is shown), no band shows, and
+    /// nothing fades.
     ///
     /// The window should have `WS_EX_NOREDIRECTIONBITMAP`, and no other target.
     pub fn for_layered_window(
@@ -746,11 +749,18 @@ impl Renderer {
             let light_bmp = self.vignette(light_center, dim_edge(light_center));
             let surface_light =
                 bitmap_surface(&dim_ctx, &device, &light_bmp, "render: dim light surface")?;
-            // A surface is painted transparent at once, which also has its memory
-            // allocated now rather than at the overlay's first frame.
-            let clear = D2D1_COLOR_F::default();
+            // A surface is painted opaque black at once (always overwritten with the frozen
+            // screenshot before the window shows), which allocates its memory now and tells
+            // DWM that the overlay's root visual is fully opaque so it occludes any VRR/MPO
+            // game swap chain underneath.
+            let clear = D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            };
             let what = "render: the picture's surface";
-            let surface = filled_surface(&dim_ctx, &device, size, clear, what)?;
+            let surface = filled_surface(&dim_ctx, &device, size, clear, true, what)?;
             // Multiply: an opacity is applied to the pixels as they are composed, without
             // the off-screen surface a group's opacity otherwise takes (Windows 8.1 and
             // later; without it the result is the same, at a higher cost). Right for the
@@ -881,6 +891,7 @@ impl Renderer {
             device: layers.device.clone(),
             visual: layers._root.clone(),
             surface,
+            opaque: true,
             drawing: None,
             area: None,
             origin: None,
@@ -1213,18 +1224,24 @@ fn filled_surface(
     device: &IDCompositionDevice,
     size: Size,
     colour: D2D1_COLOR_F,
+    opaque: bool,
     what: &'static str,
 ) -> Result<IDCompositionSurface, WinError> {
+    let dxgi_alpha = if opaque {
+        DXGI_ALPHA_MODE_IGNORE
+    } else {
+        DXGI_ALPHA_MODE_PREMULTIPLIED
+    };
+    let d2d_alpha = if opaque {
+        D2D1_ALPHA_MODE_IGNORE
+    } else {
+        D2D1_ALPHA_MODE_PREMULTIPLIED
+    };
     // SAFETY: plain calls on live objects; the surface is drawn between its BeginDraw
     // and EndDraw, the device context between its own, and let go of before EndDraw.
     unsafe {
         let surface = device
-            .CreateSurface(
-                size.w,
-                size.h,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED,
-            )
+            .CreateSurface(size.w, size.h, DXGI_FORMAT_B8G8R8A8_UNORM, dxgi_alpha)
             .map_err(win("render: CreateSurface"))?;
         let mut at = POINT::default();
         let dxgi: IDXGISurface = surface
@@ -1233,7 +1250,7 @@ fn filled_surface(
         let drawn = (|| {
             let props = props(
                 D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                D2D1_ALPHA_MODE_PREMULTIPLIED,
+                d2d_alpha,
             );
             let bitmap = ctx.CreateBitmapFromDxgiSurface(&dxgi, Some(&props))?;
             ctx.SetTarget(&bitmap);
@@ -1373,6 +1390,8 @@ pub(crate) struct SurfaceLayer {
     /// The visual whose content the surface is.
     pub(crate) visual: IDCompositionVisual,
     pub(crate) surface: IDCompositionSurface,
+    /// True for an opaque surface (`DXGI_ALPHA_MODE_IGNORE`), false for premultiplied alpha.
+    pub(crate) opaque: bool,
     /// While a painting is under way (from [`Target::begin`] to the painter's end), where
     /// the surface's pixels are in the DXGI surface it paints into (DirectComposition may
     /// keep several surfaces in one).
@@ -1418,7 +1437,11 @@ impl SurfaceLayer {
         };
         let props = props(
             D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-            D2D1_ALPHA_MODE_PREMULTIPLIED,
+            if self.opaque {
+                D2D1_ALPHA_MODE_IGNORE
+            } else {
+                D2D1_ALPHA_MODE_PREMULTIPLIED
+            },
         );
         // SAFETY: `dxgi` is the surface's DXGI surface while it is being drawn; the bitmap
         // made of it is let go before EndDraw ([`SurfaceLayer::end_draw`]), or right here.
@@ -2572,6 +2595,13 @@ impl Target {
         }
     }
 
+    /// Whether this target paints into an opaque DirectComposition surface
+    /// (`DXGI_ALPHA_MODE_IGNORE`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_opaque_surface(&self) -> bool {
+        self.surface.as_ref().is_some_and(|s| s.opaque)
+    }
+
     /// Whether it paints into a DirectComposition surface (a window's picture layer),
     /// which keeps what was painted into it until it is painted again, shown or hidden.
     pub fn is_surface(&self) -> bool {
@@ -3065,9 +3095,18 @@ impl Target {
             }
             // A surface keeps its size: a new one, transparent until painted, takes its
             // place from the next commit.
-            let clear = D2D1_COLOR_F::default();
+            let clear = if s.opaque {
+                D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                }
+            } else {
+                D2D1_COLOR_F::default()
+            };
             let what = "render: the picture's surface";
-            let surface = filled_surface(ctx, &s.device, size, clear, what)?;
+            let surface = filled_surface(ctx, &s.device, size, clear, s.opaque, what)?;
             // SAFETY: a plain call on live objects of one device.
             unsafe { s.visual.SetContent(&surface) }
                 .map_err(win("render: IDCompositionVisual::SetContent"))?;

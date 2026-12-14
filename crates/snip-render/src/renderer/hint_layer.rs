@@ -138,6 +138,7 @@ impl Renderer {
                 device: layers.device.clone(),
                 visual: layers.hint.clone(),
                 surface,
+                opaque: false,
                 drawing: None,
                 area: None,
                 origin: None,

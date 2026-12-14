@@ -1236,6 +1236,7 @@ fn the_helpers_answer_leaves_the_focus_to_the_activation() {
             target,
             shown_over: GAME,
             since: Instant::now(),
+            attempts: 1,
         });
         state.on_foreground_done(7, true);
         assert!(state.session.as_ref().unwrap().had_focus);

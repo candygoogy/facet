@@ -68,12 +68,13 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, CreateWindowExW, DispatchMessageW,
     GetClipCursor, GetCursorInfo, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic, MSG, PostMessageW,
-    RegisterClassW, SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_GETMOUSEHOVERTIME,
-    SPI_SETWORKAREA, SW_RESTORE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetForegroundWindow, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_SETTINGCHANGE, WNDCLASSW, WNDPROC, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic, IsWindow, IsWindowVisible,
+    MSG, PostMessageW, RegisterClassW, SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
+    SPI_GETMOUSEHOVERTIME, SPI_SETWORKAREA, SW_RESTORE, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE, WNDCLASSW, WNDPROC,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{BOOL, GUID, HSTRING, IInspectable, PCWSTR, PWSTR, w};
 
@@ -1358,15 +1359,20 @@ pub fn try_foreground(hwnd: isize) -> ForegroundTry {
 /// The foreground switch of [`try_foreground`] without its `SetFocus`, done on a helper
 /// thread so the thread that owns `hwnd` keeps painting while the program in front lets
 /// go. Windows grants the foreground per process, so the helper has the UI thread's right.
-/// When done it posts `msg` to `hwnd` with `wparam`, and an `lparam` of 1 when
-/// `SetForegroundWindow` reported success; the owner then calls [`take_foreground`], which
-/// returns at once when the switch went through and sets the focus on its own thread.
+/// If the first `SetForegroundWindow` fails (for instance over a busy game whose thread
+/// momentarily refuses `AttachThreadInput`), the helper retries once off the UI thread
+/// while `hwnd` stays visible; on success it waits briefly for `GetForegroundWindow` to
+/// reflect `hwnd` so the UI thread sees it at once. When done it posts `msg` to `hwnd`
+/// with `wparam`, and an `lparam` of 1 when `SetForegroundWindow` reported success.
 /// False when the helper thread cannot be started: nothing is posted then.
 pub fn take_foreground_on_helper(hwnd: isize, msg: u32, wparam: usize) -> bool {
     use std::sync::OnceLock;
     use std::sync::mpsc::{Sender, channel};
+    use std::time::{Duration, Instant};
     /// A window, the message posted to it when done, and its `wparam`.
     type Job = (isize, u32, usize);
+    const HELPER_RETRY_WAIT: Duration = Duration::from_millis(8);
+    const HELPER_SETTLE_WAIT: Duration = Duration::from_millis(12);
     static HELPER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
     let helper = HELPER.get_or_init(|| {
         let (send, jobs) = channel::<Job>();
@@ -1376,23 +1382,50 @@ pub fn take_foreground_on_helper(hwnd: isize, msg: u32, wparam: usize) -> bool {
                 for (hwnd, msg, wparam) in jobs {
                     let target = HWND(hwnd as *mut _);
                     // SAFETY: plain calls; an invalid window handle makes them fail, not
-                    // misbehave. The input attachment is undone before the post.
+                    // misbehave. Every input attachment is undone before sleeping or posting.
                     let set = unsafe {
-                        let foreground = GetForegroundWindow();
-                        if foreground == target {
-                            true
-                        } else {
+                        let mut set = false;
+                        for attempt in 0..2u8 {
+                            if GetForegroundWindow() == target {
+                                set = true;
+                                break;
+                            }
+                            if attempt > 0 {
+                                if !IsWindow(Some(target)).as_bool()
+                                    || !IsWindowVisible(target).as_bool()
+                                {
+                                    break;
+                                }
+                                std::thread::sleep(HELPER_RETRY_WAIT);
+                                if GetForegroundWindow() == target {
+                                    set = true;
+                                    break;
+                                }
+                            }
+                            let foreground = GetForegroundWindow();
                             let their_thread = GetWindowThreadProcessId(foreground, None);
                             let our_thread = GetCurrentThreadId();
                             let attached = their_thread != 0
                                 && their_thread != our_thread
                                 && AttachThreadInput(our_thread, their_thread, true).as_bool();
-                            let set = SetForegroundWindow(target).as_bool();
+                            set = SetForegroundWindow(target).as_bool();
                             if attached {
                                 let _ = AttachThreadInput(our_thread, their_thread, false);
                             }
-                            set
+                            if set {
+                                let settled = Instant::now();
+                                while GetForegroundWindow() != target
+                                    && settled.elapsed() < HELPER_SETTLE_WAIT
+                                    && IsWindowVisible(target).as_bool()
+                                {
+                                    std::thread::sleep(Duration::from_millis(1));
+                                }
+                                if GetForegroundWindow() == target {
+                                    break;
+                                }
+                            }
                         }
+                        set
                     };
                     // SAFETY: posting to a window handle; a vanished one fails harmlessly.
                     let _ = unsafe {

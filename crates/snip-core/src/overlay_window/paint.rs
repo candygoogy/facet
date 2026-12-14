@@ -825,23 +825,50 @@ impl State {
                         layer.shown_key = None;
                         marks_presented = Some(Instant::now());
                         presented_marks = true;
+                        let immediate = use_immediate_present(
+                            unveiling,
+                            s.activation,
+                            s.full_screen_app.is_some(),
+                            w.presented_at.map(|at| now.saturating_duration_since(at)),
+                            w.vblank.nominal_period(),
+                        );
                         match &changed {
-                            Changed::Whole => layer.target.present()?,
+                            Changed::Whole => {
+                                if immediate {
+                                    layer.target.present_immediate()?;
+                                } else {
+                                    layer.target.present()?;
+                                }
+                            }
                             Changed::Parts(parts) => {
                                 if origin.left == 0 && origin.top == 0 {
-                                    layer.target.present_parts(parts)?;
+                                    if immediate {
+                                        layer.target.present_parts_immediate(parts)?;
+                                    } else {
+                                        layer.target.present_parts(parts)?;
+                                    }
                                 } else if parts.len() <= 16 {
                                     let mut local = [Rect::default(); 16];
                                     for (dst, src) in local.iter_mut().zip(parts.iter()) {
                                         *dst = src.translate(-origin.left, -origin.top);
                                     }
-                                    layer.target.present_parts(&local[..parts.len()])?;
+                                    if immediate {
+                                        layer
+                                            .target
+                                            .present_parts_immediate(&local[..parts.len()])?;
+                                    } else {
+                                        layer.target.present_parts(&local[..parts.len()])?;
+                                    }
                                 } else {
                                     let local: Vec<Rect> = parts
                                         .iter()
                                         .map(|r| r.translate(-origin.left, -origin.top))
                                         .collect();
-                                    layer.target.present_parts(&local)?;
+                                    if immediate {
+                                        layer.target.present_parts_immediate(&local)?;
+                                    } else {
+                                        layer.target.present_parts(&local)?;
+                                    }
                                 }
                             }
                         }
@@ -1610,6 +1637,33 @@ fn label_covered(
     overlaps(label, RectF::from(l.lens.frame)) || overlaps(label, l.lens.label)
 }
 
+/// Whether the marks swap chain should present with `SyncInterval = 0`
+/// (`present_immediate` / `present_parts_immediate`) rather than `SyncInterval = 1`:
+/// - `unveiling`: the overlay's first visible frame on a newly shown window, so an in-flight
+///   game VRR refresh cannot stall the first present (the D3D11 draw fence in `unveil_wait`
+///   still guarantees the marks finish drawing before `set_marks(1.0)` commits).
+/// - Unfocused over a full-screen game after sitting longer than 1.25 nominal refreshes since
+///   the previous present: because the game keeps Windows foreground, FreeSync stays active
+///   and stretches idle vblanks to the game's frame rate (e.g. 60 Hz / 16.7 ms); presenting
+///   with `SyncInterval = 0` once past 1.25 refreshes submits the new pointer position
+///   immediately while keeping 240 Hz bursts paced at `SyncInterval = 1`.
+fn use_immediate_present(
+    unveiling: bool,
+    activation: super::Activation,
+    over_full_screen_app: bool,
+    since_present: Option<Duration>,
+    nominal_period: Option<Duration>,
+) -> bool {
+    if unveiling {
+        return true;
+    }
+    if activation != super::Activation::Unfocused || !over_full_screen_app {
+        return false;
+    }
+    let period = nominal_period.unwrap_or(Duration::from_micros(4_167));
+    since_present.is_none_or(|d| d >= period.mul_f64(1.25))
+}
+
 /// The trace's `kind` of a frame painted while `press` is held ([`frame_trace`]).
 fn trace_kind(press: Press) -> TraceKind {
     match press {
@@ -1730,5 +1784,66 @@ mod key_tests {
             before, after_landing,
             "marks frame key must update once the flight lands on zone_b"
         );
+    }
+
+    #[test]
+    fn immediate_present_runs_on_unveil_and_unfocused_game_vrr_gaps_only() {
+        use super::super::Activation;
+        let hz240 = Some(Duration::from_micros(4_167));
+        // Unveiling (first visible frame) always presents immediately.
+        assert!(use_immediate_present(
+            true,
+            Activation::Focused,
+            false,
+            Some(Duration::from_millis(1)),
+            hz240
+        ));
+        // Focused drags (desktop or over a game) always stay vblank-paced.
+        assert!(!use_immediate_present(
+            false,
+            Activation::Focused,
+            true,
+            Some(Duration::from_millis(20)),
+            hz240
+        ));
+        assert!(!use_immediate_present(
+            false,
+            Activation::Focused,
+            false,
+            None,
+            hz240
+        ));
+        // Unfocused over the desktop (no full-screen game) stays vblank-paced.
+        assert!(!use_immediate_present(
+            false,
+            Activation::Unfocused,
+            false,
+            Some(Duration::from_millis(20)),
+            hz240
+        ));
+        // Unfocused over a full-screen game: fast 240 Hz animations (< 1.25x period) stay
+        // SyncInterval=1 so the waitable object paces them without spinning, while moves
+        // past 1.25x period (e.g. 125 Hz = 8 ms, or first frame after idle) present immediately.
+        assert!(!use_immediate_present(
+            false,
+            Activation::Unfocused,
+            true,
+            Some(Duration::from_micros(4_167)),
+            hz240
+        ));
+        assert!(use_immediate_present(
+            false,
+            Activation::Unfocused,
+            true,
+            Some(Duration::from_millis(8)),
+            hz240
+        ));
+        assert!(use_immediate_present(
+            false,
+            Activation::Unfocused,
+            true,
+            None,
+            hz240
+        ));
     }
 }
