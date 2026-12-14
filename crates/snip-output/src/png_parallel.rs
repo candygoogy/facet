@@ -108,6 +108,15 @@ impl StreamState<'_> {
     }
 }
 
+/// Trims oversized spare capacity before returning an encoded PNG (pins and clipboard cache
+/// retain the returned `Vec<u8>`).
+fn trim_spare(out: &mut Vec<u8>) {
+    let spare = out.capacity().saturating_sub(out.len());
+    if spare > (out.len() / 8).max(16 * 1024) {
+        out.shrink_to_fit();
+    }
+}
+
 /// Assembles deferred `fast` stripes into a PNG, checking `stop_atomic` before every `IDAT`
 /// chunk and once more before returning so a late clipboard replacement aborts immediately.
 fn assemble_fast_parts(
@@ -119,24 +128,28 @@ fn assemble_fast_parts(
     if stop_atomic.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return Err(Halt::Nothing);
     }
-    let mut total_idat = 4usize;
     let mut combined_adler = 1u32;
-    for (bytes, adler, len) in &parts {
-        total_idat = total_idat.saturating_add(bytes.len());
-        if *len > 0 {
-            combined_adler = adler32_combine(combined_adler, *adler, *len);
+    for &(_, adler, len) in &parts {
+        if len > 0 {
+            combined_adler = adler32_combine(combined_adler, adler, len);
         }
     }
     if let Some(last) = parts.last_mut() {
         last.0.extend_from_slice(&combined_adler.to_be_bytes());
     }
 
-    let chunk_overhead = total_idat.div_ceil(CHUNK_BYTES).saturating_mul(12);
-    let mut out = Vec::with_capacity(
-        total_idat
-            .saturating_add(chunk_overhead)
-            .saturating_add(128),
-    );
+    // Sum per-stripe chunk counts after appending Adler-32 so the reservation matches the exact
+    // output size (signature 8 + IHDR 25 + 12 bytes per IDAT chunk + IEND 12) with zero growth.
+    let mut total_idat = 0usize;
+    let mut idat_chunks = 0usize;
+    for (bytes, _, _) in &parts {
+        total_idat = total_idat.saturating_add(bytes.len());
+        idat_chunks = idat_chunks.saturating_add(bytes.len().div_ceil(CHUNK_BYTES));
+    }
+    let exact_len = 45usize
+        .saturating_add(total_idat)
+        .saturating_add(idat_chunks.saturating_mul(12));
+    let mut out = Vec::with_capacity(exact_len);
     {
         let mut encoder = png::Encoder::new(&mut out, size.w, size.h);
         encoder.set_color(colour);
@@ -156,10 +169,8 @@ fn assemble_fast_parts(
         }
         writer.finish()?;
     }
-    let spare = out.capacity().saturating_sub(out.len());
-    if spare > (out.len() / 4).max(64 * 1024) {
-        out.shrink_to_fit();
-    }
+    debug_assert_eq!(out.len(), exact_len);
+    trim_spare(&mut out);
     Ok(out)
 }
 
@@ -301,6 +312,7 @@ pub(crate) fn encode_parallel(
                 return Err(Halt::Nothing);
             }
         }
+        trim_spare(&mut out);
         return Ok(out);
     }
 
@@ -1821,6 +1833,61 @@ mod tests {
             !out.windows(4).any(|w| w == b"IDAT"),
             "no IDAT chunk written after stop (len={})",
             out.len()
+        );
+    }
+
+    #[test]
+    fn parallel_png_outputs_keep_tight_capacity() {
+        // Flat parallel save: initial capacity estimate far exceeds compressed length, so
+        // `trim_spare` must shrink it down before returning (pins retain the `Vec`).
+        let mut flat = Bitmap::new(Size { w: 1024, h: 512 });
+        flat.bgra.fill(255);
+        let saved_flat = encode_png(&flat);
+        assert!(
+            saved_flat.capacity() <= saved_flat.len() + (saved_flat.len() / 8).max(16 * 1024),
+            "flat save retained excess cap {} for len {}",
+            saved_flat.capacity(),
+            saved_flat.len()
+        );
+
+        // Noisy multi-IDAT semi-transparent image (tall enough to trigger 16 stripes on
+        // callback fast PNG): verify tight capacity on streaming save and exact reservation on
+        // deferred fast PNG.
+        let (w, h) = (512u32, 1024u32);
+        let mut noisy = Bitmap::new(Size { w, h });
+        let mut rng = 0x9E37_79B9u32;
+        for px in noisy.bgra.as_chunks_mut::<4>().0 {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            let a = (rng as u8).max(1);
+            let pre = |v: u8| ((u32::from(v) * u32::from(a) + 127) / 255) as u8;
+            *px = [
+                pre((rng >> 8) as u8),
+                pre((rng >> 16) as u8),
+                pre((rng >> 24) as u8),
+                a,
+            ];
+        }
+        let saved_noisy = encode_png(&noisy);
+        assert!(
+            saved_noisy.capacity() <= saved_noisy.len() + (saved_noisy.len() / 8).max(16 * 1024),
+            "noisy save retained excess cap {} for len {}",
+            saved_noisy.capacity(),
+            saved_noisy.len()
+        );
+        let fast_cb = encode_png_fast(&noisy, || false).unwrap();
+        assert_eq!(
+            fast_cb.capacity(),
+            fast_cb.len(),
+            "deferred fast callback PNG should reserve exact capacity"
+        );
+        let fast_atomic =
+            crate::encode::encode_png_fast_atomic(&noisy, &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            fast_atomic.capacity(),
+            fast_atomic.len(),
+            "deferred fast atomic PNG should reserve exact capacity"
         );
     }
 }
