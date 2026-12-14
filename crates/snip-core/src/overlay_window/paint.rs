@@ -9,7 +9,8 @@ use snip_render::marks_leave;
 use snip_render::{
     Bar, Changed, Chip, ChipsView, ControlId, DrawingView, Entrance, Footprint, Highlights,
     LensView, MarkupView, Motion, OverlayView, Target, TextView, changed_parts, dim_bands,
-    dim_for_theme, footprint, paint_marks, paint_marks_parts, paint_picture, size_label_at,
+    dim_for_theme, footprint, paint_marks, paint_marks_parts, paint_picture, pin_rect_at_zone,
+    size_label_at,
 };
 use snip_win::WinError;
 
@@ -476,7 +477,38 @@ impl State {
         if !exiting && s.hint.is_none() && s.motion.hint_opacity(now).is_none() {
             s.hint_leaving = None;
         }
+        let scale = s.bar.scale_percent;
         let is_extractor = s.is_extractor();
+        // A zones breadcrumb is pinned to the zone line's current rect at every frame of its
+        // spring flight (size-label rule, clamped to the monitor). Its surface paints once for
+        // the landing spot (`hint_glide`) and glides by DirectComposition visual offset alone.
+        let mut hint_glide: Option<(Rect, Rect)> = None;
+        if !exiting
+            && let Some(z) = zone
+            && let Some((tip, _)) = s.hint.as_mut()
+            && tip.crumb.is_some()
+        {
+            let w = tip.rect.right - tip.rect.left;
+            let h = tip.rect.bottom - tip.rect.top;
+            let cur_bounds = self
+                .layout
+                .nearest(Point {
+                    x: z.rect.left,
+                    y: z.rect.top,
+                })
+                .bounds;
+            tip.rect = pin_rect_at_zone(z.rect, w, h, cur_bounds, scale);
+            let target_bounds = self
+                .layout
+                .nearest(Point {
+                    x: z.target.left,
+                    y: z.target.top,
+                })
+                .bounds;
+            let target_rect = pin_rect_at_zone(z.target, w, h, target_bounds, scale);
+            hint_glide = Some((target_rect, z.target));
+        }
+        let hint_leaving = s.hint.is_none() && s.hint_leaving.is_some();
         let hint_want = if exiting {
             None
         } else {
@@ -484,7 +516,6 @@ impl State {
             let tip = s.hint.as_ref().map(|(t, _)| t).or(s.hint_leaving.as_ref());
             tip.zip(opacity)
         };
-        let scale = s.bar.scale_percent;
         // What every window's frame key shares, hashed once for this pass at the first
         // window that needs a key ([`frame_key_shared`]).
         let mut shared_key: Option<DefaultHasher> = None;
@@ -950,6 +981,8 @@ impl State {
                     &self.renderer,
                     &super::hint::HintPass {
                         want: hint_want,
+                        glide_target: hint_glide,
+                        leaving: hint_leaving,
                         selection,
                         marks_motion: &motion.marks,
                         extractor: is_extractor,

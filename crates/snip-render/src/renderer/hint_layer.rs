@@ -20,14 +20,19 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::Interface;
 
 use super::{Image, Layers, Renderer, SurfaceLayer, Target, win};
-use crate::controls::{SelectionMotion, Tooltip, hint_shadow_reach_px, paint_hint_with};
-use crate::overlay::marks_hole;
+use crate::controls::{SelectionMotion, Tooltip, hint_shadow_reach_px, paint_hint_at};
+use crate::overlay::{Hole, marks_hole};
 use crate::painter::{Backdrop, Under};
 
 /// Everything needed to paint a hint or breadcrumb into [`HintLayer`].
 pub struct HintView<'a> {
     /// The tooltip or zones breadcrumb to paint.
     pub tooltip: &'a Tooltip,
+    /// When a zones breadcrumb is gliding to a target zone, `(landing_rect, target_zone)` in
+    /// virtual-desktop pixels: the breadcrumb's pixels (including acrylic backdrop) are painted
+    /// once for `landing_rect` over `target_zone`, and every frame of the glide only moves the
+    /// DirectComposition visual's offset and clip to `tooltip.rect` with zero D2D repaints.
+    pub glide_target: Option<(Rect, Rect)>,
     /// This window's monitor bounds, in virtual-desktop pixels.
     pub monitor: Rect,
     /// The current selection (used for acrylic's undimmed hole).
@@ -53,8 +58,14 @@ pub struct HintView<'a> {
 /// Key of what is currently painted into [`HintLayer`]'s virtual surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PaintKey {
-    tooltip_hash: u64,
-    local: Rect,
+    /// Hash of text, breadcrumb runs, and panel size (independent of screen position).
+    content_hash: u64,
+    /// Virtual-desktop rect whose pixels were painted (relevant when `transparency` is on).
+    paint_rect: Rect,
+    /// `None` when the full shadow box fits in the virtual surface (surface pixels sit at
+    /// `(reach, reach)` and move by visual offset/clip); `Some(local)` on the tiny-surface
+    /// fallback clipped to `local`.
+    clipped_local: Option<Rect>,
     dark: bool,
     accent: [u8; 4],
     scale_percent: u32,
@@ -63,12 +74,27 @@ struct PaintKey {
     hole_hash: u64,
 }
 
+/// Where [`HintLayer`]'s visual is currently placed and clipped (window-local pixels).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Placement {
+    /// Visible shadow-inclusive bounds in monitor-local pixels.
+    visible_local: Rect,
+    /// Panel rect in monitor-local pixels, for tests.
+    panel_local: Rect,
+    /// Visual `SetOffsetX2` / `SetOffsetY2` in monitor-local pixels.
+    offset: (i32, i32),
+    /// Visual `SetClip2` in visual-local pixels.
+    clip: Rect,
+}
+
 /// One overlay window's DirectComposition hint/breadcrumb layer ([`Renderer::hint_layer`]).
 pub struct HintLayer {
     visual: IDCompositionVisual,
     target: Target,
-    /// Where the hint is placed (window pixels), if currently shown.
-    placed: Option<Rect>,
+    /// Virtual surface dimensions, in physical pixels.
+    size: Size,
+    /// Where the hint visual is currently placed, if shown.
+    placed: Option<Placement>,
     /// Key of the pixels currently in the virtual surface; `None` when cleared/forgotten.
     painted: Option<PaintKey>,
     /// How many times the hint surface was painted, for tests.
@@ -104,9 +130,10 @@ impl Renderer {
             (v, s)
         };
         let ctx = self.context()?;
+        let surf_size = Size { w, h };
         let target = self.surface_target(
             ctx,
-            Size { w, h },
+            surf_size,
             SurfaceLayer {
                 device: layers.device.clone(),
                 visual: layers.hint.clone(),
@@ -120,6 +147,7 @@ impl Renderer {
         Ok(HintLayer {
             visual: layers.hint.clone(),
             target,
+            size: surf_size,
             placed: None,
             painted: None,
             paints: 0,
@@ -128,39 +156,106 @@ impl Renderer {
 }
 
 impl HintLayer {
-    /// Paints `view` at full opacity into the sparse virtual surface when its pixels or
-    /// placement changed, positioning `Layers::hint` at the hint's monitor-local bounds.
+    /// Paints `view` at full opacity into the sparse virtual surface when its pixels changed,
+    /// positioning `Layers::hint` at the hint's monitor-local bounds. During a breadcrumb
+    /// glide (`view.glide_target.is_some()`), only the visual's offset and clip are updated
+    /// on frames after the first paint, with zero D2D work.
     /// Returns `Ok(true)` when the visual or surface changed and needs a commit.
     pub fn paint(&mut self, frozen_part: &Image, view: &HintView<'_>) -> Result<bool, WinError> {
         let reach = hint_shadow_reach_px(view.scale_percent);
-        let area = Rect {
+        let full = Rect {
             left: view.tooltip.rect.left - reach,
             top: view.tooltip.rect.top - reach,
             right: view.tooltip.rect.right + reach,
             bottom: view.tooltip.rect.bottom + reach,
         };
-        let Some(area) = area.intersect(&view.monitor) else {
+        let Some(visible) = full.intersect(&view.monitor) else {
             return self.hide();
         };
-        let local = area.translate(-view.monitor.left, -view.monitor.top);
-        let w = local.width();
-        let h = local.height();
-        if w == 0 || h == 0 {
+        let local = visible.translate(-view.monitor.left, -view.monitor.top);
+        if local.is_empty() {
             return self.hide();
         }
-        let (hole, rect_hole) = marks_hole(view.selection, view.marks_motion, view.extractor);
-        let key = paint_key(view, local, &hole, rect_hole);
-        if self.painted == Some(key) && self.placed == Some(local) {
-            return Ok(false);
-        }
-        // Always paint into `(0, 0..w, h)` of the sparse virtual surface and offset/clip the
-        // visual so every wheel step and pointer move reuses the same surface tiles.
-        let draw_rect = Rect {
-            left: 0,
-            top: 0,
-            right: w as i32,
-            bottom: h as i32,
+        let panel_local = view
+            .tooltip
+            .rect
+            .translate(-view.monitor.left, -view.monitor.top);
+        let full_fits = full.width() <= self.size.w && full.height() <= self.size.h;
+        let (paint_rect, placement, draw_rect, origin_vd) = if full_fits {
+            let paint_rect = match view.glide_target {
+                Some((target_rect, _)) => clamp_rect_to(target_rect, view.monitor),
+                None => view.tooltip.rect,
+            };
+            let placement = Placement {
+                visible_local: local,
+                panel_local,
+                offset: (full.left - view.monitor.left, full.top - view.monitor.top),
+                clip: Rect {
+                    left: visible.left - full.left,
+                    top: visible.top - full.top,
+                    right: visible.right - full.left,
+                    bottom: visible.bottom - full.top,
+                },
+            };
+            // Always paint the panel + full shadow into `(0, 0..full_w, full_h)` so moving
+            // anywhere on the monitor (including right against its edges) only moves the
+            // visual's offset and clip without repainting the virtual surface.
+            let draw_rect = Rect {
+                left: 0,
+                top: 0,
+                right: full.width() as i32,
+                bottom: full.height() as i32,
+            };
+            (
+                paint_rect,
+                placement,
+                draw_rect,
+                (paint_rect.left - reach, paint_rect.top - reach),
+            )
+        } else {
+            let placement = Placement {
+                visible_local: local,
+                panel_local,
+                offset: (local.left, local.top),
+                clip: Rect {
+                    left: 0,
+                    top: 0,
+                    right: local.width() as i32,
+                    bottom: local.height() as i32,
+                },
+            };
+            let draw_rect = Rect {
+                left: 0,
+                top: 0,
+                right: local.width() as i32,
+                bottom: local.height() as i32,
+            };
+            (
+                view.tooltip.rect,
+                placement,
+                draw_rect,
+                (visible.left, visible.top),
+            )
         };
+        let (hole, rect_hole) = match view.glide_target {
+            Some((_, target_zone)) if full_fits => (Hole::rect(target_zone), Some(target_zone)),
+            _ => marks_hole(view.selection, view.marks_motion, view.extractor),
+        };
+        let key = paint_key(
+            view,
+            paint_rect,
+            (!full_fits).then_some(local),
+            &hole,
+            rect_hole,
+        );
+        if self.painted == Some(key) {
+            if self.placed == Some(placement) {
+                return Ok(false);
+            }
+            self.place_visual(placement)?;
+            self.placed = Some(placement);
+            return Ok(true);
+        }
         // Unknown until painting succeeds.
         self.painted = None;
         let under = Under {
@@ -176,10 +271,11 @@ impl HintLayer {
         let under = view.transparency.then_some(&under);
         let mut p = self.target.begin_area(draw_rect)?;
         p.clear([0, 0, 0, 0]);
-        p.translate(-area.left as f32, -area.top as f32, |p| {
-            paint_hint_with(
+        p.translate(-origin_vd.0 as f32, -origin_vd.1 as f32, |p| {
+            paint_hint_at(
                 p,
                 view.tooltip,
+                paint_rect,
                 view.dark,
                 view.accent,
                 view.scale_percent,
@@ -189,24 +285,37 @@ impl HintLayer {
             );
         });
         p.finish()?;
-        let clip = D2D_RECT_F {
-            left: 0.0,
-            top: 0.0,
-            right: w as f32,
-            bottom: h as f32,
-        };
-        // SAFETY: plain calls on a live visual of this device.
-        unsafe {
-            self.visual
-                .SetOffsetX2(local.left as f32)
-                .and_then(|()| self.visual.SetOffsetY2(local.top as f32))
-                .and_then(|()| self.visual.SetClip2(&clip))
-        }
-        .map_err(win("render: HintLayer::place"))?;
-        self.placed = Some(local);
+        self.place_visual(placement)?;
+        self.placed = Some(placement);
         self.painted = Some(key);
         self.paints = self.paints.saturating_add(1);
         Ok(true)
+    }
+
+    fn place_visual(&self, placement: Placement) -> Result<(), WinError> {
+        let prev_offset = self.placed.map(|p| p.offset);
+        let prev_clip = self.placed.map(|p| p.clip);
+        // SAFETY: plain calls on a live visual of this device.
+        unsafe {
+            if prev_offset != Some(placement.offset) {
+                self.visual
+                    .SetOffsetX2(placement.offset.0 as f32)
+                    .and_then(|()| self.visual.SetOffsetY2(placement.offset.1 as f32))
+                    .map_err(win("render: HintLayer::place"))?;
+            }
+            if prev_clip != Some(placement.clip) {
+                let clip = D2D_RECT_F {
+                    left: placement.clip.left as f32,
+                    top: placement.clip.top as f32,
+                    right: placement.clip.right as f32,
+                    bottom: placement.clip.bottom as f32,
+                };
+                self.visual
+                    .SetClip2(&clip)
+                    .map_err(win("render: HintLayer::place"))?;
+            }
+        }
+        Ok(())
     }
 
     /// Hides the hint visual by setting an empty clip; returns `Ok(true)` if it was placed.
@@ -221,9 +330,14 @@ impl HintLayer {
         Ok(true)
     }
 
-    /// Where the hint is placed (window pixels), if currently shown.
+    /// Visible shadow-inclusive bounds of the hint (window pixels), if currently shown.
     pub fn placed(&self) -> Option<Rect> {
-        self.placed
+        self.placed.map(|p| p.visible_local)
+    }
+
+    /// Where the hint's panel is currently placed (window pixels), if shown, for tests.
+    pub fn panel(&self) -> Option<Rect> {
+        self.placed.map(|p| p.panel_local)
     }
 
     /// How many times the hint surface has been painted, for tests.
@@ -244,20 +358,41 @@ impl HintLayer {
     }
 }
 
+/// Clamps `r` (keeping its size) inside `bounds` so acrylic sampling stays on this monitor
+/// even if a gliding breadcrumb's target lies on another monitor.
+fn clamp_rect_to(r: Rect, bounds: Rect) -> Rect {
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    let left = r
+        .left
+        .clamp(bounds.left, (bounds.right - w).max(bounds.left));
+    let top = r.top.clamp(bounds.top, (bounds.bottom - h).max(bounds.top));
+    Rect {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
 fn paint_key(
     view: &HintView<'_>,
-    local: Rect,
-    hole: &crate::overlay::Hole,
+    paint_rect: Rect,
+    clipped_local: Option<Rect>,
+    hole: &Hole,
     rect_hole: Option<Rect>,
 ) -> PaintKey {
     let mut th = DefaultHasher::new();
-    view.tooltip.hash(&mut th);
+    view.tooltip.text.hash(&mut th);
+    view.tooltip.crumb.hash(&mut th);
+    (view.tooltip.rect.right - view.tooltip.rect.left).hash(&mut th);
+    (view.tooltip.rect.bottom - view.tooltip.rect.top).hash(&mut th);
     let mut hh = DefaultHasher::new();
     if view.transparency {
         match rect_hole {
             Some(r) => {
                 1u8.hash(&mut hh);
-                r.intersect(&view.tooltip.rect).hash(&mut hh);
+                r.intersect(&paint_rect).hash(&mut hh);
             }
             None => {
                 let pts = hole.points();
@@ -275,8 +410,18 @@ fn paint_key(
         }
     }
     PaintKey {
-        tooltip_hash: th.finish(),
-        local,
+        content_hash: th.finish(),
+        paint_rect: if view.transparency {
+            paint_rect
+        } else {
+            Rect {
+                left: 0,
+                top: 0,
+                right: paint_rect.right - paint_rect.left,
+                bottom: paint_rect.bottom - paint_rect.top,
+            }
+        },
+        clipped_local,
         dark: view.dark,
         accent: view.accent,
         scale_percent: view.scale_percent,

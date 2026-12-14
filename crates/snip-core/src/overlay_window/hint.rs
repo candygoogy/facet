@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use snip_geometry::Selection;
+use snip_geometry::{Rect, Selection};
 use snip_render::{
     CubicCurve, HintLayer, HintOpacity, HintView, Renderer, SelectionMotion, Tooltip,
 };
@@ -38,6 +38,11 @@ pub(super) struct HintDone {
 /// Shared pass parameters for [`Window::put_hint`].
 pub(super) struct HintPass<'a> {
     pub(super) want: Option<(&'a Tooltip, HintOpacity)>,
+    /// `(landing_rect, target_zone)` when a zones breadcrumb is pinned to the zone line.
+    pub(super) glide_target: Option<(Rect, Rect)>,
+    /// True while a hint is fading out after `end_hint(true)`: reuse its already-painted
+    /// surface without repainting if the underlying zone finishes leaving first.
+    pub(super) leaving: bool,
     pub(super) selection: &'a Selection,
     pub(super) marks_motion: &'a SelectionMotion,
     pub(super) extractor: bool,
@@ -75,6 +80,12 @@ impl OverlayHint {
     #[cfg(test)]
     pub(super) fn paints(&self) -> u32 {
         self.layer.as_ref().map_or(0, HintLayer::paints)
+    }
+
+    /// Where this window's hint panel is placed (window pixels), if shown, for tests.
+    #[cfg(test)]
+    pub(super) fn panel(&self) -> Option<Rect> {
+        self.layer.as_ref().and_then(HintLayer::panel)
     }
 
     /// Marks the hint surface stale so the next frame repaints it (picture or theme change).
@@ -139,35 +150,40 @@ impl Window {
         let Some(layer) = self.hint.layer.as_mut() else {
             return Ok(HintDone::default());
         };
-        if self.hint.repaint {
-            layer.forget();
-            self.hint.repaint = false;
-        }
-        let view = HintView {
-            tooltip,
-            monitor: self.monitor.bounds,
-            selection: pass.selection,
-            marks_motion: pass.marks_motion,
-            extractor: pass.extractor,
-            dark: pass.dark,
-            accent: pass.accent,
-            scale_percent: pass.scale_percent,
-            dim: pass.dim,
-            backdrop: &self.backdrop,
-            transparency: pass.transparency,
-        };
-        let mut changed = match layer.paint(image, &view) {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("overlay: hint layer paint failed: {e}");
-                let _ = layer.hide();
-                let _ = self.stack.hide_hint();
-                self.hint.shown = false;
-                self.hint.opacity = None;
-                return Ok(HintDone {
-                    changed: true,
-                    shown: false,
-                });
+        let mut changed = if pass.leaving && layer.placed().is_some() && !self.hint.repaint {
+            false
+        } else {
+            if self.hint.repaint {
+                layer.forget();
+                self.hint.repaint = false;
+            }
+            let view = HintView {
+                tooltip,
+                glide_target: pass.glide_target,
+                monitor: self.monitor.bounds,
+                selection: pass.selection,
+                marks_motion: pass.marks_motion,
+                extractor: pass.extractor,
+                dark: pass.dark,
+                accent: pass.accent,
+                scale_percent: pass.scale_percent,
+                dim: pass.dim,
+                backdrop: &self.backdrop,
+                transparency: pass.transparency,
+            };
+            match layer.paint(image, &view) {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("overlay: hint layer paint failed: {e}");
+                    let _ = layer.hide();
+                    let _ = self.stack.hide_hint();
+                    self.hint.shown = false;
+                    self.hint.opacity = None;
+                    return Ok(HintDone {
+                        changed: true,
+                        shown: false,
+                    });
+                }
             }
         };
         if layer.placed().is_none() {

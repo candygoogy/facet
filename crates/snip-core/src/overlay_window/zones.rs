@@ -5,9 +5,9 @@
 //! [`ZoneProvider`] whose workers gather them off this thread; a hover only hit tests what
 //! it has.
 //!
-//! Each wheel step shows the chain under the pointer as a breadcrumb beside it ("Window ›
-//! Panel › List | 420 × 300", the picked level bold, the size in the accent) for
-//! [`CRUMB_SHOWS`]; the first
+//! Each wheel step shows the chain under the pointer as a breadcrumb pinned to the lit
+//! zone's top-left corner ("Window › Panel › List | 420 × 300", the picked level bold, the
+//! size in the accent, gliding with the zone line's spring) for [`CRUMB_SHOWS`]; the first
 //! [`ZONES_HINT_TIMES`] times a zone with levels rests [`ZONES_HINT_REST`], "Scroll to pick
 //! a larger or smaller part" shows instead, never again once the wheel has stepped. Both are
 //! the overlay's hint ([`State::show_hint`]): WinUI's ToolTip look and fade, one at a time,
@@ -36,7 +36,6 @@
 //! Space mutes zones for the rest of the capture (the lit one leaves with its usual fade),
 //! and Space again brings them back, lit where the pointer has settled; not remembered.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1564,8 +1563,8 @@ impl State {
 
     /// The wheel stepped a level: the hint about it is done with for good (its count
     /// becomes [`ZONES_HINT_TIMES`], for Core to write), and the breadcrumb of the chain
-    /// under the pointer shows beside it, in the hint's place, for [`CRUMB_SHOWS`]. Returns
-    /// true when the hint was shown (which already calls [`State::redraw`]).
+    /// under the pointer shows pinned to the lit zone's top-left corner, for [`CRUMB_SHOWS`].
+    /// Returns true when the hint was shown (which already calls [`State::redraw`]).
     fn show_crumbs(&mut self, picked: Option<Zone>) -> bool {
         if self.zones_hint_shown < ZONES_HINT_TIMES {
             self.zones_hint_shown = ZONES_HINT_TIMES;
@@ -1574,7 +1573,7 @@ impl State {
         let Some(s) = &mut self.session else {
             return false;
         };
-        let (Some(picked), Some(p)) = (picked, s.last_pointer) else {
+        let Some(picked) = picked else {
             return false;
         };
         let Some(at) = s.zones.chain.iter().position(|z| *z == picked) else {
@@ -1597,7 +1596,7 @@ impl State {
             })
             .map_or("", |w| w.title.as_str());
         let (text, crumb) = breadcrumb(&s.zones.chain, at, title, size);
-        self.show_hint_runs(Cow::Owned(text), Some(crumb), p, CRUMB_SHOWS)
+        self.show_crumb(text, crumb, rect, CRUMB_SHOWS)
     }
 
     /// The window under the pointer at `p` that may light a zone, as `(index in the list,
@@ -1928,7 +1927,7 @@ impl State {
             None => None,
         };
         changed |= s.selection.set_zone(picked.map(|z| z.rect));
-        // `show_crumbs` calls `show_hint_runs` -> `redraw`, painting both the new zone and
+        // `show_crumbs` calls `show_crumb` -> `redraw`, painting both the new zone and
         // its breadcrumb in one frame instead of presenting an intermediate frame with the
         // old hint.
         if !self.show_crumbs(picked) && changed {

@@ -131,11 +131,11 @@ pub use toolbar::{
     RecordAction, TextTools, ToolbarKind, crop_toolbar, markup_toolbar, markup_toolbar_with_pin,
 };
 pub use tooltip::{
-    Crumb, START_OVER_AGAIN_HINT, START_OVER_HINT, Tooltip, hint_beside, hint_runs_width,
-    hint_text_width, paint_tooltip, paint_tooltip_tabular, paint_tooltip_with, prepare_hint,
-    tooltip_above, tooltip_for,
+    Crumb, START_OVER_AGAIN_HINT, START_OVER_HINT, Tooltip, hint_at_zone, hint_beside,
+    hint_runs_width, hint_text_width, paint_tooltip, paint_tooltip_tabular, paint_tooltip_with,
+    pin_rect_at_zone, prepare_hint, tooltip_above, tooltip_for,
 };
-pub(crate) use tooltip::{hint_shadow_reach_px, paint_hint_with};
+pub(crate) use tooltip::{hint_shadow_reach_px, paint_hint_at, paint_hint_with};
 pub use tray_menu::{
     TRAY_MENU_GAP_DIP, TRAY_MENU_TITLE, TrayItem, TrayKey, TrayMenu, TrayMenuContent, TrayMenuView,
     TrayResponse, paint_tray_menu, place_tray_menu, tray_menu,

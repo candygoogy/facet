@@ -436,6 +436,10 @@ pub(crate) enum Hole {
 }
 
 impl Hole {
+    pub(crate) fn rect(r: Rect) -> Hole {
+        Hole::Corners(corners(r))
+    }
+
     pub(crate) fn points(&self) -> &[PointF] {
         match self {
             Hole::Corners(c) => c,
@@ -2080,24 +2084,36 @@ fn size_label_rect<'v>(view: &'v OverlayView<'_>, shape: &Shape<'_>) -> Option<(
     Some((text, rect))
 }
 
+/// Top edge of a label of height `height` anchored to a zone's or selection's `anchor_top`
+/// on a monitor whose top is `monitor_top`, at `scale_percent`: [`LABEL_GAP_DIP`] above the
+/// corner when it fits on the monitor, or [`LABEL_GAP_DIP`] inside it when there is no room
+/// above. Shared by [`size_label_at`] and [`crate::pin_rect_at_zone`] so the selection's
+/// size label and the zones breadcrumb follow one rule.
+pub(crate) fn corner_label_top(
+    anchor_top: i32,
+    height: i32,
+    monitor_top: i32,
+    scale_percent: u32,
+) -> i32 {
+    let gap = dip_to_px(LABEL_GAP_DIP, scale_percent);
+    let above = anchor_top - gap - height;
+    // TODO(F7 observe): "Rectangle: size label while dragging": where it sits.
+    if above >= monitor_top {
+        above
+    } else {
+        anchor_top + gap
+    }
+}
+
 /// Where the size label `text` of a selection whose bounds are `selection` goes, on a
 /// monitor whose top is `monitor_top`, at the bar's `scale_percent`: above the selection's
 /// top-left corner, or inside it when there is no room. For the overlay, which fades it
 /// aside where the lens would cover it ([`MarkupView::label_fade`]).
 pub fn size_label_at(text: &str, selection: Rect, monitor_top: i32, scale_percent: u32) -> RectF {
-    let gap = dip_to_px(LABEL_GAP_DIP, scale_percent) as f32;
-    let f = RectF::from(selection);
-    let monitor_top = monitor_top as f32;
     let place = |height: f32| {
-        let above = f.top - gap - height;
-        // TODO(F7 observe): "Rectangle: size label while dragging": where it sits.
-        if above >= monitor_top {
-            above
-        } else {
-            f.top + gap
-        }
+        corner_label_top(selection.top, height as i32, monitor_top, scale_percent) as f32
     };
-    label_rect(text, f.left, place, scale_percent)
+    label_rect(text, selection.left as f32, place, scale_percent)
 }
 
 /// The alpha of the dim `dim` (0.0 to 1.0), as painted and as the compositor's dim
