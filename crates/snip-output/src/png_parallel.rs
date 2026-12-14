@@ -2171,4 +2171,59 @@ mod tests {
             "deferred fast atomic PNG should reserve exact capacity"
         );
     }
+
+    #[test]
+    fn parallel_png_save_completes_under_continuous_overlapping_copies() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let mut copy_threads = Vec::new();
+        for tid in 0..2usize {
+            let stop_c = Arc::clone(&stop);
+            let entered_c = Arc::clone(&entered);
+            copy_threads.push(std::thread::spawn(move || {
+                if tid == 1 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let start = Instant::now();
+                while !stop_c.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(2) {
+                    let ok = snip_win::split(1, &|_| {
+                        entered_c.fetch_add(1, Ordering::Release);
+                        std::thread::sleep(Duration::from_millis(2));
+                    });
+                    assert!(ok);
+                }
+            }));
+        }
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while entered.load(Ordering::Acquire) < 2 && Instant::now() < wait_deadline {
+            std::thread::yield_now();
+        }
+        assert!(entered.load(Ordering::Acquire) >= 2);
+
+        let mut flat = Bitmap::new(Size { w: 512, h: 512 });
+        flat.bgra.fill(255);
+        assert!(should_parallelize(&flat, false));
+
+        let (done_tx, done_rx) = channel();
+        let save_handle = std::thread::spawn(move || {
+            let png = encode_png(&flat);
+            let _ = done_tx.send(png.len());
+        });
+        let flat_len = done_rx.recv_timeout(Duration::from_millis(250));
+        assert!(
+            matches!(flat_len, Ok(len) if len > 0),
+            "flat 512x512 save starved under continuous overlapping copies: {flat_len:?}"
+        );
+        assert!(save_handle.join().is_ok());
+
+        stop.store(true, Ordering::Release);
+        for h in copy_threads {
+            assert!(h.join().is_ok());
+        }
+    }
 }
