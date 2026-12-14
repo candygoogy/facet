@@ -56,6 +56,8 @@
 //!   Traced since 2026-12-13: `cargo xtask smooth`'s window sweeps had no trace of the
 //!   frames that show a crossing, so a crossing the recorder fetched late could not be told
 //!   from one Facet committed late. These rows share no present with the swap chain's.
+//! - `sync_interval`: DXGI `SyncInterval` passed to `Present` / `Present1` (`0` for immediate,
+//!   `1` for vblank-synced, empty when no marks present ran such as `layers_only`).
 //!
 //! The Text extractor's "no text" toast is painted in the marks layer, so its frames during
 //! a press are traced with the press's. snip's own transient windows (the "copied" toast,
@@ -83,7 +85,7 @@ pub(crate) const COMPOSITOR_VAR: &str = "SNIP_FRAME_TRACE_COMPOSITOR";
 pub(crate) const COLUMNS: &str = "window,frame,signal_qpc,guard_next_vblank_qpc,\
 guard_check_qpc,guard_waited,guard_until_qpc,paint_start_qpc,present_done_qpc,\
 commit_done_qpc,present_id,present_count,present_refresh_count,sync_refresh_count,sync_qpc,\
-comp_next_frame_qpc,kind,marks_begun_qpc,marks_painted_qpc,highlight,layers_only";
+comp_next_frame_qpc,kind,marks_begun_qpc,marks_painted_qpc,highlight,layers_only,sync_interval";
 /// Lines kept ready for a session, so a press's frames seldom grow the buffer: about a
 /// minute of dragging at 240 Hz.
 const RESERVE: usize = 16_384;
@@ -178,6 +180,7 @@ pub(crate) struct TraceRow {
     pub marks_painted_qpc: Option<i64>,
     pub highlight: bool,
     pub layers_only: bool,
+    pub sync_interval: Option<u8>,
 }
 
 impl TraceRow {
@@ -213,6 +216,7 @@ impl TraceRow {
         field(out, self.marks_painted_qpc);
         field(out, Some(u8::from(self.highlight)));
         field(out, Some(u8::from(self.layers_only)));
+        field(out, self.sync_interval);
         out.push('\n');
     }
 }
@@ -335,15 +339,33 @@ mod tests {
             marks_painted_qpc: Some(1_404),
             highlight: false,
             layers_only: false,
+            sync_interval: Some(1),
         };
         let mut line = String::new();
         row.write_line(&mut line);
         assert_eq!(
             line,
-            "1,7,1000,1400,1010,1,1401,1402,1405,,42,41,300,301,1399,,markup,1403,1404,0,0\n"
+            "1,7,1000,1400,1010,1,1401,1402,1405,,42,41,300,301,1399,,markup,1403,1404,0,0,1\n"
         );
+        // Immediate present (`sync_interval = 0`) vs layers-only (`sync_interval = None`).
+        let mut imm = String::new();
+        TraceRow {
+            sync_interval: Some(0),
+            ..TraceRow::default()
+        }
+        .write_line(&mut imm);
+        assert!(imm.ends_with(",0,0,0\n"));
+        let mut layers = String::new();
+        TraceRow {
+            layers_only: true,
+            sync_interval: None,
+            ..TraceRow::default()
+        }
+        .write_line(&mut layers);
+        assert!(layers.ends_with(",0,1,\n"));
         // The kind follows the older file's columns.
         assert!(COLUMNS.contains(",comp_next_frame_qpc,kind,"));
+        assert!(COLUMNS.ends_with(",layers_only,sync_interval"));
         assert_eq!(
             line.trim_end().split(',').count(),
             COLUMNS.split(',').count()
@@ -368,8 +390,8 @@ mod tests {
         .write_line(&mut through);
         assert_eq!(
             through,
-            "0,0,,,5,0,,0,,,,,,,,,select,,,0,0\n0,0,,,,0,,0,,,,,,,,,select,,,0,0\n\
-             0,0,,,,0,,0,,,,,,,,,other,,,0,0\n0,0,,,,0,,0,,,,,,,,,free,,,0,0\n"
+            "0,0,,,5,0,,0,,,,,,,,,select,,,0,0,\n0,0,,,,0,,0,,,,,,,,,select,,,0,0,\n\
+             0,0,,,,0,,0,,,,,,,,,other,,,0,0,\n0,0,,,,0,,0,,,,,,,,,free,,,0,0,\n"
         );
         // Off by default: unset or empty names no file.
         assert_eq!(trace_path(None), None);

@@ -4826,6 +4826,28 @@ impl App {
                 return;
             }
         };
+        // A session over a full-screen game is bound to the checked game HWND across the
+        // freeze: if the user switched to a confirmed foreign application during the freeze,
+        // cancel cleanly before touching pins/toasts or showing the overlay. On ordinary
+        // desktop opens (`is_full_screen_app() == false`), this branch does zero extra work.
+        if let Some(game_hwnd) = check
+            .as_ref()
+            .filter(|c| c.is_full_screen_app())
+            .and_then(|c| c.foreground)
+            .map(|h| h as isize)
+            .filter(|&h| h != 0)
+        {
+            let after_fg = overlay.current_foreground();
+            if after_fg != 0 && after_fg != game_hwnd && !overlay.owns_app_window(after_fg) {
+                info!(
+                    game_hwnd,
+                    after_fg,
+                    "capture: foreground switched to a foreign app during freeze; cancelling before show"
+                );
+                overlay.drop_zone_windows_ahead();
+                return;
+            }
+        }
         let frozen_ms = self.trigger_at.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         // Before the trigger reached the UI thread: from the hook's callback (none for a
         // hotkey or a command line).
@@ -11526,6 +11548,135 @@ enabled = false
         let expected = fresh.screenshots.auto_copy_edits;
         assert!(app.apply_current_settings(Some((1, fresh))));
         assert_eq!(app.settings.screenshots.auto_copy_edits, expected);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pass 5 Finding 1: Alt+Tab from a full-screen game to another application during the
+    /// freeze must cancel cleanly before showing in both Focused (clipped) and Unfocused
+    /// (unclipped) modes, never storing the foreign window as `shown_over`, never requesting
+    /// foreground against it, and never routing hook keys over it.
+    #[test]
+    fn alt_tab_during_freeze_cancels_before_show_in_both_modes() {
+        use snip_win::NotificationState::Busy;
+
+        const GAME_HWND: isize = 0x7100;
+        const FOREIGN_HWND: isize = 0x7200;
+        thread_local! {
+            static FG: Cell<isize> = const { Cell::new(0) };
+            static POINTER_CLIPPED: Cell<bool> = const { Cell::new(false) };
+            static HELPER_REQS: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
+        }
+        fn queue_fg(req: snip_win::ForegroundRequest) -> bool {
+            HELPER_REQS.with(|q| q.borrow_mut().push(req));
+            true
+        }
+
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 360,
+        };
+        let layout = Layout::new(vec![snip_geometry::Monitor {
+            id: snip_geometry::MonitorId(1),
+            bounds,
+            scale_percent: 100,
+            hdr: false,
+        }])
+        .unwrap();
+        let dir = scratch_dir("alt-tab-freeze");
+        let path = dir.join("settings.toml");
+        std::fs::write(
+            &path,
+            "[general]\nstart_at_sign_in = false\nfirst_run_done = true\n[screenshots]\nmode = \"rectangle\"\nrectangle_zones = \"off\"\n[recording]\ngame_mode = false\n",
+        )
+        .unwrap();
+
+        let fake_layout = layout.clone();
+        let options = Options {
+            keys: false,
+            windows: true,
+            store: Box::new(Values::default()),
+            system_changes: false,
+            freeze: Box::new(move |device, _live_layout, _warm, _defer_clean| {
+                // Simulate Alt+Tab to a foreign app during the screen freeze.
+                FG.set(FOREIGN_HWND);
+                let mut grey = Bitmap::new(bounds.size());
+                grey.bgra.fill(0x80);
+                Frozen::from_pictures(device, &fake_layout, &[grey])
+            }),
+            tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
+            ran_before: false,
+            first_run_page: false,
+            ui: Box::new(|_| Ok(())),
+            notifier: no_notifier(),
+            video: Box::new(|_| Err(WinError::new("facet-video: none in this test", 1))),
+            core_pipe: String::new(),
+            reveal: Box::new(|_| {}),
+            copy_file: Box::new(|_| Ok(())),
+            display_hold: Box::new(|_| {}),
+            full_screen_check: || FullScreenCheck {
+                state: Busy,
+                covers_monitor: true,
+                pointer_hidden: false,
+                pointer_clipped: POINTER_CLIPPED.get(),
+                non_game_app: false,
+                foreground: Some(GAME_HWND as u64),
+                monitor: Some(Rect {
+                    left: 0,
+                    top: 0,
+                    right: 640,
+                    bottom: 360,
+                }),
+            },
+        };
+        let mut app = App::start_with(path, dir.join("data"), options).unwrap();
+        app.ignore_system_closes = true;
+        let probe = std::rc::Rc::new(FakeRouting::default());
+        app.routing_probe = Some(std::rc::Rc::clone(&probe));
+        {
+            let overlay = app.overlay.as_mut().unwrap();
+            overlay.hide_for_tests();
+            overlay.set_foreground_hooks_for_tests(|| FG.get(), queue_fg);
+        }
+
+        // Case 1: Focused opening mode (clipped pointer over game), Alt+Tab during freeze.
+        FG.set(GAME_HWND);
+        POINTER_CLIPPED.set(true);
+        HELPER_REQS.with(|q| q.borrow_mut().clear());
+        app.capture(Start::Overlay(Some(Mode::Rectangle)));
+        assert!(
+            !app.overlay.as_ref().unwrap().is_open(),
+            "Alt+Tab during freeze must cancel before showing a Focused game overlay"
+        );
+        assert!(
+            HELPER_REQS.with(|q| q.borrow().is_empty()),
+            "must never queue foreground acquisition against the foreign window"
+        );
+        assert!(
+            !probe.keys.get() && !probe.escape.get(),
+            "must not route keys over the foreign window"
+        );
+
+        // Case 2: Unfocused opening mode (unclipped pointer over game), Alt+Tab during freeze.
+        FG.set(GAME_HWND);
+        POINTER_CLIPPED.set(false);
+        HELPER_REQS.with(|q| q.borrow_mut().clear());
+        app.capture(Start::Overlay(Some(Mode::Rectangle)));
+        assert!(
+            !app.overlay.as_ref().unwrap().is_open(),
+            "Alt+Tab during freeze must cancel before showing an Unfocused game overlay"
+        );
+        assert!(
+            HELPER_REQS.with(|q| q.borrow().is_empty()),
+            "must never queue foreground acquisition against the foreign window"
+        );
+        assert!(
+            !probe.keys.get() && !probe.escape.get(),
+            "must not route hook keys over the foreign window"
+        );
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

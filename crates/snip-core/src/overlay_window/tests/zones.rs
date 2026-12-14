@@ -2879,6 +2879,7 @@ fn a_game_s_snap_backs_never_reach_the_paces_and_a_breakout_starts_them_afresh()
     {
         let mut state = overlay.state.borrow_mut();
         state.foreground = || SNAP_FG.get();
+        state.session.as_mut().unwrap().shown_over = GAME as isize;
         state.take_foreground_on_helper = |req| {
             SNAP_REQ.with(|r| *r.borrow_mut() = Some(req));
             true

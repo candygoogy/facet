@@ -706,14 +706,22 @@ impl State {
     /// Reads Ctrl again ([`State::ctrl_now`]): a release while the overlay had no key
     /// messages (a focus loss, or no focus at all) is never seen otherwise.
     pub(super) fn sync_ctrl(&mut self) {
+        self.sync_ctrl_from(super::Taker::Input);
+    }
+
+    fn sync_ctrl_from(&mut self, taker: super::Taker) {
         if self.selection_magnifier == MagnifierMode::Off || self.session.is_none() {
             return;
         }
         let down = (self.ctrl_now)();
-        self.set_ctrl(down, Instant::now());
+        self.set_ctrl_from(down, Instant::now(), taker);
     }
 
     pub(super) fn set_ctrl(&mut self, down: bool, now: Instant) {
+        self.set_ctrl_from(down, now, super::Taker::Input);
+    }
+
+    fn set_ctrl_from(&mut self, down: bool, now: Instant, taker: super::Taker) {
         if self.selection_magnifier == MagnifierMode::Off {
             return;
         }
@@ -722,7 +730,7 @@ impl State {
             return;
         }
         self.arm_lens_timer(now);
-        self.redraw();
+        self.redraw_from(taker);
     }
 
     /// Another key was pressed with Ctrl (a shortcut): no lens for this hold.
@@ -736,6 +744,10 @@ impl State {
     /// done with for good (its count becomes [`HINT_TIMES`], for Core to write) and fades out
     /// if it shows.
     fn ctrl_showed(&mut self) -> bool {
+        self.ctrl_showed_from(super::Taker::Input)
+    }
+
+    fn ctrl_showed_from(&mut self, taker: super::Taker) -> bool {
         if self.selection_magnifier != MagnifierMode::Ctrl || self.ctrl_target().is_none() {
             return false;
         }
@@ -749,9 +761,9 @@ impl State {
                 .is_some_and(|(t, _)| t.text.as_ref() == CTRL_HINT)
         });
         if ours {
-            self.end_hint(true);
+            self.end_hint_from(true, taker);
         }
-        self.redraw();
+        self.redraw_from(taker);
         true
     }
 
@@ -890,7 +902,7 @@ impl State {
             .as_ref()
             .is_some_and(|s| s.activation == Activation::Unfocused && s.ctrl.held());
         if unfocused {
-            self.sync_ctrl();
+            self.sync_ctrl_from(super::Taker::Timer);
         }
         let paced = self.paced_target().is_some();
         let lens_before = self.lens_at_time(now);
@@ -904,13 +916,15 @@ impl State {
             s.nudged_until = None;
             need_redraw = true;
         }
-        if s.ctrl.tick(now) && self.ctrl_showed() {
+        if s.ctrl.tick(now) && self.ctrl_showed_from(super::Taker::Timer) {
             need_redraw = false;
         }
         if self.lens_at_time(now) != lens_before {
             need_redraw = true;
         }
-        if self.hint_due().is_some_and(|due| now >= due) && self.show_ctrl_hint() {
+        if self.hint_due().is_some_and(|due| now >= due)
+            && self.show_ctrl_hint_from(super::Taker::Timer)
+        {
             need_redraw = false;
         }
         if self.zones_light_due().is_some_and(|due| now >= due) {
@@ -919,7 +933,9 @@ impl State {
         if self.zones_hold_due().is_some_and(|due| now >= due) {
             need_redraw |= self.end_step_up_hold(now);
         }
-        if self.zones_hint_due().is_some_and(|due| now >= due) && self.show_zones_hint() {
+        if self.zones_hint_due().is_some_and(|due| now >= due)
+            && self.show_zones_hint_from(super::Taker::Timer)
+        {
             need_redraw = false;
         }
         if need_redraw {
@@ -930,7 +946,7 @@ impl State {
 
     /// The hint about Ctrl shows beside the pointer, once in this capture; its count goes
     /// up by one, for Core to write.
-    fn show_ctrl_hint(&mut self) -> bool {
+    fn show_ctrl_hint_from(&mut self, taker: super::Taker) -> bool {
         let Some(s) = &mut self.session else {
             return false;
         };
@@ -940,7 +956,7 @@ impl State {
         s.ctrl_hint_shown = true;
         self.magnifier_hint_shown = self.magnifier_hint_shown.saturating_add(1);
         self.magnifier_hint_changed = Some(self.magnifier_hint_shown);
-        self.show_hint(CTRL_HINT.into(), p, HINT_SHOWS)
+        self.show_hint_from(CTRL_HINT.into(), p, HINT_SHOWS, taker)
     }
 
     /// The hint about Ctrl, if it shows, fades out: Ctrl was pressed, or the drag it was

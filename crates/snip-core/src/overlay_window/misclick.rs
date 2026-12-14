@@ -47,7 +47,17 @@ impl State {
     /// Shows `text` beside the pointer at `p` in WinUI's ToolTip look for `shows`, or until
     /// any key or press. It fades in, unless it replaces a hint still shown.
     pub(super) fn show_hint(&mut self, text: Cow<'static, str>, p: Point, shows: Duration) -> bool {
-        self.show_hint_anchored(text, None, HintAnchor::Pointer(p), shows)
+        self.show_hint_from(text, p, shows, super::Taker::Input)
+    }
+
+    pub(super) fn show_hint_from(
+        &mut self,
+        text: Cow<'static, str>,
+        p: Point,
+        shows: Duration,
+        taker: super::Taker,
+    ) -> bool {
+        self.show_hint_anchored(text, None, HintAnchor::Pointer(p), shows, taker)
     }
 
     /// Shows the zones breadcrumb `text` (with runs `crumb`) pinned to `zone`'s top-left
@@ -61,7 +71,13 @@ impl State {
         zone: Rect,
         shows: Duration,
     ) -> bool {
-        self.show_hint_anchored(Cow::Owned(text), Some(crumb), HintAnchor::Zone(zone), shows)
+        self.show_hint_anchored(
+            Cow::Owned(text),
+            Some(crumb),
+            HintAnchor::Zone(zone),
+            shows,
+            super::Taker::Input,
+        )
     }
 
     fn show_hint_anchored(
@@ -70,6 +86,7 @@ impl State {
         crumb: Option<Crumb>,
         anchor: HintAnchor,
         shows: Duration,
+        taker: super::Taker,
     ) -> bool {
         if self.session.is_none() {
             return false;
@@ -145,7 +162,7 @@ impl State {
         if same_shown {
             return false;
         }
-        self.redraw();
+        self.redraw_from(taker);
         true
     }
 

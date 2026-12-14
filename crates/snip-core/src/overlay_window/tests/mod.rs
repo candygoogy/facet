@@ -187,15 +187,25 @@ impl Overlay {
     /// Triggers cursor-trap breakout (`promote_to_focused`) from Core's tests, simulating
     /// confirmed foreground ownership from the helper thread.
     pub(crate) fn promote_to_focused_for_tests(&mut self) {
+        const TEST_GAME: isize = 0x1111;
         let mut state = self.state.borrow_mut();
         let prev_helper = state.take_foreground_on_helper;
         let prev_fg = state.foreground;
         thread_local! {
+            static PROMOTE_FG: Cell<isize> = const { Cell::new(0) };
             static PROMOTE_TARGET: Cell<isize> = const { Cell::new(0) };
             static PROMOTE_GEN: Cell<Option<usize>> = const { Cell::new(None) };
         }
+        if let Some(s) = state.session.as_mut()
+            && s.shown_over == 0
+        {
+            s.shown_over = TEST_GAME;
+        }
+        let bound = state.session.as_ref().map_or(TEST_GAME, |s| s.shown_over);
+        PROMOTE_FG.set(bound);
         PROMOTE_TARGET.set(0);
         PROMOTE_GEN.set(None);
+        state.foreground = || PROMOTE_FG.get();
         state.take_foreground_on_helper = |req| {
             PROMOTE_TARGET.set(req.hwnd);
             PROMOTE_GEN.set(Some(req.wparam));
@@ -203,10 +213,10 @@ impl Overlay {
         };
         state.promote_to_focused();
         if let Some(generation) = PROMOTE_GEN.take() {
-            state.foreground = || PROMOTE_TARGET.get();
+            PROMOTE_FG.set(PROMOTE_TARGET.get());
             state.on_foreground_done(generation, true);
-            state.foreground = prev_fg;
         }
+        state.foreground = prev_fg;
         state.take_foreground_on_helper = prev_helper;
     }
 

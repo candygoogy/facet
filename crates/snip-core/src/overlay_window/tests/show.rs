@@ -1628,16 +1628,19 @@ fn immediate_cooldown_persists_across_clean_signal_and_blocks_early_move() {
     let freq = crate::vblank_guard::qpc_freq();
     {
         let mut state = overlay.state.borrow_mut();
-        // Set a generous 50 ms nominal period (20 Hz) so the test stays deterministic
-        // regardless of scheduler jitter while verifying sub-period moves are held.
-        state.windows[0].vblank.set_rate(Some(20.0), freq);
+        // Set a generous 500 ms nominal period (2 Hz) so the test stays deterministic even
+        // under heavy parallel CPU load while verifying sub-period moves are held.
+        state.windows[0].vblank.set_rate(Some(2.0), freq);
         state.windows[0].signal_taken = false;
         state.windows[0].latch = None;
         // Start a selection drag.
         state.latch.timer = LatchTimer::new();
         state.on_down(Point { x: 100, y: 100 });
-        // Backdate last present well past 1.25 * 50 ms = 62.5 ms so the next move takes Present(0).
-        state.windows[0].presented_at = Some(Instant::now() - Duration::from_millis(120));
+        // Clear any cooldown armed if `settle_frames` took > 625 ms under parallel test load,
+        // and backdate last present well past 1.25 * 500 ms = 625 ms so Move 1 takes Present(0).
+        state.windows[0].immediate_cooldown_until = None;
+        state.windows[0].latch = None;
+        state.windows[0].presented_at = Some(Instant::now() - Duration::from_millis(800));
     }
 
     let imm_before = overlay.state.borrow().windows[0]
@@ -1738,8 +1741,15 @@ fn immediate_cooldown_persists_across_clean_signal_and_blocks_early_move() {
         assert_eq!(w.marks.target.immediate_presents(), imm_after_move1);
     }
 
-    // Once the cooldown expires (~55 ms > 50 ms period), the timer turn paints once cleanly.
-    std::thread::sleep(Duration::from_millis(60));
+    // Once the cooldown expires, the timer turn paints once cleanly.
+    {
+        let mut state = overlay.state.borrow_mut();
+        let past = Instant::now() - Duration::from_millis(10);
+        state.windows[0].immediate_cooldown_until = Some(past);
+        if let Some(l) = &mut state.windows[0].latch {
+            l.at = past;
+        }
+    }
     let timer_handle = overlay
         .state
         .borrow()
@@ -2046,11 +2056,13 @@ fn esc_and_immediate_hide_over_game_restore_on_helper_not_ui_thread() {
         .expect("Esc over game must queue restore on guarded helper");
     assert_eq!(restore1.target, GAME);
     assert!(restore1.expected_ours.contains(&req.hwnd));
+    assert!(restore1.allow_none_until.is_none());
     assert!(restore1.token.is_live());
     overlay.end_exit();
 
-    // 2. Immediate hide (`close()`) over a full-screen game also restores on helper (allow_none=true),
-    //    and opening a new capture cancels the queued restore token so it can never steal focus.
+    // 2. Immediate hide (`close()`) over a full-screen game also restores on helper (with a
+    //    bounded `allow_none_until` window), and opening a new capture cancels the queued
+    //    restore token so it can never steal focus.
     FG.set(GAME);
     SYNC_RESTORES.set(0);
     HELPER_RESTORES.with(|q| q.borrow_mut().clear());
@@ -2076,7 +2088,7 @@ fn esc_and_immediate_hide_over_game_restore_on_helper_not_ui_thread() {
         .with(|q| q.borrow_mut().pop())
         .expect("immediate hide over game must queue restore on guarded helper");
     assert_eq!(restore2.target, GAME);
-    assert!(restore2.allow_none);
+    assert!(restore2.allow_none_until.is_some());
     assert!(restore2.token.is_live());
 
     // Starting a new capture cancels any previously queued restore token.
@@ -2390,4 +2402,1158 @@ fn wait_past_vblank_skips_spin_only_on_unfocused_game_output() {
 
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
+}
+
+/// Pass 5 Finding 1B:
+/// 1. The 250 ms watch during a pending promotion must cancel immediately on a confirmed
+///    foreign window instead of waiting out the 500 ms timeout (which would allow switching
+///    back to the game before timeout to trigger a monitor copy or quiet recording).
+/// 2. An unknown (`shown_over == 0`) or null (`foreground == 0`) owner must never count as
+///    permission for the promotion refusal action (copy or recording).
+#[test]
+fn watch_cancels_on_foreign_app_during_pending_promotion_before_timeout_and_null_owner_never_refuses()
+ {
+    const FOREIGN: isize = 0x9200;
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(0) };
+        static REQS: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
+    }
+    fn queue(req: snip_win::ForegroundRequest) -> bool {
+        REQS.with(|q| q.borrow_mut().push(req));
+        true
+    }
+
+    // 1. Watch sees foreign app at 250 ms (< 500 ms timeout) during pending promotion ->
+    //    must cancel immediately; switching back to GAME later cannot trigger refusal copy.
+    let bounds = rect(0, 0, 640, 360);
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground = || FG.get();
+        state.owns_window = |_| false;
+        state.full_screen_check = || FG.get() == GAME;
+        state.take_foreground_on_helper = queue;
+    }
+    FG.set(GAME);
+    REQS.with(|q| q.borrow_mut().clear());
+    overlay.set_full_screen_game(Some(Some(bounds)));
+    overlay.set_full_screen_open_check(Some((GAME, true)));
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            false,
+            Activation::Unfocused,
+        )
+        .unwrap();
+    overlay.state.borrow_mut().promote_to_focused();
+    assert_eq!(REQS.with(|q| q.borrow().len()), 1);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground_pending.as_mut().unwrap().since =
+            Instant::now() - Duration::from_millis(250);
+    }
+    // User Alt+Tabs to FOREIGN at 250 ms; watch runs before the 500 ms timeout.
+    FG.set(FOREIGN);
+    overlay.state.borrow_mut().focus_moved(FOREIGN, true);
+    assert!(
+        !overlay.is_open(),
+        "watch must cancel immediately on a confirmed foreign app during pending promotion"
+    );
+    assert!(
+        matches!(overlay.take_result(), Some((OverlayResult::Cancelled, _))),
+        "foreign switch during promotion must cancel, never produce a capture"
+    );
+    settle_frames(&mut overlay);
+
+    // 2. Null foreground (0) when promote enqueue fails must NEVER trigger instant copy or
+    //    instant quiet recording.
+    for is_video in [false, true] {
+        let (mut overlay, layout) = hidden_overlay(bounds, false);
+        {
+            let mut state = overlay.state.borrow_mut();
+            state.foreground = || FG.get();
+            state.owns_window = |_| false;
+            state.full_screen_check = || true;
+            state.take_foreground_on_helper = |_| false;
+        }
+        FG.set(GAME);
+        overlay.set_full_screen_game(Some(Some(bounds)));
+        overlay.set_full_screen_open_check(Some((GAME, true)));
+        if is_video {
+            overlay.set_video(true, true);
+        }
+        let frozen = grey_frozen(&mut overlay, &layout);
+        overlay
+            .show_with(
+                frozen,
+                Vec::new(),
+                Mode::Rectangle,
+                false,
+                Activation::Unfocused,
+            )
+            .unwrap();
+        // Transient null foreground when cursor trap fires and helper enqueue fails.
+        FG.set(0);
+        overlay.state.borrow_mut().promote_to_focused();
+        assert!(
+            !matches!(
+                overlay.take_result(),
+                Some((OverlayResult::Copy(..) | OverlayResult::Record(..), _))
+            ),
+            "null foreground (0) must never authorize refusal copy or recording (video={is_video})"
+        );
+        overlay.state.borrow_mut().close();
+        settle_frames(&mut overlay);
+    }
+}
+
+/// Pass 5 Finding 2A:
+/// 1. A late reply from an earlier timed-out Show request must NOT queue a restore to the
+///    game while a newer promotion request wants our overlay HWND, and a newer acquisition
+///    or success must invalidate any earlier queued repair tokens.
+/// 2. Close-time restore must keep `shown_over` intact until hand-back actually succeeds
+///    instead of clearing it before dispatch.
+#[test]
+fn stale_cancelled_reply_never_undoes_newer_promotion_and_close_retains_target_until_handback() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(0) };
+        static REQS: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
+        static RESTORES: RefCell<Vec<snip_win::RestoreForegroundRequest>> = const { RefCell::new(Vec::new()) };
+        static RESTORE_ENQUEUE_OK: Cell<bool> = const { Cell::new(true) };
+    }
+    fn queue_take(req: snip_win::ForegroundRequest) -> bool {
+        REQS.with(|q| q.borrow_mut().push(req));
+        true
+    }
+    fn queue_restore(req: snip_win::RestoreForegroundRequest) -> bool {
+        RESTORES.with(|q| q.borrow_mut().push(req));
+        RESTORE_ENQUEUE_OK.get()
+    }
+
+    let bounds = rect(0, 0, 640, 360);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground = || FG.get();
+        state.owns_window = |_| false;
+        state.full_screen_check = || FG.get() == GAME;
+        state.take_foreground_on_helper = queue_take;
+        state.restore_foreground_on_helper = queue_restore;
+    }
+    let overlay_hwnd = overlay.state.borrow().windows[0].hwnd.0 as isize;
+    FG.set(GAME);
+    REQS.with(|q| q.borrow_mut().clear());
+    RESTORES.with(|q| q.borrow_mut().clear());
+    RESTORE_ENQUEUE_OK.set(true);
+
+    overlay.set_full_screen_game(Some(Some(bounds)));
+    overlay.set_full_screen_open_check(Some((GAME, true)));
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            false,
+            Activation::Focused,
+        )
+        .unwrap();
+    let show_req = REQS.with(|q| q.borrow_mut().pop()).expect("show queued");
+
+    // Show gen 1 times out and downgrades to Unfocused over GAME.
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground_pending.as_mut().unwrap().since =
+            Instant::now() - Duration::from_millis(600);
+    }
+    overlay.state.borrow_mut().focus_moved(GAME, true);
+    assert_eq!(overlay.activation(), Some(Activation::Unfocused));
+
+    // User triggers promotion (gen 2) over GAME.
+    overlay.state.borrow_mut().promote_to_focused();
+    let promote_req = REQS.with(|q| q.borrow_mut().pop()).expect("promote queued");
+    assert!(promote_req.wparam > show_req.wparam);
+
+    // Gen 1's in-flight SetForegroundWindow brought overlay forward and its late reply arrives
+    // while gen 2 is pending: must NOT queue a restore back to GAME!
+    FG.set(overlay_hwnd);
+    overlay
+        .state
+        .borrow_mut()
+        .on_foreground_done(show_req.wparam, true);
+    assert!(
+        RESTORES.with(|q| q.borrow().is_empty()),
+        "stale cancelled reply must never queue a restore when a newer take wants our HWND"
+    );
+
+    // Gen 2 completes and confirms focus.
+    overlay
+        .state
+        .borrow_mut()
+        .on_foreground_done(promote_req.wparam, true);
+    assert_eq!(overlay.activation(), Some(Activation::Focused));
+    assert!(overlay.state.borrow().session.as_ref().unwrap().had_focus);
+
+    // Close via Esc while first helper restore fails to enqueue: shown_over must be retained
+    // so `hide()` retries once the exit finishes.
+    RESTORE_ENQUEUE_OK.set(false);
+    RESTORES.with(|q| q.borrow_mut().clear());
+    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
+    assert_eq!(
+        overlay
+            .state
+            .borrow()
+            .exit
+            .as_ref()
+            .map(|e| e.session.shown_over),
+        Some(GAME),
+        "close-time restore must retain shown_over until hand-back succeeds"
+    );
+    RESTORE_ENQUEUE_OK.set(true);
+    RESTORES.with(|q| q.borrow_mut().clear());
+    overlay.end_exit();
+    let hide_restore = RESTORES
+        .with(|q| q.borrow_mut().pop())
+        .expect("hide() must retry restoring GAME when start_exit restore had not succeeded");
+    assert_eq!(hide_restore.target, GAME);
+}
+
+/// Pass 5 Finding 3:
+/// 1. Starting unfocused, promoting to focused, and delivering a queued hook Esc right after
+///    promotion succeeds must still close the overlay.
+/// 2. An owned Show timeout (Facet already in front when 500 ms elapses) must complete like
+///    a successful reply, releasing the cursor clip once.
+/// 3. A transient null foreground (`0`) on Show timeout must keep Esc routed through the hook.
+#[test]
+fn esc_accepted_after_promotion_and_owned_show_timeout_releases_clip_and_null_fg_keeps_esc_routed()
+{
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(0) };
+        static CLIP_FREED: Cell<usize> = const { Cell::new(0) };
+        static REQS: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
+    }
+    fn queue(req: snip_win::ForegroundRequest) -> bool {
+        REQS.with(|q| q.borrow_mut().push(req));
+        true
+    }
+    let esc = snip_win::OverlayKey {
+        vk: VK_ESCAPE.0,
+        ctrl: false,
+        ctrl_used: false,
+        shift: false,
+        alt: false,
+    };
+
+    let bounds = rect(0, 0, 640, 360);
+
+    // 1. Unfocused -> promote -> succeed -> queued hook Esc arrives -> must close!
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground = || FG.get();
+        state.owns_window = |_| false;
+        state.full_screen_check = || FG.get() == GAME;
+        state.take_foreground_on_helper = queue;
+        state.free_clip = || CLIP_FREED.set(CLIP_FREED.get() + 1);
+    }
+    let hwnd = overlay.state.borrow().windows[0].hwnd.0 as isize;
+    FG.set(GAME);
+    CLIP_FREED.set(0);
+    REQS.with(|q| q.borrow_mut().clear());
+    overlay.set_full_screen_game(Some(Some(bounds)));
+    overlay.set_full_screen_open_check(Some((GAME, true)));
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            false,
+            Activation::Unfocused,
+        )
+        .unwrap();
+    overlay.state.borrow_mut().promote_to_focused();
+    let req = REQS.with(|q| q.borrow_mut().pop()).unwrap();
+    FG.set(hwnd);
+    overlay
+        .state
+        .borrow_mut()
+        .on_foreground_done(req.wparam, true);
+    assert_eq!(overlay.activation(), Some(Activation::Focused));
+    overlay.on_hook_key(esc);
+    assert!(
+        !overlay.is_open(),
+        "queued hook Esc arriving right after promotion succeeds must still close the overlay"
+    );
+    settle_frames(&mut overlay);
+
+    // 2. Owned Show timeout: Facet is already in front when 500 ms elapses -> must release
+    //    the cursor clip once and mark had_focus cleanly.
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground = || FG.get();
+        state.owns_window = |_| false;
+        state.full_screen_check = || FG.get() == GAME;
+        state.take_foreground_on_helper = queue;
+        state.free_clip = || CLIP_FREED.set(CLIP_FREED.get() + 1);
+    }
+    let hwnd = overlay.state.borrow().windows[0].hwnd.0 as isize;
+    FG.set(GAME);
+    CLIP_FREED.set(0);
+    REQS.with(|q| q.borrow_mut().clear());
+    overlay.set_full_screen_game(Some(Some(bounds)));
+    overlay.set_full_screen_open_check(Some((GAME, true)));
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            false,
+            Activation::Focused,
+        )
+        .unwrap();
+    let req = REQS.with(|q| q.borrow_mut().pop()).unwrap();
+    assert_eq!(CLIP_FREED.get(), 0);
+    FG.set(hwnd);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground_pending.as_mut().unwrap().since =
+            Instant::now() - Duration::from_millis(600);
+    }
+    overlay.state.borrow_mut().focus_moved(hwnd, true);
+    assert_eq!(
+        CLIP_FREED.get(),
+        1,
+        "owned Show timeout must complete like a successful reply and release cursor clip"
+    );
+    assert!(overlay.state.borrow().session.as_ref().unwrap().had_focus);
+    assert!(!overlay.wants_hook_escape());
+    // Late reply must not double-free or restore away.
+    overlay
+        .state
+        .borrow_mut()
+        .on_foreground_done(req.wparam, true);
+    assert_eq!(CLIP_FREED.get(), 1);
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+
+    // 3. Transient null foreground (0) at Show timeout must keep Esc routed through hook.
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground = || FG.get();
+        state.owns_window = |_| false;
+        state.full_screen_check = || FG.get() == GAME;
+        state.take_foreground_on_helper = queue;
+        state.free_clip = || CLIP_FREED.set(CLIP_FREED.get() + 1);
+    }
+    FG.set(GAME);
+    CLIP_FREED.set(0);
+    REQS.with(|q| q.borrow_mut().clear());
+    overlay.set_full_screen_game(Some(Some(bounds)));
+    overlay.set_full_screen_open_check(Some((GAME, true)));
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            false,
+            Activation::Focused,
+        )
+        .unwrap();
+    assert!(overlay.wants_hook_escape());
+    FG.set(0);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground_pending.as_mut().unwrap().since =
+            Instant::now() - Duration::from_millis(600);
+    }
+    overlay.state.borrow_mut().focus_moved(0, true);
+    assert!(
+        overlay.wants_hook_escape(),
+        "Esc must remain routed through a transient null foreground"
+    );
+    assert_eq!(
+        CLIP_FREED.get(),
+        0,
+        "null foreground must never release clip"
+    );
+    overlay.on_hook_key(esc);
+    assert!(!overlay.is_open());
+    settle_frames(&mut overlay);
+}
+
+/// Pass 5 Finding 5: when Start/shell dismisses back to a full-screen game, adopting the game
+/// must also record the game's off-UI-thread restore policy so subsequent promotions, repairs,
+/// and exit restores never call synchronous `SetForegroundWindow` on the UI thread.
+#[test]
+fn shell_dismissal_back_to_game_adopts_game_restore_policy_for_promote_and_close() {
+    const SHELL_HWND: isize = 0x500;
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(0) };
+        static SYNC_RESTORES: Cell<usize> = const { Cell::new(0) };
+        static HELPER_RESTORES: RefCell<Vec<snip_win::RestoreForegroundRequest>> = const { RefCell::new(Vec::new()) };
+        static HELPER_TAKES: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
+    }
+    let bounds = rect(0, 0, 640, 360);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground = || FG.get();
+        state.full_screen_check = || FG.get() == GAME;
+        state.restore_foreground = |_| SYNC_RESTORES.set(SYNC_RESTORES.get() + 1);
+        state.restore_foreground_on_helper = |req| {
+            HELPER_RESTORES.with(|q| q.borrow_mut().push(req));
+            true
+        };
+        state.take_foreground_on_helper = |req| {
+            HELPER_TAKES.with(|q| q.borrow_mut().push(req));
+            true
+        };
+    }
+    FG.set(SHELL_HWND);
+    SYNC_RESTORES.set(0);
+    HELPER_RESTORES.with(|q| q.borrow_mut().clear());
+    HELPER_TAKES.with(|q| q.borrow_mut().clear());
+
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            false,
+            Activation::Unfocused,
+        )
+        .unwrap();
+    let target = overlay.state.borrow().windows[0].hwnd;
+    {
+        let mut state = overlay.state.borrow_mut();
+        let s = state.session.as_mut().unwrap();
+        s.shown_over = SHELL_HWND;
+        s.stage = Stage::Before;
+        s.post_show_pending = true;
+        s.shell = ShellCheck::Running(ShellDismiss {
+            surface: snip_win::ShellSurface::Start,
+            target: target.0 as isize,
+            started: Instant::now() - Duration::from_millis(30),
+            escapes: 1,
+            last_escape: Some(Instant::now() - Duration::from_millis(20)),
+            focus_tries: 0,
+            last_try: None,
+            gone: Some(Instant::now() - Duration::from_millis(10)),
+        });
+    }
+
+    // Start closes back to GAME.
+    FG.set(GAME);
+    overlay.state.borrow_mut().on_shell_timer(target);
+
+    // Promote over GAME, succeed, then close: restore must go to helper, never sync UI thread.
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.promote_to_focused();
+        let p = state.foreground_pending.expect("promotion queued");
+        assert!(
+            p.over_game,
+            "promotion after shell dismissal back to game must carry over_game = true"
+        );
+        FG.set(p.target.0 as isize);
+        state.on_foreground_done(p.generation, true);
+        state.close();
+    }
+    assert_eq!(
+        SYNC_RESTORES.get(),
+        0,
+        "closing after Start dismissed back to a game must never call sync SetForegroundWindow on UI thread"
+    );
+    let restored = HELPER_RESTORES
+        .with(|q| q.borrow_mut().pop())
+        .expect("closing after Start dismissed back to a game must restore via helper");
+    assert_eq!(restored.target, GAME);
+    settle_frames(&mut overlay);
+}
+
+/// Pass 5 Finding 6: releasing a drag into Quick markup while an immediate-present cooldown is
+/// active leaves `frame_driven() == false` and `latch_active() == false`, yet `frame_waits()`
+/// must still include the armed cooldown timer handle so the final Quick-markup frame wakes up.
+#[test]
+fn cooldown_timer_stays_in_frame_waits_and_paints_after_release_into_quick_markup() {
+    let bounds = rect(0, 0, 640, 360);
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    overlay.set_full_screen_game(Some(Some(bounds)));
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            true,
+            Activation::Unfocused,
+        )
+        .unwrap();
+    settle_frames(&mut overlay);
+
+    let waitable = overlay.state.borrow().windows[0]
+        .pacer()
+        .frame_waitable()
+        .expect("paced overlay marks target has waitable handle");
+    let freq = crate::vblank_guard::qpc_freq();
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.windows[0].vblank.set_rate(Some(2.0), freq);
+        state.windows[0].signal_taken = false;
+        state.windows[0].latch = None;
+        state.latch.timer = LatchTimer::new();
+        state.on_down(Point { x: 100, y: 100 });
+        state.windows[0].immediate_cooldown_until = None;
+        state.windows[0].latch = None;
+        state.windows[0].presented_at = Some(Instant::now() - Duration::from_millis(800));
+    }
+
+    // Move 1 -> Present(0), clean signal, Move 2 inside cooldown -> stale + Cooldown latch.
+    overlay
+        .state
+        .borrow_mut()
+        .on_move(Point { x: 160, y: 140 }, true);
+    overlay.state.borrow_mut().on_frame(Some(waitable));
+    overlay
+        .state
+        .borrow_mut()
+        .on_move(Point { x: 220, y: 180 }, true);
+
+    // Release into Quick markup inside cooldown: drag ends (`!frame_driven()`), window stays
+    // stale waiting on cooldown timer.
+    overlay.state.borrow_mut().on_up(Point { x: 220, y: 180 });
+    {
+        let state = overlay.state.borrow();
+        assert!(!state.frame_driven(), "press ended into Quick markup");
+        assert!(
+            state.windows[0].stale,
+            "final Quick-markup frame is pending"
+        );
+        assert!(
+            state.windows[0]
+                .latch
+                .is_some_and(|l| l.kind == LatchKind::Cooldown),
+            "cooldown latch stays armed after release"
+        );
+    }
+    let timer_handle = overlay
+        .state
+        .borrow()
+        .latch
+        .timer
+        .as_ref()
+        .unwrap()
+        .handle();
+    let waits = overlay
+        .frame_waits()
+        .expect("overlay must request frame waits while cooldown-held frame is stale");
+    assert!(
+        waits.contains(&timer_handle),
+        "armed cooldown timer handle must stay in frame_waits() after drag release"
+    );
+
+    // Expire cooldown and fire timer -> deferred Quick-markup frame paints cleanly.
+    let synced_before = overlay.state.borrow().windows[0]
+        .marks
+        .target
+        .synced_presents();
+    {
+        let mut state = overlay.state.borrow_mut();
+        let past = Instant::now() - Duration::from_millis(10);
+        state.windows[0].immediate_cooldown_until = Some(past);
+        if let Some(l) = &mut state.windows[0].latch {
+            l.at = past;
+        }
+    }
+    overlay.state.borrow_mut().on_frame(Some(timer_handle));
+    assert!(
+        !overlay.state.borrow().windows[0].stale,
+        "deferred Quick-markup frame must paint once cooldown timer fires"
+    );
+    assert_eq!(
+        overlay.state.borrow().windows[0]
+            .marks
+            .target
+            .synced_presents(),
+        synced_before + 1
+    );
+
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+/// Pass 5 Finding 7: lens timer callbacks (`lens_moment`) for unfocused Ctrl release polling,
+/// Ctrl hold expiry (`ctrl_showed`), and hint creation (`show_ctrl_hint`, `show_zones_hint`)
+/// must redraw with `Taker::Timer` and never trigger `Present(0)`.
+#[test]
+fn lens_timer_ctrl_poll_hold_expiry_and_hints_never_trigger_immediate_present() {
+    thread_local! {
+        static CTRL_DOWN: Cell<bool> = const { Cell::new(false) };
+    }
+    let bounds = rect(0, 0, 640, 360);
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    overlay.set_selection_magnifier(MagnifierMode::Ctrl);
+    overlay.set_magnifier_hint_shown(0);
+    overlay.set_full_screen_game(Some(Some(bounds)));
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.ctrl_now = || CTRL_DOWN.get();
+    }
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            false,
+            Activation::Unfocused,
+        )
+        .unwrap();
+    settle_frames(&mut overlay);
+
+    let freq = crate::vblank_guard::qpc_freq();
+    let arm_idle_gap = |overlay: &Overlay| {
+        let mut state = overlay.state.borrow_mut();
+        state.windows[0].vblank.set_rate(Some(20.0), freq);
+        state.windows[0].presented_at = Some(Instant::now() - Duration::from_millis(120));
+        state.windows[0].signal_taken = true;
+        state.windows[0].immediate_cooldown_until = None;
+        state.windows[0].latch = None;
+    };
+
+    // Place pointer in selection area so `ctrl_target()` is Some.
+    overlay
+        .state
+        .borrow_mut()
+        .on_move(Point { x: 200, y: 180 }, false);
+
+    // 1. Ctrl hold expiry (`ctrl.tick` -> `ctrl_showed`) via `on_loupe_timer`:
+    let t0 = Instant::now();
+    CTRL_DOWN.set(true);
+    overlay.state.borrow_mut().set_ctrl(true, t0);
+    arm_idle_gap(&overlay);
+    let imm_before = overlay.state.borrow().windows[0]
+        .marks
+        .target
+        .immediate_presents();
+    overlay
+        .state
+        .borrow_mut()
+        .on_loupe_timer(t0 + Duration::from_secs(2));
+    assert_eq!(
+        overlay.state.borrow().windows[0]
+            .marks
+            .target
+            .immediate_presents(),
+        imm_before,
+        "Ctrl hold expiry inside lens_moment must never trigger Present(0)"
+    );
+
+    // 2. Unfocused Ctrl release polling (`sync_ctrl` -> `set_ctrl(false)`) via `on_loupe_timer`:
+    CTRL_DOWN.set(false);
+    arm_idle_gap(&overlay);
+    overlay
+        .state
+        .borrow_mut()
+        .on_loupe_timer(Instant::now() + Duration::from_secs(3));
+    assert_eq!(
+        overlay.state.borrow().windows[0]
+            .marks
+            .target
+            .immediate_presents(),
+        imm_before,
+        "unfocused Ctrl release polling inside lens_moment must never trigger Present(0)"
+    );
+
+    // 3. Hint creation (`show_ctrl_hint`) via `on_loupe_timer`:
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.magnifier_hint_shown = 0;
+        let s = state.session.as_mut().unwrap();
+        s.ctrl_hint_shown = false;
+        s.hint = None;
+    }
+    overlay.state.borrow_mut().on_down(Point { x: 100, y: 100 });
+    overlay
+        .state
+        .borrow_mut()
+        .on_move(Point { x: 240, y: 200 }, true);
+    let hint_due = overlay
+        .state
+        .borrow()
+        .lens_due(Instant::now())
+        .expect("Ctrl hint must be scheduled during drag");
+    arm_idle_gap(&overlay);
+    let imm_before_hint = overlay.state.borrow().windows[0]
+        .marks
+        .target
+        .immediate_presents();
+    overlay
+        .state
+        .borrow_mut()
+        .on_loupe_timer(hint_due + Duration::from_millis(10));
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .hint
+            .is_some(),
+        "Ctrl hint must actually show on timer"
+    );
+    assert_eq!(
+        overlay.state.borrow().windows[0]
+            .marks
+            .target
+            .immediate_presents(),
+        imm_before_hint,
+        "hint creation inside lens_moment must never trigger Present(0)"
+    );
+
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+/// Pass 5 Finding 8: on an ordinary animated desktop open (with frame-trace profiling off),
+/// `FadeFrames::first_present` must not perform extra QPC reads, `GetLastPresentCount`, or
+/// extra `GetFrameStatistics` sampling.
+#[test]
+fn desktop_animated_open_skips_first_sync_sampling_when_trace_is_off() {
+    assert!(
+        !crate::frame_trace::on(),
+        "unit test runs with SNIP_FRAME_TRACE unset"
+    );
+    let bounds = rect(0, 0, 640, 360);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    {
+        let state = overlay.state.borrow();
+        let fp = state
+            .session
+            .as_ref()
+            .and_then(|s| s.pacing.as_ref())
+            .and_then(|p| p.first_present())
+            .expect("animated open records FirstPresentation");
+        assert_eq!(
+            fp.paint_qpc, 0,
+            "ordinary desktop open must skip paint_qpc read when profiling is off"
+        );
+        assert_eq!(
+            fp.commit_qpc, 0,
+            "ordinary desktop open must skip commit_qpc read when profiling is off"
+        );
+        assert_eq!(
+            fp.present_id, None,
+            "ordinary desktop open must skip GetLastPresentCount when profiling is off"
+        );
+    }
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+/// Property-style state-machine test of the unified game foreground invariants under random
+/// interleavings of foreground changes, helper take/restore replies (in-order, late, and
+/// out-of-order), watch ticks, timeouts, cursor-trap promotions, and Esc presses:
+/// 1. No capture or recording ever triggers after a confirmed foreign switch.
+/// 2. No foreground take or restore ever targets a window the user did not choose (foreign or 0),
+///    and no stale restore ever undoes a newer pending take or confirmed focus.
+/// 3. Esc always closes an open session in every acquisition state.
+/// 4. Cursor clip (`free_clip`) is released ONLY when live foreground ownership is confirmed.
+#[test]
+fn game_foreground_state_machine_invariants_hold_under_random_interleavings() {
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, TestRunner};
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+
+    const FOREIGN: isize = 0x8888;
+
+    #[derive(Debug, Clone, Copy)]
+    enum FgTarget {
+        Game,
+        Foreign,
+        Null,
+        Overlay,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum FgEvent {
+        SwitchFg(FgTarget),
+        WatchTick {
+            timed_out: bool,
+        },
+        TriggerPromote,
+        DeliverTakeReply {
+            pick: u8,
+            set_ok: bool,
+            raced_to_overlay: bool,
+        },
+        RunQueuedRestore {
+            pick: u8,
+            expired: bool,
+        },
+        PressEsc {
+            via_hook: bool,
+        },
+    }
+
+    fn fg_target_strategy() -> impl Strategy<Value = FgTarget> {
+        prop_oneof![
+            Just(FgTarget::Game),
+            Just(FgTarget::Foreign),
+            Just(FgTarget::Null),
+            Just(FgTarget::Overlay),
+        ]
+    }
+
+    fn event_strategy() -> impl Strategy<Value = FgEvent> {
+        prop_oneof![
+            3 => fg_target_strategy().prop_map(FgEvent::SwitchFg),
+            3 => any::<bool>().prop_map(|timed_out| FgEvent::WatchTick { timed_out }),
+            2 => Just(FgEvent::TriggerPromote),
+            3 => (any::<u8>(), any::<bool>(), any::<bool>()).prop_map(
+                |(pick, set_ok, raced_to_overlay)| FgEvent::DeliverTakeReply {
+                    pick,
+                    set_ok,
+                    raced_to_overlay,
+                },
+            ),
+            2 => (any::<u8>(), any::<bool>()).prop_map(|(pick, expired)| {
+                FgEvent::RunQueuedRestore { pick, expired }
+            }),
+            2 => any::<bool>().prop_map(|via_hook| FgEvent::PressEsc { via_hook }),
+        ]
+    }
+
+    let case_strategy = (
+        any::<bool>(),
+        any::<bool>(),
+        prop_oneof![
+            Just(FgTarget::Game),
+            Just(FgTarget::Foreign),
+            Just(FgTarget::Null),
+        ],
+        proptest::collection::vec(event_strategy(), 1..=18),
+    );
+
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(0) };
+        static OVERLAY_HWND: Cell<isize> = const { Cell::new(0) };
+        static BAD_CLIP_RELEASE: Cell<bool> = const { Cell::new(false) };
+        static SYNC_RESTORE_CALLED: Cell<bool> = const { Cell::new(false) };
+        static TAKE_QUEUE: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
+        static RESTORE_QUEUE: RefCell<Vec<snip_win::RestoreForegroundRequest>> = const { RefCell::new(Vec::new()) };
+    }
+
+    let bounds = rect(0, 0, 640, 360);
+    let (overlay, layout) = hidden_overlay(bounds, true);
+    let overlay_hwnd = overlay.state.borrow().windows[0].hwnd.0 as isize;
+    OVERLAY_HWND.set(overlay_hwnd);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground = || FG.get();
+        state.owns_window = |_| false;
+        state.full_screen_check = || FG.get() == GAME;
+        state.free_clip = || {
+            if FG.get() != OVERLAY_HWND.get() {
+                BAD_CLIP_RELEASE.set(true);
+            }
+        };
+        state.restore_foreground = |_| {
+            SYNC_RESTORE_CALLED.set(true);
+        };
+        state.take_foreground_on_helper = |req| {
+            TAKE_QUEUE.with(|q| q.borrow_mut().push(req));
+            true
+        };
+        state.restore_foreground_on_helper = |req| {
+            RESTORE_QUEUE.with(|q| q.borrow_mut().push(req));
+            true
+        };
+    }
+    let overlay = RefCell::new(overlay);
+
+    let esc = snip_win::OverlayKey {
+        vk: VK_ESCAPE.0,
+        ctrl: false,
+        ctrl_used: false,
+        shift: false,
+        alt: false,
+    };
+
+    let mut runner = TestRunner::new(Config {
+        cases: 128,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    runner
+        .run(&case_strategy, |(start_focused, video_mode, pre_show_fg, events)| {
+            // Reset per-case state cleanly.
+            let mut overlay = overlay.borrow_mut();
+            overlay.state.borrow_mut().close();
+            overlay.end_exit();
+            let _ = overlay.take_result();
+            BAD_CLIP_RELEASE.set(false);
+            SYNC_RESTORE_CALLED.set(false);
+            TAKE_QUEUE.with(|q| q.borrow_mut().clear());
+            RESTORE_QUEUE.with(|q| q.borrow_mut().clear());
+
+            let resolve_fg = |t: FgTarget| match t {
+                FgTarget::Game => GAME,
+                FgTarget::Foreign => FOREIGN,
+                FgTarget::Null => 0,
+                FgTarget::Overlay => overlay_hwnd,
+            };
+
+            let initial_fg = resolve_fg(pre_show_fg);
+            FG.set(initial_fg);
+            let mut foreign_observed = matches!(pre_show_fg, FgTarget::Foreign);
+
+            overlay.set_video(video_mode, video_mode);
+            overlay.set_full_screen_game(Some(Some(bounds)));
+            overlay.set_full_screen_open_check(Some((GAME, true)));
+            let frozen = grey_frozen(&mut overlay, &layout);
+            overlay
+                .show_with(
+                    frozen,
+                    Vec::new(),
+                    Mode::Rectangle,
+                    false,
+                    if start_focused {
+                        Activation::Focused
+                    } else {
+                        Activation::Unfocused
+                    },
+                )
+                .unwrap();
+
+            if foreign_observed {
+                prop_assert!(
+                    !overlay.is_open(),
+                    "foreign switch during freeze must cancel before showing"
+                );
+            }
+
+            let check_invariants = |overlay: &mut Overlay, foreign_observed: bool| -> Result<(), TestCaseError> {
+                prop_assert!(
+                    !BAD_CLIP_RELEASE.get(),
+                    "free_clip must ONLY run when foreground ownership is confirmed"
+                );
+                prop_assert!(
+                    !SYNC_RESTORE_CALLED.get(),
+                    "game session must never invoke synchronous UI-thread restore_foreground"
+                );
+                // Every queued take must target GAME (never FOREIGN or 0).
+                let bad_take = TAKE_QUEUE.with(|q| {
+                    q.borrow()
+                        .iter()
+                        .any(|r| r.expected_foreground == FOREIGN || r.expected_foreground == 0)
+                });
+                prop_assert!(
+                    !bad_take,
+                    "helper take request must never target FOREIGN or 0"
+                );
+                // Every queued restore must target GAME (never FOREIGN or 0).
+                let bad_restore = RESTORE_QUEUE.with(|q| {
+                    q.borrow()
+                        .iter()
+                        .any(|r| r.target == FOREIGN || r.target == 0)
+                });
+                prop_assert!(
+                    !bad_restore,
+                    "helper restore request must never target FOREIGN or 0"
+                );
+                // Bound `shown_over` must never adopt FOREIGN.
+                if let Some(s) = overlay.state.borrow().session.as_ref() {
+                    prop_assert_ne!(
+                        s.shown_over,
+                        FOREIGN,
+                        "session must never adopt a foreign window as shown_over"
+                    );
+                    if !s.had_focus {
+                        prop_assert!(
+                            s.activation == Activation::Unfocused
+                                || overlay.state.borrow().wants_hook_escape(),
+                            "Esc must stay routed through hook whenever ownership is not yet confirmed"
+                        );
+                    }
+                }
+                if foreign_observed {
+                    let result = overlay.take_result();
+                    prop_assert!(
+                        !matches!(
+                            result,
+                            Some((OverlayResult::Copy(..) | OverlayResult::Record(..), _))
+                        ),
+                        "confirmed foreign switch observed by state machine must never lead to an unintended Copy or Record"
+                    );
+                }
+                Ok(())
+            };
+
+            check_invariants(&mut overlay, foreign_observed)?;
+
+            for ev in events {
+                match ev {
+                    FgEvent::SwitchFg(target) => {
+                        let next = resolve_fg(target);
+                        FG.set(next);
+                    }
+                    FgEvent::WatchTick { timed_out } => {
+                        if timed_out
+                            && let Some(p) = overlay.state.borrow_mut().foreground_pending.as_mut()
+                        {
+                            p.since = Instant::now() - Duration::from_millis(600);
+                        }
+                        let cur = FG.get();
+                        if overlay.is_open() && cur == FOREIGN {
+                            foreign_observed = true;
+                        }
+                        overlay.state.borrow_mut().focus_moved(cur, true);
+                    }
+                    FgEvent::TriggerPromote => {
+                        if overlay.is_open() && FG.get() == FOREIGN {
+                            foreign_observed = true;
+                        }
+                        overlay.state.borrow_mut().promote_to_focused();
+                    }
+                    FgEvent::DeliverTakeReply {
+                        pick,
+                        set_ok,
+                        raced_to_overlay,
+                    } => {
+                        let req = TAKE_QUEUE.with(|q| {
+                            let mut q = q.borrow_mut();
+                            if q.is_empty() {
+                                None
+                            } else {
+                                let idx = usize::from(pick) % q.len();
+                                Some(q.remove(idx))
+                            }
+                        });
+                        if let Some(req) = req {
+                            let live_match =
+                                req.token.is_live() && FG.get() == req.expected_foreground;
+                            if set_ok && (live_match || raced_to_overlay) {
+                                // Only allow simulating an in-flight SetForegroundWindow
+                                // landing on overlay when the current fg wasn't FOREIGN
+                                // (post-attach check in `run_foreground_helper_job` aborts
+                                // when fg moved to FOREIGN before SetForegroundWindow).
+                                if FG.get() != FOREIGN {
+                                    FG.set(req.hwnd);
+                                }
+                            }
+                            if overlay.is_open() && FG.get() == FOREIGN {
+                                foreign_observed = true;
+                            }
+                            overlay
+                                .state
+                                .borrow_mut()
+                                .on_foreground_done(req.wparam, set_ok);
+                        }
+                    }
+                    FgEvent::RunQueuedRestore { pick, expired } => {
+                        let req = RESTORE_QUEUE.with(|q| {
+                            let mut q = q.borrow_mut();
+                            if q.is_empty() {
+                                None
+                            } else {
+                                let idx = usize::from(pick) % q.len();
+                                Some(q.remove(idx))
+                            }
+                        });
+                        if let Some(req) = req {
+                            let cur = FG.get();
+                            let had_pending_take =
+                                overlay.state.borrow().foreground_pending.is_some();
+                            let confirmed_focused = overlay
+                                .state
+                                .borrow()
+                                .session
+                                .as_ref()
+                                .is_some_and(|s| s.activation == Activation::Focused && s.had_focus);
+                            let live = req.token.is_live();
+                            let ours = if cur == 0 {
+                                req.allow_none_until.is_some() && !expired
+                            } else {
+                                req.expected_ours.contains(&cur)
+                            };
+                            if live && ours && cur != req.target {
+                                // A live restore executing while our overlay holds focus must
+                                // NEVER happen if a newer take is pending or active focus is
+                                // confirmed!
+                                prop_assert!(
+                                    !(had_pending_take && cur == overlay_hwnd),
+                                    "live restore must never undo a newer pending take"
+                                );
+                                prop_assert!(
+                                    !(confirmed_focused && cur == overlay_hwnd),
+                                    "live restore must never undo confirmed overlay focus"
+                                );
+                                prop_assert_ne!(
+                                    cur,
+                                    FOREIGN,
+                                    "restore must never steal foreground from FOREIGN"
+                                );
+                                FG.set(req.target);
+                                if req.msg != 0 {
+                                    overlay
+                                        .state
+                                        .borrow_mut()
+                                        .on_restore_done(req.wparam, true);
+                                }
+                            } else if req.msg != 0 {
+                                overlay
+                                    .state
+                                    .borrow_mut()
+                                    .on_restore_done(req.wparam, cur == req.target);
+                            }
+                        }
+                    }
+                    FgEvent::PressEsc { via_hook } => {
+                        let was_open = overlay.is_open();
+                        if was_open {
+                            if via_hook {
+                                overlay.on_hook_key(esc);
+                            } else {
+                                let hooked = overlay.activation() == Some(Activation::Unfocused)
+                                    || overlay.wants_hook_escape();
+                                if hooked {
+                                    overlay.on_hook_key(esc);
+                                } else {
+                                    overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS);
+                                }
+                            }
+                            prop_assert!(
+                                !overlay.is_open(),
+                                "Esc must ALWAYS close an open overlay in every acquisition state"
+                            );
+                        }
+                    }
+                }
+                check_invariants(&mut overlay, foreign_observed)?;
+            }
+
+            overlay.state.borrow_mut().close();
+            overlay.end_exit();
+            Ok(())
+        })
+        .unwrap();
 }

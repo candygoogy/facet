@@ -954,63 +954,86 @@ impl Editor {
         let mut show_ms = None;
         if options.show {
             let show_started = Instant::now();
-            // Detect whether a full-screen game owns the foreground before `ShowWindow` and
-            // re-validate after `ShowWindow` if we are not in front, so a game returning during
-            // show can never trigger synchronous `AttachThreadInput` via `bring_shown`.
+            // Record both the pre-show foreground HWND and full-screen status before
+            // `ShowWindow`. If a game was in front and the user switched to a different
+            // non-editor application during `ShowWindow`, skip takeover completely so we
+            // never steal focus from the foreign app; otherwise re-validate full-screen
+            // status after show so a returning game still routes through the helper.
+            let before_fg = (fg_hooks.foreground)();
             let over_game_before = (fg_hooks.is_full_screen_app)();
             (fg_hooks.show_window)(hwnd, SW_SHOWNORMAL);
             let after_fg = (fg_hooks.foreground)();
             let in_front = after_fg == hwnd.0 as isize;
-            let over_game = over_game_before || (!in_front && (fg_hooks.is_full_screen_app)());
-            match editor_foreground_strategy(in_front, over_game) {
-                EditorForegroundStrategy::AlreadyInFront => {
-                    if over_game && (fg_hooks.foreground)() == hwnd.0 as isize {
-                        (fg_hooks.free_clip)();
+            let foreign_switch = !in_front
+                && over_game_before
+                && before_fg != 0
+                && after_fg != 0
+                && after_fg != before_fg;
+            if foreign_switch {
+                info!(
+                    before_fg,
+                    after_fg,
+                    "editor: foreground switched to another app during show; skipping takeover"
+                );
+            } else {
+                let over_game = over_game_before || (!in_front && (fg_hooks.is_full_screen_app)());
+                match editor_foreground_strategy(in_front, over_game) {
+                    EditorForegroundStrategy::AlreadyInFront => {
+                        if over_game && (fg_hooks.foreground)() == hwnd.0 as isize {
+                            (fg_hooks.free_clip)();
+                        }
+                        let before = (fg_hooks.describe_window)(after_fg);
+                        info!(before, "editor: in front");
                     }
-                    let before = (fg_hooks.describe_window)(after_fg);
-                    info!(before, "editor: in front");
-                }
-                EditorForegroundStrategy::HelperThread => {
-                    let before = (fg_hooks.describe_window)(after_fg);
-                    let queued = editor
-                        .state
-                        .borrow_mut()
-                        .queue_foreground_on_helper(after_fg, before.clone());
-                    if queued {
-                        info!(before, "editor: foreground queued on helper");
-                    } else {
-                        warn!(
-                            before,
-                            "editor: could not queue foreground switch on helper"
-                        );
+                    EditorForegroundStrategy::HelperThread => {
+                        let expected_fg = if over_game_before && before_fg != 0 {
+                            before_fg
+                        } else {
+                            after_fg
+                        };
+                        if expected_fg != 0 {
+                            let before = (fg_hooks.describe_window)(expected_fg);
+                            let queued = editor
+                                .state
+                                .borrow_mut()
+                                .queue_foreground_on_helper(expected_fg, before.clone());
+                            if queued {
+                                info!(before, "editor: foreground queued on helper");
+                            } else {
+                                warn!(
+                                    before,
+                                    "editor: could not queue foreground switch on helper"
+                                );
+                            }
+                        }
                     }
-                }
-                EditorForegroundStrategy::SyncBringShown => {
-                    // Showing alone leaves it behind the program in front whenever Windows refuses
-                    // the activation (a notification clicked from the notification centre, the
-                    // right to the foreground spent by another window): the foreground is asked
-                    // for as the overlay and pins do, and a window the show left behind is raised
-                    // to the top in the same call, so its entrance plays in front. Nothing brings
-                    // it up later.
-                    let shown = (fg_hooks.bring_shown)(hwnd.0 as isize);
-                    let (front, before) = (shown.front, shown.before);
-                    if front.ours {
-                        info!(?front, before, "editor: in front");
-                    } else {
-                        warn!(?front, before, "editor: shown but not in front");
-                    }
-                    match shown.raise {
-                        Some(r) if r.raised && r.covered_after.is_empty() => info!(
-                            covered_before = ?r.covered_before,
-                            "editor: the show left it behind; raised to the top at once"
-                        ),
-                        Some(r) => warn!(
-                            raised = r.raised,
-                            covered_before = ?r.covered_before,
-                            covered_after = ?r.covered_after,
-                            "editor: the show left it behind and the raise did not put it on top"
-                        ),
-                        None => {}
+                    EditorForegroundStrategy::SyncBringShown => {
+                        // Showing alone leaves it behind the program in front whenever Windows refuses
+                        // the activation (a notification clicked from the notification centre, the
+                        // right to the foreground spent by another window): the foreground is asked
+                        // for as the overlay and pins do, and a window the show left behind is raised
+                        // to the top in the same call, so its entrance plays in front. Nothing brings
+                        // it up later.
+                        let shown = (fg_hooks.bring_shown)(hwnd.0 as isize);
+                        let (front, before) = (shown.front, shown.before);
+                        if front.ours {
+                            info!(?front, before, "editor: in front");
+                        } else {
+                            warn!(?front, before, "editor: shown but not in front");
+                        }
+                        match shown.raise {
+                            Some(r) if r.raised && r.covered_after.is_empty() => info!(
+                                covered_before = ?r.covered_before,
+                                "editor: the show left it behind; raised to the top at once"
+                            ),
+                            Some(r) => warn!(
+                                raised = r.raised,
+                                covered_before = ?r.covered_before,
+                                covered_after = ?r.covered_after,
+                                "editor: the show left it behind and the raise did not put it on top"
+                            ),
+                            None => {}
+                        }
                     }
                 }
             }
@@ -1222,23 +1245,41 @@ impl Editor {
             return true;
         }
         if s.show {
+            let before_fg = (s.fg_hooks.foreground)();
             let over_game_before = (s.fg_hooks.is_full_screen_app)();
             if (s.fg_hooks.is_iconic)(s.hwnd) {
                 (s.fg_hooks.show_window)(s.hwnd, SW_RESTORE);
             }
             let after_fg = (s.fg_hooks.foreground)();
             if after_fg != s.hwnd.0 as isize {
-                let over_game = over_game_before || (s.fg_hooks.is_full_screen_app)();
-                if over_game {
-                    let before = (s.fg_hooks.describe_window)(after_fg);
-                    if !s.queue_foreground_on_helper(after_fg, before.clone()) {
-                        warn!(
-                            before,
-                            "editor: ask_close could not queue foreground switch on helper"
-                        );
-                    }
+                let foreign_switch =
+                    over_game_before && before_fg != 0 && after_fg != 0 && after_fg != before_fg;
+                if foreign_switch {
+                    info!(
+                        before_fg,
+                        after_fg,
+                        "editor: foreground switched to another app during ask_close; skipping takeover"
+                    );
                 } else {
-                    let _ = (s.fg_hooks.set_foreground)(s.hwnd);
+                    let over_game = over_game_before || (s.fg_hooks.is_full_screen_app)();
+                    if over_game {
+                        let expected_fg = if over_game_before && before_fg != 0 {
+                            before_fg
+                        } else {
+                            after_fg
+                        };
+                        if expected_fg != 0 {
+                            let before = (s.fg_hooks.describe_window)(expected_fg);
+                            if !s.queue_foreground_on_helper(expected_fg, before.clone()) {
+                                warn!(
+                                    before,
+                                    "editor: ask_close could not queue foreground switch on helper"
+                                );
+                            }
+                        }
+                    } else {
+                        let _ = (s.fg_hooks.set_foreground)(s.hwnd);
+                    }
                 }
             }
         }
@@ -4325,12 +4366,18 @@ impl State {
     /// [`WM_EDITOR_FOREGROUND_DONE`]. Raises the editor above the game and releases any
     /// game cursor clip only once foreground ownership is confirmed.
     fn on_foreground_done(&mut self, generation: usize, set: bool) {
-        let Some(p) = self.foreground_pending.take() else {
-            return;
-        };
-        if self.closed || p.generation != generation {
+        if self.closed {
+            self.foreground_pending = None;
             return;
         }
+        // Match the generation BEFORE removing `foreground_pending` so a stale reply from an
+        // earlier request never discards a newer acquisition (e.g. from `ask_close`).
+        let Some(p) = self
+            .foreground_pending
+            .take_if(|p| p.generation == generation)
+        else {
+            return;
+        };
         let (visible, current) = (
             (self.fg_hooks.is_visible)(self.hwnd),
             (self.fg_hooks.foreground)(),
@@ -9268,5 +9315,161 @@ mod tests {
             .expect("ask_close over game must queue foreground switch on helper");
         assert_eq!(req4.expected_foreground, GAME);
         e2.state.borrow_mut().close_now();
+    }
+
+    /// Pass 5 Finding 4:
+    /// 1. When a game was in front before ShowWindow and the user switched to another app
+    ///    during ShowWindow, skip takeover completely (never queue helper against the foreign
+    ///    app and never call sync bring_shown to steal focus from it). Same for ask_close.
+    /// 2. A stale helper reply with an older generation must not remove or discard a newer
+    ///    pending acquisition request.
+    #[test]
+    fn editor_skips_foreign_switch_during_show_and_ignores_stale_generation_reply() {
+        use std::cell::Cell;
+        const GAME: isize = 0x5555;
+        const FOREIGN: isize = 0x6666;
+        thread_local! {
+            static IS_FS: Cell<bool> = const { Cell::new(false) };
+            static FG: Cell<isize> = const { Cell::new(0) };
+            static SWITCH_TO_FOREIGN_ON_SHOW: Cell<bool> = const { Cell::new(false) };
+            static BRING_SHOWN_CALLS: Cell<usize> = const { Cell::new(0) };
+            static SYNC_SET_FG_CALLS: Cell<usize> = const { Cell::new(0) };
+            static CLIP_FREED: Cell<usize> = const { Cell::new(0) };
+            static FOCUS_CALLS: Cell<usize> = const { Cell::new(0) };
+            static HELPER_REQS: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
+        }
+        let reset = || {
+            IS_FS.set(false);
+            FG.set(0);
+            SWITCH_TO_FOREIGN_ON_SHOW.set(false);
+            BRING_SHOWN_CALLS.set(0);
+            SYNC_SET_FG_CALLS.set(0);
+            CLIP_FREED.set(0);
+            FOCUS_CALLS.set(0);
+            HELPER_REQS.with(|q| q.borrow_mut().clear());
+        };
+        let hooks = EditorForegroundHooks {
+            is_full_screen_app: || IS_FS.get(),
+            foreground: || FG.get(),
+            show_window: |_, _| {
+                if SWITCH_TO_FOREIGN_ON_SHOW.get() {
+                    IS_FS.set(false);
+                    FG.set(FOREIGN);
+                }
+            },
+            is_iconic: |_| true,
+            set_foreground: |_| {
+                SYNC_SET_FG_CALLS.set(SYNC_SET_FG_CALLS.get() + 1);
+                true
+            },
+            bring_shown: |hwnd| {
+                BRING_SHOWN_CALLS.set(BRING_SHOWN_CALLS.get() + 1);
+                FG.set(hwnd);
+                snip_win::front::Shown {
+                    front: snip_win::ForegroundTry {
+                        ours: true,
+                        attach_tried: false,
+                        attached: false,
+                        set: true,
+                    },
+                    before: "foreign".into(),
+                    raise: None,
+                }
+            },
+            raise_shown: |_| snip_win::front::Raise {
+                raised: true,
+                covered_before: Vec::new(),
+                covered_after: Vec::new(),
+            },
+            is_visible: |_| true,
+            set_focus: |_| FOCUS_CALLS.set(FOCUS_CALLS.get() + 1),
+            free_clip: || CLIP_FREED.set(CLIP_FREED.get() + 1),
+            describe_window: |h| format!("hwnd={h:#x}"),
+            take_foreground_on_helper: |req| {
+                HELPER_REQS.with(|q| q.borrow_mut().push(req));
+                true
+            },
+        };
+        let make_opts = || EditorOptions {
+            show: true,
+            ..EditorOptions::default()
+        };
+
+        // 1. Game was in front before ShowWindow; foreign app took over during ShowWindow.
+        reset();
+        IS_FS.set(true);
+        FG.set(GAME);
+        SWITCH_TO_FOREIGN_ON_SHOW.set(true);
+        let e = Editor::open_with_hooks(
+            Arc::new(Bitmap::new(Size { w: 200, h: 100 })),
+            None,
+            make_opts(),
+            hooks,
+        )
+        .unwrap();
+        assert!(
+            HELPER_REQS.with(|q| q.borrow().is_empty()),
+            "must not queue helper takeover against a foreign app after Alt+Tab during ShowWindow"
+        );
+        assert_eq!(
+            BRING_SHOWN_CALLS.get(),
+            0,
+            "must not call sync bring_shown against a foreign app after Alt+Tab during ShowWindow"
+        );
+
+        // 2. Same foreign switch during ask_close's SW_RESTORE must skip takeover too.
+        e.mark_modified_for_tests();
+        IS_FS.set(true);
+        FG.set(GAME);
+        SWITCH_TO_FOREIGN_ON_SHOW.set(true);
+        let closed = e.ask_close();
+        assert!(!closed);
+        assert!(
+            HELPER_REQS.with(|q| q.borrow().is_empty()),
+            "ask_close must not queue helper takeover against a foreign app"
+        );
+        assert_eq!(
+            SYNC_SET_FG_CALLS.get(),
+            0,
+            "ask_close must not call sync SetForegroundWindow against a foreign app"
+        );
+
+        // 3. Stale helper reply (older generation) must not discard a newer pending acquisition.
+        SWITCH_TO_FOREIGN_ON_SHOW.set(false);
+        IS_FS.set(true);
+        FG.set(GAME);
+        assert!(
+            e.state
+                .borrow_mut()
+                .queue_foreground_on_helper(GAME, "prior".into())
+        );
+        let prior = HELPER_REQS.with(|q| q.borrow_mut().pop()).unwrap();
+        let _ = e.ask_close();
+        let current = HELPER_REQS
+            .with(|q| q.borrow_mut().pop())
+            .expect("ask_close over game queues a newer helper generation");
+        assert_ne!(prior.wparam, current.wparam);
+
+        // Deliver the stale reply first: must be ignored without dropping `current`.
+        e.state.borrow_mut().on_foreground_done(prior.wparam, true);
+        assert_eq!(CLIP_FREED.get(), 0);
+        assert_eq!(FOCUS_CALLS.get(), 0);
+
+        // Now deliver the current reply with our editor in front: must focus and free clip.
+        FG.set(current.hwnd);
+        e.state
+            .borrow_mut()
+            .on_foreground_done(current.wparam, true);
+        assert_eq!(
+            CLIP_FREED.get(),
+            1,
+            "stale reply must not discard the current editor acquisition's clip release"
+        );
+        assert_eq!(
+            FOCUS_CALLS.get(),
+            1,
+            "stale reply must not discard the current editor acquisition's focus"
+        );
+        e.state.borrow_mut().close_now();
     }
 }

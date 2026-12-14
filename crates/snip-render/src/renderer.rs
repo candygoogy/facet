@@ -1163,7 +1163,9 @@ impl Renderer {
             window,
             surface: None,
             signals_taken: 0,
+            #[cfg(any(test, feature = "test-support"))]
             immediate_presents: 0,
+            #[cfg(any(test, feature = "test-support"))]
             synced_presents: 0,
             fence,
             drawn: None,
@@ -2482,8 +2484,10 @@ pub struct Target {
     /// How many frame signals [`Target::frame_ready`] has taken.
     signals_taken: u64,
     /// How many `SyncInterval = 0` swap-chain presents completed on this target.
+    #[cfg(any(test, feature = "test-support"))]
     immediate_presents: u64,
     /// How many `SyncInterval = 1` swap-chain presents completed on this target.
+    #[cfg(any(test, feature = "test-support"))]
     synced_presents: u64,
     /// The event query a window's target ends for [`Target::mark_drawn`] and
     /// [`Target::wait_for_gpu`], made with the target and used again for each mark: making
@@ -2674,6 +2678,7 @@ impl Target {
             self.dev.mark_lost();
         }
         let res = hr.ok().map_err(win("render: Present"));
+        #[cfg(any(test, feature = "test-support"))]
         if res.is_ok() {
             self.synced_presents += 1;
         }
@@ -2706,6 +2711,7 @@ impl Target {
             self.dev.mark_lost();
         }
         let res = hr.ok().map_err(win("render: Present"));
+        #[cfg(any(test, feature = "test-support"))]
         if res.is_ok() {
             self.immediate_presents += 1;
         }
@@ -2878,6 +2884,7 @@ impl Target {
             self.dev.mark_lost();
         }
         let res = hr.ok().map_err(win("render: Present1"));
+        #[cfg(any(test, feature = "test-support"))]
         if res.is_ok() {
             if sync_interval == 0 {
                 self.immediate_presents += 1;
@@ -2943,11 +2950,13 @@ impl Target {
     }
 
     /// How many `SyncInterval = 0` swap-chain presents completed on this target.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn immediate_presents(&self) -> u64 {
         self.immediate_presents
     }
 
     /// How many `SyncInterval = 1` swap-chain presents completed on this target.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn synced_presents(&self) -> u64 {
         self.synced_presents
     }

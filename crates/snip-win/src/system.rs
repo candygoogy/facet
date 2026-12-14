@@ -1598,9 +1598,21 @@ pub struct RestoreForegroundRequest {
     /// Overlay window handles that currently own (or just owned) the foreground. The helper
     /// aborts without stealing focus if another app has taken the foreground.
     pub expected_ours: Vec<isize>,
-    /// Whether `GetForegroundWindow() == 0` is accepted (true when hiding overlay windows).
-    pub allow_none: bool,
-    /// Live token cancelled whenever a new overlay session starts or windows are destroyed.
+    /// Bounded deadline until which `GetForegroundWindow() == 0` is accepted (only during
+    /// window hide transitions, so an ambiguous null foreground during a later Alt+Tab can
+    /// never be stolen).
+    pub allow_none_until: Option<std::time::Instant>,
+    /// Generation of the take request this repair belongs to (`0` for close-time restores).
+    pub take_generation: usize,
+    /// Optional window to notify on completion (`lparam = 1` when restored or already on
+    /// `target`, `0` otherwise); `0` disables completion notifications.
+    pub notify_hwnd: isize,
+    /// Message ID posted to `notify_hwnd` when non-zero.
+    pub msg: u32,
+    /// `wParam` payload posted alongside `msg` (typically the caller's restore generation).
+    pub wparam: usize,
+    /// Live token cancelled whenever a newer acquisition starts, ownership is confirmed,
+    /// a new overlay session starts, or windows are destroyed.
     pub token: ForegroundToken,
 }
 
@@ -1608,6 +1620,7 @@ trait RestoreOps {
     fn get_foreground(&mut self) -> isize;
     fn is_window_restorable(&mut self, hwnd: isize) -> bool;
     fn set_foreground(&mut self, hwnd: isize) -> bool;
+    fn now(&self) -> std::time::Instant;
 }
 
 struct Win32RestoreOps;
@@ -1628,6 +1641,10 @@ impl RestoreOps for Win32RestoreOps {
         // SAFETY: plain Win32 call; invalid handle fails harmlessly.
         unsafe { SetForegroundWindow(HWND(hwnd as *mut _)).as_bool() }
     }
+
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
 }
 
 fn run_restore_foreground_job(req: &RestoreForegroundRequest, ops: &mut impl RestoreOps) -> bool {
@@ -1639,7 +1656,7 @@ fn run_restore_foreground_job(req: &RestoreForegroundRequest, ops: &mut impl Res
         return true;
     }
     let ours = if current == 0 {
-        req.allow_none
+        req.allow_none_until.is_some_and(|until| ops.now() <= until)
     } else {
         req.expected_ours.contains(&current)
     };
@@ -1686,7 +1703,26 @@ fn foreground_helper_sender() -> Option<&'static Mutex<std::sync::mpsc::Sender<F
                                 }
                             }
                             ForegroundHelperJob::Restore(req) => {
-                                let _ = run_restore_foreground_job(&req, &mut restore_ops);
+                                let ok = run_restore_foreground_job(&req, &mut restore_ops);
+                                if !ok && req.token.is_live() {
+                                    tracing::warn!(
+                                        target = req.target,
+                                        take_generation = req.take_generation,
+                                        "foreground helper: restore did not hand back foreground"
+                                    );
+                                }
+                                if req.notify_hwnd != 0 && req.msg != 0 {
+                                    let notify = HWND(req.notify_hwnd as *mut _);
+                                    // SAFETY: posting to a window handle; a vanished one fails harmlessly.
+                                    let _ = unsafe {
+                                        PostMessageW(
+                                            Some(notify),
+                                            req.msg,
+                                            WPARAM(req.wparam),
+                                            LPARAM(isize::from(ok)),
+                                        )
+                                    };
+                                }
                             }
                         }
                     }
@@ -2588,6 +2624,8 @@ mod tests {
 
     #[test]
     fn restore_foreground_helper_respects_cancellation_and_ownership() {
+        use std::time::{Duration, Instant};
+
         const OVERLAY: isize = 0x1001;
         const GAME: isize = 0x2002;
         const OTHER: isize = 0x3003;
@@ -2596,6 +2634,7 @@ mod tests {
             foreground: isize,
             restorable: bool,
             set_calls: usize,
+            now: Instant,
         }
 
         impl RestoreOps for MockRestoreOps {
@@ -2612,80 +2651,100 @@ mod tests {
                 self.foreground = hwnd;
                 true
             }
+
+            fn now(&self) -> Instant {
+                self.now
+            }
         }
+
+        let t0 = Instant::now();
+        let make_req =
+            |target: isize, allow_none_until: Option<Instant>, token: ForegroundToken| {
+                RestoreForegroundRequest {
+                    target,
+                    expected_ours: vec![OVERLAY],
+                    allow_none_until,
+                    take_generation: 1,
+                    notify_hwnd: 0,
+                    msg: 0,
+                    wparam: 0,
+                    token,
+                }
+            };
 
         // 1. Live token while our overlay still holds foreground -> restores GAME.
         let gate = ForegroundGate::new();
-        let req = RestoreForegroundRequest {
-            target: GAME,
-            expected_ours: vec![OVERLAY],
-            allow_none: false,
-            token: gate.next_token(),
-        };
+        let req = make_req(GAME, None, gate.next_token());
         let mut ops = MockRestoreOps {
             foreground: OVERLAY,
             restorable: true,
             set_calls: 0,
+            now: t0,
         };
         assert!(run_restore_foreground_job(&req, &mut ops));
         assert_eq!(ops.set_calls, 1);
         assert_eq!(ops.foreground, GAME);
 
-        // 2. Cancelled token (new capture started) -> never steals focus back to GAME.
+        // 2. Cancelled token (new acquisition or success) -> never steals focus back to GAME.
         let token = gate.next_token();
         gate.cancel();
-        let req = RestoreForegroundRequest {
-            target: GAME,
-            expected_ours: vec![OVERLAY],
-            allow_none: true,
-            token,
-        };
+        let req = make_req(GAME, Some(t0 + Duration::from_millis(80)), token);
         let mut ops = MockRestoreOps {
             foreground: OVERLAY,
             restorable: true,
             set_calls: 0,
+            now: t0,
         };
         assert!(!run_restore_foreground_job(&req, &mut ops));
         assert_eq!(ops.set_calls, 0);
 
         // 3. Another app already holds foreground -> never steals focus from OTHER.
-        let req = RestoreForegroundRequest {
-            target: GAME,
-            expected_ours: vec![OVERLAY],
-            allow_none: true,
-            token: gate.next_token(),
-        };
+        let req = make_req(
+            GAME,
+            Some(t0 + Duration::from_millis(80)),
+            gate.next_token(),
+        );
         let mut ops = MockRestoreOps {
             foreground: OTHER,
             restorable: true,
             set_calls: 0,
+            now: t0,
         };
         assert!(!run_restore_foreground_job(&req, &mut ops));
         assert_eq!(ops.set_calls, 0);
         assert_eq!(ops.foreground, OTHER);
 
-        // 4. Hiding window leaves foreground 0: allowed only when `allow_none` is true.
-        let req_disallow = RestoreForegroundRequest {
-            target: GAME,
-            expected_ours: vec![OVERLAY],
-            allow_none: false,
-            token: gate.next_token(),
-        };
+        // 4. Null foreground (0) is allowed ONLY within the bounded `allow_none_until` window:
+        //    disallowed when None, disallowed once expired, allowed before expiry.
+        let req_disallow = make_req(GAME, None, gate.next_token());
         let mut ops = MockRestoreOps {
             foreground: 0,
             restorable: true,
             set_calls: 0,
+            now: t0,
         };
         assert!(!run_restore_foreground_job(&req_disallow, &mut ops));
         assert_eq!(ops.set_calls, 0);
 
-        let req_allow = RestoreForegroundRequest {
-            target: GAME,
-            expected_ours: vec![OVERLAY],
-            allow_none: true,
-            token: gate.next_token(),
-        };
-        assert!(run_restore_foreground_job(&req_allow, &mut ops));
+        let req_expired = make_req(
+            GAME,
+            Some(t0 + Duration::from_millis(80)),
+            gate.next_token(),
+        );
+        ops.now = t0 + Duration::from_millis(81);
+        assert!(
+            !run_restore_foreground_job(&req_expired, &mut ops),
+            "expired allow_none deadline must not steal an ambiguous later null foreground"
+        );
+        assert_eq!(ops.set_calls, 0);
+
+        let req_within = make_req(
+            GAME,
+            Some(t0 + Duration::from_millis(80)),
+            gate.next_token(),
+        );
+        ops.now = t0 + Duration::from_millis(40);
+        assert!(run_restore_foreground_job(&req_within, &mut ops));
         assert_eq!(ops.set_calls, 1);
         assert_eq!(ops.foreground, GAME);
     }

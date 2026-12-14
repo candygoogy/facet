@@ -401,7 +401,9 @@ impl State {
         if let Some(mut p) = session.pacing.take()
             && matches!(session.stage, Stage::Entering { .. })
         {
-            if let Some(w) = self.windows.get(session.bar_window) {
+            if crate::frame_trace::on()
+                && let Some(w) = self.windows.get(session.bar_window)
+            {
                 p.sample_first_sync(|| w.marks.target.swap_sample());
             }
             log_fade("entrance", DIM_TIME, &p, false);
@@ -817,7 +819,9 @@ impl State {
             self.redraw_timer();
         }
         if let Some(mut p) = pacing {
-            if let Some(w) = self.windows.get(bar_window) {
+            if crate::frame_trace::on()
+                && let Some(w) = self.windows.get(bar_window)
+            {
                 p.sample_first_sync(|| w.marks.target.swap_sample());
             }
             log_fade("entrance", DIM_TIME, &p, true);

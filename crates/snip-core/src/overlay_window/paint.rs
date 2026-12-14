@@ -743,7 +743,13 @@ impl State {
                     }
                 };
                 let painting = Instant::now();
-                let paint_qpc = if index == s.bar_window && s.pacing.is_some() && w.fade.is_none() {
+                // First-presentation QPC / present-id profiling runs only when frame tracing
+                // is enabled so ordinary desktop opens do zero extra QPC or DXGI queries.
+                let paint_qpc = if trace_on
+                    && index == s.bar_window
+                    && s.pacing.is_some()
+                    && w.fade.is_none()
+                {
                     vblank_guard::qpc_now()
                 } else {
                     0
@@ -918,6 +924,7 @@ impl State {
                         }
                         if let Some(t) = &mut traced {
                             t.present_done_qpc = Some(vblank_guard::qpc_now());
+                            t.sync_interval = Some(u8::from(!immediate));
                         }
                         present_returned = Some(returned);
                         self.presenting =
@@ -1263,8 +1270,11 @@ impl State {
                     fade_sample = Some(sample);
                     pacing.record(now, times, busy, activity, sample, changes_highlight);
                 } else {
-                    let commit_qpc = vblank_guard::qpc_now();
-                    let present_id = w.marks.target.last_present_count();
+                    let (commit_qpc, present_id) = if trace_on {
+                        (vblank_guard::qpc_now(), w.marks.target.last_present_count())
+                    } else {
+                        (0, None)
+                    };
                     pacing.started(
                         now,
                         times,

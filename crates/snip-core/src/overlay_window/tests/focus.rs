@@ -435,13 +435,18 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
 
     let monitor_bounds = rect(0, 0, 1280, 720);
 
-    // 1. Screenshot overlay: refused foreground falls back to instant full-monitor capture
-    //    instead of soft-locking with lost keys or disabled cursor trap.
+    // 1. Screenshot overlay: refused foreground over the confirmed game falls back to
+    //    instant full-monitor capture instead of soft-locking with lost keys or disabled trap.
     let mut overlay = overlay_for_focus(Activation::Unfocused, false);
     let changes: Rc<RefCell<Vec<Activation>>> = Rc::new(RefCell::new(Vec::new()));
     let log = Rc::clone(&changes);
     overlay.set_on_activation_change(move |a| log.borrow_mut().push(a));
-    overlay.state.borrow_mut().take_foreground = |_| false;
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground = || GAME;
+        state.take_foreground = |_| false;
+        state.session.as_mut().unwrap().shown_over = GAME;
+    }
 
     overlay.state.borrow_mut().promote_to_focused();
     assert!(!overlay.is_open());
@@ -455,12 +460,13 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
     ));
     settle_frames(&mut overlay);
 
-    // 2. Video overlay: refused foreground falls back to instant full-monitor quiet
-    //    recording (`quiet_game = true`, `countdown = false`) instead of re-arming
-    //    CursorTrap in an infinite loop.
+    // 2. Video overlay: refused foreground over the confirmed game falls back to instant
+    //    full-monitor quiet recording (`quiet_game = true`, `countdown = false`) instead of
+    //    re-arming CursorTrap in an infinite loop.
     let (mut overlay, layout) = hidden_overlay(monitor_bounds, false);
     {
         let mut state = overlay.state.borrow_mut();
+        state.foreground = || GAME;
         state.owns_window = |w| w == OURS || w == SNIP;
         state.full_screen_check = || false;
         state.take_foreground = |_| false;
@@ -501,6 +507,7 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
     let (mut overlay, layout) = hidden_overlay(monitor_bounds, false);
     {
         let mut state = overlay.state.borrow_mut();
+        state.foreground = || GAME;
         state.owns_window = |w| w == OURS || w == SNIP;
         state.full_screen_check = || false;
         state.take_foreground = |_| false;
@@ -620,6 +627,7 @@ fn watch_step_fallback_to_unfocused_arms_cursor_trap_and_syncs_routing() {
 #[test]
 fn opening_focused_releases_cursor_clip_while_unfocused_does_not() {
     thread_local! {
+        static FG: Cell<isize> = const { Cell::new(0) };
         static CLIPS_FREED: Cell<u32> = const { Cell::new(0) };
     }
     fn count_free_clip() {
@@ -627,7 +635,16 @@ fn opening_focused_releases_cursor_clip_while_unfocused_does_not() {
     }
 
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
-    overlay.state.borrow_mut().free_clip = count_free_clip;
+    FG.set(GAME);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground = || FG.get();
+        state.take_foreground = |hwnd| {
+            FG.set(hwnd);
+            true
+        };
+        state.free_clip = count_free_clip;
+    }
 
     CLIPS_FREED.set(0);
     let frozen = grey_frozen(&mut overlay, &layout);
