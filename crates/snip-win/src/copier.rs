@@ -7,7 +7,9 @@
 //! [`CopyJob::wait`] says the job is over, or [`CopyJob::stop`] has returned: only then is
 //! the job sure to read it no more. [`background_off_thread`] does the same on a second
 //! thread, for work that must never hold up a capture's read back. [`split`] shares one
-//! large copy among the calling thread and a few helper threads.
+//! large copy among the calling thread and a few above-normal helper threads, while
+//! [`split_background`] uses a separate bounded normal-priority pool so background
+//! compression and QR work never compete with capture read backs or DIB conversion.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -227,10 +229,21 @@ fn worker(lane: Lane) -> Option<&'static Sender<Work>> {
     .as_ref()
 }
 
-/// Helper threads [`split`] runs tasks on besides the calling thread.
+/// Helper threads [`split`] and [`split_background`] each run tasks on besides the calling thread.
 const HELPERS: usize = 3;
 
-/// One [`split`] call, shared with the helpers it woke.
+/// Number of latency-sensitive [`split`] calls currently in progress.
+static COPY_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+struct CopyActiveGuard;
+
+impl Drop for CopyActiveGuard {
+    fn drop(&mut self) {
+        COPY_ACTIVE.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// One [`split`] or [`split_background`] call, shared with the helpers it woke.
 struct Split {
     /// The next task not taken yet.
     next: AtomicUsize,
@@ -240,6 +253,8 @@ struct Split {
     task: *const (dyn Fn(usize) + Sync + 'static),
     /// A task panicked.
     failed: AtomicBool,
+    /// True on the background pool so workers yield between tasks while a capture [`split`] runs.
+    yield_for_copy: bool,
     gate: Mutex<Gate>,
     left: Condvar,
 }
@@ -261,6 +276,9 @@ impl Split {
     /// Takes and runs tasks until none is left.
     fn run(&self) {
         loop {
+            if self.yield_for_copy && COPY_ACTIVE.load(Ordering::Relaxed) > 0 {
+                std::thread::yield_now();
+            }
             let i = self.next.fetch_add(1, Ordering::AcqRel);
             if i >= self.count {
                 return;
@@ -298,6 +316,25 @@ impl Split {
 /// wake. `false` when a task panicked. Splitting a copy of fresh memory over threads
 /// divides its page faults among them.
 pub fn split(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
+    COPY_ACTIVE.fetch_add(1, Ordering::Acquire);
+    let _guard = CopyActiveGuard;
+    split_on(helpers(), count, task, false)
+}
+
+/// [`split`] for background CPU work (PNG encoding, QR scanning) that must never occupy the
+/// above-normal copy helpers needed by capture read backs and clipboard DIB conversion. Runs
+/// on a separate bounded normal-priority helper pool and yields between tasks if a capture
+/// [`split`] is active.
+pub fn split_background(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
+    split_on(background_helpers(), count, task, true)
+}
+
+fn split_on(
+    pool: &[Sender<Arc<Split>>],
+    count: usize,
+    task: &(dyn Fn(usize) + Sync),
+    yield_for_copy: bool,
+) -> bool {
     // SAFETY: only the lifetime is erased; see `Split::task`.
     let task: *const (dyn Fn(usize) + Sync + 'static) = unsafe { std::mem::transmute(task) };
     let shared = Arc::new(Split {
@@ -305,6 +342,7 @@ pub fn split(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
         count,
         task,
         failed: AtomicBool::new(false),
+        yield_for_copy,
         gate: Mutex::new(Gate {
             active: 0,
             closed: false,
@@ -312,7 +350,7 @@ pub fn split(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
         left: Condvar::new(),
     });
     if count > 1 {
-        for helper in helpers().iter().take(count - 1) {
+        for helper in pool.iter().take(count - 1) {
             let _ = helper.send(Arc::clone(&shared));
         }
     }
@@ -328,33 +366,44 @@ pub fn split(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
     !shared.failed.load(Ordering::Acquire)
 }
 
-/// The helpers' inboxes, started on first use (fewer if the PC has fewer cores, or a
-/// thread could not start). Splitting cut a full-screen PrtScn's confirm-to-clipboard from
-/// 24 to 21 ms on the screen (2026-12-11).
-fn helpers() -> &'static [Sender<Arc<Split>>] {
-    static HELPERS_INBOXES: OnceLock<Vec<Sender<Arc<Split>>>> = OnceLock::new();
-    HELPERS_INBOXES.get_or_init(|| {
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        let count = HELPERS.min(cores.saturating_sub(1));
-        (0..count)
-            .filter_map(|n| {
-                let (tx, rx) = mpsc::channel::<Arc<Split>>();
-                std::thread::Builder::new()
-                    .name(format!("snip-copy-help-{n}"))
-                    .spawn(move || {
+/// Starts one bounded pool of [`HELPERS`] worker threads (fewer if the PC has fewer cores,
+/// or a thread could not start).
+fn spawn_helpers(prefix: &str, above_normal: bool) -> Vec<Sender<Arc<Split>>> {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let count = HELPERS.min(cores.saturating_sub(1));
+    (0..count)
+        .filter_map(|n| {
+            let (tx, rx) = mpsc::channel::<Arc<Split>>();
+            std::thread::Builder::new()
+                .name(format!("{prefix}-{n}"))
+                .spawn(move || {
+                    if above_normal {
                         // SAFETY: the pseudo-handle of this thread.
                         let _ = unsafe {
                             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)
                         };
-                        for job in rx {
-                            job.help();
-                        }
-                    })
-                    .ok()
-                    .map(|_| tx)
-            })
-            .collect()
-    })
+                    }
+                    for job in rx {
+                        job.help();
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .collect()
+}
+
+/// The copy helpers' inboxes, started on first use. Splitting cut a full-screen PrtScn's
+/// confirm-to-clipboard from 24 to 21 ms on the screen (2026-12-11).
+fn helpers() -> &'static [Sender<Arc<Split>>] {
+    static HELPERS_INBOXES: OnceLock<Vec<Sender<Arc<Split>>>> = OnceLock::new();
+    HELPERS_INBOXES.get_or_init(|| spawn_helpers("snip-copy-help", true))
+}
+
+/// Separate normal-priority helpers for [`split_background`], started lazily on first use.
+fn background_helpers() -> &'static [Sender<Arc<Split>>] {
+    static BG_INBOXES: OnceLock<Vec<Sender<Arc<Split>>>> = OnceLock::new();
+    BG_INBOXES.get_or_init(|| spawn_helpers("snip-bg-help", false))
 }
 
 #[cfg(test)]
@@ -456,5 +505,59 @@ mod tests {
             ended.load(Ordering::Acquire),
             "stop returned before the job ended"
         );
+    }
+
+    #[test]
+    fn split_never_waits_behind_split_background() {
+        let bg_count = background_helpers().len() + 1;
+        let active = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let active_bg = Arc::clone(&active);
+        let release_bg = Arc::clone(&release);
+
+        let bg_handle = std::thread::spawn(move || {
+            let ok = split_background(bg_count, &|_| {
+                active_bg.fetch_add(1, Ordering::AcqRel);
+                let (lock, cv) = &*release_bg;
+                let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*done {
+                    let (g, _) = cv
+                        .wait_timeout(done, Duration::from_secs(5))
+                        .unwrap_or_else(PoisonError::into_inner);
+                    done = g;
+                }
+            });
+            assert!(ok);
+        });
+
+        // Wait until all background helpers (plus the background caller) are occupied.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while active.load(Ordering::Acquire) < bg_count && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(active.load(Ordering::Acquire), bg_count);
+
+        // Even with every background helper busy, latency-sensitive `split` still gets its
+        // own copy helpers immediately.
+        let used_threads = Mutex::new(std::collections::HashSet::new());
+        let ok = split(32, &|_| {
+            std::thread::sleep(Duration::from_micros(250));
+            let _ = used_threads
+                .lock()
+                .map(|mut t| t.insert(std::thread::current().id()));
+        });
+        assert!(ok);
+        if !helpers().is_empty() {
+            let used = used_threads.lock().map(|t| t.len()).unwrap_or(0);
+            assert!(
+                used >= 2,
+                "expected copy helpers to stay free while background helpers are busy, got {used}"
+            );
+        }
+
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cv.notify_all();
+        assert!(bg_handle.join().is_ok());
     }
 }

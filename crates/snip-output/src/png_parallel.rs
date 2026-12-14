@@ -1,6 +1,6 @@
 //! Parallel, AVX2-filtered PNG encoding for large pictures.
 //!
-//! Splits the image into horizontal row stripes processed across [`snip_win::split`]. Each
+//! Splits the image into horizontal row stripes processed across [`snip_win::split_background`]. Each
 //! stripe converts its own rows from premultiplied BGRA to straight RGB/RGBA, applies PNG
 //! row filtering (AVX2 adaptive for saved PNGs, AVX2 Paeth for fast clipboard PNGs),
 //! compresses to an independent raw RFC 1951 deflate block ending on a byte boundary
@@ -20,7 +20,7 @@ use crate::encode::{CHUNK_BYTES, Halt, to_rgb, to_rgba};
 pub(crate) const PARALLEL_PIXELS: usize = 256 * 1024;
 /// Minimum height so every stripe has multiple rows.
 pub(crate) const MIN_PARALLEL_HEIGHT: usize = 64;
-/// Number of independent row stripes; more than [`snip_win::split`]'s 4 threads so uneven
+/// Number of independent row stripes; more than [`snip_win::split_background`]'s 4 threads so uneven
 /// content (UI + photo bands) balances dynamically.
 const STRIPES: usize = 8;
 /// Stripes encoded per wave in `fast` mode so `stop` is polled mid-picture on the caller
@@ -117,7 +117,7 @@ pub(crate) fn encode_parallel(
                 return Err(Halt::Nothing);
             }
             let wave = (stripes - base).min(FAST_WAVE_STRIPES);
-            if !snip_win::split(wave, &|i| run_stripe(base + i)) {
+            if !snip_win::split_background(wave, &|i| run_stripe(base + i)) {
                 return Err(Halt::Nothing);
             }
             if not_opaque.load(Ordering::Acquire) {
@@ -132,7 +132,7 @@ pub(crate) fn encode_parallel(
             return Err(Halt::Nothing);
         }
     } else {
-        if !snip_win::split(stripes, &run_stripe) {
+        if !snip_win::split_background(stripes, &run_stripe) {
             return Err(Halt::Nothing);
         }
         if not_opaque.load(Ordering::Acquire) {

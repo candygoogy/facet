@@ -18,8 +18,8 @@ const PARALLEL_PIXELS: usize = 256 * 1024;
 /// Minimum row count for splitting a picture into parallel horizontal stripes.
 const PARALLEL_MIN_ROWS: usize = 32;
 
-/// Number of horizontal stripes in the fused parallel threshold pass (matches `snip_win::split`'s
-/// 4 threads: caller + 3 helpers).
+/// Number of horizontal stripes in the fused parallel threshold pass (matches
+/// `snip_win::split_background`'s 4 threads: caller + 3 helpers).
 const PARALLEL_STRIPES: usize = 4;
 
 /// The QR codes in `b`, with their rectangles in `b`'s pixels. On large pictures the normal
@@ -83,12 +83,12 @@ fn bgra_to_luma(bgra: &[u8]) -> Vec<u8> {
             let chunks = 4usize;
             let stride = pixels.div_ceil(chunks);
             let dst_addr = spare.as_mut_ptr() as usize;
-            let ok = snip_win::split(chunks, &|i| {
+            let ok = snip_win::split_background(chunks, &|i| {
                 let start = (i * stride).min(pixels);
                 let end = ((i + 1) * stride).min(pixels);
                 if start < end {
                     // SAFETY: each `i` writes a disjoint `[start..end]` subslice of
-                    // `spare[..pixels]`; `snip_win::split` joins all workers before returning.
+                    // `spare[..pixels]`; `snip_win::split_background` joins all workers before returning.
                     let dst = std::slice::from_raw_parts_mut(
                         (dst_addr as *mut std::mem::MaybeUninit<u8>).add(start),
                         end - start,
@@ -910,7 +910,7 @@ fn threshold_both_parallel(
     let res: [Mutex<Option<StripeResult>>; PARALLEL_STRIPES] =
         std::array::from_fn(|_| Mutex::new(None));
 
-    let ok = snip_win::split(PARALLEL_STRIPES, &|si| {
+    let ok = snip_win::split_background(PARALLEL_STRIPES, &|si| {
         let y0 = (si * stride_h).min(h);
         let y1 = ((si + 1) * stride_h).min(h);
         if y0 >= y1 {
@@ -956,7 +956,7 @@ fn threshold_both_parallel(
                 &mut row_black1,
             );
             // SAFETY: stripe `si` owns disjoint rows `y0..y1` of `words0` and `words1` (both
-            // live until `snip_win::split` joins), and `pack_row` initializes all `row_words`.
+            // live until `snip_win::split_background` joins), and `pack_row` initializes all `row_words`.
             let (w0_slice, w1_slice) = unsafe {
                 let u0 = std::slice::from_raw_parts_mut(
                     (addr0 as *mut MaybeUninit<u64>).add(y * row_words),
@@ -997,7 +997,7 @@ fn threshold_both_parallel(
         return None;
     }
 
-    // SAFETY: `snip_win::split` succeeded and every row `0..h` fell into exactly one stripe
+    // SAFETY: `snip_win::split_background` succeeded and every row `0..h` fell into exactly one stripe
     // that wrote all `row_words` of `words0` and `words1`.
     unsafe {
         words0.set_len(total_words);
@@ -1053,7 +1053,7 @@ fn read_qr_parallel(bgra: &[u8], w: usize, h: usize) -> Option<Vec<QrHit>> {
         (true, true) => {
             let normal = Mutex::new(None);
             let inverted = Mutex::new(None);
-            let _ = snip_win::split(2, &|i| {
+            let _ = snip_win::split_background(2, &|i| {
                 if i == 0 {
                     *normal.lock().unwrap_or_else(PoisonError::into_inner) =
                         Some(detect_full(&bits0, w, h));

@@ -86,7 +86,8 @@ pub use clipboard_watch::{
 };
 pub use cloak::{cloak_window, wait_for_composition};
 pub use copier::{
-    CopyJob, Taken, Wake, background_off_thread, copy_off_thread, split, start_copy_threads,
+    CopyJob, Taken, Wake, background_off_thread, copy_off_thread, split, split_background,
+    start_copy_threads,
 };
 pub use cover_window::{COVER_STYLE, hidden_caption};
 pub use cursor::{CursorState, cursor_state, extent_from, pointer_extent};
