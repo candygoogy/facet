@@ -3272,3 +3272,269 @@ fn breadcrumb_wheel_steps_and_fades_never_paint_marks_layer() {
         );
     }
 }
+
+/// The active hint's virtual-desktop panel rectangle, if any.
+fn hint_rect(overlay: &Overlay) -> Option<Rect> {
+    overlay
+        .state
+        .borrow()
+        .session
+        .as_ref()
+        .and_then(|s| s.hint.as_ref().map(|(t, _)| t.rect))
+}
+
+#[test]
+fn breadcrumb_glides_with_zone_line_and_lands_at_size_label_position_without_repainting() {
+    let mut overlay = button_lit();
+    let scale = overlay
+        .state
+        .borrow()
+        .session
+        .as_ref()
+        .unwrap()
+        .bar
+        .scale_percent;
+    let marks_before = paints(&overlay);
+    let hint_before = overlay.state.borrow().windows[0].hint.paints();
+
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(pane()));
+    assert_eq!(
+        overlay.state.borrow().windows[0].hint.paints(),
+        hint_before + 1,
+        "wheel step paints the new breadcrumb text once"
+    );
+
+    // Step through the spring flight: on every frame the breadcrumb stays anchored to the
+    // zone line's current top-left corner, with zero marks paints and zero breadcrumb repaints.
+    let mut seen_rects = Vec::new();
+    let mut saw_in_flight = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let marks_now = paints(&overlay);
+        let (line_rect, tip_rect, layer_panel, hint_paints_now, running) = {
+            let s = overlay.state.borrow();
+            let w = &s.windows[0];
+            let line_rect = w.line.shown().map(|v| v.rect).unwrap();
+            let tip_rect = s.session.as_ref().unwrap().hint.as_ref().unwrap().0.rect;
+            (
+                line_rect,
+                tip_rect,
+                w.hint.panel(),
+                w.hint.paints(),
+                s.animating(),
+            )
+        };
+        assert_eq!(
+            layer_panel,
+            Some(tip_rect),
+            "DirectComposition hint visual must be placed at the breadcrumb rect on every frame"
+        );
+        let label = snip_render::size_label_at("100 x 100", line_rect, 0, scale);
+        assert_eq!(
+            tip_rect.left, label.left as i32,
+            "breadcrumb left must follow zone line left ({line_rect:?})"
+        );
+        assert_eq!(
+            tip_rect.bottom, label.bottom as i32,
+            "breadcrumb bottom must follow size-label gap above zone line ({line_rect:?})"
+        );
+        assert_eq!(marks_now, marks_before, "glide must not paint marks");
+        assert_eq!(
+            hint_paints_now,
+            hint_before + 1,
+            "glide must move the hint visual without repainting its surface"
+        );
+        if line_rect != pane() {
+            saw_in_flight = true;
+        }
+        if seen_rects.last() != Some(&tip_rect) {
+            seen_rects.push(tip_rect);
+        }
+        if !running && line_rect == pane() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "zone flight did not settle");
+        std::thread::sleep(Duration::from_millis(4));
+        overlay.state.borrow_mut().on_frame(None);
+    }
+    assert!(
+        saw_in_flight && seen_rects.len() >= 2,
+        "expected intermediate glide frames, saw {seen_rects:?}"
+    );
+    let landed = hint_rect(&overlay).unwrap();
+    let pane_label = snip_render::size_label_at("350 x 350", pane(), 0, scale);
+    assert_eq!(landed.left, pane_label.left as i32);
+    assert_eq!(landed.bottom, pane_label.bottom as i32);
+
+    // Step up again to `window`: one new breadcrumb paint, then zero repaints through landing.
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(window()));
+    settles_on(&mut overlay, "at window", Some(window()));
+    assert_eq!(
+        paints(&overlay),
+        marks_before,
+        "step 2 must not paint marks"
+    );
+    assert_eq!(
+        overlay.state.borrow().windows[0].hint.paints(),
+        hint_before + 2,
+        "step 2 must paint the breadcrumb once and never during its glide"
+    );
+    let at_window = hint_rect(&overlay).unwrap();
+    let window_label = snip_render::size_label_at("800 x 500", window(), 0, scale);
+    assert_eq!(at_window.left, window_label.left as i32);
+    assert_eq!(at_window.bottom, window_label.bottom as i32);
+}
+
+#[test]
+fn breadcrumb_flips_inside_at_top_edge_clamps_right_edge_and_stays_inside_full_monitor() {
+    let screen = rect(0, 0, 1280, 720);
+    let full = screen;
+    let top_panel = rect(300, 10, 1280, 420);
+    let right_part = rect(1200, 200, 1280, 360);
+    let tree = ZoneTree::new(
+        full,
+        [
+            Zone {
+                rect: top_panel,
+                kind: ZoneKind::Part,
+                depth: 1,
+                control: 50_033,
+            },
+            Zone {
+                rect: right_part,
+                kind: ZoneKind::Part,
+                depth: 2,
+                control: 50_006,
+            },
+        ],
+    );
+    let mut windows = HashMap::new();
+    windows.insert(2, tree);
+    let source = FakeZones {
+        windows_requested: Rc::new(Cell::new(false)),
+        windows: vec![
+            WindowInfo {
+                id: 2,
+                bounds: full,
+                title: "EdgeApp".into(),
+            },
+            WindowInfo {
+                id: DESKTOP,
+                bounds: full,
+                title: "Program Manager".into(),
+            },
+        ],
+        trees: windows,
+        desktop: vec![DESKTOP],
+        desktop_checks: None,
+        later: None,
+        moves: None,
+        ahead: Rc::new(RefCell::new(Vec::new())),
+        lists_ahead: Rc::new(Cell::new(0)),
+        requests: Rc::new(RefCell::new(Vec::new())),
+        panels: Rc::new(RefCell::new(Vec::new())),
+    };
+    let (overlay, layout) = hidden_overlay(screen, false);
+    let overlay = zones_shown_with(
+        overlay,
+        layout,
+        false,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Always,
+        source,
+    );
+    let scale = overlay
+        .state
+        .borrow()
+        .session
+        .as_ref()
+        .unwrap()
+        .bar
+        .scale_percent;
+
+    // Hover right_part, wheel up -> top_panel (no room above -> flips inside), wheel up -> full
+    // monitor (sits inside top-left corner), wheel down x2 -> right_part (clamped to right edge).
+    overlay.state.borrow_mut().on_move(at(1240, 260), false);
+    assert_eq!(lit(&overlay), Some(right_part));
+
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(top_panel));
+    let at_top = hint_rect(&overlay).unwrap();
+    let top_label = snip_render::size_label_at("980 x 410", top_panel, screen.top, scale);
+    assert_eq!(
+        at_top.left, top_label.left as i32,
+        "top-edge breadcrumb aligns with zone left"
+    );
+    assert_eq!(
+        at_top.top, top_label.top as i32,
+        "top-edge breadcrumb flips inside at the exact size-label gap"
+    );
+    assert!(at_top.top > top_panel.top && at_top.top >= screen.top);
+
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(full));
+    let at_full = hint_rect(&overlay).unwrap();
+    let full_label = snip_render::size_label_at("1280 x 720", full, screen.top, scale);
+    assert_eq!(at_full.left, full_label.left as i32);
+    assert_eq!(at_full.top, full_label.top as i32);
+    assert!(at_full.left >= screen.left && at_full.right <= screen.right);
+    assert!(at_full.top >= screen.top && at_full.bottom <= screen.bottom);
+
+    assert!(overlay.state.borrow_mut().zone_wheel(-240));
+    assert_eq!(lit(&overlay), Some(right_part));
+    let at_right = hint_rect(&overlay).unwrap();
+    let right_label = snip_render::size_label_at("80 x 160", right_part, screen.top, scale);
+    assert_eq!(
+        at_right.right, screen.right,
+        "right-edge breadcrumb clamps horizontally to the monitor's right edge"
+    );
+    assert_eq!(
+        at_right.bottom, right_label.bottom as i32,
+        "right-edge breadcrumb still sits above the corner at the size-label gap"
+    );
+}
+
+#[test]
+fn breadcrumb_jumps_with_zone_line_when_animations_off_while_other_hints_stay_beside_pointer() {
+    let mut overlay = overlay_with_zones(false, RectangleZones::Parts);
+    overlay.set_zones_hint_shown(0);
+    let scale = overlay
+        .state
+        .borrow()
+        .session
+        .as_ref()
+        .unwrap()
+        .bar
+        .scale_percent;
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+
+    // Non-crumb hint ("Scroll to pick a larger or smaller part") stays beside the pointer.
+    let rest = u64::try_from(ZONES_HINT_REST.as_millis()).unwrap();
+    overlay
+        .state
+        .borrow_mut()
+        .on_loupe_timer(Instant::now() + Duration::from_millis(rest + 100));
+    let scroll_hint = hint_rect(&overlay).unwrap();
+    assert!(
+        scroll_hint.left >= ON_BUTTON.x && scroll_hint.top > ON_BUTTON.y,
+        "scroll hint must stay beside pointer {ON_BUTTON:?}, got {scroll_hint:?}"
+    );
+
+    // Wheel step with animations off: breadcrumb jumps immediately to `pane`'s top-left corner.
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(pane()));
+    let at_pane = hint_rect(&overlay).unwrap();
+    let pane_label = snip_render::size_label_at("350 x 350", pane(), 0, scale);
+    assert_eq!(at_pane.left, pane_label.left as i32);
+    assert_eq!(at_pane.bottom, pane_label.bottom as i32);
+
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(window()));
+    let at_window = hint_rect(&overlay).unwrap();
+    let window_label = snip_render::size_label_at("800 x 500", window(), 0, scale);
+    assert_eq!(at_window.left, window_label.left as i32);
+    assert_eq!(at_window.bottom, window_label.bottom as i32);
+}

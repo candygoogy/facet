@@ -136,6 +136,55 @@ pub fn hint_beside(
     }
 }
 
+/// Places a panel of size `(width, height)` pinned to `anchor`'s top-left corner inside
+/// `bounds` at `scale_percent`: uses the size label's rule
+/// ([`crate::overlay::corner_label_top`]: `LABEL_GAP_DIP` above the corner, or inside it
+/// when there is no room above) and clamps horizontally (and vertically if `anchor` lies
+/// past `bounds`) so it stays on the monitor.
+pub fn pin_rect_at_zone(
+    anchor: Rect,
+    width: i32,
+    height: i32,
+    bounds: Rect,
+    scale_percent: u32,
+) -> Rect {
+    let x = anchor
+        .left
+        .clamp(bounds.left, (bounds.right - width).max(bounds.left));
+    let y = crate::overlay::corner_label_top(anchor.top, height, bounds.top, scale_percent)
+        .clamp(bounds.top, (bounds.bottom - height).max(bounds.top));
+    Rect {
+        left: x,
+        top: y,
+        right: x + width,
+        bottom: y + height,
+    }
+}
+
+/// A zones breadcrumb saying `text` (with runs `crumb`) pinned to `anchor`'s top-left corner
+/// inside `bounds` at `scale_percent`, in WinUI's ToolTip look: sized like [`hint_beside`]
+/// and placed with [`pin_rect_at_zone`] (the size label's rule, clamped to `bounds`).
+pub fn hint_at_zone(
+    text: impl Into<Cow<'static, str>>,
+    text_px: f32,
+    crumb: Option<Crumb>,
+    anchor: Rect,
+    bounds: Rect,
+    scale_percent: u32,
+) -> Tooltip {
+    let text = text.into();
+    let (w, h) = if text_px > 0.0 {
+        panel_size(text_px.ceil() as i32, scale_percent)
+    } else {
+        sized(&text, scale_percent)
+    };
+    Tooltip {
+        text,
+        rect: pin_rect_at_zone(anchor, w, h, bounds, scale_percent),
+        crumb,
+    }
+}
+
 /// A tooltip's panel around text `text_px` pixels wide, at `scale_percent`: the text inside
 /// WinUI's padding and border, one 16-DIP line high.
 fn panel_size(text_px: i32, scale_percent: u32) -> (i32, i32) {
@@ -285,9 +334,38 @@ pub(crate) fn paint_hint_with(
     backdrop: &Backdrop,
     under: Option<&Under<'_>>,
 ) {
+    paint_hint_at(
+        p,
+        t,
+        t.rect,
+        dark,
+        accent,
+        scale_percent,
+        opacity,
+        backdrop,
+        under,
+    );
+}
+
+/// [`paint_hint_with`], painting `t`'s body, acrylic, and shadow at `rect` instead of
+/// `t.rect` without cloning `t.text` (for gliding breadcrumbs whose surface is painted once
+/// at the landing spot and moved by visual offset).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_hint_at(
+    p: &mut Painter<'_>,
+    t: &Tooltip,
+    rect: Rect,
+    dark: bool,
+    accent: [u8; 4],
+    scale_percent: u32,
+    opacity: f32,
+    backdrop: &Backdrop,
+    under: Option<&Under<'_>>,
+) {
     paint_hint_in(
         p,
         t,
+        rect,
         dark,
         accent,
         scale_percent,
@@ -298,11 +376,12 @@ pub(crate) fn paint_hint_with(
     );
 }
 
-/// [`paint_hint_with`], its digits in tabular figures when `tabular`.
+/// [`paint_hint_at`], its digits in tabular figures when `tabular`.
 #[allow(clippy::too_many_arguments)]
 fn paint_hint_in(
     p: &mut Painter<'_>,
     t: &Tooltip,
+    rect: Rect,
     dark: bool,
     accent: [u8; 4],
     scale_percent: u32,
@@ -318,6 +397,7 @@ fn paint_hint_in(
         paint_hint_body(
             p,
             t,
+            rect,
             theme(dark),
             dark,
             accent,
@@ -330,7 +410,7 @@ fn paint_hint_in(
     if opacity >= 1.0 {
         paint(p);
     } else {
-        let bounds = RectF::from(t.rect).grow(hint_shadow_reach_px(scale_percent) as f32);
+        let bounds = RectF::from(rect).grow(hint_shadow_reach_px(scale_percent) as f32);
         p.opacity_within(bounds, opacity, paint);
     }
 }
@@ -401,6 +481,7 @@ pub fn prepare_hint(p: &mut Painter<'_>, scale_percent: u32, dark: bool, backdro
 fn paint_hint_body(
     p: &mut Painter<'_>,
     t: &Tooltip,
+    rect: Rect,
     theme: &Theme,
     dark: bool,
     accent: [u8; 4],
@@ -410,7 +491,7 @@ fn paint_hint_body(
     tabular: bool,
 ) {
     let px = |dip: f32| dip_to_px(dip, scale_percent) as f32;
-    let r = RectF::from(t.rect);
+    let r = RectF::from(rect);
     let radius = px(HINT_RADIUS_DIP);
     p.soft_shadow(
         backdrop,
@@ -422,9 +503,9 @@ fn paint_hint_body(
     let sigma = theme.acrylic.blur_dip * scale_percent as f32 / 100.0;
     let acrylic = under.is_some_and(|u| {
         let area = if t.crumb.is_some() {
-            crumb_backdrop_area(t.rect, u, scale_percent)
+            crumb_backdrop_area(rect, u, scale_percent)
         } else {
-            t.rect
+            rect
         };
         p.acrylic(u, r, radius, area, &theme.acrylic, sigma)
     });
@@ -610,6 +691,7 @@ pub fn paint_tooltip_tabular(
     paint_hint_in(
         p,
         t,
+        t.rect,
         dark,
         [0; 4],
         scale_percent,
@@ -762,6 +844,7 @@ mod tests {
                 paint_hint_body(
                     &mut p,
                     &tip,
+                    tip.rect,
                     &contrast_th,
                     dark,
                     accent,
@@ -793,6 +876,7 @@ mod tests {
             paint_hint_body(
                 &mut p,
                 &empty_tip,
+                empty_tip.rect,
                 th,
                 dark,
                 accent,
@@ -1723,6 +1807,90 @@ mod tests {
                     max_diff <= 1,
                     "DComp multiply opacity diverged from D2D PushLayer by {max_diff} LSB (dark={dark}, scale={scale}%)"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn pin_rect_at_zone_matches_size_label_rule_and_clamps_to_monitor() {
+        for scale in [100u32, 150u32] {
+            for bounds in [
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080,
+                },
+                Rect {
+                    left: 1920,
+                    top: -200,
+                    right: 3840,
+                    bottom: 880,
+                },
+            ] {
+                let text = "Window \u{203a} Panel 350 \u{d7} 350";
+                let crumb = Some(Crumb {
+                    picked: (9, 14),
+                    size_from: 15,
+                });
+
+                // Interior zone: above top-left corner at the exact size-label gap.
+                let interior = Rect {
+                    left: bounds.left + 300,
+                    top: bounds.top + 200,
+                    right: bounds.left + 700,
+                    bottom: bounds.top + 550,
+                };
+                let tip = hint_at_zone(text, 160.0, crumb, interior, bounds, scale);
+                let label = crate::size_label_at("400 x 350", interior, bounds.top, scale);
+                assert_eq!(tip.rect.left, label.left as i32);
+                assert_eq!(tip.rect.bottom, label.bottom as i32);
+                assert_eq!(tip.crumb, crumb);
+
+                // Near top edge (no room above): flips inside at the exact size-label gap.
+                let near_top = Rect {
+                    left: bounds.left + 300,
+                    top: bounds.top + 10,
+                    right: bounds.left + 900,
+                    bottom: bounds.top + 400,
+                };
+                let tip_top = hint_at_zone(text, 160.0, crumb, near_top, bounds, scale);
+                let label_top = crate::size_label_at("600 x 390", near_top, bounds.top, scale);
+                assert_eq!(tip_top.rect.left, label_top.left as i32);
+                assert_eq!(tip_top.rect.top, label_top.top as i32);
+                assert!(tip_top.rect.top > near_top.top && tip_top.rect.top >= bounds.top);
+
+                // Whole-monitor zone: sits inside the top-left corner on the monitor.
+                let tip_full = hint_at_zone(text, 160.0, crumb, bounds, bounds, scale);
+                let label_full = crate::size_label_at("1920 x 1080", bounds, bounds.top, scale);
+                assert_eq!(tip_full.rect.left, label_full.left as i32);
+                assert_eq!(tip_full.rect.top, label_full.top as i32);
+                assert!(tip_full.rect.left >= bounds.left && tip_full.rect.right <= bounds.right);
+                assert!(tip_full.rect.top >= bounds.top && tip_full.rect.bottom <= bounds.bottom);
+
+                // Near right edge: clamped horizontally to the monitor's right edge while
+                // keeping the vertical size-label gap.
+                let near_right = Rect {
+                    left: bounds.right - 60,
+                    top: bounds.top + 200,
+                    right: bounds.right,
+                    bottom: bounds.top + 360,
+                };
+                let tip_right = hint_at_zone(text, 160.0, crumb, near_right, bounds, scale);
+                let label_right = crate::size_label_at("60 x 160", near_right, bounds.top, scale);
+                assert_eq!(tip_right.rect.right, bounds.right);
+                assert!(tip_right.rect.left >= bounds.left);
+                assert_eq!(tip_right.rect.bottom, label_right.bottom as i32);
+
+                // Off the left edge: clamped horizontally to bounds.left.
+                let off_left = Rect {
+                    left: bounds.left - 40,
+                    top: bounds.top + 200,
+                    right: bounds.left + 300,
+                    bottom: bounds.top + 400,
+                };
+                let tip_left = hint_at_zone(text, 160.0, crumb, off_left, bounds, scale);
+                assert_eq!(tip_left.rect.left, bounds.left);
             }
         }
     }
