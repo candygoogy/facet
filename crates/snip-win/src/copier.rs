@@ -13,7 +13,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use windows::Win32::System::Threading::{
@@ -231,6 +231,9 @@ fn worker(lane: Lane) -> Option<&'static Sender<Work>> {
 
 /// Helper threads [`split`] and [`split_background`] each run tasks on besides the calling thread.
 const HELPERS: usize = 3;
+/// Maximum queued [`Split`] notifications per helper inbox. Callers enqueue with non-blocking
+/// `try_send` and drain remaining tasks themselves when a helper's queue is full.
+const HELPER_QUEUE: usize = 8;
 
 /// Number of latency-sensitive [`split`] calls currently in progress.
 static COPY_ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -330,7 +333,7 @@ pub fn split_background(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
 }
 
 fn split_on(
-    pool: &[Sender<Arc<Split>>],
+    pool: &[SyncSender<Arc<Split>>],
     count: usize,
     task: &(dyn Fn(usize) + Sync),
     yield_for_copy: bool,
@@ -351,7 +354,9 @@ fn split_on(
     });
     if count > 1 {
         for helper in pool.iter().take(count - 1) {
-            let _ = helper.send(Arc::clone(&shared));
+            // Non-blocking: if a helper's inbox is already full, the caller (and any free
+            // helpers) drains the work instead of queueing unbounded closed jobs.
+            let _ = helper.try_send(Arc::clone(&shared));
         }
     }
     shared.run();
@@ -368,12 +373,12 @@ fn split_on(
 
 /// Starts one bounded pool of [`HELPERS`] worker threads (fewer if the PC has fewer cores,
 /// or a thread could not start).
-fn spawn_helpers(prefix: &str, above_normal: bool) -> Vec<Sender<Arc<Split>>> {
+fn spawn_helpers(prefix: &str, above_normal: bool) -> Vec<SyncSender<Arc<Split>>> {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let count = HELPERS.min(cores.saturating_sub(1));
     (0..count)
         .filter_map(|n| {
-            let (tx, rx) = mpsc::channel::<Arc<Split>>();
+            let (tx, rx) = mpsc::sync_channel::<Arc<Split>>(HELPER_QUEUE);
             std::thread::Builder::new()
                 .name(format!("{prefix}-{n}"))
                 .spawn(move || {
@@ -395,14 +400,14 @@ fn spawn_helpers(prefix: &str, above_normal: bool) -> Vec<Sender<Arc<Split>>> {
 
 /// The copy helpers' inboxes, started on first use. Splitting cut a full-screen PrtScn's
 /// confirm-to-clipboard from 24 to 21 ms on the screen (2026-12-11).
-fn helpers() -> &'static [Sender<Arc<Split>>] {
-    static HELPERS_INBOXES: OnceLock<Vec<Sender<Arc<Split>>>> = OnceLock::new();
+fn helpers() -> &'static [SyncSender<Arc<Split>>] {
+    static HELPERS_INBOXES: OnceLock<Vec<SyncSender<Arc<Split>>>> = OnceLock::new();
     HELPERS_INBOXES.get_or_init(|| spawn_helpers("snip-copy-help", true))
 }
 
 /// Separate normal-priority helpers for [`split_background`], started lazily on first use.
-fn background_helpers() -> &'static [Sender<Arc<Split>>] {
-    static BG_INBOXES: OnceLock<Vec<Sender<Arc<Split>>>> = OnceLock::new();
+fn background_helpers() -> &'static [SyncSender<Arc<Split>>] {
+    static BG_INBOXES: OnceLock<Vec<SyncSender<Arc<Split>>>> = OnceLock::new();
     BG_INBOXES.get_or_init(|| spawn_helpers("snip-bg-help", false))
 }
 
@@ -559,5 +564,28 @@ mod tests {
         *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
         cv.notify_all();
         assert!(bg_handle.join().is_ok());
+    }
+
+    #[test]
+    fn helper_queues_stay_bounded_and_caller_drains_when_full() {
+        let (tx, rx) = mpsc::sync_channel::<Arc<Split>>(HELPER_QUEUE);
+        let pool = [tx];
+        let calls = HELPER_QUEUE * 4;
+        for _ in 0..calls {
+            let ran = AtomicUsize::new(0);
+            let ok = split_on(
+                &pool,
+                4,
+                &|_| {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                },
+                true,
+            );
+            assert!(ok);
+            assert_eq!(ran.load(Ordering::Relaxed), 4);
+        }
+        // Only `HELPER_QUEUE` notifications fit in the stalled inbox; the rest were dropped
+        // non-blockingly and drained by the caller.
+        assert_eq!(rx.try_iter().count(), HELPER_QUEUE);
     }
 }
