@@ -107,8 +107,9 @@ impl State {
                 h.crumb = crumb;
                 h
             }
-            (HintAnchor::Zone(_), Some(r)) => hint_at_zone(text, text_px, crumb, r, bounds, scale),
-            (HintAnchor::Zone(r), None) => hint_at_zone(text, text_px, crumb, r, bounds, scale),
+            (HintAnchor::Zone(r), current) => {
+                hint_at_zone(text, text_px, crumb, current.unwrap_or(r), bounds, scale)
+            }
         };
         let same_shown = s.hint.as_ref().is_some_and(|(cur, _)| match anchor {
             HintAnchor::Pointer(_) => *cur == hint,

@@ -1368,6 +1368,11 @@ impl State {
         }
         if zone.is_none() && zones_hint_shows(s) {
             self.end_hint(true);
+        } else if changed && s.hint.as_ref().is_some_and(|(t, _)| t.crumb.is_some()) {
+            // Another zone lit (a hover; the wheel picks its levels elsewhere): the
+            // breadcrumb names the zone the wheel picked, so it fades where it was rather
+            // than ride to a zone it does not name.
+            self.end_hint(true);
         }
         if self.zones_hint_due().is_some() {
             self.arm_lens_timer(now);

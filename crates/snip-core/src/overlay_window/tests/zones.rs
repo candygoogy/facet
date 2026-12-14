@@ -3538,3 +3538,24 @@ fn breadcrumb_jumps_with_zone_line_when_animations_off_while_other_hints_stay_be
     assert_eq!(at_window.left, window_label.left as i32);
     assert_eq!(at_window.bottom, window_label.bottom as i32);
 }
+
+#[test]
+fn hover_to_another_zone_fades_the_breadcrumb_where_it_was() {
+    let overlay = button_lit();
+    assert!(overlay.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay), Some(pane()));
+    let shown = hint_rect(&overlay).expect("the wheel step shows its breadcrumb");
+
+    // Off the pane, onto the window around it: another zone lights by hover.
+    overlay.state.borrow_mut().on_move(at(700, 400), false);
+    assert_eq!(lit(&overlay), Some(window()));
+    let s = overlay.state.borrow();
+    let s = s.session.as_ref().unwrap();
+    assert!(
+        s.hint.is_none(),
+        "the breadcrumb named the pane, not the window"
+    );
+    let leaving = s.hint_leaving.as_ref().expect("it fades out");
+    assert!(leaving.crumb.is_some());
+    assert_eq!(leaving.rect, shown, "it fades where it was");
+}

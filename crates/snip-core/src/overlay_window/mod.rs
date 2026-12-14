@@ -1462,6 +1462,8 @@ struct Session {
     hint: Option<(Tooltip, Instant)>,
     /// A hint whose time is up, while it fades out ([`Motion::hint_fade`]).
     hint_leaving: Option<Tooltip>,
+    /// The zones breadcrumb's glide with the zone line's flight ([`hint::CrumbGlide`]).
+    crumb_glide: Option<hint::CrumbGlide>,
     /// The hint shown asks for a right-click to start over: the
     /// next right-click does, while it shows; it goes with the hint.
     armed: bool,
@@ -4062,6 +4064,7 @@ impl State {
             label_shown: Presence::shown_at_once(TIP, animating),
             hint: None,
             hint_leaving: None,
+            crumb_glide: None,
             armed: false,
             feedback_at: None,
             start_over: None,

@@ -20,6 +20,7 @@ use super::extractor::{
     extraction_moving, extractor_view, notice_view, scan_glow_view, toast_view,
 };
 use super::fade::{entrance_curve, exit_curve, over_opacity};
+use super::hint::glide_crumb;
 use super::line::LineLook;
 use super::loupe;
 use super::misclick::bar_away;
@@ -480,35 +481,43 @@ impl State {
         let scale = s.bar.scale_percent;
         let is_extractor = s.is_extractor();
         // A zones breadcrumb is pinned to the zone line's current rect at every frame of its
-        // spring flight (size-label rule, clamped to the monitor). Its surface paints once for
-        // the landing spot (`hint_glide`) and glides by DirectComposition visual offset alone.
+        // spring flight (size-label rule, clamped to the monitor), its offset from the line's
+        // corner blending into the landing spot's ([`glide_crumb`]). Its surface paints once
+        // for the landing spot (`hint_glide`) and glides by DirectComposition visual offset
+        // alone.
         let mut hint_glide: Option<(Rect, Rect)> = None;
         if !exiting
             && let Some(z) = zone
             && let Some((tip, _)) = s.hint.as_mut()
             && tip.crumb.is_some()
         {
-            let w = tip.rect.right - tip.rect.left;
-            let h = tip.rect.bottom - tip.rect.top;
-            let cur_bounds = self
-                .layout
-                .nearest(Point {
-                    x: z.rect.left,
-                    y: z.rect.top,
-                })
-                .bounds;
-            tip.rect = pin_rect_at_zone(z.rect, w, h, cur_bounds, scale);
-            let target_bounds = self
-                .layout
-                .nearest(Point {
-                    x: z.target.left,
-                    y: z.target.top,
-                })
-                .bounds;
-            let target_rect = pin_rect_at_zone(z.target, w, h, target_bounds, scale);
-            hint_glide = Some((target_rect, z.target));
+            let corner = |r: Rect| Point {
+                x: r.left,
+                y: r.top,
+            };
+            let cur_bounds = self.layout.nearest(corner(z.rect)).bounds;
+            let target_bounds = self.layout.nearest(corner(z.target)).bounds;
+            let (w, h) = (
+                tip.rect.right - tip.rect.left,
+                tip.rect.bottom - tip.rect.top,
+            );
+            let start = pin_rect_at_zone(z.rect, w, h, cur_bounds, scale);
+            let landing = pin_rect_at_zone(z.target, w, h, target_bounds, scale);
+            tip.rect = glide_crumb(
+                &mut s.crumb_glide,
+                start,
+                z.rect,
+                z.target,
+                landing,
+                cur_bounds,
+            );
+            hint_glide = Some((landing, z.target));
+        } else {
+            s.crumb_glide = None;
         }
-        let hint_leaving = s.hint.is_none() && s.hint_leaving.is_some();
+        // Only a breadcrumb's fade-out keeps its painted surface as it is.
+        let hint_leaving =
+            s.hint.is_none() && s.hint_leaving.as_ref().is_some_and(|t| t.crumb.is_some());
         let hint_want = if exiting {
             None
         } else {

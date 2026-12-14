@@ -15,6 +15,75 @@ use tracing::warn;
 
 use super::Window;
 
+/// A zones breadcrumb gliding with the zone line's flight: where the line flies to, the
+/// breadcrumb's offset from the line's top-left corner when that flight began, and how far
+/// the line had to go then. The offset blends into the landing spot's as the line closes in,
+/// so a switch between "above the corner" and "inside it" (the size label's rule) spreads
+/// over the flight instead of jumping on one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CrumbGlide {
+    target: Rect,
+    from: (i32, i32),
+    dist: i32,
+    /// The offset shown at the last frame: a flight to a new target starts from it.
+    last: (i32, i32),
+}
+
+/// How far the zone line at `line` still has to go to `target`: its farthest edge, in pixels.
+fn line_distance(line: Rect, target: Rect) -> i32 {
+    (line.left - target.left)
+        .abs()
+        .max((line.top - target.top).abs())
+        .max((line.right - target.right).abs())
+        .max((line.bottom - target.bottom).abs())
+}
+
+/// The breadcrumb's rect for the zone line now at `line`, flying to `target`, where the
+/// breadcrumb lands at `landing` (the size label's rule at `target`). `start` is the rule's
+/// place at `line` (and gives the breadcrumb's size): a glide with no flight before it starts
+/// from its offset; `glide` carries the flight and starts anew when `target` changes, from
+/// the offset last shown. Clamped to `bounds`, the monitor of the line's corner. At rest
+/// (`line == target`) it is `landing`.
+pub(super) fn glide_crumb(
+    glide: &mut Option<CrumbGlide>,
+    start: Rect,
+    line: Rect,
+    target: Rect,
+    landing: Rect,
+    bounds: Rect,
+) -> Rect {
+    let dist = line_distance(line, target);
+    if glide.is_none_or(|g| g.target != target) {
+        let from = glide.map_or((start.left - line.left, start.top - line.top), |g| g.last);
+        *glide = Some(CrumbGlide {
+            target,
+            from,
+            dist,
+            last: from,
+        });
+    }
+    let Some(g) = glide.as_mut() else {
+        return landing;
+    };
+    let t = if g.dist > 0 {
+        (dist as f32 / g.dist as f32).min(1.0)
+    } else {
+        0.0
+    };
+    let to = (landing.left - target.left, landing.top - target.top);
+    let mix = |from: i32, to: i32| to + ((from - to) as f32 * t).round() as i32;
+    g.last = (mix(g.from.0, to.0), mix(g.from.1, to.1));
+    let (w, h) = (start.right - start.left, start.bottom - start.top);
+    let x = (line.left + g.last.0).clamp(bounds.left, (bounds.right - w).max(bounds.left));
+    let y = (line.top + g.last.1).clamp(bounds.top, (bounds.bottom - h).max(bounds.top));
+    Rect {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
 /// One window's DirectComposition hint/breadcrumb layer and what it currently shows.
 pub(super) struct OverlayHint {
     layer: Option<HintLayer>,
@@ -40,8 +109,9 @@ pub(super) struct HintPass<'a> {
     pub(super) want: Option<(&'a Tooltip, HintOpacity)>,
     /// `(landing_rect, target_zone)` when a zones breadcrumb is pinned to the zone line.
     pub(super) glide_target: Option<(Rect, Rect)>,
-    /// True while a hint is fading out after `end_hint(true)`: reuse its already-painted
-    /// surface without repainting if the underlying zone finishes leaving first.
+    /// True while a zones breadcrumb is fading out after `end_hint(true)`: reuse its
+    /// already-painted surface without repainting if the underlying zone finishes leaving
+    /// first. Other hints fading out repaint as before.
     pub(super) leaving: bool,
     pub(super) selection: &'a Selection,
     pub(super) marks_motion: &'a SelectionMotion,
@@ -253,5 +323,101 @@ impl Window {
             layer.release()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CrumbGlide, glide_crumb};
+    use snip_geometry::Rect;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// The line `k` tenths of the way from `a` to `b`.
+    fn between(a: Rect, b: Rect, k: i32) -> Rect {
+        let mix = |x: i32, y: i32| x + (y - x) * k / 10;
+        rect(
+            mix(a.left, b.left),
+            mix(a.top, b.top),
+            mix(a.right, b.right),
+            mix(a.bottom, b.bottom),
+        )
+    }
+
+    const MONITOR: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 1280,
+        bottom: 720,
+    };
+
+    #[test]
+    fn a_flip_from_above_to_inside_spreads_over_the_flight() {
+        let (from, to) = (rect(300, 200, 600, 400), rect(100, 0, 900, 600));
+        // Above the first zone; inside the second, which leaves no room above.
+        let shown = rect(300, 162, 420, 192);
+        let landing = rect(100, 8, 220, 38);
+        let mut glide: Option<CrumbGlide> = None;
+        let mut last = (shown.left - from.left, shown.top - from.top);
+        for k in 0..=10 {
+            let line = between(from, to, k);
+            let r = glide_crumb(&mut glide, shown, line, to, landing, MONITOR);
+            let off = (r.left - line.left, r.top - line.top);
+            assert!(
+                (off.1 - last.1).abs() <= 5,
+                "step {k}: the offset moved {} px at once",
+                off.1 - last.1
+            );
+            last = off;
+            if k == 0 {
+                assert_eq!(r, shown, "it starts where it showed");
+            }
+        }
+        assert_eq!(
+            glide_crumb(&mut glide, shown, to, to, landing, MONITOR),
+            landing,
+            "it lands on the size label's place"
+        );
+    }
+
+    #[test]
+    fn a_new_target_mid_flight_starts_from_the_offset_shown() {
+        let (a, b, c) = (
+            rect(300, 200, 600, 400),
+            rect(100, 0, 900, 600),
+            rect(0, 0, 1280, 720),
+        );
+        let shown = rect(300, 162, 420, 192);
+        let mut glide: Option<CrumbGlide> = None;
+        let mid = between(a, b, 5);
+        let at_mid = glide_crumb(&mut glide, shown, mid, b, rect(100, 8, 220, 38), MONITOR);
+        // The wheel picks a larger zone: its breadcrumb is placed afresh by the rule, but the
+        // glide goes on from where it showed.
+        let fresh = rect(mid.left, mid.top - 38, mid.left + 140, mid.top - 8);
+        let next = glide_crumb(&mut glide, fresh, mid, c, rect(0, 8, 140, 38), MONITOR);
+        assert_eq!(
+            (next.left - mid.left, next.top - mid.top),
+            (at_mid.left - mid.left, at_mid.top - mid.top)
+        );
+        assert_eq!(next.width(), 140, "with the new text's size");
+    }
+
+    #[test]
+    fn at_rest_the_breadcrumb_is_on_its_landing_spot() {
+        let zone = rect(300, 200, 600, 400);
+        let landing = rect(300, 162, 420, 192);
+        let mut glide = None;
+        let elsewhere = rect(40, 40, 160, 70);
+        assert_eq!(
+            glide_crumb(&mut glide, elsewhere, zone, zone, landing, MONITOR),
+            landing
+        );
     }
 }
