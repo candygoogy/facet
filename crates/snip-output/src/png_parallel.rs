@@ -8,6 +8,7 @@
 //! and computes its own Adler-32 checksum. The main thread combines the checksums with
 //! exact modular arithmetic and streams the stripes as standard `IDAT` chunks.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -16,17 +17,10 @@ use snip_geometry::{Bitmap, Size};
 
 use crate::encode::{CHUNK_BYTES, Halt, to_rgb, to_rgba, valid_png_geometry};
 
-/// Minimum pixel count to use the parallel stripe encoder in `fast` mode (~512 x 512).
+/// Minimum pixel count to use the parallel stripe encoder (~512 x 512).
 pub(crate) const PARALLEL_PIXELS: usize = 256 * 1024;
-/// Minimum height so every `fast` stripe has multiple rows.
+/// Minimum height so every stripe has multiple rows.
 pub(crate) const MIN_PARALLEL_HEIGHT: usize = 64;
-/// Minimum pixel count to unconditionally use the parallel stripe encoder in default (`zlib-rs`)
-/// mode. Below 384K pixels (down to [`PARALLEL_PIXELS`]), flat captures stay serial while varied
-/// captures parallelize via [`has_high_variation`].
-pub(crate) const DEFAULT_PARALLEL_PIXELS: usize = 384 * 1024;
-/// Minimum height for unconditional default parallel mode so wide short flat strips (e.g.
-/// `4096 x 64`) do not pay multi-compressor and row-scratch allocation overhead for 16 rows/stripe.
-pub(crate) const MIN_DEFAULT_HEIGHT: usize = 128;
 /// Number of independent row stripes for large images; more than [`snip_win::split_background`]'s
 /// 4 threads so uneven content (UI + photo bands) balances dynamically.
 const STRIPES: usize = 8;
@@ -40,60 +34,90 @@ const FAST_STREAM_PIXELS: usize = 32 * 1024 * 1024;
 const FAST_WAVE_STRIPES: usize = 4;
 /// Rows between worker cancellation checks in atomic-stop `fast` mode.
 const STOP_CHECK_ROWS: usize = 16;
-/// Rows batched into `flate2::Compress` at a time per stripe (L2-resident at 4K).
+/// Maximum rows batched into `flate2::Compress` at a time per stripe.
 const DEFLATE_BATCH_ROWS: usize = 16;
+/// Target byte budget per deflate batch so wide rows stay L2-resident and inside the small heap.
+const DEFLATE_BATCH_BYTES: usize = 64 * 1024;
+/// Maximum retained byte capacity per scratch buffer on an idle worker thread (fits 4K RGBA
+/// row buffers and the 64 KiB deflate batch while releasing ultra-wide allocations).
+const MAX_TLS_STRIPE_BUF: usize = 64 * 1024;
 
 const ADLER_BASE: u32 = 65521;
 
 /// Compressed raw deflate bytes, Adler-32 checksum, and uncompressed byte length for one stripe.
 type StripeOut = (Vec<u8>, u32, usize);
 
-/// Samples 128 pixels across `b` (~1 us) to tell flat / plain-UI pictures (faster serially
-/// below 384K px or 128 rows) from complex photos, text, or semi-transparent captures that
-/// win 3-4x from 4-stripe parallel `zlib-rs` compression starting at 262,144 pixels.
-fn has_high_variation(b: &Bitmap) -> bool {
-    let w = b.size.w as usize;
-    let h = b.size.h as usize;
-    if w < 2 || h < 2 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(b.bgra.len()) {
-        return false;
-    }
-    const SAMPLE_ROWS: usize = 8;
-    const SAMPLE_COLS: usize = 16;
-    const DIFF_THRESHOLD: usize = 12;
-    let stride = w * 4;
-    let mut diffs = 0usize;
-    for r in 0..SAMPLE_ROWS {
-        let y = ((r * 2 + 1) * (h - 1)) / (SAMPLE_ROWS * 2);
-        let row_off = y * stride;
-        let mut prev_col: Option<&[u8]> = None;
-        for c in 0..SAMPLE_COLS {
-            let x = (c * (w - 1)) / SAMPLE_COLS;
-            let i = row_off + x * 4;
-            let px = &b.bgra[i..i + 4];
-            if px != &b.bgra[i + 4..i + 8]
-                || px != &b.bgra[i + stride..i + stride + 4]
-                || prev_col.is_some_and(|p| p != px)
-            {
-                diffs += 1;
-            }
-            prev_col = Some(px);
-        }
-    }
-    diffs >= DIFF_THRESHOLD
+/// Reusable per-thread state for [`encode_default_stripe`]: avoids allocating and zeroing a
+/// ~256 KiB `zlib-rs` compressor and row scratch buffers on every stripe.
+struct DefaultStripeScratch {
+    comp: Compress,
+    prev: Vec<u8>,
+    cur: Vec<u8>,
+    band_filtered: Vec<u8>,
+    scratch: Vec<u8>,
 }
 
-/// Returns whether `b` should use the parallel stripe encoder in `fast` or default mode.
-pub(crate) fn should_parallelize(b: &Bitmap, fast: bool) -> bool {
+impl DefaultStripeScratch {
+    fn new() -> Self {
+        Self {
+            comp: Compress::new(Compression::default(), false),
+            prev: Vec::new(),
+            cur: Vec::new(),
+            band_filtered: Vec::new(),
+            scratch: Vec::new(),
+        }
+    }
+
+    fn trim_oversized(&mut self) {
+        for buf in [
+            &mut self.prev,
+            &mut self.cur,
+            &mut self.band_filtered,
+            &mut self.scratch,
+        ] {
+            if buf.capacity() > MAX_TLS_STRIPE_BUF {
+                buf.clear();
+                buf.shrink_to_fit();
+            }
+        }
+    }
+}
+
+thread_local! {
+    static DEFAULT_STRIPE_SCRATCH: RefCell<Option<DefaultStripeScratch>> = const { RefCell::new(None) };
+}
+
+struct ReturnStripeScratch(Option<DefaultStripeScratch>);
+
+impl Drop for ReturnStripeScratch {
+    fn drop(&mut self) {
+        if let Some(mut state) = self.0.take() {
+            state.trim_oversized();
+            let _ = DEFAULT_STRIPE_SCRATCH.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    *slot = Some(state);
+                }
+            });
+        }
+    }
+}
+
+fn take_default_stripe_scratch() -> ReturnStripeScratch {
+    let taken = DEFAULT_STRIPE_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten();
+    let mut state = taken.unwrap_or_else(DefaultStripeScratch::new);
+    state.comp.reset();
+    ReturnStripeScratch(Some(state))
+}
+
+/// Returns whether `b` should use the parallel stripe encoder.
+pub(crate) fn should_parallelize(b: &Bitmap, _fast: bool) -> bool {
     let w = b.size.w as usize;
     let h = b.size.h as usize;
     let pixels = w.saturating_mul(h);
-    if h < MIN_PARALLEL_HEIGHT || pixels < PARALLEL_PIXELS {
-        return false;
-    }
-    if fast || (h >= MIN_DEFAULT_HEIGHT && pixels >= DEFAULT_PARALLEL_PIXELS) {
-        return true;
-    }
-    has_high_variation(b)
+    h >= MIN_PARALLEL_HEIGHT && pixels >= PARALLEL_PIXELS
 }
 
 /// Streams completed stripes in order into `writer`, folding Adler-32 checksums and freeing
@@ -249,8 +273,8 @@ pub(crate) fn encode_parallel(
     let stream_as_ready = !fast || pixels >= FAST_STREAM_PIXELS;
 
     if stream_as_ready {
-        let initial_cap = pixels.saturating_mul(bpp).min(32 * 1024 * 1024) / 8;
-        let mut out = Vec::with_capacity(initial_cap.max(4096));
+        let initial_cap = (pixels.saturating_mul(bpp) / 64).clamp(4096, 2 * 1024 * 1024);
+        let mut out = Vec::with_capacity(initial_cap);
         {
             let mut encoder = png::Encoder::new(&mut out, b.size.w, b.size.h);
             encoder.set_color(colour);
@@ -463,53 +487,86 @@ fn encode_default_stripe(
     rgb: bool,
     not_opaque: &AtomicBool,
 ) -> Result<Option<StripeOut>, ()> {
-    let mut prev = vec![0u8; row_bytes];
-    let mut cur = vec![0u8; row_bytes];
+    let mut tls = take_default_stripe_scratch();
+    let Some(state) = tls.0.as_mut() else {
+        return Err(());
+    };
+    state.prev.resize(row_bytes, 0);
+    state.cur.resize(row_bytes, 0);
+    let stride = w * 4;
     if y0 > 0 {
-        let src = &b.bgra[(y0 - 1) * w * 4..y0 * w * 4];
+        let src = &b.bgra[(y0 - 1) * stride..y0 * stride];
         if rgb {
-            if !to_rgb(src, &mut prev) {
+            if !to_rgb(src, &mut state.prev) {
                 not_opaque.store(true, Ordering::Release);
                 return Ok(None);
             }
         } else {
-            to_rgba(src, &mut prev);
+            to_rgba(src, &mut state.prev);
         }
+    } else {
+        state.prev.fill(0);
     }
 
-    let mut comp = Compress::new(Compression::default(), false);
-    let mut compressed = Vec::with_capacity(((y1 - y0) * filtered_row / 8).max(4096));
+    let mut compressed = Vec::with_capacity(((y1 - y0) * filtered_row / 8).clamp(4096, 256 * 1024));
     if is_first {
         // Zlib header: CMF = 0x78 (deflate, 32K window), FLG = 0x9C (default level).
         compressed.extend_from_slice(&[0x78, 0x9C]);
     }
     let mut adler = 1u32;
     let mut raw_len = 0usize;
-    let batch_rows = DEFLATE_BATCH_ROWS.min((y1 - y0).max(1));
-    let mut band_filtered = Vec::with_capacity(filtered_row * batch_rows);
-    let mut scratch = vec![0u8; row_bytes * 4];
+    let batch_rows = (DEFLATE_BATCH_BYTES / filtered_row)
+        .clamp(1, DEFLATE_BATCH_ROWS)
+        .min((y1 - y0).max(1));
+    let batch_cap = filtered_row * batch_rows;
+    state.band_filtered.clear();
+    if state.band_filtered.capacity() < batch_cap {
+        state
+            .band_filtered
+            .reserve(batch_cap - state.band_filtered.len());
+    }
+    let scratch_len = row_bytes * 4;
+    if state.scratch.len() < scratch_len {
+        state.scratch.resize(scratch_len, 0);
+    }
 
     for y in y0..y1 {
         if not_opaque.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let src = &b.bgra[y * w * 4..(y + 1) * w * 4];
-        if rgb {
-            if !to_rgb(src, &mut cur) {
-                not_opaque.store(true, Ordering::Release);
-                return Ok(None);
-            }
+        let src = &b.bgra[y * stride..(y + 1) * stride];
+        if y > 0 && src == &b.bgra[(y - 1) * stride..y * stride] {
+            // Identical BGRA row: guaranteed opaque if `prev` was, and PNG Up (type 2) is all
+            // zeros with SAD 0, so we skip colour conversion, all four filters, and swapping.
+            state.band_filtered.push(2);
+            state
+                .band_filtered
+                .resize(state.band_filtered.len() + row_bytes, 0);
         } else {
-            to_rgba(src, &mut cur);
+            if rgb {
+                if !to_rgb(src, &mut state.cur) {
+                    not_opaque.store(true, Ordering::Release);
+                    return Ok(None);
+                }
+            } else {
+                to_rgba(src, &mut state.cur);
+            }
+            let (ftype, off) = filter_adaptive(
+                bpp,
+                &state.prev,
+                &state.cur,
+                &mut state.scratch[..scratch_len],
+            );
+            state.band_filtered.push(ftype);
+            state
+                .band_filtered
+                .extend_from_slice(&state.scratch[off..off + row_bytes]);
+            std::mem::swap(&mut state.prev, &mut state.cur);
         }
-        let (ftype, off) = filter_adaptive(bpp, &prev, &cur, &mut scratch);
-        band_filtered.push(ftype);
-        band_filtered.extend_from_slice(&scratch[off..off + row_bytes]);
-        std::mem::swap(&mut prev, &mut cur);
 
-        if band_filtered.len() >= filtered_row * batch_rows || y + 1 == y1 {
-            adler = adler32(adler, &band_filtered);
-            raw_len += band_filtered.len();
+        if state.band_filtered.len() >= batch_cap || y + 1 == y1 {
+            adler = adler32(adler, &state.band_filtered);
+            raw_len += state.band_filtered.len();
             let flush = if y + 1 == y1 {
                 if is_last {
                     FlushCompress::Finish
@@ -519,8 +576,13 @@ fn encode_default_stripe(
             } else {
                 FlushCompress::None
             };
-            compress_chunk(&mut comp, &band_filtered, &mut compressed, flush)?;
-            band_filtered.clear();
+            compress_chunk(
+                &mut state.comp,
+                &state.band_filtered,
+                &mut compressed,
+                flush,
+            )?;
+            state.band_filtered.clear();
         }
     }
     Ok(Some((compressed, adler, raw_len)))
@@ -1793,35 +1855,29 @@ mod tests {
             }
         };
 
-        // Small and short flat pictures stay serial on default save while retaining the fast
-        // threshold; complex small/short pictures (>= 262,144 px, h >= 64) parallelize on both.
-        for (w, h) in [(512u32, 512u32), (4096, 64), (2048, 128), (4096, 127)] {
-            let flat = Bitmap {
+        // Both default and fast modes parallelize uniformly from `PARALLEL_PIXELS` and
+        // `MIN_PARALLEL_HEIGHT`, and stay serial below either threshold.
+        for (w, h) in [(511u32, 512u32), (4096, 63), (4162, 63)] {
+            let b = Bitmap {
                 size: Size { w, h },
                 bgra: vec![255; (w * h * 4) as usize],
             };
-            assert!(!should_parallelize(&flat, false), "flat {w}x{h} default");
-            assert!(should_parallelize(&flat, true), "flat {w}x{h} fast");
-
-            let mut varied = Bitmap::new(Size { w, h });
-            for (i, px) in varied.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                *px = [
-                    (i.wrapping_mul(37)) as u8,
-                    (i.wrapping_mul(73) >> 3) as u8,
-                    (i ^ (i >> 7)) as u8,
-                    ((i % 253) + 1) as u8,
-                ];
-            }
-            assert!(should_parallelize(&varied, false), "varied {w}x{h} default");
-            assert!(should_parallelize(&varied, true), "varied {w}x{h} fast");
+            assert!(!should_parallelize(&b, false), "{w}x{h} default");
+            assert!(!should_parallelize(&b, true), "{w}x{h} fast");
         }
-        for (w, h) in [(768u32, 512u32), (4096, 128), (2048, 255), (1024, 512)] {
-            let flat = Bitmap {
+        for (w, h) in [
+            (512u32, 512u32),
+            (4096, 64),
+            (4162, 64),
+            (768, 512),
+            (1024, 512),
+        ] {
+            let b = Bitmap {
                 size: Size { w, h },
                 bgra: vec![255; (w * h * 4) as usize],
             };
-            assert!(should_parallelize(&flat, false), "flat {w}x{h} default");
-            assert!(should_parallelize(&flat, true), "flat {w}x{h} fast");
+            assert!(should_parallelize(&b, false), "{w}x{h} default");
+            assert!(should_parallelize(&b, true), "{w}x{h} fast");
         }
 
         // Straight-sample decode oracle + multi-IDAT verification across edge sizes and alpha.
