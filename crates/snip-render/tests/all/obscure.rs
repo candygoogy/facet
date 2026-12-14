@@ -637,10 +637,11 @@ fn each_blur_depends_on_objects_through_its_own_position() {
     assert_eq!(draw(&d), 2);
     assert_eq!(draw(&d), 2);
     assert!(d.replace(middle, line(p(15.0, 45.0), p(80.0, 45.0), RED, 4.0)));
-    // The second key must change, triggering the whole under-pass.
-    assert_eq!(draw(&d), 4);
+    // Only the second blur reads the moved line: it alone is made again, the first is kept.
+    assert_eq!(draw(&d), 3);
     assert!(d.undo());
-    assert_eq!(draw(&d), 4);
+    // Undone, the line is back where the second blur's kept picture saw it.
+    assert_eq!(draw(&d), 3);
 }
 
 #[test]
