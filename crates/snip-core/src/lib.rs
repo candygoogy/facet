@@ -31,6 +31,7 @@ mod ui_helper;
 mod uia;
 mod vblank_guard;
 mod video_helper;
+mod vrr_pacer;
 mod warm;
 mod watch;
 mod win_input;

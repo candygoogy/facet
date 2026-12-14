@@ -410,6 +410,8 @@ pub(crate) enum EditorTrigger {
     Timeout,
     /// Painted via `on_frame` after another handle woke and `frame_ready()` succeeded.
     Ready,
+    /// Painted when the VRR cooldown timer expired after a rate-limited immediate present.
+    Cooldown,
     /// Painted on an immediate cooldown / VRR timer or direct open/resize/recovery paint.
     #[default]
     Direct,
@@ -422,6 +424,7 @@ impl EditorTrigger {
             EditorTrigger::Signal => "signal",
             EditorTrigger::Timeout => "timeout",
             EditorTrigger::Ready => "ready",
+            EditorTrigger::Cooldown => "cooldown",
             EditorTrigger::Direct => "direct",
         }
     }
