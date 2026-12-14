@@ -16,6 +16,7 @@ struct Picture<'a> {
     above: &'a [Rect],
     scale: u32,
     cards: Vec<Rect>,
+    votes: Vec<u8>,
 }
 
 /// A vertical edge at x, covering [top, bottom), relative to the client.
@@ -48,6 +49,7 @@ pub(super) fn panels(
             above,
             scale: scale.clamp(100, 500),
             cards: Vec::new(),
+            votes: Vec::new(),
         };
         picture.find_cards(region);
         for &rect in &picture.cards {
@@ -59,11 +61,101 @@ pub(super) fn panels(
             });
         }
         picture.split(region, 1, &mut out);
-        for &rect in &picture.cards {
+        for i in 0..picture.cards.len() {
+            let rect = picture.cards[i];
             picture.split(rect, 2, &mut out);
         }
     }
     out
+}
+
+/// Returns a 32-bit mask of columns in `0..32` where `|row_l[i] - row_r[i]| >= 2` and both
+/// `row_l[i]` and `row_r[i]` repeat identically on the rows `gap` above and below.
+///
+/// # Safety
+/// Requires AVX2, and each of the six pointers must be valid for 32 readable bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sides_block_mask_avx2(
+    row_l: *const u8,
+    row_r: *const u8,
+    abv_l: *const u8,
+    abv_r: *const u8,
+    blw_l: *const u8,
+    blw_r: *const u8,
+) -> u32 {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_max_epu8,
+        _mm256_min_epu8, _mm256_movemask_epi8, _mm256_set1_epi8, _mm256_setzero_si256,
+        _mm256_sub_epi8, _mm256_subs_epu8,
+    };
+    // SAFETY: caller guarantees AVX2 and 32 readable bytes at every pointer.
+    unsafe {
+        let l = _mm256_loadu_si256(row_l.cast::<__m256i>());
+        let r = _mm256_loadu_si256(row_r.cast::<__m256i>());
+        let al = _mm256_loadu_si256(abv_l.cast::<__m256i>());
+        let ar = _mm256_loadu_si256(abv_r.cast::<__m256i>());
+        let bl = _mm256_loadu_si256(blw_l.cast::<__m256i>());
+        let br = _mm256_loadu_si256(blw_r.cast::<__m256i>());
+        let diff = _mm256_sub_epi8(_mm256_max_epu8(l, r), _mm256_min_epu8(l, r));
+        let ge2 = _mm256_cmpeq_epi8(
+            _mm256_subs_epu8(_mm256_set1_epi8(2), diff),
+            _mm256_setzero_si256(),
+        );
+        let eq_r = _mm256_and_si256(_mm256_cmpeq_epi8(r, ar), _mm256_cmpeq_epi8(r, br));
+        let eq_l = _mm256_and_si256(_mm256_cmpeq_epi8(l, al), _mm256_cmpeq_epi8(l, bl));
+        _mm256_movemask_epi8(_mm256_and_si256(ge2, _mm256_and_si256(eq_r, eq_l))) as u32
+    }
+}
+
+/// Adds one vote per column `k in 0..votes.len()` where `|line[k+1] - line[k+2]| >= 3` and
+/// `line[k] == line[k+1] || line[k+3] == line[k+2]`, 32 columns at a time with AVX2.
+///
+/// # Safety
+/// Requires AVX2, and `line.len() >= votes.len() + 3`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn vertical_votes_row_avx2(line: &[u8], votes: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_max_epu8,
+        _mm256_min_epu8, _mm256_or_si256, _mm256_set1_epi8, _mm256_setzero_si256,
+        _mm256_storeu_si256, _mm256_sub_epi8, _mm256_subs_epu8,
+    };
+    let n = votes.len();
+    let blocks = n / 32;
+    let ptr = line.as_ptr();
+    let vptr = votes.as_mut_ptr();
+    let zero = _mm256_setzero_si256();
+    let three = _mm256_set1_epi8(3);
+    for b in 0..blocks {
+        let off = b * 32;
+        // SAFETY: `off + 35 <= n + 3 <= line.len()` and `off + 32 <= votes.len()`.
+        unsafe {
+            let w0 = _mm256_loadu_si256(ptr.add(off).cast::<__m256i>());
+            let w1 = _mm256_loadu_si256(ptr.add(off + 1).cast::<__m256i>());
+            let w2 = _mm256_loadu_si256(ptr.add(off + 2).cast::<__m256i>());
+            let w3 = _mm256_loadu_si256(ptr.add(off + 3).cast::<__m256i>());
+            let diff = _mm256_sub_epi8(_mm256_max_epu8(w1, w2), _mm256_min_epu8(w1, w2));
+            let ge3 = _mm256_cmpeq_epi8(_mm256_subs_epu8(three, diff), zero);
+            let rep = _mm256_or_si256(_mm256_cmpeq_epi8(w0, w1), _mm256_cmpeq_epi8(w3, w2));
+            // `hit` has `0xFF` (-1) where the predicate holds; subtracting -1 adds 1.
+            let hit = _mm256_and_si256(ge3, rep);
+            let cur = _mm256_loadu_si256(vptr.add(off).cast::<__m256i>());
+            let next = _mm256_sub_epi8(cur, hit);
+            _mm256_storeu_si256(vptr.add(off).cast::<__m256i>(), next);
+        }
+    }
+    vertical_votes_row_scalar(&line[blocks * 32..], &mut votes[blocks * 32..]);
+}
+
+#[inline]
+fn vertical_votes_row_scalar(line: &[u8], votes: &mut [u8]) {
+    let n = votes.len();
+    let (w0, w1, w2, w3) = (&line[..n], &line[1..=n], &line[2..n + 2], &line[3..]);
+    for k in 0..n {
+        let (a, b) = (w1[k], w2[k]);
+        votes[k] += u8::from((a.abs_diff(b) >= 3) & ((w0[k] == a) | (w3[k] == b)));
+    }
 }
 
 impl Picture<'_> {
@@ -82,69 +174,110 @@ impl Picture<'_> {
         let gap = 16 * self.scale as usize / 100;
         let mut sides = Vec::new();
         let mut until = vec![0; w];
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
         for y in (gap..h.saturating_sub(gap)).step_by(gap) {
             let row = &pixels[y * stride..y * stride + w];
             let above = &pixels[(y - gap) * stride..][..w];
             let below = &pixels[(y + gap) * stride..][..w];
-            // The right pixel of any side must repeat on all three sample
-            // rows. Check blocks without branching so the compiler can
-            // compare 16 columns at once. Scan a short tail as usual.
+            let mut try_column = |x: usize| -> bool {
+                let (a, b) = (row[x - 1], row[x]);
+                if a.abs_diff(b) < 2 || y < until[x] {
+                    return true;
+                }
+                let same = |line: usize| {
+                    let at = line * stride + x;
+                    pixels[at - 1] == a && pixels[at] == b
+                };
+                if !same(y - gap) || !same(y + gap) {
+                    return true;
+                }
+                let (mut top, mut bottom) = (y, y + 1);
+                while top > 0 && same(top - 1) {
+                    top -= 1;
+                }
+                // A short run cannot reach the minimum height if its last
+                // required pixel is missing, even when the samples line up.
+                let last = top + gap * 2 - 1;
+                if last >= h || (last > y && !same(last)) {
+                    return true;
+                }
+                while bottom < h && same(bottom) {
+                    bottom += 1;
+                }
+                until[x] = bottom;
+                if top == 0 || bottom == h || bottom - top < gap * 2 {
+                    return true;
+                }
+                if sides.len() == MAX_SIDES {
+                    // Repeated patterns are a poor source of individual cards.
+                    return false;
+                }
+                sides.push(Side {
+                    x,
+                    top,
+                    bottom,
+                    outside: a,
+                    inside: b,
+                });
+                true
+            };
+
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                let mut start = 1usize;
+                while start + 32 <= w {
+                    // SAFETY: runtime-checked AVX2 above; `start >= 1` and `start + 32 <= w`
+                    // guarantee all 6 pointers have at least 32 readable bytes in their slices.
+                    let mut mask = unsafe {
+                        sides_block_mask_avx2(
+                            row.as_ptr().add(start - 1),
+                            row.as_ptr().add(start),
+                            above.as_ptr().add(start - 1),
+                            above.as_ptr().add(start),
+                            below.as_ptr().add(start - 1),
+                            below.as_ptr().add(start),
+                        )
+                    };
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        if !try_column(start + bit) {
+                            return Vec::new();
+                        }
+                    }
+                    start += 32;
+                }
+                for x in start..w {
+                    if !try_column(x) {
+                        return Vec::new();
+                    }
+                }
+                continue;
+            }
+
+            // Scalar fallback: check 16-column blocks branchlessly so non-AVX2 targets still
+            // skip flat spans quickly.
             const BLOCK: usize = 16;
             for start in (1..w).step_by(BLOCK) {
                 if start + BLOCK <= w {
                     let left = &row[start - 1..][..BLOCK];
                     let right = &row[start..][..BLOCK];
-                    let (above, below) = (&above[start..][..BLOCK], &below[start..][..BLOCK]);
+                    let (abv, blw) = (&above[start..][..BLOCK], &below[start..][..BLOCK]);
                     let mut any = false;
                     for i in 0..BLOCK {
                         any |= (left[i].abs_diff(right[i]) >= 2)
-                            & (right[i] == above[i])
-                            & (right[i] == below[i]);
+                            & (right[i] == abv[i])
+                            & (right[i] == blw[i]);
                     }
                     if !any {
                         continue;
                     }
                 }
                 for x in start..(start + BLOCK).min(w) {
-                    let (a, b) = (row[x - 1], row[x]);
-                    if a.abs_diff(b) < 2 || y < until[x] {
-                        continue;
-                    }
-                    let same = |line: usize| {
-                        let at = line * stride + x;
-                        pixels[at - 1] == a && pixels[at] == b
-                    };
-                    if !same(y - gap) || !same(y + gap) {
-                        continue;
-                    }
-                    let (mut top, mut bottom) = (y, y + 1);
-                    while top > 0 && same(top - 1) {
-                        top -= 1;
-                    }
-                    // A short run cannot reach the minimum height if its last
-                    // required pixel is missing, even when the samples line up.
-                    let last = top + gap * 2 - 1;
-                    if last >= h || (last > y && !same(last)) {
-                        continue;
-                    }
-                    while bottom < h && same(bottom) {
-                        bottom += 1;
-                    }
-                    until[x] = bottom;
-                    if top == 0 || bottom == h || bottom - top < gap * 2 {
-                        continue;
-                    }
-                    if sides.len() == MAX_SIDES {
-                        // Repeated patterns are a poor source of individual cards.
+                    if !try_column(x) {
                         return Vec::new();
                     }
-                    sides.push(Side {
-                        x,
-                        top,
-                        bottom,
-                        outside: a,
-                        inside: b,
-                    });
                 }
             }
         }
@@ -222,7 +355,7 @@ impl Picture<'_> {
         })
     }
 
-    fn split(&self, r: Rect, depth: u16, out: &mut Vec<Zone>) {
+    fn split(&mut self, r: Rect, depth: u16, out: &mut Vec<Zone>) {
         if depth > MAX_DEPTH || out.len() >= 96 {
             return;
         }
@@ -249,32 +382,35 @@ impl Picture<'_> {
     /// How many of the samples on each vertical candidate line `first..=last`
     /// step across it either way (by at least 3, repeated on its own side): a
     /// line with fewer than its support in total cannot have that many in one
-    /// direction. The samples are rows, so all lines are counted at once along
-    /// each sampled row, in a loop the compiler turns into vector code.
-    fn vertical_edge_votes(
-        &self,
+    /// direction. Reuses `self.votes` across recursive splits.
+    fn fill_vertical_edge_votes(
+        &mut self,
         origin: usize,
         offsets: &[usize; SAMPLES],
         first: u32,
         last: u32,
-    ) -> Vec<u8> {
+    ) {
         let n = (last - first + 1) as usize;
-        let mut votes = vec![0u8; n];
-        for offset in offsets {
+        self.votes.clear();
+        self.votes.resize(n, 0);
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        for &offset in offsets {
             // Line `first + k` reads the pixels `first + k - 2 ..= first + k + 1`.
             let line = &self.pixels[origin + offset + first as usize - 2..][..n + 3];
-            let (w0, w1, w2, w3) = (&line[..n], &line[1..=n], &line[2..n + 2], &line[3..]);
-            for k in 0..n {
-                let (a, b) = (w1[k], w2[k]);
-                votes[k] += u8::from((a.abs_diff(b) >= 3) & ((w0[k] == a) | (w3[k] == b)));
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                // SAFETY: runtime-checked AVX2 above; `line.len() == n + 3 == self.votes.len() + 3`.
+                unsafe { vertical_votes_row_avx2(line, &mut self.votes) };
+                continue;
             }
+            vertical_votes_row_scalar(line, &mut self.votes);
         }
-        votes
     }
 
     /// Score and desktop coordinate. Leave enough room on each side for a
     /// sidebar or a horizontal toolbar. Ignore densely ruled lists and grids.
-    fn best_cut(&self, r: Rect, vertical: bool) -> (usize, i32) {
+    fn best_cut(&mut self, r: Rect, vertical: bool) -> (usize, i32) {
         let stride = self.bounds.width() as usize;
         let (start, length, span, step, along, margin) = if vertical {
             (r.left, r.width(), r.height(), 1, stride, 48)
@@ -288,8 +424,9 @@ impl Picture<'_> {
         let origin = self.origin(r);
         let offsets: [usize; SAMPLES] =
             std::array::from_fn(|i| ((2 * i + 1) * span as usize / (2 * SAMPLES)) * along);
-        let votes =
-            vertical.then(|| self.vertical_edge_votes(origin, &offsets, margin, length - margin));
+        if vertical {
+            self.fill_vertical_edge_votes(origin, &offsets, margin, length - margin);
+        }
         // Keep only the strongest edge of each narrow divider.
         let mut cuts: Vec<(u32, usize, bool)> = Vec::new();
         let mut last = 0;
@@ -304,10 +441,7 @@ impl Picture<'_> {
             };
             // Most lines are flat. Reject them before reading every sample:
             // by the votes, or once too many samples have missed.
-            if votes
-                .as_ref()
-                .is_some_and(|v| (v[(d - margin) as usize] as usize) < support)
-            {
+            if vertical && (self.votes[(d - margin) as usize] as usize) < support {
                 continue;
             }
             let mut up = 0u32;
@@ -521,12 +655,13 @@ mod tests {
             let hash = (x as u32).wrapping_mul(0x9e37_79b9) ^ (y as u32).wrapping_mul(0x85eb_ca6b);
             [30, 32, 33, 36][(hash.wrapping_mul(0xc2b2_ae35) >> 30) as usize]
         });
-        let picture = Picture {
+        let mut picture = Picture {
             pixels: &grid.luma,
             bounds: screen,
             above: &[],
             scale: 100,
             cards: Vec::new(),
+            votes: Vec::new(),
         };
         let r = rect(-11, -3, 389, 280);
         let (stride, span) = (screen.width() as usize, r.height() as usize);
@@ -534,9 +669,10 @@ mod tests {
             std::array::from_fn(|i| ((2 * i + 1) * span / (2 * SAMPLES)) * stride);
         let (first, last) = (48, r.width() - 48);
         let origin = picture.origin(r);
-        let votes = picture.vertical_edge_votes(origin, &offsets, first, last);
+        picture.fill_vertical_edge_votes(origin, &offsets, first, last);
+        let votes = &picture.votes;
         assert_eq!(votes.len(), (last - first + 1) as usize);
-        for (d, &got) in (first..=last).zip(&votes) {
+        for (d, &got) in (first..=last).zip(votes) {
             let want = offsets
                 .iter()
                 .filter(|&&offset| {
@@ -683,5 +819,69 @@ mod tests {
         assert_eq!(zones[1].rect, rect(250, -200, 500, 200));
         grid.luma.pop();
         assert!(panels(&grid, screen, window, 100, &[]).is_empty());
+    }
+
+    #[test]
+    fn avx2_panel_helpers_match_scalar_bit_for_bit() {
+        // Exercise boundary byte values (0, 1, 2, 3, 127, 128, 253, 254, 255) across all 32
+        // lanes for signed/unsigned wrap safety in AVX2 comparisons.
+        let mut seed = 0xCAFE_BABEu32;
+        let palette = [
+            0u8, 1, 2, 3, 4, 30, 32, 33, 127, 128, 129, 252, 253, 254, 255,
+        ];
+        let mut next_byte = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            palette[(seed >> 24) as usize % palette.len()]
+        };
+
+        for n in [0usize, 1, 15, 31, 32, 33, 63, 64, 65, 199] {
+            let line: Vec<u8> = (0..n + 3).map(|_| next_byte()).collect();
+            let mut want = vec![7u8; n];
+            vertical_votes_row_scalar(&line, &mut want);
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut got = vec![7u8; n];
+                // SAFETY: runtime-checked AVX2 support above; `line.len() == n + 3`.
+                unsafe { vertical_votes_row_avx2(&line, &mut got) };
+                assert_eq!(got, want, "vertical_votes_row_avx2 n={n}");
+            }
+        }
+
+        let row: Vec<u8> = (0..33).map(|_| next_byte()).collect();
+        let mut abv = row.clone();
+        let mut blw = row.clone();
+        for i in (0..33).step_by(5) {
+            abv[i] = next_byte();
+        }
+        for i in (1..33).step_by(7) {
+            blw[i] = next_byte();
+        }
+        let mut want_mask = 0u32;
+        for i in 0..32 {
+            let (l, r) = (row[i], row[i + 1]);
+            if l.abs_diff(r) >= 2
+                && abv[i] == l
+                && abv[i + 1] == r
+                && blw[i] == l
+                && blw[i + 1] == r
+            {
+                want_mask |= 1u32 << i;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-checked AVX2 support; all slices have length 33 so +0 and +1 have 32 bytes.
+            let got_mask = unsafe {
+                sides_block_mask_avx2(
+                    row.as_ptr(),
+                    row.as_ptr().add(1),
+                    abv.as_ptr(),
+                    abv.as_ptr().add(1),
+                    blw.as_ptr(),
+                    blw.as_ptr().add(1),
+                )
+            };
+            assert_eq!(got_mask, want_mask, "sides_block_mask_avx2");
+        }
     }
 }
