@@ -87,9 +87,11 @@ pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FadeFrames, 
     let s = own.summary();
     let r = own.refreshes();
     let to_ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let fp = own.first_present();
     let g = own.worst_gap();
     let f = own.first_gap();
     let msgs = |g: Option<FadeGap>| g.map(|g| g.activity.kinds_text()).unwrap_or_default();
+    let freq = crate::vblank_guard::qpc_freq();
     info!(
         phase,
         compositor_ms = length.as_secs_f64() * 1000.0,
@@ -100,6 +102,14 @@ pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FadeFrames, 
         dxgi_refreshes = r.refreshes,
         dxgi_missed = r.missed,
         dxgi_worst_gap = r.worst_gap,
+        first_present_at_ms = fp.and_then(|p| p.since_show).map(to_ms),
+        first_present_busy_ms = fp.map(|p| to_ms(p.busy)),
+        first_present_paint_ms = fp.map(|p| to_ms(p.times.paint)),
+        first_present_call_ms = fp.map(|p| to_ms(p.times.present)),
+        first_present_commit_ms = fp.map(|p| to_ms(p.times.commit)),
+        first_present_sync_ms = fp.and_then(|p| p.paint_to_sync_ms(freq)),
+        first_present_commit_to_sync_ms = fp.and_then(|p| p.commit_to_sync_ms(freq)),
+        first_repaint_highlight = f.map(|f| f.highlight),
         first_gap_ms = f.map(|f| to_ms(f.gap.gap)),
         first_gap_at_ms = f.and_then(|f| f.since_show).map(to_ms),
         first_gap_prev_busy_ms = f.map(|f| to_ms(f.prev_busy)),
@@ -178,6 +188,7 @@ pub(super) fn log_drag(drag: Option<DragFrames>) {
         // SAFETY: `freq` is a live local. Once per drag, at its end.
         let _ = unsafe { QueryPerformanceFrequency(&mut freq) };
         let (refresh_first, refresh_mean) = r.refresh_ms(freq);
+        let active_refresh_mean = r.active_refresh_ms(freq);
         let c = drag
             .as_ref()
             .and_then(|d| d.compositor_start)
@@ -198,6 +209,7 @@ pub(super) fn log_drag(drag: Option<DragFrames>) {
             dxgi_resets = r.resets,
             dxgi_refresh_ms_first = refresh_first,
             dxgi_refresh_ms_mean = refresh_mean,
+            dxgi_active_refresh_ms_mean = active_refresh_mean,
             worst_gap_signal_ms = w.and_then(|w| w.signal_gap).map(to_ms),
             worst_gap_wait_ms = w.and_then(|w| w.wait).map(to_ms),
             worst_gap_prev_wait_ms = w.and_then(|w| w.prev_wait).map(to_ms),

@@ -184,9 +184,30 @@ impl Overlay {
         self.state.borrow_mut().on_key(vk, NO_MODS)
     }
 
-    /// Triggers cursor-trap breakout (`promote_to_focused`) from Core's tests.
+    /// Triggers cursor-trap breakout (`promote_to_focused`) from Core's tests, simulating
+    /// confirmed foreground ownership from the helper thread.
     pub(crate) fn promote_to_focused_for_tests(&mut self) {
-        self.state.borrow_mut().promote_to_focused();
+        let mut state = self.state.borrow_mut();
+        let prev_helper = state.take_foreground_on_helper;
+        let prev_fg = state.foreground;
+        thread_local! {
+            static PROMOTE_TARGET: Cell<isize> = const { Cell::new(0) };
+            static PROMOTE_GEN: Cell<Option<usize>> = const { Cell::new(None) };
+        }
+        PROMOTE_TARGET.set(0);
+        PROMOTE_GEN.set(None);
+        state.take_foreground_on_helper = |req| {
+            PROMOTE_TARGET.set(req.hwnd);
+            PROMOTE_GEN.set(Some(req.wparam));
+            true
+        };
+        state.promote_to_focused();
+        if let Some(generation) = PROMOTE_GEN.take() {
+            state.foreground = || PROMOTE_TARGET.get();
+            state.on_foreground_done(generation, true);
+            state.foreground = prev_fg;
+        }
+        state.take_foreground_on_helper = prev_helper;
     }
 
     /// The open capture bar's Snip and Record switch: `None` without one, else whether it
@@ -238,7 +259,7 @@ fn hide_from_the_desktop(state: &mut State, animations: bool) {
     state.full_screen_check = || false;
     state.take_foreground = |_| true;
     // Nor the helper thread's switch: refused, so the show takes it with the stub above.
-    state.take_foreground_on_helper = |_, _, _| false;
+    state.take_foreground_on_helper = |_| false;
     // Nor the thread's real queue: no input waits unless a test says so.
     state.input_waiting = || false;
     // Nor the thread's real focus.

@@ -348,6 +348,7 @@ impl State {
     /// longer handled. The windows still show it.
     fn end_session(&mut self) -> Option<Session> {
         let mut session = self.session.take()?;
+        self.cancel_foreground_helper(false);
         self.last_hidden_scan_clear = session.hidden_scan_clear;
         self.end_zones(&mut session);
         // The wheel goes back to the program in front at once, not after the fade.
@@ -397,9 +398,12 @@ impl State {
             session.hover_latched,
         );
         // Closed before the entrance's fade ended: log what there was.
-        if let Some(p) = session.pacing.take()
+        if let Some(mut p) = session.pacing.take()
             && matches!(session.stage, Stage::Entering { .. })
         {
+            if let Some(w) = self.windows.get(session.bar_window) {
+                p.sample_first_sync(|| w.marks.target.swap_sample());
+            }
             log_fade("entrance", DIM_TIME, &p, false);
         }
         crate::turn_watch::stop();
@@ -437,6 +441,7 @@ impl State {
     /// Hides the windows and lets their pictures go; the device's GPU priority and, with
     /// `session` dropped, the process's priorities go back.
     fn hide(&mut self, mut session: Session) {
+        self.cancel_foreground_helper(false);
         if let Some(before) = session.gpu_priority_before {
             self.renderer.set_gpu_priority(before);
         }
@@ -789,6 +794,7 @@ impl State {
             return;
         }
         s.stage = Stage::Settled;
+        let bar_window = s.bar_window;
         let pacing = s.pacing.take();
         crate::turn_watch::stop();
         let pressed = s.press.is_some();
@@ -810,7 +816,10 @@ impl State {
         if painted_dim {
             self.redraw();
         }
-        if let Some(p) = pacing {
+        if let Some(mut p) = pacing {
+            if let Some(w) = self.windows.get(bar_window) {
+                p.sample_first_sync(|| w.marks.target.swap_sample());
+            }
             log_fade("entrance", DIM_TIME, &p, true);
             // Whether the pointer took our shape since "shown", also without moving. Not
             // during a press, whose shape stays the one from its start.

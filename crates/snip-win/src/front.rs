@@ -67,29 +67,38 @@ fn raise_after_show(shown_in_front: bool, took_foreground: bool) -> bool {
 /// ([`raise_after_show`]), raises it to the top of its band, so it is in front from its
 /// first frame on. Call it right after the show, on the thread that owns `hwnd`.
 pub fn bring_shown(hwnd: isize) -> Shown {
-    let window = HWND(hwnd as *mut _);
     // SAFETY: plain call.
     let foreground = unsafe { GetForegroundWindow() }.0 as isize;
-    let before = describe(foreground);
+    let before = describe_window(foreground);
     let front = crate::try_foreground(hwnd);
-    let raise = raise_after_show(foreground == hwnd, front.ours).then(|| {
-        let covered_before = covering(window);
-        // SAFETY: our window, on this thread; moved to the top of its band only. It is
-        // the foreground window, so Windows does not hold it under another program's.
-        let raised =
-            unsafe { SetWindowPos(window, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE) }
-                .is_ok();
-        Raise {
-            covered_before,
-            raised,
-            covered_after: covering(window),
-        }
-    });
+    let raise = raise_after_show(foreground == hwnd, front.ours).then(|| raise_shown(hwnd));
     Shown {
         before,
         front,
         raise,
     }
+}
+
+/// Raises `hwnd` (of this thread, already holding the foreground) to the top of its z-order
+/// band and reports which other programs' windows covered it before and after.
+pub fn raise_shown(hwnd: isize) -> Raise {
+    let window = HWND(hwnd as *mut _);
+    let covered_before = covering(window);
+    // SAFETY: our window, on this thread; moved to the top of its band only. It is
+    // the foreground window, so Windows does not hold it under another program's.
+    let raised =
+        unsafe { SetWindowPos(window, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE) }
+            .is_ok();
+    Raise {
+        covered_before,
+        raised,
+        covered_after: covering(window),
+    }
+}
+
+/// `hwnd` as "class exe", for the log; "none" for no window.
+pub fn describe_window(hwnd: isize) -> String {
+    describe(hwnd)
 }
 
 /// Up to three other programs' windows above `window` in the z-order that overlap it, as

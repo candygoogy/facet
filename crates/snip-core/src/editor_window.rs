@@ -69,26 +69,29 @@ use snip_render::{
 };
 use snip_settings::{ImageFormat, PickerCopyFormat};
 use snip_text::{QR_TEXT_COPIED, Recognised, WordIndex};
-use snip_win::{CloseChoice, MovePoint, WinError};
+use snip_win::{
+    CloseChoice, ForegroundGate, ForegroundRequest, MovePoint, WinError, take_foreground_on_helper,
+};
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient, ValidateRect};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_ESCAPE,
-    VK_RETURN, VK_SHIFT,
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL,
+    VK_ESCAPE, VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HCURSOR,
-    HTCLIENT, IDC_ARROW, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-    IDC_SIZEWE, IsIconic, KillTimer, LoadCursorW, MINMAXINFO, PostMessageW, SW_RESTORE,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN,
-    WM_THEMECHANGED, WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetForegroundWindow,
+    GetWindowLongPtrW, HCURSOR, HTCLIENT, IDC_ARROW, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindowVisible, KillTimer, LoadCursorW,
+    MINMAXINFO, PostMessageW, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    USER_TIMER_MINIMUM, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WS_EX_APPWINDOW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -115,6 +118,46 @@ const CLASS: PCWSTR = w!("snip editor");
 /// Posted by the clipboard's thread and the recognition thread: an answer waits in
 /// [`Answers`].
 const WM_EDITOR_WAKE: u32 = WM_APP + 0x51;
+/// Posted by the foreground helper thread once an off-thread game foreground switch finishes.
+const WM_EDITOR_FOREGROUND_DONE: u32 = WM_APP + 0x55;
+/// Maximum helper attempts to take foreground over a full-screen game.
+const EDITOR_FOREGROUND_RETRIES: u8 = 4;
+
+/// How [`Editor::open_with`] brings a newly shown window to the foreground.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorForegroundStrategy {
+    /// `ShowWindow` already made the editor the foreground window.
+    AlreadyInFront,
+    /// A full-screen game is in front: acquire foreground on the helper thread so the UI
+    /// thread never calls `AttachThreadInput` against the game's message queue.
+    HelperThread,
+    /// Normal desktop window left behind (e.g. notification centre click): raise synchronously
+    /// before frame 1 via [`snip_win::front::bring_shown`].
+    SyncBringShown,
+}
+
+fn editor_foreground_strategy(
+    shown_in_front: bool,
+    over_full_screen_game: bool,
+) -> EditorForegroundStrategy {
+    if shown_in_front {
+        EditorForegroundStrategy::AlreadyInFront
+    } else if over_full_screen_game {
+        EditorForegroundStrategy::HelperThread
+    } else {
+        EditorForegroundStrategy::SyncBringShown
+    }
+}
+
+/// An in-flight foreground switch queued on the helper thread for an editor opening over a
+/// full-screen game.
+struct EditorForegroundPending {
+    generation: usize,
+    expected_foreground: isize,
+    before: String,
+    since: Instant,
+    attempts: u8,
+}
 /// The tooltip's timer: the pointer has rested on a button for Windows' hover time.
 const TOOLTIP_TIMER: usize = 0x534E_4554;
 /// The zoom chip's timer: its hold after the last zoom step is over.
@@ -488,6 +531,12 @@ struct State {
     pressing: bool,
     /// The compositor's clock boosted while a press drags ([`snip_render::ClockBoost`]).
     press_boost: Option<snip_render::ClockBoost>,
+    /// Cancels any queued or retrying helper-thread foreground switch when the editor closes.
+    foreground_gate: ForegroundGate,
+    /// Monotonic counter tagging each helper foreground request for this window.
+    foreground_gen: usize,
+    /// Active off-thread foreground acquisition when opened over a full-screen game.
+    foreground_pending: Option<EditorForegroundPending>,
     /// We are letting go of the capture ourselves: its WM_CAPTURECHANGED is no loss.
     releasing: bool,
     /// The colour picker's colour, `[b, g, r, a]`; alpha 0 before the first pick since it
@@ -840,39 +889,75 @@ impl Editor {
                 return Err(e);
             }
         };
+        let mut show_ms = None;
         if options.show {
+            let show_started = Instant::now();
+            // Detect whether a full-screen game owns the foreground before `ShowWindow` so
+            // we never call synchronous `AttachThreadInput` against the game on the UI thread.
+            let over_game = snip_win::is_full_screen_app();
             // SAFETY: our window, on this thread.
             let _ = unsafe { ShowWindow(hwnd, SW_SHOWNORMAL) };
-            // Showing alone leaves it behind the program in front whenever Windows refuses
-            // the activation (a notification clicked from the notification centre, the
-            // right to the foreground spent by another window): the foreground is asked
-            // for as the overlay and pins do, and a window the show left behind is raised
-            // to the top in the same call, so its entrance plays in front. Nothing brings
-            // it up later.
-            let shown = snip_win::front::bring_shown(hwnd.0 as isize);
-            let (front, before) = (shown.front, shown.before);
-            if front.ours {
-                info!(?front, before, "editor: in front");
-            } else {
-                warn!(?front, before, "editor: shown but not in front");
+            // SAFETY: plain Win32 query.
+            let after_fg = unsafe { GetForegroundWindow() }.0 as isize;
+            match editor_foreground_strategy(after_fg == hwnd.0 as isize, over_game) {
+                EditorForegroundStrategy::AlreadyInFront => {
+                    if over_game {
+                        // SAFETY: releases any game cursor clip once this window owns foreground.
+                        let _ = unsafe { ClipCursor(None) };
+                    }
+                    let before = snip_win::front::describe_window(after_fg);
+                    info!(before, "editor: in front");
+                }
+                EditorForegroundStrategy::HelperThread => {
+                    let before = snip_win::front::describe_window(after_fg);
+                    let queued = editor
+                        .state
+                        .borrow_mut()
+                        .queue_foreground_on_helper(after_fg, before.clone());
+                    if queued {
+                        info!(before, "editor: foreground queued on helper");
+                    } else {
+                        warn!(
+                            before,
+                            "editor: could not queue foreground switch on helper"
+                        );
+                    }
+                }
+                EditorForegroundStrategy::SyncBringShown => {
+                    // Showing alone leaves it behind the program in front whenever Windows refuses
+                    // the activation (a notification clicked from the notification centre, the
+                    // right to the foreground spent by another window): the foreground is asked
+                    // for as the overlay and pins do, and a window the show left behind is raised
+                    // to the top in the same call, so its entrance plays in front. Nothing brings
+                    // it up later.
+                    let shown = snip_win::front::bring_shown(hwnd.0 as isize);
+                    let (front, before) = (shown.front, shown.before);
+                    if front.ours {
+                        info!(?front, before, "editor: in front");
+                    } else {
+                        warn!(?front, before, "editor: shown but not in front");
+                    }
+                    match shown.raise {
+                        Some(r) if r.raised && r.covered_after.is_empty() => info!(
+                            covered_before = ?r.covered_before,
+                            "editor: the show left it behind; raised to the top at once"
+                        ),
+                        Some(r) => warn!(
+                            raised = r.raised,
+                            covered_before = ?r.covered_before,
+                            covered_after = ?r.covered_after,
+                            "editor: the show left it behind and the raise did not put it on top"
+                        ),
+                        None => {}
+                    }
+                }
             }
-            match shown.raise {
-                Some(r) if r.raised && r.covered_after.is_empty() => info!(
-                    covered_before = ?r.covered_before,
-                    "editor: the show left it behind; raised to the top at once"
-                ),
-                Some(r) => warn!(
-                    raised = r.raised,
-                    covered_before = ?r.covered_before,
-                    covered_after = ?r.covered_after,
-                    "editor: the show left it behind and the raise did not put it on top"
-                ),
-                None => {}
-            }
+            show_ms = Some(show_started.elapsed().as_secs_f64() * 1000.0);
         }
         let state = editor.state.borrow();
         info!(
             ms = state.first_frame.map(|d| d.as_secs_f64() * 1000.0),
+            show_ms,
             w = state.picture.size.w,
             h = state.picture.size.h,
             mica = state.mica,
@@ -935,6 +1020,9 @@ impl Editor {
             pan_drag: None,
             pressing: false,
             press_boost: None,
+            foreground_gate: ForegroundGate::new(),
+            foreground_gen: 0,
+            foreground_pending: None,
             releasing: false,
             picked: [0; 4],
             picker: None,
@@ -1437,8 +1525,11 @@ impl Editor {
 
 impl Drop for Editor {
     fn drop(&mut self) {
-        let hwnd = self.state.borrow().hwnd;
-        let closed = self.state.borrow().closed;
+        let (hwnd, closed) = {
+            let mut s = self.state.borrow_mut();
+            s.cancel_foreground_helper();
+            (s.hwnd, s.closed)
+        };
         if !closed {
             // SAFETY: our window, on its own thread; the state pointer is cleared first so
             // no message reaches the state while it is destroyed.
@@ -1821,6 +1912,10 @@ impl State {
         }
         let result = match msg {
             WM_EDITOR_WAKE => Some(LRESULT(0)),
+            WM_EDITOR_FOREGROUND_DONE => {
+                self.on_foreground_done(wp.0, lp.0 != 0);
+                Some(LRESULT(0))
+            }
             WM_ERASEBKGND => Some(LRESULT(1)),
             WM_PAINT => {
                 // SAFETY: our window; the content is DirectComposition's, nothing to paint.
@@ -4117,8 +4212,136 @@ impl State {
         self.close_now();
     }
 
+    /// Cancels any queued or retrying helper-thread foreground request for this window.
+    fn cancel_foreground_helper(&mut self) {
+        self.foreground_gate.cancel();
+        self.foreground_pending = None;
+    }
+
+    /// Queues an off-thread foreground acquisition over `expected_foreground` so the UI
+    /// thread never attaches to a full-screen game's input queue.
+    fn queue_foreground_on_helper(&mut self, expected_foreground: isize, before: String) -> bool {
+        self.foreground_gen = self.foreground_gen.wrapping_add(1).max(1);
+        let generation = self.foreground_gen;
+        let token = self.foreground_gate.next_token();
+        let req = ForegroundRequest {
+            hwnd: self.hwnd.0 as isize,
+            msg: WM_EDITOR_FOREGROUND_DONE,
+            wparam: generation,
+            expected_foreground,
+            token,
+        };
+        if !take_foreground_on_helper(req) {
+            self.foreground_gate.cancel();
+            self.foreground_pending = None;
+            return false;
+        }
+        self.foreground_pending = Some(EditorForegroundPending {
+            generation,
+            expected_foreground,
+            before,
+            since: Instant::now(),
+            attempts: 1,
+        });
+        true
+    }
+
+    /// Finishes an off-thread foreground acquisition once the helper posts
+    /// [`WM_EDITOR_FOREGROUND_DONE`]. Raises the editor above the game and releases any
+    /// game cursor clip only once foreground ownership is confirmed.
+    fn on_foreground_done(&mut self, generation: usize, set: bool) {
+        let Some(p) = self.foreground_pending.take() else {
+            return;
+        };
+        if self.closed || p.generation != generation {
+            return;
+        }
+        // SAFETY: plain Win32 queries on our live window.
+        let (visible, current) = unsafe {
+            (
+                IsWindowVisible(self.hwnd).as_bool(),
+                GetForegroundWindow().0 as isize,
+            )
+        };
+        if !visible {
+            return;
+        }
+        let waited_ms = p.since.elapsed().as_secs_f64() * 1000.0;
+        if current == self.hwnd.0 as isize {
+            let r = snip_win::front::raise_shown(self.hwnd.0 as isize);
+            // SAFETY: our own foreground window on this thread; releases any game cursor clip
+            // once foreground ownership is confirmed.
+            unsafe {
+                let _ = SetFocus(Some(self.hwnd));
+                let _ = ClipCursor(None);
+            }
+            info!(
+                waited_ms,
+                attempts = p.attempts,
+                set,
+                before = p.before,
+                raised = r.raised,
+                covered_before = ?r.covered_before,
+                covered_after = ?r.covered_after,
+                "editor: in front (helper)"
+            );
+            return;
+        }
+        if p.attempts < EDITOR_FOREGROUND_RETRIES
+            && p.expected_foreground != 0
+            && current == p.expected_foreground
+        {
+            self.foreground_gen = self.foreground_gen.wrapping_add(1).max(1);
+            let next_gen = self.foreground_gen;
+            let token = self.foreground_gate.next_token();
+            let req = ForegroundRequest {
+                hwnd: self.hwnd.0 as isize,
+                msg: WM_EDITOR_FOREGROUND_DONE,
+                wparam: next_gen,
+                expected_foreground: p.expected_foreground,
+                token,
+            };
+            if take_foreground_on_helper(req) {
+                self.foreground_pending = Some(EditorForegroundPending {
+                    generation: next_gen,
+                    expected_foreground: p.expected_foreground,
+                    before: p.before,
+                    since: p.since,
+                    attempts: p.attempts + 1,
+                });
+                return;
+            }
+            self.foreground_gate.cancel();
+        }
+        warn!(
+            waited_ms,
+            attempts = p.attempts,
+            set,
+            before = p.before,
+            "editor: shown but not in front (helper)"
+        );
+    }
+
+    #[cfg(test)]
+    fn arm_foreground_helper_for_test(
+        &mut self,
+        expected_foreground: isize,
+    ) -> snip_win::ForegroundToken {
+        self.foreground_gen = self.foreground_gen.wrapping_add(1).max(1);
+        let token = self.foreground_gate.next_token();
+        self.foreground_pending = Some(EditorForegroundPending {
+            generation: self.foreground_gen,
+            expected_foreground,
+            before: "test game".into(),
+            since: Instant::now(),
+            attempts: 1,
+        });
+        token
+    }
+
     /// Closes the window, whatever its changes.
     fn close_now(&mut self) {
+        self.cancel_foreground_helper();
         // A scan under way is dropped: its result never reaches the closed window.
         self.cancel_scan();
         // So is an automatic copy still on the graphics card.
@@ -8802,5 +9025,37 @@ mod tests {
         press_key(&e, VK_RETURN.0);
         assert_eq!(e.document().objects().count(), 0);
         assert_eq!(row_focus(&e), Some(ControlId::Redo));
+    }
+
+    /// Opening the editor over a full-screen game must never attach to the game's input
+    /// synchronously on the UI thread: it routes through the foreground helper and cancels
+    /// any pending helper token when closed.
+    #[test]
+    fn editor_over_full_screen_game_uses_helper_and_cancels_on_close() {
+        assert_eq!(
+            editor_foreground_strategy(true, true),
+            EditorForegroundStrategy::AlreadyInFront
+        );
+        assert_eq!(
+            editor_foreground_strategy(true, false),
+            EditorForegroundStrategy::AlreadyInFront
+        );
+        assert_eq!(
+            editor_foreground_strategy(false, true),
+            EditorForegroundStrategy::HelperThread
+        );
+        assert_eq!(
+            editor_foreground_strategy(false, false),
+            EditorForegroundStrategy::SyncBringShown
+        );
+
+        let e = plain_editor(None, false);
+        let token = e.state.borrow_mut().arm_foreground_helper_for_test(42);
+        assert!(token.is_live());
+        e.state.borrow_mut().close_now();
+        assert!(
+            !token.is_live(),
+            "closing the editor must cancel any in-flight foreground helper token"
+        );
     }
 }

@@ -2869,7 +2869,21 @@ fn space_lets_the_game_window_light_as_its_window_alone() {
 #[test]
 fn a_game_s_snap_backs_never_reach_the_paces_and_a_breakout_starts_them_afresh() {
     use super::super::loupe::Pace;
+    thread_local! {
+        static SNAP_FG: Cell<isize> = const { Cell::new(0) };
+        static SNAP_REQ: RefCell<Option<snip_win::ForegroundRequest>> = const { RefCell::new(None) };
+    }
     let (overlay, _) = game_overlay(false, ZonesLight::Settled);
+    SNAP_FG.set(GAME as isize);
+    SNAP_REQ.with(|r| *r.borrow_mut() = None);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground = || SNAP_FG.get();
+        state.take_foreground_on_helper = |req| {
+            SNAP_REQ.with(|r| *r.borrow_mut() = Some(req));
+            true
+        };
+    }
     let t0 = Instant::now();
     let ms = |n: u64| t0 + Duration::from_millis(n);
     let mv = |p: Point, t: Instant, down: bool| overlay.state.borrow_mut().on_move_at(p, down, t);
@@ -2892,10 +2906,18 @@ fn a_game_s_snap_backs_never_reach_the_paces_and_a_breakout_starts_them_afresh()
     zones_pace(&overlay, &|pace| {
         assert_eq!(*pace, want, "as without the snap-backs")
     });
-    // The third return breaks out: the overlay takes the focus and the pace starts afresh,
-    // the breakout's own return left out too.
+    // The third return breaks out: the overlay takes the focus through the helper and the
+    // pace starts afresh, the breakout's own return left out too.
     mv(at(1026, 400), ms(40), false);
     mv(a, ms(48), false);
+    let req = SNAP_REQ
+        .with(|r| r.borrow_mut().take())
+        .expect("breakout must queue promotion on the helper");
+    SNAP_FG.set(req.hwnd);
+    overlay
+        .state
+        .borrow_mut()
+        .on_foreground_done(req.wparam, true);
     assert_eq!(
         overlay.state.borrow().session.as_ref().unwrap().activation,
         Activation::Focused

@@ -299,6 +299,15 @@ fn arm_shell_check(s: &mut Session, target: HWND) -> bool {
 /// before giving up (initial hand-off plus retries, all off the UI thread).
 const FOREGROUND_HELPER_MAX_ATTEMPTS: u8 = 3;
 
+/// What a pending helper foreground switch is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForegroundPurpose {
+    /// Initial focused open (`State::show`).
+    Show,
+    /// Cursor-trap breakout promotion from `Unfocused` to `Focused` (`State::promote_to_focused`).
+    Promote,
+}
+
 /// A foreground switch handed to the helper thread ([`State::foreground_on_helper`]),
 /// until its [`WM_OVERLAY_FOREGROUND`] comes back.
 #[derive(Debug, Clone, Copy)]
@@ -314,6 +323,8 @@ struct ForegroundPending {
     since: Instant,
     /// Attempt count (1 on the initial hand-off, up to [`FOREGROUND_HELPER_MAX_ATTEMPTS`]).
     attempts: u8,
+    /// Whether this request came from an initial show or a cursor-trap promotion.
+    purpose: ForegroundPurpose,
 }
 
 /// What [`Overlay::warm_up`] did, for the log.
@@ -721,6 +732,10 @@ struct Window {
     took: Option<(Taker, Instant)>,
     /// When the marks layer last presented.
     presented_at: Option<Instant>,
+    /// When the marks layer last presented with `SyncInterval = 0` (non-unveil), so an
+    /// immediate DXGI `frame_waitable` re-signal (< 1 nominal refresh later) does not paint
+    /// a redundant frame inside the same refresh.
+    immediate_presented_at: Option<Instant>,
     /// A highlight change waits for this window's next frame signal.
     deferred: Option<Deferral>,
     /// When the loop's wait last returned this window's frame signal (the wait's return,
@@ -796,6 +811,7 @@ impl Window {
         self.marks.shown_key = None;
         self.drawing_dirty.clear();
         self.hint.forget();
+        self.immediate_presented_at = None;
     }
 
     /// What the marks layer shows is unknown: its next frame paints it whole.
@@ -1615,10 +1631,14 @@ struct Session {
     /// The answer of Window mode's look at what frameless popups show, while it runs
     /// ([`Overlay::hug_later`]).
     hug: Option<std::sync::mpsc::Receiver<snip_capture::Hugged>>,
-    /// `Some(monitor)` when the overlay opened over a full-screen app/game (with the app's
-    /// monitor rect if known); `None` on the normal desktop. Used to mark recordings started
-    /// over that monitor with `quiet_game = true`.
+    /// `Some(monitor)` when the overlay opened over a full-screen app/game while recording
+    /// game mode is enabled (with the app's monitor rect if known); `None` otherwise. Used
+    /// to mark recordings started over that monitor with `quiet_game = true`.
     full_screen_app: Option<Option<Rect>>,
+    /// `Some(monitor)` whenever the overlay opened over a full-screen game, independent of
+    /// `[recording] game_mode`, so foreground safety and per-output VRR pacing never depend
+    /// on a recording preference.
+    full_screen_game: Option<Option<Rect>>,
     /// The compositor's clock boosted while the session lasts ([`State::boost_clock`]).
     clock_boost: Option<snip_render::ClockBoost>,
 }
@@ -2098,7 +2118,9 @@ struct State {
     input_waiting: fn() -> bool,
     /// Hands a foreground switch to the helper thread
     /// ([`snip_win::take_foreground_on_helper`]; tests replace it).
-    take_foreground_on_helper: fn(isize, u32, usize) -> bool,
+    take_foreground_on_helper: fn(snip_win::ForegroundRequest) -> bool,
+    /// Cancellation epoch shared with queued/retrying foreground helper jobs.
+    foreground_gate: snip_win::ForegroundGate,
     /// The switch handed to the helper thread, until its answer comes.
     foreground_pending: Option<ForegroundPending>,
     /// Counts the switches handed to the helper thread ([`ForegroundPending::generation`]).
@@ -2244,9 +2266,12 @@ struct State {
     /// Milliseconds `facet-video.exe` should wait before revealing its settled record bar
     /// while the overlay finishes morphing its standing mark-up toolbar into that exact rect.
     record_bar_reveal_delay_ms: u32,
-    /// Whether the next session opens over a full-screen app/game (and its monitor rect if
-    /// known), set by Core from [`snip_win::FullScreenCheck`] right before `show`.
+    /// Whether the next session opens over a full-screen app/game while recording game mode
+    /// is enabled (and its monitor rect if known), set by Core right before `show`.
     full_screen_next: Option<Option<Rect>>,
+    /// Independent full-screen game detection for the next session (and its monitor rect if
+    /// known), set by Core regardless of `[recording] game_mode`.
+    full_screen_game_next: Option<Option<Rect>>,
     /// The full-screen game's window the next session opens over without the focus, set by
     /// Core from [`snip_win::FullScreenCheck::foreground`] right before `show`: no zone
     /// lights over it ([`ZoneHover::over_game`]).
@@ -2426,6 +2451,7 @@ impl Overlay {
             set_focus,
             input_waiting,
             take_foreground_on_helper: snip_win::take_foreground_on_helper,
+            foreground_gate: snip_win::ForegroundGate::new(),
             foreground_pending: None,
             foreground_generation: 0,
             pointer_now: cursor_pos,
@@ -2471,6 +2497,7 @@ impl Overlay {
             record_from_start_bar: true,
             record_bar_reveal_delay_ms: 0,
             full_screen_next: None,
+            full_screen_game_next: None,
             zone_game_next: None,
             picker_next: false,
             record_quiet_game: false,
@@ -2805,6 +2832,13 @@ impl Overlay {
     /// `RecordJob::quiet_game = true`.
     pub fn set_full_screen_app(&mut self, full_screen_app: Option<Option<Rect>>) {
         self.state.borrow_mut().full_screen_next = full_screen_app;
+    }
+
+    /// Notes whether the next overlay session opens over a full-screen game (and its monitor
+    /// rect if known), independent of `[recording] game_mode`, for foreground helper safety
+    /// and per-output VRR pacing.
+    pub fn set_full_screen_game(&mut self, full_screen_game: Option<Option<Rect>>) {
+        self.state.borrow_mut().full_screen_game_next = full_screen_game;
     }
 
     /// Notes the full-screen game's window (its zones id) the next session opens over
@@ -3707,6 +3741,7 @@ impl State {
                 refresh_hz: None,
                 took: None,
                 presented_at: None,
+                immediate_presented_at: None,
                 deferred: None,
                 signal_seen: None,
                 drawing_dirty: Vec::new(),
@@ -3751,6 +3786,7 @@ impl State {
     }
 
     fn destroy_windows(&mut self) {
+        self.cancel_foreground_helper(true);
         self.end_slow_pointer();
         for w in self.windows.drain(..) {
             let Window {
@@ -3858,10 +3894,12 @@ impl State {
         self.show_steps = None;
         // A capture followed the prefix: its raise stays ([`Overlay::raise_ahead`]).
         self.raised_ahead.clear();
-        // An earlier session's switch still on the helper thread is not this one's: its
-        // answer is dropped, and the watch does not wait for it.
-        self.foreground_pending = None;
+        // Cancel any queued or waiting foreground helper retries from an earlier session
+        // before reusing these HWNDs, and drop its pending reply.
+        self.cancel_foreground_helper(true);
         let full_screen_app = self.full_screen_next.take();
+        let full_screen_game = self.full_screen_game_next.take();
+        let over_game = full_screen_game.is_some() || (self.full_screen_check)();
         let zone_game = self.zone_game_next.take();
         // Opened by the colour picker's key: no dim, no entrance; the picker replaces the
         // capture bar before the first frame.
@@ -4143,6 +4181,7 @@ impl State {
             windows_deferred,
             hug: None,
             full_screen_app,
+            full_screen_game,
             clock_boost: None,
         });
         // The dim waits to rise, or is there at once when it does not. The marks (the
@@ -4293,22 +4332,29 @@ impl State {
             }
             switch_at = Instant::now();
             activated_in_show = focus_window.is_some_and(|t| (self.foreground)() == t.0 as isize);
-            // After an early frame the switch goes to the helper thread; its answer finishes it
-            // ([`State::on_foreground_done`]).
-            let on_helper = early
+            // After an early frame (or whenever a full-screen game is in front) the switch
+            // goes to the helper thread; its answer finishes it ([`State::on_foreground_done`]).
+            let on_helper = !unfocused
+                && !activated_in_show
+                && (early || over_game)
                 && focus_window.is_some_and(|t| self.foreground_on_helper(t, previous_foreground));
             fg_on_helper = on_helper;
-            // Over a full-screen program the focus stays with it: taking it would minimise it.
-            let had_focus = !on_helper
-                && focus_window
-                    .filter(|_| !unfocused)
-                    .is_some_and(|hwnd| (self.take_foreground)(hwnd.0 as isize));
+            // Over a full-screen game, never call synchronous `take_foreground`
+            // (`AttachThreadInput`) on the UI thread; only take focus synchronously on the
+            // normal desktop when not routed through the helper.
+            let had_focus = if activated_in_show {
+                true
+            } else if on_helper || unfocused || over_game {
+                false
+            } else {
+                focus_window.is_some_and(|hwnd| (self.take_foreground)(hwnd.0 as isize))
+            };
             if had_focus {
-                // Free any cursor clip rectangle left by a full-screen game only when we
-                // actually obtained foreground, so a refused focus attempt never disrupts an
-                // unfocused foreground app's clip rect.
+                // Free any cursor clip rectangle left by a full-screen game only once
+                // foreground ownership is confirmed.
                 (self.free_clip)();
             }
+            let failed_game_enqueue = !had_focus && !on_helper && !unfocused && over_game;
             if let Some(s) = self.session.as_mut() {
                 s.had_focus = had_focus;
                 s.shown_over = previous_foreground;
@@ -4317,6 +4363,7 @@ impl State {
                 if !had_focus
                     && !on_helper
                     && !unfocused
+                    && !over_game
                     && !self.test_mode
                     && let Some(target) = focus_window
                 {
@@ -4342,6 +4389,12 @@ impl State {
                         );
                     }
                 }
+            }
+            if failed_game_enqueue {
+                warn!(
+                    "overlay: could not enqueue game foreground switch on helper; falling back to hook keys"
+                );
+                self.fallback_to_unfocused(previous_foreground);
             }
         }
         // Now the dim rises (unless held at Stage::Before while a shell surface dismisses):
@@ -4440,7 +4493,11 @@ impl State {
             // Raw input once the first frame is up: `RIDEV_INPUTSINK` while unfocused to
             // catch a foreground game pinning the cursor, otherwise foreground-only for the
             // slow pointer.
-            if unfocused {
+            let now_unfocused = self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.activation == Activation::Unfocused);
+            if now_unfocused {
                 self.start_cursor_trap_raw_input();
                 self.sync_wheel_sink();
             } else {
@@ -4889,6 +4946,17 @@ impl State {
         let Some(s) = &self.session else {
             return Ok(());
         };
+        // Learn each window's nominal refresh rate once (off Frame 1, cached until display
+        // change) so unfocused VRR pacing knows the real output rate before the first drag.
+        if !self.test_mode {
+            let freq = vblank_guard::qpc_freq();
+            for w in &mut self.windows {
+                if w.vblank.needs_rate() {
+                    let hz = late_latch::monitor_hz(w.hwnd);
+                    w.vblank.set_rate(hz, freq);
+                }
+            }
+        }
         let Some(w) = self.windows.get_mut(s.bar_window) else {
             return Ok(());
         };
@@ -5068,11 +5136,15 @@ impl State {
             return;
         };
         // The helper thread is taking the foreground: its answer decides.
-        if self
-            .foreground_pending
-            .is_some_and(|p| p.since.elapsed() < FOREGROUND_HELPER_WAIT)
-        {
-            return;
+        if let Some(p) = self.foreground_pending {
+            if p.since.elapsed() < FOREGROUND_HELPER_WAIT {
+                return;
+            }
+            self.cancel_foreground_helper(true);
+            if p.purpose == ForegroundPurpose::Promote {
+                self.finish_promote_refused();
+                return;
+            }
         }
         // A shell surface is being dismissed: the foreground is that dismissal's until it
         // ends ([`State::on_shell_timer`]), the surface going away among it.
@@ -5196,6 +5268,9 @@ impl State {
 
     /// Updates the open session's activation if it differs from `next` and notifies Core.
     fn set_activation(&mut self, next: Activation) {
+        if next == Activation::Unfocused {
+            self.cancel_foreground_helper(true);
+        }
         let changed = self.session.as_mut().is_some_and(|s| {
             let diff = s.activation != next;
             s.activation = next;
@@ -5206,10 +5281,12 @@ impl State {
         }
     }
 
-    /// Downgrades an open session to [`Activation::Unfocused`] over `foreground`: keeps
-    /// `WS_EX_NOACTIVATE` consistent, arms [`cursor_trap::CursorTrap`] and `RIDEV_INPUTSINK`
-    /// raw input, and notifies Core to sync key routing.
+    /// Downgrades an open session to [`Activation::Unfocused`] over `foreground`: cancels
+    /// pending foreground helper retries, keeps `WS_EX_NOACTIVATE` consistent, arms
+    /// [`cursor_trap::CursorTrap`] and `RIDEV_INPUTSINK` raw input, and notifies Core to sync
+    /// key routing.
     fn fallback_to_unfocused(&mut self, foreground: isize) {
+        self.cancel_foreground_helper(true);
         // Release any active slow-pointer ClipCursor before switching raw input away from
         // foreground-only mode.
         self.suspend_slow();
@@ -5300,12 +5377,29 @@ impl State {
         self.promote_to_focused();
     }
 
+    /// Cancels every queued or waiting foreground helper retry via [`State::foreground_gate`].
+    /// Clears `foreground_pending` when `clear_pending` is true (downgrade / reuse / destroy);
+    /// on session exit `clear_pending` stays false so a switch that was already inside
+    /// `SetForegroundWindow` can still restore `shown_over` if it landed on our hidden window.
+    pub(super) fn cancel_foreground_helper(&mut self, clear_pending: bool) {
+        self.foreground_gate.cancel();
+        if clear_pending {
+            self.foreground_pending = None;
+        }
+    }
+
     /// Hands the foreground switch for `target` to the helper thread, so the UI thread keeps
     /// painting during it ([`snip_win::take_foreground_on_helper`]; fewer late entrance frames
     /// in `xtask smooth`, Esc right after an open kept: hands-on check 2026-12-11).
-    /// False when it could not be handed over: the caller switches as before.
+    /// False when it could not be handed over.
     fn foreground_on_helper(&mut self, target: HWND, shown_over: isize) -> bool {
-        self.queue_foreground_on_helper(target, shown_over, Instant::now(), 1)
+        self.queue_foreground_on_helper(
+            target,
+            shown_over,
+            Instant::now(),
+            1,
+            ForegroundPurpose::Show,
+        )
     }
 
     fn queue_foreground_on_helper(
@@ -5314,10 +5408,18 @@ impl State {
         shown_over: isize,
         since: Instant,
         attempts: u8,
+        purpose: ForegroundPurpose,
     ) -> bool {
         self.foreground_generation = self.foreground_generation.wrapping_add(1);
         let generation = self.foreground_generation;
-        if !(self.take_foreground_on_helper)(target.0 as isize, WM_OVERLAY_FOREGROUND, generation) {
+        let req = snip_win::ForegroundRequest {
+            hwnd: target.0 as isize,
+            msg: WM_OVERLAY_FOREGROUND,
+            wparam: generation,
+            expected_foreground: shown_over,
+            token: self.foreground_gate.next_token(),
+        };
+        if !(self.take_foreground_on_helper)(req) {
             return false;
         }
         self.foreground_pending = Some(ForegroundPending {
@@ -5326,6 +5428,7 @@ impl State {
             shown_over,
             since,
             attempts,
+            purpose,
         });
         true
     }
@@ -5333,10 +5436,12 @@ impl State {
     /// The helper thread's foreground switch numbered `generation` is done (`set`: its
     /// `SetForegroundWindow` reported success). Never calls [`snip_win::take_foreground`]
     /// (`AttachThreadInput` to a busy game's thread) on the UI thread: if the window is not
-    /// in front yet, retries off the UI thread up to [`FOREGROUND_HELPER_MAX_ATTEMPTS`]
-    /// times, then falls through to the shell-surface / hook check.
+    /// in front yet and the original foreground is still in front, retries off the UI thread
+    /// up to [`FOREGROUND_HELPER_MAX_ATTEMPTS`] times, then falls through to unfocused hook
+    /// routing / promotion refusal or the shell-surface check.
     /// A session that ended before the answer gives the foreground back to the program it
-    /// opened over, should the switch have brought a hidden overlay window in front.
+    /// opened over, should an already-in-flight switch have brought a hidden overlay window
+    /// in front.
     fn on_foreground_done(&mut self, generation: usize, set: bool) {
         let Some(p) = self
             .foreground_pending
@@ -5346,10 +5451,14 @@ impl State {
         };
         self.foreground_pending = None;
         let waited_ms = snip_capture::ms(p.since.elapsed());
+        let current = (self.foreground)();
+        let current_is_ours = self.windows.iter().any(|w| w.hwnd.0 as isize == current);
+        let shown_over_is_ours = self
+            .windows
+            .iter()
+            .any(|w| w.hwnd.0 as isize == p.shown_over);
         if self.session.is_none() {
-            let current = (self.foreground)();
-            let ours = |hwnd: isize| self.windows.iter().any(|w| w.hwnd.0 as isize == hwnd);
-            if ours(current) && p.shown_over != 0 && !ours(p.shown_over) {
+            if current_is_ours && p.shown_over != 0 && !shown_over_is_ours {
                 (self.restore_foreground)(p.shown_over);
             }
             info!(
@@ -5358,56 +5467,126 @@ impl State {
             );
             return;
         }
-        // Only a focused session takes the foreground: over a full-screen program it would
-        // minimise it.
-        if self
-            .session
-            .as_ref()
-            .is_none_or(|s| s.activation != Activation::Focused)
-        {
-            return;
-        }
-        // In front already: the activation on its way gives the focus, no `SetFocus` here
-        // (6 to 8 ms off the UI thread after the first frame; hands-on check 2026-12-11).
-        let in_front = (self.foreground)() == p.target.0 as isize;
-        if in_front {
-            (self.free_clip)();
-            if let Some(s) = self.session.as_mut() {
-                s.had_focus = true;
+        let in_front = current == p.target.0 as isize;
+        match p.purpose {
+            ForegroundPurpose::Show => {
+                // Only a focused session takes the foreground: over a full-screen program it
+                // would minimise it.
+                if self
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.activation != Activation::Focused)
+                {
+                    return;
+                }
+                // In front already: the activation on its way gives the focus, no `SetFocus`
+                // here (6 to 8 ms off the UI thread after the first frame; hands-on check
+                // 2026-12-11).
+                if in_front {
+                    (self.free_clip)();
+                    if let Some(s) = self.session.as_mut() {
+                        s.had_focus = true;
+                    }
+                    info!(
+                        waited_ms,
+                        set,
+                        had_focus = true,
+                        attempts = p.attempts,
+                        "overlay: foreground taken on the helper thread"
+                    );
+                    return;
+                }
+                if p.attempts < FOREGROUND_HELPER_MAX_ATTEMPTS
+                    && current == p.shown_over
+                    && self.queue_foreground_on_helper(
+                        p.target,
+                        p.shown_over,
+                        p.since,
+                        p.attempts + 1,
+                        ForegroundPurpose::Show,
+                    )
+                {
+                    info!(
+                        waited_ms,
+                        set,
+                        attempt = p.attempts,
+                        "overlay: retrying foreground on the helper thread"
+                    );
+                    return;
+                }
+                let over_game = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.full_screen_game.is_some())
+                    || (self.full_screen_check)();
+                if over_game {
+                    let fg = if current != 0 { current } else { p.shown_over };
+                    self.fallback_to_unfocused(fg);
+                } else {
+                    let test_mode = self.test_mode;
+                    if let Some(s) = self.session.as_mut()
+                        && !test_mode
+                    {
+                        arm_shell_check(s, p.target);
+                    }
+                }
+                info!(
+                    waited_ms,
+                    set,
+                    had_focus = false,
+                    attempts = p.attempts,
+                    over_game,
+                    "overlay: foreground taken on the helper thread"
+                );
             }
-            info!(
-                waited_ms,
-                set,
-                had_focus = true,
-                attempts = p.attempts,
-                "overlay: foreground taken on the helper thread"
-            );
-            return;
+            ForegroundPurpose::Promote => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.activation != Activation::Unfocused)
+                {
+                    return;
+                }
+                if in_front {
+                    self.finish_promote_succeeded(p.shown_over);
+                    info!(
+                        waited_ms,
+                        set,
+                        attempts = p.attempts,
+                        "overlay: cursor-trap promotion took foreground on helper thread"
+                    );
+                    return;
+                }
+                if p.attempts < FOREGROUND_HELPER_MAX_ATTEMPTS
+                    && current == p.shown_over
+                    && self.queue_foreground_on_helper(
+                        p.target,
+                        p.shown_over,
+                        p.since,
+                        p.attempts + 1,
+                        ForegroundPurpose::Promote,
+                    )
+                {
+                    info!(
+                        waited_ms,
+                        set,
+                        attempt = p.attempts,
+                        "overlay: retrying cursor-trap promotion on the helper thread"
+                    );
+                    return;
+                }
+                if current != p.shown_over && current != 0 && !current_is_ours {
+                    if !self.test_mode {
+                        for w in &self.windows {
+                            set_no_activate(w.hwnd, true);
+                        }
+                    }
+                    self.focus_moved(current, true);
+                    return;
+                }
+                self.finish_promote_refused();
+            }
         }
-        if p.attempts < FOREGROUND_HELPER_MAX_ATTEMPTS
-            && self.queue_foreground_on_helper(p.target, p.shown_over, p.since, p.attempts + 1)
-        {
-            info!(
-                waited_ms,
-                set,
-                attempt = p.attempts,
-                "overlay: retrying foreground on the helper thread"
-            );
-            return;
-        }
-        let test_mode = self.test_mode;
-        if let Some(s) = self.session.as_mut()
-            && !test_mode
-        {
-            arm_shell_check(s, p.target);
-        }
-        info!(
-            waited_ms,
-            set,
-            had_focus = false,
-            attempts = p.attempts,
-            "overlay: foreground taken on the helper thread"
-        );
     }
 
     /// Restores foreground to `session.shown_over` if this session took focus, `shown_over`
@@ -5429,24 +5608,94 @@ impl State {
         }
     }
 
-    /// Breaks out of a foreground game's cursor lock: clears `WS_EX_NOACTIVATE`, attempts to
-    /// take the foreground, and releases any `ClipCursor` once focus is acquired.
+    /// Breaks out of a foreground game's cursor lock without attaching to the game's input
+    /// queue on the UI thread: clears `WS_EX_NOACTIVATE` and routes foreground acquisition
+    /// through the helper thread ([`State::queue_foreground_on_helper`]), keeping
+    /// `Activation::Unfocused` (and hook `Esc`) active until foreground ownership is confirmed.
     ///
-    /// - If taking the foreground succeeds: releases any `ClipCursor`, commits
-    ///   [`Activation::Focused`] with `had_focus = true`, disables [`cursor_trap::CursorTrap`],
-    ///   switches raw input back to foreground-only (if the slow pointer wants it), and
+    /// - Once the helper confirms foreground ownership ([`State::finish_promote_succeeded`]):
+    ///   releases any `ClipCursor`, commits [`Activation::Focused`] with `had_focus = true`,
+    ///   disables [`cursor_trap::CursorTrap`], switches raw input back to foreground-only, and
     ///   notifies Core to sync key routing.
-    /// - If Windows refuses the foreground (e.g. an elevated game or stubborn foreground lock):
-    ///   restores `WS_EX_NOACTIVATE` without touching `ClipCursor`, then:
-    ///   - for a screenshot overlay (including combined `unified_overlay` screenshot mode),
-    ///     captures the trapped monitor at once so the user gets their screenshot instead of
-    ///     being soft-locked;
-    ///   - for a video overlay (`s.video`), starts an instant full-monitor quiet recording
-    ///     (`quiet_game = true`, `countdown = false`) on the trapped monitor instead of
-    ///     re-arming `CursorTrap` in an infinite 300 ms loop;
-    ///   - for Text extractor, stays [`Activation::Unfocused`] with a fresh cursor trap,
-    ///     `RIDEV_INPUTSINK`, and synced key routing so `Esc` always works.
+    /// - If enqueue fails or retries run out ([`State::finish_promote_refused`]): restores
+    ///   `WS_EX_NOACTIVATE` without touching `ClipCursor`, then runs the existing refusal
+    ///   actions (screenshot: instant monitor copy; video: instant full-monitor quiet
+    ///   recording; Text extractor: stay `Unfocused` with a fresh cursor trap and hook `Esc`).
     pub(super) fn promote_to_focused(&mut self) {
+        if self
+            .foreground_pending
+            .is_some_and(|p| p.purpose == ForegroundPurpose::Promote)
+        {
+            return;
+        }
+        let Some((bar_window, shown_over)) = self
+            .session
+            .as_ref()
+            .filter(|s| s.activation == Activation::Unfocused)
+            .map(|s| (s.bar_window, s.shown_over))
+        else {
+            return;
+        };
+        let Some(focus_window) = self
+            .windows
+            .get(bar_window)
+            .or_else(|| self.windows.first())
+            .map(|w| w.hwnd)
+        else {
+            self.finish_promote_refused();
+            return;
+        };
+        if let Some(s) = self.session.as_mut() {
+            // Pause trap re-triggers while the helper request is in flight;
+            // `finish_promote_refused` re-arms it for Text extractor if promotion fails.
+            s.cursor_trap = None;
+        }
+        if !self.test_mode {
+            for w in &self.windows {
+                set_no_activate(w.hwnd, false);
+            }
+        }
+        let current = (self.foreground)();
+        if current == focus_window.0 as isize {
+            self.finish_promote_succeeded(shown_over);
+            return;
+        }
+        let ours = self.windows.iter().any(|w| w.hwnd.0 as isize == current);
+        let expected = if current != 0 && !ours {
+            current
+        } else {
+            shown_over
+        };
+        if !self.queue_foreground_on_helper(
+            focus_window,
+            expected,
+            Instant::now(),
+            1,
+            ForegroundPurpose::Promote,
+        ) {
+            self.finish_promote_refused();
+        }
+    }
+
+    fn finish_promote_succeeded(&mut self, shown_over: isize) {
+        (self.free_clip)();
+        if let Some(s) = self.session.as_mut() {
+            s.cursor_trap = None;
+            s.had_focus = true;
+            if shown_over != 0 && !self.windows.iter().any(|w| w.hwnd.0 as isize == shown_over) {
+                s.shown_over = shown_over;
+            }
+        }
+        self.raw_input.remove();
+        self.start_slow_pointer();
+        self.set_activation(Activation::Focused);
+        self.cursor_set.set(None);
+        self.cursor_fresh.set(false);
+        self.set_cursor();
+        info!("overlay: pointer trapped by foreground app; taking focus");
+    }
+
+    fn finish_promote_refused(&mut self) {
         let Some((bar_window, is_screenshot, is_video, fs_monitor)) = self
             .session
             .as_ref()
@@ -5456,38 +5705,14 @@ impl State {
                     s.bar_window,
                     s.is_snip(),
                     s.is_recording(),
-                    s.full_screen_app.flatten(),
+                    s.full_screen_game
+                        .flatten()
+                        .or_else(|| s.full_screen_app.flatten()),
                 )
             })
         else {
             return;
         };
-        if !self.test_mode {
-            for w in &self.windows {
-                set_no_activate(w.hwnd, false);
-            }
-        }
-        let focus_window = self
-            .windows
-            .get(bar_window)
-            .or_else(|| self.windows.first())
-            .map(|w| w.hwnd);
-        let took = focus_window.is_some_and(|hwnd| (self.take_foreground)(hwnd.0 as isize));
-        if took {
-            (self.free_clip)();
-            if let Some(s) = self.session.as_mut() {
-                s.cursor_trap = None;
-                s.had_focus = true;
-            }
-            self.raw_input.remove();
-            self.start_slow_pointer();
-            self.set_activation(Activation::Focused);
-            self.cursor_set.set(None);
-            self.cursor_fresh.set(false);
-            self.set_cursor();
-            info!("overlay: pointer trapped by foreground app; taking focus");
-            return;
-        }
         if !self.test_mode {
             for w in &self.windows {
                 set_no_activate(w.hwnd, true);
@@ -5583,7 +5808,11 @@ impl State {
                     stop();
                     if was_hidden {
                         self.reveal_deferred_windows();
-                        if !ours && !self.test_mode && snip_win::try_foreground(target).ours {
+                        if !ours
+                            && !self.test_mode
+                            && !(self.full_screen_check)()
+                            && snip_win::try_foreground(target).ours
+                        {
                             if let Some(s) = self.session.as_mut() {
                                 s.had_focus = true;
                                 if s.activation != Activation::Focused {
@@ -5672,6 +5901,10 @@ impl State {
                 }
                 if windows_hidden {
                     self.reveal_deferred_windows();
+                }
+                if (self.full_screen_check)() {
+                    self.fallback_to_unfocused(foreground);
+                    return;
                 }
                 let t = snip_win::try_foreground(d.target);
                 d.focus_tries += 1;
@@ -5874,7 +6107,9 @@ impl State {
         }
         self.redraw();
         if run_post_show {
-            (self.free_clip)();
+            if self.session.as_ref().is_some_and(|s| s.had_focus) {
+                (self.free_clip)();
+            }
             let shape = self.set_cursor();
             self.log_pointer(shape, "shown");
             self.schedule_prepare_bars();
@@ -8222,6 +8457,8 @@ impl State {
             timer.fired();
         }
         let mut held_now = false;
+        let mut cooldown_held = false;
+        let has_latch_timer = self.latch.timer.is_some();
         let woke = self.turn.map(|t| t.woke);
         let woke_qpc = self.turn.and_then(|t| t.woke_qpc);
         let trace_on = frame_trace::on();
@@ -8238,6 +8475,20 @@ impl State {
                 if trace_on {
                     w.signal_qpc = Some(woke_qpc.unwrap_or_else(vblank_guard::qpc_now));
                     w.guard_look = None;
+                }
+                if let Some(until) = paint::immediate_cooldown_until(
+                    w.immediate_presented_at.take(),
+                    w.vblank.nominal_period(),
+                    seen,
+                ) {
+                    if has_latch_timer && latch_active && w.stale && w.latch.is_none() {
+                        w.latch = Some(Latch {
+                            at: until,
+                            due: false,
+                        });
+                        cooldown_held = true;
+                    }
+                    continue;
                 }
                 if let Some(margin) = latch_margin
                     && w.stale
@@ -8276,20 +8527,21 @@ impl State {
                 due = true;
             }
         }
+        let any_held = held_now || cooldown_held;
         // Window mode: a highlight change since the last frame shows now, if its window can
         // take a frame. Skip when we just armed a late-latch timer so the live pointer is
         // sampled when the timer fires 2 ms before the compositor's refresh.
-        if !held_now {
+        if !any_held {
             self.watch_pointer();
         }
         // The frame of a window that paints now shows the pointer where it is now; not
         // needed when the window signalled waits for its time.
-        if due || (signalled.is_some() && !held_now) {
+        if due || (signalled.is_some() && !any_held) {
             self.catch_up_pointer();
         }
         // A drag's frame whose signal came just before the display's next refresh waits
         // until just past it, then shows the pointer where it is then ([`vblank_guard`]).
-        if frame_driven && !latching && !held_now && self.wait_past_vblank(signalled) {
+        if frame_driven && !latching && !any_held && self.wait_past_vblank(signalled) {
             self.catch_up_pointer();
         }
         if self.animating() {
@@ -8333,12 +8585,30 @@ impl State {
         if signalled.is_none() {
             return false;
         }
+        let game_ctx = self
+            .session
+            .as_ref()
+            .map(|s| (s.activation, s.full_screen_game));
         let freq = vblank_guard::qpc_freq();
         let now = vblank_guard::qpc_now();
         let trace_on = frame_trace::on();
         let mut until = None;
         for w in &mut self.windows {
             if !w.stale || w.pacer().frame_waitable() != signalled {
+                continue;
+            }
+            if let Some((activation, game)) = game_ctx
+                && !paint::use_vblank_guard(
+                    activation,
+                    paint::window_on_game_output(w.monitor.bounds, game),
+                )
+            {
+                if trace_on {
+                    w.guard_look = Some(GuardLook {
+                        at: now,
+                        until: None,
+                    });
+                }
                 continue;
             }
             until = w.vblank.wait_until(now, freq);

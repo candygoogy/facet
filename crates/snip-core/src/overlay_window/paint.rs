@@ -594,7 +594,7 @@ impl State {
             let mut drag_frame: Option<(Duration, u64, FrameTimes)> = None;
             // A frame of the bar's window painted while the compositor fades the dim (true),
             // or before it (false: it may start the fade), recorded once committed.
-            let mut fade_frame: Option<(bool, FrameTimes)> = None;
+            let mut fade_frame: Option<(bool, FrameTimes, i64)> = None;
             // Its times for the frame trace, while that is on ([`crate::frame_trace`]).
             let mut traced: Option<TraceRow> = None;
             // Whether this window's marks layer presented a frame on this pass.
@@ -665,10 +665,16 @@ impl State {
                 let go = if held {
                     Go::Wait
                 } else {
+                    let since = w.presented_at.map(|at| now.saturating_duration_since(at));
+                    let on_game_output = window_on_game_output(origin, s.full_screen_game);
                     let input_due = frame_driven
-                        && w.vblank.input_frame_due(
-                            w.presented_at.map(|at| now.saturating_duration_since(at)),
-                        );
+                        && (w.vblank.input_frame_due(since)
+                            || unfocused_game_input_due(
+                                s.activation,
+                                on_game_output,
+                                since,
+                                w.vblank.nominal_period(),
+                            ));
                     ready(&mut w.marks.target, shown_yet, taken, input_due)
                 };
                 if w.marks.target.signals_taken() != signals {
@@ -716,10 +722,19 @@ impl State {
                     }
                 };
                 let painting = Instant::now();
+                let paint_qpc = if index == s.bar_window && s.pacing.is_some() && w.fade.is_none() {
+                    vblank_guard::qpc_now()
+                } else {
+                    0
+                };
                 // Every frame, whatever a held button drags, and with none held.
                 if trace_on {
                     traced = Some(TraceRow {
-                        paint_start_qpc: vblank_guard::qpc_now(),
+                        paint_start_qpc: if paint_qpc != 0 {
+                            paint_qpc
+                        } else {
+                            vblank_guard::qpc_now()
+                        },
                         kind: s.press.map_or(TraceKind::Free, trace_kind),
                         highlight: changes_highlight,
                         ..TraceRow::default()
@@ -730,6 +745,7 @@ impl State {
                 let mut whole = false;
                 // When the marks layer's present was called, if it was, and when it returned.
                 let mut marks_presented: Option<Instant> = None;
+                let mut marks_immediate = false;
                 let mut present_returned: Option<Instant> = None;
                 if picture_due {
                     let mut p = w.picture.begin()?;
@@ -825,13 +841,16 @@ impl State {
                         layer.shown_key = None;
                         marks_presented = Some(Instant::now());
                         presented_marks = true;
+                        let on_game_output = window_on_game_output(origin, s.full_screen_game);
                         let immediate = use_immediate_present(
                             unveiling,
+                            taker,
                             s.activation,
-                            s.full_screen_app.is_some(),
+                            on_game_output,
                             w.presented_at.map(|at| now.saturating_duration_since(at)),
                             w.vblank.nominal_period(),
                         );
+                        marks_immediate = immediate && !unveiling;
                         match &changed {
                             Changed::Whole => {
                                 if immediate {
@@ -915,6 +934,7 @@ impl State {
                 if let Some(at) = marks_presented {
                     w.took = None;
                     w.presented_at = Some(at);
+                    w.immediate_presented_at = marks_immediate.then_some(at);
                 }
                 // A highlight change whose marks had nothing to repaint (the bars' acrylic
                 // holds the light where it was while it flies) still shows now: the line and
@@ -989,6 +1009,7 @@ impl State {
                                 }),
                                 commit: Duration::ZERO,
                             },
+                            paint_qpc,
                         ));
                     }
                 }
@@ -1206,7 +1227,7 @@ impl State {
             // it (not sampled: it is the show's first frame, whose time counts); what the
             // thread did before it goes with it.
             let mut fade_sample = None;
-            if let Some((counted, mut times)) = fade_frame
+            if let Some((counted, mut times, first_paint_qpc)) = fade_frame
                 && (counted || w.fade.is_some())
                 && let Some(pacing) = &mut s.pacing
             {
@@ -1215,9 +1236,19 @@ impl State {
                 if counted {
                     let sample = w.marks.target.swap_sample();
                     fade_sample = Some(sample);
-                    pacing.record(now, times, busy, activity, sample);
+                    pacing.record(now, times, busy, activity, sample, changes_highlight);
                 } else {
-                    pacing.started(now, times, busy, None);
+                    let commit_qpc = vblank_guard::qpc_now();
+                    let present_id = w.marks.target.last_present_count();
+                    pacing.started(
+                        now,
+                        times,
+                        busy,
+                        None,
+                        first_paint_qpc,
+                        commit_qpc,
+                        present_id,
+                    );
                 }
                 crate::turn_watch::reset();
             }
@@ -1260,7 +1291,7 @@ impl State {
             }
             if guard_learns || drag.is_some() {
                 // The monitor's own rate, once, to tell a variable display by.
-                if sample.is_some() && w.vblank.needs_rate() {
+                if !self.test_mode && w.vblank.needs_rate() {
                     let hz = late_latch::monitor_hz(w.hwnd);
                     w.vblank.set_rate(hz, vblank_guard::qpc_freq());
                 }
@@ -1333,13 +1364,23 @@ impl State {
         // now; `on_frame` will paint once at the swap chain signal with the latest state.
         if frame_driven && !self.windows.is_empty() {
             let now = Instant::now();
+            let game_ctx = self
+                .session
+                .as_ref()
+                .map(|s| (s.activation, s.full_screen_game));
             let all_wait = self.windows.iter().all(|w| {
                 let shown_yet = w.picture_shown || w.marks.presented.is_some();
                 let held = w.latch.is_some_and(|l| !l.due);
-                let input_due = !held
-                    && w.vblank.input_frame_due(
-                        w.presented_at.map(|at| now.saturating_duration_since(at)),
-                    );
+                let since = w.presented_at.map(|at| now.saturating_duration_since(at));
+                let game_input_due = game_ctx.is_some_and(|(activation, game)| {
+                    unfocused_game_input_due(
+                        activation,
+                        window_on_game_output(w.monitor.bounds, game),
+                        since,
+                        w.vblank.nominal_period(),
+                    )
+                });
+                let input_due = !held && (w.vblank.input_frame_due(since) || game_input_due);
                 shown_yet
                     && !w.signal_taken
                     && !w.commit_pending
@@ -1637,31 +1678,91 @@ fn label_covered(
     overlaps(label, RectF::from(l.lens.frame)) || overlaps(label, l.lens.label)
 }
 
+/// Whether an overlay window at `window_bounds` is on the exact output covered by a
+/// detected full-screen game. Returns false when no game is detected or its monitor rect
+/// is unknown, so other monitors (e.g. a 60 Hz secondary display) are never affected.
+pub(super) fn window_on_game_output(
+    window_bounds: Rect,
+    full_screen_game: Option<Option<Rect>>,
+) -> bool {
+    full_screen_game
+        .flatten()
+        .is_some_and(|monitor| monitor == window_bounds)
+}
+
+/// Whether `VblankClock::wait_until` should spin-wait on this window during a drag.
+/// On an unfocused full-screen game output, FreeSync / VRR shifts refresh boundaries with
+/// frame submissions rather than a crystal-locked vblank, so fixed-rate vblank prediction
+/// triggers false-positive 1 ms UI-thread spin waits.
+pub(super) fn use_vblank_guard(activation: super::Activation, on_game_output: bool) -> bool {
+    !(activation == super::Activation::Unfocused && on_game_output)
+}
+
+/// Whether input during a frame-driven drag on an unfocused full-screen game output should
+/// bypass `all_wait` and present immediately (`Taker::Input` with `SyncInterval = 0`),
+/// using the same known-refresh-rate and known-gap guard as [`use_immediate_present`].
+pub(super) fn unfocused_game_input_due(
+    activation: super::Activation,
+    on_game_output: bool,
+    since_present: Option<Duration>,
+    nominal_period: Option<Duration>,
+) -> bool {
+    if activation != super::Activation::Unfocused || !on_game_output {
+        return false;
+    }
+    let (Some(since), Some(period)) = (since_present, nominal_period) else {
+        return false;
+    };
+    since >= period.mul_f64(1.25)
+}
+
+/// When an immediate (`SyncInterval = 0`) present re-signals DXGI's `frame_waitable`
+/// earlier than one nominal refresh later, returns the deadline (`presented_at + period`)
+/// until which the next animation frame should be latched so we never double-present inside
+/// the same refresh.
+pub(super) fn immediate_cooldown_until(
+    immediate_presented_at: Option<Instant>,
+    nominal_period: Option<Duration>,
+    now: Instant,
+) -> Option<Instant> {
+    let (Some(at), Some(period)) = (immediate_presented_at, nominal_period) else {
+        return None;
+    };
+    let until = at + period;
+    (now + late_latch::DUE_SLACK < until).then_some(until)
+}
+
 /// Whether the marks swap chain should present with `SyncInterval = 0`
 /// (`present_immediate` / `present_parts_immediate`) rather than `SyncInterval = 1`:
-/// - `unveiling`: the overlay's first visible frame on a newly shown window, so an in-flight
-///   game VRR refresh cannot stall the first present (the D3D11 draw fence in `unveil_wait`
-///   still guarantees the marks finish drawing before `set_marks(1.0)` commits).
-/// - Unfocused over a full-screen game after sitting longer than 1.25 nominal refreshes since
-///   the previous present: because the game keeps Windows foreground, FreeSync stays active
-///   and stretches idle vblanks to the game's frame rate (e.g. 60 Hz / 16.7 ms); presenting
-///   with `SyncInterval = 0` once past 1.25 refreshes submits the new pointer position
-///   immediately while keeping 240 Hz bursts paced at `SyncInterval = 1`.
+/// - `unveiling`: the overlay's one-shot first visible frame on a newly shown window, so an
+///   in-flight game VRR refresh cannot stall the first present (the D3D11 draw fence in
+///   `unveil_wait` waits for the marks to finish drawing before `set_marks(1.0)` commits,
+///   up to `UNVEIL_TRIES` turns before unveiling anyway).
+/// - Repeated zero-interval presents are restricted to input-driven repaints
+///   (`Taker::Input`, never pure animation ticks or unchanged frames) on the exact output
+///   holding an unfocused full-screen game, only once that output's nominal refresh period
+///   is known and a known gap since the previous present exceeds `1.25 * nominal_period`.
+///   Because the game keeps Windows foreground, FreeSync stretches idle vblanks toward the
+///   game's frame rate; bypassing the stretched vblank on input after an idle gap submits
+///   the new pointer position immediately without spinning during animations.
 fn use_immediate_present(
     unveiling: bool,
+    taker: Taker,
     activation: super::Activation,
-    over_full_screen_app: bool,
+    on_game_output: bool,
     since_present: Option<Duration>,
     nominal_period: Option<Duration>,
 ) -> bool {
     if unveiling {
         return true;
     }
-    if activation != super::Activation::Unfocused || !over_full_screen_app {
+    if taker != Taker::Input || activation != super::Activation::Unfocused || !on_game_output {
         return false;
     }
-    let period = nominal_period.unwrap_or(Duration::from_micros(4_167));
-    since_present.is_none_or(|d| d >= period.mul_f64(1.25))
+    let (Some(since), Some(period)) = (since_present, nominal_period) else {
+        return false;
+    };
+    since >= period.mul_f64(1.25)
 }
 
 /// The trace's `kind` of a frame painted while `press` is held ([`frame_trace`]).
@@ -1790,9 +1891,10 @@ mod key_tests {
     fn immediate_present_runs_on_unveil_and_unfocused_game_vrr_gaps_only() {
         use super::super::Activation;
         let hz240 = Some(Duration::from_micros(4_167));
-        // Unveiling (first visible frame) always presents immediately.
+        // Unveiling (one-shot first visible frame) always presents immediately.
         assert!(use_immediate_present(
             true,
+            Taker::Input,
             Activation::Focused,
             false,
             Some(Duration::from_millis(1)),
@@ -1801,31 +1903,38 @@ mod key_tests {
         // Focused drags (desktop or over a game) always stay vblank-paced.
         assert!(!use_immediate_present(
             false,
+            Taker::Input,
             Activation::Focused,
             true,
             Some(Duration::from_millis(20)),
             hz240
         ));
+        // Unfocused over the desktop / non-game output stays vblank-paced.
         assert!(!use_immediate_present(
             false,
-            Activation::Focused,
-            false,
-            None,
-            hz240
-        ));
-        // Unfocused over the desktop (no full-screen game) stays vblank-paced.
-        assert!(!use_immediate_present(
-            false,
+            Taker::Input,
             Activation::Unfocused,
             false,
             Some(Duration::from_millis(20)),
             hz240
         ));
-        // Unfocused over a full-screen game: fast 240 Hz animations (< 1.25x period) stay
-        // SyncInterval=1 so the waitable object paces them without spinning, while moves
-        // past 1.25x period (e.g. 125 Hz = 8 ms, or first frame after idle) present immediately.
+        // Animation / frame-signal / exit repaints never repeat SyncInterval=0.
+        for non_input in [Taker::Frame, Taker::LoopWait, Taker::Exit] {
+            assert!(!use_immediate_present(
+                false,
+                non_input,
+                Activation::Unfocused,
+                true,
+                Some(Duration::from_millis(20)),
+                hz240
+            ));
+        }
+        // Unfocused input on the game's output: fast 240 Hz bursts (< 1.25x period) stay
+        // SyncInterval=1, while moves after a known gap past 1.25x period (e.g. 125 Hz = 8 ms)
+        // present immediately.
         assert!(!use_immediate_present(
             false,
+            Taker::Input,
             Activation::Unfocused,
             true,
             Some(Duration::from_micros(4_167)),
@@ -1833,17 +1942,186 @@ mod key_tests {
         ));
         assert!(use_immediate_present(
             false,
+            Taker::Input,
             Activation::Unfocused,
             true,
             Some(Duration::from_millis(8)),
             hz240
         ));
+    }
+
+    #[test]
+    fn immediate_present_requires_known_refresh_rate_and_known_gap() {
+        use super::super::Activation;
+        let hz240 = Some(Duration::from_micros(4_167));
+        // Unknown refresh rate must never assume 240 Hz (would fire on every 60 Hz tick).
+        assert!(
+            !use_immediate_present(
+                false,
+                Taker::Input,
+                Activation::Unfocused,
+                true,
+                Some(Duration::from_millis(16)),
+                None
+            ),
+            "unknown refresh rate must not allow repeated zero-interval presents"
+        );
+        // No prior present gap known: must stay vblank-paced.
+        assert!(
+            !use_immediate_present(
+                false,
+                Taker::Input,
+                Activation::Unfocused,
+                true,
+                None,
+                hz240
+            ),
+            "unknown gap must not allow repeated zero-interval presents"
+        );
+    }
+
+    #[test]
+    fn mixed_60_and_240_hz_monitors_pace_only_the_game_output() {
+        use super::super::Activation;
+        let mon_240 = Rect {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        let mon_60 = Rect {
+            left: 3840,
+            top: 0,
+            right: 5760,
+            bottom: 1080,
+        };
+        let hz240 = Some(Duration::from_micros(4_167));
+        let hz60 = Some(Duration::from_micros(16_667));
+
+        // Game on the 240 Hz monitor: only that monitor matches `window_on_game_output`.
+        let game_on_240 = Some(Some(mon_240));
+        assert!(window_on_game_output(mon_240, game_on_240));
+        assert!(!window_on_game_output(mon_60, game_on_240));
+        assert!(!window_on_game_output(mon_240, Some(None)));
+        assert!(!window_on_game_output(mon_240, None));
+
         assert!(use_immediate_present(
             false,
+            Taker::Input,
             Activation::Unfocused,
-            true,
-            None,
+            window_on_game_output(mon_240, game_on_240),
+            Some(Duration::from_millis(8)),
             hz240
         ));
+        assert!(!use_immediate_present(
+            false,
+            Taker::Input,
+            Activation::Unfocused,
+            window_on_game_output(mon_60, game_on_240),
+            Some(Duration::from_millis(25)),
+            hz60
+        ));
+
+        // Game on the 60 Hz monitor: a normal 60 Hz cadence (16.7 ms) stays SyncInterval=1,
+        // only gaps past 1.25 * 16.67 ms (20.84 ms) present immediately, and the 240 Hz
+        // monitor stays vblank-paced.
+        let game_on_60 = Some(Some(mon_60));
+        assert!(!use_immediate_present(
+            false,
+            Taker::Input,
+            Activation::Unfocused,
+            window_on_game_output(mon_60, game_on_60),
+            Some(Duration::from_millis(17)),
+            hz60
+        ));
+        assert!(use_immediate_present(
+            false,
+            Taker::Input,
+            Activation::Unfocused,
+            window_on_game_output(mon_60, game_on_60),
+            Some(Duration::from_millis(22)),
+            hz60
+        ));
+        assert!(!use_immediate_present(
+            false,
+            Taker::Input,
+            Activation::Unfocused,
+            window_on_game_output(mon_240, game_on_60),
+            Some(Duration::from_millis(8)),
+            hz240
+        ));
+    }
+
+    #[test]
+    fn vblank_guard_skips_unfocused_game_output_only() {
+        use super::super::Activation;
+        assert!(!use_vblank_guard(Activation::Unfocused, true));
+        assert!(use_vblank_guard(Activation::Unfocused, false));
+        assert!(use_vblank_guard(Activation::Focused, true));
+        assert!(use_vblank_guard(Activation::Focused, false));
+    }
+
+    #[test]
+    fn unfocused_game_input_due_and_immediate_cooldown_gate_drag_start_without_double_present() {
+        use super::super::Activation;
+        let hz240 = Some(Duration::from_micros(4_167));
+        // Input after an idle gap on an unfocused game output bypasses `all_wait`.
+        assert!(unfocused_game_input_due(
+            Activation::Unfocused,
+            true,
+            Some(Duration::from_millis(750)),
+            hz240
+        ));
+        assert!(unfocused_game_input_due(
+            Activation::Unfocused,
+            true,
+            Some(Duration::from_millis(8)),
+            hz240
+        ));
+        // Inside 1.25 nominal periods, unknown rate, focused, or other output: stays normal.
+        assert!(!unfocused_game_input_due(
+            Activation::Unfocused,
+            true,
+            Some(Duration::from_millis(4)),
+            hz240
+        ));
+        assert!(!unfocused_game_input_due(
+            Activation::Unfocused,
+            true,
+            Some(Duration::from_millis(16)),
+            None
+        ));
+        assert!(!unfocused_game_input_due(
+            Activation::Focused,
+            true,
+            Some(Duration::from_millis(750)),
+            hz240
+        ));
+        assert!(!unfocused_game_input_due(
+            Activation::Unfocused,
+            false,
+            Some(Duration::from_millis(750)),
+            hz240
+        ));
+
+        // After an immediate Present(0), an immediate frame_waitable re-signal (< 1 period)
+        // must hold until 1 nominal period later instead of double-presenting 0.1 ms later.
+        let t0 = Instant::now();
+        assert_eq!(
+            immediate_cooldown_until(Some(t0), hz240, t0 + Duration::from_micros(100)),
+            Some(t0 + Duration::from_micros(4_167))
+        );
+        assert_eq!(
+            immediate_cooldown_until(Some(t0), hz240, t0 + Duration::from_millis(5)),
+            None
+        );
+        assert_eq!(
+            immediate_cooldown_until(None, hz240, t0 + Duration::from_micros(100)),
+            None
+        );
+        assert_eq!(
+            immediate_cooldown_until(Some(t0), None, t0 + Duration::from_micros(100)),
+            None
+        );
     }
 }

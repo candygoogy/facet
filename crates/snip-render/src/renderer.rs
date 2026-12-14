@@ -678,8 +678,10 @@ impl Renderer {
     /// bottom to top ([`Layers`]): `picture`, an opaque (`DXGI_ALPHA_MODE_IGNORE`) target that
     /// is not paced, for what is painted once before the window shows, a DirectComposition
     /// surface (one buffer, shown from the commit after each painting, which [`Target::present`]
-    /// makes) — opaque so DWM occludes any full-screen VRR/MPO game swap chain underneath and
-    /// keeps the display at its full refresh rate; the dim, which the compositor draws by
+    /// makes) — opaque so DWM can occlude a borderless full-screen VRR/MPO game swap chain
+    /// underneath (letting a focused overlay run at the display's full refresh rate instead of
+    /// the game's VRR cadence; unfocused overlays where the game keeps foreground still see
+    /// VRR stretch while idle); the dim, which the compositor draws by
     /// itself (four bands clipping a cached Studio Vignette surface stretched across the
     /// window over the parts [`Layers::set_bands`] gives, with `dim` as the dark-theme
     /// center opacity, 0.0 to 1.0); and `marks`, a paced premultiplied-alpha target, as
@@ -2600,6 +2602,23 @@ impl Target {
     #[cfg(any(test, feature = "test-support"))]
     pub fn is_opaque_surface(&self) -> bool {
         self.surface.as_ref().is_some_and(|s| s.opaque)
+    }
+
+    /// The actual DXGI swap-chain alpha mode reported by `IDXGISwapChain1::GetDesc1`, or
+    /// `None` for off-screen and DirectComposition surface targets.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn swap_chain_alpha_mode(&self) -> Option<&'static str> {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_STRAIGHT;
+
+        let w = self.window.as_ref()?;
+        // SAFETY: live swap chain; `GetDesc1` returns a plain descriptor by value.
+        let desc = unsafe { w.swap.GetDesc1() }.ok()?;
+        Some(match desc.AlphaMode {
+            DXGI_ALPHA_MODE_PREMULTIPLIED => "premultiplied",
+            DXGI_ALPHA_MODE_STRAIGHT => "straight",
+            DXGI_ALPHA_MODE_IGNORE => "ignore",
+            _ => "unspecified",
+        })
     }
 
     /// Whether it paints into a DirectComposition surface (a window's picture layer),

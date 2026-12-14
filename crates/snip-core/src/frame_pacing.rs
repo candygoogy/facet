@@ -76,15 +76,56 @@ pub(crate) fn log_entrance_frames(what: &'static str, frames: &[Instant]) {
     log_entrance(what, &pacing);
 }
 
+/// Timing of the frame that started a fade (the overlay's first visible presentation),
+/// kept separately from any repaints that happen later during the fade ([`FadeGap`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FirstPresentation {
+    /// From `show` start to the first presentation's painting; `None` when unknown.
+    pub since_show: Option<Duration>,
+    /// Painting, present call, and commit durations.
+    pub times: FrameTimes,
+    /// Total busy time from paint start to commit end (includes `unveil_wait`).
+    pub busy: Duration,
+    /// QPC timestamp when painting began.
+    pub paint_qpc: i64,
+    /// QPC timestamp when commit completed.
+    pub commit_qpc: i64,
+    /// Swap-chain `PresentCount` for this first presentation (`GetLastPresentCount`).
+    pub present_id: Option<u32>,
+    /// DXGI `SyncQPCTime` when `present_id` reached the display, observed later off the
+    /// hot path ([`FadeFrames::observe_first_sync`]).
+    pub sync_qpc: Option<i64>,
+}
+
+impl FirstPresentation {
+    /// Milliseconds from first-frame paint start to DXGI `SyncQPCTime`, if observed.
+    pub(crate) fn paint_to_sync_ms(&self, freq: i64) -> Option<f64> {
+        let sync = self.sync_qpc?;
+        (freq > 0 && sync >= self.paint_qpc)
+            .then(|| (sync - self.paint_qpc) as f64 * 1000.0 / freq as f64)
+    }
+
+    /// Milliseconds from first-frame commit completion to DXGI `SyncQPCTime`, if observed.
+    pub(crate) fn commit_to_sync_ms(&self, freq: i64) -> Option<f64> {
+        let sync = self.sync_qpc?;
+        (freq > 0 && sync >= self.commit_qpc)
+            .then(|| (sync - self.commit_qpc) as f64 * 1000.0 / freq as f64)
+    }
+}
+
 /// The frames the overlay painted on the bar's window while the compositor faded its dim
-/// in or out ([`FramePacing`], as logged since the first such counts), with what made up
-/// the longest gap between two of them and the gap after the frame that started the fade
-/// (not counted in [`FramePacing`]), and the display's refreshes those frames showed on.
+/// in or out ([`FramePacing`], as logged since the first such counts), with the first
+/// presentation's own timing ([`FirstPresentation`]), what made up the longest gap between
+/// two repaints and the gap after the frame that started the fade (not counted in
+/// [`FramePacing`]), and the display's refreshes those frames showed on.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FadeFrames {
     pacing: FramePacing,
-    /// When the overlay's show began, for [`FadeGap::since_show`].
+    /// When the overlay's show began, for [`FadeGap::since_show`] and
+    /// [`FirstPresentation::since_show`].
     shown: Option<Instant>,
+    /// The first presentation that started the fade, separate from subsequent repaints.
+    first_present: Option<FirstPresentation>,
     /// The last frame, counted or the fade's first.
     last: Option<FrameMark>,
     counted: u32,
@@ -115,6 +156,8 @@ pub(crate) struct FadeGap {
     pub prev_busy: Duration,
     /// What the UI thread did after the previous frame ([`crate::turn_watch`]).
     pub activity: Activity,
+    /// Whether this repaint changed the window/zone highlight (e.g. zones dwell firing).
+    pub highlight: bool,
 }
 
 impl FadeGap {
@@ -141,19 +184,66 @@ impl FadeFrames {
 
     /// The frame that started the fade, painted from `at` with `times`, its commit ending
     /// `busy` after `at`; `sample` its swap chain's statistics after it. Not counted.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal fade-start timing record"
+    )]
     pub(crate) fn started(
         &mut self,
         at: Instant,
         times: FrameTimes,
         busy: Duration,
         sample: Option<SwapSample>,
+        paint_qpc: i64,
+        commit_qpc: i64,
+        present_id: Option<u32>,
     ) {
+        self.first_present = Some(FirstPresentation {
+            since_show: self.shown.map(|s| at.saturating_duration_since(s)),
+            times,
+            busy,
+            paint_qpc,
+            commit_qpc,
+            present_id,
+            sync_qpc: None,
+        });
         self.last = Some(FrameMark { at, times, busy });
         self.refreshes.push(sample);
+        self.observe_first_sync(sample);
+    }
+
+    /// Records DXGI's `SyncQPCTime` for the first presentation once `sample` reports its
+    /// `present_id`. Safe to call off the hot path (e.g. when the entrance finishes).
+    pub(crate) fn observe_first_sync(&mut self, sample: Option<SwapSample>) {
+        let (Some(fp), Some(s)) = (&mut self.first_present, sample) else {
+            return;
+        };
+        if fp.sync_qpc.is_none()
+            && fp.present_id == Some(s.present_count)
+            && s.sync_qpc >= fp.paint_qpc
+        {
+            fp.sync_qpc = Some(s.sync_qpc);
+        }
+    }
+
+    /// Samples DXGI's frame statistics off the hot path to fill the first presentation's
+    /// `sync_qpc`. On a swap chain's very first `GetFrameStatistics` call DXGI returns
+    /// `DXGI_ERROR_FRAME_STATISTICS_DISJOINT` (`None`) to establish its baseline, so retry
+    /// once immediately when `sample()` returns `None`.
+    pub(crate) fn sample_first_sync(&mut self, mut sample: impl FnMut() -> Option<SwapSample>) {
+        if self
+            .first_present
+            .as_ref()
+            .is_none_or(|fp| fp.sync_qpc.is_some())
+        {
+            return;
+        }
+        let s = sample().or_else(sample);
+        self.observe_first_sync(s);
     }
 
     /// Counts a frame painted during the fade, as [`FadeFrames::started`], with what the UI
-    /// thread did since the frame before (`activity`).
+    /// thread did since the frame before (`activity`) and whether it changed a highlight.
     pub(crate) fn record(
         &mut self,
         at: Instant,
@@ -161,11 +251,13 @@ impl FadeFrames {
         busy: Duration,
         activity: Activity,
         sample: Option<SwapSample>,
+        highlight: bool,
     ) {
         let first = self.counted == 0;
         self.counted = self.counted.saturating_add(1);
         self.pacing.record(at);
         self.refreshes.push(sample);
+        self.observe_first_sync(sample);
         if let Some(prev) = self.last {
             let gap = FadeGap {
                 index: self.counted,
@@ -173,6 +265,7 @@ impl FadeFrames {
                 gap: GapBreakdown::between(prev.at, &prev.times, at, &times),
                 prev_busy: prev.busy,
                 activity,
+                highlight,
             };
             if first {
                 self.first_gap = Some(gap);
@@ -181,6 +274,11 @@ impl FadeFrames {
             }
         }
         self.last = Some(FrameMark { at, times, busy });
+    }
+
+    /// The first presentation that started the fade, separate from subsequent repaints.
+    pub(crate) fn first_present(&self) -> Option<FirstPresentation> {
+        self.first_present
     }
 
     /// The counted frames so far; `None` before the first.
@@ -497,6 +595,10 @@ pub(crate) struct RefreshCount {
     pub first_period: Option<(i64, u32)>,
     pub period_ticks: i64,
     pub period_refreshes: u32,
+    /// The display's refresh period over active (non-pause) stretches only, excluding
+    /// pre-drag or mid-drag idle pauses (`missed > RefreshTally::PAUSE`).
+    pub active_period_ticks: i64,
+    pub active_period_refreshes: u32,
 }
 
 impl RefreshCount {
@@ -513,6 +615,12 @@ impl RefreshCount {
             first_period: self.first_period.or(o.first_period),
             period_ticks: self.period_ticks.saturating_add(o.period_ticks),
             period_refreshes: self.period_refreshes.saturating_add(o.period_refreshes),
+            active_period_ticks: self
+                .active_period_ticks
+                .saturating_add(o.active_period_ticks),
+            active_period_refreshes: self
+                .active_period_refreshes
+                .saturating_add(o.active_period_refreshes),
         }
     }
 
@@ -529,6 +637,16 @@ impl RefreshCount {
             self.first_period.and_then(|(t, r)| ms(t, r)),
             ms(self.period_ticks, self.period_refreshes),
         )
+    }
+
+    /// Mean refresh period in milliseconds across active (non-pause) stretches only,
+    /// excluding idle stretches before or between drag segments.
+    pub(crate) fn active_refresh_ms(&self, freq: i64) -> Option<f64> {
+        (self.active_period_refreshes > 0 && freq > 0).then(|| {
+            self.active_period_ticks as f64 * 1000.0
+                / freq as f64
+                / f64::from(self.active_period_refreshes)
+        })
     }
 }
 
@@ -580,8 +698,8 @@ impl RefreshTally {
             self.run = 0;
             return None;
         };
+        let ticks = now.sync_qpc - before.sync_qpc;
         if passed > 0 {
-            let ticks = now.sync_qpc - before.sync_qpc;
             c.first_period.get_or_insert((ticks, passed));
             c.period_ticks = c.period_ticks.saturating_add(ticks);
             c.period_refreshes = c.period_refreshes.saturating_add(passed);
@@ -591,6 +709,10 @@ impl RefreshTally {
             c.pauses = c.pauses.saturating_add(1);
             self.run = 0;
             return None;
+        }
+        if passed > 0 {
+            c.active_period_ticks = c.active_period_ticks.saturating_add(ticks);
+            c.active_period_refreshes = c.active_period_refreshes.saturating_add(passed);
         }
         c.refreshes = c.refreshes.saturating_add(passed);
         c.new_frames = c.new_frames.saturating_add(frames.min(passed));
@@ -1075,13 +1197,28 @@ mod tests {
         let mut f = FadeFrames::shown_at(t0);
         // The frame that starts the fade at 1 ms, then a 9 ms first gap (the bars' warm-up),
         // then frames every 4.2 ms but one painted 2.5 ms after its signal (a message first).
-        f.started(us(1_000), times(Some(us(900)), 0, 0), busy, None);
+        f.started(
+            us(1_000),
+            times(Some(us(900)), 0, 0),
+            busy,
+            None,
+            10_000,
+            15_000,
+            Some(1),
+        );
+        f.observe_first_sync(Some(SwapSample {
+            present_count: 1,
+            present_refresh_count: 100,
+            sync_refresh_count: 100,
+            sync_qpc: 55_000,
+        }));
         f.record(
             us(10_000),
             times(Some(us(9_900)), 0, 0),
             busy,
             idle(1_000, 7_400),
             None,
+            true,
         );
         f.record(
             us(14_200),
@@ -1089,6 +1226,7 @@ mod tests {
             busy,
             idle(3_600, 0),
             None,
+            false,
         );
         f.record(
             us(20_900),
@@ -1096,6 +1234,7 @@ mod tests {
             busy,
             idle(3_600, 2_500),
             None,
+            false,
         );
         f.record(
             us(22_500),
@@ -1103,15 +1242,21 @@ mod tests {
             busy,
             idle(1_000, 0),
             None,
+            false,
         );
+        let fp = f.first_present().unwrap();
+        assert_eq!(fp.since_show, Some(Duration::from_micros(1_000)));
+        assert_eq!(fp.busy, busy);
+        assert_eq!(fp.paint_to_sync_ms(10_000_000), Some(4.5));
+        assert_eq!(fp.commit_to_sync_ms(10_000_000), Some(4.0));
         let s = f.summary().unwrap();
         // The first gap is not the fade's longest, as before it was counted.
         assert_eq!(s.frames, 4);
         assert_eq!(s.longest_gap, Duration::from_micros(6_700));
         let first = f.first_gap().unwrap();
         assert_eq!(
-            (first.index, first.gap.gap),
-            (1, Duration::from_micros(9_000))
+            (first.index, first.gap.gap, first.highlight),
+            (1, Duration::from_micros(9_000), true)
         );
         assert_eq!(first.activity.procs, Duration::from_micros(7_400));
         let g = f.worst_gap().unwrap();
@@ -1124,5 +1269,71 @@ mod tests {
         // 6.7 ms = 0.5 the frame before + 3.6 waiting + 2.5 the message + 0.1 the rest.
         assert_eq!(g.other(), Duration::from_micros(100));
         assert_eq!(f.refreshes().refreshes, 0);
+    }
+
+    #[test]
+    fn active_refresh_period_excludes_pre_drag_idle_pauses() {
+        let tick = |present, refresh, qpc| {
+            Some(SwapSample {
+                present_count: present,
+                present_refresh_count: refresh,
+                sync_refresh_count: refresh,
+                sync_qpc: qpc,
+            })
+        };
+        // Pre-drag idle stretch: 50 refreshes at 16.0 ms (800 ms), then 10 active refreshes
+        // at 6.0 ms (60 ms).
+        let c = count(&[
+            tick(1, 100, 0),
+            tick(2, 150, 8_000_000),
+            tick(7, 155, 8_300_000),
+            tick(12, 160, 8_600_000),
+        ]);
+        let (_, all_mean) = c.refresh_ms(10_000_000);
+        let active_mean = c.active_refresh_ms(10_000_000);
+        assert!(
+            all_mean.is_some_and(|v| (v - 860.0 / 60.0).abs() < 1e-6),
+            "all mean includes pre-drag pause: {all_mean:?}"
+        );
+        assert!(
+            active_mean.is_some_and(|v| (v - 6.0).abs() < 1e-6),
+            "active mean excludes pre-drag pause: {active_mean:?}"
+        );
+    }
+
+    #[test]
+    fn observe_first_sync_retries_after_initial_disjoint_none() {
+        let base = Instant::now();
+        let us = |n| base + Duration::from_micros(n);
+        let mut f = FadeFrames::shown_at(us(0));
+        let busy = Duration::from_micros(500);
+        f.started(
+            us(1_000),
+            times(None, 0, 0),
+            busy,
+            None,
+            10_000,
+            15_000,
+            Some(1),
+        );
+        let mut calls = 0u32;
+        f.sample_first_sync(|| {
+            calls += 1;
+            if calls == 1 {
+                None
+            } else {
+                Some(SwapSample {
+                    present_count: 1,
+                    present_refresh_count: 10,
+                    sync_refresh_count: 10,
+                    sync_qpc: 55_000,
+                })
+            }
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(
+            f.first_present().unwrap().paint_to_sync_ms(10_000_000),
+            Some(4.5)
+        );
     }
 }

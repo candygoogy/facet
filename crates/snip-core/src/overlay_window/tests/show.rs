@@ -174,9 +174,9 @@ fn the_helper_threads_foreground_switch_is_finished_by_its_answer() {
         static TAKEN: Cell<usize> = const { Cell::new(0) };
         static RESTORED: Cell<isize> = const { Cell::new(0) };
     }
-    fn hand(_: isize, msg: u32, generation: usize) -> bool {
-        assert_eq!(msg, WM_OVERLAY_FOREGROUND);
-        HANDED.set(Some(generation));
+    fn hand(req: snip_win::ForegroundRequest) -> bool {
+        assert_eq!(req.msg, WM_OVERLAY_FOREGROUND);
+        HANDED.set(Some(req.wparam));
         true
     }
     fn take(hwnd: isize) -> bool {
@@ -254,7 +254,7 @@ fn the_helper_threads_foreground_switch_is_finished_by_its_answer() {
     let stale = HANDED.take().expect("handed to the helper");
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().take_foreground_on_helper = |_, _, _| false;
+    overlay.state.borrow_mut().take_foreground_on_helper = |_| false;
     let frozen = grey_frozen(&mut overlay, &layout);
     overlay
         .show(frozen, Vec::new(), Mode::Rectangle, true)
@@ -285,11 +285,11 @@ fn on_foreground_done_retries_on_helper_and_never_calls_take_foreground_on_ui_th
         static TAKEN: Cell<usize> = const { Cell::new(0) };
         static CLIP_FREED: Cell<usize> = const { Cell::new(0) };
     }
-    fn hand(_: isize, msg: u32, generation: usize) -> bool {
-        assert_eq!(msg, WM_OVERLAY_FOREGROUND);
+    fn hand(req: snip_win::ForegroundRequest) -> bool {
+        assert_eq!(req.msg, WM_OVERLAY_FOREGROUND);
         HANDED.with(|h| {
             let mut v = h.take();
-            v.push(generation);
+            v.push(req.wparam);
             h.set(v);
         });
         true
@@ -787,9 +787,9 @@ fn popups_narrowed_after_the_show_are_hovered_by_what_they_show() {
     overlay.state.borrow_mut().close();
 }
 
-/// The overlay's root `picture` surface uses `DXGI_ALPHA_MODE_IGNORE` (opaque) so DWM
-/// occludes any full-screen VRR/MPO game swap chain underneath and runs at the display's
-/// full refresh rate, while `marks` stays a premultiplied composition swap chain.
+/// The overlay's root `picture` surface uses `DXGI_ALPHA_MODE_IGNORE` (opaque) so DWM can
+/// occlude a borderless full-screen VRR/MPO game swap chain underneath, while `marks` stays
+/// a premultiplied flip-sequential composition swap chain (verified from `GetDesc1`).
 #[test]
 fn overlay_picture_surface_is_opaque_and_marks_stays_premultiplied() {
     let (overlay, _) = hidden_overlay(rect(0, 0, 640, 360), false);
@@ -799,9 +799,19 @@ fn overlay_picture_surface_is_opaque_and_marks_stays_premultiplied() {
         w.picture.is_opaque_surface(),
         "picture must be opaque for DWM occlusion"
     );
+    assert_eq!(
+        w.picture.swap_chain_alpha_mode(),
+        None,
+        "picture is a DirectComposition surface, not a swap chain"
+    );
     assert!(
         !w.marks.target.is_opaque_surface(),
-        "marks must stay a premultiplied swap chain"
+        "marks must not be an opaque surface"
+    );
+    assert_eq!(
+        w.marks.target.swap_chain_alpha_mode(),
+        Some("premultiplied"),
+        "marks swap-chain descriptor must keep DXGI_ALPHA_MODE_PREMULTIPLIED"
     );
     assert!(
         w.marks.target.can_present_parts(),
@@ -814,4 +824,270 @@ fn overlay_picture_surface_is_opaque_and_marks_stays_premultiplied() {
         w.picture.is_opaque_surface(),
         "picture resize must keep DXGI_ALPHA_MODE_IGNORE"
     );
+    // Drawing into the resized surface binds D2D1_ALPHA_MODE_IGNORE; Direct2D rejects a
+    // mismatched underlying surface alpha mode here.
+    let p = w
+        .picture
+        .begin()
+        .expect("resized opaque surface accepts D2D1_ALPHA_MODE_IGNORE");
+    p.finish().unwrap();
+}
+
+#[test]
+fn foreground_helper_token_is_cancelled_on_exit_downgrade_and_hwnd_reuse() {
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(0) };
+        static LAST_REQ: RefCell<Option<snip_win::ForegroundRequest>> = const { RefCell::new(None) };
+    }
+    fn hand(req: snip_win::ForegroundRequest) -> bool {
+        LAST_REQ.with(|r| *r.borrow_mut() = Some(req));
+        true
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.take_foreground_on_helper = hand;
+        state.foreground = || FG.get();
+        state.full_screen_check = || true;
+    }
+
+    // 1. Exit cancels the in-flight helper token immediately.
+    FG.set(GAME);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    let req1 = LAST_REQ.with(|r| r.borrow_mut().take()).expect("queued");
+    assert_eq!(req1.expected_foreground, GAME);
+    assert!(req1.token.is_live());
+    overlay.state.borrow_mut().close();
+    assert!(
+        !req1.token.is_live(),
+        "exit must cancel queued/pending foreground helper retries"
+    );
+    settle_frames(&mut overlay);
+
+    // 2. Downgrade to unfocused cancels the in-flight helper token immediately.
+    FG.set(GAME);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    let req2 = LAST_REQ.with(|r| r.borrow_mut().take()).expect("queued");
+    assert!(req2.token.is_live());
+    overlay.state.borrow_mut().fallback_to_unfocused(GAME);
+    assert!(
+        !req2.token.is_live(),
+        "downgrade to unfocused must cancel pending foreground helper retries"
+    );
+    assert!(overlay.state.borrow().foreground_pending.is_none());
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+
+    // 3. Reusing the same HWND for a new unfocused session cancels any prior token and
+    //    clears `foreground_pending` so a stale reply cannot act on the reused HWND.
+    FG.set(GAME);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    let hwnd1 = overlay.state.borrow().windows[0].hwnd;
+    let req3 = LAST_REQ.with(|r| r.borrow_mut().take()).expect("queued");
+    assert!(req3.token.is_live());
+    // Also take a fresh token right before reopening to prove `State::show` itself cancels
+    // on HWND reuse (not only `end_session`).
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+    let pre_reuse_token = overlay.state.borrow().foreground_gate.next_token();
+    assert!(pre_reuse_token.is_live());
+    let frozen2 = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen2,
+            Vec::new(),
+            Mode::Rectangle,
+            true,
+            Activation::Unfocused,
+        )
+        .unwrap();
+    assert_eq!(
+        overlay.state.borrow().windows[0].hwnd,
+        hwnd1,
+        "same HWND reused"
+    );
+    assert!(!req3.token.is_live());
+    assert!(
+        !pre_reuse_token.is_live(),
+        "HWND reuse for a new session must cancel any prior foreground helper token"
+    );
+    assert!(overlay.state.borrow().foreground_pending.is_none());
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn failed_helper_enqueue_over_game_never_attaches_on_ui_thread_and_keeps_esc_usable() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(0) };
+        static TAKEN: Cell<usize> = const { Cell::new(0) };
+        static CLIP_FREED: Cell<usize> = const { Cell::new(0) };
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    let activations: Rc<RefCell<Vec<Activation>>> = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&activations);
+    overlay.set_on_activation_change(move |a| log.borrow_mut().push(a));
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.take_foreground_on_helper = |_| false;
+        state.take_foreground = |_| {
+            TAKEN.set(TAKEN.get() + 1);
+            true
+        };
+        state.foreground = || FG.get();
+        state.full_screen_check = || true;
+        state.free_clip = || CLIP_FREED.set(CLIP_FREED.get() + 1);
+    }
+    FG.set(GAME);
+    TAKEN.set(0);
+    CLIP_FREED.set(0);
+
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    assert_eq!(
+        TAKEN.get(),
+        0,
+        "failed helper enqueue over a game must never call take_foreground on the UI thread"
+    );
+    assert_eq!(
+        CLIP_FREED.get(),
+        0,
+        "cursor clip must stay untouched when foreground ownership was not confirmed"
+    );
+    assert_eq!(
+        overlay.activation(),
+        Some(Activation::Unfocused),
+        "failed enqueue over a game must downgrade to unfocused so hook keys route Esc"
+    );
+    assert!(
+        activations.borrow().contains(&Activation::Unfocused),
+        "Core must be notified so the keyboard hook forwards Esc immediately"
+    );
+    overlay.on_hook_key(snip_win::OverlayKey {
+        vk: VK_ESCAPE.0,
+        ctrl: false,
+        ctrl_used: false,
+        shift: false,
+        alt: false,
+    });
+    assert!(!overlay.is_open(), "Esc via hook must close cleanly");
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn trapped_pointer_after_exhausted_show_retries_uses_helper_and_preserves_refusals() {
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(0) };
+        static REQS: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
+        static TAKEN: Cell<usize> = const { Cell::new(0) };
+        static CLIP_FREED: Cell<usize> = const { Cell::new(0) };
+    }
+    fn hand(req: snip_win::ForegroundRequest) -> bool {
+        REQS.with(|q| q.borrow_mut().push(req));
+        true
+    }
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.take_foreground_on_helper = hand;
+        state.take_foreground = |_| {
+            TAKEN.set(TAKEN.get() + 1);
+            true
+        };
+        state.foreground = || FG.get();
+        state.full_screen_check = || true;
+        state.free_clip = || CLIP_FREED.set(CLIP_FREED.get() + 1);
+    }
+    FG.set(GAME);
+    REQS.with(|q| q.borrow_mut().clear());
+    TAKEN.set(0);
+    CLIP_FREED.set(0);
+
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+
+    // Exhaust all initial show retries on the helper thread.
+    while let Some(req) = REQS.with(|q| q.borrow_mut().pop()) {
+        overlay
+            .state
+            .borrow_mut()
+            .on_foreground_done(req.wparam, false);
+    }
+    assert_eq!(
+        TAKEN.get(),
+        0,
+        "show exhaustion must never attach on UI thread"
+    );
+    assert_eq!(
+        CLIP_FREED.get(),
+        0,
+        "clip untouched while game holds foreground"
+    );
+    assert_eq!(
+        overlay.activation(),
+        Some(Activation::Unfocused),
+        "exhausted show retries over game must fall back to unfocused hook routing"
+    );
+
+    // Trapped pointer triggers cursor-trap breakout -> must route through the helper, never
+    // synchronous take_foreground on the UI thread.
+    let t0 = Instant::now();
+    let center = Point { x: 640, y: 360 };
+    for i in 0..5 {
+        overlay.state.borrow_mut().on_cursor_trap_raw_delta(
+            12,
+            0,
+            center,
+            t0 + Duration::from_millis(i * 20),
+        );
+    }
+    assert_eq!(
+        TAKEN.get(),
+        0,
+        "trapped pointer promotion must never call take_foreground on the UI thread"
+    );
+    assert_eq!(CLIP_FREED.get(), 0, "clip stays untouched before ownership");
+    assert!(
+        REQS.with(|q| !q.borrow().is_empty()),
+        "promotion must be queued on the helper thread"
+    );
+
+    // Exhaust promotion retries -> must still never call take_foreground or free_clip, and
+    // must preserve the screenshot refusal action (instant monitor capture).
+    while let Some(req) = REQS.with(|q| q.borrow_mut().pop()) {
+        overlay
+            .state
+            .borrow_mut()
+            .on_foreground_done(req.wparam, false);
+    }
+    assert_eq!(TAKEN.get(), 0);
+    assert_eq!(CLIP_FREED.get(), 0);
+    assert!(
+        !overlay.is_open(),
+        "refused screenshot promotion captures at once"
+    );
+    let (result, _) = overlay
+        .take_result()
+        .expect("screenshot refusal must still deliver Copy result");
+    assert!(matches!(
+        result,
+        OverlayResult::Copy(Region::Rect(r), None) if r == bounds
+    ));
+    settle_frames(&mut overlay);
 }

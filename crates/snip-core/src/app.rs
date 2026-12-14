@@ -1550,6 +1550,26 @@ fn lists_windows_ahead(
     zones != RectangleZones::Off && mode.or(remembered).unwrap_or(saved) != Mode::Window
 }
 
+/// Whether the overlay opened over a full-screen game (and its monitor rect if known),
+/// independent of `[recording] game_mode`, so foreground helper safety and per-output VRR
+/// pacing never depend on a recording preference.
+fn overlay_full_screen_game(check: Option<&FullScreenCheck>) -> Option<Option<Rect>> {
+    check.filter(|c| c.is_full_screen_game()).map(|c| c.monitor)
+}
+
+/// Whether recordings started from the overlay over a full-screen game should use quiet
+/// game mode (`RecordJob::quiet_game = true`), gated by `[recording] game_mode`.
+fn overlay_quiet_game_recording(
+    check: Option<&FullScreenCheck>,
+    game_mode: bool,
+) -> Option<Option<Rect>> {
+    if game_mode {
+        overlay_full_screen_game(check)
+    } else {
+        None
+    }
+}
+
 /// The game monitor to start recording immediately (skipping the freeze, overlay and
 /// countdown) when `Start::Record(_)` fires while a full-screen game is in front and
 /// `[recording] game_mode` is on.
@@ -4872,14 +4892,11 @@ impl App {
             remove_line_breaks: t.extractor_remove_line_breaks,
         });
         overlay.set_tool_memory(&self.tools);
-        overlay.set_full_screen_app(if self.settings.recording.game_mode {
-            check
-                .as_ref()
-                .filter(|c| c.is_full_screen_game())
-                .map(|c| c.monitor)
-        } else {
-            None
-        });
+        overlay.set_full_screen_app(overlay_quiet_game_recording(
+            check.as_ref(),
+            self.settings.recording.game_mode,
+        ));
+        overlay.set_full_screen_game(overlay_full_screen_game(check.as_ref()));
         overlay.set_zone_game(zone_game_window(check.as_ref(), activation));
         offer_video(overlay, &self.settings, start);
         // Windows the show would make again (a new monitor layout or device) are made now, so
@@ -8859,6 +8876,30 @@ mod tests {
     fn warm_duplication_is_skipped_over_full_screen_app() {
         assert!(!should_warm_duplication(true));
         assert!(should_warm_duplication(false));
+    }
+
+    #[test]
+    fn overlay_game_detection_is_independent_of_recording_game_mode() {
+        use snip_win::NotificationState::{Busy, RunningD3dFullScreen};
+        let game = check(Busy, true, false, false);
+        assert_eq!(
+            overlay_quiet_game_recording(Some(&game), false),
+            None,
+            "recording game_mode=false suppresses quiet-game recording"
+        );
+        assert_eq!(
+            overlay_full_screen_game(Some(&game)),
+            Some(game.monitor),
+            "overlay game detection stays active even with recording game_mode=false"
+        );
+        let d3d = check(RunningD3dFullScreen, true, true, true);
+        assert_eq!(overlay_full_screen_game(Some(&d3d)), Some(d3d.monitor));
+        let f11_browser = FullScreenCheck {
+            non_game_app: true,
+            ..check(Busy, true, false, false)
+        };
+        assert_eq!(overlay_full_screen_game(Some(&f11_browser)), None);
+        assert_eq!(overlay_full_screen_game(None), None);
     }
 
     #[test]

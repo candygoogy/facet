@@ -4,8 +4,8 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use snip_geometry::{Layout, Monitor, MonitorId, Rect};
 use windows::Foundation::TypedEventHandler;
@@ -1356,81 +1356,255 @@ pub fn try_foreground(hwnd: isize) -> ForegroundTry {
     }
 }
 
+/// Owns the cancellation epoch for foreground switches queued on the helper thread
+/// ([`take_foreground_on_helper`]). Calling [`ForegroundGate::cancel`] invalidates every
+/// token previously issued so queued jobs and in-flight backoff retries abort before
+/// attaching to any thread or changing the foreground window.
+#[derive(Debug, Default)]
+pub struct ForegroundGate {
+    epoch: Arc<AtomicU64>,
+}
+
+impl ForegroundGate {
+    /// A new cancellation gate with no active jobs.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Invalidates every previously issued [`ForegroundToken`].
+    pub fn cancel(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    }
+
+    /// Invalidates previous tokens and issues a fresh live token for a new helper request.
+    pub fn next_token(&self) -> ForegroundToken {
+        let expected = self.cancel();
+        ForegroundToken {
+            epoch: Arc::clone(&self.epoch),
+            expected,
+        }
+    }
+}
+
+/// Live-session token checked by the foreground helper thread before every attempt and after
+/// every wait, before calling `AttachThreadInput` or `SetForegroundWindow`.
+#[derive(Clone, Debug)]
+pub struct ForegroundToken {
+    epoch: Arc<AtomicU64>,
+    expected: u64,
+}
+
+impl ForegroundToken {
+    /// True while this token has not been cancelled or superseded by a newer request.
+    pub fn is_live(&self) -> bool {
+        self.epoch.load(Ordering::SeqCst) == self.expected
+    }
+}
+
+/// Arguments for a foreground switch executed off the UI thread
+/// ([`take_foreground_on_helper`]).
+#[derive(Clone, Debug)]
+pub struct ForegroundRequest {
+    /// Target window to bring to the foreground.
+    pub hwnd: isize,
+    /// Message posted back to `hwnd` once the attempt finishes.
+    pub msg: u32,
+    /// Generation identifier delivered in `wparam`.
+    pub wparam: usize,
+    /// Original foreground window observed before the switch; if another window takes the
+    /// foreground before or between attempts, the helper aborts without stealing focus.
+    pub expected_foreground: isize,
+    /// Live-session token; once cancelled, queued and retrying attempts abort before
+    /// attaching or switching foreground.
+    pub token: ForegroundToken,
+}
+
+const HELPER_RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(8);
+const HELPER_RETRY_SLICE: std::time::Duration = std::time::Duration::from_millis(2);
+const HELPER_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(12);
+
+/// Outcome of one foreground helper job execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HelperOutcome {
+    /// Whether `SetForegroundWindow` reported success (or the target was already in front).
+    set: bool,
+    /// Whether to post the completion message back to `req.hwnd`.
+    post: bool,
+}
+
+trait ForegroundOps {
+    fn get_foreground(&mut self) -> isize;
+    fn is_window_visible(&mut self, hwnd: isize) -> bool;
+    fn window_thread(&mut self, hwnd: isize) -> u32;
+    fn current_thread(&self) -> u32;
+    fn attach_thread_input(&mut self, from: u32, to: u32, attach: bool) -> bool;
+    fn set_foreground(&mut self, hwnd: isize) -> bool;
+    fn sleep(&mut self, d: std::time::Duration);
+}
+
+struct Win32ForegroundOps;
+
+impl ForegroundOps for Win32ForegroundOps {
+    fn get_foreground(&mut self) -> isize {
+        // SAFETY: plain Win32 query.
+        unsafe { GetForegroundWindow().0 as isize }
+    }
+
+    fn is_window_visible(&mut self, hwnd: isize) -> bool {
+        let target = HWND(hwnd as *mut _);
+        // SAFETY: plain Win32 queries; an invalid handle returns false harmlessly.
+        unsafe { IsWindow(Some(target)).as_bool() && IsWindowVisible(target).as_bool() }
+    }
+
+    fn window_thread(&mut self, hwnd: isize) -> u32 {
+        // SAFETY: plain Win32 query; an invalid handle returns 0.
+        unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut _), None) }
+    }
+
+    fn current_thread(&self) -> u32 {
+        // SAFETY: plain Win32 query.
+        unsafe { GetCurrentThreadId() }
+    }
+
+    fn attach_thread_input(&mut self, from: u32, to: u32, attach: bool) -> bool {
+        // SAFETY: plain Win32 call; detached immediately after `SetForegroundWindow`.
+        unsafe { AttachThreadInput(from, to, attach).as_bool() }
+    }
+
+    fn set_foreground(&mut self, hwnd: isize) -> bool {
+        // SAFETY: plain Win32 call; invalid handle fails harmlessly.
+        unsafe { SetForegroundWindow(HWND(hwnd as *mut _)).as_bool() }
+    }
+
+    fn sleep(&mut self, d: std::time::Duration) {
+        std::thread::sleep(d);
+    }
+}
+
+enum PreCheck {
+    AlreadyOurs,
+    Ready(isize),
+    Abort,
+}
+
+fn check_before_attach(req: &ForegroundRequest, ops: &mut impl ForegroundOps) -> PreCheck {
+    if !req.token.is_live() || !ops.is_window_visible(req.hwnd) {
+        return PreCheck::Abort;
+    }
+    let foreground = ops.get_foreground();
+    if foreground == req.hwnd {
+        return PreCheck::AlreadyOurs;
+    }
+    if foreground != req.expected_foreground {
+        return PreCheck::Abort;
+    }
+    PreCheck::Ready(foreground)
+}
+
+fn run_foreground_helper_job(
+    req: &ForegroundRequest,
+    ops: &mut impl ForegroundOps,
+) -> HelperOutcome {
+    use std::time::{Duration, Instant};
+    let target = req.hwnd;
+    let mut set = false;
+    let mut switched = false;
+    for attempt in 0..2u8 {
+        if attempt > 0 {
+            match check_before_attach(req, ops) {
+                PreCheck::AlreadyOurs => {
+                    set = true;
+                    break;
+                }
+                PreCheck::Abort => break,
+                PreCheck::Ready(_) => {}
+            }
+            let mut waited = Duration::ZERO;
+            while waited < HELPER_RETRY_WAIT {
+                let slice = HELPER_RETRY_SLICE.min(HELPER_RETRY_WAIT - waited);
+                ops.sleep(slice);
+                waited += slice;
+                if !req.token.is_live() {
+                    break;
+                }
+            }
+        }
+        let foreground = match check_before_attach(req, ops) {
+            PreCheck::AlreadyOurs => {
+                set = true;
+                break;
+            }
+            PreCheck::Abort => break,
+            PreCheck::Ready(fg) => fg,
+        };
+        let their_thread = ops.window_thread(foreground);
+        let our_thread = ops.current_thread();
+        let attached = their_thread != 0
+            && their_thread != our_thread
+            && ops.attach_thread_input(our_thread, their_thread, true);
+        set = ops.set_foreground(target);
+        switched |= set;
+        if attached {
+            let _ = ops.attach_thread_input(our_thread, their_thread, false);
+        }
+        if set {
+            let settled = Instant::now();
+            while ops.get_foreground() != target
+                && settled.elapsed() < HELPER_SETTLE_WAIT
+                && req.token.is_live()
+                && ops.is_window_visible(target)
+            {
+                let cur = ops.get_foreground();
+                if cur != 0 && cur != target && cur != req.expected_foreground {
+                    break;
+                }
+                ops.sleep(Duration::from_millis(1));
+            }
+            if !req.token.is_live() || ops.get_foreground() == target {
+                break;
+            }
+        }
+    }
+    HelperOutcome {
+        set,
+        post: req.token.is_live() || switched,
+    }
+}
+
 /// The foreground switch of [`try_foreground`] without its `SetFocus`, done on a helper
 /// thread so the thread that owns `hwnd` keeps painting while the program in front lets
 /// go. Windows grants the foreground per process, so the helper has the UI thread's right.
 /// If the first `SetForegroundWindow` fails (for instance over a busy game whose thread
 /// momentarily refuses `AttachThreadInput`), the helper retries once off the UI thread
-/// while `hwnd` stays visible; on success it waits briefly for `GetForegroundWindow` to
-/// reflect `hwnd` so the UI thread sees it at once. When done it posts `msg` to `hwnd`
-/// with `wparam`, and an `lparam` of 1 when `SetForegroundWindow` reported success.
+/// after rechecking that the live session token, visible target, and original foreground
+/// still hold; on success it waits briefly for `GetForegroundWindow` to reflect `hwnd` so
+/// the UI thread sees it at once. When done it posts `msg` to `hwnd` with `wparam`, and an
+/// `lparam` of 1 when `SetForegroundWindow` reported success.
 /// False when the helper thread cannot be started: nothing is posted then.
-pub fn take_foreground_on_helper(hwnd: isize, msg: u32, wparam: usize) -> bool {
+pub fn take_foreground_on_helper(req: ForegroundRequest) -> bool {
     use std::sync::OnceLock;
     use std::sync::mpsc::{Sender, channel};
-    use std::time::{Duration, Instant};
-    /// A window, the message posted to it when done, and its `wparam`.
-    type Job = (isize, u32, usize);
-    const HELPER_RETRY_WAIT: Duration = Duration::from_millis(8);
-    const HELPER_SETTLE_WAIT: Duration = Duration::from_millis(12);
-    static HELPER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+    static HELPER: OnceLock<Option<Mutex<Sender<ForegroundRequest>>>> = OnceLock::new();
     let helper = HELPER.get_or_init(|| {
-        let (send, jobs) = channel::<Job>();
+        let (send, jobs) = channel::<ForegroundRequest>();
         std::thread::Builder::new()
             .name("snip-foreground".into())
             .spawn(move || {
-                for (hwnd, msg, wparam) in jobs {
-                    let target = HWND(hwnd as *mut _);
-                    // SAFETY: plain calls; an invalid window handle makes them fail, not
-                    // misbehave. Every input attachment is undone before sleeping or posting.
-                    let set = unsafe {
-                        let mut set = false;
-                        for attempt in 0..2u8 {
-                            if GetForegroundWindow() == target {
-                                set = true;
-                                break;
-                            }
-                            if attempt > 0 {
-                                if !IsWindow(Some(target)).as_bool()
-                                    || !IsWindowVisible(target).as_bool()
-                                {
-                                    break;
-                                }
-                                std::thread::sleep(HELPER_RETRY_WAIT);
-                                if GetForegroundWindow() == target {
-                                    set = true;
-                                    break;
-                                }
-                            }
-                            let foreground = GetForegroundWindow();
-                            let their_thread = GetWindowThreadProcessId(foreground, None);
-                            let our_thread = GetCurrentThreadId();
-                            let attached = their_thread != 0
-                                && their_thread != our_thread
-                                && AttachThreadInput(our_thread, their_thread, true).as_bool();
-                            set = SetForegroundWindow(target).as_bool();
-                            if attached {
-                                let _ = AttachThreadInput(our_thread, their_thread, false);
-                            }
-                            if set {
-                                let settled = Instant::now();
-                                while GetForegroundWindow() != target
-                                    && settled.elapsed() < HELPER_SETTLE_WAIT
-                                    && IsWindowVisible(target).as_bool()
-                                {
-                                    std::thread::sleep(Duration::from_millis(1));
-                                }
-                                if GetForegroundWindow() == target {
-                                    break;
-                                }
-                            }
-                        }
-                        set
-                    };
-                    // SAFETY: posting to a window handle; a vanished one fails harmlessly.
-                    let _ = unsafe {
-                        PostMessageW(Some(target), msg, WPARAM(wparam), LPARAM(isize::from(set)))
-                    };
+                let mut ops = Win32ForegroundOps;
+                for req in jobs {
+                    let outcome = run_foreground_helper_job(&req, &mut ops);
+                    if outcome.post {
+                        let target = HWND(req.hwnd as *mut _);
+                        // SAFETY: posting to a window handle; a vanished one fails harmlessly.
+                        let _ = unsafe {
+                            PostMessageW(
+                                Some(target),
+                                req.msg,
+                                WPARAM(req.wparam),
+                                LPARAM(isize::from(outcome.set)),
+                            )
+                        };
+                    }
                 }
             })
             .ok()
@@ -1438,7 +1612,7 @@ pub fn take_foreground_on_helper(hwnd: isize, msg: u32, wparam: usize) -> bool {
     });
     helper
         .as_ref()
-        .is_some_and(|send| crate::lock(send).send((hwnd, msg, wparam)).is_ok())
+        .is_some_and(|send| crate::lock(send).send(req).is_ok())
 }
 
 /// Lets the process `pid` bring a window to the front, as a launch that hands work to it
@@ -1993,5 +2167,171 @@ mod tests {
         let fast = is_full_screen_app();
         let full = full_screen_game_monitor().is_full_screen_app();
         assert_eq!(fast, full);
+    }
+
+    struct MockForegroundOps<F> {
+        foreground: isize,
+        visible: bool,
+        set_results: Vec<bool>,
+        attach_calls: usize,
+        detach_calls: usize,
+        set_calls: usize,
+        sleeps: usize,
+        on_sleep: F,
+    }
+
+    impl<F: FnMut(&mut isize, &mut bool, usize)> MockForegroundOps<F> {
+        fn new(foreground: isize, visible: bool, set_results: Vec<bool>, on_sleep: F) -> Self {
+            Self {
+                foreground,
+                visible,
+                set_results,
+                attach_calls: 0,
+                detach_calls: 0,
+                set_calls: 0,
+                sleeps: 0,
+                on_sleep,
+            }
+        }
+    }
+
+    impl<F: FnMut(&mut isize, &mut bool, usize)> ForegroundOps for MockForegroundOps<F> {
+        fn get_foreground(&mut self) -> isize {
+            self.foreground
+        }
+
+        fn is_window_visible(&mut self, _hwnd: isize) -> bool {
+            self.visible
+        }
+
+        fn window_thread(&mut self, hwnd: isize) -> u32 {
+            if hwnd == 0 { 0 } else { 42 }
+        }
+
+        fn current_thread(&self) -> u32 {
+            99
+        }
+
+        fn attach_thread_input(&mut self, _from: u32, _to: u32, attach: bool) -> bool {
+            if attach {
+                self.attach_calls += 1;
+            } else {
+                self.detach_calls += 1;
+            }
+            true
+        }
+
+        fn set_foreground(&mut self, hwnd: isize) -> bool {
+            self.set_calls += 1;
+            let ok = self
+                .set_results
+                .get(self.set_calls - 1)
+                .copied()
+                .unwrap_or(false);
+            if ok {
+                self.foreground = hwnd;
+            }
+            ok
+        }
+
+        fn sleep(&mut self, _d: std::time::Duration) {
+            self.sleeps += 1;
+            (self.on_sleep)(&mut self.foreground, &mut self.visible, self.sleeps);
+        }
+    }
+
+    #[test]
+    fn foreground_helper_cancellation_during_backoff_never_switches_foreground() {
+        const OVERLAY: isize = 0x1001;
+        const GAME: isize = 0x2002;
+        let gate = ForegroundGate::new();
+        let req = ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8000,
+            wparam: 1,
+            expected_foreground: GAME,
+            token: gate.next_token(),
+        };
+        let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |_, _, n| {
+            if n == 1 {
+                gate.cancel();
+            }
+        });
+        let outcome = run_foreground_helper_job(&req, &mut ops);
+        assert_eq!(ops.attach_calls, 1, "must not attach after cancellation");
+        assert_eq!(ops.detach_calls, 1);
+        assert_eq!(
+            ops.set_calls, 1,
+            "must not switch foreground after backoff cancellation"
+        );
+        assert_eq!(
+            ops.foreground, GAME,
+            "original foreground must remain untouched"
+        );
+        assert!(!outcome.set);
+        assert!(!outcome.post);
+    }
+
+    #[test]
+    fn foreground_helper_aborts_if_foreground_changes_or_target_hides_during_backoff() {
+        const OVERLAY: isize = 0x1001;
+        const GAME: isize = 0x2002;
+        const OTHER: isize = 0x3003;
+
+        // 1. User Alt+Tabs to OTHER during backoff: retry must not steal focus from OTHER.
+        let gate = ForegroundGate::new();
+        let req = ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8000,
+            wparam: 1,
+            expected_foreground: GAME,
+            token: gate.next_token(),
+        };
+        let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |fg, _, n| {
+            if n == 1 {
+                *fg = OTHER;
+            }
+        });
+        let outcome = run_foreground_helper_job(&req, &mut ops);
+        assert_eq!(ops.attach_calls, 1);
+        assert_eq!(ops.set_calls, 1);
+        assert_eq!(ops.foreground, OTHER);
+        assert!(!outcome.set);
+
+        // 2. Target becomes hidden during backoff: retry must not attach or switch.
+        let req = ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8000,
+            wparam: 2,
+            expected_foreground: GAME,
+            token: gate.next_token(),
+        };
+        let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |_, vis, n| {
+            if n == 1 {
+                *vis = false;
+            }
+        });
+        let outcome = run_foreground_helper_job(&req, &mut ops);
+        assert_eq!(ops.attach_calls, 1);
+        assert_eq!(ops.set_calls, 1);
+        assert_eq!(ops.foreground, GAME);
+        assert!(!outcome.set);
+
+        // 3. Queued job already cancelled before attempt 0: zero attaches, zero switches.
+        let token = gate.next_token();
+        gate.cancel();
+        let req = ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8000,
+            wparam: 3,
+            expected_foreground: GAME,
+            token,
+        };
+        let mut ops = MockForegroundOps::new(GAME, true, vec![true], |_, _, _| {});
+        let outcome = run_foreground_helper_job(&req, &mut ops);
+        assert_eq!(ops.attach_calls, 0);
+        assert_eq!(ops.set_calls, 0);
+        assert!(!outcome.set);
+        assert!(!outcome.post);
     }
 }
