@@ -123,15 +123,15 @@ pub(crate) fn should_parallelize(b: &Bitmap, _fast: bool) -> bool {
 /// Streams completed stripes in order into `writer`, folding Adler-32 checksums and freeing
 /// each stripe's compressed buffer immediately so the stripes and final PNG are not all live
 /// at the same time.
-struct StreamState<'a> {
-    writer: png::Writer<&'a mut Vec<u8>>,
+struct StreamState<W: std::io::Write> {
+    writer: png::Writer<W>,
     pending: Vec<Option<StripeOut>>,
     next_write: usize,
     adler: u32,
     stripes: usize,
 }
 
-impl StreamState<'_> {
+impl<W: std::io::Write> StreamState<W> {
     fn submit(
         &mut self,
         stripe: usize,
@@ -210,28 +210,39 @@ fn assemble_fast_parts(
         .saturating_add(total_idat)
         .saturating_add(idat_chunks.saturating_mul(12));
     let mut out = Vec::with_capacity(exact_len);
-    {
-        let mut encoder = png::Encoder::new(&mut out, size.w, size.h);
-        encoder.set_color(colour);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header()?;
-        for (bytes, _, _) in parts {
-            for chunk in bytes.chunks(CHUNK_BYTES) {
-                if stop_atomic.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                    return Err(Halt::Nothing);
-                }
-                writer.write_chunk(png::chunk::IDAT, chunk)?;
-            }
-            drop(bytes);
-        }
-        if stop_atomic.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return Err(Halt::Nothing);
-        }
-        writer.finish()?;
-    }
+    write_fast_parts(size, colour, parts, &mut out, stop_atomic)?;
     debug_assert_eq!(out.len(), exact_len);
     trim_spare(&mut out);
     Ok(out)
+}
+
+/// Writes already-finalized `fast` stripes into `out`, polling `stop_atomic` before every `IDAT`
+/// chunk and before writing `IEND`.
+fn write_fast_parts<W: std::io::Write>(
+    size: Size,
+    colour: png::ColorType,
+    parts: Vec<StripeOut>,
+    out: W,
+    stop_atomic: Option<&AtomicBool>,
+) -> Result<(), Halt> {
+    let mut encoder = png::Encoder::new(out, size.w, size.h);
+    encoder.set_color(colour);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    for (bytes, _, _) in parts {
+        for chunk in bytes.chunks(CHUNK_BYTES) {
+            if stop_atomic.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(Halt::Nothing);
+            }
+            writer.write_chunk(png::chunk::IDAT, chunk)?;
+        }
+        drop(bytes);
+    }
+    if stop_atomic.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(Halt::Nothing);
+    }
+    writer.finish()?;
+    Ok(())
 }
 
 /// Encodes `b` as a PNG in parallel row stripes.
@@ -1965,22 +1976,65 @@ mod tests {
 
     #[test]
     fn late_atomic_stop_aborts_both_assembly_paths_before_chunking() {
+        use std::io::Write;
+
+        fn count_idat_chunks(png: &[u8]) -> usize {
+            if png.len() < 8 {
+                return 0;
+            }
+            let mut pos = 8usize;
+            let mut count = 0usize;
+            while pos + 8 <= png.len() {
+                let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+                if &png[pos + 4..pos + 8] == b"IDAT" {
+                    count += 1;
+                }
+                let Some(next) = pos.checked_add(12).and_then(|p| p.checked_add(len)) else {
+                    break;
+                };
+                pos = next;
+            }
+            count
+        }
+
+        // Flips `stop` as soon as the first complete `IDAT` chunk is written so the next chunk
+        // iteration must observe the inner per-chunk stop check.
+        struct FlipAfterFirstIdat<'a> {
+            out: &'a mut Vec<u8>,
+            stop: &'a AtomicBool,
+            flipped: bool,
+        }
+
+        impl Write for FlipAfterFirstIdat<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.out.extend_from_slice(buf);
+                if !self.flipped && count_idat_chunks(self.out) >= 1 {
+                    self.flipped = true;
+                    self.stop.store(true, Ordering::Release);
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
         let size = Size { w: 1024, h: 512 };
         let multi_chunk_stripe = || (vec![0x5Au8; CHUNK_BYTES * 3 + 17], 1u32, 1024usize);
-        let stop = AtomicBool::new(true);
 
-        // Deferred assembly aborts immediately when stop flips right before assembly.
+        // 1. Pre-entry stop: neither path writes any IDAT chunk.
+        let stop_entry = AtomicBool::new(true);
         let deferred = assemble_fast_parts(
             size,
             png::ColorType::Rgba,
             vec![multi_chunk_stripe()],
-            Some(&stop),
+            Some(&stop_entry),
         );
         assert!(matches!(deferred, Err(Halt::Nothing)));
 
-        // Streaming assembly also aborts per chunk when stop flips before submit.
-        let mut out = Vec::new();
-        let mut encoder = png::Encoder::new(&mut out, size.w, size.h);
+        let mut out_entry = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out_entry, size.w, size.h);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         let writer = encoder.write_header().unwrap();
@@ -1991,13 +2045,75 @@ mod tests {
             adler: 1,
             stripes: 1,
         };
-        assert!(stream.submit(0, multi_chunk_stripe(), Some(&stop)).is_err());
+        assert!(
+            stream
+                .submit(0, multi_chunk_stripe(), Some(&stop_entry))
+                .is_err()
+        );
         assert_eq!(stream.next_write, 0);
         drop(stream);
+        assert_eq!(
+            count_idat_chunks(&out_entry),
+            0,
+            "no IDAT chunk written after entry stop (len={})",
+            out_entry.len()
+        );
+
+        // 2. Mid-stripe stop on deferred fast assembly: flip after IDAT #1, assert IDAT #2 is
+        //    never written.
+        let stop_fast = AtomicBool::new(false);
+        let mut out_fast = Vec::new();
+        let fast_res = write_fast_parts(
+            size,
+            png::ColorType::Rgba,
+            vec![multi_chunk_stripe()],
+            FlipAfterFirstIdat {
+                out: &mut out_fast,
+                stop: &stop_fast,
+                flipped: false,
+            },
+            Some(&stop_fast),
+        );
+        assert!(matches!(fast_res, Err(Halt::Nothing)));
+        assert!(stop_fast.load(Ordering::Acquire));
+        assert_eq!(
+            count_idat_chunks(&out_fast),
+            1,
+            "deferred assembly wrote a second IDAT chunk after mid-stripe stop"
+        );
+
+        // 3. Mid-stripe stop on streaming assembly: flip after IDAT #1, assert IDAT #2 is never
+        //    written.
+        let stop_stream = AtomicBool::new(false);
+        let mut out_stream = Vec::new();
+        let sink = FlipAfterFirstIdat {
+            out: &mut out_stream,
+            stop: &stop_stream,
+            flipped: false,
+        };
+        let mut encoder = png::Encoder::new(sink, size.w, size.h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let writer = encoder.write_header().unwrap();
+        let mut stream = StreamState {
+            writer,
+            pending: vec![None],
+            next_write: 0,
+            adler: 1,
+            stripes: 1,
+        };
         assert!(
-            !out.windows(4).any(|w| w == b"IDAT"),
-            "no IDAT chunk written after stop (len={})",
-            out.len()
+            stream
+                .submit(0, multi_chunk_stripe(), Some(&stop_stream))
+                .is_err()
+        );
+        assert_eq!(stream.next_write, 0);
+        drop(stream);
+        assert!(stop_stream.load(Ordering::Acquire));
+        assert_eq!(
+            count_idat_chunks(&out_stream),
+            1,
+            "streaming assembly wrote a second IDAT chunk after mid-stripe stop"
         );
     }
 
