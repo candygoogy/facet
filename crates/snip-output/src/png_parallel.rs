@@ -65,13 +65,18 @@ fn has_high_variation(b: &Bitmap) -> bool {
     for r in 0..SAMPLE_ROWS {
         let y = ((r * 2 + 1) * (h - 1)) / (SAMPLE_ROWS * 2);
         let row_off = y * stride;
+        let mut prev_col: Option<&[u8]> = None;
         for c in 0..SAMPLE_COLS {
             let x = (c * (w - 1)) / SAMPLE_COLS;
             let i = row_off + x * 4;
             let px = &b.bgra[i..i + 4];
-            if px != &b.bgra[i + 4..i + 8] || px != &b.bgra[i + stride..i + stride + 4] {
+            if px != &b.bgra[i + 4..i + 8]
+                || px != &b.bgra[i + stride..i + stride + 4]
+                || prev_col.is_some_and(|p| p != px)
+            {
                 diffs += 1;
             }
+            prev_col = Some(px);
         }
     }
     diffs >= DIFF_THRESHOLD
