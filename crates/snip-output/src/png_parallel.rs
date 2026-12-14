@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use flate2::{Compress, Compression, FlushCompress, Status};
 use snip_geometry::{Bitmap, Size};
 
-use crate::encode::{CHUNK_BYTES, Halt, MAX_PNG_DIM, to_rgb, to_rgba};
+use crate::encode::{CHUNK_BYTES, Halt, to_rgb, to_rgba, valid_png_geometry};
 
 /// Minimum pixel count to use the parallel stripe encoder in `fast` mode (~512 x 512).
 pub(crate) const PARALLEL_PIXELS: usize = 256 * 1024;
@@ -213,17 +213,10 @@ pub(crate) fn encode_parallel(
     stop: &impl Fn() -> bool,
     stop_atomic: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, Halt> {
-    if b.size.w == 0 || b.size.h == 0 || b.size.w > MAX_PNG_DIM || b.size.h > MAX_PNG_DIM {
+    if !valid_png_geometry(b.size, b.bgra.len()) {
         return Err(Halt::Nothing);
     }
     let (w, h) = (b.size.w as usize, b.size.h as usize);
-    let expected_bgra = w
-        .checked_mul(h)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or(Halt::Nothing)?;
-    if expected_bgra != b.bgra.len() {
-        return Err(Halt::Nothing);
-    }
     if stop_atomic.is_some_and(|s| s.load(Ordering::Relaxed)) || stop() {
         return Err(Halt::Nothing);
     }
@@ -543,6 +536,40 @@ fn encode_fast_stripe(
     not_opaque: &AtomicBool,
     stop_atomic: Option<&AtomicBool>,
 ) -> Result<Option<StripeOut>, ()> {
+    encode_fast_stripe_rows(
+        b,
+        w,
+        bpp,
+        row_bytes,
+        filtered_row,
+        y0,
+        y1,
+        is_first,
+        is_last,
+        rgb,
+        not_opaque,
+        stop_atomic,
+        |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments, reason = "stripe geometry and mode flags")]
+#[inline(always)]
+fn encode_fast_stripe_rows(
+    b: &Bitmap,
+    w: usize,
+    bpp: usize,
+    row_bytes: usize,
+    filtered_row: usize,
+    y0: usize,
+    y1: usize,
+    is_first: bool,
+    is_last: bool,
+    rgb: bool,
+    not_opaque: &AtomicBool,
+    stop_atomic: Option<&AtomicBool>,
+    mut on_row: impl FnMut(usize),
+) -> Result<Option<StripeOut>, ()> {
     let tables = fast_huff_tables();
     let mut prev = vec![0u8; row_bytes];
     let mut cur = vec![0u8; row_bytes];
@@ -597,6 +624,7 @@ fn encode_fast_stripe(
         raw_len += filtered_row;
         bw.write_data(&filtered, tables);
         std::mem::swap(&mut prev, &mut cur);
+        on_row(y);
     }
     bw.finish(is_last, tables);
     Ok(Some((compressed, adler, raw_len)))
@@ -1413,7 +1441,7 @@ impl<'a> FastBitWriter<'a> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::encode::{decode_png, encode_png, encode_png_fast};
+    use crate::encode::{MAX_PNG_DIM, decode_png, encode_png, encode_png_fast};
     use snip_geometry::Size;
 
     fn paeth_rfc(a: u8, b: u8, c: u8) -> u8 {
@@ -1575,10 +1603,13 @@ mod tests {
         assert_eq!(decode_png(&p_atomic).as_ref(), Some(&opaque));
         stop.store(true, Ordering::Release);
         assert_eq!(crate::encode::encode_png_fast_atomic(&opaque, &stop), None);
-        // Stripe worker honours `stop_atomic` directly before finishing the stripe.
+        // Mid-stripe atomic stop: flip the flag after row 0 and assert the worker stops on the
+        // next `STOP_CHECK_ROWS` poll rather than finishing the 413-row stripe.
         let not_opaque = AtomicBool::new(false);
+        let mid_stop = AtomicBool::new(false);
         let row_bytes = w as usize * 3;
-        let stopped_stripe = encode_fast_stripe(
+        let mut rows_done = 0usize;
+        let stopped_stripe = encode_fast_stripe_rows(
             &opaque,
             w as usize,
             3,
@@ -1590,9 +1621,16 @@ mod tests {
             true,
             true,
             &not_opaque,
-            Some(&stop),
+            Some(&mid_stop),
+            |y| {
+                rows_done += 1;
+                if y == 0 {
+                    mid_stop.store(true, Ordering::Release);
+                }
+            },
         );
         assert_eq!(stopped_stripe, Ok(None));
+        assert_eq!(rows_done, STOP_CHECK_ROWS);
     }
 
     #[test]
@@ -1685,6 +1723,34 @@ mod tests {
     #[test]
     fn parallel_png_straight_oracle_multi_idat_and_unsupported_geometry() {
         use std::io::{Cursor, Read};
+
+        // Shared geometry predicate accepts valid 31-bit PNG bounds with matching byte lengths
+        // and rejects dimensions above `MAX_PNG_DIM` even when `byte_len` matches `w * h * 4`.
+        let max = MAX_PNG_DIM;
+        assert!(valid_png_geometry(Size { w: max, h: 1 }, max as usize * 4));
+        assert!(valid_png_geometry(Size { w: 1, h: max }, max as usize * 4));
+        assert!(!valid_png_geometry(
+            Size { w: max + 1, h: 1 },
+            (max as usize + 1) * 4,
+        ));
+        assert!(!valid_png_geometry(
+            Size { w: 1, h: max + 1 },
+            (max as usize + 1) * 4,
+        ));
+        assert!(!valid_png_geometry(
+            Size { w: max + 1, h: 64 },
+            (max as usize + 1) * 64 * 4,
+        ));
+        assert!(!valid_png_geometry(Size { w: 0, h: 1 }, 0));
+        assert!(!valid_png_geometry(Size { w: 1, h: 0 }, 0));
+        assert!(!valid_png_geometry(Size { w: 512, h: 512 }, 0));
+        assert!(!valid_png_geometry(
+            Size {
+                w: u32::MAX,
+                h: u32::MAX,
+            },
+            usize::MAX,
+        ));
 
         // Unsupported geometry (> 2^31 - 1, zero, overflow, mismatched len) rejected before alloc.
         for (w, h) in [

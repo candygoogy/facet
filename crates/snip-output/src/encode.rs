@@ -29,6 +29,17 @@ use crate::com::Com;
 /// Maximum valid PNG width or height per the PNG specification (IHDR uses 31-bit unsigned ints).
 pub(crate) const MAX_PNG_DIM: u32 = i32::MAX as u32;
 
+/// True if `size` fits PNG's 31-bit IHDR dimensions and `byte_len` is exactly `w * h * 4`.
+pub(crate) fn valid_png_geometry(size: Size, byte_len: usize) -> bool {
+    if size.w == 0 || size.h == 0 || size.w > MAX_PNG_DIM || size.h > MAX_PNG_DIM {
+        return false;
+    }
+    let expected = (size.w as usize)
+        .checked_mul(size.h as usize)
+        .and_then(|n| n.checked_mul(4));
+    expected == Some(byte_len)
+}
+
 /// True if `b` has pixels and its buffer is exactly `w * h * 4` bytes.
 pub(crate) fn is_valid(b: &Bitmap) -> bool {
     let expected = (b.size.w as usize)
@@ -378,7 +389,7 @@ fn png_bytes(
     stop: &impl Fn() -> bool,
     stop_atomic: Option<&AtomicBool>,
 ) -> Option<Vec<u8>> {
-    if b.size.w > MAX_PNG_DIM || b.size.h > MAX_PNG_DIM || !is_valid(b) {
+    if !valid_png_geometry(b.size, b.bgra.len()) {
         return None;
     }
     // Freeform cuts and gaps between monitors often reach a corner. Even a gap
