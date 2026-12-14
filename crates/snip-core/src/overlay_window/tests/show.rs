@@ -4400,6 +4400,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
         ForegroundChanged,
         UserEsc,
         EndExit,
+        EndExitOnNull,
         EndExitLateForeign,
         CloseAndHide,
     }
@@ -4564,11 +4565,12 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                     fg_override,
                 }),
             2 => any::<u8>().prop_map(|pick| FgEvent::DispatchRestoreReply { pick }),
-            3 => prop_oneof![
+            4 => prop_oneof![
                 Just(CloseKind::FocusLeft),
                 Just(CloseKind::ForegroundChanged),
                 Just(CloseKind::UserEsc),
                 Just(CloseKind::EndExit),
+                Just(CloseKind::EndExitOnNull),
                 Just(CloseKind::EndExitLateForeign),
                 Just(CloseKind::CloseAndHide),
             ]
@@ -5538,6 +5540,25 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                                 if had_exit && fg_before == overlay_hwnd {
                                     FG.set(0);
                                     LAST_FG_READ.set(0);
+                                }
+                            }
+                            CloseKind::EndExitOnNull => {
+                                // Models pre-existing null foreground (`0`) at hide() time
+                                // (Pass 5 Finding 4 / Pass 7 Principle 5): hide() must NEVER
+                                // authorize a restore when Facet did not own foreground before
+                                // `ShowWindow(SW_HIDE)`.
+                                if overlay.state.borrow().exit.is_some() {
+                                    FG_SCRIPT.with(|q| q.borrow_mut().clear());
+                                    FG.set(0);
+                                    LAST_FG_READ.set(0);
+                                    overlay.end_exit();
+                                    let new_restores = RESTORE_QUEUE.with(|q| {
+                                        q.borrow()[restores_before..].to_vec()
+                                    });
+                                    prop_assert!(
+                                        new_restores.is_empty(),
+                                        "pre-existing null foreground at hide() must NEVER queue a restore"
+                                    );
                                 }
                             }
                             CloseKind::EndExitLateForeign => {
