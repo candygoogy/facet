@@ -583,6 +583,9 @@ fn encode_default_stripe(
                 flush,
             )?;
             state.band_filtered.clear();
+            if y + 1 < y1 {
+                snip_win::wait_if_copy_active();
+            }
         }
     }
     Ok(Some((compressed, adler, raw_len)))
