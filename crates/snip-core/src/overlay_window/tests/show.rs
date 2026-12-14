@@ -4521,7 +4521,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
         prop_oneof![
             3 => fg_target_strategy().prop_map(FgEvent::SwitchFg),
             2 => Just(FgEvent::SelectOverGame),
-            3 => prop_oneof![
+            4 => prop_oneof![
                 Just(CommitKind::HookEnter),
                 Just(CommitKind::HookCtrlC),
                 Just(CommitKind::DirectCopy),
@@ -5736,13 +5736,13 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
 
 #[test]
 fn game_foreground_state_machine_invariants_hold_under_random_interleavings() {
-    // Fixed ChaCha seed so CI is 100% deterministic; 256 cases cover all Pass 6 & earlier classes.
+    // Fixed ChaCha seed so CI is 100% deterministic; 384 cases densely cover all Pass 6 & earlier classes.
     let seed = [
         0x53, 0x4E, 0x49, 0x50, 0x50, 0x37, 0x46, 0x47, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
         0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
         0x08, 0x09,
     ];
-    run_game_foreground_proptest(seed, 256);
+    run_game_foreground_proptest(seed, 384);
 }
 
 /// Pass 7 Finding 1 (`p6_timeout_before_reply_copy` & `p6_timeout_before_reply_record`):
