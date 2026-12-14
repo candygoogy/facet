@@ -497,6 +497,58 @@ fn software_bitmap(
     Ok(bitmap)
 }
 
+/// Bilinearly interpolates one output row of [`enlarge`] from two in-bounds source rows
+/// using SSE2 (all four BGRA channels of each pixel in one 128-bit register, avoiding per-channel
+/// `roundf` calls and per-pixel bounds checks).
+#[cfg(target_arch = "x86_64")]
+fn enlarge_row_sse2(
+    row0: &[u8],
+    row1: &[u8],
+    x_map: &[(usize, usize, f32)],
+    ty: f32,
+    out_row: &mut [std::mem::MaybeUninit<u8>],
+) {
+    use std::arch::x86_64::{
+        _mm_add_ps, _mm_cvtepi32_ps, _mm_cvtsi32_si128, _mm_cvtsi128_si32, _mm_cvttps_epi32,
+        _mm_mul_ps, _mm_packs_epi32, _mm_packus_epi16, _mm_set1_ps, _mm_setzero_si128, _mm_sub_ps,
+        _mm_unpacklo_epi8, _mm_unpacklo_epi16,
+    };
+    debug_assert_eq!(out_row.len(), x_map.len() * 4);
+    let p0 = row0.as_ptr();
+    let p1 = row1.as_ptr();
+    let mut dst = out_row.as_mut_ptr().cast::<u8>();
+    // SAFETY: baseline SSE2 is always enabled on x86_64; callers verify every `x0`/`x1` byte
+    // offset in `x_map` satisfies `offset + 4 <= row0.len().min(row1.len())` and `out_row.len()
+    // == x_map.len() * 4`.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let half = _mm_set1_ps(0.5);
+        let vty = _mm_set1_ps(ty);
+        for &(x0, x1, tx) in x_map {
+            let vtx = _mm_set1_ps(tx);
+            let load_f = |ptr: *const u8| {
+                let px = ptr.cast::<i32>().read_unaligned();
+                let v = _mm_cvtsi32_si128(px);
+                let v16 = _mm_unpacklo_epi8(v, zero);
+                let v32 = _mm_unpacklo_epi16(v16, zero);
+                _mm_cvtepi32_ps(v32)
+            };
+            let a = load_f(p0.add(x0));
+            let bb = load_f(p0.add(x1));
+            let c = load_f(p1.add(x0));
+            let d = load_f(p1.add(x1));
+            let top = _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(bb, a), vtx));
+            let bot = _mm_add_ps(c, _mm_mul_ps(_mm_sub_ps(d, c), vtx));
+            let res = _mm_add_ps(_mm_add_ps(top, _mm_mul_ps(_mm_sub_ps(bot, top), vty)), half);
+            let i32v = _mm_cvttps_epi32(res);
+            let i16v = _mm_packs_epi32(i32v, zero);
+            let u8v = _mm_packus_epi16(i16v, zero);
+            dst.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(u8v));
+            dst = dst.add(4);
+        }
+    }
+}
+
 /// The part `tile.source` of `b`, enlarged by `tile.scale` with bilinear filtering.
 fn enlarge(b: &Bitmap, tile: &Tile) -> Bitmap {
     let src = tile.source;
@@ -505,32 +557,36 @@ fn enlarge(b: &Bitmap, tile: &Tile) -> Bitmap {
         w: ((src.width() as f32 * s).round() as u32).max(1),
         h: ((src.height() as f32 * s).round() as u32).max(1),
     };
-    let mut out = Bitmap::new(size);
     let max_xi = src.width().max(1) - 1;
     let max_yi = src.height().max(1) - 1;
     let (max_x, max_y) = (max_xi as f32, max_yi as f32);
     let src_left = src.left.max(0) as u32;
     let src_top = src.top.max(0) as u32;
     let inv_s = 1.0 / s;
-    let x_map: Vec<(u32, u32, f32)> = (0..size.w)
+    let x_map: Vec<(usize, usize, f32)> = (0..size.w)
         .map(|x| {
             let fx = ((x as f32 + 0.5) * inv_s - 0.5).clamp(0.0, max_x);
             let x0 = fx as u32;
             let x1 = (x0 + 1).min(max_xi);
-            (src_left + x0, src_left + x1, fx - x0 as f32)
+            (
+                (src_left + x0) as usize * 4,
+                (src_left + x1) as usize * 4,
+                fx - x0 as f32,
+            )
         })
         .collect();
     let row_stride = b.size.w as usize * 4;
+    let in_bounds_x = (src_left + max_xi) as usize * 4 + 4 <= row_stride;
     // Outside the bitmap, which a valid tile never reaches, reads as white.
-    let pixel_on = |row: Option<&[u8]>, x: u32| -> [u8; 4] {
-        row.and_then(|r| {
-            let i = x as usize * 4;
-            r.get(i..i + 4)?.try_into().ok()
-        })
-        .unwrap_or([255; 4])
+    let pixel_on = |row: Option<&[u8]>, byte_off: usize| -> [u8; 4] {
+        row.and_then(|r| r.get(byte_off..byte_off + 4)?.try_into().ok())
+            .unwrap_or([255; 4])
     };
     let out_stride = size.w as usize * 4;
-    for (y, out_row) in out.bgra.chunks_exact_mut(out_stride).enumerate() {
+    let total = out_stride * size.h as usize;
+    let mut bgra = Vec::with_capacity(total);
+    let spare = &mut bgra.spare_capacity_mut()[..total];
+    for (y, out_row) in spare.chunks_exact_mut(out_stride).enumerate() {
         let fy = ((y as f32 + 0.5) * inv_s - 0.5).clamp(0.0, max_y);
         let y0 = fy as u32;
         let y1 = (y0 + 1).min(max_yi);
@@ -539,6 +595,11 @@ fn enlarge(b: &Bitmap, tile: &Tile) -> Bitmap {
         let r1 = (src_top + y1) as usize * row_stride;
         let row0 = b.bgra.get(r0..r0 + row_stride);
         let row1 = b.bgra.get(r1..r1 + row_stride);
+        #[cfg(target_arch = "x86_64")]
+        if in_bounds_x && let (Some(row0), Some(row1)) = (row0, row1) {
+            enlarge_row_sse2(row0, row1, &x_map, ty, out_row);
+            continue;
+        }
         for (px, &(x0, x1, tx)) in out_row.as_chunks_mut::<4>().0.iter_mut().zip(&x_map) {
             let a = pixel_on(row0, x0);
             let bb = pixel_on(row0, x1);
@@ -547,11 +608,14 @@ fn enlarge(b: &Bitmap, tile: &Tile) -> Bitmap {
             for k in 0..4 {
                 let top = a[k] as f32 + (bb[k] as f32 - a[k] as f32) * tx;
                 let bottom = c[k] as f32 + (d[k] as f32 - c[k] as f32) * tx;
-                px[k] = (top + (bottom - top) * ty).round() as u8;
+                px[k].write((top + (bottom - top) * ty + 0.5) as u8);
             }
         }
     }
-    out
+    // SAFETY: every row of `spare[..total]` was initialized above (either by `enlarge_row_sse2`
+    // or by writing all 4 bytes of every pixel in the fallback loop).
+    unsafe { bgra.set_len(total) };
+    Bitmap { size, bgra }
 }
 
 /// Turns a `windows` error into [`OcrError::Failed`] with `context`.
@@ -713,5 +777,91 @@ mod tests {
         assert_eq!(big.pixel(0, 0), Some([80, 80, 128, 255]));
         assert_eq!(big.pixel(3, 3), Some([160, 160, 128, 255]));
         assert_eq!(big.pixel(1, 0), Some([100, 80, 128, 255]));
+    }
+
+    #[test]
+    fn enlarge_sse2_matches_scalar_reference_across_scales_and_bounds() {
+        let mut b = Bitmap::new(Size { w: 37, h: 19 });
+        let mut seed = 0x1357_9BDFu32;
+        for px in b.bgra.as_chunks_mut::<4>().0 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *px = [
+                (seed >> 24) as u8,
+                (seed >> 16) as u8,
+                (seed >> 8) as u8,
+                seed as u8,
+            ];
+        }
+        let reference = |tile: &Tile| -> Bitmap {
+            let src = tile.source;
+            let s = tile.scale;
+            let size = Size {
+                w: ((src.width() as f32 * s).round() as u32).max(1),
+                h: ((src.height() as f32 * s).round() as u32).max(1),
+            };
+            let mut out = Bitmap::new(size);
+            let max_xi = src.width().max(1) - 1;
+            let max_yi = src.height().max(1) - 1;
+            let (src_left, src_top) = (src.left.max(0) as u32, src.top.max(0) as u32);
+            let inv_s = 1.0 / s;
+            let px_at = |x: u32, y: u32| b.pixel(x, y).unwrap_or([255; 4]);
+            for y in 0..size.h {
+                let fy = ((y as f32 + 0.5) * inv_s - 0.5).clamp(0.0, max_yi as f32);
+                let y0 = fy as u32;
+                let y1 = (y0 + 1).min(max_yi);
+                let ty = fy - y0 as f32;
+                for x in 0..size.w {
+                    let fx = ((x as f32 + 0.5) * inv_s - 0.5).clamp(0.0, max_xi as f32);
+                    let x0 = fx as u32;
+                    let x1 = (x0 + 1).min(max_xi);
+                    let tx = fx - x0 as f32;
+                    let a = px_at(src_left + x0, src_top + y0);
+                    let bb = px_at(src_left + x1, src_top + y0);
+                    let c = px_at(src_left + x0, src_top + y1);
+                    let d = px_at(src_left + x1, src_top + y1);
+                    let i = ((y * size.w + x) * 4) as usize;
+                    for k in 0..4 {
+                        let top = a[k] as f32 + (bb[k] as f32 - a[k] as f32) * tx;
+                        let bot = c[k] as f32 + (d[k] as f32 - c[k] as f32) * tx;
+                        out.bgra[i + k] = (top + (bot - top) * ty).round() as u8;
+                    }
+                }
+            }
+            out
+        };
+
+        let rects = [
+            Rect {
+                left: 0,
+                top: 0,
+                right: 37,
+                bottom: 19,
+            },
+            Rect {
+                left: 5,
+                top: 3,
+                right: 29,
+                bottom: 14,
+            },
+            // Out-of-bounds fallback path: right/bottom past bitmap edge reads as white.
+            Rect {
+                left: 30,
+                top: 12,
+                right: 45,
+                bottom: 24,
+            },
+        ];
+        for rect in rects {
+            for scale in [1.5f32, 2.0, 2.5, 3.0, 4.0] {
+                let tile = Tile {
+                    source: rect,
+                    scale,
+                };
+                let got = enlarge(&b, &tile);
+                let want = reference(&tile);
+                assert_eq!(got.size, want.size, "{rect:?} scale={scale}");
+                assert_eq!(got.bgra, want.bgra, "{rect:?} scale={scale}");
+            }
+        }
     }
 }
