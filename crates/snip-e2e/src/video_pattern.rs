@@ -632,7 +632,11 @@ unsafe extern "system" fn video_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-fn create_window(args: &VideoArgs, monitor: Rect) -> windows::core::Result<(HWND, u32, u32)> {
+fn create_window(
+    args: &VideoArgs,
+    monitor: Rect,
+    cover_owner: Option<HWND>,
+) -> windows::core::Result<(HWND, u32, u32)> {
     // SAFETY: the class name is static; the procedure is above; the window is ours.
     unsafe {
         let module = GetModuleHandleW(None)?;
@@ -697,7 +701,7 @@ fn create_window(args: &VideoArgs, monitor: Rect) -> windows::core::Result<(HWND
                 monitor.top,
                 cw as i32,
                 ch as i32,
-                None,
+                cover_owner,
                 None,
                 Some(module.into()),
                 None,
@@ -943,7 +947,12 @@ pub fn primary_refresh_hz() -> u32 {
 /// Runs the video pattern on the calling thread, which has already made the static
 /// pattern's windows: their messages are handled here too. Returns when the window closes,
 /// Esc is pressed or `--seconds` is over. `on_ready` runs once the first frames are shown.
-pub fn run(args: &VideoArgs, monitor: Rect, mut on_ready: impl FnMut()) -> Result<(), String> {
+pub fn run(
+    args: &VideoArgs,
+    monitor: Rect,
+    cover_owner: Option<HWND>,
+    mut on_ready: impl FnMut(),
+) -> Result<(), String> {
     // Present(1) every refresh, the content changing every `per_frame` refreshes: a window
     // over a whole monitor presented with a sync interval above 1 is shown unevenly on this
     // PC's full-screen path (4,4,4,4,1,1,1,1,16 refreshes, measured 2026-12-03), while
@@ -954,7 +963,8 @@ pub fn run(args: &VideoArgs, monitor: Rect, mut on_ready: impl FnMut()) -> Resul
         .unwrap_or_else(|| default_interval(refresh))
         .max(1);
     let fps = frames_per_second(refresh, per_frame);
-    let (hwnd, mut w, mut h) = create_window(args, monitor).map_err(|e| format!("window: {e}"))?;
+    let (hwnd, mut w, mut h) =
+        create_window(args, monitor, cover_owner).map_err(|e| format!("window: {e}"))?;
     NEW_SIZE.store(u64::from(w) << 32 | u64::from(h), Ordering::Relaxed);
     ESC_ENDS.store(args.esc_ends, Ordering::Relaxed);
     let g = create_gfx(hwnd, w, h)?;

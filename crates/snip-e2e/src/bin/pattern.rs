@@ -198,7 +198,10 @@ fn main() {
     if video {
         // The video loop pumps this thread's messages too, so the static windows stay alive.
         let args = snip_e2e::video_pattern::parse_video_args(&args).unwrap();
-        if let Err(e) = snip_e2e::video_pattern::run(&args, primary, mark_ready) {
+        // Keep the animation above the still pattern even when the harness brings
+        // that pattern back to the foreground for a quiet recording.
+        let owner = full_screen_foreground.then_some(hwnd);
+        if let Err(e) = snip_e2e::video_pattern::run(&args, primary, owner, mark_ready) {
             eprintln!("video pattern: {e}");
             std::process::exit(3);
         }
