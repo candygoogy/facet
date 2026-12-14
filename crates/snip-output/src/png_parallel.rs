@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use flate2::{Compress, Compression, FlushCompress, Status};
 use snip_geometry::Bitmap;
 
-use crate::encode::{CHUNK_BYTES, Halt, to_rgb, to_rgba};
+use crate::encode::{CHUNK_BYTES, Halt, MAX_PNG_DIM, to_rgb, to_rgba};
 
 /// Minimum pixel count to use the parallel stripe encoder (~512 x 512).
 pub(crate) const PARALLEL_PIXELS: usize = 256 * 1024;
@@ -43,6 +43,43 @@ pub(crate) fn should_parallelize(b: &Bitmap) -> bool {
     h >= MIN_PARALLEL_HEIGHT && w.saturating_mul(h) >= PARALLEL_PIXELS
 }
 
+/// Streams completed stripes in order into `writer`, folding Adler-32 checksums and freeing
+/// each stripe's compressed buffer immediately so the stripes and final PNG are not all live
+/// at the same time.
+struct StreamState<'a> {
+    writer: png::Writer<&'a mut Vec<u8>>,
+    pending: Vec<Option<StripeOut>>,
+    next_write: usize,
+    adler: u32,
+    stripes: usize,
+}
+
+impl StreamState<'_> {
+    fn submit(&mut self, stripe: usize, part: StripeOut) -> Result<(), ()> {
+        self.pending[stripe] = Some(part);
+        while self.next_write < self.stripes {
+            let Some((mut bytes, stripe_adler, raw_len)) = self.pending[self.next_write].take()
+            else {
+                break;
+            };
+            if raw_len > 0 {
+                self.adler = adler32_combine(self.adler, stripe_adler, raw_len);
+            }
+            if self.next_write + 1 == self.stripes {
+                bytes.extend_from_slice(&self.adler.to_be_bytes());
+            }
+            for chunk in bytes.chunks(CHUNK_BYTES) {
+                self.writer
+                    .write_chunk(png::chunk::IDAT, chunk)
+                    .map_err(|_| ())?;
+            }
+            drop(bytes);
+            self.next_write += 1;
+        }
+        Ok(())
+    }
+}
+
 /// Encodes `b` as a PNG in parallel row stripes.
 pub(crate) fn encode_parallel(
     b: &Bitmap,
@@ -51,10 +88,20 @@ pub(crate) fn encode_parallel(
     stop: &impl Fn() -> bool,
     stop_atomic: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, Halt> {
-    if stop_atomic.is_some_and(|s| s.load(Ordering::Relaxed)) || stop() {
+    if b.size.w == 0 || b.size.h == 0 || b.size.w > MAX_PNG_DIM || b.size.h > MAX_PNG_DIM {
         return Err(Halt::Nothing);
     }
     let (w, h) = (b.size.w as usize, b.size.h as usize);
+    let expected_bgra = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(Halt::Nothing)?;
+    if expected_bgra != b.bgra.len() {
+        return Err(Halt::Nothing);
+    }
+    if stop_atomic.is_some_and(|s| s.load(Ordering::Relaxed)) || stop() {
+        return Err(Halt::Nothing);
+    }
     let rgb = colour == png::ColorType::Rgb;
     let bpp = if rgb { 3 } else { 4 };
     let row_bytes = w.checked_mul(bpp).ok_or(Halt::Nothing)?;
@@ -68,130 +115,120 @@ pub(crate) fn encode_parallel(
     };
     let stripes = target_stripes.min(h).max(1);
 
-    let not_opaque = AtomicBool::new(false);
-    let failed = AtomicBool::new(false);
-    let results: Vec<Mutex<Option<StripeOut>>> = (0..stripes).map(|_| Mutex::new(None)).collect();
+    let initial_cap = w
+        .saturating_mul(h)
+        .saturating_mul(bpp)
+        .min(32 * 1024 * 1024)
+        / 8;
+    let mut out = Vec::with_capacity(initial_cap.max(4096));
+    {
+        let mut encoder = png::Encoder::new(&mut out, b.size.w, b.size.h);
+        encoder.set_color(colour);
+        encoder.set_depth(png::BitDepth::Eight);
+        let writer = encoder.write_header()?;
+        let stream = Mutex::new(StreamState {
+            writer,
+            pending: (0..stripes).map(|_| None).collect(),
+            next_write: 0,
+            adler: 1,
+            stripes,
+        });
 
-    let run_stripe = |s: usize| {
-        if not_opaque.load(Ordering::Relaxed)
-            || failed.load(Ordering::Relaxed)
-            || stop_atomic.is_some_and(|flag| flag.load(Ordering::Relaxed))
-        {
-            return;
-        }
-        let y0 = s * h / stripes;
-        let y1 = (s + 1) * h / stripes;
-        let is_last = s + 1 == stripes;
-        let out = if fast {
-            encode_fast_stripe(
-                b,
-                w,
-                bpp,
-                row_bytes,
-                filtered_row,
-                y0,
-                y1,
-                s == 0,
-                is_last,
-                rgb,
-                &not_opaque,
-                stop_atomic,
-            )
-        } else {
-            encode_default_stripe(
-                b,
-                w,
-                bpp,
-                row_bytes,
-                filtered_row,
-                y0,
-                y1,
-                s == 0,
-                is_last,
-                rgb,
-                &not_opaque,
-            )
+        let not_opaque = AtomicBool::new(false);
+        let failed = AtomicBool::new(false);
+
+        let run_stripe = |s: usize| {
+            if not_opaque.load(Ordering::Relaxed)
+                || failed.load(Ordering::Relaxed)
+                || stop_atomic.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                return;
+            }
+            let y0 = s * h / stripes;
+            let y1 = (s + 1) * h / stripes;
+            let is_last = s + 1 == stripes;
+            let stripe_out = if fast {
+                encode_fast_stripe(
+                    b,
+                    w,
+                    bpp,
+                    row_bytes,
+                    filtered_row,
+                    y0,
+                    y1,
+                    s == 0,
+                    is_last,
+                    rgb,
+                    &not_opaque,
+                    stop_atomic,
+                )
+            } else {
+                encode_default_stripe(
+                    b,
+                    w,
+                    bpp,
+                    row_bytes,
+                    filtered_row,
+                    y0,
+                    y1,
+                    s == 0,
+                    is_last,
+                    rgb,
+                    &not_opaque,
+                )
+            };
+            match stripe_out {
+                Ok(Some(part)) => {
+                    let mut guard = stream.lock().unwrap_or_else(PoisonError::into_inner);
+                    if guard.submit(s, part).is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    failed.store(true, Ordering::Relaxed);
+                }
+            }
         };
-        match out {
-            Ok(Some(part)) => {
-                *results[s].lock().unwrap_or_else(PoisonError::into_inner) = Some(part);
-            }
-            Ok(None) => {}
-            Err(()) => {
-                failed.store(true, Ordering::Relaxed);
-            }
-        }
-    };
 
-    if fast && stop_atomic.is_none() {
-        // Run in waves of 4 stripes so the caller thread polls `stop()` mid-encode safely;
-        // poll #1 already ran above before wave 0, so poll once after each completed wave.
-        let mut base = 0;
-        while base < stripes {
-            let wave = (stripes - base).min(FAST_WAVE_STRIPES);
-            if !snip_win::split_background(wave, &|i| run_stripe(base + i)) {
+        if fast && stop_atomic.is_none() {
+            // Run in waves of 4 stripes so the caller thread polls `stop()` mid-encode safely;
+            // poll #1 already ran above before wave 0, so poll once after each completed wave.
+            let mut base = 0;
+            while base < stripes {
+                let wave = (stripes - base).min(FAST_WAVE_STRIPES);
+                if !snip_win::split_background(wave, &|i| run_stripe(base + i)) {
+                    return Err(Halt::Nothing);
+                }
+                if not_opaque.load(Ordering::Acquire) {
+                    return Err(Halt::NotOpaque);
+                }
+                if failed.load(Ordering::Acquire) || stop() {
+                    return Err(Halt::Nothing);
+                }
+                base += wave;
+            }
+        } else {
+            if !snip_win::split_background(stripes, &run_stripe) {
                 return Err(Halt::Nothing);
             }
             if not_opaque.load(Ordering::Acquire) {
                 return Err(Halt::NotOpaque);
             }
-            if failed.load(Ordering::Acquire) || stop() {
+            if failed.load(Ordering::Acquire)
+                || stop_atomic.is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
                 return Err(Halt::Nothing);
             }
-            base += wave;
         }
-    } else {
-        if !snip_win::split_background(stripes, &run_stripe) {
+
+        let state = stream.into_inner().unwrap_or_else(PoisonError::into_inner);
+        if state.next_write != stripes {
             return Err(Halt::Nothing);
         }
-        if not_opaque.load(Ordering::Acquire) {
-            return Err(Halt::NotOpaque);
-        }
-        if failed.load(Ordering::Acquire)
-            || stop_atomic.is_some_and(|flag| flag.load(Ordering::Acquire))
-        {
-            return Err(Halt::Nothing);
-        }
+        state.writer.finish()?;
     }
 
-    let mut total_idat = 4usize;
-    let mut parts = Vec::with_capacity(stripes);
-    for slot in results {
-        let Some(part) = slot.into_inner().unwrap_or_else(PoisonError::into_inner) else {
-            return Err(Halt::Nothing);
-        };
-        total_idat = total_idat.saturating_add(part.0.len());
-        parts.push(part);
-    }
-
-    let mut combined_adler = 1u32;
-    for &(_, adler, len) in &parts {
-        if len > 0 {
-            combined_adler = adler32_combine(combined_adler, adler, len);
-        }
-    }
-    if let Some(last) = parts.last_mut() {
-        last.0.extend_from_slice(&combined_adler.to_be_bytes());
-    }
-
-    let chunk_overhead = total_idat.div_ceil(CHUNK_BYTES).saturating_mul(12);
-    let mut out = Vec::with_capacity(
-        total_idat
-            .saturating_add(chunk_overhead)
-            .saturating_add(128),
-    );
-    {
-        let mut encoder = png::Encoder::new(&mut out, b.size.w, b.size.h);
-        encoder.set_color(colour);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header()?;
-        for (bytes, _, _) in &parts {
-            for chunk in bytes.chunks(CHUNK_BYTES) {
-                writer.write_chunk(png::chunk::IDAT, chunk)?;
-            }
-        }
-        writer.finish()?;
-    }
     if fast {
         let spare = out.capacity().saturating_sub(out.len());
         if spare > (out.len() / 4).max(64 * 1024) {
@@ -1045,7 +1082,7 @@ impl<'a> FastBitWriter<'a> {
     }
 
     #[inline(always)]
-    fn write_zero_run(&mut self, mut run: u32, t: &FastHuffTables) {
+    fn write_zero_run(&mut self, mut run: usize, t: &FastHuffTables) {
         debug_assert_eq!(t.codes[0], 0);
         self.write_bits(0, t.lens[0]);
         run -= 1;
@@ -1056,7 +1093,7 @@ impl<'a> FastBitWriter<'a> {
             run -= 258;
         }
         if run >= 4 {
-            let (sym, extra_bits, extra_val) = LEN_TABLE[run as usize - 3];
+            let (sym, extra_bits, extra_val) = LEN_TABLE[run - 3];
             let c = u64::from(t.codes[sym as usize]);
             let l = t.lens[sym as usize];
             let combined = c | (u64::from(extra_val) << l);
@@ -1067,7 +1104,10 @@ impl<'a> FastBitWriter<'a> {
     }
 
     fn write_data(&mut self, data: &[u8], t: &FastHuffTables) {
-        let mut run = 0u32;
+        self.write_data_with_run(0, data, t);
+    }
+
+    fn write_data_with_run(&mut self, mut run: usize, data: &[u8], t: &FastHuffTables) {
         let (chunks, rem) = data.as_chunks::<8>();
         for chunk in chunks {
             let word = u64::from_le_bytes(*chunk);
@@ -1076,21 +1116,21 @@ impl<'a> FastBitWriter<'a> {
                 continue;
             }
             if run > 0 {
-                let extra = word.trailing_zeros() / 8;
+                let extra = (word.trailing_zeros() / 8) as usize;
                 self.write_zero_run(run + extra, t);
                 run = 0;
                 if extra > 0 {
-                    let lead = word.leading_zeros() / 8;
-                    for &b in &chunk[extra as usize..8 - lead as usize] {
+                    let lead = (word.leading_zeros() / 8) as usize;
+                    for &b in &chunk[extra..8 - lead] {
                         self.write_bits(u64::from(t.codes[b as usize]), t.lens[b as usize]);
                     }
                     run = lead;
                     continue;
                 }
             }
-            let lead = word.leading_zeros() / 8;
+            let lead = (word.leading_zeros() / 8) as usize;
             if lead > 0 {
-                for &b in &chunk[..8 - lead as usize] {
+                for &b in &chunk[..8 - lead] {
                     self.write_bits(u64::from(t.codes[b as usize]), t.lens[b as usize]);
                 }
                 run = lead;
@@ -1339,5 +1379,211 @@ mod tests {
             Some(&stop),
         );
         assert_eq!(stopped_stripe, Ok(None));
+    }
+
+    #[test]
+    fn fast_deflate_runs_around_258_and_near_u32_max_round_trip() {
+        use std::io::{Read, Write};
+
+        let tables = fast_huff_tables();
+
+        // Exhaustive zero-run lengths 0..=1024 (covering 1..=4, 256..=262, 514..=520, etc.)
+        // interleaved with 1..=8 non-zero prefix bytes across all 8-byte word alignments.
+        let mut raw = Vec::new();
+        for zeros in 0..=1024usize {
+            for prefix in 1..=8u8 {
+                raw.extend(std::iter::repeat_n(prefix, prefix as usize));
+                raw.resize(raw.len() + zeros, 0);
+            }
+        }
+        let mut zlib = vec![0x78u8, 0x01];
+        let mut bw = FastBitWriter::start(&mut zlib, &tables.header_final);
+        bw.write_data(&raw, tables);
+        bw.finish(true, tables);
+        zlib.extend_from_slice(&adler32(1, &raw).to_be_bytes());
+        let mut decoded = Vec::with_capacity(raw.len());
+        flate2::read::ZlibDecoder::new(&zlib[..])
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, raw);
+
+        // Regression test for Fix 4: cross the `u32::MAX` zero-run boundary (including zero
+        // words plus the 6 leading zero bytes of a subsequent non-zero word) without
+        // allocating a multi-GiB input buffer.
+        let seed_run: usize = u32::MAX as usize - 7;
+        let tail: [u8; 32] = [
+            0, 0, 0, 0, 0, 0, 0, 0, // run += 8 -> 2^32 (wrapped to 0 in u32)
+            0, 0, 0, 0, 0, 0, 0, 0, // run += 8 -> 2^32 + 8
+            0, 0, 0, 0, 0, 0, 7,
+            0, // +6 leading zeros -> 2^32 + 14, literal 7, +1 trailing zero
+            0, 0, 0, 0, 0, 0, 0, 0, // +8 -> 9 trailing zeros
+        ];
+        let mut deflate = Vec::with_capacity(16 * 1024 * 1024);
+        let mut bw = FastBitWriter::start(&mut deflate, &tables.header_final);
+        bw.write_data_with_run(seed_run, &tail, tables);
+        bw.finish(true, tables);
+
+        struct CountingSink {
+            total: u64,
+            marker_pos: u64,
+            saw_marker: bool,
+            bad: u64,
+        }
+        static ZEROS: [u8; 64 * 1024] = [0u8; 64 * 1024];
+        fn all_zero(slice: &[u8]) -> bool {
+            slice.chunks(ZEROS.len()).all(|c| c == &ZEROS[..c.len()])
+        }
+        impl Write for CountingSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let start = self.total;
+                let end = start + buf.len() as u64;
+                if self.marker_pos >= start && self.marker_pos < end {
+                    let idx = (self.marker_pos - start) as usize;
+                    self.saw_marker = buf[idx] == 7;
+                    if buf[idx] != 7 || !all_zero(&buf[..idx]) || !all_zero(&buf[idx + 1..]) {
+                        self.bad += 1;
+                    }
+                } else if !all_zero(buf) {
+                    self.bad += 1;
+                }
+                self.total = end;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let marker_pos = seed_run as u64 + 22;
+        let mut dec = flate2::write::DeflateDecoder::new(CountingSink {
+            total: 0,
+            marker_pos,
+            saw_marker: false,
+            bad: 0,
+        });
+        dec.write_all(&deflate).unwrap();
+        let sink = dec.finish().unwrap();
+        assert_eq!(sink.total, seed_run as u64 + tail.len() as u64);
+        assert!(sink.saw_marker, "literal marker byte after >4GiB zero run");
+        assert_eq!(sink.bad, 0, "unexpected non-zero byte in >4GiB zero run");
+    }
+
+    #[test]
+    fn parallel_png_straight_oracle_multi_idat_and_unsupported_geometry() {
+        use std::io::{Cursor, Read};
+
+        // Unsupported geometry (> 2^31 - 1, zero, overflow, mismatched len) rejected before alloc.
+        for (w, h) in [
+            (0u32, 1u32),
+            (1, 0),
+            (0, 0),
+            (MAX_PNG_DIM + 1, 1),
+            (1, MAX_PNG_DIM + 1),
+            (MAX_PNG_DIM + 1, 64),
+            (u32::MAX, u32::MAX),
+            (512, 512),
+        ] {
+            let bad = Bitmap {
+                size: Size { w, h },
+                bgra: Vec::new(),
+            };
+            assert!(encode_png(&bad).is_empty(), "encode_png {w}x{h}");
+            assert!(encode_png_fast(&bad, || false).is_none(), "fast {w}x{h}");
+            let stop = AtomicBool::new(false);
+            assert!(
+                crate::encode::encode_png_fast_atomic(&bad, &stop).is_none(),
+                "atomic {w}x{h}"
+            );
+            assert!(
+                encode_parallel(&bad, true, png::ColorType::Rgba, &|| false, None).is_err(),
+                "parallel {w}x{h}"
+            );
+        }
+
+        let un = |c: u8, a: u8| -> u8 {
+            if a == 0 {
+                0
+            } else {
+                ((u32::from(c.min(a)) * 255 + u32::from(a) / 2) / u32::from(a)) as u8
+            }
+        };
+
+        // Straight-sample decode oracle + multi-IDAT verification across edge sizes and alpha.
+        let mut rng = 0x1735_9ABDu32;
+        let mut max_idat_chunks = 0usize;
+        for (w, h, semi) in [
+            (512u32, 512u32, false),
+            (513, 512, false),
+            (4097, 64, false),
+            (701, 413, true), // incompressible semi-transparent noise -> >= 3 IDAT chunks
+        ] {
+            let mut b = Bitmap::new(Size { w, h });
+            for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                let a = if semi {
+                    (rng as u8).max(1)
+                } else if i + 2 == (w * h) as usize {
+                    17 // late non-corner transparent pixel forces RGB -> RGBA retry
+                } else {
+                    255
+                };
+                let pre = |v: u8| ((u32::from(v) * u32::from(a) + 127) / 255) as u8;
+                *px = [
+                    pre((rng >> 8) as u8),
+                    pre((rng >> 16) as u8),
+                    pre((rng >> 24) as u8),
+                    a,
+                ];
+            }
+
+            for fast in [false, true] {
+                let bytes = if fast {
+                    encode_png_fast(&b, || false).unwrap()
+                } else {
+                    encode_png(&b)
+                };
+
+                // Verify PNG structure, chunk sizes <= CHUNK_BYTES, IEND, and zlib consumption.
+                let mut pos = 8usize;
+                let mut idat = Vec::new();
+                let mut idat_chunks = 0usize;
+                while pos < bytes.len() {
+                    let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+                    let end = pos + 8 + len;
+                    if &bytes[pos + 4..pos + 8] == b"IDAT" {
+                        assert!(len <= CHUNK_BYTES, "IDAT len {len} > {CHUNK_BYTES}");
+                        idat.extend_from_slice(&bytes[pos + 8..end]);
+                        idat_chunks += 1;
+                    }
+                    pos = end + 4;
+                }
+                assert_eq!(pos, bytes.len());
+                assert_eq!(&bytes[pos - 8..pos - 4], b"IEND");
+                max_idat_chunks = max_idat_chunks.max(idat_chunks);
+
+                let mut z = flate2::read::ZlibDecoder::new(&idat[..]);
+                let mut raw = Vec::new();
+                z.read_to_end(&mut raw).unwrap();
+                assert_eq!(z.total_in(), idat.len() as u64);
+
+                // Decode with `png` directly and compare every straight RGB(A) sample to oracle.
+                let mut rdr = png::Decoder::new(Cursor::new(&bytes)).read_info().unwrap();
+                let mut out = vec![0u8; rdr.output_buffer_size().unwrap()];
+                let info = rdr.next_frame(&mut out).unwrap();
+                let n = info.color_type.samples();
+                assert_eq!((info.width, info.height), (w, h));
+                for (p, q) in b.bgra.as_chunks::<4>().0.iter().zip(out.chunks_exact(n)) {
+                    let a = p[3];
+                    let want = [un(p[2], a), un(p[1], a), un(p[0], a), a];
+                    assert_eq!(q, &want[..n], "oracle mismatch {w}x{h} fast={fast}");
+                }
+            }
+        }
+        assert!(
+            max_idat_chunks >= 3,
+            "expected multi-IDAT PNG (>= 3 chunks), got {max_idat_chunks}"
+        );
     }
 }
