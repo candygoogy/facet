@@ -1546,6 +1546,8 @@ struct Session {
     /// What the highlight the last frame showed lit ([`Selection::hover_rect`]); `None`
     /// before the first frame.
     highlight_shown: Option<Option<Rect>>,
+    #[cfg(feature = "test-hooks")]
+    copy_ignored: bool,
     stage: Stage,
     /// Windows' "Animation effects" when the overlay opened.
     animations: bool,
@@ -4093,6 +4095,8 @@ impl State {
             highlight_whole: 0,
             hover_latched: 0,
             highlight_shown: None,
+            #[cfg(feature = "test-hooks")]
+            copy_ignored: false,
             stage: if (animating || defer_entrance) && !picker {
                 Stage::Before
             } else {
@@ -6031,6 +6035,10 @@ impl State {
     /// A message to one of the windows; then the slow pointer starts or ends as the
     /// overlay now is.
     fn handle(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        #[cfg(feature = "test-hooks")]
+        if msg == snip_win::overlay_probe::MESSAGE {
+            return Some(LRESULT(self.probe(wp.0, lp.0) as isize));
+        }
         if !matches!(msg, WM_SETCURSOR | WM_MOUSEMOVE) {
             self.cursor_fresh.set(false);
         }
@@ -8082,6 +8090,10 @@ impl State {
                 {
                     (Region::Rect(rect), None)
                 } else {
+                    #[cfg(feature = "test-hooks")]
+                    if v == u16::from(b'C') {
+                        s.copy_ignored = true;
+                    }
                     return true;
                 };
                 self.finish(if v == u16::from(b'C') {

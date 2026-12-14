@@ -1,4 +1,4 @@
-//! `cargo xtask e2e [--debug] [--unfocused] [--dir <folder>]`: builds `facet.exe`,
+//! `cargo xtask e2e [--debug] [--unfocused] [--only zones] [--dir <folder>]`: builds `facet.exe`,
 //! `facet-video.exe` (the recording helper, beside it), `facet-ui.exe` (the windows helper,
 //! beside it too), `pattern.exe` and the harness,
 //! optimised as `cargo xtask bench` and `cargo xtask smooth` build them (`--debug`: a debug
@@ -224,10 +224,11 @@ pub fn run_harness(
     }
 }
 
-const USAGE: &str = "usage: cargo xtask e2e [--debug] [--unfocused] [--dir <folder>]";
+const USAGE: &str =
+    "usage: cargo xtask e2e [--debug] [--unfocused] [--only zones] [--dir <folder>]";
 
 /// What the command line asks for: the scratch folder, whether to build optimised, and
-/// the arguments handed to the harness (`--unfocused`).
+/// the arguments handed to the harness (`--unfocused`, `--only zones`).
 fn parse(args: &[String]) -> Result<(PathBuf, bool, Vec<OsString>), String> {
     let (mut dir, mut release, mut extra) = (PathBuf::from(DEFAULT_DIR), true, Vec::new());
     let mut it = args.iter();
@@ -235,6 +236,9 @@ fn parse(args: &[String]) -> Result<(PathBuf, bool, Vec<OsString>), String> {
         match flag.as_str() {
             "--debug" => release = false,
             "--unfocused" => extra.push(OsString::from(flag)),
+            "--only" if it.next().map(String::as_str) == Some("zones") => {
+                extra.extend([OsString::from(flag), OsString::from("zones")]);
+            }
             "--dir" => dir = PathBuf::from(it.next().ok_or(USAGE)?),
             _ => return Err(USAGE.to_owned()),
         }
@@ -242,7 +246,7 @@ fn parse(args: &[String]) -> Result<(PathBuf, bool, Vec<OsString>), String> {
     Ok((dir, release, extra))
 }
 
-/// `cargo xtask e2e [--debug] [--unfocused] [--dir <folder>]`.
+/// `cargo xtask e2e [--debug] [--unfocused] [--only zones] [--dir <folder>]`.
 pub fn e2e(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), String> {
     let (dir, release, extra) = parse(args)?;
     let programs = build(cargo, root, release)?;
@@ -322,6 +326,19 @@ mod tests {
             release_args("t", SHIPPED_INVOCATIONS[0], true)[9..],
             ["--features", "test-hooks"]
         );
+    }
+
+    #[test]
+    fn zones_can_run_alone_with_or_without_focus() {
+        for flags in [
+            &["--only", "zones"][..],
+            &["--unfocused", "--only", "zones"],
+        ] {
+            let (_, _, extra) = parse(&args(flags)).unwrap();
+            assert_eq!(extra, flags);
+        }
+        assert!(parse(&args(&["--only"])).is_err());
+        assert!(parse(&args(&["--only", "other"])).is_err());
     }
 
     #[test]

@@ -60,9 +60,15 @@ impl OverlayHint {
     }
 
     /// Whether a hint is currently shown on this window's DirectComposition layer.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn shown(&self) -> bool {
         self.shown
+    }
+
+    /// DirectComposition can finish the fade without another overlay frame.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn faded(&self, now: Instant) -> bool {
+        !self.shown || self.opacity.is_some_and(|o| o.to == 0.0 && o.done(now))
     }
 
     /// How many times this window's hint surface was painted, for tests.

@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! harness e2e    --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
-//!                [--unfocused]
+//!                [--unfocused] [--only zones]
 //! harness bench  --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder> --out <file>
 //!                [--runs 100] [--idle-minutes 60] [--tool snip|snipping-tool] [--unfocused]
 //!                [--gap-seconds N] [--region full]
@@ -63,6 +63,7 @@ mod soak;
 mod startup;
 mod text;
 mod wait;
+mod zones;
 
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -158,7 +159,7 @@ struct Args {
     /// `bench --region full`: whole-screen captures (PrtScn) instead of a 400 x 300 one.
     full_screen: bool,
     snipping_tool: bool,
-    /// `smooth`: only the scenarios whose names contain one of these.
+    /// `smooth`: only the scenarios whose names contain one of these. `e2e`: zones only.
     only: Vec<String>,
     /// `smooth`: the drag scenarios only, without the Desktop Duplication recorder.
     no_recorder: bool,
@@ -315,6 +316,9 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                 _ => return Err("--tool takes snip or snipping-tool".to_owned()),
             },
             "--only" => {
+                if args.command == "e2e" && value != "zones" {
+                    return Err("e2e takes --only zones".to_owned());
+                }
                 args.only = value
                     .split(',')
                     .map(|s| s.trim().to_owned())
@@ -995,7 +999,7 @@ fn e2e(args: &Args) -> Result<bool, String> {
     let snip = ctx.start_snip(args)?;
     snip_e2e::rec_guard::run_then_clean(
         &mut Vec::new(),
-        |_| e2e_cases(ctx, snip),
+        |_| e2e_cases(ctx, snip, !args.only.is_empty()),
         || {
             sys::empty_clipboard();
             remove_scratch(&args.dir);
@@ -1062,9 +1066,7 @@ fn remove_scratch(dir: &Path) {
     }
 }
 
-fn e2e_cases(ctx: Ctx, snip: Proc) -> Result<bool, String> {
-    ctx.write_settings("rectangle", false)?;
-    let pattern = ctx.start_pattern(&[])?;
+fn e2e_cases(ctx: Ctx, snip: Proc, zones_only: bool) -> Result<bool, String> {
     let mut all_passed = true;
     let mut report = |name: String, result: Result<(), String>| match result {
         Ok(()) => println!("PASS {name}"),
@@ -1076,6 +1078,13 @@ fn e2e_cases(ctx: Ctx, snip: Proc) -> Result<bool, String> {
             ctx.check_after_failure();
         }
     };
+    zones::run(&ctx, snip.pid(), &mut report)?;
+    if zones_only {
+        ctx.stop_snip(snip);
+        return Ok(all_passed);
+    }
+    ctx.write_settings("rectangle", false)?;
+    let pattern = ctx.start_pattern(&[])?;
     for case in [
         Case::Rectangle,
         Case::Window,
@@ -1193,10 +1202,16 @@ fn wait_idle(pid: u32) {
 /// when it opened otherwise than the run expects (focused, or without the focus with
 /// `--unfocused`).
 fn trigger_and_wait_for_overlay(ctx: &Ctx, pid: u32, expect_visible: bool) -> Result<(), String> {
-    sys::empty_clipboard();
     let p = ctx.primary().bounds;
+    trigger_at(ctx, pid, expect_visible, (p.left + 100, p.top + 100))
+}
+
+fn trigger_at(ctx: &Ctx, pid: u32, expect_visible: bool, at: (i32, i32)) -> Result<(), String> {
+    sys::empty_clipboard();
     // The pointer is there when this returns; the nudge waits for its own move.
-    sys::move_to(p.left + 100, p.top + 100);
+    if !sys::move_to(at.0, at.1) {
+        return Err("could not position the pointer before capture".to_owned());
+    }
     ctx.ready_to_trigger()?;
     let shown_before = ctx.log.count(OVERLAY_SHOWN);
     sys::press_win_shift_s(&ctx.clock).ok_or("the key press was refused")?;

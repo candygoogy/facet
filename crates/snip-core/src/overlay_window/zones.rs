@@ -809,6 +809,55 @@ fn zones_hint_shows(s: &Session) -> bool {
 }
 
 impl State {
+    /// Read only the state the overlay already has. In particular, never gather
+    /// parts, hit test, or request a frame on behalf of the harness.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn probe(&self, question: usize, arg: isize) -> usize {
+        use snip_win::overlay_probe as q;
+
+        if question == q::HIDDEN {
+            return usize::from(
+                self.session.is_none()
+                    && self.exit.is_none()
+                    && self.windows.iter().all(|w| !w.hint.shown()),
+            );
+        }
+        let Some(s) = &self.session else { return 0 };
+        let dark = s.selection.zone().is_none() && s.highlight_shown == Some(None);
+        match question {
+            q::READY => usize::from(
+                dark && s.stage == super::Stage::Settled
+                    && self.zones_on(s)
+                    && self
+                        .zone_source
+                        .as_ref()
+                        .and_then(|src| src.get(arg as u64))
+                        .is_some_and(|tree| tree.len() > 1),
+            ),
+            q::LIT => s.highlight_shown.flatten().map_or(0, q::rectangle),
+            q::DARK => usize::from(dark),
+            q::KEYBOARD => s.selection.keyboard_rect().map_or(0, q::rectangle),
+            q::COPY_IGNORED => usize::from(s.copy_ignored),
+            q::CRUMB => usize::from(
+                s.hint.as_ref().is_some_and(|(t, _)| t.crumb.is_some())
+                    && self.windows.iter().any(|w| w.hint.shown()),
+            ),
+            q::FADED => {
+                let now = Instant::now();
+                usize::from(s.hint.is_none() && self.windows.iter().all(|w| w.hint.faded(now)))
+            }
+            q::MARKS => {
+                let pictures: u64 = self
+                    .windows
+                    .iter()
+                    .map(|w| u64::from(w.picture_paints))
+                    .sum();
+                (self.paints - pictures) as usize
+            }
+            _ => 0,
+        }
+    }
+
     /// Whether zones may show in this session as it is now: the setting is on, a provider
     /// is there, Rectangle mode on the Snip or Record side with nothing selected, and Space
     /// has not muted them.

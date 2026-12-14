@@ -16,7 +16,8 @@
 //! monitor's top-left is 0,0). `--windows` adds four more top-level windows (class
 //! `snip-e2e-pattern-part`) in a row across the middle of the primary monitor, above the main
 //! one, for Window mode: each paints the pattern for its own place, so the screen looks the
-//! same with or without them. `--text` paints a white patch on
+//! same with or without them. `--zones` instead adds one window with a native child,
+//! both painting the pattern too. `--text` paints a white patch on
 //! the primary monitor with three made-up lines and a QR code, as
 //! `snip_e2e::text_patch::text_patch` lays them out. Once all of it is painted and on the
 //! screen, the main window's title becomes [`PATTERN_READY_TITLE`]. `--video` adds the
@@ -62,7 +63,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSGF_MENU, PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
     SendMessageW, SetForegroundWindow, SetTimer, SetWindowTextW, TPM_LEFTALIGN, TPM_TOPALIGN,
     TrackPopupMenu, TranslateMessage, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_ENTERIDLE, WM_PAINT,
-    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -99,6 +101,7 @@ fn main() {
     let menu = args.iter().any(|a| a == "--menu");
     let tooltip = args.iter().any(|a| a == "--tooltip");
     let parts = args.iter().any(|a| a == "--windows");
+    let zones = args.iter().any(|a| a == "--zones");
     let text = args.iter().any(|a| a == "--text");
     let video = args.iter().any(|a| a == "--video");
     let demo = args.iter().any(|a| a == "--demo");
@@ -176,8 +179,8 @@ fn main() {
         unsafe { SetTimer(Some(hwnd), DEMO_TIMER, DEMO_TIMER_MS, None) };
     }
     let primary = layout.nearest(snip_geometry::Point { x: 0, y: 0 }).bounds;
-    if parts {
-        show_parts(hwnd, primary);
+    if parts || zones {
+        show_parts(hwnd, primary, zones);
     }
     let focus = show_focus(primary);
     let front = if full_screen_foreground { hwnd } else { focus };
@@ -309,7 +312,8 @@ fn draw_lines(dc: HDC, origin: (i32, i32), patch: &TextPatch) {
 
 /// Four windows owned by `owner` (so always above it), in a row across the middle of
 /// `monitor`: each 16 % of its width and 20 % of its height, 5 % apart, from 10 % in.
-fn show_parts(owner: HWND, monitor: snip_geometry::Rect) {
+/// With `zones`, one larger window instead, with a child big enough to light at high DPI.
+fn show_parts(owner: HWND, monitor: snip_geometry::Rect, zones: bool) {
     let (w, h) = (monitor.width() as i32, monitor.height() as i32);
     // SAFETY: the class name is static; the window procedure is below; the windows are
     // ours. The corner preference is one u32 whose size is passed.
@@ -323,16 +327,26 @@ fn show_parts(owner: HWND, monitor: snip_geometry::Rect) {
             ..Default::default()
         };
         RegisterClassW(&class);
-        for k in 0..4 {
+        for k in 0..if zones { 1 } else { 4 } {
+            let (x, y, width, height) = if zones {
+                (w / 4, h / 3, w / 2, h / 3)
+            } else {
+                (
+                    w * (10 + 21 * k) / 100,
+                    h * 42 / 100,
+                    w * 16 / 100,
+                    h * 20 / 100,
+                )
+            };
             let part = CreateWindowExW(
                 WS_EX_TOPMOST,
                 PART_CLASS,
                 PART_CLASS,
                 WS_POPUP | WS_VISIBLE,
-                monitor.left + w * (10 + 21 * k) / 100,
-                monitor.top + h * 42 / 100,
-                w * 16 / 100,
-                h * 20 / 100,
+                monitor.left + x,
+                monitor.top + y,
+                width,
+                height,
                 Some(owner),
                 None,
                 Some(module.into()),
@@ -346,6 +360,29 @@ fn show_parts(owner: HWND, monitor: snip_geometry::Rect) {
                 (&raw const square).cast(),
                 size_of_val(&square) as u32,
             );
+            if zones {
+                let child = snip_e2e::centred_half(snip_geometry::Rect {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                });
+                CreateWindowExW(
+                    Default::default(),
+                    PART_CLASS,
+                    PART_CLASS,
+                    WS_CHILD | WS_VISIBLE,
+                    child.left,
+                    child.top,
+                    child.width() as i32,
+                    child.height() as i32,
+                    Some(part),
+                    None,
+                    Some(module.into()),
+                    None,
+                )
+                .unwrap();
+            }
         }
     }
 }
