@@ -4474,13 +4474,13 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
 
     fn open_mode_strategy() -> impl Strategy<Value = OpenMode> {
         prop_oneof![
-            5 => (
+            6 => (
                 any::<bool>(),
                 any::<bool>(),
                 prop_oneof![
-                    Just(FgTarget::Game),
-                    Just(FgTarget::Foreign),
-                    Just(FgTarget::Null),
+                    4 => Just(FgTarget::Game),
+                    1 => Just(FgTarget::Foreign),
+                    1 => Just(FgTarget::Null),
                 ],
             )
                 .prop_map(|(start_focused, video_mode, pre_show_fg)| {
@@ -4512,7 +4512,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         pre_show_fg,
                     }
                 }),
-            2 => Just(OpenMode::FocusedClosingGame),
+            3 => Just(OpenMode::FocusedClosingGame),
             1 => Just(OpenMode::DesktopStable),
         ]
     }
@@ -4528,16 +4528,17 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                 Just(CommitKind::StartRecording),
             ]
                 .prop_map(FgEvent::CommitInput),
-            3 => any::<bool>().prop_map(|timed_out| FgEvent::WatchTick { timed_out }),
+            4 => prop_oneof![2 => Just(true), 1 => Just(false)]
+                .prop_map(|timed_out| FgEvent::WatchTick { timed_out }),
             3 => Just(FgEvent::TriggerPromote),
-            4 => (
+            5 => (
                 any::<u8>(),
                 prop_oneof![
-                    Just(WorkerBehavior::Normal),
-                    Just(WorkerBehavior::BackoffForeignThenReturnGame),
-                    Just(WorkerBehavior::RefusedByGame),
-                    Just(WorkerBehavior::SucceedWithConfirmRace(FgTarget::Null)),
-                    Just(WorkerBehavior::SucceedWithConfirmRace(FgTarget::Foreign)),
+                    1 => Just(WorkerBehavior::Normal),
+                    2 => Just(WorkerBehavior::BackoffForeignThenReturnGame),
+                    1 => Just(WorkerBehavior::RefusedByGame),
+                    1 => Just(WorkerBehavior::SucceedWithConfirmRace(FgTarget::Null)),
+                    1 => Just(WorkerBehavior::SucceedWithConfirmRace(FgTarget::Foreign)),
                 ],
                 proptest::option::of(fg_target_strategy()),
             )
@@ -4549,7 +4550,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                     }
                 }),
             4 => any::<u8>().prop_map(|pick| FgEvent::DispatchTakeReply { pick }),
-            3 => (
+            4 => (
                 any::<u8>(),
                 any::<bool>(),
                 proptest::option::of(prop_oneof![
@@ -4566,13 +4567,13 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                 }),
             2 => any::<u8>().prop_map(|pick| FgEvent::DispatchRestoreReply { pick }),
             4 => prop_oneof![
-                Just(CloseKind::FocusLeft),
-                Just(CloseKind::ForegroundChanged),
-                Just(CloseKind::UserEsc),
-                Just(CloseKind::EndExit),
-                Just(CloseKind::EndExitOnNull),
-                Just(CloseKind::EndExitLateForeign),
-                Just(CloseKind::CloseAndHide),
+                1 => Just(CloseKind::FocusLeft),
+                1 => Just(CloseKind::ForegroundChanged),
+                1 => Just(CloseKind::UserEsc),
+                2 => Just(CloseKind::EndExit),
+                1 => Just(CloseKind::EndExitOnNull),
+                1 => Just(CloseKind::EndExitLateForeign),
+                1 => Just(CloseKind::CloseAndHide),
             ]
                 .prop_map(FgEvent::CloseOrHide),
             2 => Just(FgEvent::PressEsc),
