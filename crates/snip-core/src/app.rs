@@ -1570,24 +1570,24 @@ fn overlay_quiet_game_recording(
     }
 }
 
-/// The game monitor to start recording immediately (skipping the freeze, overlay and
-/// countdown) when `Start::Record(_)` fires while a full-screen game is in front and
-/// `[recording] game_mode` is on.
-fn instant_game_record_monitor(
+/// The verified game HWND and its monitor to start recording immediately (skipping the
+/// freeze, overlay and countdown) when `Start::Record(_)` fires while a full-screen game is
+/// in front and `[recording] game_mode` is on. The verdict and verified HWND travel together
+/// so the commit site can positively verify the game still owns foreground at commit time.
+fn instant_game_record_target(
     start: Start,
     check: Option<&FullScreenCheck>,
     recording_active: bool,
     recording_offered: bool,
     game_mode: bool,
-) -> Option<Rect> {
+) -> Option<(isize, Rect)> {
     if !matches!(start, Start::Record(_)) || recording_active || !recording_offered || !game_mode {
         return None;
     }
     let check = check?;
-    check
-        .is_full_screen_game()
-        .then_some(check.monitor)
-        .flatten()
+    let game_hwnd = check.verified_full_screen_game()?;
+    let monitor = check.monitor?;
+    Some((game_hwnd, monitor))
 }
 
 /// The region a capture of `start` takes at once, with no overlay; `None` when the overlay
@@ -4731,7 +4731,7 @@ impl App {
         self.tray_menu = None;
         self.pin_menu = None;
         self.waiting.toast = None;
-        if let Some(monitor) = instant_game_record_monitor(
+        if let Some((game_hwnd, monitor)) = instant_game_record_target(
             start,
             check.as_ref(),
             self.recorder.active(),
@@ -4743,10 +4743,27 @@ impl App {
                 .ok()
                 .filter(|ms| ms.contains(&monitor))
                 .unwrap_or_else(|| vec![monitor]);
+            // Principle 6: positive live foreground check at the moment quiet game recording
+            // commits. If foreground moved away (null, another app, or Facet itself), fail
+            // closed without starting a recording.
+            let live_fg = self.overlay.as_ref().map_or(0, Overlay::current_foreground);
+            let game_is_ours = self
+                .overlay
+                .as_ref()
+                .is_some_and(|o| o.owns_app_window(game_hwnd));
+            if live_fg != game_hwnd || game_is_ours {
+                info!(
+                    game_hwnd,
+                    live_fg,
+                    game_is_ours,
+                    "capture: game no longer owns foreground at quiet-recording commit; cancelling"
+                );
+                return;
+            }
             self.toast = None;
             info!(
                 ?monitor,
-                "capture: full-screen game in front; starting quiet recording at once"
+                game_hwnd, "capture: full-screen game in front; starting quiet recording at once"
             );
             let options = RecordOptions {
                 from_start_bar: false,
@@ -4832,10 +4849,7 @@ impl App {
         // desktop opens (`is_full_screen_app() == false`), this branch does zero extra work.
         if let Some(game_hwnd) = check
             .as_ref()
-            .filter(|c| c.is_full_screen_app())
-            .and_then(|c| c.foreground)
-            .map(|h| h as isize)
-            .filter(|&h| h != 0)
+            .and_then(FullScreenCheck::verified_full_screen_app)
         {
             let after_fg = overlay.current_foreground();
             if after_fg != 0 && after_fg != game_hwnd && !overlay.owns_app_window(after_fg) {
@@ -4939,11 +4953,13 @@ impl App {
             self.settings.recording.game_mode,
         ));
         overlay.set_full_screen_game(overlay_full_screen_game(check.as_ref()));
-        overlay.set_full_screen_open_check(
-            check
-                .as_ref()
-                .map(|c| (c.foreground.unwrap_or(0) as isize, c.is_full_screen_app())),
-        );
+        overlay.set_full_screen_open_check(check.as_ref().map(|c| {
+            if let Some(hwnd) = c.verified_full_screen_app() {
+                (hwnd, true)
+            } else {
+                (c.verified_foreground().unwrap_or(0), false)
+            }
+        }));
         overlay.set_zone_game(zone_game_window(check.as_ref(), activation));
         offer_video(overlay, &self.settings, start);
         // Windows the show would make again (a new monitor layout or device) are made now, so
@@ -9066,7 +9082,7 @@ mod tests {
             overlay.set_foreground_hooks_for_tests(|| OVERLAY_FG.get(), |_| true);
             overlay.set_full_screen_check_for_tests(|| {
                 OVERLAY_FS_CALLS.set(OVERLAY_FS_CALLS.get() + 1);
-                false
+                None
             });
         }
 
@@ -9117,6 +9133,24 @@ mod tests {
             overlay.close_for_tests();
         }
 
+        // 3. Principle 6: Win+Shift+R instant quiet game recording checks live foreground at
+        //    commit time and cancels if foreground moved to null (0) or another app.
+        app.settings.recording.enabled = true;
+        app.settings.recording.game_mode = true;
+        CAPTURE_IS_GAME.set(true);
+        for moved_fg in [0isize, DESKTOP_HWND] {
+            OVERLAY_FG.set(moved_fg);
+            app.capture(Start::Record(None));
+            assert!(
+                !app.recorder.active(),
+                "Win+Shift+R quiet game recording must not start when live foreground is {moved_fg:#x}"
+            );
+            assert!(
+                !app.overlay.as_ref().unwrap().is_open(),
+                "failed quiet game recording commit must fail closed without opening overlay"
+            );
+        }
+
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9125,12 +9159,13 @@ mod tests {
     fn instant_game_record_monitor_requires_game_mode() {
         use snip_win::NotificationState::{Busy, RunningD3dFullScreen};
         let locked = check(RunningD3dFullScreen, true, true, true);
+        let expected = |c: &FullScreenCheck| c.verified_foreground().zip(c.monitor);
         assert_eq!(
-            instant_game_record_monitor(Start::Record(None), Some(&locked), false, true, true),
-            locked.monitor
+            instant_game_record_target(Start::Record(None), Some(&locked), false, true, true),
+            expected(&locked)
         );
         assert_eq!(
-            instant_game_record_monitor(Start::Record(None), Some(&locked), false, true, false),
+            instant_game_record_target(Start::Record(None), Some(&locked), false, true, false),
             None
         );
         // Valorant lobby / menu (D3D full-screen with visible cursor) and RTS / MOBA games
@@ -9138,13 +9173,22 @@ mod tests {
         // trigger instant quiet game recording.
         let d3d_lobby = check(RunningD3dFullScreen, true, false, false);
         assert_eq!(
-            instant_game_record_monitor(Start::Record(None), Some(&d3d_lobby), false, true, true),
-            d3d_lobby.monitor
+            instant_game_record_target(Start::Record(None), Some(&d3d_lobby), false, true, true),
+            expected(&d3d_lobby)
         );
         let busy_rts = check(Busy, true, false, false);
         assert_eq!(
-            instant_game_record_monitor(Start::Record(None), Some(&busy_rts), false, true, true),
-            busy_rts.monitor
+            instant_game_record_target(Start::Record(None), Some(&busy_rts), false, true, true),
+            expected(&busy_rts)
+        );
+        // Unverified null foreground returns None even when QUNS says full-screen.
+        let null_fg = FullScreenCheck {
+            foreground: None,
+            ..locked
+        };
+        assert_eq!(
+            instant_game_record_target(Start::Record(None), Some(&null_fg), false, true, true),
+            None
         );
         // F11 browser (QUNS_BUSY covering monitor, non_game_app = true) stays on the normal
         // overlay instead of instant game recording.
@@ -9153,25 +9197,25 @@ mod tests {
             ..check(Busy, true, false, false)
         };
         assert_eq!(
-            instant_game_record_monitor(Start::Record(None), Some(&f11_browser), false, true, true),
+            instant_game_record_target(Start::Record(None), Some(&f11_browser), false, true, true),
             None
         );
         // Non-covering desktop window returns None.
         let windowed = check(Busy, false, false, false);
         assert_eq!(
-            instant_game_record_monitor(Start::Record(None), Some(&windowed), false, true, true),
+            instant_game_record_target(Start::Record(None), Some(&windowed), false, true, true),
             None
         );
         assert_eq!(
-            instant_game_record_monitor(Start::Overlay(None), Some(&locked), false, true, true),
+            instant_game_record_target(Start::Overlay(None), Some(&locked), false, true, true),
             None
         );
         assert_eq!(
-            instant_game_record_monitor(Start::Record(None), Some(&locked), true, true, true),
+            instant_game_record_target(Start::Record(None), Some(&locked), true, true, true),
             None
         );
         assert_eq!(
-            instant_game_record_monitor(Start::Record(None), Some(&locked), false, false, true),
+            instant_game_record_target(Start::Record(None), Some(&locked), false, false, true),
             None
         );
     }
@@ -11142,7 +11186,35 @@ enabled = false
             }),
         };
 
-        // First Win+Shift+R: skips freeze + overlay, starts quiet instant recording immediately.
+        // Principle 6: if live foreground moved to null (0) or another app before commit,
+        // quiet instant recording MUST fail closed and never start.
+        thread_local! {
+            static LIVE_FG: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+        }
+        app.overlay
+            .as_mut()
+            .unwrap()
+            .set_foreground_hooks_for_tests(|| LIVE_FG.get(), |_| true);
+        for bad_fg in [0isize, 0x5678] {
+            LIVE_FG.set(bad_fg);
+            app.on_trigger(Trigger::Record);
+            assert!(
+                !app.recording(),
+                "quiet game recording must fail closed when live foreground is {bad_fg:#x}"
+            );
+            assert!(
+                requests.try_recv().is_err(),
+                "no Start request may reach the recorder when live foreground is {bad_fg:#x}"
+            );
+            assert!(
+                !app.overlay.as_ref().unwrap().is_open(),
+                "failed quiet game recording must not open the overlay"
+            );
+        }
+
+        // First Win+Shift+R with confirmed game foreground: skips freeze + overlay, starts
+        // quiet instant recording immediately.
+        LIVE_FG.set(0x1234);
         app.on_trigger(Trigger::Record);
         assert!(
             !freeze_called.load(Ordering::SeqCst),

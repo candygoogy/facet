@@ -84,18 +84,20 @@ struct Job {
     ours: Vec<isize>,
     hides: u64,
     asked: Instant,
+    restore_revoke: snip_win::RestoreRevoke,
 }
 
 /// Asks the helper thread to give the foreground to `target`, the window it was taken
 /// from, if it is still on one of the overlay's windows `ours` when the helper gets to
 /// it (a click the user made elsewhere wins) and the overlay has not hidden since. The
 /// default [`super::State`] hook; tests replace it.
-pub(super) fn hand_back(target: isize, ours: Vec<isize>) {
+pub(super) fn hand_back(target: isize, ours: Vec<isize>, restore_revoke: snip_win::RestoreRevoke) {
     let job = Job {
         target,
         ours,
         hides: HIDES.load(Ordering::Relaxed),
         asked: Instant::now(),
+        restore_revoke,
     };
     // Without the helper the hide gives the foreground back.
     if let Some(tx) = helper() {
@@ -131,10 +133,10 @@ fn helper() -> Option<&'static Sender<Job>> {
 /// On the helper thread: [`hand_back`]'s checks, then `SetForegroundWindow`.
 fn run(job: &Job) {
     let waited_ms = ms_since(job.asked);
-    if HIDES.load(Ordering::Relaxed) != job.hides {
+    if HIDES.load(Ordering::Relaxed) != job.hides || job.restore_revoke.is_revoked() {
         info!(
             waited_ms,
-            "overlay: foreground hand-back dropped, the windows hid first"
+            "overlay: foreground hand-back dropped, the windows hid or restore was revoked"
         );
         return;
     }
@@ -144,10 +146,16 @@ fn run(job: &Job) {
     unsafe {
         let fg = GetForegroundWindow().0 as isize;
         if fg == 0 || !job.ours.contains(&fg) {
+            if fg != 0 && fg != job.target {
+                job.restore_revoke.revoke();
+            }
             info!(
                 waited_ms,
                 "overlay: foreground hand-back skipped, the foreground moved"
             );
+            return;
+        }
+        if job.restore_revoke.is_revoked() {
             return;
         }
         if !IsWindow(Some(target)).as_bool() || IsIconic(target).as_bool() {

@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use snip_geometry::{Layout, Monitor, MonitorId, Rect};
@@ -992,25 +992,40 @@ fn full_screen_from_state(
     }
 }
 
-/// Fast check for whether a full-screen program is currently in front.
+/// Fast check returning the exact verified non-zero foreground HWND when a full-screen
+/// program is currently in front, or `None` otherwise.
 ///
-/// Checks `SHQueryUserNotificationState` first and only queries the foreground window and its
+/// The verdict and the HWND travel together so callers bind exactly the window that passed
+/// the check rather than reading `GetForegroundWindow()` separately. Checks
+/// `SHQueryUserNotificationState` first and only queries the foreground window and its
 /// monitor when Windows reports `QUNS_RUNNING_D3D_FULL_SCREEN` or `QUNS_BUSY`, skipping
 /// `GetCursorInfo` and `GetClipCursor`.
-pub fn is_full_screen_app() -> bool {
+pub fn full_screen_app_hwnd() -> Option<isize> {
     // SAFETY: plain call; the state is returned by value.
     let state = match unsafe { SHQueryUserNotificationState() } {
         Ok(s) => NotificationState::from_quns(s),
-        Err(_) => return false,
+        Err(_) => return None,
     };
     match state {
         NotificationState::RunningD3dFullScreen => {
             // SAFETY: plain query; require a verified non-zero foreground HWND.
-            !unsafe { GetForegroundWindow() }.is_invalid()
+            let fg = unsafe { GetForegroundWindow() };
+            (!fg.is_invalid()).then_some(fg.0 as isize)
         }
-        NotificationState::Busy => foreground_monitor_and_cover().1,
-        _ => false,
+        NotificationState::Busy => {
+            let (fg, _, covered) = foreground_window_monitor_and_cover();
+            (covered && !fg.is_invalid()).then_some(fg.0 as isize)
+        }
+        _ => None,
     }
+}
+
+/// Fast check for whether a full-screen program is currently in front.
+///
+/// Delegates to [`full_screen_app_hwnd`]; callers that bind or target the foreground window
+/// should call [`full_screen_app_hwnd`] directly so the verdict and verified HWND stay coupled.
+pub fn is_full_screen_app() -> bool {
+    full_screen_app_hwnd().is_some()
 }
 
 fn foreground_window_monitor_and_cover() -> (HWND, Option<Rect>, bool) {
@@ -1033,11 +1048,6 @@ fn foreground_window_monitor_and_cover() -> (HWND, Option<Rect>, bool) {
         });
     let covered = matches!((window, monitor), (Some(w), Some(m)) if covers(w, m));
     (foreground, monitor, covered)
-}
-
-fn foreground_monitor_and_cover() -> (Option<Rect>, bool) {
-    let (_, monitor, covered) = foreground_window_monitor_and_cover();
-    (monitor, covered)
 }
 
 /// Whether `window` covers all of `monitor` (it may reach past it).
@@ -1076,6 +1086,22 @@ impl FullScreenCheck {
     /// Verified non-zero foreground HWND read for this check, or `None` when null/unavailable.
     pub fn verified_foreground(&self) -> Option<isize> {
         self.foreground.map(|h| h as isize).filter(|&h| h != 0)
+    }
+
+    /// Exact verified non-zero foreground HWND when a full-screen program is in front, or
+    /// `None` otherwise. Keeps the verdict and the verified HWND coupled.
+    pub fn verified_full_screen_app(&self) -> Option<isize> {
+        self.is_full_screen_app()
+            .then(|| self.verified_foreground())
+            .flatten()
+    }
+
+    /// Exact verified non-zero foreground HWND when a full-screen game is in front, or
+    /// `None` otherwise. Keeps the verdict and the verified HWND coupled.
+    pub fn verified_full_screen_game(&self) -> Option<isize> {
+        self.is_full_screen_game()
+            .then(|| self.verified_foreground())
+            .flatten()
     }
 
     /// Whether a full-screen program with a verified non-zero foreground window is in front
@@ -1426,24 +1452,57 @@ impl ForegroundToken {
     }
 }
 
+/// Shared per-session revocation flag passed to every helper worker job (take and restore)
+/// for a session. Any foreign foreground observation on either the UI thread or a worker
+/// thread calls [`RestoreRevoke::revoke`], permanently preventing any queued or subsequent
+/// restore (including one carrying `allow_none_until`) from executing for that session.
+#[derive(Clone, Debug, Default)]
+pub struct RestoreRevoke {
+    revoked: Arc<AtomicBool>,
+}
+
+impl RestoreRevoke {
+    /// Creates a fresh unrevoked handle for a new session.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Permanently revokes restore permission for this session.
+    pub fn revoke(&self) {
+        self.revoked.store(true, Ordering::SeqCst);
+    }
+
+    /// True once any foreign observation (on the UI thread or any helper worker) has revoked
+    /// restore permission for this session.
+    pub fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::SeqCst)
+    }
+}
+
 /// Outcome recorded by the foreground helper worker for a [`ForegroundRequest`], carrying
-/// the foreground HWND observed at the decisive check so the UI thread never loses sight of
-/// a foreign switch that occurred during backoff, attach, or settle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// every foreground HWND observed during the job so the UI thread has a single source of
+/// truth for what happened to the foreground (including switches during backoff, attach,
+/// or settle).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForegroundReply {
-    /// Whether `SetForegroundWindow` reported success (or target was already in front).
+    /// Whether `SetForegroundWindow` reported success (or target was already in front)
+    /// without observing a foreign foreground switch.
     pub set: bool,
-    /// Foreground HWND observed by the helper at the decisive check (preserving any foreign
-    /// window observed during backoff, attach, or settle; `0` when null/unavailable).
+    /// Every foreground HWND observed by the helper worker during this job (consecutive
+    /// duplicates collapsed while preserving transition order, e.g. `[GAME, OTHER, GAME]`
+    /// or `[GAME, 0, GAME]`).
+    pub observed: Vec<isize>,
+    /// Decisive foreground HWND observed by the helper (preserving the first foreign window
+    /// observed if any, otherwise the last observed HWND; `0` when none).
     pub observed_foreground: isize,
 }
 
-/// Lock-free reply slot attached to a [`ForegroundRequest`] so the helper thread publishes
-/// [`ForegroundReply`] (including any foreign HWND seen during backoff) before posting the
-/// completion message back to the UI window.
+/// Reply slot attached to a [`ForegroundRequest`] so the helper thread publishes
+/// [`ForegroundReply`] (including every observed HWND) before posting the completion
+/// message back to the UI window. Polling an unfinished slot is a single atomic load.
 #[derive(Clone, Debug, Default)]
 pub struct ForegroundReplySlot {
-    inner: Arc<(AtomicBool, AtomicBool, AtomicIsize)>,
+    inner: Arc<(AtomicBool, Mutex<Option<ForegroundReply>>)>,
 }
 
 impl ForegroundReplySlot {
@@ -1454,10 +1513,7 @@ impl ForegroundReplySlot {
 
     /// Publishes `reply` with release semantics before notifying the UI thread.
     pub fn store(&self, reply: ForegroundReply) {
-        self.inner.1.store(reply.set, Ordering::Relaxed);
-        self.inner
-            .2
-            .store(reply.observed_foreground, Ordering::Relaxed);
+        *crate::lock(&self.inner.1) = Some(reply);
         self.inner.0.store(true, Ordering::Release);
     }
 
@@ -1466,10 +1522,47 @@ impl ForegroundReplySlot {
         if !self.inner.0.load(Ordering::Acquire) {
             return None;
         }
-        Some(ForegroundReply {
-            set: self.inner.1.load(Ordering::Relaxed),
-            observed_foreground: self.inner.2.load(Ordering::Relaxed),
-        })
+        crate::lock(&self.inner.1).clone()
+    }
+}
+
+/// Outcome recorded by the restore helper worker for a [`RestoreForegroundRequest`],
+/// carrying every foreground HWND observed so the UI thread permanently revokes restore
+/// permission on any foreign observation instead of retrying at hide time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreReply {
+    /// Whether foreground reached (or was already on) `req.target`.
+    pub restored: bool,
+    /// Every foreground HWND observed by the restore worker during this job.
+    pub observed: Vec<isize>,
+}
+
+/// Reply slot attached to a [`RestoreForegroundRequest`] so the restore helper publishes
+/// [`RestoreReply`] before posting its completion message. Polling an unfinished slot is
+/// a single atomic load.
+#[derive(Clone, Debug, Default)]
+pub struct RestoreReplySlot {
+    inner: Arc<(AtomicBool, Mutex<Option<RestoreReply>>)>,
+}
+
+impl RestoreReplySlot {
+    /// Creates an empty restore reply slot.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Publishes `reply` with release semantics before notifying the UI thread.
+    pub fn store(&self, reply: RestoreReply) {
+        *crate::lock(&self.inner.1) = Some(reply);
+        self.inner.0.store(true, Ordering::Release);
+    }
+
+    /// Reads the published [`RestoreReply`], or `None` if nothing has been stored yet.
+    pub fn load(&self) -> Option<RestoreReply> {
+        if !self.inner.0.load(Ordering::Acquire) {
+            return None;
+        }
+        crate::lock(&self.inner.1).clone()
     }
 }
 
@@ -1490,9 +1583,11 @@ pub struct ForegroundRequest {
     /// attaching or switching foreground.
     pub token: ForegroundToken,
     /// Shared reply slot populated by the helper before posting `msg` so the UI thread learns
-    /// the exact foreground HWND observed at abort/completion (including switches during
-    /// backoff).
+    /// every foreground HWND observed during the job (including switches during backoff).
     pub reply: ForegroundReplySlot,
+    /// Per-session permanent restore revocation flag tripped if the helper observes a
+    /// foreign foreground window.
+    pub restore_revoke: RestoreRevoke,
 }
 
 const HELPER_RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(8);
@@ -1595,18 +1690,26 @@ fn run_foreground_helper_job(
     let mut set = false;
     let mut switched = false;
     struct ObservedFg {
+        all: Vec<isize>,
         last: isize,
         foreign: Option<isize>,
     }
     impl ObservedFg {
         fn note(&mut self, req: &ForegroundRequest, fg: isize) {
+            if self.all.last().copied() != Some(fg) {
+                self.all.push(fg);
+            }
             self.last = fg;
-            if is_foreign_to_request(req, fg) && self.foreign.is_none() {
-                self.foreign = Some(fg);
+            if is_foreign_to_request(req, fg) {
+                if self.foreign.is_none() {
+                    self.foreign = Some(fg);
+                }
+                req.restore_revoke.revoke();
             }
         }
     }
     let mut obs = ObservedFg {
+        all: Vec::new(),
         last: 0,
         foreign: None,
     };
@@ -1723,13 +1826,15 @@ fn run_foreground_helper_job(
         }
     }
     let final_observed = obs.foreign.unwrap_or(obs.last);
+    let final_set = set && obs.foreign.is_none();
     let outcome = HelperOutcome {
-        set,
-        post: req.token.is_live() || switched,
+        set: final_set,
+        post: req.token.is_live() || switched || obs.foreign.is_some(),
         observed_foreground: final_observed,
     };
     req.reply.store(ForegroundReply {
         set: outcome.set,
+        observed: obs.all,
         observed_foreground: outcome.observed_foreground,
     });
     outcome
@@ -1760,6 +1865,12 @@ pub struct RestoreForegroundRequest {
     /// Live token cancelled whenever a newer acquisition starts, ownership is confirmed,
     /// a new overlay session starts, or windows are destroyed.
     pub token: ForegroundToken,
+    /// Shared reply slot populated by the restore worker with every foreground HWND observed
+    /// so the UI thread permanently revokes restore permission on any foreign observation.
+    pub reply: RestoreReplySlot,
+    /// Per-session permanent restore revocation flag; checked before restoring (including
+    /// on null foreground) and permanently tripped if the worker observes any foreign window.
+    pub restore_revoke: RestoreRevoke,
 }
 
 trait RestoreOps {
@@ -1794,22 +1905,52 @@ impl RestoreOps for Win32RestoreOps {
 }
 
 fn run_restore_foreground_job(req: &RestoreForegroundRequest, ops: &mut impl RestoreOps) -> bool {
-    if req.target == 0 || !req.token.is_live() || !ops.is_window_restorable(req.target) {
+    let mut observed = Vec::new();
+    if req.target == 0
+        || !req.token.is_live()
+        || req.restore_revoke.is_revoked()
+        || !ops.is_window_restorable(req.target)
+    {
+        req.reply.store(RestoreReply {
+            restored: false,
+            observed,
+        });
         return false;
     }
     let current = ops.get_foreground();
+    observed.push(current);
     if current == req.target {
+        req.reply.store(RestoreReply {
+            restored: true,
+            observed,
+        });
         return true;
     }
     let ours = if current == 0 {
-        req.allow_none_until.is_some_and(|until| ops.now() <= until)
+        !req.restore_revoke.is_revoked()
+            && req.allow_none_until.is_some_and(|until| ops.now() <= until)
+    } else if req.expected_ours.contains(&current) {
+        true
     } else {
-        req.expected_ours.contains(&current)
+        // Any non-zero window that is neither `req.target` nor our overlay revokes restore
+        // permission permanently for this session (including any queued hide-time null
+        // allowance).
+        req.restore_revoke.revoke();
+        false
     };
-    if !ours || !req.token.is_live() {
+    if !ours || !req.token.is_live() || req.restore_revoke.is_revoked() {
+        req.reply.store(RestoreReply {
+            restored: false,
+            observed,
+        });
         return false;
     }
-    ops.set_foreground(req.target)
+    let ok = ops.set_foreground(req.target);
+    req.reply.store(RestoreReply {
+        restored: ok,
+        observed,
+    });
+    ok
 }
 
 /// Operations hook for exercising the real foreground helper worker guards in crate tests
@@ -2669,6 +2810,7 @@ mod tests {
             expected_foreground: GAME,
             token: gate.next_token(),
             reply: ForegroundReplySlot::new(),
+            restore_revoke: RestoreRevoke::new(),
         };
         let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |_, _, n| {
             if n == 1 {
@@ -2698,6 +2840,7 @@ mod tests {
 
         // 1. User Alt+Tabs to OTHER during backoff: retry must not steal focus from OTHER.
         let gate = ForegroundGate::new();
+        let revoke = RestoreRevoke::new();
         let req = ForegroundRequest {
             hwnd: OVERLAY,
             msg: 0x8000,
@@ -2705,6 +2848,7 @@ mod tests {
             expected_foreground: GAME,
             token: gate.next_token(),
             reply: ForegroundReplySlot::new(),
+            restore_revoke: revoke.clone(),
         };
         let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |fg, _, n| {
             if n == 1 {
@@ -2717,6 +2861,10 @@ mod tests {
         assert_eq!(ops.foreground, OTHER);
         assert!(!outcome.set);
         assert!(outcome.post);
+        assert!(
+            revoke.is_revoked(),
+            "foreign observation during backoff must permanently revoke session restore"
+        );
         assert_eq!(
             outcome.observed_foreground, OTHER,
             "worker must preserve foreign HWND seen during backoff"
@@ -2725,9 +2873,10 @@ mod tests {
             req.reply.load(),
             Some(ForegroundReply {
                 set: false,
+                observed: vec![GAME, OTHER],
                 observed_foreground: OTHER,
             }),
-            "reply slot must expose observed foreign HWND to the UI thread"
+            "reply slot must expose every observed HWND including the foreign switch"
         );
 
         // 2. Target becomes hidden during backoff: retry must not attach or switch.
@@ -2738,6 +2887,7 @@ mod tests {
             expected_foreground: GAME,
             token: gate.next_token(),
             reply: ForegroundReplySlot::new(),
+            restore_revoke: RestoreRevoke::new(),
         };
         let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |_, vis, n| {
             if n == 1 {
@@ -2760,6 +2910,7 @@ mod tests {
             expected_foreground: GAME,
             token,
             reply: ForegroundReplySlot::new(),
+            restore_revoke: RestoreRevoke::new(),
         };
         let mut ops = MockForegroundOps::new(GAME, true, vec![true], |_, _, _| {});
         let outcome = run_foreground_helper_job(&req, &mut ops);
@@ -2829,6 +2980,7 @@ mod tests {
             expected_foreground: GAME,
             token: gate.next_token(),
             reply: ForegroundReplySlot::new(),
+            restore_revoke: RestoreRevoke::new(),
         };
         let mut ops = AttachMutationOps {
             foreground: GAME,
@@ -2853,6 +3005,7 @@ mod tests {
 
         // 2. Foreground changes to OTHER inside AttachThreadInput: never steal from OTHER, always detach.
         let gate = ForegroundGate::new();
+        let revoke = RestoreRevoke::new();
         let req = ForegroundRequest {
             hwnd: OVERLAY,
             msg: 0x8000,
@@ -2860,6 +3013,7 @@ mod tests {
             expected_foreground: GAME,
             token: gate.next_token(),
             reply: ForegroundReplySlot::new(),
+            restore_revoke: revoke.clone(),
         };
         let mut ops = AttachMutationOps {
             foreground: GAME,
@@ -2881,6 +3035,7 @@ mod tests {
         assert_eq!(ops.foreground, OTHER);
         assert!(!outcome.set);
         assert!(outcome.post);
+        assert!(revoke.is_revoked());
         assert_eq!(
             outcome.observed_foreground, OTHER,
             "worker must preserve foreign HWND seen during attach"
@@ -2889,6 +3044,7 @@ mod tests {
             req.reply.load(),
             Some(ForegroundReply {
                 set: false,
+                observed: vec![GAME, OTHER],
                 observed_foreground: OTHER,
             })
         );
@@ -2902,6 +3058,7 @@ mod tests {
             expected_foreground: GAME,
             token: gate.next_token(),
             reply: ForegroundReplySlot::new(),
+            restore_revoke: RestoreRevoke::new(),
         };
         let mut ops = AttachMutationOps {
             foreground: GAME,
@@ -2959,23 +3116,27 @@ mod tests {
         }
 
         let t0 = Instant::now();
-        let make_req =
-            |target: isize, allow_none_until: Option<Instant>, token: ForegroundToken| {
-                RestoreForegroundRequest {
-                    target,
-                    expected_ours: vec![OVERLAY],
-                    allow_none_until,
-                    take_generation: 1,
-                    notify_hwnd: 0,
-                    msg: 0,
-                    wparam: 0,
-                    token,
-                }
-            };
+        let make_req = |target: isize,
+                        allow_none_until: Option<Instant>,
+                        token: ForegroundToken,
+                        restore_revoke: RestoreRevoke| {
+            RestoreForegroundRequest {
+                target,
+                expected_ours: vec![OVERLAY],
+                allow_none_until,
+                take_generation: 1,
+                notify_hwnd: 0,
+                msg: 0,
+                wparam: 0,
+                token,
+                reply: RestoreReplySlot::new(),
+                restore_revoke,
+            }
+        };
 
         // 1. Live token while our overlay still holds foreground -> restores GAME.
         let gate = ForegroundGate::new();
-        let req = make_req(GAME, None, gate.next_token());
+        let req = make_req(GAME, None, gate.next_token(), RestoreRevoke::new());
         let mut ops = MockRestoreOps {
             foreground: OVERLAY,
             restorable: true,
@@ -2985,11 +3146,23 @@ mod tests {
         assert!(run_restore_foreground_job(&req, &mut ops));
         assert_eq!(ops.set_calls, 1);
         assert_eq!(ops.foreground, GAME);
+        assert_eq!(
+            req.reply.load(),
+            Some(RestoreReply {
+                restored: true,
+                observed: vec![OVERLAY],
+            })
+        );
 
         // 2. Cancelled token (new acquisition or success) -> never steals focus back to GAME.
         let token = gate.next_token();
         gate.cancel();
-        let req = make_req(GAME, Some(t0 + Duration::from_millis(80)), token);
+        let req = make_req(
+            GAME,
+            Some(t0 + Duration::from_millis(80)),
+            token,
+            RestoreRevoke::new(),
+        );
         let mut ops = MockRestoreOps {
             foreground: OVERLAY,
             restorable: true,
@@ -2999,11 +3172,15 @@ mod tests {
         assert!(!run_restore_foreground_job(&req, &mut ops));
         assert_eq!(ops.set_calls, 0);
 
-        // 3. Another app already holds foreground -> never steals focus from OTHER.
+        // 3. Another app already holds foreground -> never steals focus from OTHER, records
+        //    OTHER in `reply.observed`, and permanently revokes `restore_revoke` so even a
+        //    subsequent live null-allowance restore for the same session cannot fire.
+        let session_revoke = RestoreRevoke::new();
         let req = make_req(
             GAME,
             Some(t0 + Duration::from_millis(80)),
             gate.next_token(),
+            session_revoke.clone(),
         );
         let mut ops = MockRestoreOps {
             foreground: OTHER,
@@ -3014,10 +3191,31 @@ mod tests {
         assert!(!run_restore_foreground_job(&req, &mut ops));
         assert_eq!(ops.set_calls, 0);
         assert_eq!(ops.foreground, OTHER);
+        assert_eq!(
+            req.reply.load(),
+            Some(RestoreReply {
+                restored: false,
+                observed: vec![OTHER],
+            })
+        );
+        assert!(session_revoke.is_revoked());
+        let follow_up_null = make_req(
+            GAME,
+            Some(t0 + Duration::from_millis(80)),
+            gate.next_token(),
+            session_revoke,
+        );
+        ops.foreground = 0;
+        ops.now = t0 + Duration::from_millis(20);
+        assert!(
+            !run_restore_foreground_job(&follow_up_null, &mut ops),
+            "worker foreign observation must permanently revoke null-allowance restore"
+        );
+        assert_eq!(ops.set_calls, 0);
 
         // 4. Null foreground (0) is allowed ONLY within the bounded `allow_none_until` window:
         //    disallowed when None, disallowed once expired, allowed before expiry.
-        let req_disallow = make_req(GAME, None, gate.next_token());
+        let req_disallow = make_req(GAME, None, gate.next_token(), RestoreRevoke::new());
         let mut ops = MockRestoreOps {
             foreground: 0,
             restorable: true,
@@ -3031,6 +3229,7 @@ mod tests {
             GAME,
             Some(t0 + Duration::from_millis(80)),
             gate.next_token(),
+            RestoreRevoke::new(),
         );
         ops.now = t0 + Duration::from_millis(81);
         assert!(
@@ -3043,6 +3242,7 @@ mod tests {
             GAME,
             Some(t0 + Duration::from_millis(80)),
             gate.next_token(),
+            RestoreRevoke::new(),
         );
         ops.now = t0 + Duration::from_millis(40);
         assert!(run_restore_foreground_job(&req_within, &mut ops));

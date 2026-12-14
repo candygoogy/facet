@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::logging::{log_fade, log_highlight};
 use super::{
-    Activation, Cancel, Closing, DIM_TIME, EXIT_TIME, EXTRACT_TIMER, Exit, FADE_TIMER, Go,
+    Cancel, Closing, CommitToken, DIM_TIME, EXIT_TIME, EXTRACT_TIMER, Exit, FADE_TIMER, Go,
     HINT_TIMER, LOUPE_TIMER, Overlay, OverlayResult, SHELL_TIMER, Session, SessionMode, Stage,
     State, TOOLTIP_TIMER, Taker, WATCH_TIMER,
 };
@@ -94,17 +94,53 @@ impl Overlay {
 }
 
 impl State {
-    /// The user closed the overlay with `result`: see [`State::close_as`].
-    pub(super) fn finish(&mut self, result: OverlayResult) {
-        self.close_as(result, Closing::User);
+    /// Closes the overlay with a non-`Cancelled` `result`, requiring a [`CommitToken`]
+    /// minted by the foreground guard.
+    pub(super) fn finish_result(&mut self, result: OverlayResult, token: CommitToken) {
+        self.close_with_result(result, Closing::User, token);
     }
 
-    /// Closes the overlay, if open, with `result`, which goes to the caller at once with the
-    /// frozen screen. Then the windows fade out or hide at once, as [`fades_out`] decides.
-    pub(super) fn close_as(&mut self, result: OverlayResult, how: Closing) {
-        if !matches!(result, OverlayResult::Cancelled) && !self.guard_commit_result() {
+    /// Closes the overlay as cancelled by the user (Esc, Close, Discard, Alt+F4).
+    pub(super) fn finish_cancelled(&mut self) {
+        self.close_cancelled(Closing::User);
+    }
+
+    /// Closes the overlay as `OverlayResult::Cancelled`, never committing a capture or
+    /// recording.
+    pub(super) fn close_cancelled(&mut self, how: Closing) {
+        let Some(s) = &self.session else { return };
+        let fade = !s.windows_hidden
+            && fades_out(
+                how,
+                &OverlayResult::Cancelled,
+                s.animations,
+                self.record_fades,
+            );
+        let Some(mut session) = self.end_session() else {
             return;
+        };
+        if let Some(frozen) = session.frozen.take() {
+            self.commit_cancelled(frozen);
         }
+        if fade {
+            self.start_exit(session, None, None, false, false, None, false, true, true);
+        } else {
+            self.hide(session);
+        }
+    }
+
+    /// Closes the overlay with a non-`Cancelled` `result` backed by a guard-minted
+    /// [`CommitToken`], then fades out or hides the windows as [`fades_out`] decides.
+    pub(super) fn close_with_result(
+        &mut self,
+        result: OverlayResult,
+        how: Closing,
+        token: CommitToken,
+    ) {
+        debug_assert!(
+            !matches!(result, OverlayResult::Cancelled),
+            "close_with_result is only for non-Cancelled results; use close_cancelled"
+        );
         let Some(s) = &mut self.session else { return };
         let fade = !s.windows_hidden && fades_out(how, &result, s.animations, self.record_fades);
         // Submit before releasing the pointer. Only a settled, unmarked picture is final.
@@ -141,7 +177,7 @@ impl State {
         // shape just as the pin's windows show (suspected cause of a pin's rare 9.4 ms more).
         let click_through_now = !matches!(result, OverlayResult::Pin(..));
         if let Some(frozen) = session.frozen.take() {
-            self.result = Some((result, super::CaptureSource { frozen, read }));
+            self.commit_result(result, super::CaptureSource { frozen, read }, token);
         }
         if fade {
             self.start_exit(
@@ -162,16 +198,13 @@ impl State {
 
     /// Closes the overlay immediately into an instant recording (no hold, no dim fade) so
     /// the overlay's dim never appears in frame 1 when countdown is overridden to off.
-    pub(super) fn finish_instant_record(&mut self, result: OverlayResult) {
-        if !self.guard_commit_result() {
-            return;
-        }
+    pub(super) fn finish_instant_record(&mut self, result: OverlayResult, token: CommitToken) {
         self.record_bar_reveal_delay_ms = 0;
         let Some(mut session) = self.end_session() else {
             return;
         };
         if let Some(frozen) = session.frozen.take() {
-            self.result = Some((result, frozen.into()));
+            self.commit_result(result, frozen.into(), token);
         }
         self.hide(session);
     }
@@ -179,20 +212,22 @@ impl State {
     /// The Text extractor closed with `result` before its glow had shown long enough: the
     /// result goes to the caller at once (the text to the clipboard), the bars go, and the
     /// glow keeps turning until `until`; then the windows fade out (or hide, without
-    /// Windows' "Animation effects") as [`State::close_as`] has them ([`State::end_hold`]).
-    pub(super) fn finish_held(&mut self, result: OverlayResult, until: Instant) {
-        if !self.guard_commit_result() {
-            return;
-        }
+    /// Windows' "Animation effects") as [`State::close_with_result`] has them ([`State::end_hold`]).
+    pub(super) fn finish_held(
+        &mut self,
+        result: OverlayResult,
+        until: Instant,
+        token: CommitToken,
+    ) {
         if until <= Instant::now() {
-            self.finish(result);
+            self.finish_result(result, token);
             return;
         }
         let Some(mut session) = self.end_session() else {
             return;
         };
         if let Some(frozen) = session.frozen.take() {
-            self.result = Some((result, frozen.into()));
+            self.commit_result(result, frozen.into(), token);
         }
         self.start_exit(
             session,
@@ -218,16 +253,13 @@ impl State {
     /// - otherwise (instant-record selection without a standing toolbar), retracting/fading
     ///   the selection frame into the arriving accent border while fading out the capture bar.
     ///
-    /// Without a countdown or animations, hides immediately as [`State::finish`].
+    /// Without a countdown or animations, hides immediately as [`State::finish_result`].
     pub(super) fn finish_record_handoff(
         &mut self,
         result: OverlayResult,
         morph_target: Option<(snip_render::Bar, snip_render::RecordBarState)>,
+        token: CommitToken,
     ) {
-        if !self.guard_commit_result() {
-            self.record_bar_reveal_delay_ms = 0;
-            return;
-        }
         let should_hold = self.session.as_ref().is_some_and(|s| {
             self.record_fades
                 && s.animations
@@ -236,10 +268,10 @@ impl State {
         });
         if !should_hold {
             if self.record_countdown_override == Some(false) {
-                self.finish_instant_record(result);
+                self.finish_instant_record(result, token);
             } else {
                 self.record_bar_reveal_delay_ms = 0;
-                self.finish(result);
+                self.finish_result(result, token);
             }
             return;
         }
@@ -248,7 +280,7 @@ impl State {
             return;
         };
         if let Some(frozen) = session.frozen.take() {
-            self.result = Some((result, frozen.into()));
+            self.commit_result(result, frozen.into(), token);
         }
         let now = Instant::now();
         let show_capture_bar = !super::misclick::bar_away(&session);
@@ -457,6 +489,7 @@ impl State {
     /// Hides the windows and lets their pictures go; the device's GPU priority and, with
     /// `session` dropped, the process's priorities go back.
     fn hide(&mut self, mut session: Session) {
+        self.poll_worker_observations();
         self.cancel_foreground_helper(false);
         if let Some(before) = session.gpu_priority_before {
             self.renderer.set_gpu_priority(before);
@@ -472,7 +505,6 @@ impl State {
                 super::set_no_activate(w.hwnd, true);
             }
         }
-        self.restore_foreground_if_ours(&mut session, true);
         // The edge strips go first: the dim is out by now (or everything goes at once for a
         // new capture), and the row they cover shows the same picture.
         for w in &mut self.windows {
@@ -482,8 +514,24 @@ impl State {
                 w.strip_shown = false;
             }
         }
+        // Single pre-hide foreground read: used for deciding `fg_index` and, on ordinary
+        // desktop sessions, running synchronous restore before hiding. For game sessions,
+        // prove `Facet { overlay: true }` BEFORE hiding, hide the overlay windows first, and
+        // ONLY THEN re-check live foreground and queue the final hide helper restore (with
+        // `allow_none_until`) if foreground did not move to a foreign app or back to the game.
+        // That eliminates any race window where a helper worker with `allow_none_until` runs
+        // before the post-hide foreign check completes.
         let fg = (self.foreground)();
         let fg_index = self.windows.iter().position(|w| w.hwnd.0 as isize == fg);
+        let over_game = session.restore_over_game
+            || session.full_screen_game.is_some()
+            || session.open_full_screen_app.1;
+        let pre_hide_game_ours = if over_game {
+            self.can_queue_hide_game_restore(&mut session, fg)
+        } else {
+            let _ = self.restore_foreground_if_ours_with(&mut session, true, fg);
+            false
+        };
         let place = self.place;
         let hide_one = |w: &mut super::Window| {
             // The zone line and hint layer show nothing; their small virtual surfaces stay
@@ -523,6 +571,17 @@ impl State {
             && let Some(w) = self.windows.get_mut(i)
         {
             hide_one(w);
+        }
+        // Final hide check for game sessions: only reached when Facet owned the foreground
+        // right before `ShowWindow(SW_HIDE)`. Re-read foreground AFTER hiding:
+        // - `Foreign(_)`: permanently revoke restore, NEVER queue a worker job.
+        // - `Game(_)`: Windows already restored the game, no helper job needed.
+        // - `Unknown` (null `0` caused by hiding our own foreground window) or still
+        //   `Facet { overlay: true }`: queue the single final hide restore with bounded
+        //   `allow_none_until`.
+        if pre_hide_game_ours {
+            let after_fg = (self.foreground)();
+            self.finish_hide_game_restore(&mut session, after_fg);
         }
         // Left out of captures for a pointer-free picture: they are retired, never set back
         // to `WDA_NONE` (after an excluded window was hidden and set back,
@@ -628,16 +687,24 @@ impl State {
     /// ([`State::restore_foreground_if_ours`]); once handed back, it is not ours and the
     /// hide leaves it.
     pub(super) fn hand_back_if_ours(&mut self) {
-        let Some((restore_allowed, target, took_focus)) = self.exit.as_ref().map(|e| {
+        if self.poll_worker_observations() {
+            return;
+        }
+        let Some((restore_allowed, target, had_focus)) = self.exit.as_ref().map(|e| {
             (
                 e.session.restore_allowed,
                 e.session.shown_over,
-                e.session.activation == Activation::Focused || e.session.had_focus,
+                e.session.had_focus,
             )
         }) else {
             return;
         };
-        if self.restore_revoked || !restore_allowed || !took_focus {
+        if self.restore_revoked
+            || self.session_restore_revoke.is_revoked()
+            || !restore_allowed
+            || !had_focus
+            || self.has_unresolved_foreground_job()
+        {
             return;
         }
         let ours: Vec<isize> = self.windows.iter().map(|w| w.hwnd.0 as isize).collect();
@@ -647,7 +714,7 @@ impl State {
         let current = (self.foreground)();
         match self.bound_check_with(target, current) {
             super::BoundForeground::Facet { overlay: true, .. } => {
-                (self.hand_back)(target, ours);
+                (self.hand_back)(target, ours, self.session_restore_revoke.clone());
             }
             super::BoundForeground::Foreign(_) => {
                 self.revoke_all_restore();
@@ -719,6 +786,10 @@ impl State {
     /// Ends the fade, if one runs, and hides the windows; `complete` when it ran to its
     /// end. True when there was one.
     pub(super) fn end_exit(&mut self, complete: bool) -> bool {
+        if self.exit.is_none() {
+            return false;
+        }
+        self.poll_worker_observations();
         let Some(mut exit) = self.exit.take() else {
             return false;
         };

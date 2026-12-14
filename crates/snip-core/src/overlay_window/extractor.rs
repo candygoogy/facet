@@ -645,7 +645,13 @@ impl State {
         {
             let text = options.copied(&all).into_owned();
             let at = s.bar.rect;
-            self.finish_held(OverlayResult::TextCopied { text, at }, released + GLOW_HELD);
+            if let Some(token) = self.guard_commit_result() {
+                self.finish_held(
+                    OverlayResult::TextCopied { text, at },
+                    released + GLOW_HELD,
+                    token,
+                );
+            }
             return;
         }
         if found == Found::Text {

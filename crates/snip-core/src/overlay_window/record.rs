@@ -184,9 +184,9 @@ impl State {
     /// warm-up did the same toggle around its hidden show, with the
     /// same symptom; a capture that never toggles it leaves the pop-ups working.
     pub(super) fn start_recording(&mut self) {
-        if !self.guard_commit_result() {
+        let Some(token) = self.guard_commit_result() else {
             return;
-        }
+        };
         let Some(s) = &mut self.session else { return };
         let Some(region) = s.selection.region().cloned() else {
             return;
@@ -231,7 +231,7 @@ impl State {
         // Quiet game recordings hide the Countdown window, so skip the 3-2-1 countdown and
         // hide the overlay at once instead of waiting invisibly for 3 seconds.
         self.record_countdown_override = quiet_game.then_some(false);
-        self.finish_record_handoff(OverlayResult::Record(selection), morph_target);
+        self.finish_record_handoff(OverlayResult::Record(selection), morph_target, token);
     }
 
     /// A sound switch of the Start bar (`id`) was clicked: it turns over, the job made at

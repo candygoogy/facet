@@ -118,7 +118,7 @@ fn step_in(
         handover,
         || {
             asked = true;
-            full_screen
+            full_screen.then_some(foreground)
         },
     );
     (s, asked)
@@ -267,7 +267,7 @@ impl Overlay {
     }
 
     /// Installs a test `full_screen_check` hook on the overlay for `app.rs` caller tests.
-    pub(crate) fn set_full_screen_check_for_tests(&mut self, check: fn() -> bool) {
+    pub(crate) fn set_full_screen_check_for_tests(&mut self, check: fn() -> Option<isize>) {
         self.state.borrow_mut().full_screen_check = check;
     }
 
@@ -310,7 +310,7 @@ fn hide_from_the_desktop(state: &mut State, animations: bool) {
     // overlay as it is, on an input desktop the user has, with no full-screen program.
     state.foreground = || 0;
     state.desktop_check = || true;
-    state.full_screen_check = || false;
+    state.full_screen_check = || None;
     state.take_foreground = |_| true;
     // Nor the helper thread's switch: refused, so the show takes it with the stub above.
     state.take_foreground_on_helper = |_| false;
@@ -321,7 +321,7 @@ fn hide_from_the_desktop(state: &mut State, animations: bool) {
     state.set_focus = |_| {};
     state.restore_foreground = |_| {};
     state.restore_foreground_on_helper = |_| true;
-    state.hand_back = |_, _| {};
+    state.hand_back = |_, _, _| {};
     state.free_clip = || {};
     // The warm-up's show and hide are recorded, never made.
     state.place = record_place;

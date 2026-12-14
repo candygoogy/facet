@@ -203,7 +203,7 @@ fn a_freeform_shape_selected_while_the_dim_rises_paints_its_dim_as_it_rises() {
     assert!(overlay.frame_waits().is_none());
     // Closing: the marks layer keeps its frame and fades out with the dim.
     let before_exit = paints(&overlay);
-    overlay.state.borrow_mut().finish(OverlayResult::Cancelled);
+    overlay.state.borrow_mut().finish_cancelled();
     assert!(run_until(&mut overlay, Duration::from_millis(200), |o| {
         o.state.borrow().windows[0].fade.is_some()
     }));
@@ -230,7 +230,7 @@ fn with_animation_effects_off_the_dim_shows_at_once_without_a_fade() {
     assert!(overlay.state.borrow().windows[0].fade.is_none());
     assert!(overlay.frame_waits().is_none());
     // Closing hides at once.
-    overlay.state.borrow_mut().finish(OverlayResult::Cancelled);
+    overlay.state.borrow_mut().finish_cancelled();
     assert!(!overlay.is_fading());
     assert_eq!(paints(&overlay), 2);
 }

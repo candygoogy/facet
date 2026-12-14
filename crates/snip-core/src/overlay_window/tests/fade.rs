@@ -75,7 +75,7 @@ fn an_exit_that_runs_to_its_end_clears_the_marks_before_the_windows_hide() {
             .show(frozen, Vec::new(), Mode::Rectangle, true)
             .unwrap();
         settle_frames(&mut overlay);
-        overlay.state.borrow_mut().finish(OverlayResult::Cancelled);
+        overlay.state.borrow_mut().finish_cancelled();
         assert!(overlay.is_fading());
         let before = presents(&overlay).unwrap();
         if early {

@@ -54,7 +54,7 @@ fn overlay_for_focus(activation: Activation, had_focus: bool) -> Overlay {
     {
         let mut state = overlay.state.borrow_mut();
         state.owns_window = |w| w == OURS || w == SNIP;
-        state.full_screen_check = || false;
+        state.full_screen_check = || None;
     }
     let frozen = grey_frozen(&mut overlay, &layout);
     overlay
@@ -417,7 +417,7 @@ fn promote_to_focused_notifies_key_routing_sync() {
     assert_eq!(*changes.borrow(), vec![Activation::Focused]);
 
     // Focused -> Unfocused via watch_step (full-screen game reclaims focus) must also notify.
-    overlay.state.borrow_mut().full_screen_check = || true;
+    overlay.state.borrow_mut().full_screen_check = || Some(GAME);
     overlay.state.borrow_mut().focus_moved(GAME, true);
     assert_eq!(overlay.activation(), Some(Activation::Unfocused));
     assert_eq!(
@@ -435,8 +435,69 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
 
     let monitor_bounds = rect(0, 0, 1280, 720);
 
-    // 1. Screenshot overlay: refused foreground over the confirmed game falls back to
-    //    instant full-monitor capture instead of soft-locking with lost keys or disabled trap.
+    struct GameRefusesOps;
+    impl snip_win::TestForegroundOps for GameRefusesOps {
+        fn get_foreground(&mut self) -> isize {
+            GAME
+        }
+        fn is_window_visible(&mut self, _hwnd: isize) -> bool {
+            true
+        }
+        fn window_thread(&mut self, _hwnd: isize) -> u32 {
+            200
+        }
+        fn current_thread(&self) -> u32 {
+            100
+        }
+        fn attach_thread_input(&mut self, _from: u32, _to: u32, _attach: bool) -> bool {
+            true
+        }
+        fn set_foreground(&mut self, _hwnd: isize) -> bool {
+            false
+        }
+        fn sleep(&mut self, _d: Duration) {}
+    }
+
+    thread_local! {
+        static REFUSE_REQS: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
+    }
+    let drive_refusals = |overlay: &mut Overlay| {
+        overlay.state.borrow_mut().promote_to_focused();
+        let mut attempts = 0;
+        while let Some(req) = REFUSE_REQS.with(|q| q.borrow_mut().pop()) {
+            attempts += 1;
+            let mut ops = GameRefusesOps;
+            let (set, post, _) = snip_win::run_foreground_helper_for_test(&req, &mut ops);
+            assert!(!set && post);
+            overlay
+                .state
+                .borrow_mut()
+                .on_foreground_done(req.wparam, set);
+        }
+        assert_eq!(attempts, FOREGROUND_HELPER_MAX_ATTEMPTS);
+    };
+
+    // 0. Failed helper enqueue (no worker reply) stays safely unfocused with hook Esc, never
+    //    committing a refusal action without a verified final worker reply.
+    {
+        let mut overlay = overlay_for_focus(Activation::Unfocused, false);
+        {
+            let mut state = overlay.state.borrow_mut();
+            state.foreground = || GAME;
+            state.take_foreground_on_helper = |_| false;
+            state.session.as_mut().unwrap().shown_over = GAME;
+        }
+        overlay.state.borrow_mut().promote_to_focused();
+        assert!(overlay.is_open());
+        assert_eq!(overlay.activation(), Some(Activation::Unfocused));
+        assert!(overlay.take_result().is_none());
+        overlay.state.borrow_mut().close();
+        settle_frames(&mut overlay);
+    }
+
+    // 1. Screenshot overlay: final worker reply confirming game still owns foreground falls
+    //    back to instant full-monitor capture instead of soft-locking.
+    REFUSE_REQS.with(|q| q.borrow_mut().clear());
     let mut overlay = overlay_for_focus(Activation::Unfocused, false);
     let changes: Rc<RefCell<Vec<Activation>>> = Rc::new(RefCell::new(Vec::new()));
     let log = Rc::clone(&changes);
@@ -445,10 +506,14 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
         let mut state = overlay.state.borrow_mut();
         state.foreground = || GAME;
         state.take_foreground = |_| false;
+        state.take_foreground_on_helper = |req| {
+            REFUSE_REQS.with(|q| q.borrow_mut().push(req));
+            true
+        };
         state.session.as_mut().unwrap().shown_over = GAME;
     }
 
-    overlay.state.borrow_mut().promote_to_focused();
+    drive_refusals(&mut overlay);
     assert!(!overlay.is_open());
     assert!(changes.borrow().is_empty());
     let (result, _) = overlay
@@ -460,16 +525,20 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
     ));
     settle_frames(&mut overlay);
 
-    // 2. Video overlay: refused foreground over the confirmed game falls back to instant
-    //    full-monitor quiet recording (`quiet_game = true`, `countdown = false`) instead of
-    //    re-arming CursorTrap in an infinite loop.
+    // 2. Video overlay: final worker reply confirming game still owns foreground falls back to
+    //    instant full-monitor quiet recording (`quiet_game = true`, `countdown = false`).
+    REFUSE_REQS.with(|q| q.borrow_mut().clear());
     let (mut overlay, layout) = hidden_overlay(monitor_bounds, false);
     {
         let mut state = overlay.state.borrow_mut();
         state.foreground = || GAME;
         state.owns_window = |w| w == OURS || w == SNIP;
-        state.full_screen_check = || false;
+        state.full_screen_check = || None;
         state.take_foreground = |_| false;
+        state.take_foreground_on_helper = |req| {
+            REFUSE_REQS.with(|q| q.borrow_mut().push(req));
+            true
+        };
     }
     overlay.set_video(true, true);
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -487,7 +556,7 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
     let vlog = Rc::clone(&video_changes);
     overlay.set_on_activation_change(move |a| vlog.borrow_mut().push(a));
 
-    overlay.state.borrow_mut().promote_to_focused();
+    drive_refusals(&mut overlay);
     assert!(!overlay.is_open());
     assert!(video_changes.borrow().is_empty());
     let (result, _) = overlay
@@ -504,13 +573,18 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
     settle_frames(&mut overlay);
 
     // 3. Text extractor overlay: refused foreground keeps Unfocused + CursorTrap + Esc.
+    REFUSE_REQS.with(|q| q.borrow_mut().clear());
     let (mut overlay, layout) = hidden_overlay(monitor_bounds, false);
     {
         let mut state = overlay.state.borrow_mut();
         state.foreground = || GAME;
         state.owns_window = |w| w == OURS || w == SNIP;
-        state.full_screen_check = || false;
+        state.full_screen_check = || None;
         state.take_foreground = |_| false;
+        state.take_foreground_on_helper = |req| {
+            REFUSE_REQS.with(|q| q.borrow_mut().push(req));
+            true
+        };
     }
     let frozen = grey_frozen(&mut overlay, &layout);
     overlay
@@ -524,7 +598,7 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
         )
         .unwrap();
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().promote_to_focused();
+    drive_refusals(&mut overlay);
     assert!(overlay.is_open());
     assert_eq!(overlay.activation(), Some(Activation::Unfocused));
     assert!(
@@ -567,7 +641,7 @@ fn watch_step_fallback_to_unfocused_arms_cursor_trap_and_syncs_routing() {
 
     // Full-screen game reclaims focus -> KeysFromHook downgrades to Unfocused, arms
     // CursorTrap, and notifies Core to turn key routing on.
-    overlay.state.borrow_mut().full_screen_check = || true;
+    overlay.state.borrow_mut().full_screen_check = || Some(GAME);
     overlay.state.borrow_mut().focus_moved(GAME, true);
     assert_eq!(overlay.activation(), Some(Activation::Unfocused));
     assert!(
@@ -823,10 +897,7 @@ fn closing_while_windows_hidden_skips_exit_fade() {
         s.windows_hidden = true;
         s.post_show_pending = true;
     }
-    overlay
-        .state
-        .borrow_mut()
-        .close_as(OverlayResult::Cancelled, Closing::User);
+    overlay.state.borrow_mut().close_cancelled(Closing::User);
     {
         let st = overlay.state.borrow();
         assert!(st.session.is_none());
@@ -1028,7 +1099,7 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading() {
         RESTORED.set(hwnd);
         FG.set(hwnd);
     }
-    fn record_hand_back(target: isize, ours: Vec<isize>) {
+    fn record_hand_back(target: isize, ours: Vec<isize>, _revoke: snip_win::RestoreRevoke) {
         if HELPER_HANDS.get() {
             FG.set(target);
         }
@@ -1305,8 +1376,10 @@ fn the_helpers_answer_leaves_the_focus_to_the_activation() {
             true
         };
         state.set_focus = |_| FOCUS_SETS.set(FOCUS_SETS.get() + 1);
+        let session_id = state.session.as_ref().unwrap().session_id;
         state.foreground_pending = Some(ForegroundPending {
             generation: 7,
+            session_id,
             target,
             shown_over: GAME,
             since: Instant::now(),
