@@ -431,7 +431,8 @@ fn pixelated(
     /// Minimum full pixelate rectangle area (in pixels) to use the two-pass strip-decimated
     /// pipeline instead of shading a full-resolution `means` scratch bitmap. Chosen by the
     /// object's own `rect` (never the dirty tile `out`) so partial repaints and full flattens
-    /// always take the same path and match bit-for-bit.
+    /// always take the same pipeline (cropped intermediate sampling can still differ by at most
+    /// one channel level on half-integer ties, matching the pre-existing `means` path).
     const DECIMATE_PIXELS: u64 = 16_384;
 
     let (bw, bh) = (g.width() / n as u32, g.height() / n as u32);
