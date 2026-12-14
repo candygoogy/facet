@@ -102,6 +102,9 @@ impl State {
     /// Closes the overlay, if open, with `result`, which goes to the caller at once with the
     /// frozen screen. Then the windows fade out or hide at once, as [`fades_out`] decides.
     pub(super) fn close_as(&mut self, result: OverlayResult, how: Closing) {
+        if !matches!(result, OverlayResult::Cancelled) && !self.guard_commit_result() {
+            return;
+        }
         let Some(s) = &mut self.session else { return };
         let fade = !s.windows_hidden && fades_out(how, &result, s.animations, self.record_fades);
         // Submit before releasing the pointer. Only a settled, unmarked picture is final.
@@ -123,7 +126,8 @@ impl State {
         if matches!(result, OverlayResult::SaveAs(..)) {
             // Save as opens a modal file dialog immediately; don't push focus back to the
             // previous app right before it.
-            session.shown_over = 0;
+            session.revoke_restore();
+            self.revoke_all_restore();
         }
         let restore_now = !matches!(
             result,
@@ -159,6 +163,9 @@ impl State {
     /// Closes the overlay immediately into an instant recording (no hold, no dim fade) so
     /// the overlay's dim never appears in frame 1 when countdown is overridden to off.
     pub(super) fn finish_instant_record(&mut self, result: OverlayResult) {
+        if !self.guard_commit_result() {
+            return;
+        }
         self.record_bar_reveal_delay_ms = 0;
         let Some(mut session) = self.end_session() else {
             return;
@@ -174,6 +181,9 @@ impl State {
     /// glow keeps turning until `until`; then the windows fade out (or hide, without
     /// Windows' "Animation effects") as [`State::close_as`] has them ([`State::end_hold`]).
     pub(super) fn finish_held(&mut self, result: OverlayResult, until: Instant) {
+        if !self.guard_commit_result() {
+            return;
+        }
         if until <= Instant::now() {
             self.finish(result);
             return;
@@ -214,6 +224,10 @@ impl State {
         result: OverlayResult,
         morph_target: Option<(snip_render::Bar, snip_render::RecordBarState)>,
     ) {
+        if !self.guard_commit_result() {
+            self.record_bar_reveal_delay_ms = 0;
+            return;
+        }
         let should_hold = self.session.as_ref().is_some_and(|s| {
             self.record_fades
                 && s.animations
@@ -613,9 +627,17 @@ impl State {
     /// still the overlay's when it hides, and the hide gives it back
     /// ([`State::restore_foreground_if_ours`]); once handed back, it is not ours and the
     /// hide leaves it.
-    fn hand_back_if_ours(&self, session: &Session) {
-        let target = session.shown_over;
-        if session.activation != Activation::Focused && !session.had_focus {
+    pub(super) fn hand_back_if_ours(&mut self) {
+        let Some((restore_allowed, target, took_focus)) = self.exit.as_ref().map(|e| {
+            (
+                e.session.restore_allowed,
+                e.session.shown_over,
+                e.session.activation == Activation::Focused || e.session.had_focus,
+            )
+        }) else {
+            return;
+        };
+        if self.restore_revoked || !restore_allowed || !took_focus {
             return;
         }
         let ours: Vec<isize> = self.windows.iter().map(|w| w.hwnd.0 as isize).collect();
@@ -623,8 +645,16 @@ impl State {
             return;
         }
         let current = (self.foreground)();
-        if current == 0 || ours.contains(&current) {
-            (self.hand_back)(target, ours);
+        match self.bound_check_with(target, current) {
+            super::BoundForeground::Facet { overlay: true, .. } => {
+                (self.hand_back)(target, ours);
+            }
+            super::BoundForeground::Foreign(_) => {
+                self.revoke_all_restore();
+            }
+            super::BoundForeground::Game(_)
+            | super::BoundForeground::Facet { overlay: false, .. }
+            | super::BoundForeground::Unknown => {}
         }
     }
 
@@ -666,9 +696,7 @@ impl State {
                 w.placed = Some(short);
             }
         }
-        if let Some(exit) = &self.exit {
-            self.hand_back_if_ours(&exit.session);
-        }
+        self.hand_back_if_ours();
     }
 
     /// Paints the exit's frame on each window whose display can take it now.

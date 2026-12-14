@@ -12,6 +12,9 @@ license.workspace = true
 # `cargo xtask e2e|bench|smooth|demo|soak|rec-test`); off in the installer's build, so the
 # shipped program behaves as with every one of them unset (`cargo xtask check` scans it).
 test-hooks = []
+# Exposes internal worker test harnesses (`TestForegroundOps`, `TestRestoreOps`) to sibling
+# workspace crate tests; never enabled in shipped binaries.
+test-support = []
 
 [dependencies]
 snip-geometry = { path = "../snip-geometry" }

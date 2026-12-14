@@ -184,6 +184,9 @@ impl State {
     /// warm-up did the same toggle around its hidden show, with the
     /// same symptom; a capture that never toggles it leaves the pop-ups working.
     pub(super) fn start_recording(&mut self) {
+        if !self.guard_commit_result() {
+            return;
+        }
         let Some(s) = &mut self.session else { return };
         let Some(region) = s.selection.region().cloned() else {
             return;

@@ -692,6 +692,7 @@ fn capture_changed_and_cancel_mode_clear_active_press() {
     use windows::Win32::UI::WindowsAndMessaging::{WM_CANCELMODE, WM_CAPTURECHANGED};
 
     let mut overlay = overlay_for_focus(Activation::Unfocused, false);
+    overlay.state.borrow_mut().foreground = || GAME;
     let hwnd = overlay.state.borrow().windows[0].hwnd;
 
     // Start a selection drag, then simulate Windows/game stealing capture (WM_CAPTURECHANGED).
@@ -1312,6 +1313,7 @@ fn the_helpers_answer_leaves_the_focus_to_the_activation() {
             attempts: 1,
             purpose: ForegroundPurpose::Show,
             over_game: false,
+            reply: snip_win::ForegroundReplySlot::new(),
         });
         state.on_foreground_done(7, true);
         assert!(state.session.as_ref().unwrap().had_focus);

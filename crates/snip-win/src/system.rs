@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use snip_geometry::{Layout, Monitor, MonitorId, Rect};
@@ -974,10 +974,17 @@ impl std::fmt::Display for NotificationState {
 }
 
 /// Whether a full-screen program is in front, from what Windows reports: an exclusive
-/// full-screen Direct3D program always is; a `QUNS_BUSY` program is when its window covers
-/// its whole monitor (a borderless game, a browser in F11, a video player, or an exclusive
-/// game that Windows reports as busy, as Battlefield 6 does).
-fn full_screen_from_state(state: NotificationState, covers_monitor: bool) -> bool {
+/// full-screen Direct3D program or a `QUNS_BUSY` window covering its whole monitor, ONLY
+/// when a verified non-zero foreground window exists (`has_foreground`). An unverifiable
+/// `(0, true)` check does not bind a full-screen session.
+fn full_screen_from_state(
+    state: NotificationState,
+    covers_monitor: bool,
+    has_foreground: bool,
+) -> bool {
+    if !has_foreground {
+        return false;
+    }
     match state {
         NotificationState::RunningD3dFullScreen => true,
         NotificationState::Busy => covers_monitor,
@@ -988,7 +995,8 @@ fn full_screen_from_state(state: NotificationState, covers_monitor: bool) -> boo
 /// Fast check for whether a full-screen program is currently in front.
 ///
 /// Checks `SHQueryUserNotificationState` first and only queries the foreground window and its
-/// monitor when Windows reports `QUNS_BUSY`, skipping `GetCursorInfo` and `GetClipCursor`.
+/// monitor when Windows reports `QUNS_RUNNING_D3D_FULL_SCREEN` or `QUNS_BUSY`, skipping
+/// `GetCursorInfo` and `GetClipCursor`.
 pub fn is_full_screen_app() -> bool {
     // SAFETY: plain call; the state is returned by value.
     let state = match unsafe { SHQueryUserNotificationState() } {
@@ -996,7 +1004,10 @@ pub fn is_full_screen_app() -> bool {
         Err(_) => return false,
     };
     match state {
-        NotificationState::RunningD3dFullScreen => true,
+        NotificationState::RunningD3dFullScreen => {
+            // SAFETY: plain query; require a verified non-zero foreground HWND.
+            !unsafe { GetForegroundWindow() }.is_invalid()
+        }
         NotificationState::Busy => foreground_monitor_and_cover().1,
         _ => false,
     }
@@ -1062,19 +1073,33 @@ pub struct FullScreenCheck {
 }
 
 impl FullScreenCheck {
-    /// Whether a full-screen program is in front (the rule is on
-    /// [`full_screen_game_monitor`]). The overlay then opens without taking the focus, so
-    /// the program is not minimised.
-    pub fn is_full_screen_app(&self) -> bool {
-        full_screen_from_state(self.state, self.covers_monitor)
+    /// Verified non-zero foreground HWND read for this check, or `None` when null/unavailable.
+    pub fn verified_foreground(&self) -> Option<isize> {
+        self.foreground.map(|h| h as isize).filter(|&h| h != 0)
     }
 
-    /// Whether a full-screen game is in front (consistent across FPS gameplay, game menus /
-    /// lobbies, and RTS / MOBA games with a visible cursor):
-    /// - `QUNS_RUNNING_D3D_FULL_SCREEN` is always a Direct3D full-screen game;
+    /// Whether a full-screen program with a verified non-zero foreground window is in front
+    /// (the rule is on [`full_screen_game_monitor`]). The overlay then opens without taking
+    /// the focus, so the program is not minimised.
+    pub fn is_full_screen_app(&self) -> bool {
+        full_screen_from_state(
+            self.state,
+            self.covers_monitor,
+            self.verified_foreground().is_some(),
+        )
+    }
+
+    /// Whether a full-screen game with a verified non-zero foreground window is in front
+    /// (consistent across FPS gameplay, game menus / lobbies, and RTS / MOBA games with a
+    /// visible cursor):
+    /// - `QUNS_RUNNING_D3D_FULL_SCREEN` is a Direct3D full-screen game when a verified
+    ///   foreground HWND exists;
     /// - `QUNS_BUSY` covering its monitor is a full-screen game unless the foreground
     ///   process is a known browser, editor, terminal, presentation app, or Explorer shell.
     pub fn is_full_screen_game(&self) -> bool {
+        if self.verified_foreground().is_none() {
+            return false;
+        }
         match self.state {
             NotificationState::RunningD3dFullScreen => true,
             NotificationState::Busy => self.covers_monitor && !self.non_game_app,
@@ -1401,6 +1426,53 @@ impl ForegroundToken {
     }
 }
 
+/// Outcome recorded by the foreground helper worker for a [`ForegroundRequest`], carrying
+/// the foreground HWND observed at the decisive check so the UI thread never loses sight of
+/// a foreign switch that occurred during backoff, attach, or settle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForegroundReply {
+    /// Whether `SetForegroundWindow` reported success (or target was already in front).
+    pub set: bool,
+    /// Foreground HWND observed by the helper at the decisive check (preserving any foreign
+    /// window observed during backoff, attach, or settle; `0` when null/unavailable).
+    pub observed_foreground: isize,
+}
+
+/// Lock-free reply slot attached to a [`ForegroundRequest`] so the helper thread publishes
+/// [`ForegroundReply`] (including any foreign HWND seen during backoff) before posting the
+/// completion message back to the UI window.
+#[derive(Clone, Debug, Default)]
+pub struct ForegroundReplySlot {
+    inner: Arc<(AtomicBool, AtomicBool, AtomicIsize)>,
+}
+
+impl ForegroundReplySlot {
+    /// Creates an empty reply slot.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Publishes `reply` with release semantics before notifying the UI thread.
+    pub fn store(&self, reply: ForegroundReply) {
+        self.inner.1.store(reply.set, Ordering::Relaxed);
+        self.inner
+            .2
+            .store(reply.observed_foreground, Ordering::Relaxed);
+        self.inner.0.store(true, Ordering::Release);
+    }
+
+    /// Reads the published [`ForegroundReply`], or `None` if nothing has been stored yet.
+    pub fn load(&self) -> Option<ForegroundReply> {
+        if !self.inner.0.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(ForegroundReply {
+            set: self.inner.1.load(Ordering::Relaxed),
+            observed_foreground: self.inner.2.load(Ordering::Relaxed),
+        })
+    }
+}
+
 /// Arguments for a foreground switch executed off the UI thread
 /// ([`take_foreground_on_helper`]).
 #[derive(Clone, Debug)]
@@ -1417,6 +1489,10 @@ pub struct ForegroundRequest {
     /// Live-session token; once cancelled, queued and retrying attempts abort before
     /// attaching or switching foreground.
     pub token: ForegroundToken,
+    /// Shared reply slot populated by the helper before posting `msg` so the UI thread learns
+    /// the exact foreground HWND observed at abort/completion (including switches during
+    /// backoff).
+    pub reply: ForegroundReplySlot,
 }
 
 const HELPER_RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(8);
@@ -1430,6 +1506,9 @@ struct HelperOutcome {
     set: bool,
     /// Whether to post the completion message back to `req.hwnd`.
     post: bool,
+    /// Foreground HWND observed at the decisive check (preserving any foreign HWND seen during
+    /// pre-check, backoff, attach, or settle).
+    observed_foreground: isize,
 }
 
 trait ForegroundOps {
@@ -1482,21 +1561,27 @@ impl ForegroundOps for Win32ForegroundOps {
 }
 
 enum PreCheck {
-    AlreadyOurs,
+    AlreadyOurs(isize),
     Ready(isize),
-    Abort,
+    Abort { observed: Option<isize> },
+}
+
+fn is_foreign_to_request(req: &ForegroundRequest, fg: isize) -> bool {
+    fg != 0 && fg != req.hwnd && fg != req.expected_foreground
 }
 
 fn check_before_attach(req: &ForegroundRequest, ops: &mut impl ForegroundOps) -> PreCheck {
     if !req.token.is_live() || !ops.is_window_visible(req.hwnd) {
-        return PreCheck::Abort;
+        return PreCheck::Abort { observed: None };
     }
     let foreground = ops.get_foreground();
     if foreground == req.hwnd {
-        return PreCheck::AlreadyOurs;
+        return PreCheck::AlreadyOurs(foreground);
     }
     if foreground != req.expected_foreground {
-        return PreCheck::Abort;
+        return PreCheck::Abort {
+            observed: Some(foreground),
+        };
     }
     PreCheck::Ready(foreground)
 }
@@ -1509,33 +1594,82 @@ fn run_foreground_helper_job(
     let target = req.hwnd;
     let mut set = false;
     let mut switched = false;
+    struct ObservedFg {
+        last: isize,
+        foreign: Option<isize>,
+    }
+    impl ObservedFg {
+        fn note(&mut self, req: &ForegroundRequest, fg: isize) {
+            self.last = fg;
+            if is_foreign_to_request(req, fg) && self.foreign.is_none() {
+                self.foreign = Some(fg);
+            }
+        }
+    }
+    let mut obs = ObservedFg {
+        last: 0,
+        foreign: None,
+    };
     for attempt in 0..2u8 {
         if attempt > 0 {
             match check_before_attach(req, ops) {
-                PreCheck::AlreadyOurs => {
+                PreCheck::AlreadyOurs(fg) => {
+                    obs.note(req, fg);
                     set = true;
                     break;
                 }
-                PreCheck::Abort => break,
-                PreCheck::Ready(_) => {}
+                PreCheck::Abort { observed } => {
+                    if let Some(fg) = observed {
+                        obs.note(req, fg);
+                    }
+                    break;
+                }
+                PreCheck::Ready(fg) => {
+                    obs.note(req, fg);
+                }
             }
             let mut waited = Duration::ZERO;
+            let mut backoff_aborted = false;
             while waited < HELPER_RETRY_WAIT {
                 let slice = HELPER_RETRY_SLICE.min(HELPER_RETRY_WAIT - waited);
                 ops.sleep(slice);
                 waited += slice;
                 if !req.token.is_live() {
+                    backoff_aborted = true;
+                    break;
+                }
+                let cur = ops.get_foreground();
+                obs.note(req, cur);
+                if cur == target {
+                    set = true;
+                    backoff_aborted = true;
+                    break;
+                }
+                if is_foreign_to_request(req, cur) {
+                    backoff_aborted = true;
                     break;
                 }
             }
+            if backoff_aborted {
+                break;
+            }
         }
         let foreground = match check_before_attach(req, ops) {
-            PreCheck::AlreadyOurs => {
+            PreCheck::AlreadyOurs(fg) => {
+                obs.note(req, fg);
                 set = true;
                 break;
             }
-            PreCheck::Abort => break,
-            PreCheck::Ready(fg) => fg,
+            PreCheck::Abort { observed } => {
+                if let Some(fg) = observed {
+                    obs.note(req, fg);
+                }
+                break;
+            }
+            PreCheck::Ready(fg) => {
+                obs.note(req, fg);
+                fg
+            }
         };
         let their_thread = ops.window_thread(foreground);
         let our_thread = ops.current_thread();
@@ -1548,45 +1682,57 @@ fn run_foreground_helper_job(
         let post_attach = check_before_attach(req, ops);
         let mut aborted = false;
         match post_attach {
-            PreCheck::AlreadyOurs => {
+            PreCheck::AlreadyOurs(fg) => {
+                obs.note(req, fg);
                 set = true;
             }
-            PreCheck::Ready(_) => {
+            PreCheck::Ready(fg) => {
+                obs.note(req, fg);
                 set = ops.set_foreground(target);
                 switched |= set;
             }
-            PreCheck::Abort => {
+            PreCheck::Abort { observed } => {
+                if let Some(fg) = observed {
+                    obs.note(req, fg);
+                }
                 aborted = true;
             }
         }
         if attached {
             let _ = ops.attach_thread_input(our_thread, their_thread, false);
         }
-        if aborted || matches!(post_attach, PreCheck::AlreadyOurs) {
+        if aborted || matches!(post_attach, PreCheck::AlreadyOurs(_)) {
             break;
         }
         if set {
             let settled = Instant::now();
-            while ops.get_foreground() != target
-                && settled.elapsed() < HELPER_SETTLE_WAIT
-                && req.token.is_live()
-                && ops.is_window_visible(target)
-            {
+            loop {
                 let cur = ops.get_foreground();
-                if cur != 0 && cur != target && cur != req.expected_foreground {
+                obs.note(req, cur);
+                if cur == target || !req.token.is_live() || !ops.is_window_visible(target) {
+                    break;
+                }
+                if is_foreign_to_request(req, cur) || settled.elapsed() >= HELPER_SETTLE_WAIT {
                     break;
                 }
                 ops.sleep(Duration::from_millis(1));
             }
-            if !req.token.is_live() || ops.get_foreground() == target {
+            if !req.token.is_live() || obs.last == target || obs.foreign.is_some() {
                 break;
             }
         }
     }
-    HelperOutcome {
+    let final_observed = obs.foreign.unwrap_or(obs.last);
+    let outcome = HelperOutcome {
         set,
         post: req.token.is_live() || switched,
-    }
+        observed_foreground: final_observed,
+    };
+    req.reply.store(ForegroundReply {
+        set: outcome.set,
+        observed_foreground: outcome.observed_foreground,
+    });
+    outcome
 }
 
 /// Arguments for a foreground restore executed off the UI thread
@@ -1664,6 +1810,100 @@ fn run_restore_foreground_job(req: &RestoreForegroundRequest, ops: &mut impl Res
         return false;
     }
     ops.set_foreground(req.target)
+}
+
+/// Operations hook for exercising the real foreground helper worker guards in crate tests
+/// without touching live Win32 foreground state.
+#[cfg(any(test, feature = "test-support"))]
+pub trait TestForegroundOps {
+    /// Returns the simulated current foreground HWND (`0` for none).
+    fn get_foreground(&mut self) -> isize;
+    /// Returns whether `hwnd` is visible and valid.
+    fn is_window_visible(&mut self, hwnd: isize) -> bool;
+    /// Returns the thread ID owning `hwnd` (`0` for none).
+    fn window_thread(&mut self, hwnd: isize) -> u32;
+    /// Returns the worker's simulated thread ID.
+    fn current_thread(&self) -> u32;
+    /// Simulates `AttachThreadInput(from, to, attach)`.
+    fn attach_thread_input(&mut self, from: u32, to: u32, attach: bool) -> bool;
+    /// Simulates `SetForegroundWindow(hwnd)`.
+    fn set_foreground(&mut self, hwnd: isize) -> bool;
+    /// Simulates sleeping for `d` during backoff or settle loops.
+    fn sleep(&mut self, d: std::time::Duration);
+}
+
+/// Runs the real production foreground helper job (`run_foreground_helper_job`) against `ops`,
+/// populating `req.reply` and returning `(set, post, observed_foreground)`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn run_foreground_helper_for_test(
+    req: &ForegroundRequest,
+    ops: &mut impl TestForegroundOps,
+) -> (bool, bool, isize) {
+    struct Adapter<'a, T>(&'a mut T);
+    impl<T: TestForegroundOps> ForegroundOps for Adapter<'_, T> {
+        fn get_foreground(&mut self) -> isize {
+            self.0.get_foreground()
+        }
+        fn is_window_visible(&mut self, hwnd: isize) -> bool {
+            self.0.is_window_visible(hwnd)
+        }
+        fn window_thread(&mut self, hwnd: isize) -> u32 {
+            self.0.window_thread(hwnd)
+        }
+        fn current_thread(&self) -> u32 {
+            self.0.current_thread()
+        }
+        fn attach_thread_input(&mut self, from: u32, to: u32, attach: bool) -> bool {
+            self.0.attach_thread_input(from, to, attach)
+        }
+        fn set_foreground(&mut self, hwnd: isize) -> bool {
+            self.0.set_foreground(hwnd)
+        }
+        fn sleep(&mut self, d: std::time::Duration) {
+            self.0.sleep(d);
+        }
+    }
+    let outcome = run_foreground_helper_job(req, &mut Adapter(ops));
+    (outcome.set, outcome.post, outcome.observed_foreground)
+}
+
+/// Operations hook for exercising the real restore helper worker guards in crate tests
+/// without touching live Win32 foreground state.
+#[cfg(any(test, feature = "test-support"))]
+pub trait TestRestoreOps {
+    /// Returns the simulated current foreground HWND (`0` for none).
+    fn get_foreground(&mut self) -> isize;
+    /// Returns whether `hwnd` is a live non-minimized window.
+    fn is_window_restorable(&mut self, hwnd: isize) -> bool;
+    /// Simulates `SetForegroundWindow(hwnd)`.
+    fn set_foreground(&mut self, hwnd: isize) -> bool;
+    /// Returns the worker's simulated current timestamp for bounded `allow_none_until` checks.
+    fn now(&self) -> std::time::Instant;
+}
+
+/// Runs the real production restore foreground helper job (`run_restore_foreground_job`)
+/// against `ops`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn run_restore_foreground_for_test(
+    req: &RestoreForegroundRequest,
+    ops: &mut impl TestRestoreOps,
+) -> bool {
+    struct Adapter<'a, T>(&'a mut T);
+    impl<T: TestRestoreOps> RestoreOps for Adapter<'_, T> {
+        fn get_foreground(&mut self) -> isize {
+            self.0.get_foreground()
+        }
+        fn is_window_restorable(&mut self, hwnd: isize) -> bool {
+            self.0.is_window_restorable(hwnd)
+        }
+        fn set_foreground(&mut self, hwnd: isize) -> bool {
+            self.0.set_foreground(hwnd)
+        }
+        fn now(&self) -> std::time::Instant {
+            self.0.now()
+        }
+    }
+    run_restore_foreground_job(req, &mut Adapter(ops))
 }
 
 enum ForegroundHelperJob {
@@ -2066,11 +2306,23 @@ mod tests {
             (Other(42), false, false),
             (Unreadable, false, false),
         ] {
-            assert_eq!(full_screen_from_state(state, true), covering, "{state}");
             assert_eq!(
-                full_screen_from_state(state, false),
+                full_screen_from_state(state, true, true),
+                covering,
+                "{state}"
+            );
+            assert_eq!(
+                full_screen_from_state(state, false, true),
                 not_covering,
                 "{state}"
+            );
+            assert!(
+                !full_screen_from_state(state, true, false),
+                "unverifiable foreground must never report full screen ({state})"
+            );
+            assert!(
+                !full_screen_from_state(state, false, false),
+                "unverifiable foreground must never report full screen ({state})"
             );
         }
     }
@@ -2083,7 +2335,7 @@ mod tests {
             pointer_hidden,
             pointer_clipped: false,
             non_game_app: false,
-            foreground: None,
+            foreground: Some(0x1234),
             monitor: None,
         };
         let busy = NotificationState::Busy;
@@ -2099,6 +2351,23 @@ mod tests {
         // A maximised window with the pointer hidden (a video playing) is neither.
         assert!(!check(busy, false, true).is_full_screen_app());
         assert!(!check(busy, false, true).is_game());
+        // Unverifiable (null or zero) foreground never binds as a full-screen app or game.
+        for fg in [None, Some(0)] {
+            let unverified_d3d = FullScreenCheck {
+                foreground: fg,
+                ..check(exclusive, true, true)
+            };
+            assert!(!unverified_d3d.is_full_screen_app());
+            assert!(!unverified_d3d.is_full_screen_game());
+            assert!(!unverified_d3d.is_game());
+            let unverified_busy = FullScreenCheck {
+                foreground: fg,
+                ..check(busy, true, true)
+            };
+            assert!(!unverified_busy.is_full_screen_app());
+            assert!(!unverified_busy.is_full_screen_game());
+            assert!(!unverified_busy.is_game());
+        }
         // A clipped visible pointer is locked without marking the check as hidden-pointer game.
         let clipped = FullScreenCheck {
             pointer_clipped: true,
@@ -2117,7 +2386,7 @@ mod tests {
             pointer_hidden: true,
             pointer_clipped: false,
             non_game_app: false,
-            foreground: None,
+            foreground: Some(0x1234),
             monitor: None,
         };
         assert!(exclusive.is_game());
@@ -2128,7 +2397,7 @@ mod tests {
             pointer_hidden: true,
             pointer_clipped: false,
             non_game_app: false,
-            foreground: None,
+            foreground: Some(0x1234),
             monitor: Some(m),
         };
         assert_eq!(busy.game_monitor(), Some(m));
@@ -2149,7 +2418,7 @@ mod tests {
             pointer_hidden: false,
             pointer_clipped: false,
             non_game_app: false,
-            foreground: None,
+            foreground: Some(0x1234),
             monitor: Some(m),
         };
         assert!(lobby.is_full_screen_game());
@@ -2399,6 +2668,7 @@ mod tests {
             wparam: 1,
             expected_foreground: GAME,
             token: gate.next_token(),
+            reply: ForegroundReplySlot::new(),
         };
         let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |_, _, n| {
             if n == 1 {
@@ -2434,6 +2704,7 @@ mod tests {
             wparam: 1,
             expected_foreground: GAME,
             token: gate.next_token(),
+            reply: ForegroundReplySlot::new(),
         };
         let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |fg, _, n| {
             if n == 1 {
@@ -2445,6 +2716,19 @@ mod tests {
         assert_eq!(ops.set_calls, 1);
         assert_eq!(ops.foreground, OTHER);
         assert!(!outcome.set);
+        assert!(outcome.post);
+        assert_eq!(
+            outcome.observed_foreground, OTHER,
+            "worker must preserve foreign HWND seen during backoff"
+        );
+        assert_eq!(
+            req.reply.load(),
+            Some(ForegroundReply {
+                set: false,
+                observed_foreground: OTHER,
+            }),
+            "reply slot must expose observed foreign HWND to the UI thread"
+        );
 
         // 2. Target becomes hidden during backoff: retry must not attach or switch.
         let req = ForegroundRequest {
@@ -2453,6 +2737,7 @@ mod tests {
             wparam: 2,
             expected_foreground: GAME,
             token: gate.next_token(),
+            reply: ForegroundReplySlot::new(),
         };
         let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |_, vis, n| {
             if n == 1 {
@@ -2474,6 +2759,7 @@ mod tests {
             wparam: 3,
             expected_foreground: GAME,
             token,
+            reply: ForegroundReplySlot::new(),
         };
         let mut ops = MockForegroundOps::new(GAME, true, vec![true], |_, _, _| {});
         let outcome = run_foreground_helper_job(&req, &mut ops);
@@ -2542,6 +2828,7 @@ mod tests {
             wparam: 1,
             expected_foreground: GAME,
             token: gate.next_token(),
+            reply: ForegroundReplySlot::new(),
         };
         let mut ops = AttachMutationOps {
             foreground: GAME,
@@ -2572,6 +2859,7 @@ mod tests {
             wparam: 2,
             expected_foreground: GAME,
             token: gate.next_token(),
+            reply: ForegroundReplySlot::new(),
         };
         let mut ops = AttachMutationOps {
             foreground: GAME,
@@ -2592,6 +2880,18 @@ mod tests {
         );
         assert_eq!(ops.foreground, OTHER);
         assert!(!outcome.set);
+        assert!(outcome.post);
+        assert_eq!(
+            outcome.observed_foreground, OTHER,
+            "worker must preserve foreign HWND seen during attach"
+        );
+        assert_eq!(
+            req.reply.load(),
+            Some(ForegroundReply {
+                set: false,
+                observed_foreground: OTHER,
+            })
+        );
 
         // 3. Target hides inside AttachThreadInput: never switch, always detach.
         let gate = ForegroundGate::new();
@@ -2601,6 +2901,7 @@ mod tests {
             wparam: 3,
             expected_foreground: GAME,
             token: gate.next_token(),
+            reply: ForegroundReplySlot::new(),
         };
         let mut ops = AttachMutationOps {
             foreground: GAME,

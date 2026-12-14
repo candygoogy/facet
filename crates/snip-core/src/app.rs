@@ -8827,7 +8827,7 @@ mod tests {
             pointer_hidden: hidden,
             pointer_clipped: clipped,
             non_game_app: false,
-            foreground: None,
+            foreground: Some(0x1234),
             monitor: Some(Rect {
                 left: 0,
                 top: 0,
@@ -8849,6 +8849,32 @@ mod tests {
             overlay_activation(&check(RunningD3dFullScreen, false, false, false)),
             Activation::Unfocused
         );
+    }
+
+    #[test]
+    fn unverifiable_zero_foreground_full_screen_check_is_treated_as_no_game() {
+        use snip_win::NotificationState::{Busy, RunningD3dFullScreen};
+        for state in [Busy, RunningD3dFullScreen] {
+            for fg in [None, Some(0)] {
+                let c = FullScreenCheck {
+                    foreground: fg,
+                    ..check(state, true, false, false)
+                };
+                assert!(
+                    !c.is_full_screen_app(),
+                    "state={state:?} fg={fg:?} must not count as full-screen app without verified HWND"
+                );
+                assert!(
+                    !c.is_full_screen_game(),
+                    "state={state:?} fg={fg:?} must not count as full-screen game without verified HWND"
+                );
+                assert_eq!(
+                    overlay_activation(&c),
+                    Activation::Focused,
+                    "state={state:?} fg={fg:?} must fall back to ordinary desktop Focused activation"
+                );
+            }
+        }
     }
 
     #[test]
@@ -10669,7 +10695,7 @@ enabled = false
             pointer_hidden: false,
             pointer_clipped: false,
             non_game_app: false,
-            foreground: None,
+            foreground: Some(0x1234),
         };
         // Full-screen game/app: never defer live-screen WGC clean capture.
         assert!(!should_defer_clean(Some(&check(Busy, true))));
@@ -11107,7 +11133,7 @@ enabled = false
             pointer_hidden: true,
             pointer_clipped: true,
             non_game_app: false,
-            foreground: None,
+            foreground: Some(0x1234),
             monitor: Some(Rect {
                 left: 0,
                 top: 0,

@@ -70,7 +70,8 @@ use snip_render::{
 use snip_settings::{ImageFormat, PickerCopyFormat};
 use snip_text::{QR_TEXT_COPIED, Recognised, WordIndex};
 use snip_win::{
-    CloseChoice, ForegroundGate, ForegroundRequest, MovePoint, WinError, take_foreground_on_helper,
+    CloseChoice, ForegroundGate, ForegroundReplySlot, ForegroundRequest, MovePoint, WinError,
+    take_foreground_on_helper,
 };
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -157,6 +158,7 @@ struct EditorForegroundPending {
     before: String,
     since: Instant,
     attempts: u8,
+    reply: ForegroundReplySlot,
 }
 
 /// Win32 foreground/visibility/clip operations used by [`Editor::open_with`],
@@ -4340,12 +4342,14 @@ impl State {
         self.foreground_gen = self.foreground_gen.wrapping_add(1).max(1);
         let generation = self.foreground_gen;
         let token = self.foreground_gate.next_token();
+        let reply = ForegroundReplySlot::new();
         let req = ForegroundRequest {
             hwnd: self.hwnd.0 as isize,
             msg: WM_EDITOR_FOREGROUND_DONE,
             wparam: generation,
             expected_foreground,
             token,
+            reply: reply.clone(),
         };
         if !(self.fg_hooks.take_foreground_on_helper)(req) {
             self.foreground_gate.cancel();
@@ -4358,6 +4362,7 @@ impl State {
             before,
             since: Instant::now(),
             attempts: 1,
+            reply,
         });
         true
     }
@@ -4378,6 +4383,22 @@ impl State {
         else {
             return;
         };
+        // If the worker observed a foreign foreground switch during backoff/attach, never
+        // retry or take focus even if the previous game window briefly returned before this
+        // reply was dispatched.
+        if let Some(worker_fg) = p.reply.load().map(|r| r.observed_foreground)
+            && worker_fg != 0
+            && worker_fg != self.hwnd.0 as isize
+            && worker_fg != p.expected_foreground
+        {
+            info!(
+                worker_fg,
+                expected = p.expected_foreground,
+                attempts = p.attempts,
+                "editor: foreground worker observed foreign switch; aborting takeover"
+            );
+            return;
+        }
         let (visible, current) = (
             (self.fg_hooks.is_visible)(self.hwnd),
             (self.fg_hooks.foreground)(),
@@ -4420,12 +4441,14 @@ impl State {
             self.foreground_gen = self.foreground_gen.wrapping_add(1).max(1);
             let next_gen = self.foreground_gen;
             let token = self.foreground_gate.next_token();
+            let reply = ForegroundReplySlot::new();
             let req = ForegroundRequest {
                 hwnd: self.hwnd.0 as isize,
                 msg: WM_EDITOR_FOREGROUND_DONE,
                 wparam: next_gen,
                 expected_foreground: p.expected_foreground,
                 token,
+                reply: reply.clone(),
             };
             if (self.fg_hooks.take_foreground_on_helper)(req) {
                 self.foreground_pending = Some(EditorForegroundPending {
@@ -4434,6 +4457,7 @@ impl State {
                     before: p.before,
                     since: p.since,
                     attempts: p.attempts + 1,
+                    reply,
                 });
                 return;
             }
@@ -9470,6 +9494,69 @@ mod tests {
             1,
             "stale reply must not discard the current editor acquisition's focus"
         );
+
+        // 4. Finding 2: real helper worker sees FOREIGN during backoff and aborts; even if GAME
+        // returns before `on_foreground_done`, the editor reads `req.reply` and aborts without
+        // retrying, focusing, or freeing clip.
+        struct BackoffForeignOps {
+            reads: std::collections::VecDeque<isize>,
+        }
+        impl snip_win::TestForegroundOps for BackoffForeignOps {
+            fn get_foreground(&mut self) -> isize {
+                self.reads.pop_front().unwrap_or(FOREIGN)
+            }
+            fn is_window_visible(&mut self, _hwnd: isize) -> bool {
+                true
+            }
+            fn window_thread(&mut self, _hwnd: isize) -> u32 {
+                200
+            }
+            fn current_thread(&self) -> u32 {
+                100
+            }
+            fn attach_thread_input(&mut self, _from: u32, _to: u32, _attach: bool) -> bool {
+                true
+            }
+            fn set_foreground(&mut self, _hwnd: isize) -> bool {
+                false
+            }
+            fn sleep(&mut self, _d: std::time::Duration) {}
+        }
+        HELPER_REQS.with(|q| q.borrow_mut().clear());
+        CLIP_FREED.set(0);
+        FOCUS_CALLS.set(0);
+        FG.set(GAME);
+        assert!(
+            e.state
+                .borrow_mut()
+                .queue_foreground_on_helper(GAME, "backoff-foreign".into())
+        );
+        let req = HELPER_REQS
+            .with(|q| q.borrow_mut().pop())
+            .expect("editor queued helper request");
+        // Pre-check sees GAME, attach fails/returns false, backoff sees FOREIGN -> worker aborts
+        // and records FOREIGN in `req.reply`.
+        let mut ops = BackoffForeignOps {
+            reads: std::collections::VecDeque::from([GAME, GAME, GAME, FOREIGN]),
+        };
+        let (set, post, observed) = snip_win::run_foreground_helper_for_test(&req, &mut ops);
+        assert!(!set);
+        assert!(post, "worker must still post reply on foreign abort");
+        assert_eq!(observed, FOREIGN);
+        assert_eq!(
+            req.reply.load().map(|r| r.observed_foreground),
+            Some(FOREIGN)
+        );
+        // Game returns before the UI processes `on_foreground_done`: editor must NOT retry.
+        FG.set(GAME);
+        e.state.borrow_mut().on_foreground_done(req.wparam, set);
+        assert!(
+            HELPER_REQS.with(|q| q.borrow().is_empty()),
+            "editor must not retry after worker observed foreign switch during backoff"
+        );
+        assert_eq!(CLIP_FREED.get(), 0);
+        assert_eq!(FOCUS_CALLS.get(), 0);
+
         e.state.borrow_mut().close_now();
     }
 }

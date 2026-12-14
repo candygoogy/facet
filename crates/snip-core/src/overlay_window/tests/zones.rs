@@ -2754,6 +2754,8 @@ fn game_overlay(quick_markup: bool, light: ZonesLight) -> (Overlay, [Rc<RefCell<
     overlay.set_zone_game(Some(GAME));
     {
         let mut state = overlay.state.borrow_mut();
+        state.foreground = || GAME as isize;
+        state.full_screen_check = || true;
         state.rectangle_zones = RectangleZones::Parts;
         state.zone_source = Some(Box::new(source));
     }
