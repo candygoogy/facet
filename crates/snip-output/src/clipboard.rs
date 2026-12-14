@@ -616,16 +616,31 @@ fn png_worker() -> Option<&'static mpsc::Sender<PngWork>> {
                             None
                         };
                         drop(source);
-                        if let Some(png) = &png {
-                            shared.set(png);
-                        }
-                        let _ = reply.send(png);
+                        publish_png(png, &stop, &shared, reply);
                     }
                 })
                 .ok()
                 .map(|_| tx)
         })
         .as_ref()
+}
+
+/// Publishes a finished background PNG only if `stop` has not flipped in the meantime.
+fn publish_png(
+    png: Option<Arc<Vec<u8>>>,
+    stop: &AtomicBool,
+    shared: &ClipPng,
+    reply: mpsc::SyncSender<Option<Arc<Vec<u8>>>>,
+) {
+    let png = if stop.load(Ordering::Acquire) {
+        None
+    } else {
+        png
+    };
+    if let Some(png) = &png {
+        shared.set(png);
+    }
+    let _ = reply.send(png);
 }
 
 impl PendingPng {
@@ -2452,5 +2467,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn late_stop_before_publish_discards_png_and_leaves_shared_empty() {
+        let stop = AtomicBool::new(true);
+        let shared = ClipPng(Arc::new(OnceLock::new()));
+        let (tx, rx) = mpsc::sync_channel(1);
+        publish_png(Some(Arc::new(vec![1, 2, 3, 4])), &stop, &shared, tx);
+        assert!(
+            shared.get().is_none(),
+            "stopped PNG must not populate shared"
+        );
+        assert_eq!(rx.recv().unwrap(), None, "stopped PNG must reply None");
     }
 }

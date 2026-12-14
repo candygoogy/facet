@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use flate2::{Compress, Compression, FlushCompress, Status};
-use snip_geometry::Bitmap;
+use snip_geometry::{Bitmap, Size};
 
 use crate::encode::{CHUNK_BYTES, Halt, MAX_PNG_DIM, to_rgb, to_rgba};
 
@@ -72,9 +72,17 @@ struct StreamState<'a> {
 }
 
 impl StreamState<'_> {
-    fn submit(&mut self, stripe: usize, part: StripeOut) -> Result<(), ()> {
+    fn submit(
+        &mut self,
+        stripe: usize,
+        part: StripeOut,
+        stop_atomic: Option<&AtomicBool>,
+    ) -> Result<(), ()> {
         self.pending[stripe] = Some(part);
         while self.next_write < self.stripes {
+            if stop_atomic.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(());
+            }
             let Some((mut bytes, stripe_adler, raw_len)) = self.pending[self.next_write].take()
             else {
                 break;
@@ -86,6 +94,9 @@ impl StreamState<'_> {
                 bytes.extend_from_slice(&self.adler.to_be_bytes());
             }
             for chunk in bytes.chunks(CHUNK_BYTES) {
+                if stop_atomic.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Err(());
+                }
                 self.writer
                     .write_chunk(png::chunk::IDAT, chunk)
                     .map_err(|_| ())?;
@@ -95,6 +106,61 @@ impl StreamState<'_> {
         }
         Ok(())
     }
+}
+
+/// Assembles deferred `fast` stripes into a PNG, checking `stop_atomic` before every `IDAT`
+/// chunk and once more before returning so a late clipboard replacement aborts immediately.
+fn assemble_fast_parts(
+    size: Size,
+    colour: png::ColorType,
+    mut parts: Vec<StripeOut>,
+    stop_atomic: Option<&AtomicBool>,
+) -> Result<Vec<u8>, Halt> {
+    if stop_atomic.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(Halt::Nothing);
+    }
+    let mut total_idat = 4usize;
+    let mut combined_adler = 1u32;
+    for (bytes, adler, len) in &parts {
+        total_idat = total_idat.saturating_add(bytes.len());
+        if *len > 0 {
+            combined_adler = adler32_combine(combined_adler, *adler, *len);
+        }
+    }
+    if let Some(last) = parts.last_mut() {
+        last.0.extend_from_slice(&combined_adler.to_be_bytes());
+    }
+
+    let chunk_overhead = total_idat.div_ceil(CHUNK_BYTES).saturating_mul(12);
+    let mut out = Vec::with_capacity(
+        total_idat
+            .saturating_add(chunk_overhead)
+            .saturating_add(128),
+    );
+    {
+        let mut encoder = png::Encoder::new(&mut out, size.w, size.h);
+        encoder.set_color(colour);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        for (bytes, _, _) in parts {
+            for chunk in bytes.chunks(CHUNK_BYTES) {
+                if stop_atomic.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Err(Halt::Nothing);
+                }
+                writer.write_chunk(png::chunk::IDAT, chunk)?;
+            }
+            drop(bytes);
+        }
+        if stop_atomic.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(Halt::Nothing);
+        }
+        writer.finish()?;
+    }
+    let spare = out.capacity().saturating_sub(out.len());
+    if spare > (out.len() / 4).max(64 * 1024) {
+        out.shrink_to_fit();
+    }
+    Ok(out)
 }
 
 /// Encodes `b` as a PNG in parallel row stripes.
@@ -203,7 +269,7 @@ pub(crate) fn encode_parallel(
                 match stripe_out {
                     Ok(Some(part)) => {
                         let mut guard = stream.lock().unwrap_or_else(PoisonError::into_inner);
-                        if guard.submit(s, part).is_err() {
+                        if guard.submit(s, part, stop_atomic).is_err() {
                             failed.store(true, Ordering::Relaxed);
                         }
                     }
@@ -225,10 +291,15 @@ pub(crate) fn encode_parallel(
             )?;
 
             let state = stream.into_inner().unwrap_or_else(PoisonError::into_inner);
-            if state.next_write != stripes {
+            if state.next_write != stripes
+                || stop_atomic.is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
                 return Err(Halt::Nothing);
             }
             state.writer.finish()?;
+            if stop_atomic.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(Halt::Nothing);
+            }
         }
         return Ok(out);
     }
@@ -285,50 +356,14 @@ pub(crate) fn encode_parallel(
         &run_stripe,
     )?;
 
-    let mut total_idat = 4usize;
     let mut parts = Vec::with_capacity(stripes);
     for slot in results {
         let Some(part) = slot.into_inner().unwrap_or_else(PoisonError::into_inner) else {
             return Err(Halt::Nothing);
         };
-        total_idat = total_idat.saturating_add(part.0.len());
         parts.push(part);
     }
-
-    let mut combined_adler = 1u32;
-    for &(_, adler, len) in &parts {
-        if len > 0 {
-            combined_adler = adler32_combine(combined_adler, adler, len);
-        }
-    }
-    if let Some(last) = parts.last_mut() {
-        last.0.extend_from_slice(&combined_adler.to_be_bytes());
-    }
-
-    let chunk_overhead = total_idat.div_ceil(CHUNK_BYTES).saturating_mul(12);
-    let mut out = Vec::with_capacity(
-        total_idat
-            .saturating_add(chunk_overhead)
-            .saturating_add(128),
-    );
-    {
-        let mut encoder = png::Encoder::new(&mut out, b.size.w, b.size.h);
-        encoder.set_color(colour);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header()?;
-        for (bytes, _, _) in parts {
-            for chunk in bytes.chunks(CHUNK_BYTES) {
-                writer.write_chunk(png::chunk::IDAT, chunk)?;
-            }
-            drop(bytes);
-        }
-        writer.finish()?;
-    }
-    let spare = out.capacity().saturating_sub(out.len());
-    if spare > (out.len() / 4).max(64 * 1024) {
-        out.shrink_to_fit();
-    }
-    Ok(out)
+    assemble_fast_parts(b.size, colour, parts, stop_atomic)
 }
 
 fn run_stripes(
@@ -1748,6 +1783,44 @@ mod tests {
         assert!(
             max_idat_chunks >= 3,
             "expected multi-IDAT PNG (>= 3 chunks), got {max_idat_chunks}"
+        );
+    }
+
+    #[test]
+    fn late_atomic_stop_aborts_both_assembly_paths_before_chunking() {
+        let size = Size { w: 1024, h: 512 };
+        let multi_chunk_stripe = || (vec![0x5Au8; CHUNK_BYTES * 3 + 17], 1u32, 1024usize);
+        let stop = AtomicBool::new(true);
+
+        // Deferred assembly aborts immediately when stop flips right before assembly.
+        let deferred = assemble_fast_parts(
+            size,
+            png::ColorType::Rgba,
+            vec![multi_chunk_stripe()],
+            Some(&stop),
+        );
+        assert!(matches!(deferred, Err(Halt::Nothing)));
+
+        // Streaming assembly also aborts per chunk when stop flips before submit.
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, size.w, size.h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let writer = encoder.write_header().unwrap();
+        let mut stream = StreamState {
+            writer,
+            pending: vec![None],
+            next_write: 0,
+            adler: 1,
+            stripes: 1,
+        };
+        assert!(stream.submit(0, multi_chunk_stripe(), Some(&stop)).is_err());
+        assert_eq!(stream.next_write, 0);
+        drop(stream);
+        assert!(
+            !out.windows(4).any(|w| w == b"IDAT"),
+            "no IDAT chunk written after stop (len={})",
+            out.len()
         );
     }
 }
