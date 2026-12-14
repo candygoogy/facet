@@ -114,7 +114,7 @@ pub fn bench(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), Strin
         ))
     });
     extra.extend(["--out".into(), out.into_os_string()]);
-    let dir = dir.unwrap_or_else(|| PathBuf::from(format!("{}-bench", e2e::DEFAULT_DIR)));
+    let dir = dir.unwrap_or_else(|| e2e::default_dir("-bench"));
     let programs = e2e::build(cargo, root, true)?;
     e2e::run_harness(&programs, "bench", &dir, &extra)
 }

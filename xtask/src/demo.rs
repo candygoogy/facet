@@ -77,7 +77,7 @@ pub fn demo(cargo: &OsString, root: &std::path::Path, args: &[String]) -> Result
     let dir = o
         .dir
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("{}-demo", e2e::DEFAULT_DIR)));
+        .unwrap_or_else(|| e2e::default_dir("-demo"));
     // Facet takes only absolute folders in its settings (a relative one is refused, and the
     // recording with it).
     let dir = std::path::absolute(&dir).map_err(|e| format!("--dir {}: {e}", dir.display()))?;

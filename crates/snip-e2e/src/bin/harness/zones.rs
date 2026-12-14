@@ -33,17 +33,14 @@ enum Case {
 
 struct Pattern<'a> {
     ctx: &'a Ctx,
+    _process: super::Proc,
     pid: u32,
     window: isize,
     parent: Rect,
     child: Rect,
 }
 
-pub(super) fn run(
-    ctx: &Ctx,
-    pid: u32,
-    report: &mut impl FnMut(String, Result<(), String>),
-) -> Result<(), String> {
+fn setup(ctx: &Ctx, pid: u32) -> Result<Pattern<'_>, String> {
     let pattern = ctx.start_pattern(&["--zones"])?;
     let window = visible(pattern.pid(), "snip-e2e-pattern-part").ok_or("no pattern parent")?;
     let [left, top, right, bottom] = sys::window_rect(window).ok_or("no pattern bounds")?;
@@ -53,12 +50,27 @@ pub(super) fn run(
         right,
         bottom,
     };
-    let p = Pattern {
+    Ok(Pattern {
         ctx,
+        _process: pattern,
         pid,
         window,
         parent,
         child: snip_e2e::centred_half(parent),
+    })
+}
+
+pub(super) fn run(
+    ctx: &Ctx,
+    pid: u32,
+    report: &mut impl FnMut(String, Result<(), String>),
+) -> Result<(), String> {
+    let p = match setup(ctx, pid) {
+        Ok(p) => p,
+        Err(why) => {
+            report("zones, setup".to_owned(), Err(why));
+            return Ok(());
+        }
     };
     for (case, name) in [
         (Case::Copy, "Ctrl+C, Quick markup on"),
@@ -156,21 +168,13 @@ impl Pattern<'_> {
         if !ctx.pattern_covers() || !sys::is_visible(self.window) {
             return Err("the pattern no longer covers every monitor".to_owned());
         }
-        // A dismissed Save as dialog may have left another window in front.
-        if ctx.unfocused {
-            let main = visible(ctx.pattern_pid.get(), "snip-e2e-pattern").ok_or("no pattern")?;
-            if sys::foreground_window() != main {
-                sys::take_foreground_after_input(main);
-                wait::until(wait::LIMIT, "the full-screen pattern in front", || {
-                    sys::foreground_window() == main
-                })?;
-            }
-        }
         let (x, y) = centre(self.child);
         let start = if space {
             (x, y)
         } else {
-            (self.parent.left + 5, y)
+            // A game freeze keeps the immediate frame, including any software cursor.
+            // Start well outside both copies, then move onto the child after the freeze.
+            ((ctx.primary().bounds.left + self.parent.left) / 2, y)
         };
         trigger_at(ctx, self.pid, true, start)?;
         let h = visible(self.pid, OVERLAY).ok_or("no overlay")?;

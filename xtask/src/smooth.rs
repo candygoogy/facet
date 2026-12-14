@@ -110,7 +110,7 @@ pub fn smooth(cargo: &OsString, root: &std::path::Path, args: &[String]) -> Resu
     let dir = o
         .dir
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("{}-smooth", e2e::DEFAULT_DIR)));
+        .unwrap_or_else(|| e2e::default_dir("-smooth"));
     let programs = e2e::build(cargo, root, true)?;
     let extra: Vec<OsString> = o.harness.into_iter().map(OsString::from).collect();
     e2e::run_harness(&programs, "smooth", &dir, &extra)

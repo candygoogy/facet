@@ -20,8 +20,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The scratch folder for settings, journal, logs and captures; deleted afterwards. Inside the
-/// workspace's `target` folder.
-pub const DEFAULT_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), r"\..\target\snip-e2e");
+/// workspace's `target` folder. Clip paths must not contain a parent component.
+pub fn default_dir(suffix: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .with_file_name("target")
+        .join(format!("snip-e2e{suffix}"))
+}
 
 /// The three programs a run needs.
 pub struct Programs {
@@ -230,7 +234,7 @@ const USAGE: &str =
 /// What the command line asks for: the scratch folder, whether to build optimised, and
 /// the arguments handed to the harness (`--unfocused`, `--only zones`).
 fn parse(args: &[String]) -> Result<(PathBuf, bool, Vec<OsString>), String> {
-    let (mut dir, mut release, mut extra) = (PathBuf::from(DEFAULT_DIR), true, Vec::new());
+    let (mut dir, mut release, mut extra) = (default_dir(""), true, Vec::new());
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -342,22 +346,24 @@ mod tests {
     }
 
     #[test]
-    fn release_unless_debug_is_asked() {
+    fn default_recordings_path_has_no_parent_component() {
+        let (dir, _, _) = parse(&[]).unwrap();
         assert_eq!(
-            parse(&[]),
-            Ok((PathBuf::from(DEFAULT_DIR), true, Vec::new()))
+            dir,
+            crate::workspace_root().unwrap().join(r"target\snip-e2e")
         );
+    }
+
+    #[test]
+    fn release_unless_debug_is_asked() {
+        assert_eq!(parse(&[]), Ok((default_dir(""), true, Vec::new())));
         assert_eq!(
             parse(&args(&["--dir", "D:\\x", "--debug"])),
             Ok((PathBuf::from("D:\\x"), false, Vec::new()))
         );
         assert_eq!(
             parse(&args(&["--unfocused"])),
-            Ok((
-                PathBuf::from(DEFAULT_DIR),
-                true,
-                vec![OsString::from("--unfocused")]
-            ))
+            Ok((default_dir(""), true, vec![OsString::from("--unfocused")]))
         );
         assert!(parse(&args(&["--dir"])).is_err());
         assert!(parse(&args(&["--release"])).is_err());

@@ -13,8 +13,8 @@
 //! track. Every notice goes to the corner card, never to Windows' notification centre.
 //!
 //! A recording opens and stops with Win+Shift+R, as the user's do: the recording cases'
-//! settings take the key (`take_record_key`), and the overlay opens in the
-//! zone's mode, the settings' mode.
+//! settings take the key (`take_record_key`). Over the full-screen foreground pattern
+//! it records the monitor immediately, without an overlay or countdown.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -334,8 +334,8 @@ pub(super) fn settings(ctx: &Ctx, zone: Zone, asked: Asked) -> Result<(), String
 
 // ---------- Steps ----------
 
-/// Opens the overlay on its Record side in `zone`'s mode, chooses the zone and presses
-/// Enter (Start); returns once Core has sent the job, with the zone's rectangle (the
+/// Starts directly over a full-screen game, otherwise chooses the zone on the Record
+/// overlay and presses Enter. Returns once Core has sent the job, with its rectangle (the
 /// primary monitor for Full screen). The pointer is then left in the zone's lower middle,
 /// clear of the pattern's marks along the top. It takes the [`Guard`] that is to end the
 /// recording: from the trigger on, one may start. It presses no Esc on a failure: Esc comes
@@ -345,18 +345,29 @@ pub(super) fn start(ctx: &Ctx, pid: u32, zone: Zone, _recording: &Guard) -> Resu
     let p = ctx.primary().bounds;
     // Full screen mode selects the monitor under the pointer as the overlay opens.
     sys::move_to(p.left + 100, p.top + 100);
-    ctx.ready_to_trigger()?;
     let (shown_before, sent_before) = (ctx.log.count(OVERLAY_SHOWN), ctx.log.count(JOB_SENT));
+    ctx.ready_to_trigger()?;
     sys::press_win_shift_r()
         .then_some(())
         .ok_or("the key press was refused")?;
+    if ctx.unfocused {
+        let job = watched_line(ctx, &ctx.log, JOB_SENT, sent_before, wait::LIMIT)
+            .map_err(|e| format!("no instant recording job: {e}"))?;
+        if !job.contains("quiet_game=true") || !job.contains("countdown=false") {
+            return Err(format!("expected a quiet job without countdown: {job}"));
+        }
+        if sys::any_visible(pid, super::OVERLAY) || ctx.log.count(OVERLAY_SHOWN) != shown_before {
+            return Err("the Record overlay appeared during a quiet start".to_owned());
+        }
+        sys::move_to((p.left + p.right) / 2, p.bottom - 40);
+        return Ok(p);
+    }
     wait::overlay(pid, Duration::from_secs(2))
         .map_err(|e| format!("the Record overlay did not appear: {e}"))?;
     let shown = ctx
         .log
         .wait_for_more(OVERLAY_SHOWN, shown_before, wait::LIMIT)
         .map_err(|e| format!("the Record overlay shows but did not paint: {e}"))?;
-    // Without the focus, Enter would not reach the overlay.
     let opened = snip_e2e::smooth::activation(&shown).unwrap_or("?");
     if opened != ctx.activation() {
         return Err(format!(
@@ -453,9 +464,18 @@ pub(super) fn record(
     let recording = guard(ctx, pid, pattern);
     begin(ctx, pid, zone, &recording)?;
     hold(ctx, length)?;
+    // A quiet start must also have left the game in front. Do not steal it back.
+    if ctx.unfocused && ctx.covering_pattern() != Some(sys::foreground_window()) {
+        return Err("the full-screen pattern lost the foreground before Stop".to_owned());
+    }
     stop(&recording)?;
-    watched_line(ctx, &ctx.log, CLIP_SAVED, saved_before, SAVE_LIMIT)
+    let saved = watched_line(ctx, &ctx.log, CLIP_SAVED, saved_before, SAVE_LIMIT)
         .map_err(|e| format!("Core heard of no saved clip: {e}"))?;
+    if ctx.unfocused && !saved.contains("stopped=User") {
+        return Err(format!(
+            "the quiet recording did not stop on the key: {saved}"
+        ));
+    }
     let saved_line = watched_line(
         ctx,
         &ctx.helper_log,
@@ -570,8 +590,7 @@ type CaseResult = (String, Result<(), String>);
 /// and an overlay a failed case left open is closed. A pattern kept on the screen ends them
 /// at once: the results so far and why.
 pub(super) fn e2e_cases(ctx: &Ctx, pid: u32) -> (Vec<CaseResult>, Option<String>) {
-    let cases: [(&str, RecordCase); 4] = [
-        ("recording, 1280x720 zone, 4 s", saved_clip_case),
+    let countdown: [(&str, RecordCase); 2] = [
         (
             "recording, stopped during the countdown: no file",
             countdown_stop_case,
@@ -580,8 +599,22 @@ pub(super) fn e2e_cases(ctx: &Ctx, pid: u32) -> (Vec<CaseResult>, Option<String>
             "recording, Esc during the countdown: no file",
             countdown_esc_case,
         ),
-        ("recording, helper ended at second 3", helper_crash_case),
     ];
+    let mut cases: Vec<(&str, RecordCase)> = Vec::new();
+    if ctx.unfocused {
+        cases.push(("recording, quiet full screen, 4 s", saved_clip_case));
+        for (name, _) in countdown {
+            println!("SKIP {name}: quiet full-screen recording has no countdown");
+        }
+        cases.push((
+            "recording, quiet full screen, helper ended at second 3",
+            helper_crash_case,
+        ));
+    } else {
+        cases.push(("recording, 1280x720 zone, 4 s", saved_clip_case));
+        cases.extend(countdown);
+        cases.push(("recording, helper ended at second 3", helper_crash_case));
+    }
     let ran = snip_e2e::rec_guard::run_until_halted(
         &ctx.halt,
         cases,
@@ -601,11 +634,21 @@ pub(super) fn e2e_cases(ctx: &Ctx, pid: u32) -> (Vec<CaseResult>, Option<String>
     }
 }
 
+/// A sized video window would take the foreground and leave the coloured desktop pattern
+/// around it. The full-screen animated pattern does not activate.
+fn e2e_pattern(ctx: &Ctx) -> Result<(Proc, Zone), String> {
+    if ctx.unfocused {
+        Ok((start_video_pattern(ctx, &[])?, Zone::FullScreen))
+    } else {
+        let pattern = start_video_pattern(ctx, &["--size", E2E_SIZE])?;
+        Ok((pattern, Zone::Rect(video_window(ctx)?)))
+    }
+}
+
 /// Start, 4 s, stop: one clip named as a recording, 4 s long, with sound, a plain MP4, and
 /// nothing but the grey pattern in it (no border, bar or countdown).
 fn saved_clip_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
-    let pattern = start_video_pattern(ctx, &["--size", E2E_SIZE])?;
-    let zone = Zone::Rect(video_window(ctx)?);
+    let (pattern, zone) = e2e_pattern(ctx)?;
     // System sound on: the clip must have its sound track.
     let asked = Asked {
         fps: 60,
@@ -623,6 +666,13 @@ fn saved_clip_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
     let r = snip_media::inspect(&made.clip).map_err(|e| format!("inspect: {e}"))?;
     let held = snip_e2e::rec_check::seconds(r.duration);
     let mut why = Vec::new();
+    let expected = match zone {
+        Zone::FullScreen => ctx.primary().bounds,
+        Zone::Rect(r) => r,
+    };
+    if r.size != expected.size() || r.frames == 0 {
+        why.push(format!("expected video at {:?}", expected.size()));
+    }
     if (held - E2E_SECONDS).abs() > E2E_SLACK {
         why.push(format!(
             "{held:.3} s long, not {E2E_SECONDS} ± {E2E_SLACK} s"
@@ -717,8 +767,7 @@ fn countdown_esc_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
 /// The helper ended at second 3 of a recording: Core lives on and says "Recording stopped",
 /// Win+Shift+S still opens the overlay, and the fragmented clip opens and holds at least 1 s.
 fn helper_crash_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
-    let pattern = start_video_pattern(ctx, &["--size", E2E_SIZE])?;
-    let zone = Zone::Rect(video_window(ctx)?);
+    let (pattern, zone) = e2e_pattern(ctx)?;
     let asked = Asked {
         fps: 60,
         countdown: true,

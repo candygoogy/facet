@@ -46,7 +46,7 @@
 //! ([`Ctx::ready_to_trigger`]); and every overlay must open as expected: the e2e cases fail
 //! otherwise, and the smoothness report shows each scenario's activation. `--unfocused`
 //! gives the pattern's main window the foreground instead, so every overlay opens as over a
-//! full-screen program, without the focus.
+//! full-screen program, without the focus. Win+Shift+R then starts recording directly.
 
 #![allow(
     clippy::unwrap_used,
@@ -112,7 +112,7 @@ pub(crate) fn capture_bar_model(m: &snip_geometry::Monitor) -> snip_render::Bar 
 /// hook installed again when its keys changed): only then may a key go.
 const SETTINGS_APPLIED: &[&str] = &["settings: changes applied"];
 
-/// How long [`Ctx::hold_foreground`] tries to bring the pattern's focus window in front.
+/// How long [`Ctx::hold_foreground`] tries to bring the requested pattern window in front.
 const FOREGROUND_LIMIT: Duration = Duration::from_secs(1);
 /// How long it waits after each try.
 const FOREGROUND_TRY: Duration = Duration::from_millis(100);
@@ -571,21 +571,14 @@ impl Ctx {
         if ready.is_err() {
             return Err("the pattern window did not appear".to_owned());
         }
-        let vb = self.virtual_bounds();
-        let covers = sys::windows_of(p.pid(), "snip-e2e-pattern")
-            .into_iter()
-            .filter_map(sys::window_rect)
-            .any(|r| r == [vb.left, vb.top, vb.right, vb.bottom]);
-        if !covers {
-            return Err("the pattern window does not cover every monitor".to_owned());
-        }
         self.pattern_pid.set(p.pid());
+        self.pattern_shown()?;
         Ok(p)
     }
 
     /// Before every trigger: stops the run when another copy of Facet runs
-    /// ([`Ctx::stop_on_foreign_core`]); unless `--unfocused`, brings the pattern's focus
-    /// window in front ([`Ctx::hold_foreground`]); lifts a pointer suppressed by earlier
+    /// ([`Ctx::stop_on_foreign_core`]); brings the requested pattern window in front
+    /// ([`Ctx::hold_foreground`]); lifts a pointer suppressed by earlier
     /// touch or pen input, which snip would otherwise read as a game's hidden pointer; then
     /// checks the pattern ([`Ctx::pattern_shown`]) and, last, that the focus window is still
     /// in front. The moves are over and the pointer back in place before the key goes: they
@@ -595,23 +588,19 @@ impl Ctx {
             return Err(self.halt.why());
         }
         self.stop_on_foreign_core()?;
-        let focus = if self.unfocused {
-            None
-        } else {
-            Some(self.hold_foreground()?)
-        };
+        let focus = self.hold_foreground()?;
         if !sys::nudge_mouse() {
             eprintln!("harness: the mouse nudge was not seen; the pointer may stay suppressed");
         }
         self.pattern_shown()?;
-        match focus {
-            Some(f) if sys::foreground_window() != f => Err(format!(
-                "the pattern's focus window lost the foreground before the key ({}); no key \
+        if sys::foreground_window() != focus {
+            return Err(format!(
+                "the pattern lost the foreground before the key ({}); no key \
                  was pressed",
                 foreground_owner()
-            )),
-            _ => Ok(()),
+            ));
         }
+        Ok(())
     }
 
     /// Stops the run (the [`Ctx::halt`] with the reason, so no more cases run and no key is
@@ -639,10 +628,9 @@ impl Ctx {
         let _ = self.stop_on_foreign_core();
     }
 
-    /// Brings the pattern's small focus window in front and returns it, so the overlay opens
-    /// focused, as in real use, and no window over a whole monitor (the pattern's main
-    /// window, or a full-screen program under it) has the foreground, over which snip would
-    /// open its overlay without the focus. Windows lets a process take the foreground only
+    /// Brings the small focus window in front, or the full-screen main window for
+    /// `--unfocused`. Checking the PID alone would also accept the video pattern's
+    /// smaller window. Windows lets a process take the foreground only
     /// on some conditions (Microsoft's notes on `SetForegroundWindow`), so it tries in turn,
     /// until one works or [`FOREGROUND_LIMIT`] is over: the call right after an injected
     /// input of the harness's own, the call with the harness's input attached to the
@@ -650,19 +638,30 @@ impl Ctx {
     /// is the one under its centre, so the click reaches nothing else). Errs when the focus
     /// window is not in front by then.
     fn hold_foreground(&self) -> Result<isize, String> {
-        let focus = sys::windows_of(self.pattern_pid.get(), PATTERN_FOCUS_CLASS)
+        let class = if self.unfocused {
+            "snip-e2e-pattern"
+        } else {
+            PATTERN_FOCUS_CLASS
+        };
+        let focus = sys::windows_of(self.pattern_pid.get(), class)
             .into_iter()
             .find(|&h| sys::is_visible(h))
-            .ok_or("the pattern's focus window is missing")?;
+            .ok_or_else(|| format!("the pattern window {class} is missing"))?;
+        // The shell's full-screen state can lag a foreground change.
+        let ready = || {
+            sys::foreground_window() == focus && (!self.unfocused || snip_win::is_full_screen_app())
+        };
+        // Only the small focus window is a safe click target (e.g. with --menu).
+        let attempts = if self.unfocused { 2 } else { 3 };
         let start = Instant::now();
         for attempt in 0.. {
-            if sys::foreground_window() == focus {
+            if ready() {
                 return Ok(focus);
             }
             if start.elapsed() >= FOREGROUND_LIMIT {
                 break;
             }
-            match attempt % 3 {
+            match attempt % attempts {
                 0 => {
                     sys::take_foreground_after_input(focus);
                 }
@@ -671,10 +670,10 @@ impl Ctx {
                 }
                 _ => self.click_focus(focus),
             }
-            sys::wait_for(FOREGROUND_TRY, || sys::foreground_window() == focus);
+            sys::wait_for(FOREGROUND_TRY, ready);
         }
         Err(format!(
-            "the pattern's focus window did not come in front within {:.1} s ({}); no key was \
+            "{class} did not come in front within {:.1} s ({}); no key was \
              pressed",
             FOREGROUND_LIMIT.as_secs_f64(),
             foreground_owner()
@@ -706,24 +705,27 @@ impl Ctx {
         }
     }
 
-    /// Whether a window of the running pattern still shows over the whole virtual desktop:
-    /// what a recording needs throughout.
-    fn pattern_covers(&self) -> bool {
+    /// The main pattern window, only while it covers the whole virtual desktop.
+    fn covering_pattern(&self) -> Option<isize> {
         let vb = self.virtual_bounds();
         sys::windows_of(self.pattern_pid.get(), "snip-e2e-pattern")
             .into_iter()
-            .any(|h| {
+            .find(|&h| {
                 sys::is_visible(h)
                     && sys::window_rect(h) == Some([vb.left, vb.top, vb.right, vb.bottom])
             })
     }
 
+    fn pattern_covers(&self) -> bool {
+        self.covering_pattern().is_some()
+    }
+
     /// Fails unless the pattern still covers the screen: nothing else may be captured.
     fn pattern_shown(&self) -> Result<(), String> {
-        if sys::any_visible(self.pattern_pid.get(), "snip-e2e-pattern") {
+        if self.pattern_covers() {
             Ok(())
         } else {
-            Err("the pattern window is gone; stopping before anything else is captured".to_owned())
+            Err("the pattern window does not cover every monitor".to_owned())
         }
     }
 }
@@ -1154,11 +1156,16 @@ fn e2e_cases(ctx: Ctx, snip: Proc, zones_only: bool) -> Result<bool, String> {
     let menu_pattern = ctx.start_pattern(&["--menu"])?;
     report("open menu".to_owned(), run_menu_case(&ctx, snip.pid()));
     drop(menu_pattern);
-    // The pointer inside the selection, taken out of the picture over its part only.
+    // Games keep the immediate frame. Only desktop captures patch out a software pointer.
     let plain_pattern = ctx.start_pattern(&[])?;
+    let policy = if ctx.unfocused {
+        "immediate game frame"
+    } else {
+        "pointer-only clean patch"
+    };
     report(
-        "pointer inside the selection, pointer-only clean patch".to_owned(),
-        run_pointer_patch_case(&ctx, snip.pid()),
+        format!("pointer inside the selection, {policy}"),
+        run_pointer_case(&ctx, snip.pid()),
     );
     drop(plain_pattern);
     // The text tools, on the pattern's patch of text.
@@ -1212,8 +1219,8 @@ fn trigger_at(ctx: &Ctx, pid: u32, expect_visible: bool, at: (i32, i32)) -> Resu
     if !sys::move_to(at.0, at.1) {
         return Err("could not position the pointer before capture".to_owned());
     }
-    ctx.ready_to_trigger()?;
     let shown_before = ctx.log.count(OVERLAY_SHOWN);
+    ctx.ready_to_trigger()?;
     sys::press_win_shift_s(&ctx.clock).ok_or("the key press was refused")?;
     if expect_visible {
         if wait::overlay(pid, Duration::from_secs(2)).is_err() {
@@ -1351,18 +1358,17 @@ fn run_menu_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
 /// Facet's log line for each monitor's pointer-free picture, with how it was used (`fit=`).
 const CLEAN_PICTURE: &[&str] = &["overlay clean picture"];
 
-/// The pointer drawn into the frozen picture, inside the selection, is taken out over its
-/// part only: the clipboard holds the pattern everywhere (no pointer pixel, no seam at the
-/// part's edge), and Facet logs the pointer-only path. Runs after the recording cases: the
-/// helper ended mid-recording leaves Windows drawing the pointer into Desktop Duplication's
-/// picture for the rest of the run, which puts every capture on the pointer-free path.
-fn run_pointer_patch_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
+/// Ending the helper mid-recording can leave the pointer in Desktop Duplication's
+/// picture. Desktop captures patch just the pointer. Games keep that frame as-is.
+fn run_pointer_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
     ctx.write_settings("rectangle", false)?;
     wait_idle(pid);
     let cleans_before = ctx.log.count(CLEAN_PICTURE);
-    // The pointer rests at (100,100) of the primary monitor from the key on.
-    trigger_and_wait_for_overlay(ctx, pid, true)?;
+    let freeze = &["overlay freeze monitor=", "pointer_drawn_here=true"];
+    let freezes_before = ctx.log.count(freeze);
     let p = ctx.primary().bounds;
+    let cursor = (p.left + 100, p.top + 100);
+    trigger_at(ctx, pid, true, cursor)?;
     let sel = Rect {
         left: p.left + 20,
         top: p.top + 20,
@@ -1375,8 +1381,44 @@ fn run_pointer_patch_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
         return Err("the overlay did not close".to_owned());
     }
     let clip = clipboard_picture(CLIPBOARD_LIMIT);
-    let _ = take_saved_file(ctx);
+    let saved = take_saved_file(ctx)?;
     let clip = clip?;
+    if clip.size != sel.size() || clip != saved {
+        return Err(format!(
+            "expected matching clipboard and file at {:?}",
+            sel.size()
+        ));
+    }
+    if ctx.unfocused {
+        let line = ctx.log.wait_for_more(freeze, freezes_before, wait::LIMIT)?;
+        if !line.contains("clean_pending=false") || ctx.log.count(CLEAN_PICTURE) != cleans_before {
+            return Err(format!("unexpected pointer cleanup over a game: {line}"));
+        }
+        match log_word(&line, "pointer_in_picture") {
+            Some("false") => return check_rect(ctx, &clip, sel),
+            Some("true") => (),
+            _ => return Err(format!("missing pointer state: {line}")),
+        }
+        // A software arrow must mark the hotspot, and leave the pattern untouched
+        // outside the system arrow's 32 DIP and a margin for its shadow.
+        let reach = dip_to_px(40.0, ctx.primary().scale_percent) as u32;
+        let mut tip = false;
+        for y in sel.top..sel.bottom {
+            for x in sel.left..sel.right {
+                let got = clip.pixel((x - sel.left) as u32, (y - sel.top) as u32);
+                if got != Some(ctx.expected(x, y)) {
+                    let distance = x.abs_diff(cursor.0).max(y.abs_diff(cursor.1));
+                    if distance > reach {
+                        return Err(format!("pixel ({x}, {y}) differs away from the pointer"));
+                    }
+                    tip |= distance <= 8;
+                }
+            }
+        }
+        return tip
+            .then_some(())
+            .ok_or_else(|| "the game frame lost its pointer".to_owned());
+    }
     let line = ctx
         .log
         .wait_for_more(CLEAN_PICTURE, cleans_before, wait::LIMIT)
@@ -1391,25 +1433,7 @@ fn run_pointer_patch_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
             "the pointer's part {part:?} is not inside the selection {sel:?}"
         ));
     }
-    if clip.size != sel.size() {
-        return Err(format!("size {:?}", clip.size));
-    }
-    let mut wrong = Vec::new();
-    for y in sel.top..sel.bottom {
-        for x in sel.left..sel.right {
-            let got = clip.pixel((x - sel.left) as u32, (y - sel.top) as u32);
-            if got != Some(ctx.expected(x, y)) {
-                wrong.push((x, y));
-            }
-        }
-    }
-    if let (Some(first), Some(last)) = (wrong.first(), wrong.last()) {
-        return Err(format!(
-            "{} pixels differ from the pattern, {first:?} to {last:?} (pointer part {part:?})",
-            wrong.len()
-        ));
-    }
-    Ok(())
+    check_rect(ctx, &clip, sel).map_err(|why| format!("{why} (pointer part {part:?})"))
 }
 
 /// The first part of `fit=Some(Pointer([Rect { left: .., top: .., right: .., bottom: .. }, ..]))`
@@ -2300,8 +2324,8 @@ fn run_print_screen_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
     sys::empty_clipboard();
     let p = ctx.primary().bounds;
     sys::move_to(p.left + 100, p.top + 100);
-    ctx.ready_to_trigger()?;
     let cards = ctx.log.count(CARD_AT_REST);
+    ctx.ready_to_trigger()?;
     if !sys::press_print_screen() {
         return Err("the key press was refused".to_owned());
     }
