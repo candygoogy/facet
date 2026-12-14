@@ -437,8 +437,11 @@ pub(crate) fn copy_row_straight(src: &[u8], dst: &mut [u8]) {
 #[target_feature(enable = "avx2")]
 unsafe fn copy_row_straight_avx2(src: &[u8], dst: &mut [u8]) {
     use std::arch::x86_64::{
-        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_or_si256,
-        _mm256_set1_epi8, _mm256_setzero_si256, _mm256_storeu_si256,
+        __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_blendv_epi8, _mm256_cmpeq_epi8,
+        _mm256_cmpeq_epi32, _mm256_i32gather_epi32, _mm256_loadu_si256, _mm256_min_epi32,
+        _mm256_movemask_epi8, _mm256_mullo_epi32, _mm256_or_si256, _mm256_set1_epi8,
+        _mm256_set1_epi32, _mm256_setzero_si256, _mm256_slli_epi32, _mm256_srli_epi32,
+        _mm256_storeu_si256, _mm256_sub_epi32,
     };
 
     const ALPHA_MASK: u32 = 0x8888_8888;
@@ -447,20 +450,44 @@ unsafe fn copy_row_straight_avx2(src: &[u8], dst: &mut [u8]) {
     let zero = _mm256_setzero_si256();
     let src_ptr = src.as_ptr();
     let dst_ptr = dst.as_mut_ptr();
+    let recip_ptr = UNPREMUL_RECIP.as_ptr().cast::<i32>();
 
     for k in 0..blocks {
         let off = k * 32;
-        // SAFETY: `k < blocks` ensures `off + 32 <= src.len().min(dst.len())`.
+        // SAFETY: `k < blocks` ensures `off + 32 <= src.len().min(dst.len())`, and every
+        // gathered alpha index `a` is in `0..=255` (`UNPREMUL_RECIP` has 256 `u32` entries).
         unsafe {
             let v = _mm256_loadu_si256(src_ptr.add(off).cast::<__m256i>());
-            _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), v);
             let done = _mm256_or_si256(_mm256_cmpeq_epi8(v, all_ff), _mm256_cmpeq_epi8(v, zero));
-            if (_mm256_movemask_epi8(done) as u32 & ALPHA_MASK) != ALPHA_MASK {
-                dst[off..off + 32]
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .for_each(unpremultiply_pixel);
+            if (_mm256_movemask_epi8(done) as u32 & ALPHA_MASK) == ALPHA_MASK {
+                _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), v);
+            } else {
+                let c255 = _mm256_set1_epi32(255);
+                let mask_ff = _mm256_set1_epi32(0xff);
+                let a = _mm256_srli_epi32(v, 24);
+                let half = _mm256_srli_epi32(a, 1);
+                // Preserve both `a == 0` and `a == 255` pixels verbatim, matching `unpremultiply_pixel`.
+                let keep =
+                    _mm256_or_si256(_mm256_cmpeq_epi32(a, zero), _mm256_cmpeq_epi32(a, c255));
+                let recip = _mm256_i32gather_epi32::<4>(recip_ptr, a);
+
+                let b = _mm256_min_epi32(_mm256_and_si256(v, mask_ff), a);
+                let g = _mm256_min_epi32(_mm256_and_si256(_mm256_srli_epi32(v, 8), mask_ff), a);
+                let r = _mm256_min_epi32(_mm256_and_si256(_mm256_srli_epi32(v, 16), mask_ff), a);
+
+                let unp = |c: __m256i| -> __m256i {
+                    let num = _mm256_add_epi32(_mm256_sub_epi32(_mm256_slli_epi32(c, 8), c), half);
+                    _mm256_srli_epi32(_mm256_mullo_epi32(num, recip), 24)
+                };
+                let ub = unp(b);
+                let ug = unp(g);
+                let ur = unp(r);
+                let straight = _mm256_or_si256(
+                    _mm256_or_si256(ub, _mm256_slli_epi32(ug, 8)),
+                    _mm256_or_si256(_mm256_slli_epi32(ur, 16), _mm256_slli_epi32(a, 24)),
+                );
+                let out = _mm256_blendv_epi8(straight, v, keep);
+                _mm256_storeu_si256(dst_ptr.add(off).cast::<__m256i>(), out);
             }
         }
     }
