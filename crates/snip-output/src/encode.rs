@@ -84,7 +84,7 @@ pub fn encode_png(b: &Bitmap) -> Vec<u8> {
 
 /// Writes the premultiplied BGRA pixels of `bgra` into `rgb`, three bytes each, and tells
 /// whether every one was opaque. When one was not, `rgb` holds wrong colours for it.
-fn to_rgb(bgra: &[u8], rgb: &mut [u8]) -> bool {
+pub(crate) fn to_rgb(bgra: &[u8], rgb: &mut [u8]) -> bool {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("ssse3") {
         // SAFETY: runtime-checked SSSE3 support above.
@@ -151,7 +151,7 @@ fn to_rgb_scalar(bgra: &[u8], rgb: &mut [u8]) -> bool {
 }
 
 /// Writes the premultiplied BGRA pixels of `bgra` into `rgba` with straight alpha.
-fn to_rgba(bgra: &[u8], rgba: &mut [u8]) {
+pub(crate) fn to_rgba(bgra: &[u8], rgba: &mut [u8]) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -323,7 +323,7 @@ fn to_rgba_scalar(bgra: &[u8], rgba: &mut [u8]) {
 /// 16 rows keeps a 4K RGB band at 184 KiB (L2-resident) while keeping stop checks responsive.
 const BAND_ROWS: usize = 16;
 /// Bytes of compressed data per IDAT chunk in [`encode_png`] and [`encode_png_fast`].
-const CHUNK_BYTES: usize = 256 * 1024;
+pub(crate) const CHUNK_BYTES: usize = 256 * 1024;
 /// Maximum retained capacity of the thread-local band scratch buffer so ultra-wide encodes
 /// never park megabytes on an idle thread.
 const MAX_TLS_BAND: usize = 256 * 1024;
@@ -380,7 +380,7 @@ fn png_bytes(b: &Bitmap, fast: bool, stop: &impl Fn() -> bool) -> Option<Vec<u8>
 }
 
 /// Why [`encode_png_with`] gave no PNG.
-enum Halt {
+pub(crate) enum Halt {
     /// Asked for RGB, and a pixel was not opaque.
     NotOpaque,
     /// Stopped, or the encoder failed.
@@ -413,6 +413,9 @@ fn encode_png_with(
     colour: png::ColorType,
     stop: &impl Fn() -> bool,
 ) -> Result<Vec<u8>, Halt> {
+    if crate::png_parallel::should_parallelize(b) {
+        return crate::png_parallel::encode_parallel(b, fast, colour, stop);
+    }
     let w = b.size.w as usize;
     let band_bgra = w
         .checked_mul(4)

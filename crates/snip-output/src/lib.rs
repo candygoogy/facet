@@ -5,6 +5,7 @@ mod com;
 pub mod drag;
 pub mod encode;
 pub mod names;
+mod png_parallel;
 pub mod save;
 
 pub use clipboard::{
