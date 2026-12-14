@@ -363,7 +363,7 @@ pub(crate) fn editor_on() -> bool {
 }
 
 /// Monotonic identifier for traced editor windows.
-pub(crate) fn next_editor_window_id() -> usize {
+fn next_editor_window_id() -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -506,9 +506,15 @@ pub(crate) struct EditorTrace {
 }
 
 impl EditorTrace {
-    /// Creates a trace for `window` when [`EDITOR_TRACE_VAR`] is set; `None` otherwise.
-    pub(crate) fn for_window(freq: i64, window: usize) -> Option<EditorTrace> {
-        Some(Self::with_path(editor_path()?.to_path_buf(), freq, window))
+    /// Creates a trace for a newly opened editor window when [`EDITOR_TRACE_VAR`] is set;
+    /// `None` otherwise without touching QPC or window-id counters.
+    pub(crate) fn for_window() -> Option<EditorTrace> {
+        let path = editor_path()?.to_path_buf();
+        Some(Self::with_path(
+            path,
+            crate::vblank_guard::qpc_freq(),
+            next_editor_window_id(),
+        ))
     }
 
     #[cfg(test)]
@@ -701,9 +707,15 @@ pub(crate) struct PinTrace {
 }
 
 impl PinTrace {
-    /// Creates a trace for `pin_id` when [`PIN_TRACE_VAR`] is set; `None` otherwise.
-    pub(crate) fn for_pin(freq: i64, pin_id: u64) -> Option<PinTrace> {
-        Some(Self::with_path(pin_path()?.to_path_buf(), freq, pin_id))
+    /// Creates a trace for `pin_id` when [`PIN_TRACE_VAR`] is set; `None` otherwise without
+    /// touching QPC counters.
+    pub(crate) fn for_pin(pin_id: u64) -> Option<PinTrace> {
+        let path = pin_path()?.to_path_buf();
+        Some(Self::with_path(
+            path,
+            crate::vblank_guard::qpc_freq(),
+            pin_id,
+        ))
     }
 
     #[cfg(test)]

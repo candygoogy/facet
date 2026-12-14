@@ -98,7 +98,7 @@ use crate::editor::{
     crop_handle_at, drag_crop, editor_key, fit_viewport, notches, outer_px, shown_rect,
     window_size, window_title, zoom_at_slider, zoom_slider_position,
 };
-use crate::frame_trace::{self, EditorTrace, EditorTraceKind, EditorTraceRow, EditorTrigger};
+use crate::frame_trace::{EditorTrace, EditorTraceKind, EditorTraceRow, EditorTrigger};
 use crate::markup::{InkTrail, Markup, PointerKind, Route, text_tools_for};
 use crate::picker::{BarKey, bar_again, bar_key, copy_format, show_colour};
 use crate::scan_state::{self, AfterScan, QuickRedact, ScanState, remove_redactions_at};
@@ -1018,10 +1018,7 @@ impl Editor {
             row_looks: BarLooks::new(animations),
             flyout_looks: FlyoutLooks::new(animations),
             zoom_glide: None,
-            trace: EditorTrace::for_window(
-                vblank_guard::qpc_freq(),
-                frame_trace::next_editor_window_id(),
-            ),
+            trace: EditorTrace::for_window(),
             trace_input_count: 0,
             trace_first_input_qpc: None,
             trace_last_input_qpc: None,
@@ -8977,12 +8974,12 @@ mod tests {
         assert!(file.exists(), "flushed on mouse release");
         let text = std::fs::read_to_string(&file).unwrap();
         let mut lines = text.lines();
-        assert_eq!(lines.next(), Some(frame_trace::EDITOR_COLUMNS));
+        assert_eq!(lines.next(), Some(crate::frame_trace::EDITOR_COLUMNS));
         let session = lines.next().expect("session header");
         assert!(session.starts_with("# editor_session window=7 qpc_freq="));
         let data: Vec<&str> = lines.collect();
         assert!(!data.is_empty(), "at least one traced frame");
-        let cols = frame_trace::EDITOR_COLUMNS.split(',').count();
+        let cols = crate::frame_trace::EDITOR_COLUMNS.split(',').count();
         for row in &data {
             assert_eq!(row.split(',').count(), cols, "row={row}");
         }

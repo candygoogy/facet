@@ -207,6 +207,8 @@ pub(super) struct PinState {
     pub(super) destroyed: Cell<bool>,
     /// Opt-in per-pin presentation and move trace (`SNIP_PIN_FRAME_TRACE`), `None` when off.
     pub(super) trace: RefCell<Option<PinTrace>>,
+    /// Mirrors `trace.borrow().is_some()` so high-frequency `WM_MOUSEMOVE` skips `RefCell::borrow()`.
+    trace_active: Cell<bool>,
     notes: Notes,
 }
 
@@ -301,10 +303,18 @@ impl PinState {
     }
 
     pub(super) fn trace_on(&self) -> bool {
-        self.trace.borrow().is_some()
+        self.trace_active.get()
+    }
+
+    pub(super) fn set_trace(&self, trace: Option<PinTrace>) {
+        self.trace_active.set(trace.is_some());
+        self.trace.replace(trace);
     }
 
     pub(super) fn flush_trace(&self) {
+        if !self.trace_active.get() {
+            return;
+        }
         if let Some(trace) = self.trace.borrow_mut().as_mut() {
             trace.flush();
         }
@@ -411,6 +421,7 @@ impl PinWindow {
             dropping: Cell::new(false),
             destroyed: Cell::new(false),
             trace: RefCell::new(None),
+            trace_active: Cell::new(false),
             notes: Rc::clone(notes),
         });
         // The window procedure holds one count of the state until WM_NCDESTROY.
@@ -450,8 +461,7 @@ impl PinWindow {
         s.badge_hot.set(false);
         s.badge_down.set(false);
         s.flush_trace();
-        s.trace
-            .replace(PinTrace::for_pin(vblank_guard::qpc_freq(), id.0));
+        s.set_trace(PinTrace::for_pin(id.0));
         set_click_through(self.hwnd, false);
         sync_badge(self.hwnd, s);
     }
@@ -481,7 +491,7 @@ impl PinWindow {
     pub(super) fn park(&self) {
         kill_timers(self.hwnd);
         self.state.flush_trace();
-        self.state.trace.replace(None);
+        self.state.set_trace(None);
         self.state.drag_boost.take();
         self.state.grab.set(None);
         if let Some(c) = self.state.chrome.borrow().as_ref() {
@@ -3100,7 +3110,7 @@ mod tests {
 
         let (_pins, hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
         assert!(s.trace.borrow().is_none(), "off unless configured");
-        s.trace.replace(Some(PinTrace::for_path_for_test(
+        s.set_trace(Some(PinTrace::for_path_for_test(
             file.clone(),
             vblank_guard::qpc_freq(),
             s.id.get().0,
