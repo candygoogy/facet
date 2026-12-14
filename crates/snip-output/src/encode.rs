@@ -434,7 +434,7 @@ fn encode_png_with(
     stop: &impl Fn() -> bool,
     stop_atomic: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, Halt> {
-    if crate::png_parallel::should_parallelize(b) {
+    if crate::png_parallel::should_parallelize(b, fast) {
         return crate::png_parallel::encode_parallel(b, fast, colour, stop, stop_atomic);
     }
     let w = b.size.w as usize;

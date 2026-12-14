@@ -16,13 +16,25 @@ use snip_geometry::Bitmap;
 
 use crate::encode::{CHUNK_BYTES, Halt, MAX_PNG_DIM, to_rgb, to_rgba};
 
-/// Minimum pixel count to use the parallel stripe encoder (~512 x 512).
+/// Minimum pixel count to use the parallel stripe encoder in `fast` mode (~512 x 512).
 pub(crate) const PARALLEL_PIXELS: usize = 256 * 1024;
-/// Minimum height so every stripe has multiple rows.
+/// Minimum height so every `fast` stripe has multiple rows.
 pub(crate) const MIN_PARALLEL_HEIGHT: usize = 64;
-/// Number of independent row stripes; more than [`snip_win::split_background`]'s 4 threads so uneven
-/// content (UI + photo bands) balances dynamically.
+/// Minimum pixel count to use the parallel stripe encoder in default (`zlib-rs`) mode.
+/// Below ~512K pixels, per-stripe `zlib-rs` compressor setup (~256 KiB each) outweighs
+/// parallel speedup on flat/UI captures.
+pub(crate) const DEFAULT_PARALLEL_PIXELS: usize = 512 * 1024;
+/// Minimum height for default parallel mode so wide short strips (e.g. `4096 x 64`) do not
+/// pay multi-compressor and row-scratch allocation overhead for a handful of rows.
+pub(crate) const MIN_DEFAULT_HEIGHT: usize = 256;
+/// Number of independent row stripes for large images; more than [`snip_win::split_background`]'s
+/// 4 threads so uneven content (UI + photo bands) balances dynamically.
 const STRIPES: usize = 8;
+/// Minimum pixel count where `fast` mode also streams stripes into `out` as they finish
+/// (avoiding holding both compressed stripes and `out` on multi-hundred-MB bitmaps, while
+/// keeping small/4K cancellable fast encodes free of wasted `out` growth and IDAT CRC work
+/// when cancelled mid-encode).
+const FAST_STREAM_PIXELS: usize = 32 * 1024 * 1024;
 /// Stripes encoded per wave in callback-only `fast` mode so `stop` is polled mid-picture on
 /// the caller thread without requiring `stop: Sync`.
 const FAST_WAVE_STRIPES: usize = 4;
@@ -36,11 +48,16 @@ const ADLER_BASE: u32 = 65521;
 /// Compressed raw deflate bytes, Adler-32 checksum, and uncompressed byte length for one stripe.
 type StripeOut = (Vec<u8>, u32, usize);
 
-/// Returns whether `b` is large enough for the parallel stripe encoder.
-pub(crate) fn should_parallelize(b: &Bitmap) -> bool {
+/// Returns whether `b` is large enough for the parallel stripe encoder in `fast` or default mode.
+pub(crate) fn should_parallelize(b: &Bitmap, fast: bool) -> bool {
     let w = b.size.w as usize;
     let h = b.size.h as usize;
-    h >= MIN_PARALLEL_HEIGHT && w.saturating_mul(h) >= PARALLEL_PIXELS
+    let pixels = w.saturating_mul(h);
+    if fast {
+        h >= MIN_PARALLEL_HEIGHT && pixels >= PARALLEL_PIXELS
+    } else {
+        h >= MIN_DEFAULT_HEIGHT && pixels >= DEFAULT_PARALLEL_PIXELS
+    }
 }
 
 /// Streams completed stripes in order into `writer`, folding Adler-32 checksums and freeing
@@ -106,136 +123,254 @@ pub(crate) fn encode_parallel(
     let bpp = if rgb { 3 } else { 4 };
     let row_bytes = w.checked_mul(bpp).ok_or(Halt::Nothing)?;
     let filtered_row = row_bytes.checked_add(1).ok_or(Halt::Nothing)?;
-    let target_stripes = if fast && stop_atomic.is_none() && h >= 1024 {
-        // 4 waves of 4 stripes on tall images so caller-only `stop()` callbacks poll after
-        // each quarter of the picture without extra allocation overhead on smaller images.
-        16
-    } else {
+    let pixels = w.saturating_mul(h);
+    let target_stripes = if fast {
+        if stop_atomic.is_none() && h >= 1024 {
+            // 4 waves of 4 stripes on tall images so caller-only `stop()` callbacks poll after
+            // each quarter of the picture without extra allocation overhead on smaller images.
+            16
+        } else {
+            STRIPES
+        }
+    } else if pixels >= 2 * 1024 * 1024 {
         STRIPES
+    } else {
+        // Medium saves (512K..2M px): 4 stripes match the 4 workers with half the compressor
+        // setup cost of 8 stripes.
+        4
     };
     let stripes = target_stripes.min(h).max(1);
+    let stream_as_ready = !fast || pixels >= FAST_STREAM_PIXELS;
 
-    let initial_cap = w
-        .saturating_mul(h)
-        .saturating_mul(bpp)
-        .min(32 * 1024 * 1024)
-        / 8;
-    let mut out = Vec::with_capacity(initial_cap.max(4096));
+    if stream_as_ready {
+        let initial_cap = pixels.saturating_mul(bpp).min(32 * 1024 * 1024) / 8;
+        let mut out = Vec::with_capacity(initial_cap.max(4096));
+        {
+            let mut encoder = png::Encoder::new(&mut out, b.size.w, b.size.h);
+            encoder.set_color(colour);
+            encoder.set_depth(png::BitDepth::Eight);
+            let writer = encoder.write_header()?;
+            let stream = Mutex::new(StreamState {
+                writer,
+                pending: (0..stripes).map(|_| None).collect(),
+                next_write: 0,
+                adler: 1,
+                stripes,
+            });
+            let not_opaque = AtomicBool::new(false);
+            let failed = AtomicBool::new(false);
+
+            let run_stripe = |s: usize| {
+                if not_opaque.load(Ordering::Relaxed)
+                    || failed.load(Ordering::Relaxed)
+                    || stop_atomic.is_some_and(|flag| flag.load(Ordering::Relaxed))
+                {
+                    return;
+                }
+                let y0 = s * h / stripes;
+                let y1 = (s + 1) * h / stripes;
+                let is_last = s + 1 == stripes;
+                let stripe_out = if fast {
+                    encode_fast_stripe(
+                        b,
+                        w,
+                        bpp,
+                        row_bytes,
+                        filtered_row,
+                        y0,
+                        y1,
+                        s == 0,
+                        is_last,
+                        rgb,
+                        &not_opaque,
+                        stop_atomic,
+                    )
+                } else {
+                    encode_default_stripe(
+                        b,
+                        w,
+                        bpp,
+                        row_bytes,
+                        filtered_row,
+                        y0,
+                        y1,
+                        s == 0,
+                        is_last,
+                        rgb,
+                        &not_opaque,
+                    )
+                };
+                match stripe_out {
+                    Ok(Some(part)) => {
+                        let mut guard = stream.lock().unwrap_or_else(PoisonError::into_inner);
+                        if guard.submit(s, part).is_err() {
+                            failed.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(()) => {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                }
+            };
+
+            run_stripes(
+                fast,
+                stripes,
+                stop,
+                stop_atomic,
+                &not_opaque,
+                &failed,
+                &run_stripe,
+            )?;
+
+            let state = stream.into_inner().unwrap_or_else(PoisonError::into_inner);
+            if state.next_write != stripes {
+                return Err(Halt::Nothing);
+            }
+            state.writer.finish()?;
+        }
+        return Ok(out);
+    }
+
+    // Cancellable fast encodes under `FAST_STREAM_PIXELS`: defer output allocation and IDAT
+    // CRC32 until all stripes finish so cancellation pays zero assembly cost, then pre-size
+    // `out` once and drop each stripe buffer immediately as its IDAT chunks are written.
+    let not_opaque = AtomicBool::new(false);
+    let failed = AtomicBool::new(false);
+    let results: Vec<Mutex<Option<StripeOut>>> = (0..stripes).map(|_| Mutex::new(None)).collect();
+
+    let run_stripe = |s: usize| {
+        if not_opaque.load(Ordering::Relaxed)
+            || failed.load(Ordering::Relaxed)
+            || stop_atomic.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return;
+        }
+        let y0 = s * h / stripes;
+        let y1 = (s + 1) * h / stripes;
+        let is_last = s + 1 == stripes;
+        let stripe_out = encode_fast_stripe(
+            b,
+            w,
+            bpp,
+            row_bytes,
+            filtered_row,
+            y0,
+            y1,
+            s == 0,
+            is_last,
+            rgb,
+            &not_opaque,
+            stop_atomic,
+        );
+        match stripe_out {
+            Ok(Some(part)) => {
+                *results[s].lock().unwrap_or_else(PoisonError::into_inner) = Some(part);
+            }
+            Ok(None) => {}
+            Err(()) => {
+                failed.store(true, Ordering::Relaxed);
+            }
+        }
+    };
+
+    run_stripes(
+        fast,
+        stripes,
+        stop,
+        stop_atomic,
+        &not_opaque,
+        &failed,
+        &run_stripe,
+    )?;
+
+    let mut total_idat = 4usize;
+    let mut parts = Vec::with_capacity(stripes);
+    for slot in results {
+        let Some(part) = slot.into_inner().unwrap_or_else(PoisonError::into_inner) else {
+            return Err(Halt::Nothing);
+        };
+        total_idat = total_idat.saturating_add(part.0.len());
+        parts.push(part);
+    }
+
+    let mut combined_adler = 1u32;
+    for &(_, adler, len) in &parts {
+        if len > 0 {
+            combined_adler = adler32_combine(combined_adler, adler, len);
+        }
+    }
+    if let Some(last) = parts.last_mut() {
+        last.0.extend_from_slice(&combined_adler.to_be_bytes());
+    }
+
+    let chunk_overhead = total_idat.div_ceil(CHUNK_BYTES).saturating_mul(12);
+    let mut out = Vec::with_capacity(
+        total_idat
+            .saturating_add(chunk_overhead)
+            .saturating_add(128),
+    );
     {
         let mut encoder = png::Encoder::new(&mut out, b.size.w, b.size.h);
         encoder.set_color(colour);
         encoder.set_depth(png::BitDepth::Eight);
-        let writer = encoder.write_header()?;
-        let stream = Mutex::new(StreamState {
-            writer,
-            pending: (0..stripes).map(|_| None).collect(),
-            next_write: 0,
-            adler: 1,
-            stripes,
-        });
-
-        let not_opaque = AtomicBool::new(false);
-        let failed = AtomicBool::new(false);
-
-        let run_stripe = |s: usize| {
-            if not_opaque.load(Ordering::Relaxed)
-                || failed.load(Ordering::Relaxed)
-                || stop_atomic.is_some_and(|flag| flag.load(Ordering::Relaxed))
-            {
-                return;
+        let mut writer = encoder.write_header()?;
+        for (bytes, _, _) in parts {
+            for chunk in bytes.chunks(CHUNK_BYTES) {
+                writer.write_chunk(png::chunk::IDAT, chunk)?;
             }
-            let y0 = s * h / stripes;
-            let y1 = (s + 1) * h / stripes;
-            let is_last = s + 1 == stripes;
-            let stripe_out = if fast {
-                encode_fast_stripe(
-                    b,
-                    w,
-                    bpp,
-                    row_bytes,
-                    filtered_row,
-                    y0,
-                    y1,
-                    s == 0,
-                    is_last,
-                    rgb,
-                    &not_opaque,
-                    stop_atomic,
-                )
-            } else {
-                encode_default_stripe(
-                    b,
-                    w,
-                    bpp,
-                    row_bytes,
-                    filtered_row,
-                    y0,
-                    y1,
-                    s == 0,
-                    is_last,
-                    rgb,
-                    &not_opaque,
-                )
-            };
-            match stripe_out {
-                Ok(Some(part)) => {
-                    let mut guard = stream.lock().unwrap_or_else(PoisonError::into_inner);
-                    if guard.submit(s, part).is_err() {
-                        failed.store(true, Ordering::Relaxed);
-                    }
-                }
-                Ok(None) => {}
-                Err(()) => {
-                    failed.store(true, Ordering::Relaxed);
-                }
-            }
-        };
+            drop(bytes);
+        }
+        writer.finish()?;
+    }
+    let spare = out.capacity().saturating_sub(out.len());
+    if spare > (out.len() / 4).max(64 * 1024) {
+        out.shrink_to_fit();
+    }
+    Ok(out)
+}
 
-        if fast && stop_atomic.is_none() {
-            // Run in waves of 4 stripes so the caller thread polls `stop()` mid-encode safely;
-            // poll #1 already ran above before wave 0, so poll once after each completed wave.
-            let mut base = 0;
-            while base < stripes {
-                let wave = (stripes - base).min(FAST_WAVE_STRIPES);
-                if !snip_win::split_background(wave, &|i| run_stripe(base + i)) {
-                    return Err(Halt::Nothing);
-                }
-                if not_opaque.load(Ordering::Acquire) {
-                    return Err(Halt::NotOpaque);
-                }
-                if failed.load(Ordering::Acquire) || stop() {
-                    return Err(Halt::Nothing);
-                }
-                base += wave;
-            }
-        } else {
-            if !snip_win::split_background(stripes, &run_stripe) {
+fn run_stripes(
+    fast: bool,
+    stripes: usize,
+    stop: &impl Fn() -> bool,
+    stop_atomic: Option<&AtomicBool>,
+    not_opaque: &AtomicBool,
+    failed: &AtomicBool,
+    run_stripe: &(dyn Fn(usize) + Sync),
+) -> Result<(), Halt> {
+    if fast && stop_atomic.is_none() {
+        // Run in waves of 4 stripes so the caller thread polls `stop()` mid-encode safely;
+        // poll #1 already ran before wave 0, so poll once after each completed wave.
+        let mut base = 0;
+        while base < stripes {
+            let wave = (stripes - base).min(FAST_WAVE_STRIPES);
+            if !snip_win::split_background(wave, &|i| run_stripe(base + i)) {
                 return Err(Halt::Nothing);
             }
             if not_opaque.load(Ordering::Acquire) {
                 return Err(Halt::NotOpaque);
             }
-            if failed.load(Ordering::Acquire)
-                || stop_atomic.is_some_and(|flag| flag.load(Ordering::Acquire))
-            {
+            if failed.load(Ordering::Acquire) || stop() {
                 return Err(Halt::Nothing);
             }
+            base += wave;
         }
-
-        let state = stream.into_inner().unwrap_or_else(PoisonError::into_inner);
-        if state.next_write != stripes {
+    } else {
+        if !snip_win::split_background(stripes, run_stripe) {
             return Err(Halt::Nothing);
         }
-        state.writer.finish()?;
-    }
-
-    if fast {
-        let spare = out.capacity().saturating_sub(out.len());
-        if spare > (out.len() / 4).max(64 * 1024) {
-            out.shrink_to_fit();
+        if not_opaque.load(Ordering::Acquire) {
+            return Err(Halt::NotOpaque);
+        }
+        if failed.load(Ordering::Acquire)
+            || stop_atomic.is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(Halt::Nothing);
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments, reason = "stripe geometry and mode flags")]
@@ -274,7 +409,8 @@ fn encode_default_stripe(
     }
     let mut adler = 1u32;
     let mut raw_len = 0usize;
-    let mut band_filtered = Vec::with_capacity(filtered_row * DEFLATE_BATCH_ROWS);
+    let batch_rows = DEFLATE_BATCH_ROWS.min((y1 - y0).max(1));
+    let mut band_filtered = Vec::with_capacity(filtered_row * batch_rows);
     let mut scratch = vec![0u8; row_bytes * 4];
 
     for y in y0..y1 {
@@ -295,7 +431,7 @@ fn encode_default_stripe(
         band_filtered.extend_from_slice(&scratch[off..off + row_bytes]);
         std::mem::swap(&mut prev, &mut cur);
 
-        if band_filtered.len() >= filtered_row * DEFLATE_BATCH_ROWS || y + 1 == y1 {
+        if band_filtered.len() >= filtered_row * batch_rows || y + 1 == y1 {
             adler = adler32(adler, &band_filtered);
             raw_len += band_filtered.len();
             let flush = if y + 1 == y1 {
@@ -1508,6 +1644,33 @@ mod tests {
             }
         };
 
+        // Small and short pictures stay serial on default save while retaining the fast
+        // threshold; >= 512K px with height >= 256 parallelize on both.
+        assert!(!should_parallelize(
+            &Bitmap::new(Size { w: 512, h: 512 }),
+            false
+        ));
+        assert!(should_parallelize(
+            &Bitmap::new(Size { w: 512, h: 512 }),
+            true
+        ));
+        assert!(!should_parallelize(
+            &Bitmap::new(Size { w: 4096, h: 64 }),
+            false
+        ));
+        assert!(should_parallelize(
+            &Bitmap::new(Size { w: 4096, h: 64 }),
+            true
+        ));
+        assert!(should_parallelize(
+            &Bitmap::new(Size { w: 1024, h: 512 }),
+            false
+        ));
+        assert!(should_parallelize(
+            &Bitmap::new(Size { w: 1024, h: 512 }),
+            true
+        ));
+
         // Straight-sample decode oracle + multi-IDAT verification across edge sizes and alpha.
         let mut rng = 0x1735_9ABDu32;
         let mut max_idat_chunks = 0usize;
@@ -1515,7 +1678,8 @@ mod tests {
             (512u32, 512u32, false),
             (513, 512, false),
             (4097, 64, false),
-            (701, 413, true), // incompressible semi-transparent noise -> >= 3 IDAT chunks
+            (701, 413, true),  // fast parallel multi-IDAT
+            (1025, 513, true), // both default (4-stripe) and fast parallel multi-IDAT
         ] {
             let mut b = Bitmap::new(Size { w, h });
             for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
