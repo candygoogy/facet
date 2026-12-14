@@ -2179,31 +2179,47 @@ mod tests {
         use std::sync::mpsc::channel;
         use std::time::{Duration, Instant};
 
+        // Two copy threads hand over strictly (one leaves only while the other is inside and it
+        // holds the turn), so a copy is active the whole time and an unbounded wait can't pass.
         let stop = Arc::new(AtomicBool::new(false));
-        let entered = Arc::new(AtomicUsize::new(0));
+        let inside = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
+        let entered = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let turn = Arc::new(AtomicUsize::new(0));
         let mut copy_threads = Vec::new();
-        for tid in 0..2usize {
-            let stop_c = Arc::clone(&stop);
-            let entered_c = Arc::clone(&entered);
+        for me in 0..2usize {
+            let (stop, inside, entered, turn) = (
+                Arc::clone(&stop),
+                Arc::clone(&inside),
+                Arc::clone(&entered),
+                Arc::clone(&turn),
+            );
             copy_threads.push(std::thread::spawn(move || {
-                if tid == 1 {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                let other = 1 - me;
                 let start = Instant::now();
-                while !stop_c.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(2) {
+                while !stop.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(2) {
                     let ok = snip_win::split(1, &|_| {
-                        entered_c.fetch_add(1, Ordering::Release);
-                        std::thread::sleep(Duration::from_millis(2));
+                        inside[me].store(true, Ordering::SeqCst);
+                        entered[me].fetch_add(1, Ordering::SeqCst);
+                        while !stop.load(Ordering::SeqCst)
+                            && !(inside[other].load(Ordering::SeqCst)
+                                && turn.load(Ordering::SeqCst) == me)
+                        {
+                            std::thread::yield_now();
+                        }
+                        inside[me].store(false, Ordering::SeqCst);
+                        turn.store(other, Ordering::SeqCst);
                     });
                     assert!(ok);
                 }
             }));
         }
         let wait_deadline = Instant::now() + Duration::from_secs(2);
-        while entered.load(Ordering::Acquire) < 2 && Instant::now() < wait_deadline {
+        while entered.iter().any(|n| n.load(Ordering::SeqCst) == 0)
+            && Instant::now() < wait_deadline
+        {
             std::thread::yield_now();
         }
-        assert!(entered.load(Ordering::Acquire) >= 2);
+        assert!(entered.iter().all(|n| n.load(Ordering::SeqCst) > 0));
 
         let mut flat = Bitmap::new(Size { w: 512, h: 512 });
         flat.bgra.fill(255);

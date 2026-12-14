@@ -787,33 +787,55 @@ mod tests {
         assert_eq!(bg_started.load(Ordering::Acquire), 4);
     }
 
-    #[test]
-    fn split_background_completes_under_continuous_copies_and_skips_wait_when_exhausted() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let entered = Arc::new(AtomicUsize::new(0));
-        let mut copy_threads = Vec::new();
-        for tid in 0..2usize {
-            let stop_c = Arc::clone(&stop);
-            let entered_c = Arc::clone(&entered);
-            copy_threads.push(std::thread::spawn(move || {
-                if tid == 1 {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+    /// Two threads run back-to-back copy `split`s that hand over strictly: a thread leaves its
+    /// copy only while the other is inside one and it holds the turn, so `COPY_ACTIVE` never
+    /// drops to zero until `stop` is set. Returns once both threads have been inside.
+    fn overlapping_copies(stop: &Arc<AtomicBool>) -> Vec<std::thread::JoinHandle<()>> {
+        let inside = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
+        let entered = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let turn = Arc::new(AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for me in 0..2usize {
+            let (stop, inside, entered, turn) = (
+                Arc::clone(stop),
+                Arc::clone(&inside),
+                Arc::clone(&entered),
+                Arc::clone(&turn),
+            );
+            threads.push(std::thread::spawn(move || {
+                let other = 1 - me;
                 let start = Instant::now();
-                while !stop_c.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(2) {
+                while !stop.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(2) {
                     let ok = split(1, &|_| {
-                        entered_c.fetch_add(1, Ordering::Release);
-                        std::thread::sleep(Duration::from_millis(2));
+                        inside[me].store(true, Ordering::SeqCst);
+                        entered[me].fetch_add(1, Ordering::SeqCst);
+                        while !stop.load(Ordering::SeqCst)
+                            && !(inside[other].load(Ordering::SeqCst)
+                                && turn.load(Ordering::SeqCst) == me)
+                        {
+                            std::thread::yield_now();
+                        }
+                        // Leave the copy before passing the turn, so the other thread can't see
+                        // this one still inside and leave at the same moment.
+                        inside[me].store(false, Ordering::SeqCst);
+                        turn.store(other, Ordering::SeqCst);
                     });
                     assert!(ok);
                 }
             }));
         }
-        let wait_deadline = Instant::now() + Duration::from_secs(2);
-        while entered.load(Ordering::Acquire) < 2 && Instant::now() < wait_deadline {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while entered.iter().any(|n| n.load(Ordering::SeqCst) == 0) && Instant::now() < deadline {
             std::thread::yield_now();
         }
-        assert!(entered.load(Ordering::Acquire) >= 2);
+        assert!(entered.iter().all(|n| n.load(Ordering::SeqCst) > 0));
+        threads
+    }
+
+    #[test]
+    fn split_background_completes_under_continuous_copies_and_skips_wait_when_exhausted() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let copy_threads = overlapping_copies(&stop);
 
         // Part A: a background job with mid-task `wait_if_copy_active()` must finish within a
         // bounded timeout even while overlapping copies keep `COPY_ACTIVE > 0` continuously.
