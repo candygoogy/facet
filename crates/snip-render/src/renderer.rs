@@ -2915,6 +2915,18 @@ impl Target {
         unsafe { w.swap.GetLastPresentCount() }.ok()
     }
 
+    /// When the desktop compositor expects its next frame (`IDCompositionDevice::
+    /// GetFrameStatistics`, `nextEstimatedFrameTime`) in `QueryPerformanceCounter` ticks,
+    /// for a transparent window target backed by DirectComposition. `None` for non-composed
+    /// targets, or when Windows cannot say or reports a different clock rate.
+    pub fn compositor_next_frame_qpc(&self, qpc_freq: i64) -> Option<i64> {
+        let comp = self.window.as_ref()?.composition.as_ref()?;
+        // SAFETY: a live DirectComposition device; fills in the statistics.
+        let stats = unsafe { comp.device.GetFrameStatistics() }.ok()?;
+        (stats.timeFrequency == qpc_freq && stats.nextEstimatedFrameTime > 0)
+            .then_some(stats.nextEstimatedFrameTime)
+    }
+
     /// The pixels last painted, as premultiplied BGRA. For a window, call it before
     /// [`Target::present`]. Fails for a surface, whose pixels cannot be read.
     pub fn read_back(&self) -> Result<Bitmap, WinError> {

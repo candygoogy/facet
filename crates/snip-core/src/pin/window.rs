@@ -59,6 +59,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::{PinEvent, PinId};
+use crate::compositor_stats;
+use crate::frame_trace::{PinTrace, PinTraceKind, PinTraceRow};
+use crate::vblank_guard;
 
 /// The window class.
 const CLASS: PCWSTR = w!("snip.pin");
@@ -202,6 +205,8 @@ pub(super) struct PinState {
     dropping: Cell<bool>,
     /// The window is destroyed (WM_NCDESTROY came): it can never be shown or reused.
     pub(super) destroyed: Cell<bool>,
+    /// Opt-in per-pin presentation and move trace (`SNIP_PIN_FRAME_TRACE`), `None` when off.
+    pub(super) trace: RefCell<Option<PinTrace>>,
     notes: Notes,
 }
 
@@ -294,6 +299,50 @@ impl PinState {
         warn!("pin: cannot show {what}: {e}");
         self.notes.borrow_mut().push_back(Note::Failed);
     }
+
+    pub(super) fn trace_on(&self) -> bool {
+        self.trace.borrow().is_some()
+    }
+
+    pub(super) fn flush_trace(&self) {
+        if let Some(trace) = self.trace.borrow_mut().as_mut() {
+            trace.flush();
+        }
+    }
+
+    pub(super) fn record_trace(
+        &self,
+        kind: PinTraceKind,
+        msg_qpc: Option<i64>,
+        place_qpc: Option<(i64, i64)>,
+        commit_qpc: Option<(i64, i64)>,
+    ) {
+        let mut guard = self.trace.borrow_mut();
+        let Some(trace) = guard.as_mut() else {
+            return;
+        };
+        let freq = vblank_guard::qpc_freq();
+        let rect = self.placed.get().window;
+        trace.push(PinTraceRow {
+            pin_id: self.id.get().0,
+            event: 0,
+            kind,
+            msg_qpc: msg_qpc.unwrap_or_else(vblank_guard::qpc_now),
+            place_start_qpc: place_qpc.map(|(a, _)| a),
+            place_done_qpc: place_qpc.map(|(_, b)| b),
+            commit_start_qpc: commit_qpc.map(|(a, _)| a),
+            commit_done_qpc: commit_qpc.map(|(_, b)| b),
+            present_done_qpc: None,
+            present_id: None,
+            sample: None,
+            x: rect.left,
+            y: rect.top,
+            w: rect.width(),
+            h: rect.height(),
+            dcomp: self.layer.compositor_frame_stats(freq),
+            comp: compositor_stats::detailed_counts(),
+        });
+    }
 }
 
 /// A pin window and its state. Dropping it destroys the window.
@@ -361,6 +410,7 @@ impl PinWindow {
             chrome: RefCell::new(chrome),
             dropping: Cell::new(false),
             destroyed: Cell::new(false),
+            trace: RefCell::new(None),
             notes: Rc::clone(notes),
         });
         // The window procedure holds one count of the state until WM_NCDESTROY.
@@ -399,6 +449,9 @@ impl PinWindow {
         s.button_down.set(false);
         s.badge_hot.set(false);
         s.badge_down.set(false);
+        s.flush_trace();
+        s.trace
+            .replace(PinTrace::for_pin(vblank_guard::qpc_freq(), id.0));
         set_click_through(self.hwnd, false);
         sync_badge(self.hwnd, s);
     }
@@ -427,6 +480,8 @@ impl PinWindow {
     /// is left to fire.
     pub(super) fn park(&self) {
         kill_timers(self.hwnd);
+        self.state.flush_trace();
+        self.state.trace.replace(None);
         self.state.drag_boost.take();
         self.state.grab.set(None);
         if let Some(c) = self.state.chrome.borrow().as_ref() {
@@ -499,11 +554,21 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
     if s.animate.get() && !s.hidden.get() {
         let size = window_rect(hwnd).size();
         let opacity = f32::from(s.opacity.get()) / 100.0;
+        let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
         let faded = s
             .layer
             .fade_out(size, opacity)
-            .and_then(|()| s.layer.commit())
+            .and_then(|()| {
+                let cs = s.trace_on().then(vblank_guard::qpc_now);
+                let r = s.layer.commit();
+                let ce = s.trace_on().then(vblank_guard::qpc_now);
+                if r.is_ok() {
+                    s.record_trace(PinTraceKind::Close, msg_qpc, None, cs.zip(ce));
+                }
+                r
+            })
             .inspect_err(|e| s.failed("its close", e));
+        s.flush_trace();
         // A grace frame or two after the curve, so its last frame has shown.
         let ms = motion::FAST_MS as u32 + 17;
         // SAFETY: our window, on this thread; no callback, so WM_TIMER is posted to it.
@@ -512,6 +577,7 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
         }
     }
     let _ = s.layer.commit();
+    s.flush_trace();
     hide_windows(hwnd, s);
     s.notes.borrow_mut().push_back(Note::Gone(id));
 }
@@ -1118,6 +1184,7 @@ fn wheel_zoom(hwnd: HWND, s: &PinState, delta: i32, anchor: Point) {
 /// frame all through one, and a smooth wheel or a pinch moves in small steps anyway. While
 /// the pin is dragged, the drag keeps holding the same point of the picture.
 pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
+    let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
     let old = s.zoom.get();
     if zoom == old {
         return;
@@ -1149,13 +1216,20 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
         }
     }
     let labelled = zoom_label(s, &placed, zoom);
+    let mut place_qpc = None;
     if placed.window != was.window || placed.chrome != was.chrome {
+        let ps = s.trace_on().then(vblank_guard::qpc_now);
         place(hwnd, s, placed.window, placed.chrome, true);
+        let pe = s.trace_on().then(vblank_guard::qpc_now);
+        place_qpc = ps.zip(pe);
     } else if s.through.get() {
         // The badge moved with the picture inside a window that stayed.
         sync_badge(hwnd, s);
     }
+    let cs = s.trace_on().then(vblank_guard::qpc_now);
     s.commit("the zoom");
+    let ce = s.trace_on().then(vblank_guard::qpc_now);
+    s.record_trace(PinTraceKind::Zoom, msg_qpc, place_qpc, cs.zip(ce));
     s.label_shown.set(labelled);
     s.note(PinEvent::Zoomed {
         id: s.id.get(),
@@ -1281,6 +1355,17 @@ pub(super) fn placed_now(hwnd: HWND, s: &PinState) -> Placed {
 /// chrome's layout follow, committed when they changed. A view that fits moves as before: its
 /// windows only, the picture moving with them.
 fn move_view(hwnd: HWND, s: &PinState, view: Rect, screen: Rect) {
+    move_view_traced(hwnd, s, view, screen, None, None);
+}
+
+fn move_view_traced(
+    hwnd: HWND,
+    s: &PinState,
+    view: Rect,
+    screen: Rect,
+    msg_qpc: Option<i64>,
+    trace_kind: Option<PinTraceKind>,
+) {
     let was = s.placed.get();
     let placed = place_view(view, screen, margin_of(s), s.zoom.get());
     s.placed.set(placed);
@@ -1303,16 +1388,33 @@ fn move_view(hwnd: HWND, s: &PinState, view: Rect, screen: Rect) {
         }
         changed = true;
     }
+    let mut place_qpc = None;
     if placed.window != was.window || placed.chrome != was.chrome {
         let resize =
             placed.window.size() != was.window.size() || placed.chrome.size() != was.chrome.size();
+        let ps = trace_kind
+            .filter(|_| s.trace_on())
+            .map(|_| vblank_guard::qpc_now());
         place(hwnd, s, placed.window, placed.chrome, resize);
+        let pe = ps.map(|_| vblank_guard::qpc_now());
+        place_qpc = ps.zip(pe);
     } else if changed && s.through.get() {
         // The badge moved with the picture inside a window that stayed.
         sync_badge(hwnd, s);
     }
+    let mut commit_qpc = None;
     if changed {
+        let cs = trace_kind
+            .filter(|_| s.trace_on())
+            .map(|_| vblank_guard::qpc_now());
         s.commit("its view");
+        let ce = cs.map(|_| vblank_guard::qpc_now());
+        commit_qpc = cs.zip(ce);
+    }
+    if let Some(kind) = trace_kind
+        && s.trace_on()
+    {
+        s.record_trace(kind, msg_qpc, place_qpc, commit_qpc);
     }
 }
 
@@ -1342,6 +1444,7 @@ pub(super) fn set_opacity(s: &PinState, percent: u8, fade: bool) {
     if percent == before {
         return;
     }
+    let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
     s.opacity.set(percent);
     let to = f32::from(percent) / 100.0;
     let shown = if fade && s.animate.get() {
@@ -1349,8 +1452,13 @@ pub(super) fn set_opacity(s: &PinState, percent: u8, fade: bool) {
     } else {
         s.layer.set_opacity(to)
     };
-    if let Err(e) = shown.and_then(|()| s.layer.commit()) {
+    let cs = s.trace_on().then(vblank_guard::qpc_now);
+    let res = shown.and_then(|()| s.layer.commit());
+    let ce = s.trace_on().then(vblank_guard::qpc_now);
+    if let Err(e) = res {
         s.failed("its opacity", &e);
+    } else if s.trace_on() {
+        s.record_trace(PinTraceKind::Opacity, msg_qpc, None, cs.zip(ce));
     }
     s.note(PinEvent::Opacity {
         id: s.id.get(),
@@ -1386,7 +1494,15 @@ fn nudge(hwnd: HWND, s: &PinState, dx: i32, dy: i32) {
     if to == r {
         return;
     }
-    move_view(hwnd, s, to, placed.screen);
+    let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
+    move_view_traced(
+        hwnd,
+        s,
+        to,
+        placed.screen,
+        msg_qpc,
+        Some(PinTraceKind::Nudge),
+    );
     s.note(PinEvent::Moved {
         id: s.id.get(),
         rect: s.placed.get().window,
@@ -1826,10 +1942,16 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
                 track_leave(hwnd, s);
             }
             if !s.hovered.get() && !s.closing.get() {
+                let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
                 s.hovered.set(true);
                 s.note(PinEvent::HoverEnter(id));
                 sync_chrome(s);
+                let cs = s.trace_on().then(vblank_guard::qpc_now);
                 s.commit("its chrome");
+                let ce = s.trace_on().then(vblank_guard::qpc_now);
+                if s.trace_on() {
+                    s.record_trace(PinTraceKind::Hover, msg_qpc, None, cs.zip(ce));
+                }
             }
             if let Some(drag) = s.grab.get() {
                 drag_to(hwnd, s, drag, client_point(lp));
@@ -2053,9 +2175,16 @@ fn leave(hwnd: HWND, s: &PinState) {
     cancel_hint(hwnd, s, true);
     s.button_hot.set(false);
     if s.hovered.replace(false) {
+        let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
         s.note(PinEvent::HoverLeave(s.id.get()));
         sync_chrome(s);
+        let cs = s.trace_on().then(vblank_guard::qpc_now);
         s.commit("its chrome");
+        let ce = s.trace_on().then(vblank_guard::qpc_now);
+        if s.trace_on() {
+            s.record_trace(PinTraceKind::Hover, msg_qpc, None, cs.zip(ce));
+            s.flush_trace();
+        }
     }
 }
 
@@ -2268,8 +2397,15 @@ fn end_drag(hwnd: HWND, s: &PinState) {
         set_cursor(IDC_ARROW);
         lift(s, false);
     }
+    let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
     sync_chrome(s);
+    let cs = s.trace_on().then(vblank_guard::qpc_now);
     s.commit("its drop");
+    let ce = s.trace_on().then(vblank_guard::qpc_now);
+    if s.trace_on() {
+        s.record_trace(PinTraceKind::DragDrop, msg_qpc, None, cs.zip(ce));
+        s.flush_trace();
+    }
     s.note(PinEvent::Moved {
         id: s.id.get(),
         rect: window_rect(hwnd),
@@ -2358,6 +2494,7 @@ struct Drag {
 /// down lets go of the pin there instead and asks for its picture to be dragged out
 /// ([`PinEvent::DragOut`]).
 fn drag_to(hwnd: HWND, s: &PinState, mut drag: Drag, client: Point) {
+    let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
     let placed = placed_now(hwnd, s);
     let held = Point {
         x: client.x - placed.offset.x,
@@ -2387,7 +2524,12 @@ fn drag_to(hwnd: HWND, s: &PinState, mut drag: Drag, client: Point) {
         s.drag_boost.set(snip_render::ClockBoost::start());
         set_cursor(IDC_SIZEALL);
         lift(s, true);
+        let cs = s.trace_on().then(vblank_guard::qpc_now);
         s.commit("its lift");
+        let ce = s.trace_on().then(vblank_guard::qpc_now);
+        if s.trace_on() {
+            s.record_trace(PinTraceKind::DragLift, msg_qpc, None, cs.zip(ce));
+        }
     }
     let view = placed.view;
     let moved = view.translate(held.x - drag.at.x, held.y - drag.at.y);
@@ -2397,7 +2539,14 @@ fn drag_to(hwnd: HWND, s: &PinState, mut drag: Drag, client: Point) {
             x: placed.window.left + client.x,
             y: placed.window.top + client.y,
         };
-        move_view(hwnd, s, to, screen_at(s, pointer));
+        move_view_traced(
+            hwnd,
+            s,
+            to,
+            screen_at(s, pointer),
+            msg_qpc,
+            Some(PinTraceKind::Drag),
+        );
     }
 }
 
@@ -2936,5 +3085,59 @@ mod tests {
             s.screens.borrow().is_none(),
             "WM_SETTINGCHANGE(SPI_SETWORKAREA) must clear cached pin screens"
         );
+    }
+
+    /// The pin's per-window presentation trace records drag, zoom, and nudge events with
+    /// placement and commit timestamps, flushes on drag end/close, and stays off by default.
+    #[test]
+    fn pin_presentation_trace_records_drag_zoom_and_nudge() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-pin-trace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pin-trace.csv");
+
+        let (_pins, hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
+        assert!(s.trace.borrow().is_none(), "off unless configured");
+        s.trace.replace(Some(PinTrace::for_path_for_test(
+            file.clone(),
+            vblank_guard::qpc_freq(),
+            s.id.get().0,
+        )));
+        let start = Point { x: 40, y: 40 };
+        send(hwnd, WM_LBUTTONDOWN, 0x0001, start);
+        fake_screen(&s);
+        send(hwnd, WM_MOUSEMOVE, 0x0001, Point { x: 70, y: 55 });
+        send(hwnd, WM_MOUSEMOVE, 0x0001, Point { x: 90, y: 65 });
+        send(hwnd, WM_LBUTTONUP, 0, Point { x: 90, y: 65 });
+        ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
+        nudge(hwnd, &s, 10, 0);
+        s.flush_trace();
+
+        assert!(file.exists(), "flushed trace file");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some(crate::frame_trace::PIN_COLUMNS));
+        let session = lines.next().expect("session header");
+        assert!(session.starts_with("# pin_session pin_id="));
+        let data: Vec<&str> = lines.collect();
+        let cols = crate::frame_trace::PIN_COLUMNS.split(',').count();
+        for row in &data {
+            assert_eq!(row.split(',').count(), cols, "row={row}");
+        }
+        assert!(
+            data.iter().any(|r| r.contains(",drag,")),
+            "records drag events: {data:?}"
+        );
+        assert!(
+            data.iter().any(|r| r.contains(",zoom,")),
+            "records zoom events: {data:?}"
+        );
+        assert!(
+            data.iter().any(|r| r.contains(",nudge,")),
+            "records nudge events: {data:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

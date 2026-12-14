@@ -67,9 +67,12 @@ use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use snip_render::SwapSample;
+use snip_render::{PinCompositorStats, SwapSample};
 use tracing::warn;
+
+use crate::compositor_stats::DetailedCounts;
 
 /// The environment variable that turns the trace on: the path of the file it appends to.
 /// Read only in builds with the `test-hooks` feature, as [`COMPOSITOR_VAR`].
@@ -304,6 +307,477 @@ impl Drop for FrameTrace {
     }
 }
 
+/// Environment variable that turns the editor's per-window presentation trace on: path of
+/// the CSV file it appends to. Read only in builds with `test-hooks`.
+#[cfg(feature = "test-hooks")]
+pub(crate) const EDITOR_TRACE_VAR: &str = "SNIP_EDITOR_FRAME_TRACE";
+
+/// Environment variable that turns the pins' per-window presentation trace on: path of the
+/// CSV file it appends to. Read only in builds with `test-hooks`.
+#[cfg(feature = "test-hooks")]
+pub(crate) const PIN_TRACE_VAR: &str = "SNIP_PIN_FRAME_TRACE";
+
+/// Column line of [`EditorTrace`].
+pub(crate) const EDITOR_COLUMNS: &str = "window,frame,kind,trigger,input_count,first_input_qpc,\
+last_input_qpc,woke_qpc,paint_start_qpc,paint_done_qpc,present_done_qpc,sync_interval,\
+present_id,present_count,present_refresh_count,sync_refresh_count,sync_qpc,present_mode,\
+dirty_px,comp_next_frame_qpc,comp_frame_id,comp_presents,comp_refreshes,comp_vblank_qpc,\
+comp_presented_qpc";
+
+/// Column line of [`PinTrace`].
+pub(crate) const PIN_COLUMNS: &str = "pin_id,event,kind,msg_qpc,place_start_qpc,place_done_qpc,\
+commit_start_qpc,commit_done_qpc,present_done_qpc,present_id,present_count,\
+present_refresh_count,sync_refresh_count,sync_qpc,x,y,w,h,dcomp_curr_qpc,dcomp_next_qpc,\
+dcomp_rate_num,dcomp_rate_den,comp_frame_id,comp_presents,comp_refreshes,comp_vblank_qpc,\
+comp_presented_qpc";
+
+const WINDOW_TRACE_RESERVE: usize = 4_096;
+
+fn editor_path() -> Option<&'static Path> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let path = trace_path(snip_win::test_var_os!(EDITOR_TRACE_VAR));
+        if path.is_some() {
+            warn!("editor: the frame trace is on");
+        }
+        path
+    })
+    .as_deref()
+}
+
+fn pin_path() -> Option<&'static Path> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let path = trace_path(snip_win::test_var_os!(PIN_TRACE_VAR));
+        if path.is_some() {
+            warn!("pin: the frame trace is on");
+        }
+        path
+    })
+    .as_deref()
+}
+
+/// Whether the editor per-window presentation trace is on.
+pub(crate) fn editor_on() -> bool {
+    editor_path().is_some()
+}
+
+/// Monotonic identifier for traced editor windows.
+pub(crate) fn next_editor_window_id() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What activity produced an editor frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum EditorTraceKind {
+    /// Drawing tool stroke, shape, blur, or flyout slider drag.
+    Markup,
+    /// Middle-button canvas pan.
+    Pan,
+    /// Crop handle drag.
+    Crop,
+    /// Wheel zoom or scroll.
+    Wheel,
+    /// Toolbar, flyout, tooltip, zoom glide, crop, toast, or scan animation.
+    Anim,
+    /// First frame, hover repaint, click, key, resize, or other change.
+    #[default]
+    Other,
+}
+
+impl EditorTraceKind {
+    fn name(self) -> &'static str {
+        match self {
+            EditorTraceKind::Markup => "markup",
+            EditorTraceKind::Pan => "pan",
+            EditorTraceKind::Crop => "crop",
+            EditorTraceKind::Wheel => "wheel",
+            EditorTraceKind::Anim => "anim",
+            EditorTraceKind::Other => "other",
+        }
+    }
+}
+
+/// What woke or initiated an editor frame paint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum EditorTrigger {
+    /// Painted directly inside `schedule()` in response to input.
+    Input,
+    /// Painted when this editor's swap-chain waitable object signalled.
+    Signal,
+    /// Painted when the event loop's frame wait timed out.
+    Timeout,
+    /// Painted via `on_frame` after another handle woke and `frame_ready()` succeeded.
+    Ready,
+    /// Painted on an immediate cooldown / VRR timer or direct open/resize/recovery paint.
+    #[default]
+    Direct,
+}
+
+impl EditorTrigger {
+    fn name(self) -> &'static str {
+        match self {
+            EditorTrigger::Input => "input",
+            EditorTrigger::Signal => "signal",
+            EditorTrigger::Timeout => "timeout",
+            EditorTrigger::Ready => "ready",
+            EditorTrigger::Direct => "direct",
+        }
+    }
+}
+
+/// One traced editor frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EditorTraceRow {
+    pub window: usize,
+    pub frame: u64,
+    pub kind: EditorTraceKind,
+    pub trigger: EditorTrigger,
+    pub input_count: u32,
+    pub first_input_qpc: Option<i64>,
+    pub last_input_qpc: Option<i64>,
+    pub woke_qpc: Option<i64>,
+    pub paint_start_qpc: i64,
+    pub paint_done_qpc: Option<i64>,
+    pub present_done_qpc: Option<i64>,
+    pub sync_interval: Option<u32>,
+    pub present_id: Option<u32>,
+    pub sample: Option<SwapSample>,
+    pub present_mode: Option<&'static str>,
+    pub dirty_px: u64,
+    pub comp_next_frame_qpc: Option<i64>,
+    pub comp: Option<DetailedCounts>,
+}
+
+impl EditorTraceRow {
+    fn write_line(&self, out: &mut String) {
+        fn field<T: std::fmt::Display>(out: &mut String, v: Option<T>) {
+            out.push(',');
+            if let Some(v) = v {
+                let _ = write!(out, "{v}");
+            }
+        }
+        let s = self.sample;
+        let c = self.comp;
+        let _ = write!(
+            out,
+            "{},{},{},{},{}",
+            self.window,
+            self.frame,
+            self.kind.name(),
+            self.trigger.name(),
+            self.input_count
+        );
+        field(out, self.first_input_qpc);
+        field(out, self.last_input_qpc);
+        field(out, self.woke_qpc);
+        field(out, Some(self.paint_start_qpc));
+        field(out, self.paint_done_qpc);
+        field(out, self.present_done_qpc);
+        field(out, self.sync_interval);
+        field(out, self.present_id);
+        field(out, s.map(|s| s.present_count));
+        field(out, s.map(|s| s.present_refresh_count));
+        field(out, s.map(|s| s.sync_refresh_count));
+        field(out, s.map(|s| s.sync_qpc));
+        field(out, self.present_mode);
+        field(out, Some(self.dirty_px));
+        field(out, self.comp_next_frame_qpc);
+        field(out, c.map(|c| c.frame));
+        field(out, c.map(|c| c.presents));
+        field(out, c.map(|c| c.refreshes));
+        field(out, c.map(|c| c.vblank_duration));
+        field(out, c.map(|c| c.presented_time));
+        out.push('\n');
+    }
+}
+
+/// One editor window's per-frame presentation trace.
+#[derive(Debug)]
+pub(crate) struct EditorTrace {
+    path: PathBuf,
+    window: usize,
+    freq: i64,
+    file: Option<File>,
+    failed: bool,
+    rows: Vec<EditorTraceRow>,
+    next_frame: u64,
+}
+
+impl EditorTrace {
+    /// Creates a trace for `window` when [`EDITOR_TRACE_VAR`] is set; `None` otherwise.
+    pub(crate) fn for_window(freq: i64, window: usize) -> Option<EditorTrace> {
+        Some(Self::with_path(editor_path()?.to_path_buf(), freq, window))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_path_for_test(path: PathBuf, freq: i64, window: usize) -> EditorTrace {
+        Self::with_path(path, freq, window)
+    }
+
+    fn with_path(path: PathBuf, freq: i64, window: usize) -> EditorTrace {
+        EditorTrace {
+            path,
+            window,
+            freq,
+            file: None,
+            failed: false,
+            rows: Vec::with_capacity(WINDOW_TRACE_RESERVE),
+            next_frame: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, mut row: EditorTraceRow) {
+        if self.failed {
+            return;
+        }
+        row.window = self.window;
+        row.frame = self.next_frame;
+        self.next_frame += 1;
+        self.rows.push(row);
+    }
+
+    pub(crate) fn flush(&mut self) {
+        if self.rows.is_empty() || self.failed {
+            return;
+        }
+        if let Err(e) = self.write_rows() {
+            warn!(error = %e, "editor: the frame trace could not be written; it stops");
+            self.failed = true;
+        }
+        self.rows.clear();
+    }
+
+    fn write_rows(&mut self) -> std::io::Result<()> {
+        let mut out = String::with_capacity(self.rows.len() * 160 + EDITOR_COLUMNS.len() + 64);
+        if self.file.is_none() {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            if file.metadata()?.len() == 0 {
+                out.push_str(EDITOR_COLUMNS);
+                out.push('\n');
+            }
+            let _ = writeln!(
+                out,
+                "# editor_session window={} qpc_freq={}",
+                self.window, self.freq
+            );
+            self.file = Some(file);
+        }
+        for row in &self.rows {
+            row.write_line(&mut out);
+        }
+        match &mut self.file {
+            Some(file) => file.write_all(out.as_bytes()),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for EditorTrace {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// What activity produced a pin trace event.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PinTraceKind {
+    /// Drag move of the pin.
+    #[default]
+    Drag,
+    /// Drag lifted past the drag threshold.
+    DragLift,
+    /// Drag ended.
+    DragDrop,
+    /// Zoom step (wheel or keyboard).
+    Zoom,
+    /// Opacity change.
+    Opacity,
+    /// Hover enter/leave or close-button hover state commit.
+    Hover,
+    /// Arrow-key nudge.
+    Nudge,
+    /// Pin shown or restored.
+    Show,
+    /// Pin started closing or hiding.
+    Close,
+}
+
+impl PinTraceKind {
+    fn name(self) -> &'static str {
+        match self {
+            PinTraceKind::Drag => "drag",
+            PinTraceKind::DragLift => "drag_lift",
+            PinTraceKind::DragDrop => "drag_drop",
+            PinTraceKind::Zoom => "zoom",
+            PinTraceKind::Opacity => "opacity",
+            PinTraceKind::Hover => "hover",
+            PinTraceKind::Nudge => "nudge",
+            PinTraceKind::Show => "show",
+            PinTraceKind::Close => "close",
+        }
+    }
+}
+
+/// One traced pin presentation / move event.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PinTraceRow {
+    pub pin_id: u64,
+    pub event: u64,
+    pub kind: PinTraceKind,
+    pub msg_qpc: i64,
+    pub place_start_qpc: Option<i64>,
+    pub place_done_qpc: Option<i64>,
+    pub commit_start_qpc: Option<i64>,
+    pub commit_done_qpc: Option<i64>,
+    pub present_done_qpc: Option<i64>,
+    pub present_id: Option<u32>,
+    pub sample: Option<SwapSample>,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub dcomp: Option<PinCompositorStats>,
+    pub comp: Option<DetailedCounts>,
+}
+
+impl PinTraceRow {
+    fn write_line(&self, out: &mut String) {
+        fn field<T: std::fmt::Display>(out: &mut String, v: Option<T>) {
+            out.push(',');
+            if let Some(v) = v {
+                let _ = write!(out, "{v}");
+            }
+        }
+        let s = self.sample;
+        let d = self.dcomp;
+        let c = self.comp;
+        let _ = write!(
+            out,
+            "{},{},{},{}",
+            self.pin_id,
+            self.event,
+            self.kind.name(),
+            self.msg_qpc
+        );
+        field(out, self.place_start_qpc);
+        field(out, self.place_done_qpc);
+        field(out, self.commit_start_qpc);
+        field(out, self.commit_done_qpc);
+        field(out, self.present_done_qpc);
+        field(out, self.present_id);
+        field(out, s.map(|s| s.present_count));
+        field(out, s.map(|s| s.present_refresh_count));
+        field(out, s.map(|s| s.sync_refresh_count));
+        field(out, s.map(|s| s.sync_qpc));
+        let _ = write!(out, ",{},{},{},{}", self.x, self.y, self.w, self.h);
+        field(out, d.map(|d| d.current_qpc));
+        field(out, d.map(|d| d.next_qpc));
+        field(out, d.map(|d| d.rate_num));
+        field(out, d.map(|d| d.rate_den));
+        field(out, c.map(|c| c.frame));
+        field(out, c.map(|c| c.presents));
+        field(out, c.map(|c| c.refreshes));
+        field(out, c.map(|c| c.vblank_duration));
+        field(out, c.map(|c| c.presented_time));
+        out.push('\n');
+    }
+}
+
+/// One pin window's per-event presentation trace.
+#[derive(Debug)]
+pub(crate) struct PinTrace {
+    path: PathBuf,
+    pin_id: u64,
+    freq: i64,
+    file: Option<File>,
+    failed: bool,
+    rows: Vec<PinTraceRow>,
+    next_event: u64,
+}
+
+impl PinTrace {
+    /// Creates a trace for `pin_id` when [`PIN_TRACE_VAR`] is set; `None` otherwise.
+    pub(crate) fn for_pin(freq: i64, pin_id: u64) -> Option<PinTrace> {
+        Some(Self::with_path(pin_path()?.to_path_buf(), freq, pin_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_path_for_test(path: PathBuf, freq: i64, pin_id: u64) -> PinTrace {
+        Self::with_path(path, freq, pin_id)
+    }
+
+    fn with_path(path: PathBuf, freq: i64, pin_id: u64) -> PinTrace {
+        PinTrace {
+            path,
+            pin_id,
+            freq,
+            file: None,
+            failed: false,
+            rows: Vec::with_capacity(WINDOW_TRACE_RESERVE),
+            next_event: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, mut row: PinTraceRow) {
+        if self.failed {
+            return;
+        }
+        row.pin_id = self.pin_id;
+        row.event = self.next_event;
+        self.next_event += 1;
+        self.rows.push(row);
+    }
+
+    pub(crate) fn flush(&mut self) {
+        if self.rows.is_empty() || self.failed {
+            return;
+        }
+        if let Err(e) = self.write_rows() {
+            warn!(error = %e, "pin: the frame trace could not be written; it stops");
+            self.failed = true;
+        }
+        self.rows.clear();
+    }
+
+    fn write_rows(&mut self) -> std::io::Result<()> {
+        let mut out = String::with_capacity(self.rows.len() * 160 + PIN_COLUMNS.len() + 64);
+        if self.file.is_none() {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            if file.metadata()?.len() == 0 {
+                out.push_str(PIN_COLUMNS);
+                out.push('\n');
+            }
+            let _ = writeln!(
+                out,
+                "# pin_session pin_id={} qpc_freq={}",
+                self.pin_id, self.freq
+            );
+            self.file = Some(file);
+        }
+        for row in &self.rows {
+            row.write_line(&mut out);
+        }
+        match &mut self.file {
+            Some(file) => file.write_all(out.as_bytes()),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for PinTrace {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +857,121 @@ mod tests {
         assert!(!compositor_wanted(None));
         assert!(!compositor_wanted(Some("".into())));
         assert!(!compositor_wanted(Some("0".into())));
+    }
+
+    #[test]
+    fn editor_and_pin_traces_match_their_headers_and_flush_to_disk() {
+        let editor_row = EditorTraceRow {
+            window: 2,
+            frame: 9,
+            kind: EditorTraceKind::Markup,
+            trigger: EditorTrigger::Signal,
+            input_count: 3,
+            first_input_qpc: Some(100),
+            last_input_qpc: Some(108),
+            woke_qpc: Some(110),
+            paint_start_qpc: 112,
+            paint_done_qpc: Some(115),
+            present_done_qpc: Some(118),
+            sync_interval: Some(1),
+            present_id: Some(14),
+            sample: Some(SwapSample {
+                present_count: 13,
+                present_refresh_count: 200,
+                sync_refresh_count: 201,
+                sync_qpc: 117,
+            }),
+            present_mode: Some("composed"),
+            dirty_px: 4096,
+            comp_next_frame_qpc: Some(150),
+            comp: Some(DetailedCounts {
+                frame: 500,
+                presents: 490,
+                refreshes: 510,
+                vblank_duration: 41_667,
+                presented_time: 116,
+            }),
+        };
+        let mut line = String::new();
+        editor_row.write_line(&mut line);
+        assert_eq!(
+            line,
+            "2,9,markup,signal,3,100,108,110,112,115,118,1,14,13,200,201,117,composed,4096,150,500,490,510,41667,116\n"
+        );
+        assert_eq!(
+            line.trim_end().split(',').count(),
+            EDITOR_COLUMNS.split(',').count()
+        );
+
+        let pin_row = PinTraceRow {
+            pin_id: 4,
+            event: 12,
+            kind: PinTraceKind::Drag,
+            msg_qpc: 1_000,
+            place_start_qpc: Some(1_002),
+            place_done_qpc: Some(1_009),
+            commit_start_qpc: None,
+            commit_done_qpc: None,
+            present_done_qpc: None,
+            present_id: None,
+            sample: None,
+            x: 320,
+            y: 240,
+            w: 500,
+            h: 340,
+            dcomp: Some(PinCompositorStats {
+                current_qpc: 1_005,
+                next_qpc: 1_046,
+                rate_num: 240,
+                rate_den: 1,
+            }),
+            comp: Some(DetailedCounts {
+                frame: 700,
+                presents: 690,
+                refreshes: 710,
+                vblank_duration: 41_667,
+                presented_time: 1_004,
+            }),
+        };
+        let mut pin_line = String::new();
+        pin_row.write_line(&mut pin_line);
+        assert_eq!(
+            pin_line,
+            "4,12,drag,1000,1002,1009,,,,,,,,,320,240,500,340,1005,1046,240,1,700,690,710,41667,1004\n"
+        );
+        assert_eq!(
+            pin_line.trim_end().split(',').count(),
+            PIN_COLUMNS.split(',').count()
+        );
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-window-trace-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ed_file = dir.join("editor.csv");
+        let pin_file = dir.join("pin.csv");
+        let _ = std::fs::remove_file(&ed_file);
+        let _ = std::fs::remove_file(&pin_file);
+        {
+            let mut et = EditorTrace::for_path_for_test(ed_file.clone(), 10_000_000, 3);
+            et.push(editor_row);
+            et.flush();
+            let mut pt = PinTrace::for_path_for_test(pin_file.clone(), 10_000_000, 7);
+            pt.push(pin_row);
+            pt.flush();
+        }
+        let ed_text = std::fs::read_to_string(&ed_file).unwrap();
+        let pin_text = std::fs::read_to_string(&pin_file).unwrap();
+        let ed_lines: Vec<&str> = ed_text.lines().collect();
+        assert_eq!(ed_lines.len(), 3);
+        assert_eq!(ed_lines[0], EDITOR_COLUMNS);
+        assert_eq!(ed_lines[1], "# editor_session window=3 qpc_freq=10000000");
+        assert!(ed_lines[2].starts_with("3,0,markup,signal,3,"));
+        let pin_lines: Vec<&str> = pin_text.lines().collect();
+        assert_eq!(pin_lines.len(), 3);
+        assert_eq!(pin_lines[0], PIN_COLUMNS);
+        assert_eq!(pin_lines[1], "# pin_session pin_id=7 qpc_freq=10000000");
+        assert!(pin_lines[2].starts_with("7,0,drag,1000,"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -189,7 +189,34 @@ impl Renderer {
     }
 }
 
+/// Compositor frame statistics from a pin's DirectComposition device
+/// (`IDCompositionDevice::GetFrameStatistics`), in `QueryPerformanceCounter` ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinCompositorStats {
+    /// Current compositor timestamp (`currentTime`).
+    pub current_qpc: i64,
+    /// Estimated next compositor frame timestamp (`nextEstimatedFrameTime`).
+    pub next_qpc: i64,
+    /// Numerator of `currentCompositionRate`.
+    pub rate_num: u32,
+    /// Denominator of `currentCompositionRate`.
+    pub rate_den: u32,
+}
+
 impl PinLayer {
+    /// Compositor frame statistics from this pin's DirectComposition device, when its
+    /// clock frequency matches `qpc_freq`. Used only by opt-in presentation tracing.
+    pub fn compositor_frame_stats(&self, qpc_freq: i64) -> Option<PinCompositorStats> {
+        // SAFETY: plain query on a live DirectComposition device.
+        let stats = unsafe { self.device.GetFrameStatistics() }.ok()?;
+        (stats.timeFrequency == qpc_freq && stats.timeFrequency > 0).then_some(PinCompositorStats {
+            current_qpc: stats.currentTime,
+            next_qpc: stats.nextEstimatedFrameTime,
+            rate_num: stats.currentCompositionRate.Numerator,
+            rate_den: stats.currentCompositionRate.Denominator,
+        })
+    }
+
     /// The picture's size in pixels; zero before [`Renderer::pin_picture`].
     pub fn picture_size(&self) -> Size {
         self.size.get()

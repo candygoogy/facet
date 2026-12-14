@@ -92,11 +92,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::compositor_stats;
 use crate::editor::{
     ArrowMods, AutoCopy, EditorKey, MAX_ZOOM, ZOOM_STEP, Zoom, canvas_area, centred, clamp_pan,
     crop_handle_at, drag_crop, editor_key, fit_viewport, notches, outer_px, shown_rect,
     window_size, window_title, zoom_at_slider, zoom_slider_position,
 };
+use crate::frame_trace::{self, EditorTrace, EditorTraceKind, EditorTraceRow, EditorTrigger};
 use crate::markup::{InkTrail, Markup, PointerKind, Route, text_tools_for};
 use crate::picker::{BarKey, bar_again, bar_key, copy_format, show_colour};
 use crate::scan_state::{self, AfterScan, QuickRedact, ScanState, remove_redactions_at};
@@ -105,6 +107,7 @@ use crate::text_actions::{
     redaction_kind, remove_all_redactions, status_kind,
 };
 use crate::tool_memory::ToolMemory;
+use crate::vblank_guard;
 use crate::win_input::{MK_LBUTTON, client_point, copy_text_now, key_down, open_address_now};
 
 mod keys;
@@ -639,6 +642,14 @@ struct State {
     flyout_looks: FlyoutLooks,
     /// A zoom from the buttons, their keys or Fit, while it glides ([`ZOOM_GLIDE`]).
     zoom_glide: Option<ZoomGlide>,
+    /// Opt-in per-window presentation trace (`SNIP_EDITOR_FRAME_TRACE`), `None` when off.
+    trace: Option<EditorTrace>,
+    /// Coalesced input events awaiting the next traced frame (used only when `trace` is on).
+    trace_input_count: u32,
+    trace_first_input_qpc: Option<i64>,
+    trace_last_input_qpc: Option<i64>,
+    trace_woke_qpc: Option<i64>,
+    trace_trigger: EditorTrigger,
     /// The tooltip, fading in and out ([`snip_render::TIP`]).
     tip_motion: Appearing<Tooltip>,
     /// The zoom chip, fading in and out as a tooltip.
@@ -1007,6 +1018,15 @@ impl Editor {
             row_looks: BarLooks::new(animations),
             flyout_looks: FlyoutLooks::new(animations),
             zoom_glide: None,
+            trace: EditorTrace::for_window(
+                vblank_guard::qpc_freq(),
+                frame_trace::next_editor_window_id(),
+            ),
+            trace_input_count: 0,
+            trace_first_input_qpc: None,
+            trace_last_input_qpc: None,
+            trace_woke_qpc: None,
+            trace_trigger: EditorTrigger::Direct,
             picker_leaving: None,
             tip_motion: Appearing::new(snip_render::TIP, animations, |_, _| true),
             zoom_chip_motion: Appearing::new(snip_render::TIP, animations, |_, _| true),
@@ -1402,7 +1422,13 @@ impl Editor {
     /// Paints the frame that waits, when `signalled` is this window's handle from
     /// [`Editor::frame_waits`] (whose signal the wait took), or `None` (the wait timed out),
     /// or the swap chain is ready anyway.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn on_frame(&self, signalled: Option<HANDLE>) {
+        self.on_frame_timed(signalled, None);
+    }
+
+    /// Like [`Editor::on_frame`], carrying `woke_qpc` when the editor's frame trace is on.
+    pub fn on_frame_timed(&self, signalled: Option<HANDLE>, woke_qpc: Option<i64>) {
         let Ok(mut s) = self.state.try_borrow_mut() else {
             return;
         };
@@ -1410,10 +1436,20 @@ impl Editor {
             return;
         }
         let mine = s.target.as_ref().and_then(Target::frame_waitable);
-        let ready = signalled.is_none()
-            || (signalled.is_some() && signalled == mine)
-            || s.target.as_mut().is_some_and(Target::frame_ready);
-        if ready {
+        let trigger = if signalled.is_some() && signalled == mine {
+            Some(EditorTrigger::Signal)
+        } else if signalled.is_none() {
+            Some(EditorTrigger::Timeout)
+        } else if s.target.as_mut().is_some_and(Target::frame_ready) {
+            Some(EditorTrigger::Ready)
+        } else {
+            None
+        };
+        if let Some(trigger) = trigger {
+            if s.trace.is_some() {
+                s.trace_trigger = trigger;
+                s.trace_woke_qpc = woke_qpc.or_else(|| Some(vblank_guard::qpc_now()));
+            }
             s.paint_logged();
         }
     }
@@ -1873,6 +1909,7 @@ impl State {
                 Some(LRESULT(0))
             }
             WM_MBUTTONDOWN => {
+                self.note_trace_input();
                 self.hide_tooltip();
                 if !self.pressing {
                     self.pan_drag = Some((client_point(lp), self.pan));
@@ -1881,6 +1918,7 @@ impl State {
                 Some(LRESULT(0))
             }
             WM_MBUTTONUP => {
+                self.note_trace_input();
                 if self.pan_drag.take().is_some() {
                     self.release();
                 }
@@ -1931,6 +1969,9 @@ impl State {
                 if std::mem::take(&mut self.wheeling) {
                     // The settled frame: the picture with its fine interpolation.
                     self.parts.push(self.canvas());
+                }
+                if let Some(trace) = &mut self.trace {
+                    trace.flush();
                 }
                 Some(LRESULT(0))
             }
@@ -2046,6 +2087,9 @@ impl State {
     fn release(&mut self) {
         self.pressing = false;
         self.press_boost = None;
+        if let Some(trace) = &mut self.trace {
+            trace.flush();
+        }
         if self.show {
             self.releasing = true;
             // SAFETY: plain call; it sends WM_CAPTURECHANGED, which `releasing` marks ours.
@@ -2090,6 +2134,7 @@ impl State {
     }
 
     fn left_down(&mut self, p: Point, mods: Mods) {
+        self.note_trace_input();
         self.hide_tooltip();
         self.row_focus = None;
         self.flyout_focus = None;
@@ -2192,6 +2237,7 @@ impl State {
 
     /// `buttons` is the message's MK_ flags.
     fn mouse_move(&mut self, p: Point, mods: Mods, buttons: usize) {
+        self.note_trace_input();
         let held = if self.pan_drag.is_some() {
             MK_MBUTTON
         } else {
@@ -2328,6 +2374,7 @@ impl State {
     }
 
     fn left_up(&mut self, p: Point, mods: Mods) {
+        self.note_trace_input();
         if self.crop_drag.take().is_some() {
             self.release();
             return;
@@ -2464,6 +2511,7 @@ impl State {
     /// A wheel message at `now`: a zoom (Ctrl) about the pointer or a scroll, at once. A
     /// zoom still gliding stops where it shows, and the wheel starts from there.
     fn wheel(&mut self, horizontal: bool, wp: WPARAM, lp: LPARAM, now: Instant) {
+        self.note_trace_input();
         self.wheeled = true;
         if self.zoom_glide.is_some() {
             (self.zoom, self.pan) = self.shown_view_at(now);
@@ -4133,6 +4181,9 @@ impl State {
                 }
             }
         }
+        if let Some(trace) = &mut self.trace {
+            trace.flush();
+        }
         self.closed = true;
         // The blurs' scratch bitmaps and the ink tessellations go back to the video memory
         // now, not when Core next drops closed editors.
@@ -4758,9 +4809,58 @@ impl State {
             target.as_mut().is_some_and(Target::frame_ready)
         }) || in_hand
         {
+            if self.trace.is_some() {
+                self.trace_trigger = EditorTrigger::Input;
+                self.trace_woke_qpc = Some(vblank_guard::qpc_now());
+            }
             self.paint_logged();
         } else {
             self.deferred = true;
+        }
+    }
+
+    fn note_trace_input(&mut self) {
+        if self.trace.is_none() {
+            return;
+        }
+        let q = vblank_guard::qpc_now();
+        self.trace_input_count = self.trace_input_count.saturating_add(1);
+        if self.trace_first_input_qpc.is_none() {
+            self.trace_first_input_qpc = Some(q);
+        }
+        self.trace_last_input_qpc = Some(q);
+    }
+
+    fn trace_kind_at(&self, now: Instant) -> EditorTraceKind {
+        if self.markup.drags() {
+            EditorTraceKind::Markup
+        } else if self.pan_drag.is_some() {
+            EditorTraceKind::Pan
+        } else if self.crop_drag.is_some() {
+            EditorTraceKind::Crop
+        } else if self.wheeled || self.wheeling {
+            EditorTraceKind::Wheel
+        } else if self.zoom_gliding(now)
+            || self.flyout_reveal().is_some()
+            || self.flyout_motion.running(now)
+            || self.flyout_looks.running(now)
+            || self.row_motion.running(now)
+            || self.row_looks.running(now)
+            || self.crop_motion.running(now)
+            || self.tip_motion.running(now)
+            || self.zoom_chip_motion.running(now)
+            || self.picker.as_ref().is_some_and(|k| k.motion.running(now))
+            || self.picker_leaving.is_some()
+            || self.words_motion.running(now)
+            || self.chips_motion.running(now)
+            || self.chip_copies.running(now)
+            || self.toast.is_some()
+            || self.scan_glow.is_some()
+            || self.question_moving(now)
+        {
+            EditorTraceKind::Anim
+        } else {
+            EditorTraceKind::Other
         }
     }
 
@@ -5009,6 +5109,14 @@ impl State {
             .as_ref()
             .is_some_and(|p| p.iter().all(|r| r.intersect(&bounds).is_none()));
         let now = Instant::now();
+        let tracing = self.trace.is_some();
+        let paint_start_qpc = tracing.then(vblank_guard::qpc_now);
+        let trace_kind = tracing.then(|| self.trace_kind_at(now));
+        let trace_trigger = std::mem::replace(&mut self.trace_trigger, EditorTrigger::Direct);
+        let trace_woke_qpc = self.trace_woke_qpc.take();
+        let trace_input_count = std::mem::take(&mut self.trace_input_count);
+        let trace_first_input_qpc = self.trace_first_input_qpc.take();
+        let trace_last_input_qpc = self.trace_last_input_qpc.take();
         if let Some(k) = &mut self.picker {
             k.motion.update(&k.bar, None, now);
         }
@@ -5050,10 +5158,47 @@ impl State {
         {
             self.presented = parts.clone();
         }
+        let paint_done_qpc = tracing.then(vblank_guard::qpc_now);
+        let sync_interval = 1u32;
         let presented = painted.and_then(|()| match &parts {
             Some(p) => target.present_parts(p),
             None => target.present(),
         });
+        if let (Some(trace), Some(start_qpc), Ok(())) =
+            (&mut self.trace, paint_start_qpc, &presented)
+            && !self.frame_in_hand
+        {
+            let present_done_qpc = vblank_guard::qpc_now();
+            let dirty_px = match &parts {
+                Some(p) => p
+                    .iter()
+                    .filter_map(|r| r.intersect(&bounds))
+                    .map(|r| u64::from(r.width()) * u64::from(r.height()))
+                    .sum(),
+                None => u64::from(size.w) * u64::from(size.h),
+            };
+            let freq = vblank_guard::qpc_freq();
+            trace.push(EditorTraceRow {
+                window: 0,
+                frame: 0,
+                kind: trace_kind.unwrap_or(EditorTraceKind::Other),
+                trigger: trace_trigger,
+                input_count: trace_input_count,
+                first_input_qpc: trace_first_input_qpc,
+                last_input_qpc: trace_last_input_qpc,
+                woke_qpc: trace_woke_qpc,
+                paint_start_qpc: start_qpc,
+                paint_done_qpc,
+                present_done_qpc: Some(present_done_qpc),
+                sync_interval: Some(sync_interval),
+                present_id: target.last_present_count(),
+                sample: target.swap_sample(),
+                present_mode: target.presentation_mode(),
+                dirty_px,
+                comp_next_frame_qpc: target.compositor_next_frame_qpc(freq),
+                comp: compositor_stats::detailed_counts(),
+            });
+        }
         if self.picker.is_some()
             && let Some((opened, ready)) = self.picker_opened.take()
         {
@@ -8802,5 +8947,49 @@ mod tests {
         press_key(&e, VK_RETURN.0);
         assert_eq!(e.document().objects().count(), 0);
         assert_eq!(row_focus(&e), Some(ControlId::Redo));
+    }
+
+    /// The editor's per-window presentation trace records painted frames (markup strokes,
+    /// pan, and wheel) with input counts and timestamps, flushes on release/close, and stays
+    /// off by default.
+    #[test]
+    fn editor_presentation_trace_records_frames_and_flushes() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-editor-trace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("editor-trace.csv");
+
+        let e = plain_editor(None, false);
+        assert!(e.state.borrow().trace.is_none(), "off unless configured");
+        e.state.borrow_mut().trace = Some(EditorTrace::for_path_for_test(
+            file.clone(),
+            vblank_guard::qpc_freq(),
+            7,
+        ));
+        click(&e, ControlId::Pen);
+        let a = over(&e, 40.0, 20.0);
+        let b = over(&e, 140.0, 70.0);
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, a);
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, b);
+        send(&e, WM_LBUTTONUP, 0, b);
+        assert!(file.exists(), "flushed on mouse release");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some(frame_trace::EDITOR_COLUMNS));
+        let session = lines.next().expect("session header");
+        assert!(session.starts_with("# editor_session window=7 qpc_freq="));
+        let data: Vec<&str> = lines.collect();
+        assert!(!data.is_empty(), "at least one traced frame");
+        let cols = frame_trace::EDITOR_COLUMNS.split(',').count();
+        for row in &data {
+            assert_eq!(row.split(',').count(), cols, "row={row}");
+        }
+        assert!(
+            data.iter().any(|r| r.contains(",markup,")),
+            "records markup stroke frames: {data:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -79,7 +79,24 @@ impl CompositorSample {
     }
 }
 
-fn target_counts() -> Option<TargetCounts> {
+/// Detailed snapshot of the last completed compositor frame and primary target statistics,
+/// for opt-in per-window presentation traces.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DetailedCounts {
+    /// The completed compositor frame id (`DCompositionGetFrameId`).
+    pub frame: u64,
+    /// `presentedStats.presentCount`.
+    pub presents: u32,
+    /// `presentedStats.refreshCount`.
+    pub refreshes: u32,
+    /// `vblankDuration` in QPC ticks.
+    pub vblank_duration: u64,
+    /// `presentedStats.time` in QPC ticks.
+    pub presented_time: u64,
+}
+
+/// Samples detailed compositor target statistics; `None` when Windows cannot say.
+pub(crate) fn detailed_counts() -> Option<DetailedCounts> {
     // SAFETY: plain calls; every pointer is a live local, `ids` holds `ids.len()` entries.
     unsafe {
         let frame = DCompositionGetFrameId(COMPOSITION_FRAME_ID_COMPLETED).ok()?;
@@ -96,12 +113,23 @@ fn target_counts() -> Option<TargetCounts> {
         .ok()?;
         let first = ids.first().filter(|_| count > 0)?;
         let t = DCompositionGetTargetStatistics(frame, first).ok()?;
-        Some(TargetCounts {
+        Some(DetailedCounts {
             frame,
             presents: t.presentedStats.presentCount,
             refreshes: t.presentedStats.refreshCount,
+            vblank_duration: t.vblankDuration,
+            presented_time: t.presentedStats.time,
         })
     }
+}
+
+fn target_counts() -> Option<TargetCounts> {
+    let d = detailed_counts()?;
+    Some(TargetCounts {
+        frame: d.frame,
+        presents: d.presents,
+        refreshes: d.refreshes,
+    })
 }
 
 #[cfg(test)]

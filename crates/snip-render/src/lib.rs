@@ -148,7 +148,7 @@ pub use pin_chrome::{
     ChromeLook, PIN_HINT, PIN_THROUGH_TIP, PinChrome, pin_badge, pin_chrome_margin,
     pin_close_button, text_on_accent,
 };
-pub use pin_layer::PinLayer;
+pub use pin_layer::{PinCompositorStats, PinLayer};
 pub use renderer::{
     Backend, CompositorClock, DimSet, Dot, DotOpacity, HighlightEntrance, HintLayer, HintView,
     Image, Layers, MarksSet, ReadBack, Renderer, SwapSample, Target, ZoneLine, pulse_opacity,

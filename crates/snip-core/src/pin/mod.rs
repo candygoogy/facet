@@ -520,6 +520,11 @@ impl PinManager {
             }
         }
         info!(id = id.0, w = size.w, h = size.h, "pin: shown");
+        if window.state.trace_on() {
+            window
+                .state
+                .record_trace(crate::frame_trace::PinTraceKind::Show, None, None, None);
+        }
         window::made(window.hwnd);
         self.pins.push(Pin {
             id,
