@@ -428,53 +428,6 @@ impl BitImage {
     }
 }
 
-/// Bounding box and count of horizontal `1:1:3:1:1` finder-pattern candidates matching
-/// `rqrr::LineScanner::test_for_capstone`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HitBox {
-    count: usize,
-    min_x: usize,
-    max_x: usize,
-    min_y: usize,
-    max_y: usize,
-    max_span: usize,
-}
-
-impl HitBox {
-    fn empty() -> Self {
-        Self {
-            count: 0,
-            min_x: usize::MAX,
-            max_x: 0,
-            min_y: usize::MAX,
-            max_y: 0,
-            max_span: 0,
-        }
-    }
-
-    #[inline]
-    fn add(&mut self, x_left: usize, x_right: usize, y: usize) {
-        self.count += 1;
-        self.min_x = self.min_x.min(x_left);
-        self.max_x = self.max_x.max(x_right);
-        self.min_y = self.min_y.min(y);
-        self.max_y = self.max_y.max(y);
-        self.max_span = self.max_span.max(x_right - x_left);
-    }
-
-    fn merge(&mut self, other: Self) {
-        if other.count == 0 {
-            return;
-        }
-        self.count += other.count;
-        self.min_x = self.min_x.min(other.min_x);
-        self.max_x = self.max_x.max(other.max_x);
-        self.min_y = self.min_y.min(other.min_y);
-        self.max_y = self.max_y.max(other.max_y);
-        self.max_span = self.max_span.max(other.max_span);
-    }
-}
-
 /// Exact match of `rqrr::LineScanner::test_for_capstone` on five consecutive run lengths
 /// (`black, white, black, white, black`).
 #[inline]
@@ -567,13 +520,15 @@ unsafe fn pack_row_avx2(row_black: &[u8], out_words: &mut [MaybeUninit<u64>]) {
     }
 }
 
-/// Scans one bit-packed row for `1:1:3:1:1` finder candidates, matching `rqrr::LineScanner`
-/// transition-for-transition (including the trailing virtual white pixel at `x = w`).
+/// Counts horizontal `1:1:3:1:1` finder candidates in one bit-packed row, matching
+/// `rqrr::LineScanner` transition-for-transition (including the trailing virtual white pixel at
+/// `x = w`).
 #[inline]
-fn scan_row_words(row: &[u64], w: usize, y: usize, out: &mut HitBox) {
+fn scan_row_words(row: &[u64], w: usize) -> usize {
     if w == 0 {
-        return;
+        return 0;
     }
+    let mut hits = 0usize;
     let mut lb = [0usize; 5];
     let mut last_black = (row[0] & 1) != 0;
     let mut run = 0usize;
@@ -604,9 +559,7 @@ fn scan_row_words(row: &[u64], w: usize, y: usize, out: &mut HitBox) {
                 run = 0;
                 changes += 1;
                 if !last_black && changes >= 5 && test_11311(&lb) {
-                    let pos = base_x + tz;
-                    let total = lb[0] + lb[1] + lb[2] + lb[3] + lb[4];
-                    out.add(pos - total, pos, y);
+                    hits += 1;
                 }
             }
             cursor = tz;
@@ -636,9 +589,7 @@ fn scan_row_words(row: &[u64], w: usize, y: usize, out: &mut HitBox) {
                 run = 0;
                 changes += 1;
                 if !last_black && changes >= 5 && test_11311(&lb) {
-                    let pos = base_x + tz;
-                    let total = lb[0] + lb[1] + lb[2] + lb[3] + lb[4];
-                    out.add(pos - total, pos, y);
+                    hits += 1;
                 }
             }
             cursor = tz;
@@ -655,10 +606,10 @@ fn scan_row_words(row: &[u64], w: usize, y: usize, out: &mut HitBox) {
         lb[4] = run;
         changes += 1;
         if changes >= 5 && test_11311(&lb) {
-            let total = lb[0] + lb[1] + lb[2] + lb[3] + lb[4];
-            out.add(w - total, w, y);
+            hits += 1;
         }
     }
+    hits
 }
 
 /// Fused normal (`flip = 0`) and inverted (`flip = 255`) adaptive threshold for one row on
@@ -859,8 +810,8 @@ struct StripeResult {
     est_start: [(u32, u32); 2],
     end_state: [(u32, u32); 2],
     row_starts: [Vec<(u32, u32)>; 2],
-    row_boxes: [Vec<HitBox>; 2],
-    total_box: [HitBox; 2],
+    row_hits: [Vec<usize>; 2],
+    total_hits: [usize; 2],
 }
 
 /// Reconciles any stripe whose 2-row warmup state differed from the preceding stripe's exact
@@ -879,7 +830,7 @@ fn fixup_stripe_boundaries(
     denom: u32,
     bits: &mut BitImage,
     stripes: &mut [StripeResult],
-) -> HitBox {
+) -> usize {
     let row_words = bits.row_words;
     let mut row_luma = Vec::new();
     let mut row_avg = Vec::new();
@@ -895,7 +846,7 @@ fn fixup_stripe_boundaries(
             row_avg.resize(w, 0u32);
             row_black.resize(w, 0u8);
         }
-        let mut recompute_box = false;
+        let mut recompute_hits = false;
         let mut fixed_all = true;
         for (idx, y) in (cur.start_y..cur.end_y).enumerate() {
             if carry == cur.row_starts[pass][idx] {
@@ -923,37 +874,27 @@ fn fixup_stripe_boundaries(
                 )
             };
             pack_row(&row_black, uninit_dst);
-            let mut rb = HitBox::empty();
-            scan_row_words(dst_words, w, y, &mut rb);
-            cur.row_boxes[pass][idx] = rb;
-            recompute_box = true;
+            cur.row_hits[pass][idx] = scan_row_words(dst_words, w);
+            recompute_hits = true;
         }
         if fixed_all {
             cur.end_state[pass] = carry;
         }
-        if recompute_box {
-            let mut tb = HitBox::empty();
-            for &rb in &cur.row_boxes[pass] {
-                tb.merge(rb);
-            }
-            cur.total_box[pass] = tb;
+        if recompute_hits {
+            cur.total_hits[pass] = cur.row_hits[pass].iter().sum();
         }
     }
-    let mut total = HitBox::empty();
-    for s in stripes.iter() {
-        total.merge(s.total_box[pass]);
-    }
-    total
+    stripes.iter().map(|s| s.total_hits[pass]).sum()
 }
 
-/// Computes bit-packed binarised images and horizontal finder candidate boxes for both normal
+/// Computes bit-packed binarised images and horizontal finder candidate counts for both normal
 /// (`flip = 0`) and inverted (`flip = 255`) passes in one fused 4-stripe parallel sweep over
 /// `bgra`, avoiding any full-frame luma allocation. Returns `None` if a worker panicked.
 fn threshold_both_parallel(
     bgra: &[u8],
     w: usize,
     h: usize,
-) -> Option<(BitImage, HitBox, BitImage, HitBox)> {
+) -> Option<(BitImage, usize, BitImage, usize)> {
     let s = (w / 8).max(1) as u64;
     let s_minus_1 = s - 1;
     let m = ((s_minus_1 << 32) + s_minus_1) / s;
@@ -993,10 +934,10 @@ fn threshold_both_parallel(
         let rows = y1 - y0;
         let mut row_starts0 = Vec::with_capacity(rows);
         let mut row_starts1 = Vec::with_capacity(rows);
-        let mut row_boxes0 = Vec::with_capacity(rows);
-        let mut row_boxes1 = Vec::with_capacity(rows);
-        let mut total0 = HitBox::empty();
-        let mut total1 = HitBox::empty();
+        let mut row_hits0 = Vec::with_capacity(rows);
+        let mut row_hits1 = Vec::with_capacity(rows);
+        let mut total0 = 0usize;
+        let mut total1 = 0usize;
 
         for y in y0..y1 {
             row_starts0.push(avg0);
@@ -1032,15 +973,13 @@ fn threshold_both_parallel(
                     std::slice::from_raw_parts((addr1 as *const u64).add(y * row_words), row_words),
                 )
             };
-            let mut rb0 = HitBox::empty();
-            scan_row_words(w0_slice, w, y, &mut rb0);
-            total0.merge(rb0);
-            row_boxes0.push(rb0);
+            let h0 = scan_row_words(w0_slice, w);
+            total0 += h0;
+            row_hits0.push(h0);
 
-            let mut rb1 = HitBox::empty();
-            scan_row_words(w1_slice, w, y, &mut rb1);
-            total1.merge(rb1);
-            row_boxes1.push(rb1);
+            let h1 = scan_row_words(w1_slice, w);
+            total1 += h1;
+            row_hits1.push(h1);
         }
 
         *res[si].lock().unwrap_or_else(PoisonError::into_inner) = Some(StripeResult {
@@ -1049,8 +988,8 @@ fn threshold_both_parallel(
             est_start,
             end_state: [avg0, avg1],
             row_starts: [row_starts0, row_starts1],
-            row_boxes: [row_boxes0, row_boxes1],
-            total_box: [total0, total1],
+            row_hits: [row_hits0, row_hits1],
+            total_hits: [total0, total1],
         });
     });
 
@@ -1077,55 +1016,24 @@ fn threshold_both_parallel(
         row_words,
         words: words1,
     };
-    let hb0 = fixup_stripe_boundaries(bgra, w, 0, 0, m, denom, &mut bits0, &mut stripes);
-    let hb1 = fixup_stripe_boundaries(bgra, w, 1, 255, m, denom, &mut bits1, &mut stripes);
-    Some((bits0, hb0, bits1, hb1))
+    let hits0 = fixup_stripe_boundaries(bgra, w, 0, 0, m, denom, &mut bits0, &mut stripes);
+    let hits1 = fixup_stripe_boundaries(bgra, w, 1, 255, m, denom, &mut bits1, &mut stripes);
+    Some((bits0, hits0, bits1, hits1))
 }
 
-/// Runs `rqrr` over the minimal padded bounding box covering all horizontal `1:1:3:1:1`
-/// candidates in `hb`. A QR code needs at least 3 capstones, and the 4th corner `B + C - A`
-/// of any skewed/rotated grid whose 3 capstones lie inside `[min_x..max_x] x [min_y..max_y]`
-/// always falls within `pad_x = bw + max_span * 2 + 64`, `pad_y = bh + max_span * 2 + 64`.
-fn detect_in_box(bits: &BitImage, w: usize, h: usize, hb: HitBox) -> Vec<QrHit> {
-    if hb.count < 3 {
-        return Vec::new();
-    }
-    let bw = hb.max_x.saturating_sub(hb.min_x);
-    let bh = hb.max_y.saturating_sub(hb.min_y);
-    let extra = hb.max_span.saturating_mul(2).saturating_add(64);
-    let pad_x = bw.saturating_add(extra);
-    let pad_y = bh.saturating_add(extra);
-    let mut x0 = hb.min_x.saturating_sub(pad_x);
-    let mut y0 = hb.min_y.saturating_sub(pad_y);
-    let mut x1 = hb.max_x.saturating_add(pad_x).min(w);
-    let mut y1 = hb.max_y.saturating_add(pad_y).min(h);
-    let mut cw = x1 - x0;
-    let mut ch = y1 - y0;
-    if cw.saturating_mul(ch) >= w.saturating_mul(h) * 3 / 4 {
-        x0 = 0;
-        y0 = 0;
-        x1 = w;
-        y1 = h;
-        cw = x1;
-        ch = y1;
-    }
-    let (ox, oy) = (
-        i32::try_from(x0).unwrap_or(0),
-        i32::try_from(y0).unwrap_or(0),
-    );
+/// Runs `rqrr` over the full-size binarised image `bits`. Feeding the full frame preserves
+/// `rqrr`'s perspective refinement (which scales adjustments by current translation terms, so
+/// cropping or shifting the origin can lose marginal codes or shift their bounds).
+fn detect_full(bits: &BitImage, w: usize, h: usize) -> Vec<QrHit> {
     snip_win::catch_panic(AssertUnwindSafe(|| {
-        let mut img = PreparedImage::prepare_from_bitmap(cw, ch, |x, y| bits.get(x0 + x, y0 + y));
+        let mut img = PreparedImage::prepare_from_bitmap(w, h, |x, y| bits.get(x, y));
         img.detect_grids()
             .into_iter()
             .filter_map(|grid| {
                 let (_, text) = grid.decode().ok()?;
-                let shifted = grid.bounds.map(|p| Point {
-                    x: p.x.saturating_add(ox),
-                    y: p.y.saturating_add(oy),
-                });
                 Some(QrHit {
                     text,
-                    rect: bounds(&shifted, w, h),
+                    rect: bounds(&grid.bounds, w, h),
                 })
             })
             .collect()
@@ -1134,37 +1042,37 @@ fn detect_in_box(bits: &BitImage, w: usize, h: usize, hb: HitBox) -> Vec<QrHit> 
 }
 
 /// Fused parallel path for large bitmaps: skips `rqrr` completely when a polarity pass has
-/// fewer than 3 horizontal finder candidates, crops to the padded candidate box when it does,
-/// and runs both polarity detections in parallel when both have candidates.
+/// fewer than 3 horizontal finder candidates, feeds full-size bitmaps for every qualifying
+/// polarity, and runs both detections in parallel when both qualify.
 fn read_qr_parallel(bgra: &[u8], w: usize, h: usize) -> Option<Vec<QrHit>> {
-    let (bits0, hb0, bits1, hb1) = threshold_both_parallel(bgra, w, h)?;
-    let hits = match (hb0.count >= 3, hb1.count >= 3) {
+    let (bits0, hits0, bits1, hits1) = threshold_both_parallel(bgra, w, h)?;
+    let hits = match (hits0 >= 3, hits1 >= 3) {
         (false, false) => Vec::new(),
-        (true, false) => detect_in_box(&bits0, w, h, hb0),
-        (false, true) => detect_in_box(&bits1, w, h, hb1),
+        (true, false) => detect_full(&bits0, w, h),
+        (false, true) => detect_full(&bits1, w, h),
         (true, true) => {
             let normal = Mutex::new(None);
             let inverted = Mutex::new(None);
             let _ = snip_win::split(2, &|i| {
                 if i == 0 {
                     *normal.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(detect_in_box(&bits0, w, h, hb0));
+                        Some(detect_full(&bits0, w, h));
                 } else {
                     *inverted.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(detect_in_box(&bits1, w, h, hb1));
+                        Some(detect_full(&bits1, w, h));
                 }
             });
             let h0 = normal
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner)
-                .unwrap_or_else(|| detect_in_box(&bits0, w, h, hb0));
+                .unwrap_or_else(|| detect_full(&bits0, w, h));
             if !h0.is_empty() {
                 h0
             } else {
                 inverted
                     .into_inner()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .unwrap_or_else(|| detect_in_box(&bits1, w, h, hb1))
+                    .unwrap_or_else(|| detect_full(&bits1, w, h))
             }
         }
     };
@@ -1429,12 +1337,12 @@ mod tests {
                 }
             }
             let luma = bgra_to_luma(&bgra);
-            let (bits0, hb0, bits1, hb1) = threshold_both_parallel(&bgra, w, h).unwrap();
+            let (bits0, hits0, bits1, hits1) = threshold_both_parallel(&bgra, w, h).unwrap();
 
-            for (flip, bits, hb) in [(0u8, &bits0, hb0), (255u8, &bits1, hb1)] {
+            for (flip, bits, hits) in [(0u8, &bits0, hits0), (255u8, &bits1, hits1)] {
                 let reference =
                     PreparedImage::prepare_from_greyscale(w, h, |x, y| luma[y * w + x] ^ flip);
-                let mut ref_box = HitBox::empty();
+                let mut ref_hits = 0usize;
                 for y in 0..h {
                     let mut lb = [0usize; 5];
                     let mut last = reference.get_pixel_at(0, y) != 0;
@@ -1457,8 +1365,7 @@ mod tests {
                                 run = 1;
                                 changes += 1;
                                 if !last && changes >= 5 && test_11311(&lb) {
-                                    let total = lb.iter().sum::<usize>();
-                                    ref_box.add(x - total, x, y);
+                                    ref_hits += 1;
                                 }
                             }
                         }
@@ -1468,12 +1375,14 @@ mod tests {
                         lb[4] = run;
                         changes += 1;
                         if changes >= 5 && test_11311(&lb) {
-                            let total = lb.iter().sum::<usize>();
-                            ref_box.add(w - total, w, y);
+                            ref_hits += 1;
                         }
                     }
                 }
-                assert_eq!(hb, ref_box, "HitBox mismatch {w}x{h} flip={flip}");
+                assert_eq!(
+                    hits, ref_hits,
+                    "candidate count mismatch {w}x{h} flip={flip}"
+                );
             }
         }
 
@@ -1514,16 +1423,20 @@ mod tests {
                 assert_eq!(avx_words, scalar_words, "pack_row_avx2 w={w}");
             }
 
-            let mut got = HitBox::empty();
-            scan_row_words(&scalar_words, w, 3, &mut got);
-            assert!(got.count >= 1, "expected 1:1:3:1:1 hit for w={w}");
-            assert_eq!(got.min_x, 0, "start-of-row hit w={w}");
-            assert_eq!(got.max_x, w, "end-of-row virtual white hit w={w}");
+            let got = scan_row_words(&scalar_words, w);
+            let want = if w >= 76 {
+                3
+            } else if w >= 14 {
+                2
+            } else {
+                1
+            };
+            assert_eq!(got, want, "expected {want} 1:1:3:1:1 hits for w={w}");
         }
     }
 
     #[test]
-    fn parallel_qr_crop_matches_full_frame_coords_including_rotated_and_corner() {
+    fn parallel_qr_matches_full_frame_coords_including_rotated_and_corner() {
         use qrcodegen::{QrCode, QrCodeEcc};
         use snip_geometry::Size;
 
@@ -1560,5 +1473,56 @@ mod tests {
         let seq_hits = read_pass(&luma, w as usize, h as usize, 0);
         assert_eq!(par_hits.len(), 1);
         assert_eq!(par_hits, seq_hits);
+    }
+
+    #[test]
+    fn parallel_qr_matches_full_frame_on_marginal_rotated_codes() {
+        use qrcodegen::{QrCode, QrCodeEcc};
+        use snip_geometry::Size;
+
+        let (w, h) = (1024usize, 512usize);
+        let code = QrCode::encode_text("facet test", QrCodeEcc::Medium).unwrap();
+        let n = code.size() as f64;
+        // Astra review cases 48 (normal lost), 35 (inverted lost), and 51 (inverted bounds shift).
+        for (label, cx, cy, angle, module, flip) in [
+            ("case48-normal", 516i32, 248i32, 6.0f64, 2.94f64, 0u8),
+            ("case35-inverted", 745, 225, 55.0, 4.05, 255),
+            ("case51-bounds", 537, 281, 57.0, 4.53, 255),
+        ] {
+            let bg = 240 ^ flip;
+            let fg = 15 ^ flip;
+            let mut b = Bitmap {
+                size: Size {
+                    w: w as u32,
+                    h: h as u32,
+                },
+                bgra: [bg, bg, bg, 255].repeat(w * h),
+            };
+            let (sin, cos) = angle.to_radians().sin_cos();
+            for y in (cy - 110)..(cy + 110) {
+                for x in (cx - 110)..(cx + 110) {
+                    let dx = (x - cx) as f64;
+                    let dy = (y - cy) as f64;
+                    let u = (dx * cos + dy * sin) / module + n * 0.5;
+                    let v = (-dx * sin + dy * cos) / module + n * 0.5;
+                    if u >= 0.0 && v >= 0.0 && u < n && v < n && code.get_module(u as i32, v as i32)
+                    {
+                        let j = (y as usize * w + x as usize) * 4;
+                        b.bgra[j..j + 3].fill(fg);
+                    }
+                }
+            }
+            let par_hits = read_qr(&b);
+            let luma = bgra_to_luma(&b.bgra);
+            let mut seq_hits = read_pass(&luma, w, h, 0);
+            if seq_hits.is_empty() {
+                seq_hits = read_pass(&luma, w, h, 255);
+            }
+            assert_eq!(seq_hits.len(), 1, "{label}: expected reference hit");
+            assert_eq!(
+                par_hits, seq_hits,
+                "{label}: parallel diverged from full-frame"
+            );
+        }
     }
 }
