@@ -3157,6 +3157,65 @@ mod tests {
             idle_cap_reqs <= PROBE_MAX_PER_SEC,
             "Round 8 Astra Finding 1 repro ([8,8,8,150]x5 + [8,8,8] in 894 ms): expected <= {PROBE_MAX_PER_SEC} stats requests across idle gaps, got {idle_cap_reqs}"
         );
+
+        // Dormant fast-240Hz baseline dilution repro: confirm fixed backoff on [8, 8, 8], run
+        // 360 steady fast 240 Hz wakes (~1.5 s, keeping fixed_backoff alive with an ancient
+        // last_sample < MAX_RESAMPLE_REFRESHES = 512), then switch to 8 ms VRR. Without the
+        // RESAMPLE_MAX_SPAN guard, wake 1's Resample blends 360 fixed + 1 VRR refresh to ~1.003x
+        // (nominal!) and postpones detection by 250 ms; with RESAMPLE_MAX_SPAN = 300 ms, the
+        // ancient baseline is treated as Unavailable and VRR confirms on wake 2 (16 ms).
+        let mut p_dormant = VrrPacer::new();
+        p_dormant.set_nominal_for_test(Some(P240));
+        let mut t_d = Instant::now();
+        p_dormant.note_present(t_d);
+        let mut r_d = 0u32;
+        let mut pt_d = 1_000_000u64;
+        for _ in 0..3 {
+            t_d += Duration::from_millis(8);
+            r_d += 2;
+            pt_d += 2 * P240_TICKS as u64;
+            assert!(p_dormant.on_signal_wake(t_d));
+            assert!(!p_dormant.observe_stretch(
+                t_d,
+                None,
+                Some(comp(u64::from(r_d), r_d, P240_TICKS as u64, pt_d)),
+                FREQ,
+            ));
+            p_dormant.note_present(t_d);
+        }
+        for _ in 0..360u32 {
+            t_d += P240;
+            r_d += 1;
+            pt_d += P240_TICKS as u64;
+            assert!(!p_dormant.on_signal_wake(t_d));
+            p_dormant.note_present(t_d);
+        }
+        let dormant_sw = t_d;
+        let mut dormant_confirmed = None;
+        for wake_idx in 1..=40u32 {
+            t_d += Duration::from_millis(8);
+            r_d += 1;
+            pt_d += 80_000;
+            if p_dormant.on_signal_wake(t_d)
+                && p_dormant.observe_stretch(
+                    t_d,
+                    None,
+                    Some(comp(u64::from(r_d), r_d, P240_TICKS as u64, pt_d)),
+                    FREQ,
+                )
+            {
+                dormant_confirmed = Some((wake_idx, t_d.saturating_duration_since(dormant_sw)));
+                p_dormant.note_present(t_d);
+                break;
+            }
+            p_dormant.note_present(t_d);
+        }
+        assert_eq!(
+            dormant_confirmed,
+            Some((2, Duration::from_millis(16))),
+            "ancient baseline after 1.5 s of fast 240 Hz wakes must not dilute an 8 ms VRR switch into a nominal Resample; got {dormant_confirmed:?}"
+        );
+        assert!(p_dormant.is_vrr_active());
     }
 
     /// Failing-first test for Fix 2: an immediate jump retains the learned `[lo, hi]` band as
