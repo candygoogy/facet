@@ -2608,6 +2608,20 @@ fn stale_cancelled_reply_never_undoes_newer_promotion_and_close_retains_target_u
     overlay.state.borrow_mut().fallback_to_unfocused();
     assert_eq!(overlay.activation(), Some(Activation::Unfocused));
 
+    // While gen 1's worker has not yet published its reply, promotion stays blocked so two
+    // helper takes never race on WS_EX_NOACTIVATE. Once gen 1 publishes its reply (with its
+    // WM_OVERLAY_FOREGROUND still queued for dispatch), gen 2 promotion can queue.
+    overlay.state.borrow_mut().promote_to_focused();
+    assert!(
+        REQS.with(|q| q.borrow().is_empty()),
+        "promote must wait until cancelled gen 1 worker publishes its reply"
+    );
+    show_req.reply.store(snip_win::ForegroundReply {
+        set: true,
+        observed: [GAME, overlay_hwnd].into(),
+        observed_foreground: overlay_hwnd,
+    });
+
     // User triggers promotion (gen 2) over GAME.
     overlay.state.borrow_mut().promote_to_focused();
     let promote_req = REQS.with(|q| q.borrow_mut().pop()).expect("promote queued");
@@ -6625,4 +6639,313 @@ fn p8_watch_repair_focus_cancels_on_mid_tick_foreign_switch() {
         overlay.take_result(),
         Some((OverlayResult::Cancelled, _))
     ));
+}
+
+/// Pass 8 Finding 2 (`review_timeout_copy`): a desktop `Show` timeout cancels the helper job
+/// and stays open in `Activation::Unfocused` so normal desktop captures are not lost, BUT
+/// commits MUST stay blocked until the cancelled worker actually finishes and publishes its
+/// observations. Once the worker publishes a clean reply, normal desktop selection + Enter
+/// commits `Copy`; if the worker observed a foreign app, the session cancels immediately.
+#[test]
+fn p8_desktop_show_timeout_blocks_commits_until_cancelled_worker_publishes() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+
+    const DESKTOP: isize = 0x7792;
+    const THIRD: isize = 0x7793;
+
+    struct DesktopWorkerOps {
+        fg: isize,
+        allow_set: bool,
+    }
+    impl snip_win::TestForegroundOps for DesktopWorkerOps {
+        fn get_foreground(&mut self) -> isize {
+            self.fg
+        }
+        fn is_window_visible(&mut self, _hwnd: isize) -> bool {
+            true
+        }
+        fn window_thread(&mut self, _hwnd: isize) -> u32 {
+            200
+        }
+        fn current_thread(&self) -> u32 {
+            100
+        }
+        fn attach_thread_input(&mut self, _from: u32, _to: u32, _attach: bool) -> bool {
+            true
+        }
+        fn set_foreground(&mut self, hwnd: isize) -> bool {
+            if self.allow_set {
+                self.fg = hwnd;
+                true
+            } else {
+                false
+            }
+        }
+        fn sleep(&mut self, _d: Duration) {}
+    }
+
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(DESKTOP) };
+        static REQS: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
+    }
+
+    let bounds = rect(0, 0, 1280, 720);
+    let make_timed_out_desktop = || {
+        let (mut overlay, layout) = hidden_overlay(bounds, false);
+        overlay.set_full_screen_open_check(Some((DESKTOP, false)));
+        FG.set(DESKTOP);
+        REQS.with(|q| q.borrow_mut().clear());
+        {
+            let mut st = overlay.state.borrow_mut();
+            st.foreground = || FG.get();
+            st.owns_window = |_| false;
+            st.take_foreground_on_helper = |req| {
+                REQS.with(|q| q.borrow_mut().push(req));
+                true
+            };
+        }
+        let frozen = grey_frozen(&mut overlay, &layout);
+        overlay
+            .show_with(
+                frozen,
+                Vec::new(),
+                Mode::Rectangle,
+                true,
+                Activation::Focused,
+            )
+            .unwrap();
+        let req = REQS.with(|q| q.borrow_mut().pop()).expect("desktop req");
+        {
+            let mut st = overlay.state.borrow_mut();
+            let p = st.foreground_pending.as_mut().unwrap();
+            assert!(!p.over_game);
+            p.since = Instant::now() - Duration::from_secs(2);
+            st.focus_moved(DESKTOP, true);
+        }
+        settle_frames(&mut overlay);
+        (overlay, req)
+    };
+
+    // 1. After desktop timeout, worker has NOT published yet -> commits blocked, overlay stays open,
+    //    then once worker publishes clean reply, selection + Enter commits Copy cleanly.
+    {
+        let (mut overlay, req) = make_timed_out_desktop();
+        assert!(overlay.is_open(), "desktop timeout must keep overlay open");
+        assert!(
+            overlay.state.borrow().has_unresolved_foreground_job(),
+            "unpublished cancelled worker must count as an unresolved foreground job"
+        );
+        assert!(
+            overlay.state.borrow_mut().guard_commit_result().is_none(),
+            "commits must stay blocked until cancelled desktop worker publishes its observations"
+        );
+        {
+            let mut st = overlay.state.borrow_mut();
+            st.on_down(Point { x: 200, y: 250 });
+            st.on_move(Point { x: 520, y: 500 }, true);
+            st.on_up(Point { x: 520, y: 500 });
+        }
+        overlay.on_hook_key(snip_win::OverlayKey {
+            vk: VK_RETURN.0,
+            ctrl: false,
+            ctrl_used: false,
+            shift: false,
+            alt: false,
+        });
+        assert!(
+            overlay.take_result().is_none(),
+            "Enter while cancelled desktop Show worker is still unpublished must NOT commit Copy"
+        );
+        assert!(overlay.is_open());
+
+        // Real worker finishes cleanly (aborts on cancelled token and publishes empty/clean reply).
+        let mut ops = DesktopWorkerOps {
+            fg: DESKTOP,
+            allow_set: false,
+        };
+        let _ = snip_win::run_foreground_helper_for_test(&req, &mut ops);
+        assert!(req.reply.is_ready());
+        assert!(
+            !overlay.state.borrow().has_unresolved_foreground_job(),
+            "published clean reply resolves the cancelled job"
+        );
+        assert!(overlay.state.borrow_mut().guard_commit_result().is_some());
+        {
+            let mut st = overlay.state.borrow_mut();
+            st.on_down(Point { x: 200, y: 250 });
+            st.on_move(Point { x: 520, y: 500 }, true);
+            st.on_up(Point { x: 520, y: 500 });
+        }
+        overlay.on_hook_key(snip_win::OverlayKey {
+            vk: VK_RETURN.0,
+            ctrl: false,
+            ctrl_used: false,
+            shift: false,
+            alt: false,
+        });
+        assert!(
+            matches!(overlay.take_result(), Some((OverlayResult::Copy(..), _))),
+            "after cancelled desktop worker publishes cleanly, normal drag + Enter must commit Copy"
+        );
+    }
+
+    // 2. Esc still closes immediately while cancelled desktop worker is unpublished.
+    {
+        let (mut overlay, _req) = make_timed_out_desktop();
+        overlay.on_hook_key(snip_win::OverlayKey {
+            vk: VK_ESCAPE.0,
+            ctrl: false,
+            ctrl_used: false,
+            shift: false,
+            alt: false,
+        });
+        assert!(!overlay.is_open());
+        assert!(matches!(
+            overlay.take_result(),
+            Some((OverlayResult::Cancelled, _))
+        ));
+    }
+
+    // 3. If cancelled desktop worker observed a foreign window before finishing, publishing its
+    //    reply must cancel the session immediately instead of allowing Copy.
+    {
+        let (mut overlay, req) = make_timed_out_desktop();
+        req.reply.store(snip_win::ForegroundReply {
+            set: false,
+            observed: [DESKTOP, THIRD].into(),
+            observed_foreground: THIRD,
+        });
+        assert!(overlay.state.borrow_mut().guard_commit_result().is_none());
+        assert!(!overlay.is_open());
+        assert!(matches!(
+            overlay.take_result(),
+            Some((OverlayResult::Cancelled, _))
+        ));
+    }
+}
+
+/// Pass 8 Finding 3 (`review_drag_pending`): when a clean, successful game `Show` reply has
+/// already been published by the worker and is waiting for `WM_OVERLAY_FOREGROUND` dispatch,
+/// a mouse-down must process the published reply before handling input so the drag produces
+/// the selection identically to post-dispatch input. Meanwhile, an unpublished (still in-flight)
+/// worker keeps non-Esc input and commits blocked, a foreign published reply cancels at once,
+/// and a refused `Promote` reply is never eagerly dispatched by pointer input.
+#[test]
+fn p8_game_drag_succeeds_when_clean_show_reply_awaits_dispatch() {
+    const OTHER: isize = 0x7794;
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(GAME) };
+        static CLIP_FREED: Cell<usize> = const { Cell::new(0) };
+    }
+    let bounds = rect(0, 0, 1280, 720);
+    let make_game_overlay = |activation: Activation| {
+        let (mut overlay, layout) = hidden_overlay(bounds, false);
+        overlay.set_full_screen_open_check(Some((GAME, true)));
+        overlay.set_full_screen_game(Some(Some(bounds)));
+        FG.set(GAME);
+        CLIP_FREED.set(0);
+        {
+            let mut st = overlay.state.borrow_mut();
+            st.foreground = || FG.get();
+            st.owns_window = |_| false;
+            st.full_screen_check = || (FG.get() == GAME).then_some(GAME);
+            st.take_foreground_on_helper = |_| true;
+            st.free_clip = || CLIP_FREED.set(CLIP_FREED.get() + 1);
+        }
+        let frozen = grey_frozen(&mut overlay, &layout);
+        overlay
+            .show_with(frozen, Vec::new(), Mode::Rectangle, true, activation)
+            .unwrap();
+        settle_frames(&mut overlay);
+        overlay
+    };
+
+    // 1. Clean published game Show reply waiting for dispatch: drag must succeed whether
+    //    `on_down` arrives before (`early = true`) or after (`early = false`) `on_foreground_done`.
+    for early in [true, false] {
+        let overlay = make_game_overlay(Activation::Focused);
+        let mut st = overlay.state.borrow_mut();
+        let p = st.foreground_pending.clone().unwrap();
+        let hwnd = p.target.0 as isize;
+        FG.set(hwnd);
+        p.reply.store(snip_win::ForegroundReply {
+            set: true,
+            observed: [GAME, hwnd].into(),
+            observed_foreground: hwnd,
+        });
+        if !early {
+            st.on_foreground_done(p.generation, true);
+        }
+        st.on_down(Point { x: 200, y: 250 });
+        if early {
+            st.on_foreground_done(p.generation, true);
+        }
+        st.on_move(Point { x: 520, y: 500 }, true);
+        st.on_up(Point { x: 520, y: 500 });
+        assert!(
+            st.session.as_ref().unwrap().selection.region().is_some(),
+            "legitimate game drag must produce selection for early={early}"
+        );
+        assert!(st.session.as_ref().unwrap().had_focus);
+        assert_eq!(CLIP_FREED.get(), 1);
+    }
+
+    // 2. Worker STILL in flight (reply NOT published yet): mouse-down stays blocked, clip not freed.
+    {
+        let overlay = make_game_overlay(Activation::Focused);
+        let mut st = overlay.state.borrow_mut();
+        let p = st.foreground_pending.clone().unwrap();
+        FG.set(p.target.0 as isize);
+        st.on_down(Point { x: 200, y: 250 });
+        assert!(st.foreground_pending.is_some());
+        assert!(!st.session.as_ref().unwrap().had_focus);
+        assert_eq!(CLIP_FREED.get(), 0);
+        assert!(st.session.as_ref().unwrap().press.is_none());
+    }
+
+    // 3. Published Show reply observed FOREIGN: mouse-down must cancel immediately (no drag).
+    {
+        let mut overlay = make_game_overlay(Activation::Focused);
+        {
+            let mut st = overlay.state.borrow_mut();
+            let p = st.foreground_pending.clone().unwrap();
+            let hwnd = p.target.0 as isize;
+            FG.set(hwnd);
+            p.reply.store(snip_win::ForegroundReply {
+                set: false,
+                observed: [GAME, OTHER, hwnd].into(),
+                observed_foreground: OTHER,
+            });
+            st.on_down(Point { x: 200, y: 250 });
+        }
+        assert!(!overlay.is_open());
+        assert!(overlay.state.borrow().restore_revoked);
+        assert!(matches!(
+            overlay.take_result(),
+            Some((OverlayResult::Cancelled, _))
+        ));
+    }
+
+    // 4. Published final Promote refusal reply (`set: false`): mouse-down must NOT eagerly run
+    //    the committing refusal action as a side effect.
+    {
+        let mut overlay = make_game_overlay(Activation::Unfocused);
+        {
+            let mut st = overlay.state.borrow_mut();
+            st.promote_to_focused();
+            let p = st.foreground_pending.as_mut().unwrap();
+            p.attempts = FOREGROUND_HELPER_MAX_ATTEMPTS;
+            p.reply.store(snip_win::ForegroundReply {
+                set: false,
+                observed: [GAME].into(),
+                observed_foreground: GAME,
+            });
+            st.on_down(Point { x: 200, y: 250 });
+        }
+        assert!(
+            overlay.is_open(),
+            "mouse-down must not eagerly dispatch a committing Promote refusal"
+        );
+        assert!(overlay.take_result().is_none());
+    }
 }

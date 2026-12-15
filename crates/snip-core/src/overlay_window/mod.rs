@@ -6026,7 +6026,7 @@ impl State {
     /// sessions (`had_focus == true`, not over a game, no pending helper) so the desktop path
     /// makes zero extra `GetForegroundWindow` calls.
     pub(super) fn needs_bound_guard(&self) -> bool {
-        self.foreground_pending.is_some()
+        self.has_unresolved_foreground_job()
             || self.session.as_ref().is_some_and(|s| {
                 s.activation == Activation::Unfocused
                     || s.restore_over_game
@@ -6036,15 +6036,24 @@ impl State {
     }
 
     /// True while any foreground helper Take job for the active (or closing) session is
-    /// still unresolved (in flight on the helper thread, or finished in its reply slot but
-    /// not yet dispatched to [`State::on_foreground_done`]).
+    /// still unresolved: either active in `foreground_pending`, or cancelled into
+    /// `cancelled_foreground` for this session while the worker has not yet published its
+    /// observations into `reply`.
     pub(super) fn has_unresolved_foreground_job(&self) -> bool {
         let Some(session_id) = self.session.as_ref().map(|s| s.session_id) else {
-            return self.foreground_pending.is_some();
+            return self.foreground_pending.is_some()
+                || self
+                    .cancelled_foreground
+                    .iter()
+                    .any(|c| c.session_id == self.current_session_id && !c.reply.is_ready());
         };
         self.foreground_pending
             .as_ref()
             .is_some_and(|p| p.session_id == session_id)
+            || self
+                .cancelled_foreground
+                .iter()
+                .any(|c| c.session_id == session_id && !c.reply.is_ready())
     }
 
     /// Single choke point for writing a non-`Cancelled` [`OverlayResult`] into `self.result`.
@@ -6207,6 +6216,32 @@ impl State {
             }
         }
         self.cancel(CloseReason::ForegroundChanged);
+    }
+
+    /// Processes an already-published helper reply waiting in the Win32 message queue for
+    /// `WM_OVERLAY_FOREGROUND` before handling pointer input, so a legitimate drag right after
+    /// foreground acquisition is never discarded.
+    ///
+    /// - Never runs while the worker is still in flight (`!reply.is_ready()`): commits and
+    ///   non-Esc input stay blocked until the worker publishes.
+    /// - Any foreign observation cancels immediately via [`State::poll_worker_observations`].
+    /// - Never eagerly dispatches a refused `Promote` (`set == false`), so pointer input never
+    ///   triggers the committing refusal action as a side effect.
+    fn dispatch_published_foreground_reply(&mut self) {
+        if self.poll_worker_observations() {
+            return;
+        }
+        let ready = self.foreground_pending.as_ref().and_then(|p| {
+            let set = p.reply.inspect(|r| r.set)?;
+            if p.purpose == ForegroundPurpose::Show || set {
+                Some((p.generation, set))
+            } else {
+                None
+            }
+        });
+        if let Some((generation, set)) = ready {
+            self.on_foreground_done(generation, set);
+        }
     }
 
     /// Single foreground guard for game-routed input (hook keys, clicks, wheel).
@@ -8422,8 +8457,12 @@ impl State {
     /// A turn of the wheel, `delta` in Windows' wheel units: with Ctrl the lens's zoom,
     /// otherwise the zones' level ([`State::zone_wheel`]). True when taken.
     fn on_wheel(&mut self, delta: i32, ctrl: bool) -> bool {
-        if self.needs_bound_guard() && !self.guard_game_input(false) {
-            return false;
+        if self.needs_bound_guard() {
+            self.dispatch_published_foreground_reply();
+            if self.session.is_none() || (self.needs_bound_guard() && !self.guard_game_input(false))
+            {
+                return false;
+            }
         }
         if ctrl {
             let cleared = self.clear_zone_for_pointer(Some(true));
@@ -8886,8 +8925,12 @@ impl State {
     }
 
     fn on_down(&mut self, p: Point) {
-        if self.needs_bound_guard() && !self.guard_game_input(false) {
-            return;
+        if self.needs_bound_guard() {
+            self.dispatch_published_foreground_reply();
+            if self.session.is_none() || (self.needs_bound_guard() && !self.guard_game_input(false))
+            {
+                return;
+            }
         }
         self.clear_zone_for_pointer(None);
         self.hide_tip();
@@ -9019,8 +9062,12 @@ impl State {
     }
 
     fn on_up(&mut self, p: Point) {
-        if self.needs_bound_guard() && !self.guard_game_input(false) {
-            return;
+        if self.needs_bound_guard() {
+            self.dispatch_published_foreground_reply();
+            if self.session.is_none() || (self.needs_bound_guard() && !self.guard_game_input(false))
+            {
+                return;
+            }
         }
         let mods = snip_draw::Mods {
             shift: self.mouse_shift,
@@ -9785,8 +9832,12 @@ impl State {
     /// a stroke it drops the stroke. On the bar or the toolbar, while the menu is open, and
     /// during a press on them, it does nothing: they take only the main button.
     fn on_right_down(&mut self, p: Point) {
-        if self.needs_bound_guard() && !self.guard_game_input(false) {
-            return;
+        if self.needs_bound_guard() {
+            self.dispatch_published_foreground_reply();
+            if self.session.is_none() || (self.needs_bound_guard() && !self.guard_game_input(false))
+            {
+                return;
+            }
         }
         self.cancel_zone_shortcut();
         self.hide_key_tips();
@@ -9872,8 +9923,12 @@ impl State {
     /// The middle button went down at `p`: it starts nothing on the overlay; with something
     /// drawn, outside the selection it shows the press was held back, as the main button's.
     fn on_middle_down(&mut self, p: Point) {
-        if self.needs_bound_guard() && !self.guard_game_input(false) {
-            return;
+        if self.needs_bound_guard() {
+            self.dispatch_published_foreground_reply();
+            if self.session.is_none() || (self.needs_bound_guard() && !self.guard_game_input(false))
+            {
+                return;
+            }
         }
         self.cancel_zone_shortcut();
         self.hide_tip();
