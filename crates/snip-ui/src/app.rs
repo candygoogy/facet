@@ -257,6 +257,11 @@ fn spawn_event_loop(
         if let Some(watch) = watch.await {
             cx.update(|cx| {
                 let state = cx.global_mut::<State>();
+                // Started as the program ends: gone at once, as [`quit`] does.
+                if state.ending {
+                    drop(watch);
+                    return;
+                }
                 state.colour_watch = Some(watch);
                 state.colour_watch_alive = true;
             });
@@ -426,9 +431,20 @@ fn count_down(after: Duration, cx: &mut App) {
 /// The idle count ran out: the program ends, unless a window opened meanwhile.
 fn end_if_idle(cx: &mut App) {
     if cx.windows().is_empty() {
-        cx.global_mut::<State>().ending = true;
-        cx.quit();
+        quit(cx);
     }
+}
+
+/// Ends the program. The colour watch goes first, here on the UI thread while COM still
+/// runs: left to GPUI's teardown, its unsubscribe ran after COM had shut down on this
+/// thread, into a `UISettings` whose code Windows may have unloaded by then (an access
+/// violation in `ColourWatch`'s drop, facet-ui 0.4.0, 2026-12-15).
+pub(crate) fn quit(cx: &mut App) {
+    let state = cx.global_mut::<State>();
+    state.ending = true;
+    state.colour_watch_alive = false;
+    drop(state.colour_watch.take());
+    cx.quit();
 }
 
 /// What a later launch's `ask` does at once: `warm` takes the GPU ahead ([`warm`]), `cool`
@@ -1102,6 +1118,27 @@ mod tests {
             assert_eq!(current.accent, sentinel.accent);
             assert_eq!(current.high_contrast, snip_win::high_contrast_colors());
         });
+    }
+
+    /// The program's end drops the colour watch itself, on the UI thread before GPUI's
+    /// teardown, and a watch that starts only after that is not kept.
+    #[gpui::test]
+    fn the_programs_end_drops_the_colour_watch_before_teardown(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            install(theme_from_system(), test_core(), STAY, true, true, cx);
+            let state = cx.global_mut::<State>();
+            state.colour_watch = ColourWatch::start(|| {}).ok();
+            state.colour_watch_alive = state.colour_watch.is_some();
+            assert!(state.colour_watch_alive, "no colour watch to test with");
+            end_if_idle(cx);
+            let state = cx.global::<State>();
+            assert!(state.ending && state.colour_watch.is_none() && !state.colour_watch_alive);
+            let (_tx, rx) = unbounded();
+            let late = cx.background_spawn(async { ColourWatch::start(|| {}).ok() });
+            spawn_event_loop(late, rx, None, cx);
+        });
+        cx.run_until_parked();
+        cx.read(|cx| assert!(cx.global::<State>().colour_watch.is_none()));
     }
 
     #[gpui::test]

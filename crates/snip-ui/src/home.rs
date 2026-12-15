@@ -1024,7 +1024,7 @@ impl Home {
                                 if let Err(e) = sent {
                                     warn!("quit not sent: {e:?}");
                                 }
-                                cx.update(|cx| cx.quit());
+                                cx.update(crate::app::quit);
                             })
                             .detach();
                         }
