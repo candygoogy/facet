@@ -16,3 +16,10 @@ not (
 # Written to target/nextest/ci/junit.xml; CI keeps it as an artifact.
 [profile.ci.junit]
 path = "junit.xml"
+
+# Checks the Z order of a hidden overlay window against another topmost window. Other test
+# processes raising their own topmost windows at the same moment can reorder the band under
+# it, so it runs with no other test beside it.
+[[profile.default.overrides]]
+filter = 'test(=the_prefix_raises_the_hidden_windows_and_puts_them_back)'
+threads-required = 'num-test-threads'
