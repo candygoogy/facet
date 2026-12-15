@@ -128,13 +128,25 @@ enum BackoffDecision {
     Stay,
     /// Periodic [`FIXED_RESAMPLE`] check due: compare one sample against `last_sample`.
     Resample,
-    /// Break backoff and re-probe fresh.
-    Break,
+    /// Immediate jump check (outside +/-20% immediate bounds, or second consecutive out-of-band
+    /// wake immediately after a jump): retain `[lo, hi]` while checking fresh statistics.
+    ImmediateJump(ShiftSide),
+    /// Sustained same-side shift (`BACKOFF_SHIFT_STREAK` consecutive wakes outside margin):
+    /// discard old `[lo, hi]` and probe fresh so either VRR confirms or a new band is learned.
+    SustainedShift,
+}
+
+/// Reason a backoff-originated sample was requested in [`VrrPacer::on_signal_wake`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackoffProbe {
+    Resample,
+    Jump(ShiftSide),
 }
 
 /// Active fixed-rate backoff state, holding the next [`FIXED_RESAMPLE`] deadline, the confirmed
 /// spacing range `[lo, hi]`, the baseline statistics sample for single-sample periodic checks,
-/// and the consecutive same-side excursion counter.
+/// the consecutive same-side excursion counter, and a one-wake jump latch so isolated outliers
+/// keep `[lo, hi]` intact while sustained jumps still confirm on wake 2.
 #[derive(Debug, Clone, Copy)]
 struct FixedBackoffState {
     next_resample: Instant,
@@ -142,6 +154,7 @@ struct FixedBackoffState {
     last_sample: StretchProbe,
     shift_side: Option<ShiftSide>,
     shift_streak: u8,
+    last_jump_side: Option<ShiftSide>,
 }
 
 impl FixedBackoffState {
@@ -165,28 +178,46 @@ impl FixedBackoffState {
         }
     }
 
-    fn is_immediate_jump(&self, waited: Duration) -> bool {
-        let Some((lo, hi)) = self.range else {
-            return false;
-        };
+    fn in_band(&self, waited: Duration) -> bool {
+        self.range.is_some() && self.band_side(waited).is_none()
+    }
+
+    fn immediate_jump_side(&self, waited: Duration) -> Option<ShiftSide> {
+        let (lo, hi) = self.range?;
         let waited_ns = waited.as_nanos();
         let lo_ns = lo.as_nanos();
         let hi_ns = hi.as_nanos();
-        waited_ns.saturating_mul(BACKOFF_IMMEDIATE_DEN)
+        if waited_ns.saturating_mul(BACKOFF_IMMEDIATE_DEN)
             > hi_ns.saturating_mul(BACKOFF_IMMEDIATE_NUM_HI)
-            || waited_ns.saturating_mul(BACKOFF_IMMEDIATE_DEN)
-                < lo_ns.saturating_mul(BACKOFF_IMMEDIATE_NUM_LO)
+        {
+            Some(ShiftSide::Above)
+        } else if waited_ns.saturating_mul(BACKOFF_IMMEDIATE_DEN)
+            < lo_ns.saturating_mul(BACKOFF_IMMEDIATE_NUM_LO)
+        {
+            Some(ShiftSide::Below)
+        } else {
+            None
+        }
     }
 
     fn evaluate(&mut self, now: Instant, waited: Duration) -> BackoffDecision {
-        if self.is_immediate_jump(waited) {
-            return BackoffDecision::Break;
+        if let Some(side) = self.immediate_jump_side(waited) {
+            return BackoffDecision::ImmediateJump(side);
         }
-        match self.band_side(waited) {
+        let side = self.band_side(waited);
+        if let Some(side) = side
+            && self.last_jump_side.is_some()
+        {
+            return BackoffDecision::ImmediateJump(side);
+        }
+        if side.is_none() {
+            self.last_jump_side = None;
+        }
+        match side {
             Some(side) if self.shift_side == Some(side) => {
                 self.shift_streak = self.shift_streak.saturating_add(1);
                 if self.shift_streak >= BACKOFF_SHIFT_STREAK {
-                    return BackoffDecision::Break;
+                    return BackoffDecision::SustainedShift;
                 }
             }
             Some(side) => {
@@ -239,8 +270,12 @@ pub(crate) struct VrrPacer {
     /// sample every 250 ms and breaking early on large jumps or sustained same-side spacing shifts.
     fixed_backoff: Option<FixedBackoffState>,
     /// Active backoff temporarily moved here by [`Self::on_signal_wake`] while awaiting its
-    /// periodic [`FIXED_RESAMPLE`] sample in [`Self::observe_stretch`].
-    pending_resample: Option<FixedBackoffState>,
+    /// [`BackoffProbe`] sample in [`Self::observe_stretch`].
+    pending_backoff: Option<(BackoffProbe, FixedBackoffState)>,
+    /// Previous confirmed `[lo, hi]` backoff kept suspended across an immediate jump or ambiguous
+    /// resample so a single in-band nominal next wake restores backoff at once without restarting
+    /// two-interval confirmation.
+    suspended_backoff: Option<FixedBackoffState>,
     /// Consecutive nominal-rate intervals seen during stretch probing before engaging backoff.
     fixed_confirm_streak: u8,
     /// Min/max wake spacing observed across the confirmed nominal-rate intervals of the current
@@ -288,7 +323,8 @@ impl VrrPacer {
             last_present_at: None,
             stretch_probe: None,
             fixed_backoff: None,
-            pending_resample: None,
+            pending_backoff: None,
+            suspended_backoff: None,
             fixed_confirm_streak: 0,
             fixed_confirm_waited_range: None,
             last_probe_waited: None,
@@ -392,7 +428,8 @@ impl VrrPacer {
     /// have just appeared behind the editor). Zero syscalls.
     pub(crate) fn clear_fixed_backoff(&mut self) {
         self.fixed_backoff = None;
-        self.pending_resample = None;
+        self.pending_backoff = None;
+        self.suspended_backoff = None;
         self.reset_fixed_confirm();
     }
 
@@ -442,15 +479,17 @@ impl VrrPacer {
         }
         if waited.as_secs_f64() <= period.as_secs_f64() * STRETCH_WAIT_FACTOR {
             self.stretch_probe = None;
-            self.pending_resample = None;
+            self.pending_backoff = None;
+            self.suspended_backoff = None;
             self.reset_fixed_confirm();
             if let Some(backoff) = self.fixed_backoff.as_mut() {
                 backoff.shift_side = None;
                 backoff.shift_streak = 0;
+                backoff.last_jump_side = None;
             }
             return false;
         }
-        self.pending_resample = None;
+        self.pending_backoff = None;
         if let Some(mut backoff) = self.fixed_backoff.take() {
             match backoff.evaluate(now, waited) {
                 BackoffDecision::Stay => {
@@ -459,11 +498,16 @@ impl VrrPacer {
                     return false;
                 }
                 BackoffDecision::Resample => {
-                    self.pending_resample = Some(backoff);
+                    self.pending_backoff = Some((BackoffProbe::Resample, backoff));
                     self.last_probe_waited = Some(waited);
                     return true;
                 }
-                BackoffDecision::Break => {
+                BackoffDecision::ImmediateJump(side) => {
+                    self.pending_backoff = Some((BackoffProbe::Jump(side), backoff));
+                    self.last_probe_waited = Some(waited);
+                    return true;
+                }
+                BackoffDecision::SustainedShift => {
                     self.clear_fixed_backoff();
                 }
             }
@@ -484,7 +528,7 @@ impl VrrPacer {
         comp: Option<DetailedCounts>,
         qpc_freq: i64,
     ) -> bool {
-        let pending_resample = self.pending_resample.take();
+        let pending_backoff = self.pending_backoff.take();
         let current_waited = self.last_probe_waited.take();
         if self.vrr_active {
             return true;
@@ -509,9 +553,8 @@ impl VrrPacer {
             return true;
         }
 
-        // Periodic FIXED_RESAMPLE check while backed off: compare against the saved baseline
-        // sample so in-band VRR switches confirm within ~250 ms at 1 request per 250 ms.
-        if let Some(mut backoff) = pending_resample {
+        // Backoff-originated probe (periodic FIXED_RESAMPLE or immediate jump).
+        if let Some((probe_kind, mut backoff)) = pending_backoff {
             let swap_ticks =
                 backoff.last_sample.sample.zip(sample).and_then(|(a, b)| {
                     measured_ticks_from_swap_range(a, b, 1, MAX_RESAMPLE_REFRESHES)
@@ -521,29 +564,94 @@ impl VrrPacer {
                 .comp
                 .zip(comp)
                 .and_then(|(a, b)| measured_ticks_from_comp(a, b, 1, MAX_RESAMPLE_REFRESHES));
-            if swap_ticks.is_some_and(|ticks| ticks > threshold)
-                || comp_ticks.is_some_and(|ticks| ticks > threshold)
-            {
-                self.activate_vrr();
-                return true;
+            let stretched = swap_ticks.is_some_and(|ticks| ticks > threshold)
+                || comp_ticks.is_some_and(|ticks| ticks > threshold);
+            let ambiguous = swap_ticks.is_some_and(|ticks| ticks > fixed_ceiling)
+                || comp_ticks.is_some_and(|ticks| ticks > fixed_ceiling);
+            let nominal =
+                !stretched && !ambiguous && (swap_ticks.is_some() || comp_ticks.is_some());
+
+            match probe_kind {
+                BackoffProbe::Resample => {
+                    if stretched {
+                        self.activate_vrr();
+                        return true;
+                    }
+                    if nominal {
+                        backoff.last_sample = cur;
+                        backoff.next_resample = now + FIXED_RESAMPLE;
+                        backoff.last_jump_side = None;
+                        self.fixed_backoff = Some(backoff);
+                        self.stretch_probe = None;
+                        return false;
+                    }
+                    // Ambiguous or unavailable delta at resample boundary (e.g. VRR began late
+                    // in the 250 ms window, or counters had not advanced): suspend backoff and
+                    // seed this sample so the next wake confirms VRR or restores backoff in 1 wake.
+                    backoff.last_jump_side = None;
+                    self.suspended_backoff = Some(backoff);
+                    self.reset_fixed_confirm();
+                    self.stretch_probe = Some(cur);
+                    return false;
+                }
+                BackoffProbe::Jump(side) => {
+                    let prev_jump_side = backoff.last_jump_side;
+                    if stretched {
+                        if prev_jump_side.is_some() {
+                            // Wake 2 of a sustained jump whose wake 1 stayed in backoff on a
+                            // diluted nominal average: fresh 1-wake delta confirms VRR now.
+                            self.activate_vrr();
+                            return true;
+                        }
+                        // First jump wake: suspend [lo, hi] and seed so wake 2 confirms VRR
+                        // (rejecting a single-frame hiccup while preserving wake-2 detection).
+                        backoff.last_jump_side = None;
+                        self.suspended_backoff = Some(backoff);
+                        self.reset_fixed_confirm();
+                        self.stretch_probe = Some(cur);
+                        return false;
+                    }
+                    if nominal {
+                        if prev_jump_side == Some(side) {
+                            // Two consecutive same-side nominal wakes outside [lo, hi]: genuine
+                            // stream rate shift on a fixed display. Discard the old band and count
+                            // this interval toward confirming the new band.
+                            self.clear_fixed_backoff();
+                            if let Some(w) = current_waited {
+                                self.record_confirm_waited(w);
+                            }
+                            self.fixed_confirm_streak = 1;
+                            self.stretch_probe = Some(cur);
+                            return false;
+                        }
+                        // Nominal jump (isolated outlier spike or wake 1 of a real jump diluted
+                        // into a long nominal span): stay in backoff with a fresh baseline sample
+                        // and latch `last_jump_side`. Returning inside the band on the next wake
+                        // clears the latch with zero extra requests, while a consecutive jump
+                        // checks a crisp 1-wake delta against `cur`.
+                        backoff.last_sample = cur;
+                        backoff.next_resample = now + FIXED_RESAMPLE;
+                        backoff.shift_side = None;
+                        backoff.shift_streak = 0;
+                        backoff.last_jump_side = Some(side);
+                        self.fixed_backoff = Some(backoff);
+                        self.stretch_probe = None;
+                        return false;
+                    }
+                    // Ambiguous or unavailable delta on jump wake: keep [lo, hi] suspended so an
+                    // in-band nominal next wake restores backoff at once without two-interval
+                    // re-confirmation.
+                    backoff.last_jump_side = None;
+                    self.suspended_backoff = Some(backoff);
+                    self.reset_fixed_confirm();
+                    self.stretch_probe = Some(cur);
+                    return false;
+                }
             }
-            if swap_ticks.is_some_and(|ticks| ticks <= fixed_ceiling)
-                || comp_ticks.is_some_and(|ticks| ticks <= fixed_ceiling)
-            {
-                backoff.last_sample = cur;
-                backoff.next_resample = now + FIXED_RESAMPLE;
-                self.fixed_backoff = Some(backoff);
-                self.stretch_probe = None;
-                return false;
-            }
-            // Ambiguous or unavailable delta (e.g. VRR began late in the 250 ms window): break
-            // backoff and seed this sample so the next wake measures a fresh 1-wake interval.
-            self.reset_fixed_confirm();
-            self.stretch_probe = Some(cur);
-            return false;
         }
 
         // Cross-frame confirmation against the previous stretched wake's swap/compositor sample.
+        let suspended = self.suspended_backoff.take();
         if let Some(prev) = self.stretch_probe {
             let swap_ticks = prev
                 .sample
@@ -553,15 +661,28 @@ impl VrrPacer {
                 .comp
                 .zip(comp)
                 .and_then(|(a, b)| measured_ticks_from_comp(a, b, 1, MAX_CONFIRM_REFRESHES));
-            if swap_ticks.is_some_and(|ticks| ticks > threshold)
-                || comp_ticks.is_some_and(|ticks| ticks > threshold)
-            {
+            let stretched = swap_ticks.is_some_and(|ticks| ticks > threshold)
+                || comp_ticks.is_some_and(|ticks| ticks > threshold);
+            if stretched {
                 self.activate_vrr();
                 return true;
             }
-            if swap_ticks.is_some_and(|ticks| ticks <= fixed_ceiling)
-                || comp_ticks.is_some_and(|ticks| ticks <= fixed_ceiling)
-            {
+            let ambiguous = swap_ticks.is_some_and(|ticks| ticks > fixed_ceiling)
+                || comp_ticks.is_some_and(|ticks| ticks > fixed_ceiling);
+            if !ambiguous && (swap_ticks.is_some() || comp_ticks.is_some()) {
+                if let Some(mut suspended) = suspended
+                    && current_waited.is_some_and(|w| suspended.in_band(w))
+                {
+                    suspended.last_sample = cur;
+                    suspended.next_resample = now + FIXED_RESAMPLE;
+                    suspended.shift_side = None;
+                    suspended.shift_streak = 0;
+                    suspended.last_jump_side = None;
+                    self.fixed_backoff = Some(suspended);
+                    self.reset_fixed_confirm();
+                    self.stretch_probe = None;
+                    return false;
+                }
                 if let Some(w) = current_waited {
                     self.record_confirm_waited(w);
                 }
@@ -573,6 +694,7 @@ impl VrrPacer {
                         last_sample: cur,
                         shift_side: None,
                         shift_streak: 0,
+                        last_jump_side: None,
                     });
                     self.reset_fixed_confirm();
                     self.stretch_probe = None;
@@ -1861,6 +1983,32 @@ mod tests {
                 },
             },
             Case {
+                // Zero-based overall indices 10, 30, 50, 70, 90, 110 are followup i = 7, 27, 47,
+                // 67, 87, 107 (3 confirm + 117 followup = 120 wakes). Exact lower bound while
+                // keeping wake-2 detection on every >= +20% jump is 3 confirm + 6 spikes = 9.
+                name: "120 wakes at 8 ms with 10.5 ms spikes at 10,30,50,70,90,110 + 11 ms switch",
+                confirm_us: [8_000, 8_000, 8_000],
+                followup: Followup::StayFixed {
+                    wakes: 117,
+                    wait_us: |i| match i + 3 {
+                        10 | 30 | 50 | 70 | 90 | 110 => 10_500,
+                        _ => 8_000,
+                    },
+                    max_stats_requests: 9,
+                    then_switch_11ms: true,
+                },
+            },
+            Case {
+                name: "sustained fixed speed shift 8 -> 11 ms (120 wakes, re-learns [11, 11])",
+                confirm_us: [8_000, 8_000, 8_000],
+                followup: Followup::StayFixed {
+                    wakes: 117,
+                    wait_us: |_| 11_000,
+                    max_stats_requests: 11,
+                    then_switch_11ms: false,
+                },
+            },
+            Case {
                 name: "8 -> 11 ms sustained (immediate break)",
                 confirm_us: [8_000, 8_000, 8_000],
                 followup: Followup::SwitchVrr {
@@ -2229,5 +2377,187 @@ mod tests {
             "mid-window in-band switch (216 ms fixed then 8.4 ms VRR) must confirm within 300 ms, got {mid_confirmed:?}"
         );
         assert!(p_mid.is_vrr_active());
+    }
+
+    /// Failing-first test for Fix 2: an immediate jump retains the learned `[lo, hi]` band as
+    /// suspended when wake 1 cannot confirm nominal directly, restoring backoff in a single
+    /// nominal in-band wake (no new two-interval confirmation), while preserving wake-2 VRR
+    /// detection for sustained jumps even when wake 1 is diluted into a 200 ms nominal span,
+    /// and discarding the suspended band when the stream stays outside the old band.
+    #[test]
+    fn fixed_rate_backoff_suspended_jump_restores_in_one_wake_and_preserves_sustained_jump() {
+        // Part A: immediate jump with non-advancing counter (dr == 0) suspends [8, 8]; next
+        // wake back inside [8, 8] with a nominal sample restores backoff in 1 wake (2 total
+        // spike requests, 0 requests on the immediately following 8 ms wake).
+        let mut p = VrrPacer::new();
+        p.set_nominal_for_test(Some(P240));
+        let mut now = Instant::now();
+        p.note_present(now);
+        let mut r = 0u32;
+        let mut pt = 1_000_000u64;
+        for _ in 0..3 {
+            now += Duration::from_millis(8);
+            r += 2;
+            pt += 83_334;
+            assert!(p.on_signal_wake(now));
+            assert!(!p.observe_stretch(
+                now,
+                None,
+                Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
+                FREQ,
+            ));
+            p.note_present(now);
+        }
+        // Spike wake 10.5 ms with stale/non-advancing counter (dr == 0 -> comp_ticks = None).
+        now += Duration::from_micros(10_500);
+        assert!(p.on_signal_wake(now), "10.5 ms spike must probe");
+        assert!(!p.observe_stretch(
+            now,
+            None,
+            Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
+            FREQ,
+        ));
+        p.note_present(now);
+        // Next wake back inside [8, 8] with nominal delta -> must restore backoff at once!
+        now += Duration::from_millis(8);
+        r += 2;
+        pt += 83_334;
+        assert!(
+            p.on_signal_wake(now),
+            "wake after suspended jump must probe once to verify nominal"
+        );
+        assert!(!p.observe_stretch(
+            now,
+            None,
+            Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
+            FREQ,
+        ));
+        p.note_present(now);
+        // Immediately following 8 ms wake must be backed off (no 2nd confirmation interval!).
+        now += Duration::from_millis(8);
+        assert!(
+            !p.on_signal_wake(now),
+            "suspended backoff must restore after 1 in-band nominal wake without rebuilding a 2-interval confirmation"
+        );
+        p.note_present(now);
+
+        // Part B: suspended backoff must NOT restore if the next wake stays outside [8, 8],
+        // even with nominal statistics (genuine stream rate change to 11 ms).
+        let mut p_out = VrrPacer::new();
+        p_out.set_nominal_for_test(Some(P240));
+        let mut t = Instant::now();
+        p_out.note_present(t);
+        let mut ro = 0u32;
+        let mut pto = 2_000_000u64;
+        for _ in 0..3 {
+            t += Duration::from_millis(8);
+            ro += 2;
+            pto += 83_334;
+            assert!(p_out.on_signal_wake(t));
+            assert!(!p_out.observe_stretch(
+                t,
+                None,
+                Some(comp(u64::from(ro), ro, P240_TICKS as u64, pto)),
+                FREQ,
+            ));
+            p_out.note_present(t);
+        }
+        // Spike wake 10.5 ms with dr == 0 suspends [8, 8].
+        t += Duration::from_micros(10_500);
+        assert!(p_out.on_signal_wake(t));
+        assert!(!p_out.observe_stretch(
+            t,
+            None,
+            Some(comp(u64::from(ro), ro, P240_TICKS as u64, pto)),
+            FREQ,
+        ));
+        p_out.note_present(t);
+        // Next wake stays outside [8, 8] at 11 ms with nominal stats -> must NOT restore [8, 8].
+        t += Duration::from_millis(11);
+        ro += 3;
+        pto += 125_001;
+        assert!(p_out.on_signal_wake(t));
+        assert!(!p_out.observe_stretch(
+            t,
+            None,
+            Some(comp(u64::from(ro), ro, P240_TICKS as u64, pto)),
+            FREQ,
+        ));
+        p_out.note_present(t);
+        // Third wake at 11 ms must still probe to finish learning [11, 11], then stay backed off.
+        t += Duration::from_millis(11);
+        ro += 3;
+        pto += 125_001;
+        assert!(
+            p_out.on_signal_wake(t),
+            "outside-band nominal wake must not restore old [8, 8] backoff"
+        );
+        assert!(!p_out.observe_stretch(
+            t,
+            None,
+            Some(comp(u64::from(ro), ro, P240_TICKS as u64, pto)),
+            FREQ,
+        ));
+        p_out.note_present(t);
+        t += Duration::from_millis(11);
+        assert!(
+            !p_out.on_signal_wake(t),
+            "new [11, 11] backoff must engage after confirming the shifted rate"
+        );
+
+        // Part C: sustained 8 -> 11 ms VRR switch 200 ms into backoff (so wake 1's delta against
+        // last_sample is diluted below fixed_ceiling) must still confirm VRR on wake 2.
+        let mut p_dil = VrrPacer::new();
+        p_dil.set_nominal_for_test(Some(P240));
+        let mut td = Instant::now();
+        p_dil.note_present(td);
+        let mut rd = 0u32;
+        let mut ptd = 3_000_000u64;
+        for _ in 0..3 {
+            td += Duration::from_millis(8);
+            rd += 2;
+            ptd += 83_334;
+            assert!(p_dil.on_signal_wake(td));
+            assert!(!p_dil.observe_stretch(
+                td,
+                None,
+                Some(comp(u64::from(rd), rd, P240_TICKS as u64, ptd)),
+                FREQ,
+            ));
+            p_dil.note_present(td);
+        }
+        // 25 fixed 8 ms wakes = 200 ms (< 250 ms resample) -> 50 nominal refreshes accumulate.
+        for _ in 0..25u32 {
+            td += Duration::from_millis(8);
+            rd += 2;
+            ptd += 83_334;
+            assert!(!p_dil.on_signal_wake(td));
+            p_dil.note_present(td);
+        }
+        let mut confirmed = None;
+        for wake_idx in 1..=5u32 {
+            td += Duration::from_millis(11);
+            rd += 1;
+            ptd += 110_000;
+            if p_dil.on_signal_wake(td)
+                && p_dil.observe_stretch(
+                    td,
+                    None,
+                    Some(comp(u64::from(rd), rd, P240_TICKS as u64, ptd)),
+                    FREQ,
+                )
+            {
+                confirmed = Some(wake_idx);
+                p_dil.note_present(td);
+                break;
+            }
+            p_dil.note_present(td);
+        }
+        assert_eq!(
+            confirmed,
+            Some(2),
+            "sustained 8 -> 11 ms jump 200 ms into backoff must still confirm on wake 2, got {confirmed:?}"
+        );
+        assert!(p_dil.is_vrr_active());
     }
 }
