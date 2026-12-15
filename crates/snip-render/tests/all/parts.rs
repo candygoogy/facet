@@ -18,11 +18,11 @@ use snip_render::{
     Backdrop, Backend, Bar, Blend, Changed, Chip, ChipsView, ColorFormat, ControlId, ControlState,
     DrawingView, ExtractorView, Flyout, FlyoutKind, Highlights, LensView, LensZoom, LinePiece,
     MarkupView, Motion, OverlayView, Renderer, START_OVER_HINT, SelectionMotion, TextView, Tooltip,
-    WordLines, capture_bar, changed_parts, color_picker_bar, flyout, footprint, handles_template,
-    hint_beside, lens, line_pieces, line_template, paint_dash_strip, paint_highlight, paint_marks,
-    paint_marks_parts, paint_overlay, paint_selection_base, paint_selection_handles, qr_chip,
-    selection_base_template, selection_dash_pieces, selection_dash_spec, selection_handle_pieces,
-    selection_line_of, selection_strip, tooltip_for,
+    WordLines, capture_bar, changed_parts, color_picker_bar, flyout, footprint,
+    handles_template_for, hint_beside, lens, line_pieces, line_template, paint_dash_strip,
+    paint_highlight, paint_marks, paint_marks_parts, paint_overlay, paint_selection_base,
+    paint_selection_handles, qr_chip, selection_base_template_for, selection_dash_pieces,
+    selection_dash_spec, selection_handle_pieces, selection_line_of, selection_strip, tooltip_for,
 };
 use snip_text::{Line, Recognised, Word, WordIndex};
 
@@ -2180,7 +2180,7 @@ fn the_selection_line_is_its_pieces_and_never_the_marks() {
         )
         .expect("selection_line_of returned None");
         let mut layer = Bitmap::new(size);
-        let base_tpl = selection_base_template(scale, sel.thin);
+        let base_tpl = selection_base_template_for(scale, sel.thin, sel.rect.size());
         let side = base_tpl.size as u32;
         let mut bt = r.offscreen(Size { w: side, h: side }).unwrap();
         let mut bp = bt.begin().unwrap();
@@ -2205,7 +2205,7 @@ fn the_selection_line_is_its_pieces_and_never_the_marks() {
         );
 
         let handle_data = (sel.handles && sel.handle_opacity > 0.0).then(|| {
-            let tpl = handles_template(scale, sel.thin, sel.handle_grow);
+            let tpl = handles_template_for(scale, sel.thin, sel.handle_grow, sel.rect.size());
             let mut ht = r.offscreen(tpl.size).unwrap();
             let mut hp = ht.begin().unwrap();
             hp.clear([0, 0, 0, 0]);
@@ -2216,7 +2216,10 @@ fn the_selection_line_is_its_pieces_and_never_the_marks() {
             (bmp, pieces)
         });
         if let Some((bmp, pieces)) = &handle_data {
-            blit(&mut layer, bmp, &pieces.halo, true);
+            // The four corners never overlap; on ultra-narrow rects (< pill width) opposite
+            // side pills legitimately overlap, matching `paint_frame`'s sequential pill draws.
+            blit(&mut layer, bmp, &pieces.halo[..4], true);
+            blit(&mut layer, bmp, &pieces.halo[4..], false);
         }
         let spec = selection_dash_spec(scale, sel.thin, sel.gap, sel.step, sel.outline_opacity);
         let horiz = paint_dash_strip(true, &spec, W + spec.period);
@@ -2227,7 +2230,8 @@ fn the_selection_line_is_its_pieces_and_never_the_marks() {
         blit(&mut layer, &horiz, &[dp[2]], false);
         blit(&mut layer, &vert, &[dp[3]], false);
         if let Some((bmp, pieces)) = &handle_data {
-            blit(&mut layer, bmp, &pieces.white, true);
+            blit(&mut layer, bmp, &pieces.white[..4], true);
+            blit(&mut layer, bmp, &pieces.white[4..], false);
         }
 
         // Paint `direct` first, then compose `layer` over the dim-only baseline (an `exiting`
@@ -2512,4 +2516,537 @@ fn the_selection_line_is_its_pieces_and_never_the_marks() {
         1.0,
         None,
     );
+
+    // Finding 5: tiny standing and dragging selections across 100%, 125%, 150%, 200% DPI,
+    // monitor edges, thin (Text extractor), and exit fades.
+    let r_9x9 = Rect {
+        left: 200,
+        top: 200,
+        right: 209,
+        bottom: 209,
+    };
+    let r_6x6 = Rect {
+        left: 200,
+        top: 200,
+        right: 206,
+        bottom: 206,
+    };
+    let r_4x4 = Rect {
+        left: 200,
+        top: 200,
+        right: 204,
+        bottom: 204,
+    };
+    let r_5x5 = Rect {
+        left: 200,
+        top: 200,
+        right: 205,
+        bottom: 205,
+    };
+    let r_12x12 = Rect {
+        left: 200,
+        top: 200,
+        right: 212,
+        bottom: 212,
+    };
+    let r_16x16 = Rect {
+        left: 200,
+        top: 200,
+        right: 216,
+        bottom: 216,
+    };
+    let r_9x240 = Rect {
+        left: 200,
+        top: 150,
+        right: 209,
+        bottom: 390,
+    };
+    let r_240x9 = Rect {
+        left: 150,
+        top: 200,
+        right: 390,
+        bottom: 209,
+    };
+    let r_9x30 = Rect {
+        left: 200,
+        top: 200,
+        right: 209,
+        bottom: 230,
+    };
+    let r_30x9 = Rect {
+        left: 200,
+        top: 200,
+        right: 230,
+        bottom: 209,
+    };
+    let r_edge_tl = Rect {
+        left: 0,
+        top: 0,
+        right: 120,
+        bottom: 90,
+    };
+    let r_edge_br = Rect {
+        left: W as i32 - 120,
+        top: H as i32 - 90,
+        right: W as i32,
+        bottom: H as i32,
+    };
+    let r_full_mon = MONITOR;
+
+    check_case(
+        "tiny 9x9 standing 150%",
+        150,
+        r_9x9,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "tiny 9x9 standing 125%",
+        125,
+        r_9x9,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "tiny 9x9 standing 200%",
+        200,
+        r_9x9,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "tiny 6x6 standing 150%",
+        150,
+        r_6x6,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "tiny 4x4 standing 150%",
+        150,
+        r_4x4,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "tiny 5x5 standing 100%",
+        100,
+        r_5x5,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "tiny 12x12 standing 150%",
+        150,
+        r_12x12,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "tiny 16x16 standing 150%",
+        150,
+        r_16x16,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "tiny narrow 9x240 standing 150%",
+        150,
+        r_9x240,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "tiny short 240x9 standing 150%",
+        150,
+        r_240x9,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "tiny bridge narrow 9x30 standing 150%",
+        150,
+        r_9x30,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "tiny bridge short 30x9 standing 150%",
+        150,
+        r_30x9,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "tiny 9x9 dragging 150%",
+        150,
+        r_9x9,
+        false,
+        false,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        None,
+    );
+    check_case(
+        "tiny 6x6 dragging 150%",
+        150,
+        r_6x6,
+        false,
+        false,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        None,
+    );
+    check_case(
+        "tiny 9x9 thin 150%",
+        150,
+        r_9x9,
+        true,
+        true,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "tiny 9x9 thin dragging 125%",
+        125,
+        r_9x9,
+        false,
+        true,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        None,
+    );
+    check_case(
+        "tiny 9x9 exit fade 150%",
+        150,
+        r_9x9,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        Some(0.55),
+    );
+    check_case(
+        "dragging exit fade 150%",
+        150,
+        r_even,
+        false,
+        false,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        Some(0.45),
+    );
+    check_case(
+        "monitor edge top-left 150%",
+        150,
+        r_edge_tl,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "monitor edge bottom-right 125%",
+        125,
+        r_edge_br,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "monitor full bounds 150%",
+        150,
+        r_full_mon,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+
+    // Monitor crossing: selection spanning two side-by-side monitors (including a monitor with
+    // non-zero virtual-desktop origin), verified pixel-for-pixel on both windows.
+    for &(label, mon_bounds, scale) in &[
+        (
+            "monitor crossing left 150%",
+            Rect {
+                left: 0,
+                top: 0,
+                right: W as i32,
+                bottom: H as i32,
+            },
+            150u32,
+        ),
+        (
+            "monitor crossing right 150%",
+            Rect {
+                left: W as i32,
+                top: 0,
+                right: (2 * W) as i32,
+                bottom: H as i32,
+            },
+            150u32,
+        ),
+        (
+            "monitor crossing negative-origin 125%",
+            Rect {
+                left: -(W as i32),
+                top: 0,
+                right: 0,
+                bottom: H as i32,
+            },
+            125u32,
+        ),
+    ] {
+        let left_mon = Monitor {
+            id: MonitorId(1),
+            bounds: Rect {
+                left: -(W as i32),
+                top: 0,
+                right: 0,
+                bottom: H as i32,
+            },
+            scale_percent: scale,
+            hdr: false,
+        };
+        let mid_mon = Monitor {
+            id: MonitorId(2),
+            bounds: MONITOR,
+            scale_percent: scale,
+            hdr: false,
+        };
+        let right_mon = Monitor {
+            id: MonitorId(3),
+            bounds: Rect {
+                left: W as i32,
+                top: 0,
+                right: (2 * W) as i32,
+                bottom: H as i32,
+            },
+            scale_percent: scale,
+            hdr: false,
+        };
+        let layout = Layout::new(vec![left_mon, mid_mon.clone(), right_mon]).unwrap();
+        let mut selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 1);
+        let cross = if mon_bounds.left < 0 {
+            Rect {
+                left: -220,
+                top: 140,
+                right: 260,
+                bottom: 420,
+            }
+        } else {
+            Rect {
+                left: W as i32 - 220,
+                top: 140,
+                right: W as i32 + 260,
+                bottom: 420,
+            }
+        };
+        selection.on_pointer(Pointer::Down(at(cross.left, cross.top)));
+        selection.on_pointer(Pointer::Move(at(cross.right - 1, cross.bottom - 1)));
+        selection.on_pointer(Pointer::Up(at(cross.right - 1, cross.bottom - 1)));
+        let bar = capture_bar(&mid_mon, Mode::Rectangle, false, false, false, false);
+        let motion = Motion {
+            bar_away: true,
+            ..Motion::SETTLED
+        };
+        let view = OverlayView {
+            selection: &selection,
+            bar: &bar,
+            strip: None,
+            focus: None,
+            monitor: mon_bounds,
+            dim: 0.6,
+            size_label: None,
+            dark: true,
+            accent: [0xd4, 0x78, 0x00, 0xff],
+            motion: &motion,
+            backdrop: &backdrop,
+            transparency: true,
+            exiting: false,
+            markup: MarkupView::default(),
+        };
+        let sel = selection_line_of(&selection, &motion, None, false).unwrap();
+        let local_rect = sel.rect.translate(-mon_bounds.left, -mon_bounds.top);
+        let mut layer = Bitmap::new(size);
+        let base_tpl = selection_base_template_for(scale, sel.thin, local_rect.size());
+        let side = base_tpl.size as u32;
+        let mut bt = r.offscreen(Size { w: side, h: side }).unwrap();
+        let mut bp = bt.begin().unwrap();
+        bp.clear([0, 0, 0, 0]);
+        paint_selection_base(
+            &mut bp,
+            base_tpl.window,
+            scale,
+            view.dim,
+            view.dark,
+            sel.thin,
+            sel.shadow,
+            sel.outline_opacity,
+        );
+        bp.finish().unwrap();
+        let base_bmp = bt.read_back().unwrap();
+        blit(
+            &mut layer,
+            &base_bmp,
+            &line_pieces(&base_tpl, local_rect),
+            true,
+        );
+        let htpl = handles_template_for(scale, sel.thin, sel.handle_grow, local_rect.size());
+        let mut ht = r.offscreen(htpl.size).unwrap();
+        let mut hp = ht.begin().unwrap();
+        hp.clear([0, 0, 0, 0]);
+        paint_selection_handles(&mut hp, &htpl, sel.handle_opacity);
+        hp.finish().unwrap();
+        let hbmp = ht.read_back().unwrap();
+        let hpieces = selection_handle_pieces(&htpl, local_rect);
+        blit(&mut layer, &hbmp, &hpieces.halo[..4], true);
+        blit(&mut layer, &hbmp, &hpieces.halo[4..], false);
+        let spec = selection_dash_spec(scale, sel.thin, sel.gap, sel.step, sel.outline_opacity);
+        let horiz = paint_dash_strip(true, &spec, W + spec.period);
+        let vert = paint_dash_strip(false, &spec, H + spec.period);
+        let dp = selection_dash_pieces(&spec, local_rect, size);
+        blit(&mut layer, &horiz, &[dp[0]], false);
+        blit(&mut layer, &vert, &[dp[1]], false);
+        blit(&mut layer, &horiz, &[dp[2]], false);
+        blit(&mut layer, &vert, &[dp[3]], false);
+        blit(&mut layer, &hbmp, &hpieces.white[..4], true);
+        blit(&mut layer, &hbmp, &hpieces.white[4..], false);
+
+        let mut direct_t = r.offscreen(size).unwrap();
+        let mut direct_p = direct_t.begin().unwrap();
+        direct_p.translate(-mon_bounds.left as f32, -mon_bounds.top as f32, |p| {
+            paint_overlay(p, &image, &view);
+        });
+        direct_p.finish().unwrap();
+        let direct = direct_t.read_back().unwrap();
+
+        let base_view = OverlayView {
+            exiting: true,
+            ..view
+        };
+        let mut bg_t = r.offscreen(size).unwrap();
+        let mut bg_p = bg_t.begin().unwrap();
+        bg_p.translate(-mon_bounds.left as f32, -mon_bounds.top as f32, |p| {
+            paint_overlay(p, &image, &base_view);
+        });
+        bg_p.finish().unwrap();
+        let mut composed = bg_t.read_back().unwrap();
+        for (dst, src) in composed
+            .bgra
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(layer.bgra.as_chunks::<4>().0)
+        {
+            if src[3] == 0 {
+                continue;
+            }
+            let keep = 1.0 - f32::from(src[3]) / 255.0;
+            for c in 0..4 {
+                let v = f32::from(src[c]) + keep * f32::from(dst[c]);
+                dst[c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        let mut worst = 0u8;
+        let mut worst_at = (0u32, 0u32);
+        for y in 0..H {
+            for x in 0..W {
+                let a = composed.pixel(x, y).unwrap();
+                let b = direct.pixel(x, y).unwrap();
+                let d = (0..4).map(|k| a[k].abs_diff(b[k])).max().unwrap_or(0);
+                if d > worst {
+                    worst = d;
+                    worst_at = (x, y);
+                }
+            }
+        }
+        assert!(
+            worst <= 2,
+            "{label}: SelectionLine pieces differ from paint_overlay by {worst} at {worst_at:?}"
+        );
+    }
 }

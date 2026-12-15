@@ -765,11 +765,6 @@ impl LinePiece {
 pub fn line_pieces(t: &LineTemplate, rect: Rect) -> [LinePiece; 8] {
     let (w, h) = (rect.width() as i32, rect.height() as i32);
     let tw = t.window;
-    // How far each corner reaches inward: `inner`, but halfway across a small window.
-    let left_in = t.inner.min(w / 2);
-    let right_in = t.inner.min(w - left_in);
-    let top_in = t.inner.min(h / 2);
-    let bottom_in = t.inner.min(h - top_in);
     let (o, l, tp, r, b) = (t.out, rect.left, rect.top, rect.right, rect.bottom);
     let corner = |clip: Rect, dx: i32, dy: i32| LinePiece {
         clip,
@@ -783,6 +778,30 @@ pub fn line_pieces(t: &LineTemplate, rect: Rect) -> [LinePiece; 8] {
         bottom,
     };
     let none = Rect::default();
+    let empty = corner(none, 0, 0);
+    let exact_x = w == tw.width() as i32 && w < 2 * t.inner;
+    let exact_y = h == tw.height() as i32 && h < 2 * t.inner;
+    if exact_x && exact_y {
+        return [
+            corner(
+                clip(tw.left - o, tw.top - o, tw.right + o, tw.bottom + o),
+                l - tw.left,
+                tp - tw.top,
+            ),
+            empty,
+            empty,
+            empty,
+            empty,
+            empty,
+            empty,
+            empty,
+        ];
+    }
+    // How far each corner reaches inward: `inner`, but halfway across a small window.
+    let left_in = t.inner.min(w / 2);
+    let right_in = t.inner.min(w - left_in);
+    let top_in = t.inner.min(h / 2);
+    let bottom_in = t.inner.min(h - top_in);
     // The row and the column each edge stretches: the middle of the template's edges.
     let cx = (tw.left + tw.right) / 2;
     let cy = (tw.top + tw.bottom) / 2;
@@ -796,7 +815,7 @@ pub fn line_pieces(t: &LineTemplate, rect: Rect) -> [LinePiece; 8] {
                 offset: (l + left_in - cx * across, dy),
             }
         } else {
-            corner(none, 0, 0)
+            empty
         }
     };
     let edge_y = |left: i32, right: i32, dx: i32| {
@@ -807,9 +826,54 @@ pub fn line_pieces(t: &LineTemplate, rect: Rect) -> [LinePiece; 8] {
                 offset: (dx, tp + top_in - cy * down),
             }
         } else {
-            corner(none, 0, 0)
+            empty
         }
     };
+    if exact_x {
+        return [
+            corner(
+                clip(tw.left - o, tw.top - o, tw.right + o, tw.top + top_in),
+                l - tw.left,
+                tp - tw.top,
+            ),
+            empty,
+            corner(
+                clip(
+                    tw.left - o,
+                    tw.bottom - bottom_in,
+                    tw.right + o,
+                    tw.bottom + o,
+                ),
+                l - tw.left,
+                b - tw.bottom,
+            ),
+            empty,
+            empty,
+            empty,
+            edge_y(tw.left - o, tw.right + o, l - tw.left),
+            empty,
+        ];
+    }
+    if exact_y {
+        return [
+            corner(
+                clip(tw.left - o, tw.top - o, tw.left + left_in, tw.bottom + o),
+                l - tw.left,
+                tp - tw.top,
+            ),
+            corner(
+                clip(tw.right - right_in, tw.top - o, tw.right + o, tw.bottom + o),
+                r - tw.right,
+                tp - tw.top,
+            ),
+            empty,
+            empty,
+            edge_x(tw.top - o, tw.bottom + o, tp - tw.top),
+            empty,
+            empty,
+            empty,
+        ];
+    }
     [
         corner(
             clip(tw.left - o, tw.top - o, tw.left + left_in, tw.top + top_in),
@@ -973,6 +1037,26 @@ fn selection_outline_line(rect: Rect, width: f32, thin: bool) -> RectF {
     } else {
         inset(RectF::from(rect), width / 2.0)
     }
+}
+
+/// [`LineTemplate`] for the selection line's base layer (cutout shadow and outline dark
+/// halo) at `scale_percent` and `thin`, clamping any tiny axis (`< 2 * inner`) to `rect_size`
+/// inside the same surface allocation so opposite halos match `paint_overlay` pixel-for-pixel.
+pub fn selection_base_template_for(
+    scale_percent: u32,
+    thin: bool,
+    rect_size: Size,
+) -> LineTemplate {
+    let mut t = selection_base_template(scale_percent, thin);
+    let w = rect_size.w as i32;
+    let h = rect_size.h as i32;
+    if w > 0 && w < 2 * t.inner {
+        t.window.right = t.window.left + w;
+    }
+    if h > 0 && h < 2 * t.inner {
+        t.window.bottom = t.window.top + h;
+    }
+    t
 }
 
 /// [`LineTemplate`] for the selection line's base layer (cutout shadow and outline dark
@@ -1261,6 +1345,14 @@ pub struct HandlesTemplate {
     pub brackets_shown: bool,
     /// Outline centre-line inset from the rectangle's outer edge (`-0.5` for `thin`).
     inset_f: f32,
+    /// Outline stroke width in physical pixels.
+    outline_width: f32,
+    /// Whether this template uses the Text extractor's thin outline placement.
+    thin: bool,
+    /// True when `window` width was clamped to an exact tiny rectangle width (`< min_corner_span`).
+    exact_x: bool,
+    /// True when `window` height was clamped to an exact tiny rectangle height (`< min_corner_span`).
+    exact_y: bool,
     /// Corner bracket stroke thickness in pixels.
     thick: f32,
     /// Corner bracket arm length (minus half thickness) when apart.
@@ -1283,6 +1375,20 @@ pub struct HandlesTemplate {
 
 /// Computes the [`HandlesTemplate`] layout for `scale_percent`, `thin` and `grow` (`0.0..=1.0`).
 pub fn handles_template(scale_percent: u32, thin: bool, grow: f32) -> HandlesTemplate {
+    handles_template_for(scale_percent, thin, grow, Size { w: 0, h: 0 })
+}
+
+/// Computes the [`HandlesTemplate`] layout for `scale_percent`, `thin`, `grow` (`0.0..=1.0`)
+/// and a target rectangle `rect_size`. For normal selections (`w` and `h` wide enough that
+/// opposite bracket strokes and halos never meet across the midpoint), this returns the fixed
+/// reusable template; for tiny axes, `window` clamps to that exact axis inside the same
+/// surface dimensions so opposite brackets merge identically to [`paint_frame`].
+pub fn handles_template_for(
+    scale_percent: u32,
+    thin: bool,
+    grow: f32,
+    rect_size: Size,
+) -> HandlesTemplate {
     let px = |dip: f32| dip_to_px(dip, scale_percent) as f32;
     let marks = selection_marks_style(scale_percent, thin);
     let thick = px(BRACKET_DIP);
@@ -1312,11 +1418,26 @@ pub fn handles_template(scale_percent: u32, thin: bool, grow: f32) -> HandlesTem
     let corner_in = reach_in(arm).min(box_in);
     let corner_side = 2 * box_in + 8;
     let corner_box = 2 * out + corner_side;
+    // Opposite bracket arms/halos can share midpoint pixels whenever a side is narrower than
+    // twice the inward reach of one side's bracket + halo.
+    let min_corner_span = 2 * ((inset_f + thick / 2.0 + halo).ceil() as i32).max(1) + 2;
+    let exact_x = rect_size.w > 0 && (rect_size.w as i32) < min_corner_span;
+    let exact_y = rect_size.h > 0 && (rect_size.h as i32) < min_corner_span;
+    let win_w = if exact_x {
+        rect_size.w as i32
+    } else {
+        corner_side
+    };
+    let win_h = if exact_y {
+        rect_size.h as i32
+    } else {
+        corner_side
+    };
     let window = Rect {
         left: out,
         top: out,
-        right: out + corner_side,
-        bottom: out + corner_side,
+        right: out + win_w,
+        bottom: out + win_h,
     };
     let straight_start = (inset_f + thick / 2.0 + halo).ceil() as i32;
     let straight_end = (inset_f + arm).floor() as i32;
@@ -1344,6 +1465,10 @@ pub fn handles_template(scale_percent: u32, thin: bool, grow: f32) -> HandlesTem
         window,
         brackets_shown,
         inset_f,
+        outline_width: marks.width,
+        thin,
+        exact_x,
+        exact_y,
         thick,
         arm,
         room,
@@ -1368,14 +1493,17 @@ pub fn paint_selection_handles(p: &mut Painter<'_>, t: &HandlesTemplate, opacity
     let thick = t.thick;
     let halo = t.halo;
     if t.brackets_shown {
+        let fit = |side: f32| {
+            if side / 2.0 - arm < thick {
+                (side / 2.0 + thick / 2.0).min(side)
+            } else {
+                arm
+            }
+        };
         for (dx, width, color) in [(0, thick + 2.0 * halo, dark), (t.corner_box, thick, white)] {
             let tw = t.window.translate(dx, 0);
-            let line = RectF {
-                left: tw.left as f32 + t.inset_f,
-                top: tw.top as f32 + t.inset_f,
-                right: tw.right as f32 - t.inset_f,
-                bottom: tw.bottom as f32 - t.inset_f,
-            };
+            let line = selection_outline_line(tw, t.outline_width, t.thin);
+            let (arm_x, arm_y) = (fit(line.right - line.left), fit(line.bottom - line.top));
             let brackets = [
                 (line.left, line.top, 1.0, 1.0),
                 (line.right, line.top, -1.0, 1.0),
@@ -1384,9 +1512,15 @@ pub fn paint_selection_handles(p: &mut Painter<'_>, t: &HandlesTemplate, opacity
             ]
             .map(|(x, y, sx, sy)| {
                 [
-                    PointF { x, y: y + sy * arm },
+                    PointF {
+                        x,
+                        y: y + sy * arm_y,
+                    },
                     PointF { x, y },
-                    PointF { x: x + sx * arm, y },
+                    PointF {
+                        x: x + sx * arm_x,
+                        y,
+                    },
                 ]
             });
             let slices: [&[PointF]; 4] = [&brackets[0], &brackets[1], &brackets[2], &brackets[3]];
@@ -1460,13 +1594,16 @@ pub fn selection_handle_pieces(t: &HandlesTemplate, rect: Rect) -> SelectionHand
         };
     }
     let (w, h) = (rect.width() as i32, rect.height() as i32);
-    let line_w = (w as f32 - 2.0 * t.inset_f).max(0.0);
-    let line_h = (h as f32 - 2.0 * t.inset_f).max(0.0);
+    let line = selection_outline_line(rect, t.outline_width, t.thin);
+    let line_w = (line.right - line.left).max(0.0);
+    let line_h = (line.bottom - line.top).max(0.0);
     let apart_x = line_w / 2.0 - t.arm >= t.thick;
     let apart_y = line_h / 2.0 - t.arm >= t.thick;
     let (l, tp, r, b) = (rect.left, rect.top, rect.right, rect.bottom);
     let tw = t.window;
     let o = t.out;
+    let exact_x = t.exact_x && w == tw.width() as i32;
+    let exact_y = t.exact_y && h == tw.height() as i32;
 
     // Corner inward reach along each axis: full `corner_in` when apart; when corners meet
     // on a tiny rectangle, split at the midpoint (clamped to the straight segment so a
@@ -1508,38 +1645,95 @@ pub fn selection_handle_pieces(t: &HandlesTemplate, rect: Rect) -> SelectionHand
                 }
             }
         };
-        let tl = c(
-            tw.left - o,
-            tw.top - o,
-            tw.left + left_in,
-            tw.top + top_in,
-            l - tw.left,
-            tp - tw.top,
-        );
-        let tr = c(
-            tw.right - right_in,
-            tw.top - o,
-            tw.right + o,
-            tw.top + top_in,
-            r - tw.right,
-            tp - tw.top,
-        );
-        let bl = c(
-            tw.left - o,
-            tw.bottom - bot_in,
-            tw.left + left_in,
-            tw.bottom + o,
-            l - tw.left,
-            b - tw.bottom,
-        );
-        let br = c(
-            tw.right - right_in,
-            tw.bottom - bot_in,
-            tw.right + o,
-            tw.bottom + o,
-            r - tw.right,
-            b - tw.bottom,
-        );
+        let (tl, tr, bl, br) = match (exact_x, exact_y) {
+            (true, true) => (
+                c(
+                    tw.left - o,
+                    tw.top - o,
+                    tw.right + o,
+                    tw.bottom + o,
+                    l - tw.left,
+                    tp - tw.top,
+                ),
+                empty,
+                empty,
+                empty,
+            ),
+            (true, false) => (
+                c(
+                    tw.left - o,
+                    tw.top - o,
+                    tw.right + o,
+                    tw.top + top_in,
+                    l - tw.left,
+                    tp - tw.top,
+                ),
+                empty,
+                c(
+                    tw.left - o,
+                    tw.bottom - bot_in,
+                    tw.right + o,
+                    tw.bottom + o,
+                    l - tw.left,
+                    b - tw.bottom,
+                ),
+                empty,
+            ),
+            (false, true) => (
+                c(
+                    tw.left - o,
+                    tw.top - o,
+                    tw.left + left_in,
+                    tw.bottom + o,
+                    l - tw.left,
+                    tp - tw.top,
+                ),
+                c(
+                    tw.right - right_in,
+                    tw.top - o,
+                    tw.right + o,
+                    tw.bottom + o,
+                    r - tw.right,
+                    tp - tw.top,
+                ),
+                empty,
+                empty,
+            ),
+            (false, false) => (
+                c(
+                    tw.left - o,
+                    tw.top - o,
+                    tw.left + left_in,
+                    tw.top + top_in,
+                    l - tw.left,
+                    tp - tw.top,
+                ),
+                c(
+                    tw.right - right_in,
+                    tw.top - o,
+                    tw.right + o,
+                    tw.top + top_in,
+                    r - tw.right,
+                    tp - tw.top,
+                ),
+                c(
+                    tw.left - o,
+                    tw.bottom - bot_in,
+                    tw.left + left_in,
+                    tw.bottom + o,
+                    l - tw.left,
+                    b - tw.bottom,
+                ),
+                c(
+                    tw.right - right_in,
+                    tw.bottom - bot_in,
+                    tw.right + o,
+                    tw.bottom + o,
+                    r - tw.right,
+                    b - tw.bottom,
+                ),
+            ),
+        };
 
         let (hw, hh, hy) = t.h_pill;
         let (vw, vh, vy) = t.v_pill;
@@ -1584,65 +1778,87 @@ pub fn selection_handle_pieces(t: &HandlesTemplate, rect: Rect) -> SelectionHand
         };
 
         let (top_mid, bot_mid) = if line_w >= t.room {
-            (
-                h_pill_at(tp as f32 + t.inset_f),
-                h_pill_at(b as f32 - t.inset_f),
-            )
-        } else if t.brackets_shown && !apart_x && bridge_x > 0 && t.straight_in > 0 {
+            (h_pill_at(line.top), h_pill_at(line.bottom))
+        } else if !exact_x && t.brackets_shown && !apart_x && bridge_x > 0 && t.straight_in > 0 {
             let sx = tw.left + t.straight_in - 1 + dx_box;
-            let top_b = LinePiece {
-                clip: Rect {
-                    left: sx,
-                    top: tw.top - o,
-                    right: sx + 1,
-                    bottom: tw.top + top_in,
-                },
-                scale: (bridge_x, 1),
-                offset: (l + left_in - sx * bridge_x, tp - tw.top),
-            };
-            let bot_b = LinePiece {
-                clip: Rect {
-                    left: sx,
-                    top: tw.bottom - bot_in,
-                    right: sx + 1,
-                    bottom: tw.bottom + o,
-                },
-                scale: (bridge_x, 1),
-                offset: (l + left_in - sx * bridge_x, b - tw.bottom),
-            };
-            (top_b, bot_b)
+            if exact_y {
+                let full_b = LinePiece {
+                    clip: Rect {
+                        left: sx,
+                        top: tw.top - o,
+                        right: sx + 1,
+                        bottom: tw.bottom + o,
+                    },
+                    scale: (bridge_x, 1),
+                    offset: (l + left_in - sx * bridge_x, tp - tw.top),
+                };
+                (full_b, empty)
+            } else {
+                let top_b = LinePiece {
+                    clip: Rect {
+                        left: sx,
+                        top: tw.top - o,
+                        right: sx + 1,
+                        bottom: tw.top + top_in,
+                    },
+                    scale: (bridge_x, 1),
+                    offset: (l + left_in - sx * bridge_x, tp - tw.top),
+                };
+                let bot_b = LinePiece {
+                    clip: Rect {
+                        left: sx,
+                        top: tw.bottom - bot_in,
+                        right: sx + 1,
+                        bottom: tw.bottom + o,
+                    },
+                    scale: (bridge_x, 1),
+                    offset: (l + left_in - sx * bridge_x, b - tw.bottom),
+                };
+                (top_b, bot_b)
+            }
         } else {
             (empty, empty)
         };
 
         let (left_mid, right_mid) = if line_h >= t.room {
-            (
-                v_pill_at(l as f32 + t.inset_f),
-                v_pill_at(r as f32 - t.inset_f),
-            )
-        } else if t.brackets_shown && !apart_y && bridge_y > 0 && t.straight_in > 0 {
+            (v_pill_at(line.left), v_pill_at(line.right))
+        } else if !exact_y && t.brackets_shown && !apart_y && bridge_y > 0 && t.straight_in > 0 {
             let sy = tw.top + t.straight_in - 1;
-            let left_b = LinePiece {
-                clip: Rect {
-                    left: tw.left - o + dx_box,
-                    top: sy,
-                    right: tw.left + left_in + dx_box,
-                    bottom: sy + 1,
-                },
-                scale: (1, bridge_y),
-                offset: (l - tw.left - dx_box, tp + top_in - sy * bridge_y),
-            };
-            let right_b = LinePiece {
-                clip: Rect {
-                    left: tw.right - right_in + dx_box,
-                    top: sy,
-                    right: tw.right + o + dx_box,
-                    bottom: sy + 1,
-                },
-                scale: (1, bridge_y),
-                offset: (r - tw.right - dx_box, tp + top_in - sy * bridge_y),
-            };
-            (left_b, right_b)
+            if exact_x {
+                let full_b = LinePiece {
+                    clip: Rect {
+                        left: tw.left - o + dx_box,
+                        top: sy,
+                        right: tw.right + o + dx_box,
+                        bottom: sy + 1,
+                    },
+                    scale: (1, bridge_y),
+                    offset: (l - tw.left - dx_box, tp + top_in - sy * bridge_y),
+                };
+                (full_b, empty)
+            } else {
+                let left_b = LinePiece {
+                    clip: Rect {
+                        left: tw.left - o + dx_box,
+                        top: sy,
+                        right: tw.left + left_in + dx_box,
+                        bottom: sy + 1,
+                    },
+                    scale: (1, bridge_y),
+                    offset: (l - tw.left - dx_box, tp + top_in - sy * bridge_y),
+                };
+                let right_b = LinePiece {
+                    clip: Rect {
+                        left: tw.right - right_in + dx_box,
+                        top: sy,
+                        right: tw.right + o + dx_box,
+                        bottom: sy + 1,
+                    },
+                    scale: (1, bridge_y),
+                    offset: (r - tw.right - dx_box, tp + top_in - sy * bridge_y),
+                };
+                (left_b, right_b)
+            }
         } else {
             (empty, empty)
         };

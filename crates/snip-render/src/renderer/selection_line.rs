@@ -31,9 +31,9 @@ use super::zone_line::set_piece;
 use super::{Layers, Renderer, SurfaceLayer, Target, win};
 use crate::overlay::{
     HandlesTemplate, LinePiece, LineTemplate, SelectionDashSpec, SelectionHandlePieces,
-    SelectionLineView, handles_template, line_pieces, paint_dash_strip, paint_selection_base,
-    paint_selection_handles, selection_base_template, selection_dash_pieces, selection_dash_spec,
-    selection_handle_pieces,
+    SelectionLineView, handles_template_for, line_pieces, paint_dash_strip, paint_selection_base,
+    paint_selection_handles, selection_base_template_for, selection_dash_pieces,
+    selection_dash_spec, selection_handle_pieces,
 };
 
 /// The rectangle selection line of one overlay window ([`Renderer::selection_line`]).
@@ -64,8 +64,9 @@ pub struct SelectionLine {
     handles_shown: bool,
 }
 
-/// Look key for [`BaseSurface`]: `(scale, dim_bits, dark, thin, shadow, outline_opacity_bits)`.
-type BaseLook = (u32, u32, bool, bool, bool, u32);
+/// Look key for [`BaseSurface`]:
+/// `(scale, dim_bits, dark, thin, shadow, outline_opacity_bits, template_window_size)`.
+type BaseLook = (u32, u32, bool, bool, bool, u32, Size);
 
 struct BaseSurface {
     target: Target,
@@ -84,8 +85,9 @@ struct DashSurfaces {
     look: Option<DashLook>,
 }
 
-/// Look key for [`HandlesSurface`]: `(scale, thin, grow_bits, opacity_bits)`.
-type HandlesLook = (u32, bool, u32, u32);
+/// Look key for [`HandlesSurface`]:
+/// `(scale, thin, grow_bits, opacity_bits, template_window_size)`.
+type HandlesLook = (u32, bool, u32, u32, Size);
 
 struct HandlesSurface {
     target: Target,
@@ -255,7 +257,7 @@ impl SelectionLine {
         dim: f32,
         dark: bool,
     ) -> Result<bool, WinError> {
-        let at = selection_base_template(scale_percent, view.thin);
+        let at = selection_base_template_for(scale_percent, view.thin, view.rect.size());
         let look = Some((
             scale_percent,
             dim.to_bits(),
@@ -263,15 +265,16 @@ impl SelectionLine {
             view.thin,
             view.shadow,
             view.outline_opacity.to_bits(),
+            at.window.size(),
         ));
         if self
             .base
             .as_ref()
-            .is_some_and(|b| b.at == at && b.look == look)
+            .is_some_and(|b| b.at.size == at.size && b.look == look)
         {
             return Ok(false);
         }
-        if self.base.as_ref().is_none_or(|b| b.at != at) {
+        if self.base.as_ref().is_none_or(|b| b.at.size != at.size) {
             self.base = None;
             self.placed = None;
             self.placed_base = None;
@@ -292,6 +295,7 @@ impl SelectionLine {
             return Ok(false);
         };
         b.look = None;
+        b.at = at;
         let mut p = b.target.begin()?;
         p.clear([0, 0, 0, 0]);
         paint_selection_base(
@@ -390,12 +394,13 @@ impl SelectionLine {
         view: &SelectionLineView,
         scale_percent: u32,
     ) -> Result<bool, WinError> {
-        let at = handles_template(scale_percent, view.thin, view.handle_grow);
+        let at = handles_template_for(scale_percent, view.thin, view.handle_grow, view.rect.size());
         let look = Some((
             scale_percent,
             view.thin,
             view.handle_grow.to_bits(),
             view.handle_opacity.to_bits(),
+            at.window.size(),
         ));
         if self
             .handles
