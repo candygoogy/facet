@@ -209,12 +209,6 @@ impl Countdown {
         self.layer.usable_with(renderer)
     }
 
-    /// For tests: its window never shows.
-    #[cfg(test)]
-    pub(crate) fn keep_off_screen(&mut self) {
-        self.layer.show_window = |_| {};
-    }
-
     /// The count begins at `now`.
     pub fn start(&mut self, now: Instant) {
         self.clock = Some(Clock {

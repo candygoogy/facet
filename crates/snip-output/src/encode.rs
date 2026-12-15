@@ -1266,49 +1266,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Provisional timing of the decode of a 4K picture, opaque (RGB) and with one
-    /// transparent pixel (RGBA), the two-pass decoder (before) and the one-pass one, in
-    /// interleaved rounds. Release: `cargo nextest run -p snip-output --cargo-profile release
-    /// --run-ignored only --no-capture png_4k_decode`
-    #[test]
-    #[ignore = "timing, run by hand"]
-    fn png_4k_decode_timing() {
-        use std::time::Instant;
-        let mut b = opaque(3840, 2160);
-        for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let (x, y) = ((i % 3840) as u32, (i / 3840) as u32);
-            let noise = (x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)) >> 24;
-            px[0] = if (y / 270) % 3 == 1 {
-                noise as u8
-            } else {
-                px[0]
-            };
-        }
-        let mut cut = b.clone();
-        cut.bgra[..4].fill(0);
-        let median = |mut v: Vec<f64>| {
-            v.sort_by(f64::total_cmp);
-            v[v.len() / 2]
-        };
-        for (name, pic) in [("opaque, RGB", &b), ("one transparent pixel, RGBA", &cut)] {
-            let bytes = encode_png(pic);
-            let (mut before, mut after) = (Vec::new(), Vec::new());
-            for _ in 0..9 {
-                let t = Instant::now();
-                assert!(decode_png_two_pass(&bytes).is_some());
-                before.push(t.elapsed().as_secs_f64() * 1000.0);
-                let t = Instant::now();
-                assert!(decode_png(&bytes).is_some());
-                after.push(t.elapsed().as_secs_f64() * 1000.0);
-            }
-            println!(
-                "decode_png {name}: before {:.1} ms, after {:.1} ms (medians of 9)",
-                median(before),
-                median(after)
-            );
-        }
-    }
-
     /// Provisional timing of a 4K picture, opaque (RGB) and with one transparent pixel
     /// (RGBA). In release, as the conversion is not optimised in debug: `cargo nextest run
     /// -p snip-output --cargo-profile release --run-ignored only --no-capture png_4k`
