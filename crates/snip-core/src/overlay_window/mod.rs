@@ -11163,23 +11163,22 @@ impl State {
                     continue;
                 }
                 w.immediate_cooldown_until = None;
+                // Hover late-latching only applies to `marks` swap-chain frames (`w.marks_waiting`):
+                // presenting to the swap chain early in the refresh spends its single frame credit,
+                // whereas DComp-only zone flights (`!w.marks_waiting`, paced on `clock_signalled`)
+                // only commit visual properties and can be overwritten immediately on a crossing
+                // for the exact same compositor frame. Holding DComp-only commits behind the latch
+                // timer buys zero latency and shrinks compositor headroom to ~1.5 ms, causing
+                // intermittent missed refreshes in `zones hover fast` and `window sweep fast`.
                 if let Some(margin) = latch_margin
                     && w.stale
+                    && w.marks_waiting
                     && w.latch.is_none()
                 {
                     let clock = w.stack.compositor_clock();
                     w.latch = latch_window(w, clock, margin, monitor_hz);
                     held_now |= w.latch.is_some();
                 }
-            } else if clock_signalled
-                && let Some(margin) = latch_margin
-                && w.stale
-                && !w.marks_waiting
-                && w.latch.is_none()
-            {
-                let clock = w.stack.compositor_clock();
-                w.latch = latch_window(w, clock, margin, monitor_hz);
-                held_now |= w.latch.is_some();
             }
         }
         if held_now && let Some(s) = &mut self.session {

@@ -1365,6 +1365,68 @@ fn zone_line_flight_waits_on_compositor_clock_not_marks_swap_chain() {
     );
 }
 
+#[test]
+fn dcomp_only_zone_flight_does_not_hover_latch_on_compositor_clock() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let below_the_bar = vec![
+        WindowInfo {
+            id: 1,
+            bounds: rect(40, 400, 600, 700),
+            title: "left".to_owned(),
+        },
+        WindowInfo {
+            id: 2,
+            bounds: rect(680, 400, 1240, 700),
+            title: "right".to_owned(),
+        },
+    ];
+    overlay
+        .show(frozen, below_the_bar, Mode::Window, true)
+        .unwrap();
+    settle_frames(&mut overlay);
+    end_fades(&mut overlay);
+    POINTER.with(|p| p.set(Some(at(300, 550))));
+    overlay.state.borrow_mut().pointer_now = test_pointer;
+    overlay.state.borrow_mut().on_move(at(300, 550), false);
+    settle_windows(&mut overlay);
+    // Cross onto the right window: starts a pure DComp zone-line flight (`!marks_waiting`).
+    POINTER.with(|p| p.set(Some(at(1200, 550))));
+    overlay.state.borrow_mut().on_move(at(1200, 550), false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.latch.timer = LatchTimer::new();
+        let t0 = Instant::now();
+        let mut watch = crate::pointer_watch::PointerWatch::new(at(700, 550), t0);
+        watch.message(at(1200, 550), t0 + Duration::from_millis(10));
+        state.hover_watch = Some(watch);
+        assert!(state.hover_latches(), "precondition: pointer nearing edge");
+        let w = &state.windows[0];
+        assert!(w.stale);
+        assert!(!w.marks_waiting);
+        assert!(w.latch.is_none());
+    }
+    let clock = snip_render::window::transient::request_frame()
+        .first()
+        .copied()
+        .expect("compositor frame clock");
+    // Wait for a fresh compositor clock tick so `latch_window` would have full headroom.
+    // SAFETY: valid auto-reset event handle owned by FrameClock.
+    let _ = unsafe { windows::Win32::System::Threading::WaitForSingleObject(clock, 50) };
+    overlay.on_frame(Some(clock));
+    let state = overlay.state.borrow();
+    assert!(
+        state.windows[0].latch.is_none(),
+        "DComp-only zone flight must commit on the compositor clock without arming a hover latch"
+    );
+    assert_eq!(
+        state.session.as_ref().unwrap().hover_latched,
+        0,
+        "DComp-only zone flight must not count as hover_latched"
+    );
+}
+
 /// Extracts the single rectangular hole left by the compositor's four dim bands on a window of
 /// `bounds` (in window-local pixels), or `None` if no compositor dim hole exists (either full
 /// monitor dimmed or all bands cleared for painted dim).
