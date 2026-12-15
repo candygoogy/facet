@@ -464,14 +464,22 @@ pub fn nothing_due(
         if !chain.iter().any(|f| f.at >= near_from && f.at <= near_to) {
             continue;
         }
-        let mut at: Vec<f64> = chain.iter().filter_map(TracedFrame::handed).collect();
-        at.sort_by(f64::total_cmp);
-        let next = at.partition_point(|&t| t <= a);
-        let Some(&close) = at.get(next).filter(|&&t| t <= b) else {
+        let mut at: Vec<(f64, bool)> = chain
+            .iter()
+            .filter_map(|f| f.handed().map(|t| (t, f.highlight)))
+            .collect();
+        at.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let next = at.partition_point(|&(t, _)| t <= a);
+        let Some(&(close, highlight)) = at.get(next).filter(|&&(t, _)| t <= b) else {
             // This chain presented nothing in the gap.
             continue;
         };
-        let Some(&last) = next.checked_sub(1).and_then(|k| at.get(k)) else {
+        // Only the crossing's own highlight change can end a quiet spell; an old flight tick
+        // or unrelated commit (`!highlight`) leaves the gap ambiguous and counted.
+        if !highlight {
+            return false;
+        }
+        let Some(&(last, _)) = next.checked_sub(1).and_then(|k| at.get(k)) else {
             return false;
         };
         let answered = crossings
@@ -1399,6 +1407,21 @@ pub struct TraceSession {
     pub rows: Vec<TraceRow>,
 }
 
+/// Which overlay submission stream carries the visual change a scenario measures, so PC
+/// stall checks ([`snip_kept_pace`]) require evidence from the affected animation's own
+/// frames rather than pooling unrelated commits and swap-chain presents by window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnimationStream {
+    /// The `marks` swap chain (`!layers_only`): selection drags, bar/menu hovers, picker.
+    Marks,
+    /// Quick-markup underlay commits (`layers_only && kind == TraceKind::Markup`): pen,
+    /// line, and blur strokes.
+    MarkupUnderlay,
+    /// Compositor-driven hover highlight layer commits (`kind == TraceKind::Free` with a
+    /// layer commit): zone-line and dim-bands flights in zones/window sweeps.
+    HoverLayers,
+}
+
 /// A traced frame on the analysis' clock (ms), for [`snip_on_time`], [`snip_kept_pace`],
 /// [`nothing_due`] and [`trace_context`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1408,9 +1431,11 @@ pub struct TracedFrame {
     pub at: f64,
     /// Its present's number and when that present returned, when both are known.
     pub present: Option<(u32, f64)>,
-    /// When its compositor commit returned for a `layers_only` frame (underlay ink,
+    /// When its compositor commit returned for a layer-stream frame (underlay ink,
     /// zone-line flight); `None` for swap-chain frames.
     pub commit: Option<f64>,
+    /// Whether this frame brought a new highlight target (`TraceRow::highlight`).
+    pub highlight: bool,
     /// Its swap chain's statistics, with the refresh's time in ms.
     pub shown: Option<TracedShown>,
 }
@@ -1473,38 +1498,68 @@ impl TraceSession {
             .collect()
     }
 
-    /// The session's frames per overlay window (in window order), including frames of the
-    /// compositor's layers alone (`layers_only`, such as quick-markup underlay commits and
-    /// zone-line flights), times converted to ms by `ms`. `layers_only` frames carry only
-    /// their commit return (`commit`) and no swap-chain `present` or `shown`, so they vouch
-    /// for Facet's submission pace in [`snip_kept_pace`] and quiet spells in [`nothing_due`]
-    /// without ever vouching in [`snip_on_time`].
-    pub fn window_frames(&self, ms: impl Fn(i64) -> f64) -> Vec<Vec<TracedFrame>> {
+    /// The session's frames for one [`AnimationStream`] per overlay window (in window order),
+    /// times converted to ms by `ms`. Layer-stream frames (`MarkupUnderlay`, `HoverLayers`)
+    /// carry only their commit return (`commit`) and no swap-chain `present` or `shown`, so
+    /// they vouch only for that animation's pace in [`snip_kept_pace`] (and quiet spells in
+    /// [`nothing_due`] for `HoverLayers`) without ever vouching in [`snip_on_time`] or
+    /// bridging another animation's missed frames.
+    pub fn stream_frames(
+        &self,
+        stream: AnimationStream,
+        ms: impl Fn(i64) -> f64,
+    ) -> Vec<Vec<TracedFrame>> {
         let mut out: Vec<Vec<TracedFrame>> = Vec::new();
         for r in &self.rows {
+            let frame = match stream {
+                AnimationStream::Marks => {
+                    if r.layers_only {
+                        continue;
+                    }
+                    TracedFrame {
+                        at: ms(r.present_done_qpc.unwrap_or(r.paint_start_qpc)),
+                        present: r.present_id.zip(r.present_done_qpc.map(&ms)),
+                        commit: None,
+                        highlight: r.highlight,
+                        shown: r.sample.map(|s| TracedShown {
+                            present_count: s.present_count,
+                            present_refresh_count: s.present_refresh_count,
+                            sync_refresh_count: s.sync_refresh_count,
+                            sync_at: ms(s.sync_qpc),
+                        }),
+                    }
+                }
+                AnimationStream::MarkupUnderlay => {
+                    if !(r.layers_only && r.kind == TraceKind::Markup) {
+                        continue;
+                    }
+                    TracedFrame {
+                        at: ms(r.commit_done_qpc.unwrap_or(r.paint_start_qpc)),
+                        present: None,
+                        commit: r.commit_done_qpc.map(&ms),
+                        highlight: r.highlight,
+                        shown: None,
+                    }
+                }
+                AnimationStream::HoverLayers => {
+                    if !(r.kind == TraceKind::Free
+                        && (r.layers_only || r.commit_done_qpc.is_some()))
+                    {
+                        continue;
+                    }
+                    TracedFrame {
+                        at: ms(r.commit_done_qpc.unwrap_or(r.paint_start_qpc)),
+                        present: None,
+                        commit: r.commit_done_qpc.map(&ms),
+                        highlight: r.highlight,
+                        shown: None,
+                    }
+                }
+            };
             if out.len() <= r.window {
                 out.resize_with(r.window + 1, Vec::new);
             }
-            if r.layers_only {
-                out[r.window].push(TracedFrame {
-                    at: ms(r.commit_done_qpc.unwrap_or(r.paint_start_qpc)),
-                    present: None,
-                    commit: r.commit_done_qpc.map(&ms),
-                    shown: None,
-                });
-            } else {
-                out[r.window].push(TracedFrame {
-                    at: ms(r.present_done_qpc.unwrap_or(r.paint_start_qpc)),
-                    present: r.present_id.zip(r.present_done_qpc.map(&ms)),
-                    commit: None,
-                    shown: r.sample.map(|s| TracedShown {
-                        present_count: s.present_count,
-                        present_refresh_count: s.present_refresh_count,
-                        sync_refresh_count: s.sync_refresh_count,
-                        sync_at: ms(s.sync_qpc),
-                    }),
-                });
-            }
+            out[r.window].push(frame);
         }
         out.retain(|c| !c.is_empty());
         out
@@ -1515,25 +1570,7 @@ impl TraceSession {
     /// share its marks layer's swap chain and the numbering of its presents. Frames of the
     /// compositor's layers alone ([`TraceRow::layers_only`]) do not: they present nothing.
     pub fn chains(&self, ms: impl Fn(i64) -> f64) -> Vec<Vec<TracedFrame>> {
-        let mut out: Vec<Vec<TracedFrame>> = Vec::new();
-        for r in self.rows.iter().filter(|r| !r.layers_only) {
-            if out.len() <= r.window {
-                out.resize_with(r.window + 1, Vec::new);
-            }
-            out[r.window].push(TracedFrame {
-                at: ms(r.present_done_qpc.unwrap_or(r.paint_start_qpc)),
-                present: r.present_id.zip(r.present_done_qpc.map(&ms)),
-                commit: None,
-                shown: r.sample.map(|s| TracedShown {
-                    present_count: s.present_count,
-                    present_refresh_count: s.present_refresh_count,
-                    sync_refresh_count: s.sync_refresh_count,
-                    sync_at: ms(s.sync_qpc),
-                }),
-            });
-        }
-        out.retain(|c| !c.is_empty());
-        out
+        self.stream_frames(AnimationStream::Marks, ms)
     }
 }
 
@@ -2198,6 +2235,7 @@ mod tests {
                         at,
                         present: Some((100 + j, at)),
                         commit: None,
+                        highlight: false,
                         shown: None,
                     }
                 })
@@ -2251,8 +2289,10 @@ mod tests {
             let ms = |q: i64| q as f64 * 1000.0 / TRACE_FREQ as f64;
             let chains: Vec<Vec<TracedFrame>> =
                 sessions.iter().flat_map(|s| s.chains(ms)).collect();
-            let frames: Vec<Vec<TracedFrame>> =
-                sessions.iter().flat_map(|s| s.window_frames(ms)).collect();
+            let frames: Vec<Vec<TracedFrame>> = sessions
+                .iter()
+                .flat_map(|s| s.stream_frames(AnimationStream::MarkupUnderlay, ms))
+                .collect();
             (chains, frames)
         };
         // Recorded frames 0..=20, frame 11 late by one refresh.
@@ -2320,7 +2360,11 @@ mod tests {
         ));
         let zframes: Vec<Vec<TracedFrame>> = frame_trace(&ztext)
             .iter()
-            .flat_map(|s| s.window_frames(|t| t as f64 * 1000.0 / TRACE_FREQ as f64))
+            .flat_map(|s| {
+                s.stream_frames(AnimationStream::HoverLayers, |t| {
+                    t as f64 * 1000.0 / TRACE_FREQ as f64
+                })
+            })
             .collect();
         let ztimes: Vec<f64> = (0..=10u32)
             .map(|j| f64::from(j) * p + 1.5)
@@ -2329,6 +2373,187 @@ mod tests {
         let mut zpc = late_frames(&ztimes, &[], &[(0.0, 100.0)], &[], p);
         assert_eq!(zpc.excuse_nothing_due(&ztimes, &[cross_ms], &zframes, p), 1);
         assert!(zpc.passes());
+    }
+
+    #[test]
+    fn quiet_gap_requires_the_crossings_own_highlight_change() {
+        let p = trace_period();
+        let q = |ms: f64| (ms * TRACE_FREQ as f64 / 1000.0).round() as i64;
+        let ms = |t: i64| t as f64 * 1000.0 / TRACE_FREQ as f64;
+        let cross_ms = 14.0 * p + 0.5;
+        let times: Vec<f64> = (0..=10u32)
+            .map(|j| f64::from(j) * p + 1.5)
+            .chain([14.0 * p + 1.5, 15.0 * p + 1.5])
+            .collect();
+        let build = |extra_rows: &str| {
+            let mut text = format!(
+                "{TRACE_COLUMNS},kind,marks_begun_qpc,marks_painted_qpc,highlight,layers_only\n\
+                 # session qpc_freq={TRACE_FREQ}\n"
+            );
+            for j in 0..=10u32 {
+                let c = q(f64::from(j) * p + 0.5);
+                text.push_str(&format!(
+                    "0,{j},,,,0,,{},,{c},,5,100,100,0,,free,,,0,1\n",
+                    c - 200
+                ));
+            }
+            text.push_str(extra_rows);
+            frame_trace(&text)
+                .iter()
+                .flat_map(|s| s.stream_frames(AnimationStream::HoverLayers, ms))
+                .collect::<Vec<_>>()
+        };
+
+        // Case 1: old flight tick (`highlight = 0`) within 2 ms of crossing, actual retarget
+        // (`highlight = 1`) late after the gap -> must stay counted.
+        let tick_c = q(cross_ms - 0.5);
+        let late_c = q(16.0 * p + 0.5);
+        let frames = build(&format!(
+            "0,11,,,,0,,{},,{tick_c},,5,100,100,0,,free,,,0,1\n\
+             0,12,,,,0,,{},,{late_c},,5,100,100,0,,free,,,1,1\n",
+            tick_c - 200,
+            late_c - 200
+        ));
+        let mut pc = late_frames(&times, &[], &[(0.0, 100.0)], &[], p);
+        assert_eq!(pc.excuse_nothing_due(&times, &[cross_ms], &frames, p), 0);
+        assert!(!pc.passes());
+
+        // Case 2: old flight tick (`highlight = 0`) before a `highlight = 1` retarget inside
+        // the same gap -> flight had not landed across the gap, must stay counted.
+        let cross_c = q(cross_ms);
+        let frames_both = build(&format!(
+            "0,11,,,,0,,{},,{tick_c},,5,100,100,0,,free,,,0,1\n\
+             0,12,,,,0,,{},,{cross_c},,5,100,100,0,,free,,,1,1\n",
+            tick_c - 200,
+            cross_c - 200
+        ));
+        let mut pc_both = late_frames(&times, &[], &[(0.0, 100.0)], &[], p);
+        assert_eq!(
+            pc_both.excuse_nothing_due(&times, &[cross_ms], &frames_both, p),
+            0
+        );
+        assert!(!pc_both.passes());
+
+        // Case 3: quiet across the gap, ended directly by the crossing's `highlight = 1`
+        // commit -> excused.
+        let frames_ok = build(&format!(
+            "0,11,,,,0,,{},,{cross_c},,5,100,100,0,,free,,,1,1\n",
+            cross_c - 200
+        ));
+        let mut pc_ok = late_frames(&times, &[], &[(0.0, 100.0)], &[], p);
+        assert_eq!(
+            pc_ok.excuse_nothing_due(&times, &[cross_ms], &frames_ok, p),
+            1
+        );
+        assert!(pc_ok.passes());
+    }
+
+    #[test]
+    fn unrelated_layer_commit_cannot_bridge_missed_marks_present_in_stall() {
+        let p = trace_period();
+        let ms = |q: i64| q as f64 * 1000.0 / TRACE_FREQ as f64;
+        let times: Vec<f64> = (0..=20u32)
+            .map(|j| f64::from(j) * p + 1.5 + if j >= 11 { p } else { 0.0 })
+            .collect();
+        let moves: Vec<f64> = (0..90).map(f64::from).collect();
+        let windows = [(0.0, 90.0)];
+        let stall = [(10.0 * p, 10.0 * p + 3.7)];
+
+        // Case 1: Selection drag (`AnimationStream::Marks`) misses refreshes 10 and 11 while
+        // unrelated `layers_only` `free` commits happen every refresh -> must stay counted.
+        let mut text = format!(
+            "{TRACE_COLUMNS},kind,marks_begun_qpc,marks_painted_qpc,highlight,layers_only\n\
+             # session qpc_freq={TRACE_FREQ}\n"
+        );
+        for j in 0..30u32 {
+            let start = i64::from(j) * TRACE_PERIOD + 8_000;
+            let done = start + 2_000;
+            if j != 10 && j != 11 {
+                text.push_str(&format!(
+                    "0,{j},,,,0,,{start},{done},,{j},5,100,100,0,,select,,,0,0\n"
+                ));
+            }
+            let c_start = start + 500;
+            let c_done = c_start + 500;
+            text.push_str(&format!(
+                "0,{},,,,0,,{c_start},,{c_done},,5,100,100,0,,free,,,0,1\n",
+                100 + j
+            ));
+        }
+        let sessions = frame_trace(&text);
+        let marks_frames: Vec<Vec<TracedFrame>> = sessions
+            .iter()
+            .flat_map(|s| s.stream_frames(AnimationStream::Marks, ms))
+            .collect();
+        let mut pc = late_frames(&times, &[], &windows, &moves, p);
+        assert_eq!(
+            pc.excuse_input_stall(&times, &windows, &moves, &stall, &marks_frames, p),
+            0
+        );
+        assert!(!pc.passes());
+
+        // Case 2: Markup underlay (`AnimationStream::MarkupUnderlay`) misses refreshes 10 and
+        // 11 while unrelated `free` layer commits and `select` presents continue -> counted.
+        let mut mtext = format!(
+            "{TRACE_COLUMNS},kind,marks_begun_qpc,marks_painted_qpc,highlight,layers_only\n\
+             # session qpc_freq={TRACE_FREQ}\n"
+        );
+        for j in 0..30u32 {
+            let start = i64::from(j) * TRACE_PERIOD + 8_000;
+            let done = start + 2_000;
+            if j != 10 && j != 11 {
+                mtext.push_str(&format!(
+                    "0,{j},,,,0,,{start},,{done},,5,100,100,0,,markup,,,0,1\n"
+                ));
+            }
+            mtext.push_str(&format!(
+                "0,{},,,,0,,{start},,{done},,5,100,100,0,,free,,,0,1\n",
+                100 + j
+            ));
+        }
+        let msessions = frame_trace(&mtext);
+        let markup_frames: Vec<Vec<TracedFrame>> = msessions
+            .iter()
+            .flat_map(|s| s.stream_frames(AnimationStream::MarkupUnderlay, ms))
+            .collect();
+        let mut pc_markup = late_frames(&times, &[], &windows, &moves, p);
+        assert_eq!(
+            pc_markup.excuse_input_stall(&times, &windows, &moves, &stall, &markup_frames, p),
+            0
+        );
+        assert!(!pc_markup.passes());
+
+        // Case 3: Hover layers (`AnimationStream::HoverLayers`) misses refreshes 10 and 11
+        // while unrelated `marks`-only presents (no commit) continue -> must stay counted.
+        let mut htext = format!(
+            "{TRACE_COLUMNS},kind,marks_begun_qpc,marks_painted_qpc,highlight,layers_only\n\
+             # session qpc_freq={TRACE_FREQ}\n"
+        );
+        for j in 0..30u32 {
+            let start = i64::from(j) * TRACE_PERIOD + 8_000;
+            let done = start + 2_000;
+            if j != 10 && j != 11 {
+                htext.push_str(&format!(
+                    "0,{j},,,,0,,{start},,{done},,5,100,100,0,,free,,,0,1\n"
+                ));
+            }
+            // Pure marks present with empty commit_done_qpc (e.g. bar hover blend).
+            htext.push_str(&format!(
+                "0,{},,,,0,,{start},{done},,{j},5,100,100,0,,free,,,0,0\n",
+                100 + j
+            ));
+        }
+        let hsessions = frame_trace(&htext);
+        let hover_frames: Vec<Vec<TracedFrame>> = hsessions
+            .iter()
+            .flat_map(|s| s.stream_frames(AnimationStream::HoverLayers, ms))
+            .collect();
+        let mut pc_hover = late_frames(&times, &[], &windows, &moves, p);
+        assert_eq!(
+            pc_hover.excuse_input_stall(&times, &windows, &moves, &stall, &hover_frames, p),
+            0
+        );
+        assert!(!pc_hover.passes());
     }
 
     #[test]
@@ -2370,6 +2595,7 @@ mod tests {
             .chain((0..5u32).map(|j| 4.0 * p + 10.0 * p + f64::from(j) * p))
             .collect();
         let (a, b) = (times[10], times[11]);
+        let close = b - p + 0.5;
         // snip's presents: each a refresh before the frame showing it; none in the quiet.
         let frames = |extra: Option<f64>| {
             let mut at: Vec<f64> = times.iter().map(|t| t - p + 0.5).collect();
@@ -2381,12 +2607,12 @@ mod tests {
                     at,
                     present: Some((j, at)),
                     commit: None,
+                    highlight: (at - close).abs() < 1e-6,
                     shown: None,
                 })
                 .collect();
             vec![chain]
         };
-        let close = b - p + 0.5;
         let judged = |chains: &[Vec<TracedFrame>], crossings: &[f64]| {
             let mut pc = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
             assert_eq!(pc.late_after_at, vec![11]);
