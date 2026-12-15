@@ -3957,8 +3957,9 @@ pub struct Footprint {
     dim: f32,
     mark: Mark,
     /// What the `selection_on_marks` fallback paints on the marks layer (`None` on the normal
-    /// compositor path).
-    fallback: Option<FallbackPaint>,
+    /// compositor path). Boxed so the normal path's footprint, copied every frame, grows
+    /// by one pointer only.
+    fallback: Option<Box<FallbackPaint>>,
     /// How the selection's marks look while they move ([`SelectionMotion`]), by its bits.
     marks_look: [u32; 6],
     /// A hash of marks that went and still fade out, and their outer edge.
@@ -4955,7 +4956,7 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
     let fallback = view
         .markup
         .selection_on_marks
-        .then(|| FallbackPaint::of(view, &shape, &moving));
+        .then(|| Box::new(FallbackPaint::of(view, &shape, &moving)));
     let mark = match &shape {
         Shape::None => Mark::None,
         Shape::Rect(rect, _) => Mark::Rect(*rect),
@@ -5262,10 +5263,10 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
             &mut parts,
         );
     }
-    if let (Some(a), Some(b)) = (before.fallback, now.fallback) {
+    if let (Some(a), Some(b)) = (&before.fallback, &now.fallback) {
         fallback_parts(
-            a,
-            b,
+            **a,
+            **b,
             before.marks_look != now.marks_look,
             reach,
             inner_reach,
