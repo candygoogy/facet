@@ -81,6 +81,11 @@ const ACTIVE_FIXED_STREAK: u8 = 2;
 /// on a fixed 240 Hz desktop), avoiding redundant stretch statistics queries on every move.
 const FIXED_PROBE_BACKOFF: Duration = Duration::from_secs(1);
 
+/// Consecutive nominal-rate stretch probe intervals required before engaging
+/// [`FIXED_PROBE_BACKOFF`], preventing a single 1-refresh DWM jitter frame at the start of a
+/// VRR drag from locking out VRR detection.
+const FIXED_CONFIRM_STREAK: u8 = 2;
+
 /// Previous sample captured on a stretched wake while confirming VRR.
 #[derive(Debug, Clone, Copy)]
 struct StretchProbe {
@@ -110,6 +115,8 @@ pub(crate) struct VrrPacer {
     /// Suppresses repeat stretch probes for [`FIXED_PROBE_BACKOFF`] once display statistics
     /// confirm fixed nominal refresh on a slower input stream (e.g. 125 Hz drag at 240 Hz).
     fixed_confirmed_until: Option<Instant>,
+    /// Consecutive nominal-rate intervals seen during stretch probing before engaging backoff.
+    fixed_confirm_streak: u8,
     /// Confirmed VRR mode: input-driven changed frames use `SyncInterval = 0` rate-limited to
     /// `vrr_input_interval()`, coalescing faster drag moves onto a lazy one-shot timer; non-drag
     /// animations stay paced by `frame_waitable` (`SyncInterval = 1`).
@@ -146,6 +153,7 @@ impl VrrPacer {
             last_present_at: None,
             stretch_probe: None,
             fixed_confirmed_until: None,
+            fixed_confirm_streak: 0,
             vrr_active: false,
             idle_snap: None,
             active_recheck_at: None,
@@ -199,6 +207,7 @@ impl VrrPacer {
     pub(crate) fn invalidate_display(&mut self) {
         self.clear_vrr();
         self.fixed_confirmed_until = None;
+        self.fixed_confirm_streak = 0;
         #[cfg(test)]
         if self.test_period_locked {
             return;
@@ -212,6 +221,7 @@ impl VrrPacer {
     /// have just appeared behind the editor). Zero syscalls.
     pub(crate) fn clear_fixed_backoff(&mut self) {
         self.fixed_confirmed_until = None;
+        self.fixed_confirm_streak = 0;
     }
 
     /// Checks whether `hwnd` moved onto a different monitor (e.g. from a 240 Hz VRR monitor
@@ -232,6 +242,7 @@ impl VrrPacer {
         self.clear_vrr();
         self.last_present_at = None;
         self.fixed_confirmed_until = None;
+        self.fixed_confirm_streak = 0;
     }
 
     /// Called when `frame_waitable` signals on the fixed-rate path (`!vrr_active`), reusing
@@ -255,12 +266,14 @@ impl VrrPacer {
         let waited = now.saturating_duration_since(from);
         if waited >= VRR_IDLE_RECHECK {
             self.stretch_probe = None;
+            self.fixed_confirm_streak = 0;
             return false;
         }
         if waited.as_secs_f64() > period.as_secs_f64() * STRETCH_WAIT_FACTOR {
             true
         } else {
             self.stretch_probe = None;
+            self.fixed_confirm_streak = 0;
             false
         }
     }
@@ -297,6 +310,7 @@ impl VrrPacer {
             self.vrr_active = true;
             self.stretch_probe = None;
             self.fixed_confirmed_until = None;
+            self.fixed_confirm_streak = 0;
             self.active_recheck_at = None;
             self.active_snap = None;
             self.active_fixed_streak = 0;
@@ -319,6 +333,7 @@ impl VrrPacer {
                 self.vrr_active = true;
                 self.stretch_probe = None;
                 self.fixed_confirmed_until = None;
+                self.fixed_confirm_streak = 0;
                 self.active_recheck_at = None;
                 self.active_snap = None;
                 self.active_fixed_streak = 0;
@@ -328,9 +343,15 @@ impl VrrPacer {
             if swap_ticks.is_some_and(|ticks| ticks <= fixed_ceiling)
                 || comp_ticks.is_some_and(|ticks| ticks <= fixed_ceiling)
             {
-                self.fixed_confirmed_until = Some(now + FIXED_PROBE_BACKOFF);
-                self.stretch_probe = None;
-                return false;
+                self.fixed_confirm_streak = self.fixed_confirm_streak.saturating_add(1);
+                if self.fixed_confirm_streak >= FIXED_CONFIRM_STREAK {
+                    self.fixed_confirmed_until = Some(now + FIXED_PROBE_BACKOFF);
+                    self.fixed_confirm_streak = 0;
+                    self.stretch_probe = None;
+                    return false;
+                }
+            } else if swap_ticks.is_some() || comp_ticks.is_some() {
+                self.fixed_confirm_streak = 0;
             }
         }
 
@@ -868,8 +889,9 @@ mod tests {
         );
         p.note_present(after_idle);
 
-        // 3. A 125 Hz drag (8 ms gaps) on a fixed 240 Hz desktop probes at most twice to confirm
-        //    fixed 240 Hz, then backs off instead of polling stats on every 8 ms move.
+        // 3. A 125 Hz drag (8 ms gaps) on a fixed 240 Hz desktop confirms fixed 240 Hz across
+        //    two consecutive nominal intervals (three wakes), then backs off instead of polling
+        //    stats on every 8 ms move.
         let w1 = after_idle + Duration::from_millis(8);
         assert!(p.on_signal_wake(w1));
         assert!(!p.observe_stretch(
@@ -895,9 +917,24 @@ mod tests {
         ));
         p.note_present(w2);
 
+        let w3 = w2 + Duration::from_millis(8);
+        assert!(p.on_signal_wake(w3));
+        assert!(!p.observe_stretch(
+            w3,
+            Some(swap(14, 104, 1_000_000 + 4 * P240_TICKS)),
+            Some(comp(
+                104,
+                104,
+                P240_TICKS as u64,
+                1_000_000 + 4 * P240_TICKS as u64,
+            )),
+            FREQ,
+        ));
+        p.note_present(w3);
+
         // Next 8 ms wakes on the confirmed fixed 240 Hz desktop must skip probing.
         for k in 1..=10u64 {
-            let wk = w2 + Duration::from_millis(k * 8);
+            let wk = w3 + Duration::from_millis(k * 8);
             assert!(
                 !p.on_signal_wake(wk),
                 "confirmed fixed 240 Hz desktop must back off stretch probing on 125 Hz move {k}"
@@ -907,10 +944,71 @@ mod tests {
 
         // Clearing backoff (e.g. WM_ACTIVATE after switching to a VRR game) re-enables probing immediately.
         p.clear_fixed_backoff();
-        let after_activate = w2 + Duration::from_millis(88);
+        let after_activate = w3 + Duration::from_millis(88);
         assert!(
             p.on_signal_wake(after_activate),
             "clear_fixed_backoff must allow immediate probing after activation"
         );
+    }
+
+    /// Failing-first test: a single 1-refresh nominal jitter sample at the start of a VRR drag
+    /// (observed in live Deadlock Esc Run 3 frames 5->6) must not engage `FIXED_PROBE_BACKOFF`
+    /// and suppress VRR detection for the rest of the stroke.
+    #[test]
+    fn single_nominal_jitter_frame_does_not_lock_out_vrr_detection() {
+        let mut p = VrrPacer::new();
+        p.set_nominal_for_test(Some(P240));
+        let t0 = Instant::now();
+        p.note_present(t0);
+
+        // Frame 5: stretched wake, baseline comp sample.
+        let t1 = t0 + Duration::from_micros(11_260);
+        assert!(p.on_signal_wake(t1));
+        assert!(!p.observe_stretch(
+            t1,
+            None,
+            Some(comp(100, 100, P240_TICKS as u64, 5_000_000)),
+            FREQ,
+        ));
+        p.note_present(t1);
+
+        // Frame 6: stretched wake, single-refresh 4.17 ms DWM jitter sample -> must NOT engage
+        // fixed-rate backoff from a single observation.
+        let t2 = t1 + Duration::from_micros(11_180);
+        assert!(p.on_signal_wake(t2));
+        assert!(!p.observe_stretch(
+            t2,
+            None,
+            Some(comp(
+                101,
+                101,
+                P240_TICKS as u64,
+                5_000_000 + P240_TICKS as u64
+            )),
+            FREQ,
+        ));
+        p.note_present(t2);
+
+        // Frame 7: next 10.9 ms VRR wake must still be probed and immediately confirm VRR!
+        let t3 = t2 + Duration::from_micros(10_900);
+        assert!(
+            p.on_signal_wake(t3),
+            "single nominal jitter frame must not engage fixed-rate backoff"
+        );
+        assert!(
+            p.observe_stretch(
+                t3,
+                None,
+                Some(comp(
+                    102,
+                    102,
+                    P240_TICKS as u64,
+                    5_000_000 + P240_TICKS as u64 + 109_000
+                )),
+                FREQ,
+            ),
+            "VRR must confirm on the immediately following stretched refresh"
+        );
+        assert!(p.is_vrr_active());
     }
 }
