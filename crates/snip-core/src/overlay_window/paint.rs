@@ -551,16 +551,21 @@ impl State {
                 continue;
             }
             let origin = w.monitor.bounds;
-            if want_selection_now.is_none() && !freeze_exit {
-                w.selection_line.fallback_marks = false;
-            }
+            let marks_has_fallback = w
+                .marks
+                .presented
+                .as_ref()
+                .is_some_and(Footprint::selection_on_marks);
+            // Outside an ordinary frozen exit (`freeze_exit`), start every eligible frame with
+            // `selection_on_marks = false` so a one-time `SelectionLine` failure retries on the
+            // next eligible frame. While `marks_has_fallback` is true, `marks_due` is guaranteed
+            // true (because `Footprint::selection_on_marks` flips true -> false), so the deferral
+            // gate below holds recovery until `marks` can actually present and clear its fallback
+            // dim/frame pixels together with restoring compositor layers.
             let mut selection_on_marks = if freeze_exit {
-                w.marks
-                    .presented
-                    .as_ref()
-                    .is_some_and(Footprint::selection_on_marks)
+                marks_has_fallback
             } else {
-                w.selection_line.fallback_marks
+                false
             };
             // The compositor's dim, in window pixels; `None` when the marks layer paints it.
             // On an ordinary exit (`freeze_exit`), dim bands stay frozen at the last displayed
@@ -820,13 +825,14 @@ impl State {
                         }
                     };
                     if can_present_now {
-                        marks_due = true;
+                        marks_due = w.marks.presented.is_none() || w.marks.shown_key != Some(key);
                     } else {
                         marks_due = false;
                         fallback_marks_pending = true;
                     }
                 }
             }
+            let recovering_fallback = marks_has_fallback && !selection_on_marks;
             // Whether painting the picture surface needs the window's single compositor commit.
             let mut picture_needs_commit = false;
             if picture_due || marks_due {
@@ -950,9 +956,10 @@ impl State {
                         let finishing = Instant::now();
                         p.finish()?;
                         let marking = Instant::now();
-                        // The frame that brings the marks waits for its drawing alone, not
+                        // The frame that brings the marks (or clears fallback dim/frame pixels
+                        // while recovering compositor layers) waits for its drawing alone, not
                         // for what its present queues ([`Target::mark_drawn`]).
-                        if unveiling && matches!(changed, Changed::Whole) {
+                        if (unveiling || recovering_fallback) && matches!(changed, Changed::Whole) {
                             layer.target.mark_drawn();
                         }
                         // The frame that brings the marks: where its paint went, for the log.
@@ -1272,6 +1279,12 @@ impl State {
                     commit = true;
                 }
             }
+            // When recovering from a one-time `SelectionLine` failure back to compositor layers,
+            // wait for the GPU draw that removed the fallback dim/frame pixels from `marks` before
+            // committing the restored compositor bands and `SelectionLine` together.
+            if recovering_fallback && presented_marks && !unveiling {
+                let _ = frame_drawn_now(&mut w.marks.target);
+            }
             // Quick markup drawings and Scan text highlights sit on `Layers::underlay`
             // (directly above the frozen picture and below `dim_group` and `SelectionLine`).
             // Updated in the same commit as `dim_bands` and `SelectionLine` so resizing a
@@ -1343,6 +1356,7 @@ impl State {
                 || (w.veiled && w.unveil_tries > 0);
             w.marks_waiting = marks_animating
                 || fallback_marks_pending
+                || (selection_on_marks && motion.exiting_marks_fade.is_some())
                 || !w.picture_shown
                 || w.marks.presented.is_none()
                 || (painted_dim && (rising || picker_running))
@@ -1991,8 +2005,7 @@ fn window_waits_frame_driven(
                 w.vblank.nominal_period(),
             )
         });
-    let input_due =
-        taker == Taker::Input && (w.vblank.input_frame_due(since) || game_input_due);
+    let input_due = taker == Taker::Input && (w.vblank.input_frame_due(since) || game_input_due);
     let waits_for_marks = !w.signal_taken && w.marks.target.frame_waitable().is_some();
     let underlay_period = w
         .vblank

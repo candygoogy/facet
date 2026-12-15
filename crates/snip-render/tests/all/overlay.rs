@@ -1296,6 +1296,50 @@ fn quick_markup_and_text_highlights_sit_under_the_selection_frame() {
     });
 }
 
+/// Round 3 Finding 4: while `selection_on_marks` fallback is active during a recording hand-off
+/// exit fade, `paint_marks` must paint the retracting/fading selection frame matching
+/// `paint_overlay`, and `changed_parts` must dirty the frame ring as the fade progresses.
+#[test]
+fn exiting_fallback_marks_paints_recording_fade_matching_paint_overlay() {
+    use snip_render::{Changed, changed_parts, footprint};
+
+    with_selected(true, 125, 0.6, true, |r, image, base_view| {
+        let mut prev_fp = None;
+        for fade in [1.0_f32, 0.55, 0.0] {
+            let mut motion = Motion::SETTLED;
+            motion.exiting_marks_fade = Some(fade);
+            let mut v = OverlayView {
+                motion: &motion,
+                markup: MarkupView {
+                    selection_on_marks: true,
+                    ..base_view.markup
+                },
+                size_label: base_view.size_label.clone(),
+                ..*base_view
+            };
+            let expected = paint(r, v.monitor, |p| paint_overlay(p, image, &v));
+            let pic = paint(r, v.monitor, |p| paint_picture(p, image, v.monitor));
+            let marks = paint(r, v.monitor, |p| paint_marks(p, image, &v));
+            let shown = compose(&pic, &marks, 1.0);
+            let (off, _) = differences(&shown, &expected, |_, _| true);
+            assert!(
+                off <= 2,
+                "fallback exit marks at fade {fade} differed from paint_overlay by {off}/255"
+            );
+            let fp = footprint(&v);
+            if let Some(before) = prev_fp.as_ref() {
+                let changed = changed_parts(Some(before), &fp);
+                assert!(
+                    !matches!(&changed, Changed::Parts(p) if p.is_empty()),
+                    "changed_parts must dirty the selection ring when exiting_marks_fade changes to {fade}"
+                );
+            }
+            prev_fp = Some(fp);
+            v.markup.selection_on_marks = false;
+        }
+    });
+}
+
 #[test]
 fn the_compositor_fade_of_the_exit_shows_what_one_surface_painted_at_that_dim() {
     // Closing, the marks layer holds nothing but a freeform shape's dim: the compositor's

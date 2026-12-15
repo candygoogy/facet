@@ -1668,9 +1668,11 @@ fn early_drag_while_veiled_never_splits_dim_bands_and_selection_line() {
     end_fades(&mut overlay);
 }
 
-/// Finding 1: if `show_selection_line` fails, the overlay must never commit a bare dim hole
-/// with no frame; it falls back to painting both dim and rectangle frame on `marks` (with
-/// compositor bands cleared).
+/// Finding 1 & Round 3 Finding 4: if `show_selection_line` fails once, the overlay must never
+/// commit a bare dim hole with no frame (falling back to painting both dim and frame on `marks`
+/// with compositor bands cleared), must retry and recover atomically on the next eligible frame
+/// (clearing fallback pixels on `marks` together with restoring compositor layers), and must
+/// keep painting the recording hand-off exit fade on `marks` while fallback is active.
 #[test]
 fn selection_line_failure_falls_back_to_marks_without_leaving_a_bare_dim_hole() {
     let bounds = rect(0, 0, 1280, 720);
@@ -1681,20 +1683,22 @@ fn selection_line_failure_falls_back_to_marks_without_leaving_a_bare_dim_hole() 
         .unwrap();
     end_fades(&mut overlay);
     overlay.state.borrow().windows[0].stack.clear_commits();
-    overlay.state.borrow_mut().windows[0]
-        .selection_line
-        .fail_next_show = true;
 
     overlay.state.borrow_mut().on_down(at(100, 120));
     turn(&mut overlay);
+    // Inject a one-time failure before moving to x=500, then continue moving to 600 and 700.
+    overlay.state.borrow_mut().windows[0]
+        .selection_line
+        .fail_next_show = true;
     overlay.state.borrow_mut().on_move(at(500, 420), true);
     turn(&mut overlay);
 
-    // No commit may ever show a compositor dim hole without SelectionLine.
+    // Move 1 (x=500): fault consumed -> fallback on marks, compositor bands cleared.
     assert_commits_lockstep(&overlay, bounds, "SelectionLine failure fallback");
     {
         let state = overlay.state.borrow();
         let w = &state.windows[0];
+        assert!(w.selection_line.fallback_marks);
         assert_eq!(
             w.stack.bands(),
             [None; 4],
@@ -1710,12 +1714,111 @@ fn selection_line_failure_falls_back_to_marks_without_leaving_a_bare_dim_hole() 
         );
     }
 
-    // Releasing and clearing the selection ends cleanly; next capture recovers.
-    overlay.state.borrow_mut().on_up(at(500, 420));
+    // Move 2 (x=600): retries and recovers atomically back to compositor SelectionLine + bands.
+    overlay.state.borrow_mut().on_move(at(600, 420), true);
+    turn(&mut overlay);
+    assert_commits_lockstep(&overlay, bounds, "SelectionLine recovery move 2");
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert!(
+            !w.selection_line.fallback_marks,
+            "one-time SelectionLine failure must recover on the next eligible frame"
+        );
+        assert_eq!(w.selection_line.placed(), Some(rect(100, 120, 601, 421)));
+        assert_eq!(
+            hole_of_bands(w.stack.bands(), bounds),
+            Some(rect(100, 120, 601, 421))
+        );
+        assert!(
+            w.marks
+                .presented
+                .as_ref()
+                .is_some_and(|f| !f.painted_dim() && !f.selection_on_marks()),
+            "recovering to compositor layers must clear fallback dim and frame pixels from marks"
+        );
+    }
+
+    // Move 3 (x=700): stays on compositor SelectionLine + bands.
+    overlay.state.borrow_mut().on_move(at(700, 420), true);
+    turn(&mut overlay);
+    assert_commits_lockstep(&overlay, bounds, "SelectionLine recovered move 3");
+    assert_eq!(
+        overlay.state.borrow().windows[0].selection_line.placed(),
+        Some(rect(100, 120, 701, 421))
+    );
+
+    // Recording hand-off with a failure right before clicking Record: paints fallback fade on
+    // marks while held, then recovers on the next frame turn.
+    overlay.state.borrow_mut().on_up(at(700, 420));
     settle_frames(&mut overlay);
-    assert_commits_lockstep(&overlay, bounds, "SelectionLine failure fallback standing");
     overlay.state.borrow_mut().finish_cancelled();
     end_fades(&mut overlay);
+
+    let (mut rec, rec_layout) = hidden_overlay(bounds, false);
+    rec.set_video(true, false);
+    rec.set_unified_overlay(true);
+    rec.set_record_countdown(true);
+    rec.state.borrow_mut().animations_override = Some(true);
+    let frozen = grey_frozen(&mut rec, &rec_layout);
+    rec.show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    settle_frames(&mut rec);
+    rec.state.borrow_mut().on_down(at(200, 200));
+    rec.state.borrow_mut().on_move(at(800, 600), true);
+    rec.state.borrow_mut().on_up(at(800, 600));
+    settle_frames(&mut rec);
+    rec.state.borrow().windows[0].stack.clear_commits();
+    rec.state.borrow_mut().windows[0]
+        .selection_line
+        .fail_next_show = true;
+    let record_btn = toolbar_button(&rec, ControlId::RecordSelection);
+    rec.state.borrow_mut().on_down(record_btn);
+    rec.state.borrow_mut().on_up(record_btn);
+    // First hand-off paint hits the injected fault: fallback paints dim + fading frame on marks.
+    if rec.state.borrow().windows[0].selection_line.fail_next_show {
+        turn(&mut rec);
+    }
+    assert!(
+        !rec.state.borrow().windows[0].selection_line.fail_next_show,
+        "recording hand-off must attempt SelectionLine on its first frame"
+    );
+    {
+        let state = rec.state.borrow();
+        let w = &state.windows[0];
+        assert!(w.selection_line.fallback_marks);
+        assert_eq!(w.stack.bands(), [None; 4]);
+        assert!(
+            w.marks
+                .presented
+                .as_ref()
+                .is_some_and(|f| f.painted_dim() && f.selection_on_marks()),
+            "recording hand-off fallback must paint dim and exit frame on marks"
+        );
+    }
+    // Next frame turn recovers cleanly back to compositor SelectionLine + dim bands.
+    turn(&mut rec);
+    assert_commits_lockstep(&rec, bounds, "recording hand-off recovery");
+    {
+        let state = rec.state.borrow();
+        let w = &state.windows[0];
+        assert!(
+            !w.selection_line.fallback_marks,
+            "recording hand-off must recover SelectionLine on the next eligible frame"
+        );
+        assert_eq!(
+            hole_of_bands(w.stack.bands(), bounds),
+            Some(rect(200, 200, 801, 601))
+        );
+        assert!(
+            w.marks
+                .presented
+                .as_ref()
+                .is_some_and(|f| !f.painted_dim() && !f.selection_on_marks())
+        );
+    }
+    rec.release_record_hold();
+    rec.end_exit();
 }
 
 /// Cost note: Text extractor pre-warms the `thin` variant of `SelectionLine` (both on direct

@@ -179,13 +179,15 @@ impl Window {
             }
             Err(e) => {
                 warn!("overlay: the selection line failed: {e}");
+                let was_visible =
+                    from.is_some() || self.stack.selection_set() != MarksSet::Held(0.0);
                 self.selection_line.repaint = false;
                 self.selection_line.shown = None;
                 self.selection_line.look = None;
                 self.selection_line.fallback_marks = true;
                 let _ = self.stack.hide_selection();
                 Ok(SelectionLineDone {
-                    changed: true,
+                    changed: was_visible,
                     fallback_marks: true,
                 })
             }

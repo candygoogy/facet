@@ -2728,8 +2728,9 @@ fn paint_overlay_in(
         glow(p);
         // During a recording hand-off, smoothly retract and fade the selection's brackets,
         // side pills and dashed border right as the 2-DIP accent recording border fades in.
-        // On the marks layer, the compositor's selection line owns this fade.
-        if !marks_only
+        // On the marks layer, the compositor's selection line owns this fade unless fallback
+        // painted the selection frame on marks (`view.markup.selection_on_marks`).
+        if (!marks_only || view.markup.selection_on_marks)
             && let Some(fade) = view.motion.exiting_marks_fade
             && fade > 0.0
             && let Shape::Rect(r, handles) = shape
@@ -3899,6 +3900,9 @@ pub struct Footprint {
     lens: Option<(u64, Rect)>,
     /// The selection's outline pulse, by its strength's bits.
     flash: Option<u32>,
+    /// Recording hand-off selection-frame exit fade opacity (by its bits), tracked only while
+    /// fallback paints the exiting selection frame on `marks`.
+    exiting_marks_fade: Option<u32>,
     /// A hash of the start-over hint and its opacity, and its area, shadow included.
     hint: Option<(u64, Rect)>,
     /// The Text extractor's part.
@@ -5014,6 +5018,11 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
             .border_flash
             .filter(|f| *f > 0.0)
             .map(f32::to_bits),
+        exiting_marks_fade: view
+            .motion
+            .exiting_marks_fade
+            .filter(|&f| view.exiting && view.markup.selection_on_marks && f > 0.0)
+            .map(f32::to_bits),
         hint: view.markup.hint.and_then(|t| {
             let mut h = DefaultHasher::new();
             t.hash(&mut h);
@@ -5234,6 +5243,14 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
                     parts.extend(ring_outside(*rect, glow));
                 }
                 Mark::Points(stroke) => parts.push(grow_px(stroke.bounds, glow)),
+            }
+        }
+    }
+    if before.exiting_marks_fade != now.exiting_marks_fade {
+        for mark in [&before.mark, &now.mark] {
+            if let Mark::Rect(rect) = mark {
+                let (buf, n) = ring_bands(*rect, reach, inner_reach);
+                parts.extend_from_slice(&buf[..n]);
             }
         }
     }
