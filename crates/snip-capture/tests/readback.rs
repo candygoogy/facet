@@ -154,16 +154,20 @@ fn a_large_selection_is_copied_on_the_copy_thread() {
     woken.wake_with(std::sync::Arc::new(move || {
         let _ = woke_tx.lock().map(|t| t.send(()));
     }));
+    // The copy thread can be done before the poll that handed the picture over returns, and
+    // that poll then brings it back: the wake still comes.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !woken.copying() {
-        assert!(woken.poll().unwrap().is_none(), "came back before the copy");
+    let mut back = None;
+    while back.is_none() && !woken.copying() {
+        back = woken.poll().unwrap();
         assert!(Instant::now() < deadline, "never handed to the copy thread");
     }
     assert!(
         woke_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
         "not woken"
     );
-    assert_eq!(woken.poll().unwrap().as_ref(), Some(&picture));
+    let back = back.or_else(|| woken.poll().unwrap());
+    assert_eq!(back.as_ref(), Some(&picture));
     let b = &picture.bitmap;
     assert_eq!((b.size.w, b.size.h), (1600, 768));
     assert_eq!(b.pixel(1000, 700), Some([232, 188, 50, 255]));

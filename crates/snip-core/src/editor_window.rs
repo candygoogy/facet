@@ -717,6 +717,10 @@ struct State {
     )>,
     #[cfg(test)]
     recheck_samples: std::collections::VecDeque<Option<compositor_stats::DetailedCounts>>,
+    /// The time the VRR pacer reads instead of the real clock, when a test sets it
+    /// ([`State::pacer_now`]).
+    #[cfg(test)]
+    pacer_clock: Option<Instant>,
     /// `collect_changes()` was deferred during a `driven()` drag so 1-8 kHz input does not
     /// re-hash `shown_now()` until the swap chain's next frame signal.
     schedule_pending: bool,
@@ -1204,6 +1208,8 @@ impl Editor {
             stretch_samples: std::collections::VecDeque::new(),
             #[cfg(test)]
             recheck_samples: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            pacer_clock: None,
             schedule_pending: false,
             frame_in_hand: false,
             wheeled: false,
@@ -5294,6 +5300,16 @@ impl State {
         }
     }
 
+    /// Now, for the VRR pacer's input and present times: the real clock, or in a test the
+    /// time it set, so pacing tests don't depend on how fast the machine runs them.
+    fn pacer_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.pacer_clock {
+            return now;
+        }
+        Instant::now()
+    }
+
     /// Collects what changed since the last frame and paints it now if the display can
     /// take a frame, else when it can ([`Editor::on_frame`]).
     fn schedule(&mut self) {
@@ -5301,7 +5317,7 @@ impl State {
         let in_hand = self.frame_in_hand;
         if self.show && self.pacer.is_vrr_active() {
             self.pacer.ensure_nominal(self.hwnd);
-            let now = Instant::now();
+            let now = self.pacer_now();
             if self.pacer.needs_idle_recheck(now) {
                 let comp = self.sample_for_recheck();
                 self.pacer
@@ -5791,7 +5807,7 @@ impl State {
             (None, false) => target.present(),
         });
         let present_ts = if immediate || self.pacer.is_vrr_active() {
-            Instant::now()
+            self.pacer_now()
         } else {
             now
         };
@@ -10043,6 +10059,9 @@ mod tests {
         let waitable = {
             let mut s = e.state.borrow_mut();
             s.pacer.set_nominal_for_test(Some(p240));
+            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
+            // on how fast the machine runs it.
+            s.pacer_clock = Some(Instant::now());
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 11));
             s.paint_now().unwrap();
             s.show = true;
@@ -10067,9 +10086,15 @@ mod tests {
             ));
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
+        let clock = || e.state.borrow().pacer_clock.unwrap();
+        let advance = |by: Duration| {
+            let mut s = e.state.borrow_mut();
+            s.pacer_clock = s.pacer_clock.map(|t| t + by);
+        };
+        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
         click(&e, ControlId::Pen);
         if e.frame_waits().is_some() {
-            e.on_frame(Some(waitable));
+            frame(waitable);
         }
         assert!(
             !e.state.borrow().pacer.is_vrr_active(),
@@ -10083,15 +10108,15 @@ mod tests {
         let f_pt = over(&e, 190.0, 75.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, a);
         if e.frame_waits().is_some() {
-            e.on_frame(Some(waitable));
+            frame(waitable);
         }
         // Two consecutive stretched waits (> 1.35 * 4.167 ms) confirm VRR via the 60 Hz samples.
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, b);
-        std::thread::sleep(Duration::from_millis(8));
-        e.on_frame(Some(waitable));
+        advance(Duration::from_millis(8));
+        frame(waitable);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, c);
-        std::thread::sleep(Duration::from_millis(8));
-        e.on_frame(Some(waitable));
+        advance(Duration::from_millis(8));
+        frame(waitable);
         assert!(e.state.borrow().pacer.is_vrr_active(), "VRR confirmed");
 
         // Move immediately inside the 7.3 ms VRR drag interval coalesces onto the lazy
@@ -10106,11 +10131,12 @@ mod tests {
             "fast move inside VRR drag interval must not interleave frame_waitable"
         );
         let cd_due = e.state.borrow().pacer.cooldown_deadline().unwrap();
+        e.state.borrow_mut().pacer_clock = Some(cd_due);
         e.on_frame_timed(Some(cd_h), cd_due, None);
         assert!(e.frame_waits().is_none(), "cooldown cleared after paint");
 
         // Move past the 7.3 ms gap presents immediately with sync_interval = 0.
-        std::thread::sleep(Duration::from_millis(9));
+        advance(Duration::from_millis(9));
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, f_pt);
         assert!(
             e.frame_waits().is_none(),
@@ -10118,7 +10144,7 @@ mod tests {
         );
         send(&e, WM_LBUTTONUP, 0, f_pt);
         if let Some(h) = e.frame_waits() {
-            e.on_frame(Some(h));
+            frame(h);
         }
         assert!(e.frame_waits().is_none(), "no idle waits once stroke ends");
 
