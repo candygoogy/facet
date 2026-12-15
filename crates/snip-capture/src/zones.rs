@@ -362,6 +362,14 @@ fn page_surface(w: Rect, z: &Zone) -> bool {
         && r.bottom.abs_diff(w.bottom) <= w.height() / 16
 }
 
+/// Minimum number of vertically stacked, horizontally aligned generic `Group` rows needed
+/// to treat sub-48px `Group` rows (such as Raycast ControlView rows) as non-sparse content.
+const GROUP_ROW_MIN_COUNT: usize = 3;
+/// Maximum `left` / `width` difference in pixels for generic `Group` rows to count as aligned.
+const GROUP_ROW_ALIGN_PX: u32 = 4;
+/// Maximum vertical rounding overlap in pixels allowed between adjacent stacked `Group` rows.
+const GROUP_ROW_OVERLAP_PX: i32 = 2;
+
 /// True when `z` (clipped to `r`) is a substantial interior control: at least 48x48 px,
 /// or a selectable/list row at least 20 px tall (such as 36 px-high Raycast list items
 /// at 100 % DPI).
@@ -369,13 +377,69 @@ fn useful_interior_part(z: &Zone, r: Rect) -> bool {
     if r.width() >= 48 && r.height() >= 48 {
         return true;
     }
-    match z.control {
-        // Selectable list/menu/tree/data rows: ListItem, MenuItem, TreeItem, DataItem.
-        50_007 | 50_011 | 50_024 | 50_029 => r.width() >= 48 && r.height() >= 20,
-        // Wide Group rows (e.g. Raycast exposes list items as ControlView Groups).
-        50_026 => r.width() >= 96 && r.height() >= 20,
-        _ => false,
+    // Selectable list/menu/tree/data rows: ListItem, MenuItem, TreeItem, DataItem.
+    matches!(z.control, 50_007 | 50_011 | 50_024 | 50_029) && r.width() >= 48 && r.height() >= 20
+}
+
+/// True when `z` (clipped to `r`) is a candidate generic `Group` row (e.g. Raycast exposes
+/// list items as ControlView Groups). A single `Group` does not count on its own; see
+/// [`has_aligned_group_rows`].
+fn group_row_candidate(z: &Zone, r: Rect) -> bool {
+    z.control == 50_026 && r.width() >= 96 && r.height() >= 20
+}
+
+/// True when `rows` contains at least [`GROUP_ROW_MIN_COUNT`] vertically stacked `Group`
+/// rows sharing the same `left` and `width` within [`GROUP_ROW_ALIGN_PX`].
+fn has_aligned_group_rows(rows: &mut [Rect]) -> bool {
+    if rows.len() < GROUP_ROW_MIN_COUNT {
+        return false;
     }
+    rows.sort_unstable_by_key(|r| (r.left, r.width()));
+    let mut ys: Vec<(i32, i32)> = Vec::new();
+    for i in 0..rows.len() {
+        let anchor = rows[i];
+        if i > 0 && anchor.left == rows[i - 1].left && anchor.width() == rows[i - 1].width() {
+            continue;
+        }
+        ys.clear();
+        for r in &rows[i..] {
+            if r.left.abs_diff(anchor.left) > GROUP_ROW_ALIGN_PX {
+                break;
+            }
+            if r.width().abs_diff(anchor.width()) <= GROUP_ROW_ALIGN_PX {
+                ys.push((r.top, r.bottom));
+            }
+        }
+        if ys.len() < GROUP_ROW_MIN_COUNT {
+            continue;
+        }
+        ys.sort_unstable_by_key(|&(top, bottom)| (bottom, top));
+        let mut count = 1usize;
+        let mut prev_bottom = ys[0].1;
+        for &(top, bottom) in &ys[1..] {
+            if top.saturating_add(GROUP_ROW_OVERLAP_PX) >= prev_bottom && bottom > prev_bottom {
+                count += 1;
+                prev_bottom = bottom;
+                if count >= GROUP_ROW_MIN_COUNT {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_useful_interior(items: impl IntoIterator<Item = (Zone, Rect)>) -> bool {
+    let mut group_rows = Vec::new();
+    for (z, r) in items {
+        if useful_interior_part(&z, r) {
+            return true;
+        }
+        if group_row_candidate(&z, r) {
+            group_rows.push(r);
+        }
+    }
+    has_aligned_group_rows(&mut group_rows)
 }
 
 /// True when `tree` contains at least one UI Automation part beyond near-full window/page
@@ -404,19 +468,18 @@ fn sparse(tree: &ZoneTree) -> bool {
         .take_while(|z| u64::from(z.rect.width()) * u64::from(z.rect.height()) >= half)
         .find(|z| page_surface(w, z))
     {
-        return !tree.zones().any(|z| {
-            z.rect
-                .intersect(&page.rect)
-                .is_some_and(|r| useful_interior_part(&z, r) && !fills_client(page.rect, r))
-        });
+        return !has_useful_interior(tree.zones().filter_map(|z| {
+            let r = z.rect.intersect(&page.rect)?;
+            (!fills_client(page.rect, r)).then_some((z, r))
+        }));
     }
-    !tree.zones().skip(1).any(|z| {
+    !has_useful_interior(tree.zones().skip(1).filter_map(|z| {
         let r = z.rect;
-        useful_interior_part(&z, r)
-            && r.bottom.abs_diff(w.top) > w.height() / 8
+        (r.bottom.abs_diff(w.top) > w.height() / 8
             && r.top.abs_diff(w.bottom) > w.height() / 8
-            && !fills_client(w, r)
-    })
+            && !fills_client(w, r))
+        .then_some((z, r))
+    }))
 }
 
 /// The zones of the windows the pointer has been over during one overlay session, filled
@@ -1296,14 +1359,15 @@ fn host_document_state(area: Rect, parts: &[Zone], occluders: &[Rect]) -> HostDo
 }
 
 /// True when unoccluded `parts` inside `area` contain no substantial interior control
-/// (see [`useful_interior_part`]), matching `sparse`'s page-content rule.
+/// (see [`has_useful_interior`]), matching `sparse`'s page-content rule.
 fn renderer_sparse(area: Rect, parts: &[Zone], occluders: &[Rect]) -> bool {
-    !parts.iter().any(|z| {
-        occluders.iter().all(|c| z.rect.intersect(c).is_none())
-            && z.rect
-                .intersect(&area)
-                .is_some_and(|r| useful_interior_part(z, r) && !fills_client(area, r))
-    })
+    !has_useful_interior(parts.iter().filter_map(|&z| {
+        if !occluders.iter().all(|c| z.rect.intersect(c).is_none()) {
+            return None;
+        }
+        let r = z.rect.intersect(&area)?;
+        (!fills_client(area, r)).then_some((z, r))
+    }))
 }
 
 enum WindowSnapshot {
@@ -3690,6 +3754,99 @@ mod tests {
             Some(rect(0, 0, 200, 600)),
             "still-sparse retry must not overwrite inferred panels"
         );
+    }
+
+    #[test]
+    fn single_generic_group_stays_sparse_while_stacked_aligned_group_rows_and_list_items_count() {
+        let part = |control, r, depth| Zone {
+            rect: r,
+            kind: ZoneKind::Part,
+            control,
+            depth,
+        };
+        let window = rect(0, 0, 800, 600);
+        let single_group = part(50_026, rect(100, 200, 200, 224), 1);
+
+        // A single 100x24 generic Group in an otherwise empty 800x600 window must remain
+        // sparse so panel inference is not suppressed.
+        let single_tree = ZoneTree::new(window, [single_group]);
+        assert!(
+            sparse(&single_tree),
+            "single 100x24 generic Group must not suppress panel inference"
+        );
+
+        // Inside a WebView2 Document, a single 100x24 generic Group (or nested duplicates at
+        // the same rect, or only two rows) must stay sparse so the cold retry is not suppressed.
+        let doc = part(50_030, window, 1);
+        let single_in_doc = [doc, part(50_026, rect(100, 200, 200, 224), 2)];
+        assert!(
+            matches!(
+                host_document_state(window, &single_in_doc, &[]),
+                HostDocument::Sparse
+            ),
+            "single 100x24 Group inside WebView2 Document must not suppress cold retry"
+        );
+        let nested_dup_groups = [
+            doc,
+            part(50_026, rect(100, 200, 200, 224), 2),
+            part(50_026, rect(100, 200, 200, 224), 3),
+            part(50_026, rect(100, 200, 200, 224), 4),
+        ];
+        assert!(
+            matches!(
+                host_document_state(window, &nested_dup_groups, &[]),
+                HostDocument::Sparse
+            ),
+            "nested duplicate 100x24 Groups must not count as stacked rows"
+        );
+        let two_rows = [
+            doc,
+            part(50_026, rect(12, 120, 788, 156), 2),
+            part(50_026, rect(12, 156, 788, 192), 2),
+        ];
+        assert!(
+            matches!(
+                host_document_state(window, &two_rows, &[]),
+                HostDocument::Sparse
+            ),
+            "fewer than 3 generic Group rows must remain sparse"
+        );
+
+        // Three stacked aligned generic Group rows (same x/width within a few px) count as
+        // useful interior content both in sparse() and inside a WebView2 Document.
+        let three_group_rows = [
+            doc,
+            part(50_026, rect(12, 120, 788, 156), 2),
+            part(50_026, rect(13, 156, 789, 192), 2),
+            part(50_026, rect(12, 192, 788, 228), 2),
+        ];
+        assert!(
+            !sparse(&ZoneTree::new(window, three_group_rows)),
+            "3+ stacked aligned generic Group rows must count as non-sparse"
+        );
+        assert!(
+            matches!(
+                host_document_state(window, &three_group_rows, &[]),
+                HostDocument::Warm
+            ),
+            "3+ stacked aligned generic Group rows inside Document must mark it warm"
+        );
+
+        // Selectable item controls stay non-sparse even as a single row.
+        for control in [50_007, 50_011, 50_024, 50_029] {
+            let item = part(control, rect(100, 200, 200, 224), 2);
+            assert!(
+                !sparse(&ZoneTree::new(window, [item])),
+                "control {control} row must stay non-sparse"
+            );
+            assert!(
+                matches!(
+                    host_document_state(window, &[doc, item], &[]),
+                    HostDocument::Warm
+                ),
+                "control {control} row inside Document must mark it warm"
+            );
+        }
     }
 
     #[test]

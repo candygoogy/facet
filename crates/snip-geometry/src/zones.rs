@@ -134,17 +134,7 @@ impl ZoneScale {
         let r = &z.rect;
         let min_area = match z.control {
             50_012 | 50_014 | 50_020 | 50_027 | 50_038 => return false,
-            // Buttons, selectable items, links and compact input controls.
-            50_000
-            | 50_002..=50_005
-            | 50_007
-            | 50_011
-            | 50_013
-            | 50_019
-            | 50_024
-            | 50_029
-            | 50_031
-            | 50_035 => self.default_area_px,
+            c if is_compact_control(c) => self.default_area_px,
             _ => self.content_area_px,
         };
         // Only a zone under the usual side pays for the look at its type.
@@ -152,6 +142,16 @@ impl ZoneScale {
         (side >= self.default_side_px || (side >= self.bar_side_px && is_bar(z.control)))
             && area(r) >= min_area
     }
+}
+
+/// Buttons, selectable items, links and compact input controls that light at
+/// [`DEFAULT_LEVEL_AREA_DIP2`] instead of [`CONTENT_AREA_DIP2`].
+fn is_compact_control(control: u16) -> bool {
+    matches!(
+        control,
+        50_000 | 50_002
+            ..=50_005 | 50_007 | 50_011 | 50_013 | 50_019 | 50_024 | 50_029 | 50_031 | 50_035
+    )
 }
 
 /// One UI Automation element from a window snapshot, in pre-order (every parent before its
@@ -418,10 +418,20 @@ impl ZoneTree {
         }
         let count = input.len();
         // Larger first, so every parent is placed before its children; among equals, outer
-        // kind and shallower source depth come first, then input order. Input orders are
-        // distinct, so an unstable sort gives the same order.
-        input
-            .sort_unstable_by_key(|(i, z)| (std::cmp::Reverse(area(&z.rect)), z.kind, z.depth, *i));
+        // kind comes first, then non-default / generic kinds before hover-eligible and
+        // interactive controls (so the interactive control wins `merge_inner`), then
+        // shallower source depth and input order. Input orders are distinct, so an unstable
+        // sort gives the same order.
+        input.sort_unstable_by_key(|(i, z)| {
+            (
+                std::cmp::Reverse(area(&z.rect)),
+                z.kind,
+                scale.worth_default(z),
+                is_compact_control(z.control),
+                z.depth,
+                *i,
+            )
+        });
         let mut zones = Vec::with_capacity(count + 1);
         zones.push(root);
         // Per placed zone: its input order (to keep children in it) and its parent.
@@ -1966,5 +1976,43 @@ mod tests {
             );
         }
         assert_eq!(pick(1756), Some(doc), "past the bridge, the page");
+    }
+
+    #[test]
+    fn equal_area_button_under_empty_wrapper_beats_identical_sibling_pane() {
+        let raw = |rect, parent, control| RawPart {
+            rect,
+            parent,
+            control,
+            skip: false,
+        };
+        let btn = rect(100, 100, 140, 132);
+        // 40x32 Button under an empty wrapper, followed by an identical sibling Pane.
+        // Both emit at depth 1 after the empty wrapper is dropped; the equal-area merge
+        // must keep the Button so it stays hover-eligible by default.
+        let parts = clip_parts_to_ancestors(
+            WINDOW,
+            &[
+                raw(Rect::default(), None, 50_033),
+                raw(btn, Some(0), 50_000),
+                raw(btn, None, 50_033),
+            ],
+        );
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].depth, 1);
+        assert_eq!(parts[1].depth, 1);
+
+        let scale = ZoneScale::new(100);
+        let tree = ZoneTree::at_scale(WINDOW, parts, scale);
+        let mut chain = tree.chain(Point { x: 120, y: 116 });
+        assert_eq!(chain.len(), 2);
+        assert_eq!(
+            chain[1].control, 50_000,
+            "Button must win equal-area merge over identical sibling Pane"
+        );
+        assert!(scale.worth_default(&chain[1]));
+        let picked = ZoneLevel::default().build(&mut chain, scale);
+        assert_eq!(picked.map(|z| z.rect), Some(btn));
+        assert_eq!(picked.map(|z| z.control), Some(50_000));
     }
 }
