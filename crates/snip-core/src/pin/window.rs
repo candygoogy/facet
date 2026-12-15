@@ -147,6 +147,10 @@ pub(super) enum Note {
 /// The queue the windows write into and the manager reads.
 pub(super) type Notes = Rc<RefCell<VecDeque<Note>>>;
 
+#[cfg(test)]
+type BoostTargetSampler =
+    Box<dyn FnMut(Option<snip_win::DisplayTargetKey>) -> Option<compositor_stats::DetailedCounts>>;
+
 /// The state of one pin window, shared by its [`PinWindow`] and its window procedure.
 pub(super) struct PinState {
     pub(super) id: Cell<PinId>,
@@ -238,7 +242,11 @@ pub(super) struct PinState {
     #[cfg(test)]
     boost_samples: RefCell<std::collections::VecDeque<Option<compositor_stats::DetailedCounts>>>,
     #[cfg(test)]
+    boost_target_sampler: RefCell<Option<BoostTargetSampler>>,
+    #[cfg(test)]
     boost_sample_queries: Cell<u32>,
+    #[cfg(test)]
+    boost_hz_queries: Cell<u32>,
     #[cfg(test)]
     test_screen_hz: RefCell<Vec<(Rect, f64)>>,
     notes: Notes,
@@ -272,7 +280,7 @@ impl PinBoostGate {
         self.comp_snap.is_some()
     }
 
-    fn check_monitor_changed(&mut self, hwnd: HWND) -> bool {
+    fn check_monitor_changed_with(&mut self, monitor_lookup: impl FnOnce() -> isize) -> bool {
         #[cfg(test)]
         if self.test_period_locked {
             return false;
@@ -280,8 +288,7 @@ impl PinBoostGate {
         if !self.nominal_checked {
             return false;
         }
-        // SAFETY: plain handle lookup on our window.
-        let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize;
+        let mon = monitor_lookup();
         if mon != self.monitor {
             self.invalidate_display();
             return true;
@@ -289,13 +296,16 @@ impl PinBoostGate {
         false
     }
 
-    fn ensure_nominal_with(&mut self, hwnd: HWND, hz_lookup: impl FnOnce(HWND) -> Option<f64>) {
+    fn ensure_nominal_with(
+        &mut self,
+        monitor_lookup: impl FnOnce() -> isize,
+        display_lookup: impl FnOnce(isize) -> (Option<f64>, Option<snip_win::DisplayTargetKey>),
+    ) {
         #[cfg(test)]
         if self.test_period_locked {
             return;
         }
-        // SAFETY: plain handle lookup on our window.
-        let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize;
+        let mon = monitor_lookup();
         if self.nominal_checked {
             if mon == self.monitor {
                 return;
@@ -304,10 +314,11 @@ impl PinBoostGate {
         }
         self.nominal_checked = true;
         self.monitor = mon;
-        self.nominal_period = hz_lookup(hwnd)
+        let (hz, target_key) = display_lookup(mon);
+        self.nominal_period = hz
             .filter(|&hz| hz > 0.0)
             .map(|hz| std::time::Duration::from_secs_f64(1.0 / hz));
-        self.target_key = snip_win::display_target_for_monitor(mon);
+        self.target_key = target_key;
     }
 
     fn invalidate_display(&mut self) {
@@ -339,14 +350,20 @@ impl PinBoostGate {
 
     fn needs_boost(
         &mut self,
-        hwnd: HWND,
         from_zoom: bool,
-        hz_lookup: impl FnOnce(HWND) -> Option<f64>,
+        monitor_lookup: impl FnOnce() -> isize,
+        display_lookup: impl FnOnce(isize) -> (Option<f64>, Option<snip_win::DisplayTargetKey>),
         sample_fn: impl FnOnce(
             Option<snip_win::DisplayTargetKey>,
         ) -> Option<compositor_stats::DetailedCounts>,
         qpc_freq: i64,
     ) -> bool {
+        // Check the window's actual monitor before trusting cached fixed-rate skips: zooming
+        // around a pointer on a neighbouring monitor can move the window's largest area across
+        // the boundary after `Placed.screen` already switched. On the steady same-monitor path,
+        // `ensure_nominal_with` stops after the cheap `MonitorFromWindow` handle comparison and
+        // queries neither refresh rate nor display config nor compositor statistics.
+        self.ensure_nominal_with(monitor_lookup, display_lookup);
         if from_zoom && self.fixed_zoom_skips > 0 {
             self.fixed_zoom_skips -= 1;
             return false;
@@ -354,7 +371,6 @@ impl PinBoostGate {
         if !from_zoom {
             self.fixed_zoom_skips = 0;
         }
-        self.ensure_nominal_with(hwnd, hz_lookup);
         let Some(period) = self.nominal_period else {
             return false;
         };
@@ -509,13 +525,65 @@ impl PinState {
         has
     }
 
+    #[cfg(test)]
+    fn test_monitor_for_window(&self, hwnd: HWND) -> Option<(isize, Rect)> {
+        let rect = window_rect(hwnd);
+        if rect == Rect::default() {
+            return None;
+        }
+        self.screens
+            .borrow()
+            .as_ref()
+            .map(|l| {
+                l.monitors()
+                    .iter()
+                    .filter_map(|m| m.bounds.intersect(&rect).map(|part| (part, m)))
+                    .max_by_key(|(part, _)| u64::from(part.width()) * u64::from(part.height()))
+                    .map(|(_, m)| m)
+                    .unwrap_or_else(|| l.nearest(centre(rect)))
+            })
+            .map(|m| (m.id.0 as isize, m.bounds))
+    }
+
+    fn lookup_monitor(&self, hwnd: HWND) -> isize {
+        #[cfg(test)]
+        {
+            if !self.test_screen_hz.borrow().is_empty()
+                && let Some((id, _)) = self.test_monitor_for_window(hwnd)
+            {
+                return id;
+            }
+        }
+        // SAFETY: plain handle lookup on our window.
+        unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize
+    }
+
+    fn lookup_target_key(&self, mon: isize) -> Option<snip_win::DisplayTargetKey> {
+        #[cfg(test)]
+        {
+            if !self.test_screen_hz.borrow().is_empty() {
+                return Some(snip_win::DisplayTargetKey {
+                    adapter_low: 0x3001,
+                    adapter_high: 0,
+                    vid_pn_source_id: mon as u32,
+                    vid_pn_target_id: mon as u32,
+                });
+            }
+        }
+        snip_win::display_target_for_monitor(mon)
+    }
+
     fn lookup_monitor_hz(&self, hwnd: HWND) -> Option<f64> {
         #[cfg(test)]
         {
+            self.boost_hz_queries.set(self.boost_hz_queries.get() + 1);
             let map = self.test_screen_hz.borrow();
             if !map.is_empty() {
-                let screen = self.placed.get().screen;
-                if let Some(&(_, hz)) = map.iter().find(|&&(r, _)| r == screen) {
+                let bounds = self
+                    .test_monitor_for_window(hwnd)
+                    .map(|(_, r)| r)
+                    .unwrap_or_else(|| self.placed.get().screen);
+                if let Some(&(_, hz)) = map.iter().find(|&&(r, _)| r == bounds) {
                     return Some(hz);
                 }
             }
@@ -531,6 +599,9 @@ impl PinState {
         {
             self.boost_sample_queries
                 .set(self.boost_sample_queries.get() + 1);
+            if let Some(sampler) = self.boost_target_sampler.borrow_mut().as_mut() {
+                return sampler(target);
+            }
             if let Some(sample) = self.boost_samples.borrow_mut().pop_front() {
                 return sample;
             }
@@ -667,7 +738,11 @@ impl PinWindow {
             #[cfg(test)]
             boost_samples: RefCell::new(std::collections::VecDeque::new()),
             #[cfg(test)]
+            boost_target_sampler: RefCell::new(None),
+            #[cfg(test)]
             boost_sample_queries: Cell::new(0),
+            #[cfg(test)]
+            boost_hz_queries: Cell::new(0),
             #[cfg(test)]
             test_screen_hz: RefCell::new(Vec::new()),
             notes: Rc::clone(notes),
@@ -723,8 +798,18 @@ impl PinWindow {
     /// compositor baseline once the pin window is placed on its monitor.
     pub(super) fn refresh_boost_gate(&self) {
         let mut gate = self.state.boost_gate.get();
-        if gate.check_monitor_changed(self.hwnd) || !gate.has_baseline() {
-            gate.ensure_nominal_with(self.hwnd, |h| self.state.lookup_monitor_hz(h));
+        if gate.check_monitor_changed_with(|| self.state.lookup_monitor(self.hwnd))
+            || !gate.has_baseline()
+        {
+            gate.ensure_nominal_with(
+                || self.state.lookup_monitor(self.hwnd),
+                |m| {
+                    (
+                        self.state.lookup_monitor_hz(self.hwnd),
+                        self.state.lookup_target_key(m),
+                    )
+                },
+            );
             let key = gate.target_key();
             gate.seed_baseline(compositor_stats::detailed_counts_for_target(key));
         }
@@ -1080,9 +1165,9 @@ fn boost_motion(hwnd: HWND, s: &PinState, ms: u32, from_zoom: bool) {
     }
     let mut gate = s.boost_gate.get();
     let need = gate.needs_boost(
-        hwnd,
         from_zoom,
-        |h| s.lookup_monitor_hz(h),
+        || s.lookup_monitor(hwnd),
+        |m| (s.lookup_monitor_hz(hwnd), s.lookup_target_key(m)),
         |key| s.sample_boost_comp(key),
         vblank_guard::qpc_freq(),
     );
@@ -1534,12 +1619,6 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
     }
     let was = placed_now(hwnd, s);
     let screen = screen_at(s, anchor);
-    if was.screen != Rect::default() && screen != was.screen {
-        let mut gate = s.boost_gate.get();
-        gate.invalidate_display();
-        s.boost_gate.set(gate);
-    }
-    boost_motion(hwnd, s, BOOST_MS, true);
     let before = was.view;
     let view = pin_zoom_around(before, s.picture.get(), zoom, anchor);
     s.zoom.set(zoom);
@@ -1576,6 +1655,7 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
         // The badge moved with the picture inside a window that stayed.
         sync_badge(hwnd, s);
     }
+    boost_motion(hwnd, s, BOOST_MS, true);
     let cs = s.trace_on().then(vblank_guard::qpc_now);
     s.commit("the zoom");
     let ce = s.trace_on().then(vblank_guard::qpc_now);
@@ -1705,7 +1785,7 @@ pub(super) fn placed_now(hwnd: HWND, s: &PinState) -> Placed {
         s.boost_gate.set(gate);
     } else {
         let mut gate = s.boost_gate.get();
-        if gate.check_monitor_changed(hwnd) {
+        if gate.check_monitor_changed_with(|| s.lookup_monitor(hwnd)) {
             s.boost_gate.set(gate);
         }
     }
@@ -2785,8 +2865,11 @@ fn end_drag(hwnd: HWND, s: &PinState) {
         lift(s, false);
     }
     let mut gate = s.boost_gate.get();
-    if gate.check_monitor_changed(hwnd) || !gate.has_baseline() {
-        gate.ensure_nominal_with(hwnd, |h| s.lookup_monitor_hz(h));
+    if gate.check_monitor_changed_with(|| s.lookup_monitor(hwnd)) || !gate.has_baseline() {
+        gate.ensure_nominal_with(
+            || s.lookup_monitor(hwnd),
+            |m| (s.lookup_monitor_hz(hwnd), s.lookup_target_key(m)),
+        );
         let key = gate.target_key();
         gate.seed_baseline(compositor_stats::detailed_counts_for_target(key));
     }
@@ -3864,5 +3947,291 @@ mod tests {
         );
         send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
         assert!(!s.has_motion_boost());
+    }
+
+    /// Failing-first test (Astra geometry repro): a 400 px wide pin starting at `[1705, 2105)`
+    /// across an equal-DPI monitor boundary at `x = 1920` (left: fixed 60 Hz, right: 240 Hz
+    /// stretched to 90 Hz) zoomed out around pointer `x = 2005` sets `Placed.screen` to the
+    /// right monitor on step 1 while the window's largest area is still on the left (~1914),
+    /// then crosses onto the right monitor (~1922) on a later step while `Placed.screen` stays
+    /// unchanged. Checking the actual monitor after placement and before trusting
+    /// `fixed_zoom_skips` must clear any stale 60 Hz skips immediately on crossing and boost
+    /// Monitor 2 without querying refresh rate or stats on steady same-monitor skip steps.
+    #[test]
+    fn pin_zoom_across_monitor_boundary_checks_actual_monitor_before_skipping() {
+        let Some(probe) = snip_render::ClockBoost::start() else {
+            return;
+        };
+        drop(probe);
+
+        let screen_60 = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let screen_240 = Rect {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let freq = vblank_guard::qpc_freq();
+        let p60_ticks = (freq as f64 / 60.0).round() as u64;
+        let p90_ticks = (freq as f64 / 90.0).round() as u64;
+        let p240_ticks = (freq as f64 / 240.0).round() as u64;
+        let anchor = Point { x: 2005, y: 300 };
+
+        let setup_two_mon_pin = || {
+            let (pins, hwnd, s) = pin(400, 400, Point { x: 1705, y: 100 });
+            let layout = Layout::new(vec![
+                Monitor {
+                    id: MonitorId(1),
+                    bounds: screen_60,
+                    scale_percent: 100,
+                    hdr: false,
+                },
+                Monitor {
+                    id: MonitorId(2),
+                    bounds: screen_240,
+                    scale_percent: 100,
+                    hdr: false,
+                },
+            ])
+            .unwrap();
+            s.screens.replace(Some(layout));
+            s.test_screen_hz
+                .replace(vec![(screen_60, 60.0), (screen_240, 240.0)]);
+            move_view(
+                hwnd,
+                &s,
+                Rect {
+                    left: 1705,
+                    top: 100,
+                    right: 2105,
+                    bottom: 500,
+                },
+                screen_60,
+            );
+            s.boost_gate.set(PinBoostGate::default());
+            let mut r1 = 100u32;
+            let mut pt1 = 10_000_000u64;
+            let mut r2 = 200u32;
+            let mut pt2 = 20_000_000u64;
+            s.boost_target_sampler.replace(Some(Box::new(move |target| {
+                let tid = target.map(|k| k.vid_pn_target_id).unwrap_or(0);
+                if tid == 1 {
+                    r1 += 20;
+                    pt1 += 20 * p60_ticks;
+                    Some(pin_comp(r1, p60_ticks, pt1))
+                } else if tid == 2 {
+                    r2 += 20;
+                    pt2 += 20 * p90_ticks;
+                    Some(pin_comp(r2, p240_ticks, pt2))
+                } else {
+                    None
+                }
+            })));
+            s.boost_hz_queries.set(0);
+            s.boost_sample_queries.set(0);
+            (pins, hwnd, s)
+        };
+
+        // Part 1: Astra's exact unseeded 2-notch geometry repro.
+        let (_pins1, hwnd1, s1) = setup_two_mon_pin();
+        assert_eq!(s1.lookup_monitor(hwnd1), 1);
+
+        // Notch 1: Placed.screen flips to right monitor, but window center is ~1914 (still Mon 1).
+        ctrl_wheel(hwnd1, -1, anchor);
+        let r_step1 = window_rect(hwnd1);
+        assert!(
+            centre(r_step1).x < 1920,
+            "step 1 window must still center on Monitor 1, got {r_step1:?}"
+        );
+        assert_eq!(s1.placed.get().screen, screen_240);
+        assert_eq!(s1.boost_gate.get().monitor, 1);
+        assert!(!s1.has_motion_boost());
+
+        // Notch 2: window center crosses x=1920 (~1922, now Mon 2!) while Placed.screen stays
+        // screen_240. Boost check must run after placement and immediately switch to Mon 2 (240 Hz)
+        // with zero stale skips from Mon 1.
+        ctrl_wheel(hwnd1, -1, anchor);
+        let r_step2 = window_rect(hwnd1);
+        assert!(
+            centre(r_step2).x > 1920,
+            "step 2 window must cross onto Monitor 2, got {r_step2:?}"
+        );
+        assert_eq!(
+            s1.boost_gate.get().monitor,
+            2,
+            "crossing onto Monitor 2 must update boost_gate.monitor immediately after placement"
+        );
+        assert_eq!(
+            s1.boost_gate.get().fixed_zoom_skips,
+            0,
+            "crossing onto Monitor 2 must not carry stale skips from Monitor 1"
+        );
+        let p240 = s1
+            .boost_gate
+            .get()
+            .nominal_period
+            .expect("240 Hz period resolved on Monitor 2");
+        assert!(
+            (p240.as_secs_f64() - 1.0 / 240.0).abs() < 1e-4,
+            "expected ~240 Hz period on Monitor 2, got {p240:?}"
+        );
+
+        // Notch 3 on Monitor 2: detects 90 Hz stretch against 240 Hz and acquires motion_boost
+        // without re-querying monitor Hz.
+        let hz_before_step3 = s1.boost_hz_queries.get();
+        ctrl_wheel(hwnd1, -1, anchor);
+        assert_eq!(
+            s1.boost_hz_queries.get(),
+            hz_before_step3,
+            "steady zoom on Monitor 2 must not re-query refresh rate"
+        );
+        assert!(
+            s1.has_motion_boost(),
+            "stretched 90 Hz Monitor 2 must acquire motion_boost instead of skipping for 64 steps"
+        );
+        send(hwnd1, WM_TIMER, TIMER_BOOST, Point::default());
+        assert!(!s1.has_motion_boost());
+
+        // Part 2: fixed_zoom_skips == 64 is ALREADY armed on Monitor 1 before crossing x=1920,
+        // and steady same-monitor skip steps perform zero Hz and zero stats queries.
+        let (_pins2, hwnd2, s2) = setup_two_mon_pin();
+        let wheel_units = |hwnd: HWND, units: i16| {
+            let delta = units as u16 as usize;
+            send(hwnd, WM_MOUSEWHEEL, (delta << 16) | MK_CONTROL, anchor);
+        };
+        // Two half-notch zoom-outs keep the window centered on Monitor 1 (~1910 then ~1914) and
+        // confirm fixed 60 Hz -> sets fixed_zoom_skips = 64 on Monitor 1.
+        wheel_units(hwnd2, -60);
+        assert!(centre(window_rect(hwnd2)).x < 1920);
+        wheel_units(hwnd2, -60);
+        assert!(centre(window_rect(hwnd2)).x < 1920);
+        assert_eq!(s2.boost_gate.get().monitor, 1);
+        assert_eq!(
+            s2.boost_gate.get().fixed_zoom_skips,
+            FIXED_ZOOM_RECHECK_STEPS,
+            "two steps on fixed 60 Hz Monitor 1 must arm 64 skips"
+        );
+        assert!(!s2.has_motion_boost());
+
+        // Steady step still on Monitor 1: must skip with 0 Hz queries and 0 stats queries.
+        let hz_before_skip = s2.boost_hz_queries.get();
+        let stats_before_skip = s2.boost_sample_queries.get();
+        wheel_units(hwnd2, -12);
+        assert!(centre(window_rect(hwnd2)).x < 1920);
+        assert_eq!(
+            s2.boost_hz_queries.get(),
+            hz_before_skip,
+            "same-monitor skip step must never query refresh rate"
+        );
+        assert_eq!(
+            s2.boost_sample_queries.get(),
+            stats_before_skip,
+            "same-monitor skip step must never query compositor stats"
+        );
+        assert_eq!(
+            s2.boost_gate.get().fixed_zoom_skips,
+            FIXED_ZOOM_RECHECK_STEPS - 1
+        );
+
+        // Next full-notch zoom-out crosses x=1920 onto Monitor 2 while 63 skips remain and
+        // Placed.screen is already screen_240.
+        let hz_before_cross = s2.boost_hz_queries.get();
+        wheel_units(hwnd2, -120);
+        assert!(
+            centre(window_rect(hwnd2)).x > 1920,
+            "expected crossing onto Monitor 2, got {:?}",
+            window_rect(hwnd2)
+        );
+        assert_eq!(
+            s2.boost_gate.get().monitor,
+            2,
+            "active fixed_zoom_skips must not suppress monitor-change check on crossing"
+        );
+        assert_eq!(s2.boost_gate.get().fixed_zoom_skips, 0);
+        assert_eq!(
+            s2.boost_hz_queries.get(),
+            hz_before_cross + 1,
+            "crossing monitors queries refresh rate exactly once"
+        );
+
+        // Following step on Monitor 2 boosts immediately with 0 extra Hz queries.
+        let hz_after_cross = s2.boost_hz_queries.get();
+        wheel_units(hwnd2, -120);
+        assert_eq!(s2.boost_hz_queries.get(), hz_after_cross);
+        assert!(
+            s2.has_motion_boost(),
+            "zooming on stretched Monitor 2 after clearing stale skips must acquire motion_boost"
+        );
+        send(hwnd2, WM_TIMER, TIMER_BOOST, Point::default());
+        assert!(!s2.has_motion_boost());
+
+        // Part 3: standalone PinBoostGate::needs_boost check (matching headless extraction).
+        let mut gate = PinBoostGate::default();
+        let hz_calls = Cell::new(0u32);
+        let stat_calls = Cell::new(0u32);
+        let mut r1 = 100u32;
+        let mut pt1 = 10_000_000u64;
+        let mut r2 = 200u32;
+        let mut pt2 = 20_000_000u64;
+        let mut step_gate = |g: &mut PinBoostGate, cur_mon: isize| {
+            g.needs_boost(
+                true,
+                || cur_mon,
+                |m| {
+                    hz_calls.set(hz_calls.get() + 1);
+                    (
+                        Some(if cur_mon == 1 { 60.0 } else { 240.0 }),
+                        Some(snip_win::DisplayTargetKey {
+                            adapter_low: 0x3001,
+                            adapter_high: 0,
+                            vid_pn_source_id: m as u32,
+                            vid_pn_target_id: m as u32,
+                        }),
+                    )
+                },
+                |key| {
+                    stat_calls.set(stat_calls.get() + 1);
+                    if key.map(|k| k.vid_pn_target_id) == Some(1) {
+                        r1 += 20;
+                        pt1 += 20 * p60_ticks;
+                        Some(pin_comp(r1, p60_ticks, pt1))
+                    } else {
+                        r2 += 20;
+                        pt2 += 20 * p90_ticks;
+                        Some(pin_comp(r2, p240_ticks, pt2))
+                    }
+                },
+                freq,
+            )
+        };
+        assert!(!step_gate(&mut gate, 1)); // seed Mon 1
+        assert!(!step_gate(&mut gate, 1)); // confirm fixed 60 Hz -> 64 skips
+        assert_eq!(gate.fixed_zoom_skips, FIXED_ZOOM_RECHECK_STEPS);
+        assert_eq!(hz_calls.get(), 1);
+        assert_eq!(stat_calls.get(), 2);
+        for _ in 0..10 {
+            assert!(!step_gate(&mut gate, 1));
+        }
+        assert_eq!(hz_calls.get(), 1, "same-monitor skips must not query Hz");
+        assert_eq!(
+            stat_calls.get(),
+            2,
+            "same-monitor skips must not query stats"
+        );
+        assert!(!step_gate(&mut gate, 2)); // switches to Mon 2 immediately, seeds Mon 2
+        assert_eq!(gate.monitor, 2);
+        assert_eq!(gate.fixed_zoom_skips, 0);
+        assert_eq!(hz_calls.get(), 2);
+        assert_eq!(stat_calls.get(), 3);
+        assert!(
+            step_gate(&mut gate, 2),
+            "second call on stretched Mon 2 must request boost"
+        );
+        assert_eq!(hz_calls.get(), 2);
     }
 }
