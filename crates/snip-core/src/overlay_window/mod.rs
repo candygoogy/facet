@@ -278,6 +278,18 @@ fn show_flags(focus: bool, early: bool) -> SET_WINDOW_POS_FLAGS {
 /// again itself: past it, a lost answer cannot keep the overlay from noticing.
 const FOREGROUND_HELPER_WAIT: Duration = Duration::from_millis(500);
 
+/// Bounded grace period for a cancelled in-flight game helper job whose worker has not yet
+/// published its reply: past this bound, a stalled worker closes the game session with no
+/// result rather than blocking the user indefinitely.
+const CANCELLED_FOREGROUND_GRACE: Duration = Duration::from_millis(500);
+
+/// Maximum age for a game pointer press + motion buffered while a game foreground helper job
+/// is still in flight; older buffered input is discarded instead of replayed.
+const PENDING_GAME_POINTER_MAX_AGE: Duration = FOREGROUND_HELPER_WAIT;
+
+/// Upper bound on intermediate move coordinates retained in [`PendingGamePointer`].
+const PENDING_GAME_POINTER_MAX_MOVES: usize = 64;
+
 /// Arms the shell-surface check on `target` (the foreground was refused: a shell surface,
 /// Start or Search, may be up above the overlay); the timer's first tick looks, off the
 /// first frame's path. False, and no check, when the timer cannot be set: the overlay stays
@@ -295,12 +307,425 @@ fn arm_shell_check(s: &mut Session, target: HWND) -> bool {
     }
 }
 
+/// How many times the helper thread is asked to take the foreground for one focused show
+/// before giving up (initial hand-off plus retries, all off the UI thread).
+const FOREGROUND_HELPER_MAX_ATTEMPTS: u8 = 3;
+
+/// What a pending helper foreground switch is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForegroundPurpose {
+    /// Initial focused open (`State::show`).
+    Show,
+    /// Cursor-trap breakout promotion from `Unfocused` to `Focused` (`State::promote_to_focused`).
+    Promote,
+}
+
+/// Live foreground classification returned by the single foreground guard
+/// ([`State::bound_check_with`] / [`State::bound_check`]).
+///
+/// ## Scope split: Desktop (`20f6f5e`) vs Verified Full-Screen Game (fail-closed)
+///
+/// The fail-closed foreground state machine applies **only** to sessions bound to a verified
+/// full-screen game (or opened under an unverified full-screen game check, plus cursor-trap
+/// `Promote` jobs, editor opens over a game, and unified `Win+Shift+R` over a game):
+/// - **Ordinary desktop sessions (`!Session::is_game_session()`)** follow the `20f6f5e`
+///   (v0.3.0) foreground path: early-frame opens hand a single-shot switch to the helper pool
+///   (falling back inline via `take_foreground` if refused or unavailable), never push desktop
+///   jobs into `cancelled_foreground`, never block pointer input or commits on a helper job,
+///   never time out into a stuck state, and make no extra `GetForegroundWindow` or
+///   `owns_window` calls vs `20f6f5e`.
+/// - **Verified full-screen game sessions (`Session::is_game_session()`)** run fail-closed:
+///   1. No binding without a verified non-zero, non-Facet game HWND (`(0, true)` or any
+///      unverifiable HWND is treated as unverified and never adopts another app).
+///   2. Nothing commits while any same-session game job is unresolved; pointer presses and
+///      motion just before publication are buffered for the same session until verified clean
+///      and discarded on foreign switch, cancellation, fallback, or expiry.
+///   3. All relevant game reply slots are verified ready BEFORE inspecting them
+///      ([`State::verify_game_worker_slots`]), preventing publication races across slots.
+///   4. Cancelled in-flight game jobs have a bounded grace period
+///      ([`CANCELLED_FOREGROUND_GRACE`]), after which a stalled worker closes the session with
+///      no result; late completions from older sessions are strictly fenced by `session_id`.
+///   5. Any confirmed `Foreign` foreground (live UI or worker reply) cancels immediately and
+///      revokes restore permission permanently; `allow_none_until` is granted ONLY at the
+///      final post-hide check after proving `Facet { overlay: true }` pre-hide.
+///   6. "Focused" (`had_focus = true`, `Activation::Focused`, and cursor-clip release) is
+///      committed ONLY on confirmed `Facet { overlay: true }` ownership; otherwise hook Esc
+///      routing stays active (and Esc always closes immediately).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoundForeground {
+    /// Verified, non-zero, non-Facet bound target HWND (`shown_over`).
+    Game(isize),
+    /// One of Facet's own windows (`overlay == true` when it is one of this overlay's
+    /// windows; `false` for another Facet window such as a flyout, toast, or editor).
+    Facet { hwnd: isize, overlay: bool },
+    /// Confirmed foreign application window (non-zero, neither the bound window nor Facet).
+    Foreign(isize),
+    /// Null (`0`), transient/unverifiable foreground, or no verified bound window (`0`).
+    Unknown,
+}
+
+/// Maximum bounded window during which a hide-time helper restore accepts a transient null
+/// foreground (`GetForegroundWindow() == 0`) immediately after hiding a window Facet owned.
+const RESTORE_ALLOW_NONE_WINDOW: Duration = Duration::from_millis(80);
+
+/// Compile-time proof tokens for foreground-guarded operations.
+///
+/// Private fields inside this submodule ensure that ONLY the guard methods defined here can
+/// mint a token; skipping the guard at any committing operation, refusal path, or ownership
+/// confirmation is a compile error rather than a silent bypass.
+mod fg_tokens {
+    use super::{
+        Activation, BoundForeground, CaptureSource, FOREGROUND_HELPER_MAX_ATTEMPTS,
+        ForegroundPending, ForegroundPurpose, Frozen, OverlayResult, Rect, State,
+        WorkerSlotsStatus,
+    };
+
+    /// Private storage for the overlay's committed outcome: non-`Cancelled` results can ONLY
+    /// be written through [`ResultSlot::commit_result`] with a guard-minted [`CommitToken`].
+    pub(super) struct ResultSlot {
+        inner: Option<(OverlayResult, CaptureSource)>,
+    }
+
+    impl ResultSlot {
+        pub(super) fn new() -> Self {
+            Self { inner: None }
+        }
+
+        pub(super) fn take(&mut self) -> Option<(OverlayResult, CaptureSource)> {
+            self.inner.take()
+        }
+
+        pub(super) fn commit_result(
+            &mut self,
+            result: OverlayResult,
+            source: CaptureSource,
+            _token: CommitToken,
+        ) {
+            debug_assert!(
+                !matches!(result, OverlayResult::Cancelled),
+                "commit_result is only for non-Cancelled results; use commit_cancelled"
+            );
+            self.inner = Some((result, source));
+        }
+
+        pub(super) fn commit_cancelled(&mut self, frozen: Frozen) {
+            self.inner = Some((OverlayResult::Cancelled, frozen.into()));
+        }
+    }
+
+    /// Proof that committing a non-`Cancelled` [`super::OverlayResult`] has passed the
+    /// unified foreground guard (no completed foreign worker reply, no unresolved foreground
+    /// helper job, and positive bound/overlay ownership when guarded).
+    #[must_use]
+    pub(in super::super) struct CommitToken {
+        _priv: (),
+    }
+
+    /// Proof that a final `Promote` worker reply confirmed the bound game still owns the
+    /// foreground with zero foreign or unknown observations, immediately revalidated by one
+    /// fresh live UI foreground read. Required by [`State::finish_promote_refused`].
+    #[must_use]
+    pub(super) struct RefusalToken {
+        _priv: (),
+    }
+
+    /// Private proof that [`State::begin_pre_show_check`] ran while no overlay session,
+    /// exit fade, or unresolved foreground job was active. Never leaves `fg_tokens`.
+    struct UnopenedProof {
+        _priv: (),
+    }
+
+    impl UnopenedProof {
+        fn into_commit_token(self) -> CommitToken {
+            CommitToken { _priv: () }
+        }
+    }
+
+    /// Foreground classification established before opening overlay windows in [`State::show`].
+    /// Callers cannot construct an unopened commit proof from booleans; `unopened` is derived
+    /// directly from actual open state inside [`State::begin_pre_show_check`] and consumed
+    /// internally by [`State::commit_unopened_full_screen_record`].
+    pub(super) struct PreShowCheck {
+        unopened: Option<UnopenedProof>,
+        pub(super) bound_foreground: isize,
+        pub(super) over_game: bool,
+        pub(super) game_check_unverified: bool,
+        pub(super) full_screen_game: Option<Option<Rect>>,
+        pub(super) full_screen_app: Option<Option<Rect>>,
+        pub(super) cancelled_foreign: bool,
+        pub(super) previous_foreground: isize,
+    }
+
+    impl RefusalToken {
+        /// Converts a validated refusal proof into a [`CommitToken`] so the refusal action
+        /// can commit its instant monitor Copy or quiet Record through the single result
+        /// choke point.
+        pub(super) fn into_commit_token(self) -> CommitToken {
+            CommitToken { _priv: () }
+        }
+    }
+
+    impl State {
+        /// Single foreground guard for committing a capture result (`Copy`, `SaveAs`, `Pin`,
+        /// `Record`, `ColorCopied`, `TextCopied`).
+        ///
+        /// 1. On ordinary desktop sessions (`!needs_bound_guard()`), mints immediately with
+        ///    zero worker polls and zero extra `GetForegroundWindow` calls (matching `20f6f5e`):
+        ///    desktop captures never block commits on a helper job.
+        /// 2. On game-bound or unverified-game sessions, verifies ALL relevant game worker
+        ///    slots are ready FIRST and then inspects every reply
+        ///    ([`State::verify_game_worker_slots`]), refusing while any game job is unresolved
+        ///    and cancelling on any foreign observation or stalled-worker expiry.
+        /// 3. Runs live [`State::bound_check`]: `Foreign` cancels immediately, `Unknown` never
+        ///    mints.
+        pub(in super::super) fn guard_commit_result(&mut self) -> Option<CommitToken> {
+            if !self.needs_bound_guard() {
+                return self.session.is_some().then_some(CommitToken { _priv: () });
+            }
+            match self.verify_game_worker_slots() {
+                WorkerSlotsStatus::Cancelled => return None,
+                WorkerSlotsStatus::Unresolved => {
+                    if self.session.is_some()
+                        && matches!(self.bound_check(), BoundForeground::Foreign(_))
+                    {
+                        self.cancel_foreign_loss();
+                    }
+                    return None;
+                }
+                WorkerSlotsStatus::CleanAndReady => {}
+            }
+            let unfocused = self
+                .session
+                .as_ref()
+                .map(|s| s.activation == Activation::Unfocused)?;
+            match self.bound_check() {
+                BoundForeground::Game(_) | BoundForeground::Facet { overlay: true, .. } => {
+                    Some(CommitToken { _priv: () })
+                }
+                BoundForeground::Facet { overlay: false, .. } if !unfocused => {
+                    Some(CommitToken { _priv: () })
+                }
+                BoundForeground::Foreign(_) => {
+                    self.cancel_foreign_loss();
+                    None
+                }
+                BoundForeground::Unknown | BoundForeground::Facet { overlay: false, .. } => None,
+            }
+        }
+
+        /// Classifies the live foreground window at the start of [`State::show`] before
+        /// opening overlay windows, capturing an internal [`UnopenedProof`] strictly from
+        /// actual runtime open state (`session.is_none() && exit.is_none()`).
+        ///
+        /// Structural rules preserved:
+        /// - No binding without a verified non-zero, non-Facet game HWND.
+        /// - Compare HWNDs FIRST on desktop opens (`Some((checked_fg, false))`) so stable
+        ///   desktop opens make zero extra `owns_window` or `full_screen_check` calls.
+        /// - Verdict and HWND travel together: bind EXACTLY the HWND returned by
+        ///   `full_screen_check`.
+        pub(super) fn begin_pre_show_check(
+            &mut self,
+            full_screen_open: Option<(isize, bool)>,
+            full_screen_game: Option<Option<Rect>>,
+            full_screen_app: Option<Option<Rect>>,
+        ) -> PreShowCheck {
+            let unopened = (self.session.is_none() && self.exit.is_none())
+                .then_some(UnopenedProof { _priv: () });
+            let previous_foreground = (self.foreground)();
+            let mut cancelled_foreign = false;
+            let (
+                bound_foreground,
+                over_game,
+                game_check_unverified,
+                full_screen_game,
+                full_screen_app,
+            ) = match full_screen_open {
+                Some((checked_fg, true)) => {
+                    if checked_fg == 0 || self.is_app_hwnd(checked_fg) {
+                        (0, false, true, None, None)
+                    } else if matches!(
+                        self.bound_check_with(checked_fg, previous_foreground),
+                        BoundForeground::Foreign(_)
+                    ) {
+                        cancelled_foreign = true;
+                        (checked_fg, true, false, full_screen_game, full_screen_app)
+                    } else {
+                        (checked_fg, true, false, full_screen_game, full_screen_app)
+                    }
+                }
+                Some((checked_fg, false)) => {
+                    if checked_fg != 0 && checked_fg == previous_foreground {
+                        (previous_foreground, false, false, None, None)
+                    } else if let Some(fs_hwnd) =
+                        (self.full_screen_check)().filter(|&h| h != 0 && !self.is_app_hwnd(h))
+                    {
+                        (fs_hwnd, true, false, full_screen_game, full_screen_app)
+                    } else {
+                        (previous_foreground, false, false, None, None)
+                    }
+                }
+                None => {
+                    if let Some(fs_hwnd) =
+                        (self.full_screen_check)().filter(|&h| h != 0 && !self.is_app_hwnd(h))
+                    {
+                        (fs_hwnd, true, false, full_screen_game, full_screen_app)
+                    } else if (full_screen_game.is_some() || full_screen_app.is_some())
+                        && previous_foreground != 0
+                        && !self.is_app_hwnd(previous_foreground)
+                    {
+                        (
+                            previous_foreground,
+                            true,
+                            false,
+                            full_screen_game,
+                            full_screen_app,
+                        )
+                    } else {
+                        let had_unverified_game =
+                            full_screen_game.is_some() || full_screen_app.is_some();
+                        (
+                            if had_unverified_game {
+                                0
+                            } else {
+                                previous_foreground
+                            },
+                            false,
+                            had_unverified_game,
+                            None,
+                            None,
+                        )
+                    }
+                }
+            };
+            PreShowCheck {
+                unopened,
+                bound_foreground,
+                over_game,
+                game_check_unverified,
+                full_screen_game,
+                full_screen_app,
+                cancelled_foreign,
+                previous_foreground,
+            }
+        }
+
+        /// Commits an unopened unified `Win+Shift+R` (`Mode::FullScreen`) recording internally
+        /// before any overlay session opens.
+        ///
+        /// Never returns or exposes a [`CommitToken`]. Requires both the [`UnopenedProof`]
+        /// derived from actual open state in [`State::begin_pre_show_check`] AND live
+        /// `self.session.is_none() && self.exit.is_none()`.
+        /// Over a full-screen game (or unverified game check), requires a fresh live foreground
+        /// read positively confirming `BoundForeground::Game(bound_hwnd)`.
+        pub(super) fn commit_unopened_full_screen_record(
+            &mut self,
+            pre_show: PreShowCheck,
+            selection: crate::record_flow::RecordSelection,
+            frozen: Frozen,
+        ) -> Result<(), Frozen> {
+            let Some(proof) = pre_show.unopened else {
+                return Err(frozen);
+            };
+            if pre_show.cancelled_foreign
+                || self.session.is_some()
+                || self.exit.is_some()
+                || pre_show.game_check_unverified
+            {
+                return Err(frozen);
+            }
+            if pre_show.over_game {
+                let live_fg = (self.foreground)();
+                match self.bound_check_with(pre_show.bound_foreground, live_fg) {
+                    BoundForeground::Game(h)
+                        if h == pre_show.bound_foreground && pre_show.bound_foreground != 0 => {}
+                    BoundForeground::Foreign(_) => {
+                        self.revoke_all_restore();
+                        return Err(frozen);
+                    }
+                    _ => return Err(frozen),
+                }
+            } else if pre_show.full_screen_game.is_some() || pre_show.full_screen_app.is_some() {
+                return Err(frozen);
+            }
+            let token = proof.into_commit_token();
+            self.record_from_start_bar = false;
+            self.record_bar_reveal_delay_ms = 0;
+            self.record_quiet_game =
+                super::record::selection_is_quiet_game(&selection, pre_show.full_screen_app);
+            self.record_countdown_override = None;
+            self.result
+                .commit_result(OverlayResult::Record(selection), frozen.into(), token);
+            Ok(())
+        }
+
+        /// Validates that a final `Promote` helper reply authorizes the refusal action:
+        /// - must be the final attempt of a `Promote` job for the active session with no
+        ///   other job in flight;
+        /// - no foreign observation or restore revocation may have occurred in this session;
+        /// - the worker MUST have published a non-empty observation log where EVERY observed
+        ///   HWND classifies as `BoundForeground::Game(pending.shown_over)` (no foreign
+        ///   window, no null/unknown ambiguity, and foreground never left the game);
+        /// - immediately revalidated on the UI thread with one fresh foreground read.
+        ///
+        /// Any doubt returns `None` (no refusal action).
+        pub(super) fn validate_final_worker_refusal(
+            &mut self,
+            pending: &ForegroundPending,
+            worker_reply: Option<&snip_win::ForegroundReply>,
+        ) -> Option<RefusalToken> {
+            if self.verify_game_worker_slots() != WorkerSlotsStatus::CleanAndReady {
+                return None;
+            }
+            if pending.purpose != ForegroundPurpose::Promote
+                || pending.attempts < FOREGROUND_HELPER_MAX_ATTEMPTS
+                || self.restore_revoked
+                || self.session_restore_revoke.is_revoked()
+                || pending.shown_over == 0
+                || !self.session.as_ref().is_some_and(|s| {
+                    s.session_id == pending.session_id && s.shown_over == pending.shown_over
+                })
+            {
+                return None;
+            }
+            let reply = worker_reply?;
+            if reply.set || reply.observed.is_empty() {
+                return None;
+            }
+            for &obs in &reply.observed {
+                match self.bound_check_with(pending.shown_over, obs) {
+                    BoundForeground::Game(h) if h == pending.shown_over => {}
+                    BoundForeground::Foreign(_) => {
+                        self.cancel_foreign_loss();
+                        return None;
+                    }
+                    _ => return None,
+                }
+            }
+            match self.bound_check() {
+                BoundForeground::Game(h) if h == pending.shown_over => {
+                    Some(RefusalToken { _priv: () })
+                }
+                BoundForeground::Foreign(_) => {
+                    self.cancel_foreign_loss();
+                    None
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+use fg_tokens::{CommitToken, RefusalToken, ResultSlot};
+
 /// A foreground switch handed to the helper thread ([`State::foreground_on_helper`]),
 /// until its [`WM_OVERLAY_FOREGROUND`] comes back.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ForegroundPending {
     /// Sent back as the message's `wparam`: an older show's answer is told apart.
     generation: usize,
+    /// Session that queued this request, so replies from earlier sessions never mutate a
+    /// newer session's state.
+    session_id: u64,
     /// The window that takes the foreground.
     target: HWND,
     /// The program the overlay opened over, for the focus to go back to when the session
@@ -308,6 +733,70 @@ struct ForegroundPending {
     shown_over: isize,
     /// When the switch was handed over.
     since: Instant,
+    /// Attempt count (1 on the initial hand-off, up to [`FOREGROUND_HELPER_MAX_ATTEMPTS`]).
+    attempts: u8,
+    /// Whether this request came from an initial show or a cursor-trap promotion.
+    purpose: ForegroundPurpose,
+    /// Whether this acquisition is over a full-screen game (so the keyboard hook routes Esc
+    /// until ownership arrives or the acquisition is cancelled).
+    over_game: bool,
+    /// Shared reply slot populated by the helper worker before posting `WM_OVERLAY_FOREGROUND`.
+    reply: snip_win::ForegroundReplySlot,
+}
+
+/// Outcome of checking all relevant game helper worker slots in strict order (readiness
+/// first, observation inspection second) so no slot can publish a foreign reply between
+/// inspection and readiness checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorkerSlotsStatus {
+    /// Every relevant same-session game slot is ready, all inspected replies are clean, and
+    /// `session_restore_revoke` is not tripped.
+    CleanAndReady,
+    /// At least one relevant game job is still unresolved (within grace); any already-ready
+    /// foreign reply has still been checked and cancelled if present.
+    Unresolved,
+    /// A foreign observation or a cancelled game job stalled past [`CANCELLED_FOREGROUND_GRACE`]
+    /// cancelled/revoked the session.
+    Cancelled,
+}
+
+/// Pointer press and subsequent motion retained while a verified game session's foreground
+/// helper job is still in flight (before reply publication). Replayed ONLY once the same
+/// session's reply is verified clean; discarded immediately on foreign switch, cancellation,
+/// focus fallback, capture loss, or expiry ([`PENDING_GAME_POINTER_MAX_AGE`]).
+struct PendingGamePointer {
+    session_id: u64,
+    since: Instant,
+    down: Point,
+    shift: bool,
+    moves: Vec<Point>,
+    up: Option<Point>,
+}
+
+/// A cancelled game helper foreground request whose `SetForegroundWindow` may already have
+/// been in flight when the overlay downgraded, timed out, exited, or reused its HWND. Kept
+/// until its reply arrives (or [`CANCELLED_FOREGROUND_GRACE`] elapses) so stray focus landed
+/// on our window can be repaired and any worker foreign observation is never lost. Ordinary
+/// desktop `Show` requests never enter this queue.
+#[derive(Debug, Clone)]
+struct CancelledForeground {
+    generation: usize,
+    session_id: u64,
+    shown_over: isize,
+    over_game: bool,
+    cancelled_at: Instant,
+    reply: snip_win::ForegroundReplySlot,
+}
+
+/// An in-flight close-time game foreground restore queued on the helper thread, carrying
+/// the shared reply slot so any foreign window observed by the worker permanently revokes
+/// restore permission even before `WM_OVERLAY_RESTORE_DONE` is dispatched.
+#[derive(Debug, Clone)]
+struct PendingRestore {
+    generation: usize,
+    session_id: u64,
+    target: isize,
+    reply: snip_win::RestoreReplySlot,
 }
 
 /// What [`Overlay::warm_up`] did, for the log.
@@ -477,6 +966,10 @@ const WM_OVERLAY_PREPARE_BARS: u32 = WM_APP + 0x46;
 /// Posted to the focus window by the foreground helper thread
 /// ([`State::foreground_on_helper`]): the switch is done ([`State::on_foreground_done`]).
 const WM_OVERLAY_FOREGROUND: u32 = WM_APP + 0x48;
+/// Posted to the first window by the foreground helper thread when a close-time restore
+/// finishes ([`State::on_restore_done`]): `wParam` is the restore generation, `lParam != 0`
+/// when foreground reached `shown_over`.
+const WM_OVERLAY_RESTORE_DONE: u32 = WM_APP + 0x52;
 /// Posted to the first window by the hidden-window scan worker: the banner-click hook for
 /// another program's notification banner is in ([`State::take_banner`]).
 const WM_OVERLAY_BANNER: u32 = WM_APP + 0x4A;
@@ -715,6 +1208,11 @@ struct Window {
     took: Option<(Taker, Instant)>,
     /// When the marks layer last presented.
     presented_at: Option<Instant>,
+    /// Deadline until which an unfocused game output holds subsequent presents after a
+    /// non-unveil `SyncInterval = 0` present so an immediate DXGI `frame_waitable` re-signal
+    /// or early pointer move cannot present again inside the same nominal refresh. Kept across
+    /// clean signals until it expires or a non-immediate present replaces it.
+    immediate_cooldown_until: Option<Instant>,
     /// A highlight change waits for this window's next frame signal.
     deferred: Option<Deferral>,
     /// When the loop's wait last returned this window's frame signal (the wait's return,
@@ -745,13 +1243,24 @@ struct Window {
     strip_shown: bool,
 }
 
-/// A late-latched frame of a hover, waiting for its time.
+/// Why a window's frame is currently held in [`Window::latch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LatchKind {
+    /// Window-mode hover spring late latching.
+    Hover,
+    /// One-period cooldown after an unfocused game `SyncInterval = 0` present.
+    Cooldown,
+}
+
+/// A late-latched or cooldown-held frame waiting for its time.
 #[derive(Debug, Clone, Copy)]
 struct Latch {
-    /// When it is painted: its margin before the compositor's next frame.
+    /// When it is painted: its margin before the compositor's next frame, or the cooldown end.
     at: Instant,
     /// Its time came (the latch timer fired): the window's next frame is this one.
     due: bool,
+    /// Whether this hold belongs to hover late-latching or immediate-present cooldown.
+    kind: LatchKind,
 }
 
 /// Conservative late-latch margin for Window-mode hover spring animations: hover frames paint
@@ -790,6 +1299,23 @@ impl Window {
         self.marks.shown_key = None;
         self.drawing_dirty.clear();
         self.hint.forget();
+        self.immediate_cooldown_until = None;
+    }
+
+    /// Cached nominal refresh rate for this window's monitor (queried once per display mode
+    /// via `lookup`, shared across entrance lead, late latching, and VRR vblank pacing).
+    pub(super) fn refresh_hz(&mut self, lookup: fn(HWND) -> Option<f64>) -> Option<f64> {
+        let hwnd = self.hwnd;
+        *self.refresh_hz.get_or_insert_with(|| lookup(hwnd))
+    }
+
+    /// Populates [`Window::vblank`]'s nominal period from the shared [`Window::refresh_hz`]
+    /// cache if not already set, avoiding duplicate `EnumDisplaySettingsW` lookups.
+    pub(super) fn ensure_vblank_rate(&mut self, freq: i64, lookup: fn(HWND) -> Option<f64>) {
+        if self.vblank.needs_rate() {
+            let hz = self.refresh_hz(lookup);
+            self.vblank.set_rate(hz, freq);
+        }
     }
 
     /// What the marks layer shows is unknown: its next frame paints it whole.
@@ -849,6 +1375,7 @@ impl Go {
 enum Taker {
     LoopWait,
     Input,
+    Timer,
     Frame,
     Exit,
 }
@@ -859,6 +1386,7 @@ impl Taker {
         match self {
             Taker::LoopWait => "loop_wait",
             Taker::Input => "input",
+            Taker::Timer => "timer",
             Taker::Frame => "frame",
             Taker::Exit => "exit",
         }
@@ -873,6 +1401,7 @@ fn deferred_name(took: Option<Taker>) -> &'static str {
         None => "deferred_signal_never_came",
         Some(Taker::LoopWait) => "deferred_taken_by_loop_wait",
         Some(Taker::Input) => "deferred_taken_by_input",
+        Some(Taker::Timer) => "deferred_taken_by_timer",
         Some(Taker::Frame) => "deferred_taken_by_frame",
         Some(Taker::Exit) => "deferred_taken_by_exit",
     }
@@ -905,19 +1434,25 @@ fn target_may_change(lit: Option<Rect>, watch: &PointerWatch) -> bool {
 /// monitor does not refresh at the compositor's rate (another monitor sets the compositor's
 /// pace, and this one takes its frames at other times), or when [`late_latch::plan`] says
 /// so: a margin too wide for the refresh, or too little time left.
-fn latch_window(w: &mut Window, clock: Option<CompositorClock>, margin: Duration) -> Option<Latch> {
+fn latch_window(
+    w: &mut Window,
+    clock: Option<CompositorClock>,
+    margin: Duration,
+    monitor_hz: fn(HWND) -> Option<f64>,
+) -> Option<Latch> {
     let clock = clock?;
-    let hwnd = w.hwnd;
-    let hz = *w
-        .refresh_hz
-        .get_or_insert_with(|| late_latch::monitor_hz(hwnd));
+    let hz = w.refresh_hz(monitor_hz);
     if !hz.is_some_and(|hz| late_latch::rate_matches(hz, clock.period)) {
         return None;
     }
     let now = Instant::now();
     let target = late_latch::upcoming(clock.next, clock.period, now)?;
     match late_latch::plan(now, target, clock.period, margin) {
-        Plan::Latch { at } => Some(Latch { at, due: false }),
+        Plan::Latch { at } => Some(Latch {
+            at,
+            due: false,
+            kind: LatchKind::Hover,
+        }),
         Plan::Now => None,
     }
 }
@@ -1609,10 +2144,35 @@ struct Session {
     /// The answer of Window mode's look at what frameless popups show, while it runs
     /// ([`Overlay::hug_later`]).
     hug: Option<std::sync::mpsc::Receiver<snip_capture::Hugged>>,
-    /// `Some(monitor)` when the overlay opened over a full-screen app/game (with the app's
-    /// monitor rect if known); `None` on the normal desktop. Used to mark recordings started
-    /// over that monitor with `quiet_game = true`.
+    /// `Some(monitor)` when the overlay opened over a full-screen app/game while recording
+    /// game mode is enabled (with the app's monitor rect if known); `None` otherwise. Used
+    /// to mark recordings started over that monitor with `quiet_game = true`.
     full_screen_app: Option<Option<Rect>>,
+    /// `Some(monitor)` whenever the overlay opened over a full-screen game, independent of
+    /// `[recording] game_mode`, so foreground safety and per-output VRR pacing never depend
+    /// on a recording preference.
+    full_screen_game: Option<Option<Rect>>,
+    /// `(foreground_hwnd, is_full_screen_app)` observed when this session opened, so
+    /// subsequent checks on the same foreground window reuse the result without repeating
+    /// `SHQueryUserNotificationState` / cursor / clip queries.
+    open_full_screen_app: (isize, bool),
+    /// True once this session is bound to a full-screen game (either at open or after
+    /// Start/shell dismissed back to a game): all promotions, repairs, and exit restores
+    /// for `shown_over` must use the guarded helper thread, never synchronous UI-thread
+    /// `SetForegroundWindow`.
+    restore_over_game: bool,
+    /// True when the open-time check reported a full-screen game with an unverifiable (`0` or
+    /// Facet) HWND: stays guarded under the game state machine so it never adopts another app
+    /// or runs refusal actions.
+    game_check_unverified: bool,
+    /// Monotonic identifier unique to this overlay session, matching helper replies to the
+    /// exact session that queued them.
+    session_id: u64,
+    /// True while this session is still allowed to restore foreground back to `shown_over`
+    /// on close/hide. Permanently revoked (`false`, and `shown_over = 0`) on any confirmed
+    /// foreign foreground switch (`FocusLeft`, `ForegroundChanged`, `BoundForeground::Foreign`)
+    /// or `SaveAs` modal dialog.
+    restore_allowed: bool,
     /// The compositor's clock boosted while the session lasts ([`State::boost_clock`]).
     clock_boost: Option<snip_render::ClockBoost>,
 }
@@ -1679,6 +2239,24 @@ impl SessionMode {
 }
 
 impl Session {
+    /// True when this session is bound to a verified full-screen game (or opened under an
+    /// unverified full-screen game check) and must run under the fail-closed foreground state
+    /// machine. Ordinary desktop sessions return `false` and follow the `20f6f5e` foreground
+    /// path.
+    pub(super) fn is_game_session(&self) -> bool {
+        self.restore_over_game
+            || self.full_screen_game.is_some()
+            || self.open_full_screen_app.1
+            || self.game_check_unverified
+    }
+
+    /// Permanently revokes permission to restore foreground back to `shown_over` (e.g. after
+    /// a confirmed foreign switch or when opening a modal Save As dialog).
+    pub(super) fn revoke_restore(&mut self) {
+        self.restore_allowed = false;
+        self.shown_over = 0;
+    }
+
     /// Whether this session is on the Snip (screenshot) side.
     fn is_snip(&self) -> bool {
         matches!(self.mode, SessionMode::Snip { .. })
@@ -2033,7 +2611,7 @@ struct State {
     session: Option<Session>,
     /// The fade after the session closed, while it runs.
     exit: Option<Exit>,
-    result: Option<(OverlayResult, CaptureSource)>,
+    result: ResultSlot,
     last_choices: Option<(Mode, bool)>,
     desktop_check: fn() -> bool,
     /// The foreground window, 0 for none ([`foreground_window`]; tests replace it).
@@ -2041,17 +2619,28 @@ struct State {
     /// Whether a window belongs to snip's process ([`window_of_this_process`]; tests
     /// replace it): the focus going to one does not cancel the overlay.
     owns_window: fn(isize) -> bool,
-    /// Whether a full-screen program is in front ([`full_screen_now`]; tests replace it).
-    full_screen_check: fn() -> bool,
+    /// Whether a full-screen program is in front, returning its exact verified non-zero
+    /// foreground HWND (`Some(hwnd)`) or `None` ([`snip_win::full_screen_app_hwnd`]; tests
+    /// replace it). The verdict and the checked HWND always travel together.
+    full_screen_check: fn() -> Option<isize>,
     /// Takes the foreground for one of the overlay's windows ([`snip_win::take_foreground`];
     /// tests replace it so nothing touches the live desktop).
     take_foreground: fn(isize) -> bool,
     /// Restores foreground to the previous non-overlay window when closing or handing off
     /// ([`restore_foreground_window`]; tests replace it so nothing touches the live desktop).
     restore_foreground: fn(isize),
+    /// Restores foreground to a full-screen game off the UI thread
+    /// ([`snip_win::restore_foreground_on_helper`]; tests replace it).
+    restore_foreground_on_helper: fn(snip_win::RestoreForegroundRequest) -> bool,
+    /// Cancellation gate for queued helper restores (cancelled when a new overlay opens or
+    /// windows are destroyed so an old restore can never steal focus from a new session).
+    restore_gate: snip_win::ForegroundGate,
+    /// Queries a monitor's nominal refresh rate (`late_latch::monitor_hz`; tests replace it
+    /// to verify the lookup is shared and never duplicated).
+    monitor_hz: fn(HWND) -> Option<f64>,
     /// Gives the foreground back to a window from a helper thread at a confirm, if it is
     /// still on one of the overlay's windows ([`hand_back::hand_back`]; tests replace it).
-    hand_back: fn(isize, Vec<isize>),
+    hand_back: fn(isize, Vec<isize>, snip_win::RestoreRevoke),
     /// A confirm's fade waits for Core to deliver its result before the foreground is
     /// handed back ([`Overlay::hand_back_now`]).
     hand_back_due: bool,
@@ -2092,11 +2681,47 @@ struct State {
     input_waiting: fn() -> bool,
     /// Hands a foreground switch to the helper thread
     /// ([`snip_win::take_foreground_on_helper`]; tests replace it).
-    take_foreground_on_helper: fn(isize, u32, usize) -> bool,
+    take_foreground_on_helper: fn(snip_win::ForegroundRequest) -> bool,
+    /// Cancellation epoch shared with queued/retrying foreground helper jobs.
+    foreground_gate: snip_win::ForegroundGate,
     /// The switch handed to the helper thread, until its answer comes.
     foreground_pending: Option<ForegroundPending>,
+    /// Pointer press and subsequent motion retained while a verified game session's foreground
+    /// helper job is in flight (replayed once verified clean; discarded on foreign/cancel/expiry).
+    pending_game_pointer: Option<PendingGamePointer>,
+    /// Cancelled game helper switches whose late reply may still arrive if
+    /// `SetForegroundWindow` was already in flight, so stray focus landed on our window can be
+    /// repaired. Ordinary desktop `Show` requests never enter this queue.
+    cancelled_foreground: std::collections::VecDeque<CancelledForeground>,
     /// Counts the switches handed to the helper thread ([`ForegroundPending::generation`]).
     foreground_generation: usize,
+    /// Highest take generation that confirmed live overlay foreground ownership; stale
+    /// repairs from earlier generations are unconditionally dropped.
+    confirmed_take_generation: usize,
+    /// Monotonic session counter incremented on each `State::show`.
+    next_session_id: u64,
+    /// Session ID of the most recently started session (active or exiting).
+    current_session_id: u64,
+    /// Shared per-session permanent restore revocation handle passed to every helper Take and
+    /// Restore job so any foreign observation on the worker thread permanently revokes restore
+    /// permission (including any queued hide-time null allowance).
+    session_restore_revoke: snip_win::RestoreRevoke,
+    /// Counts close-time helper restores so [`State::on_restore_done`] matches the active
+    /// exit's restore reply before clearing `shown_over`.
+    restore_generation: usize,
+    /// Pending close-time helper restore for the active exit (with its shared reply slot).
+    exit_restore_pending: Option<PendingRestore>,
+    /// Recycled Take reply slot reused across captures once prior workers drop their clone.
+    reusable_take_reply: Option<snip_win::ForegroundReplySlot>,
+    /// Recycled Restore reply slot reused across game exits once prior workers drop their clone.
+    reusable_restore_reply: Option<snip_win::RestoreReplySlot>,
+    /// Permanently revokes restore permission for the current/closing session once a confirmed
+    /// foreign foreground switch is observed (reset only when a new `State::show` begins).
+    restore_revoked: bool,
+    /// Counts invocations of the single foreground guard (`State::bound_check_with`) in debug
+    /// and test builds so tests can assert that every decision point routes through the guard.
+    #[cfg(any(debug_assertions, test))]
+    bound_guard_checks: Cell<u64>,
     /// The pointer shape the overlay last set, so a redraw that leaves it as it is skips
     /// asking Windows what is under the pointer.
     cursor_set: Cell<Option<Shape>>,
@@ -2238,9 +2863,16 @@ struct State {
     /// Milliseconds `facet-video.exe` should wait before revealing its settled record bar
     /// while the overlay finishes morphing its standing mark-up toolbar into that exact rect.
     record_bar_reveal_delay_ms: u32,
-    /// Whether the next session opens over a full-screen app/game (and its monitor rect if
-    /// known), set by Core from [`snip_win::FullScreenCheck`] right before `show`.
+    /// Whether the next session opens over a full-screen app/game while recording game mode
+    /// is enabled (and its monitor rect if known), set by Core right before `show`.
     full_screen_next: Option<Option<Rect>>,
+    /// Independent full-screen game detection for the next session (and its monitor rect if
+    /// known), set by Core regardless of `[recording] game_mode`.
+    full_screen_game_next: Option<Option<Rect>>,
+    /// `(foreground_hwnd, is_full_screen_app)` already queried by `App::capture` before
+    /// freezing, reused in [`State::show`] when the foreground window has not changed so
+    /// ordinary desktop opens do not repeat the full-screen check.
+    full_screen_open_next: Option<(isize, bool)>,
     /// The full-screen game's window the next session opens over without the focus, set by
     /// Core from [`snip_win::FullScreenCheck::foreground`] right before `show`: no zone
     /// lights over it ([`ZoneHover::over_game`]).
@@ -2396,14 +3028,17 @@ impl Overlay {
             paints: 0,
             test_mode: false,
             animations_override: None,
-            result: None,
+            result: ResultSlot::new(),
             last_choices: None,
             desktop_check: snip_win::desktop_is_interactive,
             foreground: foreground_window,
             owns_window: window_of_this_process,
-            full_screen_check: full_screen_now,
+            full_screen_check: snip_win::full_screen_app_hwnd,
             take_foreground: snip_win::take_foreground,
             restore_foreground: restore_foreground_window,
+            restore_foreground_on_helper: snip_win::restore_foreground_on_helper,
+            restore_gate: snip_win::ForegroundGate::new(),
+            monitor_hz: late_latch::monitor_hz,
             hand_back: hand_back::hand_back,
             hand_back_due: false,
             free_clip: release_cursor_clip,
@@ -2420,8 +3055,22 @@ impl Overlay {
             set_focus,
             input_waiting,
             take_foreground_on_helper: snip_win::take_foreground_on_helper,
+            foreground_gate: snip_win::ForegroundGate::new(),
             foreground_pending: None,
+            pending_game_pointer: None,
+            cancelled_foreground: std::collections::VecDeque::new(),
             foreground_generation: 0,
+            confirmed_take_generation: 0,
+            next_session_id: 0,
+            current_session_id: 0,
+            session_restore_revoke: snip_win::RestoreRevoke::new(),
+            restore_generation: 0,
+            exit_restore_pending: None,
+            reusable_take_reply: None,
+            reusable_restore_reply: None,
+            restore_revoked: false,
+            #[cfg(any(debug_assertions, test))]
+            bound_guard_checks: Cell::new(0),
             pointer_now: cursor_pos,
             move_cursor: nudge::move_cursor,
             move_history: snip_win::move_history_into,
@@ -2465,6 +3114,8 @@ impl Overlay {
             record_from_start_bar: true,
             record_bar_reveal_delay_ms: 0,
             full_screen_next: None,
+            full_screen_game_next: None,
+            full_screen_open_next: None,
             zone_game_next: None,
             picker_next: false,
             record_quiet_game: false,
@@ -2801,6 +3452,32 @@ impl Overlay {
         self.state.borrow_mut().full_screen_next = full_screen_app;
     }
 
+    /// Notes whether the next overlay session opens over a full-screen game (and its monitor
+    /// rect if known), independent of `[recording] game_mode`, for foreground helper safety
+    /// and per-output VRR pacing.
+    pub fn set_full_screen_game(&mut self, full_screen_game: Option<Option<Rect>>) {
+        self.state.borrow_mut().full_screen_game_next = full_screen_game;
+    }
+
+    /// Passes `(foreground_hwnd, is_full_screen_app)` already computed by `App::capture`
+    /// before freezing, so [`State::show`] reuses it whenever the foreground has not changed
+    /// instead of repeating `SHQueryUserNotificationState` / cursor / clip queries on desktop.
+    pub fn set_full_screen_open_check(&mut self, check: Option<(isize, bool)>) {
+        self.state.borrow_mut().full_screen_open_next = check;
+    }
+
+    /// Reads the current foreground HWND through the overlay's foreground hook (mockable in
+    /// tests) so `App::capture` can verify the bound game HWND is still in front after freeze.
+    pub(crate) fn current_foreground(&self) -> isize {
+        (self.state.borrow().foreground)()
+    }
+
+    /// True when `hwnd` is one of this overlay's windows or another window owned by Facet.
+    pub(crate) fn owns_app_window(&self, hwnd: isize) -> bool {
+        let state = self.state.borrow();
+        state.is_app_hwnd(hwnd)
+    }
+
     /// Notes the full-screen game's window (its zones id) the next session opens over
     /// without the focus: for that session no zone lights over it and none of its parts are
     /// asked for, until Space; `None` otherwise.
@@ -2914,6 +3591,15 @@ impl Overlay {
         self.state.borrow().session.as_ref().map(|s| s.activation)
     }
 
+    /// True while an open focused overlay is waiting on a helper-thread foreground
+    /// acquisition over a full-screen game: Core must route `Esc` through the keyboard hook
+    /// until ownership arrives or the acquisition is cancelled so `Esc` never reaches the game.
+    pub fn wants_hook_escape(&self) -> bool {
+        self.state
+            .try_borrow()
+            .is_ok_and(|state| state.wants_hook_escape())
+    }
+
     /// Registers a callback invoked whenever an open session's [`Activation`] changes
     /// (`Unfocused` <-> `Focused`), e.g. on cursor-trap breakout or focus fallback.
     /// The callback must not re-enter the overlay.
@@ -2934,13 +3620,27 @@ impl Overlay {
     }
 
     /// A key press from the keyboard hook, for an overlay shown [`Activation::Unfocused`],
-    /// which gets no key messages. Ignored when the overlay is closed or has the focus.
-    /// Afterwards [`Overlay::take_result`] tells whether it closed.
+    /// or `Esc` during (and right across the reply transition of) a pending game foreground
+    /// acquisition, which gets no window key messages until ownership arrives. Ignored when
+    /// the overlay is closed or has normal desktop focus. Afterwards [`Overlay::take_result`]
+    /// tells whether it closed.
     pub fn on_hook_key(&mut self, key: OverlayKey) {
         let Ok(mut state) = self.state.try_borrow_mut() else {
             return;
         };
-        if state.session.as_ref().map(|s| s.activation) != Some(Activation::Unfocused) {
+        let is_escape = key.vk == VK_ESCAPE.0;
+        let allow = state
+            .session
+            .as_ref()
+            .is_some_and(|s| s.activation == Activation::Unfocused || is_escape);
+        if !allow {
+            return;
+        }
+        // Single foreground guard before accepting any game-routed hook key:
+        // - Ordinary desktop sessions (`!needs_bound_guard()`) run directly as in 20f6f5e.
+        // - Game sessions verify worker slots (readiness first, then observations) and live
+        //   foreground: Foreign cancels immediately, Unknown permits Esc only.
+        if state.needs_bound_guard() && !state.guard_game_input(is_escape) {
             return;
         }
         let mods = Mods {
@@ -3326,7 +4026,16 @@ impl Overlay {
         let mut latched = false;
         let mut need_clock = watching;
         for w in &state.windows {
-            let held = latch_active && w.latch.is_some();
+            // Cooldown latches stay in `frame_waits()` independently of `latch_active`
+            // (hover/drag latching) so releasing into Quick markup inside a cooldown still
+            // wakes the loop when the cooldown expires.
+            let cooldown_held = w
+                .latch
+                .is_some_and(|l| !l.due && l.kind == LatchKind::Cooldown && w.stale);
+            let hover_held = latch_active
+                && w.latch
+                    .is_some_and(|l| !l.due && l.kind == LatchKind::Hover);
+            let held = cooldown_held || hover_held;
             latched |= held;
             let needs = !held && (w.stale || polling);
             if !needs {
@@ -3653,12 +4362,12 @@ impl State {
                 )
             }
             .map_err(win("CreateWindowExW"))?;
-            // DirectComposition layers with premultiplied alpha (the picture's painted fully
-            // opaque: it covers every pixel), so the desktop compositor keeps composing the
-            // monitor. An opaque swap chain covering a whole monitor gets independent flip
-            // instead, where the compositor sleeps: on some systems the pointer then stops
-            // being drawn where it is while input goes on. The picture is a surface (one
-            // buffer).
+            // DirectComposition layers: `picture` is an opaque surface (`DXGI_ALPHA_MODE_IGNORE`,
+            // painted before the window shows) so DWM occludes any full-screen VRR/MPO game swap
+            // chain underneath and runs the display at its full rate; `marks` stays a premultiplied
+            // composition swap chain so DWM keeps composing the monitor (an opaque swap chain
+            // covering a monitor gets independent flip instead, where the compositor sleeps and
+            // on some systems the pointer stops updating).
             let made = self
                 .renderer
                 .for_layered_window(hwnd.0 as isize, DIM_DARK_CENTER);
@@ -3701,6 +4410,7 @@ impl State {
                 refresh_hz: None,
                 took: None,
                 presented_at: None,
+                immediate_cooldown_until: None,
                 deferred: None,
                 signal_seen: None,
                 drawing_dirty: Vec::new(),
@@ -3745,6 +4455,9 @@ impl State {
     }
 
     fn destroy_windows(&mut self) {
+        self.cancel_foreground_helper(true);
+        self.restore_gate.cancel();
+        self.cancelled_foreground.clear();
         self.end_slow_pointer();
         for w in self.windows.drain(..) {
             let Window {
@@ -3852,11 +4565,39 @@ impl State {
         self.show_steps = None;
         // A capture followed the prefix: its raise stays ([`Overlay::raise_ahead`]).
         self.raised_ahead.clear();
-        // An earlier session's switch still on the helper thread is not this one's: its
-        // answer is dropped, and the watch does not wait for it.
-        self.foreground_pending = None;
+        // Cancel any queued or waiting foreground helper retries or restores from an earlier
+        // session before reusing these HWNDs.
+        self.pending_game_pointer = None;
+        self.cancel_foreground_helper(true);
+        self.restore_gate.cancel();
+        self.exit_restore_pending = None;
+        self.restore_revoked = false;
+        self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
+        let session_id = self.next_session_id;
+        self.current_session_id = session_id;
+        self.session_restore_revoke.reset_for_new_session();
         let full_screen_app = self.full_screen_next.take();
+        let full_screen_game = self.full_screen_game_next.take();
+        let full_screen_open = self.full_screen_open_next.take();
         let zone_game = self.zone_game_next.take();
+        // Record the live foreground window BEFORE showing our windows or calling
+        // `take_foreground`, capturing an internal open-state proof inside `fg_tokens`.
+        let pre_show =
+            self.begin_pre_show_check(full_screen_open, full_screen_game, full_screen_app);
+        if pre_show.cancelled_foreign {
+            self.picker_next = false;
+            self.video_next = false;
+            if let Some(zones) = self.zone_source.as_mut() {
+                zones.drop_ahead();
+            }
+            self.commit_cancelled(frozen);
+            info!(
+                game_hwnd = pre_show.bound_foreground,
+                previous_foreground = pre_show.previous_foreground,
+                "overlay: foreground switched to a foreign app during freeze; cancelling before show"
+            );
+            return Ok(());
+        }
         // Opened by the colour picker's key: no dim, no entrance; the picker replaces the
         // capture bar before the first frame.
         let picker = std::mem::take(&mut self.picker_next) && extractor.is_none();
@@ -3879,10 +4620,15 @@ impl State {
             mode
         };
         // In combined capture mode (`unified_overlay`), Win+Shift+R with remembered
-        // `Mode::FullScreen` records the monitor under the pointer at once: produce the
-        // result before showing any overlay window or taking foreground, so
-        // `set_mode(Mode::FullScreen)` never tears down `self.session` mid-`State::show()`.
+        // `Mode::FullScreen` records the monitor under the pointer at once: commit internally
+        // inside `fg_tokens` with the open-state `PreShowCheck` proof before showing any
+        // overlay window or taking foreground. Over a full-screen game (or unverified game
+        // check), requires a positive live foreground check confirming the bound game owns
+        // foreground right now; fails closed (`Cancelled`) on null (`0`) or foreign.
         if video && self.unified_overlay && mode == Mode::FullScreen {
+            let bound_foreground = pre_show.bound_foreground;
+            let over_game = pre_show.over_game;
+            let game_check_unverified = pre_show.game_check_unverified;
             let monitors: Vec<Rect> = self.layout.monitors().iter().map(|m| m.bounds).collect();
             let bounds = monitor
                 .bounds
@@ -3892,13 +4638,33 @@ impl State {
                 zone: bounds,
                 monitors,
             };
-            self.record_from_start_bar = false;
-            self.record_bar_reveal_delay_ms = 0;
-            self.record_quiet_game = record::selection_is_quiet_game(&selection, full_screen_app);
-            self.record_countdown_override = None;
-            self.result = Some((OverlayResult::Record(selection), frozen.into()));
+            if let Err(frozen) =
+                self.commit_unopened_full_screen_record(pre_show, selection, frozen)
+            {
+                self.picker_next = false;
+                self.video_next = false;
+                if let Some(zones) = self.zone_source.as_mut() {
+                    zones.drop_ahead();
+                }
+                self.commit_cancelled(frozen);
+                info!(
+                    bound_foreground,
+                    over_game,
+                    game_check_unverified,
+                    "overlay: unified full-screen recording did not confirm game foreground; cancelling"
+                );
+            }
             return Ok(());
         }
+        let fg_tokens::PreShowCheck {
+            bound_foreground,
+            over_game,
+            game_check_unverified,
+            full_screen_game,
+            full_screen_app,
+            previous_foreground,
+            ..
+        } = pre_show;
         self.await_clean(&mut frozen);
         for w in &mut self.windows {
             w.forget_frames();
@@ -4012,14 +4778,16 @@ impl State {
         } else {
             MagneticState::default()
         };
+        // Never activate or take foreground for an unverified game hint (invalid/0 or Facet
+        // handle): decline foreground acquisition until a verified game HWND is bound.
+        let activation = if game_check_unverified {
+            Activation::Unfocused
+        } else {
+            activation
+        };
         let unfocused = activation == Activation::Unfocused;
-        let shell_before = (!unfocused && !self.test_mode)
-            .then(|| {
-                let fg_before = (self.foreground)();
-                (fg_before != 0)
-                    .then(|| snip_win::shell_surface_of(fg_before))
-                    .flatten()
-            })
+        let shell_before = (!unfocused && !self.test_mode && previous_foreground != 0)
+            .then(|| snip_win::shell_surface_of(previous_foreground))
             .flatten();
         // When opening under a shell surface (Start, Search, Quick Settings), hold the dim
         // and capture bar back at Stage::Before until the live surface snaps away, so the
@@ -4028,14 +4796,11 @@ impl State {
         let defer_entrance = shell_before.is_some();
         let ctrl_at_open = (self.ctrl_now)();
         self.mouse_ctrl = ctrl_at_open;
+        let monitor_hz = self.monitor_hz;
         let marks_lead = self
             .windows
             .get_mut(bar_window)
-            .and_then(|w| {
-                let hwnd = w.hwnd;
-                *w.refresh_hz
-                    .get_or_insert_with(|| late_latch::monitor_hz(hwnd))
-            })
+            .and_then(|w| w.refresh_hz(monitor_hz))
             .filter(|hz| hz.is_finite() && *hz > 0.0)
             .map_or(Duration::from_micros(4_167), |hz| {
                 Duration::from_secs_f64(1.0 / hz)
@@ -4137,6 +4902,12 @@ impl State {
             windows_deferred,
             hug: None,
             full_screen_app,
+            full_screen_game,
+            open_full_screen_app: (bound_foreground, over_game),
+            restore_over_game: over_game,
+            game_check_unverified,
+            session_id,
+            restore_allowed: true,
             clock_boost: None,
         });
         // The dim waits to rise, or is there at once when it does not. The marks (the
@@ -4185,10 +4956,6 @@ impl State {
             .find(|w| w.monitor.id == monitor.id)
             .or_else(|| self.windows.first())
             .map(|w| w.hwnd);
-        // Record the previous foreground window BEFORE showing our windows or calling
-        // `take_foreground`, so `shown_over` holds the app/game the overlay opened over
-        // rather than our own HWND.
-        let previous_foreground = (self.foreground)();
         let showing = Instant::now();
         // When opening over a shell surface while shortcut modifiers (Win/Ctrl/Alt) are still
         // held, keep the already-painted overlay windows hidden until the modifiers release
@@ -4205,7 +4972,7 @@ impl State {
                 deferred_show = true;
                 if let Some(s) = self.session.as_mut() {
                     s.activation = Activation::Unfocused;
-                    s.shown_over = previous_foreground;
+                    s.shown_over = bound_foreground;
                     s.shell = ShellCheck::Pending {
                         target: target.0 as isize,
                     };
@@ -4286,31 +5053,79 @@ impl State {
                 }
             }
             switch_at = Instant::now();
-            activated_in_show = focus_window.is_some_and(|t| (self.foreground)() == t.0 as isize);
-            // After an early frame the switch goes to the helper thread; its answer finishes it
-            // ([`State::on_foreground_done`]).
-            let on_helper = early
-                && focus_window.is_some_and(|t| self.foreground_on_helper(t, previous_foreground));
-            fg_on_helper = on_helper;
-            // Over a full-screen program the focus stays with it: taking it would minimise it.
-            let had_focus = !on_helper
-                && focus_window
-                    .filter(|_| !unfocused)
-                    .is_some_and(|hwnd| (self.take_foreground)(hwnd.0 as isize));
-            if had_focus {
-                // Free any cursor clip rectangle left by a full-screen game only when we
-                // actually obtained foreground, so a refused focus attempt never disrupts an
-                // unfocused foreground app's clip rect.
-                (self.free_clip)();
+            let live_fg = (self.foreground)();
+            // Single foreground guard post-show: if the user switched to a confirmed foreign
+            // app while windows were showing, cancel immediately (revoking restore permission).
+            if over_game
+                && matches!(
+                    self.bound_check_with(bound_foreground, live_fg),
+                    BoundForeground::Foreign(_)
+                )
+            {
+                self.cancel_foreign_loss();
+                return Ok(());
             }
+            activated_in_show = focus_window.is_some_and(|t| live_fg == t.0 as isize);
+            // After an early frame (or whenever a full-screen game is in front) the switch
+            // goes to the helper thread; its answer finishes it ([`State::on_foreground_done`]).
+            // Never enqueue any helper or synchronous take while a game hint is unverified.
+            let on_helper = !unfocused
+                && !game_check_unverified
+                && !activated_in_show
+                && (early || over_game)
+                && focus_window
+                    .is_some_and(|t| self.foreground_on_helper(t, bound_foreground, over_game));
+            fg_on_helper = on_helper;
+            // Over a full-screen game (or unverified game hint), never call synchronous
+            // `take_foreground` (`AttachThreadInput`) on the UI thread; only take focus
+            // synchronously on the normal desktop when not routed through the helper.
+            let sync_took_focus = if activated_in_show
+                || on_helper
+                || unfocused
+                || over_game
+                || game_check_unverified
+            {
+                false
+            } else {
+                focus_window.is_some_and(|hwnd| (self.take_foreground)(hwnd.0 as isize))
+            };
+            // Ordinary desktop opens (`!over_game && !game_check_unverified`) follow 20f6f5e:
+            // `activated_in_show` or `sync_took_focus` sets `had_focus` and releases any clip
+            // directly with zero extra `bound_check_with` / `owns_window` work. Unverified game
+            // hints decline acquisition completely. Over a verified game, confirmation re-verifies
+            // live ownership and keeps `had_focus = false` (hook Esc active) if it fails.
+            let mut activated_confirm_fg = None;
+            let had_focus = if !over_game && !game_check_unverified {
+                let got = activated_in_show || sync_took_focus;
+                if got {
+                    if let Some(s) = self.session.as_mut() {
+                        s.had_focus = true;
+                    }
+                    (self.free_clip)();
+                }
+                got
+            } else if game_check_unverified {
+                false
+            } else if activated_in_show {
+                let confirm_fg = (self.foreground)();
+                activated_confirm_fg = Some(confirm_fg);
+                self.confirm_foreground_ownership_with(confirm_fg, None)
+            } else if sync_took_focus {
+                focus_window.is_some_and(|hwnd| {
+                    self.confirm_foreground_ownership_with(hwnd.0 as isize, None)
+                })
+            } else {
+                false
+            };
+            let failed_game_enqueue = !had_focus && !on_helper && !unfocused && over_game;
             if let Some(s) = self.session.as_mut() {
-                s.had_focus = had_focus;
-                s.shown_over = previous_foreground;
+                s.shown_over = bound_foreground;
                 // Refused the foreground it asked for: a shell surface (Start...) may be up,
                 // above the overlay. The timer's first tick looks, off the first frame's path.
                 if !had_focus
                     && !on_helper
                     && !unfocused
+                    && !over_game
                     && !self.test_mode
                     && let Some(target) = focus_window
                 {
@@ -4335,6 +5150,26 @@ impl State {
                             "overlay: suppressed client-area animations for direct shell-surface dismissal"
                         );
                     }
+                }
+            }
+            if failed_game_enqueue {
+                if activated_in_show {
+                    // Ownership raced away between `live_fg` and confirmation: classify the
+                    // exact sample that failed confirmation (cancel on Foreign, keep hook Esc
+                    // on Unknown/Game).
+                    let failed_fg = activated_confirm_fg.unwrap_or(live_fg);
+                    if matches!(
+                        self.bound_check_with(bound_foreground, failed_fg),
+                        BoundForeground::Foreign(_)
+                    ) {
+                        self.cancel_foreign_loss();
+                        return Ok(());
+                    }
+                } else {
+                    warn!(
+                        "overlay: could not enqueue game foreground switch on helper; falling back to hook keys"
+                    );
+                    self.fallback_to_unfocused();
                 }
             }
         }
@@ -4434,7 +5269,11 @@ impl State {
             // Raw input once the first frame is up: `RIDEV_INPUTSINK` while unfocused to
             // catch a foreground game pinning the cursor, otherwise foreground-only for the
             // slow pointer.
-            if unfocused {
+            let now_unfocused = self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.activation == Activation::Unfocused);
+            if now_unfocused {
                 self.start_cursor_trap_raw_input();
                 self.sync_wheel_sink();
             } else {
@@ -4883,6 +5722,24 @@ impl State {
         let Some(s) = &self.session else {
             return Ok(());
         };
+        // Share the per-window refresh-rate cache (`Window::refresh_hz`) with `State::show`
+        // and `latch_window`: on ordinary desktop opens, reuse `bar_window`'s already-cached
+        // rate with zero extra Win32 queries; over a full-screen game, ensure every output's
+        // nominal rate is populated once before the first drag.
+        if !self.test_mode {
+            let freq = vblank_guard::qpc_freq();
+            let monitor_hz = self.monitor_hz;
+            if s.full_screen_game.is_some() {
+                for w in &mut self.windows {
+                    w.ensure_vblank_rate(freq, monitor_hz);
+                }
+            } else if let Some(w) = self.windows.get_mut(s.bar_window)
+                && w.vblank.needs_rate()
+                && let Some(hz) = w.refresh_hz
+            {
+                w.vblank.set_rate(hz, freq);
+            }
+        }
         let Some(w) = self.windows.get_mut(s.bar_window) else {
             return Ok(());
         };
@@ -4993,27 +5850,35 @@ impl State {
     /// Closes the overlay as cancelled for `reason`, if it is open, and logs why. The
     /// windows hide at once, also when they are fading out.
     fn cancel(&mut self, reason: CloseReason) {
+        self.pending_game_pointer = None;
+        if reason == CloseReason::ForegroundChanged {
+            self.revoke_all_restore();
+        }
         if self.session.is_some() {
             info!(
                 reason = reason.describe(),
                 "overlay closed without a capture"
             );
             self.cancelled_by = Some(reason.describe());
-            self.close_as(OverlayResult::Cancelled, Closing::Forced(reason));
+            self.close_cancelled(Closing::Forced(reason));
         }
         self.end_exit(false);
     }
 
     /// Closes the overlay as cancelled by `why`, if it is open, and logs it: as the user
-    /// closed it ([`State::finish`]), or at once when something broke.
+    /// closed it ([`State::finish_cancelled`]), or at once when something broke.
     fn cancel_by(&mut self, why: Cancel) {
+        self.pending_game_pointer = None;
+        if matches!(why, Cancel::FocusLeft) {
+            self.revoke_all_restore();
+        }
         if self.session.is_some() {
             info!(reason = why.describe(), "overlay closed without a capture");
             self.cancelled_by = Some(why.describe());
         }
         match why {
-            Cancel::Broken(_) => self.close_as(OverlayResult::Cancelled, Closing::Broken),
-            _ => self.finish(OverlayResult::Cancelled),
+            Cancel::Broken(_) => self.close_cancelled(Closing::Broken),
+            _ => self.finish_cancelled(),
         }
     }
 
@@ -5035,17 +5900,65 @@ impl State {
     /// A focused session whose window is in front but without the keyboard focus (the
     /// activation that should have brought it did not, [`State::on_foreground_done`]): the focus
     /// goes to that window, as the helper's answer once did at once.
+    ///
+    /// Ordinary desktop sessions follow `20f6f5e` directly with zero `owns_window` or worker
+    /// slot checks. Game sessions verify worker slots (readiness first, observations second)
+    /// and classify the fresh foreground sample through [`State::bound_check_with`] BEFORE
+    /// checking keyboard focus so a mid-tick foreign switch cancels immediately and revokes
+    /// restore permanently.
     fn repair_focus(&mut self) {
-        let Some(s) = &self.session else { return };
-        if s.activation != Activation::Focused || !s.had_focus || self.foreground_pending.is_some()
-        {
+        if self.session.is_none() {
+            return;
+        }
+        if !self.is_game_session() {
+            let Some(s) = &self.session else { return };
+            if s.activation != Activation::Focused
+                || !s.had_focus
+                || self.foreground_pending.is_some()
+            {
+                return;
+            }
+            let front = (self.foreground)();
+            if front != 0
+                && self.is_overlay_hwnd(front)
+                && !self.is_overlay_hwnd((self.focus_now)())
+            {
+                info!("overlay: the focus had not come with the activation; set it");
+                (self.set_focus)(front);
+            }
+            return;
+        }
+        if self.verify_game_worker_slots() != WorkerSlotsStatus::CleanAndReady {
+            return;
+        }
+        let Some((activation, had_focus, shown_over, over_game, has_handover)) =
+            self.session.as_ref().map(|s| {
+                (
+                    s.activation,
+                    s.had_focus,
+                    s.shown_over,
+                    s.is_game_session(),
+                    s.handover.is_some(),
+                )
+            })
+        else {
+            return;
+        };
+        if activation != Activation::Focused || !had_focus {
             return;
         }
         let front = (self.foreground)();
-        let ours = |h: isize| self.windows.iter().any(|w| w.hwnd.0 as isize == h);
-        if front != 0 && ours(front) && !ours((self.focus_now)()) {
-            info!("overlay: the focus had not come with the activation; set it");
-            (self.set_focus)(front);
+        match self.bound_check_with(shown_over, front) {
+            BoundForeground::Facet { overlay: true, .. } => {
+                if !self.is_overlay_hwnd((self.focus_now)()) {
+                    info!("overlay: the focus had not come with the activation; set it");
+                    (self.set_focus)(front);
+                }
+            }
+            BoundForeground::Foreign(_) if over_game || !has_handover => {
+                self.cancel_foreign_loss();
+            }
+            _ => {}
         }
     }
 
@@ -5054,18 +5967,192 @@ impl State {
     /// the overlay lost the activation, only a cancel for the focus gone to another program
     /// ([`WatchStep::FocusLeft`]): the timer sees the rest, the overlay's entrance among it.
     fn focus_moved(&mut self, foreground: isize, timer: bool) {
+        let game_active = self.is_game_session()
+            || self
+                .exit
+                .as_ref()
+                .is_some_and(|e| e.session.is_game_session())
+            || self.exit_restore_pending.is_some();
+        if !game_active {
+            // Ordinary desktop (20f6f5e): wait up to FOREGROUND_HELPER_WAIT for a desktop
+            // helper Show; past that, drop pending (never queueing into cancelled_foreground)
+            // and let watch_step decide so desktop sessions never get stuck.
+            let Some((activation, had_focus, shown_over, shell)) = self
+                .session
+                .as_ref()
+                .map(|s| (s.activation, s.had_focus, s.shown_over, s.shell))
+            else {
+                return;
+            };
+            if let Some(p) = self.foreground_pending.as_ref() {
+                if p.since.elapsed() < FOREGROUND_HELPER_WAIT {
+                    return;
+                }
+                self.foreground_gate.cancel();
+                if let Some(dropped) = self.foreground_pending.take() {
+                    let _ = dropped.reply.take();
+                    self.recycle_take_reply(dropped.reply);
+                }
+            }
+            if shell != ShellCheck::Idle {
+                return;
+            }
+            let handover = self.session.as_mut().and_then(|s| {
+                s.handover = s.handover.filter(|h| h.on(Instant::now()));
+                s.handover
+            });
+            let ours = self.is_overlay_hwnd(foreground);
+            let app = ours || (foreground != 0 && (self.owns_window)(foreground));
+            let step = watch_step(
+                activation,
+                had_focus,
+                shown_over,
+                foreground,
+                ours,
+                app,
+                handover.is_some(),
+                self.full_screen_check,
+            );
+            if !timer && !matches!(step, WatchStep::FocusLeft | WatchStep::Retake) {
+                return;
+            }
+            match step {
+                WatchStep::Stay => {
+                    if ours
+                        && let Some(s) = self.session.as_mut()
+                        && !s.had_focus
+                    {
+                        s.had_focus = true;
+                        (self.free_clip)();
+                    }
+                }
+                WatchStep::KeysFromHook => {
+                    if activation == Activation::Focused && foreground != 0 && !app {
+                        if had_focus {
+                            // Desktop session lost focus to a verified full-screen game:
+                            // `watch_step` already verified `full_screen_check() == Some(foreground)`.
+                            self.adopt_game_window(foreground);
+                        } else if let Some(fs_hwnd) =
+                            (self.full_screen_check)().filter(|&h| h == foreground)
+                        {
+                            // A window classified as desktop went full-screen before Facet
+                            // ever owned focus (e.g. while Show timed out): recheck
+                            // full-screen once and bind the verified matching game before
+                            // enabling hook input.
+                            self.adopt_game_window(fs_hwnd);
+                        }
+                    }
+                    info!(
+                        had_focus,
+                        "overlay: not in front; its keys come from the keyboard hook"
+                    );
+                    self.fallback_to_unfocused();
+                }
+                WatchStep::Close(reason) => self.cancel(reason),
+                WatchStep::FocusLeft => self.cancel_by(Cancel::FocusLeft),
+                WatchStep::Retake => {
+                    let tried = handover
+                        .filter(|_| !self.test_mode)
+                        .map(|h| snip_win::try_foreground(h.target));
+                    let retaken = tried.is_some_and(|t| t.ours);
+                    if retaken {
+                        if !self.test_mode {
+                            for w in &self.windows {
+                                set_no_activate(w.hwnd, false);
+                            }
+                        }
+                        if let Some(s) = self.session.as_mut() {
+                            s.had_focus = true;
+                            s.cursor_trap = None;
+                        }
+                        (self.free_clip)();
+                        self.raw_input.remove();
+                        self.start_slow_pointer();
+                        self.set_activation(Activation::Focused);
+                    } else {
+                        self.fallback_to_unfocused();
+                    }
+                    info!(
+                        foreground,
+                        retaken,
+                        keys_from_hook = !retaken,
+                        attach_tried = tried.map(|t| t.attach_tried),
+                        attached = tried.map(|t| t.attached),
+                        set_foreground = tried.map(|t| t.set),
+                        since_in_front_ms = handover.map(|h| snip_capture::ms(
+                            Instant::now().saturating_duration_since(h.since)
+                        )),
+                        "overlay: focus left during the shell handover; kept"
+                    );
+                }
+            }
+            return;
+        }
+        // Game session: check readiness/expiry FIRST and worker observations SECOND BEFORE
+        // looking at the UI's foreground snapshot or deciding anything on timeout.
+        if self.verify_game_worker_slots() == WorkerSlotsStatus::Cancelled {
+            return;
+        }
+        if self
+            .pending_game_pointer
+            .as_ref()
+            .is_some_and(|b| b.since.elapsed() > PENDING_GAME_POINTER_MAX_AGE)
+        {
+            self.pending_game_pointer = None;
+        }
         let Some((activation, had_focus, shown_over, shell)) = self
             .session
             .as_ref()
             .map(|s| (s.activation, s.had_focus, s.shown_over, s.shell))
         else {
+            if let Some(target) = self
+                .exit
+                .as_ref()
+                .filter(|e| e.session.restore_allowed)
+                .map(|e| e.session.shown_over)
+                && matches!(
+                    self.bound_check_with(target, foreground),
+                    BoundForeground::Foreign(_)
+                )
+            {
+                self.revoke_all_restore();
+            }
             return;
         };
-        // The helper thread is taking the foreground: its answer decides.
-        if self
+        let bound_target = self
             .foreground_pending
-            .is_some_and(|p| p.since.elapsed() < FOREGROUND_HELPER_WAIT)
-        {
+            .as_ref()
+            .map_or(shown_over, |p| p.shown_over);
+        let status = self.bound_check_with(bound_target, foreground);
+        let ours = matches!(status, BoundForeground::Facet { overlay: true, .. });
+        let app = matches!(status, BoundForeground::Facet { .. });
+        // While any game helper job for this session is unresolved:
+        // - Confirmed Foreign cancels immediately.
+        // - Before timeout: wait for the worker reply; never mark focused, release clip,
+        //   commit, or run refusal.
+        // - On UI timeout: cancel the job and close with no result.
+        if let Some(p) = self.foreground_pending.clone() {
+            if matches!(status, BoundForeground::Foreign(_)) {
+                self.cancel_foreign_loss();
+                return;
+            }
+            if p.since.elapsed() < FOREGROUND_HELPER_WAIT {
+                return;
+            }
+            self.pending_game_pointer = None;
+            self.cancel_foreground_helper(true);
+            if p.purpose == ForegroundPurpose::Promote && !self.test_mode {
+                for w in &self.windows {
+                    set_no_activate(w.hwnd, true);
+                }
+            }
+            info!(
+                purpose = ?p.purpose,
+                over_game = p.over_game,
+                attempts = p.attempts,
+                "overlay: game foreground helper timed out unresolved; closing with no result"
+            );
+            self.cancel(CloseReason::ForegroundChanged);
             return;
         }
         // A shell surface is being dismissed: the foreground is that dismissal's until it
@@ -5078,8 +6165,6 @@ impl State {
             s.handover = s.handover.filter(|h| h.on(Instant::now()));
             s.handover
         });
-        let ours = self.windows.iter().any(|w| w.hwnd.0 as isize == foreground);
-        let app = ours || (foreground != 0 && (self.owns_window)(foreground));
         let step = watch_step(
             activation,
             had_focus,
@@ -5095,17 +6180,42 @@ impl State {
         }
         match step {
             WatchStep::Stay => {
-                if ours && let Some(s) = self.session.as_mut() {
-                    s.had_focus = true;
+                if ours && self.session.as_ref().is_some_and(|s| !s.had_focus) {
+                    if self.confirm_foreground_ownership_with(foreground, None) {
+                        self.notify_routing_changed();
+                    }
+                } else if timer
+                    && activation == Activation::Unfocused
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.full_screen_game.is_some())
+                    && !(self.full_screen_check)().is_some_and(|h| h == shown_over)
+                    && let Some(s) = self.session.as_mut()
+                {
+                    // Revalidate full-screen status on the existing watch for unfocused game
+                    // sessions: if the game went windowed on the same HWND, drop game VRR
+                    // pacing and restore vblank_guard.
+                    s.full_screen_game = None;
+                    s.full_screen_app = None;
                 }
             }
             WatchStep::KeysFromHook => {
+                let over_game = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.restore_over_game || s.full_screen_game.is_some());
+                if over_game && matches!(status, BoundForeground::Foreign(_)) {
+                    self.cancel_foreign_loss();
+                    return;
+                }
                 info!(
                     had_focus,
                     "overlay: not in front; its keys come from the keyboard hook"
                 );
-                self.fallback_to_unfocused(foreground);
+                self.fallback_to_unfocused();
             }
+            WatchStep::Close(CloseReason::ForegroundChanged) => self.cancel_foreign_loss(),
             WatchStep::Close(reason) => self.cancel(reason),
             WatchStep::FocusLeft => {
                 self.cancel_by(Cancel::FocusLeft);
@@ -5116,7 +6226,8 @@ impl State {
                 let tried = handover
                     .filter(|_| !self.test_mode)
                     .map(|h| snip_win::try_foreground(h.target));
-                let retaken = tried.is_some_and(|t| t.ours);
+                let retaken =
+                    tried.is_some_and(|t| t.ours) && self.confirm_foreground_ownership(None);
                 if retaken {
                     if !self.test_mode {
                         for w in &self.windows {
@@ -5124,7 +6235,6 @@ impl State {
                         }
                     }
                     if let Some(s) = self.session.as_mut() {
-                        s.had_focus = true;
                         s.cursor_trap = None;
                     }
                     self.raw_input.remove();
@@ -5132,7 +6242,7 @@ impl State {
                     self.set_activation(Activation::Focused);
                 } else {
                     // Still drawn on top: its keys come from the hook over that window.
-                    self.fallback_to_unfocused(foreground);
+                    self.fallback_to_unfocused();
                 }
                 info!(
                     foreground,
@@ -5159,6 +6269,587 @@ impl State {
             cb(activation);
         }
         self.sync_wheel_sink();
+    }
+
+    /// Re-notifies Core to re-sync hook routing (for instance when `wants_hook_escape` turns
+    /// off after a pending game acquisition finishes) without touching the active activation.
+    fn notify_routing_changed(&self) {
+        if let Some(cb) = self.on_activation_change.as_ref() {
+            let activation = self
+                .session
+                .as_ref()
+                .map_or(Activation::Focused, |s| s.activation);
+            cb(activation);
+        }
+    }
+
+    /// True when `hwnd` is one of this overlay's own windows.
+    fn is_overlay_hwnd(&self, hwnd: isize) -> bool {
+        hwnd != 0 && self.windows.iter().any(|w| w.hwnd.0 as isize == hwnd)
+    }
+
+    /// True when `hwnd` belongs to this overlay or another Facet window.
+    fn is_app_hwnd(&self, hwnd: isize) -> bool {
+        self.is_overlay_hwnd(hwnd) || (hwnd != 0 && (self.owns_window)(hwnd))
+    }
+
+    /// Single foreground guard: classifies `now_fg` against `bound_hwnd` once.
+    ///
+    /// Every decision point that commits state over a game MUST route through this guard
+    /// (directly or via [`State::bound_check`], [`State::guard_game_input`],
+    /// [`State::guard_commit_result`], or [`State::confirm_foreground_ownership_with`]):
+    ///
+    /// 1. Open / freeze / post-show (`State::show` pre-show and post-`SetWindowPos`)
+    /// 2. Accepting game-routed input (`Overlay::on_hook_key`, `State::on_key`,
+    ///    `State::on_down`, `State::on_up`, `State::on_right_down`, `State::on_middle_down`,
+    ///    `State::on_wheel`)
+    /// 3. Committing a result (`State::close_as` for non-Cancelled results,
+    ///    `State::finish_instant_record`, `State::finish_held`,
+    ///    `State::finish_record_handoff`, `State::start_recording`)
+    /// 4. Running the refusal action (`State::finish_promote_refused`)
+    /// 5. Promotion, retry, watch, and helper replies (`State::promote_to_focused`,
+    ///    `State::focus_moved`, `State::on_foreground_done`,
+    ///    `State::repair_cancelled_foreground`)
+    /// 6. Restore and hide (`State::restore_foreground_if_ours` via `start_exit` and `hide`,
+    ///    `State::hand_back_if_ours`)
+    /// 7. Releasing the clip & marking focused (`State::confirm_foreground_ownership_with`,
+    ///    `State::confirm_foreground_ownership`, `State::finish_promote_succeeded`,
+    ///    `State::on_shell_timer`, `WatchStep::Retake`, `WatchStep::Stay`)
+    pub(super) fn bound_check_with(&self, bound_hwnd: isize, now_fg: isize) -> BoundForeground {
+        #[cfg(any(debug_assertions, test))]
+        self.bound_guard_checks
+            .set(self.bound_guard_checks.get().wrapping_add(1));
+        if now_fg == 0 {
+            return BoundForeground::Unknown;
+        }
+        if self.is_overlay_hwnd(now_fg) {
+            return BoundForeground::Facet {
+                hwnd: now_fg,
+                overlay: true,
+            };
+        }
+        if self.is_app_hwnd(now_fg) {
+            return BoundForeground::Facet {
+                hwnd: now_fg,
+                overlay: false,
+            };
+        }
+        if bound_hwnd == 0 {
+            return BoundForeground::Unknown;
+        }
+        if now_fg == bound_hwnd {
+            return BoundForeground::Game(bound_hwnd);
+        }
+        if self.is_app_hwnd(bound_hwnd) {
+            return BoundForeground::Unknown;
+        }
+        BoundForeground::Foreign(now_fg)
+    }
+
+    /// Reads the live foreground once and classifies it against the open session's bound
+    /// target through [`State::bound_check_with`].
+    pub(super) fn bound_check(&self) -> BoundForeground {
+        let bound = self.session.as_ref().map_or(0, |s| s.shown_over);
+        self.bound_check_with(bound, (self.foreground)())
+    }
+
+    /// True when the active session (or any pending/cancelled helper job for it) is bound to
+    /// a verified full-screen game (or unverified full-screen check) and runs under the
+    /// fail-closed game state machine. Ordinary desktop sessions return `false`.
+    pub(super) fn is_game_session(&self) -> bool {
+        let sid = self
+            .session
+            .as_ref()
+            .map_or(self.current_session_id, |s| s.session_id);
+        self.session.as_ref().is_some_and(Session::is_game_session)
+            || self.foreground_pending.as_ref().is_some_and(|p| {
+                (p.over_game || p.purpose == ForegroundPurpose::Promote)
+                    && (self.session.is_none() || p.session_id == sid)
+            })
+            || self
+                .cancelled_foreground
+                .iter()
+                .any(|c| c.session_id == sid && c.over_game && !c.reply.is_ready())
+    }
+
+    /// True when the open session requires live foreground verification before accepting
+    /// game-routed input or committing a result. Returns `false` on ALL ordinary desktop
+    /// sessions (whether focused, waiting on a desktop helper, or unfocused after timeout) so
+    /// desktop input and commits follow `20f6f5e` with zero extra foreground reads.
+    pub(super) fn needs_bound_guard(&self) -> bool {
+        self.has_unresolved_foreground_job()
+            || self.session.as_ref().is_some_and(Session::is_game_session)
+    }
+
+    /// True while any **game** foreground helper Take job (`over_game` or `Promote`) for the
+    /// active (or closing) session is still unresolved: either active in `foreground_pending`,
+    /// or cancelled into `cancelled_foreground` for this session while the worker has not yet
+    /// published its observations into `reply`. Ordinary desktop `Show` jobs never count as
+    /// unresolved.
+    pub(super) fn has_unresolved_foreground_job(&self) -> bool {
+        let sid = self
+            .session
+            .as_ref()
+            .map_or(self.current_session_id, |s| s.session_id);
+        self.foreground_pending.as_ref().is_some_and(|p| {
+            (p.over_game || p.purpose == ForegroundPurpose::Promote)
+                && (self.session.is_none() || p.session_id == sid)
+        }) || self
+            .cancelled_foreground
+            .iter()
+            .any(|c| c.session_id == sid && c.over_game && !c.reply.is_ready())
+    }
+
+    /// Verifies all relevant game worker reply slots in strict two-phase order:
+    /// 1. **Readiness & grace check FIRST** (pure atomic loads + `Instant` checks, zero
+    ///    callbacks): records whether any same-session game job is still pending or any
+    ///    cancelled game slot is not yet ready (and whether any unready cancelled game slot
+    ///    exceeded [`CANCELLED_FOREGROUND_GRACE`]).
+    /// 2. **Observation inspection SECOND**: inspects every ready same-session game reply slot
+    ///    (plus `exit_restore_pending` and `session_restore_revoke`).
+    ///
+    /// Because readiness is monotonically `false -> true` while the UI thread owns the slot,
+    /// checking readiness before inspection eliminates the publication race where a slot
+    /// transitions to ready with a foreign observation after inspection skipped it.
+    pub(super) fn verify_game_worker_slots(&mut self) -> WorkerSlotsStatus {
+        let sid = self
+            .session
+            .as_ref()
+            .map_or(self.current_session_id, |s| s.session_id);
+        let has_pending_game = self.foreground_pending.as_ref().is_some_and(|p| {
+            (p.over_game || p.purpose == ForegroundPurpose::Promote)
+                && (self.session.is_none() || p.session_id == sid)
+        });
+        let mut any_cancelled_unready = false;
+        let mut any_cancelled_expired = false;
+        for c in &self.cancelled_foreground {
+            if c.session_id == sid && c.over_game && !c.reply.is_ready() {
+                any_cancelled_unready = true;
+                if c.cancelled_at.elapsed() >= CANCELLED_FOREGROUND_GRACE {
+                    any_cancelled_expired = true;
+                }
+            }
+        }
+        if self.poll_worker_observations() {
+            return WorkerSlotsStatus::Cancelled;
+        }
+        if any_cancelled_expired {
+            info!(
+                session_id = sid,
+                "overlay: cancelled game foreground worker exceeded grace period; closing with no result"
+            );
+            if self.session.is_some() {
+                self.cancel_foreign_loss();
+            } else {
+                self.revoke_all_restore();
+            }
+            return WorkerSlotsStatus::Cancelled;
+        }
+        if has_pending_game || any_cancelled_unready {
+            return WorkerSlotsStatus::Unresolved;
+        }
+        WorkerSlotsStatus::CleanAndReady
+    }
+
+    /// Single choke point for writing a non-`Cancelled` [`OverlayResult`] into `self.result`.
+    /// Requires a [`CommitToken`] that only the foreground guard inside `fg_tokens` can mint.
+    pub(super) fn commit_result(
+        &mut self,
+        result: OverlayResult,
+        source: CaptureSource,
+        token: CommitToken,
+    ) {
+        self.result.commit_result(result, source, token);
+    }
+
+    /// Single choke point for writing `OverlayResult::Cancelled` into `self.result`.
+    pub(super) fn commit_cancelled(&mut self, frozen: Frozen) {
+        self.result.commit_cancelled(frozen);
+    }
+
+    /// Inspects every HWND in a worker's `observed` log against `bound_hwnd`, returning
+    /// `true` if ANY observed window classifies as `BoundForeground::Foreign(_)`.
+    /// On non-game desktop opens (`!over_game`), compares HWNDs directly before falling back
+    /// to `bound_check_with` so desktop replies perform zero extra `owns_window` lookups.
+    fn reply_has_foreign(&self, bound_hwnd: isize, over_game: bool, observed: &[isize]) -> bool {
+        for &obs in observed {
+            if obs == 0 || self.is_overlay_hwnd(obs) {
+                continue;
+            }
+            if !over_game && bound_hwnd != 0 && obs == bound_hwnd {
+                continue;
+            }
+            if matches!(
+                self.bound_check_with(bound_hwnd, obs),
+                BoundForeground::Foreign(_)
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Polls any completed-but-undispatched **game** worker reply slots (active game Take,
+    /// same-session cancelled game Takes, active close-time Restore, and the shared
+    /// session-wide `session_restore_revoke` flag) BEFORE any game UI decision.
+    ///
+    /// Returns `true` if a foreign observation was detected (permanently revoking restore
+    /// and cancelling any open session with no result).
+    pub(super) fn poll_worker_observations(&mut self) -> bool {
+        let pending_foreign = self.foreground_pending.as_ref().is_some_and(|p| {
+            (p.over_game || p.purpose == ForegroundPurpose::Promote)
+                && p.reply
+                    .inspect(|r| self.reply_has_foreign(p.shown_over, true, &r.observed))
+                    .unwrap_or(false)
+        });
+        if pending_foreign {
+            if self.session.is_some() {
+                self.cancel_foreign_loss();
+            } else {
+                self.revoke_all_restore();
+            }
+            return true;
+        }
+        let current_sid = self.current_session_id;
+        let cancelled_foreign = self.cancelled_foreground.iter().any(|c| {
+            c.session_id == current_sid
+                && c.over_game
+                && c.reply
+                    .inspect(|r| self.reply_has_foreign(c.shown_over, true, &r.observed))
+                    .unwrap_or(false)
+        });
+        if cancelled_foreign {
+            if self.session.is_some() {
+                self.cancel_foreign_loss();
+            } else {
+                self.revoke_all_restore();
+            }
+            return true;
+        }
+        if let Some((saw_foreign, restored)) = self.exit_restore_pending.as_ref().and_then(|r| {
+            r.reply.inspect(|rep| {
+                (
+                    self.reply_has_foreign(r.target, true, &rep.observed),
+                    rep.restored,
+                )
+            })
+        }) {
+            if saw_foreign {
+                if let Some(pending) = self.exit_restore_pending.take() {
+                    let _ = pending.reply.take();
+                    self.recycle_restore_reply(pending.reply);
+                }
+                self.revoke_all_restore();
+                return true;
+            }
+            if restored {
+                if let Some(exit) = self.exit.as_mut() {
+                    exit.session.shown_over = 0;
+                }
+                if let Some(pending) = self.exit_restore_pending.take() {
+                    let _ = pending.reply.take();
+                    self.recycle_restore_reply(pending.reply);
+                }
+            }
+        }
+        if self.session_restore_revoke.is_revoked() && !self.restore_revoked {
+            let open_over_game = self.session.as_ref().is_some_and(|s| {
+                s.restore_over_game
+                    || s.full_screen_game.is_some()
+                    || self
+                        .foreground_pending
+                        .as_ref()
+                        .is_some_and(|p| p.over_game)
+            });
+            if open_over_game {
+                self.cancel_foreign_loss();
+                return true;
+            }
+            self.revoke_all_restore();
+            if self.session.is_none() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Permanently revokes restore permission for the current/closing session and any
+    /// queued/cancelled helper replies so a confirmed foreign switch can never hand focus back
+    /// to the game on cancel, hide, or a stale helper reply.
+    pub(super) fn revoke_all_restore(&mut self) {
+        self.restore_revoked = true;
+        self.session_restore_revoke.revoke();
+        self.restore_gate.cancel();
+        self.exit_restore_pending = None;
+        if let Some(s) = self.session.as_mut() {
+            s.revoke_restore();
+        }
+        if let Some(e) = self.exit.as_mut() {
+            e.session.revoke_restore();
+        }
+        if let Some(p) = self.foreground_pending.as_mut() {
+            p.shown_over = 0;
+        }
+        for c in &mut self.cancelled_foreground {
+            c.shown_over = 0;
+        }
+    }
+
+    /// Cancels the session immediately upon observing a confirmed foreign foreground window:
+    /// restores `WS_EX_NOACTIVATE` if a promotion was in flight, cancels pending helper takes
+    /// and restores, permanently revokes restore permission (`restore_revoked = true`,
+    /// `session_restore_revoke` tripped, `restore_allowed = false`, `shown_over = 0`), and
+    /// closes with [`CloseReason::ForegroundChanged`].
+    pub(super) fn cancel_foreign_loss(&mut self) {
+        self.pending_game_pointer = None;
+        let was_promoting = self
+            .foreground_pending
+            .as_ref()
+            .is_some_and(|p| p.purpose == ForegroundPurpose::Promote);
+        self.cancel_foreground_helper(true);
+        self.revoke_all_restore();
+        if was_promoting && !self.test_mode {
+            for w in &self.windows {
+                set_no_activate(w.hwnd, true);
+            }
+        }
+        self.cancel(CloseReason::ForegroundChanged);
+    }
+
+    /// Processes an already-published **game** helper reply waiting in the Win32 message queue
+    /// for `WM_OVERLAY_FOREGROUND` before handling pointer input, so a legitimate drag right
+    /// after foreground acquisition is never discarded.
+    ///
+    /// - No-op on ordinary desktop sessions (desktop never blocks on helper replies).
+    /// - Never runs while the worker is still in flight (`!reply.is_ready()`): commits stay
+    ///   blocked until the worker publishes.
+    /// - Checks cancelled game slots for expiry and foreign observations first.
+    /// - Never eagerly dispatches a refused `Promote` (`set == false`), so pointer input never
+    ///   triggers the committing refusal action as a side effect.
+    fn dispatch_published_foreground_reply(&mut self) {
+        if !self.is_game_session() {
+            return;
+        }
+        let sid = self
+            .session
+            .as_ref()
+            .map_or(self.current_session_id, |s| s.session_id);
+        let mut any_cancelled_unready = false;
+        let mut cancelled_expired = false;
+        for c in &self.cancelled_foreground {
+            if c.session_id == sid && c.over_game && !c.reply.is_ready() {
+                any_cancelled_unready = true;
+                if c.cancelled_at.elapsed() >= CANCELLED_FOREGROUND_GRACE {
+                    cancelled_expired = true;
+                }
+            }
+        }
+        if self.poll_worker_observations() {
+            return;
+        }
+        if cancelled_expired {
+            if self.session.is_some() {
+                self.cancel_foreign_loss();
+            } else {
+                self.revoke_all_restore();
+            }
+            return;
+        }
+        if any_cancelled_unready {
+            return;
+        }
+        let ready = self.foreground_pending.as_ref().and_then(|p| {
+            if !(p.over_game || p.purpose == ForegroundPurpose::Promote) {
+                return None;
+            }
+            let set = p.reply.inspect(|r| r.set)?;
+            if p.purpose == ForegroundPurpose::Show || set {
+                Some((p.generation, set))
+            } else {
+                None
+            }
+        });
+        if let Some((generation, set)) = ready {
+            self.on_foreground_done(generation, set);
+        }
+    }
+
+    /// Replays a game pointer press (and any retained drag motion/release) that arrived while
+    /// a verified game foreground helper job was still in flight, ONLY after all same-session
+    /// game slots are verified ready and clean, the press belongs to this session, has not
+    /// expired, and passes [`State::guard_game_input`].
+    fn replay_pending_game_pointer(&mut self) {
+        let Some(buf) = self.pending_game_pointer.take() else {
+            return;
+        };
+        let Some(sid) = self.session.as_ref().map(|s| s.session_id) else {
+            return;
+        };
+        if buf.session_id != sid
+            || buf.since.elapsed() > PENDING_GAME_POINTER_MAX_AGE
+            || self.restore_revoked
+            || self.session_restore_revoke.is_revoked()
+            || self.verify_game_worker_slots() != WorkerSlotsStatus::CleanAndReady
+        {
+            return;
+        }
+        if self.needs_bound_guard() && !self.guard_game_input(false) {
+            return;
+        }
+        let saved_shift = self.mouse_shift;
+        self.mouse_shift = buf.shift;
+        self.on_down(buf.down);
+        for pt in buf.moves {
+            if self.session.is_none() {
+                break;
+            }
+            self.on_move_handled(pt, true, None, Instant::now());
+        }
+        if let Some(up) = buf.up
+            && self.session.is_some()
+        {
+            self.on_up(up);
+        }
+        self.mouse_shift = saved_shift;
+    }
+
+    /// Single foreground guard for game-routed input (hook keys, clicks, wheel).
+    ///
+    /// - Ordinary desktop sessions (`!needs_bound_guard()`) pass directly.
+    /// - Game sessions check slot readiness & grace FIRST, then inspect replies
+    ///   ([`State::verify_game_worker_slots`]) so a publication race can never authorize input.
+    /// - `Foreign(_)`: cancels immediately via [`State::cancel_foreign_loss`] and returns
+    ///   `false` (for Esc as well, closing with no result and revoking restore).
+    /// - `Esc`: ALWAYS allowed (on `Game`, `Facet`, or `Unknown`, even while a helper job
+    ///   is unresolved) so Esc always closes with no result.
+    /// - Non-Esc input while ANY game foreground helper job is unresolved: ignored (`false`)
+    ///   so nothing commits while in flight.
+    /// - `Unknown`: rejects every non-Esc input.
+    /// - `Game(_)` / `Facet { overlay: true }`: allows input once all slots are ready & clean.
+    pub(super) fn guard_game_input(&mut self, is_escape: bool) -> bool {
+        if !self.needs_bound_guard() {
+            return self.session.is_some();
+        }
+        let slots = self.verify_game_worker_slots();
+        if slots == WorkerSlotsStatus::Cancelled {
+            return false;
+        }
+        let Some(unfocused) = self
+            .session
+            .as_ref()
+            .map(|s| s.activation == Activation::Unfocused)
+        else {
+            return false;
+        };
+        let status = self.bound_check();
+        if is_escape {
+            return match status {
+                BoundForeground::Foreign(_) => {
+                    self.cancel_foreign_loss();
+                    false
+                }
+                BoundForeground::Game(_)
+                | BoundForeground::Facet { .. }
+                | BoundForeground::Unknown => true,
+            };
+        }
+        if matches!(status, BoundForeground::Foreign(_)) {
+            self.cancel_foreign_loss();
+            return false;
+        }
+        if slots == WorkerSlotsStatus::Unresolved {
+            return false;
+        }
+        match status {
+            BoundForeground::Game(_) | BoundForeground::Facet { overlay: true, .. } => true,
+            BoundForeground::Facet { overlay: false, .. } if !unfocused => true,
+            BoundForeground::Unknown | BoundForeground::Facet { overlay: false, .. } => false,
+            BoundForeground::Foreign(_) => unreachable!(),
+        }
+    }
+
+    /// Single confirmed-ownership path using a freshly read `live_fg` sample. For game
+    /// sessions, requires all relevant game worker slots to be ready and clean FIRST
+    /// ([`State::verify_game_worker_slots`]), refuses when restore is revoked, verifies
+    /// `Facet { overlay: true }` through [`State::bound_check_with`], cancels queued
+    /// repairs/restores, advances `confirmed_take_generation`, sets `had_focus = true`, and
+    /// releases any game cursor clip ONLY once ownership is verified.
+    fn confirm_foreground_ownership_with(
+        &mut self,
+        live_fg: isize,
+        take_generation: Option<usize>,
+    ) -> bool {
+        if self.is_game_session()
+            && self.verify_game_worker_slots() != WorkerSlotsStatus::CleanAndReady
+        {
+            return false;
+        }
+        if self.restore_revoked || self.session_restore_revoke.is_revoked() {
+            return false;
+        }
+        let bound = self.session.as_ref().map_or(0, |s| s.shown_over);
+        #[cfg(any(debug_assertions, test))]
+        let checks_before = self.bound_guard_checks.get();
+        let status = self.bound_check_with(bound, live_fg);
+        #[cfg(any(debug_assertions, test))]
+        debug_assert!(self.bound_guard_checks.get() > checks_before);
+        if !matches!(status, BoundForeground::Facet { overlay: true, .. }) {
+            return false;
+        }
+        self.restore_gate.cancel();
+        let generation = take_generation.unwrap_or(self.foreground_generation);
+        self.confirmed_take_generation = self.confirmed_take_generation.max(generation);
+        if let Some(s) = self.session.as_mut() {
+            s.had_focus = true;
+        }
+        (self.free_clip)();
+        true
+    }
+
+    /// Re-reads the live foreground window and confirms overlay ownership through
+    /// [`State::confirm_foreground_ownership_with`].
+    fn confirm_foreground_ownership(&mut self, take_generation: Option<usize>) -> bool {
+        let live_fg = (self.foreground)();
+        self.confirm_foreground_ownership_with(live_fg, take_generation)
+    }
+
+    /// Binds an open session to a verified full-screen game HWND (e.g. when Start/shell
+    /// dismisses back to a game), recording the off-UI-thread restore policy for promotion,
+    /// repair, and exit. Refuses unverifiable (`0` or Facet) handles.
+    fn adopt_game_window(&mut self, game_hwnd: isize) {
+        if game_hwnd == 0 || self.is_app_hwnd(game_hwnd) {
+            return;
+        }
+        let game_monitor = self
+            .session
+            .as_ref()
+            .and_then(|s| self.windows.get(s.bar_window))
+            .or_else(|| self.windows.first())
+            .map(|w| w.monitor.bounds);
+        if let Some(s) = self.session.as_mut() {
+            s.shown_over = game_hwnd;
+            s.restore_over_game = true;
+            s.restore_allowed = !self.restore_revoked && !self.session_restore_revoke.is_revoked();
+            s.open_full_screen_app = (game_hwnd, true);
+            if s.full_screen_game.is_none() {
+                s.full_screen_game = Some(game_monitor);
+            }
+        }
+    }
+
+    /// True while an open focused session over a game does not yet have confirmed ownership
+    /// (including while waiting on a helper request OR across a transient null foreground).
+    fn wants_hook_escape(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| {
+            s.activation == Activation::Focused
+                && !s.had_focus
+                && (s.restore_over_game
+                    || s.full_screen_game.is_some()
+                    || self
+                        .foreground_pending
+                        .as_ref()
+                        .is_some_and(|p| p.over_game))
+        })
     }
 
     /// Whether the wheel is the overlay's by a hook ([`snip_win::WheelSink`]): while the
@@ -5190,6 +6881,9 @@ impl State {
 
     /// Updates the open session's activation if it differs from `next` and notifies Core.
     fn set_activation(&mut self, next: Activation) {
+        if next == Activation::Unfocused {
+            self.cancel_foreground_helper(true);
+        }
         let changed = self.session.as_mut().is_some_and(|s| {
             let diff = s.activation != next;
             s.activation = next;
@@ -5200,10 +6894,25 @@ impl State {
         }
     }
 
-    /// Downgrades an open session to [`Activation::Unfocused`] over `foreground`: keeps
-    /// `WS_EX_NOACTIVATE` consistent, arms [`cursor_trap::CursorTrap`] and `RIDEV_INPUTSINK`
-    /// raw input, and notifies Core to sync key routing.
-    fn fallback_to_unfocused(&mut self, foreground: isize) {
+    /// Downgrades an open session to [`Activation::Unfocused`]: cancels pending foreground
+    /// helper retries, keeps `WS_EX_NOACTIVATE` consistent, arms [`cursor_trap::CursorTrap`]
+    /// and `RIDEV_INPUTSINK` raw input, and notifies Core to sync key routing. Never mutates
+    /// `shown_over` so an unknown (`0`) or revoked binding can never adopt a window later.
+    /// Discards any buffered game pointer press unless preserved explicitly for a clean final
+    /// `Show` refusal via [`State::fallback_to_unfocused_keeping_pointer`].
+    fn fallback_to_unfocused(&mut self) {
+        self.fallback_to_unfocused_inner(false);
+    }
+
+    fn fallback_to_unfocused_keeping_pointer(&mut self) {
+        self.fallback_to_unfocused_inner(true);
+    }
+
+    fn fallback_to_unfocused_inner(&mut self, keep_pending_pointer: bool) {
+        if !keep_pending_pointer {
+            self.pending_game_pointer = None;
+        }
+        self.cancel_foreground_helper(true);
         // Release any active slow-pointer ClipCursor before switching raw input away from
         // foreground-only mode.
         self.suspend_slow();
@@ -5213,7 +6922,7 @@ impl State {
             }
         }
         if let Some(s) = self.session.as_mut() {
-            s.shown_over = foreground;
+            s.had_focus = false;
             if s.cursor_trap.is_none() {
                 s.cursor_trap = Some(cursor_trap::CursorTrap::new());
             }
@@ -5294,44 +7003,404 @@ impl State {
         self.promote_to_focused();
     }
 
+    /// Cancels every queued or waiting foreground helper retry via [`State::foreground_gate`].
+    /// When `clear_pending` is true (downgrade / timeout / reuse / destroy), records the
+    /// cancelled generation in `cancelled_foreground` instead of discarding it, so a switch
+    /// that was already inside `SetForegroundWindow` can still repair stray focus if its
+    /// reply arrives later. On session exit `clear_pending` stays false so `on_foreground_done`
+    /// handles the exit restoration directly.
+    pub(super) fn cancel_foreground_helper(&mut self, clear_pending: bool) {
+        self.foreground_gate.cancel();
+        if clear_pending && let Some(p) = self.foreground_pending.take() {
+            if p.over_game || p.purpose == ForegroundPurpose::Promote {
+                if self.cancelled_foreground.len() >= 16 {
+                    self.cancelled_foreground.pop_front();
+                }
+                self.cancelled_foreground.push_back(CancelledForeground {
+                    generation: p.generation,
+                    session_id: p.session_id,
+                    shown_over: p.shown_over,
+                    over_game: true,
+                    cancelled_at: Instant::now(),
+                    reply: p.reply,
+                });
+            } else {
+                let _ = p.reply.take();
+                self.recycle_take_reply(p.reply);
+            }
+        }
+    }
+
     /// Hands the foreground switch for `target` to the helper thread, so the UI thread keeps
     /// painting during it ([`snip_win::take_foreground_on_helper`]; fewer late entrance frames
     /// in `xtask smooth`, Esc right after an open kept: hands-on check 2026-12-11).
-    /// False when it could not be handed over: the caller switches as before.
-    fn foreground_on_helper(&mut self, target: HWND, shown_over: isize) -> bool {
-        self.foreground_generation = self.foreground_generation.wrapping_add(1);
+    /// False when it could not be handed over.
+    fn foreground_on_helper(&mut self, target: HWND, shown_over: isize, over_game: bool) -> bool {
+        self.queue_foreground_on_helper(
+            target,
+            shown_over,
+            Instant::now(),
+            1,
+            ForegroundPurpose::Show,
+            over_game,
+        )
+    }
+
+    fn take_or_alloc_take_reply(&mut self) -> snip_win::ForegroundReplySlot {
+        if let Some(mut slot) = self.reusable_take_reply.take()
+            && slot.try_reset()
+        {
+            return slot;
+        }
+        snip_win::ForegroundReplySlot::new()
+    }
+
+    fn recycle_take_reply(&mut self, mut slot: snip_win::ForegroundReplySlot) {
+        if slot.try_reset() || self.reusable_take_reply.is_none() {
+            self.reusable_take_reply = Some(slot);
+        }
+    }
+
+    fn take_or_alloc_restore_reply(&mut self) -> snip_win::RestoreReplySlot {
+        if let Some(mut slot) = self.reusable_restore_reply.take()
+            && slot.try_reset()
+        {
+            return slot;
+        }
+        snip_win::RestoreReplySlot::new()
+    }
+
+    fn recycle_restore_reply(&mut self, mut slot: snip_win::RestoreReplySlot) {
+        if slot.try_reset() || self.reusable_restore_reply.is_none() {
+            self.reusable_restore_reply = Some(slot);
+        }
+    }
+
+    fn queue_foreground_on_helper(
+        &mut self,
+        target: HWND,
+        shown_over: isize,
+        since: Instant,
+        attempts: u8,
+        purpose: ForegroundPurpose,
+        over_game: bool,
+    ) -> bool {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.game_check_unverified && !s.restore_over_game)
+        {
+            return false;
+        }
+        // Rule 4: any newer foreground acquisition immediately invalidates queued repairs or
+        // restores so a stale restore can never undo the new take.
+        self.restore_gate.cancel();
+        self.foreground_generation = self.foreground_generation.wrapping_add(1).max(1);
         let generation = self.foreground_generation;
-        if !(self.take_foreground_on_helper)(target.0 as isize, WM_OVERLAY_FOREGROUND, generation) {
+        let session_id = self
+            .session
+            .as_ref()
+            .map_or(self.current_session_id, |s| s.session_id);
+        let is_game_job = over_game || purpose == ForegroundPurpose::Promote;
+        let reply = self.take_or_alloc_take_reply();
+        let req = snip_win::ForegroundRequest {
+            hwnd: target.0 as isize,
+            msg: WM_OVERLAY_FOREGROUND,
+            wparam: generation,
+            expected_foreground: shown_over,
+            token: self.foreground_gate.next_token(),
+            reply: reply.clone(),
+            restore_revoke: is_game_job.then(|| self.session_restore_revoke.clone()),
+            over_game: is_game_job,
+        };
+        if !(self.take_foreground_on_helper)(req) {
+            self.recycle_take_reply(reply);
             return false;
         }
         self.foreground_pending = Some(ForegroundPending {
             generation,
+            session_id,
             target,
             shown_over,
-            since: Instant::now(),
+            since,
+            attempts,
+            purpose,
+            over_game,
+            reply,
         });
         true
     }
 
-    /// The helper thread's foreground switch numbered `generation` is done (`set`: its
-    /// `SetForegroundWindow` reported success). [`snip_win::take_foreground`] finishes it
-    /// on this thread: at once with the focus when the switch went through, else it tries
-    /// itself, as a show without the helper does; refused, the shell-surface check starts.
-    /// A session that ended before the answer gives the foreground back to the program it
-    /// opened over, should the switch have brought a hidden overlay window in front.
-    fn on_foreground_done(&mut self, generation: usize, set: bool) {
-        let Some(p) = self
-            .foreground_pending
-            .filter(|p| p.generation == generation)
+    fn restore_target_foreground(
+        &mut self,
+        target: isize,
+        over_game: bool,
+        allow_none_until: Option<Instant>,
+        take_generation: usize,
+        notify_hwnd: isize,
+        restore_gen: usize,
+    ) -> Option<snip_win::RestoreReplySlot> {
+        if over_game {
+            let expected_ours = self.windows.iter().map(|w| w.hwnd.0 as isize).collect();
+            let reply = self.take_or_alloc_restore_reply();
+            let req = snip_win::RestoreForegroundRequest {
+                target,
+                expected_ours,
+                allow_none_until,
+                take_generation,
+                notify_hwnd,
+                msg: if notify_hwnd != 0 {
+                    WM_OVERLAY_RESTORE_DONE
+                } else {
+                    0
+                },
+                wparam: restore_gen,
+                token: self.restore_gate.next_token(),
+                reply: reply.clone(),
+                restore_revoke: self.session_restore_revoke.clone(),
+            };
+            let ok = (self.restore_foreground_on_helper)(req);
+            if !ok {
+                self.recycle_restore_reply(reply);
+                warn!(
+                    target,
+                    take_generation, "overlay: could not queue game foreground restore on helper"
+                );
+                return None;
+            }
+            Some(reply)
+        } else {
+            (self.restore_foreground)(target);
+            None
+        }
+    }
+
+    /// Completion callback for a close-time helper restore (`WM_OVERLAY_RESTORE_DONE`).
+    /// Inspects every HWND observed by the restore worker first: any foreign observation
+    /// permanently revokes restore permission so `hide()` never retries. Clears
+    /// `exit.session.shown_over` once hand-back is confirmed.
+    fn on_restore_done(&mut self, generation: usize, succeeded: bool) {
+        let Some(pending) = self
+            .exit_restore_pending
+            .take_if(|r| generation != 0 && r.generation == generation)
         else {
             return;
         };
-        self.foreground_pending = None;
+        let worker_reply = pending.reply.take();
+        self.recycle_restore_reply(pending.reply);
+        if pending.session_id != self.current_session_id {
+            return;
+        }
+        let worker_saw_foreign = self.session_restore_revoke.is_revoked()
+            || worker_reply
+                .as_ref()
+                .is_some_and(|rep| self.reply_has_foreign(pending.target, true, &rep.observed));
+        if worker_saw_foreign {
+            info!(
+                generation,
+                target = pending.target,
+                "overlay: restore worker observed foreign foreground; revoking restore permanently"
+            );
+            self.revoke_all_restore();
+            return;
+        }
+        if succeeded {
+            if let Some(exit) = self.exit.as_mut()
+                && exit.session.session_id == pending.session_id
+            {
+                exit.session.shown_over = 0;
+            }
+        } else {
+            warn!(
+                generation,
+                "overlay: close-time game foreground restore did not complete; retaining shown_over for hide check"
+            );
+        }
+    }
+
+    /// Repairs stray focus if a previously cancelled game helper request was already inside
+    /// `SetForegroundWindow` when the session exited, downgraded, timed out, or reused the
+    /// HWND and ended up moving foreground onto our overlay. Strictly fenced by `session_id`:
+    /// late completions from an earlier session never touch a newer session.
+    fn repair_cancelled_foreground(&mut self, cancelled: CancelledForeground, set: bool) {
+        let reply = cancelled.reply.take();
+        self.recycle_take_reply(cancelled.reply);
+        // Strict session fence: a late reply from an earlier (possibly stalled) session can
+        // never cancel, revoke, or interfere with a newer session. The sole exception is when
+        // an earlier `SetForegroundWindow` (`set == true`) physically landed on the reused
+        // overlay HWND while the newer session is an `Unfocused` game session: repair stray
+        // focus back to the newer session's own verified `s.shown_over`.
+        if cancelled.session_id != self.current_session_id {
+            if set
+                && !self.restore_revoked
+                && !self.session_restore_revoke.is_revoked()
+                && self.foreground_pending.is_none()
+                && cancelled.generation > self.confirmed_take_generation
+                && let Some(target) = self
+                    .session
+                    .as_ref()
+                    .filter(|s| {
+                        s.activation == Activation::Unfocused
+                            && s.is_game_session()
+                            && s.restore_allowed
+                            && s.shown_over != 0
+                            && !self.is_overlay_hwnd(s.shown_over)
+                    })
+                    .map(|s| s.shown_over)
+                && self.is_overlay_hwnd((self.foreground)())
+            {
+                let _ =
+                    self.restore_target_foreground(target, true, None, cancelled.generation, 0, 0);
+                info!(
+                    set,
+                    generation = cancelled.generation,
+                    "overlay: repaired stray foreground on reused unfocused game overlay"
+                );
+            }
+            return;
+        }
+        if let Some(reply) = reply
+            && self.reply_has_foreign(cancelled.shown_over, cancelled.over_game, &reply.observed)
+        {
+            if self.session.is_some() {
+                self.cancel_foreign_loss();
+            } else {
+                self.revoke_all_restore();
+            }
+            return;
+        }
+        // Skip repair whenever a newer take wants our HWND or ownership has already been
+        // confirmed at or after this generation, so a stale reply can never undo a newer
+        // acquisition or success.
+        if self
+            .foreground_pending
+            .as_ref()
+            .is_some_and(|p| p.generation > cancelled.generation)
+            || cancelled.generation <= self.confirmed_take_generation
+        {
+            return;
+        }
+        let current = (self.foreground)();
+        match self.bound_check_with(cancelled.shown_over, current) {
+            BoundForeground::Facet { overlay: true, .. } => {}
+            BoundForeground::Foreign(_) => {
+                if self.session.is_some() {
+                    self.cancel_foreign_loss();
+                } else {
+                    self.revoke_all_restore();
+                }
+                return;
+            }
+            _ => {
+                if self.session.is_some()
+                    && self.pending_game_pointer.is_some()
+                    && !self.has_unresolved_foreground_job()
+                {
+                    self.replay_pending_game_pointer();
+                }
+                return;
+            }
+        }
+        let is_ours = |hwnd: isize| self.windows.iter().any(|w| w.hwnd.0 as isize == hwnd);
+        let exit_restore_allowed = !self.restore_revoked
+            && !self.session_restore_revoke.is_revoked()
+            && self.exit.as_ref().is_none_or(|e| {
+                e.session.session_id == cancelled.session_id && e.session.restore_allowed
+            });
+        let repair = match self.session.as_ref() {
+            None => {
+                if exit_restore_allowed
+                    && cancelled.session_id == self.current_session_id
+                    && cancelled.shown_over != 0
+                    && !is_ours(cancelled.shown_over)
+                {
+                    Some((cancelled.shown_over, cancelled.over_game))
+                } else {
+                    None
+                }
+            }
+            Some(s) if s.activation == Activation::Unfocused => {
+                let target = if s.restore_allowed && s.shown_over != 0 && !is_ours(s.shown_over) {
+                    s.shown_over
+                } else if s.restore_allowed && cancelled.session_id == s.session_id {
+                    cancelled.shown_over
+                } else {
+                    0
+                };
+                if target != 0
+                    && !is_ours(target)
+                    && !self.restore_revoked
+                    && !self.session_restore_revoke.is_revoked()
+                {
+                    Some((
+                        target,
+                        cancelled.over_game || s.restore_over_game || s.full_screen_game.is_some(),
+                    ))
+                } else {
+                    None
+                }
+            }
+            Some(_) => None,
+        };
+        if let Some((target, over_game)) = repair {
+            // `allow_none_until` is never granted on stale-reply repair (only at the final
+            // hide check in `State::hide`).
+            let _ =
+                self.restore_target_foreground(target, over_game, None, cancelled.generation, 0, 0);
+            info!(
+                set,
+                over_game,
+                generation = cancelled.generation,
+                "overlay: repaired stray foreground from cancelled helper reply"
+            );
+        }
+    }
+
+    /// The helper thread's foreground switch numbered `generation` is done (`set`: its
+    /// `SetForegroundWindow` reported success). Never calls [`snip_win::take_foreground`]
+    /// (`AttachThreadInput` to a busy game's thread) on the UI thread: checks EVERY foreground
+    /// HWND observed by the worker first through the single guard, then checks the live
+    /// foreground window. On a successful desktop `Show` reply, reuses that single fresh
+    /// foreground sample so the desktop path makes exactly one foreground read.
+    fn on_foreground_done(&mut self, generation: usize, set: bool) {
+        let Some(p) = self
+            .foreground_pending
+            .take_if(|p| p.generation == generation)
+        else {
+            if let Some(pos) = self
+                .cancelled_foreground
+                .iter()
+                .position(|c| c.generation == generation)
+                && let Some(cancelled) = self.cancelled_foreground.remove(pos)
+            {
+                self.repair_cancelled_foreground(cancelled, set);
+            }
+            return;
+        };
+        let worker_reply = p.reply.take();
+        if !p.over_game && p.purpose == ForegroundPurpose::Show {
+            self.on_desktop_foreground_done(&p, set);
+        } else {
+            self.on_foreground_done_inner(&p, set, worker_reply);
+        }
+        self.recycle_take_reply(p.reply);
+    }
+
+    /// Ordinary desktop `Show` helper completion (`20f6f5e` behaviour): 1 foreground read and
+    /// 0 `owns_window` lookups when the helper succeeded; inline `take_foreground` fallback if
+    /// the helper did not put the overlay in front; restores `shown_over` if the session ended
+    /// before the reply arrived. Strictly fenced by `session_id`.
+    fn on_desktop_foreground_done(&mut self, p: &ForegroundPending, set: bool) {
+        if p.session_id != self.current_session_id {
+            return;
+        }
         let waited_ms = snip_capture::ms(p.since.elapsed());
         if self.session.is_none() {
             let current = (self.foreground)();
-            let ours = |hwnd: isize| self.windows.iter().any(|w| w.hwnd.0 as isize == hwnd);
-            if ours(current) && p.shown_over != 0 && !ours(p.shown_over) {
+            if self.is_overlay_hwnd(current)
+                && p.shown_over != 0
+                && !self.is_overlay_hwnd(p.shown_over)
+            {
                 (self.restore_foreground)(p.shown_over);
             }
             info!(
@@ -5340,8 +7409,6 @@ impl State {
             );
             return;
         }
-        // Only a focused session takes the foreground: over a full-screen program it would
-        // minimise it.
         if self
             .session
             .as_ref()
@@ -5350,7 +7417,7 @@ impl State {
             return;
         }
         // In front already: the activation on its way gives the focus, no `SetFocus` here
-        // (6 to 8 ms off the UI thread after the first frame; hands-on check 2026-12-11).
+        // (matching 20f6f5e: 1 foreground read, 0 `owns_window` lookups).
         let in_front = set && (self.foreground)() == p.target.0 as isize;
         let had_focus = in_front || (self.take_foreground)(p.target.0 as isize);
         if had_focus {
@@ -5369,43 +7436,664 @@ impl State {
         );
     }
 
-    /// Restores foreground to `session.shown_over` if this session took focus, `shown_over`
-    /// is a non-overlay window, and our overlay still holds foreground (or a transition is in
-    /// flight). Clears `session.shown_over` once restored so exit + hide never double-restore.
-    pub(super) fn restore_foreground_if_ours(&self, session: &mut Session) {
-        if session.activation != Activation::Focused && !session.had_focus {
+    fn on_foreground_done_inner(
+        &mut self,
+        p: &ForegroundPending,
+        set: bool,
+        worker_reply: Option<snip_win::ForegroundReply>,
+    ) {
+        if p.session_id != self.current_session_id {
             return;
         }
-        let target = session.shown_over;
-        if target == 0 || self.windows.iter().any(|w| w.hwnd.0 as isize == target) {
+        let waited_ms = snip_capture::ms(p.since.elapsed());
+        // Principle 2: the worker's reply is the single source of truth for what happened
+        // during the job. ANY foreign observation cancels immediately with no result and
+        // permanently revokes restore permission.
+        if let Some(reply) = &worker_reply
+            && self.reply_has_foreign(p.shown_over, true, &reply.observed)
+        {
+            self.pending_game_pointer = None;
+            if p.purpose == ForegroundPurpose::Promote && !self.test_mode {
+                for w in &self.windows {
+                    set_no_activate(w.hwnd, true);
+                }
+            }
+            if self.session.is_some() {
+                info!(
+                    waited_ms,
+                    set,
+                    observed = ?reply.observed,
+                    attempts = p.attempts,
+                    "overlay: helper observed foreign foreground switch; cancelling"
+                );
+                self.cancel_foreign_loss();
+            } else {
+                self.revoke_all_restore();
+            }
+            return;
+        }
+        if self.verify_game_worker_slots() == WorkerSlotsStatus::Cancelled {
+            if p.purpose == ForegroundPurpose::Promote && !self.test_mode {
+                for w in &self.windows {
+                    set_no_activate(w.hwnd, true);
+                }
+            }
+            return;
+        }
+        if self.session_restore_revoke.is_revoked()
+            && (p.over_game || p.purpose == ForegroundPurpose::Promote)
+        {
+            if self.session.is_some() {
+                self.cancel_foreign_loss();
+            } else {
+                self.revoke_all_restore();
+            }
             return;
         }
         let current = (self.foreground)();
-        let still_ours = current == 0 || self.windows.iter().any(|w| w.hwnd.0 as isize == current);
-        if still_ours {
-            session.shown_over = 0;
-            (self.restore_foreground)(target);
+        let status = self.bound_check_with(p.shown_over, current);
+        if self.session.is_none() {
+            if matches!(status, BoundForeground::Foreign(_))
+                && p.session_id == self.current_session_id
+            {
+                self.revoke_all_restore();
+                return;
+            }
+            let exit_restore_allowed = !self.restore_revoked
+                && !self.session_restore_revoke.is_revoked()
+                && self.exit.as_ref().is_none_or(|e| {
+                    e.session.session_id == p.session_id && e.session.restore_allowed
+                });
+            if exit_restore_allowed
+                && p.session_id == self.current_session_id
+                && matches!(status, BoundForeground::Facet { overlay: true, .. })
+                && p.shown_over != 0
+                && !self.is_overlay_hwnd(p.shown_over)
+            {
+                let _ = self.restore_target_foreground(
+                    p.shown_over,
+                    p.over_game,
+                    None,
+                    p.generation,
+                    0,
+                    0,
+                );
+            }
+            info!(
+                waited_ms,
+                set, "overlay: the session ended before the helper's foreground switch"
+            );
+            return;
+        }
+        match p.purpose {
+            ForegroundPurpose::Show => {
+                // Only a focused session takes the foreground: over a full-screen program it
+                // would minimise it.
+                if self
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.activation != Activation::Focused)
+                {
+                    return;
+                }
+                // In front already: the activation on its way gives the focus, no `SetFocus`
+                // here (6 to 8 ms off the UI thread after the first frame; hands-on check
+                // 2026-12-11).
+                if matches!(status, BoundForeground::Facet { overlay: true, .. }) {
+                    // Desktop path: reuse the single fresh `current` sample so desktop Show
+                    // does only one foreground read (matching 20f6f5e:5354).
+                    // Game path: re-verify live ownership before releasing clip and disabling
+                    // hook Esc; if confirmation fails, keep hook Esc or cancel on foreign.
+                    let live_fg = if p.over_game {
+                        (self.foreground)()
+                    } else {
+                        current
+                    };
+                    if self.confirm_foreground_ownership_with(live_fg, Some(p.generation)) {
+                        if p.over_game {
+                            self.notify_routing_changed();
+                        }
+                        info!(
+                            waited_ms,
+                            set,
+                            had_focus = true,
+                            attempts = p.attempts,
+                            "overlay: foreground taken on the helper thread"
+                        );
+                        self.replay_pending_game_pointer();
+                        return;
+                    }
+                    if matches!(
+                        self.bound_check_with(p.shown_over, live_fg),
+                        BoundForeground::Foreign(_)
+                    ) {
+                        self.cancel_foreign_loss();
+                    }
+                    return;
+                }
+                if matches!(status, BoundForeground::Foreign(_)) {
+                    info!(
+                        waited_ms,
+                        set,
+                        attempts = p.attempts,
+                        "overlay: foreground moved to another app during helper acquisition; cancelling"
+                    );
+                    self.cancel_foreign_loss();
+                    return;
+                }
+                if p.attempts < FOREGROUND_HELPER_MAX_ATTEMPTS
+                    && let BoundForeground::Game(game_hwnd) = status
+                    && self.queue_foreground_on_helper(
+                        p.target,
+                        game_hwnd,
+                        p.since,
+                        p.attempts + 1,
+                        ForegroundPurpose::Show,
+                        p.over_game,
+                    )
+                {
+                    info!(
+                        waited_ms,
+                        set,
+                        attempt = p.attempts,
+                        "overlay: retrying foreground on the helper thread"
+                    );
+                    return;
+                }
+                // Transient null/unknown foreground on a game Show keeps `had_focus = false`
+                // and hook Esc active without adopting `0` or losing focus tracking.
+                if p.over_game && matches!(status, BoundForeground::Unknown) {
+                    info!(
+                        waited_ms,
+                        set,
+                        had_focus = false,
+                        attempts = p.attempts,
+                        "overlay: null foreground on game helper reply; keeping hook Esc active"
+                    );
+                    return;
+                }
+                let over_game = if p.over_game
+                    || self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.restore_over_game || s.full_screen_game.is_some())
+                {
+                    true
+                } else if let Some((open_fg, open_fs)) =
+                    self.session.as_ref().map(|s| s.open_full_screen_app)
+                    && open_fg != 0
+                    && current == open_fg
+                {
+                    open_fs
+                } else {
+                    (self.full_screen_check)().is_some_and(|h| h == current)
+                };
+                // A clean final `Show` refusal (or immediate game reclaim after the final
+                // attempt) over the bound game preserves any buffered pointer press across the
+                // switch to hook input and replays it with the full session, expiry, slot, and
+                // live foreground checks. Missing replies, foreign switches, and cancellations
+                // still discard the buffer.
+                let clean_show_refusal = p.over_game
+                    && matches!(status, BoundForeground::Game(_))
+                    && worker_reply.as_ref().is_some_and(|r| {
+                        !r.observed.is_empty()
+                            && !self.reply_has_foreign(p.shown_over, true, &r.observed)
+                    });
+                if over_game {
+                    // Keep the original game HWND (`shown_over`), never adopting another app.
+                    if clean_show_refusal {
+                        self.fallback_to_unfocused_keeping_pointer();
+                    } else {
+                        self.fallback_to_unfocused();
+                    }
+                } else {
+                    let test_mode = self.test_mode;
+                    if let Some(s) = self.session.as_mut()
+                        && !test_mode
+                    {
+                        arm_shell_check(s, p.target);
+                    }
+                }
+                info!(
+                    waited_ms,
+                    set,
+                    had_focus = false,
+                    attempts = p.attempts,
+                    over_game,
+                    "overlay: foreground taken on the helper thread"
+                );
+                if over_game && clean_show_refusal {
+                    self.replay_pending_game_pointer();
+                }
+            }
+            ForegroundPurpose::Promote => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.activation != Activation::Unfocused)
+                {
+                    return;
+                }
+                match status {
+                    BoundForeground::Facet { overlay: true, .. } => {
+                        if self.finish_promote_succeeded(p.shown_over, Some(p.generation)) {
+                            info!(
+                                waited_ms,
+                                set,
+                                attempts = p.attempts,
+                                "overlay: cursor-trap promotion took foreground on helper thread"
+                            );
+                        }
+                    }
+                    BoundForeground::Game(game_hwnd) => {
+                        if p.attempts < FOREGROUND_HELPER_MAX_ATTEMPTS
+                            && self.queue_foreground_on_helper(
+                                p.target,
+                                game_hwnd,
+                                p.since,
+                                p.attempts + 1,
+                                ForegroundPurpose::Promote,
+                                p.over_game,
+                            )
+                        {
+                            info!(
+                                waited_ms,
+                                set,
+                                attempt = p.attempts,
+                                "overlay: retrying cursor-trap promotion on the helper thread"
+                            );
+                            return;
+                        }
+                        // Principle 3: refusal action runs ONLY on a final worker reply
+                        // confirming the bound game owned foreground throughout with nothing
+                        // foreign or unknown seen, immediately revalidated on the UI thread.
+                        if let Some(refusal) =
+                            self.validate_final_worker_refusal(p, worker_reply.as_ref())
+                        {
+                            self.finish_promote_refused(refusal);
+                        } else {
+                            self.recover_unfocused_after_uncertain_promote();
+                        }
+                    }
+                    BoundForeground::Foreign(_) => {
+                        if !self.test_mode {
+                            for w in &self.windows {
+                                set_no_activate(w.hwnd, true);
+                            }
+                        }
+                        self.cancel_foreign_loss();
+                    }
+                    BoundForeground::Unknown | BoundForeground::Facet { overlay: false, .. } => {
+                        self.recover_unfocused_after_uncertain_promote();
+                    }
+                }
+            }
         }
     }
 
-    /// Breaks out of a foreground game's cursor lock: clears `WS_EX_NOACTIVATE`, attempts to
-    /// take the foreground, and releases any `ClipCursor` once focus is acquired.
+    /// Pre-hide check for a game session in `State::hide`: proves Facet owned the foreground
+    /// immediately before `ShowWindow(SW_HIDE)` with live restore permission and no unresolved
+    /// foreground job. Any `Foreign` observation permanently revokes restore immediately.
+    pub(super) fn can_queue_hide_game_restore(
+        &mut self,
+        session: &mut Session,
+        pre_hide_fg: isize,
+    ) -> bool {
+        if self.verify_game_worker_slots() != WorkerSlotsStatus::CleanAndReady {
+            if self.restore_revoked || self.session_restore_revoke.is_revoked() {
+                session.revoke_restore();
+            }
+            return false;
+        }
+        if self.restore_revoked
+            || self.session_restore_revoke.is_revoked()
+            || !session.restore_allowed
+            || !session.had_focus
+        {
+            return false;
+        }
+        let target = session.shown_over;
+        if target == 0 || self.is_overlay_hwnd(target) {
+            return false;
+        }
+        #[cfg(any(debug_assertions, test))]
+        let checks_before = self.bound_guard_checks.get();
+        let status = self.bound_check_with(target, pre_hide_fg);
+        #[cfg(any(debug_assertions, test))]
+        debug_assert!(self.bound_guard_checks.get() > checks_before);
+        match status {
+            BoundForeground::Facet { overlay: true, .. } => true,
+            BoundForeground::Foreign(_) => {
+                session.revoke_restore();
+                self.revoke_all_restore();
+                false
+            }
+            BoundForeground::Game(_) => {
+                session.shown_over = 0;
+                false
+            }
+            BoundForeground::Unknown | BoundForeground::Facet { overlay: false, .. } => false,
+        }
+    }
+
+    /// Post-hide final check for a game session in `State::hide`: called ONLY after
+    /// [`State::can_queue_hide_game_restore`] proved Facet owned foreground immediately before
+    /// `ShowWindow(SW_HIDE)` and all overlay windows have now been hidden.
     ///
-    /// - If taking the foreground succeeds: releases any `ClipCursor`, commits
-    ///   [`Activation::Focused`] with `had_focus = true`, disables [`cursor_trap::CursorTrap`],
-    ///   switches raw input back to foreground-only (if the slow pointer wants it), and
-    ///   notifies Core to sync key routing.
-    /// - If Windows refuses the foreground (e.g. an elevated game or stubborn foreground lock):
-    ///   restores `WS_EX_NOACTIVATE` without touching `ClipCursor`, then:
-    ///   - for a screenshot overlay (including combined `unified_overlay` screenshot mode),
-    ///     captures the trapped monitor at once so the user gets their screenshot instead of
-    ///     being soft-locked;
-    ///   - for a video overlay (`s.video`), starts an instant full-monitor quiet recording
-    ///     (`quiet_game = true`, `countdown = false`) on the trapped monitor instead of
-    ///     re-arming `CursorTrap` in an infinite 300 ms loop;
-    ///   - for Text extractor, stays [`Activation::Unfocused`] with a fresh cursor trap,
-    ///     `RIDEV_INPUTSINK`, and synced key routing so `Esc` always works.
+    /// - `Foreign(_)`: revokes restore permanently and queues NO worker job.
+    /// - `Game(_)`: Windows already restored the game; clears `shown_over` with no worker job.
+    /// - `Unknown` (`0` produced by hiding our own foreground window) or `Facet { overlay: true }`:
+    ///   queues the sole final hide restore carrying bounded `allow_none_until`.
+    pub(super) fn finish_hide_game_restore(&mut self, session: &mut Session, after_fg: isize) {
+        if self.verify_game_worker_slots() != WorkerSlotsStatus::CleanAndReady {
+            if self.restore_revoked || self.session_restore_revoke.is_revoked() {
+                session.revoke_restore();
+            }
+            return;
+        }
+        if self.restore_revoked
+            || self.session_restore_revoke.is_revoked()
+            || !session.restore_allowed
+            || !session.had_focus
+        {
+            return;
+        }
+        let target = session.shown_over;
+        if target == 0 || self.is_overlay_hwnd(target) {
+            return;
+        }
+        match self.bound_check_with(target, after_fg) {
+            BoundForeground::Unknown | BoundForeground::Facet { overlay: true, .. } => {
+                self.restore_generation = self.restore_generation.wrapping_add(1).max(1);
+                let restore_gen = self.restore_generation;
+                let allow_none_until = Some(Instant::now() + RESTORE_ALLOW_NONE_WINDOW);
+                let _ = self.restore_target_foreground(
+                    target,
+                    true,
+                    allow_none_until,
+                    0,
+                    0,
+                    restore_gen,
+                );
+            }
+            BoundForeground::Foreign(_) => {
+                session.revoke_restore();
+                self.revoke_all_restore();
+            }
+            BoundForeground::Game(_) => {
+                session.shown_over = 0;
+            }
+            BoundForeground::Facet { overlay: false, .. } => {}
+        }
+    }
+
+    /// Restores foreground to `session.shown_over` if restore permission is still live, no
+    /// foreground Take job is unresolved, Facet confirmed foreground ownership (`had_focus`),
+    /// `shown_over` is a non-overlay window, and the single guard confirms our overlay
+    /// currently owns `current` (`BoundForeground::Facet { overlay: true }`).
+    ///
+    /// For game sessions, `allow_none_until` is NEVER granted here (only at the post-hide
+    /// final check in [`State::finish_hide_game_restore`]).
+    pub(super) fn restore_foreground_if_ours_with(
+        &mut self,
+        session: &mut Session,
+        hiding: bool,
+        current: isize,
+    ) -> bool {
+        if !session.is_game_session() {
+            // Ordinary desktop (20f6f5e): direct synchronous restore with zero game guard
+            // lookups or worker-slot checks.
+            if session.activation != Activation::Focused && !session.had_focus {
+                return false;
+            }
+            let target = session.shown_over;
+            if target == 0 || self.is_overlay_hwnd(target) {
+                return false;
+            }
+            let still_ours = current == 0 || self.is_overlay_hwnd(current);
+            if still_ours {
+                session.shown_over = 0;
+                (self.restore_foreground)(target);
+            }
+            return false;
+        }
+        if self.verify_game_worker_slots() != WorkerSlotsStatus::CleanAndReady {
+            if self.restore_revoked || self.session_restore_revoke.is_revoked() {
+                session.revoke_restore();
+            }
+            return false;
+        }
+        if self.restore_revoked
+            || self.session_restore_revoke.is_revoked()
+            || !session.restore_allowed
+            || !session.had_focus
+        {
+            return false;
+        }
+        let target = session.shown_over;
+        if target == 0 || self.is_overlay_hwnd(target) {
+            return false;
+        }
+        #[cfg(any(debug_assertions, test))]
+        let checks_before = self.bound_guard_checks.get();
+        let status = self.bound_check_with(target, current);
+        #[cfg(any(debug_assertions, test))]
+        debug_assert!(self.bound_guard_checks.get() > checks_before);
+        match status {
+            BoundForeground::Facet { overlay: true, .. } => {}
+            BoundForeground::Foreign(_) => {
+                session.revoke_restore();
+                self.revoke_all_restore();
+                return false;
+            }
+            BoundForeground::Game(_) => {
+                session.shown_over = 0;
+                return false;
+            }
+            BoundForeground::Unknown | BoundForeground::Facet { overlay: false, .. } => {
+                return false;
+            }
+        }
+        self.restore_generation = self.restore_generation.wrapping_add(1).max(1);
+        let restore_gen = self.restore_generation;
+        let notify_hwnd = if hiding {
+            0
+        } else {
+            self.windows.first().map_or(0, |w| w.hwnd.0 as isize)
+        };
+        if let Some(reply) =
+            self.restore_target_foreground(target, true, None, 0, notify_hwnd, restore_gen)
+        {
+            if !hiding {
+                self.exit_restore_pending = Some(PendingRestore {
+                    generation: restore_gen,
+                    session_id: session.session_id,
+                    target,
+                    reply,
+                });
+            }
+            return hiding;
+        }
+        false
+    }
+
+    /// Reads foreground once and delegates to [`State::restore_foreground_if_ours_with`].
+    pub(super) fn restore_foreground_if_ours(&mut self, session: &mut Session, hiding: bool) {
+        if !session.is_game_session() {
+            if session.activation != Activation::Focused && !session.had_focus {
+                return;
+            }
+            let current = (self.foreground)();
+            let _ = self.restore_foreground_if_ours_with(session, hiding, current);
+            return;
+        }
+        if self.restore_revoked
+            || self.session_restore_revoke.is_revoked()
+            || !session.restore_allowed
+            || !session.had_focus
+        {
+            return;
+        }
+        let current = (self.foreground)();
+        let _ = self.restore_foreground_if_ours_with(session, hiding, current);
+    }
+
+    /// Non-committing recovery when a promotion cannot proceed or its reply is uncertain
+    /// (missing reply, null foreground, failed enqueue): restores `WS_EX_NOACTIVATE`,
+    /// re-arms `CursorTrap`, and keeps hook routing active so Esc keeps working.
+    fn recover_unfocused_after_uncertain_promote(&mut self) {
+        self.pending_game_pointer = None;
+        if !self.test_mode {
+            for w in &self.windows {
+                set_no_activate(w.hwnd, true);
+            }
+        }
+        if let Some(s) = self.session.as_mut() {
+            s.cursor_trap = Some(cursor_trap::CursorTrap::new());
+            s.had_focus = false;
+        }
+        self.start_cursor_trap_raw_input();
+        self.notify_activation(Activation::Unfocused);
+    }
+
+    /// Breaks out of a foreground game's cursor lock without attaching to the game's input
+    /// queue on the UI thread: verifies worker slots first, refuses if another game job is
+    /// already in flight, validates foreground through the single guard (`bound_check`),
+    /// clears `WS_EX_NOACTIVATE`, and routes foreground acquisition through the helper thread.
+    /// Failed enqueue never runs the refusal action (stays safely unfocused with hook Esc).
     pub(super) fn promote_to_focused(&mut self) {
+        match self.verify_game_worker_slots() {
+            WorkerSlotsStatus::Cancelled => return,
+            WorkerSlotsStatus::Unresolved => {
+                if self.session.is_some()
+                    && matches!(self.bound_check(), BoundForeground::Foreign(_))
+                {
+                    self.cancel_foreign_loss();
+                }
+                return;
+            }
+            WorkerSlotsStatus::CleanAndReady => {}
+        }
+        let Some((bar_window, shown_over, over_game, unverified_game)) = self
+            .session
+            .as_ref()
+            .filter(|s| s.activation == Activation::Unfocused)
+            .map(|s| {
+                (
+                    s.bar_window,
+                    s.shown_over,
+                    s.is_game_session(),
+                    s.game_check_unverified && !s.restore_over_game,
+                )
+            })
+        else {
+            return;
+        };
+        if unverified_game {
+            return;
+        }
+        let game_hwnd = match self.bound_check() {
+            BoundForeground::Facet { overlay: true, .. } => {
+                let _ = self.finish_promote_succeeded(shown_over, None);
+                return;
+            }
+            BoundForeground::Foreign(_) => {
+                self.cancel_foreign_loss();
+                return;
+            }
+            BoundForeground::Unknown | BoundForeground::Facet { overlay: false, .. } => {
+                return;
+            }
+            BoundForeground::Game(hwnd) => hwnd,
+        };
+        let Some(focus_window) = self
+            .windows
+            .get(bar_window)
+            .or_else(|| self.windows.first())
+            .map(|w| w.hwnd)
+        else {
+            self.recover_unfocused_after_uncertain_promote();
+            return;
+        };
+        if let Some(s) = self.session.as_mut() {
+            // Pause trap re-triggers while the helper request is in flight, and clear any
+            // stale `had_focus` since foreground is currently on the game.
+            s.cursor_trap = None;
+            s.had_focus = false;
+        }
+        if !self.test_mode {
+            for w in &self.windows {
+                set_no_activate(w.hwnd, false);
+            }
+        }
+        if !self.queue_foreground_on_helper(
+            focus_window,
+            game_hwnd,
+            Instant::now(),
+            1,
+            ForegroundPurpose::Promote,
+            over_game,
+        ) {
+            warn!(
+                "overlay: could not enqueue promotion on helper; staying unfocused with hook keys"
+            );
+            self.recover_unfocused_after_uncertain_promote();
+        }
+    }
+
+    /// Commits `Activation::Focused` after cursor-trap promotion ONLY if live overlay
+    /// foreground ownership is confirmed via [`State::confirm_foreground_ownership_with`].
+    fn finish_promote_succeeded(
+        &mut self,
+        shown_over: isize,
+        take_generation: Option<usize>,
+    ) -> bool {
+        let live_fg = (self.foreground)();
+        if !self.confirm_foreground_ownership_with(live_fg, take_generation) {
+            if !self.test_mode {
+                for w in &self.windows {
+                    set_no_activate(w.hwnd, true);
+                }
+            }
+            if matches!(
+                self.bound_check_with(shown_over, live_fg),
+                BoundForeground::Foreign(_)
+            ) {
+                self.cancel_foreign_loss();
+            } else {
+                self.recover_unfocused_after_uncertain_promote();
+            }
+            return false;
+        }
+        if let Some(s) = self.session.as_mut() {
+            s.cursor_trap = None;
+            if s.restore_allowed
+                && shown_over != 0
+                && !self.windows.iter().any(|w| w.hwnd.0 as isize == shown_over)
+            {
+                s.shown_over = shown_over;
+            }
+        }
+        self.raw_input.remove();
+        self.start_slow_pointer();
+        self.set_activation(Activation::Focused);
+        self.cursor_set.set(None);
+        self.cursor_fresh.set(false);
+        self.set_cursor();
+        info!("overlay: pointer trapped by foreground app; taking focus");
+        self.replay_pending_game_pointer();
+        true
+    }
+
+    /// Runs the game refusal action (instant monitor Copy in screenshot mode, instant quiet
+    /// Record in video mode, or non-committing Unfocused in Text extractor).
+    ///
+    /// Compile-time invariant: requires a [`RefusalToken`] that ONLY
+    /// [`State::validate_final_worker_refusal`] can mint on a final `Promote` worker reply
+    /// confirming the bound game owned foreground throughout with nothing foreign seen,
+    /// immediately revalidated by one fresh UI read.
+    fn finish_promote_refused(&mut self, refusal: RefusalToken) {
+        self.pending_game_pointer = None;
         let Some((bar_window, is_screenshot, is_video, fs_monitor)) = self
             .session
             .as_ref()
@@ -5415,38 +8103,14 @@ impl State {
                     s.bar_window,
                     s.is_snip(),
                     s.is_recording(),
-                    s.full_screen_app.flatten(),
+                    s.full_screen_game
+                        .flatten()
+                        .or_else(|| s.full_screen_app.flatten()),
                 )
             })
         else {
             return;
         };
-        if !self.test_mode {
-            for w in &self.windows {
-                set_no_activate(w.hwnd, false);
-            }
-        }
-        let focus_window = self
-            .windows
-            .get(bar_window)
-            .or_else(|| self.windows.first())
-            .map(|w| w.hwnd);
-        let took = focus_window.is_some_and(|hwnd| (self.take_foreground)(hwnd.0 as isize));
-        if took {
-            (self.free_clip)();
-            if let Some(s) = self.session.as_mut() {
-                s.cursor_trap = None;
-                s.had_focus = true;
-            }
-            self.raw_input.remove();
-            self.start_slow_pointer();
-            self.set_activation(Activation::Focused);
-            self.cursor_set.set(None);
-            self.cursor_fresh.set(false);
-            self.set_cursor();
-            info!("overlay: pointer trapped by foreground app; taking focus");
-            return;
-        }
         if !self.test_mode {
             for w in &self.windows {
                 set_no_activate(w.hwnd, true);
@@ -5464,7 +8128,10 @@ impl State {
             });
         if is_screenshot && let Some(bounds) = bounds {
             info!("overlay: pointer trapped and foreground refused; capturing monitor at once");
-            self.finish(OverlayResult::Copy(Region::Rect(bounds), None));
+            self.finish_result(
+                OverlayResult::Copy(Region::Rect(bounds), None),
+                refusal.into_commit_token(),
+            );
             return;
         }
         if is_video && let Some(bounds) = bounds {
@@ -5480,15 +8147,14 @@ impl State {
             self.record_bar_reveal_delay_ms = 0;
             self.record_quiet_game = true;
             self.record_countdown_override = Some(false);
-            self.finish_instant_record(OverlayResult::Record(selection));
+            self.finish_instant_record(
+                OverlayResult::Record(selection),
+                refusal.into_commit_token(),
+            );
             return;
         }
-        if let Some(s) = self.session.as_mut() {
-            s.cursor_trap = Some(cursor_trap::CursorTrap::new());
-            s.had_focus = false;
-        }
-        self.start_cursor_trap_raw_input();
-        self.notify_activation(Activation::Unfocused);
+        drop(refusal);
+        self.recover_unfocused_after_uncertain_promote();
         warn!("overlay: pointer trapped and foreground refused; staying unfocused with hook keys");
     }
 
@@ -5542,19 +8208,30 @@ impl State {
                     stop();
                     if was_hidden {
                         self.reveal_deferred_windows();
-                        if !ours && !self.test_mode && snip_win::try_foreground(target).ours {
-                            if let Some(s) = self.session.as_mut() {
-                                s.had_focus = true;
-                                if s.activation != Activation::Focused {
+                        if !ours && !self.test_mode {
+                            if let Some(fs_hwnd) = (self.full_screen_check)()
+                                .filter(|&h| h != 0 && !self.is_app_hwnd(h))
+                            {
+                                self.adopt_game_window(fs_hwnd);
+                                self.fallback_to_unfocused();
+                                self.begin_shell_entrance(now);
+                                return;
+                            }
+                            if snip_win::try_foreground(target).ours
+                                && self.confirm_foreground_ownership(None)
+                            {
+                                if let Some(s) = self.session.as_mut()
+                                    && s.activation != Activation::Focused
+                                {
                                     s.activation = Activation::Focused;
                                     notify_activation = Some(Activation::Focused);
                                 }
+                                self.begin_shell_entrance(now);
+                                if let Some(activation) = notify_activation {
+                                    self.notify_activation(activation);
+                                }
+                                return;
                             }
-                            self.begin_shell_entrance(now);
-                            if let Some(activation) = notify_activation {
-                                self.notify_activation(activation);
-                            }
-                            return;
                         }
                     }
                     self.begin_shell_entrance(now);
@@ -5632,6 +8309,40 @@ impl State {
                 if windows_hidden {
                     self.reveal_deferred_windows();
                 }
+                if let Some(fs_hwnd) =
+                    (self.full_screen_check)().filter(|&h| h != 0 && !self.is_app_hwnd(h))
+                {
+                    self.adopt_game_window(fs_hwnd);
+                    let (need_reveal, start_entrance) = if let Some(s) = self.session.as_mut() {
+                        // Start/shell closed back to a full-screen game: update `shown_over`
+                        // and restore policy from the dismissed shell surface to the game,
+                        // finish dismissal at once, stop the 10 ms timer, and start the
+                        // entrance with hook keys.
+                        s.shell = ShellCheck::Idle;
+                        s.shell_anim = None;
+                        s.handover = None;
+                        (
+                            s.windows_hidden,
+                            s.stage == Stage::Before || s.post_show_pending,
+                        )
+                    } else {
+                        (false, false)
+                    };
+                    stop();
+                    if need_reveal {
+                        self.reveal_deferred_windows();
+                    }
+                    self.fallback_to_unfocused();
+                    if start_entrance {
+                        self.begin_shell_entrance(now);
+                    }
+                    info!(
+                        surface = d.surface.name(),
+                        at_ms = snip_capture::ms(now.saturating_duration_since(d.started)),
+                        "overlay: shell surface dismissed back to a full-screen game; keeping hook keys"
+                    );
+                    return;
+                }
                 let t = snip_win::try_foreground(d.target);
                 d.focus_tries += 1;
                 d.last_try = Some(t);
@@ -5678,15 +8389,19 @@ impl State {
         let last = d.last_try;
         let mut start_entrance = false;
         let mut need_reveal = false;
+        let shell_confirmed_focus =
+            step == DismissStep::Done && self.confirm_foreground_ownership(None);
+        let foreground_is_app = foreground != 0 && self.is_app_hwnd(foreground);
         if let Some(s) = self.session.as_mut() {
             match step {
                 DismissStep::Done => {
-                    if s.activation != Activation::Focused {
-                        s.activation = Activation::Focused;
-                        notify_activation = Some(Activation::Focused);
+                    if shell_confirmed_focus {
+                        if s.activation != Activation::Focused {
+                            s.activation = Activation::Focused;
+                            notify_activation = Some(Activation::Focused);
+                        }
+                        s.cursor_trap = None;
                     }
-                    s.had_focus = true;
-                    s.cursor_trap = None;
                     s.shell = ShellCheck::Idle;
                     s.handover = Some(Handover {
                         target: d.target,
@@ -5716,7 +8431,7 @@ impl State {
                 }
                 DismissStep::GiveUp => {
                     // Stays over whatever is in front now, its keys from the hook, as before.
-                    if foreground != 0 {
+                    if foreground != 0 && !foreground_is_app {
                         s.shown_over = foreground;
                     }
                     s.shell = ShellCheck::Idle;
@@ -5833,7 +8548,11 @@ impl State {
         }
         self.redraw();
         if run_post_show {
-            (self.free_clip)();
+            // Rule 6: release any cursor clip ONLY through the single confirmed-ownership
+            // path AFTER `self.redraw()`.
+            if self.session.as_ref().is_some_and(|s| s.had_focus) {
+                let _ = self.confirm_foreground_ownership(None);
+            }
             let shape = self.set_cursor();
             self.log_pointer(shape, "shown");
             self.schedule_prepare_bars();
@@ -6090,6 +8809,7 @@ impl State {
                 return None;
             }
             WM_CANCELMODE => {
+                self.pending_game_pointer = None;
                 self.cancel_zone_shortcut();
                 self.suspend_slow();
                 self.hide_key_tips();
@@ -6103,11 +8823,12 @@ impl State {
                 // Capture moved away from this window while a press/drag was active: end it
                 // cleanly so the drag or button visual never sticks. Normal WM_LBUTTONUP
                 // clears `s.press` before calling ReleaseCapture, so this is a no-op there.
-                if lp.0 != hwnd.0 as isize
-                    && self.session.as_ref().is_some_and(|s| s.press.is_some())
-                {
-                    let at = self.lost_release_point();
-                    self.on_lost_release(at);
+                if lp.0 != hwnd.0 as isize {
+                    self.pending_game_pointer = None;
+                    if self.session.as_ref().is_some_and(|s| s.press.is_some()) {
+                        let at = self.lost_release_point();
+                        self.on_lost_release(at);
+                    }
                 }
                 return None;
             }
@@ -6251,6 +8972,10 @@ impl State {
                 self.on_foreground_done(wp.0, lp.0 != 0);
                 return Some(LRESULT(0));
             }
+            WM_OVERLAY_RESTORE_DONE => {
+                self.on_restore_done(wp.0, lp.0 != 0);
+                return Some(LRESULT(0));
+            }
             _ => {}
         }
         self.session.as_ref()?;
@@ -6386,6 +9111,13 @@ impl State {
     /// A turn of the wheel, `delta` in Windows' wheel units: with Ctrl the lens's zoom,
     /// otherwise the zones' level ([`State::zone_wheel`]). True when taken.
     fn on_wheel(&mut self, delta: i32, ctrl: bool) -> bool {
+        if self.needs_bound_guard() {
+            self.dispatch_published_foreground_reply();
+            if self.session.is_none() || (self.needs_bound_guard() && !self.guard_game_input(false))
+            {
+                return false;
+            }
+        }
         if ctrl {
             let cleared = self.clear_zone_for_pointer(Some(true));
             let zoom = self.lens_zoom;
@@ -6532,6 +9264,60 @@ impl State {
         msg_ctrl: Option<bool>,
         now: Instant,
     ) {
+        if self.pending_game_pointer.is_some() {
+            let stale = self.pending_game_pointer.as_ref().is_some_and(|buf| {
+                self.session
+                    .as_ref()
+                    .is_none_or(|s| s.session_id != buf.session_id)
+                    || buf.since.elapsed() > PENDING_GAME_POINTER_MAX_AGE
+            });
+            if stale {
+                self.pending_game_pointer = None;
+            } else {
+                self.dispatch_published_foreground_reply();
+                if self.session.is_none() {
+                    return;
+                }
+                if self.pending_game_pointer.is_some() {
+                    match self.verify_game_worker_slots() {
+                        WorkerSlotsStatus::Cancelled => {
+                            self.pending_game_pointer = None;
+                            return;
+                        }
+                        WorkerSlotsStatus::CleanAndReady => {
+                            self.replay_pending_game_pointer();
+                            if self.session.is_none() {
+                                return;
+                            }
+                        }
+                        WorkerSlotsStatus::Unresolved => {
+                            if matches!(self.bound_check(), BoundForeground::Foreign(_)) {
+                                self.cancel_foreign_loss();
+                                return;
+                            }
+                            if button_down {
+                                if let Some(buf) = self.pending_game_pointer.as_mut()
+                                    && buf.up.is_none()
+                                {
+                                    if buf.moves.len() < PENDING_GAME_POINTER_MAX_MOVES {
+                                        buf.moves.push(p);
+                                    } else if let Some(last) = buf.moves.last_mut() {
+                                        *last = p;
+                                    }
+                                }
+                            } else if self
+                                .pending_game_pointer
+                                .as_ref()
+                                .is_some_and(|buf| buf.up.is_none())
+                            {
+                                self.pending_game_pointer = None;
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         // An unfocused lens polls Ctrl directly. With the lens off or focus ours,
         // MK_CONTROL supplies Ctrl without a keyboard query on each move.
         let unfocused = self
@@ -6847,6 +9633,50 @@ impl State {
     }
 
     fn on_down(&mut self, p: Point) {
+        if self.needs_bound_guard() {
+            self.dispatch_published_foreground_reply();
+            if self.session.is_none() {
+                return;
+            }
+            if self.needs_bound_guard() {
+                match self.verify_game_worker_slots() {
+                    WorkerSlotsStatus::Cancelled => return,
+                    WorkerSlotsStatus::Unresolved => {
+                        match self.bound_check() {
+                            BoundForeground::Foreign(_) => {
+                                self.cancel_foreign_loss();
+                            }
+                            BoundForeground::Facet { overlay: true, .. }
+                            | BoundForeground::Game(_) => {
+                                if let Some(session_id) =
+                                    self.session.as_ref().map(|s| s.session_id)
+                                {
+                                    self.pending_game_pointer = Some(PendingGamePointer {
+                                        session_id,
+                                        since: Instant::now(),
+                                        down: p,
+                                        shift: self.mouse_shift,
+                                        moves: Vec::new(),
+                                        up: None,
+                                    });
+                                }
+                            }
+                            BoundForeground::Unknown
+                            | BoundForeground::Facet { overlay: false, .. } => {
+                                self.pending_game_pointer = None;
+                            }
+                        }
+                        return;
+                    }
+                    WorkerSlotsStatus::CleanAndReady => {
+                        if !self.guard_game_input(false) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        self.pending_game_pointer = None;
         self.clear_zone_for_pointer(None);
         self.hide_tip();
         self.hide_hint();
@@ -6977,6 +9807,49 @@ impl State {
     }
 
     fn on_up(&mut self, p: Point) {
+        if self.needs_bound_guard() {
+            self.dispatch_published_foreground_reply();
+            if self.session.is_none() {
+                return;
+            }
+            if self.pending_game_pointer.is_some() && self.needs_bound_guard() {
+                let stale = self.pending_game_pointer.as_ref().is_some_and(|buf| {
+                    self.session
+                        .as_ref()
+                        .is_none_or(|s| s.session_id != buf.session_id)
+                        || buf.since.elapsed() > PENDING_GAME_POINTER_MAX_AGE
+                });
+                if stale {
+                    self.pending_game_pointer = None;
+                } else {
+                    match self.verify_game_worker_slots() {
+                        WorkerSlotsStatus::Cancelled => {
+                            self.pending_game_pointer = None;
+                            return;
+                        }
+                        WorkerSlotsStatus::CleanAndReady => {
+                            self.replay_pending_game_pointer();
+                            if self.session.is_none() {
+                                return;
+                            }
+                        }
+                        WorkerSlotsStatus::Unresolved => {
+                            if matches!(self.bound_check(), BoundForeground::Foreign(_)) {
+                                self.cancel_foreign_loss();
+                                return;
+                            }
+                            if let Some(buf) = self.pending_game_pointer.as_mut() {
+                                buf.up = Some(p);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            if self.needs_bound_guard() && !self.guard_game_input(false) {
+                return;
+            }
+        }
         let mods = snip_draw::Mods {
             shift: self.mouse_shift,
         };
@@ -7740,6 +10613,14 @@ impl State {
     /// a stroke it drops the stroke. On the bar or the toolbar, while the menu is open, and
     /// during a press on them, it does nothing: they take only the main button.
     fn on_right_down(&mut self, p: Point) {
+        self.pending_game_pointer = None;
+        if self.needs_bound_guard() {
+            self.dispatch_published_foreground_reply();
+            if self.session.is_none() || (self.needs_bound_guard() && !self.guard_game_input(false))
+            {
+                return;
+            }
+        }
         self.cancel_zone_shortcut();
         self.hide_key_tips();
         let Some(s) = &mut self.session else { return };
@@ -7824,6 +10705,13 @@ impl State {
     /// The middle button went down at `p`: it starts nothing on the overlay; with something
     /// drawn, outside the selection it shows the press was held back, as the main button's.
     fn on_middle_down(&mut self, p: Point) {
+        if self.needs_bound_guard() {
+            self.dispatch_published_foreground_reply();
+            if self.session.is_none() || (self.needs_bound_guard() && !self.guard_game_input(false))
+            {
+                return;
+            }
+        }
         self.cancel_zone_shortcut();
         self.hide_tip();
         self.hide_hint();
@@ -7846,6 +10734,7 @@ impl State {
     /// Ends a press whose release never came, with the pointer at `p`: a drag of the selection
     /// ends there, as if released, and so does a stroke; a press on a control clicks nothing.
     fn on_lost_release(&mut self, p: Point) {
+        self.pending_game_pointer = None;
         self.cursor_fresh.set(false);
         self.let_go_zone(p);
         let Some(s) = &mut self.session else { return };
@@ -7896,6 +10785,12 @@ impl State {
 
     /// A key press with the modifiers `mods`; true when the overlay used it.
     fn on_key(&mut self, vk: u16, mods: Mods) -> bool {
+        if !self.key_from_hook
+            && self.needs_bound_guard()
+            && !self.guard_game_input(vk == VK_ESCAPE.0)
+        {
+            return false;
+        }
         let image_key = mods.ctrl && self.image_key(vk);
         if !is_ctrl(vk) && (!image_key || mods.shift || mods.alt) {
             self.cancel_zone_shortcut();
@@ -8029,7 +10924,9 @@ impl State {
                     self.start_recording();
                 } else if let (MenuKey::Enter, Some(region), true) = (key, region, s.is_snip()) {
                     let drawing = capture_drawing(s);
-                    self.finish(OverlayResult::Copy(region, drawing));
+                    if let Some(token) = self.guard_commit_result() {
+                        self.finish_result(OverlayResult::Copy(region, drawing), token);
+                    }
                 } else if key == MenuKey::Space {
                     // Rectangle mode's zones go quiet for this capture, or come back.
                     self.toggle_zones_mute();
@@ -8099,13 +10996,18 @@ impl State {
                     }
                     return true;
                 };
-                self.finish(if v == u16::from(b'C') {
-                    OverlayResult::Copy(region, drawing)
-                } else if v == u16::from(b'S') {
-                    OverlayResult::SaveAs(region, drawing)
-                } else {
-                    OverlayResult::Pin(region, drawing)
-                });
+                if let Some(token) = self.guard_commit_result() {
+                    self.finish_result(
+                        if v == u16::from(b'C') {
+                            OverlayResult::Copy(region, drawing)
+                        } else if v == u16::from(b'S') {
+                            OverlayResult::SaveAs(region, drawing)
+                        } else {
+                            OverlayResult::Pin(region, drawing)
+                        },
+                        token,
+                    );
+                }
             }
             v if ctrl && v == u16::from(b'E') => self.toggle_quick_markup(),
             // Ctrl+U chooses Blur ("Blur (Ctrl + U)"), with the toolbar shown.
@@ -8181,6 +11083,8 @@ impl State {
             timer.fired();
         }
         let mut held_now = false;
+        let mut cooldown_held = false;
+        let monitor_hz = self.monitor_hz;
         let woke = self.turn.map(|t| t.woke);
         let woke_qpc = self.turn.and_then(|t| t.woke_qpc);
         let trace_on = frame_trace::on();
@@ -8198,12 +11102,30 @@ impl State {
                     w.signal_qpc = Some(woke_qpc.unwrap_or_else(vblank_guard::qpc_now));
                     w.guard_look = None;
                 }
+                // Keep `w.immediate_cooldown_until` intact across clean signals so a move
+                // arriving inside the same nominal refresh cannot bypass the cooldown via
+                // `Go::Taken`; arm a cooldown latch timer ONLY when pending work (`w.stale`)
+                // already exists.
+                if let Some(until) =
+                    paint::active_immediate_cooldown(w.immediate_cooldown_until, seen)
+                {
+                    if w.stale && w.latch.is_none() {
+                        w.latch = Some(Latch {
+                            at: until,
+                            due: false,
+                            kind: LatchKind::Cooldown,
+                        });
+                        cooldown_held = true;
+                    }
+                    continue;
+                }
+                w.immediate_cooldown_until = None;
                 if let Some(margin) = latch_margin
                     && w.stale
                     && w.latch.is_none()
                 {
                     let clock = w.stack.compositor_clock();
-                    w.latch = latch_window(w, clock, margin);
+                    w.latch = latch_window(w, clock, margin, monitor_hz);
                     held_now |= w.latch.is_some();
                 }
             } else if clock_signalled
@@ -8213,19 +11135,23 @@ impl State {
                 && w.latch.is_none()
             {
                 let clock = w.stack.compositor_clock();
-                w.latch = latch_window(w, clock, margin);
+                w.latch = latch_window(w, clock, margin, monitor_hz);
                 held_now |= w.latch.is_some();
             }
         }
         if held_now && let Some(s) = &mut self.session {
             s.hover_latched = s.hover_latched.saturating_add(1);
         }
-        // Late-latched frames whose time has come: the timer fired (or the wait timed out).
+        // Late-latched and cooldown-held frames whose time has come: the timer fired (or the
+        // wait timed out).
         let now = Instant::now();
         let mut due = false;
         for w in &mut self.windows {
-            if !latch_active {
-                // The drag or hover sweep ended while a frame waited: show as other frames do.
+            if paint::active_immediate_cooldown(w.immediate_cooldown_until, now).is_none() {
+                w.immediate_cooldown_until = None;
+            }
+            if !latch_active && w.latch.is_some_and(|l| l.kind == LatchKind::Hover) {
+                // The drag or hover sweep ended while a hover latch waited: show as other frames do.
                 w.latch = None;
             } else if let Some(l) = &mut w.latch
                 && !l.due
@@ -8235,20 +11161,21 @@ impl State {
                 due = true;
             }
         }
+        let any_held = held_now || cooldown_held;
         // Window mode: a highlight change since the last frame shows now, if its window can
         // take a frame. Skip when we just armed a late-latch timer so the live pointer is
         // sampled when the timer fires 2 ms before the compositor's refresh.
-        if !held_now {
+        if !any_held {
             self.watch_pointer();
         }
         // The frame of a window that paints now shows the pointer where it is now; not
         // needed when the window signalled waits for its time.
-        if due || (signalled.is_some() && !held_now) {
+        if due || (signalled.is_some() && !any_held) {
             self.catch_up_pointer();
         }
         // A drag's frame whose signal came just before the display's next refresh waits
         // until just past it, then shows the pointer where it is then ([`vblank_guard`]).
-        if frame_driven && !latching && !held_now && self.wait_past_vblank(signalled) {
+        if frame_driven && !latching && !any_held && self.wait_past_vblank(signalled) {
             self.catch_up_pointer();
         }
         if self.animating() {
@@ -8292,12 +11219,30 @@ impl State {
         if signalled.is_none() {
             return false;
         }
+        let game_ctx = self
+            .session
+            .as_ref()
+            .map(|s| (s.activation, s.full_screen_game));
         let freq = vblank_guard::qpc_freq();
         let now = vblank_guard::qpc_now();
         let trace_on = frame_trace::on();
         let mut until = None;
         for w in &mut self.windows {
             if !w.stale || w.pacer().frame_waitable() != signalled {
+                continue;
+            }
+            if let Some((activation, game)) = game_ctx
+                && !paint::use_vblank_guard(
+                    activation,
+                    paint::window_on_game_output(w.monitor.bounds, game),
+                )
+            {
+                if trace_on {
+                    w.guard_look = Some(GuardLook {
+                        at: now,
+                        until: None,
+                    });
+                }
                 continue;
             }
             until = w.vblank.wait_until(now, freq);
@@ -8318,14 +11263,20 @@ impl State {
         true
     }
 
-    /// Arms the latch timer for the earliest late-latched frame that waits, or disarms it
-    /// when none does.
+    /// Arms the latch timer for the earliest late-latched or cooldown-held frame with pending
+    /// work, or disarms it when none waits.
     fn arm_latch_timer(&mut self) {
         let latch_active = self.latch_active();
         let next = self
             .windows
             .iter()
-            .filter_map(|w| w.latch.filter(|l| latch_active && !l.due).map(|l| l.at))
+            .filter_map(|w| {
+                w.latch
+                    .filter(|l| {
+                        !l.due && (latch_active || (l.kind == LatchKind::Cooldown && w.stale))
+                    })
+                    .map(|l| l.at)
+            })
             .min();
         if let Some(timer) = &mut self.latch.timer {
             match next {
@@ -8335,10 +11286,22 @@ impl State {
         }
     }
 
-    /// A drag or hover sweep starts or ends: no frame waits for its late latch.
+    /// A drag or hover sweep starts or ends: hover late latches clear while active cooldown
+    /// deadlines remain enforced until they expire.
     pub(super) fn reset_latches(&mut self) {
         for w in &mut self.windows {
+            if w.latch.is_some_and(|l| l.kind == LatchKind::Hover) {
+                w.latch = None;
+            }
+        }
+        self.arm_latch_timer();
+    }
+
+    /// Session ended: drop every latch and cooldown deadline and disarm the latch timer.
+    pub(super) fn clear_all_latches(&mut self) {
+        for w in &mut self.windows {
             w.latch = None;
+            w.immediate_cooldown_until = None;
         }
         if let Some(timer) = &mut self.latch.timer {
             timer.disarm();
@@ -8440,7 +11403,9 @@ impl State {
                         format: p.format,
                     };
                     let at = s.bar.rect;
-                    self.finish(OverlayResult::ColorCopied { colour, at });
+                    if let Some(token) = self.guard_commit_result() {
+                        self.finish_result(OverlayResult::ColorCopied { colour, at }, token);
+                    }
                 }
             }
             ControlId::CopyOnClick => {
@@ -8463,19 +11428,25 @@ impl State {
             ControlId::Copy => {
                 if let Some(region) = region {
                     let drawing = capture_drawing(s);
-                    self.finish(OverlayResult::Copy(region, drawing));
+                    if let Some(token) = self.guard_commit_result() {
+                        self.finish_result(OverlayResult::Copy(region, drawing), token);
+                    }
                 }
             }
             ControlId::Save => {
                 if let Some(region) = region {
                     let drawing = capture_drawing(s);
-                    self.finish(OverlayResult::SaveAs(region, drawing));
+                    if let Some(token) = self.guard_commit_result() {
+                        self.finish_result(OverlayResult::SaveAs(region, drawing), token);
+                    }
                 }
             }
             ControlId::Pin => {
                 if let Some(region) = region {
                     let drawing = capture_drawing(s);
-                    self.finish(OverlayResult::Pin(region, drawing));
+                    if let Some(token) = self.guard_commit_result() {
+                        self.finish_result(OverlayResult::Pin(region, drawing), token);
+                    }
                 }
             }
             // The drop-down opens on its own.
@@ -8600,7 +11571,9 @@ impl State {
                             s.hidden_scan_clear = found.is_none();
                         }
                         let drawing = capture_drawing(s);
-                        self.finish(OverlayResult::Copy(region, drawing));
+                        if let Some(token) = self.guard_commit_result() {
+                            self.finish_result(OverlayResult::Copy(region, drawing), token);
+                        }
                         return;
                     }
                     s.markup.set_record_action(
@@ -8697,7 +11670,7 @@ fn watch_step(
     ours: bool,
     app: bool,
     handover: bool,
-    full_screen: impl FnOnce() -> bool,
+    full_screen: impl FnOnce() -> Option<isize>,
 ) -> WatchStep {
     if foreground == 0 || ours {
         return WatchStep::Stay;
@@ -8707,7 +11680,9 @@ fn watch_step(
         Activation::Unfocused => WatchStep::Close(CloseReason::ForegroundChanged),
         Activation::Focused if !had_focus => WatchStep::KeysFromHook,
         Activation::Focused if app => WatchStep::Stay,
-        Activation::Focused if full_screen() => WatchStep::KeysFromHook,
+        Activation::Focused if full_screen().is_some_and(|h| h == foreground) => {
+            WatchStep::KeysFromHook
+        }
         Activation::Focused => WatchStep::FocusLeft,
     };
     // Brought in front past a shell surface, the overlay loses the foreground as the shell
@@ -8820,11 +11795,6 @@ fn window_of_this_process(hwnd: isize) -> bool {
         GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid));
         pid != 0 && pid == GetCurrentProcessId()
     }
-}
-
-/// Whether a full-screen program is in front.
-fn full_screen_now() -> bool {
-    snip_win::full_screen_game_monitor().is_full_screen_app()
 }
 
 /// The arrow keys.

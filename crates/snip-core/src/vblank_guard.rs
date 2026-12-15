@@ -167,6 +167,11 @@ impl VblankClock {
         self.variable
     }
 
+    /// The monitor's own refresh period, if known.
+    pub(crate) fn nominal_period(&self) -> Option<std::time::Duration> {
+        self.nominal.flatten().map(|n| n.period)
+    }
+
     /// Whether a drag's move presents its frame at once, when the swap chain can take it,
     /// instead of waiting for the frame signal: on a variable display only, and no sooner
     /// than a refresh at the monitor's own rate after the last frame presented

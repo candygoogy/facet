@@ -310,7 +310,9 @@ impl State {
                 right: p.x + 1,
                 bottom: p.y + 1,
             };
-            self.finish(OverlayResult::ColorCopied { colour, at });
+            if let Some(token) = self.guard_commit_result() {
+                self.finish_result(OverlayResult::ColorCopied { colour, at }, token);
+            }
             return;
         }
         let copy = (self.picker_copy_on_click && colour[3] > 0).then(|| format.text(colour));

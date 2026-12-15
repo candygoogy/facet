@@ -72,7 +72,7 @@ fn the_dim_fades_in_and_out_without_frames_of_ours() {
     // Closing: the marks layer keeps its last frame, marks and bars, and the compositor
     // fades it out with the dim, then the windows go, with no frame of ours.
     let before_exit = paints(&overlay);
-    overlay.state.borrow_mut().finish(OverlayResult::Cancelled);
+    overlay.state.borrow_mut().finish_cancelled();
     assert!(overlay.take_result().is_some());
     assert!(overlay.is_fading());
     assert!(run_until(&mut overlay, Duration::from_millis(200), |o| {
@@ -242,10 +242,11 @@ fn a_capture_confirmed_before_the_pointer_free_picture_reads_that_picture() {
         .show(frozen, Vec::new(), Mode::FullScreen, false)
         .unwrap();
     // Enter at once, as with a fast Full screen capture.
-    overlay
-        .state
-        .borrow_mut()
-        .finish(OverlayResult::Copy(region(), None));
+    {
+        let mut st = overlay.state.borrow_mut();
+        let token = st.guard_commit_result().expect("focused desktop commit");
+        st.finish_result(OverlayResult::Copy(region(), None), token);
+    }
     let (_, source) = overlay.take_delivery().unwrap();
     assert!(source.read.is_none());
     let mut frozen = source.frozen;
@@ -1059,6 +1060,7 @@ fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
         w.latch = Some(Latch {
             at: Instant::now() + Duration::from_secs(1),
             due: false,
+            kind: LatchKind::Hover,
         });
         state.arm_latch_timer();
     }

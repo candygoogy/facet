@@ -85,6 +85,7 @@ snip-capture = { path = "../snip-capture", features = ["test-support"] }
 # `calls`: tests check that no recognition ran.
 snip-ocr = { path = "../snip-ocr", features = ["test-support"] }
 snip-render = { path = "../snip-render", features = ["test-support"] }
+snip-win = { path = "../snip-win", features = ["test-support"] }
 
 [dev-dependencies.windows]
 workspace = true

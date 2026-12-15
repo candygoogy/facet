@@ -118,7 +118,7 @@ fn step_in(
         handover,
         || {
             asked = true;
-            full_screen
+            full_screen.then_some(foreground)
         },
     );
     (s, asked)
@@ -184,9 +184,40 @@ impl Overlay {
         self.state.borrow_mut().on_key(vk, NO_MODS)
     }
 
-    /// Triggers cursor-trap breakout (`promote_to_focused`) from Core's tests.
+    /// Triggers cursor-trap breakout (`promote_to_focused`) from Core's tests, simulating
+    /// confirmed foreground ownership from the helper thread.
     pub(crate) fn promote_to_focused_for_tests(&mut self) {
-        self.state.borrow_mut().promote_to_focused();
+        const TEST_GAME: isize = 0x1111;
+        let mut state = self.state.borrow_mut();
+        let prev_helper = state.take_foreground_on_helper;
+        let prev_fg = state.foreground;
+        thread_local! {
+            static PROMOTE_FG: Cell<isize> = const { Cell::new(0) };
+            static PROMOTE_TARGET: Cell<isize> = const { Cell::new(0) };
+            static PROMOTE_GEN: Cell<Option<usize>> = const { Cell::new(None) };
+        }
+        if let Some(s) = state.session.as_mut()
+            && s.shown_over == 0
+        {
+            s.shown_over = TEST_GAME;
+        }
+        let bound = state.session.as_ref().map_or(TEST_GAME, |s| s.shown_over);
+        PROMOTE_FG.set(bound);
+        PROMOTE_TARGET.set(0);
+        PROMOTE_GEN.set(None);
+        state.foreground = || PROMOTE_FG.get();
+        state.take_foreground_on_helper = |req| {
+            PROMOTE_TARGET.set(req.hwnd);
+            PROMOTE_GEN.set(Some(req.wparam));
+            true
+        };
+        state.promote_to_focused();
+        if let Some(generation) = PROMOTE_GEN.take() {
+            PROMOTE_FG.set(PROMOTE_TARGET.get());
+            state.on_foreground_done(generation, true);
+        }
+        state.foreground = prev_fg;
+        state.take_foreground_on_helper = prev_helper;
     }
 
     /// The open capture bar's Snip and Record switch: `None` without one, else whether it
@@ -199,6 +230,50 @@ impl Overlay {
             .iter()
             .find(|c| c.id == ControlId::Video)
             .map(|c| c.state == ControlState::Checked)
+    }
+
+    /// Installs test foreground and helper-dispatch hooks on the overlay for `app.rs` tests.
+    pub(crate) fn set_foreground_hooks_for_tests(
+        &mut self,
+        foreground: fn() -> isize,
+        take_foreground_on_helper: fn(snip_win::ForegroundRequest) -> bool,
+    ) {
+        let mut state = self.state.borrow_mut();
+        state.foreground = foreground;
+        state.take_foreground_on_helper = take_foreground_on_helper;
+    }
+
+    /// Delivers a simulated helper completion reply (`WM_OVERLAY_FOREGROUND`) in `app.rs` tests.
+    pub(crate) fn finish_foreground_for_tests(&mut self, generation: usize, set: bool) {
+        self.state.borrow_mut().on_foreground_done(generation, set);
+    }
+
+    /// The open session's `full_screen_game` field, for `app.rs` caller tests.
+    pub(crate) fn full_screen_game_for_tests(&self) -> Option<Option<Rect>> {
+        self.state
+            .borrow()
+            .session
+            .as_ref()
+            .and_then(|s| s.full_screen_game)
+    }
+
+    /// The open session's `full_screen_app` (quiet-game recording) field, for `app.rs` caller tests.
+    pub(crate) fn full_screen_app_for_tests(&self) -> Option<Option<Rect>> {
+        self.state
+            .borrow()
+            .session
+            .as_ref()
+            .and_then(|s| s.full_screen_app)
+    }
+
+    /// Installs a test `full_screen_check` hook on the overlay for `app.rs` caller tests.
+    pub(crate) fn set_full_screen_check_for_tests(&mut self, check: fn() -> Option<isize>) {
+        self.state.borrow_mut().full_screen_check = check;
+    }
+
+    /// Closes an open test overlay immediately.
+    pub(crate) fn close_for_tests(&mut self) {
+        self.state.borrow_mut().close();
     }
 }
 
@@ -235,17 +310,18 @@ fn hide_from_the_desktop(state: &mut State, animations: bool) {
     // overlay as it is, on an input desktop the user has, with no full-screen program.
     state.foreground = || 0;
     state.desktop_check = || true;
-    state.full_screen_check = || false;
+    state.full_screen_check = || None;
     state.take_foreground = |_| true;
     // Nor the helper thread's switch: refused, so the show takes it with the stub above.
-    state.take_foreground_on_helper = |_, _, _| false;
+    state.take_foreground_on_helper = |_| false;
     // Nor the thread's real queue: no input waits unless a test says so.
     state.input_waiting = || false;
     // Nor the thread's real focus.
     state.focus_now = || 0;
     state.set_focus = |_| {};
     state.restore_foreground = |_| {};
-    state.hand_back = |_, _| {};
+    state.restore_foreground_on_helper = |_| true;
+    state.hand_back = |_, _, _| {};
     state.free_clip = || {};
     // The warm-up's show and hide are recorded, never made.
     state.place = record_place;

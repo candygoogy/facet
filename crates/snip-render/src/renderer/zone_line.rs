@@ -132,6 +132,7 @@ impl ZoneLine {
                     device: layers.device.clone(),
                     visual: self.pieces[0].clone(),
                     surface,
+                    opaque: false,
                     drawing: None,
                     area: None,
                     origin: None,

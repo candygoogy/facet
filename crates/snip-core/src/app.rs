@@ -1550,24 +1550,44 @@ fn lists_windows_ahead(
     zones != RectangleZones::Off && mode.or(remembered).unwrap_or(saved) != Mode::Window
 }
 
-/// The game monitor to start recording immediately (skipping the freeze, overlay and
-/// countdown) when `Start::Record(_)` fires while a full-screen game is in front and
-/// `[recording] game_mode` is on.
-fn instant_game_record_monitor(
+/// Whether the overlay opened over a full-screen game (and its monitor rect if known),
+/// independent of `[recording] game_mode`, so foreground helper safety and per-output VRR
+/// pacing never depend on a recording preference.
+fn overlay_full_screen_game(check: Option<&FullScreenCheck>) -> Option<Option<Rect>> {
+    check.filter(|c| c.is_full_screen_game()).map(|c| c.monitor)
+}
+
+/// Whether recordings started from the overlay over a full-screen game should use quiet
+/// game mode (`RecordJob::quiet_game = true`), gated by `[recording] game_mode`.
+fn overlay_quiet_game_recording(
+    check: Option<&FullScreenCheck>,
+    game_mode: bool,
+) -> Option<Option<Rect>> {
+    if game_mode {
+        overlay_full_screen_game(check)
+    } else {
+        None
+    }
+}
+
+/// The verified game HWND and its monitor to start recording immediately (skipping the
+/// freeze, overlay and countdown) when `Start::Record(_)` fires while a full-screen game is
+/// in front and `[recording] game_mode` is on. The verdict and verified HWND travel together
+/// so the commit site can positively verify the game still owns foreground at commit time.
+fn instant_game_record_target(
     start: Start,
     check: Option<&FullScreenCheck>,
     recording_active: bool,
     recording_offered: bool,
     game_mode: bool,
-) -> Option<Rect> {
+) -> Option<(isize, Rect)> {
     if !matches!(start, Start::Record(_)) || recording_active || !recording_offered || !game_mode {
         return None;
     }
     let check = check?;
-    check
-        .is_full_screen_game()
-        .then_some(check.monitor)
-        .flatten()
+    let game_hwnd = check.verified_full_screen_game()?;
+    let monitor = check.monitor?;
+    Some((game_hwnd, monitor))
 }
 
 /// The region a capture of `start` takes at once, with no overlay; `None` when the overlay
@@ -2044,8 +2064,13 @@ pub struct App {
     /// link soon after is the same press ([`link_is_echo`]).
     last_hook_trigger: Option<Instant>,
     /// The keyboard hook's routing switches as Core last set them: the overlay's keys (an
-    /// overlay open without the focus), and Esc only (a recording's countdown).
+    /// overlay open without the focus), and Esc only (a recording's countdown or pending game
+    /// foreground acquisition).
     routing: RoutingState,
+    /// Optional test stand-in for `keys.routing` so `sync_key_routing` can be exercised in
+    /// unit tests without installing a global Windows keyboard hook.
+    #[cfg(test)]
+    routing_probe: Option<std::rc::Rc<tests::FakeRouting>>,
     /// Desktop Duplication sessions made while the screenshot key's modifiers are held.
     warm: Warm<WarmDuplication>,
     /// Fresh non-fullscreen check captured when `on_prefix(true)` warmed Desktop Duplication,
@@ -2316,6 +2341,8 @@ impl App {
             hook_ms: None,
             last_hook_trigger: None,
             routing: RoutingState::default(),
+            #[cfg(test)]
+            routing_probe: None,
             warm: Warm::default(),
             warm_fs_check: None,
             idle_trim: IdleTrim::default(),
@@ -3920,11 +3947,17 @@ impl App {
         unsafe { PostQuitMessage(0) };
     }
 
-    /// Has the hook route the overlay's keys to it exactly while an overlay without the
-    /// focus is open.
+    /// Has the hook route the overlay's keys to it while an overlay without the focus is
+    /// open, and routes Esc only during a recording countdown or a pending game foreground
+    /// acquisition.
     fn sync_key_routing(&mut self) {
-        // During a recording's countdown the hook takes Esc only (it discards).
-        let escape_only = self.recorder.counting_down();
+        // During a recording's countdown or a pending game foreground acquisition, the hook
+        // takes Esc only so Esc never reaches the game before ownership arrives.
+        let escape_only = self.recorder.counting_down()
+            || self
+                .overlay
+                .as_ref()
+                .is_some_and(Overlay::wants_hook_escape);
         let wanted = self
             .overlay
             .as_ref()
@@ -3942,6 +3975,13 @@ impl App {
         if wanted && let Some(r) = &self.keys.routing {
             r.set_pins(self.settings.screenshots.pins);
         }
+        #[cfg(test)]
+        let routing: Option<&dyn RouteKeys> = self
+            .routing_probe
+            .as_deref()
+            .map(|r| r as &dyn RouteKeys)
+            .or_else(|| self.keys.routing.as_ref().map(|r| r as &dyn RouteKeys));
+        #[cfg(not(test))]
         let routing = self.keys.routing.as_ref().map(|r| r as &dyn RouteKeys);
         if self.routing.sync(routing, wanted, escape_only) {
             warn!("overlay without the focus, but no keyboard hook: no keys");
@@ -4691,7 +4731,7 @@ impl App {
         self.tray_menu = None;
         self.pin_menu = None;
         self.waiting.toast = None;
-        if let Some(monitor) = instant_game_record_monitor(
+        if let Some((game_hwnd, monitor)) = instant_game_record_target(
             start,
             check.as_ref(),
             self.recorder.active(),
@@ -4703,10 +4743,27 @@ impl App {
                 .ok()
                 .filter(|ms| ms.contains(&monitor))
                 .unwrap_or_else(|| vec![monitor]);
+            // Principle 6: positive live foreground check at the moment quiet game recording
+            // commits. If foreground moved away (null, another app, or Facet itself), fail
+            // closed without starting a recording.
+            let live_fg = self.overlay.as_ref().map_or(0, Overlay::current_foreground);
+            let game_is_ours = self
+                .overlay
+                .as_ref()
+                .is_some_and(|o| o.owns_app_window(game_hwnd));
+            if live_fg != game_hwnd || game_is_ours {
+                info!(
+                    game_hwnd,
+                    live_fg,
+                    game_is_ours,
+                    "capture: game no longer owns foreground at quiet-recording commit; cancelling"
+                );
+                return;
+            }
             self.toast = None;
             info!(
                 ?monitor,
-                "capture: full-screen game in front; starting quiet recording at once"
+                game_hwnd, "capture: full-screen game in front; starting quiet recording at once"
             );
             let options = RecordOptions {
                 from_start_bar: false,
@@ -4786,6 +4843,25 @@ impl App {
                 return;
             }
         };
+        // A session over a full-screen game is bound to the checked game HWND across the
+        // freeze: if the user switched to a confirmed foreign application during the freeze,
+        // cancel cleanly before touching pins/toasts or showing the overlay. On ordinary
+        // desktop opens (`is_full_screen_app() == false`), this branch does zero extra work.
+        if let Some(game_hwnd) = check
+            .as_ref()
+            .and_then(FullScreenCheck::verified_full_screen_app)
+        {
+            let after_fg = overlay.current_foreground();
+            if after_fg != 0 && after_fg != game_hwnd && !overlay.owns_app_window(after_fg) {
+                info!(
+                    game_hwnd,
+                    after_fg,
+                    "capture: foreground switched to a foreign app during freeze; cancelling before show"
+                );
+                overlay.drop_zone_windows_ahead();
+                return;
+            }
+        }
         let frozen_ms = self.trigger_at.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         // Before the trigger reached the UI thread: from the hook's callback (none for a
         // hotkey or a command line).
@@ -4872,14 +4948,18 @@ impl App {
             remove_line_breaks: t.extractor_remove_line_breaks,
         });
         overlay.set_tool_memory(&self.tools);
-        overlay.set_full_screen_app(if self.settings.recording.game_mode {
-            check
-                .as_ref()
-                .filter(|c| c.is_full_screen_game())
-                .map(|c| c.monitor)
-        } else {
-            None
-        });
+        overlay.set_full_screen_app(overlay_quiet_game_recording(
+            check.as_ref(),
+            self.settings.recording.game_mode,
+        ));
+        overlay.set_full_screen_game(overlay_full_screen_game(check.as_ref()));
+        overlay.set_full_screen_open_check(check.as_ref().map(|c| {
+            if let Some(hwnd) = c.verified_full_screen_app() {
+                (hwnd, true)
+            } else {
+                (c.verified_foreground().unwrap_or(0), false)
+            }
+        }));
         overlay.set_zone_game(zone_game_window(check.as_ref(), activation));
         offer_video(overlay, &self.settings, start);
         // Windows the show would make again (a new monitor layout or device) are made now, so
@@ -8447,7 +8527,7 @@ mod tests {
 
     /// A stand-in for a hook's two switches.
     #[derive(Default)]
-    struct FakeRouting {
+    pub(super) struct FakeRouting {
         keys: Cell<bool>,
         escape: Cell<bool>,
     }
@@ -8763,7 +8843,7 @@ mod tests {
             pointer_hidden: hidden,
             pointer_clipped: clipped,
             non_game_app: false,
-            foreground: None,
+            foreground: Some(0x1234),
             monitor: Some(Rect {
                 left: 0,
                 top: 0,
@@ -8785,6 +8865,32 @@ mod tests {
             overlay_activation(&check(RunningD3dFullScreen, false, false, false)),
             Activation::Unfocused
         );
+    }
+
+    #[test]
+    fn unverifiable_zero_foreground_full_screen_check_is_treated_as_no_game() {
+        use snip_win::NotificationState::{Busy, RunningD3dFullScreen};
+        for state in [Busy, RunningD3dFullScreen] {
+            for fg in [None, Some(0)] {
+                let c = FullScreenCheck {
+                    foreground: fg,
+                    ..check(state, true, false, false)
+                };
+                assert!(
+                    !c.is_full_screen_app(),
+                    "state={state:?} fg={fg:?} must not count as full-screen app without verified HWND"
+                );
+                assert!(
+                    !c.is_full_screen_game(),
+                    "state={state:?} fg={fg:?} must not count as full-screen game without verified HWND"
+                );
+                assert_eq!(
+                    overlay_activation(&c),
+                    Activation::Focused,
+                    "state={state:?} fg={fg:?} must fall back to ordinary desktop Focused activation"
+                );
+            }
+        }
     }
 
     #[test]
@@ -8862,15 +8968,237 @@ mod tests {
     }
 
     #[test]
+    fn overlay_game_detection_is_independent_of_recording_game_mode() {
+        use snip_win::NotificationState::{AcceptsNotifications, Busy, RunningD3dFullScreen};
+        use std::cell::Cell;
+
+        let game = check(Busy, true, false, false);
+        assert_eq!(
+            overlay_quiet_game_recording(Some(&game), false),
+            None,
+            "recording game_mode=false suppresses quiet-game recording"
+        );
+        assert_eq!(
+            overlay_full_screen_game(Some(&game)),
+            Some(game.monitor),
+            "overlay game detection stays active even with recording game_mode=false"
+        );
+        let d3d = check(RunningD3dFullScreen, true, true, true);
+        assert_eq!(overlay_full_screen_game(Some(&d3d)), Some(d3d.monitor));
+        let f11_browser = FullScreenCheck {
+            non_game_app: true,
+            ..check(Busy, true, false, false)
+        };
+        assert_eq!(overlay_full_screen_game(Some(&f11_browser)), None);
+        assert_eq!(overlay_full_screen_game(None), None);
+
+        // Exercise the REAL `App::capture` caller: with `[recording] game_mode = false`,
+        // `App::capture` must still wire `overlay.set_full_screen_game(Some(Some(bounds)))`
+        // while keeping `full_screen_app` (quiet-game recording) `None`, and on a desktop open
+        // `App::capture` must pass `set_full_screen_open_check` so `State::show` makes zero
+        // duplicate `full_screen_check` calls.
+        const GAME_HWND: isize = 0x5101;
+        const DESKTOP_HWND: isize = 0x5102;
+        thread_local! {
+            static CAPTURE_IS_GAME: Cell<bool> = const { Cell::new(true) };
+            static CAPTURE_GAME_HWND: Cell<isize> = const { Cell::new(GAME_HWND) };
+            static OVERLAY_FG: Cell<isize> = const { Cell::new(0) };
+            static OVERLAY_FS_CALLS: Cell<usize> = const { Cell::new(0) };
+            static VIDEO_LAUNCH_CALLS: Cell<usize> = const { Cell::new(0) };
+        }
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 360,
+        };
+        let layout = Layout::new(vec![snip_geometry::Monitor {
+            id: snip_geometry::MonitorId(1),
+            bounds,
+            scale_percent: 100,
+            hdr: false,
+        }])
+        .unwrap();
+        let dir = scratch_dir("game-mode-off");
+        let path = dir.join("settings.toml");
+        std::fs::write(
+            &path,
+            "[general]\nstart_at_sign_in = false\nfirst_run_done = true\n[screenshots]\nmode = \"rectangle\"\nrectangle_zones = \"off\"\n[recording]\ngame_mode = false\n",
+        )
+        .unwrap();
+        let fake_layout = layout.clone();
+        let options = Options {
+            keys: false,
+            windows: true,
+            store: Box::new(Values::default()),
+            system_changes: false,
+            freeze: Box::new(move |device, _live_layout, _warm, _defer_clean| {
+                let mut grey = Bitmap::new(bounds.size());
+                grey.bgra.fill(0x80);
+                Frozen::from_pictures(device, &fake_layout, &[grey])
+            }),
+            tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
+            ran_before: false,
+            first_run_page: false,
+            ui: Box::new(|_| Ok(())),
+            notifier: no_notifier(),
+            video: Box::new(|_| {
+                VIDEO_LAUNCH_CALLS.set(VIDEO_LAUNCH_CALLS.get() + 1);
+                Err(WinError::new("facet-video: none in this test", 1))
+            }),
+            core_pipe: String::new(),
+            reveal: Box::new(|_| {}),
+            copy_file: Box::new(|_| Ok(())),
+            display_hold: Box::new(|_| {}),
+            full_screen_check: || {
+                if CAPTURE_IS_GAME.get() {
+                    FullScreenCheck {
+                        state: Busy,
+                        covers_monitor: true,
+                        pointer_hidden: false,
+                        pointer_clipped: false,
+                        non_game_app: false,
+                        foreground: Some(CAPTURE_GAME_HWND.get() as u64),
+                        monitor: Some(Rect {
+                            left: 0,
+                            top: 0,
+                            right: 640,
+                            bottom: 360,
+                        }),
+                    }
+                } else {
+                    FullScreenCheck {
+                        state: AcceptsNotifications,
+                        covers_monitor: false,
+                        pointer_hidden: false,
+                        pointer_clipped: false,
+                        non_game_app: false,
+                        foreground: Some(DESKTOP_HWND as u64),
+                        monitor: None,
+                    }
+                }
+            },
+        };
+        let mut app = App::start_with(path, dir.join("data"), options).unwrap();
+        app.ignore_system_closes = true;
+        {
+            let overlay = app.overlay.as_mut().unwrap();
+            overlay.hide_for_tests();
+            overlay.set_foreground_hooks_for_tests(|| OVERLAY_FG.get(), |_| true);
+            overlay.set_full_screen_check_for_tests(|| {
+                OVERLAY_FS_CALLS.set(OVERLAY_FS_CALLS.get() + 1);
+                None
+            });
+        }
+
+        // 1. Real `App::capture` over a game with `recording.game_mode = false`:
+        CAPTURE_IS_GAME.set(true);
+        OVERLAY_FG.set(GAME_HWND);
+        OVERLAY_FS_CALLS.set(0);
+        app.capture(Start::Overlay(Some(Mode::Rectangle)));
+        {
+            let overlay = app.overlay.as_mut().unwrap();
+            assert!(overlay.is_open(), "App::capture must open the overlay");
+            assert_eq!(
+                overlay.full_screen_game_for_tests(),
+                Some(Some(bounds)),
+                "App::capture must wire full_screen_game even when recording.game_mode=false"
+            );
+            assert_eq!(
+                overlay.full_screen_app_for_tests(),
+                None,
+                "App::capture must suppress quiet-game recording when recording.game_mode=false"
+            );
+            overlay.close_for_tests();
+        }
+
+        // 2. Real `App::capture` on desktop: `State::show` must reuse App's pre-freeze check
+        //    (0 duplicate full_screen_check calls).
+        app.prefix_warm.on_prefix(Instant::now());
+        CAPTURE_IS_GAME.set(false);
+        OVERLAY_FG.set(DESKTOP_HWND);
+        OVERLAY_FS_CALLS.set(0);
+        app.capture(Start::Overlay(Some(Mode::Rectangle)));
+        {
+            let overlay = app.overlay.as_mut().unwrap();
+            assert!(
+                overlay.is_open(),
+                "desktop App::capture must open the overlay"
+            );
+            assert_eq!(
+                overlay.full_screen_game_for_tests(),
+                None,
+                "desktop open must clear full_screen_game"
+            );
+            assert_eq!(
+                OVERLAY_FS_CALLS.get(),
+                0,
+                "desktop App::capture must pass its pre-freeze check to State::show with 0 duplicate checks"
+            );
+            overlay.close_for_tests();
+        }
+
+        // 3. Principle 6: Win+Shift+R instant quiet game recording checks live foreground at
+        //    commit time and cancels if foreground moved to null (0), another app, or Facet
+        //    itself, while still committing when the verified game still owns foreground.
+        app.settings.recording.enabled = true;
+        app.settings.recording.game_mode = true;
+        CAPTURE_IS_GAME.set(true);
+        CAPTURE_GAME_HWND.set(GAME_HWND);
+        VIDEO_LAUNCH_CALLS.set(0);
+        for moved_fg in [0isize, DESKTOP_HWND] {
+            OVERLAY_FG.set(moved_fg);
+            app.capture(Start::Record(None));
+            assert_eq!(
+                VIDEO_LAUNCH_CALLS.get(),
+                0,
+                "Win+Shift+R quiet game recording must not launch video when live foreground is {moved_fg:#x}"
+            );
+            assert!(
+                !app.recorder.active(),
+                "Win+Shift+R quiet game recording must not start when live foreground is {moved_fg:#x}"
+            );
+            assert!(
+                !app.overlay.as_ref().unwrap().is_open(),
+                "failed quiet game recording commit must fail closed without opening overlay"
+            );
+        }
+        // If full_screen_check reported one of Facet's own windows as foreground, fail closed.
+        let own_hwnd = app.overlay.as_ref().unwrap().windows_for(&layout)[0].0;
+        CAPTURE_GAME_HWND.set(own_hwnd);
+        OVERLAY_FG.set(own_hwnd);
+        app.capture(Start::Record(None));
+        assert_eq!(
+            VIDEO_LAUNCH_CALLS.get(),
+            0,
+            "Win+Shift+R quiet game recording must never launch when checked HWND belongs to Facet"
+        );
+        // Positive control: when live foreground matches the verified non-Facet game HWND,
+        // quiet game recording attempts to launch video immediately.
+        CAPTURE_GAME_HWND.set(GAME_HWND);
+        OVERLAY_FG.set(GAME_HWND);
+        app.capture(Start::Record(None));
+        assert_eq!(
+            VIDEO_LAUNCH_CALLS.get(),
+            1,
+            "Win+Shift+R quiet game recording must reach recorder launch when live foreground still matches verified game"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn instant_game_record_monitor_requires_game_mode() {
         use snip_win::NotificationState::{Busy, RunningD3dFullScreen};
         let locked = check(RunningD3dFullScreen, true, true, true);
+        let expected = |c: &FullScreenCheck| c.verified_foreground().zip(c.monitor);
         assert_eq!(
-            instant_game_record_monitor(Start::Record(None), Some(&locked), false, true, true),
-            locked.monitor
+            instant_game_record_target(Start::Record(None), Some(&locked), false, true, true),
+            expected(&locked)
         );
         assert_eq!(
-            instant_game_record_monitor(Start::Record(None), Some(&locked), false, true, false),
+            instant_game_record_target(Start::Record(None), Some(&locked), false, true, false),
             None
         );
         // Valorant lobby / menu (D3D full-screen with visible cursor) and RTS / MOBA games
@@ -8878,13 +9206,22 @@ mod tests {
         // trigger instant quiet game recording.
         let d3d_lobby = check(RunningD3dFullScreen, true, false, false);
         assert_eq!(
-            instant_game_record_monitor(Start::Record(None), Some(&d3d_lobby), false, true, true),
-            d3d_lobby.monitor
+            instant_game_record_target(Start::Record(None), Some(&d3d_lobby), false, true, true),
+            expected(&d3d_lobby)
         );
         let busy_rts = check(Busy, true, false, false);
         assert_eq!(
-            instant_game_record_monitor(Start::Record(None), Some(&busy_rts), false, true, true),
-            busy_rts.monitor
+            instant_game_record_target(Start::Record(None), Some(&busy_rts), false, true, true),
+            expected(&busy_rts)
+        );
+        // Unverified null foreground returns None even when QUNS says full-screen.
+        let null_fg = FullScreenCheck {
+            foreground: None,
+            ..locked
+        };
+        assert_eq!(
+            instant_game_record_target(Start::Record(None), Some(&null_fg), false, true, true),
+            None
         );
         // F11 browser (QUNS_BUSY covering monitor, non_game_app = true) stays on the normal
         // overlay instead of instant game recording.
@@ -8893,25 +9230,25 @@ mod tests {
             ..check(Busy, true, false, false)
         };
         assert_eq!(
-            instant_game_record_monitor(Start::Record(None), Some(&f11_browser), false, true, true),
+            instant_game_record_target(Start::Record(None), Some(&f11_browser), false, true, true),
             None
         );
         // Non-covering desktop window returns None.
         let windowed = check(Busy, false, false, false);
         assert_eq!(
-            instant_game_record_monitor(Start::Record(None), Some(&windowed), false, true, true),
+            instant_game_record_target(Start::Record(None), Some(&windowed), false, true, true),
             None
         );
         assert_eq!(
-            instant_game_record_monitor(Start::Overlay(None), Some(&locked), false, true, true),
+            instant_game_record_target(Start::Overlay(None), Some(&locked), false, true, true),
             None
         );
         assert_eq!(
-            instant_game_record_monitor(Start::Record(None), Some(&locked), true, true, true),
+            instant_game_record_target(Start::Record(None), Some(&locked), true, true, true),
             None
         );
         assert_eq!(
-            instant_game_record_monitor(Start::Record(None), Some(&locked), false, false, true),
+            instant_game_record_target(Start::Record(None), Some(&locked), false, false, true),
             None
         );
     }
@@ -10435,7 +10772,7 @@ enabled = false
             pointer_hidden: false,
             pointer_clipped: false,
             non_game_app: false,
-            foreground: None,
+            foreground: Some(0x1234),
         };
         // Full-screen game/app: never defer live-screen WGC clean capture.
         assert!(!should_defer_clean(Some(&check(Busy, true))));
@@ -10611,6 +10948,165 @@ enabled = false
     }
 
     #[test]
+    fn pending_game_acquisition_routes_escape_only_until_ownership_or_cancel() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+
+        const GAME: isize = 0x100;
+        thread_local! {
+            static FG: Cell<isize> = const { Cell::new(0) };
+            static REQS: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
+        }
+        fn queue(req: snip_win::ForegroundRequest) -> bool {
+            REQS.with(|q| q.borrow_mut().push(req));
+            true
+        }
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-pending-esc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(
+            &path,
+            "[general]\nstart_at_sign_in = false\nfirst_run_done = true\n",
+        )
+        .unwrap();
+        let options = Options {
+            keys: false,
+            windows: true,
+            store: Box::new(Values::default()),
+            system_changes: false,
+            freeze: Box::new(|_, _, _, _| Err(CaptureError::Unsupported)),
+            tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
+            ran_before: false,
+            first_run_page: false,
+            ui: Box::new(|_| Ok(())),
+            notifier: no_notifier(),
+            video: Box::new(|_| Err(WinError::new("facet-video: none in this test", 1))),
+            core_pipe: String::new(),
+            reveal: Box::new(|_| {}),
+            copy_file: Box::new(|_| Ok(())),
+            display_hold: Box::new(|_| {}),
+            full_screen_check: no_full_screen,
+        };
+        let mut app = App::start_with(path, dir.join("data"), options).unwrap();
+        app.ignore_system_closes = true;
+        let probe = std::rc::Rc::new(FakeRouting::default());
+        app.routing_probe = Some(std::rc::Rc::clone(&probe));
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 360,
+        };
+        let layout = Layout::new(vec![snip_geometry::Monitor {
+            id: snip_geometry::MonitorId(1),
+            bounds,
+            scale_percent: 100,
+            hdr: false,
+        }])
+        .unwrap();
+        let make_frozen = |overlay: &mut Overlay| {
+            let mut grey = Bitmap::new(bounds.size());
+            grey.bgra.fill(0x80);
+            let device = overlay.device().unwrap();
+            Frozen::from_pictures(&device, &layout, &[grey]).unwrap()
+        };
+
+        // 1. Open Focused over a game with helper acquisition pending -> App routes Esc-only.
+        FG.set(GAME);
+        REQS.with(|q| q.borrow_mut().clear());
+        {
+            let overlay = app.overlay.as_mut().unwrap();
+            overlay.hide_for_tests();
+            overlay.set_foreground_hooks_for_tests(|| FG.get(), queue);
+            overlay.set_full_screen_game(Some(Some(bounds)));
+            let frozen = make_frozen(overlay);
+            overlay
+                .show_with(
+                    frozen,
+                    Vec::new(),
+                    Mode::Rectangle,
+                    false,
+                    Activation::Focused,
+                )
+                .unwrap();
+        }
+        app.sync_key_routing();
+        assert!(
+            probe.escape.get(),
+            "App::sync_key_routing must route Esc-only while game foreground acquisition is pending"
+        );
+        assert!(!probe.keys.get());
+
+        // Esc arriving through App's event loop closes the overlay and clears Esc routing.
+        app.handle_event(Event::OverlayKey(snip_win::OverlayKey {
+            vk: VK_ESCAPE.0,
+            ctrl: false,
+            ctrl_used: false,
+            shift: false,
+            alt: false,
+        }));
+        app.run_pending();
+        assert!(
+            !app.overlay.as_ref().unwrap().is_open(),
+            "Esc delivered through App while acquisition is pending must close the overlay"
+        );
+        assert!(
+            !probe.escape.get(),
+            "closing must clear Esc-only hook routing"
+        );
+
+        // 2. Ownership arrives via helper reply -> Event::OverlayActivationChanged clears Esc-only routing,
+        //    and an Esc already queued right across that reply transition still closes the overlay.
+        FG.set(GAME);
+        REQS.with(|q| q.borrow_mut().clear());
+        {
+            let overlay = app.overlay.as_mut().unwrap();
+            overlay.set_full_screen_game(Some(Some(bounds)));
+            let frozen = make_frozen(overlay);
+            overlay
+                .show_with(
+                    frozen,
+                    Vec::new(),
+                    Mode::Rectangle,
+                    false,
+                    Activation::Focused,
+                )
+                .unwrap();
+        }
+        let req = REQS.with(|q| q.borrow_mut().pop()).expect("queued");
+        app.sync_key_routing();
+        assert!(probe.escape.get());
+        FG.set(req.hwnd);
+        app.overlay
+            .as_mut()
+            .unwrap()
+            .finish_foreground_for_tests(req.wparam, true);
+        app.run_pending();
+        assert!(
+            !probe.escape.get(),
+            "confirmed ownership must clear Esc-only hook routing via Event::OverlayActivationChanged"
+        );
+        app.handle_event(Event::OverlayKey(snip_win::OverlayKey {
+            vk: VK_ESCAPE.0,
+            ctrl: false,
+            ctrl_used: false,
+            shift: false,
+            alt: false,
+        }));
+        app.run_pending();
+        assert!(
+            !app.overlay.as_ref().unwrap().is_open(),
+            "Esc already queued across the reply transition must still close the overlay"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn read_poll_mode_yields_during_fast_window_then_sleeps() {
         // While the copy thread copies, past the first 2 ms the loop sleeps until it wakes it.
         assert_eq!(read_poll_mode(Some(Duration::ZERO), true), ReadPoll::Yield);
@@ -10714,7 +11210,7 @@ enabled = false
             pointer_hidden: true,
             pointer_clipped: true,
             non_game_app: false,
-            foreground: None,
+            foreground: Some(0x1234),
             monitor: Some(Rect {
                 left: 0,
                 top: 0,
@@ -10723,7 +11219,35 @@ enabled = false
             }),
         };
 
-        // First Win+Shift+R: skips freeze + overlay, starts quiet instant recording immediately.
+        // Principle 6: if live foreground moved to null (0) or another app before commit,
+        // quiet instant recording MUST fail closed and never start.
+        thread_local! {
+            static LIVE_FG: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+        }
+        app.overlay
+            .as_mut()
+            .unwrap()
+            .set_foreground_hooks_for_tests(|| LIVE_FG.get(), |_| true);
+        for bad_fg in [0isize, 0x5678] {
+            LIVE_FG.set(bad_fg);
+            app.on_trigger(Trigger::Record);
+            assert!(
+                !app.recording(),
+                "quiet game recording must fail closed when live foreground is {bad_fg:#x}"
+            );
+            assert!(
+                requests.try_recv().is_err(),
+                "no Start request may reach the recorder when live foreground is {bad_fg:#x}"
+            );
+            assert!(
+                !app.overlay.as_ref().unwrap().is_open(),
+                "failed quiet game recording must not open the overlay"
+            );
+        }
+
+        // First Win+Shift+R with confirmed game foreground: skips freeze + overlay, starts
+        // quiet instant recording immediately.
+        LIVE_FG.set(0x1234);
         app.on_trigger(Trigger::Record);
         assert!(
             !freeze_called.load(Ordering::SeqCst),
@@ -11155,6 +11679,135 @@ enabled = false
         let expected = fresh.screenshots.auto_copy_edits;
         assert!(app.apply_current_settings(Some((1, fresh))));
         assert_eq!(app.settings.screenshots.auto_copy_edits, expected);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pass 5 Finding 1: Alt+Tab from a full-screen game to another application during the
+    /// freeze must cancel cleanly before showing in both Focused (clipped) and Unfocused
+    /// (unclipped) modes, never storing the foreign window as `shown_over`, never requesting
+    /// foreground against it, and never routing hook keys over it.
+    #[test]
+    fn alt_tab_during_freeze_cancels_before_show_in_both_modes() {
+        use snip_win::NotificationState::Busy;
+
+        const GAME_HWND: isize = 0x7100;
+        const FOREIGN_HWND: isize = 0x7200;
+        thread_local! {
+            static FG: Cell<isize> = const { Cell::new(0) };
+            static POINTER_CLIPPED: Cell<bool> = const { Cell::new(false) };
+            static HELPER_REQS: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
+        }
+        fn queue_fg(req: snip_win::ForegroundRequest) -> bool {
+            HELPER_REQS.with(|q| q.borrow_mut().push(req));
+            true
+        }
+
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 360,
+        };
+        let layout = Layout::new(vec![snip_geometry::Monitor {
+            id: snip_geometry::MonitorId(1),
+            bounds,
+            scale_percent: 100,
+            hdr: false,
+        }])
+        .unwrap();
+        let dir = scratch_dir("alt-tab-freeze");
+        let path = dir.join("settings.toml");
+        std::fs::write(
+            &path,
+            "[general]\nstart_at_sign_in = false\nfirst_run_done = true\n[screenshots]\nmode = \"rectangle\"\nrectangle_zones = \"off\"\n[recording]\ngame_mode = false\n",
+        )
+        .unwrap();
+
+        let fake_layout = layout.clone();
+        let options = Options {
+            keys: false,
+            windows: true,
+            store: Box::new(Values::default()),
+            system_changes: false,
+            freeze: Box::new(move |device, _live_layout, _warm, _defer_clean| {
+                // Simulate Alt+Tab to a foreign app during the screen freeze.
+                FG.set(FOREIGN_HWND);
+                let mut grey = Bitmap::new(bounds.size());
+                grey.bgra.fill(0x80);
+                Frozen::from_pictures(device, &fake_layout, &[grey])
+            }),
+            tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
+            ran_before: false,
+            first_run_page: false,
+            ui: Box::new(|_| Ok(())),
+            notifier: no_notifier(),
+            video: Box::new(|_| Err(WinError::new("facet-video: none in this test", 1))),
+            core_pipe: String::new(),
+            reveal: Box::new(|_| {}),
+            copy_file: Box::new(|_| Ok(())),
+            display_hold: Box::new(|_| {}),
+            full_screen_check: || FullScreenCheck {
+                state: Busy,
+                covers_monitor: true,
+                pointer_hidden: false,
+                pointer_clipped: POINTER_CLIPPED.get(),
+                non_game_app: false,
+                foreground: Some(GAME_HWND as u64),
+                monitor: Some(Rect {
+                    left: 0,
+                    top: 0,
+                    right: 640,
+                    bottom: 360,
+                }),
+            },
+        };
+        let mut app = App::start_with(path, dir.join("data"), options).unwrap();
+        app.ignore_system_closes = true;
+        let probe = std::rc::Rc::new(FakeRouting::default());
+        app.routing_probe = Some(std::rc::Rc::clone(&probe));
+        {
+            let overlay = app.overlay.as_mut().unwrap();
+            overlay.hide_for_tests();
+            overlay.set_foreground_hooks_for_tests(|| FG.get(), queue_fg);
+        }
+
+        // Case 1: Focused opening mode (clipped pointer over game), Alt+Tab during freeze.
+        FG.set(GAME_HWND);
+        POINTER_CLIPPED.set(true);
+        HELPER_REQS.with(|q| q.borrow_mut().clear());
+        app.capture(Start::Overlay(Some(Mode::Rectangle)));
+        assert!(
+            !app.overlay.as_ref().unwrap().is_open(),
+            "Alt+Tab during freeze must cancel before showing a Focused game overlay"
+        );
+        assert!(
+            HELPER_REQS.with(|q| q.borrow().is_empty()),
+            "must never queue foreground acquisition against the foreign window"
+        );
+        assert!(
+            !probe.keys.get() && !probe.escape.get(),
+            "must not route keys over the foreign window"
+        );
+
+        // Case 2: Unfocused opening mode (unclipped pointer over game), Alt+Tab during freeze.
+        FG.set(GAME_HWND);
+        POINTER_CLIPPED.set(false);
+        HELPER_REQS.with(|q| q.borrow_mut().clear());
+        app.capture(Start::Overlay(Some(Mode::Rectangle)));
+        assert!(
+            !app.overlay.as_ref().unwrap().is_open(),
+            "Alt+Tab during freeze must cancel before showing an Unfocused game overlay"
+        );
+        assert!(
+            HELPER_REQS.with(|q| q.borrow().is_empty()),
+            "must never queue foreground acquisition against the foreign window"
+        );
+        assert!(
+            !probe.keys.get() && !probe.escape.get(),
+            "must not route hook keys over the foreign window"
+        );
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

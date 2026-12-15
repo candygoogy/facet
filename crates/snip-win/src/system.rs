@@ -1,11 +1,12 @@
 //! Queries about the system: DPI awareness, look, folders, monitors and the input desktop.
 //! Also the small window helpers the other modules share.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use snip_geometry::{Layout, Monitor, MonitorId, Rect};
 use windows::Foundation::TypedEventHandler;
@@ -68,12 +69,13 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, CreateWindowExW, DispatchMessageW,
     GetClipCursor, GetCursorInfo, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic, MSG, PostMessageW,
-    RegisterClassW, SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_GETMOUSEHOVERTIME,
-    SPI_SETWORKAREA, SW_RESTORE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetForegroundWindow, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_SETTINGCHANGE, WNDCLASSW, WNDPROC, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic, IsWindow, IsWindowVisible,
+    MSG, PostMessageW, RegisterClassW, SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
+    SPI_GETMOUSEHOVERTIME, SPI_SETWORKAREA, SW_RESTORE, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE, WNDCLASSW, WNDPROC,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{BOOL, GUID, HSTRING, IInspectable, PCWSTR, PWSTR, w};
 
@@ -973,10 +975,17 @@ impl std::fmt::Display for NotificationState {
 }
 
 /// Whether a full-screen program is in front, from what Windows reports: an exclusive
-/// full-screen Direct3D program always is; a `QUNS_BUSY` program is when its window covers
-/// its whole monitor (a borderless game, a browser in F11, a video player, or an exclusive
-/// game that Windows reports as busy, as Battlefield 6 does).
-fn full_screen_from_state(state: NotificationState, covers_monitor: bool) -> bool {
+/// full-screen Direct3D program or a `QUNS_BUSY` window covering its whole monitor, ONLY
+/// when a verified non-zero foreground window exists (`has_foreground`). An unverifiable
+/// `(0, true)` check does not bind a full-screen session.
+fn full_screen_from_state(
+    state: NotificationState,
+    covers_monitor: bool,
+    has_foreground: bool,
+) -> bool {
+    if !has_foreground {
+        return false;
+    }
     match state {
         NotificationState::RunningD3dFullScreen => true,
         NotificationState::Busy => covers_monitor,
@@ -984,21 +993,40 @@ fn full_screen_from_state(state: NotificationState, covers_monitor: bool) -> boo
     }
 }
 
-/// Fast check for whether a full-screen program is currently in front.
+/// Fast check returning the exact verified non-zero foreground HWND when a full-screen
+/// program is currently in front, or `None` otherwise.
 ///
-/// Checks `SHQueryUserNotificationState` first and only queries the foreground window and its
-/// monitor when Windows reports `QUNS_BUSY`, skipping `GetCursorInfo` and `GetClipCursor`.
-pub fn is_full_screen_app() -> bool {
+/// The verdict and the HWND travel together so callers bind exactly the window that passed
+/// the check rather than reading `GetForegroundWindow()` separately. Checks
+/// `SHQueryUserNotificationState` first and only queries the foreground window and its
+/// monitor when Windows reports `QUNS_RUNNING_D3D_FULL_SCREEN` or `QUNS_BUSY`, skipping
+/// `GetCursorInfo` and `GetClipCursor`.
+pub fn full_screen_app_hwnd() -> Option<isize> {
     // SAFETY: plain call; the state is returned by value.
     let state = match unsafe { SHQueryUserNotificationState() } {
         Ok(s) => NotificationState::from_quns(s),
-        Err(_) => return false,
+        Err(_) => return None,
     };
     match state {
-        NotificationState::RunningD3dFullScreen => true,
-        NotificationState::Busy => foreground_monitor_and_cover().1,
-        _ => false,
+        NotificationState::RunningD3dFullScreen => {
+            // SAFETY: plain query; require a verified non-zero foreground HWND.
+            let fg = unsafe { GetForegroundWindow() };
+            (!fg.is_invalid()).then_some(fg.0 as isize)
+        }
+        NotificationState::Busy => {
+            let (fg, _, covered) = foreground_window_monitor_and_cover();
+            (covered && !fg.is_invalid()).then_some(fg.0 as isize)
+        }
+        _ => None,
     }
+}
+
+/// Fast check for whether a full-screen program is currently in front.
+///
+/// Delegates to [`full_screen_app_hwnd`]; callers that bind or target the foreground window
+/// should call [`full_screen_app_hwnd`] directly so the verdict and verified HWND stay coupled.
+pub fn is_full_screen_app() -> bool {
+    full_screen_app_hwnd().is_some()
 }
 
 fn foreground_window_monitor_and_cover() -> (HWND, Option<Rect>, bool) {
@@ -1021,11 +1049,6 @@ fn foreground_window_monitor_and_cover() -> (HWND, Option<Rect>, bool) {
         });
     let covered = matches!((window, monitor), (Some(w), Some(m)) if covers(w, m));
     (foreground, monitor, covered)
-}
-
-fn foreground_monitor_and_cover() -> (Option<Rect>, bool) {
-    let (_, monitor, covered) = foreground_window_monitor_and_cover();
-    (monitor, covered)
 }
 
 /// Whether `window` covers all of `monitor` (it may reach past it).
@@ -1061,19 +1084,49 @@ pub struct FullScreenCheck {
 }
 
 impl FullScreenCheck {
-    /// Whether a full-screen program is in front (the rule is on
-    /// [`full_screen_game_monitor`]). The overlay then opens without taking the focus, so
-    /// the program is not minimised.
-    pub fn is_full_screen_app(&self) -> bool {
-        full_screen_from_state(self.state, self.covers_monitor)
+    /// Verified non-zero foreground HWND read for this check, or `None` when null/unavailable.
+    pub fn verified_foreground(&self) -> Option<isize> {
+        self.foreground.map(|h| h as isize).filter(|&h| h != 0)
     }
 
-    /// Whether a full-screen game is in front (consistent across FPS gameplay, game menus /
-    /// lobbies, and RTS / MOBA games with a visible cursor):
-    /// - `QUNS_RUNNING_D3D_FULL_SCREEN` is always a Direct3D full-screen game;
+    /// Exact verified non-zero foreground HWND when a full-screen program is in front, or
+    /// `None` otherwise. Keeps the verdict and the verified HWND coupled.
+    pub fn verified_full_screen_app(&self) -> Option<isize> {
+        self.is_full_screen_app()
+            .then(|| self.verified_foreground())
+            .flatten()
+    }
+
+    /// Exact verified non-zero foreground HWND when a full-screen game is in front, or
+    /// `None` otherwise. Keeps the verdict and the verified HWND coupled.
+    pub fn verified_full_screen_game(&self) -> Option<isize> {
+        self.is_full_screen_game()
+            .then(|| self.verified_foreground())
+            .flatten()
+    }
+
+    /// Whether a full-screen program with a verified non-zero foreground window is in front
+    /// (the rule is on [`full_screen_game_monitor`]). The overlay then opens without taking
+    /// the focus, so the program is not minimised.
+    pub fn is_full_screen_app(&self) -> bool {
+        full_screen_from_state(
+            self.state,
+            self.covers_monitor,
+            self.verified_foreground().is_some(),
+        )
+    }
+
+    /// Whether a full-screen game with a verified non-zero foreground window is in front
+    /// (consistent across FPS gameplay, game menus / lobbies, and RTS / MOBA games with a
+    /// visible cursor):
+    /// - `QUNS_RUNNING_D3D_FULL_SCREEN` is a Direct3D full-screen game when a verified
+    ///   foreground HWND exists;
     /// - `QUNS_BUSY` covering its monitor is a full-screen game unless the foreground
     ///   process is a known browser, editor, terminal, presentation app, or Explorer shell.
     pub fn is_full_screen_game(&self) -> bool {
+        if self.verified_foreground().is_none() {
+            return false;
+        }
         match self.state {
             NotificationState::RunningD3dFullScreen => true,
             NotificationState::Busy => self.covers_monitor && !self.non_game_app,
@@ -1355,57 +1408,1282 @@ pub fn try_foreground(hwnd: isize) -> ForegroundTry {
     }
 }
 
-/// The foreground switch of [`try_foreground`] without its `SetFocus`, done on a helper
-/// thread so the thread that owns `hwnd` keeps painting while the program in front lets
-/// go. Windows grants the foreground per process, so the helper has the UI thread's right.
-/// When done it posts `msg` to `hwnd` with `wparam`, and an `lparam` of 1 when
-/// `SetForegroundWindow` reported success; the owner then calls [`take_foreground`], which
-/// returns at once when the switch went through and sets the focus on its own thread.
-/// False when the helper thread cannot be started: nothing is posted then.
-pub fn take_foreground_on_helper(hwnd: isize, msg: u32, wparam: usize) -> bool {
-    use std::sync::OnceLock;
-    use std::sync::mpsc::{Sender, channel};
-    /// A window, the message posted to it when done, and its `wparam`.
-    type Job = (isize, u32, usize);
-    static HELPER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
-    let helper = HELPER.get_or_init(|| {
-        let (send, jobs) = channel::<Job>();
+/// Owns the cancellation epoch for foreground switches queued on the helper thread
+/// ([`take_foreground_on_helper`]). Calling [`ForegroundGate::cancel`] invalidates every
+/// token previously issued so queued jobs and in-flight backoff retries abort before
+/// attaching to any thread or changing the foreground window.
+#[derive(Debug, Default)]
+pub struct ForegroundGate {
+    epoch: Arc<AtomicU64>,
+}
+
+impl ForegroundGate {
+    /// A new cancellation gate with no active jobs.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Invalidates every previously issued [`ForegroundToken`].
+    pub fn cancel(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    }
+
+    /// Invalidates previous tokens and issues a fresh live token for a new helper request.
+    pub fn next_token(&self) -> ForegroundToken {
+        let expected = self.cancel();
+        ForegroundToken {
+            epoch: Arc::clone(&self.epoch),
+            expected,
+        }
+    }
+}
+
+/// Live-session token checked by the foreground helper thread before every attempt and after
+/// every wait, before calling `AttachThreadInput` or `SetForegroundWindow`.
+#[derive(Clone, Debug)]
+pub struct ForegroundToken {
+    epoch: Arc<AtomicU64>,
+    expected: u64,
+}
+
+impl ForegroundToken {
+    /// True while this token has not been cancelled or superseded by a newer request.
+    pub fn is_live(&self) -> bool {
+        self.epoch.load(Ordering::SeqCst) == self.expected
+    }
+}
+
+/// Shared per-session revocation flag passed to every helper worker job (take and restore)
+/// for a session. Any foreign foreground observation on either the UI thread or a worker
+/// thread calls [`RestoreRevoke::revoke`], permanently preventing any queued or subsequent
+/// restore (including one carrying `allow_none_until`) from executing for that session.
+#[derive(Clone, Debug, Default)]
+pub struct RestoreRevoke {
+    revoked: Arc<AtomicBool>,
+}
+
+impl RestoreRevoke {
+    /// Creates a fresh unrevoked handle for a new session.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resets this handle for a new session, reusing its `Arc` allocation when no prior
+    /// worker still holds a clone (`Arc::get_mut`), and allocating a fresh handle only if an
+    /// earlier session's worker is still in flight.
+    pub fn reset_for_new_session(&mut self) {
+        if let Some(flag) = Arc::get_mut(&mut self.revoked) {
+            *flag.get_mut() = false;
+        } else {
+            self.revoked = Arc::new(AtomicBool::new(false));
+        }
+    }
+
+    /// Permanently revokes restore permission for this session.
+    pub fn revoke(&self) {
+        self.revoked.store(true, Ordering::SeqCst);
+    }
+
+    /// True once any foreign observation (on the UI thread or any helper worker) has revoked
+    /// restore permission for this session.
+    pub fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::SeqCst)
+    }
+
+    /// True when `self` and `other` share the same underlying revocation allocation.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.revoked, &other.revoked)
+    }
+
+    /// Underlying allocation address for test-only reuse assertions without retaining a clone.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ptr_addr(&self) -> usize {
+        Arc::as_ptr(&self.revoked) as usize
+    }
+}
+
+/// Inline bounded log of foreground HWNDs observed by a helper worker (zero heap
+/// allocations). Consecutive duplicates are collapsed while preserving transition order
+/// (e.g. `[GAME, OTHER, GAME]` or `[GAME, 0, GAME]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ObservedHwnds {
+    entries: [isize; Self::CAP],
+    len: u8,
+}
+
+impl ObservedHwnds {
+    /// Maximum distinct consecutive foreground transitions stored inline.
+    pub const CAP: usize = 16;
+
+    /// Empty observation log.
+    pub const fn new() -> Self {
+        Self {
+            entries: [0; Self::CAP],
+            len: 0,
+        }
+    }
+
+    /// Appends `hwnd` if it differs from the previous recorded entry.
+    pub fn push_dedup(&mut self, hwnd: isize) {
+        let len = self.len as usize;
+        if len > 0 && self.entries[len - 1] == hwnd {
+            return;
+        }
+        if len < Self::CAP {
+            self.entries[len] = hwnd;
+            self.len += 1;
+        }
+    }
+
+    /// Appends a decisive foreign HWND even if the inline buffer reached capacity, replacing
+    /// the final slot so a foreign observation is never dropped.
+    pub fn push_foreign(&mut self, hwnd: isize) {
+        let len = self.len as usize;
+        if len > 0 && self.entries[len - 1] == hwnd {
+            return;
+        }
+        if len < Self::CAP {
+            self.entries[len] = hwnd;
+            self.len += 1;
+        } else {
+            self.entries[Self::CAP - 1] = hwnd;
+        }
+    }
+
+    /// Recorded HWNDs as a borrowed slice.
+    pub fn as_slice(&self) -> &[isize] {
+        &self.entries[..self.len as usize]
+    }
+
+    /// Builds an [`ObservedHwnds`] from a slice (keeping up to [`Self::CAP`] entries).
+    pub fn from_slice(slice: &[isize]) -> Self {
+        let mut out = Self::new();
+        for &h in slice.iter().take(Self::CAP) {
+            out.entries[out.len as usize] = h;
+            out.len += 1;
+        }
+        out
+    }
+}
+
+impl std::ops::Deref for ObservedHwnds {
+    type Target = [isize];
+
+    fn deref(&self) -> &[isize] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[isize]> for ObservedHwnds {
+    fn as_ref(&self) -> &[isize] {
+        self.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a ObservedHwnds {
+    type Item = &'a isize;
+    type IntoIter = std::slice::Iter<'a, isize>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<const N: usize> From<[isize; N]> for ObservedHwnds {
+    fn from(values: [isize; N]) -> Self {
+        Self::from_slice(&values)
+    }
+}
+
+impl From<&[isize]> for ObservedHwnds {
+    fn from(values: &[isize]) -> Self {
+        Self::from_slice(values)
+    }
+}
+
+impl From<Vec<isize>> for ObservedHwnds {
+    fn from(values: Vec<isize>) -> Self {
+        Self::from_slice(&values)
+    }
+}
+
+impl PartialEq<[isize]> for ObservedHwnds {
+    fn eq(&self, other: &[isize]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl<const N: usize> PartialEq<[isize; N]> for ObservedHwnds {
+    fn eq(&self, other: &[isize; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<Vec<isize>> for ObservedHwnds {
+    fn eq(&self, other: &Vec<isize>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+/// Outcome recorded by the foreground helper worker for a [`ForegroundRequest`], carrying
+/// every foreground HWND observed during the job so the UI thread has a single source of
+/// truth for what happened to the foreground (including switches during backoff, attach,
+/// or settle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForegroundReply {
+    /// Whether `SetForegroundWindow` reported success (or target was already in front)
+    /// without observing a foreign foreground switch.
+    pub set: bool,
+    /// Every foreground HWND observed by the helper worker during this job (consecutive
+    /// duplicates collapsed while preserving transition order, e.g. `[GAME, OTHER, GAME]`
+    /// or `[GAME, 0, GAME]`). Stored inline with zero heap allocations.
+    pub observed: ObservedHwnds,
+    /// Decisive foreground HWND observed by the helper (preserving the first foreign window
+    /// observed if any, otherwise the last observed HWND; `0` when none).
+    pub observed_foreground: isize,
+}
+
+/// Reply slot attached to a [`ForegroundRequest`] so the helper thread publishes
+/// [`ForegroundReply`] (including every observed HWND) before posting the completion
+/// message back to the UI window. Polling an unfinished slot is a single atomic load;
+/// dispatch consumes the reply via [`Self::take`] and reuses the slot via [`Self::try_reset`].
+#[derive(Clone, Debug, Default)]
+pub struct ForegroundReplySlot {
+    inner: Arc<(AtomicBool, Mutex<Option<ForegroundReply>>)>,
+}
+
+impl ForegroundReplySlot {
+    /// Creates an empty reply slot.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// True once the helper worker has published its final [`ForegroundReply`] (single
+    /// acquire atomic load, no lock).
+    pub fn is_ready(&self) -> bool {
+        self.inner.0.load(Ordering::Acquire)
+    }
+
+    /// Publishes `reply` with release semantics before notifying the UI thread.
+    pub fn store(&self, reply: ForegroundReply) {
+        *crate::lock(&self.inner.1) = Some(reply);
+        self.inner.0.store(true, Ordering::Release);
+    }
+
+    /// Borrows the published [`ForegroundReply`] under the lock without cloning, or returns
+    /// `None` if nothing has been published yet.
+    pub fn inspect<R>(&self, f: impl FnOnce(&ForegroundReply) -> R) -> Option<R> {
+        if !self.inner.0.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = crate::lock(&self.inner.1);
+        guard.as_ref().map(f)
+    }
+
+    /// Consumes and returns the published [`ForegroundReply`] on dispatch, clearing the slot
+    /// so it can be recycled by a subsequent helper request.
+    pub fn take(&self) -> Option<ForegroundReply> {
+        if !self.inner.0.load(Ordering::Acquire) {
+            return None;
+        }
+        let reply = crate::lock(&self.inner.1).take();
+        self.inner.0.store(false, Ordering::Release);
+        reply
+    }
+
+    /// Reads the published [`ForegroundReply`] without consuming it, or `None` if nothing has
+    /// been stored yet.
+    pub fn load(&self) -> Option<ForegroundReply> {
+        if !self.inner.0.load(Ordering::Acquire) {
+            return None;
+        }
+        *crate::lock(&self.inner.1)
+    }
+
+    /// Resets this slot in place when no helper worker still holds a clone (`Arc::get_mut`),
+    /// avoiding a heap allocation on the next helper request. Returns `true` if reused.
+    pub fn try_reset(&mut self) -> bool {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            *inner.0.get_mut() = false;
+            *inner.1.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True when `self` and `other` share the same underlying slot allocation.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Underlying allocation address for test-only reuse assertions without retaining a clone.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ptr_addr(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+}
+
+/// Outcome recorded by the restore helper worker for a [`RestoreForegroundRequest`],
+/// carrying every foreground HWND observed so the UI thread permanently revokes restore
+/// permission on any foreign observation instead of retrying at hide time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreReply {
+    /// Whether foreground reached (or was already on) `req.target`.
+    pub restored: bool,
+    /// Every foreground HWND observed by the restore worker during this job (inline, zero
+    /// heap allocations).
+    pub observed: ObservedHwnds,
+}
+
+/// Reply slot attached to a [`RestoreForegroundRequest`] so the restore helper publishes
+/// [`RestoreReply`] before posting its completion message. Polling an unfinished slot is
+/// a single atomic load; dispatch consumes via [`Self::take`] and reuses via [`Self::try_reset`].
+#[derive(Clone, Debug, Default)]
+pub struct RestoreReplySlot {
+    inner: Arc<(AtomicBool, Mutex<Option<RestoreReply>>)>,
+}
+
+impl RestoreReplySlot {
+    /// Creates an empty restore reply slot.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// True once the restore worker has published its final [`RestoreReply`].
+    pub fn is_ready(&self) -> bool {
+        self.inner.0.load(Ordering::Acquire)
+    }
+
+    /// Publishes `reply` with release semantics before notifying the UI thread.
+    pub fn store(&self, reply: RestoreReply) {
+        *crate::lock(&self.inner.1) = Some(reply);
+        self.inner.0.store(true, Ordering::Release);
+    }
+
+    /// Borrows the published [`RestoreReply`] under the lock without cloning, or returns
+    /// `None` if nothing has been published yet.
+    pub fn inspect<R>(&self, f: impl FnOnce(&RestoreReply) -> R) -> Option<R> {
+        if !self.inner.0.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = crate::lock(&self.inner.1);
+        guard.as_ref().map(f)
+    }
+
+    /// Consumes and returns the published [`RestoreReply`] on dispatch.
+    pub fn take(&self) -> Option<RestoreReply> {
+        if !self.inner.0.load(Ordering::Acquire) {
+            return None;
+        }
+        let reply = crate::lock(&self.inner.1).take();
+        self.inner.0.store(false, Ordering::Release);
+        reply
+    }
+
+    /// Reads the published [`RestoreReply`] without consuming it, or `None` if nothing has
+    /// been stored yet.
+    pub fn load(&self) -> Option<RestoreReply> {
+        if !self.inner.0.load(Ordering::Acquire) {
+            return None;
+        }
+        *crate::lock(&self.inner.1)
+    }
+
+    /// Resets this slot in place when no restore worker still holds a clone (`Arc::get_mut`),
+    /// avoiding a heap allocation on the next restore request. Returns `true` if reused.
+    pub fn try_reset(&mut self) -> bool {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            *inner.0.get_mut() = false;
+            *inner.1.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True when `self` and `other` share the same underlying slot allocation.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Underlying allocation address for test-only reuse assertions without retaining a clone.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ptr_addr(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+}
+
+/// Arguments for a foreground switch executed off the UI thread
+/// ([`take_foreground_on_helper`]).
+#[derive(Clone, Debug)]
+pub struct ForegroundRequest {
+    /// Target window to bring to the foreground.
+    pub hwnd: isize,
+    /// Message posted back to `hwnd` once the attempt finishes.
+    pub msg: u32,
+    /// Generation identifier delivered in `wparam`.
+    pub wparam: usize,
+    /// Original foreground window observed before the switch; if another window takes the
+    /// foreground before or between attempts, the helper aborts without stealing focus.
+    pub expected_foreground: isize,
+    /// Live-session token; once cancelled, queued and retrying attempts abort before
+    /// attaching or switching foreground.
+    pub token: ForegroundToken,
+    /// Shared reply slot populated by the helper before posting `msg` so the UI thread learns
+    /// every foreground HWND observed during the job (including switches during backoff).
+    pub reply: ForegroundReplySlot,
+    /// Optional per-session permanent restore revocation flag tripped if the helper observes
+    /// a foreign foreground window (`None` on ordinary desktop or editor jobs to avoid
+    /// unnecessary allocations).
+    pub restore_revoke: Option<RestoreRevoke>,
+    /// True for sessions bound to a verified full-screen game (overlay game Show/Promote or
+    /// editor over a full-screen game): runs the fail-closed pre-check, backoff, settle, and
+    /// observation-logging path. False for ordinary desktop opens, which run the lightweight
+    /// single-shot 20f6f5e switch off the UI thread with no backoff, settle sleep, or reply
+    /// locking.
+    pub over_game: bool,
+}
+
+const HELPER_RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(8);
+const HELPER_RETRY_SLICE: std::time::Duration = std::time::Duration::from_millis(2);
+const HELPER_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(12);
+
+/// Outcome of one foreground helper job execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HelperOutcome {
+    /// Whether `SetForegroundWindow` reported success (or the target was already in front).
+    set: bool,
+    /// Whether to post the completion message back to `req.hwnd`.
+    post: bool,
+    /// Foreground HWND observed at the decisive check (preserving any foreign HWND seen during
+    /// pre-check, backoff, attach, or settle).
+    observed_foreground: isize,
+}
+
+trait ForegroundOps {
+    fn get_foreground(&mut self) -> isize;
+    fn is_window_visible(&mut self, hwnd: isize) -> bool;
+    fn window_thread(&mut self, hwnd: isize) -> u32;
+    fn current_thread(&self) -> u32;
+    fn attach_thread_input(&mut self, from: u32, to: u32, attach: bool) -> bool;
+    fn set_foreground(&mut self, hwnd: isize) -> bool;
+    fn sleep(&mut self, d: std::time::Duration);
+}
+
+struct Win32ForegroundOps;
+
+impl ForegroundOps for Win32ForegroundOps {
+    fn get_foreground(&mut self) -> isize {
+        // SAFETY: plain Win32 query.
+        unsafe { GetForegroundWindow().0 as isize }
+    }
+
+    fn is_window_visible(&mut self, hwnd: isize) -> bool {
+        let target = HWND(hwnd as *mut _);
+        // SAFETY: plain Win32 queries; an invalid handle returns false harmlessly.
+        unsafe { IsWindow(Some(target)).as_bool() && IsWindowVisible(target).as_bool() }
+    }
+
+    fn window_thread(&mut self, hwnd: isize) -> u32 {
+        // SAFETY: plain Win32 query; an invalid handle returns 0.
+        unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut _), None) }
+    }
+
+    fn current_thread(&self) -> u32 {
+        // SAFETY: plain Win32 query.
+        unsafe { GetCurrentThreadId() }
+    }
+
+    fn attach_thread_input(&mut self, from: u32, to: u32, attach: bool) -> bool {
+        // SAFETY: plain Win32 call; detached immediately after `SetForegroundWindow`.
+        unsafe { AttachThreadInput(from, to, attach).as_bool() }
+    }
+
+    fn set_foreground(&mut self, hwnd: isize) -> bool {
+        // SAFETY: plain Win32 call; invalid handle fails harmlessly.
+        unsafe { SetForegroundWindow(HWND(hwnd as *mut _)).as_bool() }
+    }
+
+    fn sleep(&mut self, d: std::time::Duration) {
+        std::thread::sleep(d);
+    }
+}
+
+enum PreCheck {
+    AlreadyOurs(isize),
+    Ready(isize),
+    Abort { observed: Option<isize> },
+}
+
+fn is_foreign_to_request(req: &ForegroundRequest, fg: isize) -> bool {
+    fg != 0 && fg != req.hwnd && fg != req.expected_foreground
+}
+
+fn check_before_attach(req: &ForegroundRequest, ops: &mut impl ForegroundOps) -> PreCheck {
+    if !req.token.is_live() || !ops.is_window_visible(req.hwnd) {
+        return PreCheck::Abort { observed: None };
+    }
+    let foreground = ops.get_foreground();
+    if foreground == req.hwnd {
+        return PreCheck::AlreadyOurs(foreground);
+    }
+    if foreground != req.expected_foreground {
+        return PreCheck::Abort {
+            observed: Some(foreground),
+        };
+    }
+    PreCheck::Ready(foreground)
+}
+
+fn run_foreground_helper_job(
+    req: &ForegroundRequest,
+    ops: &mut impl ForegroundOps,
+) -> HelperOutcome {
+    use std::time::{Duration, Instant};
+    let target = req.hwnd;
+    if !req.over_game {
+        // Ordinary desktop (20f6f5e): single-shot switch off the UI thread with no backoff
+        // retries, no settle sleep, and no reply-slot locking; still fences cancelled or
+        // hidden sessions so a late completion never steals focus from a newer capture.
+        if !req.token.is_live() || !ops.is_window_visible(target) {
+            return HelperOutcome {
+                set: false,
+                post: false,
+                observed_foreground: 0,
+            };
+        }
+        let foreground = ops.get_foreground();
+        let set = if foreground == target {
+            true
+        } else {
+            let their_thread = ops.window_thread(foreground);
+            let our_thread = ops.current_thread();
+            let attached = their_thread != 0
+                && their_thread != our_thread
+                && ops.attach_thread_input(our_thread, their_thread, true);
+            let set = if req.token.is_live() && ops.is_window_visible(target) {
+                ops.set_foreground(target)
+            } else {
+                false
+            };
+            if attached {
+                let _ = ops.attach_thread_input(our_thread, their_thread, false);
+            }
+            set
+        };
+        return HelperOutcome {
+            set,
+            post: req.token.is_live() || set,
+            observed_foreground: foreground,
+        };
+    }
+    let mut set = false;
+    let mut switched = false;
+    struct ObservedFg {
+        all: ObservedHwnds,
+        last: isize,
+        foreign: Option<isize>,
+    }
+    impl ObservedFg {
+        fn note(&mut self, req: &ForegroundRequest, fg: isize) {
+            self.last = fg;
+            if is_foreign_to_request(req, fg) {
+                self.all.push_foreign(fg);
+                if self.foreign.is_none() {
+                    self.foreign = Some(fg);
+                }
+                if let Some(revoke) = &req.restore_revoke {
+                    revoke.revoke();
+                }
+            } else {
+                self.all.push_dedup(fg);
+            }
+        }
+    }
+    let mut obs = ObservedFg {
+        all: ObservedHwnds::new(),
+        last: 0,
+        foreign: None,
+    };
+    for attempt in 0..2u8 {
+        if attempt > 0 {
+            match check_before_attach(req, ops) {
+                PreCheck::AlreadyOurs(fg) => {
+                    obs.note(req, fg);
+                    set = true;
+                    break;
+                }
+                PreCheck::Abort { observed } => {
+                    if let Some(fg) = observed {
+                        obs.note(req, fg);
+                    }
+                    break;
+                }
+                PreCheck::Ready(fg) => {
+                    obs.note(req, fg);
+                }
+            }
+            let mut waited = Duration::ZERO;
+            let mut backoff_aborted = false;
+            while waited < HELPER_RETRY_WAIT {
+                let slice = HELPER_RETRY_SLICE.min(HELPER_RETRY_WAIT - waited);
+                ops.sleep(slice);
+                waited += slice;
+                if !req.token.is_live() {
+                    backoff_aborted = true;
+                    break;
+                }
+                let cur = ops.get_foreground();
+                obs.note(req, cur);
+                if cur == target {
+                    set = true;
+                    backoff_aborted = true;
+                    break;
+                }
+                if is_foreign_to_request(req, cur) {
+                    backoff_aborted = true;
+                    break;
+                }
+            }
+            if backoff_aborted {
+                break;
+            }
+        }
+        let foreground = match check_before_attach(req, ops) {
+            PreCheck::AlreadyOurs(fg) => {
+                obs.note(req, fg);
+                set = true;
+                break;
+            }
+            PreCheck::Abort { observed } => {
+                if let Some(fg) = observed {
+                    obs.note(req, fg);
+                }
+                break;
+            }
+            PreCheck::Ready(fg) => {
+                obs.note(req, fg);
+                fg
+            }
+        };
+        let their_thread = ops.window_thread(foreground);
+        let our_thread = ops.current_thread();
+        let attached = their_thread != 0
+            && their_thread != our_thread
+            && ops.attach_thread_input(our_thread, their_thread, true);
+        // Recheck token, visibility, and expected foreground AFTER attaching (blocking on
+        // the foreground thread's input queue may have spanned cancellation or Alt+Tab) and
+        // ALWAYS detach before returning or looping.
+        let post_attach = check_before_attach(req, ops);
+        let mut aborted = false;
+        match post_attach {
+            PreCheck::AlreadyOurs(fg) => {
+                obs.note(req, fg);
+                set = true;
+            }
+            PreCheck::Ready(fg) => {
+                obs.note(req, fg);
+                set = ops.set_foreground(target);
+                switched |= set;
+            }
+            PreCheck::Abort { observed } => {
+                if let Some(fg) = observed {
+                    obs.note(req, fg);
+                }
+                aborted = true;
+            }
+        }
+        if attached {
+            let _ = ops.attach_thread_input(our_thread, their_thread, false);
+        }
+        if aborted || matches!(post_attach, PreCheck::AlreadyOurs(_)) {
+            break;
+        }
+        if set {
+            let settled = Instant::now();
+            loop {
+                let cur = ops.get_foreground();
+                obs.note(req, cur);
+                if cur == target || !req.token.is_live() || !ops.is_window_visible(target) {
+                    break;
+                }
+                if is_foreign_to_request(req, cur) || settled.elapsed() >= HELPER_SETTLE_WAIT {
+                    break;
+                }
+                ops.sleep(Duration::from_millis(1));
+            }
+            if !req.token.is_live() || obs.last == target || obs.foreign.is_some() {
+                break;
+            }
+        }
+    }
+    let final_observed = obs.foreign.unwrap_or(obs.last);
+    let final_set = set && obs.foreign.is_none();
+    let outcome = HelperOutcome {
+        set: final_set,
+        post: req.token.is_live() || switched || obs.foreign.is_some(),
+        observed_foreground: final_observed,
+    };
+    req.reply.store(ForegroundReply {
+        set: outcome.set,
+        observed: obs.all,
+        observed_foreground: outcome.observed_foreground,
+    });
+    outcome
+}
+
+/// Arguments for a foreground restore executed off the UI thread
+/// ([`restore_foreground_on_helper`]).
+#[derive(Clone, Debug)]
+pub struct RestoreForegroundRequest {
+    /// Window to hand the foreground back to (the game/app the overlay opened over).
+    pub target: isize,
+    /// Overlay window handles that currently own (or just owned) the foreground. The helper
+    /// aborts without stealing focus if another app has taken the foreground.
+    pub expected_ours: Vec<isize>,
+    /// Bounded deadline until which `GetForegroundWindow() == 0` is accepted (only during
+    /// window hide transitions, so an ambiguous null foreground during a later Alt+Tab can
+    /// never be stolen).
+    pub allow_none_until: Option<std::time::Instant>,
+    /// Generation of the take request this repair belongs to (`0` for close-time restores).
+    pub take_generation: usize,
+    /// Optional window to notify on completion (`lparam = 1` when restored or already on
+    /// `target`, `0` otherwise); `0` disables completion notifications.
+    pub notify_hwnd: isize,
+    /// Message ID posted to `notify_hwnd` when non-zero.
+    pub msg: u32,
+    /// `wParam` payload posted alongside `msg` (typically the caller's restore generation).
+    pub wparam: usize,
+    /// Live token cancelled whenever a newer acquisition starts, ownership is confirmed,
+    /// a new overlay session starts, or windows are destroyed.
+    pub token: ForegroundToken,
+    /// Shared reply slot populated by the restore worker with every foreground HWND observed
+    /// so the UI thread permanently revokes restore permission on any foreign observation.
+    pub reply: RestoreReplySlot,
+    /// Per-session permanent restore revocation flag; checked before restoring (including
+    /// on null foreground) and permanently tripped if the worker observes any foreign window.
+    pub restore_revoke: RestoreRevoke,
+}
+
+trait RestoreOps {
+    fn get_foreground(&mut self) -> isize;
+    fn is_window_restorable(&mut self, hwnd: isize) -> bool;
+    fn set_foreground(&mut self, hwnd: isize) -> bool;
+    fn now(&self) -> std::time::Instant;
+}
+
+struct Win32RestoreOps;
+
+impl RestoreOps for Win32RestoreOps {
+    fn get_foreground(&mut self) -> isize {
+        // SAFETY: plain Win32 query.
+        unsafe { GetForegroundWindow().0 as isize }
+    }
+
+    fn is_window_restorable(&mut self, hwnd: isize) -> bool {
+        let target = HWND(hwnd as *mut _);
+        // SAFETY: plain Win32 validity queries; invalid handles return false harmlessly.
+        unsafe { IsWindow(Some(target)).as_bool() && !IsIconic(target).as_bool() }
+    }
+
+    fn set_foreground(&mut self, hwnd: isize) -> bool {
+        // SAFETY: plain Win32 call; invalid handle fails harmlessly.
+        unsafe { SetForegroundWindow(HWND(hwnd as *mut _)).as_bool() }
+    }
+
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+}
+
+fn run_restore_foreground_job(req: &RestoreForegroundRequest, ops: &mut impl RestoreOps) -> bool {
+    let mut observed = ObservedHwnds::new();
+    if req.target == 0
+        || !req.token.is_live()
+        || req.restore_revoke.is_revoked()
+        || !ops.is_window_restorable(req.target)
+    {
+        req.reply.store(RestoreReply {
+            restored: false,
+            observed,
+        });
+        return false;
+    }
+    let current = ops.get_foreground();
+    observed.push_dedup(current);
+    if current == req.target {
+        req.reply.store(RestoreReply {
+            restored: true,
+            observed,
+        });
+        return true;
+    }
+    let ours = if current == 0 {
+        !req.restore_revoke.is_revoked()
+            && req.allow_none_until.is_some_and(|until| ops.now() <= until)
+    } else if req.expected_ours.contains(&current) {
+        true
+    } else {
+        // Any non-zero window that is neither `req.target` nor our overlay revokes restore
+        // permission permanently for this session (including any queued hide-time null
+        // allowance).
+        req.restore_revoke.revoke();
+        false
+    };
+    if !ours || !req.token.is_live() || req.restore_revoke.is_revoked() {
+        req.reply.store(RestoreReply {
+            restored: false,
+            observed,
+        });
+        return false;
+    }
+    let ok = ops.set_foreground(req.target);
+    req.reply.store(RestoreReply {
+        restored: ok,
+        observed,
+    });
+    ok
+}
+
+/// Operations hook for exercising the real foreground helper worker guards in crate tests
+/// without touching live Win32 foreground state.
+#[cfg(any(test, feature = "test-support"))]
+pub trait TestForegroundOps {
+    /// Returns the simulated current foreground HWND (`0` for none).
+    fn get_foreground(&mut self) -> isize;
+    /// Returns whether `hwnd` is visible and valid.
+    fn is_window_visible(&mut self, hwnd: isize) -> bool;
+    /// Returns the thread ID owning `hwnd` (`0` for none).
+    fn window_thread(&mut self, hwnd: isize) -> u32;
+    /// Returns the worker's simulated thread ID.
+    fn current_thread(&self) -> u32;
+    /// Simulates `AttachThreadInput(from, to, attach)`.
+    fn attach_thread_input(&mut self, from: u32, to: u32, attach: bool) -> bool;
+    /// Simulates `SetForegroundWindow(hwnd)`.
+    fn set_foreground(&mut self, hwnd: isize) -> bool;
+    /// Simulates sleeping for `d` during backoff or settle loops.
+    fn sleep(&mut self, d: std::time::Duration);
+}
+
+/// Runs the real production foreground helper job (`run_foreground_helper_job`) against `ops`,
+/// populating `req.reply` and returning `(set, post, observed_foreground)`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn run_foreground_helper_for_test(
+    req: &ForegroundRequest,
+    ops: &mut impl TestForegroundOps,
+) -> (bool, bool, isize) {
+    struct Adapter<'a, T>(&'a mut T);
+    impl<T: TestForegroundOps> ForegroundOps for Adapter<'_, T> {
+        fn get_foreground(&mut self) -> isize {
+            self.0.get_foreground()
+        }
+        fn is_window_visible(&mut self, hwnd: isize) -> bool {
+            self.0.is_window_visible(hwnd)
+        }
+        fn window_thread(&mut self, hwnd: isize) -> u32 {
+            self.0.window_thread(hwnd)
+        }
+        fn current_thread(&self) -> u32 {
+            self.0.current_thread()
+        }
+        fn attach_thread_input(&mut self, from: u32, to: u32, attach: bool) -> bool {
+            self.0.attach_thread_input(from, to, attach)
+        }
+        fn set_foreground(&mut self, hwnd: isize) -> bool {
+            self.0.set_foreground(hwnd)
+        }
+        fn sleep(&mut self, d: std::time::Duration) {
+            self.0.sleep(d);
+        }
+    }
+    let outcome = run_foreground_helper_job(req, &mut Adapter(ops));
+    (outcome.set, outcome.post, outcome.observed_foreground)
+}
+
+/// Operations hook for exercising the real restore helper worker guards in crate tests
+/// without touching live Win32 foreground state.
+#[cfg(any(test, feature = "test-support"))]
+pub trait TestRestoreOps {
+    /// Returns the simulated current foreground HWND (`0` for none).
+    fn get_foreground(&mut self) -> isize;
+    /// Returns whether `hwnd` is a live non-minimized window.
+    fn is_window_restorable(&mut self, hwnd: isize) -> bool;
+    /// Simulates `SetForegroundWindow(hwnd)`.
+    fn set_foreground(&mut self, hwnd: isize) -> bool;
+    /// Returns the worker's simulated current timestamp for bounded `allow_none_until` checks.
+    fn now(&self) -> std::time::Instant;
+}
+
+/// Runs the real production restore foreground helper job (`run_restore_foreground_job`)
+/// against `ops`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn run_restore_foreground_for_test(
+    req: &RestoreForegroundRequest,
+    ops: &mut impl TestRestoreOps,
+) -> bool {
+    struct Adapter<'a, T>(&'a mut T);
+    impl<T: TestRestoreOps> RestoreOps for Adapter<'_, T> {
+        fn get_foreground(&mut self) -> isize {
+            self.0.get_foreground()
+        }
+        fn is_window_restorable(&mut self, hwnd: isize) -> bool {
+            self.0.is_window_restorable(hwnd)
+        }
+        fn set_foreground(&mut self, hwnd: isize) -> bool {
+            self.0.set_foreground(hwnd)
+        }
+        fn now(&self) -> std::time::Instant {
+            self.0.now()
+        }
+    }
+    run_restore_foreground_job(req, &mut Adapter(ops))
+}
+
+enum ForegroundHelperJob {
+    Take(ForegroundRequest),
+    Restore(RestoreForegroundRequest),
+}
+
+impl ForegroundHelperJob {
+    fn token(&self) -> &ForegroundToken {
+        match self {
+            Self::Take(req) => &req.token,
+            Self::Restore(req) => &req.token,
+        }
+    }
+}
+
+/// If a live helper job runs longer than this without returning, new requests treat that
+/// worker as stalled and move to a fresh worker rather than queueing behind it. Cancelled
+/// in-flight jobs trigger replacement immediately so subsequent captures never wait.
+const HELPER_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Upper bound on retired workers simultaneously blocked inside OS foreground calls so a
+/// pathological hang cannot spawn unbounded threads. Once a retired worker unblocks, it
+/// exits immediately and frees its slot.
+const MAX_RETIRED_HELPER_WORKERS: usize = 8;
+
+struct RunningHelperJob {
+    started: std::time::Instant,
+    token: ForegroundToken,
+}
+
+struct HelperQueueState {
+    queue: VecDeque<ForegroundHelperJob>,
+    active_epoch: u64,
+    worker_live: bool,
+    running: Option<RunningHelperJob>,
+    retired_workers: usize,
+    shutdown: bool,
+}
+
+struct HelperShared {
+    state: Mutex<HelperQueueState>,
+    cond: Condvar,
+}
+
+type HelperJobRunner = Box<dyn FnMut(ForegroundHelperJob) + Send>;
+type HelperRunnerFactory = Arc<dyn Fn() -> HelperJobRunner + Send + Sync>;
+
+struct ForegroundHelperPool {
+    shared: Arc<HelperShared>,
+    stall_timeout: std::time::Duration,
+    max_retired: usize,
+    make_runner: HelperRunnerFactory,
+}
+
+struct WorkerExitGuard {
+    shared: Arc<HelperShared>,
+    my_epoch: u64,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let mut state = crate::lock(&self.shared.state);
+        if state.active_epoch == self.my_epoch {
+            state.worker_live = false;
+            state.running = None;
+        } else {
+            state.retired_workers = state.retired_workers.saturating_sub(1);
+        }
+    }
+}
+
+impl ForegroundHelperPool {
+    fn new(
+        stall_timeout: std::time::Duration,
+        max_retired: usize,
+        make_runner: HelperRunnerFactory,
+    ) -> Self {
+        Self {
+            shared: Arc::new(HelperShared {
+                state: Mutex::new(HelperQueueState {
+                    queue: VecDeque::new(),
+                    active_epoch: 0,
+                    worker_live: false,
+                    running: None,
+                    retired_workers: 0,
+                    shutdown: false,
+                }),
+                cond: Condvar::new(),
+            }),
+            stall_timeout,
+            max_retired,
+            make_runner,
+        }
+    }
+
+    fn spawn_worker(&self, my_epoch: u64) -> bool {
+        let shared = Arc::clone(&self.shared);
+        let make_runner = Arc::clone(&self.make_runner);
         std::thread::Builder::new()
             .name("snip-foreground".into())
             .spawn(move || {
-                for (hwnd, msg, wparam) in jobs {
-                    let target = HWND(hwnd as *mut _);
-                    // SAFETY: plain calls; an invalid window handle makes them fail, not
-                    // misbehave. The input attachment is undone before the post.
-                    let set = unsafe {
-                        let foreground = GetForegroundWindow();
-                        if foreground == target {
-                            true
-                        } else {
-                            let their_thread = GetWindowThreadProcessId(foreground, None);
-                            let our_thread = GetCurrentThreadId();
-                            let attached = their_thread != 0
-                                && their_thread != our_thread
-                                && AttachThreadInput(our_thread, their_thread, true).as_bool();
-                            let set = SetForegroundWindow(target).as_bool();
-                            if attached {
-                                let _ = AttachThreadInput(our_thread, their_thread, false);
+                let _guard = WorkerExitGuard {
+                    shared: Arc::clone(&shared),
+                    my_epoch,
+                };
+                let mut run_job = (make_runner)();
+                loop {
+                    let job = {
+                        let mut state = crate::lock(&shared.state);
+                        loop {
+                            if state.active_epoch != my_epoch {
+                                return;
                             }
-                            set
+                            if let Some(job) = state.queue.pop_front() {
+                                state.running = Some(RunningHelperJob {
+                                    started: std::time::Instant::now(),
+                                    token: job.token().clone(),
+                                });
+                                break job;
+                            }
+                            if state.shutdown {
+                                return;
+                            }
+                            state = shared.cond.wait(state).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    // SAFETY: posting to a window handle; a vanished one fails harmlessly.
-                    let _ = unsafe {
-                        PostMessageW(Some(target), msg, WPARAM(wparam), LPARAM(isize::from(set)))
-                    };
+                    run_job(job);
+                    let mut state = crate::lock(&shared.state);
+                    if state.active_epoch == my_epoch {
+                        state.running = None;
+                    } else {
+                        return;
+                    }
                 }
             })
-            .ok()
-            .map(|_| Mutex::new(send))
-    });
-    helper
-        .as_ref()
-        .is_some_and(|send| crate::lock(send).send((hwnd, msg, wparam)).is_ok())
+            .is_ok()
+    }
+
+    fn enqueue(&self, job: ForegroundHelperJob) -> bool {
+        let mut state = crate::lock(&self.shared.state);
+        if state.shutdown {
+            return false;
+        }
+        let stalled = state.worker_live
+            && state
+                .running
+                .as_ref()
+                .is_some_and(|r| !r.token.is_live() || r.started.elapsed() >= self.stall_timeout);
+        if stalled {
+            if state.retired_workers >= self.max_retired {
+                return false;
+            }
+            state.active_epoch = state.active_epoch.wrapping_add(1).max(1);
+            state.retired_workers += 1;
+            state.worker_live = false;
+            state.running = None;
+            let next_epoch = state.active_epoch;
+            if !self.spawn_worker(next_epoch) {
+                return false;
+            }
+            state.worker_live = true;
+        } else if !state.worker_live {
+            let next_epoch = state.active_epoch.max(1);
+            state.active_epoch = next_epoch;
+            if !self.spawn_worker(next_epoch) {
+                return false;
+            }
+            state.worker_live = true;
+        }
+        state.queue.push_back(job);
+        self.shared.cond.notify_all();
+        true
+    }
+}
+
+fn run_win32_helper_job(job: ForegroundHelperJob) {
+    let mut take_ops = Win32ForegroundOps;
+    let mut restore_ops = Win32RestoreOps;
+    match job {
+        ForegroundHelperJob::Take(req) => {
+            let outcome = run_foreground_helper_job(&req, &mut take_ops);
+            if outcome.post {
+                let target = HWND(req.hwnd as *mut _);
+                // SAFETY: posting to a window handle; a vanished one fails harmlessly.
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(target),
+                        req.msg,
+                        WPARAM(req.wparam),
+                        LPARAM(isize::from(outcome.set)),
+                    )
+                };
+            }
+        }
+        ForegroundHelperJob::Restore(req) => {
+            let ok = run_restore_foreground_job(&req, &mut restore_ops);
+            if !ok && req.token.is_live() {
+                tracing::warn!(
+                    target = req.target,
+                    take_generation = req.take_generation,
+                    "foreground helper: restore did not hand back foreground"
+                );
+            }
+            if req.notify_hwnd != 0 && req.msg != 0 {
+                let notify = HWND(req.notify_hwnd as *mut _);
+                // SAFETY: posting to a window handle; a vanished one fails harmlessly.
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(notify),
+                        req.msg,
+                        WPARAM(req.wparam),
+                        LPARAM(isize::from(ok)),
+                    )
+                };
+            }
+        }
+    }
+}
+
+fn foreground_helper_pool() -> &'static ForegroundHelperPool {
+    use std::sync::OnceLock;
+    static HELPER: OnceLock<ForegroundHelperPool> = OnceLock::new();
+    HELPER.get_or_init(|| {
+        ForegroundHelperPool::new(
+            HELPER_STALL_TIMEOUT,
+            MAX_RETIRED_HELPER_WORKERS,
+            Arc::new(|| Box::new(run_win32_helper_job)),
+        )
+    })
+}
+
+/// Testable instance of the production foreground helper worker pool (`ForegroundHelperPool`)
+/// backed by caller-supplied `TestForegroundOps` and `TestRestoreOps` factories, so tests can
+/// exercise real stalled workers, fresh-worker replacement, and retired-worker cleanup without
+/// touching live Win32 foreground state.
+#[cfg(any(test, feature = "test-support"))]
+pub struct TestForegroundHelper {
+    pool: ForegroundHelperPool,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl TestForegroundHelper {
+    /// Creates a new isolated worker pool running the exact production stall-detection and
+    /// worker-replacement logic against custom `take_ops`, `restore_ops`, and completion
+    /// notification (`on_post(hwnd, msg, wparam, succeeded)`) callbacks.
+    pub fn new<FT, FR, T, R, P>(
+        stall_timeout: std::time::Duration,
+        max_retired: usize,
+        make_take_ops: FT,
+        make_restore_ops: FR,
+        on_post: P,
+    ) -> Self
+    where
+        FT: Fn() -> T + Send + Sync + 'static,
+        FR: Fn() -> R + Send + Sync + 'static,
+        T: TestForegroundOps + Send + 'static,
+        R: TestRestoreOps + Send + 'static,
+        P: Fn(isize, u32, usize, bool) + Send + Sync + 'static,
+    {
+        let make_take = Arc::new(make_take_ops);
+        let make_restore = Arc::new(make_restore_ops);
+        let post = Arc::new(on_post);
+        let pool = ForegroundHelperPool::new(
+            stall_timeout,
+            max_retired,
+            Arc::new(move || {
+                let make_take = Arc::clone(&make_take);
+                let make_restore = Arc::clone(&make_restore);
+                let post = Arc::clone(&post);
+                let mut take_ops = (make_take)();
+                let mut restore_ops = (make_restore)();
+                Box::new(move |job| match job {
+                    ForegroundHelperJob::Take(req) => {
+                        let (set, should_post, _) =
+                            run_foreground_helper_for_test(&req, &mut take_ops);
+                        if should_post {
+                            (post)(req.hwnd, req.msg, req.wparam, set);
+                        }
+                    }
+                    ForegroundHelperJob::Restore(req) => {
+                        let ok = run_restore_foreground_for_test(&req, &mut restore_ops);
+                        if req.notify_hwnd != 0 && req.msg != 0 {
+                            (post)(req.notify_hwnd, req.msg, req.wparam, ok);
+                        }
+                    }
+                })
+            }),
+        );
+        Self { pool }
+    }
+
+    /// Enqueues a [`ForegroundRequest`] onto this test helper pool.
+    pub fn enqueue_take(&self, req: ForegroundRequest) -> bool {
+        self.pool.enqueue(ForegroundHelperJob::Take(req))
+    }
+
+    /// Enqueues a [`RestoreForegroundRequest`] onto this test helper pool.
+    pub fn enqueue_restore(&self, req: RestoreForegroundRequest) -> bool {
+        self.pool.enqueue(ForegroundHelperJob::Restore(req))
+    }
+
+    /// Active worker generation (increments whenever a stalled worker is replaced).
+    pub fn active_epoch(&self) -> u64 {
+        crate::lock(&self.pool.shared.state).active_epoch
+    }
+
+    /// Number of retired workers still blocked in an old job.
+    pub fn retired_workers(&self) -> usize {
+        crate::lock(&self.pool.shared.state).retired_workers
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for TestForegroundHelper {
+    fn drop(&mut self) {
+        let mut state = crate::lock(&self.pool.shared.state);
+        state.shutdown = true;
+        self.pool.shared.cond.notify_all();
+    }
+}
+
+/// The foreground switch of [`try_foreground`] without its `SetFocus`, done on a helper
+/// thread so the thread that owns `hwnd` keeps painting while the program in front lets
+/// go. Windows grants the foreground per process, so the helper has the UI thread's right.
+///
+/// Ordinary desktop requests (`!req.over_game`) run a lightweight single-shot switch (matching
+/// 20f6f5e) without backoff, settle sleeps, or reply-slot locking. Game requests
+/// (`req.over_game`) run the fail-closed pre-check, backoff, settle, and observation-logging
+/// path. If the active worker is stalled on a cancelled or timed-out OS call, new requests
+/// move to a fresh worker rather than queueing behind the stall.
+/// False when no helper worker can be started (or the retired-worker cap is reached).
+pub fn take_foreground_on_helper(req: ForegroundRequest) -> bool {
+    foreground_helper_pool().enqueue(ForegroundHelperJob::Take(req))
+}
+
+/// Restores foreground to `req.target` on the same helper pool as
+/// [`take_foreground_on_helper`] (preserving FIFO ordering while healthy, and replacing a
+/// stalled worker if an earlier OS call hung), after rechecking the live token, window
+/// validity, and current foreground ownership.
+/// False when no helper worker can be started.
+pub fn restore_foreground_on_helper(req: RestoreForegroundRequest) -> bool {
+    foreground_helper_pool().enqueue(ForegroundHelperJob::Restore(req))
 }
 
 /// Lets the process `pid` bring a window to the front, as a launch that hands work to it
@@ -1711,11 +2989,23 @@ mod tests {
             (Other(42), false, false),
             (Unreadable, false, false),
         ] {
-            assert_eq!(full_screen_from_state(state, true), covering, "{state}");
             assert_eq!(
-                full_screen_from_state(state, false),
+                full_screen_from_state(state, true, true),
+                covering,
+                "{state}"
+            );
+            assert_eq!(
+                full_screen_from_state(state, false, true),
                 not_covering,
                 "{state}"
+            );
+            assert!(
+                !full_screen_from_state(state, true, false),
+                "unverifiable foreground must never report full screen ({state})"
+            );
+            assert!(
+                !full_screen_from_state(state, false, false),
+                "unverifiable foreground must never report full screen ({state})"
             );
         }
     }
@@ -1728,7 +3018,7 @@ mod tests {
             pointer_hidden,
             pointer_clipped: false,
             non_game_app: false,
-            foreground: None,
+            foreground: Some(0x1234),
             monitor: None,
         };
         let busy = NotificationState::Busy;
@@ -1744,6 +3034,23 @@ mod tests {
         // A maximised window with the pointer hidden (a video playing) is neither.
         assert!(!check(busy, false, true).is_full_screen_app());
         assert!(!check(busy, false, true).is_game());
+        // Unverifiable (null or zero) foreground never binds as a full-screen app or game.
+        for fg in [None, Some(0)] {
+            let unverified_d3d = FullScreenCheck {
+                foreground: fg,
+                ..check(exclusive, true, true)
+            };
+            assert!(!unverified_d3d.is_full_screen_app());
+            assert!(!unverified_d3d.is_full_screen_game());
+            assert!(!unverified_d3d.is_game());
+            let unverified_busy = FullScreenCheck {
+                foreground: fg,
+                ..check(busy, true, true)
+            };
+            assert!(!unverified_busy.is_full_screen_app());
+            assert!(!unverified_busy.is_full_screen_game());
+            assert!(!unverified_busy.is_game());
+        }
         // A clipped visible pointer is locked without marking the check as hidden-pointer game.
         let clipped = FullScreenCheck {
             pointer_clipped: true,
@@ -1762,7 +3069,7 @@ mod tests {
             pointer_hidden: true,
             pointer_clipped: false,
             non_game_app: false,
-            foreground: None,
+            foreground: Some(0x1234),
             monitor: None,
         };
         assert!(exclusive.is_game());
@@ -1773,7 +3080,7 @@ mod tests {
             pointer_hidden: true,
             pointer_clipped: false,
             non_game_app: false,
-            foreground: None,
+            foreground: Some(0x1234),
             monitor: Some(m),
         };
         assert_eq!(busy.game_monitor(), Some(m));
@@ -1794,7 +3101,7 @@ mod tests {
             pointer_hidden: false,
             pointer_clipped: false,
             non_game_app: false,
-            foreground: None,
+            foreground: Some(0x1234),
             monitor: Some(m),
         };
         assert!(lobby.is_full_screen_game());
@@ -1960,5 +3267,914 @@ mod tests {
         let fast = is_full_screen_app();
         let full = full_screen_game_monitor().is_full_screen_app();
         assert_eq!(fast, full);
+    }
+
+    struct MockForegroundOps<F> {
+        foreground: isize,
+        visible: bool,
+        set_results: Vec<bool>,
+        attach_calls: usize,
+        detach_calls: usize,
+        set_calls: usize,
+        sleeps: usize,
+        on_sleep: F,
+    }
+
+    impl<F: FnMut(&mut isize, &mut bool, usize)> MockForegroundOps<F> {
+        fn new(foreground: isize, visible: bool, set_results: Vec<bool>, on_sleep: F) -> Self {
+            Self {
+                foreground,
+                visible,
+                set_results,
+                attach_calls: 0,
+                detach_calls: 0,
+                set_calls: 0,
+                sleeps: 0,
+                on_sleep,
+            }
+        }
+    }
+
+    impl<F: FnMut(&mut isize, &mut bool, usize)> ForegroundOps for MockForegroundOps<F> {
+        fn get_foreground(&mut self) -> isize {
+            self.foreground
+        }
+
+        fn is_window_visible(&mut self, _hwnd: isize) -> bool {
+            self.visible
+        }
+
+        fn window_thread(&mut self, hwnd: isize) -> u32 {
+            if hwnd == 0 { 0 } else { 42 }
+        }
+
+        fn current_thread(&self) -> u32 {
+            99
+        }
+
+        fn attach_thread_input(&mut self, _from: u32, _to: u32, attach: bool) -> bool {
+            if attach {
+                self.attach_calls += 1;
+            } else {
+                self.detach_calls += 1;
+            }
+            true
+        }
+
+        fn set_foreground(&mut self, hwnd: isize) -> bool {
+            self.set_calls += 1;
+            let ok = self
+                .set_results
+                .get(self.set_calls - 1)
+                .copied()
+                .unwrap_or(false);
+            if ok {
+                self.foreground = hwnd;
+            }
+            ok
+        }
+
+        fn sleep(&mut self, _d: std::time::Duration) {
+            self.sleeps += 1;
+            (self.on_sleep)(&mut self.foreground, &mut self.visible, self.sleeps);
+        }
+    }
+
+    #[test]
+    fn foreground_helper_cancellation_during_backoff_never_switches_foreground() {
+        const OVERLAY: isize = 0x1001;
+        const GAME: isize = 0x2002;
+        let gate = ForegroundGate::new();
+        let req = ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8000,
+            wparam: 1,
+            expected_foreground: GAME,
+            token: gate.next_token(),
+            reply: ForegroundReplySlot::new(),
+            restore_revoke: None,
+            over_game: true,
+        };
+        let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |_, _, n| {
+            if n == 1 {
+                gate.cancel();
+            }
+        });
+        let outcome = run_foreground_helper_job(&req, &mut ops);
+        assert_eq!(ops.attach_calls, 1, "must not attach after cancellation");
+        assert_eq!(ops.detach_calls, 1);
+        assert_eq!(
+            ops.set_calls, 1,
+            "must not switch foreground after backoff cancellation"
+        );
+        assert_eq!(
+            ops.foreground, GAME,
+            "original foreground must remain untouched"
+        );
+        assert!(!outcome.set);
+        assert!(!outcome.post);
+    }
+
+    #[test]
+    fn foreground_helper_aborts_if_foreground_changes_or_target_hides_during_backoff() {
+        const OVERLAY: isize = 0x1001;
+        const GAME: isize = 0x2002;
+        const OTHER: isize = 0x3003;
+
+        // 1. User Alt+Tabs to OTHER during backoff: retry must not steal focus from OTHER.
+        let gate = ForegroundGate::new();
+        let revoke = RestoreRevoke::new();
+        let req = ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8000,
+            wparam: 1,
+            expected_foreground: GAME,
+            token: gate.next_token(),
+            reply: ForegroundReplySlot::new(),
+            restore_revoke: Some(revoke.clone()),
+            over_game: true,
+        };
+        let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |fg, _, n| {
+            if n == 1 {
+                *fg = OTHER;
+            }
+        });
+        let outcome = run_foreground_helper_job(&req, &mut ops);
+        assert_eq!(ops.attach_calls, 1);
+        assert_eq!(ops.set_calls, 1);
+        assert_eq!(ops.foreground, OTHER);
+        assert!(!outcome.set);
+        assert!(outcome.post);
+        assert!(
+            revoke.is_revoked(),
+            "foreign observation during backoff must permanently revoke session restore"
+        );
+        assert_eq!(
+            outcome.observed_foreground, OTHER,
+            "worker must preserve foreign HWND seen during backoff"
+        );
+        assert_eq!(
+            req.reply.load(),
+            Some(ForegroundReply {
+                set: false,
+                observed: [GAME, OTHER].into(),
+                observed_foreground: OTHER,
+            }),
+            "reply slot must expose every observed HWND including the foreign switch"
+        );
+
+        // 2. Target becomes hidden during backoff: retry must not attach or switch.
+        let req = ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8000,
+            wparam: 2,
+            expected_foreground: GAME,
+            token: gate.next_token(),
+            reply: ForegroundReplySlot::new(),
+            restore_revoke: None,
+            over_game: true,
+        };
+        let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |_, vis, n| {
+            if n == 1 {
+                *vis = false;
+            }
+        });
+        let outcome = run_foreground_helper_job(&req, &mut ops);
+        assert_eq!(ops.attach_calls, 1);
+        assert_eq!(ops.set_calls, 1);
+        assert_eq!(ops.foreground, GAME);
+        assert!(!outcome.set);
+
+        // 3. Queued job already cancelled before attempt 0: zero attaches, zero switches.
+        let token = gate.next_token();
+        gate.cancel();
+        let req = ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8000,
+            wparam: 3,
+            expected_foreground: GAME,
+            token,
+            reply: ForegroundReplySlot::new(),
+            restore_revoke: None,
+            over_game: true,
+        };
+        let mut ops = MockForegroundOps::new(GAME, true, vec![true], |_, _, _| {});
+        let outcome = run_foreground_helper_job(&req, &mut ops);
+        assert_eq!(ops.attach_calls, 0);
+        assert_eq!(ops.set_calls, 0);
+        assert!(!outcome.set);
+        assert!(!outcome.post);
+    }
+
+    #[test]
+    fn foreground_helper_rechecks_after_attach_and_always_detaches() {
+        const OVERLAY: isize = 0x1001;
+        const GAME: isize = 0x2002;
+        const OTHER: isize = 0x3003;
+
+        struct AttachMutationOps<F: FnMut(&mut isize, &mut bool)> {
+            foreground: isize,
+            visible: bool,
+            attach_calls: usize,
+            detach_calls: usize,
+            set_calls: usize,
+            on_attach: F,
+        }
+
+        impl<F: FnMut(&mut isize, &mut bool)> ForegroundOps for AttachMutationOps<F> {
+            fn get_foreground(&mut self) -> isize {
+                self.foreground
+            }
+
+            fn is_window_visible(&mut self, _hwnd: isize) -> bool {
+                self.visible
+            }
+
+            fn window_thread(&mut self, hwnd: isize) -> u32 {
+                if hwnd == 0 { 0 } else { 42 }
+            }
+
+            fn current_thread(&self) -> u32 {
+                99
+            }
+
+            fn attach_thread_input(&mut self, _from: u32, _to: u32, attach: bool) -> bool {
+                if attach {
+                    self.attach_calls += 1;
+                    (self.on_attach)(&mut self.foreground, &mut self.visible);
+                } else {
+                    self.detach_calls += 1;
+                }
+                true
+            }
+
+            fn set_foreground(&mut self, hwnd: isize) -> bool {
+                self.set_calls += 1;
+                self.foreground = hwnd;
+                true
+            }
+
+            fn sleep(&mut self, _d: std::time::Duration) {}
+        }
+
+        // 1. Token cancelled while AttachThreadInput is in flight: never switch, always detach.
+        let gate = ForegroundGate::new();
+        let req = ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8000,
+            wparam: 1,
+            expected_foreground: GAME,
+            token: gate.next_token(),
+            reply: ForegroundReplySlot::new(),
+            restore_revoke: None,
+            over_game: true,
+        };
+        let mut ops = AttachMutationOps {
+            foreground: GAME,
+            visible: true,
+            attach_calls: 0,
+            detach_calls: 0,
+            set_calls: 0,
+            on_attach: |_, _| {
+                gate.cancel();
+            },
+        };
+        let outcome = run_foreground_helper_job(&req, &mut ops);
+        assert_eq!(ops.attach_calls, 1);
+        assert_eq!(ops.detach_calls, 1, "must always detach after abort");
+        assert_eq!(
+            ops.set_calls, 0,
+            "cancelling inside AttachThreadInput must never call SetForegroundWindow"
+        );
+        assert_eq!(ops.foreground, GAME);
+        assert!(!outcome.set);
+        assert!(!outcome.post);
+
+        // 2. Foreground changes to OTHER inside AttachThreadInput: never steal from OTHER, always detach.
+        let gate = ForegroundGate::new();
+        let revoke = RestoreRevoke::new();
+        let req = ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8000,
+            wparam: 2,
+            expected_foreground: GAME,
+            token: gate.next_token(),
+            reply: ForegroundReplySlot::new(),
+            restore_revoke: Some(revoke.clone()),
+            over_game: true,
+        };
+        let mut ops = AttachMutationOps {
+            foreground: GAME,
+            visible: true,
+            attach_calls: 0,
+            detach_calls: 0,
+            set_calls: 0,
+            on_attach: |fg, _| {
+                *fg = OTHER;
+            },
+        };
+        let outcome = run_foreground_helper_job(&req, &mut ops);
+        assert_eq!(ops.attach_calls, 1);
+        assert_eq!(ops.detach_calls, 1);
+        assert_eq!(
+            ops.set_calls, 0,
+            "foreign foreground change during attach must abort before SetForegroundWindow"
+        );
+        assert_eq!(ops.foreground, OTHER);
+        assert!(!outcome.set);
+        assert!(outcome.post);
+        assert!(revoke.is_revoked());
+        assert_eq!(
+            outcome.observed_foreground, OTHER,
+            "worker must preserve foreign HWND seen during attach"
+        );
+        assert_eq!(
+            req.reply.load(),
+            Some(ForegroundReply {
+                set: false,
+                observed: [GAME, OTHER].into(),
+                observed_foreground: OTHER,
+            })
+        );
+
+        // 3. Target hides inside AttachThreadInput: never switch, always detach.
+        let gate = ForegroundGate::new();
+        let req = ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8000,
+            wparam: 3,
+            expected_foreground: GAME,
+            token: gate.next_token(),
+            reply: ForegroundReplySlot::new(),
+            restore_revoke: None,
+            over_game: true,
+        };
+        let mut ops = AttachMutationOps {
+            foreground: GAME,
+            visible: true,
+            attach_calls: 0,
+            detach_calls: 0,
+            set_calls: 0,
+            on_attach: |_, vis| {
+                *vis = false;
+            },
+        };
+        let outcome = run_foreground_helper_job(&req, &mut ops);
+        assert_eq!(ops.attach_calls, 1);
+        assert_eq!(ops.detach_calls, 1);
+        assert_eq!(
+            ops.set_calls, 0,
+            "hidden target during attach must abort before SetForegroundWindow"
+        );
+        assert!(!outcome.set);
+    }
+
+    #[test]
+    fn restore_foreground_helper_respects_cancellation_and_ownership() {
+        use std::time::{Duration, Instant};
+
+        const OVERLAY: isize = 0x1001;
+        const GAME: isize = 0x2002;
+        const OTHER: isize = 0x3003;
+
+        struct MockRestoreOps {
+            foreground: isize,
+            restorable: bool,
+            set_calls: usize,
+            now: Instant,
+        }
+
+        impl RestoreOps for MockRestoreOps {
+            fn get_foreground(&mut self) -> isize {
+                self.foreground
+            }
+
+            fn is_window_restorable(&mut self, _hwnd: isize) -> bool {
+                self.restorable
+            }
+
+            fn set_foreground(&mut self, hwnd: isize) -> bool {
+                self.set_calls += 1;
+                self.foreground = hwnd;
+                true
+            }
+
+            fn now(&self) -> Instant {
+                self.now
+            }
+        }
+
+        let t0 = Instant::now();
+        let make_req = |target: isize,
+                        allow_none_until: Option<Instant>,
+                        token: ForegroundToken,
+                        restore_revoke: RestoreRevoke| {
+            RestoreForegroundRequest {
+                target,
+                expected_ours: vec![OVERLAY],
+                allow_none_until,
+                take_generation: 1,
+                notify_hwnd: 0,
+                msg: 0,
+                wparam: 0,
+                token,
+                reply: RestoreReplySlot::new(),
+                restore_revoke,
+            }
+        };
+
+        // 1. Live token while our overlay still holds foreground -> restores GAME.
+        let gate = ForegroundGate::new();
+        let req = make_req(GAME, None, gate.next_token(), RestoreRevoke::new());
+        let mut ops = MockRestoreOps {
+            foreground: OVERLAY,
+            restorable: true,
+            set_calls: 0,
+            now: t0,
+        };
+        assert!(run_restore_foreground_job(&req, &mut ops));
+        assert_eq!(ops.set_calls, 1);
+        assert_eq!(ops.foreground, GAME);
+        assert_eq!(
+            req.reply.load(),
+            Some(RestoreReply {
+                restored: true,
+                observed: [OVERLAY].into(),
+            })
+        );
+
+        // 2. Cancelled token (new acquisition or success) -> never steals focus back to GAME.
+        let token = gate.next_token();
+        gate.cancel();
+        let req = make_req(
+            GAME,
+            Some(t0 + Duration::from_millis(80)),
+            token,
+            RestoreRevoke::new(),
+        );
+        let mut ops = MockRestoreOps {
+            foreground: OVERLAY,
+            restorable: true,
+            set_calls: 0,
+            now: t0,
+        };
+        assert!(!run_restore_foreground_job(&req, &mut ops));
+        assert_eq!(ops.set_calls, 0);
+
+        // 3. Another app already holds foreground -> never steals focus from OTHER, records
+        //    OTHER in `reply.observed`, and permanently revokes `restore_revoke` so even a
+        //    subsequent live null-allowance restore for the same session cannot fire.
+        let session_revoke = RestoreRevoke::new();
+        let req = make_req(
+            GAME,
+            Some(t0 + Duration::from_millis(80)),
+            gate.next_token(),
+            session_revoke.clone(),
+        );
+        let mut ops = MockRestoreOps {
+            foreground: OTHER,
+            restorable: true,
+            set_calls: 0,
+            now: t0,
+        };
+        assert!(!run_restore_foreground_job(&req, &mut ops));
+        assert_eq!(ops.set_calls, 0);
+        assert_eq!(ops.foreground, OTHER);
+        assert_eq!(
+            req.reply.load(),
+            Some(RestoreReply {
+                restored: false,
+                observed: [OTHER].into(),
+            })
+        );
+        assert!(session_revoke.is_revoked());
+        let follow_up_null = make_req(
+            GAME,
+            Some(t0 + Duration::from_millis(80)),
+            gate.next_token(),
+            session_revoke,
+        );
+        ops.foreground = 0;
+        ops.now = t0 + Duration::from_millis(20);
+        assert!(
+            !run_restore_foreground_job(&follow_up_null, &mut ops),
+            "worker foreign observation must permanently revoke null-allowance restore"
+        );
+        assert_eq!(ops.set_calls, 0);
+
+        // 4. Null foreground (0) is allowed ONLY within the bounded `allow_none_until` window:
+        //    disallowed when None, disallowed once expired, allowed before expiry.
+        let req_disallow = make_req(GAME, None, gate.next_token(), RestoreRevoke::new());
+        let mut ops = MockRestoreOps {
+            foreground: 0,
+            restorable: true,
+            set_calls: 0,
+            now: t0,
+        };
+        assert!(!run_restore_foreground_job(&req_disallow, &mut ops));
+        assert_eq!(ops.set_calls, 0);
+
+        let req_expired = make_req(
+            GAME,
+            Some(t0 + Duration::from_millis(80)),
+            gate.next_token(),
+            RestoreRevoke::new(),
+        );
+        ops.now = t0 + Duration::from_millis(81);
+        assert!(
+            !run_restore_foreground_job(&req_expired, &mut ops),
+            "expired allow_none deadline must not steal an ambiguous later null foreground"
+        );
+        assert_eq!(ops.set_calls, 0);
+
+        let req_within = make_req(
+            GAME,
+            Some(t0 + Duration::from_millis(80)),
+            gate.next_token(),
+            RestoreRevoke::new(),
+        );
+        ops.now = t0 + Duration::from_millis(40);
+        assert!(run_restore_foreground_job(&req_within, &mut ops));
+        assert_eq!(ops.set_calls, 1);
+        assert_eq!(ops.foreground, GAME);
+    }
+
+    #[test]
+    fn observed_hwnds_and_reply_slot_reuse_and_consume_without_cloning() {
+        // 1. ObservedHwnds collapses consecutive duplicates and never drops a foreign HWND
+        //    even after exceeding inline capacity.
+        let mut obs = ObservedHwnds::new();
+        for i in 1..=(ObservedHwnds::CAP as isize + 4) {
+            obs.push_dedup(i);
+            obs.push_dedup(i);
+        }
+        assert_eq!(obs.len(), ObservedHwnds::CAP);
+        const FOREIGN: isize = 0x9999;
+        obs.push_foreign(FOREIGN);
+        assert_eq!(obs.len(), ObservedHwnds::CAP);
+        assert!(obs.contains(&FOREIGN));
+
+        // 2. ForegroundReplySlot::take consumes the reply; try_reset reuses the Arc when
+        //    uniquely owned and refuses while a worker clone is still alive.
+        let mut slot = ForegroundReplySlot::new();
+        let worker_clone = slot.clone();
+        assert!(!slot.is_ready());
+        worker_clone.store(ForegroundReply {
+            set: true,
+            observed: [1, 2].into(),
+            observed_foreground: 2,
+        });
+        assert!(slot.is_ready());
+        assert_eq!(slot.inspect(|r| r.observed.len()), Some(2));
+        let taken = slot.take().expect("published reply consumed");
+        assert_eq!(taken.observed, [1, 2]);
+        assert!(!slot.is_ready());
+        assert!(slot.load().is_none());
+        assert!(
+            !slot.try_reset(),
+            "must not reset slot while worker clone is alive"
+        );
+        drop(worker_clone);
+        assert!(
+            slot.try_reset(),
+            "must reuse slot in place once worker clone drops"
+        );
+
+        // 3. RestoreReplySlot mirrors consume + in-place reuse.
+        let mut rslot = RestoreReplySlot::new();
+        let rworker = rslot.clone();
+        rworker.store(RestoreReply {
+            restored: true,
+            observed: [10].into(),
+        });
+        assert!(rslot.is_ready());
+        assert_eq!(rslot.inspect(|r| r.restored), Some(true));
+        let rtaken = rslot.take().expect("restore reply consumed");
+        assert!(rtaken.restored);
+        assert!(!rslot.is_ready());
+        assert!(!rslot.try_reset());
+        drop(rworker);
+        assert!(rslot.try_reset());
+
+        // 4. RestoreRevoke::reset_for_new_session reuses allocation when uniquely owned,
+        //    and isolates from an old session's lingering worker clone when shared.
+        let mut revoke = RestoreRevoke::new();
+        revoke.revoke();
+        assert!(revoke.is_revoked());
+        let id_before = Arc::as_ptr(&revoke.revoked);
+        revoke.reset_for_new_session();
+        assert!(!revoke.is_revoked());
+        assert_eq!(
+            Arc::as_ptr(&revoke.revoked),
+            id_before,
+            "uniquely owned RestoreRevoke must reset in place with zero allocation"
+        );
+        let old_worker = revoke.clone();
+        revoke.reset_for_new_session();
+        assert!(
+            !revoke.ptr_eq(&old_worker),
+            "shared RestoreRevoke must allocate fresh handle so old worker cannot revoke new session"
+        );
+        old_worker.revoke();
+        assert!(
+            !revoke.is_revoked(),
+            "old worker revoking its handle must never affect the new session"
+        );
+    }
+
+    #[test]
+    fn desktop_foreground_helper_is_single_shot_without_backoff_or_reply_lock() {
+        const OVERLAY: isize = 0x1001;
+        const DESKTOP_A: isize = 0x2002;
+        const DESKTOP_B: isize = 0x3003;
+
+        // 1. Desktop request (`over_game: false`) performs a single-shot switch without
+        //    expected_foreground abort, retries, sleeps, or reply-slot writes.
+        let gate = ForegroundGate::new();
+        let req = ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8000,
+            wparam: 1,
+            expected_foreground: DESKTOP_A,
+            token: gate.next_token(),
+            reply: ForegroundReplySlot::new(),
+            restore_revoke: None,
+            over_game: false,
+        };
+        let mut ops = MockForegroundOps::new(DESKTOP_B, true, vec![true], |_, _, _| {});
+        let outcome = run_foreground_helper_job(&req, &mut ops);
+        assert!(outcome.set);
+        assert!(outcome.post);
+        assert_eq!(ops.attach_calls, 1);
+        assert_eq!(ops.detach_calls, 1);
+        assert_eq!(ops.set_calls, 1);
+        assert_eq!(ops.sleeps, 0, "desktop helper must never sleep or retry");
+        assert!(
+            !req.reply.is_ready(),
+            "desktop helper must skip reply-slot locking"
+        );
+
+        // 2. Cancelled or hidden desktop request is still fenced cleanly.
+        let cancelled = gate.next_token();
+        gate.cancel();
+        let req_cancelled = ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8000,
+            wparam: 2,
+            expected_foreground: DESKTOP_A,
+            token: cancelled,
+            reply: ForegroundReplySlot::new(),
+            restore_revoke: None,
+            over_game: false,
+        };
+        let mut ops = MockForegroundOps::new(DESKTOP_B, true, vec![true], |_, _, _| {});
+        let outcome = run_foreground_helper_job(&req_cancelled, &mut ops);
+        assert!(!outcome.set);
+        assert!(!outcome.post);
+        assert_eq!(ops.set_calls, 0);
+    }
+
+    #[test]
+    fn foreground_helper_pool_moves_new_jobs_off_stalled_worker_and_reclaims_on_unblock() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        const OVERLAY: isize = 0x1001;
+        const GAME: isize = 0x2002;
+
+        struct StallableTakeOps {
+            stall_gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+            fg: Arc<std::sync::atomic::AtomicIsize>,
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            stall_once: Arc<AtomicBool>,
+        }
+
+        impl TestForegroundOps for StallableTakeOps {
+            fn get_foreground(&mut self) -> isize {
+                self.fg.load(Ordering::SeqCst)
+            }
+            fn is_window_visible(&mut self, _hwnd: isize) -> bool {
+                true
+            }
+            fn window_thread(&mut self, hwnd: isize) -> u32 {
+                if hwnd == 0 { 0 } else { 42 }
+            }
+            fn current_thread(&self) -> u32 {
+                99
+            }
+            fn attach_thread_input(&mut self, _from: u32, _to: u32, attach: bool) -> bool {
+                if attach && self.stall_once.swap(false, Ordering::SeqCst) {
+                    if let Some(tx) = crate::lock(&self.entered_tx).take() {
+                        let _ = tx.send(());
+                    }
+                    let (lock, cv) = &*self.stall_gate;
+                    let mut g = crate::lock(lock);
+                    g.0 = true;
+                    while !g.1 {
+                        g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                true
+            }
+            fn set_foreground(&mut self, hwnd: isize) -> bool {
+                self.fg.store(hwnd, Ordering::SeqCst);
+                true
+            }
+            fn sleep(&mut self, _d: Duration) {}
+        }
+
+        struct DummyRestoreOps;
+        impl TestRestoreOps for DummyRestoreOps {
+            fn get_foreground(&mut self) -> isize {
+                OVERLAY
+            }
+            fn is_window_restorable(&mut self, _hwnd: isize) -> bool {
+                true
+            }
+            fn set_foreground(&mut self, _hwnd: isize) -> bool {
+                true
+            }
+            fn now(&self) -> Instant {
+                Instant::now()
+            }
+        }
+
+        let stall_gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let fg = Arc::new(std::sync::atomic::AtomicIsize::new(GAME));
+        let stall_once = Arc::new(AtomicBool::new(true));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let (posted_tx, posted_rx) = mpsc::channel();
+        let posted_tx = Arc::new(Mutex::new(posted_tx));
+
+        let helper = TestForegroundHelper::new(
+            Duration::from_millis(250),
+            2,
+            {
+                let stall_gate = Arc::clone(&stall_gate);
+                let fg = Arc::clone(&fg);
+                let entered_tx = Arc::clone(&entered_tx);
+                let stall_once = Arc::clone(&stall_once);
+                move || StallableTakeOps {
+                    stall_gate: Arc::clone(&stall_gate),
+                    fg: Arc::clone(&fg),
+                    entered_tx: Mutex::new(crate::lock(&entered_tx).take()),
+                    stall_once: Arc::clone(&stall_once),
+                }
+            },
+            || DummyRestoreOps,
+            move |hwnd, msg, wparam, set| {
+                let _ = crate::lock(&posted_tx).send((hwnd, msg, wparam, set));
+            },
+        );
+
+        // 1. Job 1 (game) stalls inside AttachThreadInput on worker epoch 1.
+        let gate1 = ForegroundGate::new();
+        let req1 = ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8001,
+            wparam: 1,
+            expected_foreground: GAME,
+            token: gate1.next_token(),
+            reply: ForegroundReplySlot::new(),
+            restore_revoke: None,
+            over_game: true,
+        };
+        assert!(helper.enqueue_take(req1));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker 1 entered stalled OS call");
+        assert_eq!(helper.active_epoch(), 1);
+        assert_eq!(helper.retired_workers(), 0);
+
+        // 2. Cancel job 1; enqueue desktop job 2 -> must move to fresh worker epoch 2 and
+        //    complete immediately while worker 1 is still blocked.
+        gate1.cancel();
+        let gate2 = ForegroundGate::new();
+        let req2 = ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8001,
+            wparam: 2,
+            expected_foreground: GAME,
+            token: gate2.next_token(),
+            reply: ForegroundReplySlot::new(),
+            restore_revoke: None,
+            over_game: false,
+        };
+        assert!(helper.enqueue_take(req2));
+        let post2 = posted_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("desktop job 2 must not queue behind stalled worker 1");
+        assert_eq!(post2, (OVERLAY, 0x8001, 2, true));
+        assert_eq!(helper.active_epoch(), 2);
+        assert_eq!(helper.retired_workers(), 1);
+
+        // 3. Next game job 3 reuses healthy worker epoch 2 immediately (no extra worker).
+        fg.store(GAME, Ordering::SeqCst);
+        let gate3 = ForegroundGate::new();
+        let req3 = ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8001,
+            wparam: 3,
+            expected_foreground: GAME,
+            token: gate3.next_token(),
+            reply: ForegroundReplySlot::new(),
+            restore_revoke: None,
+            over_game: true,
+        };
+        assert!(helper.enqueue_take(req3));
+        let post3 = posted_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("game job 3 must complete on fresh worker 2 while worker 1 stays blocked");
+        assert_eq!(post3, (OVERLAY, 0x8001, 3, true));
+        assert_eq!(helper.active_epoch(), 2);
+        assert_eq!(helper.retired_workers(), 1);
+
+        // 4. Live-token stall past stall_timeout also triggers fresh-worker replacement, and
+        //    once `max_retired` (2) is reached, enqueue refuses cleanly rather than spawning
+        //    unbounded threads.
+        let stall_gate2 = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let stall_once2 = Arc::new(AtomicBool::new(true));
+        let (entered2_tx, entered2_rx) = mpsc::channel();
+        let entered2_tx = Arc::new(Mutex::new(Some(entered2_tx)));
+        let (posted2_tx, posted2_rx) = mpsc::channel();
+        let posted2_tx = Arc::new(Mutex::new(posted2_tx));
+        let helper2 = TestForegroundHelper::new(
+            Duration::from_millis(25),
+            1,
+            {
+                let stall_gate2 = Arc::clone(&stall_gate2);
+                let fg = Arc::clone(&fg);
+                let entered2_tx = Arc::clone(&entered2_tx);
+                let stall_once2 = Arc::clone(&stall_once2);
+                move || StallableTakeOps {
+                    stall_gate: Arc::clone(&stall_gate2),
+                    fg: Arc::clone(&fg),
+                    entered_tx: Mutex::new(crate::lock(&entered2_tx).take()),
+                    stall_once: Arc::clone(&stall_once2),
+                }
+            },
+            || DummyRestoreOps,
+            move |hwnd, msg, wparam, set| {
+                let _ = crate::lock(&posted2_tx).send((hwnd, msg, wparam, set));
+            },
+        );
+        fg.store(GAME, Ordering::SeqCst);
+        let live_gate = ForegroundGate::new();
+        assert!(helper2.enqueue_take(ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8002,
+            wparam: 10,
+            expected_foreground: GAME,
+            token: live_gate.next_token(),
+            reply: ForegroundReplySlot::new(),
+            restore_revoke: None,
+            over_game: true,
+        }));
+        entered2_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker entered live stall");
+        std::thread::sleep(Duration::from_millis(35));
+        // Live job 10 hung past 25 ms -> desktop job 11 moves to epoch 2!
+        let next_gate = ForegroundGate::new();
+        assert!(helper2.enqueue_take(ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8002,
+            wparam: 11,
+            expected_foreground: GAME,
+            token: next_gate.next_token(),
+            reply: ForegroundReplySlot::new(),
+            restore_revoke: None,
+            over_game: false,
+        }));
+        assert_eq!(
+            posted2_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (OVERLAY, 0x8002, 11, true)
+        );
+        assert_eq!(helper2.active_epoch(), 2);
+        assert_eq!(helper2.retired_workers(), 1);
+        // Unblock both retired workers and verify retired_workers drops back to 0.
+        for g in [&stall_gate, &stall_gate2] {
+            let (lock, cv) = &**g;
+            let mut st = crate::lock(lock);
+            st.1 = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (helper.retired_workers() != 0 || helper2.retired_workers() != 0)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            helper.retired_workers(),
+            0,
+            "retired stalled worker must exit and release its slot once OS call returns"
+        );
+        assert_eq!(
+            helper2.retired_workers(),
+            0,
+            "live-stalled retired worker must exit and release its slot once OS call returns"
+        );
     }
 }

@@ -180,6 +180,7 @@ impl Renderer {
                 device: layer.device.clone(),
                 visual: layer.picture.clone(),
                 surface,
+                opaque: false,
                 drawing: None,
                 area: None,
                 origin: None,

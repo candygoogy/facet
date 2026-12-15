@@ -1254,7 +1254,7 @@ impl State {
             s.zones.late = None;
         }
         if self.light_zone(Some(part), p, now) {
-            self.redraw();
+            self.redraw_timer();
         }
     }
 
@@ -1553,7 +1553,7 @@ impl State {
 
     /// The hint about the wheel shows beside the resting pointer, once in this capture; its
     /// count goes up by one, for Core to write.
-    pub(super) fn show_zones_hint(&mut self) -> bool {
+    pub(super) fn show_zones_hint_from(&mut self, taker: super::Taker) -> bool {
         let Some(s) = &mut self.session else {
             return false;
         };
@@ -1563,7 +1563,7 @@ impl State {
         s.zones.hint_shown = true;
         self.zones_hint_shown = self.zones_hint_shown.saturating_add(1);
         self.zones_hint_changed = Some(self.zones_hint_shown);
-        self.show_hint(ZONES_HINT.into(), p, HINT_SHOWS)
+        self.show_hint_from(ZONES_HINT.into(), p, HINT_SHOWS, taker)
     }
 
     /// The wheel stepped a level: the hint about it is done with for good (its count

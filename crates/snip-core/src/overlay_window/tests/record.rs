@@ -936,9 +936,14 @@ fn switch_video_preserves_hover_cancels_scan_hides_and_restores_ink_and_clears_o
 fn unified_overlay_win_shift_r_with_fullscreen_mode_skips_showing_overlay() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, false);
-    overlay.state.borrow_mut().pointer_now = || Some(Point { x: 400, y: 300 });
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.pointer_now = || Some(Point { x: 400, y: 300 });
+        state.foreground = || GAME;
+    }
     overlay.set_video(true, true);
     overlay.set_unified_overlay(true);
+    overlay.set_full_screen_open_check(Some((GAME, true)));
     overlay.set_full_screen_app(Some(Some(bounds)));
 
     let frozen = grey_frozen(&mut overlay, &layout);
