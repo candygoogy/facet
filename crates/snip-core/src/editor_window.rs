@@ -1470,10 +1470,11 @@ impl Editor {
         }
         if let Some(cd) = s.pacer.cooldown_handle() {
             // An armed VRR drag cooldown timer is exclusive: foreign wakes (e.g. a toast or
-            // second editor) and early wait timeouts must not fall into the waitable Ready/Timeout
-            // branches, which would paint early with sync_interval = 1 and reopen the mixed-interval
-            // backlog path. Only the timer handle itself or a past-deadline timeout may fire it.
-            let trigger = if signalled == Some(cd) {
+            // second editor), early wait timeouts, and a stale timer wake whose handle was
+            // rearmed during message draining must not fall into the waitable Ready/Timeout
+            // branches or consume the newly armed deadline. Only a due cooldown wake (at or
+            // past the current deadline within `DUE_SLACK`) may fire it.
+            let trigger = if signalled == Some(cd) && s.pacer.cooldown_due(woke) {
                 s.pacer.take_cooldown();
                 Some(EditorTrigger::Cooldown)
             } else if signalled.is_none() && s.pacer.cooldown_due(woke) {
@@ -9310,7 +9311,8 @@ mod tests {
             cd_h, waitable,
             "fast move inside VRR drag interval must not interleave frame_waitable"
         );
-        e.on_frame(Some(cd_h));
+        let cd_due = e.state.borrow().pacer.cooldown_deadline().unwrap();
+        e.on_frame_timed(Some(cd_h), cd_due, None);
         assert!(e.frame_waits().is_none(), "cooldown cleared after paint");
 
         // Move past the 7.3 ms gap presents immediately with sync_interval = 0.
@@ -9514,8 +9516,9 @@ mod tests {
             wait_h, waitable,
             "coalesced rapid VRR drag move must not wait on frame_waitable or interleave sync_interval = 1"
         );
-        // Firing the cooldown handle paints with sync_interval = 0 and clears the wait.
-        e.on_frame(Some(wait_h));
+        // Firing the cooldown handle at its deadline paints with sync_interval = 0 and clears the wait.
+        let cd_due = e.state.borrow().pacer.cooldown_deadline().unwrap();
+        e.on_frame_timed(Some(wait_h), cd_due, None);
         assert!(
             e.frame_waits().is_none(),
             "cooldown timer must disarm after painting the coalesced drag frame"
@@ -9768,9 +9771,10 @@ mod tests {
             (s.target.as_ref().unwrap().signals_taken(), cd)
         };
 
-        // Cooldown fires with zero credits available and nothing changed -> must NOT bank
-        // a fictitious credit in `frame_in_hand`.
-        e.on_frame(Some(cd_h));
+        // Cooldown fires at its deadline with zero credits available and nothing changed -> must
+        // NOT bank a fictitious credit in `frame_in_hand`.
+        let cd_due = e.state.borrow().pacer.cooldown_deadline().unwrap();
+        e.on_frame_timed(Some(cd_h), cd_due, None);
         {
             let s = e.state.borrow();
             assert_eq!(
@@ -9805,7 +9809,8 @@ mod tests {
             let cd = s.pacer.arm_drag_cooldown(Instant::now()).unwrap();
             (s.target.as_ref().unwrap().signals_taken(), cd)
         };
-        e.on_frame(Some(cd_h2));
+        let cd_due2 = e.state.borrow().pacer.cooldown_deadline().unwrap();
+        e.on_frame_timed(Some(cd_h2), cd_due2, None);
         {
             let s = e.state.borrow();
             assert!(
@@ -9903,7 +9908,13 @@ mod tests {
                     break;
                 }
                 assert_ne!(h, waitable, "while VRR is still active, stay on cooldown");
-                e.on_frame(Some(h));
+                let due = e
+                    .state
+                    .borrow()
+                    .pacer
+                    .cooldown_deadline()
+                    .unwrap_or_else(Instant::now);
+                e.on_frame_timed(Some(h), due, None);
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -9916,5 +9927,179 @@ mod tests {
             !e.state.borrow().pacer.is_vrr_active(),
             "VRR must be cleared after sustained 240 Hz active rechecks"
         );
+    }
+
+    /// Failing-first test: if drag cooldown timer `H` wakes `MsgWaitForMultipleObjectsEx` at
+    /// `woke`, and queued messages drained before `on_frame_timed` present immediately and rearm
+    /// the same handle `H` for a later deadline (via either a second queued move or an
+    /// overlapping fade animation), delivering the saved `(Some(H), woke)` must NOT consume
+    /// the newly armed deadline or trigger a second interval-zero paint in the same turn.
+    #[test]
+    fn editor_vrr_consumed_cooldown_wake_does_not_fire_rearmed_cooldown_early() {
+        let e = animated_editor_with_text(false);
+        let freq = vblank_guard::qpc_freq();
+        {
+            let mut s = e.state.borrow_mut();
+            s.pacer
+                .set_nominal_for_test(Some(Duration::from_millis(40)));
+            s.paint_now().unwrap();
+            s.show = true;
+            let stretched = (freq as f64 / 5.0).round() as u64;
+            assert!(s.pacer.observe_stretch(
+                Instant::now(),
+                None,
+                Some(compositor_stats::DetailedCounts {
+                    frame: 10,
+                    presents: 10,
+                    refreshes: 10,
+                    vblank_duration: stretched,
+                    presented_time: 1_000_000,
+                }),
+                freq,
+            ));
+        }
+
+        click(&e, ControlId::Pen);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+
+        let p0 = over(&e, 30.0, 40.0);
+        let p1 = over(&e, 60.0, 48.0);
+        let p2 = over(&e, 90.0, 56.0);
+        let p3 = over(&e, 120.0, 64.0);
+        let p4 = over(&e, 150.0, 72.0);
+        let p5 = over(&e, 180.0, 80.0);
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+
+        // Present p1 immediately, then arm cooldown timer H on rapid move p2.
+        std::thread::sleep(Duration::from_millis(45));
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
+        assert!(e.frame_waits().is_none());
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
+        let h = e.frame_waits().expect("rapid move must arm cooldown H");
+        let d1 = e
+            .state
+            .borrow()
+            .pacer
+            .cooldown_deadline()
+            .expect("cooldown deadline d1");
+
+        // Case A: timer H expires and wakes the loop at `woke`. Before `on_frame_timed` runs,
+        // queued moves p3 (due -> presents immediately) and p4 (rearms H -> new deadline d2)
+        // are drained.
+        std::thread::sleep(Duration::from_millis(45));
+        let woke = Instant::now();
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p3);
+        assert!(e.frame_waits().is_none(), "due move p3 presented directly");
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p4);
+        assert_eq!(e.frame_waits(), Some(h), "p4 rearms the same handle H");
+        let d2 = e
+            .state
+            .borrow()
+            .pacer
+            .cooldown_deadline()
+            .expect("rearmed deadline d2");
+        assert!(d2 > d1, "new cooldown deadline must advance past d1");
+        let presents_after_drain = e
+            .state
+            .borrow()
+            .target
+            .as_ref()
+            .unwrap()
+            .last_present_count();
+
+        // Deliver the saved wake `(Some(h), woke)` from before the message drain: d2 must survive
+        // and no second present may occur in this turn.
+        e.on_frame_timed(Some(h), woke, None);
+        assert_eq!(
+            e.frame_waits(),
+            Some(h),
+            "stale timer wake must not consume the newly armed cooldown H"
+        );
+        assert_eq!(
+            e.state.borrow().pacer.cooldown_deadline(),
+            Some(d2),
+            "newly armed deadline d2 must survive delivery of the stale wake"
+        );
+        assert_eq!(
+            e.state
+                .borrow()
+                .target
+                .as_ref()
+                .unwrap()
+                .last_present_count(),
+            presents_after_drain,
+            "stale timer wake must not trigger a second present in the same turn"
+        );
+
+        // Case B: overlapping fade during drag rearms H inside `paint_now_with` when queued move
+        // p5 presents immediately after `woke2`.
+        std::thread::sleep(Duration::from_millis(45));
+        let woke2 = Instant::now();
+        {
+            let mut s = e.state.borrow_mut();
+            s.animations = true;
+            s.show_toast(ToastKind::Problem, "saved".into());
+        }
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p5);
+        assert_eq!(
+            e.frame_waits(),
+            Some(h),
+            "overlapping fade after p5 present rearms H"
+        );
+        let d3 = e
+            .state
+            .borrow()
+            .pacer
+            .cooldown_deadline()
+            .expect("fade-rearmed deadline d3");
+        assert!(d3 > d2);
+        let presents_after_fade_drain = e
+            .state
+            .borrow()
+            .target
+            .as_ref()
+            .unwrap()
+            .last_present_count();
+
+        e.on_frame_timed(Some(h), woke2, None);
+        assert_eq!(
+            e.frame_waits(),
+            Some(h),
+            "stale timer wake must not consume the fade-rearmed cooldown H"
+        );
+        assert_eq!(
+            e.state.borrow().pacer.cooldown_deadline(),
+            Some(d3),
+            "fade-rearmed deadline d3 must survive delivery of the stale wake"
+        );
+        assert_eq!(
+            e.state
+                .borrow()
+                .target
+                .as_ref()
+                .unwrap()
+                .last_present_count(),
+            presents_after_fade_drain,
+            "stale timer wake must not trigger a second present over an active fade"
+        );
+
+        // A genuine wake at or after `d3` DOES fire and present.
+        e.on_frame_timed(Some(h), d3 + Duration::from_millis(1), None);
+        assert!(
+            e.state
+                .borrow()
+                .target
+                .as_ref()
+                .unwrap()
+                .last_present_count()
+                > presents_after_fade_drain,
+            "genuine due cooldown wake must still present"
+        );
+        send(&e, WM_LBUTTONUP, 0, p5);
     }
 }

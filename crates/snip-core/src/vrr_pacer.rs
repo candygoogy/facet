@@ -586,6 +586,12 @@ impl VrrPacer {
             .is_some_and(|at| at <= now + late_latch::DUE_SLACK)
     }
 
+    /// Armed deadline of the drag cooldown timer, if currently armed.
+    #[cfg(test)]
+    pub(crate) fn cooldown_deadline(&self) -> Option<Instant> {
+        self.drag_timer.as_ref().and_then(LatchTimer::armed)
+    }
+
     /// Marks the drag cooldown timer as having fired (its wait consumed the signal).
     pub(crate) fn take_cooldown(&mut self) {
         if let Some(t) = &mut self.drag_timer {
