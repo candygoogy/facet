@@ -114,6 +114,12 @@ const BACKOFF_SHIFT_MARGIN_PCT: u128 = 6;
 const BACKOFF_SHIFT_STREAK: u8 = 3;
 const _: () = assert!(BACKOFF_SHIFT_STREAK >= 2);
 
+/// Maximum non-jump wakes allowed between two nominal jumps before treating the pair as
+/// alternating jitter rather than isolated outliers (`1` covers half-band alternating jitter
+/// such as a steady `7 ms` prefix followed by `9/7` while keeping isolated spikes separated
+/// by `>= 2` normal wakes from widening `[lo, hi]`).
+const BACKOFF_JITTER_MAX_GAP: u8 = 1;
+
 /// Direction of an out-of-band wake spacing excursion during fixed-rate backoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShiftSide {
@@ -145,8 +151,9 @@ enum BackoffProbe {
 
 /// Active fixed-rate backoff state, holding the next [`FIXED_RESAMPLE`] deadline, the confirmed
 /// spacing range `[lo, hi]`, the baseline statistics sample for single-sample periodic checks,
-/// the consecutive same-side excursion counter, and a one-wake jump latch so isolated outliers
-/// keep `[lo, hi]` intact while sustained jumps still confirm on wake 2.
+/// the consecutive same-side excursion counter, a one-wake jump latch so isolated outliers keep
+/// `[lo, hi]` intact while sustained jumps still confirm on wake 2, and a short-gap recent-jump
+/// memory so alternating jitter widens `[lo, hi]` instead of probing on every cycle.
 #[derive(Debug, Clone, Copy)]
 struct FixedBackoffState {
     next_resample: Instant,
@@ -155,9 +162,30 @@ struct FixedBackoffState {
     shift_side: Option<ShiftSide>,
     shift_streak: u8,
     last_jump_side: Option<ShiftSide>,
+    recent_jump: Option<(Duration, u8)>,
 }
 
 impl FixedBackoffState {
+    fn clear_jump_latches(&mut self) {
+        self.last_jump_side = None;
+        self.recent_jump = None;
+    }
+
+    fn advance_recent_jump(&mut self) {
+        if let Some((prev_w, gap)) = self.recent_jump {
+            let next_gap = gap.saturating_add(1);
+            self.recent_jump = (next_gap <= BACKOFF_JITTER_MAX_GAP).then_some((prev_w, next_gap));
+        }
+    }
+
+    fn widen_range(&mut self, a: Duration, b: Duration) {
+        let (lo, hi) = match self.range {
+            Some((lo, hi)) => (lo.min(a).min(b), hi.max(a).max(b)),
+            None => (a.min(b), a.max(b)),
+        };
+        self.range = Some((lo, hi));
+    }
+
     /// Classifies `waited` against `(lo - margin, hi + margin)` consistently on both sides:
     /// equality at either margin counts as outside (`>= hi + margin` -> `Above`,
     /// `<= lo - margin` -> `Below`).
@@ -213,6 +241,7 @@ impl FixedBackoffState {
         if side.is_none() {
             self.last_jump_side = None;
         }
+        self.advance_recent_jump();
         match side {
             Some(side) if self.shift_side == Some(side) => {
                 self.shift_streak = self.shift_streak.saturating_add(1);
@@ -486,6 +515,7 @@ impl VrrPacer {
                 backoff.shift_side = None;
                 backoff.shift_streak = 0;
                 backoff.last_jump_side = None;
+                backoff.advance_recent_jump();
             }
             return false;
         }
@@ -580,7 +610,7 @@ impl VrrPacer {
                     if nominal {
                         backoff.last_sample = cur;
                         backoff.next_resample = now + FIXED_RESAMPLE;
-                        backoff.last_jump_side = None;
+                        backoff.clear_jump_latches();
                         self.fixed_backoff = Some(backoff);
                         self.stretch_probe = None;
                         return false;
@@ -588,7 +618,7 @@ impl VrrPacer {
                     // Ambiguous or unavailable delta at resample boundary (e.g. VRR began late
                     // in the 250 ms window, or counters had not advanced): suspend backoff and
                     // seed this sample so the next wake confirms VRR or restores backoff in 1 wake.
-                    backoff.last_jump_side = None;
+                    backoff.clear_jump_latches();
                     self.suspended_backoff = Some(backoff);
                     self.reset_fixed_confirm();
                     self.stretch_probe = Some(cur);
@@ -605,7 +635,7 @@ impl VrrPacer {
                         }
                         // First jump wake: suspend [lo, hi] and seed so wake 2 confirms VRR
                         // (rejecting a single-frame hiccup while preserving wake-2 detection).
-                        backoff.last_jump_side = None;
+                        backoff.clear_jump_latches();
                         self.suspended_backoff = Some(backoff);
                         self.reset_fixed_confirm();
                         self.stretch_probe = Some(cur);
@@ -613,9 +643,9 @@ impl VrrPacer {
                     }
                     if nominal {
                         if prev_jump_side == Some(side) {
-                            // Two consecutive same-side nominal wakes outside [lo, hi]: genuine
-                            // stream rate shift on a fixed display. Discard the old band and count
-                            // this interval toward confirming the new band.
+                            // Two consecutive same-side nominal wakes outside [lo, hi]:
+                            // genuine stream rate shift on a fixed display. Discard the old
+                            // band and count this interval toward confirming the new band.
                             self.clear_fixed_backoff();
                             if let Some(w) = current_waited {
                                 self.record_confirm_waited(w);
@@ -624,16 +654,35 @@ impl VrrPacer {
                             self.stretch_probe = Some(cur);
                             return false;
                         }
-                        // Nominal jump (isolated outlier spike or wake 1 of a real jump diluted
-                        // into a long nominal span): stay in backoff with a fresh baseline sample
-                        // and latch `last_jump_side`. Returning inside the band on the next wake
-                        // clears the latch with zero extra requests, while a consecutive jump
-                        // checks a crisp 1-wake delta against `cur`.
+                        if let Some((prev_waited, _)) = backoff.recent_jump
+                            && let Some(w) = current_waited
+                        {
+                            // Opposite-side consecutive nominal jumps, or a nominal jump
+                            // repeating across a single non-jump wake (e.g. steady 7 ms prefix
+                            // followed by alternating 9/7 jitter): widen [lo, hi] to cover
+                            // both wakes and stay backed off with the fresh sample.
+                            backoff.widen_range(prev_waited, w);
+                            backoff.last_sample = cur;
+                            backoff.next_resample = now + FIXED_RESAMPLE;
+                            backoff.shift_side = None;
+                            backoff.shift_streak = 0;
+                            backoff.clear_jump_latches();
+                            self.fixed_backoff = Some(backoff);
+                            self.stretch_probe = None;
+                            return false;
+                        }
+                        // Single nominal jump (isolated outlier spike or wake 1 of a real jump
+                        // diluted into a long nominal span): stay in backoff with a fresh
+                        // baseline sample and latch `last_jump_side` / `recent_jump`. Returning
+                        // inside the band on the next wake clears `last_jump_side` with zero
+                        // extra requests, while a consecutive jump checks a crisp 1-wake delta
+                        // against `cur`.
                         backoff.last_sample = cur;
                         backoff.next_resample = now + FIXED_RESAMPLE;
                         backoff.shift_side = None;
                         backoff.shift_streak = 0;
                         backoff.last_jump_side = Some(side);
+                        backoff.recent_jump = current_waited.map(|w| (w, 0));
                         self.fixed_backoff = Some(backoff);
                         self.stretch_probe = None;
                         return false;
@@ -641,7 +690,7 @@ impl VrrPacer {
                     // Ambiguous or unavailable delta on jump wake: keep [lo, hi] suspended so an
                     // in-band nominal next wake restores backoff at once without two-interval
                     // re-confirmation.
-                    backoff.last_jump_side = None;
+                    backoff.clear_jump_latches();
                     self.suspended_backoff = Some(backoff);
                     self.reset_fixed_confirm();
                     self.stretch_probe = Some(cur);
@@ -677,7 +726,7 @@ impl VrrPacer {
                     suspended.next_resample = now + FIXED_RESAMPLE;
                     suspended.shift_side = None;
                     suspended.shift_streak = 0;
-                    suspended.last_jump_side = None;
+                    suspended.clear_jump_latches();
                     self.fixed_backoff = Some(suspended);
                     self.reset_fixed_confirm();
                     self.stretch_probe = None;
@@ -695,6 +744,7 @@ impl VrrPacer {
                         shift_side: None,
                         shift_streak: 0,
                         last_jump_side: None,
+                        recent_jump: None,
                     });
                     self.reset_fixed_confirm();
                     self.stretch_probe = None;
@@ -2009,6 +2059,91 @@ mod tests {
                 },
             },
             Case {
+                // Astra round-5 repro: steady 7.25 ms prefix followed by alternating 5.76/8.74 ms
+                // (both crossing +/-20% of 7.25 ms on opposite sides) must widen [lo, hi] instead
+                // of probing on every wake (123 requests -> <= 8), with no false VRR and wake-2
+                // confirmation on a subsequent 11 ms VRR switch.
+                name: "steady 7.25 ms prefix then alternating 5.76/8.74 (120 wakes) + 11 ms switch",
+                confirm_us: [7_250, 7_250, 7_250],
+                followup: Followup::StayFixed {
+                    wakes: 120,
+                    wait_us: |i| if i % 2 == 0 { 5_760 } else { 8_740 },
+                    max_stats_requests: 8,
+                    then_switch_11ms: true,
+                },
+            },
+            Case {
+                name: "steady 7.25 ms prefix then alternating 8.74/5.76 (120 wakes) + 11 ms switch",
+                confirm_us: [7_250, 7_250, 7_250],
+                followup: Followup::StayFixed {
+                    wakes: 120,
+                    wait_us: |i| if i % 2 == 0 { 8_740 } else { 5_760 },
+                    max_stats_requests: 8,
+                    then_switch_11ms: true,
+                },
+            },
+            Case {
+                // Steady 7 ms prefix then alternating 9/7: 9 ms crosses +20% (8.4 ms) while 7 ms
+                // stays in-band; repeating nominal jump after 1 in-band wake must widen to [7, 9].
+                name: "steady 7 ms prefix then alternating 9/7 (120 wakes) + 11 ms switch",
+                confirm_us: [7_000, 7_000, 7_000],
+                followup: Followup::StayFixed {
+                    wakes: 120,
+                    wait_us: |i| if i % 2 == 0 { 9_000 } else { 7_000 },
+                    max_stats_requests: 8,
+                    then_switch_11ms: true,
+                },
+            },
+            Case {
+                // Steady 9 ms prefix then alternating 7/9: 7 ms crosses -20% (7.2 ms) while 9 ms
+                // stays in-band; repeating nominal jump after 1 in-band wake must widen to [7, 9].
+                name: "steady 9 ms prefix then alternating 7/9 (120 wakes) + 11 ms switch",
+                confirm_us: [9_000, 9_000, 9_000],
+                followup: Followup::StayFixed {
+                    wakes: 120,
+                    wait_us: |i| if i % 2 == 0 { 7_000 } else { 9_000 },
+                    max_stats_requests: 8,
+                    then_switch_11ms: true,
+                },
+            },
+            Case {
+                // 7/9 prefix then alternating 5.5/11.0: 5.5 ms hits the fast-wake early exit
+                // (<= 1.35x nominal = 5.625 ms) while 11.0 ms crosses +20% of 9 ms; retaining
+                // recent_jump across 1 fast wake widens to [7, 11.0] within the jitter budget.
+                name: "7/9 prefix then alternating 5.5/11.0 (120 wakes)",
+                confirm_us: [7_000, 9_000, 7_000],
+                followup: Followup::StayFixed {
+                    wakes: 120,
+                    wait_us: |i| if i % 2 == 0 { 5_500 } else { 11_000 },
+                    max_stats_requests: 8,
+                    then_switch_11ms: false,
+                },
+            },
+            Case {
+                // 7.2/9 prefix then alternating 5.7/11.0: both gaps stay stretched (> 5.625 ms)
+                // and cross opposite +/-20% thresholds (< 5.76 ms and > 10.8 ms) of [7.2, 9.0].
+                name: "7.2/9 prefix then alternating 5.7/11.0 (120 wakes)",
+                confirm_us: [7_200, 9_000, 7_200],
+                followup: Followup::StayFixed {
+                    wakes: 120,
+                    wait_us: |i| if i % 2 == 0 { 5_700 } else { 11_000 },
+                    max_stats_requests: 8,
+                    then_switch_11ms: false,
+                },
+            },
+            Case {
+                // Asymmetric opposite-side jumps: 5.9 ms crosses -20% of 7.5 ms (6.0 ms) and
+                // 8.8 ms crosses the upper band margin while last_jump_side is latched.
+                name: "steady 7.5 ms prefix then alternating 5.9/8.8 (120 wakes) + 11 ms switch",
+                confirm_us: [7_500, 7_500, 7_500],
+                followup: Followup::StayFixed {
+                    wakes: 120,
+                    wait_us: |i| if i % 2 == 0 { 5_900 } else { 8_800 },
+                    max_stats_requests: 8,
+                    then_switch_11ms: true,
+                },
+            },
+            Case {
                 name: "8 -> 11 ms sustained (immediate break)",
                 confirm_us: [8_000, 8_000, 8_000],
                 followup: Followup::SwitchVrr {
@@ -2559,5 +2694,61 @@ mod tests {
             "sustained 8 -> 11 ms jump 200 ms into backoff must still confirm on wake 2, got {confirmed:?}"
         );
         assert!(p_dil.is_vrr_active());
+
+        // Part D: opposite-side VRR switch 200 ms into backoff (wake 1 is a diluted 5.76 ms jump
+        // followed by a stretched 8.74 ms wake 2) must confirm VRR on wake 2 rather than widening
+        // [lo, hi].
+        let mut p_opp = VrrPacer::new();
+        p_opp.set_nominal_for_test(Some(P240));
+        let mut to = Instant::now();
+        p_opp.note_present(to);
+        let mut r_opp = 0u32;
+        let mut pt_opp = 4_000_000u64;
+        for _ in 0..3 {
+            to += Duration::from_micros(7_250);
+            r_opp += 2;
+            pt_opp += 83_334;
+            assert!(p_opp.on_signal_wake(to));
+            assert!(!p_opp.observe_stretch(
+                to,
+                None,
+                Some(comp(u64::from(r_opp), r_opp, P240_TICKS as u64, pt_opp)),
+                FREQ,
+            ));
+            p_opp.note_present(to);
+        }
+        // 27 fixed 7.25 ms wakes = 195.75 ms (< 250 ms resample) -> 54 nominal refreshes.
+        for _ in 0..27u32 {
+            to += Duration::from_micros(7_250);
+            r_opp += 2;
+            pt_opp += 83_334;
+            assert!(!p_opp.on_signal_wake(to));
+            p_opp.note_present(to);
+        }
+        let mut opp_confirmed = None;
+        for (idx, w_us) in [(1u32, 5_760u64), (2, 8_740), (3, 5_760)] {
+            to += Duration::from_micros(w_us);
+            r_opp += 1;
+            pt_opp += w_us * 10;
+            if p_opp.on_signal_wake(to)
+                && p_opp.observe_stretch(
+                    to,
+                    None,
+                    Some(comp(u64::from(r_opp), r_opp, P240_TICKS as u64, pt_opp)),
+                    FREQ,
+                )
+            {
+                opp_confirmed = Some(idx);
+                p_opp.note_present(to);
+                break;
+            }
+            p_opp.note_present(to);
+        }
+        assert_eq!(
+            opp_confirmed,
+            Some(2),
+            "opposite-side VRR switch 196 ms into backoff must still confirm on wake 2, got {opp_confirmed:?}"
+        );
+        assert!(p_opp.is_vrr_active());
     }
 }
