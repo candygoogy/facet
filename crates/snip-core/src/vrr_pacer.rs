@@ -85,12 +85,21 @@ const ACTIVE_FIXED_STREAK: u8 = 2;
 /// slow ramps without losing fixed-desktop savings.
 const FIXED_RESAMPLE: Duration = Duration::from_millis(250);
 
-/// Maximum baseline sample age and measured QPC span trusted for a nominal confirmation outside
-/// periodic resampling (pre-backoff confirmation and `BackoffProbe::Confirm`). Exceeds one
-/// [`PROBE_BUDGET_REFILL`] (143 ms) plus normal wake spacing so drained-bucket recovery never
-/// livelocks, while bounding VRR dilution of a switch starting inside the baseline span to
-/// `< 33.1 ms` (and `< 11.2 ms` at 18 ms VRR).
+/// Maximum baseline sample age trusted for a nominal confirmation outside periodic resampling
+/// (pre-backoff confirmation and `BackoffProbe::Confirm`). Exceeds one [`PROBE_BUDGET_REFILL`]
+/// (143 ms) plus normal wake spacing so drained-bucket recovery never livelocks.
 const CONFIRM_MAX_SPAN: Duration = Duration::from_millis(180);
+
+/// Floor for the measured QPC span cap on reserved nominal confirmations, tolerating normal
+/// short-interval compositor timestamp lag while keeping delayed-sample dilution below the
+/// 330 ms confirmation bound (`< 328.93 ms` for wall age `L <= 142 ms`).
+const CONFIRM_QPC_MIN_SPAN: Duration = Duration::from_millis(150);
+
+/// Slack above wall-clock age `L` allowed for a reserved nominal confirmation's measured QPC span
+/// (`clamp(L + 8 ms, 150 ms, 180 ms)`). Couples measured dilution to earned token-bucket credit
+/// so a delayed pre-switch sample cannot dilute more VRR time than the limiter earned (peak
+/// worst case at `L = 143 ms`: `dt <= 151 ms` => `< 329.11 ms <= 330 ms` from first wake).
+const CONFIRM_QPC_WALL_SLACK: Duration = Duration::from_millis(8);
 
 /// Maximum baseline sample age and measured QPC span trusted for a nominal periodic
 /// [`FIXED_RESAMPLE`], `Jump`, or `SustainedShift` probe inside backoff. Covers a full
@@ -158,6 +167,8 @@ const _: () = {
     assert!(PROBE_BUDGET_RESERVE >= 1);
     assert!(PROBE_BUDGET_BURST >= PROBE_BUDGET_RESERVE + 2);
     assert!(FIXED_RESAMPLE.as_nanos() >= cost_ns);
+    assert!(CONFIRM_QPC_MIN_SPAN.as_nanos() >= cost_ns);
+    assert!(CONFIRM_QPC_MIN_SPAN.as_nanos() <= CONFIRM_MAX_SPAN.as_nanos());
     assert!(max_per_sec == 12);
     // Proof check: (max_per_sec + 1) requests exceed full initial burst + 1 s of continuous refill.
     assert!(cost_ns * (max_per_sec + 1) > cost_ns * (PROBE_BUDGET_BURST as u128) + 1_000_000_000);
@@ -360,6 +371,10 @@ struct FixedBackoffState {
     range: Option<(Duration, Duration)>,
     recent: RecentWaits,
     last_sample: StretchProbe,
+    /// Set whenever a fast nominal-rate wake (`<= STRETCH_WAIT_FACTOR * nominal`) occurs after
+    /// `last_sample`, marking `[last_sample, cur]` as crossing a fast-wake interruption so a
+    /// prior VRR burst cannot falsely trigger VRR after the display has returned to fixed rate.
+    sample_interrupted: bool,
     shift_side: Option<ShiftSide>,
     shift_streak: u8,
     follow_up: FollowUp,
@@ -387,11 +402,17 @@ impl FixedBackoffState {
             range,
             recent,
             last_sample,
+            sample_interrupted: false,
             shift_side: None,
             shift_streak: 0,
             follow_up: FollowUp::None,
             pending_probe: None,
         }
+    }
+
+    fn set_sample(&mut self, sample: StretchProbe) {
+        self.last_sample = sample;
+        self.sample_interrupted = false;
     }
 
     fn reset_shift(&mut self) {
@@ -739,10 +760,12 @@ impl VrrPacer {
         }
         if waited.as_secs_f64() <= period.as_secs_f64() * STRETCH_WAIT_FACTOR {
             self.reset_fixed_confirm();
+            self.stretch_probe = None;
             if let Some(backoff) = self.fixed_backoff.as_mut() {
                 backoff.pending_probe = None;
                 backoff.reset_shift();
                 backoff.follow_up = FollowUp::None;
+                backoff.sample_interrupted = true;
             }
             return false;
         }
@@ -825,20 +848,30 @@ impl VrrPacer {
                 self.fixed_backoff = Some(backoff);
                 return false;
             };
-            let max_nominal_span = if probe_kind == BackoffProbe::Confirm {
-                CONFIRM_MAX_SPAN
+            let (max_nominal_span, max_qpc_span) = if probe_kind == BackoffProbe::Confirm {
+                let wall_age = now.saturating_duration_since(backoff.last_sample.at);
+                (CONFIRM_MAX_SPAN, confirm_max_qpc_span(wall_age))
             } else {
-                RESAMPLE_MAX_SPAN
+                (RESAMPLE_MAX_SPAN, RESAMPLE_MAX_SPAN)
             };
             let verdict = measure_interval(
                 backoff.last_sample,
                 cur,
                 now,
                 max_nominal_span,
+                max_qpc_span,
                 threshold,
                 fixed_ceiling,
                 qpc_freq,
             );
+            // If fast nominal-rate wakes occurred after `last_sample`, do not trust a stretched
+            // average across that interruption (a past VRR burst before the fast wakes could
+            // bias the average); require a fresh delta while preserving the learned band.
+            let verdict = if backoff.sample_interrupted && verdict == SampleVerdict::Stretched {
+                SampleVerdict::Unavailable
+            } else {
+                verdict
+            };
 
             match probe_kind {
                 BackoffProbe::Resample => match verdict {
@@ -855,7 +888,7 @@ impl VrrPacer {
                         if is_immediate_jump || current_waited.is_some_and(|w| backoff.in_band(w)) {
                             backoff.reset_shift();
                         }
-                        backoff.last_sample = cur;
+                        backoff.set_sample(cur);
                         backoff.next_resample = now + FIXED_RESAMPLE;
                         backoff.next_relearn = now + FIXED_RESAMPLE;
                         backoff.follow_up = if is_immediate_jump {
@@ -868,7 +901,7 @@ impl VrrPacer {
                         return false;
                     }
                     SampleVerdict::Ambiguous | SampleVerdict::Unavailable => {
-                        backoff.last_sample = cur;
+                        backoff.set_sample(cur);
                         backoff.follow_up = FollowUp::Confirm;
                         backoff.reset_shift();
                         self.fixed_backoff = Some(backoff);
@@ -886,7 +919,7 @@ impl VrrPacer {
                                 self.activate_vrr();
                                 return true;
                             }
-                            backoff.last_sample = cur;
+                            backoff.set_sample(cur);
                             backoff.follow_up = FollowUp::Confirm;
                             backoff.reset_shift();
                             self.fixed_backoff = Some(backoff);
@@ -924,14 +957,14 @@ impl VrrPacer {
                                 backoff.follow_up = FollowUp::NominalJump;
                             }
                             backoff.reset_shift();
-                            backoff.last_sample = cur;
+                            backoff.set_sample(cur);
                             backoff.next_resample = now + FIXED_RESAMPLE;
                             self.fixed_backoff = Some(backoff);
                             self.stretch_probe = None;
                             return false;
                         }
                         SampleVerdict::Ambiguous | SampleVerdict::Unavailable => {
-                            backoff.last_sample = cur;
+                            backoff.set_sample(cur);
                             backoff.follow_up = FollowUp::Confirm;
                             backoff.reset_shift();
                             self.fixed_backoff = Some(backoff);
@@ -949,7 +982,7 @@ impl VrrPacer {
                         if let Some(r) = backoff.recent.window_range(now) {
                             backoff.range = Some(r);
                         }
-                        backoff.last_sample = cur;
+                        backoff.set_sample(cur);
                         backoff.next_resample = now + FIXED_RESAMPLE;
                         backoff.next_relearn = now + FIXED_RESAMPLE;
                         backoff.reset_shift();
@@ -959,7 +992,7 @@ impl VrrPacer {
                         return false;
                     }
                     SampleVerdict::Ambiguous | SampleVerdict::Unavailable => {
-                        backoff.last_sample = cur;
+                        backoff.set_sample(cur);
                         backoff.follow_up = FollowUp::Confirm;
                         backoff.reset_shift();
                         self.fixed_backoff = Some(backoff);
@@ -983,7 +1016,7 @@ impl VrrPacer {
                                 }
                                 backoff.next_relearn = now + FIXED_RESAMPLE;
                             }
-                            backoff.last_sample = cur;
+                            backoff.set_sample(cur);
                             backoff.next_resample = now + FIXED_RESAMPLE;
                             backoff.reset_shift();
                             backoff.follow_up = FollowUp::None;
@@ -1001,7 +1034,7 @@ impl VrrPacer {
                         return false;
                     }
                     SampleVerdict::Ambiguous => {
-                        backoff.last_sample = cur;
+                        backoff.set_sample(cur);
                         backoff.follow_up = FollowUp::Confirm;
                         backoff.reset_shift();
                         self.fixed_backoff = Some(backoff);
@@ -1019,11 +1052,13 @@ impl VrrPacer {
 
         // Cross-frame confirmation against the previous stretched wake's swap/compositor sample.
         if let Some(prev) = self.stretch_probe {
+            let wall_age = now.saturating_duration_since(prev.at);
             let verdict = measure_interval(
                 prev,
                 cur,
                 now,
                 CONFIRM_MAX_SPAN,
+                confirm_max_qpc_span(wall_age),
                 threshold,
                 fixed_ceiling,
                 qpc_freq,
@@ -1334,15 +1369,26 @@ impl VrrPacer {
     }
 }
 
+/// Caps the measured QPC span trusted for a reserved nominal confirmation (`Confirm` or
+/// pre-backoff) against wall-clock age `L`: `clamp(L + 8 ms, 150 ms, 180 ms)`.
+fn confirm_max_qpc_span(wall_age: Duration) -> Duration {
+    wall_age
+        .saturating_add(CONFIRM_QPC_WALL_SLACK)
+        .clamp(CONFIRM_QPC_MIN_SPAN, CONFIRM_MAX_SPAN)
+}
+
 /// Classifies a stretch-probe interval `(prev, cur)` against `threshold` and `fixed_ceiling`.
 /// Stretched and ambiguous verdicts apply across the full `[1, MAX_RESAMPLE_REFRESHES]` span;
-/// a `Nominal` verdict additionally requires both the wall-clock age and measured QPC span to stay
-/// within `max_nominal_span` so stale or long-dormant baselines cannot dilute a fresh VRR switch.
+/// a `Nominal` verdict additionally requires wall-clock age `<= max_nominal_span` and measured
+/// QPC span `<= max_qpc_span` so stale, dormant, or delayed baselines cannot dilute a fresh VRR
+/// switch past the confirmation bound.
+#[allow(clippy::too_many_arguments)]
 fn measure_interval(
     prev: StretchProbe,
     cur: StretchProbe,
     now: Instant,
     max_nominal_span: Duration,
+    max_qpc_span: Duration,
     threshold: f64,
     fixed_ceiling: f64,
     qpc_freq: i64,
@@ -1368,7 +1414,7 @@ fn measure_interval(
     if swap_meas.is_none() && comp_meas.is_none() {
         return SampleVerdict::Unavailable;
     }
-    let max_span_ticks = (qpc_freq as f64 * max_nominal_span.as_secs_f64()) as u64;
+    let max_span_ticks = (qpc_freq as f64 * max_qpc_span.as_secs_f64()) as u64;
     let wall_ok = now.saturating_duration_since(prev.at) <= max_nominal_span;
     let swap_ok = swap_meas.is_none_or(|(_, dt)| dt <= max_span_ticks);
     let comp_ok = comp_meas.is_none_or(|(_, dt)| dt <= max_span_ticks);
@@ -3216,6 +3262,185 @@ mod tests {
             "ancient baseline after 1.5 s of fast 240 Hz wakes must not dilute an 8 ms VRR switch into a nominal Resample; got {dormant_confirmed:?}"
         );
         assert!(p_dormant.is_vrr_active());
+
+        // Round 9 Astra Finding 1 repro (Medium): a short in-band VRR burst (12 x 8 ms) followed
+        // by 48 fast fixed 240 Hz wakes (200 ms) and one 8.3334 ms fixed wake must not falsely
+        // activate VRR across the fast-wake interruption (neither with a fresh final snapshot nor
+        // with a 2-refresh lagged final snapshot), must preserve the learned [8, 8] ms band, and
+        // must still confirm on the very next wake if VRR actually resumes.
+        for (lag_refreshes, vrr_after) in [(0u32, false), (2, false), (0, true)] {
+            let mut p_burst = VrrPacer::new();
+            p_burst.set_nominal_for_test(Some(P240));
+            let mut tb = Instant::now();
+            p_burst.note_present(tb);
+            let mut rb = 0u32;
+            let mut ptb = 1_000_000u64;
+            let period_ticks = P240_TICKS as u64;
+            // 1. Seed backoff with three 8 ms fixed waits (+2 refreshes, +83_334 ticks each).
+            for _ in 0..3 {
+                tb += Duration::from_millis(8);
+                rb += 2;
+                ptb += 2 * period_ticks;
+                assert!(p_burst.on_signal_wake(tb));
+                assert!(!p_burst.observe_stretch(
+                    tb,
+                    None,
+                    Some(comp(u64::from(rb), rb, period_ticks, ptb)),
+                    FREQ,
+                ));
+                p_burst.note_present(tb);
+            }
+            // 2. Twelve 8 ms in-band VRR waits (+1 refresh, +80_000 ticks each).
+            for _ in 0..12 {
+                tb += Duration::from_millis(8);
+                rb += 1;
+                ptb += 80_000;
+                assert!(!p_burst.on_signal_wake(tb));
+                p_burst.note_present(tb);
+            }
+            // 3. Return to fixed 240 Hz for 48 fast wakes (+1 refresh, +41_667 ticks each).
+            for _ in 0..48 {
+                tb += P240;
+                rb += 1;
+                ptb += period_ticks;
+                assert!(!p_burst.on_signal_wake(tb));
+                p_burst.note_present(tb);
+            }
+            // 4. One 8.3334 ms fixed wake (+2 refreshes, +83_334 ticks): Resample crosses the
+            //    fast-wake interruption and must require a fresh delta instead of activating VRR.
+            tb += P240 * 2;
+            rb += 2;
+            ptb += 2 * period_ticks;
+            assert!(
+                p_burst.on_signal_wake(tb),
+                "post-burst resample wake must probe"
+            );
+            let snap_r = rb - lag_refreshes;
+            let snap_pt = ptb - u64::from(lag_refreshes) * period_ticks;
+            assert!(
+                !p_burst.observe_stretch(
+                    tb,
+                    None,
+                    Some(comp(u64::from(snap_r), snap_r, period_ticks, snap_pt)),
+                    FREQ,
+                ),
+                "Round 9 Finding 1 repro (lag={lag_refreshes}): past VRR burst before 48 fast fixed wakes must not falsely activate VRR"
+            );
+            assert!(!p_burst.is_vrr_active());
+            assert_eq!(
+                p_burst.fixed_backoff.and_then(|b| b.range),
+                Some((Duration::from_millis(8), Duration::from_millis(8))),
+                "Round 9 Finding 1 repro (lag={lag_refreshes}): interrupted baseline must preserve learned [8, 8] ms band"
+            );
+            p_burst.note_present(tb);
+
+            if vrr_after {
+                // If VRR genuinely resumes right after the interrupted resample, the Confirm
+                // follow-up must still activate on the very next stretched wake.
+                tb += Duration::from_millis(8);
+                rb += 1;
+                ptb += 80_000;
+                assert!(p_burst.on_signal_wake(tb));
+                assert!(
+                    p_burst.observe_stretch(
+                        tb,
+                        None,
+                        Some(comp(u64::from(rb), rb, period_ticks, ptb)),
+                        FREQ,
+                    ),
+                    "fresh VRR wake after interrupted resample must confirm on wake 2"
+                );
+                assert!(p_burst.is_vrr_active());
+            } else {
+                // Staying on fixed 240 Hz: the Confirm wake verifies the fresh fixed delta and
+                // keeps backoff intact so the following 8 ms wake makes zero probes.
+                tb += P240 * 2;
+                rb += 2;
+                ptb += 2 * period_ticks;
+                assert!(p_burst.on_signal_wake(tb));
+                let snap_r = rb - lag_refreshes;
+                let snap_pt = ptb - u64::from(lag_refreshes) * period_ticks;
+                assert!(!p_burst.observe_stretch(
+                    tb,
+                    None,
+                    Some(comp(u64::from(snap_r), snap_r, period_ticks, snap_pt)),
+                    FREQ,
+                ));
+                assert!(!p_burst.is_vrr_active());
+                p_burst.note_present(tb);
+                tb += Duration::from_millis(8);
+                assert!(
+                    !p_burst.on_signal_wake(tb),
+                    "Round 9 Finding 1 repro (lag={lag_refreshes}): backoff must stay active after fresh fixed Confirm"
+                );
+            }
+        }
+
+        // Round 9 Astra Finding 2 repro (Low): a delayed pre-switch sample (trailing wall time by
+        // 36.35 ms) yields dt = 179.35 ms at wall age L = 143 ms (zero credit), diluting 5 x 5.87
+        // ms VRR wakes into a nominal confirmation that engages backoff with zero credit and
+        // overshoots 330 ms (330.18 ms from first wake) unless the reserved nominal QPC span is
+        // bounded against wall age L.
+        let mut p_delay = VrrPacer::new();
+        p_delay.set_nominal_for_test(Some(P240));
+        let t_dl0 = Instant::now();
+        let mut t_dl = t_dl0;
+        p_delay.note_present(t_dl);
+        let period_ticks = P240_TICKS as u64;
+        // 1. Six 8 ms waits: no counts on requests 1..=5, (10, 1_438_149) on request 6 at 48 ms.
+        for i in 1..=6u32 {
+            t_dl += Duration::from_millis(8);
+            assert!(p_delay.on_signal_wake(t_dl));
+            let c = (i == 6).then(|| comp(10, 10, period_ticks, 1_438_149));
+            assert!(!p_delay.observe_stretch(t_dl, None, c, FREQ));
+            p_delay.note_present(t_dl);
+        }
+        // 2. Wait 103 ms (to 151 ms): (27, 2_146_488) -> 1 nominal interval, zero remaining credit.
+        t_dl += Duration::from_millis(103);
+        assert!(p_delay.on_signal_wake(t_dl));
+        assert!(!p_delay.observe_stretch(
+            t_dl,
+            None,
+            Some(comp(27, 27, period_ticks, 2_146_488)),
+            FREQ,
+        ));
+        p_delay.note_present(t_dl);
+        // 3. Wait 113.65 ms (to 264.65 ms), no request; switch at (63, 3_646_500).
+        t_dl += Duration::from_micros(113_650);
+        assert!(!p_delay.on_signal_wake(t_dl));
+        p_delay.note_present(t_dl);
+        let mut r_dl = 63u32;
+        let mut pt_dl = 3_646_500u64;
+        let mut first_wake = None;
+        let mut delay_confirmed = None;
+        let mut vrr_waits_us = Vec::with_capacity(21);
+        vrr_waits_us.extend([5_870u64; 5]);
+        vrr_waits_us.extend([19_060u64; 15]);
+        vrr_waits_us.push(20_800u64);
+        for (idx, w_us) in vrr_waits_us.into_iter().enumerate() {
+            t_dl += Duration::from_micros(w_us);
+            let fw = *first_wake.get_or_insert(t_dl);
+            r_dl += 1;
+            pt_dl += w_us * 10;
+            if p_delay.on_signal_wake(t_dl)
+                && p_delay.observe_stretch(
+                    t_dl,
+                    None,
+                    Some(comp(u64::from(r_dl), r_dl, period_ticks, pt_dl)),
+                    FREQ,
+                )
+            {
+                delay_confirmed = Some((idx + 1, t_dl.saturating_duration_since(fw)));
+                p_delay.note_present(t_dl);
+                break;
+            }
+            p_delay.note_present(t_dl);
+        }
+        assert!(
+            delay_confirmed.is_some_and(|(_, d)| d <= Duration::from_millis(330)),
+            "Round 9 Finding 2 repro (delayed pre-switch sample): expected VRR confirmation within 330 ms of first wake, got {delay_confirmed:?}"
+        );
+        assert!(p_delay.is_vrr_active());
     }
 
     /// Failing-first test for Fix 2: an immediate jump retains the learned `[lo, hi]` band as
