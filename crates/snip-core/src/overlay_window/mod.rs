@@ -2671,6 +2671,10 @@ struct State {
     /// Queries a monitor's nominal refresh rate (`late_latch::monitor_hz`; tests replace it
     /// to verify the lookup is shared and never duplicated).
     monitor_hz: fn(HWND) -> Option<f64>,
+    /// Queries the compositor clock (`Layers::compositor_clock`; tests replace it so latch
+    /// timing tests do not depend on the host display's refresh rate or wake phase).
+    #[cfg(test)]
+    compositor_clock: fn(&Layers) -> Option<CompositorClock>,
     /// Gives the foreground back to a window from a helper thread at a confirm, if it is
     /// still on one of the overlay's windows ([`hand_back::hand_back`]; tests replace it).
     hand_back: fn(isize, Vec<isize>, snip_win::RestoreRevoke),
@@ -3072,6 +3076,8 @@ impl Overlay {
             restore_foreground_on_helper: snip_win::restore_foreground_on_helper,
             restore_gate: snip_win::ForegroundGate::new(),
             monitor_hz: late_latch::monitor_hz,
+            #[cfg(test)]
+            compositor_clock: Layers::compositor_clock,
             hand_back: hand_back::hand_back,
             hand_back_due: false,
             free_clip: release_cursor_clip,
@@ -11180,6 +11186,10 @@ impl State {
         let mut held_now = false;
         let mut cooldown_held = false;
         let monitor_hz = self.monitor_hz;
+        #[cfg(test)]
+        let compositor_clock = self.compositor_clock;
+        #[cfg(not(test))]
+        let compositor_clock = Layers::compositor_clock;
         let woke = self.turn.map(|t| t.woke);
         let woke_qpc = self.turn.and_then(|t| t.woke_qpc);
         let trace_on = frame_trace::on();
@@ -11236,7 +11246,7 @@ impl State {
                     && w.marks_waiting
                     && w.latch.is_none()
                 {
-                    let clock = w.stack.compositor_clock();
+                    let clock = compositor_clock(&w.stack);
                     w.latch = latch_window(w, clock, margin, monitor_hz);
                     held_now |= w.latch.is_some();
                 }
@@ -11342,7 +11352,7 @@ impl State {
                     continue;
                 }
                 if w.image.is_some() && w.latch.is_none() && !w.marks_waiting {
-                    let clock = w.stack.compositor_clock();
+                    let clock = compositor_clock(&w.stack);
                     w.hover_check = latch_at(w, clock, margin, monitor_hz);
                 }
             }
