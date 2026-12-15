@@ -347,7 +347,7 @@ fn unified_overlay_tiny_selection_record_shows_select_bigger_toast() {
         .show(frozen, Vec::new(), Mode::Rectangle, false)
         .unwrap();
     settle_frames(&mut overlay);
-    // 11 x 401 pixels: below 16x16 minimum recording size.
+    // 11 x 401 pixels: below the minimum recording size.
     overlay.state.borrow_mut().on_down(at(100, 100));
     overlay.state.borrow_mut().on_move(at(110, 500), true);
     overlay.state.borrow_mut().on_up(at(110, 500));

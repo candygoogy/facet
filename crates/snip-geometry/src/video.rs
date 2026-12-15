@@ -2,8 +2,20 @@
 
 use crate::{Rect, Size};
 
-/// The smallest recordable side, in pixels, after rounding down to even.
-const MIN_SIDE: u32 = 16;
+/// The smallest recordable width, in pixels, after rounding down to even.
+///
+/// Covers every H.264 encoder Facet can pick (NVIDIA NVENC on Turing+ requires at least
+/// 145 px wide, so 146 even; AMD `AMDh264Encoder` requires 96 px; Microsoft's software
+/// H.264 encoder MFT requires 34 px; Intel Quick Sync requires 32 px).
+const MIN_WIDTH: u32 = 146;
+
+/// The smallest recordable height, in pixels, after rounding down to even.
+///
+/// Covers every H.264 encoder Facet can pick (NVIDIA NVENC on Turing+ requires at least
+/// 49 px tall, so 50 even; Microsoft's H.264 video decoder documents 48 px; Microsoft's
+/// software H.264 encoder MFT requires 34 px; AMD `AMDh264Encoder` and Intel Quick Sync
+/// require 32 px).
+const MIN_HEIGHT: u32 = 50;
 
 /// `s` with each side rounded down to an even number (video needs even sides).
 pub fn even_size(s: Size) -> Size {
@@ -13,10 +25,11 @@ pub fn even_size(s: Size) -> Size {
     }
 }
 
-/// True when both sides are at least 16 pixels after [`even_size`].
+/// True when `s`, after [`even_size`], is at least 146 by 50 pixels so every H.264
+/// encoder Facet can pick accepts it.
 pub fn zone_is_recordable(s: Size) -> bool {
     let e = even_size(s);
-    e.w >= MIN_SIDE && e.h >= MIN_SIDE
+    e.w >= MIN_WIDTH && e.h >= MIN_HEIGHT
 }
 
 /// The monitor that holds most of `zone` (the first one on a tie), and the zone clipped to
@@ -55,9 +68,15 @@ mod tests {
 
     #[test]
     fn tiny_zone_is_refused() {
-        assert!(!zone_is_recordable(Size { w: 15, h: 400 }));
-        assert!(zone_is_recordable(Size { w: 16, h: 16 }));
-        assert!(!zone_is_recordable(Size { w: 17, h: 15 }));
+        assert!(!zone_is_recordable(Size { w: 24, h: 44 }));
+        assert!(!zone_is_recordable(Size { w: 30, h: 30 }));
+        assert!(!zone_is_recordable(Size { w: 145, h: 50 }));
+        assert!(!zone_is_recordable(Size { w: 146, h: 49 }));
+        assert!(!zone_is_recordable(Size { w: 144, h: 400 }));
+        assert!(!zone_is_recordable(Size { w: 400, h: 48 }));
+        assert!(zone_is_recordable(Size { w: 146, h: 50 }));
+        assert!(zone_is_recordable(Size { w: 147, h: 51 }));
+        assert!(zone_is_recordable(Size { w: 198, h: 56 }));
     }
 
     #[test]

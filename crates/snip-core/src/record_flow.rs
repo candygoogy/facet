@@ -155,7 +155,8 @@ pub enum RecordRefusal {
     Off,
     /// A recording is under way.
     AlreadyRunning,
-    /// Under 16 by 16 pixels once even, or on no monitor.
+    /// Below [`zone_is_recordable`]'s minimum size (146 by 50 pixels once even), or on no
+    /// monitor.
     ZoneTooSmall,
     /// `facet-video.exe` cannot be started.
     NoHelper,
@@ -1052,7 +1053,7 @@ pub(crate) fn sweep_temporary_soon(data_dir: &Path) {
 }
 
 /// What a selection records: a zone clipped to the monitor holding most of it, or a
-/// window. Refused when under 16 by 16 pixels once even.
+/// window. Refused when below [`zone_is_recordable`]'s minimum size.
 pub(crate) fn target_for(selection: &RecordSelection) -> Result<Target, RecordRefusal> {
     match selection {
         RecordSelection::Zone { zone, monitors } => {
@@ -1296,9 +1297,9 @@ mod tests {
             monitors: monitors.clone(),
         };
         assert_eq!(target_for(&off), Err(RecordRefusal::ZoneTooSmall));
-        // 17 wide is 16 once even; 15 high is not enough.
+        // 147 wide is 146 once even; 49 high rounds down to 48, below the minimum height.
         let thin = RecordSelection::Zone {
-            zone: r(0, 0, 17, 15),
+            zone: r(0, 0, 147, 49),
             monitors,
         };
         assert_eq!(target_for(&thin), Err(RecordRefusal::ZoneTooSmall));

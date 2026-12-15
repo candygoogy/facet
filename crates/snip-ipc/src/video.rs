@@ -113,8 +113,8 @@ fn default_true() -> bool {
 /// Why a job is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobError {
-    /// The zone or window is under 16 by 16 pixels (after rounding down to even), or a
-    /// zone is not inside its monitor.
+    /// The zone or window is below [`zone_is_recordable`]'s minimum size (146 by 50 pixels
+    /// after rounding down to even), or a zone is not inside its monitor.
     ZoneTooSmall,
     /// The frame rate is not 30 or 60.
     BadFps,
