@@ -36,12 +36,37 @@ pub(crate) enum View {
     Browser(Rect),
 }
 
+/// Cached UI Automation timeout value (in ms) confirmed applied to both
+/// connection and transaction timeouts. `None` forces the next call to
+/// re-apply both setters (for example after a partial or failed update).
+struct TimeoutCache(Cell<Option<u32>>);
+
+impl TimeoutCache {
+    fn new() -> Self {
+        Self(Cell::new(None))
+    }
+
+    fn apply<E>(
+        &self,
+        ms: u32,
+        mut set_connection: impl FnMut(u32) -> Result<(), E>,
+        mut set_transaction: impl FnMut(u32) -> Result<(), E>,
+    ) {
+        if self.0.get() == Some(ms) {
+            return;
+        }
+        let conn_ok = set_connection(ms).is_ok();
+        let trans_ok = set_transaction(ms).is_ok();
+        self.0.set((conn_ok && trans_ok).then_some(ms));
+    }
+}
+
 /// A UI Automation client, made once on a thread in COM's multithreaded apartment and used
 /// only there.
 pub(crate) struct Client {
     uia: IUIAutomation,
     uia2: Option<IUIAutomation2>,
-    timeout_ms: Cell<u32>,
+    timeout_ms: TimeoutCache,
     cache: IUIAutomationCacheRequest,
     group_cache: IUIAutomationCacheRequest,
 }
@@ -72,9 +97,13 @@ impl Client {
         unsafe {
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
             let uia2 = uia.cast::<IUIAutomation2>().ok();
+            let timeout_ms = TimeoutCache::new();
             if let Some(uia2) = &uia2 {
-                let _ = uia2.SetConnectionTimeout(ms);
-                let _ = uia2.SetTransactionTimeout(ms);
+                timeout_ms.apply(
+                    ms,
+                    |ms| uia2.SetConnectionTimeout(ms),
+                    |ms| uia2.SetTransactionTimeout(ms),
+                );
             }
             // Concurrent first calls in one process can return E_FAIL and
             // leave a worker without UIA for its lifetime. Only serialize
@@ -112,7 +141,7 @@ impl Client {
             Ok(Client {
                 uia,
                 uia2,
-                timeout_ms: Cell::new(ms),
+                timeout_ms,
                 cache,
                 group_cache,
             })
@@ -120,17 +149,15 @@ impl Client {
     }
 
     fn set_timeout_ms(&self, ms: u32) {
-        if self.timeout_ms.get() == ms {
-            return;
-        }
         if let Some(uia2) = &self.uia2 {
-            // SAFETY: plain COM calls on the MTA thread that created `uia2`.
-            unsafe {
-                let _ = uia2.SetConnectionTimeout(ms);
-                let _ = uia2.SetTransactionTimeout(ms);
-            }
+            self.timeout_ms.apply(
+                ms,
+                // SAFETY: plain COM call on the MTA thread that created `uia2`.
+                |ms| unsafe { uia2.SetConnectionTimeout(ms) },
+                // SAFETY: plain COM call on the MTA thread that created `uia2`.
+                |ms| unsafe { uia2.SetTransactionTimeout(ms) },
+            );
         }
-        self.timeout_ms.set(ms);
     }
 
     /// The parts of top-level window `hwnd` clipped to every UIA ancestor's rect and to
@@ -372,6 +399,173 @@ mod tests {
             remaining_timeout_ms(t0, t0 + Duration::from_secs(1)),
             Some(150)
         );
+    }
+
+    #[test]
+    fn timeout_cache_updates_only_when_both_setters_succeed_and_retries_after_failure() {
+        let cache = TimeoutCache::new();
+        let mut conn_calls = Vec::new();
+        let mut trans_calls = Vec::new();
+
+        // Initial apply sets both and caches 150 ms.
+        cache.apply(
+            150,
+            |ms| -> Result<(), ()> {
+                conn_calls.push(ms);
+                Ok(())
+            },
+            |ms| -> Result<(), ()> {
+                trans_calls.push(ms);
+                Ok(())
+            },
+        );
+        assert_eq!(conn_calls, [150]);
+        assert_eq!(trans_calls, [150]);
+
+        // Common path: cached 150 ms skips both COM setters.
+        conn_calls.clear();
+        trans_calls.clear();
+        cache.apply(
+            150,
+            |ms| -> Result<(), ()> {
+                conn_calls.push(ms);
+                Ok(())
+            },
+            |ms| -> Result<(), ()> {
+                trans_calls.push(ms);
+                Ok(())
+            },
+        );
+        assert!(conn_calls.is_empty());
+        assert!(trans_calls.is_empty());
+
+        // Shrink timeout to 10 ms for an embedded renderer: both succeed.
+        cache.apply(
+            10,
+            |ms| -> Result<(), ()> {
+                conn_calls.push(ms);
+                Ok(())
+            },
+            |ms| -> Result<(), ()> {
+                trans_calls.push(ms);
+                Ok(())
+            },
+        );
+        assert_eq!(conn_calls, [10]);
+        assert_eq!(trans_calls, [10]);
+
+        // Restore to 150 ms fails on SetTransactionTimeout: must NOT cache 150 ms.
+        conn_calls.clear();
+        trans_calls.clear();
+        cache.apply(
+            150,
+            |ms| -> Result<(), ()> {
+                conn_calls.push(ms);
+                Ok(())
+            },
+            |ms| -> Result<(), ()> {
+                trans_calls.push(ms);
+                Err(())
+            },
+        );
+        assert_eq!(conn_calls, [150]);
+        assert_eq!(trans_calls, [150]);
+
+        // Next 150 ms call must retry both setters instead of hitting a stale cache.
+        conn_calls.clear();
+        trans_calls.clear();
+        cache.apply(
+            150,
+            |ms| -> Result<(), ()> {
+                conn_calls.push(ms);
+                Ok(())
+            },
+            |ms| -> Result<(), ()> {
+                trans_calls.push(ms);
+                Ok(())
+            },
+        );
+        assert_eq!(conn_calls, [150]);
+        assert_eq!(trans_calls, [150]);
+
+        // Once both succeeded, subsequent 150 ms calls are cached again.
+        conn_calls.clear();
+        trans_calls.clear();
+        cache.apply(
+            150,
+            |ms| -> Result<(), ()> {
+                conn_calls.push(ms);
+                Ok(())
+            },
+            |ms| -> Result<(), ()> {
+                trans_calls.push(ms);
+                Ok(())
+            },
+        );
+        assert!(conn_calls.is_empty());
+        assert!(trans_calls.is_empty());
+
+        // Partial failure when shrinking (conn=10 ok, trans=10 err): cache must invalidate
+        // so restoring back to 150 ms still resets conn back to 150.
+        cache.apply(
+            10,
+            |ms| -> Result<(), ()> {
+                conn_calls.push(ms);
+                Ok(())
+            },
+            |ms| -> Result<(), ()> {
+                trans_calls.push(ms);
+                Err(())
+            },
+        );
+        conn_calls.clear();
+        trans_calls.clear();
+        cache.apply(
+            150,
+            |ms| -> Result<(), ()> {
+                conn_calls.push(ms);
+                Ok(())
+            },
+            |ms| -> Result<(), ()> {
+                trans_calls.push(ms);
+                Ok(())
+            },
+        );
+        assert_eq!(conn_calls, [150]);
+        assert_eq!(trans_calls, [150]);
+
+        // Failure on SetConnectionTimeout still attempts SetTransactionTimeout and invalidates.
+        conn_calls.clear();
+        trans_calls.clear();
+        cache.apply(
+            20,
+            |ms| -> Result<(), ()> {
+                conn_calls.push(ms);
+                Err(())
+            },
+            |ms| -> Result<(), ()> {
+                trans_calls.push(ms);
+                Ok(())
+            },
+        );
+        assert_eq!(conn_calls, [20]);
+        assert_eq!(trans_calls, [20]);
+
+        conn_calls.clear();
+        trans_calls.clear();
+        cache.apply(
+            20,
+            |ms| -> Result<(), ()> {
+                conn_calls.push(ms);
+                Ok(())
+            },
+            |ms| -> Result<(), ()> {
+                trans_calls.push(ms);
+                Ok(())
+            },
+        );
+        assert_eq!(conn_calls, [20]);
+        assert_eq!(trans_calls, [20]);
     }
 
     #[test]

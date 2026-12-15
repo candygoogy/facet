@@ -1160,6 +1160,11 @@ enum PendingHover {
     Other,
 }
 
+/// True when two jobs target the same session, stage, window handle, and frame rect.
+fn same_job(a: &Job, b: &Job) -> bool {
+    a.session == b.session && a.stage == b.stage && a.id == b.id && a.window == b.window
+}
+
 /// Drains pending jobs from `jobs` into `queued` (newest hover, deferring older hovers)
 /// and `ahead` (prefetches). Promotes `current` if a hover for the same window arrived;
 /// signals `Other` when a hover for a different window or stage is waiting.
@@ -1186,8 +1191,7 @@ fn check_pending_hover(
     let Some(pending) = queued.as_ref() else {
         return Ok(PendingHover::None);
     };
-    if pending.stage == Stage::Parts && pending.id == current.id && pending.window == current.window
-    {
+    if same_job(pending, current) {
         *queued = None;
         Ok(PendingHover::PromoteSelf)
     } else {
@@ -1212,14 +1216,15 @@ fn needs_embedded_snapshot(parts: &[Zone], area: Rect) -> bool {
     })
 }
 
-/// True when an embedded renderer's own unoccluded parts contain no substantial interior
-/// control (at least 48x48 px and smaller than the renderer area), matching `sparse`'s
+/// True when unoccluded `parts` inside `area` contain no substantial interior control
+/// (at least 48x48 px and smaller than the renderer area), matching `sparse`'s
 /// page-content rule.
-fn renderer_sparse(area: Rect, parts: &[Zone]) -> bool {
+fn renderer_sparse(area: Rect, parts: &[Zone], occluders: &[Rect]) -> bool {
     !parts.iter().any(|z| {
-        z.rect
-            .intersect(&area)
-            .is_some_and(|r| r.width() >= 48 && r.height() >= 48 && !fills_client(area, r))
+        occluders.iter().all(|c| z.rect.intersect(c).is_none())
+            && z.rect
+                .intersect(&area)
+                .is_some_and(|r| r.width() >= 48 && r.height() >= 48 && !fills_client(area, r))
     })
 }
 
@@ -1229,11 +1234,14 @@ enum WindowSnapshot {
         /// True when at least one eligible embedded renderer could hold interior controls
         /// but returned none (empty, bare Document, failed, or ran out of budget).
         embedded_incomplete: bool,
-        /// How many attempted embedded renderers produced useful interior controls.
+        /// How many embedded renderers produced useful interior controls (either through
+        /// the host UIA tree or via an embedded renderer snapshot).
         useful_renderers: usize,
     },
     Yielded,
-    None,
+    None {
+        embedded_incomplete: bool,
+    },
 }
 
 /// Builds a window's zone tree from its native children, its top-level UI Automation
@@ -1305,6 +1313,14 @@ where
             }
             above.push(area);
             if !needs_embedded_snapshot(&host_parts, area) {
+                if can_have_controls {
+                    let occluders = &above[..above_len];
+                    if renderer_sparse(area, &host_parts, occluders) {
+                        embedded_incomplete = true;
+                    } else {
+                        useful_renderers += 1;
+                    }
+                }
                 continue;
             }
             if should_yield() {
@@ -1313,8 +1329,9 @@ where
             if now >= deadline {
                 if can_have_controls {
                     embedded_incomplete = true;
+                    break;
                 }
-                break;
+                continue;
             }
             attempted += 1;
             let (res, after) = snapshot_one(Some(renderer), area, zones, View::Controls, deadline);
@@ -1322,8 +1339,9 @@ where
             if now > deadline {
                 if can_have_controls {
                     embedded_incomplete = true;
+                    break;
                 }
-                break;
+                continue;
             }
             match res {
                 Some(mut sub) => {
@@ -1332,7 +1350,7 @@ where
                         sub.retain(|z| occluders.iter().all(|c| z.rect.intersect(c).is_none()));
                     }
                     if can_have_controls {
-                        if renderer_sparse(area, &sub) {
+                        if renderer_sparse(area, &sub, &[]) {
                             embedded_incomplete = true;
                         } else {
                             useful_renderers += 1;
@@ -1350,7 +1368,9 @@ where
         }
     }
     if !got_snapshot {
-        return WindowSnapshot::None;
+        return WindowSnapshot::None {
+            embedded_incomplete,
+        };
     }
     zones.extend(host_parts);
     // Append embedded renderers bottommost first (topmost last), matching ZoneTree z-order.
@@ -1573,7 +1593,9 @@ fn parts_worker_with<E: PartsEnv>(
                             ahead: &mut VecDeque<Job>|
          -> Option<WindowSnapshot> {
             if !env.has_client() || env.is_own(hwnd) {
-                return Some(WindowSnapshot::None);
+                return Some(WindowSnapshot::None {
+                    embedded_incomplete: false,
+                });
             }
             let start = env.now();
             let deadline = start + crate::uia::DEADLINE;
@@ -1646,18 +1668,22 @@ fn parts_worker_with<E: PartsEnv>(
                 }
                 continue;
             }
-            WindowSnapshot::None => (None, false, 0),
+            WindowSnapshot::None {
+                embedded_incomplete,
+            } => (None, embedded_incomplete, 0),
         };
         let retry = (is_chromium && tree.as_ref().is_some_and(sparse)) || embedded_incomplete;
+        let had_tree = tree.is_some();
         // A Chromium window or embedded renderer asked for ahead that is still bringing up
         // its accessibility is asked again when the pointer gets there, with the retry below.
-        let outcome = match tree {
-            Some(_) if retry && job.ahead => {
-                taken.1.remove(&(job.id, job.window));
-                Outcome::Later
+        let outcome = if retry && job.ahead {
+            taken.1.remove(&(job.id, job.window));
+            Outcome::Later
+        } else {
+            match tree {
+                Some(tree) => Outcome::Tree(tree),
+                None => Outcome::Nothing,
             }
-            Some(tree) => Outcome::Tree(tree),
-            None => Outcome::Nothing,
         };
         if !finish(done, &job, Stage::Parts, outcome) {
             return;
@@ -1667,11 +1693,12 @@ fn parts_worker_with<E: PartsEnv>(
         }
         // Publish the first result immediately. Allow one follow-up only in
         // an idle gap, with the next window always taking priority (windows asked for
-        // ahead wait).
+        // ahead wait, and duplicate hovers for this same window coalesce).
         let gap = Instant::now() + env.retry_gap();
         let idle = loop {
             match jobs.recv_timeout(gap.saturating_duration_since(Instant::now())) {
                 Ok(next) if next.ahead => ahead.push_back(next),
+                Ok(next) if same_job(&next, &job) => {}
                 Ok(next) => {
                     queued = Some(next);
                     break false;
@@ -1693,7 +1720,9 @@ fn parts_worker_with<E: PartsEnv>(
                 let improved = if is_chromium {
                     !sparse(&tree)
                 } else {
-                    retry_useful > useful_renderers || (embedded_incomplete && !retry_incomplete)
+                    !had_tree
+                        || retry_useful > useful_renderers
+                        || (embedded_incomplete && !retry_incomplete)
                 };
                 if improved
                     && job.session == session.load(Ordering::Relaxed)
@@ -2629,6 +2658,392 @@ mod tests {
             rend2_calls, 1,
             "newer hover during idle gap must cancel the cold-renderer retry"
         );
+    }
+
+    #[test]
+    fn host_bare_document_keeps_cold_retry_without_extra_renderer_call() {
+        let part = |control, r, depth| Zone {
+            rect: r,
+            kind: ZoneKind::Part,
+            control,
+            depth,
+        };
+        let window = rect(0, 0, 1200, 800);
+        let sidebar_btn1 = rect(20, 140, 220, 210);
+        let sidebar_btn2 = rect(20, 230, 220, 300);
+        let inset_area = rect(260, 60, 1200, 800);
+        let webview_card = rect(320, 140, 900, 340);
+
+        let cold_host = vec![
+            part(50_000, sidebar_btn1, 1),
+            part(50_000, sidebar_btn2, 1),
+            part(50_030, inset_area, 1),
+        ];
+        let warm_host = vec![
+            part(50_000, sidebar_btn1, 1),
+            part(50_000, sidebar_btn2, 1),
+            part(50_030, inset_area, 1),
+            part(50_026, webview_card, 2),
+        ];
+
+        let app_id = 70u64;
+        let rend_id = 71u64;
+        let warm_app_id = 72u64;
+        let warm_rend_id = 73u64;
+
+        let (tx, rx) = channel();
+        let (done_tx, done_rx) = channel();
+        let session = AtomicU64::new(0);
+
+        // 1. Prefetch sees host's bare Document covering the renderer: must defer (Later)
+        // and must NOT make an extra renderer snapshot call.
+        tx.send(test_parts_job(app_id, window, true)).unwrap();
+
+        let (
+            prefetch_out,
+            hover_initial,
+            hover_retry,
+            warm_out,
+            warm_extra,
+            host_calls,
+            rend_calls,
+            warm_host_calls,
+            warm_rend_calls,
+        ) = std::thread::scope(|scope| {
+            let session_ref = &session;
+            let worker = scope.spawn(move || {
+                let mut host_calls = 0usize;
+                let mut rend_calls = 0usize;
+                let mut warm_host_calls = 0usize;
+                let mut warm_rend_calls = 0usize;
+                let mut env = FakePartsEnv {
+                    now: Instant::now(),
+                    retry_gap: Duration::ZERO,
+                    renderers: HashMap::from([
+                        (app_id, vec![(hwnd_of(rend_id), inset_area)]),
+                        (warm_app_id, vec![(hwnd_of(warm_rend_id), inset_area)]),
+                    ]),
+                    on_snapshot: |clock: &mut Instant,
+                                  hwnd: HWND,
+                                  _area: Rect,
+                                  _deadline: Instant| {
+                        *clock += Duration::from_millis(5);
+                        let id = hwnd.0 as usize as u64;
+                        if id == app_id {
+                            host_calls += 1;
+                            if host_calls < 3 {
+                                Some(cold_host.clone())
+                            } else {
+                                Some(warm_host.clone())
+                            }
+                        } else if id == rend_id {
+                            rend_calls += 1;
+                            None
+                        } else if id == warm_app_id {
+                            warm_host_calls += 1;
+                            Some(warm_host.clone())
+                        } else if id == warm_rend_id {
+                            warm_rend_calls += 1;
+                            None
+                        } else {
+                            None
+                        }
+                    },
+                };
+                parts_worker_with(&mut env, &rx, &done_tx, session_ref);
+                (host_calls, rend_calls, warm_host_calls, warm_rend_calls)
+            });
+
+            let prefetch_out = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+            // 2. Hover sees bare Document initially, then retry delivers warmed-up controls.
+            tx.send(test_parts_job(app_id, window, false)).unwrap();
+            let hover_initial = done_rx.recv_timeout(Duration::from_millis(100)).ok();
+            let hover_retry = done_rx.recv_timeout(Duration::from_millis(100)).ok();
+
+            // 3. Warm host Document with interior controls completes without retry or renderer call.
+            tx.send(test_parts_job(warm_app_id, window, false)).unwrap();
+            let warm_out = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let warm_extra = done_rx.recv_timeout(Duration::from_millis(50)).ok();
+
+            drop(tx);
+            let counts = worker.join().unwrap();
+            (
+                prefetch_out,
+                hover_initial,
+                hover_retry,
+                warm_out,
+                warm_extra,
+                counts.0,
+                counts.1,
+                counts.2,
+                counts.3,
+            )
+        });
+
+        assert_eq!(prefetch_out.id, app_id);
+        assert!(
+            matches!(prefetch_out.outcome, Outcome::Later),
+            "bare host Document on prefetch must defer rather than finalize for the session"
+        );
+        let hover_initial = hover_initial.expect("initial hover tree");
+        assert!(matches!(hover_initial.outcome, Outcome::Tree(_)));
+        let hover_retry = hover_retry.expect("retry tree after bare host Document warms up");
+        let Outcome::Tree(retry_tree) = hover_retry.outcome else {
+            panic!("expected retry tree");
+        };
+        assert_eq!(
+            retry_tree
+                .chain(Point { x: 500, y: 200 })
+                .last()
+                .map(|z| z.rect),
+            Some(webview_card)
+        );
+        assert_eq!(host_calls, 3, "prefetch + initial hover + retry");
+        assert_eq!(
+            rend_calls, 0,
+            "no extra renderer COM call when host has Document"
+        );
+
+        assert_eq!(warm_out.id, warm_app_id);
+        assert!(matches!(warm_out.outcome, Outcome::Tree(_)));
+        assert!(warm_extra.is_none(), "warm host Document must not retry");
+        assert_eq!(warm_host_calls, 1);
+        assert_eq!(warm_rend_calls, 0);
+    }
+
+    #[test]
+    fn failed_host_and_renderer_snapshots_preserve_embedded_incompleteness() {
+        let part = |control, r, depth| Zone {
+            rect: r,
+            kind: ZoneKind::Part,
+            control,
+            depth,
+        };
+        let window = rect(0, 0, 1000, 800);
+        let inset_area = rect(200, 60, 1000, 800);
+        let webview_card = rect(260, 140, 860, 340);
+        let app_id = 80u64;
+        let rend_id = 81u64;
+
+        let (tx, rx) = channel();
+        let (done_tx, done_rx) = channel();
+        let session = AtomicU64::new(0);
+
+        // 1. Prefetch: both host and renderer fail (WindowSnapshot::None).
+        tx.send(test_parts_job(app_id, window, true)).unwrap();
+
+        let (prefetch_out, hover_initial, hover_retry, rend_calls) = std::thread::scope(|scope| {
+            let session_ref = &session;
+            let worker = scope.spawn(move || {
+                let mut rend_calls = 0usize;
+                let mut env = FakePartsEnv {
+                    now: Instant::now(),
+                    retry_gap: Duration::ZERO,
+                    renderers: HashMap::from([(app_id, vec![(hwnd_of(rend_id), inset_area)])]),
+                    on_snapshot: |clock: &mut Instant,
+                                  hwnd: HWND,
+                                  _area: Rect,
+                                  _deadline: Instant| {
+                        *clock += Duration::from_millis(5);
+                        let id = hwnd.0 as usize as u64;
+                        if id == rend_id {
+                            rend_calls += 1;
+                            if rend_calls < 3 {
+                                None
+                            } else {
+                                Some(vec![
+                                    part(50_030, inset_area, 1),
+                                    part(50_026, webview_card, 2),
+                                ])
+                            }
+                        } else {
+                            None
+                        }
+                    },
+                };
+                parts_worker_with(&mut env, &rx, &done_tx, session_ref);
+                rend_calls
+            });
+
+            let prefetch_out = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+            // 2. Hover: both fail initially (Outcome::Nothing), then idle-gap retry recovers.
+            tx.send(test_parts_job(app_id, window, false)).unwrap();
+            let hover_initial = done_rx.recv_timeout(Duration::from_millis(100)).ok();
+            let hover_retry = done_rx.recv_timeout(Duration::from_millis(100)).ok();
+
+            drop(tx);
+            let rend_calls = worker.join().unwrap();
+            (prefetch_out, hover_initial, hover_retry, rend_calls)
+        });
+
+        assert_eq!(prefetch_out.id, app_id);
+        assert!(
+            matches!(prefetch_out.outcome, Outcome::Later),
+            "all-failed prefetch with eligible embedded renderer must defer, not finalize"
+        );
+        let hover_initial = hover_initial.expect("initial hover outcome");
+        assert!(matches!(hover_initial.outcome, Outcome::Nothing));
+        let hover_retry = hover_retry.expect("retry tree after all-failed initial hover");
+        let Outcome::Tree(retry_tree) = hover_retry.outcome else {
+            panic!("expected retry tree");
+        };
+        assert_eq!(
+            retry_tree
+                .chain(Point { x: 400, y: 200 })
+                .last()
+                .map(|z| z.rect),
+            Some(webview_card)
+        );
+        assert_eq!(rend_calls, 3);
+    }
+
+    #[test]
+    fn duplicate_same_window_hover_during_retry_gap_does_not_cancel_cold_retry() {
+        let part = |control, r, depth| Zone {
+            rect: r,
+            kind: ZoneKind::Part,
+            control,
+            depth,
+        };
+        let window = rect(0, 0, 1200, 800);
+        let resized = rect(0, 0, 1000, 700);
+        let sidebar_btn = rect(20, 140, 220, 210);
+        let inset_area = rect(260, 60, 1200, 800);
+        let resized_inset = rect(260, 60, 1000, 700);
+        let webview_card = rect(320, 140, 900, 340);
+
+        let app_id = 90u64;
+        let rend_id = 91u64;
+        let app2_id = 92u64;
+        let rend2_id = 93u64;
+
+        let (tx, rx) = channel();
+        let (done_tx, done_rx) = channel();
+        let session = AtomicU64::new(0);
+
+        // Cold prefetch for app_id starts.
+        tx.send(test_parts_job(app_id, window, true)).unwrap();
+
+        let mut tx_from_worker = Some(tx.clone());
+        let (
+            prefetch_out,
+            hover_initial,
+            hover_retry,
+            resized_first,
+            resized_second,
+            rend_calls,
+            rend2_calls,
+        ) = std::thread::scope(|scope| {
+            let session_ref = &session;
+            let worker = scope.spawn(move || {
+                let mut rend_calls = 0usize;
+                let mut rend2_calls = 0usize;
+                let mut env = FakePartsEnv {
+                    now: Instant::now(),
+                    retry_gap: Duration::ZERO,
+                    renderers: HashMap::from([
+                        (app_id, vec![(hwnd_of(rend_id), inset_area)]),
+                        (app2_id, vec![(hwnd_of(rend2_id), resized_inset)]),
+                    ]),
+                    on_snapshot: |clock: &mut Instant,
+                                  hwnd: HWND,
+                                  _area: Rect,
+                                  _deadline: Instant| {
+                        *clock += Duration::from_millis(5);
+                        let id = hwnd.0 as usize as u64;
+                        if id == app_id || id == app2_id {
+                            Some(vec![part(50_000, sidebar_btn, 1)])
+                        } else if id == rend_id {
+                            rend_calls += 1;
+                            match rend_calls {
+                                // Call 1 (cold prefetch's last renderer call): real hover arrives.
+                                1 => {
+                                    if let Some(sender) = tx_from_worker.as_ref() {
+                                        sender.send(test_parts_job(app_id, window, false)).unwrap();
+                                    }
+                                    Some(vec![part(50_030, inset_area, 1)])
+                                }
+                                // Call 2 (first hover's renderer call): overlay reacted to prefetch's
+                                // Later and queued a duplicate same-window hover that lands in the retry gap.
+                                2 => {
+                                    if let Some(sender) = tx_from_worker.as_ref() {
+                                        sender.send(test_parts_job(app_id, window, false)).unwrap();
+                                    }
+                                    Some(vec![part(50_030, inset_area, 1)])
+                                }
+                                // Call 3 (retry after coalescing duplicate): renderer is now warm.
+                                _ => Some(vec![
+                                    part(50_030, inset_area, 1),
+                                    part(50_026, webview_card, 2),
+                                ]),
+                            }
+                        } else if id == rend2_id {
+                            rend2_calls += 1;
+                            // Same window id with a DIFFERENT rect must still interrupt the retry gap.
+                            if rend2_calls == 1
+                                && let Some(sender) = tx_from_worker.take()
+                            {
+                                sender
+                                    .send(test_parts_job(app2_id, resized, false))
+                                    .unwrap();
+                            }
+                            Some(vec![part(50_030, resized_inset, 1)])
+                        } else {
+                            None
+                        }
+                    },
+                };
+                parts_worker_with(&mut env, &rx, &done_tx, session_ref);
+                (rend_calls, rend2_calls)
+            });
+
+            let prefetch_out = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let hover_initial = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let hover_retry = done_rx.recv_timeout(Duration::from_millis(100)).ok();
+
+            // Verify a different rect for the same window id still cancels the old retry.
+            tx.send(test_parts_job(app2_id, window, false)).unwrap();
+            let resized_first = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let resized_second = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+            drop(tx);
+            let (rend_calls, rend2_calls) = worker.join().unwrap();
+            (
+                prefetch_out,
+                hover_initial,
+                hover_retry,
+                resized_first,
+                resized_second,
+                rend_calls,
+                rend2_calls,
+            )
+        });
+
+        assert_eq!(prefetch_out.id, app_id);
+        assert!(matches!(prefetch_out.outcome, Outcome::Later));
+        assert_eq!(hover_initial.id, app_id);
+        assert!(matches!(hover_initial.outcome, Outcome::Tree(_)));
+        let hover_retry = hover_retry.expect("duplicate hover must not cancel its own cold retry");
+        let Outcome::Tree(retry_tree) = hover_retry.outcome else {
+            panic!("expected warm retry tree");
+        };
+        assert_eq!(
+            retry_tree
+                .chain(Point { x: 500, y: 200 })
+                .last()
+                .map(|z| z.rect),
+            Some(webview_card)
+        );
+        assert_eq!(rend_calls, 3, "prefetch + first hover + coalesced retry");
+
+        assert_eq!(resized_first.id, app2_id);
+        assert_eq!(resized_first.window, window);
+        assert_eq!(resized_second.id, app2_id);
+        assert_eq!(resized_second.window, resized);
+        // 1 initial for `window` (retry cancelled by `resized`), then 1 initial + 1 retry for `resized`.
+        assert_eq!(rend2_calls, 3);
     }
 
     #[test]
