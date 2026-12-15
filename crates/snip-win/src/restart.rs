@@ -20,8 +20,16 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SetUnhandledExceptionFilter};
+use windows::Win32::Foundation::{CloseHandle, HMODULE};
+use windows::Win32::System::Diagnostics::Debug::{
+    EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, RtlCaptureStackBackTrace,
+    SetUnhandledExceptionFilter,
+};
+use windows::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleFileNameW, GetModuleHandleExW,
+};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     CreateProcessW, GetCurrentProcess, GetCurrentThreadId, PROCESS_CREATION_FLAGS,
     PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess,
@@ -181,6 +189,13 @@ static ON_CRASH: OnceLock<OnCrash> = OnceLock::new();
 static CRASH_THREAD: AtomicU32 = AtomicU32::new(0);
 /// Set once a crash is being handled.
 static CRASHING: AtomicBool = AtomicBool::new(false);
+/// Set by [`install_crash_records`]: once `on_crash` has run, the crash goes on as it
+/// would without the handlers.
+static LEAVE_TO_WINDOWS: AtomicBool = AtomicBool::new(false);
+/// How long a crash's reason may be, with its stack: it is formatted on the stack.
+const REASON_BYTES: usize = 4096;
+/// How many stack frames a crash's reason lists at most.
+const FRAMES: usize = 48;
 
 thread_local! {
     /// How many [`catch_panic`] calls this thread is inside.
@@ -218,6 +233,99 @@ pub fn install_crash_handlers(on_crash: impl Fn(&str) + Send + Sync + 'static) {
     // SAFETY: `exception_filter` has the signature of a top-level exception filter and lives
     // as long as the program. The previous filter is replaced on purpose.
     let _ = unsafe { SetUnhandledExceptionFilter(Some(exception_filter)) };
+}
+
+/// Like [`install_crash_handlers`], for a program that is not restarted (facet-ui): calls
+/// `on_crash` once with the reason, which names the module and offset of the fault and of
+/// each frame of the stack, then lets the crash go on as it would without the handlers. A
+/// panic that nothing catches ends its thread (the process from the main thread), and
+/// Windows handles an exception as it does any program's: its error report and memory dump.
+pub fn install_crash_records(on_crash: impl Fn(&str) + Send + Sync + 'static) {
+    if ON_CRASH.set(Box::new(on_crash)).is_err() {
+        return;
+    }
+    LEAVE_TO_WINDOWS.store(true, Ordering::Release);
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        if panic_is_caught() {
+            return;
+        }
+        let mut buf = [0u8; REASON_BYTES];
+        let mut out = Cursor::new(&mut buf[..]);
+        let _ = write!(out, "panic: {info}");
+        write_stack(&mut out);
+        record_once(written(&out));
+    }));
+    // SAFETY: as in `install_crash_handlers`.
+    let _ = unsafe { SetUnhandledExceptionFilter(Some(exception_filter)) };
+}
+
+/// Runs `on_crash` with `reason` for the first crash of the process only.
+fn record_once(reason: &str) {
+    if CRASHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(on_crash) = ON_CRASH.get() {
+        on_crash(reason);
+    }
+}
+
+/// What `out` has written, as text (cut back to whole characters).
+fn written<'a>(out: &'a Cursor<&mut [u8]>) -> &'a str {
+    let buf: &[u8] = out.get_ref();
+    let n = usize::try_from(out.position()).unwrap_or(0).min(buf.len());
+    match std::str::from_utf8(&buf[..n]) {
+        Ok(text) => text,
+        Err(e) => std::str::from_utf8(&buf[..e.valid_up_to()]).unwrap_or(""),
+    }
+}
+
+/// Writes where `address` is: the file name of the module holding it and the offset in it
+/// (`facet-ui.exe+0x858eb2`, which the build's .pdb turns into a function and a line), or
+/// the bare address outside every module. Opens and allocates nothing.
+fn write_place(out: &mut Cursor<&mut [u8]>, address: usize) {
+    let mut module = HMODULE::default();
+    // SAFETY: with FROM_ADDRESS the name is an address inside the module, never read as a
+    // string; UNCHANGED_REFCOUNT takes no reference, so nothing is to be freed.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(address as *const u16),
+            &mut module,
+        )
+    }
+    .is_ok();
+    if !found {
+        let _ = write!(out, "{address:#x}");
+        return;
+    }
+    let mut path = [0u16; 260];
+    // SAFETY: a module of this process; the buffer's length is passed with it.
+    let len = unsafe { GetModuleFileNameW(Some(module), &mut path) } as usize;
+    let path = &path[..len.min(path.len())];
+    let file = path
+        .rsplit(|&c| c == u16::from(b'\\'))
+        .next()
+        .unwrap_or(path);
+    for c in char::decode_utf16(file.iter().copied()) {
+        let _ = write!(out, "{}", c.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+    let _ = write!(out, "+{:#x}", address.wrapping_sub(module.0 as usize));
+}
+
+/// Writes the calling thread's stack, one return address a line with [`write_place`]. In
+/// the exception filter it runs through Windows' exception dispatch into the frames of
+/// the fault.
+fn write_stack(out: &mut Cursor<&mut [u8]>) {
+    let mut frames = [std::ptr::null_mut(); FRAMES];
+    // SAFETY: the buffer's length is passed with it; no hash is asked for.
+    let n = unsafe { RtlCaptureStackBackTrace(0, &mut frames, None) } as usize;
+    let _ = write!(out, "\nstack:");
+    for &frame in &frames[..n.min(FRAMES)] {
+        let _ = write!(out, "\n  ");
+        write_place(out, frame as usize);
+    }
 }
 
 /// Runs `f` and catches a panic in it, as `std::panic::catch_unwind` does; the crash
@@ -271,12 +379,69 @@ unsafe extern "system" fn exception_filter(info: *const EXCEPTION_POINTERS) -> i
             address = r.ExceptionAddress as usize;
         }
     }
-    let mut buf = [0u8; 96];
+    let mut buf = [0u8; REASON_BYTES];
     let mut out = Cursor::new(&mut buf[..]);
-    let _ = write!(out, "unhandled exception {code:#010x} at {address:#x}");
-    let n = usize::try_from(out.position()).unwrap_or(0);
-    let reason = std::str::from_utf8(&buf[..n]).unwrap_or("unhandled exception");
+    let _ = write!(out, "unhandled exception {code:#010x} at ");
+    write_place(&mut out, address);
+    write_stack(&mut out);
+    let reason = written(&out);
+    if LEAVE_TO_WINDOWS.load(Ordering::Acquire) {
+        record_once(reason);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     crash(reason, code)
+}
+
+/// The crash records' file in the logs folder, beside the panic records: its name does not
+/// start with `facet`, so the logs' daily clean-up leaves it alone.
+const CRASH_FILE: &str = "panic.log";
+
+/// Crash records, in `panic.log` beside the panic records: the file is opened when the
+/// program starts, and a record is written from a buffer on the stack, so writing one in a crash
+/// opens and allocates nothing.
+pub struct CrashLog {
+    file: Option<File>,
+}
+
+impl CrashLog {
+    /// Opens `logs_dir\panic.log` for appending; without it, records are dropped.
+    pub fn open(logs_dir: &Path) -> CrashLog {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(logs_dir.join(CRASH_FILE))
+            .ok();
+        CrashLog { file }
+    }
+
+    /// Starts a crash record: the local time and the reason.
+    pub fn crashed(&self, reason: &str) {
+        // SAFETY: plain call.
+        let t = unsafe { GetLocalTime() };
+        let mut buf = [0u8; 40];
+        let mut head = Cursor::new(&mut buf[..]);
+        let _ = writeln!(
+            head,
+            "--- {:04}-{:02}-{:02} {:02}:{:02}:{:02} crash",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+        );
+        let n = usize::try_from(head.position()).unwrap_or(0);
+        self.write(&buf[..n]);
+        self.write(reason.as_bytes());
+        self.write(b"\n");
+    }
+
+    /// Ends the record with what was done about the crash.
+    pub fn outcome(&self, text: &str) {
+        self.write(text.as_bytes());
+        self.write(b"\n");
+    }
+
+    fn write(&self, bytes: &[u8]) {
+        if let Some(mut f) = self.file.as_ref() {
+            let _ = f.write_all(bytes);
+        }
+    }
 }
 
 /// Starts `exe` with `args`, detached: nothing is inherited but the environment, and this
@@ -361,6 +526,97 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    /// A real access violation under [`install_crash_records`]: the record names the
+    /// exception, its module and offset, and the stack, and the process still ends with the
+    /// exception's code, Windows handling it. Ignored: it makes a Windows error report (its
+    /// dialog off). Run with `cargo test -p snip-win --lib crash_record -- --ignored`.
+    #[test]
+    #[ignore = "makes a Windows error report"]
+    fn an_access_violation_leaves_a_record_then_goes_to_windows() {
+        const CHILD: &str = "SNIP_CRASH_RECORD_CHILD";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            // SAFETY: plain call: no error dialog for this process.
+            unsafe {
+                windows::Win32::System::Diagnostics::Debug::SetErrorMode(
+                    windows::Win32::System::Diagnostics::Debug::SEM_NOGPFAULTERRORBOX,
+                )
+            };
+            let log = CrashLog::open(Path::new(&dir));
+            install_crash_records(move |reason| log.crashed(reason));
+            // SAFETY: none; the write faults on purpose.
+            unsafe { std::ptr::write_volatile(std::ptr::null_mut::<u32>(), 1) };
+            unreachable!();
+        }
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-win-crash-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "restart::tests::an_access_violation_leaves_a_record_then_goes_to_windows",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD, &dir)
+            .status()
+            .unwrap();
+        let record = std::fs::read_to_string(dir.join(CRASH_FILE)).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            status.code().map(|c| c as u32),
+            Some(0xc000_0005),
+            "{record}"
+        );
+        assert!(record.starts_with("--- ") && record.lines().next().unwrap().ends_with(" crash"));
+        assert!(
+            record.contains("unhandled exception 0xc0000005 at "),
+            "{record}"
+        );
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(record.contains(&format!("\n  {name}+0x")), "{record}");
+    }
+
+    /// A crash's place reads as the module's file name and the offset in it, which the
+    /// build's .pdb resolves; an address outside every module stays bare. The stack names
+    /// this test program among its frames.
+    #[test]
+    fn a_crash_names_the_module_and_offset_of_its_places() {
+        let place = |address: usize| {
+            let mut buf = [0u8; 512];
+            let mut out = Cursor::new(&mut buf[..]);
+            write_place(&mut out, address);
+            written(&out).to_owned()
+        };
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+        let address = a_crash_names_the_module_and_offset_of_its_places as fn() as usize;
+        let mut base = HMODULE::default();
+        // SAFETY: as in `write_place`.
+        unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                PCWSTR(address as *const u16),
+                &mut base,
+            )
+        }
+        .unwrap();
+        assert_eq!(
+            place(address),
+            format!("{name}+{:#x}", address - base.0 as usize)
+        );
+        assert_eq!(place(0x10), "0x10");
+        let mut buf = [0u8; REASON_BYTES];
+        let mut out = Cursor::new(&mut buf[..]);
+        write_stack(&mut out);
+        let stack = written(&out);
+        assert!(stack.starts_with("\nstack:"), "{stack}");
+        assert!(stack.contains(&format!("\n  {name}+0x")), "{stack}");
+    }
 
     /// A guard file of its own, under the workspace target folder on D:.
     fn guard_file(test: &str) -> PathBuf {

@@ -125,7 +125,8 @@ pub use pixels::sum_rows_u16;
 pub use process::{Liveness, end_programs_at, liveness, open_to_wait, wait_for_exit};
 pub use recycle::{RecycleError, recycle_file};
 pub use restart::{
-    MAX_RESTARTS, RESTART_WINDOW_SECS, RestartGuard, catch_panic, install_crash_handlers, relaunch,
+    CrashLog, MAX_RESTARTS, RESTART_WINDOW_SECS, RestartGuard, catch_panic, install_crash_handlers,
+    install_crash_records, relaunch,
 };
 pub use save_failure::SaveFailure;
 pub use shell_surface::{

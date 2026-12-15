@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use snip_ui::client::instance_name;
 use snip_ui::{USAGE, parse_ask};
-use snip_win::{Launch, print_to_console, single_instance};
+use snip_win::{CrashLog, Launch, install_crash_records, print_to_console, single_instance};
 
 fn main() -> ExitCode {
     snip_win::mark_test_hooks!();
@@ -32,6 +32,12 @@ fn main() -> ExitCode {
     // `cool` with no copy running: nothing holds a GPU, nothing to start.
     if ask == snip_ui::Ask::Cool {
         return ExitCode::SUCCESS;
+    }
+    // A crash leaves a record in Core's `logs\panic.log` (where it was, as module offsets
+    // the build's .pdb resolves), then goes on to Windows' own report.
+    if let Some(dir) = snip_ui::client::data_dir() {
+        let log = CrashLog::open(&dir.join("logs"));
+        install_crash_records(move |reason| log.crashed(&format!("facet-ui {reason}")));
     }
     // Only the copy that runs reads (a forwarding one would read for nothing), and before
     // GPUI starts, so the reads overlap its start.

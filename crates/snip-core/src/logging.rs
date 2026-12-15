@@ -3,8 +3,7 @@
 //!
 //! Never log window titles or what is on the clipboard.
 
-use std::fs::File;
-use std::io::{Cursor, Write};
+use std::io::Write;
 use std::path::Path;
 
 use tracing_appender::non_blocking::WorkerGuard;
@@ -77,53 +76,8 @@ fn append_panic(file: &Path, text: &str) {
     );
 }
 
-/// Crash records, in `panic.log` beside the panic records: the file is opened when Core
-/// starts, and a record is written from a buffer on the stack, so writing one in a crash
-/// opens and allocates nothing.
-pub struct CrashLog {
-    file: Option<File>,
-}
-
-impl CrashLog {
-    /// Opens `logs_dir\panic.log` for appending; without it, records are dropped.
-    pub fn open(logs_dir: &Path) -> CrashLog {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(logs_dir.join(PANIC_FILE))
-            .ok();
-        CrashLog { file }
-    }
-
-    /// Starts a crash record: the local time and the reason.
-    pub fn crashed(&self, reason: &str) {
-        // SAFETY: plain call.
-        let t = unsafe { GetLocalTime() };
-        let mut buf = [0u8; 40];
-        let mut head = Cursor::new(&mut buf[..]);
-        let _ = writeln!(
-            head,
-            "--- {:04}-{:02}-{:02} {:02}:{:02}:{:02} crash",
-            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
-        );
-        let n = usize::try_from(head.position()).unwrap_or(0);
-        self.write(&buf[..n]);
-        self.write(reason.as_bytes());
-        self.write(b"\n");
-    }
-
-    /// Ends the record with what was done about the crash.
-    pub fn outcome(&self, text: &str) {
-        self.write(text.as_bytes());
-        self.write(b"\n");
-    }
-
-    fn write(&self, bytes: &[u8]) {
-        if let Some(mut f) = self.file.as_ref() {
-            let _ = f.write_all(bytes);
-        }
-    }
-}
+/// Crash records, in `panic.log` beside the panic records (shared with facet-ui).
+pub use snip_win::CrashLog;
 
 #[cfg(test)]
 mod tests {
