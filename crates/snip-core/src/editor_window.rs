@@ -1523,9 +1523,9 @@ impl Editor {
                     s.pacer.ensure_nominal(hwnd);
                     if s.pacer.on_signal_wake(woke) {
                         let (sample, comp) = s.sample_for_stretch();
-                        let _ = s
-                            .pacer
-                            .observe_stretch(sample, comp, vblank_guard::qpc_freq());
+                        let _ =
+                            s.pacer
+                                .observe_stretch(woke, sample, comp, vblank_guard::qpc_freq());
                     }
                 }
             }
@@ -1928,8 +1928,11 @@ impl State {
         self.poll_copy();
         // Losing the activation comes before any paste in another window: a held copy goes
         // now. Before the unsaved question, which takes most messages while it asks.
-        if msg == WM_ACTIVATE && (wp.0 & 0xffff) as u32 == WA_INACTIVE {
-            self.fire_held_copy(true);
+        if msg == WM_ACTIVATE {
+            self.pacer.clear_fixed_backoff();
+            if (wp.0 & 0xffff) as u32 == WA_INACTIVE {
+                self.fire_held_copy(true);
+            }
         }
         if msg == WM_TIMER && wp.0 == AUTO_COPY_TIMER {
             self.fire_held_copy(false);
@@ -4948,7 +4951,6 @@ impl State {
         if driven && self.show && self.last.is_some() && !in_hand {
             self.schedule_pending = true;
             self.deferred = true;
-            self.pacer.note_demand_lazy();
             return;
         }
         self.schedule_pending = false;
@@ -4972,9 +4974,6 @@ impl State {
             self.paint_logged(took_signal);
         } else {
             self.deferred = true;
-            if self.show {
-                self.pacer.note_demand_lazy();
-            }
         }
     }
 
@@ -5575,7 +5574,6 @@ impl State {
             } else {
                 self.pacer.disarm_cooldown();
                 self.anim_boost = None;
-                self.pacer.note_demand(present_ts);
             }
         } else {
             self.pacer.disarm_cooldown();
@@ -9381,6 +9379,7 @@ mod tests {
             s.show = true;
             let stretched = (freq as f64 / 60.0).round() as u64;
             assert!(s.pacer.observe_stretch(
+                Instant::now(),
                 None,
                 Some(compositor_stats::DetailedCounts {
                     frame: 10,
@@ -9469,6 +9468,7 @@ mod tests {
             s.show = true;
             let stretched = (freq as f64 / 60.0).round() as u64;
             assert!(s.pacer.observe_stretch(
+                Instant::now(),
                 None,
                 Some(compositor_stats::DetailedCounts {
                     frame: 10,
@@ -9578,6 +9578,7 @@ mod tests {
             s.show = true;
             let stretched = (freq as f64 / 5.0).round() as u64;
             assert!(s.pacer.observe_stretch(
+                Instant::now(),
                 None,
                 Some(compositor_stats::DetailedCounts {
                     frame: 10,
@@ -9717,6 +9718,7 @@ mod tests {
             s.show = true;
             let stretched = (freq as f64 / 60.0).round() as u64;
             assert!(s.pacer.observe_stretch(
+                Instant::now(),
                 None,
                 Some(compositor_stats::DetailedCounts {
                     frame: 10,
@@ -9836,6 +9838,7 @@ mod tests {
             s.show = true;
             let stretched = (freq as f64 / 60.0).round() as u64;
             assert!(s.pacer.observe_stretch(
+                Instant::now(),
                 None,
                 Some(compositor_stats::DetailedCounts {
                     frame: 10,

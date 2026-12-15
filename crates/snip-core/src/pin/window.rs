@@ -96,8 +96,16 @@ const LANDED_MS: u32 = 500;
 /// Timer id: drops the compositor clock boost once a zoom burst or animation settles.
 const TIMER_BOOST: usize = 9;
 /// How long a zoom step or DirectComposition animation holds a compositor clock boost before
-/// dropping cleanly (covers `motion::FAST_MS` = 167 ms and consecutive wheel steps).
-const BOOST_MS: u32 = 260;
+/// dropping cleanly (`200 ms` covers `motion::FAST_MS` = 167 ms with 2 frames margin; events
+/// arriving while already boosted extend by one tick via [`PinState::boost_extended`] without
+/// calling `SetTimer` on every zoom step).
+const BOOST_MS: u32 = 200;
+/// Consecutive zoom steps skipped before re-sampling compositor refresh statistics once fixed
+/// nominal refresh has been confirmed on this pin.
+const FIXED_ZOOM_RECHECK_STEPS: u16 = 64;
+/// Refresh-period stretch factor above nominal refresh that confirms VRR / DRR before acquiring
+/// a timed pin motion boost (matches `vrr_pacer::VRR_PERIOD_FACTOR`).
+const PIN_VRR_PERIOD_FACTOR: f64 = 1.15;
 /// Every timer a pin window sets.
 const TIMERS: [usize; 8] = [
     TIMER_CLOSED,
@@ -166,6 +174,12 @@ pub(super) struct PinState {
     /// The compositor's clock boosted while it zooms or plays a DirectComposition animation
     /// (hover, opacity fade, close/hide/show), released by [`TIMER_BOOST`] or hide/park/close.
     motion_boost: Cell<Option<snip_render::ClockBoost>>,
+    /// Set when another zoom step or animation occurs while `motion_boost` is already active so
+    /// [`TIMER_BOOST`] extends by one periodic tick without resetting `SetTimer` on every step.
+    boost_extended: Cell<bool>,
+    /// Gates `motion_boost` to displays actually running below nominal refresh (VRR / DRR) so
+    /// fixed-rate desktops incur zero boost acquisitions or timer work.
+    boost_gate: Cell<PinBoostGate>,
     hovered: Cell<bool>,
     /// A `WM_MOUSELEAVE` is asked for ([`track_leave`]) and has not come yet. Forgotten at a
     /// give-back, as whatever Windows tracked went with the overlay: the next move over the
@@ -218,7 +232,126 @@ pub(super) struct PinState {
     pub(super) trace: RefCell<Option<PinTrace>>,
     /// Mirrors `trace.borrow().is_some()` so high-frequency `WM_MOUSEMOVE` skips `RefCell::borrow()`.
     trace_active: Cell<bool>,
+    #[cfg(test)]
+    boost_timer_arms: Cell<u32>,
+    #[cfg(test)]
+    boost_samples: RefCell<std::collections::VecDeque<Option<compositor_stats::DetailedCounts>>>,
+    #[cfg(test)]
+    boost_sample_queries: Cell<u32>,
     notes: Notes,
+}
+
+/// Lightweight fixed-vs-VRR/DRR gate for a pin's timed [`PinState::motion_boost`].
+///
+/// Compares the actual display refresh interval from `DCompositionGetTargetStatistics` against
+/// the monitor's nominal refresh period (`EnumDisplaySettingsW`). On a fixed-rate desktop,
+/// returns `false` so zoom bursts and hover/close/opacity animations neither call
+/// `DCompositionBoostCompositorClock` nor arm `TIMER_BOOST`.
+#[derive(Debug, Clone, Copy, Default)]
+struct PinBoostGate {
+    nominal_checked: bool,
+    nominal_period: Option<std::time::Duration>,
+    comp_snap: Option<compositor_stats::DetailedCounts>,
+    last_stretched: bool,
+    fixed_zoom_skips: u16,
+    #[cfg(test)]
+    test_period_locked: bool,
+}
+
+impl PinBoostGate {
+    fn ensure_nominal(&mut self, hwnd: HWND) {
+        if self.nominal_checked {
+            return;
+        }
+        self.nominal_checked = true;
+        self.nominal_period = crate::late_latch::monitor_hz(hwnd)
+            .filter(|&hz| hz > 0.0)
+            .map(|hz| std::time::Duration::from_secs_f64(1.0 / hz));
+    }
+
+    fn invalidate_display(&mut self) {
+        self.comp_snap = None;
+        self.last_stretched = false;
+        self.fixed_zoom_skips = 0;
+        #[cfg(test)]
+        if self.test_period_locked {
+            return;
+        }
+        self.nominal_checked = false;
+        self.nominal_period = None;
+    }
+
+    fn seed_baseline(&mut self, comp: Option<compositor_stats::DetailedCounts>) {
+        if self.comp_snap.is_none() && comp.is_some() {
+            self.comp_snap = comp;
+        }
+    }
+
+    fn note_boost_dropped(&mut self, comp: Option<compositor_stats::DetailedCounts>) {
+        if comp.is_some() {
+            self.comp_snap = comp;
+        }
+        self.fixed_zoom_skips = 0;
+    }
+
+    fn needs_boost(
+        &mut self,
+        hwnd: HWND,
+        from_zoom: bool,
+        sample_fn: impl FnOnce() -> Option<compositor_stats::DetailedCounts>,
+        qpc_freq: i64,
+    ) -> bool {
+        if from_zoom && self.fixed_zoom_skips > 0 {
+            self.fixed_zoom_skips -= 1;
+            return false;
+        }
+        if !from_zoom {
+            self.fixed_zoom_skips = 0;
+        }
+        self.ensure_nominal(hwnd);
+        let Some(period) = self.nominal_period else {
+            return false;
+        };
+        if qpc_freq <= 0 {
+            return false;
+        }
+        let Some(now_comp) = sample_fn() else {
+            return false;
+        };
+        let nominal_ticks = qpc_freq as f64 * period.as_secs_f64();
+        let threshold = nominal_ticks * PIN_VRR_PERIOD_FACTOR;
+        if now_comp.vblank_duration > 0 && (now_comp.vblank_duration as f64) > threshold {
+            self.comp_snap = Some(now_comp);
+            self.last_stretched = true;
+            return true;
+        }
+        let Some(prev) = self.comp_snap else {
+            self.comp_snap = Some(now_comp);
+            return false;
+        };
+        let dr = now_comp.refreshes.wrapping_sub(prev.refreshes);
+        if dr < 2 {
+            return self.last_stretched;
+        }
+        self.comp_snap = Some(now_comp);
+        let stretched = now_comp
+            .presented_time
+            .checked_sub(prev.presented_time)
+            .filter(|&dt| dt > 0)
+            .is_some_and(|dt| (dt as f64 / f64::from(dr)) > threshold);
+        self.last_stretched = stretched;
+        if !stretched && from_zoom {
+            self.fixed_zoom_skips = FIXED_ZOOM_RECHECK_STEPS;
+        }
+        stretched
+    }
+
+    #[cfg(test)]
+    fn set_nominal_for_test(&mut self, period: Option<std::time::Duration>) {
+        self.nominal_checked = true;
+        self.nominal_period = period;
+        self.test_period_locked = true;
+    }
 }
 
 /// Where a pin's view is and how it shows ([`place_view`]).
@@ -323,6 +456,25 @@ impl PinState {
         has
     }
 
+    fn has_drag_boost(&self) -> bool {
+        let held = self.drag_boost.take();
+        let has = held.is_some();
+        self.drag_boost.set(held);
+        has
+    }
+
+    fn sample_boost_comp(&self) -> Option<compositor_stats::DetailedCounts> {
+        #[cfg(test)]
+        {
+            self.boost_sample_queries
+                .set(self.boost_sample_queries.get() + 1);
+            if let Some(sample) = self.boost_samples.borrow_mut().pop_front() {
+                return sample;
+            }
+        }
+        compositor_stats::detailed_counts()
+    }
+
     pub(super) fn set_trace(&self, trace: Option<PinTrace>) {
         self.trace_active.set(trace.is_some());
         self.trace.replace(trace);
@@ -416,6 +568,12 @@ impl PinWindow {
             grab: Cell::new(None),
             drag_boost: Cell::new(None),
             motion_boost: Cell::new(None),
+            boost_extended: Cell::new(false),
+            boost_gate: Cell::new({
+                let mut g = PinBoostGate::default();
+                g.seed_baseline(compositor_stats::detailed_counts());
+                g
+            }),
             hovered: Cell::new(false),
             tracked: Cell::new(false),
             settle_ticks: Cell::new(0),
@@ -440,6 +598,12 @@ impl PinWindow {
             destroyed: Cell::new(false),
             trace: RefCell::new(None),
             trace_active: Cell::new(false),
+            #[cfg(test)]
+            boost_timer_arms: Cell::new(0),
+            #[cfg(test)]
+            boost_samples: RefCell::new(std::collections::VecDeque::new()),
+            #[cfg(test)]
+            boost_sample_queries: Cell::new(0),
             notes: Rc::clone(notes),
         });
         // The window procedure holds one count of the state until WM_NCDESTROY.
@@ -462,6 +626,11 @@ impl PinWindow {
         s.opacity.set(100);
         s.drag_boost.take();
         s.motion_boost.take();
+        s.boost_extended.set(false);
+        let mut gate = s.boost_gate.get();
+        gate.invalidate_display();
+        gate.seed_baseline(compositor_stats::detailed_counts());
+        s.boost_gate.set(gate);
         s.grab.set(None);
         s.hovered.set(false);
         s.tracked.set(false);
@@ -513,6 +682,10 @@ impl PinWindow {
         self.state.set_trace(None);
         self.state.drag_boost.take();
         self.state.motion_boost.take();
+        self.state.boost_extended.set(false);
+        let mut gate = self.state.boost_gate.get();
+        gate.invalidate_display();
+        self.state.boost_gate.set(gate);
         self.state.grab.set(None);
         if let Some(c) = self.state.chrome.borrow().as_ref() {
             let _ = c.layer.hide_now();
@@ -547,6 +720,10 @@ impl Drop for PinWindow {
     fn drop(&mut self) {
         self.state.drag_boost.take();
         self.state.motion_boost.take();
+        self.state.boost_extended.set(false);
+        let mut gate = self.state.boost_gate.get();
+        gate.invalidate_display();
+        self.state.boost_gate.set(gate);
         self.state.dropping.set(true);
         if self.state.destroyed.get() {
             // Its handle may name another window by now.
@@ -586,7 +763,7 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
         let size = window_rect(hwnd).size();
         let opacity = f32::from(s.opacity.get()) / 100.0;
         let ms = motion::FAST_MS as u32 + 17;
-        boost_motion(hwnd, s, ms);
+        boost_motion(hwnd, s, ms, false);
         let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
         let faded = s
             .layer
@@ -648,7 +825,7 @@ pub(super) fn hide(hwnd: HWND, s: &PinState, animate: bool) {
         let size = window_rect(hwnd).size();
         let opacity = f32::from(s.opacity.get()) / 100.0;
         let ms = motion::FAST_MS as u32 + 17;
-        boost_motion(hwnd, s, ms);
+        boost_motion(hwnd, s, ms, false);
         let faded = s
             .layer
             .fade_out(size, opacity)
@@ -687,7 +864,7 @@ pub(super) fn show(hwnd: HWND, s: &PinState, visible: bool) {
     let size = window_rect(hwnd).size();
     let opacity = f32::from(s.opacity.get()) / 100.0;
     let shown = if s.animate.get() {
-        boost_motion(hwnd, s, BOOST_MS);
+        boost_motion(hwnd, s, BOOST_MS, false);
         s.layer.fade_in(size, opacity)
     } else {
         s.layer.unfade(opacity)
@@ -807,26 +984,56 @@ fn hide_windows(hwnd: HWND, s: &PinState) {
 }
 
 /// Holds a compositor clock boost for `ms` ms while a pin zooms or plays a DirectComposition
-/// animation, refreshing [`TIMER_BOOST`] without stacking extra boost calls. Drops cleanly if
-/// the timer cannot be armed so a boost never leaks.
-fn boost_motion(hwnd: HWND, s: &PinState, ms: u32) {
-    let held = s
-        .motion_boost
-        .take()
-        .or_else(snip_render::ClockBoost::start);
-    if held.is_some() {
-        // SAFETY: our window, on this thread; setting the same timer id replaces its deadline.
+/// animation on a VRR / DRR display, skipping both boost acquisition and timer arming on
+/// fixed-rate desktops. Repeated events while already boosted mark [`PinState::boost_extended`]
+/// so [`TIMER_BOOST`] stays active without resetting `SetTimer` on every zoom step.
+fn boost_motion(hwnd: HWND, s: &PinState, ms: u32, from_zoom: bool) {
+    if s.has_drag_boost() {
+        return;
+    }
+    let holding = {
+        let held = s.motion_boost.take();
+        let has = held.is_some();
+        s.motion_boost.set(held);
+        has
+    };
+    if holding {
+        s.boost_extended.set(true);
+        return;
+    }
+    let mut gate = s.boost_gate.get();
+    let need = gate.needs_boost(
+        hwnd,
+        from_zoom,
+        || s.sample_boost_comp(),
+        vblank_guard::qpc_freq(),
+    );
+    s.boost_gate.set(gate);
+    if !need {
+        return;
+    }
+    if let Some(held) = snip_render::ClockBoost::start() {
+        // SAFETY: our window, on this thread; periodic timer extended via `boost_extended`.
         if unsafe { SetTimer(Some(hwnd), TIMER_BOOST, ms, None) } != 0 {
-            s.motion_boost.set(held);
+            #[cfg(test)]
+            s.boost_timer_arms.set(s.boost_timer_arms.get() + 1);
+            s.boost_extended.set(false);
+            s.motion_boost.set(Some(held));
         }
     }
 }
 
-/// Drops any active [`PinState::motion_boost`] and cancels [`TIMER_BOOST`].
+/// Drops any active [`PinState::motion_boost`] and cancels [`TIMER_BOOST`]. No-op (zero
+/// syscalls) when no motion boost is held.
 fn drop_motion_boost(hwnd: HWND, s: &PinState) {
-    // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
-    let _ = unsafe { KillTimer(Some(hwnd), TIMER_BOOST) };
-    s.motion_boost.take();
+    s.boost_extended.set(false);
+    if s.motion_boost.take().is_some() {
+        // SAFETY: our window's timer, on this thread.
+        let _ = unsafe { KillTimer(Some(hwnd), TIMER_BOOST) };
+        let mut gate = s.boost_gate.get();
+        gate.note_boost_dropped(s.sample_boost_comp());
+        s.boost_gate.set(gate);
+    }
 }
 
 /// The chrome shows what the pin's state asks: the ring's glow while it is hovered, dragged
@@ -1248,7 +1455,7 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
         return;
     }
     let was = placed_now(hwnd, s);
-    boost_motion(hwnd, s, BOOST_MS);
+    boost_motion(hwnd, s, BOOST_MS, true);
     let before = was.view;
     let view = pin_zoom_around(before, s.picture.get(), zoom, anchor);
     s.zoom.set(zoom);
@@ -1507,7 +1714,7 @@ pub(super) fn set_opacity(hwnd: HWND, s: &PinState, percent: u8, fade: bool) {
     s.opacity.set(percent);
     let to = f32::from(percent) / 100.0;
     let shown = if fade && s.animate.get() {
-        boost_motion(hwnd, s, BOOST_MS);
+        boost_motion(hwnd, s, BOOST_MS, false);
         s.layer.fade_to(f32::from(before) / 100.0, to)
     } else {
         s.layer.set_opacity(to)
@@ -1907,6 +2114,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 fn destroyed(s: &PinState) {
     s.drag_boost.take();
     s.motion_boost.take();
+    s.boost_extended.set(false);
     s.destroyed.set(true);
     if s.dropping.get() {
         return;
@@ -2008,7 +2216,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
                 s.hovered.set(true);
                 s.note(PinEvent::HoverEnter(id));
                 if s.animate.get() {
-                    boost_motion(hwnd, s, BOOST_MS);
+                    boost_motion(hwnd, s, BOOST_MS, false);
                 }
                 sync_chrome(s);
                 let cs = s.trace_on().then(vblank_guard::qpc_now);
@@ -2143,6 +2351,9 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
         // The spare window (no pin, or a closed one) only takes the default handling.
         WM_DPICHANGED | WM_DISPLAYCHANGE if s.closing.get() || id.0 == 0 => None,
         WM_DPICHANGED => {
+            let mut gate = s.boost_gate.get();
+            gate.invalidate_display();
+            s.boost_gate.set(gate);
             let dpi = u32::from((wp.0 & 0xffff) as u16);
             s.note(PinEvent::DpiChanged {
                 id,
@@ -2151,6 +2362,9 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         WM_DISPLAYCHANGE => {
+            let mut gate = s.boost_gate.get();
+            gate.invalidate_display();
+            s.boost_gate.set(gate);
             keep_on_screen(hwnd, s);
             None
         }
@@ -2218,7 +2432,9 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == TIMER_BOOST => {
-            drop_motion_boost(hwnd, s);
+            if !s.boost_extended.replace(false) {
+                drop_motion_boost(hwnd, s);
+            }
             Some(LRESULT(0))
         }
         _ => None,
@@ -2247,7 +2463,7 @@ fn leave(hwnd: HWND, s: &PinState) {
         let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
         s.note(PinEvent::HoverLeave(s.id.get()));
         if s.animate.get() {
-            boost_motion(hwnd, s, BOOST_MS);
+            boost_motion(hwnd, s, BOOST_MS, false);
         }
         sync_chrome(s);
         let cs = s.trace_on().then(vblank_guard::qpc_now);
@@ -3213,9 +3429,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Failing-first test: zooming, animated hover/leave, and animated close hold a timed
-    /// compositor clock boost (`motion_boost`) and drop it cleanly on timer expiry, hide,
-    /// close completion, park, and reset (zero idle boosts or timers).
+    fn pin_comp(
+        refreshes: u32,
+        vblank: u64,
+        presented_time: u64,
+    ) -> compositor_stats::DetailedCounts {
+        compositor_stats::DetailedCounts {
+            frame: u64::from(refreshes),
+            presents: refreshes,
+            refreshes,
+            vblank_duration: vblank,
+            presented_time,
+        }
+    }
+
+    fn seed_pin_gate(s: &PinState, vrr: bool) {
+        let freq = vblank_guard::qpc_freq();
+        let p240 = std::time::Duration::from_nanos(4_166_667);
+        let p240_ticks = (freq as f64 / 240.0).round() as u64;
+        let p60_ticks = (freq as f64 / 60.0).round() as u64;
+        let mut gate = PinBoostGate::default();
+        gate.set_nominal_for_test(Some(p240));
+        gate.seed_baseline(Some(pin_comp(100, p240_ticks, 10_000_000)));
+        s.boost_gate.set(gate);
+        let mut q = s.boost_samples.borrow_mut();
+        q.clear();
+        let step_ticks = if vrr { p60_ticks } else { p240_ticks };
+        let mut r = 100u32;
+        let mut pt = 10_000_000u64;
+        for _ in 0..24 {
+            r += 20;
+            pt += 20 * step_ticks;
+            q.push_back(Some(pin_comp(r, p240_ticks, pt)));
+        }
+    }
+
+    /// Failing-first test: under VRR/DRR, zooming, animated hover/leave, and animated close hold
+    /// a timed compositor clock boost (`motion_boost`) and drop it cleanly on timer expiry, hide,
+    /// close completion, park, and reset (zero idle boosts or timers); on a fixed-rate desktop,
+    /// none of them acquires a boost or arms `TIMER_BOOST`.
     #[test]
     fn pin_zoom_hover_and_close_hold_timed_motion_boost_without_leaking() {
         let Some(probe) = snip_render::ClockBoost::start() else {
@@ -3223,17 +3475,54 @@ mod tests {
         };
         drop(probe);
 
+        // 0. Fixed-rate 240 Hz desktop: zero boosts and zero timer arms across zoom, hover, close.
+        let (_fixed_pins, fixed_hwnd, fixed_s) = pin(120, 80, Point { x: 100, y: 100 });
+        seed_pin_gate(&fixed_s, false);
+        fixed_s.boost_sample_queries.set(0);
+        for _ in 0..10 {
+            ctrl_wheel(fixed_hwnd, 1, Point { x: 160, y: 140 });
+        }
+        assert!(
+            !fixed_s.has_motion_boost(),
+            "fixed 240 Hz desktop must not acquire motion_boost on zoom"
+        );
+        assert_eq!(
+            fixed_s.boost_timer_arms.get(),
+            0,
+            "fixed 240 Hz desktop must not arm TIMER_BOOST on zoom"
+        );
+        assert_eq!(
+            fixed_s.boost_sample_queries.get(),
+            1,
+            "fixed 240 Hz zoom burst must skip repeated compositor stat queries"
+        );
+        fixed_s.animate.set(true);
+        send(fixed_hwnd, WM_MOUSEMOVE, 0, Point { x: 40, y: 40 });
+        assert!(
+            !fixed_s.has_motion_boost(),
+            "fixed 240 Hz desktop must not acquire motion_boost on hover"
+        );
+        send(fixed_hwnd, WM_MOUSELEAVE, 0, Point::default());
+        assert!(!fixed_s.has_motion_boost());
+        start_close(fixed_hwnd, &fixed_s);
+        assert!(
+            !fixed_s.has_motion_boost(),
+            "fixed 240 Hz desktop must not acquire motion_boost on close"
+        );
+        assert_eq!(fixed_s.boost_timer_arms.get(), 0);
+
         let (_pins, hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
+        seed_pin_gate(&s, true);
         assert!(
             !s.has_motion_boost(),
             "idle pin holds no motion clock boost"
         );
 
-        // 1. Ctrl+wheel zoom holds motion_boost and drops it when TIMER_BOOST fires.
+        // 1. Ctrl+wheel zoom holds motion_boost under VRR and drops it when TIMER_BOOST fires.
         ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
         assert!(
             s.has_motion_boost(),
-            "Ctrl+wheel zoom must acquire a timed motion clock boost"
+            "Ctrl+wheel zoom must acquire a timed motion clock boost under VRR"
         );
         send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
         assert!(
@@ -3242,7 +3531,7 @@ mod tests {
         );
 
         // 2. Hover enter/leave with animations off does not acquire a boost; with animations on
-        //    it acquires motion_boost and drops it cleanly on TIMER_BOOST.
+        //    it acquires motion_boost under VRR and drops it cleanly on TIMER_BOOST.
         send(hwnd, WM_MOUSEMOVE, 0, Point { x: 40, y: 40 });
         assert!(
             !s.has_motion_boost(),
@@ -3253,14 +3542,14 @@ mod tests {
         send(hwnd, WM_MOUSEMOVE, 0, Point { x: 40, y: 40 });
         assert!(
             s.has_motion_boost(),
-            "animated hover enter must acquire motion_boost"
+            "animated hover enter must acquire motion_boost under VRR"
         );
         send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
         assert!(!s.has_motion_boost());
         send(hwnd, WM_MOUSELEAVE, 0, Point::default());
         assert!(
             s.has_motion_boost(),
-            "animated hover leave must acquire motion_boost"
+            "animated hover leave must acquire motion_boost under VRR"
         );
         send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
         assert!(!s.has_motion_boost());
@@ -3269,7 +3558,7 @@ mod tests {
         start_close(hwnd, &s);
         assert!(
             s.has_motion_boost(),
-            "animated close fade must hold motion_boost"
+            "animated close fade must hold motion_boost under VRR"
         );
         send(hwnd, WM_TIMER, TIMER_CLOSED, Point::default());
         assert!(
@@ -3279,6 +3568,7 @@ mod tests {
 
         // 4. Non-animated hide, park, and reset mid-zoom never leak motion_boost.
         let (pins, hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
+        seed_pin_gate(&s, true);
         ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
         assert!(s.has_motion_boost());
         hide(hwnd, &s, false);
@@ -3287,6 +3577,7 @@ mod tests {
         let w = &pins.pins[0].window;
         w.reset(PinId(77), Size { w: 120, h: 80 }, false);
         fake_screen(&s);
+        seed_pin_gate(&s, true);
         ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
         assert!(s.has_motion_boost());
         w.park();
@@ -3294,9 +3585,44 @@ mod tests {
 
         w.reset(PinId(78), Size { w: 120, h: 80 }, false);
         fake_screen(&s);
+        seed_pin_gate(&s, true);
         ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
         assert!(s.has_motion_boost());
         w.reset(PinId(79), Size { w: 120, h: 80 }, false);
         assert!(!s.has_motion_boost(), "reset must drop motion_boost");
+    }
+
+    /// Failing-first test: a smooth zoom burst under VRR must arm `TIMER_BOOST` once and
+    /// extend via `boost_extended` rather than resetting the Win32 timer on every changed step.
+    #[test]
+    fn pin_zoom_burst_does_not_reset_boost_timer_on_every_step() {
+        let Some(probe) = snip_render::ClockBoost::start() else {
+            return;
+        };
+        drop(probe);
+
+        let (_pins, hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
+        seed_pin_gate(&s, true);
+        for _ in 0..8 {
+            ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
+        }
+        assert!(s.has_motion_boost(), "VRR zoom burst acquires motion_boost");
+        assert_eq!(
+            s.boost_timer_arms.get(),
+            1,
+            "zoom burst must arm TIMER_BOOST once, not reset on every step; armed {} times",
+            s.boost_timer_arms.get()
+        );
+        // First TIMER_BOOST tick consumes the extension and keeps boost alive; second drops it.
+        send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
+        assert!(
+            s.has_motion_boost(),
+            "extended boost must survive the first TIMER_BOOST tick"
+        );
+        send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
+        assert!(
+            !s.has_motion_boost(),
+            "idle TIMER_BOOST tick must drop motion_boost"
+        );
     }
 }

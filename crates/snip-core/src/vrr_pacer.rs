@@ -77,6 +77,10 @@ pub(crate) const VRR_ACTIVE_RECHECK: Duration = Duration::from_millis(250);
 /// (2 x 250 ms = 500 ms sustained nominal refresh).
 const ACTIVE_FIXED_STREAK: u8 = 2;
 
+/// Backoff after confirming fixed nominal refresh on a slower stream (such as a 125 Hz drag
+/// on a fixed 240 Hz desktop), avoiding redundant stretch statistics queries on every move.
+const FIXED_PROBE_BACKOFF: Duration = Duration::from_secs(1);
+
 /// Previous sample captured on a stretched wake while confirming VRR.
 #[derive(Debug, Clone, Copy)]
 struct StretchProbe {
@@ -99,12 +103,13 @@ pub(crate) struct VrrPacer {
     nominal_checked: bool,
     /// Monitor's nominal refresh period from `EnumDisplaySettingsW`; `None` if unknown.
     nominal_period: Option<Duration>,
-    /// Earliest moment a currently deferred frame was demanded (input or animation continuation).
-    demand_at: Option<Instant>,
     /// Timestamp of the last presented frame's completion.
     last_present_at: Option<Instant>,
     /// Prior stretched-wait sample awaiting confirmation on the next stretched wake.
     stretch_probe: Option<StretchProbe>,
+    /// Suppresses repeat stretch probes for [`FIXED_PROBE_BACKOFF`] once display statistics
+    /// confirm fixed nominal refresh on a slower input stream (e.g. 125 Hz drag at 240 Hz).
+    fixed_confirmed_until: Option<Instant>,
     /// Confirmed VRR mode: input-driven changed frames use `SyncInterval = 0` rate-limited to
     /// `vrr_input_interval()`, coalescing faster drag moves onto a lazy one-shot timer; non-drag
     /// animations stay paced by `frame_waitable` (`SyncInterval = 1`).
@@ -138,9 +143,9 @@ impl VrrPacer {
             monitor: 0,
             nominal_checked: false,
             nominal_period: None,
-            demand_at: None,
             last_present_at: None,
             stretch_probe: None,
+            fixed_confirmed_until: None,
             vrr_active: false,
             idle_snap: None,
             active_recheck_at: None,
@@ -193,7 +198,7 @@ impl VrrPacer {
     /// the new display mode is measured afresh.
     pub(crate) fn invalidate_display(&mut self) {
         self.clear_vrr();
-        self.demand_at = None;
+        self.fixed_confirmed_until = None;
         #[cfg(test)]
         if self.test_period_locked {
             return;
@@ -201,6 +206,12 @@ impl VrrPacer {
         self.monitor = 0;
         self.nominal_checked = false;
         self.nominal_period = None;
+    }
+
+    /// Clears the fixed-rate probe backoff (e.g. on window activation, when a VRR game may
+    /// have just appeared behind the editor). Zero syscalls.
+    pub(crate) fn clear_fixed_backoff(&mut self) {
+        self.fixed_confirmed_until = None;
     }
 
     /// Checks whether `hwnd` moved onto a different monitor (e.g. from a 240 Hz VRR monitor
@@ -219,41 +230,33 @@ impl VrrPacer {
     /// Resets transient session timing after swap-chain recovery.
     pub(crate) fn reset_session(&mut self) {
         self.clear_vrr();
-        self.demand_at = None;
         self.last_present_at = None;
+        self.fixed_confirmed_until = None;
     }
 
-    /// Records that a new frame is demanded at `now` (kept as the earliest demand since the
-    /// last present). Zero syscalls.
-    pub(crate) fn note_demand(&mut self, now: Instant) {
-        self.demand_at.get_or_insert(now);
-    }
-
-    /// Records that a new frame is demanded now, skipping `Instant::now()` if a demand is
-    /// already recorded for this pending frame (keeps high-rate fixed-desktop drags syscall-free).
-    pub(crate) fn note_demand_lazy(&mut self) {
-        if self.demand_at.is_none() {
-            self.demand_at = Some(Instant::now());
-        }
-    }
-
-    /// Called when `frame_waitable` signals on the fixed-rate path (`!vrr_active`).
-    /// Returns `true` only when the wait stretched past [`STRETCH_WAIT_FACTOR`] times the
-    /// monitor's nominal period, meaning the caller should sample display statistics and call
-    /// [`Self::observe_stretch`]. Returns `false` with zero syscalls on fixed-rate desktops.
+    /// Called when `frame_waitable` signals on the fixed-rate path (`!vrr_active`), reusing
+    /// the loop's wake timestamp `now`. Returns `true` only when the gap since the previous
+    /// present falls in `(STRETCH_WAIT_FACTOR * nominal_period, VRR_IDLE_RECHECK)` and we are
+    /// not inside [`FIXED_PROBE_BACKOFF`], meaning the caller should sample display statistics
+    /// and call [`Self::observe_stretch`]. Zero extra clock reads and zero syscalls on
+    /// fixed-rate desktops.
     pub(crate) fn on_signal_wake(&mut self, now: Instant) -> bool {
         let Some(period) = self.nominal_period else {
             self.stretch_probe = None;
             return false;
         };
-        let wait_from = match (self.demand_at, self.last_present_at) {
-            (Some(d), Some(p)) => Some(d.max(p)),
-            (a, b) => a.or(b),
-        };
-        let Some(from) = wait_from else {
+        if self.fixed_confirmed_until.is_some_and(|until| now < until) {
+            self.stretch_probe = None;
+            return false;
+        }
+        let Some(from) = self.last_present_at else {
             return false;
         };
         let waited = now.saturating_duration_since(from);
+        if waited >= VRR_IDLE_RECHECK {
+            self.stretch_probe = None;
+            return false;
+        }
         if waited.as_secs_f64() > period.as_secs_f64() * STRETCH_WAIT_FACTOR {
             true
         } else {
@@ -262,11 +265,14 @@ impl VrrPacer {
         }
     }
 
-    /// Evaluates display statistics sampled after a stretched `frame_waitable` wake.
+    /// Evaluates display statistics sampled after a stretched `frame_waitable` wake at `now`.
     /// Confirms VRR only when the actual display refresh period exceeds [`VRR_PERIOD_FACTOR`]
-    /// times nominal, rejecting isolated CPU stalls on fixed-rate monitors.
+    /// times nominal, rejecting isolated CPU stalls and slow input streams on fixed-rate
+    /// monitors (and backing off re-probing for [`FIXED_PROBE_BACKOFF`] once fixed nominal
+    /// refresh is confirmed).
     pub(crate) fn observe_stretch(
         &mut self,
+        now: Instant,
         sample: Option<SwapSample>,
         comp: Option<DetailedCounts>,
         qpc_freq: i64,
@@ -290,6 +296,7 @@ impl VrrPacer {
         {
             self.vrr_active = true;
             self.stretch_probe = None;
+            self.fixed_confirmed_until = None;
             self.active_recheck_at = None;
             self.active_snap = None;
             self.active_fixed_streak = 0;
@@ -298,20 +305,32 @@ impl VrrPacer {
 
         // Cross-frame confirmation against the previous stretched wake's swap/compositor sample.
         if let Some(prev) = self.stretch_probe {
-            let swap_stretched = prev.sample.zip(sample).is_some_and(|(a, b)| {
-                measured_ticks_from_swap(a, b).is_some_and(|ticks| ticks > threshold)
-            });
-            let comp_stretched = prev.comp.zip(comp).is_some_and(|(a, b)| {
-                measured_ticks_from_comp(a, b, 1, MAX_CONFIRM_REFRESHES)
-                    .is_some_and(|ticks| ticks > threshold)
-            });
-            if swap_stretched || comp_stretched {
+            let swap_ticks = prev
+                .sample
+                .zip(sample)
+                .and_then(|(a, b)| measured_ticks_from_swap(a, b));
+            let comp_ticks = prev
+                .comp
+                .zip(comp)
+                .and_then(|(a, b)| measured_ticks_from_comp(a, b, 1, MAX_CONFIRM_REFRESHES));
+            if swap_ticks.is_some_and(|ticks| ticks > threshold)
+                || comp_ticks.is_some_and(|ticks| ticks > threshold)
+            {
                 self.vrr_active = true;
                 self.stretch_probe = None;
+                self.fixed_confirmed_until = None;
                 self.active_recheck_at = None;
                 self.active_snap = None;
                 self.active_fixed_streak = 0;
                 return true;
+            }
+            let fixed_ceiling = nominal_ticks * FIXED_PERIOD_FACTOR;
+            if swap_ticks.is_some_and(|ticks| ticks <= fixed_ceiling)
+                || comp_ticks.is_some_and(|ticks| ticks <= fixed_ceiling)
+            {
+                self.fixed_confirmed_until = Some(now + FIXED_PROBE_BACKOFF);
+                self.stretch_probe = None;
+                return false;
             }
         }
 
@@ -532,12 +551,10 @@ impl VrrPacer {
         }
     }
 
-    /// Records a completed present at `present_done`, clearing pending demand and disarming
-    /// any pending drag cooldown timer.
+    /// Records a completed present at `present_done` and disarms any pending drag cooldown timer.
     pub(crate) fn note_present(&mut self, present_done: Instant) {
         self.disarm_cooldown();
         self.last_present_at = Some(present_done);
-        self.demand_at = None;
     }
 
     /// Locks the nominal period for deterministic unit tests regardless of host display rate.
@@ -616,7 +633,6 @@ mod tests {
         // Steady 240 Hz wakes: on_signal_wake never asks to sample statistics.
         for i in 1..=20u64 {
             let wake = t0 + Duration::from_micros(i * 4_167);
-            p.note_demand(t0 + Duration::from_micros((i - 1) * 4_167));
             assert!(!p.on_signal_wake(wake), "frame {i} should stay fixed-rate");
             assert!(!p.input_immediate_due(wake + Duration::from_millis(20)));
             p.note_present(wake);
@@ -626,10 +642,10 @@ mod tests {
         // Even an isolated 12 ms CPU stall on a fixed 240 Hz monitor is rejected by Stage 2.
         let base = t0 + Duration::from_millis(100);
         p.note_present(base);
-        p.note_demand(base);
         let stalled = base + Duration::from_millis(12);
         assert!(p.on_signal_wake(stalled));
         assert!(!p.observe_stretch(
+            stalled,
             Some(swap(10, 100, 1_000_000)),
             Some(comp(100, 100, P240_TICKS as u64, 1_000_000)),
             FREQ,
@@ -637,10 +653,10 @@ mod tests {
         // Second stall, still 240 Hz actual display refreshes -> still rejected.
         let base2 = stalled + Duration::from_millis(1);
         p.note_present(base2);
-        p.note_demand(base2);
         let stalled2 = base2 + Duration::from_millis(12);
         assert!(p.on_signal_wake(stalled2));
         assert!(!p.observe_stretch(
+            stalled2,
             Some(swap(13, 103, 1_000_000 + 3 * P240_TICKS)),
             Some(comp(
                 103,
@@ -660,22 +676,22 @@ mod tests {
         assert_eq!(p.nominal_period(), Some(P240));
         let t0 = Instant::now();
         p.note_present(t0);
-        p.note_demand(t0);
 
         // Two consecutive 11.3 ms stretched waits with matching SwapSample refresh intervals.
         let t1 = t0 + Duration::from_micros(11_300);
         assert!(p.on_signal_wake(t1));
         assert!(!p.observe_stretch(
+            t1,
             Some(swap(1, 50, 5_000_000)),
             Some(comp(50, 50, P240_TICKS as u64, 5_000_000)),
             FREQ,
         ));
         p.note_present(t1);
-        p.note_demand(t1);
 
         let t2 = t1 + Duration::from_micros(11_300);
         assert!(p.on_signal_wake(t2));
         assert!(p.observe_stretch(
+            t2,
             Some(swap(2, 51, 5_000_000 + 113_000)),
             Some(comp(51, 51, P240_TICKS as u64, 5_000_000 + 113_000)),
             FREQ,
@@ -732,7 +748,12 @@ mod tests {
         let mut p = VrrPacer::new();
         p.set_nominal_for_test(Some(P240));
         let now = Instant::now();
-        assert!(p.observe_stretch(None, Some(comp(1, 1, P60_TICKS as u64, 1_000_000)), FREQ));
+        assert!(p.observe_stretch(
+            now,
+            None,
+            Some(comp(1, 1, P60_TICKS as u64, 1_000_000)),
+            FREQ
+        ));
         // No prior present recorded yet -> must stay vblank-paced.
         assert!(!p.input_immediate_due(now + Duration::from_millis(20)));
 
@@ -747,7 +768,12 @@ mod tests {
         let mut p = VrrPacer::new();
         p.set_nominal_for_test(Some(P240));
         let t0 = Instant::now();
-        assert!(p.observe_stretch(None, Some(comp(1, 1, P60_TICKS as u64, 1_000_000)), FREQ));
+        assert!(p.observe_stretch(
+            t0,
+            None,
+            Some(comp(1, 1, P60_TICKS as u64, 1_000_000)),
+            FREQ
+        ));
         p.note_present(t0);
 
         // First active recheck seeds the baseline immediately.
@@ -810,6 +836,81 @@ mod tests {
         assert!(
             p.cooldown_handle().is_none(),
             "clearing VRR disarms active cooldown"
+        );
+    }
+
+    /// Failing-first test: without calling any per-demand clock read (`note_demand_lazy`),
+    /// steady 240 Hz frames and post-idle wakes (`>= VRR_IDLE_RECHECK`) must never request
+    /// display statistics, and once fixed 240 Hz is confirmed on a slower stream (e.g. 125 Hz
+    /// mouse moves), subsequent wakes back off instead of polling statistics every frame.
+    #[test]
+    fn fixed_rate_desktop_idle_gaps_and_slow_streams_avoid_redundant_stretch_probes() {
+        let mut p = VrrPacer::new();
+        p.set_nominal_for_test(Some(P240));
+        let t0 = Instant::now();
+        p.note_present(t0);
+
+        // 1. Steady 240 Hz frames without any `note_demand` call never ask for stretch stats.
+        for i in 1..=10u64 {
+            let wake = t0 + Duration::from_micros(i * 4_167);
+            assert!(
+                !p.on_signal_wake(wake),
+                "steady 240 Hz frame {i} must not probe"
+            );
+            p.note_present(wake);
+        }
+
+        // 2. A 500 ms idle pause followed by a signal wake is an idle gap, not a VRR stretch.
+        let after_idle = t0 + Duration::from_millis(600);
+        assert!(
+            !p.on_signal_wake(after_idle),
+            "post-idle wake (>= VRR_IDLE_RECHECK) must not trigger a stretch probe"
+        );
+        p.note_present(after_idle);
+
+        // 3. A 125 Hz drag (8 ms gaps) on a fixed 240 Hz desktop probes at most twice to confirm
+        //    fixed 240 Hz, then backs off instead of polling stats on every 8 ms move.
+        let w1 = after_idle + Duration::from_millis(8);
+        assert!(p.on_signal_wake(w1));
+        assert!(!p.observe_stretch(
+            w1,
+            Some(swap(10, 100, 1_000_000)),
+            Some(comp(100, 100, P240_TICKS as u64, 1_000_000)),
+            FREQ,
+        ));
+        p.note_present(w1);
+
+        let w2 = w1 + Duration::from_millis(8);
+        assert!(p.on_signal_wake(w2));
+        assert!(!p.observe_stretch(
+            w2,
+            Some(swap(12, 102, 1_000_000 + 2 * P240_TICKS)),
+            Some(comp(
+                102,
+                102,
+                P240_TICKS as u64,
+                1_000_000 + 2 * P240_TICKS as u64,
+            )),
+            FREQ,
+        ));
+        p.note_present(w2);
+
+        // Next 8 ms wakes on the confirmed fixed 240 Hz desktop must skip probing.
+        for k in 1..=10u64 {
+            let wk = w2 + Duration::from_millis(k * 8);
+            assert!(
+                !p.on_signal_wake(wk),
+                "confirmed fixed 240 Hz desktop must back off stretch probing on 125 Hz move {k}"
+            );
+            p.note_present(wk);
+        }
+
+        // Clearing backoff (e.g. WM_ACTIVATE after switching to a VRR game) re-enables probing immediately.
+        p.clear_fixed_backoff();
+        let after_activate = w2 + Duration::from_millis(88);
+        assert!(
+            p.on_signal_wake(after_activate),
+            "clear_fixed_backoff must allow immediate probing after activation"
         );
     }
 }
