@@ -4778,6 +4778,13 @@ impl State {
         } else {
             MagneticState::default()
         };
+        // Never activate or take foreground for an unverified game hint (invalid/0 or Facet
+        // handle): decline foreground acquisition until a verified game HWND is bound.
+        let activation = if game_check_unverified {
+            Activation::Unfocused
+        } else {
+            activation
+        };
         let unfocused = activation == Activation::Unfocused;
         let shell_before = (!unfocused && !self.test_mode && previous_foreground != 0)
             .then(|| snip_win::shell_surface_of(previous_foreground))
@@ -5061,25 +5068,32 @@ impl State {
             activated_in_show = focus_window.is_some_and(|t| live_fg == t.0 as isize);
             // After an early frame (or whenever a full-screen game is in front) the switch
             // goes to the helper thread; its answer finishes it ([`State::on_foreground_done`]).
+            // Never enqueue any helper or synchronous take while a game hint is unverified.
             let on_helper = !unfocused
+                && !game_check_unverified
                 && !activated_in_show
                 && (early || over_game)
                 && focus_window
                     .is_some_and(|t| self.foreground_on_helper(t, bound_foreground, over_game));
             fg_on_helper = on_helper;
-            // Over a full-screen game, never call synchronous `take_foreground`
-            // (`AttachThreadInput`) on the UI thread; only take focus synchronously on the
-            // normal desktop when not routed through the helper.
-            let sync_took_focus = if activated_in_show || on_helper || unfocused || over_game {
+            // Over a full-screen game (or unverified game hint), never call synchronous
+            // `take_foreground` (`AttachThreadInput`) on the UI thread; only take focus
+            // synchronously on the normal desktop when not routed through the helper.
+            let sync_took_focus = if activated_in_show
+                || on_helper
+                || unfocused
+                || over_game
+                || game_check_unverified
+            {
                 false
             } else {
                 focus_window.is_some_and(|hwnd| (self.take_foreground)(hwnd.0 as isize))
             };
             // Ordinary desktop opens (`!over_game && !game_check_unverified`) follow 20f6f5e:
             // `activated_in_show` or `sync_took_focus` sets `had_focus` and releases any clip
-            // directly with zero extra `bound_check_with` / `owns_window` work. Over a game,
-            // confirmation re-verifies live ownership and keeps `had_focus = false` (hook Esc
-            // active) if it fails.
+            // directly with zero extra `bound_check_with` / `owns_window` work. Unverified game
+            // hints decline acquisition completely. Over a verified game, confirmation re-verifies
+            // live ownership and keeps `had_focus = false` (hook Esc active) if it fails.
             let mut activated_confirm_fg = None;
             let had_focus = if !over_game && !game_check_unverified {
                 let got = activated_in_show || sync_took_focus;
@@ -5090,6 +5104,8 @@ impl State {
                     (self.free_clip)();
                 }
                 got
+            } else if game_check_unverified {
+                false
             } else if activated_in_show {
                 let confirm_fg = (self.foreground)();
                 activated_confirm_fg = Some(confirm_fg);
@@ -6011,14 +6027,20 @@ impl State {
                     }
                 }
                 WatchStep::KeysFromHook => {
-                    if activation == Activation::Focused
-                        && had_focus
-                        && foreground != 0
-                        && !self.is_app_hwnd(foreground)
-                    {
-                        // Desktop session lost focus to a verified full-screen game: bind it
-                        // and switch into fail-closed game handling.
-                        self.adopt_game_window(foreground);
+                    if activation == Activation::Focused && foreground != 0 && !app {
+                        if had_focus {
+                            // Desktop session lost focus to a verified full-screen game:
+                            // `watch_step` already verified `full_screen_check() == Some(foreground)`.
+                            self.adopt_game_window(foreground);
+                        } else if let Some(fs_hwnd) =
+                            (self.full_screen_check)().filter(|&h| h == foreground)
+                        {
+                            // A window classified as desktop went full-screen before Facet
+                            // ever owned focus (e.g. while Show timed out): recheck
+                            // full-screen once and bind the verified matching game before
+                            // enabling hook input.
+                            self.adopt_game_window(fs_hwnd);
+                        }
                     }
                     info!(
                         had_focus,
@@ -6876,8 +6898,20 @@ impl State {
     /// helper retries, keeps `WS_EX_NOACTIVATE` consistent, arms [`cursor_trap::CursorTrap`]
     /// and `RIDEV_INPUTSINK` raw input, and notifies Core to sync key routing. Never mutates
     /// `shown_over` so an unknown (`0`) or revoked binding can never adopt a window later.
+    /// Discards any buffered game pointer press unless preserved explicitly for a clean final
+    /// `Show` refusal via [`State::fallback_to_unfocused_keeping_pointer`].
     fn fallback_to_unfocused(&mut self) {
-        self.pending_game_pointer = None;
+        self.fallback_to_unfocused_inner(false);
+    }
+
+    fn fallback_to_unfocused_keeping_pointer(&mut self) {
+        self.fallback_to_unfocused_inner(true);
+    }
+
+    fn fallback_to_unfocused_inner(&mut self, keep_pending_pointer: bool) {
+        if !keep_pending_pointer {
+            self.pending_game_pointer = None;
+        }
         self.cancel_foreground_helper(true);
         // Release any active slow-pointer ClipCursor before switching raw input away from
         // foreground-only mode.
@@ -7051,6 +7085,13 @@ impl State {
         purpose: ForegroundPurpose,
         over_game: bool,
     ) -> bool {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.game_check_unverified && !s.restore_over_game)
+        {
+            return false;
+        }
         // Rule 4: any newer foreground acquisition immediately invalidates queued repairs or
         // restores so a stale restore can never undo the new take.
         self.restore_gate.cancel();
@@ -7587,9 +7628,24 @@ impl State {
                 } else {
                     (self.full_screen_check)().is_some_and(|h| h == current)
                 };
+                // A clean final `Show` refusal (or immediate game reclaim after the final
+                // attempt) over the bound game preserves any buffered pointer press across the
+                // switch to hook input and replays it with the full session, expiry, slot, and
+                // live foreground checks. Missing replies, foreign switches, and cancellations
+                // still discard the buffer.
+                let clean_show_refusal = p.over_game
+                    && matches!(status, BoundForeground::Game(_))
+                    && worker_reply.as_ref().is_some_and(|r| {
+                        !r.observed.is_empty()
+                            && !self.reply_has_foreign(p.shown_over, true, &r.observed)
+                    });
                 if over_game {
                     // Keep the original game HWND (`shown_over`), never adopting another app.
-                    self.fallback_to_unfocused();
+                    if clean_show_refusal {
+                        self.fallback_to_unfocused_keeping_pointer();
+                    } else {
+                        self.fallback_to_unfocused();
+                    }
                 } else {
                     let test_mode = self.test_mode;
                     if let Some(s) = self.session.as_mut()
@@ -7606,6 +7662,9 @@ impl State {
                     over_game,
                     "overlay: foreground taken on the helper thread"
                 );
+                if over_game && clean_show_refusal {
+                    self.replay_pending_game_pointer();
+                }
             }
             ForegroundPurpose::Promote => {
                 if self
@@ -7915,14 +7974,24 @@ impl State {
             }
             WorkerSlotsStatus::CleanAndReady => {}
         }
-        let Some((bar_window, shown_over, over_game)) = self
+        let Some((bar_window, shown_over, over_game, unverified_game)) = self
             .session
             .as_ref()
             .filter(|s| s.activation == Activation::Unfocused)
-            .map(|s| (s.bar_window, s.shown_over, s.is_game_session()))
+            .map(|s| {
+                (
+                    s.bar_window,
+                    s.shown_over,
+                    s.is_game_session(),
+                    s.game_check_unverified && !s.restore_over_game,
+                )
+            })
         else {
             return;
         };
+        if unverified_game {
+            return;
+        }
         let game_hwnd = match self.bound_check() {
             BoundForeground::Facet { overlay: true, .. } => {
                 let _ = self.finish_promote_succeeded(shown_over, None);
