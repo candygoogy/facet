@@ -1365,10 +1365,44 @@ fn zone_line_flight_waits_on_compositor_clock_not_marks_swap_chain() {
     );
 }
 
+const CONTROLLED_HZ: f64 = 60.0;
+const CONTROLLED_PERIOD: Duration = Duration::from_nanos(16_666_667);
+
+/// A deterministic 60 Hz compositor clock with a full refresh of headroom before the next
+/// composition deadline, independent of the host display's refresh rate or wake phase.
+fn controlled_compositor_clock() -> Option<CompositorClock> {
+    Some(CompositorClock {
+        next: Instant::now() + CONTROLLED_PERIOD,
+        period: CONTROLLED_PERIOD,
+    })
+}
+
+/// The compositor frame-clock handle recognised by `transient::is_frame`, without requesting
+/// or waiting on a real compositor tick.
+fn compositor_clock_signal() -> HANDLE {
+    snip_render::window::transient::FrameClock::get()
+        .map(snip_render::window::transient::FrameClock::handle)
+        .unwrap_or(HANDLE(std::ptr::without_provenance_mut(usize::MAX)))
+}
+
+/// A pointer watch moving from `from` to `to` over 10 ms, anchored ahead of wall-clock time
+/// so `STILL_FOR` cannot expire under load between test steps.
+fn approaching_edge_watch(from: Point, to: Point) -> crate::pointer_watch::PointerWatch {
+    let t0 = Instant::now() + Duration::from_secs(1);
+    let mut watch = crate::pointer_watch::PointerWatch::new(from, t0);
+    watch.message(to, t0 + Duration::from_millis(10));
+    watch
+}
+
 #[test]
 fn dcomp_only_zone_flight_does_not_hover_latch_on_compositor_clock() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, true);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.monitor_hz = |_| Some(CONTROLLED_HZ);
+        state.compositor_clock = |_| controlled_compositor_clock();
+    }
     let frozen = grey_frozen(&mut overlay, &layout);
     let below_the_bar = vec![
         WindowInfo {
@@ -1397,23 +1431,15 @@ fn dcomp_only_zone_flight_does_not_hover_latch_on_compositor_clock() {
     {
         let mut state = overlay.state.borrow_mut();
         state.latch.timer = LatchTimer::new();
-        let t0 = Instant::now();
-        let mut watch = crate::pointer_watch::PointerWatch::new(at(700, 550), t0);
-        watch.message(at(1200, 550), t0 + Duration::from_millis(10));
-        state.hover_watch = Some(watch);
+        assert!(state.latch.timer.is_some(), "high-res latch timer");
+        state.hover_watch = Some(approaching_edge_watch(at(700, 550), at(1200, 550)));
         assert!(state.hover_latches(), "precondition: pointer nearing edge");
         let w = &state.windows[0];
         assert!(w.stale);
         assert!(!w.marks_waiting);
         assert!(w.latch.is_none());
     }
-    let clock = snip_render::window::transient::request_frame()
-        .first()
-        .copied()
-        .expect("compositor frame clock");
-    // Wait for a fresh compositor clock tick so `latch_window` would have full headroom.
-    // SAFETY: valid auto-reset event handle owned by FrameClock.
-    let _ = unsafe { windows::Win32::System::Threading::WaitForSingleObject(clock, 50) };
+    let clock = compositor_clock_signal();
     overlay.on_frame(Some(clock));
     let state = overlay.state.borrow();
     assert!(
@@ -1424,6 +1450,10 @@ fn dcomp_only_zone_flight_does_not_hover_latch_on_compositor_clock() {
         state.session.as_ref().unwrap().hover_latched,
         0,
         "DComp-only zone flight must not count as hover_latched"
+    );
+    assert!(
+        state.windows[0].hover_check.is_some(),
+        "controlled compositor clock must have headroom to arm the non-blocking late pointer check"
     );
 }
 
@@ -1444,13 +1474,15 @@ fn late_hover_pointer_check_recommits_only_on_crossing() {
             title: "right".to_owned(),
         },
     ];
-    let clock = snip_render::window::transient::request_frame()
-        .first()
-        .copied()
-        .expect("compositor frame clock");
+    let clock = compositor_clock_signal();
 
     for unfocused in [false, true] {
         let (mut overlay, layout) = hidden_overlay(bounds, true);
+        {
+            let mut state = overlay.state.borrow_mut();
+            state.monitor_hz = |_| Some(CONTROLLED_HZ);
+            state.compositor_clock = |_| controlled_compositor_clock();
+        }
         let frozen = grey_frozen(&mut overlay, &layout);
         overlay
             .show(frozen, below_the_bar.clone(), Mode::Window, !unfocused)
@@ -1476,10 +1508,7 @@ fn late_hover_pointer_check_recommits_only_on_crossing() {
         let timer_handle = {
             let mut state = overlay.state.borrow_mut();
             state.latch.timer = LatchTimer::new();
-            let t0 = Instant::now();
-            let mut watch = crate::pointer_watch::PointerWatch::new(at(700, 550), t0);
-            watch.message(at(1200, 550), t0 + Duration::from_millis(10));
-            state.hover_watch = Some(watch);
+            state.hover_watch = Some(approaching_edge_watch(at(700, 550), at(1200, 550)));
             assert!(state.hover_latches(), "precondition: pointer nearing edge");
             state
                 .latch
@@ -1491,8 +1520,6 @@ fn late_hover_pointer_check_recommits_only_on_crossing() {
 
         // 1) Compositor clock commits the flight early without blocking `w.latch`, AND arms
         //    the late pointer check for the same refresh.
-        // SAFETY: valid auto-reset event handle owned by FrameClock.
-        let _ = unsafe { windows::Win32::System::Threading::WaitForSingleObject(clock, 50) };
         overlay.state.borrow_mut().windows[0].stack.clear_commits();
         overlay.on_frame(Some(clock));
         {
@@ -1500,6 +1527,10 @@ fn late_hover_pointer_check_recommits_only_on_crossing() {
             assert!(
                 state.windows[0].latch.is_none(),
                 "DComp flight must commit early without a blocking latch (unfocused={unfocused})"
+            );
+            assert!(
+                state.windows[0].hover_check.is_some(),
+                "late pointer check must set hover_check near an edge (unfocused={unfocused})"
             );
             assert!(
                 state.latch.timer.as_ref().unwrap().armed().is_some(),
@@ -1515,9 +1546,11 @@ fn late_hover_pointer_check_recommits_only_on_crossing() {
         // 2) Pointer stays inside `right`: when the late check fires, it commits nothing.
         POINTER.with(|p| p.set(Some(at(1202, 550))));
         let paints_before = paints(&overlay);
-        overlay.state.borrow_mut().windows[0].stack.clear_commits();
-        // SAFETY: valid waitable timer handle owned by LatchTimer.
-        let _ = unsafe { windows::Win32::System::Threading::WaitForSingleObject(timer_handle, 50) };
+        {
+            let mut state = overlay.state.borrow_mut();
+            state.windows[0].stack.clear_commits();
+            state.windows[0].hover_check = Some(Instant::now() - Duration::from_millis(10));
+        }
         overlay.on_frame(Some(timer_handle));
         {
             let state = overlay.state.borrow();
@@ -1535,33 +1568,35 @@ fn late_hover_pointer_check_recommits_only_on_crossing() {
                 state.session.as_ref().unwrap().selection.hover_rect(),
                 Some(right)
             );
+            assert!(
+                state.windows[0].hover_check.is_none(),
+                "fired late pointer check must clear hover_check (unfocused={unfocused})"
+            );
+            assert!(
+                state.latch.timer.as_ref().unwrap().armed().is_none(),
+                "fired late pointer check must disarm the latch timer (unfocused={unfocused})"
+            );
         }
 
         // 3) Next refresh: early commit on clock, then pointer crosses back onto `left`
         //    without a WM_MOUSEMOVE. Late check fires and re-commits immediately.
         {
             let mut state = overlay.state.borrow_mut();
-            let t0 = Instant::now();
-            let mut watch = crate::pointer_watch::PointerWatch::new(at(700, 550), t0);
-            watch.message(at(1202, 550), t0 + Duration::from_millis(10));
-            state.hover_watch = Some(watch);
+            state.hover_watch = Some(approaching_edge_watch(at(700, 550), at(1202, 550)));
             assert!(state.hover_latches());
         }
-        // SAFETY: valid auto-reset event handle owned by FrameClock.
-        let _ = unsafe { windows::Win32::System::Threading::WaitForSingleObject(clock, 50) };
         overlay.on_frame(Some(clock));
-        assert!(
-            overlay
-                .state
-                .borrow()
-                .latch
-                .timer
-                .as_ref()
-                .unwrap()
-                .armed()
-                .is_some(),
-            "late check must re-arm on next compositor clock (unfocused={unfocused})"
-        );
+        {
+            let state = overlay.state.borrow();
+            assert!(
+                state.windows[0].hover_check.is_some(),
+                "late check must re-arm hover_check on next compositor clock (unfocused={unfocused})"
+            );
+            assert!(
+                state.latch.timer.as_ref().unwrap().armed().is_some(),
+                "late check must re-arm on next compositor clock (unfocused={unfocused})"
+            );
+        }
         let by_clock_before = overlay
             .state
             .borrow()
@@ -1571,10 +1606,12 @@ fn late_hover_pointer_check_recommits_only_on_crossing() {
             .highlight_timing
             .summary()
             .by_clock;
-        overlay.state.borrow_mut().windows[0].stack.clear_commits();
         POINTER.with(|p| p.set(Some(at(300, 550))));
-        // SAFETY: valid waitable timer handle owned by LatchTimer.
-        let _ = unsafe { windows::Win32::System::Threading::WaitForSingleObject(timer_handle, 50) };
+        {
+            let mut state = overlay.state.borrow_mut();
+            state.windows[0].stack.clear_commits();
+            state.windows[0].hover_check = Some(Instant::now() - Duration::from_millis(10));
+        }
         overlay.on_frame(Some(timer_handle));
         {
             let state = overlay.state.borrow();
@@ -1602,31 +1639,26 @@ fn late_hover_pointer_check_recommits_only_on_crossing() {
         }
 
         // 4) VRR rate mismatch: monitor_hz disagrees with compositor period -> late check skipped.
+        POINTER.with(|p| p.set(Some(at(580, 550))));
         {
             let mut state = overlay.state.borrow_mut();
             state.monitor_hz = |_| Some(10.0);
             state.windows[0].refresh_hz = None;
-            let t0 = Instant::now();
-            let mut watch = crate::pointer_watch::PointerWatch::new(at(200, 550), t0);
-            watch.message(at(580, 550), t0 + Duration::from_millis(10));
-            state.hover_watch = Some(watch);
+            state.hover_watch = Some(approaching_edge_watch(at(200, 550), at(580, 550)));
             assert!(state.hover_latches());
         }
-        // SAFETY: valid auto-reset event handle owned by FrameClock.
-        let _ = unsafe { windows::Win32::System::Threading::WaitForSingleObject(clock, 50) };
         overlay.on_frame(Some(clock));
-        assert!(
-            overlay
-                .state
-                .borrow()
-                .latch
-                .timer
-                .as_ref()
-                .unwrap()
-                .armed()
-                .is_none(),
-            "VRR rate mismatch must skip arming the late pointer check (unfocused={unfocused})"
-        );
+        {
+            let state = overlay.state.borrow();
+            assert!(
+                state.windows[0].hover_check.is_none(),
+                "VRR rate mismatch must leave hover_check unarmed (unfocused={unfocused})"
+            );
+            assert!(
+                state.latch.timer.as_ref().unwrap().armed().is_none(),
+                "VRR rate mismatch must skip arming the late pointer check (unfocused={unfocused})"
+            );
+        }
     }
 }
 
