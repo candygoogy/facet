@@ -5811,6 +5811,8 @@ impl State {
         } else {
             now
         };
+        #[cfg(test)]
+        let present_ts = self.pacer_clock.unwrap_or(present_ts);
         if presented.is_ok() && !skipped_present {
             if immediate {
                 self.waitable_stale = true;
