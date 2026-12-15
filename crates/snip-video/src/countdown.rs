@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use snip_geometry::{Point, Rect};
 use snip_render::{
-    Backdrop, CountdownFrame, Renderer, countdown_frame, countdown_leave, countdown_rect,
-    countdown_zero, paint_countdown,
+    Backdrop, CountdownFrame, RecMic, RecordBarState, Renderer, countdown_frame, countdown_leave,
+    countdown_rect, countdown_zero, paint_countdown, record_bar_counting,
 };
 use snip_win::{WinError, announce};
 use tracing::info;
@@ -22,19 +22,51 @@ use windows::core::w;
 
 use crate::layer::Layer;
 
-/// The countdown's window for `zone` at `scale_percent`, and the disc's centre in it.
-pub fn countdown_place(zone: Rect, scale_percent: u32) -> (Rect, Point) {
-    let centre = Point {
+/// The countdown's window for `zone` on a monitor whose work area is `area`, at
+/// `scale_percent`, and the disc's centre in it. The disc sits in the middle of the zone,
+/// unless its window would cover the record bar (a zone too small for it, the bar just
+/// below or above): then it moves past the zone's far side from the bar, clear of it, on
+/// the side that keeps it inside `area` (the bar's own first).
+pub fn countdown_place(zone: Rect, area: Rect, scale_percent: u32) -> (Rect, Point) {
+    let mut centre = Point {
         x: ((i64::from(zone.left) + i64::from(zone.right)) / 2) as i32,
         y: ((i64::from(zone.top) + i64::from(zone.bottom)) / 2) as i32,
     };
-    let window = countdown_rect(centre, scale_percent);
+    let mut window = countdown_rect(centre, scale_percent);
+    let bar = record_bar_counting(zone, area, scale_percent, &COUNTING).rect;
+    if window.intersect(&bar).is_some() {
+        let half = centre.y - window.top;
+        let above = bar.top - (window.bottom - centre.y);
+        let below = bar.bottom + half;
+        let bar_below = bar.top + bar.bottom > zone.top + zone.bottom;
+        let (first, second) = if bar_below {
+            (above, below)
+        } else {
+            (below, above)
+        };
+        let fits = |y: i32| y - half >= area.top && y + (window.bottom - centre.y) <= area.bottom;
+        centre.y = if fits(first) || !fits(second) {
+            first
+        } else {
+            second
+        };
+        window = countdown_rect(centre, scale_percent);
+    }
     let local = Point {
         x: centre.x - window.left,
         y: centre.y - window.top,
     };
     (window, local)
 }
+
+/// The record bar as the countdown sees it: only its place counts, which its state leaves
+/// alone.
+const COUNTING: RecordBarState = RecordBarState {
+    paused: false,
+    elapsed_ms: 0,
+    system_sound: false,
+    mic: RecMic::Off,
+};
 
 /// What Narrator hears when the count starts, at 0, and on a cancel during the count.
 const SAY_START: &str = "Recording starts in 3 seconds. Press Escape to cancel.";
@@ -93,7 +125,7 @@ pub fn warm(
     dark: bool,
     accent: [u8; 4],
 ) -> Result<(), WinError> {
-    let (window, centre) = countdown_place(Rect::default(), scale_percent);
+    let (window, centre) = countdown_place(Rect::default(), Rect::default(), scale_percent);
     let mut target = renderer.offscreen(window.size())?;
     let backdrop = Backdrop::new(0.0);
     // The first frame (fading in, scaled) and the three digits at rest with the hint.
@@ -180,14 +212,16 @@ impl Trace {
 }
 
 impl Countdown {
-    /// The countdown for `zone`, hidden until [`Countdown::start`].
+    /// The countdown for `zone` on a monitor whose work area is `area`, hidden until
+    /// [`Countdown::start`].
     pub fn new(
         renderer: &Renderer,
         zone: Rect,
+        area: Rect,
         scale_percent: u32,
         animate: bool,
     ) -> Result<Countdown, WinError> {
-        let (window, centre) = countdown_place(zone, scale_percent);
+        let (window, centre) = countdown_place(zone, area, scale_percent);
         let layer = Layer::new(renderer, w!("Facet countdown"), window)?;
         Ok(Countdown {
             layer,
@@ -278,9 +312,9 @@ impl Countdown {
         self.away = away;
     }
 
-    /// The zone moved (the recorded window did).
-    pub fn follow(&mut self, zone: Rect, scale_percent: u32) {
-        let (window, centre) = countdown_place(zone, scale_percent);
+    /// The zone moved (the recorded window did), onto a monitor whose work area is `area`.
+    pub fn follow(&mut self, zone: Rect, area: Rect, scale_percent: u32) {
+        let (window, centre) = countdown_place(zone, area, scale_percent);
         if (centre, scale_percent) != (self.centre, self.scale_percent) {
             self.painted = None;
         }
@@ -374,6 +408,14 @@ impl Countdown {
 mod tests {
     use super::*;
 
+    /// A 1920 x 1080 monitor's work area, the taskbar at the bottom.
+    const SCREEN: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1032,
+    };
+
     fn clock(start: Instant) -> Clock {
         Clock {
             start,
@@ -445,7 +487,7 @@ mod tests {
             right: 740,
             bottom: 560,
         };
-        let Ok(mut c) = Countdown::new(&renderer, zone, 100, true) else {
+        let Ok(mut c) = Countdown::new(&renderer, zone, SCREEN, 100, true) else {
             panic!("no countdown");
         };
         c.layer.show_window = |_| {};
@@ -509,7 +551,7 @@ mod tests {
             right: 740,
             bottom: 560,
         };
-        let Ok(mut c) = Countdown::new(&renderer, zone, 100, true) else {
+        let Ok(mut c) = Countdown::new(&renderer, zone, SCREEN, 100, true) else {
             panic!("no countdown");
         };
         c.layer.show_window = |_| {};
@@ -567,7 +609,7 @@ mod tests {
             right: 740,
             bottom: 560,
         };
-        let Ok(mut c) = Countdown::new(&renderer, zone, 100, false) else {
+        let Ok(mut c) = Countdown::new(&renderer, zone, SCREEN, 100, false) else {
             panic!("no countdown");
         };
         c.layer.show_window = |_| {};
@@ -590,7 +632,7 @@ mod tests {
             right: 1380,
             bottom: 820,
         };
-        let (window, centre) = countdown_place(zone, 100);
+        let (window, centre) = countdown_place(zone, SCREEN, 100);
         assert_eq!(
             Point {
                 x: window.left + centre.x,
@@ -601,5 +643,35 @@ mod tests {
         // The disc (96 DIPs) and its reach fit in the window on every side.
         assert!(centre.x >= 48 && centre.y >= 48);
         assert_eq!(window.right - window.left, 2 * centre.x);
+    }
+
+    /// A zone smaller than the disc, the record bar just below it (198 x 56, as in the
+    /// user's video of 2026-12-15): the disc moves above, clear of the bar; with no room
+    /// above (the zone at the top of the screen), it goes below the bar instead.
+    #[test]
+    fn the_disc_never_covers_the_record_bar_of_a_small_zone() {
+        let bar = |zone: Rect, scale| record_bar_counting(zone, SCREEN, scale, &COUNTING).rect;
+        for scale in [100, 150, 200] {
+            let zone = Rect {
+                left: 900,
+                top: 600,
+                right: 1098,
+                bottom: 656,
+            };
+            let (window, _) = countdown_place(zone, SCREEN, scale);
+            assert!(window.intersect(&bar(zone, scale)).is_none(), "{scale}%");
+            assert!(
+                window.bottom <= bar(zone, scale).top,
+                "{scale}%: above the bar"
+            );
+            let top = Rect {
+                top: 0,
+                bottom: 56,
+                ..zone
+            };
+            let (window, _) = countdown_place(top, SCREEN, scale);
+            assert!(window.intersect(&bar(top, scale)).is_none(), "{scale}%");
+            assert!(window.top >= SCREEN.top, "{scale}%: on the screen");
+        }
     }
 }

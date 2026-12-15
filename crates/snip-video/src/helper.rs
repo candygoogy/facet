@@ -1527,7 +1527,13 @@ impl App {
                     Err(e) => warn!("no border: {e}"),
                 }
                 if job.countdown {
-                    match Countdown::new(&self.renderer, g.zone, scale, self.look.animate) {
+                    match Countdown::new(
+                        &self.renderer,
+                        g.zone,
+                        g.screen.work,
+                        scale,
+                        self.look.animate,
+                    ) {
                         Ok(c) => self.countdown = Some(c),
                         Err(e) => warn!("no countdown: {e}"),
                     }
@@ -1977,7 +1983,7 @@ impl App {
                 b.follow(zone, screen.work, scale, now);
             }
             if let Some(c) = &mut self.countdown {
-                c.follow(zone, scale);
+                c.follow(zone, screen.work, scale);
             }
         }
         if !matches!(spot, Spot::Gone) {
