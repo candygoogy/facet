@@ -3812,10 +3812,10 @@ pub fn dim_alpha(dim: f32) -> u8 {
 }
 
 /// Whether the dim around `shape` is painted into the marks layer: a selected freeform
-/// shape's ([`dim_bands`]), or a rectangle falling back to `marks` when `SelectionLine`
-/// failed (`selection_on_marks`).
+/// shape's ([`dim_bands`]), or any shape once this window fell back onto `marks`
+/// (`selection_on_marks`).
 fn dim_painted(shape: &Shape<'_>, selection_on_marks: bool) -> bool {
-    matches!(shape, Shape::Path(..)) || (selection_on_marks && matches!(shape, Shape::Rect(..)))
+    selection_on_marks || matches!(shape, Shape::Path(..))
 }
 
 /// Paints only `parts` of one monitor's marks layer (virtual-desktop pixels), each clipped
@@ -5625,7 +5625,7 @@ fn mark_parts_bands(
     parts: &mut Vec<Rect>,
 ) {
     match (a, b) {
-        (Mark::Rect(ra), Mark::Rect(rb)) if painted_rect => {
+        (Mark::Rect(ra), Mark::Rect(rb)) | (Mark::Light(ra), Mark::Light(rb)) if painted_rect => {
             if ra == rb {
                 let (buf, n) = ring_bands(*ra, out_reach, inner_reach);
                 parts.extend_from_slice(&buf[..n]);
@@ -5652,7 +5652,7 @@ fn mark_parts_bands(
                         };
                         parts.push(grow_px(stroke.bounds, pad));
                     }
-                    Mark::Rect(r) if painted_rect => {
+                    Mark::Rect(r) | Mark::Light(r) if painted_rect => {
                         parts.push(grow_px(*r, out_reach));
                     }
                     _ => {}

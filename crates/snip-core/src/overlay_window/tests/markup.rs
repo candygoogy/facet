@@ -848,3 +848,98 @@ fn idle_second_monitor_does_not_defeat_pen_coalescing() {
     overlay.state.borrow_mut().finish_cancelled();
     end_fades(&mut overlay);
 }
+
+/// Round 4 Finding 1: once a window is in `SelectionLine` fallback during a pen stroke, polling
+/// `on_frame(None)` must never lose the swap chain's frame signal without presenting; the next
+/// pen move must still wake and paint on the real frame handle (or compositor clock).
+#[test]
+fn pen_move_after_fallback_on_frame_poll_still_paints() {
+    let (mut overlay, _layout) = overlay_with_the_pen();
+    overlay.state.borrow_mut().on_down(at(220, 350));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(250, 350), true);
+    turn(&mut overlay);
+
+    // Establish fallback on marks via a SelectionLine failure on a Go::Always paint.
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.windows[0].forget_marks();
+        state.windows[0].selection_line.fail_next_show = true;
+        state.paint().unwrap();
+        let w = &state.windows[0];
+        assert!(w.selection_line.fallback_marks);
+        assert!(
+            w.marks
+                .presented
+                .as_ref()
+                .is_some_and(|f| f.painted_dim() && f.selection_on_marks())
+        );
+    }
+
+    // Let the hidden swap chain retire its frame without taking its handle.
+    std::thread::sleep(Duration::from_millis(30));
+
+    let paints_before_280 = {
+        let mut state = overlay.state.borrow_mut();
+        let w = &mut state.windows[0];
+        w.vblank.set_rate(Some(60.0), 10_000_000);
+        w.selection_line.fail_next_show = true;
+        w.underlay.paints()
+    };
+    overlay.state.borrow_mut().on_move(at(280, 350), true);
+    overlay.on_frame(None);
+
+    let paints_after_280 = {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert!(
+            w.underlay.paints() > paints_before_280,
+            "first move (280, 350) should paint onto underlay"
+        );
+        assert!(w.drawing_dirty.is_empty());
+        w.underlay.paints()
+    };
+
+    // Next pen move at (340, 350): waiting on the overlay's real frame handle (up to 3x 17 ms)
+    // must wake and paint the move rather than stalling on a consumed signal.
+    overlay.state.borrow_mut().on_move(at(340, 350), true);
+    let h = pacer_signal(&overlay);
+    for _ in 0..3 {
+        let wait_h = overlay
+            .frame_waits()
+            .and_then(|waits| waits.first().copied())
+            .unwrap_or(h);
+        // SAFETY: live waitable handle returned by `frame_waits()` or the window's pacer.
+        let signalled =
+            (unsafe { WaitForSingleObject(wait_h, 17) } == WAIT_OBJECT_0).then_some(wait_h);
+        overlay.on_frame(signalled);
+        if overlay.state.borrow().windows[0].underlay.paints() > paints_after_280 {
+            break;
+        }
+    }
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert!(
+            w.underlay.paints() > paints_after_280,
+            "move to (340, 350) must paint instead of stalling on a lost frame signal (signal_taken={}, dirty={}, stale={})",
+            w.signal_taken,
+            w.drawing_dirty.len(),
+            w.stale
+        );
+        assert!(
+            w.drawing_dirty.is_empty(),
+            "dirty ink regions must flush on the frame turn"
+        );
+        assert!(!w.stale, "window must not remain stuck stale");
+        assert!(
+            w.selection_line.fallback_marks,
+            "window must stay in fallback until the overlay closes"
+        );
+    }
+
+    overlay.state.borrow_mut().on_up(at(340, 350));
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().finish_cancelled();
+    end_fades(&mut overlay);
+}

@@ -16,14 +16,16 @@ use super::Window;
 use super::line::{LineDone, LineLook};
 
 /// Result of [`Window::put_selection_line`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct SelectionLineDone {
-    /// Whether the selection layer changed and needs a compositor commit.
-    pub(super) changed: bool,
-    /// True when `show_selection_line` failed and the caller must fall back to painting both
-    /// dim and rectangle frame on `marks` (with compositor dim bands cleared) so the user
-    /// never sees a bare dim hole without a frame.
-    pub(super) fallback_marks: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SelectionLineDone {
+    /// No change to the selection layer.
+    Unchanged,
+    /// The selection layer changed and needs a compositor commit.
+    Changed,
+    /// `show_selection_line` failed; the caller must enter the `marks` fallback only on a
+    /// frame where `marks` can present, keeping the last complete visual state untouched until
+    /// then.
+    Failed,
 }
 
 /// One window's rectangle selection line and what it shows.
@@ -37,8 +39,12 @@ pub(super) struct SelectionOutline {
     /// The look of what it shows is unknown (e.g. theme change): repainted on the next frame.
     repaint: bool,
     /// Active fallback after a `show_selection_line` error: `marks` paints both dim and
-    /// rectangle frame until the selection clears or the capture closes.
+    /// rectangle frame for the rest of this capture session; resets when the overlay closes.
     pub(super) fallback_marks: bool,
+    /// `show_selection_line` failed while `marks` could not present; enter fallback on the
+    /// next eligible frame where `marks` can present without hiding the line or clearing bands
+    /// beforehand.
+    pub(super) fallback_pending: bool,
     /// Test hook: inject a single failure in [`Window::show_selection_line`].
     #[cfg(test)]
     pub(super) fail_next_show: bool,
@@ -52,6 +58,7 @@ impl SelectionOutline {
             look: None,
             repaint: false,
             fallback_marks: false,
+            fallback_pending: false,
             #[cfg(test)]
             fail_next_show: false,
         }
@@ -116,11 +123,11 @@ impl SelectionOutline {
     }
 
     /// Marks the templates unknown (e.g. live theme flip): a shown line repaints in place on
-    /// the next frame.
+    /// the next frame. Does not exit an active or pending `marks` fallback; that resets only
+    /// when the overlay closes.
     pub(super) fn forget(&mut self) {
         self.repaint = self.shown.is_some();
         self.look = None;
-        self.fallback_marks = false;
         if let Some(p) = &mut self.pieces {
             p.forget();
         }
@@ -153,53 +160,46 @@ impl Window {
         });
         let want_look = want.map(|_| (look.scale, look.dim.to_bits(), look.dark));
         let from = self.selection_line.shown;
-        if want == from
-            && self.selection_line.look == want_look
-            && !self.selection_line.repaint
-            && !self.selection_line.fallback_marks
-        {
-            return Ok(SelectionLineDone::default());
+        if want == from && self.selection_line.look == want_look && !self.selection_line.repaint {
+            return Ok(SelectionLineDone::Unchanged);
         }
         let Some(v) = want else {
             self.selection_line.repaint = false;
-            self.selection_line.fallback_marks = false;
             if from.is_some() {
                 self.stack.hide_selection()?;
                 self.selection_line.shown = None;
                 self.selection_line.look = None;
-                return Ok(SelectionLineDone {
-                    changed: true,
-                    fallback_marks: false,
-                });
+                return Ok(SelectionLineDone::Changed);
             }
-            return Ok(SelectionLineDone::default());
+            return Ok(SelectionLineDone::Unchanged);
         };
         match self.show_selection_line(renderer, from.is_some(), &v, look) {
             Ok(()) => {
                 self.selection_line.repaint = false;
-                self.selection_line.fallback_marks = false;
                 self.selection_line.shown = Some(v);
                 self.selection_line.look = want_look;
-                Ok(SelectionLineDone {
-                    changed: true,
-                    fallback_marks: false,
-                })
+                Ok(SelectionLineDone::Changed)
             }
             Err(e) => {
                 warn!("overlay: the selection line failed: {e}");
-                let was_visible =
-                    from.is_some() || self.stack.selection_set() != MarksSet::Held(0.0);
-                self.selection_line.repaint = false;
-                self.selection_line.shown = None;
-                self.selection_line.look = None;
-                self.selection_line.fallback_marks = true;
-                let _ = self.stack.hide_selection();
-                Ok(SelectionLineDone {
-                    changed: was_visible,
-                    fallback_marks: true,
-                })
+                Ok(SelectionLineDone::Failed)
             }
         }
+    }
+
+    /// Commits this window to the `marks` fallback for the remainder of the current capture
+    /// session, hiding the compositor selection layer. Returns `true` if the selection layer
+    /// was visible and needs a compositor commit to hide it.
+    pub(super) fn enter_selection_fallback(&mut self) -> bool {
+        let was_visible = self.selection_line.shown.is_some()
+            || self.stack.selection_set() != MarksSet::Held(0.0);
+        self.selection_line.repaint = false;
+        self.selection_line.shown = None;
+        self.selection_line.look = None;
+        self.selection_line.fallback_pending = false;
+        self.selection_line.fallback_marks = true;
+        let _ = self.stack.hide_selection();
+        was_visible
     }
 
     fn show_selection_line(
@@ -261,6 +261,9 @@ impl Window {
         look: LineLook,
         thin: bool,
     ) -> Result<(), WinError> {
+        if self.selection_line.fallback_marks || self.selection_line.fallback_pending {
+            return Ok(());
+        }
         if self.selection_line.pieces.is_none() {
             self.selection_line.pieces = Some(renderer.selection_line(&self.stack)?);
         }
@@ -298,6 +301,7 @@ impl Window {
         self.selection_line.look = None;
         self.selection_line.repaint = false;
         self.selection_line.fallback_marks = false;
+        self.selection_line.fallback_pending = false;
         self.stack.hide_selection()?;
         if let Some(p) = &mut self.selection_line.pieces {
             p.hide();
@@ -312,6 +316,7 @@ impl Window {
         self.selection_line.look = None;
         self.selection_line.repaint = false;
         self.selection_line.fallback_marks = false;
+        self.selection_line.fallback_pending = false;
         if let Some(mut p) = self.selection_line.pieces.take() {
             return p.release(&self.stack);
         }
