@@ -432,6 +432,58 @@ impl<'a> Shape<'a> {
     }
 }
 
+/// The selection shape as the marks layer sees it: in `selection_on_marks` fallback, the
+/// marks layer paints the dim itself so hover lights follow the live spring ([`Shape::lit`]);
+/// on the normal compositor path, `bars_light` holds bar acrylic steady until landing
+/// ([`Shape::lit_marks`]).
+fn marks_shape<'a>(view: &OverlayView<'a>, moving: &SelectionMotion) -> Shape<'a> {
+    let shape = Shape::of(view.selection);
+    if view.markup.selection_on_marks {
+        shape.lit(moving)
+    } else {
+        shape.lit_marks(moving)
+    }
+}
+
+/// Everything the `selection_on_marks` fallback paints on the marks layer for the dim hole,
+/// fading light cover, and rectangle frame. Shared by the painter (`paint_overlay_in`) and
+/// [`Footprint`] so any change on screen also changes the footprint and dirties its full area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FallbackPaint {
+    /// Rectangular undimmed hole painted in the dim (the live light / selection rectangle, or
+    /// an outgoing `light_fade` hole while it fades).
+    dim_hole: Option<Rect>,
+    /// Fading dim cover painted over `dim_hole`: `(rect, opacity.min(1.0).to_bits())` while
+    /// `dim_hole.is_some()` and `opacity > 0.0`.
+    light_cover: Option<(Rect, u32)>,
+    /// Rectangle selection frame painted on marks: `Some((rect, handles))` for
+    /// `Shape::Rect(rect, handles)` when marks are not hidden by the extractor.
+    frame: Option<(Rect, bool)>,
+}
+
+impl FallbackPaint {
+    fn of(view: &OverlayView<'_>, shape: &Shape<'_>, moving: &SelectionMotion) -> FallbackPaint {
+        let dim_hole = shape.dim_hole(moving);
+        let light_cover = dim_hole.and_then(|_| {
+            moving
+                .light_fade
+                .filter(|f| f.opacity > 0.0)
+                .map(|f| (f.rect, f.opacity.min(1.0).to_bits()))
+        });
+        let frame = match *shape {
+            Shape::Rect(r, handles) if !view.markup.extractor.is_some_and(|e| !e.marks) => {
+                Some((r, handles))
+            }
+            _ => None,
+        };
+        FallbackPaint {
+            dim_hole,
+            light_cover,
+            frame,
+        }
+    }
+}
+
 /// The undimmed area's polygon: a rectangle's corners without a copy on the heap, or a
 /// shape's points.
 pub(crate) enum Hole {
@@ -563,11 +615,12 @@ struct FramePrep<'a> {
     moving: SelectionMotion,
     shape: Shape<'a>,
     hole: Hole,
+    fallback: Option<FallbackPaint>,
     drawing: Option<PaintList<'a>>,
 }
 
 impl<'a> FramePrep<'a> {
-    /// With `marks`, for the marks layer ([`Shape::lit_marks`]); otherwise for the whole
+    /// With `marks`, for the marks layer ([`marks_shape`]); otherwise for the whole
     /// overlay, whose dim follows the light ([`paint_overlay`]).
     fn new(view: &OverlayView<'a>, parts: Option<&[Rect]>, marks: bool) -> FramePrep<'a> {
         let moving = if view.markup.extractor.is_some() {
@@ -576,11 +629,13 @@ impl<'a> FramePrep<'a> {
             view.motion.marks
         };
         let shape = if marks {
-            Shape::of(view.selection).lit_marks(&moving)
+            marks_shape(view, &moving)
         } else {
             Shape::of(view.selection).lit(&moving)
         };
         let hole = shape.hole();
+        let fallback = (marks && view.markup.selection_on_marks)
+            .then(|| FallbackPaint::of(view, &shape, &moving));
         let paint_drawing_here = !marks || !underlay_owns_markup(view.markup.extractor.as_ref());
         let drawing = (paint_drawing_here && !view.exiting)
             .then(|| {
@@ -598,6 +653,7 @@ impl<'a> FramePrep<'a> {
             moving,
             shape,
             hole,
+            fallback,
             drawing,
         }
     }
@@ -2669,13 +2725,21 @@ fn paint_overlay_in(
     }
     let alpha = dim_alpha(view.dim);
     if alpha > 0 && (!marks_only || dim_painted(shape, view.markup.selection_on_marks)) {
-        match shape.dim_hole(&moving) {
+        let (dim_hole, light_cover) = match prep.fallback {
+            Some(fb) => (fb.dim_hole, fb.light_cover),
+            None if !marks_only => {
+                let fb = FallbackPaint::of(view, shape, &moving);
+                (fb.dim_hole, fb.light_cover)
+            }
+            None => (shape.dim_hole(&moving), None),
+        };
+        match dim_hole {
             Some(r) => {
                 p.fill_vignette_around(monitor, RectF::from(r), view.dim, edge);
-                // The light coming in or going: the compositor's cover of dim over it.
-                if let Some(f) = moving.light_fade.filter(|f| !marks_only && f.opacity > 0.0) {
-                    let k = f.opacity.min(1.0);
-                    p.fill_vignette_rect(monitor, RectF::from(f.rect), view.dim * k, edge * k);
+                // The light coming in or going: the cover of dim over it.
+                if let Some((rect, opacity_bits)) = light_cover {
+                    let k = f32::from_bits(opacity_bits);
+                    p.fill_vignette_rect(monitor, RectF::from(rect), view.dim * k, edge * k);
                 }
             }
             None => {
@@ -2735,11 +2799,20 @@ fn paint_overlay_in(
         // side pills and dashed border right as the 2-DIP accent recording border fades in.
         // On the marks layer, the compositor's selection line owns this fade unless fallback
         // painted the selection frame on marks (`view.markup.selection_on_marks`).
-        if (!marks_only || view.markup.selection_on_marks)
-            && let Some(fade) = view.motion.exiting_marks_fade
+        let exiting_frame = if let Some(fb) = prep.fallback {
+            fb.frame
+        } else if !marks_only {
+            match *shape {
+                Shape::Rect(r, handles) => Some((r, handles)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(fade) = view.motion.exiting_marks_fade
             && fade > 0.0
-            && let Shape::Rect(r, handles) = shape
-            && touches(grow_px(*r, marks_reach(scale)))
+            && let Some((r, handles)) = exiting_frame
+            && touches(grow_px(r, marks_reach(scale)))
         {
             let px = |dip: f32| dip_to_px(dip, scale) as f32;
             let marks = Marks {
@@ -2747,8 +2820,8 @@ fn paint_overlay_in(
                 halo: px(HALO_DIP).max(1.0),
                 dashes: OUTLINE_DASHES,
             };
-            let line = inset(RectF::from(*r), marks.width / 2.0);
-            if *handles {
+            let line = inset(RectF::from(r), marks.width / 2.0);
+            if handles {
                 let look = FrameLook {
                     outline: Some(Outline {
                         opacity: fade,
@@ -2874,31 +2947,35 @@ fn paint_overlay_in(
     match shape {
         _ if !marks_touch || marks_hidden => {}
         Shape::Rect(r, handles) => {
-            let compositor_line = marks_only
-                && !view.markup.selection_on_marks
-                && !extractor.is_some_and(|e| e.lines.is_some());
-            if !compositor_line {
+            let frame = if let Some(fb) = prep.fallback {
+                fb.frame
+            } else if !marks_only || extractor.is_some_and(|e| e.lines.is_some()) {
+                Some((*r, *handles))
+            } else {
+                None
+            };
+            if let Some((r, handles)) = frame {
                 // The Text extractor's thin outline lies just outside the edge.
                 let line = if thin {
-                    RectF::from(*r).grow(marks.width / 2.0)
+                    RectF::from(r).grow(marks.width / 2.0)
                 } else {
-                    inset(RectF::from(*r), marks.width / 2.0)
+                    inset(RectF::from(r), marks.width / 2.0)
                 };
                 if shadow_opacity > 0.0 {
                     p.glow_around_rect(
-                        *r,
+                        r,
                         shadow_reach,
                         &CUTOUT_SHADOW_STOPS,
                         DIM_RGB,
                         shadow_opacity,
                     );
                 }
-                if *handles {
+                if handles {
                     let snap = view
                         .markup
                         .snap_guides
                         .filter(|g| !g.is_point() && g.fade > 0)
-                        .map(|g| (*r, g, accent));
+                        .map(|g| (r, g, accent));
                     paint_frame(p, line, &marks, &px, FrameLook::of(&moving), snap);
                 } else {
                     marks.rect(p, line);
@@ -3879,6 +3956,9 @@ pub struct Footprint {
     /// cutout shadow rings, and Text extractor line interiors instead of the full monitor.
     dim: f32,
     mark: Mark,
+    /// What the `selection_on_marks` fallback paints on the marks layer (`None` on the normal
+    /// compositor path).
+    fallback: Option<FallbackPaint>,
     /// How the selection's marks look while they move ([`SelectionMotion`]), by its bits.
     marks_look: [u32; 6],
     /// A hash of marks that went and still fade out, and their outer edge.
@@ -4871,7 +4951,11 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
     } else {
         view.motion.marks
     };
-    let shape = Shape::of(view.selection).lit_marks(&moving);
+    let shape = marks_shape(view, &moving);
+    let fallback = view
+        .markup
+        .selection_on_marks
+        .then(|| FallbackPaint::of(view, &shape, &moving));
     let mark = match &shape {
         Shape::None => Mark::None,
         Shape::Rect(rect, _) => Mark::Rect(*rect),
@@ -4991,6 +5075,7 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
         },
         dim: view.dim,
         mark,
+        fallback,
         marks_look: moving.look(),
         ghost: moving.ghost.map(|(g, opacity)| {
             let mut h = DefaultHasher::new();
@@ -5173,8 +5258,17 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
             &now.mark,
             reach,
             inner_reach,
-            now.whole.selection_on_marks,
             acrylic,
+            &mut parts,
+        );
+    }
+    if let (Some(a), Some(b)) = (before.fallback, now.fallback) {
+        fallback_parts(
+            a,
+            b,
+            before.marks_look != now.marks_look,
+            reach,
+            inner_reach,
             &mut parts,
         );
     }
@@ -5609,6 +5703,57 @@ fn drawing_parts(a: Option<&DrawingPrint>, b: Option<&DrawingPrint>, parts: &mut
     }
 }
 
+/// Adds the parts of the marks layer that changed between two `selection_on_marks` fallback
+/// states: the painted dim hole, the fading light cover, and the rectangle frame (its geometry,
+/// handle visibility, and animated `marks_look`).
+fn fallback_parts(
+    a: FallbackPaint,
+    b: FallbackPaint,
+    look_changed: bool,
+    out_reach: i32,
+    inner_reach: i32,
+    parts: &mut Vec<Rect>,
+) {
+    if a.dim_hole != b.dim_hole {
+        match (a.dim_hole, b.dim_hole) {
+            (Some(ra), Some(rb)) => {
+                let (buf, n) = rect_change_bands(ra, rb, 0, 0);
+                parts.extend_from_slice(&buf[..n]);
+            }
+            (Some(r), None) | (None, Some(r)) => parts.push(r),
+            (None, None) => {}
+        }
+    }
+    if a.light_cover != b.light_cover {
+        match (a.light_cover, b.light_cover) {
+            (Some((ra, _)), Some((rb, _))) if ra == rb => parts.push(ra),
+            (Some((ra, _)), Some((rb, _))) => {
+                parts.push(ra);
+                parts.push(rb);
+            }
+            (Some((r, _)), None) | (None, Some((r, _))) => parts.push(r),
+            (None, None) => {}
+        }
+    }
+    if a.frame != b.frame || (look_changed && (a.frame.is_some() || b.frame.is_some())) {
+        match (a.frame, b.frame) {
+            (Some((ra, _)), Some((rb, _))) if ra == rb => {
+                let (buf, n) = ring_bands(ra, out_reach, inner_reach);
+                parts.extend_from_slice(&buf[..n]);
+            }
+            (Some((ra, _)), Some((rb, _))) => {
+                let (buf, n) = rect_change_bands(ra, rb, out_reach, inner_reach);
+                parts.extend_from_slice(&buf[..n]);
+            }
+            (Some((r, _)), None) | (None, Some((r, _))) => {
+                let (buf, n) = ring_bands(r, out_reach, inner_reach);
+                parts.extend_from_slice(&buf[..n]);
+            }
+            (None, None) => {}
+        }
+    }
+}
+
 /// Adds the parts of the marks layer where a change of the selection from `a` to `b` can
 /// change pixels: a freeform shape's marks and painted dim within its bounds; and, under
 /// the bars (`bars`: where they paint), wherever the hole changed, as their acrylic shows
@@ -5620,20 +5765,10 @@ fn mark_parts_bands(
     b: &Mark,
     out_reach: i32,
     inner_reach: i32,
-    painted_rect: bool,
     bars: &[Option<Rect>],
     parts: &mut Vec<Rect>,
 ) {
     match (a, b) {
-        (Mark::Rect(ra), Mark::Rect(rb)) | (Mark::Light(ra), Mark::Light(rb)) if painted_rect => {
-            if ra == rb {
-                let (buf, n) = ring_bands(*ra, out_reach, inner_reach);
-                parts.extend_from_slice(&buf[..n]);
-            } else {
-                let (buf, n) = rect_change_bands(*ra, *rb, out_reach, inner_reach);
-                parts.extend_from_slice(&buf[..n]);
-            }
-        }
         (Mark::Points(sa), Mark::Points(sb)) if grew(sa, sb).is_some() => {
             // A freeform shape being drawn grew: only its new end changed, from the last
             // segment it had (whose end becomes a join). No cutout shadow while drawing.
@@ -5643,19 +5778,13 @@ fn mark_parts_bands(
         }
         _ => {
             for mark in [a, b] {
-                match mark {
-                    Mark::Points(stroke) => {
-                        let pad = if stroke.closed {
-                            out_reach
-                        } else {
-                            inner_reach
-                        };
-                        parts.push(grow_px(stroke.bounds, pad));
-                    }
-                    Mark::Rect(r) | Mark::Light(r) if painted_rect => {
-                        parts.push(grow_px(*r, out_reach));
-                    }
-                    _ => {}
+                if let Mark::Points(stroke) = mark {
+                    let pad = if stroke.closed {
+                        out_reach
+                    } else {
+                        inner_reach
+                    };
+                    parts.push(grow_px(stroke.bounds, pad));
                 }
             }
         }
@@ -5682,7 +5811,7 @@ fn mark_parts_bands(
 
 #[cfg(test)]
 fn mark_parts(a: &Mark, b: &Mark, reach: i32, bars: &[Option<Rect>], parts: &mut Vec<Rect>) {
-    mark_parts_bands(a, b, reach, reach, false, bars, parts);
+    mark_parts_bands(a, b, reach, reach, bars, parts);
 }
 
 /// The undimmed hole of `mark`, as far as the bars' acrylic can tell: a rectangle's, or a

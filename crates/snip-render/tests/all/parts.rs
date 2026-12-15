@@ -17,14 +17,15 @@ use snip_geometry::{
 use snip_render::{
     Backdrop, Backend, Bar, Blend, Changed, Chip, ChipsView, ColorFormat, ControlId, ControlState,
     DrawingView, ExtractorView, Flyout, FlyoutKind, Highlights, LensView, LensZoom, LinePiece,
-    MarkupView, Motion, OverlayView, Renderer, START_OVER_HINT, SelectionMotion, TextView, Tooltip,
-    WordLines, capture_bar, changed_parts, color_picker_bar, flyout, footprint,
-    handles_template_for, hint_beside, lens, line_pieces, line_template, paint_dash_strip,
-    paint_highlight, paint_marks, paint_marks_parts, paint_overlay, paint_selection_base,
-    paint_selection_handles, paint_selection_snap, paint_underlay, paint_underlay_parts, qr_chip,
-    selection_base_template_for, selection_dash_pieces, selection_dash_spec,
-    selection_handle_pieces, selection_line_of, selection_snap_pieces, selection_snap_template,
-    selection_strip, tooltip_for, underlay_changed_parts, underlay_footprint,
+    MarkupView, Motion, OverlayView, Renderer, START_OVER_HINT, SelectionAnimations,
+    SelectionMotion, TextView, Tooltip, WordLines, capture_bar, changed_parts, color_picker_bar,
+    flyout, footprint, handles_template_for, hint_beside, lens, line_pieces, line_template,
+    paint_dash_strip, paint_highlight, paint_marks, paint_marks_parts, paint_overlay,
+    paint_selection_base, paint_selection_handles, paint_selection_snap, paint_underlay,
+    paint_underlay_parts, qr_chip, selection_base_template_for, selection_dash_pieces,
+    selection_dash_spec, selection_handle_pieces, selection_line_of, selection_snap_pieces,
+    selection_snap_template, selection_strip, tooltip_for, underlay_changed_parts,
+    underlay_footprint,
 };
 use snip_text::{Line, Recognised, Word, WordIndex};
 
@@ -108,6 +109,8 @@ struct Frame {
     record_morph: Option<snip_render::RecordMorph>,
     toolbar_morph: Option<snip_render::StripMorph>,
     exiting_marks_fade: Option<f32>,
+    marks: SelectionMotion,
+    selection_on_marks: bool,
 }
 
 impl Frame {
@@ -146,6 +149,8 @@ impl Frame {
             record_morph: None,
             toolbar_morph: None,
             exiting_marks_fade: None,
+            marks: SelectionMotion::SETTLED,
+            selection_on_marks: false,
         }
     }
 
@@ -191,6 +196,7 @@ impl Frame {
             record_morph: self.record_morph.clone(),
             toolbar_morph: self.toolbar_morph.clone(),
             exiting_marks_fade: self.exiting_marks_fade,
+            marks: self.marks,
             ..Motion::SETTLED
         }
     }
@@ -245,7 +251,7 @@ impl Frame {
                 }),
                 extractor: None,
                 snap_guides: self.snap_guides,
-                selection_on_marks: false,
+                selection_on_marks: self.selection_on_marks,
             },
         }
     }
@@ -3521,4 +3527,296 @@ fn the_selection_line_is_its_pieces_and_never_the_marks() {
             "{label}: SelectionLine pieces differ from paint_overlay by {worst} at {worst_at:?}"
         );
     }
+}
+
+/// Round 5 Finding 1 (High): in `selection_on_marks` fallback with animations on, muting a
+/// settled zone (Space) must fade the outgoing hole back to dim and repaint the full hole
+/// when the fade ends so the muted zone never stays bright.
+#[test]
+fn fallback_muted_zone_fades_out_and_repaints_its_hole_at_end() {
+    use std::time::Duration;
+
+    let zone_a = Rect {
+        left: 160,
+        top: 180,
+        right: 480,
+        bottom: 420,
+    };
+    let zone_b = Rect {
+        left: 640,
+        top: 180,
+        right: 960,
+        bottom: 420,
+    };
+    let windows = vec![
+        WindowInfo {
+            id: 1,
+            bounds: zone_a,
+            title: "zone_a".to_owned(),
+        },
+        WindowInfo {
+            id: 2,
+            bounds: zone_b,
+            title: "zone_b".to_owned(),
+        },
+    ];
+    let t0 = Instant::now();
+    let mut anim = SelectionAnimations::new(true);
+    let mut settled =
+        Frame::new(Mode::Window, windows.clone()).pointer(&[Pointer::Move(at(300, 300))]);
+    settled.selection_on_marks = true;
+    assert_eq!(settled.selection.hover_rect(), Some(zone_a));
+    anim.update(&settled.selection, 125, t0);
+    let t_settled = t0 + Duration::from_secs(1);
+    settled.marks = anim.motion(t_settled);
+    assert!(settled.marks.light_fade.is_none());
+
+    // Mute (Space -> no hover): outgoing light fade starts over `zone_a`.
+    let muted = settled.clone().pointer(&[Pointer::Move(at(50, 50))]);
+    assert_eq!(muted.selection.hover_rect(), None);
+    anim.update(&muted.selection, 125, t_settled);
+    let mut mid_fade = muted.clone();
+    mid_fade.marks = anim.motion(t_settled + Duration::from_millis(60));
+    assert!(
+        mid_fade
+            .marks
+            .light_fade
+            .is_some_and(|f| f.goes() && f.rect == zone_a && f.opacity > 0.1 && f.opacity < 0.9),
+        "expected mid-fade outgoing light_fade, got {:?}",
+        mid_fade.marks.light_fade
+    );
+
+    // Fade finished: `light_fade` is None and `zone_a` must be fully dimmed.
+    let mut ended = muted.clone();
+    ended.marks = anim.motion(t_settled + Duration::from_millis(400));
+    assert!(ended.marks.light_fade.is_none());
+
+    // Incrementally paint settled -> mid_fade -> ended -> another zone lit, verifying every
+    // step matches a fresh `paint_marks` pixel-for-pixel and that `zone_a` actually darkens.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let image = r.image(&pattern()).unwrap();
+    let backdrop = Backdrop::new(0.6);
+    let size = Size { w: W, h: H };
+    let mut target = r.offscreen(size).unwrap();
+    let mut paint_whole = |f: &Frame| {
+        let m = f.motion();
+        let mut p = target.begin().unwrap();
+        paint_marks(&mut p, &image, &f.view(&backdrop, &m));
+        p.finish().unwrap();
+        footprint(&f.view(&backdrop, &m))
+    };
+    let mut prev_fp = paint_whole(&settled);
+    let mut step = |f: &Frame, label: &str| {
+        let m = f.motion();
+        let view = f.view(&backdrop, &m);
+        let fp = footprint(&view);
+        let changed = changed_parts(Some(&prev_fp), &fp);
+        let mut p = target.begin().unwrap();
+        match &changed {
+            Changed::Whole => paint_marks(&mut p, &image, &view),
+            Changed::Parts(parts) => paint_marks_parts(&mut p, &image, &view, parts),
+        }
+        p.finish().unwrap();
+        let incremental = target.read_back().unwrap();
+
+        let mut fresh_t = r.offscreen(size).unwrap();
+        let mut fp_p = fresh_t.begin().unwrap();
+        paint_marks(&mut fp_p, &image, &view);
+        fp_p.finish().unwrap();
+        let fresh = fresh_t.read_back().unwrap();
+        assert!(
+            incremental.bgra == fresh.bgra,
+            "{label}: incremental fallback paint differed from fresh paint_marks (changed={changed:?})"
+        );
+        prev_fp = fp;
+        (changed, incremental)
+    };
+
+    let (mid_changed, mid_bmp) = step(&mid_fade, "mid-fade");
+    assert!(
+        !matches!(&mid_changed, Changed::Parts(p) if p.is_empty()),
+        "mid-fade must dirty the outgoing hole"
+    );
+    // Mid-fade must actually paint the fading dim cover over `zone_a` (0 < alpha < full dim).
+    let mid_alpha = mid_bmp.pixel(300, 300).unwrap()[3];
+    let outer_alpha = mid_bmp.pixel(50, 50).unwrap()[3];
+    assert!(
+        mid_alpha > 10 && mid_alpha < outer_alpha,
+        "mid-fade must paint partial dim cover inside zone_a (got alpha {mid_alpha}, outer {outer_alpha})"
+    );
+
+    let (end_changed, end_bmp) = step(&ended, "fade-ended");
+    assert!(
+        !matches!(&end_changed, Changed::Parts(p) if p.is_empty()),
+        "fade end must invalidate the full outgoing hole"
+    );
+    let end_alpha = end_bmp.pixel(300, 300).unwrap()[3];
+    assert!(
+        end_alpha > 100,
+        "muted zone must be fully dimmed after fade ends (got alpha {end_alpha})"
+    );
+
+    // Lighting another zone afterward must leave `zone_a` dimmed and light `zone_b`.
+    let mut other = ended.clone().pointer(&[Pointer::Move(at(800, 300))]);
+    anim.update(
+        &other.selection,
+        125,
+        t_settled + Duration::from_millis(400),
+    );
+    other.marks = anim.motion(t_settled + Duration::from_secs(1));
+    let (_, other_bmp) = step(&other, "other-zone-lit");
+    assert!(other_bmp.pixel(300, 300).unwrap()[3] > 100);
+    assert_eq!(other_bmp.pixel(800, 300).unwrap()[3], 0);
+}
+
+/// Round 5 Finding 2 (Medium): moving between two settled zones with animations on in
+/// `selection_on_marks` fallback must move the painted bright hole with the live spring
+/// rectangle (`motion.light`) instead of holding `bars_light` behind until landing, while
+/// leaving the normal compositor path untouched.
+#[test]
+fn fallback_zone_flight_moves_painted_hole_with_live_light_not_bars_light() {
+    use std::time::Duration;
+
+    let zone_a = Rect {
+        left: 120,
+        top: 180,
+        right: 420,
+        bottom: 420,
+    };
+    let zone_b = Rect {
+        left: 720,
+        top: 180,
+        right: 1020,
+        bottom: 420,
+    };
+    let windows = vec![
+        WindowInfo {
+            id: 1,
+            bounds: zone_a,
+            title: "zone_a".to_owned(),
+        },
+        WindowInfo {
+            id: 2,
+            bounds: zone_b,
+            title: "zone_b".to_owned(),
+        },
+    ];
+    let t0 = Instant::now();
+    let mut anim = SelectionAnimations::new(true);
+    let mut settled_a =
+        Frame::new(Mode::Window, windows.clone()).pointer(&[Pointer::Move(at(260, 300))]);
+    settled_a.selection_on_marks = true;
+    anim.update(&settled_a.selection, 125, t0);
+    let t_settled = t0 + Duration::from_secs(1);
+    settled_a.marks = anim.motion(t_settled);
+    assert_eq!(settled_a.selection.hover_rect(), Some(zone_a));
+    assert!(settled_a.marks.light.is_none());
+
+    // Move to `zone_b`: spring flies while `bars_light` still holds `zone_a`.
+    let mut flying = settled_a.clone().pointer(&[Pointer::Move(at(860, 300))]);
+    assert_eq!(flying.selection.hover_rect(), Some(zone_b));
+    anim.update(&flying.selection, 125, t_settled);
+    flying.marks = anim.motion(t_settled + Duration::from_millis(32));
+    let live = flying
+        .marks
+        .light
+        .expect("spring must be in flight at +32ms");
+    assert_eq!(
+        flying.marks.bars_light,
+        Some(zone_a),
+        "bars_light must still hold zone_a during flight"
+    );
+    assert!(
+        live.left > zone_a.left + 20 && live.right < zone_b.right - 20,
+        "expected live light between zone_a and zone_b, got {live:?}"
+    );
+
+    // Fallback path: incremental paint moves the bright hole to `live`, dimming `zone_a \ live`
+    // and brightening `live \ zone_a`.
+    let changed = check(&settled_a, &flying);
+    assert!(
+        !matches!(&changed, Changed::Parts(p) if p.is_empty()),
+        "fallback flight must dirty the moving hole"
+    );
+    let r = Renderer::new(Backend::Software).unwrap();
+    let image = r.image(&pattern()).unwrap();
+    let backdrop = Backdrop::new(0.6);
+    let m = flying.motion();
+    let mut t = r.offscreen(Size { w: W, h: H }).unwrap();
+    let mut p = t.begin().unwrap();
+    paint_marks(&mut p, &image, &flying.view(&backdrop, &m));
+    p.finish().unwrap();
+    let bmp = t.read_back().unwrap();
+    let old_only = ((zone_a.left + 4) as u32, 300);
+    let new_only = ((live.right - 4) as u32, 300);
+    assert!(
+        bmp.pixel(old_only.0, old_only.1).unwrap()[3] > 100,
+        "vacated part of zone_a must be dimmed while flying"
+    );
+    assert_eq!(
+        bmp.pixel(new_only.0, new_only.1).unwrap()[3],
+        0,
+        "leading edge of live light {live:?} must be bright (not stuck on bars_light {zone_a:?})"
+    );
+
+    // Landing on `zone_b` also matches incrementally.
+    let mut landed = flying.clone();
+    landed.marks = anim.motion(t_settled + Duration::from_secs(1));
+    assert!(landed.marks.light.is_none());
+    check(&flying, &landed);
+
+    // Normal compositor path (`selection_on_marks == false`) keeps holding `bars_light` steady.
+    let mut normal_a = settled_a.clone();
+    let mut normal_flying = flying.clone();
+    normal_a.selection_on_marks = false;
+    normal_flying.selection_on_marks = false;
+    assert_eq!(
+        check(&normal_a, &normal_flying),
+        Changed::Parts(Vec::new()),
+        "normal compositor path must keep bars_light steady during zone flight"
+    );
+}
+
+/// Round 5 Finding 3 (Medium): in `selection_on_marks` fallback with animations off and no
+/// snap guides, releasing a drag at the exact same pixel switches from dashes to handles, so
+/// the footprint must dirty the border ring and paint all corner brackets and side handles.
+#[test]
+fn fallback_drag_release_at_same_pixel_repaints_border_ring_for_handles() {
+    let mut dragging = Frame::new(Mode::Rectangle, Vec::new())
+        .pointer(&[Pointer::Down(at(100, 140)), Pointer::Move(at(900, 620))]);
+    dragging.selection_on_marks = true;
+    assert!(dragging.selection.dragging_rect().is_some());
+    assert!(dragging.selection.region().is_none());
+
+    // Release at the exact same pixel with animations off (`SelectionMotion::SETTLED`) and no
+    // snap guides.
+    let released = dragging.clone().pointer(&[Pointer::Up(at(900, 620))]);
+    assert_eq!(
+        released.selection.region().map(|r| match r {
+            snip_geometry::Region::Rect(r) => *r,
+            snip_geometry::Region::Path(_) => unreachable!(),
+        }),
+        dragging.selection.dragging_rect(),
+        "release must keep the exact same rectangle"
+    );
+
+    // `check` paints `dragging`, computes `changed_parts`, repaints only those parts into the
+    // same surface, and asserts pixel-for-pixel equality with fresh `paint_marks(&released)`.
+    let changed = check(&dragging, &released);
+    assert!(
+        !matches!(&changed, Changed::Parts(p) if p.is_empty()),
+        "releasing a drag in fallback mode must dirty the selection ring for handles"
+    );
+
+    // Normal compositor path (`selection_on_marks == false`) owns handles on `SelectionLine`
+    // and must not dirty the border ring on `marks`.
+    let mut normal_drag = dragging.clone();
+    let mut normal_release = released.clone();
+    normal_drag.selection_on_marks = false;
+    normal_release.selection_on_marks = false;
+    assert_eq!(
+        check(&normal_drag, &normal_release),
+        Changed::Parts(Vec::new()),
+        "normal compositor path must not dirty marks when releasing at the same pixel"
+    );
 }

@@ -1358,13 +1358,18 @@ impl State {
             }
             // Still at `now` means this frame is the final one; a painted dim that rises
             // (or returns from the colour picker) needs the next frame too, and so do marks
-            // still held back for their frame.
+            // still held back for their frame. In `selection_on_marks` fallback, `marks` also
+            // paints incoming/outgoing `light_fade` covers and hover flights, so keep pacing
+            // on `marks` until those finish.
+            let fallback_light_fade =
+                selection_on_marks && !exiting && !picking && motion.marks.light_fade.is_some();
             w.stale = moving
                 || underlay_waiting
+                || fallback_light_fade
                 || (painted_dim && (rising || picker_running))
                 || (w.veiled && w.unveil_tries > 0);
             w.marks_waiting = marks_animating
-                || (selection_on_marks && motion.exiting_marks_fade.is_some())
+                || (selection_on_marks && (moving || fallback_light_fade))
                 || !w.picture_shown
                 || w.marks.presented.is_none()
                 || (painted_dim && (rising || picker_running))
