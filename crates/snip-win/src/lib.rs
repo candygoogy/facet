@@ -63,6 +63,7 @@ pub mod notification;
 pub mod on_top;
 #[cfg(feature = "test-hooks")]
 pub mod overlay_probe;
+mod pixels;
 mod process;
 mod recycle;
 mod restart;
@@ -120,6 +121,7 @@ pub use mica::{
 pub use mouse_trail::{
     MOVE_HISTORY, MovePoint, MoveTrail, message_time, move_history, move_history_into,
 };
+pub use pixels::sum_rows_u16;
 pub use process::{Liveness, end_programs_at, liveness, open_to_wait, wait_for_exit};
 pub use recycle::{RecycleError, recycle_file};
 pub use restart::{
