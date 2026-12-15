@@ -977,13 +977,23 @@ fn drawn_pointer(
             x: live.x,
             y: live.y,
         },
-        duplication: duplication
-            .filter(|p| p.updated)
-            .map(|p| snip_geometry::Point {
-                x: bounds.left + p.x,
-                y: bounds.top + p.y,
-            }),
+        duplication: duplication_place(duplication, bounds),
     })
+}
+
+/// Where Desktop Duplication put the pointer's top-left on the desktop, for a monitor at
+/// `bounds`, when it said: its position is defined only while it shows the pointer apart
+/// (`PointerPosition.Visible`), so a stale one, (0, 0) say, is never taken for a place.
+fn duplication_place(
+    duplication: Option<DuplicationPointer>,
+    bounds: Rect,
+) -> Option<snip_geometry::Point> {
+    duplication
+        .filter(|p| p.updated && p.separate)
+        .map(|p| snip_geometry::Point {
+            x: bounds.left + p.x,
+            y: bounds.top + p.y,
+        })
 }
 
 /// Stack-allocated list of up to 3 distinct capture methods to try for one monitor.
@@ -2341,6 +2351,31 @@ mod tests {
     use super::*;
 
     use Method::{Duplication as D, GraphicsCapture as G, ScreenCopy as S};
+
+    /// Desktop Duplication's pointer position counts only while it shows the pointer apart:
+    /// otherwise it is undefined, and a stale (0, 0) would patch the monitor's corner (found
+    /// in review).
+    #[test]
+    fn a_pointer_position_counts_only_while_the_pointer_is_shown_apart() {
+        let bounds = Rect {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let told = |separate| DuplicationPointer {
+            updated: true,
+            separate,
+            x: 0,
+            y: 0,
+            drawn_here: true,
+        };
+        assert_eq!(duplication_place(Some(told(false)), bounds), None);
+        assert_eq!(
+            duplication_place(Some(told(true)), bounds),
+            Some(snip_geometry::Point { x: 1920, y: 0 })
+        );
+    }
 
     /// A frame goes into the texture made ahead for it when that one fits; one that does not
     /// fit is left as it was and the frame goes into a new texture. The copies are only sent:

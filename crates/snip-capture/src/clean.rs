@@ -224,7 +224,8 @@ fn parts(job: &Job, gpu: &Gpu<'_>, clean: &ID3D11Texture2D) -> CleanParts {
     let extent = snip_win::pointer_extent(pointer.handle, job.monitor)
         .ok_or(CleanFit::Whole("pointer size unknown"))?;
     let parts = pointer_parts(&pointer, job.bounds, extent).map_err(CleanFit::Whole)?;
-    let footprints = pointer_footprints(&pointer, job.bounds, extent);
+    let hotspot = snip_win::pointer_hotspot(pointer.handle);
+    let footprints = pointer_footprints(&pointer, job.bounds, extent, hotspot);
     check_parts(gpu, &job.frozen, clean, parts, footprints)
 }
 

@@ -119,9 +119,36 @@ fn base_size() -> u32 {
     }
 }
 
-/// The larger side of the pointer shape `handle`'s bitmap (a monochrome shape's mask holds
-/// its AND and XOR halves one above the other).
+/// The larger side of the pointer shape `handle`'s bitmap.
 fn shape_side(handle: isize) -> Option<u32> {
+    shape(handle).map(|s| s.w.max(s.h))
+}
+
+/// Where the hotspot of pointer shape `handle` sits in its bitmap, as fractions of the
+/// bitmap's width and height (0 to 1): at any size the shape is drawn, that share of it lies
+/// left of and above the hotspot. `None` when the shape cannot be read.
+pub fn pointer_hotspot(handle: isize) -> Option<(f32, f32)> {
+    let s = shape(handle)?;
+    hotspot_share(s.hot_x, s.hot_y, s.w, s.h)
+}
+
+/// [`pointer_hotspot`]'s arithmetic: the hotspot `x`, `y` of a `w` x `h` bitmap as shares
+/// of it, clamped to the bitmap; `None` for an empty one.
+pub fn hotspot_share(x: u32, y: u32, w: u32, h: u32) -> Option<(f32, f32)> {
+    (w > 0 && h > 0).then(|| ((x.min(w) as f32 / w as f32), (y.min(h) as f32 / h as f32)))
+}
+
+/// A pointer shape's bitmap size and hotspot, in the bitmap's pixels.
+struct Shape {
+    w: u32,
+    h: u32,
+    hot_x: u32,
+    hot_y: u32,
+}
+
+/// The size and hotspot of the pointer shape `handle`'s bitmap (a monochrome shape's mask
+/// holds its AND and XOR halves one above the other).
+fn shape(handle: isize) -> Option<Shape> {
     let mut info = ICONINFO::default();
     // SAFETY: `info` is a live local; an invalid handle makes the call fail.
     unsafe { GetIconInfo(HICON(handle as *mut _), &mut info) }.ok()?;
@@ -151,11 +178,17 @@ fn shape_side(handle: isize) -> Option<u32> {
             let _ = DeleteObject(info.hbmMask.into());
         }
     }
-    match (colour, mask) {
-        (Some((w, h)), _) => Some(w.max(h)),
-        (None, Some((w, h))) => Some(w.max(h / 2)),
-        (None, None) => None,
-    }
+    let (w, h) = match (colour, mask) {
+        (Some(size), _) => size,
+        (None, Some((w, h))) => (w, h / 2),
+        (None, None) => return None,
+    };
+    Some(Shape {
+        w,
+        h,
+        hot_x: info.xHotspot,
+        hot_y: info.yHotspot,
+    })
 }
 
 #[cfg(test)]

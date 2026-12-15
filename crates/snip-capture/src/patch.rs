@@ -121,28 +121,54 @@ pub(crate) const RING_PX: i32 = 3;
 /// Access) or one that closed in between moves a lot.
 const TOLERANCE: u8 = 32;
 
-/// The side of the square blocks the compared pixels are judged in.
-const BLOCK: i32 = 8;
+/// The side of the square blocks the compared pixels are judged in, at every offset.
+const BLOCK: usize = 8;
 
-/// Where `pointer` itself can be drawn on `monitor` (its own pixels), shadow included: its
-/// largest side `extent` every way from each place it was seen. The pixels of a part outside
-/// these are the safety margin [`pointer_reach`] adds, and show the same in both pictures.
-pub(crate) fn pointer_footprints(pointer: &PointerAt, monitor: Rect, extent: u32) -> [Rect; 2] {
-    let footprint = |at: Point| {
-        let reach = i32::try_from(extent.saturating_add(SHADOW_PX)).ok()?;
+/// How many pixels of a block must move for it to count: more than a 2-pixel-wide caret
+/// can make there (16), fewer than a small window's.
+const MIN_MOVED: u32 = 20;
+
+/// Where `pointer` itself can be drawn on `monitor` (its own pixels), shadow included, from
+/// its largest side `extent`. Around its hotspot: when the shape's `hotspot` share is known
+/// (`snip_win::pointer_hotspot`), that share of `extent` left of and above it and the rest
+/// right of and below it, as the shape is drawn at any size; else `extent` every way. Around
+/// where Desktop Duplication put its top-left: `extent` every way. A margin of an eighth of
+/// `extent` and the shadow goes all round. The pixels of a part outside these show the same
+/// in both pictures.
+pub(crate) fn pointer_footprints(
+    pointer: &PointerAt,
+    monitor: Rect,
+    extent: u32,
+    hotspot: Option<(f32, f32)>,
+) -> [Rect; 2] {
+    let e = i32::try_from(extent).unwrap_or(i32::MAX / 4);
+    let margin = e / 8 + SHADOW_PX as i32;
+    // `before` pixels left of and above `at`, `after` right of and below it.
+    let span = |at: Point, before: (i32, i32), after: (i32, i32)| {
         Rect {
-            left: at.x.saturating_sub(reach),
-            top: at.y.saturating_sub(reach),
-            right: at.x.saturating_add(reach).saturating_add(1),
-            bottom: at.y.saturating_add(reach).saturating_add(1),
+            left: at.x.saturating_sub(before.0 + margin),
+            top: at.y.saturating_sub(before.1 + margin),
+            right: at.x.saturating_add(after.0 + margin + 1),
+            bottom: at.y.saturating_add(after.1 + margin + 1),
         }
         .intersect(&monitor)
         .map(|r| r.translate(-monitor.left, -monitor.top))
+        .unwrap_or_default()
     };
-    [
-        footprint(pointer.at).unwrap_or_default(),
-        pointer.duplication.and_then(footprint).unwrap_or_default(),
-    ]
+    let share = |f: f32| (f * e as f32).ceil() as i32;
+    let first = match hotspot {
+        Some((fx, fy)) => span(
+            pointer.at,
+            (share(fx), share(fy)),
+            (share(1.0 - fx), share(1.0 - fy)),
+        ),
+        None => span(pointer.at, (e, e), (e, e)),
+    };
+    let second = pointer
+        .duplication
+        .map(|p| span(p, (e, e), (e, e)))
+        .unwrap_or_default();
+    [first, second]
 }
 
 /// `part` with [`RING_PX`] added on every side, clipped to a `w` x `h` picture: the box
@@ -165,44 +191,55 @@ pub(crate) fn ring_around(part: Rect, w: u32, h: u32) -> Rect {
 }
 
 /// Whether the pointer-free picture still shows what the frozen one did in `outer`, outside
-/// the pointer's `footprints`: no [`BLOCK`]-sided square of those pixels has more than half
-/// of them moved further than [`TOLERANCE`]. So a small window missing anywhere there counts,
-/// while a caret or a video's slight motion does not. `frozen` and `clean` are BGRA8 rows of
-/// `outer`, `pitch` bytes apart in each; all rectangles are in the same pixels. Alpha is left
-/// out: the methods fill it differently.
+/// the pointer's `footprints`: no [`BLOCK`]-sided square of those pixels, at any offset, has
+/// [`MIN_MOVED`] or more of them moved further than [`TOLERANCE`] and more than half. So a
+/// small window missing anywhere there counts, while a caret or a video's slight motion does
+/// not. `frozen` and `clean` are BGRA8 rows of `outer`, `pitch` bytes apart in each; all
+/// rectangles are in the same pixels. Alpha is left out: the methods fill it differently.
 pub(crate) fn outside_agrees(
     frozen: (&[u8], usize),
     clean: (&[u8], usize),
     outer: Rect,
     footprints: &[Rect],
 ) -> bool {
-    let mut by = outer.top;
-    while by < outer.bottom {
-        let mut bx = outer.left;
-        while bx < outer.right {
-            let (mut seen, mut moved) = (0u32, 0u32);
-            for y in by..(by + BLOCK).min(outer.bottom) {
-                for x in bx..(bx + BLOCK).min(outer.right) {
-                    if footprints.iter().any(|f| f.contains(Point { x, y })) {
-                        continue;
-                    }
-                    let (row, col) = ((y - outer.top) as usize, (x - outer.left) as usize);
-                    let (Some(a), Some(b)) = (pixel(frozen, row, col), pixel(clean, row, col))
-                    else {
-                        return false;
-                    };
-                    seen += 1;
-                    if a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > TOLERANCE) {
-                        moved += 1;
-                    }
+    let (w, h) = (outer.width() as usize, outer.height() as usize);
+    // Summed-area tables of the pixels compared and of those moved, a row and a column of
+    // zeros first, so any square's counts take four lookups.
+    let stride = w + 1;
+    let mut seen = vec![0u32; stride * (h + 1)];
+    let mut moved = vec![0u32; stride * (h + 1)];
+    for row in 0..h {
+        let (mut seen_row, mut moved_row) = (0u32, 0u32);
+        for col in 0..w {
+            let at = Point {
+                x: outer.left + col as i32,
+                y: outer.top + row as i32,
+            };
+            if !footprints.iter().any(|f| f.contains(at)) {
+                let (Some(a), Some(b)) = (pixel(frozen, row, col), pixel(clean, row, col)) else {
+                    return false;
+                };
+                seen_row += 1;
+                if a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > TOLERANCE) {
+                    moved_row += 1;
                 }
             }
-            if moved * 2 > seen {
+            let (above, here) = (row * stride + col + 1, (row + 1) * stride + col + 1);
+            seen[here] = seen[above] + seen_row;
+            moved[here] = moved[above] + moved_row;
+        }
+    }
+    let count = |t: &[u32], (x0, y0): (usize, usize), (x1, y1): (usize, usize)| {
+        t[y1 * stride + x1] + t[y0 * stride + x0] - t[y0 * stride + x1] - t[y1 * stride + x0]
+    };
+    for y0 in 0..=h.saturating_sub(BLOCK) {
+        for x0 in 0..=w.saturating_sub(BLOCK) {
+            let (from, to) = ((x0, y0), ((x0 + BLOCK).min(w), (y0 + BLOCK).min(h)));
+            let m = count(&moved, from, to);
+            if m >= MIN_MOVED && m * 2 > count(&seen, from, to) {
                 return false;
             }
-            bx += BLOCK;
         }
-        by += BLOCK;
     }
     true
 }
@@ -336,37 +373,81 @@ mod tests {
         assert!(box_of(Rect::default(), 3840, 2160).is_none());
     }
 
-    /// Slight motion everywhere (a video under the pointer) still agrees; a small window
-    /// missing anywhere outside the pointer's footprint does not, even inside the part, and
-    /// inside the footprint anything goes: that is the pointer.
+    /// The default 32-pixel pointer's box (95 x 95, its footprint [11, 84) both ways):
+    /// slight motion everywhere and anything inside the footprint still agree; a small window
+    /// gone from the margin does not, wherever it falls across the blocks, and a blinking
+    /// caret beside the footprint does (cases found in review).
     #[test]
-    fn the_pictures_agree_through_slight_motion_but_not_a_missing_window() {
+    fn the_pictures_agree_through_slight_motion_and_a_caret_but_not_a_missing_window() {
         let outer = Rect {
             left: 0,
             top: 0,
-            right: 32,
-            bottom: 32,
+            right: 95,
+            bottom: 95,
         };
         let footprint = Rect {
-            left: 8,
-            top: 8,
-            right: 24,
-            bottom: 24,
+            left: 11,
+            top: 11,
+            right: 84,
+            bottom: 84,
         };
-        let frozen = vec![100u8; 32 * 32 * 4];
+        let frozen = vec![100u8; 95 * 95 * 4];
         let with = |moved: &dyn Fn(i32, i32) -> bool| {
             let mut clean = frozen.clone();
             for (i, px) in clean.chunks_mut(4).enumerate() {
-                let (x, y) = ((i % 32) as i32, (i / 32) as i32);
+                let (x, y) = ((i % 95) as i32, (i / 95) as i32);
                 px[1] = if moved(x, y) { 0 } else { 100 + TOLERANCE };
             }
-            outside_agrees((&frozen, 32 * 4), (&clean, 32 * 4), outer, &[footprint])
+            outside_agrees((&frozen, 95 * 4), (&clean, 95 * 4), outer, &[footprint])
         };
+        let inside = |r: Rect| move |x: i32, y: i32| r.contains(Point { x, y });
         assert!(with(&|_, _| false));
-        assert!(with(&|x, y| footprint.contains(Point { x, y })));
-        // A 6 x 6 window gone from the margin, inside one block: caught.
-        assert!(!with(&|x, y| (1..7).contains(&x) && (1..7).contains(&y)));
-        // A caret, 2 pixels wide: not.
-        assert!(with(&|x, _| x == 3 || x == 4));
+        assert!(with(&inside(footprint)));
+        // A 6 x 6 window gone across four 8-pixel blocks.
+        assert!(!with(&inside(Rect {
+            left: 5,
+            top: 5,
+            right: 11,
+            bottom: 11
+        })));
+        // A 2-pixel caret right beside the footprint.
+        assert!(with(&inside(Rect {
+            left: 8,
+            top: 16,
+            right: 10,
+            bottom: 32
+        })));
+    }
+
+    /// With the shape's hotspot known, the footprint follows the shape: an arrow whose
+    /// hotspot is its top-left corner leaves the area above and left of it compared.
+    #[test]
+    fn the_footprint_follows_the_hotspot_when_it_is_known() {
+        let p = PointerAt {
+            handle: 1,
+            at: Point { x: 100, y: 100 },
+            duplication: None,
+        };
+        let [arrow, _] = pointer_footprints(&p, MONITOR, 32, Some((0.0, 0.0)));
+        // 32 / 8 + 4 = 8 of margin.
+        assert_eq!(
+            arrow,
+            Rect {
+                left: 92,
+                top: 92,
+                right: 141,
+                bottom: 141
+            }
+        );
+        let [unknown, _] = pointer_footprints(&p, MONITOR, 32, None);
+        assert_eq!(
+            unknown,
+            Rect {
+                left: 60,
+                top: 60,
+                right: 141,
+                bottom: 141
+            }
+        );
     }
 }
