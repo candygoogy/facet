@@ -15,8 +15,8 @@ use snip_geometry::{
 };
 use snip_render::{
     Backdrop, Backend, Backing, DrawingView, MarkupView, Motion, OverlayView, Renderer,
-    ViewTransform, assert_picture, capture_bar, flatten, paint_document, paint_marks,
-    paint_marks_parts,
+    ViewTransform, assert_picture, capture_bar, flatten, paint_document, paint_underlay,
+    paint_underlay_parts,
 };
 
 const RED: Color = Color {
@@ -827,6 +827,7 @@ fn view<'a>(
             extractor: None,
             scan_glow: None,
             snap_guides: None,
+            selection_on_marks: false,
         },
     }
 }
@@ -848,16 +849,9 @@ fn screen_equals_flatten() {
     let d = drawing();
     let mut t = r.offscreen(Size { w: W, h: H }).unwrap();
     let mut pt = t.begin().unwrap();
-    paint_marks(&mut pt, &image, &view(&sel, &bar, &backdrop, &d, None));
+    paint_underlay(&mut pt, &image, &view(&sel, &bar, &backdrop, &d, None));
     pt.finish().unwrap();
     let screen = compose(&t.read_back().unwrap(), &picture);
-    // The selection's own marks (outline, brackets, handles and their halo), to leave out.
-    let none = Document::new(Size { w: W, h: H });
-    let mut t = r.offscreen(Size { w: W, h: H }).unwrap();
-    let mut pt = t.begin().unwrap();
-    paint_marks(&mut pt, &image, &view(&sel, &bar, &backdrop, &none, None));
-    pt.finish().unwrap();
-    let marks = t.read_back().unwrap();
     let out = Rect {
         left: 40,
         top: 60,
@@ -868,18 +862,17 @@ fn screen_equals_flatten() {
     let mut compared = 0;
     for y in out.top..out.bottom {
         for x in out.left..out.right {
-            if marks.pixel(x as u32, y as u32).unwrap()[3] != 0 {
-                continue;
-            }
             compared += 1;
             let s = screen.pixel(x as u32, y as u32).unwrap();
             let c = f
                 .pixel((x - out.left) as u32, (y - out.top) as u32)
                 .unwrap();
-            assert!(close(s, c, 1), "at {x},{y}: screen {s:?}, copy {c:?}");
+            // Premultiplied 8-bit layer composition over the picture can round by up to 2/255
+            // at feathered blur edges compared with direct float-precision `flatten`.
+            assert!(close(s, c, 2), "at {x},{y}: screen {s:?}, copy {c:?}");
         }
     }
-    assert!(compared > 50_000, "{compared}");
+    assert_eq!(compared, 320 * 200, "{compared}");
 }
 
 #[test]
@@ -909,10 +902,10 @@ fn a_part_repainted_over_blurs_matches_the_whole() {
     };
     let mut t = r.offscreen(Size { w: W, h: H }).unwrap();
     let mut pt = t.begin().unwrap();
-    paint_marks(&mut pt, &image, &view(&sel, &bar, &backdrop, &before, None));
+    paint_underlay(&mut pt, &image, &view(&sel, &bar, &backdrop, &before, None));
     pt.finish().unwrap();
     let mut pt = t.begin().unwrap();
-    paint_marks_parts(
+    paint_underlay_parts(
         &mut pt,
         &image,
         &view(&sel, &bar, &backdrop, &after, Some(&part)),
@@ -922,7 +915,7 @@ fn a_part_repainted_over_blurs_matches_the_whole() {
     let partial = t.read_back().unwrap();
     let mut fresh = r.offscreen(Size { w: W, h: H }).unwrap();
     let mut pt = fresh.begin().unwrap();
-    paint_marks(&mut pt, &image, &view(&sel, &bar, &backdrop, &after, None));
+    paint_underlay(&mut pt, &image, &view(&sel, &bar, &backdrop, &after, None));
     pt.finish().unwrap();
     let whole = fresh.read_back().unwrap();
     for y in 0..H {
@@ -1006,11 +999,11 @@ fn large_pixelate_averages_blocks_and_matches_partial_repaint() {
     };
     let mut t = r.offscreen(size).unwrap();
     let mut pt = t.begin().unwrap();
-    paint_marks(&mut pt, &image, &view(&sel, &bar, &backdrop, &before, None));
+    paint_underlay(&mut pt, &image, &view(&sel, &bar, &backdrop, &before, None));
     pt.finish().unwrap();
     assert!(t.kept().0 > 0);
     let mut pt = t.begin().unwrap();
-    paint_marks_parts(
+    paint_underlay_parts(
         &mut pt,
         &image,
         &view(&sel, &bar, &backdrop, &after, Some(&part)),
@@ -1023,7 +1016,7 @@ fn large_pixelate_averages_blocks_and_matches_partial_repaint() {
 
     let mut fresh = r.offscreen(size).unwrap();
     let mut pt = fresh.begin().unwrap();
-    paint_marks(&mut pt, &image, &view(&sel, &bar, &backdrop, &after, None));
+    paint_underlay(&mut pt, &image, &view(&sel, &bar, &backdrop, &after, None));
     pt.finish().unwrap();
     let whole = fresh.read_back().unwrap();
     for y in 0..H {
@@ -1053,10 +1046,10 @@ fn large_pixelate_tiled_repaint_from_blank_recomputes_and_matches_flatten() {
     let bar = capture_bar(&m, Mode::Rectangle, true, false, false, false);
     let sel = selection(Point { x: 10, y: 10 }, Point { x: 390, y: 290 });
 
-    // Record selection chrome so we only compare pixels belonging to the blur itself.
+    // Record empty underlay so we only compare pixels belonging to the blur itself.
     let mut chrome_target = r.offscreen(size).unwrap();
     let mut pt = chrome_target.begin().unwrap();
-    paint_marks(
+    paint_underlay(
         &mut pt,
         &image,
         &view(&sel, &bar, &backdrop, &Document::new(size), None),
@@ -1092,7 +1085,7 @@ fn large_pixelate_tiled_repaint_from_blank_recomputes_and_matches_flatten() {
                     bottom: (top + 37).min(y0 + bh),
                 };
                 let mut pt = target.begin().unwrap();
-                paint_marks_parts(
+                paint_underlay_parts(
                     &mut pt,
                     &image,
                     &view(&sel, &bar, &backdrop, &d, Some(&part)),

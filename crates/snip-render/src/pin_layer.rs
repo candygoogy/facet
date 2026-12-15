@@ -185,6 +185,8 @@ impl Renderer {
                 area: None,
                 origin: None,
                 trim: None,
+                #[cfg(any(test, feature = "test-support"))]
+                commit_tracker: None,
             },
         )
     }

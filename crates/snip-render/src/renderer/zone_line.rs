@@ -137,6 +137,8 @@ impl ZoneLine {
                     area: None,
                     origin: None,
                     trim: Some(virtual_surface),
+                    #[cfg(any(test, feature = "test-support"))]
+                    commit_tracker: Some(layers.commit_tracker()),
                 },
             )?;
             self.template = Some(Template {
@@ -218,7 +220,7 @@ impl ZoneLine {
 }
 
 /// One piece of the line shows its part of the template where [`LinePiece`] puts it.
-fn set_piece(
+pub(super) fn set_piece(
     visual: &IDCompositionVisual,
     piece: &LinePiece,
     previous: Option<&LinePiece>,

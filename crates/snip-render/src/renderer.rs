@@ -78,10 +78,14 @@ use crate::easing::CubicCurve;
 mod content_fade;
 mod dot;
 mod hint_layer;
+mod selection_line;
+mod underlay;
 mod zone_line;
 use crate::painter::{FormatCache, InkCache, Painter, Scratch, SharedFormats};
 pub use dot::{Dot, DotOpacity, pulse_opacity};
 pub use hint_layer::{HintLayer, HintView};
+pub use selection_line::SelectionLine;
+pub use underlay::{UnderlayLayer, UnderlayUpdate};
 pub use zone_line::ZoneLine;
 
 /// Maps a `windows` error to a [`WinError`] with `context`.
@@ -716,7 +720,8 @@ impl Renderer {
                     .CreateEffectGroup()
                     .map_err(win("render: CreateEffectGroup"))
             };
-            let (root, dim_group, marks) = (visual()?, visual()?, visual()?);
+            let (root, underlay, dim_group, marks) = (visual()?, visual()?, visual()?, visual()?);
+            let underlay_effect = effect()?;
             let highlight = visual()?;
             let highlight_effect = effect()?;
             let highlight_scale = device
@@ -727,8 +732,12 @@ impl Renderer {
                     .CreateAnimation()
                     .map_err(win("render: CreateAnimation"))
             };
+            let underlay_opacity_anim = anim()?;
             let (highlight_scale_x_anim, highlight_scale_y_anim, highlight_opacity_anim) =
                 (anim()?, anim()?, anim()?);
+            let selection = visual()?;
+            let selection_effect = effect()?;
+            let selection_opacity_anim = anim()?;
             let hint = visual()?;
             let hint_effect = effect()?;
             let hint_opacity_anim = anim()?;
@@ -772,6 +781,18 @@ impl Renderer {
                     .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY))
                     .is_ok()
             });
+            // The underlay layer ([`UnderlayLayer`]) sits directly above the frozen picture
+            // and below `dim_group` and `SelectionLine`, holding Quick markup drawings and
+            // Scan text highlights. Its virtual surface is created lazily only when a drawing
+            // or Scan text highlight actually shows, so normal opens and drags pay zero cost.
+            let _ = underlay
+                .cast::<IDCompositionVisual2>()
+                .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY));
+            underlay
+                .SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)
+                .and_then(|()| underlay.SetClip2(&D2D_RECT_F::default()))
+                .map_err(win("render: underlay setup"))?;
+            set_opacity(&underlay, &underlay_effect, 0.0).map_err(win("render: underlay setup"))?;
             // Linear filtering stretches the 256x144 inner vignette smoothly across the
             // monitor (a 1-px clamped pad around the surface keeps atlas neighbours out);
             // hard border mode keeps band clip edges pixel-exact with no seam.
@@ -792,6 +813,17 @@ impl Renderer {
                 .map_err(win("render: highlight setup"))?;
             set_opacity(&highlight, &highlight_effect, 0.0)
                 .map_err(win("render: highlight setup"))?;
+            // The selection line layer ([`SelectionLine`]) sits between highlight and marks,
+            // hidden at 0 until a rectangle selection shows. Nearest-neighbor + hard border
+            // mode keep stretched 1-px template edges and integer clips crisp. Leave default
+            // layer opacity mode so overlapping base/dashes/handles fade cleanly together on
+            // exit (when opacity == 1.0, `set_opacity` clears the effect at zero cost).
+            selection
+                .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)
+                .and_then(|()| selection.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD))
+                .map_err(win("render: selection setup"))?;
+            set_opacity(&selection, &selection_effect, 0.0)
+                .map_err(win("render: selection setup"))?;
             // The hint/breadcrumb layer sits above marks, hidden at 0 until a hint shows,
             // with opacity multiplied in as composed so fades need no off-screen pass.
             let _ = hint
@@ -832,17 +864,26 @@ impl Renderer {
                 .map_err(win("render: the picture's content"))?;
             root.SetContent(&picture_content)
                 .and_then(|()| marks.SetContent(&marks_swap))
+                .and_then(|()| root.AddVisual(&underlay, false, None::<&IDCompositionVisual>))
                 .and_then(|()| root.AddVisual(&dim_group, false, None::<&IDCompositionVisual>))
                 .and_then(|()| root.AddVisual(&highlight, false, None::<&IDCompositionVisual>))
+                .and_then(|()| root.AddVisual(&selection, false, None::<&IDCompositionVisual>))
                 .and_then(|()| root.AddVisual(&marks, false, None::<&IDCompositionVisual>))
                 .and_then(|()| root.AddVisual(&hint, false, None::<&IDCompositionVisual>))
                 .and_then(|()| target.SetRoot(&root))
                 .and_then(|()| device.Commit())
                 .map_err(win("render: DirectComposition setup"))?;
+            #[cfg(any(test, feature = "test-support"))]
+            let commit_tracker = Rc::new(CommitTracker::new());
             let layers = Layers {
                 device,
                 _target: target,
                 _root: root,
+                underlay,
+                underlay_effect,
+                underlay_opacity_anim,
+                underlay_set: Cell::new(MarksSet::Held(0.0)),
+                underlay_clip: Cell::new(None),
                 dim: dim_group,
                 band_clips,
                 bands,
@@ -868,6 +909,12 @@ impl Renderer {
                 highlight_scale_y_anim,
                 highlight_opacity_anim,
                 highlight_set: Cell::new(MarksSet::Held(0.0)),
+                selection,
+                selection_effect,
+                selection_opacity_anim,
+                selection_set: Cell::new(MarksSet::Held(0.0)),
+                #[cfg(any(test, feature = "test-support"))]
+                commit_tracker,
                 hint,
                 hint_effect,
                 hint_opacity_anim,
@@ -898,6 +945,8 @@ impl Renderer {
             area: None,
             origin: None,
             trim: None,
+            #[cfg(any(test, feature = "test-support"))]
+            commit_tracker: Some(layers.commit_tracker()),
         });
         let marks = self.swap_chain_target(marks_swap, size, true, paced, true, None)?;
         Ok((picture, marks, layers))
@@ -1411,6 +1460,55 @@ pub(crate) struct SurfaceLayer {
     /// A virtual surface, which keeps memory only for the parts painted, and lets go of the
     /// others ([`Target::trim_surface`]).
     pub(crate) trim: Option<IDCompositionVirtualSurface>,
+    /// Shared test-only commit tracker for surfaces attached to a [`Layers`] device so direct
+    /// device commits (`Target::present` / `Target::present_immediate`) record snapshots too.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) commit_tracker: Option<Rc<CommitTracker>>,
+}
+
+/// Test-only tracker shared between a [`Layers`] instance and every [`SurfaceLayer`] on its
+/// DirectComposition device so every `IDCompositionDevice::Commit()` records a [`CommitSnapshot`].
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) struct CommitTracker {
+    bands: Cell<[Option<Rect>; 4]>,
+    selection_placed: Cell<Option<Rect>>,
+    selection_set: Cell<MarksSet>,
+    highlight_set: Cell<MarksSet>,
+    underlay_clip: Cell<Option<Rect>>,
+    underlay_set: Cell<MarksSet>,
+    commits: RefCell<Vec<CommitSnapshot>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl CommitTracker {
+    fn new() -> Self {
+        Self {
+            bands: Cell::new([None; 4]),
+            selection_placed: Cell::new(None),
+            selection_set: Cell::new(MarksSet::Held(0.0)),
+            highlight_set: Cell::new(MarksSet::Held(0.0)),
+            underlay_clip: Cell::new(None),
+            underlay_set: Cell::new(MarksSet::Held(0.0)),
+            commits: RefCell::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn record(&self) {
+        let selection_set = self.selection_set.get();
+        let selection_placed = if selection_set == MarksSet::Held(0.0) {
+            None
+        } else {
+            self.selection_placed.get()
+        };
+        self.commits.borrow_mut().push(CommitSnapshot {
+            bands: self.bands.get(),
+            selection_placed,
+            selection_set,
+            highlight_set: self.highlight_set.get(),
+            underlay_clip: self.underlay_clip.get(),
+            underlay_set: self.underlay_set.get(),
+        });
+    }
 }
 
 impl SurfaceLayer {
@@ -1570,8 +1668,17 @@ pub struct Layers {
     device: IDCompositionDevice,
     _target: IDCompositionTarget,
     /// The root: its content is the picture (a surface), its children the
-    /// dim and the marks above it.
+    /// underlay, dim, highlight, selection, marks, and hint above it.
     _root: IDCompositionVisual,
+    /// Directly above the picture and below `dim` and `selection`: Quick markup drawings and
+    /// Scan text highlights ([`Renderer::underlay_layer`]), clipped atomically in hardware.
+    pub(crate) underlay: IDCompositionVisual,
+    underlay_effect: IDCompositionEffectGroup,
+    underlay_opacity_anim: IDCompositionAnimation,
+    /// How the underlay layer's opacity was last set ([`Layers::underlay_set`]).
+    underlay_set: Cell<MarksSet>,
+    /// Hardware clip rect currently set on `underlay` (window pixels); `None`: empty clip.
+    underlay_clip: Cell<Option<Rect>>,
     /// The dim's bands, under one visual whose opacity is the dim's.
     dim: IDCompositionVisual,
     /// Per-band clip visuals (identity transform, monitor-pixel clip rects) so the
@@ -1616,6 +1723,17 @@ pub struct Layers {
     highlight_opacity_anim: IDCompositionAnimation,
     /// How the highlight's opacity was last set ([`Layers::highlight_set`]).
     highlight_set: Cell<MarksSet>,
+    /// Between `highlight` and `marks`: the rectangle selection line ([`Renderer::selection_line`]),
+    /// updated in the same commit as the dim bands so outline and dim never split by a frame.
+    pub(crate) selection: IDCompositionVisual,
+    selection_effect: IDCompositionEffectGroup,
+    selection_opacity_anim: IDCompositionAnimation,
+    /// How the selection line's opacity was last set ([`Layers::selection_set`]).
+    selection_set: Cell<MarksSet>,
+    /// Shared test-only tracker recording every commit on `self.device` (including direct
+    /// surface commits via `Target::present`, `make_strip`, and `mirror_strip`).
+    #[cfg(any(test, feature = "test-support"))]
+    commit_tracker: Rc<CommitTracker>,
     /// Above `marks`: the overlay's hint / zones breadcrumb ([`Renderer::hint_layer`]),
     /// animated in and out natively by DirectComposition without repaints.
     hint: IDCompositionVisual,
@@ -1674,6 +1792,26 @@ pub struct HighlightEntrance {
     pub scale_y: CubicCurve,
     /// How far into the curves the compositor's current frame is.
     pub elapsed: Duration,
+}
+
+/// Snapshot of compositor visual state recorded at each [`Layers::commit`] call in test
+/// builds, used to prove that dim bands, `SelectionLine`, and `UnderlayLayer` never split
+/// across separate commits.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CommitSnapshot {
+    /// Dim bands active at this commit (window pixels).
+    pub bands: [Option<Rect>; 4],
+    /// Where `SelectionLine` was placed at this commit (window pixels), `None` when hidden.
+    pub selection_placed: Option<Rect>,
+    /// Opacity state of `Layers::selection` at this commit.
+    pub selection_set: MarksSet,
+    /// Opacity state of `Layers::highlight` (`ZoneLine`) at this commit.
+    pub highlight_set: MarksSet,
+    /// Hardware clip active on `Layers::underlay` at this commit (window pixels).
+    pub underlay_clip: Option<Rect>,
+    /// Opacity state of `Layers::underlay` at this commit.
+    pub underlay_set: MarksSet,
 }
 
 /// How [`Layers`] last set the opacity of the marks (or of the highlight's layer, which
@@ -1748,6 +1886,8 @@ impl Layers {
             .map_err(win("render: Layers::set_bands"))?;
             shown[i] = want;
             self.shown.set(shown);
+            #[cfg(any(test, feature = "test-support"))]
+            self.commit_tracker.bands.set(shown);
         }
         Ok(())
     }
@@ -1961,6 +2101,8 @@ impl Layers {
                 root.AddVisual(&dim, false, None::<&IDCompositionVisual>)?;
                 target.SetRoot(&root)?;
                 self.device.Commit()?;
+                #[cfg(any(test, feature = "test-support"))]
+                self.commit_tracker.record();
                 Ok(Strip {
                     _target: target,
                     _root: root,
@@ -2035,6 +2177,8 @@ impl Layers {
             }
         };
         mirror().map_err(win("render: Layers::mirror_strip"))?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker.record();
         s.mirrored = Some(dim_set);
         Ok(true)
     }
@@ -2125,6 +2269,10 @@ impl Layers {
             set_opacity(&self.highlight, &self.highlight_effect, curve.end)
                 .map_err(win("render: Layers::fade_highlight"))?;
             self.highlight_set.set(MarksSet::Held(curve.end));
+            #[cfg(any(test, feature = "test-support"))]
+            self.commit_tracker
+                .highlight_set
+                .set(MarksSet::Held(curve.end));
             return Ok(());
         }
         // SAFETY: plain calls on live objects of one device; the animation is copied by
@@ -2139,7 +2287,10 @@ impl Layers {
                 .and_then(|()| self.highlight.SetEffect(&self.highlight_effect))
         }
         .map_err(win("render: Layers::fade_highlight"))?;
-        self.highlight_set.set(MarksSet::of(curve));
+        let set = MarksSet::of(curve);
+        self.highlight_set.set(set);
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker.highlight_set.set(set);
         Ok(())
     }
 
@@ -2149,12 +2300,172 @@ impl Layers {
         set_opacity(&self.highlight, &self.highlight_effect, 0.0)
             .map_err(win("render: Layers::hide_highlight"))?;
         self.highlight_set.set(MarksSet::Held(0.0));
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker.highlight_set.set(MarksSet::Held(0.0));
         Ok(())
     }
 
     /// How the highlight's opacity was last set: held, or the curve it follows.
     pub fn highlight_set(&self) -> MarksSet {
         self.highlight_set.get()
+    }
+
+    /// The selection line's layer shows at `opacity` (0.0 to 1.0), held there, from the next
+    /// commit.
+    pub fn set_selection(&self, opacity: f32) -> Result<(), WinError> {
+        set_opacity(&self.selection, &self.selection_effect, opacity)
+            .map_err(win("render: Layers::set_selection"))?;
+        self.selection_set.set(MarksSet::Held(opacity));
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker
+            .selection_set
+            .set(MarksSet::Held(opacity));
+        Ok(())
+    }
+
+    /// The selection line's opacity follows `curve` from the compositor's current time and
+    /// holds at its end, from the next commit.
+    pub fn fade_selection(&self, curve: &CubicCurve) -> Result<(), WinError> {
+        if curve.duration <= 0.0 {
+            return self.set_selection(curve.end);
+        }
+        // SAFETY: plain calls on live objects of one device; the animation is copied by
+        // SetOpacity, so refilling it later changes nothing already set.
+        unsafe {
+            let begin = self.begin_for_elapsed(Duration::ZERO);
+            fill_animation(&self.selection_opacity_anim, curve, begin)
+                .and_then(|()| {
+                    self.selection_effect
+                        .SetOpacity(&self.selection_opacity_anim)
+                })
+                .and_then(|()| self.selection.SetEffect(&self.selection_effect))
+        }
+        .map_err(win("render: Layers::fade_selection"))?;
+        let set = MarksSet::of(curve);
+        self.selection_set.set(set);
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker.selection_set.set(set);
+        Ok(())
+    }
+
+    /// The selection line's layer shows nothing from the next commit (what was painted into
+    /// its surfaces stays warm until released).
+    pub fn hide_selection(&self) -> Result<(), WinError> {
+        set_opacity(&self.selection, &self.selection_effect, 0.0)
+            .map_err(win("render: Layers::hide_selection"))?;
+        self.selection_set.set(MarksSet::Held(0.0));
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.commit_tracker.selection_set.set(MarksSet::Held(0.0));
+            self.commit_tracker.selection_placed.set(None);
+        }
+        Ok(())
+    }
+
+    /// Returns a clone of the shared commit tracker for surfaces created on `self.device`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn commit_tracker(&self) -> Rc<CommitTracker> {
+        Rc::clone(&self.commit_tracker)
+    }
+
+    /// Records the selection line's placed rectangle for commit-snapshot assertions.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn note_selection_placed(&self, rect: Option<Rect>) {
+        self.commit_tracker.selection_placed.set(rect);
+    }
+
+    /// Returns all [`CommitSnapshot`]s recorded since creation or the last
+    /// [`Layers::clear_commits`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn commits(&self) -> Vec<CommitSnapshot> {
+        self.commit_tracker.commits.borrow().clone()
+    }
+
+    /// Clears recorded [`CommitSnapshot`]s.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clear_commits(&self) {
+        self.commit_tracker.commits.borrow_mut().clear();
+    }
+
+    /// How the selection line's opacity was last set: held, or the curve it follows.
+    pub fn selection_set(&self) -> MarksSet {
+        self.selection_set.get()
+    }
+
+    /// Sets `underlay`'s hardware clip rectangle (window pixels; `None`: empty clip). Returns
+    /// `Ok(true)` if the clip changed and needs a commit.
+    pub fn set_underlay_clip(&self, clip: Option<Rect>) -> Result<bool, WinError> {
+        let clip = clip.filter(|r| !r.is_empty());
+        if self.underlay_clip.get() == clip {
+            return Ok(false);
+        }
+        let d2d = clip.map_or_else(D2D_RECT_F::default, |r| D2D_RECT_F {
+            left: r.left as f32,
+            top: r.top as f32,
+            right: r.right as f32,
+            bottom: r.bottom as f32,
+        });
+        // SAFETY: plain call on a live visual of this device.
+        unsafe { self.underlay.SetClip2(&d2d) }
+            .map_err(win("render: Layers::set_underlay_clip"))?;
+        self.underlay_clip.set(clip);
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker.underlay_clip.set(clip);
+        Ok(true)
+    }
+
+    /// Sets the underlay layer's opacity (`0.0` to `1.0`) from the next commit.
+    pub fn set_underlay(&self, opacity: f32) -> Result<(), WinError> {
+        let o = opacity.clamp(0.0, 1.0);
+        set_opacity(&self.underlay, &self.underlay_effect, o)
+            .map_err(win("render: Layers::set_underlay"))?;
+        self.underlay_set.set(MarksSet::Held(o));
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker.underlay_set.set(MarksSet::Held(o));
+        Ok(())
+    }
+
+    /// The underlay layer's opacity follows `curve` from the compositor's current time and
+    /// holds at its end, from the next commit.
+    pub fn fade_underlay(&self, curve: &CubicCurve) -> Result<(), WinError> {
+        if curve.duration <= 0.0 {
+            return self.set_underlay(curve.end);
+        }
+        // SAFETY: plain calls on live objects of one device; the animation is copied by
+        // SetOpacity, so refilling it later changes nothing already set.
+        unsafe {
+            let begin = self.begin_for_elapsed(Duration::ZERO);
+            fill_animation(&self.underlay_opacity_anim, curve, begin)
+                .and_then(|()| self.underlay_effect.SetOpacity(&self.underlay_opacity_anim))
+                .and_then(|()| self.underlay.SetEffect(&self.underlay_effect))
+        }
+        .map_err(win("render: Layers::fade_underlay"))?;
+        let set = MarksSet::of(curve);
+        self.underlay_set.set(set);
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker.underlay_set.set(set);
+        Ok(())
+    }
+
+    /// Hides the underlay layer (opacity `0.0` and empty clip) from the next commit.
+    pub fn hide_underlay(&self) -> Result<(), WinError> {
+        self.set_underlay_clip(None)?;
+        set_opacity(&self.underlay, &self.underlay_effect, 0.0)
+            .map_err(win("render: Layers::hide_underlay"))?;
+        self.underlay_set.set(MarksSet::Held(0.0));
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker.underlay_set.set(MarksSet::Held(0.0));
+        Ok(())
+    }
+
+    /// How the underlay layer's opacity was last set: held, or the curve it follows.
+    pub fn underlay_set(&self) -> MarksSet {
+        self.underlay_set.get()
+    }
+
+    /// Hardware clip currently set on the underlay layer (window pixels), if any.
+    pub fn underlay_clip(&self) -> Option<Rect> {
+        self.underlay_clip.get()
     }
 
     /// The hint layer's opacity follows `curve`, begun `elapsed` before the compositor's
@@ -2208,7 +2519,10 @@ impl Layers {
     /// of its frames.
     pub fn commit(&self) -> Result<(), WinError> {
         // SAFETY: a plain call on a live device.
-        unsafe { self.device.Commit() }.map_err(win("render: IDCompositionDevice::Commit"))
+        unsafe { self.device.Commit() }.map_err(win("render: IDCompositionDevice::Commit"))?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker.record();
+        Ok(())
     }
 
     /// Whether the opacities are applied as they are composed (DirectComposition's multiply
@@ -2667,7 +2981,14 @@ impl Target {
             {
                 self.dev.mark_lost();
             }
-            return hr.map_err(win("render: IDCompositionDevice::Commit"));
+            let res = hr.map_err(win("render: IDCompositionDevice::Commit"));
+            #[cfg(any(test, feature = "test-support"))]
+            if res.is_ok()
+                && let Some(tracker) = &s.commit_tracker
+            {
+                tracker.record();
+            }
+            return res;
         }
         let Some(w) = &self.window else {
             return Ok(());
@@ -2700,7 +3021,14 @@ impl Target {
             {
                 self.dev.mark_lost();
             }
-            return hr.map_err(win("render: IDCompositionDevice::Commit"));
+            let res = hr.map_err(win("render: IDCompositionDevice::Commit"));
+            #[cfg(any(test, feature = "test-support"))]
+            if res.is_ok()
+                && let Some(tracker) = &s.commit_tracker
+            {
+                tracker.record();
+            }
+            return res;
         }
         let Some(w) = &self.window else {
             return Ok(());

@@ -117,6 +117,10 @@ pub struct MarkupView<'a> {
     /// Magnetic snap guides while dragging or resizing a rectangle with magnetic edges on.
     /// `None` when no edge is snapped (the default).
     pub snap_guides: Option<SnapGuides>,
+    /// Fallback mode when the compositor's [`SelectionLine`](crate::SelectionLine) failed:
+    /// paints both the dim around a rectangular selection and its outline/handles directly
+    /// on the marks layer so the user never sees a dim hole without a frame.
+    pub selection_on_marks: bool,
 }
 
 /// Magnetic snap feedback while dragging or resizing a rectangle: the snapped moving corner,
@@ -515,6 +519,43 @@ fn bounds(points: &[Point]) -> Option<Rect> {
     }))
 }
 
+/// Whether Quick markup drawings and Scan text highlights belong on the compositor underlay
+/// layer (`Layers::underlay`, strictly below the dim bands and `SelectionLine`) rather than
+/// on `marks`. Only Text extractor's settled `lines` view stays on `marks`, where its
+/// interior dim, line boxes, word highlights, and static thin frame paint together in order.
+pub(crate) fn underlay_owns_markup(extractor: Option<&ExtractorView<'_>>) -> bool {
+    extractor.is_none_or(|e| e.lines.is_none())
+}
+
+/// Per-frame precomputed underlay state, built once across all dirty parts of a frame.
+pub(crate) struct UnderlayPrep<'a> {
+    clip: Option<Rect>,
+    drawing: Option<PaintList<'a>>,
+}
+
+impl<'a> UnderlayPrep<'a> {
+    pub(crate) fn new(view: &OverlayView<'a>, parts: Option<&[Rect]>) -> UnderlayPrep<'a> {
+        if view.exiting || !underlay_owns_markup(view.markup.extractor.as_ref()) {
+            return UnderlayPrep {
+                clip: None,
+                drawing: None,
+            };
+        }
+        let shape = Shape::of(view.selection);
+        let clip = drawing_clip(&shape);
+        let drawing = clip.and_then(|clip| {
+            let d = view.markup.drawing?;
+            if let Some(parts) = parts
+                && !parts.iter().any(|a| a.intersect(&clip).is_some())
+            {
+                return None;
+            }
+            Some(paint_list(d.doc, d.in_progress, d.hidden))
+        });
+        UnderlayPrep { clip, drawing }
+    }
+}
+
 /// Per-frame precomputed selection geometry and drawing order, hoisted outside the
 /// dirty-rectangle loop in [`paint_marks_parts`] so freeform polygons and drawing lists
 /// are built once per frame rather than once per dirty part.
@@ -540,7 +581,8 @@ impl<'a> FramePrep<'a> {
             Shape::of(view.selection).lit(&moving)
         };
         let hole = shape.hole();
-        let drawing = (!view.exiting)
+        let paint_drawing_here = !marks || !underlay_owns_markup(view.markup.extractor.as_ref());
+        let drawing = (paint_drawing_here && !view.exiting)
             .then(|| {
                 let d = view.markup.drawing?;
                 let clip = drawing_clip(&shape)?;
@@ -765,11 +807,6 @@ impl LinePiece {
 pub fn line_pieces(t: &LineTemplate, rect: Rect) -> [LinePiece; 8] {
     let (w, h) = (rect.width() as i32, rect.height() as i32);
     let tw = t.window;
-    // How far each corner reaches inward: `inner`, but halfway across a small window.
-    let left_in = t.inner.min(w / 2);
-    let right_in = t.inner.min(w - left_in);
-    let top_in = t.inner.min(h / 2);
-    let bottom_in = t.inner.min(h - top_in);
     let (o, l, tp, r, b) = (t.out, rect.left, rect.top, rect.right, rect.bottom);
     let corner = |clip: Rect, dx: i32, dy: i32| LinePiece {
         clip,
@@ -783,6 +820,30 @@ pub fn line_pieces(t: &LineTemplate, rect: Rect) -> [LinePiece; 8] {
         bottom,
     };
     let none = Rect::default();
+    let empty = corner(none, 0, 0);
+    let exact_x = w == tw.width() as i32 && w < 2 * t.inner;
+    let exact_y = h == tw.height() as i32 && h < 2 * t.inner;
+    if exact_x && exact_y {
+        return [
+            corner(
+                clip(tw.left - o, tw.top - o, tw.right + o, tw.bottom + o),
+                l - tw.left,
+                tp - tw.top,
+            ),
+            empty,
+            empty,
+            empty,
+            empty,
+            empty,
+            empty,
+            empty,
+        ];
+    }
+    // How far each corner reaches inward: `inner`, but halfway across a small window.
+    let left_in = t.inner.min(w / 2);
+    let right_in = t.inner.min(w - left_in);
+    let top_in = t.inner.min(h / 2);
+    let bottom_in = t.inner.min(h - top_in);
     // The row and the column each edge stretches: the middle of the template's edges.
     let cx = (tw.left + tw.right) / 2;
     let cy = (tw.top + tw.bottom) / 2;
@@ -796,7 +857,7 @@ pub fn line_pieces(t: &LineTemplate, rect: Rect) -> [LinePiece; 8] {
                 offset: (l + left_in - cx * across, dy),
             }
         } else {
-            corner(none, 0, 0)
+            empty
         }
     };
     let edge_y = |left: i32, right: i32, dx: i32| {
@@ -807,9 +868,54 @@ pub fn line_pieces(t: &LineTemplate, rect: Rect) -> [LinePiece; 8] {
                 offset: (dx, tp + top_in - cy * down),
             }
         } else {
-            corner(none, 0, 0)
+            empty
         }
     };
+    if exact_x {
+        return [
+            corner(
+                clip(tw.left - o, tw.top - o, tw.right + o, tw.top + top_in),
+                l - tw.left,
+                tp - tw.top,
+            ),
+            empty,
+            corner(
+                clip(
+                    tw.left - o,
+                    tw.bottom - bottom_in,
+                    tw.right + o,
+                    tw.bottom + o,
+                ),
+                l - tw.left,
+                b - tw.bottom,
+            ),
+            empty,
+            empty,
+            empty,
+            edge_y(tw.left - o, tw.right + o, l - tw.left),
+            empty,
+        ];
+    }
+    if exact_y {
+        return [
+            corner(
+                clip(tw.left - o, tw.top - o, tw.left + left_in, tw.bottom + o),
+                l - tw.left,
+                tp - tw.top,
+            ),
+            corner(
+                clip(tw.right - right_in, tw.top - o, tw.right + o, tw.bottom + o),
+                r - tw.right,
+                tp - tw.top,
+            ),
+            empty,
+            empty,
+            edge_x(tw.top - o, tw.bottom + o, tp - tw.top),
+            empty,
+            empty,
+            empty,
+        ];
+    }
     [
         corner(
             clip(tw.left - o, tw.top - o, tw.left + left_in, tw.top + top_in),
@@ -853,12 +959,1582 @@ pub fn line_pieces(t: &LineTemplate, rect: Rect) -> [LinePiece; 8] {
     ]
 }
 
+/// Active magnetic snap highlight carried by [`SelectionLineView`] when resizing a standing
+/// rectangle against a magnetic edge (`!guides.is_point() && guides.fade > 0`), so the
+/// luminous snapped edge composites strictly beneath the single white handle pass and the
+/// accent corner bracket composites above it in the same commit as the dim bands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionSnapView {
+    /// Active magnetic snap guides (virtual-desktop pixels).
+    pub guides: SnapGuides,
+    /// Theme accent colour (BGRA).
+    pub accent: [u8; 4],
+}
+
+/// What the compositor's selection line ([`crate::SelectionLine`]) shows for a rectangle
+/// selection on one frame, in virtual-desktop pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelectionLineView {
+    /// The selection rectangle (virtual-desktop pixels).
+    pub rect: Rect,
+    /// Corner brackets and side handles are shown (`true`: selected rectangle; `false`:
+    /// dragging).
+    pub handles: bool,
+    /// The Text extractor's 1-pixel dashed outline just outside `rect` (`true`) or the
+    /// normal 2-DIP outline just inside `rect` (`false`).
+    pub thin: bool,
+    /// Outer 14-DIP cutout lift shadow is shown (`false` during recording hand-off fade).
+    pub shadow: bool,
+    /// Outline's dash gaps as a share of the selection's gap (`0.0`: solid; `1.0`: dashed).
+    pub gap: f32,
+    /// Outline's clockwise dash step as a share of one dash and gap (`0.0`: at rest).
+    pub step: f32,
+    /// Outline opacity (`0.0` to `1.0`).
+    pub outline_opacity: f32,
+    /// Corner-bracket and side-handle grow progress (`0.0` to `1.0`) when `handles`.
+    pub handle_grow: f32,
+    /// Corner-bracket and side-handle opacity (`0.0` to `1.0`) when `handles`.
+    pub handle_opacity: f32,
+    /// Active magnetic snap highlight for a standing selection (`handles == true`).
+    pub snap: Option<SelectionSnapView>,
+}
+
+/// What the compositor's selection line shows for `selection`, `motion`, `extractor`,
+/// `snap_guides`, `accent` and `exiting` (virtual-desktop pixels); `None` when no rectangle
+/// selection's marks are shown. During an unheld exit (`exiting` with no
+/// `exiting_marks_fade`), callers keep the line frozen where it was and fade the layer on
+/// the compositor.
+pub fn selection_line_of(
+    selection: &Selection,
+    motion: &Motion,
+    extractor: Option<&ExtractorView<'_>>,
+    snap_guides: Option<SnapGuides>,
+    accent: [u8; 4],
+    exiting: bool,
+) -> Option<SelectionLineView> {
+    let thin = extractor.is_some();
+    let moving = if thin {
+        SelectionMotion::SETTLED
+    } else {
+        motion.marks
+    };
+    let shape = Shape::of(selection).lit_marks(&moving);
+    if exiting {
+        let fade = motion.exiting_marks_fade.filter(|&f| f > 0.0)?;
+        let Shape::Rect(rect, handles) = shape else {
+            return None;
+        };
+        return Some(SelectionLineView {
+            rect,
+            handles,
+            thin: false,
+            shadow: false,
+            gap: 1.0,
+            step: 0.0,
+            outline_opacity: fade,
+            handle_grow: if handles { 0.35 + 0.65 * fade } else { 0.0 },
+            handle_opacity: if handles { fade } else { 0.0 },
+            snap: None,
+        });
+    }
+    if extractor.is_some_and(|e| !e.marks || e.lines.is_some()) {
+        return None;
+    }
+    let Shape::Rect(rect, handles) = shape else {
+        return None;
+    };
+    let (gap, step, handle_grow, handle_opacity) = if handles {
+        let (grow, opacity) = moving.handles.unwrap_or((1.0, 1.0));
+        (
+            moving.gap.unwrap_or(1.0),
+            moving.step.unwrap_or(0.0),
+            grow,
+            opacity,
+        )
+    } else {
+        (1.0, 0.0, 0.0, 0.0)
+    };
+    let snap = if handles {
+        snap_guides
+            .filter(|g| !g.is_point() && g.fade > 0 && (g.x.is_some() || g.y.is_some()))
+            .map(|guides| SelectionSnapView { guides, accent })
+    } else {
+        None
+    };
+    Some(SelectionLineView {
+        rect,
+        handles,
+        thin,
+        shadow: true,
+        gap,
+        step,
+        outline_opacity: 1.0,
+        handle_grow,
+        handle_opacity,
+        snap,
+    })
+}
+
+/// The [`Marks`] parameters for `scale_percent` and `thin` (Text extractor's 1-pixel line).
+fn selection_marks_style(scale_percent: u32, thin: bool) -> Marks {
+    let px = |dip: f32| dip_to_px(dip, scale_percent) as f32;
+    if thin {
+        Marks {
+            width: 1.0,
+            halo: 1.0,
+            dashes: Dashes {
+                dash: px(THIN_DASH_DIP).max(1.0),
+                gap: px(THIN_GAP_DIP).max(1.0),
+                offset: 0.0,
+            },
+        }
+    } else {
+        Marks {
+            width: px(OUTLINE_DIP).max(1.0),
+            halo: px(HALO_DIP).max(1.0),
+            dashes: OUTLINE_DASHES,
+        }
+    }
+}
+
+/// The centre line of a rectangle selection's outline: inset by half the white width for a
+/// normal selection, or expanded by half a pixel outside `rect` for the Text extractor.
+fn selection_outline_line(rect: Rect, width: f32, thin: bool) -> RectF {
+    if thin {
+        RectF::from(rect).grow(width / 2.0)
+    } else {
+        inset(RectF::from(rect), width / 2.0)
+    }
+}
+
+/// [`LineTemplate`] for the selection line's base layer (cutout shadow and outline dark
+/// halo) at `scale_percent` and `thin`, clamping any axis narrower than the outline width
+/// (`!thin && side < width`) inside the same surface allocation so opposite halos match
+/// `paint_overlay` pixel-for-pixel.
+pub fn selection_base_template_for(
+    scale_percent: u32,
+    thin: bool,
+    rect_size: Size,
+) -> LineTemplate {
+    let mut t = selection_base_template(scale_percent, thin);
+    if thin {
+        return t;
+    }
+    let min_side = selection_marks_style(scale_percent, false).width as i32;
+    let w = rect_size.w as i32;
+    let h = rect_size.h as i32;
+    if w > 0 && w < min_side {
+        t.window.right = t.window.left + w;
+    }
+    if h > 0 && h < min_side {
+        t.window.bottom = t.window.top + h;
+    }
+    t
+}
+
+/// [`LineTemplate`] for the selection line's base layer (cutout shadow and outline dark
+/// halo) at `scale_percent` and `thin`.
+pub fn selection_base_template(scale_percent: u32, thin: bool) -> LineTemplate {
+    let marks = selection_marks_style(scale_percent, thin);
+    let out = marks_reach(scale_percent).max(dip_to_px(CUTOUT_SHADOW_REACH_DIP, scale_percent)) + 2;
+    let inner = if thin {
+        (marks.halo as i32).max(1) + 2
+    } else {
+        ((marks.width + marks.halo) as i32).max(1) + 2
+    };
+    const RUN: i32 = 8;
+    let side = 2 * inner + 2 * RUN;
+    LineTemplate {
+        out,
+        inner,
+        window: Rect {
+            left: out,
+            top: out,
+            right: out + side,
+            bottom: out + side,
+        },
+        size: 2 * out + side,
+    }
+}
+
+/// Paints the selection line's uniform base layer (cutout lift shadow and solid outline
+/// dark halo) round `window` into the template surface of [`selection_base_template`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "selection base look parameters match overlay painting"
+)]
+pub fn paint_selection_base(
+    p: &mut Painter<'_>,
+    window: Rect,
+    scale_percent: u32,
+    dim: f32,
+    dark: bool,
+    thin: bool,
+    shadow: bool,
+    outline_opacity: f32,
+) {
+    let marks = selection_marks_style(scale_percent, thin);
+    let shadow_opacity = if shadow && dim > 0.0 {
+        (dim / dim_for_theme(dark)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if shadow_opacity > 0.0 {
+        p.glow_around_rect(
+            window,
+            dip_to_px(CUTOUT_SHADOW_REACH_DIP, scale_percent),
+            &CUTOUT_SHADOW_STOPS,
+            DIM_RGB,
+            shadow_opacity,
+        );
+    }
+    if outline_opacity > 0.0 {
+        let line = selection_outline_line(window, marks.width, thin);
+        marks.outline_halo(p, line, outline_opacity);
+    }
+}
+
+/// The integer pixel dash specification for the compositor's dashed white outline
+/// ([`selection_dash_spec`], [`selection_dash_pieces`], [`paint_dash_strip`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionDashSpec {
+    /// White line thickness in physical pixels (`>= 1`).
+    pub width: u32,
+    /// Lit dash run length in physical pixels (`>= 1`).
+    pub dash: u32,
+    /// Transparent gap length in physical pixels (`0`: solid white line).
+    pub gap: u32,
+    /// Pattern period (`dash + gap`, `>= 1`).
+    pub period: u32,
+    /// Clockwise pattern offset in physical pixels (`0..period`).
+    pub skip: i32,
+    /// `true` when the white outline sits outside `rect` (Text extractor), `false` inside.
+    pub outside: bool,
+    /// Premultiplied white alpha byte (`0..=255`).
+    pub alpha: u8,
+}
+
+/// Computes the exact pixel [`SelectionDashSpec`] matching [`Marks::outline_white`] and
+/// [`Painter::stroke_rect_dashed_faded`].
+pub fn selection_dash_spec(
+    scale_percent: u32,
+    thin: bool,
+    gap: f32,
+    step: f32,
+    opacity: f32,
+) -> SelectionDashSpec {
+    let marks = selection_marks_style(scale_percent, thin);
+    let width_f = marks.width;
+    let width = width_f.round().max(1.0) as u32;
+    let alpha = (255.0 * opacity.clamp(0.0, 1.0)).round() as u8;
+    let d = marks.dashes;
+    let px = |v: f32| (v * width_f).round().max(0.0) as u32;
+    if gap <= 0.0 {
+        let period = (px(d.dash).max(1) + px(d.gap)).max(1);
+        return SelectionDashSpec {
+            width,
+            dash: period,
+            gap: 0,
+            period,
+            skip: 0,
+            outside: thin,
+            alpha,
+        };
+    }
+    let period_units = d.dash + d.gap;
+    let gap_units = d.gap * gap.min(1.0);
+    let dash_units = period_units - gap_units;
+    let offset = d.offset - period_units * step;
+    let dash = px(dash_units).max(1);
+    let gap_px = px(gap_units);
+    let period = dash + gap_px;
+    let skip = (offset * width_f).rem_euclid(period as f32).round() as i32 % period as i32;
+    SelectionDashSpec {
+        width,
+        dash,
+        gap: gap_px,
+        period,
+        skip,
+        outside: thin,
+        alpha,
+    }
+}
+
+/// Builds the premultiplied-BGRA horizontal (`length × spec.width`) or vertical
+/// (`spec.width × length`) dash strip bitmap for [`SelectionDashSpec`].
+pub fn paint_dash_strip(horizontal: bool, spec: &SelectionDashSpec, length: u32) -> Bitmap {
+    let length = length.max(1);
+    let w_px = spec.width.max(1);
+    let size = if horizontal {
+        Size { w: length, h: w_px }
+    } else {
+        Size { w: w_px, h: length }
+    };
+    let mut bmp = Bitmap::new(size);
+    if spec.alpha == 0 {
+        return bmp;
+    }
+    let lit = [spec.alpha; 4];
+    let period = spec.period.max(1);
+    if horizontal {
+        let row_bytes = (length as usize) * 4;
+        for x in 0..length {
+            if x % period < spec.dash {
+                let off = (x as usize) * 4;
+                bmp.bgra[off..off + 4].copy_from_slice(&lit);
+            }
+        }
+        for y in 1..w_px as usize {
+            let dst = y * row_bytes;
+            bmp.bgra.copy_within(0..row_bytes, dst);
+        }
+    } else {
+        for y in 0..length {
+            if y % period < spec.dash {
+                let row = (y * w_px) as usize * 4;
+                for x in 0..w_px as usize {
+                    let off = row + x * 4;
+                    bmp.bgra[off..off + 4].copy_from_slice(&lit);
+                }
+            }
+        }
+    }
+    bmp
+}
+
+/// The four dashed white outline pieces (`[top, right, bottom, left]`) for `rect` (window
+/// pixels) on a monitor of `monitor_size`: `top` and `bottom` index into the horizontal
+/// strip of length `monitor_size.w + spec.period`, `right` and `left` into the vertical
+/// strip of length `monitor_size.h + spec.period`. Every piece has scale `(1, 1)` and
+/// matches [`Painter::stroke_rect_dashed_faded`] pixel for pixel.
+pub fn selection_dash_pieces(
+    spec: &SelectionDashSpec,
+    rect: Rect,
+    monitor_size: Size,
+) -> [LinePiece; 4] {
+    let empty = LinePiece {
+        clip: Rect::default(),
+        scale: (1, 1),
+        offset: (0, 0),
+    };
+    if rect.is_empty() || spec.alpha == 0 || monitor_size.w == 0 || monitor_size.h == 0 {
+        return [empty; 4];
+    }
+    let w_px = spec.width as i32;
+    let o = if spec.outside {
+        grow_px(rect, w_px)
+    } else {
+        rect
+    };
+    let mon = Rect {
+        left: 0,
+        top: 0,
+        right: i32::try_from(monitor_size.w).unwrap_or(i32::MAX),
+        bottom: i32::try_from(monitor_size.h).unwrap_or(i32::MAX),
+    };
+    let period = spec.period.max(1) as i32;
+    let dash = spec.dash as i32;
+    let skip = spec.skip;
+
+    let horiz = |band: Rect, phase_at: i32| -> LinePiece {
+        let Some(v) = band.intersect(&mon).filter(|r| !r.is_empty()) else {
+            return empty;
+        };
+        let sx = (v.left - phase_at).rem_euclid(period);
+        LinePiece {
+            clip: Rect {
+                left: sx,
+                top: 0,
+                right: sx + (v.right - v.left),
+                bottom: v.bottom - v.top,
+            },
+            scale: (1, 1),
+            offset: (v.left - sx, v.top),
+        }
+    };
+    let vert = |band: Rect, phase_at: i32| -> LinePiece {
+        let Some(v) = band.intersect(&mon).filter(|r| !r.is_empty()) else {
+            return empty;
+        };
+        let sy = (v.top - phase_at).rem_euclid(period);
+        LinePiece {
+            clip: Rect {
+                left: 0,
+                top: sy,
+                right: v.right - v.left,
+                bottom: sy + (v.bottom - v.top),
+            },
+            scale: (1, 1),
+            offset: (v.left, v.top - sy),
+        }
+    };
+
+    let top = horiz(
+        Rect {
+            bottom: (o.top + w_px).min(o.bottom),
+            ..o
+        },
+        o.left - skip,
+    );
+    let right = vert(
+        Rect {
+            left: (o.right - w_px).max(o.left),
+            ..o
+        },
+        o.top - skip,
+    );
+    let bottom = horiz(
+        Rect {
+            top: (o.bottom - w_px).max(o.top),
+            ..o
+        },
+        o.right - dash + skip,
+    );
+    let left = vert(
+        Rect {
+            right: (o.left + w_px).min(o.right),
+            ..o
+        },
+        o.bottom - dash + skip,
+    );
+    [top, right, bottom, left]
+}
+
+/// Layout of the small template surface holding the selection's corner brackets and side
+/// pills (halo and white passes) for one `(scale_percent, thin, grow)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HandlesTemplate {
+    /// Surface dimensions in physical pixels.
+    pub size: Size,
+    /// Padding outside the template rectangle in each corner box.
+    pub out: i32,
+    /// How far a corner bracket's halo reaches inward from the rectangle's edge.
+    pub corner_in: i32,
+    /// Side length of the square halo and white corner boxes (`white` starts at `x = corner_box`).
+    pub corner_box: i32,
+    /// Template rectangle in the halo corner box (`[0..corner_box, 0..corner_box]`).
+    pub window: Rect,
+    /// Whether corner brackets have non-zero length (`grown >= 0.5`).
+    pub brackets_shown: bool,
+    /// Outline centre-line inset from the rectangle's outer edge (`-0.5` for `thin`).
+    inset_f: f32,
+    /// Outline stroke width in physical pixels.
+    outline_width: f32,
+    /// Whether this template uses the Text extractor's thin outline placement.
+    thin: bool,
+    /// True when `window` width was clamped to an exact tiny rectangle width (`< min_corner_span`).
+    exact_x: bool,
+    /// True when `window` height was clamped to an exact tiny rectangle height (`< min_corner_span`).
+    exact_y: bool,
+    /// Corner bracket stroke thickness in pixels.
+    thick: f32,
+    /// Corner bracket arm length (minus half thickness) when apart.
+    arm: f32,
+    /// Minimum side length for side pills to show.
+    room: f32,
+    /// Straight horizontal/vertical bracket arm reach inward from the rectangle's edge,
+    /// for bridging tiny rectangles where corners meet.
+    straight_in: i32,
+    /// Horizontal pill cell dimensions and row origin `y` (`[halo_even, halo_odd, white_even, white_odd]`).
+    h_pill: (i32, i32, i32),
+    /// Vertical pill cell dimensions and row origin `y` (`[halo_even, halo_odd, white_even, white_odd]`).
+    v_pill: (i32, i32, i32),
+    /// Pill length and thickness in pixels.
+    pill_long: f32,
+    pill_short: f32,
+    /// Dark halo width in pixels.
+    halo: f32,
+}
+
+/// Computes the [`HandlesTemplate`] layout for `scale_percent`, `thin` and `grow` (`0.0..=1.0`).
+pub fn handles_template(scale_percent: u32, thin: bool, grow: f32) -> HandlesTemplate {
+    handles_template_for(scale_percent, thin, grow, Size { w: 0, h: 0 })
+}
+
+/// Computes the [`HandlesTemplate`] layout for `scale_percent`, `thin`, `grow` (`0.0..=1.0`)
+/// and a target rectangle `rect_size`. For normal selections (`w` and `h` wide enough that
+/// opposite bracket strokes and halos never meet across the midpoint), this returns the fixed
+/// reusable template; for tiny axes, `window` clamps to that exact axis inside the same
+/// surface dimensions so opposite brackets merge identically to [`paint_frame`].
+pub fn handles_template_for(
+    scale_percent: u32,
+    thin: bool,
+    grow: f32,
+    rect_size: Size,
+) -> HandlesTemplate {
+    let px = |dip: f32| dip_to_px(dip, scale_percent) as f32;
+    let marks = selection_marks_style(scale_percent, thin);
+    let thick = px(BRACKET_DIP);
+    let halo = marks.halo;
+    let inset_f = if thin { -0.5 } else { marks.width / 2.0 };
+    let grow = grow.clamp(0.0, 1.0);
+    let max_arm = (px(BRACKET_ARM_DIP) - thick / 2.0).max(0.0);
+    let grown = px(BRACKET_ARM_DIP) * grow;
+    let brackets_shown = grown >= 0.5;
+    let arm = (grown - thick / 2.0).max(0.0);
+    let max_pill_long = px(PILL_LENGTH_DIP);
+    let max_pill_short = px(PILL_DIP);
+    let pill_scale = 0.5 + 0.5 * grow;
+    let pill_long = max_pill_long * pill_scale;
+    let pill_short = max_pill_short * pill_scale;
+    let room = 2.0 * px(BRACKET_ARM_DIP) + px(PILL_LENGTH_DIP) + 2.0 * px(PILL_ROOM_DIP);
+    let out = ((thick.max(max_pill_short) / 2.0 + halo - inset_f).ceil() as i32).max(0) + 2;
+    let reach_in = |a: f32| {
+        ((inset_f + a + thick / 2.0 + halo).ceil() as i32)
+            .max((inset_f + a + thick).ceil() as i32)
+            .max(1)
+            + 2
+    };
+    // Box dimensions use full `grow = 1.0` so handle-grow / recording-retract animations
+    // reuse one virtual surface without reallocating it per frame.
+    let box_in = reach_in(max_arm);
+    let corner_in = reach_in(arm).min(box_in);
+    let corner_side = 2 * box_in + 8;
+    let corner_box = 2 * out + corner_side;
+    // Opposite bracket arms/halos can share midpoint pixels whenever a side is narrower than
+    // twice the inward reach of one side's bracket + halo.
+    let min_corner_span = 2 * ((inset_f + thick / 2.0 + halo).ceil() as i32).max(1) + 2;
+    let exact_x = rect_size.w > 0 && (rect_size.w as i32) < min_corner_span;
+    let exact_y = rect_size.h > 0 && (rect_size.h as i32) < min_corner_span;
+    let win_w = if exact_x {
+        rect_size.w as i32
+    } else {
+        corner_side
+    };
+    let win_h = if exact_y {
+        rect_size.h as i32
+    } else {
+        corner_side
+    };
+    let window = Rect {
+        left: out,
+        top: out,
+        right: out + win_w,
+        bottom: out + win_h,
+    };
+    let straight_start = (inset_f + thick / 2.0 + halo).ceil() as i32;
+    let straight_end = (inset_f + arm).floor() as i32;
+    let straight_in = if straight_end > straight_start {
+        straight_end
+    } else {
+        0
+    };
+    let h_pill_w = (max_pill_long + 2.0 * halo).ceil() as i32 + 4;
+    let h_pill_h = (max_pill_short + 2.0 * halo).ceil() as i32 + 4;
+    let v_pill_w = h_pill_h;
+    let v_pill_h = h_pill_w;
+    let h_y = corner_box;
+    let v_y = h_y + h_pill_h;
+    let total_w = (2 * corner_box).max(4 * h_pill_w).max(4 * v_pill_w).max(1) as u32;
+    let total_h = (v_y + v_pill_h).max(1) as u32;
+    HandlesTemplate {
+        size: Size {
+            w: total_w,
+            h: total_h,
+        },
+        out,
+        corner_in,
+        corner_box,
+        window,
+        brackets_shown,
+        inset_f,
+        outline_width: marks.width,
+        thin,
+        exact_x,
+        exact_y,
+        thick,
+        arm,
+        room,
+        straight_in,
+        h_pill: (h_pill_w, h_pill_h, h_y),
+        v_pill: (v_pill_w, v_pill_h, v_y),
+        pill_long,
+        pill_short,
+        halo,
+    }
+}
+
+/// Paints the corner brackets and side pills (halo and white passes) into the template
+/// surface laid out by `t` at `opacity` (`0.0` to `1.0`).
+pub fn paint_selection_handles(p: &mut Painter<'_>, t: &HandlesTemplate, opacity: f32) {
+    if opacity <= 0.0 {
+        return;
+    }
+    let dark = faded(HALO, opacity);
+    let white = faded(WHITE, opacity);
+    let arm = t.arm;
+    let thick = t.thick;
+    let halo = t.halo;
+    if t.brackets_shown {
+        let fit = |side: f32| {
+            if side / 2.0 - arm < thick {
+                (side / 2.0 + thick / 2.0).min(side)
+            } else {
+                arm
+            }
+        };
+        for (dx, width, color) in [(0, thick + 2.0 * halo, dark), (t.corner_box, thick, white)] {
+            let tw = t.window.translate(dx, 0);
+            let line = selection_outline_line(tw, t.outline_width, t.thin);
+            let (arm_x, arm_y) = (fit(line.right - line.left), fit(line.bottom - line.top));
+            let brackets = [
+                (line.left, line.top, 1.0, 1.0),
+                (line.right, line.top, -1.0, 1.0),
+                (line.right, line.bottom, -1.0, -1.0),
+                (line.left, line.bottom, 1.0, -1.0),
+            ]
+            .map(|(x, y, sx, sy)| {
+                [
+                    PointF {
+                        x,
+                        y: y + sy * arm_y,
+                    },
+                    PointF { x, y },
+                    PointF {
+                        x: x + sx * arm_x,
+                        y,
+                    },
+                ]
+            });
+            let slices: [&[PointF]; 4] = [&brackets[0], &brackets[1], &brackets[2], &brackets[3]];
+            if let Some(geom) = p.build_polylines(&slices, false) {
+                p.stroke_path_round(&geom, width, color);
+            }
+        }
+    }
+    let edge_phase = t.inset_f.rem_euclid(1.0);
+    let (hw, hh, hy) = t.h_pill;
+    for slot in 0..4i32 {
+        let is_white = slot >= 2;
+        let odd = (slot % 2) != 0;
+        let cx = (slot * hw + hw / 2) as f32 + if odd { 0.5 } else { 0.0 };
+        let cy = (hy + hh / 2) as f32 + edge_phase;
+        let r = RectF {
+            left: cx - t.pill_long / 2.0,
+            top: cy - t.pill_short / 2.0,
+            right: cx + t.pill_long / 2.0,
+            bottom: cy + t.pill_short / 2.0,
+        };
+        if is_white {
+            p.fill_round_rect(r, t.pill_short / 2.0, white);
+        } else {
+            p.fill_round_rect(r.grow(halo), t.pill_short / 2.0 + halo, dark);
+        }
+    }
+    let (vw, vh, vy) = t.v_pill;
+    for slot in 0..4i32 {
+        let is_white = slot >= 2;
+        let odd = (slot % 2) != 0;
+        let cx = (slot * vw + vw / 2) as f32 + edge_phase;
+        let cy = (vy + vh / 2) as f32 + if odd { 0.5 } else { 0.0 };
+        let r = RectF {
+            left: cx - t.pill_short / 2.0,
+            top: cy - t.pill_long / 2.0,
+            right: cx + t.pill_short / 2.0,
+            bottom: cy + t.pill_long / 2.0,
+        };
+        if is_white {
+            p.fill_round_rect(r, t.pill_short / 2.0, white);
+        } else {
+            p.fill_round_rect(r.grow(halo), t.pill_short / 2.0 + halo, dark);
+        }
+    }
+}
+
+/// The handle pieces of [`selection_handle_pieces`]: eight halo pieces (four corners, then
+/// top, bottom, left and right side pills or tiny-rect bridges) drawn below the dashed white
+/// line, and eight matching white pieces drawn above it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionHandlePieces {
+    /// Four corner halos and four pill/bridge halos (below the dashed white outline).
+    pub halo: [LinePiece; 8],
+    /// Four corner whites and four pill/bridge whites (above the dashed white outline).
+    pub white: [LinePiece; 8],
+}
+
+/// Computes the 8 halo and 8 white pieces of template `t` for `rect` (window pixels),
+/// matching [`paint_frame`]'s corner brackets and side pills without overlapping pieces.
+pub fn selection_handle_pieces(t: &HandlesTemplate, rect: Rect) -> SelectionHandlePieces {
+    let empty = LinePiece {
+        clip: Rect::default(),
+        scale: (1, 1),
+        offset: (0, 0),
+    };
+    if rect.is_empty() {
+        return SelectionHandlePieces {
+            halo: [empty; 8],
+            white: [empty; 8],
+        };
+    }
+    let (w, h) = (rect.width() as i32, rect.height() as i32);
+    let line = selection_outline_line(rect, t.outline_width, t.thin);
+    let line_w = (line.right - line.left).max(0.0);
+    let line_h = (line.bottom - line.top).max(0.0);
+    let apart_x = line_w / 2.0 - t.arm >= t.thick;
+    let apart_y = line_h / 2.0 - t.arm >= t.thick;
+    let (l, tp, r, b) = (rect.left, rect.top, rect.right, rect.bottom);
+    let tw = t.window;
+    let o = t.out;
+    let exact_x = t.exact_x && w == tw.width() as i32;
+    let exact_y = t.exact_y && h == tw.height() as i32;
+
+    // Corner inward reach along each axis: full `corner_in` when apart; when corners meet
+    // on a tiny rectangle, split at the midpoint (clamped to the straight segment so a
+    // middle bridge fills any remaining pixels up to `2 * (arm + thick)`).
+    let split = |side: i32, apart: bool| -> (i32, i32, i32) {
+        if apart {
+            let a = t.corner_in.min(side / 2).max(0);
+            let b = t.corner_in.min(side - a).max(0);
+            (a, b, 0)
+        } else {
+            let cap = if t.straight_in > 0 {
+                t.straight_in
+            } else {
+                t.corner_in
+            };
+            let a = (side / 2).min(cap).max(0);
+            let b = (side - a).min(cap).max(0);
+            (a, b, (side - a - b).max(0))
+        }
+    };
+    let (left_in, right_in, bridge_x) = split(w, apart_x);
+    let (top_in, bot_in, bridge_y) = split(h, apart_y);
+
+    let pass = |white: bool| -> [LinePiece; 8] {
+        let dx_box = if white { t.corner_box } else { 0 };
+        let c = |left: i32, top: i32, right: i32, bottom: i32, ox: i32, oy: i32| {
+            if !t.brackets_shown || left >= right || top >= bottom {
+                empty
+            } else {
+                LinePiece {
+                    clip: Rect {
+                        left: left + dx_box,
+                        top,
+                        right: right + dx_box,
+                        bottom,
+                    },
+                    scale: (1, 1),
+                    offset: (ox - dx_box, oy),
+                }
+            }
+        };
+        let (tl, tr, bl, br) = match (exact_x, exact_y) {
+            (true, true) => (
+                c(
+                    tw.left - o,
+                    tw.top - o,
+                    tw.right + o,
+                    tw.bottom + o,
+                    l - tw.left,
+                    tp - tw.top,
+                ),
+                empty,
+                empty,
+                empty,
+            ),
+            (true, false) => (
+                c(
+                    tw.left - o,
+                    tw.top - o,
+                    tw.right + o,
+                    tw.top + top_in,
+                    l - tw.left,
+                    tp - tw.top,
+                ),
+                empty,
+                c(
+                    tw.left - o,
+                    tw.bottom - bot_in,
+                    tw.right + o,
+                    tw.bottom + o,
+                    l - tw.left,
+                    b - tw.bottom,
+                ),
+                empty,
+            ),
+            (false, true) => (
+                c(
+                    tw.left - o,
+                    tw.top - o,
+                    tw.left + left_in,
+                    tw.bottom + o,
+                    l - tw.left,
+                    tp - tw.top,
+                ),
+                c(
+                    tw.right - right_in,
+                    tw.top - o,
+                    tw.right + o,
+                    tw.bottom + o,
+                    r - tw.right,
+                    tp - tw.top,
+                ),
+                empty,
+                empty,
+            ),
+            (false, false) => (
+                c(
+                    tw.left - o,
+                    tw.top - o,
+                    tw.left + left_in,
+                    tw.top + top_in,
+                    l - tw.left,
+                    tp - tw.top,
+                ),
+                c(
+                    tw.right - right_in,
+                    tw.top - o,
+                    tw.right + o,
+                    tw.top + top_in,
+                    r - tw.right,
+                    tp - tw.top,
+                ),
+                c(
+                    tw.left - o,
+                    tw.bottom - bot_in,
+                    tw.left + left_in,
+                    tw.bottom + o,
+                    l - tw.left,
+                    b - tw.bottom,
+                ),
+                c(
+                    tw.right - right_in,
+                    tw.bottom - bot_in,
+                    tw.right + o,
+                    tw.bottom + o,
+                    r - tw.right,
+                    b - tw.bottom,
+                ),
+            ),
+        };
+
+        let (hw, hh, hy) = t.h_pill;
+        let (vw, vh, vy) = t.v_pill;
+        let base_slot = if white { 2 } else { 0 };
+        let h_pill_at = |line_y: f32| -> LinePiece {
+            let odd = (l + r).rem_euclid(2) != 0;
+            let slot = base_slot + i32::from(odd);
+            let cell_x = slot * hw;
+            let cx_int = cell_x + hw / 2;
+            let cy_int = hy + hh / 2;
+            let mid_x_floor = (l + r).div_euclid(2);
+            let y_floor = line_y.floor() as i32;
+            LinePiece {
+                clip: Rect {
+                    left: cell_x,
+                    top: hy,
+                    right: cell_x + hw,
+                    bottom: hy + hh,
+                },
+                scale: (1, 1),
+                offset: (mid_x_floor - cx_int, y_floor - cy_int),
+            }
+        };
+        let v_pill_at = |line_x: f32| -> LinePiece {
+            let odd = (tp + b).rem_euclid(2) != 0;
+            let slot = base_slot + i32::from(odd);
+            let cell_x = slot * vw;
+            let cx_int = cell_x + vw / 2;
+            let cy_int = vy + vh / 2;
+            let x_floor = line_x.floor() as i32;
+            let mid_y_floor = (tp + b).div_euclid(2);
+            LinePiece {
+                clip: Rect {
+                    left: cell_x,
+                    top: vy,
+                    right: cell_x + vw,
+                    bottom: vy + vh,
+                },
+                scale: (1, 1),
+                offset: (x_floor - cx_int, mid_y_floor - cy_int),
+            }
+        };
+
+        let (top_mid, bot_mid) = if line_w >= t.room {
+            (h_pill_at(line.top), h_pill_at(line.bottom))
+        } else if !exact_x && t.brackets_shown && !apart_x && bridge_x > 0 && t.straight_in > 0 {
+            let sx = tw.left + t.straight_in - 1 + dx_box;
+            if exact_y {
+                let full_b = LinePiece {
+                    clip: Rect {
+                        left: sx,
+                        top: tw.top - o,
+                        right: sx + 1,
+                        bottom: tw.bottom + o,
+                    },
+                    scale: (bridge_x, 1),
+                    offset: (l + left_in - sx * bridge_x, tp - tw.top),
+                };
+                (full_b, empty)
+            } else {
+                let top_b = LinePiece {
+                    clip: Rect {
+                        left: sx,
+                        top: tw.top - o,
+                        right: sx + 1,
+                        bottom: tw.top + top_in,
+                    },
+                    scale: (bridge_x, 1),
+                    offset: (l + left_in - sx * bridge_x, tp - tw.top),
+                };
+                let bot_b = LinePiece {
+                    clip: Rect {
+                        left: sx,
+                        top: tw.bottom - bot_in,
+                        right: sx + 1,
+                        bottom: tw.bottom + o,
+                    },
+                    scale: (bridge_x, 1),
+                    offset: (l + left_in - sx * bridge_x, b - tw.bottom),
+                };
+                (top_b, bot_b)
+            }
+        } else {
+            (empty, empty)
+        };
+
+        let (left_mid, right_mid) = if line_h >= t.room {
+            (v_pill_at(line.left), v_pill_at(line.right))
+        } else if !exact_y && t.brackets_shown && !apart_y && bridge_y > 0 && t.straight_in > 0 {
+            let sy = tw.top + t.straight_in - 1;
+            if exact_x {
+                let full_b = LinePiece {
+                    clip: Rect {
+                        left: tw.left - o + dx_box,
+                        top: sy,
+                        right: tw.right + o + dx_box,
+                        bottom: sy + 1,
+                    },
+                    scale: (1, bridge_y),
+                    offset: (l - tw.left - dx_box, tp + top_in - sy * bridge_y),
+                };
+                (full_b, empty)
+            } else {
+                let left_b = LinePiece {
+                    clip: Rect {
+                        left: tw.left - o + dx_box,
+                        top: sy,
+                        right: tw.left + left_in + dx_box,
+                        bottom: sy + 1,
+                    },
+                    scale: (1, bridge_y),
+                    offset: (l - tw.left - dx_box, tp + top_in - sy * bridge_y),
+                };
+                let right_b = LinePiece {
+                    clip: Rect {
+                        left: tw.right - right_in + dx_box,
+                        top: sy,
+                        right: tw.right + o + dx_box,
+                        bottom: sy + 1,
+                    },
+                    scale: (1, bridge_y),
+                    offset: (r - tw.right - dx_box, tp + top_in - sy * bridge_y),
+                };
+                (left_b, right_b)
+            }
+        } else {
+            (empty, empty)
+        };
+
+        [tl, tr, bl, br, top_mid, bot_mid, left_mid, right_mid]
+    };
+
+    SelectionHandlePieces {
+        halo: pass(false),
+        white: pass(true),
+    }
+}
+
+/// Layout of the small lazy virtual surface holding the magnetic snap edge 3-slice strips
+/// (composited below white handles) and the active snapped corner's accent bracket arm(s)
+/// (composited above white handles).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelectionSnapTemplate {
+    /// Surface dimensions in physical pixels (constant for a given `(scale, thin)` so pulse
+    /// and slide updates never reallocate the virtual surface).
+    pub size: Size,
+    scale_percent: u32,
+    thin: bool,
+    outline_w: f32,
+    edge_pad: i32,
+    cap_in: i32,
+    /// Vertical strip cell `[0..v_w, 0..v_len]` (`exact_y` clamps `v_len` to tiny heights).
+    v_w: i32,
+    v_len: i32,
+    exact_y: bool,
+    /// Horizontal strip cell `[0..h_len, h_y..h_y + h_h]` (`exact_x` clamps `h_len` to tiny widths).
+    h_y: i32,
+    h_h: i32,
+    h_len: i32,
+    exact_x: bool,
+    /// Active snapped corner accent bracket cell.
+    b_cell: Rect,
+    b_pad: i32,
+    thick: f32,
+    brackets_shown: bool,
+    arm_x: f32,
+    arm_y: f32,
+    east: bool,
+    south: bool,
+    has_x: bool,
+    has_y: bool,
+    /// Subpixel phase `[0, 1)` of the snapped corner vertex (`cx_f.fract()`, `cy_f.fract()`).
+    cx_frac: f32,
+    cy_frac: f32,
+    accent: [u8; 4],
+    fade: u8,
+    pulse: u8,
+    handle_opacity: f32,
+}
+
+impl SelectionSnapTemplate {
+    /// Exact bit-equality look key so [`crate::SelectionLine`] repaints the snap template only
+    /// when painted pixels actually change (never during steady slides along a snapped edge).
+    pub(crate) fn look_key(&self) -> impl Eq + Copy {
+        (
+            (self.scale_percent, self.thin, self.v_len, self.h_len),
+            (
+                self.brackets_shown,
+                self.arm_x.to_bits(),
+                self.arm_y.to_bits(),
+            ),
+            (self.east, self.south, self.has_x, self.has_y),
+            (self.cx_frac.to_bits(), self.cy_frac.to_bits()),
+            (
+                self.accent,
+                self.fade,
+                self.pulse,
+                self.handle_opacity.to_bits(),
+            ),
+        )
+    }
+}
+
+/// Pieces produced by [`selection_snap_pieces`]: 6 edge pieces (3 vertical `[top, mid, bot]`
+/// then 3 horizontal `[left, mid, right]`) placed below the white handles, and 1 accent
+/// corner bracket piece placed above the white handles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionSnapPieces {
+    /// Luminous snapped edge 3-slices (vertical 0..3, horizontal 3..6), below white handles.
+    pub edges: [LinePiece; 6],
+    /// Snapped corner accent bracket arm(s), above white handles.
+    pub bracket: LinePiece,
+}
+
+/// Computes the [`SelectionSnapTemplate`] for `view` (must have `view.snap.is_some()` and
+/// `view.handles`) at `scale_percent`.
+pub fn selection_snap_template(
+    scale_percent: u32,
+    view: &SelectionLineView,
+) -> Option<SelectionSnapTemplate> {
+    let snap = view.snap?;
+    if !view.handles || view.rect.is_empty() {
+        return None;
+    }
+    let guides = snap.guides;
+    if (guides.x.is_none() && guides.y.is_none()) || guides.fade == 0 || guides.is_point() {
+        return None;
+    }
+    let px = |dip: f32| dip_to_px(dip, scale_percent) as f32;
+    let marks = selection_marks_style(scale_percent, view.thin);
+    let outline_w = px(OUTLINE_DIP).max(1.0);
+    let outline_w_i = outline_w as i32;
+    let edge_pad = ((outline_w + px(8.5)) / 2.0).ceil() as i32 + 2;
+    let cap_in = (outline_w / 2.0).ceil() as i32 + 2;
+    let max_strip_len = 2 * cap_in + 4;
+    let v_w = 2 * edge_pad + outline_w_i;
+    let h_h = v_w;
+    let (rw, rh) = (view.rect.width() as i32, view.rect.height() as i32);
+    let exact_x = rw < max_strip_len;
+    let exact_y = rh < max_strip_len;
+    let v_len = if exact_y { rh } else { max_strip_len };
+    let h_len = if exact_x { rw } else { max_strip_len };
+
+    let thick = px(BRACKET_DIP);
+    let grown = px(BRACKET_ARM_DIP) * view.handle_grow.clamp(0.0, 1.0);
+    let brackets_shown = grown >= 0.5 && view.handle_opacity > 0.0;
+    let arm = (grown - thick / 2.0).max(0.0);
+    let max_arm = (px(BRACKET_ARM_DIP) - thick / 2.0).max(0.0);
+    let line = selection_outline_line(view.rect, marks.width, view.thin);
+    let fit = |side: f32| {
+        if side / 2.0 - arm < thick {
+            (side / 2.0 + thick / 2.0).min(side)
+        } else {
+            arm
+        }
+    };
+    let arm_x = fit((line.right - line.left).max(0.0));
+    let arm_y = fit((line.bottom - line.top).max(0.0));
+    let east = guides.corner.x >= guides.anchor.x;
+    let south = guides.corner.y >= guides.anchor.y;
+    let cx_f = if east { line.right } else { line.left };
+    let cy_f = if south { line.bottom } else { line.top };
+    let cx_frac = cx_f - cx_f.floor();
+    let cy_frac = cy_f - cy_f.floor();
+
+    let b_pad = (thick / 2.0).ceil() as i32 + 3;
+    let b_side = 2 * b_pad + max_arm.ceil() as i32 + 2;
+    let h_y = max_strip_len + 2;
+    let b_y = h_y + h_h + 2;
+    let b_cell = Rect {
+        left: 0,
+        top: b_y,
+        right: b_side,
+        bottom: b_y + b_side,
+    };
+    let total_w = v_w.max(max_strip_len).max(b_side).max(1) as u32;
+    let total_h = b_cell.bottom.max(1) as u32;
+
+    Some(SelectionSnapTemplate {
+        size: Size {
+            w: total_w,
+            h: total_h,
+        },
+        scale_percent,
+        thin: view.thin,
+        outline_w,
+        edge_pad,
+        cap_in,
+        v_w,
+        v_len,
+        exact_y,
+        h_y,
+        h_h,
+        h_len,
+        exact_x,
+        b_cell,
+        b_pad,
+        thick,
+        brackets_shown,
+        arm_x,
+        arm_y,
+        east,
+        south,
+        has_x: guides.x.is_some(),
+        has_y: guides.y.is_some(),
+        cx_frac,
+        cy_frac,
+        accent: snap.accent,
+        fade: guides.fade,
+        pulse: guides.pulse,
+        handle_opacity: view.handle_opacity,
+    })
+}
+
+/// Paints the luminous snapped edge 3-slice strips and the active snapped corner's accent
+/// bracket arm(s) into the virtual surface laid out by `t`.
+pub fn paint_selection_snap(p: &mut Painter<'_>, t: &SelectionSnapTemplate) {
+    let px = |dip: f32| dip_to_px(dip, t.scale_percent) as f32;
+    let fade = f32::from(t.fade) / 255.0;
+    let pulse = f32::from(t.pulse) / 255.0;
+    let [b, g, red, _] = t.accent;
+    let alpha_u8 = |a: f32| (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let accent_at = |a: f32| [b, g, red, alpha_u8(a * fade)];
+    let outline_w = t.outline_w;
+    let outline_w_i = outline_w as i32;
+
+    let paint_edge = |p: &mut Painter<'_>, a: PointF, z: PointF| {
+        let bloom_layers = [
+            (outline_w + px(5.5 + 3.0 * pulse), 0.10 + 0.10 * pulse),
+            (outline_w + px(3.0 + 1.5 * pulse), 0.22 + 0.14 * pulse),
+            (outline_w + px(1.2), 0.36 + 0.12 * pulse),
+        ];
+        for (w, a_val) in bloom_layers {
+            p.line(a, z, w, accent_at(a_val));
+        }
+        p.line(
+            a,
+            z,
+            outline_w + px(1.0).max(1.0),
+            [0, 0, 0, alpha_u8(0.22 * fade)],
+        );
+        p.line(a, z, outline_w, accent_at(1.0));
+        if pulse > 0.02 {
+            p.line(
+                a,
+                z,
+                px(1.0).max(1.0),
+                [0xff, 0xff, 0xff, alpha_u8(0.55 * pulse * fade)],
+            );
+        }
+    };
+
+    if t.has_x && t.v_len > 0 {
+        let v_clip = RectF::from(Rect {
+            left: 0,
+            top: 0,
+            right: t.v_w,
+            bottom: t.v_len,
+        });
+        let v_rect = Rect {
+            left: t.edge_pad,
+            top: 0,
+            right: t.edge_pad + outline_w_i,
+            bottom: t.v_len,
+        };
+        let v_line = inset(RectF::from(v_rect), outline_w / 2.0);
+        let tx = t.edge_pad as f32 + outline_w / 2.0;
+        p.clip(v_clip, |p| {
+            paint_edge(
+                p,
+                PointF {
+                    x: tx,
+                    y: v_line.top,
+                },
+                PointF {
+                    x: tx,
+                    y: v_line.bottom,
+                },
+            );
+        });
+    }
+
+    if t.has_y && t.h_len > 0 {
+        let h_clip = RectF::from(Rect {
+            left: 0,
+            top: t.h_y,
+            right: t.h_len,
+            bottom: t.h_y + t.h_h,
+        });
+        let h_rect = Rect {
+            left: 0,
+            top: t.h_y + t.edge_pad,
+            right: t.h_len,
+            bottom: t.h_y + t.edge_pad + outline_w_i,
+        };
+        let h_line = inset(RectF::from(h_rect), outline_w / 2.0);
+        let ty = (t.h_y + t.edge_pad) as f32 + outline_w / 2.0;
+        p.clip(h_clip, |p| {
+            paint_edge(
+                p,
+                PointF {
+                    x: h_line.left,
+                    y: ty,
+                },
+                PointF {
+                    x: h_line.right,
+                    y: ty,
+                },
+            );
+        });
+    }
+
+    if t.brackets_shown {
+        let ax = if t.east {
+            t.b_cell.right - t.b_pad
+        } else {
+            t.b_cell.left + t.b_pad
+        };
+        let ay = if t.south {
+            t.b_cell.bottom - t.b_pad
+        } else {
+            t.b_cell.top + t.b_pad
+        };
+        let vx = ax as f32 + t.cx_frac;
+        let vy = ay as f32 + t.cy_frac;
+        let sx = if t.east { -1.0 } else { 1.0 };
+        let sy = if t.south { -1.0 } else { 1.0 };
+        let snap_alpha = t.handle_opacity * fade;
+        let color = faded(t.accent, snap_alpha);
+        let corner = PointF { x: vx, y: vy };
+        p.clip(RectF::from(t.b_cell), |p| {
+            if t.has_x {
+                p.round_line(
+                    PointF {
+                        x: vx,
+                        y: vy + sy * t.arm_y,
+                    },
+                    corner,
+                    t.thick,
+                    color,
+                );
+            }
+            if t.has_y {
+                p.round_line(
+                    corner,
+                    PointF {
+                        x: vx + sx * t.arm_x,
+                        y: vy,
+                    },
+                    t.thick,
+                    color,
+                );
+            }
+        });
+    }
+}
+
+/// Computes the 6 snapped edge pieces (below white handles) and 1 accent corner bracket piece
+/// (above white handles) for `rect` (window pixels) from template `t`.
+pub fn selection_snap_pieces(t: &SelectionSnapTemplate, rect: Rect) -> SelectionSnapPieces {
+    let empty = LinePiece {
+        clip: Rect::default(),
+        scale: (1, 1),
+        offset: (0, 0),
+    };
+    if rect.is_empty() {
+        return SelectionSnapPieces {
+            edges: [empty; 6],
+            bracket: empty,
+        };
+    }
+    let outline_w_i = t.outline_w as i32;
+    let (rw, rh) = (rect.width() as i32, rect.height() as i32);
+    let mut edges = [empty; 6];
+
+    if t.has_x {
+        let ex = if t.east {
+            rect.right - outline_w_i
+        } else {
+            rect.left
+        };
+        let ox = ex - t.edge_pad;
+        if t.exact_y && rh == t.v_len {
+            edges[0] = LinePiece {
+                clip: Rect {
+                    left: 0,
+                    top: 0,
+                    right: t.v_w,
+                    bottom: t.v_len,
+                },
+                scale: (1, 1),
+                offset: (ox, rect.top),
+            };
+        } else {
+            let top_in = t.cap_in.min(rh / 2).max(0);
+            let bot_in = t.cap_in.min(rh - top_in).max(0);
+            let mid = (rh - top_in - bot_in).max(0);
+            if top_in > 0 {
+                edges[0] = LinePiece {
+                    clip: Rect {
+                        left: 0,
+                        top: 0,
+                        right: t.v_w,
+                        bottom: top_in,
+                    },
+                    scale: (1, 1),
+                    offset: (ox, rect.top),
+                };
+            }
+            if mid > 0 {
+                let sy = t.cap_in;
+                edges[1] = LinePiece {
+                    clip: Rect {
+                        left: 0,
+                        top: sy,
+                        right: t.v_w,
+                        bottom: sy + 1,
+                    },
+                    scale: (1, mid),
+                    offset: (ox, rect.top + top_in - sy * mid),
+                };
+            }
+            if bot_in > 0 {
+                edges[2] = LinePiece {
+                    clip: Rect {
+                        left: 0,
+                        top: t.v_len - bot_in,
+                        right: t.v_w,
+                        bottom: t.v_len,
+                    },
+                    scale: (1, 1),
+                    offset: (ox, rect.bottom - t.v_len),
+                };
+            }
+        }
+    }
+
+    if t.has_y {
+        let ey = if t.south {
+            rect.bottom - outline_w_i
+        } else {
+            rect.top
+        };
+        let oy = ey - (t.h_y + t.edge_pad);
+        if t.exact_x && rw == t.h_len {
+            edges[3] = LinePiece {
+                clip: Rect {
+                    left: 0,
+                    top: t.h_y,
+                    right: t.h_len,
+                    bottom: t.h_y + t.h_h,
+                },
+                scale: (1, 1),
+                offset: (rect.left, oy),
+            };
+        } else {
+            let left_in = t.cap_in.min(rw / 2).max(0);
+            let right_in = t.cap_in.min(rw - left_in).max(0);
+            let mid = (rw - left_in - right_in).max(0);
+            if left_in > 0 {
+                edges[3] = LinePiece {
+                    clip: Rect {
+                        left: 0,
+                        top: t.h_y,
+                        right: left_in,
+                        bottom: t.h_y + t.h_h,
+                    },
+                    scale: (1, 1),
+                    offset: (rect.left, oy),
+                };
+            }
+            if mid > 0 {
+                let sx = t.cap_in;
+                edges[4] = LinePiece {
+                    clip: Rect {
+                        left: sx,
+                        top: t.h_y,
+                        right: sx + 1,
+                        bottom: t.h_y + t.h_h,
+                    },
+                    scale: (mid, 1),
+                    offset: (rect.left + left_in - sx * mid, oy),
+                };
+            }
+            if right_in > 0 {
+                edges[5] = LinePiece {
+                    clip: Rect {
+                        left: t.h_len - right_in,
+                        top: t.h_y,
+                        right: t.h_len,
+                        bottom: t.h_y + t.h_h,
+                    },
+                    scale: (1, 1),
+                    offset: (rect.right - t.h_len, oy),
+                };
+            }
+        }
+    }
+
+    let bracket = if t.brackets_shown {
+        let marks = selection_marks_style(t.scale_percent, t.thin);
+        let line = selection_outline_line(rect, marks.width, t.thin);
+        let cx_f = if t.east { line.right } else { line.left };
+        let cy_f = if t.south { line.bottom } else { line.top };
+        let cx_floor = cx_f.floor() as i32;
+        let cy_floor = cy_f.floor() as i32;
+        let ax = if t.east {
+            t.b_cell.right - t.b_pad
+        } else {
+            t.b_cell.left + t.b_pad
+        };
+        let ay = if t.south {
+            t.b_cell.bottom - t.b_pad
+        } else {
+            t.b_cell.top + t.b_pad
+        };
+        LinePiece {
+            clip: t.b_cell,
+            scale: (1, 1),
+            offset: (cx_floor - ax, cy_floor - ay),
+        }
+    } else {
+        empty
+    };
+
+    SelectionSnapPieces { edges, bracket }
+}
+
+/// Paints one monitor's compositor underlay layer (`Layers::underlay`, directly above the
+/// frozen picture and below the dim bands and `SelectionLine`): Scan text highlights and
+/// Quick markup drawings, clipped to the active selection. Transparent elsewhere (and empty
+/// for Text extractor's settled `lines` view, which paints over its interior dim on `marks`).
+pub fn paint_underlay(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayView<'_>) {
+    let prep = UnderlayPrep::new(view, None);
+    paint_underlay_in(p, frozen_part, view, None, &prep);
+}
+
+/// Paints only `parts` of one monitor's underlay layer (virtual-desktop pixels), each clipped
+/// on its own, leaving every other pixel of the target as it was.
+pub fn paint_underlay_parts(
+    p: &mut Painter<'_>,
+    frozen_part: &Image,
+    view: &OverlayView<'_>,
+    parts: &[Rect],
+) {
+    if parts.is_empty() {
+        return;
+    }
+    let prep = UnderlayPrep::new(view, Some(parts));
+    for part in parts {
+        p.clip(RectF::from(*part), |p| {
+            paint_underlay_in(p, frozen_part, view, Some(*part), &prep);
+        });
+    }
+}
+
+/// Paints a single already-clipped dirty `part` (virtual-desktop pixels) into an underlay
+/// surface using a precomputed [`UnderlayPrep`].
+pub(crate) fn paint_underlay_part(
+    p: &mut Painter<'_>,
+    frozen_part: &Image,
+    view: &OverlayView<'_>,
+    part: Rect,
+    prep: &UnderlayPrep<'_>,
+) {
+    paint_underlay_in(p, frozen_part, view, Some(part), prep);
+}
+
+fn paint_underlay_in(
+    p: &mut Painter<'_>,
+    frozen_part: &Image,
+    view: &OverlayView<'_>,
+    only: Option<Rect>,
+    prep: &UnderlayPrep<'_>,
+) {
+    p.clear([0, 0, 0, 0]);
+    if view.exiting || !underlay_owns_markup(view.markup.extractor.as_ref()) {
+        return;
+    }
+    let Some(clip) = prep.clip else {
+        return;
+    };
+    let Some(area) = only.map_or(Some(clip), |a| a.intersect(&clip)) else {
+        return;
+    };
+    let at = Point {
+        x: view.monitor.left,
+        y: view.monitor.top,
+    };
+    let place = |origin: Point| ViewTransform {
+        scale: 1.0,
+        offset: PointF {
+            x: origin.x as f32,
+            y: origin.y as f32,
+        },
+    };
+    p.clip(RectF::from(area), |p| {
+        if let Some((g, opacity)) = &view.motion.words_ghost {
+            let at = place(g.origin);
+            let (words, accent) = (&*g.words, view.accent);
+            paint_text_highlights(
+                p, words, &g.lines, g.selected, g.hovered, at, accent, true, *opacity,
+            );
+        }
+        if let Some(t) = &view.markup.text {
+            let opacity = view.motion.words_fade.unwrap_or(1.0);
+            let at = place(t.origin);
+            let accent = view.accent;
+            paint_text_highlights(
+                p, t.words, t.lines, t.selected, t.hovered, at, accent, true, opacity,
+            );
+        }
+        if let (Some(d), Some(list)) = (&view.markup.drawing, prep.drawing.as_ref()) {
+            let backing = Backing {
+                image: frozen_part,
+                origin: at,
+            };
+            paint_drawing(p, d, list, &backing, area, view.accent);
+        }
+    });
+}
+
 /// The top layer of one monitor's overlay window, transparent but for what lies over the
 /// dim: the selection's marks, the size label, the Window-mode message and the bars (whose
 /// acrylic still shows the frozen picture dimmed by `view.dim` around the hole). The dim of
 /// a selected freeform shape is painted here too, at `view.dim` ([`dim_bands`]). Composed
-/// over [`paint_picture`] and the dim of [`dim_bands`], it shows what [`paint_overlay`]
-/// paints. With `view.exiting`, only that freeform dim.
+/// over [`paint_picture`], [`paint_underlay`], the dim of [`dim_bands`], and the selection
+/// line, it shows what [`paint_overlay`] paints. With `view.exiting`, only that freeform dim.
 pub fn paint_marks(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayView<'_>) {
     let prep = FramePrep::new(view, None, true);
     paint_overlay_in(p, frozen_part, view, None, true, &prep);
@@ -938,7 +2614,11 @@ fn paint_overlay_in(
     }
     // Scan text's highlights lie on the picture: under the drawing, the dim and the bars.
     // They fade in and out ([`crate::TIP`]); those that went fade out under the ones shown.
-    if !view.exiting
+    // On `marks` they paint only for Text extractor's settled `lines` view; otherwise
+    // `Layers::underlay` owns them below `SelectionLine`.
+    let paint_markup_here = !marks_only || !underlay_owns_markup(extractor);
+    if paint_markup_here
+        && !view.exiting
         && let Some(clip) = drawing_clip(shape)
         && let Some(area) = only.map_or(Some(clip), |a| a.intersect(&clip))
     {
@@ -970,7 +2650,8 @@ fn paint_overlay_in(
     }
     // The drawing goes under the dim: a selected freeform shape's painted dim covers what
     // lies outside the shape, as on the picture; a rectangle's hole is the clip itself.
-    if !view.exiting
+    if paint_markup_here
+        && !view.exiting
         && let (Some(d), Some(list), Some(clip)) = (
             &view.markup.drawing,
             prep.drawing.as_ref(),
@@ -987,7 +2668,7 @@ fn paint_overlay_in(
         });
     }
     let alpha = dim_alpha(view.dim);
-    if alpha > 0 && (!marks_only || dim_painted(shape)) {
+    if alpha > 0 && (!marks_only || dim_painted(shape, view.markup.selection_on_marks)) {
         match shape.dim_hole(&moving) {
             Some(r) => {
                 p.fill_vignette_around(monitor, RectF::from(r), view.dim, edge);
@@ -1052,7 +2733,10 @@ fn paint_overlay_in(
         glow(p);
         // During a recording hand-off, smoothly retract and fade the selection's brackets,
         // side pills and dashed border right as the 2-DIP accent recording border fades in.
-        if let Some(fade) = view.motion.exiting_marks_fade
+        // On the marks layer, the compositor's selection line owns this fade unless fallback
+        // painted the selection frame on marks (`view.markup.selection_on_marks`).
+        if (!marks_only || view.markup.selection_on_marks)
+            && let Some(fade) = view.motion.exiting_marks_fade
             && fade > 0.0
             && let Shape::Rect(r, handles) = shape
             && touches(grow_px(*r, marks_reach(scale)))
@@ -1190,30 +2874,35 @@ fn paint_overlay_in(
     match shape {
         _ if !marks_touch || marks_hidden => {}
         Shape::Rect(r, handles) => {
-            if shadow_opacity > 0.0 {
-                p.glow_around_rect(
-                    *r,
-                    shadow_reach,
-                    &CUTOUT_SHADOW_STOPS,
-                    DIM_RGB,
-                    shadow_opacity,
-                );
-            }
-            // The Text extractor's thin outline lies just outside the edge.
-            let line = if thin {
-                RectF::from(*r).grow(marks.width / 2.0)
-            } else {
-                inset(RectF::from(*r), marks.width / 2.0)
-            };
-            if *handles {
-                let snap = view
-                    .markup
-                    .snap_guides
-                    .filter(|g| !g.is_point() && g.fade > 0)
-                    .map(|g| (*r, g, accent));
-                paint_frame(p, line, &marks, &px, FrameLook::of(&moving), snap);
-            } else {
-                marks.rect(p, line);
+            let compositor_line = marks_only
+                && !view.markup.selection_on_marks
+                && !extractor.is_some_and(|e| e.lines.is_some());
+            if !compositor_line {
+                // The Text extractor's thin outline lies just outside the edge.
+                let line = if thin {
+                    RectF::from(*r).grow(marks.width / 2.0)
+                } else {
+                    inset(RectF::from(*r), marks.width / 2.0)
+                };
+                if shadow_opacity > 0.0 {
+                    p.glow_around_rect(
+                        *r,
+                        shadow_reach,
+                        &CUTOUT_SHADOW_STOPS,
+                        DIM_RGB,
+                        shadow_opacity,
+                    );
+                }
+                if *handles {
+                    let snap = view
+                        .markup
+                        .snap_guides
+                        .filter(|g| !g.is_point() && g.fade > 0)
+                        .map(|g| (*r, g, accent));
+                    paint_frame(p, line, &marks, &px, FrameLook::of(&moving), snap);
+                } else {
+                    marks.rect(p, line);
+                }
             }
         }
         // Over a window, the line is the compositor's zone line, and nothing of it is drawn
@@ -2123,9 +3812,10 @@ pub fn dim_alpha(dim: f32) -> u8 {
 }
 
 /// Whether the dim around `shape` is painted into the marks layer: a selected freeform
-/// shape's ([`dim_bands`]).
-fn dim_painted(shape: &Shape<'_>) -> bool {
-    matches!(shape, Shape::Path(..))
+/// shape's ([`dim_bands`]), or a rectangle falling back to `marks` when `SelectionLine`
+/// failed (`selection_on_marks`).
+fn dim_painted(shape: &Shape<'_>, selection_on_marks: bool) -> bool {
+    matches!(shape, Shape::Path(..)) || (selection_on_marks && matches!(shape, Shape::Rect(..)))
 }
 
 /// Paints only `parts` of one monitor's marks layer (virtual-desktop pixels), each clipped
@@ -2215,6 +3905,9 @@ pub struct Footprint {
     lens: Option<(u64, Rect)>,
     /// The selection's outline pulse, by its strength's bits.
     flash: Option<u32>,
+    /// Recording hand-off selection-frame exit fade opacity (by its bits), tracked only while
+    /// fallback paints the exiting selection frame on `marks`.
+    exiting_marks_fade: Option<u32>,
     /// A hash of the start-over hint and its opacity, and its area, shadow included.
     hint: Option<(u64, Rect)>,
     /// The Text extractor's part.
@@ -2225,10 +3918,9 @@ pub struct Footprint {
     toast: Option<(u64, Rect)>,
     /// The same of the lasting notice under the capture bar.
     notice: Option<(u64, Rect)>,
-    /// Magnetic snap guides and the area they paint (including any tinted corner bracket).
-    snap_guides: Option<(SnapGuides, Rect)>,
-    /// Selection frame fade-out opacity (by bits) during a recording hand-off (`view.exiting`).
-    exiting_marks_fade: Option<u32>,
+    /// Magnetic snap guides, whether handles are shown, and the area they paint (including any
+    /// tinted corner bracket).
+    snap_guides: Option<(SnapGuides, bool, Rect)>,
     /// A hash of the colour picker bar's value (its ink), and where it paints: kept out of
     /// the bar's slot, so a live colour that follows the pointer repaints only the value.
     bar_value: Option<(u64, Rect)>,
@@ -2241,6 +3933,7 @@ pub struct Footprint {
 struct ExtractorPrint {
     /// The glow: its turn, width and opacity, by their bits.
     glow: Option<[u32; 3]>,
+    /// Whether the extractor's thin marks are shown alongside its lines overlay.
     marks: bool,
     /// The lines shown, by their id, and the read picture's top-left.
     lines: Option<(u64, Point)>,
@@ -2262,6 +3955,18 @@ impl Footprint {
         self.whole.exiting
     }
 
+    /// Whether the dim was painted directly into the marks layer (freeform shape or
+    /// selection-line fallback) rather than by compositor dim bands.
+    pub fn painted_dim(&self) -> bool {
+        self.whole.painted_dim
+    }
+
+    /// Whether the rectangle selection frame was painted on `marks` as a fallback because
+    /// the compositor `SelectionLine` failed.
+    pub fn selection_on_marks(&self) -> bool {
+        self.whole.selection_on_marks
+    }
+
     /// Whether the frame shows a selection's marks (its outline, handles, or a shape's):
     /// never for a window or zone lit, whose line is the compositor's zone line alone.
     pub fn shows_marks(&self) -> bool {
@@ -2272,8 +3977,11 @@ impl Footprint {
 #[derive(Debug, Clone, PartialEq)]
 struct Whole {
     monitor: Rect,
-    /// The dim is painted into the layer (a selected freeform shape), not the compositor's.
+    /// The dim is painted into the layer (a selected freeform shape or selection-line fallback),
+    /// not the compositor's.
     painted_dim: bool,
+    /// Rectangle selection fallback: both dim and selection frame paint on `marks`.
+    selection_on_marks: bool,
     dark: bool,
     accent: [u8; 4],
     transparency: bool,
@@ -2287,12 +3995,10 @@ struct Whole {
 #[derive(Debug, Clone, PartialEq)]
 enum Mark {
     None,
-    /// A rectangle selected (`handles`) or being dragged; its marks' outer edge is `line`.
-    Rect {
-        rect: Rect,
-        handles: bool,
-        line: Rect,
-    },
+    /// A rectangle selected or being dragged: its outline, shadow and handles live in the
+    /// compositor's selection line, so the marks layer only depends on its hole (for acrylic,
+    /// glows, flashes and Text extractor overlays).
+    Rect(Rect),
     /// The light over the window or zone lit, where it is: no marks (its line is the
     /// compositor's zone line), but the hole the bars' acrylic shows round.
     Light(Rect),
@@ -2439,6 +4145,77 @@ struct DrawingPrint {
     revision: u64,
     clip: Rect,
     dirty: Option<Vec<Rect>>,
+    /// True when `doc` has no committed objects and no object is selected (e.g. starting the
+    /// first stroke on a blank canvas), so `dirty` alone covers the entire non-transparent
+    /// drawing when painting onto a blank virtual surface.
+    only_in_progress: bool,
+}
+
+/// What one frame of an overlay window's compositor underlay layer (`Layers::underlay`)
+/// shows: Quick markup drawings and Scan text highlights, clipped to the active selection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnderlayFootprint {
+    monitor: Rect,
+    accent: [u8; 4],
+    exiting: bool,
+    clip: Option<Rect>,
+    drawing: Option<DrawingPrint>,
+    text: Option<TextPrint>,
+    text_ghost: Option<TextPrint>,
+}
+
+impl UnderlayFootprint {
+    /// Whether nothing shows on this monitor's underlay layer.
+    pub fn is_empty(&self) -> bool {
+        self.exiting
+            || self.clip.is_none()
+            || (self.drawing.is_none() && self.text.is_none() && self.text_ghost.is_none())
+    }
+
+    /// The selection clip intersected with this monitor (virtual-desktop pixels), if
+    /// anything shows on this monitor.
+    pub fn clip_on_monitor(&self) -> Option<Rect> {
+        if self.is_empty() {
+            return None;
+        }
+        self.clip?
+            .intersect(&self.monitor)
+            .filter(|r| !r.is_empty())
+    }
+
+    /// An empty footprint matching this monitor and accent, used when painting onto a freshly
+    /// created or trimmed blank virtual surface.
+    pub(crate) fn empty_like(&self) -> UnderlayFootprint {
+        UnderlayFootprint {
+            monitor: self.monitor,
+            accent: self.accent,
+            exiting: false,
+            clip: None,
+            drawing: None,
+            text: None,
+            text_ghost: None,
+        }
+    }
+
+    /// Whether `self` and `other` show the exact same underlay content and clip (ignoring
+    /// per-frame `dirty` hints when revisions are equal).
+    pub(crate) fn same_content(&self, other: &UnderlayFootprint) -> bool {
+        self.monitor == other.monitor
+            && self.accent == other.accent
+            && self.exiting == other.exiting
+            && self.clip == other.clip
+            && self.text == other.text
+            && self.text_ghost == other.text_ghost
+            && match (&self.drawing, &other.drawing) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.revision == b.revision && a.clip == b.clip,
+                _ => false,
+            }
+    }
+
+    pub(crate) fn has_drawing(&self) -> bool {
+        self.drawing.is_some()
+    }
 }
 
 /// Which slots of [`Bars::slots`] paint acrylic over the frozen picture (`Under`), so a
@@ -3054,6 +4831,12 @@ pub fn scan_motion_hash(m: &Motion, h: &mut DefaultHasher) {
         .as_ref()
         .map(|(w, o)| (w.lines.id(), w.selected, w.origin, o.to_bits()))
         .hash(h);
+    chips_motion_hash(m, h);
+}
+
+/// How far Scan text's QR chips are in their fading in or out, into `h` (the part owned by
+/// `marks` when `Layers::underlay` owns word highlights).
+pub fn chips_motion_hash(m: &Motion, h: &mut DefaultHasher) {
     m.chips_fade.map(f32::to_bits).hash(h);
     m.chips_ghost
         .as_ref()
@@ -3091,11 +4874,7 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
     let shape = Shape::of(view.selection).lit_marks(&moving);
     let mark = match &shape {
         Shape::None => Mark::None,
-        Shape::Rect(rect, handles) => Mark::Rect {
-            rect: *rect,
-            handles: *handles,
-            line: *rect,
-        },
+        Shape::Rect(rect, _) => Mark::Rect(*rect),
         // The compositor's zone line, not the marks': only the light, which the bars'
         // acrylic shows round.
         Shape::Window(rect) => Mark::Light(*rect),
@@ -3108,33 +4887,43 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
         view.markup.label_fade.map(f32::to_bits).hash(&mut h);
         (h.finish(), label_area(r))
     });
+    let marks_owns_markup = !underlay_owns_markup(view.markup.extractor.as_ref());
     let drawing = view
         .markup
         .drawing
-        .filter(|d| !view.exiting && (d.doc.objects().next().is_some() || d.in_progress.is_some()))
+        .filter(|d| {
+            marks_owns_markup
+                && !view.exiting
+                && (d.doc.objects().next().is_some() || d.in_progress.is_some())
+        })
         .and_then(|d| {
             Some(DrawingPrint {
                 revision: d.revision,
                 clip: drawing_clip(&shape)?,
                 dirty: d.dirty.map(<[Rect]>::to_vec),
+                only_in_progress: d.doc.objects().next().is_none() && d.selected.is_none(),
             })
         });
     let m = &view.motion;
-    let text = view.markup.text.filter(|_| !view.exiting).and_then(|t| {
-        Some(TextPrint {
-            revision: t.revision,
-            clip: drawing_clip(&shape)?,
-            origin: t.origin,
-            selected: t.selected,
-            hovered: t.hovered,
-            lines: SameLines(Arc::clone(t.lines)),
-            opacity: m.words_fade.unwrap_or(1.0).to_bits(),
-        })
-    });
+    let text = view
+        .markup
+        .text
+        .filter(|_| marks_owns_markup && !view.exiting)
+        .and_then(|t| {
+            Some(TextPrint {
+                revision: t.revision,
+                clip: drawing_clip(&shape)?,
+                origin: t.origin,
+                selected: t.selected,
+                hovered: t.hovered,
+                lines: SameLines(Arc::clone(t.lines)),
+                opacity: m.words_fade.unwrap_or(1.0).to_bits(),
+            })
+        });
     let text_ghost = m
         .words_ghost
         .as_ref()
-        .filter(|_| !view.exiting)
+        .filter(|_| marks_owns_markup && !view.exiting)
         .and_then(|(g, opacity)| {
             Some(TextPrint {
                 revision: 0,
@@ -3174,9 +4963,9 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
         && let Some(g) = view.markup.snap_guides
     {
         if g.is_point() {
-            snap_point_area(g, scale).map(|area| (g, area))
-        } else if let Shape::Rect(r, _) = &shape {
-            snap_guides_area(*r, g, scale).map(|area| (g, area))
+            snap_point_area(g, scale).map(|area| (g, false, area))
+        } else if let Shape::Rect(r, handles) = &shape {
+            snap_guides_area(*r, g, scale).map(|area| (g, *handles, area))
         } else {
             None
         }
@@ -3195,7 +4984,8 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
             accent: view.accent,
             transparency: view.transparency,
             exiting: view.exiting,
-            painted_dim: dim_painted(&shape),
+            painted_dim: dim_painted(&shape, view.markup.selection_on_marks),
+            selection_on_marks: view.markup.selection_on_marks,
             scale,
             thin: view.markup.extractor.is_some(),
         },
@@ -3233,6 +5023,11 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
             .border_flash
             .filter(|f| *f > 0.0)
             .map(f32::to_bits),
+        exiting_marks_fade: view
+            .motion
+            .exiting_marks_fade
+            .filter(|&f| view.exiting && view.markup.selection_on_marks && f > 0.0)
+            .map(f32::to_bits),
         hint: view.markup.hint.and_then(|t| {
             let mut h = DefaultHasher::new();
             t.hash(&mut h);
@@ -3253,12 +5048,6 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
         toast: view.markup.toast.map(toast_print),
         notice: view.markup.notice.map(toast_print),
         snap_guides,
-        exiting_marks_fade: view
-            .exiting
-            .then_some(view.motion.exiting_marks_fade)
-            .flatten()
-            .filter(|f| *f > 0.0)
-            .map(f32::to_bits),
         bar_value,
         bars,
     }
@@ -3361,21 +5150,14 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
                     .map(|(_, r)| *r),
             );
         }
-        let marks_shown = !now.whole.exiting && !now.extractor.as_ref().is_some_and(|e| !e.marks);
-        if marks_shown {
-            let shadow_reach = dip_to_px(CUTOUT_SHADOW_REACH_DIP, now.whole.scale);
-            for mark in [&before.mark, &now.mark] {
-                if let Mark::Rect { line, .. } = mark {
-                    parts.extend(ring_outside(*line, shadow_reach));
-                }
-            }
-        }
+        // Cutout lift shadow for `Mark::Rect` is owned by the compositor's selection line,
+        // so `dim` changes no longer dirty the rectangle's shadow ring on the marks layer.
         if before.extractor.as_ref().is_some_and(|e| e.lines.is_some())
             || now.extractor.as_ref().is_some_and(|e| e.lines.is_some())
         {
             for mark in [&before.mark, &now.mark] {
-                if let Mark::Rect { rect, .. } = mark {
-                    parts.push(grow_px(*rect, 1));
+                if let Mark::Rect(rect) = mark {
+                    parts.push(grow_px(*rect, reach));
                 }
             }
         }
@@ -3391,6 +5173,7 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
             &now.mark,
             reach,
             inner_reach,
+            now.whole.selection_on_marks,
             acrylic,
             &mut parts,
         );
@@ -3453,36 +5236,48 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
     if before.lens != now.lens {
         parts.extend(before.lens.iter().chain(&now.lens).map(|(_, r)| *r));
     }
-    if before.flash != now.flash {
+    if before.flash != now.flash
+        || ((before.flash.is_some() || now.flash.is_some()) && before.mark != now.mark)
+    {
         // The pulse glows just outside the selection's edge: a ring round a rectangle.
         let glow = glow_reach(now.whole.scale);
         for mark in [&before.mark, &now.mark] {
             match mark {
                 Mark::None => {}
-                Mark::Rect { rect, .. } | Mark::Light(rect) => {
+                Mark::Rect(rect) | Mark::Light(rect) => {
                     parts.extend(ring_outside(*rect, glow));
                 }
                 Mark::Points(stroke) => parts.push(grow_px(stroke.bounds, glow)),
             }
         }
     }
+    if before.exiting_marks_fade != now.exiting_marks_fade {
+        for mark in [&before.mark, &now.mark] {
+            if let Mark::Rect(rect) = mark {
+                let (buf, n) = ring_bands(*rect, reach, inner_reach);
+                parts.extend_from_slice(&buf[..n]);
+            }
+        }
+    }
     if before.hint != now.hint {
         parts.extend(before.hint.iter().chain(&now.hint).map(|(_, r)| *r));
     }
-    if before.extractor != now.extractor {
+    if before.extractor != now.extractor
+        || ((before.extractor.is_some() || now.extractor.is_some()) && before.mark != now.mark)
+    {
         extractor_parts(
             (before.extractor.as_ref(), &before.mark),
             (now.extractor.as_ref(), &now.mark),
-            reach,
-            inner_reach,
             now.whole.scale,
             &mut parts,
         );
     }
-    if before.scan_glow != now.scan_glow {
+    if before.scan_glow != now.scan_glow
+        || ((before.scan_glow.is_some() || now.scan_glow.is_some()) && before.mark != now.mark)
+    {
         let glow = glow_reach_px(now.whole.scale);
         for m in [&before.mark, &now.mark] {
-            if let Mark::Rect { rect, .. } = m {
+            if let Mark::Rect(rect) = m {
                 parts.extend(ring_outside(*rect, glow));
             }
         }
@@ -3493,22 +5288,17 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
     if before.notice != now.notice {
         parts.extend(before.notice.iter().chain(&now.notice).map(|(_, r)| *r));
     }
-    if before.snap_guides != now.snap_guides {
+    if before.snap_guides != now.snap_guides
+        || ((before.snap_guides.is_some() || now.snap_guides.is_some())
+            && (before.mark != now.mark || before.marks_look != now.marks_look))
+    {
         parts.extend(
             before
                 .snap_guides
                 .iter()
                 .chain(&now.snap_guides)
-                .map(|(_, r)| *r),
+                .map(|(_, _, r)| *r),
         );
-    }
-    if before.exiting_marks_fade != now.exiting_marks_fade {
-        for m in [&before.mark, &now.mark] {
-            if let Mark::Rect { rect, .. } = m {
-                let (buf, n) = ring(*rect, inner_reach);
-                parts.extend_from_slice(&buf[..n]);
-            }
-        }
     }
     for (a, b) in before.bars.slots.iter().zip(&now.bars.slots) {
         if a != b {
@@ -3533,39 +5323,264 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
 }
 
 /// Adds the parts where the Text extractor's part changed from `a` to `b`, each with the
-/// selection's mark it went with: the ring the glow paints, the selection's marks, its
-/// inside where the lines dim it.
+/// selection's mark it went with: the ring the glow paints and its inside where the lines
+/// dim it (the selection's outline and handles are owned by the compositor's selection line).
 fn extractor_parts(
     a: (Option<&ExtractorPrint>, &Mark),
     b: (Option<&ExtractorPrint>, &Mark),
-    out_reach: i32,
-    inner_reach: i32,
     scale: u32,
     parts: &mut Vec<Rect>,
 ) {
     let rects = [a.1, b.1].map(|m| match m {
-        Mark::Rect { rect, .. } | Mark::Light(rect) => Some(*rect),
+        Mark::Rect(rect) | Mark::Light(rect) => Some(*rect),
         Mark::None | Mark::Points(_) => None,
     });
     let rects = rects.iter().flatten();
     let (ea, eb) = (a.0, b.0);
-    if ea.map(|e| e.glow) != eb.map(|e| e.glow) {
+    if ea.map(|e| e.glow) != eb.map(|e| e.glow)
+        || (a.1 != b.1 && (ea.and_then(|e| e.glow).is_some() || eb.and_then(|e| e.glow).is_some()))
+    {
         let glow = glow_reach_px(scale);
         parts.extend(rects.clone().flat_map(|r| ring_outside(*r, glow)));
     }
-    if ea.map(|e| e.marks) != eb.map(|e| e.marks) {
-        for r in rects.clone() {
-            let (buf, n) = ring_bands(*r, out_reach, inner_reach);
-            parts.extend_from_slice(&buf[..n]);
-        }
-    }
-    if ea.map(|e| e.lines) != eb.map(|e| e.lines) {
-        parts.extend(rects.map(|r| grow_px(*r, 1)));
+    let lines_changed = ea.map(|e| (e.lines, e.marks && e.lines.is_some()))
+        != eb.map(|e| (e.lines, e.marks && e.lines.is_some()));
+    if lines_changed
+        || (a.1 != b.1
+            && (ea.and_then(|e| e.lines).is_some() || eb.and_then(|e| e.lines).is_some()))
+    {
+        let reach = marks_reach(scale);
+        parts.extend(rects.map(|r| grow_px(*r, reach)));
     }
 }
 
 fn area(r: &Rect) -> u64 {
     u64::from(r.width()) * u64::from(r.height())
+}
+
+/// What `view` shows on the compositor underlay layer (`Layers::underlay`), for
+/// [`underlay_changed_parts`].
+pub fn underlay_footprint(view: &OverlayView<'_>) -> UnderlayFootprint {
+    let owns = !view.exiting && underlay_owns_markup(view.markup.extractor.as_ref());
+    let clip = owns
+        .then(|| drawing_clip(&Shape::of(view.selection)))
+        .flatten();
+    let drawing = clip.and_then(|clip| {
+        let d = view
+            .markup
+            .drawing
+            .filter(|d| d.doc.objects().next().is_some() || d.in_progress.is_some())?;
+        Some(DrawingPrint {
+            revision: d.revision,
+            clip,
+            dirty: d.dirty.map(<[Rect]>::to_vec),
+            only_in_progress: d.doc.objects().next().is_none() && d.selected.is_none(),
+        })
+    });
+    let m = &view.motion;
+    let text = clip.and_then(|clip| {
+        let t = view.markup.text?;
+        Some(TextPrint {
+            revision: t.revision,
+            clip,
+            origin: t.origin,
+            selected: t.selected,
+            hovered: t.hovered,
+            lines: SameLines(Arc::clone(t.lines)),
+            opacity: m.words_fade.unwrap_or(1.0).to_bits(),
+        })
+    });
+    let text_ghost = clip.and_then(|clip| {
+        let (g, opacity) = m.words_ghost.as_ref()?;
+        Some(TextPrint {
+            revision: 0,
+            clip,
+            origin: g.origin,
+            selected: g.selected,
+            hovered: g.hovered,
+            lines: SameLines(Arc::clone(&g.lines)),
+            opacity: opacity.to_bits(),
+        })
+    });
+    UnderlayFootprint {
+        monitor: view.monitor,
+        accent: view.accent,
+        exiting: view.exiting,
+        clip,
+        drawing,
+        text,
+        text_ghost,
+    }
+}
+
+/// Which parts of the monitor differ on the underlay layer between `before` and `now`, for
+/// off-screen targets without a hardware visual clip ([`paint_underlay_parts`]).
+pub fn underlay_changed_parts(
+    before: Option<&UnderlayFootprint>,
+    now: &UnderlayFootprint,
+) -> Changed {
+    let Some(before) = before else {
+        return Changed::Whole;
+    };
+    if before.monitor != now.monitor || before.accent != now.accent || before.exiting != now.exiting
+    {
+        return Changed::Whole;
+    }
+    let mut parts = Vec::new();
+    drawing_parts(before.drawing.as_ref(), now.drawing.as_ref(), &mut parts);
+    text_parts(before.text.as_ref(), now.text.as_ref(), &mut parts);
+    text_parts(
+        before.text_ghost.as_ref(),
+        now.text_ghost.as_ref(),
+        &mut parts,
+    );
+    let monitor = now.monitor;
+    parts.retain_mut(|r| {
+        if let Some(c) = r.intersect(&monitor) {
+            *r = c;
+            true
+        } else {
+            false
+        }
+    });
+    let parts = merge(parts);
+    let covered: u64 = parts.iter().map(area).sum();
+    if covered as f64 > WHOLE_SHARE * area(&monitor) as f64 {
+        return Changed::Whole;
+    }
+    Changed::Parts(parts)
+}
+
+/// Dirty rectangles (virtual-desktop pixels, intersected with `now.clip_on_monitor()`) that
+/// [`UnderlayLayer`] must repaint into its virtual surface, knowing DirectComposition clips
+/// the visual to `now.clip_on_monitor()` atomically in hardware.
+///
+/// Shrinking the selection clip returns an empty `Vec` (zero pixels painted; only the visual
+/// clip updates in the same commit as `dim_bands` and `SelectionLine`). Growing or moving
+/// repaints only the newly exposed strips inside `now.clip_on_monitor()`.
+pub(crate) fn underlay_surface_parts(
+    before: Option<&UnderlayFootprint>,
+    now: &UnderlayFootprint,
+    initial_drawing_bounds: Option<Rect>,
+) -> Vec<Rect> {
+    let Some(clip_on_mon) = now.clip_on_monitor() else {
+        return Vec::new();
+    };
+    let Some(before) = before else {
+        return vec![clip_on_mon];
+    };
+    if before.monitor != now.monitor || before.accent != now.accent || before.exiting != now.exiting
+    {
+        return vec![clip_on_mon];
+    }
+    let mut parts = Vec::new();
+    match (before.drawing.as_ref(), now.drawing.as_ref()) {
+        (None, None) => {}
+        (Some(a), Some(b)) => {
+            if a.clip != b.clip {
+                let (buf, n) = rect_change_bands(a.clip, b.clip, 0, 0);
+                for r in &buf[..n] {
+                    if let Some(exposed) = r.intersect(&b.clip) {
+                        parts.push(exposed);
+                    }
+                }
+            }
+            if a.revision != b.revision {
+                match &b.dirty {
+                    Some(dirty) => parts.extend(
+                        dirty
+                            .iter()
+                            .filter_map(|d| d.intersect(&b.clip))
+                            .map(|r| grow_px(r, 1)),
+                    ),
+                    None => parts.push(b.clip),
+                }
+            }
+        }
+        (None, Some(b)) => {
+            if b.only_in_progress
+                && let Some(dirty) = &b.dirty
+            {
+                parts.extend(
+                    dirty
+                        .iter()
+                        .filter_map(|d| d.intersect(&b.clip))
+                        .map(|r| grow_px(r, 1)),
+                );
+            } else if let Some(bounds) = initial_drawing_bounds {
+                if let Some(r) = grow_px(bounds, 2).intersect(&b.clip) {
+                    parts.push(r);
+                }
+            } else {
+                parts.push(b.clip);
+            }
+        }
+        (Some(a), None) => {
+            if let Some(r) = a.clip.intersect(&clip_on_mon) {
+                parts.push(r);
+            }
+        }
+    }
+    for (a, b) in [
+        (before.text.as_ref(), now.text.as_ref()),
+        (before.text_ghost.as_ref(), now.text_ghost.as_ref()),
+    ] {
+        match (a, b) {
+            (Some(a), Some(b))
+                if a.clip != b.clip
+                    && a.origin == b.origin
+                    && a.lines == b.lines
+                    && a.selected == b.selected
+                    && a.hovered == b.hovered
+                    && a.opacity == b.opacity =>
+            {
+                let (buf, n) = rect_change_bands(a.clip, b.clip, 0, 0);
+                for r in &buf[..n] {
+                    if let Some(exposed) = r.intersect(&b.clip) {
+                        if let Some(wa) = words_area(b) {
+                            if let Some(hit) = exposed.intersect(&wa) {
+                                parts.push(hit);
+                            }
+                        } else {
+                            parts.push(exposed);
+                        }
+                    }
+                }
+            }
+            _ => text_parts(a, b, &mut parts),
+        }
+    }
+    parts.retain_mut(|r| {
+        if let Some(c) = r.intersect(&clip_on_mon) {
+            *r = c;
+            true
+        } else {
+            false
+        }
+    });
+    merge(parts)
+}
+
+/// Bounding box of all drawn objects in `d` (virtual-desktop pixels), or `None` when a
+/// selected object's transform frame extends beyond object bounds.
+pub(crate) fn drawing_content_bounds(d: &DrawingView<'_>) -> Option<Rect> {
+    if d.selected.is_some() {
+        return None;
+    }
+    let mut bounds: Option<Rect> = None;
+    let mut add = |o: &snip_draw::Object| {
+        let r = outer(snip_draw::bounds(o));
+        bounds = Some(bounds.map_or(r, |a| a.union(&r)));
+    };
+    for (id, o) in d.doc.objects() {
+        if d.hidden != Some(id) {
+            add(o);
+        }
+    }
+    if let Some(o) = d.in_progress {
+        add(o);
+    }
+    bounds
 }
 
 /// Adds the parts where the drawing changed from `a` to `b`: where it changed inside the
@@ -3595,38 +5610,29 @@ fn drawing_parts(a: Option<&DrawingPrint>, b: Option<&DrawingPrint>, parts: &mut
 }
 
 /// Adds the parts of the marks layer where a change of the selection from `a` to `b` can
-/// change pixels: within `out_reach` outside and `inner_reach` inside either's edge, where
-/// the marks and cutout shadow are (a freeform shape's marks and painted dim, within its
-/// bounds); and, under the bars (`bars`: where they paint), wherever the hole changed, as
-/// their acrylic shows the picture dimmed around it. Elsewhere the layer is transparent in
-/// both frames: the dim that moves with the hole is the compositor's.
+/// change pixels: a freeform shape's marks and painted dim within its bounds; and, under
+/// the bars (`bars`: where they paint), wherever the hole changed, as their acrylic shows
+/// the picture dimmed around it. Rectangular selection outlines, shadows and handles are
+/// owned by the compositor's selection line (`SelectionLine`), and zone lines by `ZoneLine`,
+/// so neither dirties rings on the marks layer.
 fn mark_parts_bands(
     a: &Mark,
     b: &Mark,
     out_reach: i32,
     inner_reach: i32,
+    painted_rect: bool,
     bars: &[Option<Rect>],
     parts: &mut Vec<Rect>,
 ) {
     match (a, b) {
-        (Mark::Rect { line: ra, .. }, Mark::Rect { line: rb, .. }) => {
-            // Both rings, or the frame between both rectangles (which holds them, and
-            // costs less when they are close: a small move), whichever covers less. Where
-            // the marks are, not the hole: the dim that moves with it is the compositor's.
-            let (frame_buf, frame_n) = rect_change_bands(*ra, *rb, out_reach, inner_reach);
-            let frame = &frame_buf[..frame_n];
-            let (ra_buf, ra_n) = ring_bands(*ra, out_reach, inner_reach);
-            let (rb_buf, rb_n) = ring_bands(*rb, out_reach, inner_reach);
-            let mut rings_buf = [Rect::default(); 8];
-            rings_buf[..ra_n].copy_from_slice(&ra_buf[..ra_n]);
-            rings_buf[ra_n..ra_n + rb_n].copy_from_slice(&rb_buf[..rb_n]);
-            let rings = &rings_buf[..ra_n + rb_n];
-            let total = |v: &[Rect]| v.iter().map(area).sum::<u64>();
-            parts.extend_from_slice(if total(frame) <= total(rings) {
-                frame
+        (Mark::Rect(ra), Mark::Rect(rb)) if painted_rect => {
+            if ra == rb {
+                let (buf, n) = ring_bands(*ra, out_reach, inner_reach);
+                parts.extend_from_slice(&buf[..n]);
             } else {
-                rings
-            });
+                let (buf, n) = rect_change_bands(*ra, *rb, out_reach, inner_reach);
+                parts.extend_from_slice(&buf[..n]);
+            }
         }
         (Mark::Points(sa), Mark::Points(sb)) if grew(sa, sb).is_some() => {
             // A freeform shape being drawn grew: only its new end changed, from the last
@@ -3638,11 +5644,6 @@ fn mark_parts_bands(
         _ => {
             for mark in [a, b] {
                 match mark {
-                    Mark::None | Mark::Light(_) => {}
-                    Mark::Rect { line, .. } => {
-                        let (buf, n) = ring_bands(*line, out_reach, inner_reach);
-                        parts.extend_from_slice(&buf[..n]);
-                    }
                     Mark::Points(stroke) => {
                         let pad = if stroke.closed {
                             out_reach
@@ -3651,6 +5652,10 @@ fn mark_parts_bands(
                         };
                         parts.push(grow_px(stroke.bounds, pad));
                     }
+                    Mark::Rect(r) if painted_rect => {
+                        parts.push(grow_px(*r, out_reach));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -3677,14 +5682,14 @@ fn mark_parts_bands(
 
 #[cfg(test)]
 fn mark_parts(a: &Mark, b: &Mark, reach: i32, bars: &[Option<Rect>], parts: &mut Vec<Rect>) {
-    mark_parts_bands(a, b, reach, reach, bars, parts);
+    mark_parts_bands(a, b, reach, reach, false, bars, parts);
 }
 
 /// The undimmed hole of `mark`, as far as the bars' acrylic can tell: a rectangle's, or a
 /// selected freeform shape's bounds (inside which its hole lies). `None` without one.
 fn mark_hole(mark: &Mark) -> Option<Rect> {
     match mark {
-        Mark::Rect { rect, .. } | Mark::Light(rect) => Some(*rect),
+        Mark::Rect(rect) | Mark::Light(rect) => Some(*rect),
         Mark::Points(stroke) if stroke.closed => Some(stroke.bounds),
         Mark::None | Mark::Points(_) => None,
     }
@@ -5154,33 +7159,15 @@ mod tests {
     }
 
     #[test]
-    fn a_glide_frame_repaints_two_thin_rings_not_the_windows() {
-        // A large window lit at once, far from the one before; the line has flown 30 px of
-        // the way. The frame repaints at most the line's old and new rings, never either
-        // window's inside, whatever the hole did.
+    fn a_rectangle_selection_change_dirties_nothing_away_from_bars() {
+        // Rectangle selection outlines, shadows and handles are owned by the compositor's
+        // selection line: moving a rectangle with no bars overlapping it dirties no pixels
+        // on the marks layer.
         let reach = marks_reach(150);
         let (from, to) = (rect(0, 0, 1600, 1000), rect(2000, 900, 3600, 1900));
-        let (la, lb) = (rect(10, 8, 1610, 1008), rect(40, 30, 1640, 1030));
         let mut parts = Vec::new();
-        let window = |rect, line| Mark::Rect {
-            rect,
-            handles: false,
-            line,
-        };
-        mark_parts(&window(from, la), &window(to, lb), reach, &[], &mut parts);
-        let (ra, ra_n) = ring(la, reach);
-        let (rb, rb_n) = ring(lb, reach);
-        let rings: u64 = ra[..ra_n].iter().chain(&rb[..rb_n]).map(area).sum();
-        let painted: u64 = parts.iter().map(area).sum();
-        assert!(painted <= rings, "{painted} px > {rings} px: {parts:?}");
-        for p in [pt(800, 500), pt(2800, 1400), pt(1900, 950)] {
-            assert!(!covered_by(&parts, p), "{p:?} in {parts:?}");
-        }
-        // A seated line over the new window, a frame later: only its ring.
-        let mut parts = Vec::new();
-        mark_parts(&window(to, to), &window(to, to), reach, &[], &mut parts);
-        let (rt, rt_n) = ring(to, reach);
-        assert!(parts.iter().map(area).sum::<u64>() <= rt[..rt_n].iter().map(area).sum());
+        mark_parts(&Mark::Rect(from), &Mark::Rect(to), reach, &[], &mut parts);
+        assert!(parts.is_empty(), "{parts:?}");
     }
 
     #[test]
@@ -5552,46 +7539,17 @@ mod tests {
             y in -20..620i32,
         ) {
             let mut parts = Vec::new();
-            let mark = |rect| Mark::Rect { rect, handles: true, line: rect };
-            mark_parts(&mark(a), &mark(b), reach, &[Some(bar), None, None], &mut parts);
+            mark_parts(&Mark::Rect(a), &Mark::Rect(b), reach, &[Some(bar), None, None], &mut parts);
             let p = Point { x, y };
-            // In the marks layer, a pixel changes within `reach` of either's edge (the
-            // marks), or under the bar where it is inside one and not the other (the
-            // acrylic shows the dim around the hole). The dim itself is the compositor's.
-            let near_edge = |r: Rect| grow_px(r, reach).contains(p) && !grow_px(r, -reach).contains(p);
+            // On the marks layer, a rectangular selection's outline, shadow and handles live
+            // in the compositor's selection line, so only pixels under the bar where the hole
+            // changed (acrylic dimmed vs undimmed) change on `marks`.
             let under_bar = bar.contains(p) && a.contains(p) != b.contains(p);
-            if near_edge(a) || near_edge(b) || under_bar {
+            if under_bar {
                 prop_assert!(covered_by(&parts, p), "{p:?} for {a:?} -> {b:?}, parts {parts:?}");
             }
-            // And nothing far from both edges away from the bar.
-            let far = |r: Rect| !grow_px(r, reach).contains(p) || grow_px(r, -reach).contains(p);
-            if far(a) && far(b) && !bar.contains(p) {
+            if !bar.contains(p) {
                 prop_assert!(!covered_by(&parts, p), "{p:?} for {a:?} -> {b:?}, parts {parts:?}");
-            }
-        }
-
-        #[test]
-        fn a_flying_line_repaints_its_rings_whatever_the_hole_does(
-            holes in (any_rect(), any_rect()),
-            lines in (any_rect(), any_rect()),
-            reach in 1..12i32,
-            x in -20..620i32,
-            y in -20..620i32,
-        ) {
-            // The hole jumps from window to window (the compositor's bands); the line flies
-            // from `la` to `lb` behind it. No bar: only the line's pixels can change.
-            let ((a, b), (la, lb)) = (holes, lines);
-            let mut parts = Vec::new();
-            let window = |rect, line| Mark::Rect { rect, handles: false, line };
-            mark_parts(&window(a, la), &window(b, lb), reach, &[None, None, None], &mut parts);
-            let p = Point { x, y };
-            let near_edge = |r: Rect| grow_px(r, reach).contains(p) && !grow_px(r, -reach).contains(p);
-            if near_edge(la) || near_edge(lb) {
-                prop_assert!(covered_by(&parts, p), "{p:?} for {la:?} -> {lb:?}, parts {parts:?}");
-            }
-            let far = |r: Rect| !grow_px(r, reach).contains(p) || grow_px(r, -reach).contains(p);
-            if far(la) && far(lb) {
-                prop_assert!(!covered_by(&parts, p), "{p:?} for {la:?} -> {lb:?}, parts {parts:?}");
             }
         }
 

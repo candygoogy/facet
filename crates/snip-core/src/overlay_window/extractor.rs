@@ -479,10 +479,22 @@ impl State {
             w.forget_marks();
         }
         let pointer = (self.pointer_now)();
-        if let Some(s) = &mut self.session {
+        let warm_look = self.session.as_mut().map(|s| {
             s.bar.hover(pointer);
-        }
+            super::line::LineLook {
+                scale: s.bar.scale_percent,
+                dim: snip_render::dim_for_theme(s.dark),
+                dark: s.dark,
+            }
+        });
         self.redraw();
+        if let Some(look) = warm_look {
+            for w in &mut self.windows {
+                if w.image.is_some() {
+                    let _ = w.prepare_selection_line(&self.renderer, look, true);
+                }
+            }
+        }
     }
 
     /// Back, or Esc when idle in sub-mode Text extractor: clears any extractor scan, words,
@@ -549,11 +561,25 @@ impl State {
             w.forget_marks();
         }
         let pointer = (self.pointer_now)();
-        if let Some(s) = &mut self.session {
+        let warm_look = self.session.as_mut().and_then(|s| {
             s.bar.hover(pointer);
             s.markup.hover(pointer);
-        }
+            (s.selection.mode() == Mode::Rectangle && s.selection.region().is_none()).then(|| {
+                super::line::LineLook {
+                    scale: s.bar.scale_percent,
+                    dim: snip_render::dim_for_theme(s.dark),
+                    dark: s.dark,
+                }
+            })
+        });
         self.redraw();
+        if let Some(look) = warm_look {
+            for w in &mut self.windows {
+                if w.image.is_some() {
+                    let _ = w.prepare_selection_line(&self.renderer, look, false);
+                }
+            }
+        }
     }
 
     /// Esc in sub-mode Text extractor while an extraction, glow or words are active: clears

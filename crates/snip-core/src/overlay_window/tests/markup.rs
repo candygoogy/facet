@@ -579,3 +579,272 @@ fn pin_button_and_ctrl_t_pin_the_selection() {
         );
     }
 }
+
+#[test]
+fn underlay_is_lazy_clips_atomically_on_shrink_and_repaints_on_grow() {
+    let (mut overlay, _layout) = overlay_with_the_pen();
+    // Before anything is drawn, no underlay virtual surface is allocated (zero memory cost).
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert!(
+            !w.underlay.has_surface(),
+            "underlay surface must stay unallocated until markup or scan text shows"
+        );
+        assert_eq!(w.stack.underlay_clip(), None);
+        assert_eq!(w.stack.underlay_set(), snip_render::MarksSet::Held(0.0));
+    }
+
+    // Draw a horizontal stroke from x=220 to x=780 across the 200..801 selection.
+    overlay.state.borrow_mut().on_down(at(220, 350));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(500, 350), true);
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(780, 350), true);
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_up(at(780, 350));
+    settle_frames(&mut overlay);
+
+    let paints_after_draw = {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert!(w.underlay.has_surface());
+        assert_eq!(w.stack.underlay_clip(), Some(rect(200, 200, 801, 601)));
+        assert_eq!(w.stack.underlay_set(), snip_render::MarksSet::Held(1.0));
+        w.underlay.paints()
+    };
+    assert!(paints_after_draw > 0);
+
+    // Shrink the selection's right edge across the stroke (800 -> 500): the hardware visual
+    // clip shrinks atomically with dim_bands and SelectionLine with ZERO underlay repaints.
+    overlay.state.borrow_mut().on_down(at(800, 400));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(500, 400), true);
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_up(at(500, 400));
+    settle_frames(&mut overlay);
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert_eq!(w.stack.underlay_clip(), Some(rect(200, 200, 501, 601)));
+        assert_eq!(w.selection_line.placed(), Some(rect(200, 200, 501, 601)));
+        assert_eq!(
+            w.underlay.paints(),
+            paints_after_draw,
+            "shrinking selection across a drawing must clip in hardware without repainting"
+        );
+    }
+
+    // Grow the selection back (500 -> 760): the newly exposed strip repaints cleanly.
+    overlay.state.borrow_mut().on_down(at(500, 400));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(760, 400), true);
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_up(at(760, 400));
+    settle_frames(&mut overlay);
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert_eq!(w.stack.underlay_clip(), Some(rect(200, 200, 761, 601)));
+        assert_eq!(w.selection_line.placed(), Some(rect(200, 200, 761, 601)));
+        assert!(
+            w.underlay.paints() > paints_after_draw,
+            "growing selection back must repaint newly exposed underlay pixels"
+        );
+    }
+
+    // Undo the stroke: underlay hides cleanly.
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'Z'), CTRL));
+    settle_frames(&mut overlay);
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert_eq!(w.stack.underlay_clip(), None);
+        assert_eq!(w.stack.underlay_set(), snip_render::MarksSet::Held(0.0));
+    }
+}
+
+/// Round 3 Finding 2: pen moves on an unfocused full-screen game output must count fresh
+/// underlay submissions when evaluating `game_input_due` so high-rate ink coalesces until the
+/// next refresh, while genuinely overdue ink still uses the game shortcut.
+#[test]
+fn pen_moves_coalesce_on_unfocused_game_output_and_fire_when_overdue() {
+    for hz in [60.0_f64, 240.0_f64] {
+        let (mut overlay, _layout) = overlay_with_the_pen();
+        overlay.state.borrow_mut().on_down(at(220, 350));
+        turn(&mut overlay);
+        overlay.state.borrow_mut().on_move(at(250, 350), true);
+        turn(&mut overlay);
+
+        let paints_before = {
+            let mut state = overlay.state.borrow_mut();
+            let bounds = state.windows[0].monitor.bounds;
+            if let Some(s) = state.session.as_mut() {
+                s.activation = Activation::Unfocused;
+                s.full_screen_game = Some(Some(bounds));
+            }
+            let w = &mut state.windows[0];
+            w.vblank.set_rate(Some(hz), 10_000_000);
+            w.signal_taken = true;
+            w.presented_at = Some(Instant::now() - Duration::from_millis(30));
+            w.stack.clear_commits();
+            w.underlay.paints()
+        };
+
+        for x in (260..=330).step_by(10) {
+            overlay.state.borrow_mut().on_move(at(x, 350), true);
+        }
+        {
+            let state = overlay.state.borrow();
+            let w = &state.windows[0];
+            assert_eq!(
+                w.underlay.paints() - paints_before,
+                0,
+                "{hz} Hz unfocused game: fresh underlay must coalesce the 8-move burst"
+            );
+            assert_eq!(
+                w.stack.commits().len(),
+                0,
+                "{hz} Hz unfocused game: coalesced moves must not commit"
+            );
+            assert!(
+                !w.drawing_dirty.is_empty(),
+                "{hz} Hz unfocused game: coalesced burst must preserve dirty rects"
+            );
+        }
+
+        // Genuinely overdue ink (> 1.25 * nominal_period since last underlay submit) still
+        // takes the unfocused game shortcut immediately, then re-paces the next move.
+        {
+            let mut state = overlay.state.borrow_mut();
+            let w = &mut state.windows[0];
+            w.underlay_paced_at = Some(Instant::now() - Duration::from_millis(30));
+            w.stack.clear_commits();
+        }
+        overlay.state.borrow_mut().on_move(at(340, 350), true);
+        {
+            let state = overlay.state.borrow();
+            let w = &state.windows[0];
+            assert_eq!(
+                w.underlay.paints() - paints_before,
+                1,
+                "{hz} Hz unfocused game: genuinely overdue move must paint immediately"
+            );
+            assert_eq!(w.stack.commits().len(), 1);
+            assert!(w.drawing_dirty.is_empty());
+        }
+        overlay.state.borrow_mut().on_move(at(350, 350), true);
+        {
+            let state = overlay.state.borrow();
+            let w = &state.windows[0];
+            assert_eq!(
+                w.underlay.paints() - paints_before,
+                1,
+                "{hz} Hz unfocused game: move right after overdue paint must coalesce again"
+            );
+            assert_eq!(w.stack.commits().len(), 1);
+        }
+
+        overlay.state.borrow_mut().on_up(at(350, 350));
+        settle_frames(&mut overlay);
+        overlay.state.borrow_mut().finish_cancelled();
+        end_fades(&mut overlay);
+    }
+}
+
+/// Round 3 Finding 3: an idle second monitor with a taken signal and no recent ink must not
+/// defeat pen coalescing on the drawing monitor; pacing applies per output and preserves dirty
+/// regions until that output is due.
+#[test]
+fn idle_second_monitor_does_not_defeat_pen_coalescing() {
+    let layout = Layout::new(vec![
+        Monitor {
+            id: snip_geometry::MonitorId(1),
+            bounds: rect(0, 0, 1280, 720),
+            scale_percent: 100,
+            hdr: false,
+        },
+        Monitor {
+            id: snip_geometry::MonitorId(2),
+            bounds: rect(1280, 0, 2560, 720),
+            scale_percent: 100,
+            hdr: false,
+        },
+    ])
+    .unwrap();
+    let (mut overlay, layout) = hidden_overlay_on(layout, false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    settle_frames(&mut overlay);
+    for w in &mut overlay.state.borrow_mut().windows {
+        w.vblank.set_rate(Some(60.0), 10_000_000);
+    }
+
+    // Select on monitor 0 and choose Pen.
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(800, 600), true);
+    overlay.state.borrow_mut().on_up(at(800, 600));
+    settle_frames(&mut overlay);
+    let pen = toolbar_button(&overlay, ControlId::Pen);
+    overlay.state.borrow_mut().on_down(pen);
+    overlay.state.borrow_mut().on_up(pen);
+    settle_frames(&mut overlay);
+
+    overlay.state.borrow_mut().on_down(at(220, 350));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(250, 350), true);
+    turn(&mut overlay);
+
+    let paints_before = {
+        let mut state = overlay.state.borrow_mut();
+        // Ensure monitor 1 is the idle output (taken signal, no ink timestamp).
+        state.windows[1].signal_taken = true;
+        state.windows[1].underlay_paced_at = None;
+        state.windows[0].stack.clear_commits();
+        state.windows[1].stack.clear_commits();
+        state.windows[0].underlay.paints()
+    };
+
+    for x in (260..=330).step_by(10) {
+        overlay.state.borrow_mut().on_move(at(x, 350), true);
+    }
+    {
+        let state = overlay.state.borrow();
+        let w0 = &state.windows[0];
+        assert_eq!(
+            w0.underlay.paints() - paints_before,
+            0,
+            "idle second monitor must not defeat pen coalescing on monitor 0"
+        );
+        assert_eq!(
+            w0.stack.commits().len(),
+            0,
+            "coalesced moves on monitor 0 must not commit before the next frame turn"
+        );
+        assert!(
+            !w0.drawing_dirty.is_empty(),
+            "dirty regions on monitor 0 must be preserved until monitor 0 is due"
+        );
+    }
+
+    // Next frame turn flushes all 8 coalesced moves in one underlay paint and one commit.
+    turn(&mut overlay);
+    {
+        let state = overlay.state.borrow();
+        let w0 = &state.windows[0];
+        assert_eq!(
+            w0.underlay.paints() - paints_before,
+            1,
+            "frame turn must flush all 8 coalesced moves in one underlay paint"
+        );
+        assert_eq!(w0.stack.commits().len(), 1);
+        assert!(w0.drawing_dirty.is_empty());
+    }
+
+    overlay.state.borrow_mut().on_up(at(330, 350));
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().finish_cancelled();
+    end_fades(&mut overlay);
+}

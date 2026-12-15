@@ -3,7 +3,8 @@
 //! While a [`Job`] runs, every frame Windows composes is taken: its present time, how many
 //! presents it merged, a hash of each requested strip (to tell which frames changed) and,
 //! for the one probe strip (and the rows read beside it), the runs of the selection found in
-//! it ([`crate::smooth`]).
+//! it ([`crate::smooth`]); for each line of the split check, where the outline and the dim's
+//! edge lie on it ([`crate::split`]); for each strip asked, its mean.
 //! No pixels are kept: the strips are read into memory, reduced to those numbers and
 //! dropped. Between jobs no frame is taken at all.
 
@@ -29,6 +30,7 @@ use windows::Win32::System::Threading::{
 use windows::core::Interface;
 
 use crate::smooth::{EdgeSpec, strip_runs};
+use crate::split::{EdgeRead, read_line};
 use crate::sys::Qpc;
 
 /// A strip of the primary monitor, in its pixels (the primary's top-left is 0,0).
@@ -69,13 +71,30 @@ pub struct Probe {
     pub beside: Vec<(usize, Vec<[u8; 4]>)>,
 }
 
-/// What to record.
+/// A strip whose edges of the hole are read in every frame ([`crate::split::read_line`]).
 #[derive(Debug, Clone)]
+pub struct Line {
+    /// Which of the job's strips.
+    pub strip: usize,
+    /// The pattern's pixels for that strip, BGRA, in order.
+    pub expected: Vec<[u8; 4]>,
+    /// The BGRA channel the pattern is bright on along it.
+    pub channel: usize,
+    /// A pixel of it known to lie inside the hole, if any.
+    pub inside: Option<usize>,
+}
+
+/// What to record.
+#[derive(Debug, Clone, Default)]
 pub struct Job {
     /// The strips to hash in every frame.
     pub strips: Vec<Strip>,
     /// The strip to find runs in.
     pub probe: Option<Probe>,
+    /// The strips to read the hole's edges on.
+    pub lines: Vec<Line>,
+    /// The strips whose mean is taken (which of the job's strips).
+    pub means: Vec<usize>,
 }
 
 /// One frame as recorded.
@@ -91,6 +110,11 @@ pub struct Frame {
     pub runs: Vec<(u32, u32)>,
     /// The runs of each of the probe's rows beside it, in its order.
     pub beside: Vec<Vec<(u32, u32)>>,
+    /// Each line's edges ([`Job::lines`], in its order).
+    pub edges: Vec<[EdgeRead; 2]>,
+    /// Each mean strip's mean of its pixels' blue, green and red ([`Job::means`], in its
+    /// order).
+    pub means: Vec<f64>,
     /// How long the recorder took over this frame, in microseconds.
     pub busy_us: u32,
 }
@@ -316,6 +340,15 @@ impl Dup {
                 }
             }
         }
+        for l in &job.lines {
+            let s = job.strips.get(l.strip).ok_or("a line's strip is missing")?;
+            if l.expected.len() != s.len() {
+                return Err("a line's pattern does not match its strip".to_owned());
+            }
+        }
+        if job.means.iter().any(|&i| i >= job.strips.len()) {
+            return Err("a mean's strip is missing".to_owned());
+        }
         let w = job.strips.iter().map(|s| s.w).max().unwrap_or(1).max(1);
         let h = job.strips.iter().map(|s| s.h).sum::<u32>().max(1);
         let desc = D3D11_TEXTURE2D_DESC {
@@ -416,6 +449,8 @@ impl Dup {
                 hashes: read.hashes,
                 runs: read.runs,
                 beside: read.beside,
+                edges: read.edges,
+                means: read.means,
                 busy_us: (busy * 1000.0) as u32,
             });
         }
@@ -468,6 +503,8 @@ impl Dup {
         let mut runs = Vec::new();
         let beside_n = a.job.probe.as_ref().map_or(0, |p| p.beside.len());
         let mut beside = vec![Vec::new(); beside_n];
+        let mut edges = vec![[EdgeRead::default(); 2]; a.job.lines.len()];
+        let mut means = vec![0.0; a.job.means.len()];
         // SAFETY: the staging texture has CPU read access and is read only while mapped;
         // each row read lies inside it (its width is the widest strip, its height their sum).
         unsafe {
@@ -486,6 +523,21 @@ impl Dup {
                 }
                 row0 += s.h as usize;
                 hashes.push(fnv1a(&bytes));
+                let px = || bytes.as_chunks::<4>().0;
+                for (k, l) in a.job.lines.iter().enumerate() {
+                    if l.strip == i {
+                        edges[k] = read_line(px(), &l.expected, l.channel, l.inside);
+                    }
+                }
+                for (k, &m) in a.job.means.iter().enumerate() {
+                    if m == i {
+                        let sum: u64 = px()
+                            .iter()
+                            .map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]))
+                            .sum();
+                        means[k] = sum as f64 / (3.0 * s.len().max(1) as f64);
+                    }
+                }
                 if let Some(p) = &a.job.probe {
                     let px = || bytes.as_chunks::<4>().0;
                     if p.strip == i {
@@ -504,6 +556,8 @@ impl Dup {
             hashes,
             runs,
             beside,
+            edges,
+            means,
         })
     }
 }
@@ -513,6 +567,8 @@ struct Read {
     hashes: Vec<u64>,
     runs: Vec<(u32, u32)>,
     beside: Vec<Vec<(u32, u32)>>,
+    edges: Vec<[EdgeRead; 2]>,
+    means: Vec<f64>,
 }
 
 #[cfg(test)]

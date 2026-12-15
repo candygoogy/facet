@@ -1,7 +1,7 @@
 //! The end-to-end harness, the benchmark, the smoothness measurement
-//! (`smooth.rs`) and the recording test (`rec_test.rs`). `cargo xtask e2e`,
-//! `cargo xtask bench`, `cargo xtask smooth` and `cargo xtask rec-test` build the programs
-//! and run this one.
+//! (`smooth.rs`), the split probe (`split.rs`) and the recording test (`rec_test.rs`).
+//! `cargo xtask e2e`, `cargo xtask bench`, `cargo xtask smooth` (`--split`: the probe) and
+//! `cargo xtask rec-test` build the programs and run this one.
 //!
 //! ```text
 //! harness e2e    --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
@@ -11,6 +11,8 @@
 //!                [--gap-seconds N] [--region full]
 //! harness smooth --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
 //!                [--out <file>] [--only <name,...>] [--no-recorder] [--unfocused]
+//! harness split  --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
+//!                [--out <file>]
 //! harness rec-test --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
 //!                [--out <file>] [--seconds 120] [--countdown-runs N]
 //! harness demo   --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
@@ -60,6 +62,7 @@ mod rec_test;
 mod record;
 mod smooth;
 mod soak;
+mod split;
 mod startup;
 mod text;
 mod wait;
@@ -78,7 +81,7 @@ use snip_e2e::{
 };
 use snip_geometry::{Bitmap, Layout, Rect, dip_to_px};
 
-const USAGE: &str = "usage: harness e2e|bench|smooth|rec-test|soak|demo --snip <exe> --pattern <exe> \
+const USAGE: &str = "usage: harness e2e|bench|smooth|split|rec-test|soak|demo --snip <exe> --pattern <exe> \
                      --dir <dir> [--out <file>] [--runs N] [--idle-minutes M] \
                      [--tool snip|snipping-tool] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] \
                      [--grant-foreground] [--trigger keys|uri] [--region full] [--only <name,...>] [--no-recorder] \
@@ -347,6 +350,7 @@ fn main() -> ExitCode {
         "e2e" => e2e(&args),
         "bench" => bench(&args),
         "smooth" => smooth::smooth(&args),
+        "split" => split::split(&args),
         "rec-test" => rec_test::rec_test(&args),
         "soak" => soak::soak(&args),
         "demo" => demo::demo(&args),

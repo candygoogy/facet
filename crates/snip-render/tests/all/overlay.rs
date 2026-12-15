@@ -8,10 +8,14 @@ use snip_geometry::{
     Size, WindowInfo,
 };
 use snip_render::{
-    Backdrop, Backend, Bar, ControlId, DIM_RGB, Image, MarkupView, Motion, OverlayView, Painter,
-    Renderer, START_OVER_HINT, assert_picture, bar_key_tips, capture_bar, dim_bands, dim_edge,
-    dim_for_theme, hint_beside, hint_text_width, paint_marks, paint_overlay, paint_picture,
-    prepare_overlay, selection_strip, vignette_alpha,
+    Backdrop, Backend, Bar, ControlId, DIM_RGB, Image, LinePiece, MarkupView, Motion, OverlayView,
+    Painter, Renderer, START_OVER_HINT, assert_picture, bar_key_tips, capture_bar, dim_bands,
+    dim_edge, dim_for_theme, handles_template_for, hint_beside, hint_text_width, line_pieces,
+    paint_dash_strip, paint_marks, paint_overlay, paint_picture, paint_selection_base,
+    paint_selection_handles, paint_selection_snap, paint_underlay, prepare_overlay,
+    selection_base_template_for, selection_dash_pieces, selection_dash_spec,
+    selection_handle_pieces, selection_line_of, selection_snap_pieces, selection_snap_template,
+    selection_strip, vignette_alpha,
 };
 
 use crate::common::{default_accent, write_readme_still};
@@ -774,11 +778,125 @@ fn differences(a: &Bitmap, b: &Bitmap, on: impl Fn(i32, i32) -> bool) -> (u8, u8
     worst
 }
 
+/// Composites a slice of [`LinePiece`]s from `src` (premultiplied BGRA) onto `dst` with
+/// source-over blending and nearest-neighbor integer scaling, matching DirectComposition.
+fn blit_pieces(dst: &mut Bitmap, src: &Bitmap, pieces: &[LinePiece]) {
+    let (w, h) = (dst.size.w as i32, dst.size.h as i32);
+    for piece in pieces {
+        let shown = piece.shown();
+        for y in shown.top.max(0)..shown.bottom.min(h) {
+            let sy = (y - piece.offset.1).div_euclid(piece.scale.1);
+            for x in shown.left.max(0)..shown.right.min(w) {
+                let sx = (x - piece.offset.0).div_euclid(piece.scale.0);
+                let Some(s) = src.pixel(sx as u32, sy as u32) else {
+                    continue;
+                };
+                if s[3] == 0 {
+                    continue;
+                }
+                let at = ((y as u32 * dst.size.w + x as u32) * 4) as usize;
+                let keep = 1.0 - f32::from(s[3]) / 255.0;
+                for c in 0..4 {
+                    let v = f32::from(s[c]) + keep * f32::from(dst.bgra[at + c]);
+                    dst.bgra[at + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Renders the compositor's [`snip_render::SelectionLine`] layer for `view` (monitor-local
+/// premultiplied BGRA) from its templates and pieces, matching `SelectionLine::paint` and
+/// `SelectionLine::place`.
+fn selection_line_layer(r: &Renderer, view: &OverlayView<'_>) -> Option<Bitmap> {
+    let sel = selection_line_of(
+        view.selection,
+        view.motion,
+        view.markup.extractor.as_ref(),
+        view.markup.snap_guides,
+        view.accent,
+        view.exiting,
+    )?;
+    let m = view.monitor;
+    let size = m.size();
+    let local = sel.rect.translate(-m.left, -m.top);
+    let scale = view.bar.scale_percent;
+    let mut layer = Bitmap::new(size);
+
+    let base_tpl = selection_base_template_for(scale, sel.thin, local.size());
+    let side = base_tpl.size as u32;
+    let mut base_target = r.offscreen(Size { w: side, h: side }).unwrap();
+    let mut p = base_target.begin().unwrap();
+    p.clear([0, 0, 0, 0]);
+    paint_selection_base(
+        &mut p,
+        base_tpl.window,
+        scale,
+        view.dim,
+        view.dark,
+        sel.thin,
+        sel.shadow,
+        sel.outline_opacity,
+    );
+    p.finish().unwrap();
+    let base_bmp = base_target.read_back().unwrap();
+    blit_pieces(&mut layer, &base_bmp, &line_pieces(&base_tpl, local));
+
+    let handles = (sel.handles && sel.handle_opacity > 0.0).then(|| {
+        let tpl = handles_template_for(scale, sel.thin, sel.handle_grow, local.size());
+        let mut t = r.offscreen(tpl.size).unwrap();
+        let mut p = t.begin().unwrap();
+        p.clear([0, 0, 0, 0]);
+        paint_selection_handles(&mut p, &tpl, sel.handle_opacity);
+        p.finish().unwrap();
+        let bmp = t.read_back().unwrap();
+        let pieces = selection_handle_pieces(&tpl, local);
+        (bmp, pieces)
+    });
+    if let Some((bmp, pieces)) = &handles {
+        blit_pieces(&mut layer, bmp, &pieces.halo);
+    }
+
+    let spec = selection_dash_spec(scale, sel.thin, sel.gap, sel.step, sel.outline_opacity);
+    let horiz = paint_dash_strip(true, &spec, size.w + spec.period);
+    let vert = paint_dash_strip(false, &spec, size.h + spec.period);
+    let dp = selection_dash_pieces(&spec, local, size);
+    blit_pieces(&mut layer, &horiz, &[dp[0]]);
+    blit_pieces(&mut layer, &vert, &[dp[1]]);
+    blit_pieces(&mut layer, &horiz, &[dp[2]]);
+    blit_pieces(&mut layer, &vert, &[dp[3]]);
+
+    let snap = selection_snap_template(scale, &sel).map(|tpl| {
+        let mut t = r.offscreen(tpl.size).unwrap();
+        let mut p = t.begin().unwrap();
+        p.clear([0, 0, 0, 0]);
+        paint_selection_snap(&mut p, &tpl);
+        p.finish().unwrap();
+        let bmp = t.read_back().unwrap();
+        let pieces = selection_snap_pieces(&tpl, local);
+        (bmp, pieces)
+    });
+    if let Some((bmp, pieces)) = &snap {
+        blit_pieces(&mut layer, bmp, &pieces.edges);
+    }
+
+    if let Some((bmp, pieces)) = &handles {
+        blit_pieces(&mut layer, bmp, &pieces.white);
+    }
+    if let Some((bmp, pieces)) = &snap {
+        blit_pieces(&mut layer, bmp, &[pieces.bracket]);
+    }
+    Some(layer)
+}
+
 /// What an overlay window shows of `view`, composed as the desktop compositor composes its
-/// layers: the picture, the vignette dim's bands ([`dim_bands`]) at opacity `k`, the marks layer.
+/// layers: the picture, the underlay (Quick markup drawing and Scan text highlights), the
+/// vignette dim's bands ([`dim_bands`]) at opacity `k`, the compositor's selection line, and
+/// the marks layer (bars, size label, lens, freeform dim/outline, Text extractor lines).
 fn layered(r: &Renderer, image: &Image, view: &OverlayView<'_>, k: f32) -> Bitmap {
     let m = view.monitor;
     let picture = paint(r, m, |p| paint_picture(p, image, m));
+    let underlay = paint(r, m, |p| paint_underlay(p, image, view));
     let marks = paint(r, m, |p| paint_marks(p, image, view));
     let full_center = dim_for_theme(view.dark);
     let edge = if view.dim <= 0.0 {
@@ -817,7 +935,13 @@ fn layered(r: &Renderer, image: &Image, view: &OverlayView<'_>, k: f32) -> Bitma
             }
         }
     }
-    compose(&compose(&picture, &dim, k), &marks, 1.0)
+    let with_underlay = compose(&picture, &underlay, 1.0);
+    let with_dim = compose(&with_underlay, &dim, k);
+    let with_sel = match selection_line_layer(r, view) {
+        Some(sel) => compose(&with_dim, &sel, 1.0),
+        None => with_dim,
+    };
+    compose(&with_sel, &marks, 1.0)
 }
 
 /// The light coming in and going (`SelectionMotion::light_fade`): the compositor's cover
@@ -1042,6 +1166,180 @@ fn the_layers_compose_into_the_overlay() {
     assert!(d <= 2, "selected: off by {d}");
 }
 
+/// Finding 2: Quick markup drawings and Scan text highlights must sit BELOW the selection
+/// frame (dashed outline, corner brackets and side handles), while bars, the size label and
+/// the lens sit ABOVE it.
+#[test]
+fn quick_markup_and_text_highlights_sit_under_the_selection_frame() {
+    use snip_draw::{Color, Document, Object, Stroke};
+    use snip_geometry::PointF;
+    use snip_render::{DrawingView, TextView, WordLines};
+    use snip_text::{Line, Recognised, Word, WordIndex};
+    use std::sync::Arc;
+
+    with_selected(true, 150, 0.6, false, |r, image, base_view| {
+        // Thick opaque red stroke crossing across the top-left corner bracket, top dashed
+        // edge, top side pill, and left edge of the selection (100, 100, 401, 301).
+        let mut doc = Document::new(MONITOR.size());
+        doc.add(Object::Stroke(Stroke {
+            points: vec![PointF { x: 80.0, y: 102.0 }, PointF { x: 420.0, y: 102.0 }],
+            color: Color {
+                r: 230,
+                g: 20,
+                b: 20,
+                a: 255,
+            },
+            width: 24.0,
+            highlighter: false,
+        }));
+        doc.add(Object::Stroke(Stroke {
+            points: vec![PointF { x: 102.0, y: 80.0 }, PointF { x: 102.0, y: 320.0 }],
+            color: Color {
+                r: 20,
+                g: 180,
+                b: 40,
+                a: 255,
+            },
+            width: 20.0,
+            highlighter: false,
+        }));
+        // Scan text word whose highlight box reaches the top-left and bottom edges.
+        let words = Arc::new(Recognised {
+            lines: vec![Line {
+                words: vec![Word {
+                    text: "Edge".into(),
+                    rect: Rect {
+                        left: 0,
+                        top: 0,
+                        right: 120,
+                        bottom: 40,
+                    }
+                    .into(),
+                }],
+            }],
+        });
+        let lines = Arc::new(WordLines::of(&words));
+        let idx = WordIndex { line: 0, word: 0 };
+        let v = OverlayView {
+            markup: MarkupView {
+                drawing: Some(DrawingView {
+                    doc: &doc,
+                    in_progress: None,
+                    hidden: None,
+                    selected: None,
+                    handle_scale: 1.0,
+                    revision: 1,
+                    dirty: None,
+                }),
+                text: Some(TextView {
+                    words: &words,
+                    lines: &lines,
+                    selected: Some((idx, idx)),
+                    hovered: None,
+                    origin: Point { x: 100, y: 100 },
+                    revision: 1,
+                }),
+                ..MarkupView::default()
+            },
+            ..OverlayView {
+                size_label: base_view.size_label.clone(),
+                ..*base_view
+            }
+        };
+        let d = layered_difference(r, image, &v);
+        assert!(
+            d <= 2,
+            "drawing and text highlights over selection edge differed from paint_overlay by {d}"
+        );
+        // `paint_marks` must carry ZERO drawing or Scan text pixels so it can never cover
+        // `SelectionLine`, while keeping size label, bars, and lens above `SelectionLine`.
+        let marks_with = paint(r, v.monitor, |p| paint_marks(p, image, &v));
+        let marks_base = paint(r, base_view.monitor, |p| paint_marks(p, image, base_view));
+        assert!(
+            marks_with == marks_base,
+            "Quick markup drawing and Scan text highlights must not paint on marks"
+        );
+        // Also verify with a lens overlapping the selection corner: lens sits on `marks`
+        // strictly above `SelectionLine`, while drawing/text stay strictly below it.
+        let lens_view = snip_render::LensView {
+            lens: snip_render::lens(
+                Point { x: 100, y: 100 },
+                Point { x: 100, y: 100 },
+                v.monitor,
+                150,
+                snip_render::LensZoom::X6.cell_px(150),
+            ),
+            selection: Some(Rect {
+                left: 100,
+                top: 100,
+                right: 401,
+                bottom: 301,
+            }),
+            dim: v.dim,
+            opacity: 1.0,
+        };
+        let v_lens = OverlayView {
+            markup: MarkupView {
+                lens: Some(lens_view),
+                ..v.markup
+            },
+            ..OverlayView {
+                size_label: v.size_label.clone(),
+                ..v
+            }
+        };
+        let d_lens = layered_difference(r, image, &v_lens);
+        assert!(
+            d_lens <= 2,
+            "lens + size label + bar above SelectionLine with drawing/text below differed by {d_lens}"
+        );
+    });
+}
+
+/// Round 3 Finding 4: while `selection_on_marks` fallback is active during a recording hand-off
+/// exit fade, `paint_marks` must paint the retracting/fading selection frame matching
+/// `paint_overlay`, and `changed_parts` must dirty the frame ring as the fade progresses.
+#[test]
+fn exiting_fallback_marks_paints_recording_fade_matching_paint_overlay() {
+    use snip_render::{Changed, changed_parts, footprint};
+
+    with_selected(true, 125, 0.6, true, |r, image, base_view| {
+        let mut prev_fp = None;
+        for fade in [1.0_f32, 0.55, 0.0] {
+            let mut motion = Motion::SETTLED;
+            motion.exiting_marks_fade = Some(fade);
+            let mut v = OverlayView {
+                motion: &motion,
+                markup: MarkupView {
+                    selection_on_marks: true,
+                    ..base_view.markup
+                },
+                size_label: base_view.size_label.clone(),
+                ..*base_view
+            };
+            let expected = paint(r, v.monitor, |p| paint_overlay(p, image, &v));
+            let pic = paint(r, v.monitor, |p| paint_picture(p, image, v.monitor));
+            let marks = paint(r, v.monitor, |p| paint_marks(p, image, &v));
+            let shown = compose(&pic, &marks, 1.0);
+            let (off, _) = differences(&shown, &expected, |_, _| true);
+            assert!(
+                off <= 2,
+                "fallback exit marks at fade {fade} differed from paint_overlay by {off}/255"
+            );
+            let fp = footprint(&v);
+            if let Some(before) = prev_fp.as_ref() {
+                let changed = changed_parts(Some(before), &fp);
+                assert!(
+                    !matches!(&changed, Changed::Parts(p) if p.is_empty()),
+                    "changed_parts must dirty the selection ring when exiting_marks_fade changes to {fade}"
+                );
+            }
+            prev_fp = Some(fp);
+            v.markup.selection_on_marks = false;
+        }
+    });
+}
+
 #[test]
 fn the_compositor_fade_of_the_exit_shows_what_one_surface_painted_at_that_dim() {
     // Closing, the marks layer holds nothing but a freeform shape's dim: the compositor's
@@ -1093,12 +1391,20 @@ fn cutout_lift_shadow_paints_outside_selection_and_leaves_inside_untouched() {
     // 30 px left of the selection (clear of bar, strip, label, and 14 px shadow).
     assert_eq!(active.pixel(70, 200), dim_only.pixel(70, 200));
 
-    // Also verify the marks layer itself has non-zero alpha outside and zero alpha inside.
-    let marks = with_selected(true, 100, full, false, |r, image, view| {
-        paint(r, view.monitor, |p| paint_marks(p, image, view))
+    // Verify the compositor's selection line owns the cutout shadow (non-zero alpha outside,
+    // zero alpha inside and far outside), while the marks layer has zero alpha there.
+    let (sel_layer, marks) = with_selected(true, 100, full, false, |r, image, view| {
+        (
+            selection_line_layer(r, view).unwrap(),
+            paint(r, view.monitor, |p| paint_marks(p, image, view)),
+        )
     });
-    assert!(marks.pixel(96, 200).unwrap()[3] > 0);
-    assert!(marks.pixel(405, 200).unwrap()[3] > 0);
+    assert!(sel_layer.pixel(96, 200).unwrap()[3] > 0);
+    assert!(sel_layer.pixel(405, 200).unwrap()[3] > 0);
+    assert_eq!(sel_layer.pixel(250, 200).unwrap()[3], 0);
+    assert_eq!(sel_layer.pixel(70, 200).unwrap()[3], 0);
+    assert_eq!(marks.pixel(96, 200).unwrap()[3], 0);
+    assert_eq!(marks.pixel(405, 200).unwrap()[3], 0);
     assert_eq!(marks.pixel(250, 200).unwrap()[3], 0);
     assert_eq!(marks.pixel(70, 200).unwrap()[3], 0);
 }

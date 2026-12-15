@@ -186,7 +186,8 @@ impl State {
         };
         let mut marks_sample_at: Option<Instant> = None;
         let (motion, moving, marks_animating) = if exiting {
-            let moving = leaving.is_some() || morph_moving || marks_fade.is_some();
+            let marks_animating = leaving.is_some() || morph_moving;
+            let moving = marks_animating || marks_fade.is_some();
             let motion = Motion {
                 bar_ghost: leaving.map(|(bar, opacity)| {
                     let e = Entrance {
@@ -199,7 +200,7 @@ impl State {
                 exiting_marks_fade: marks_fade,
                 ..Motion::SETTLED
             };
-            (motion, moving, moving)
+            (motion, moving, marks_animating)
         } else {
             let picking = s.is_picker();
             // The copy buttons shown: the bar's, and the QR chips' in Scan text mode.
@@ -304,9 +305,6 @@ impl State {
             let bar_moving = s.motion.running_without_hint(now);
             let marks_needs_swap = marks_moving
                 && (motion.marks.ghost.is_some()
-                    || motion.marks.gap.is_some()
-                    || motion.marks.step.is_some()
-                    || motion.marks.handles.is_some()
                     || motion.marks.label_fade.is_some()
                     || motion.marks.closing.is_some());
             let marks_animating = bar_moving
@@ -377,6 +375,7 @@ impl State {
         // Quick markup's part, the same for every window but for what its drawing changed
         // since that window's last frame (set per window below). Nothing of it at the exit.
         let extractor = extractor_view(s, &self.text, now, exiting);
+        let sel_extractor = extractor.filter(|_| !picking);
         // Scan text's glow round the selection while a slow scan reads it.
         let scan_glow = scan_glow_view(s, now).filter(|_| !exiting);
         // A message's toast beside its bar (the picker's while picking, its toolbar hidden);
@@ -445,6 +444,7 @@ impl State {
                 toast,
                 notice,
                 snap_guides: s.magnetic.view_guides(now, s.last_pointer, s.animations),
+                selection_on_marks: false,
             }
         };
         let mut fades_started: Option<Instant> = None;
@@ -527,6 +527,22 @@ impl State {
             let tip = s.hint.as_ref().map(|(t, _)| t).or(s.hint_leaving.as_ref());
             tip.zip(opacity)
         };
+        let freeze_exit = exiting && !held && !record_handoff;
+        let snap_guides_now = (!exiting && !picking)
+            .then(|| s.magnetic.view_guides(now, s.last_pointer, s.animations))
+            .flatten();
+        let want_selection_now = (!pictures_only && !freeze_exit)
+            .then(|| {
+                snip_render::selection_line_of(
+                    selection,
+                    &motion,
+                    sel_extractor.as_ref(),
+                    snap_guides_now,
+                    s.accent,
+                    exiting,
+                )
+            })
+            .flatten();
         // What every window's frame key shares, hashed once for this pass at the first
         // window that needs a key ([`frame_key_shared`]).
         let mut shared_key: Option<DefaultHasher> = None;
@@ -534,16 +550,31 @@ impl State {
             if w.image.is_none() || !pick(w) {
                 continue;
             }
-            let Some(image) = &w.image else { continue };
             let origin = w.monitor.bounds;
+            let marks_has_fallback = w
+                .marks
+                .presented
+                .as_ref()
+                .is_some_and(Footprint::selection_on_marks);
+            // Outside an ordinary frozen exit (`freeze_exit`), start every eligible frame with
+            // `selection_on_marks = false` so a one-time `SelectionLine` failure retries on the
+            // next eligible frame. While `marks_has_fallback` is true, `marks_due` is guaranteed
+            // true (because `Footprint::selection_on_marks` flips true -> false), so the deferral
+            // gate below holds recovery until `marks` can actually present and clear its fallback
+            // dim/frame pixels together with restoring compositor layers.
+            let mut selection_on_marks = if freeze_exit {
+                marks_has_fallback
+            } else {
+                false
+            };
             // The compositor's dim, in window pixels; `None` when the marks layer paints it.
-            // While the colour picker fades the dim out (`picker_fading_out`), keep the
-            // underlying selection's bands so DirectComposition smoothly fades them to 0
-            // instead of snapping them off; once at 0 (or with animations off) clear them.
-            // Over a window its hole is the light, flying with the line: the bands are
-            // committed with each of the flight's frames, on whole pixels, and nothing is
-            // painted.
-            let bands = if picker_fading_out {
+            // On an ordinary exit (`freeze_exit`), dim bands stay frozen at the last displayed
+            // geometry right alongside `SelectionLine`, `marks`, `ZoneLine`, and `UnderlayLayer`
+            // so a release straight into instant copy (or cancel after an unpresented move)
+            // can never split dim and outline on the way out.
+            let mut bands = if freeze_exit || selection_on_marks {
+                None
+            } else if picker_fading_out {
                 Some(
                     dim_bands(&s.selection, &motion.marks, origin)
                         .map(|b| b.map(|r| r.translate(-origin.left, -origin.top)))
@@ -555,10 +586,22 @@ impl State {
                 dim_bands(selection, &motion.marks, origin)
                     .map(|b| b.map(|r| r.translate(-origin.left, -origin.top)))
             };
-            let wanted = bands.map_or([None; 4], |b| b.map(|r| Some(r).filter(|r| !r.is_empty())));
-            let bands_due = w.stack.bands() != wanted;
-            let painted_dim = bands.is_none();
-            let dim = if picking {
+            let mut bands_due = if freeze_exit {
+                false
+            } else {
+                let wanted =
+                    bands.map_or([None; 4], |b| b.map(|r| Some(r).filter(|r| !r.is_empty())));
+                w.stack.bands() != wanted
+            };
+            let mut painted_dim = if freeze_exit {
+                w.marks
+                    .presented
+                    .as_ref()
+                    .is_some_and(Footprint::painted_dim)
+            } else {
+                bands.is_none()
+            };
+            let mut dim = if picking {
                 0.0
             } else if painted_dim {
                 base_dim * risen * picker_factor
@@ -566,9 +609,7 @@ impl State {
                 base_dim
             };
             let mut markup = markup_now();
-            if let Some(d) = &mut markup.drawing {
-                d.dirty = (!w.drawing_dirty.is_empty()).then_some(w.drawing_dirty.as_slice());
-            }
+            markup.selection_on_marks = selection_on_marks;
             // Inside the lens the outside of the selection is as dim as on this window.
             if let Some(l) = &mut markup.lens {
                 l.dim = dim;
@@ -578,14 +619,14 @@ impl State {
                     selection, &s.bar, strip, &markup, focus, &motion, exiting, picking,
                 )
             });
-            let key = frame_key_finish(shared, markup.lens.as_ref(), dim);
+            let mut key = frame_key_finish(shared, markup.lens.as_ref(), dim, selection_on_marks);
             let picture_due = !w.picture_shown;
             // At the exit the marks layer keeps its last frame (bars, selection, toolbar,
             // flyout) and the compositor fades it out: no frames of ours. Not
             // while the Text extractor's glow holds the windows: its "Text copied" toast
             // comes in at once over its bar, which fades out meanwhile ([`QUICK_LEAVE`]),
             // so they cross-fade instead of stacking.
-            let marks_due = if pictures_only {
+            let mut marks_due = if pictures_only {
                 false
             } else if exiting && !held {
                 w.marks.presented.is_none() || (record_handoff && w.marks.shown_key != Some(key))
@@ -667,6 +708,7 @@ impl State {
                 w.stale = true;
                 continue;
             }
+            let mut go_opt: Option<Go> = None;
             if picture_due || marks_due {
                 let shown_yet = w.picture_shown || w.marks.presented.is_some();
                 let taken = w.signal_taken;
@@ -685,7 +727,7 @@ impl State {
                 let go = if held {
                     Go::Wait
                 } else {
-                    let since = w.presented_at.map(|at| now.saturating_duration_since(at));
+                    let since = last_submit_at(w).map(|at| now.saturating_duration_since(at));
                     let on_game_output = window_on_game_output(origin, s.full_screen_game);
                     let input_due = taker == Taker::Input
                         && frame_driven
@@ -732,6 +774,70 @@ impl State {
                     w.marks_waiting = true;
                     continue;
                 }
+                go_opt = Some(go);
+            }
+            // Update `SelectionLine` before painting `marks` and before `set_bands`:
+            // - On normal frames (including while `w.veiled`, since `SelectionLine` holds no
+            //   stale previous-capture swap-chain buffer), it updates right alongside
+            //   `set_bands` before the single `w.stack.commit()` below.
+            // - If `show_selection_line` fails, it falls back immediately to painting both dim
+            //   and rectangle frame on `marks` (and clears compositor dim bands so a commit
+            //   never leaves a bare dim hole without a frame).
+            let mut sel_changed = false;
+            let mut fallback_marks_pending = false;
+            if !pictures_only && !freeze_exit && !selection_on_marks {
+                let sel_look = LineLook {
+                    scale,
+                    dim,
+                    dark: s.dark,
+                };
+                let sel_done =
+                    w.put_selection_line(&self.renderer, want_selection_now, sel_look)?;
+                sel_changed = sel_done.changed;
+                if sel_done.fallback_marks {
+                    selection_on_marks = true;
+                    bands = None;
+                    bands_due = w.stack.bands() != [None; 4];
+                    painted_dim = true;
+                    dim = if picking {
+                        0.0
+                    } else {
+                        base_dim * risen * picker_factor
+                    };
+                    markup.selection_on_marks = true;
+                    if let Some(l) = &mut markup.lens {
+                        l.dim = dim;
+                    }
+                    key = frame_key_finish(shared, markup.lens.as_ref(), dim, selection_on_marks);
+                    ahead = None;
+                    let can_present_now = match go_opt {
+                        Some(go) => go.presents(),
+                        None => {
+                            let shown_yet = w.picture_shown || w.marks.presented.is_some();
+                            let taken = w.signal_taken;
+                            let go = if latch_held || cooldown_until.is_some() {
+                                Go::Wait
+                            } else {
+                                ready(&mut w.marks.target, shown_yet, taken, false)
+                            };
+                            go_opt = Some(go);
+                            go.presents()
+                        }
+                    };
+                    if can_present_now {
+                        marks_due = w.marks.presented.is_none() || w.marks.shown_key != Some(key);
+                    } else {
+                        marks_due = false;
+                        fallback_marks_pending = true;
+                    }
+                }
+            }
+            let recovering_fallback = marks_has_fallback && !selection_on_marks;
+            // Whether painting the picture surface needs the window's single compositor commit.
+            let mut picture_needs_commit = false;
+            if picture_due || marks_due {
+                let go = go_opt.unwrap_or(Go::Wait);
+                let Some(image) = &w.image else { continue };
                 let size_label = if exiting {
                     None
                 } else {
@@ -780,10 +886,17 @@ impl State {
                         paint_picture(p, image, origin);
                     });
                     p.finish()?;
-                    let presenting = Instant::now();
-                    w.picture.present()?;
+                    // The picture surface lives on `w.stack`'s DirectComposition device: defer
+                    // its submission to the single `w.stack.commit()` below so a replacement
+                    // picture never commits a newer SelectionLine ahead of dim bands / underlay.
+                    if w.picture.is_surface() {
+                        picture_needs_commit = true;
+                    } else {
+                        let presenting = Instant::now();
+                        w.picture.present()?;
+                        self.presenting = self.presenting.saturating_add(presenting.elapsed());
+                    }
                     w.picture_paints += 1;
-                    self.presenting = self.presenting.saturating_add(presenting.elapsed());
                     w.picture_shown = true;
                     self.paints += 1;
                     painted = true;
@@ -822,7 +935,6 @@ impl State {
                     if matches!(&changed, Changed::Parts(parts) if parts.is_empty()) {
                         // Nothing changed on this layer.
                         layer.shown_key = Some(key);
-                        w.drawing_dirty.clear();
                     } else {
                         // A signal left from an earlier frame must not start the next one
                         // early.
@@ -844,9 +956,10 @@ impl State {
                         let finishing = Instant::now();
                         p.finish()?;
                         let marking = Instant::now();
-                        // The frame that brings the marks waits for its drawing alone, not
+                        // The frame that brings the marks (or clears fallback dim/frame pixels
+                        // while recovering compositor layers) waits for its drawing alone, not
                         // for what its present queues ([`Target::mark_drawn`]).
-                        if unveiling && matches!(changed, Changed::Whole) {
+                        if (unveiling || recovering_fallback) && matches!(changed, Changed::Whole) {
                             layer.target.mark_drawn();
                         }
                         // The frame that brings the marks: where its paint went, for the log.
@@ -934,7 +1047,6 @@ impl State {
                                 ));
                         layer.presented = Some(shows);
                         layer.shown_key = Some(key);
-                        w.drawing_dirty.clear();
                         self.paints += 1;
                         painted = true;
                         whole |= matches!(changed, Changed::Whole);
@@ -1048,7 +1160,8 @@ impl State {
             }
             // Coalesce any pending compositor property changes now that this window is
             // actually committing (deferred frames above left `commit_pending` untouched).
-            let mut commit = std::mem::take(&mut w.commit_pending);
+            let mut commit =
+                std::mem::take(&mut w.commit_pending) || sel_changed || picture_needs_commit;
             // The zone line goes where it is at this frame, in the commit of the light it lies
             // on (and of the marks just presented, or already shown). At the exit it keeps
             // what it shows until the fade.
@@ -1166,13 +1279,84 @@ impl State {
                     commit = true;
                 }
             }
+            // When recovering from a one-time `SelectionLine` failure back to compositor layers,
+            // wait for the GPU draw that removed the fallback dim/frame pixels from `marks` before
+            // committing the restored compositor bands and `SelectionLine` together.
+            if recovering_fallback && presented_marks && !unveiling {
+                let _ = frame_drawn_now(&mut w.marks.target);
+            }
+            // Quick markup drawings and Scan text highlights sit on `Layers::underlay`
+            // (directly above the frozen picture and below `dim_group` and `SelectionLine`).
+            // Updated in the same commit as `dim_bands` and `SelectionLine` so resizing a
+            // selection across a drawing clips atomically in hardware with zero repaints.
+            let mut underlay_painted = false;
+            let underlay_period = w
+                .vblank
+                .nominal_period()
+                .unwrap_or(Duration::from_millis(16));
+            let underlay_waiting = frame_driven
+                && !picture_due
+                && !presented_marks
+                && !unveiling
+                && w.underlay_paced_at
+                    .is_some_and(|at| now.saturating_duration_since(at) < underlay_period);
+            if !pictures_only && !underlay_waiting && (!exiting || held || record_handoff) {
+                let mut underlay_markup = markup_now();
+                if let Some(d) = &mut underlay_markup.drawing {
+                    d.dirty = (!w.drawing_dirty.is_empty()).then_some(w.drawing_dirty.as_slice());
+                }
+                let underlay_view = OverlayView {
+                    selection,
+                    bar: &s.bar,
+                    strip,
+                    focus,
+                    monitor: origin,
+                    dim,
+                    size_label: None,
+                    dark: s.dark,
+                    accent: s.accent,
+                    motion: &motion,
+                    backdrop: &w.backdrop,
+                    transparency: s.transparency,
+                    exiting,
+                    markup: underlay_markup,
+                };
+                let underlay_done = if let Some(img) = w.image.as_ref() {
+                    w.underlay
+                        .update(&self.renderer, &w.stack, img, &underlay_view)?
+                } else {
+                    snip_render::UnderlayUpdate::default()
+                };
+                w.drawing_dirty.clear();
+                if underlay_done.changed {
+                    commit = true;
+                }
+                if underlay_done.painted_px > 0 {
+                    underlay_painted = true;
+                    if !presented_marks {
+                        self.paints += 1;
+                        self.marks_px = underlay_done.painted_px;
+                    } else {
+                        self.marks_px = self.marks_px.saturating_add(underlay_done.painted_px);
+                    }
+                }
+            }
+            if presented_marks || !frame_driven {
+                w.underlay_paced_at = None;
+            } else if underlay_painted {
+                w.underlay_paced_at = Some(now);
+            }
             // Still at `now` means this frame is the final one; a painted dim that rises
             // (or returns from the colour picker) needs the next frame too, and so do marks
             // still held back for their frame.
             w.stale = moving
+                || fallback_marks_pending
+                || underlay_waiting
                 || (painted_dim && (rising || picker_running))
                 || (w.veiled && w.unveil_tries > 0);
             w.marks_waiting = marks_animating
+                || fallback_marks_pending
+                || (selection_on_marks && motion.exiting_marks_fade.is_some())
                 || !w.picture_shown
                 || w.marks.presented.is_none()
                 || (painted_dim && (rising || picker_running))
@@ -1201,6 +1385,8 @@ impl State {
                     };
                     w.stack.fade_marks(&exit_marks_curve)?;
                     w.line_exit()?;
+                    w.selection_line_exit(&exit_marks_curve)?;
+                    w.underlay_exit(&exit_marks_curve)?;
                     w.hint_exit(&exit_marks_curve)?;
                 } else {
                     // The entrance: begun a frame back, so the dim's first visible step
@@ -1403,47 +1589,35 @@ impl State {
         for w in &mut self.windows {
             w.stale = true;
         }
-        // Fast-path during paced drags (`frame_driven`): on 1-8 kHz mice, most `WM_MOUSEMOVE`
-        // calls arrive while every window is waiting for its next frame signal or held on a
-        // post-immediate cooldown. Skip building `Motion` snapshots, `dim_bands`, and
-        // `frame_key()` hashes when no window can present now; `on_frame` will paint once at
-        // the swap chain signal or cooldown deadline with the latest state.
+        // Per-output pacing during frame-driven drags (`frame_driven`): on 1-8 kHz mice,
+        // `WM_MOUSEMOVE` calls arrive while an output is still waiting for its next frame
+        // signal, compositor clock refresh (for underlay ink), or post-immediate cooldown.
+        // Decide waiting per output so an idle second monitor never defeats coalescing on the
+        // active drawing monitor, and skip `Motion` / `dim_bands` / `frame_key()` work
+        // altogether when every output waits.
+        const STACK_SKIP: usize = 16;
+        let mut skip_stack = [windows::Win32::Foundation::HWND::default(); STACK_SKIP];
+        let mut skip_len = 0usize;
+        let mut skip_extra = Vec::new();
         if frame_driven && !self.windows.is_empty() {
             let now = Instant::now();
             let game_ctx = self
                 .session
                 .as_ref()
                 .map(|s| (s.activation, s.full_screen_game));
-            let all_wait = self.windows.iter().all(|w| {
-                let shown_yet = w.picture_shown || w.marks.presented.is_some();
-                let cooldown = active_immediate_cooldown(w.immediate_cooldown_until, now).is_some();
-                let held = cooldown || w.latch.is_some_and(|l| !l.due);
-                if shown_yet && held {
-                    return true;
-                }
-                let since = w.presented_at.map(|at| now.saturating_duration_since(at));
-                let game_input_due = taker == Taker::Input
-                    && game_ctx.is_some_and(|(activation, game)| {
-                        unfocused_game_input_due(
-                            activation,
-                            window_on_game_output(w.monitor.bounds, game),
-                            since,
-                            w.vblank.nominal_period(),
-                        )
-                    });
-                let input_due = !held
-                    && taker == Taker::Input
-                    && (w.vblank.input_frame_due(since) || game_input_due);
-                shown_yet
-                    && !w.signal_taken
-                    && !w.commit_pending
-                    && w.marks.target.frame_waitable().is_some()
-                    && !input_due
-            });
-            if all_wait {
-                let mut armed_cooldown = false;
-                for w in &mut self.windows {
-                    w.marks_waiting = true;
+            let mut all_wait = true;
+            let mut armed_cooldown = false;
+            for w in &mut self.windows {
+                if window_waits_frame_driven(w, now, taker, game_ctx) {
+                    if skip_len < STACK_SKIP {
+                        skip_stack[skip_len] = w.hwnd;
+                        skip_len += 1;
+                    } else {
+                        skip_extra.push(w.hwnd);
+                    }
+                    if !w.signal_taken {
+                        w.marks_waiting = true;
+                    }
                     if let Some(until) = active_immediate_cooldown(w.immediate_cooldown_until, now)
                         && w.latch.is_none()
                     {
@@ -1454,10 +1628,14 @@ impl State {
                         });
                         armed_cooldown = true;
                     }
+                } else {
+                    all_wait = false;
                 }
-                if armed_cooldown {
-                    self.arm_latch_timer();
-                }
+            }
+            if armed_cooldown {
+                self.arm_latch_timer();
+            }
+            if all_wait {
                 if let Some(s) = self.session.as_mut() {
                     s.motion.set_bar_away(bar_away(s), now);
                 }
@@ -1466,7 +1644,10 @@ impl State {
         }
         let painted = self.paint_windows(
             taker,
-            |_| true,
+            |w| {
+                !skip_stack[..skip_len].contains(&w.hwnd)
+                    && (skip_extra.is_empty() || !skip_extra.contains(&w.hwnd))
+            },
             |t, shown, taken, input_due| {
                 let paced = t.frame_waitable().is_some();
                 let waits_for_signal = frame_driven && !input_due;
@@ -1590,17 +1771,28 @@ fn frame_key(
     let shared = frame_key_shared(
         selection, bar, strip, markup, focus, motion, exiting, picking,
     );
-    frame_key_finish(&shared, markup.lens.as_ref(), dim)
+    frame_key_finish(
+        &shared,
+        markup.lens.as_ref(),
+        dim,
+        markup.selection_on_marks,
+    )
 }
 
-/// A window's frame key ([`frame_key`]) from the pass's `shared` part, with its `lens` and
-/// `dim`.
-fn frame_key_finish(shared: &DefaultHasher, lens: Option<&LensView>, dim: f32) -> u64 {
+/// A window's frame key ([`frame_key`]) from the pass's `shared` part, with its `lens`,
+/// `dim`, and whether the selection frame fell back onto `marks`.
+fn frame_key_finish(
+    shared: &DefaultHasher,
+    lens: Option<&LensView>,
+    dim: f32,
+    selection_on_marks: bool,
+) -> u64 {
     let mut h = shared.clone();
     if let Some(l) = lens {
         l.hash_into(&mut h);
     }
     dim.to_bits().hash(&mut h);
+    selection_on_marks.hash(&mut h);
     h.finish()
 }
 
@@ -1646,8 +1838,13 @@ fn frame_key_shared(
     }
     bar.hash(&mut h);
     strip.hash(&mut h);
-    markup.drawing.map(|d| d.revision).hash(&mut h);
-    markup.text.map(|t| t.revision).hash(&mut h);
+    // Quick markup drawings and Scan text word highlights live on `Layers::underlay` except
+    // for Text extractor's settled `lines` view, so they never dirty `marks`'s frame key.
+    let marks_owns_markup = markup.extractor.as_ref().is_some_and(|e| e.lines.is_some());
+    if marks_owns_markup {
+        markup.drawing.map(|d| d.revision).hash(&mut h);
+        markup.text.map(|t| t.revision).hash(&mut h);
+    }
     markup.chips.hash(&mut h);
     markup.flyout.hash(&mut h);
     markup.tooltip.hash(&mut h);
@@ -1655,7 +1852,11 @@ fn frame_key_shared(
     markup.hint.hash(&mut h);
     focus.hash(&mut h);
     snip_render::motion_hash(motion, &mut h);
-    snip_render::scan_motion_hash(motion, &mut h);
+    if marks_owns_markup {
+        snip_render::scan_motion_hash(motion, &mut h);
+    } else {
+        snip_render::chips_motion_hash(motion, &mut h);
+    }
     motion.border_flash.map(f32::to_bits).hash(&mut h);
     if markup.hint.is_some() {
         motion.hint_fade.map(f32::to_bits).hash(&mut h);
@@ -1765,6 +1966,57 @@ pub(super) fn use_vblank_guard(activation: super::Activation, on_game_output: bo
     !(activation == super::Activation::Unfocused && on_game_output)
 }
 
+/// Most recent time `w` submitted a visual update (either a `marks` swap-chain present or a
+/// compositor `underlay` ink paint during a frame-driven drag).
+fn last_submit_at(w: &Window) -> Option<Instant> {
+    match (w.presented_at, w.underlay_paced_at) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Whether `w` should wait during a `frame_driven` redraw instead of painting immediately.
+///
+/// Counts both `marks` presents and fresh `underlay` ink submissions so an unfocused
+/// full-screen game's `1.25 * nominal_period` shortcut only fires when this output is
+/// genuinely overdue, and applies independently per output.
+fn window_waits_frame_driven(
+    w: &Window,
+    now: Instant,
+    taker: Taker,
+    game_ctx: Option<(super::Activation, Option<Option<Rect>>)>,
+) -> bool {
+    let shown_yet = w.picture_shown || w.marks.presented.is_some();
+    if !shown_yet {
+        return false;
+    }
+    let cooldown = active_immediate_cooldown(w.immediate_cooldown_until, now).is_some();
+    let held = cooldown || w.latch.is_some_and(|l| !l.due);
+    if held {
+        return true;
+    }
+    let since = last_submit_at(w).map(|at| now.saturating_duration_since(at));
+    let game_input_due = taker == Taker::Input
+        && game_ctx.is_some_and(|(activation, game)| {
+            unfocused_game_input_due(
+                activation,
+                window_on_game_output(w.monitor.bounds, game),
+                since,
+                w.vblank.nominal_period(),
+            )
+        });
+    let input_due = taker == Taker::Input && (w.vblank.input_frame_due(since) || game_input_due);
+    let waits_for_marks = !w.signal_taken && w.marks.target.frame_waitable().is_some();
+    let underlay_period = w
+        .vblank
+        .nominal_period()
+        .unwrap_or(Duration::from_millis(16));
+    let waits_for_clock = w.signal_taken
+        && w.underlay_paced_at
+            .is_some_and(|at| now.saturating_duration_since(at) < underlay_period);
+    (waits_for_marks || waits_for_clock) && !w.commit_pending && !input_due
+}
+
 /// Whether input during a frame-driven drag on an unfocused full-screen game output should
 /// bypass `all_wait` and present immediately (`Taker::Input` with `SyncInterval = 0`),
 /// using the same known-refresh-rate and known-gap guard as [`use_immediate_present`].
@@ -1866,8 +2118,8 @@ mod key_tests {
             )
         };
         let shared = frame_key_shared(&selection, &bar, None, &markup, None, &motion, false, false);
-        assert_eq!(frame_key_finish(&shared, None, 0.5), alone(0.5));
-        assert_eq!(frame_key_finish(&shared, None, 0.3), alone(0.3));
+        assert_eq!(frame_key_finish(&shared, None, 0.5, false), alone(0.5));
+        assert_eq!(frame_key_finish(&shared, None, 0.3, false), alone(0.3));
         assert_ne!(alone(0.5), alone(0.3));
     }
 
