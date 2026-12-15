@@ -389,39 +389,49 @@ fn group_row_candidate(z: &Zone, r: Rect) -> bool {
 }
 
 /// True when `rows` contains at least [`GROUP_ROW_MIN_COUNT`] vertically stacked `Group`
-/// rows sharing the same `left` and `width` within [`GROUP_ROW_ALIGN_PX`].
+/// rows whose `left` values and `width` values each span at most [`GROUP_ROW_ALIGN_PX`].
 fn has_aligned_group_rows(rows: &mut [Rect]) -> bool {
     if rows.len() < GROUP_ROW_MIN_COUNT {
         return false;
     }
     rows.sort_unstable_by_key(|r| (r.left, r.width()));
+    let mut by_width: Vec<Rect> = Vec::new();
     let mut ys: Vec<(i32, i32)> = Vec::new();
     for i in 0..rows.len() {
-        let anchor = rows[i];
-        if i > 0 && anchor.left == rows[i - 1].left && anchor.width() == rows[i - 1].width() {
+        let min_left = rows[i].left;
+        if i > 0 && min_left == rows[i - 1].left {
             continue;
         }
-        ys.clear();
-        for r in &rows[i..] {
-            if r.left.abs_diff(anchor.left) > GROUP_ROW_ALIGN_PX {
-                break;
-            }
-            if r.width().abs_diff(anchor.width()) <= GROUP_ROW_ALIGN_PX {
-                ys.push((r.top, r.bottom));
-            }
-        }
-        if ys.len() < GROUP_ROW_MIN_COUNT {
+        let end =
+            i + rows[i..].partition_point(|r| r.left.abs_diff(min_left) <= GROUP_ROW_ALIGN_PX);
+        if end - i < GROUP_ROW_MIN_COUNT {
             continue;
         }
-        ys.sort_unstable_by_key(|&(top, bottom)| (bottom, top));
-        let mut count = 1usize;
-        let mut prev_bottom = ys[0].1;
-        for &(top, bottom) in &ys[1..] {
-            if top.saturating_add(GROUP_ROW_OVERLAP_PX) >= prev_bottom && bottom > prev_bottom {
-                count += 1;
-                prev_bottom = bottom;
-                if count >= GROUP_ROW_MIN_COUNT {
-                    return true;
+        by_width.clear();
+        by_width.extend_from_slice(&rows[i..end]);
+        by_width.sort_unstable_by_key(Rect::width);
+        for j in 0..by_width.len() {
+            let min_width = by_width[j].width();
+            if j > 0 && min_width == by_width[j - 1].width() {
+                continue;
+            }
+            let w_end =
+                j + by_width[j..].partition_point(|r| r.width() - min_width <= GROUP_ROW_ALIGN_PX);
+            if w_end - j < GROUP_ROW_MIN_COUNT {
+                continue;
+            }
+            ys.clear();
+            ys.extend(by_width[j..w_end].iter().map(|r| (r.top, r.bottom)));
+            ys.sort_unstable_by_key(|&(top, bottom)| (bottom, top));
+            let mut count = 1usize;
+            let mut prev_bottom = ys[0].1;
+            for &(top, bottom) in &ys[1..] {
+                if top.saturating_add(GROUP_ROW_OVERLAP_PX) >= prev_bottom && bottom > prev_bottom {
+                    count += 1;
+                    prev_bottom = bottom;
+                    if count >= GROUP_ROW_MIN_COUNT {
+                        return true;
+                    }
                 }
             }
         }
@@ -3810,6 +3820,37 @@ mod tests {
                 HostDocument::Sparse
             ),
             "fewer than 3 generic Group rows must remain sparse"
+        );
+        // Widths 100/96/104 at lefts 100/101/102 are each within 4 px of the first row,
+        // but span 8 px across the group (> GROUP_ROW_ALIGN_PX) and must remain sparse.
+        let wide_spread_rows = [
+            doc,
+            part(50_026, rect(100, 120, 200, 156), 2),
+            part(50_026, rect(101, 156, 197, 192), 2),
+            part(50_026, rect(102, 192, 206, 228), 2),
+        ];
+        assert!(
+            sparse(&ZoneTree::new(window, wide_spread_rows)),
+            "Group rows whose widths span more than 4 px across the set must stay sparse"
+        );
+        assert!(
+            matches!(
+                host_document_state(window, &wide_spread_rows, &[]),
+                HostDocument::Sparse
+            ),
+            "Group rows with an 8 px width spread inside Document must stay sparse"
+        );
+        // Widths 102/100/100 at lefts 100/101/102 span only 2 px across both left and width,
+        // even though the leftmost row is wider than the others.
+        let tight_spread_rows = [
+            doc,
+            part(50_026, rect(100, 120, 202, 156), 2),
+            part(50_026, rect(101, 156, 201, 192), 2),
+            part(50_026, rect(102, 192, 202, 228), 2),
+        ];
+        assert!(
+            !sparse(&ZoneTree::new(window, tight_spread_rows)),
+            "Group rows within a 4 px spread across all rows must count as non-sparse"
         );
 
         // Three stacked aligned generic Group rows (same x/width within a few px) count as

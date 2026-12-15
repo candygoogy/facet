@@ -134,7 +134,17 @@ impl ZoneScale {
         let r = &z.rect;
         let min_area = match z.control {
             50_012 | 50_014 | 50_020 | 50_027 | 50_038 => return false,
-            c if is_compact_control(c) => self.default_area_px,
+            // Buttons, selectable items, links and compact input controls.
+            50_000
+            | 50_002..=50_005
+            | 50_007
+            | 50_011
+            | 50_013
+            | 50_019
+            | 50_024
+            | 50_029
+            | 50_031
+            | 50_035 => self.default_area_px,
             _ => self.content_area_px,
         };
         // Only a zone under the usual side pays for the look at its type.
@@ -144,14 +154,10 @@ impl ZoneScale {
     }
 }
 
-/// Buttons, selectable items, links and compact input controls that light at
-/// [`DEFAULT_LEVEL_AREA_DIP2`] instead of [`CONTENT_AREA_DIP2`].
-fn is_compact_control(control: u16) -> bool {
-    matches!(
-        control,
-        50_000 | 50_002
-            ..=50_005 | 50_007 | 50_011 | 50_013 | 50_019 | 50_024 | 50_029 | 50_031 | 50_035
-    )
+/// Generic container control types (unread 0, Custom, Group, Window, Pane) that should not
+/// overwrite a more specific equal-rect, equal-depth sibling during near-rect merging.
+fn is_generic_container(control: u16) -> bool {
+    matches!(control, 0 | 50_025 | 50_026 | 50_032 | 50_033)
 }
 
 /// One UI Automation element from a window snapshot, in pre-order (every parent before its
@@ -250,11 +256,14 @@ pub struct Zone {
 impl Zone {
     /// A label filling a control is still part of that control. Losing its
     /// type would demote the whole rectangle to a wheel-only text level.
-    fn merge_inner(&mut self, inner: Zone) {
+    /// Returns `true` when `self`'s kind/control was replaced by `inner`.
+    fn merge_inner(&mut self, inner: Zone) -> bool {
         if self.kind != ZoneKind::Window && inner.control != 50_020 {
             self.kind = inner.kind;
             self.control = inner.control;
+            return true;
         }
+        false
     }
 
     /// What the zone is, in everyday words, for the breadcrumb the wheel shows: "Window",
@@ -418,23 +427,16 @@ impl ZoneTree {
         }
         let count = input.len();
         // Larger first, so every parent is placed before its children; among equals, outer
-        // kind comes first, then non-default / generic kinds before hover-eligible and
-        // interactive controls (so the interactive control wins `merge_inner`), then
-        // shallower source depth and input order. Input orders are distinct, so an unstable
-        // sort gives the same order.
-        input.sort_unstable_by_key(|(i, z)| {
-            (
-                std::cmp::Reverse(area(&z.rect)),
-                z.kind,
-                scale.worth_default(z),
-                is_compact_control(z.control),
-                z.depth,
-                *i,
-            )
-        });
+        // kind and shallower source depth come first, then input order. Input orders are
+        // distinct, so an unstable sort gives the same order.
+        input
+            .sort_unstable_by_key(|(i, z)| (std::cmp::Reverse(area(&z.rect)), z.kind, z.depth, *i));
         let mut zones = Vec::with_capacity(count + 1);
         zones.push(root);
-        // Per placed zone: its input order (to keep children in it) and its parent.
+        // Per placed zone: the input depth of the zone whose control it currently holds,
+        // its input order (to keep children in it) and its parent.
+        let mut source_depth = Vec::with_capacity(count + 1);
+        source_depth.push(0u16);
         let mut order = Vec::with_capacity(count + 1);
         order.push(0u32);
         let mut parents = Vec::with_capacity(count + 1);
@@ -471,7 +473,19 @@ impl ZoneTree {
                 l = next;
             }
             if scale.near(&zones[parent].rect, r) {
-                zones[parent].merge_inner(zone);
+                // Keep a more specific control (e.g. a Button emitted at the same depth
+                // after an empty wrapper was dropped) from being overwritten by an
+                // identical-rect, identical-depth generic container sibling, without
+                // disturbing input order or deeper child merges.
+                let keep_specific_sibling = zone.rect == zones[parent].rect
+                    && zone.kind == zones[parent].kind
+                    && zone.depth == source_depth[parent]
+                    && zones[parent].control != 50_020
+                    && !is_generic_container(zones[parent].control)
+                    && is_generic_container(zone.control);
+                if !keep_specific_sibling && zones[parent].merge_inner(zone) {
+                    source_depth[parent] = source_depth[parent].max(zone.depth);
+                }
                 continue;
             }
             let Ok(id) = u32::try_from(zones.len()) else {
@@ -479,6 +493,7 @@ impl ZoneTree {
             };
             let depth = zones[parent].depth.saturating_add(1);
             zones.push(Zone { depth, ..zone });
+            source_depth.push(zone.depth);
             order.push(i as u32);
             parents.push(parent as u32);
             let (c0, r0) = grid.col_row(r.left, r.top);
@@ -2014,5 +2029,75 @@ mod tests {
         let picked = ZoneLevel::default().build(&mut chain, scale);
         assert_eq!(picked.map(|z| z.rect), Some(btn));
         assert_eq!(picked.map(|z| z.control), Some(50_000));
+    }
+
+    #[test]
+    fn equal_area_pane_wrapping_progress_bar_keeps_progress_bar_wheel_only() {
+        let raw = |rect, parent, control| RawPart {
+            rect,
+            parent,
+            control,
+            skip: false,
+        };
+        let bar = rect(100, 100, 300, 124);
+        // 200x24 Pane wrapping an identical ProgressBar: the deeper ProgressBar must win
+        // the equal-area merge and stay wheel-only instead of letting the Pane light by default.
+        let parts =
+            clip_parts_to_ancestors(WINDOW, &[raw(bar, None, 50_033), raw(bar, Some(0), 50_012)]);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].depth, 1);
+        assert_eq!(parts[1].depth, 2);
+
+        let scale = ZoneScale::new(100);
+        let tree = ZoneTree::at_scale(WINDOW, parts, scale);
+        let mut chain = tree.chain(Point { x: 200, y: 112 });
+        assert_eq!(chain.len(), 2);
+        assert_eq!(
+            chain[1].control, 50_012,
+            "deeper ProgressBar must win equal-area merge over wrapping Pane"
+        );
+        assert!(!scale.worth_default(&chain[1]));
+        let picked = ZoneLevel::default().build(&mut chain, scale);
+        assert_eq!(
+            picked.map(|z| z.kind),
+            Some(ZoneKind::Window),
+            "wheel-only ProgressBar must not light by default"
+        );
+    }
+
+    #[test]
+    fn identical_text_sibling_does_not_promote_earlier_button_over_overlapping_button() {
+        let part = |rect, control| Zone {
+            rect,
+            kind: ZoneKind::Part,
+            depth: 1,
+            control,
+        };
+        let btn_a = rect(100, 100, 200, 140);
+        let btn_b = rect(150, 100, 250, 140);
+        // Button A, overlapping Button B (later -> on top in overlap), then a Text sibling
+        // identical to A. Merging Text into A must not give A Text's later input order and
+        // steal B's hover in the overlap.
+        let scale = ZoneScale::new(100);
+        let tree = ZoneTree::at_scale(
+            WINDOW,
+            [
+                part(btn_a, 50_000),
+                part(btn_b, 50_000),
+                part(btn_a, 50_020),
+            ],
+            scale,
+        );
+        let mut overlap = tree.chain(Point { x: 175, y: 120 });
+        let picked = ZoneLevel::default().build(&mut overlap, scale);
+        assert_eq!(
+            picked.map(|z| z.rect),
+            Some(btn_b),
+            "Button B must keep hover in the overlap with Button A"
+        );
+        let mut a_only = tree.chain(Point { x: 125, y: 120 });
+        let picked_a = ZoneLevel::default().build(&mut a_only, scale);
+        assert_eq!(picked_a.map(|z| z.rect), Some(btn_a));
+        assert_eq!(picked_a.map(|z| z.control), Some(50_000));
     }
 }
