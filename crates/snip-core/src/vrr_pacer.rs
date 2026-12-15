@@ -82,8 +82,20 @@ const ACTIVE_FIXED_STREAK: u8 = 2;
 
 /// How often an active fixed-rate backoff takes a refresh statistics sample during a slow input
 /// stream (~4 requests/s while backed off), bounding VRR confirmation for in-band switches and
-/// slow ramps to ~250 ms without losing fixed-desktop savings.
+/// slow ramps without losing fixed-desktop savings.
 const FIXED_RESAMPLE: Duration = Duration::from_millis(250);
+
+/// Maximum baseline sample age and measured QPC span trusted for a nominal confirmation outside
+/// periodic resampling (pre-backoff confirmation and `BackoffProbe::Confirm`). Exceeds one
+/// [`PROBE_BUDGET_REFILL`] (143 ms) plus normal wake spacing so drained-bucket recovery never
+/// livelocks, while bounding VRR dilution of a switch starting inside the baseline span to
+/// `< 33.1 ms` (and `< 11.2 ms` at 18 ms VRR).
+const CONFIRM_MAX_SPAN: Duration = Duration::from_millis(180);
+
+/// Maximum baseline sample age and measured QPC span trusted for a nominal periodic
+/// [`FIXED_RESAMPLE`], `Jump`, or `SustainedShift` probe inside backoff. Covers a full
+/// [`FIXED_RESAMPLE`] interval plus wake rounding while bounding VRR dilution to `< 55.1 ms`.
+const RESAMPLE_MAX_SPAN: Duration = Duration::from_millis(300);
 
 /// Consecutive nominal-rate stretch probe intervals required before engaging fixed-rate backoff,
 /// preventing a single 1-refresh DWM jitter frame at the start of a VRR drag from locking out
@@ -116,17 +128,40 @@ const _: () = assert!(BACKOFF_SHIFT_STREAK >= 2);
 /// follows ongoing jitter and expires old extremes within one [`FIXED_RESAMPLE`] period.
 const BACKOFF_WINDOW_CAP: usize = 16;
 
-/// Token-bucket refill interval in fixed-rate mode (~4.44 requests/s asymptotic cap, slightly
-/// faster than [`FIXED_RESAMPLE`] = 250 ms so steady fixed-rate resampling recovers burst
-/// headroom for wake-2 VRR detection while structurally capping every fixed-rate probe across
-/// backoff entries, exits, and rebuilds).
-const BACKOFF_BUDGET_REFILL: Duration = Duration::from_millis(225);
+/// Standalone fixed-rate probe limiter refill interval (`143 ms`):
+/// - `6 * 143 ms = 858 ms <= 1000 ms < 1001 ms = 7 * 143 ms`, so combined with
+///   [`PROBE_BUDGET_BURST`] = 6 every closed 1 s window allows at most [`PROBE_MAX_PER_SEC`] = 12
+///   statistics requests regardless of waits, snapshots, idle gaps, or resets.
+/// - Two full refills take `2 * 143 ms = 286 ms`, guaranteeing that even from zero credit after a
+///   false alarm plus display invalidation, every sustained VRR switch confirms within 330 ms.
+const PROBE_BUDGET_REFILL: Duration = Duration::from_millis(143);
 
-/// Maximum burst capacity of the pacer-owned fixed-rate statistics token bucket (covers the 3
-/// initial confirmation probes plus 3 immediate discovery/relearning probes without resetting
-/// across backoff exits or rebuilds, capping any 1 s fixed-rate sliding window to `<= 10`
-/// requests).
-const BACKOFF_BUDGET_BURST: u32 = 6;
+/// Maximum burst capacity of [`ProbeRateLimiter`] (in tokens). Covers 3 initial fixed-rate
+/// confirmation probes plus immediate wake-2 VRR switch or stale-spike recovery (`3 + 3 = 6`).
+const PROBE_BUDGET_BURST: u32 = 6;
+
+/// Reserved floor of [`ProbeRateLimiter`] (in tokens). Ordinary backoff probes (`Resample`,
+/// `Jump`, `SustainedShift`) may only spend down to this floor; switch-confirmation probes
+/// (`BackoffProbe::Confirm` and pre-backoff probes) may spend the reserved token down to zero.
+const PROBE_BUDGET_RESERVE: u32 = 1;
+
+/// Exact provable upper bound on fixed-rate stretch-probe statistics requests (`on_signal_wake`
+/// returning `true`) in any closed 1-second window across every input sequence.
+#[cfg(test)]
+const PROBE_MAX_PER_SEC: u32 =
+    PROBE_BUDGET_BURST + (1_000_000_000u128 / PROBE_BUDGET_REFILL.as_nanos()) as u32;
+
+const _: () = {
+    let cost_ns = PROBE_BUDGET_REFILL.as_nanos();
+    let max_per_sec = PROBE_BUDGET_BURST as u128 + (1_000_000_000u128 / cost_ns);
+    assert!(cost_ns > 0);
+    assert!(PROBE_BUDGET_RESERVE >= 1);
+    assert!(PROBE_BUDGET_BURST >= PROBE_BUDGET_RESERVE + 2);
+    assert!(FIXED_RESAMPLE.as_nanos() >= cost_ns);
+    assert!(max_per_sec == 12);
+    // Proof check: (max_per_sec + 1) requests exceed full initial burst + 1 s of continuous refill.
+    assert!(cost_ns * (max_per_sec + 1) > cost_ns * (PROBE_BUDGET_BURST as u128) + 1_000_000_000);
+};
 
 /// Direction of an out-of-band wake spacing excursion during fixed-rate backoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,25 +186,19 @@ enum BackoffProbe {
     Confirm,
 }
 
-/// Single-wake follow-up state carried inside [`FixedBackoffState`] instead of separate
-/// `pending_backoff`, `suspended_backoff`, or jump-latch fields.
+/// Single-wake follow-up state carried inside [`FixedBackoffState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FollowUp {
     /// Normal backed-off state.
     None,
     /// Previous wake was a single nominal jump probe against an older baseline: if the very
-    /// next wake is also outside the band, probe it (budget permitting) for a crisp 1-wake
-    /// delta so diluted wake-1 VRR switches still confirm on wake 2.
+    /// next wake is also outside the band, probe it (ordinary budget permitting) for a crisp
+    /// 1-wake delta so diluted wake-1 VRR switches still confirm on wake 2.
     NominalJump,
-    /// Previous backoff probe was inconclusive (non-advancing counter): probe on the next
-    /// stretched wake (standard budget permitting) to confirm VRR, resume backoff if back
-    /// in-band, or drop backoff to relearn.
-    ConfirmNext,
-    /// Previous backoff probe measured a stretched short-span jump or an ambiguous (> 1.05x)
-    /// refresh average: probe on the next stretched wake, permitting at most one token of
-    /// bounded overdraft (repaid by subsequent refills) so confirmation never waits another full
-    /// refill period.
-    ConfirmStretched,
+    /// Previous backoff probe was stretched (short span), ambiguous (`> 1.05x`), or inconclusive
+    /// (stale/too-old baseline): probe on the next stretched wake using the reserved floor so
+    /// confirmation runs immediately without waiting for an ordinary refill.
+    Confirm,
 }
 
 /// Fixed-capacity ring of recent stretched wakes `(timestamp, waited)` while backed off.
@@ -253,26 +282,41 @@ impl RecentWaits {
     }
 }
 
-/// Exact integer-nanosecond token bucket bounding every statistics request in fixed-rate mode.
-/// Owned directly by [`VrrPacer`] so backoff exits and rebuilds cannot mint fresh tokens; reset
-/// only on idle boundaries (`>= VRR_IDLE_RECHECK`), monitor/display changes, or session/VRR
-/// transitions. Permits at most one token of bounded overdraft (`credit_ns >= -cost_ns`) strictly
-/// when confirming a stretched or ambiguous probe, repaid by subsequent refills.
+/// Spending tier for [`ProbeRateLimiter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeTier {
+    /// Ordinary backoff probes (`Resample`, `Jump`, `SustainedShift`): may only spend down to
+    /// the reserved floor (`credit_ns >= reserve_ns + cost_ns`), guaranteeing that a follow-up
+    /// `Confirm` always has immediate reserved credit.
+    Ordinary,
+    /// Switch-confirmation probes (`BackoffProbe::Confirm` and pre-backoff probes): may spend
+    /// into the reserved floor (`credit_ns >= cost_ns`, never below zero).
+    Reserved,
+}
+
+/// Standalone, exact integer-nanosecond token bucket bounding every fixed-rate stretch-probe
+/// statistics request (`VrrPacer::on_signal_wake`). Completely separate from detection state:
+/// no reset path (idle gaps, display invalidation, session recovery, VRR transitions, or backoff
+/// rebuilds) ever clears or refills it outside elapsed monotonic time.
 #[derive(Debug, Clone, Copy)]
-struct TokenBucket {
-    /// Available credit in nanoseconds (`-cost_ns..=cap_ns`), where 1 request costs
-    /// `BACKOFF_BUDGET_REFILL.as_nanos()`.
-    credit_ns: i128,
+struct ProbeRateLimiter {
+    /// Available credit in nanoseconds (`0..=cap_ns()`), where 1 request costs
+    /// `PROBE_BUDGET_REFILL.as_nanos()`.
+    credit_ns: u128,
     last_refill: Instant,
 }
 
-impl TokenBucket {
-    fn cost_ns() -> i128 {
-        BACKOFF_BUDGET_REFILL.as_nanos() as i128
+impl ProbeRateLimiter {
+    const fn cost_ns() -> u128 {
+        PROBE_BUDGET_REFILL.as_nanos()
     }
 
-    fn cap_ns() -> i128 {
-        Self::cost_ns().saturating_mul(i128::from(BACKOFF_BUDGET_BURST))
+    const fn cap_ns() -> u128 {
+        Self::cost_ns().saturating_mul(PROBE_BUDGET_BURST as u128)
+    }
+
+    const fn reserve_ns() -> u128 {
+        Self::cost_ns().saturating_mul(PROBE_BUDGET_RESERVE as u128)
     }
 
     fn new(now: Instant) -> Self {
@@ -282,9 +326,8 @@ impl TokenBucket {
         }
     }
 
-    fn try_take(&mut self, now: Instant, allow_overdraft: bool) -> bool {
-        let elapsed_ns = i128::try_from(now.saturating_duration_since(self.last_refill).as_nanos())
-            .unwrap_or_else(|_| Self::cap_ns());
+    fn try_take(&mut self, now: Instant, tier: ProbeTier) -> bool {
+        let elapsed_ns = now.saturating_duration_since(self.last_refill).as_nanos();
         if elapsed_ns > 0 {
             self.credit_ns = self
                 .credit_ns
@@ -293,7 +336,10 @@ impl TokenBucket {
             self.last_refill = now;
         }
         let cost = Self::cost_ns();
-        let min_required = if allow_overdraft { 0 } else { cost };
+        let min_required = match tier {
+            ProbeTier::Ordinary => Self::reserve_ns().saturating_add(cost),
+            ProbeTier::Reserved => cost,
+        };
         if self.credit_ns >= min_required {
             self.credit_ns -= cost;
             true
@@ -306,8 +352,7 @@ impl TokenBucket {
 /// Active fixed-rate backoff state: holds the periodic [`FIXED_RESAMPLE`] and window-relearn
 /// deadlines, the learned spacing range `[lo, hi]` derived from [`RecentWaits`], the baseline
 /// statistics sample, the consecutive same-side shift counter, and the single-wake [`FollowUp`]
-/// / `pending_probe` state. Request rate limiting lives on [`VrrPacer::fixed_budget`] so exits
-/// and rebuilds never reset the budget.
+/// / `pending_probe` state. Rate limiting lives separately in [`VrrPacer::probe_limiter`].
 #[derive(Debug, Clone, Copy)]
 struct FixedBackoffState {
     next_resample: Instant,
@@ -315,7 +360,6 @@ struct FixedBackoffState {
     range: Option<(Duration, Duration)>,
     recent: RecentWaits,
     last_sample: StretchProbe,
-    last_sample_at: Instant,
     shift_side: Option<ShiftSide>,
     shift_streak: u8,
     follow_up: FollowUp,
@@ -343,7 +387,6 @@ impl FixedBackoffState {
             range,
             recent,
             last_sample,
-            last_sample_at: now,
             shift_side: None,
             shift_streak: 0,
             follow_up: FollowUp::None,
@@ -418,10 +461,7 @@ impl FixedBackoffState {
             }
         }
 
-        let want = if matches!(
-            self.follow_up,
-            FollowUp::ConfirmNext | FollowUp::ConfirmStretched
-        ) {
+        let want = if self.follow_up == FollowUp::Confirm {
             Some(BackoffProbe::Confirm)
         } else if now >= self.next_resample {
             Some(BackoffProbe::Resample)
@@ -445,8 +485,22 @@ impl FixedBackoffState {
 /// Previous sample captured on a stretched wake while confirming VRR.
 #[derive(Debug, Clone, Copy)]
 struct StretchProbe {
+    at: Instant,
     sample: Option<SwapSample>,
     comp: Option<DetailedCounts>,
+}
+
+/// Classification of a refresh interval between two [`StretchProbe`] samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SampleVerdict {
+    /// Measured refresh period strictly exceeded `VRR_PERIOD_FACTOR * nominal`.
+    Stretched,
+    /// Measured refresh period fell in `(FIXED_PERIOD_FACTOR, VRR_PERIOD_FACTOR] * nominal`.
+    Ambiguous,
+    /// Measured refresh period was `<= FIXED_PERIOD_FACTOR * nominal` within the trusted span.
+    Nominal,
+    /// No advancing refresh delta, or baseline span exceeded the trusted nominal window.
+    Unavailable,
 }
 
 /// Snapshot captured once when an active VRR interaction settles, used on the next interaction
@@ -475,13 +529,11 @@ pub(crate) struct VrrPacer {
     /// a slower input stream (e.g. 125 Hz drag at 240 Hz), taking a periodic [`FIXED_RESAMPLE`]
     /// sample every 250 ms and relearning `[lo, hi]` from recent waits.
     fixed_backoff: Option<FixedBackoffState>,
-    /// Persistent token bucket bounding every statistics request in fixed-rate mode across
-    /// backoff entries, exits, and rebuilds. Lazily initialized on the first stretched probe
-    /// (never touched on steady fixed 240 Hz) and reset only on idle or display/mode changes.
-    fixed_budget: Option<TokenBucket>,
-    /// One-wake flag permitting a single bounded overdraft token on the next pre-backoff
-    /// stretched probe after an ambiguous (> 1.05x nominal) cross-frame measurement.
-    confirm_overdraft: bool,
+    /// Standalone rate limiter bounding every fixed-rate stretch-probe request across all
+    /// detection state, idle gaps, display invalidations, session recoveries, VRR transitions, and
+    /// backoff rebuilds. Lazily initialized on the first stretched probe (never touched on steady
+    /// fixed 240 Hz) and never reset.
+    probe_limiter: Option<ProbeRateLimiter>,
     /// Consecutive nominal-rate intervals seen during stretch probing before engaging backoff.
     fixed_confirm_streak: u8,
     /// First confirmed nominal wake `(timestamp, waited)` of the current confirmation streak
@@ -529,8 +581,7 @@ impl VrrPacer {
             last_present_at: None,
             stretch_probe: None,
             fixed_backoff: None,
-            fixed_budget: None,
-            confirm_overdraft: false,
+            probe_limiter: None,
             fixed_confirm_streak: 0,
             first_confirm_wait: None,
             last_probe_waited: None,
@@ -579,11 +630,10 @@ impl VrrPacer {
     }
 
     /// Activates VRR mode and clears fixed-rate probing/backoff and active-recheck state.
+    /// Does not touch [`Self::probe_limiter`].
     fn activate_vrr(&mut self) {
         self.vrr_active = true;
         self.stretch_probe = None;
-        self.fixed_budget = None;
-        self.confirm_overdraft = false;
         self.clear_fixed_backoff();
         self.active_recheck_at = None;
         self.active_snap = None;
@@ -592,12 +642,11 @@ impl VrrPacer {
     }
 
     /// Clears confirmed VRR state and disarms any pending drag cooldown timer.
+    /// Does not touch [`Self::probe_limiter`].
     fn clear_vrr(&mut self) {
         self.disarm_cooldown();
         self.vrr_active = false;
         self.stretch_probe = None;
-        self.fixed_budget = None;
-        self.confirm_overdraft = false;
         self.idle_snap = None;
         self.active_recheck_at = None;
         self.active_snap = None;
@@ -628,22 +677,21 @@ impl VrrPacer {
     }
 
     /// Clears the fixed-rate probe backoff (e.g. on window activation, when a VRR game may
-    /// have just appeared behind the editor) without resetting [`Self::fixed_budget`]. Zero
+    /// have just appeared behind the editor) without touching [`Self::probe_limiter`]. Zero
     /// syscalls.
     pub(crate) fn clear_fixed_backoff(&mut self) {
         self.fixed_backoff = None;
         self.stretch_probe = None;
-        self.confirm_overdraft = false;
         self.reset_fixed_confirm();
     }
 
-    /// Draws one token from the persistent fixed-rate statistics bucket, lazily initializing it
-    /// on the first stretched probe since the last idle or display reset.
-    fn take_fixed_budget(&mut self, now: Instant, allow_overdraft: bool) -> bool {
-        let bucket = self
-            .fixed_budget
-            .get_or_insert_with(|| TokenBucket::new(now));
-        bucket.try_take(now, allow_overdraft)
+    /// Draws one token from the standalone [`ProbeRateLimiter`], lazily initializing it on the
+    /// very first stretched probe. Never touched on steady fixed 240 Hz, and never reset.
+    fn take_probe_budget(&mut self, now: Instant, tier: ProbeTier) -> bool {
+        let limiter = self
+            .probe_limiter
+            .get_or_insert_with(|| ProbeRateLimiter::new(now));
+        limiter.try_take(now, tier)
     }
 
     /// Checks whether `hwnd` moved onto a different monitor (e.g. from a 240 Hz VRR monitor
@@ -679,7 +727,6 @@ impl VrrPacer {
     pub(crate) fn on_signal_wake(&mut self, now: Instant) -> bool {
         let Some(period) = self.nominal_period else {
             self.stretch_probe = None;
-            self.confirm_overdraft = false;
             return false;
         };
         let Some(from) = self.last_present_at else {
@@ -687,14 +734,11 @@ impl VrrPacer {
         };
         let waited = now.saturating_duration_since(from);
         if waited >= VRR_IDLE_RECHECK {
-            self.stretch_probe = None;
-            self.fixed_budget = None;
             self.clear_fixed_backoff();
             return false;
         }
         if waited.as_secs_f64() <= period.as_secs_f64() * STRETCH_WAIT_FACTOR {
             self.reset_fixed_confirm();
-            self.confirm_overdraft = false;
             if let Some(backoff) = self.fixed_backoff.as_mut() {
                 backoff.pending_probe = None;
                 backoff.reset_shift();
@@ -708,12 +752,14 @@ impl VrrPacer {
                 self.stretch_probe = None;
                 return false;
             };
-            let allow_overdraft =
-                probe == BackoffProbe::Confirm && backoff.follow_up == FollowUp::ConfirmStretched;
-            if !self.take_fixed_budget(now, allow_overdraft) {
+            let tier = if probe == BackoffProbe::Confirm {
+                ProbeTier::Reserved
+            } else {
+                ProbeTier::Ordinary
+            };
+            if !self.take_probe_budget(now, tier) {
                 // Budget exhausted: out-of-range wakes already updated `recent` and `shift_streak`,
-                // and `ConfirmNext` / `ConfirmStretched` / `next_resample` remain pending until
-                // credit refills.
+                // and `Confirm` / `next_resample` remain pending until credit refills.
                 if backoff.follow_up == FollowUp::NominalJump {
                     backoff.follow_up = FollowUp::None;
                 }
@@ -726,11 +772,9 @@ impl VrrPacer {
             self.last_probe_waited = Some(waited);
             return true;
         }
-        let allow_overdraft = self.confirm_overdraft;
-        if !self.take_fixed_budget(now, allow_overdraft) {
+        if !self.take_probe_budget(now, ProbeTier::Reserved) {
             return false;
         }
-        self.confirm_overdraft = false;
         self.last_probe_waited = Some(waited);
         true
     }
@@ -760,7 +804,11 @@ impl VrrPacer {
         let nominal_ticks = qpc_freq as f64 * period.as_secs_f64();
         let threshold = nominal_ticks * VRR_PERIOD_FACTOR;
         let fixed_ceiling = nominal_ticks * FIXED_PERIOD_FACTOR;
-        let cur = StretchProbe { sample, comp };
+        let cur = StretchProbe {
+            at: now,
+            sample,
+            comp,
+        };
 
         // Instant confirmation if DWM target stats directly report a stretched vblank duration.
         if let Some(c) = comp
@@ -777,29 +825,28 @@ impl VrrPacer {
                 self.fixed_backoff = Some(backoff);
                 return false;
             };
-            let swap_ticks =
-                backoff.last_sample.sample.zip(sample).and_then(|(a, b)| {
-                    measured_ticks_from_swap_range(a, b, 1, MAX_RESAMPLE_REFRESHES)
-                });
-            let comp_ticks = backoff
-                .last_sample
-                .comp
-                .zip(comp)
-                .and_then(|(a, b)| measured_ticks_from_comp(a, b, 1, MAX_RESAMPLE_REFRESHES));
-            let stretched = swap_ticks.is_some_and(|ticks| ticks > threshold)
-                || comp_ticks.is_some_and(|ticks| ticks > threshold);
-            let ambiguous = swap_ticks.is_some_and(|ticks| ticks > fixed_ceiling)
-                || comp_ticks.is_some_and(|ticks| ticks > fixed_ceiling);
-            let nominal =
-                !stretched && !ambiguous && (swap_ticks.is_some() || comp_ticks.is_some());
+            let max_nominal_span = if probe_kind == BackoffProbe::Confirm {
+                CONFIRM_MAX_SPAN
+            } else {
+                RESAMPLE_MAX_SPAN
+            };
+            let verdict = measure_interval(
+                backoff.last_sample,
+                cur,
+                now,
+                max_nominal_span,
+                threshold,
+                fixed_ceiling,
+                qpc_freq,
+            );
 
             match probe_kind {
-                BackoffProbe::Resample => {
-                    if stretched {
+                BackoffProbe::Resample => match verdict {
+                    SampleVerdict::Stretched => {
                         self.activate_vrr();
                         return true;
                     }
-                    if nominal {
+                    SampleVerdict::Nominal => {
                         if let Some(r) = backoff.recent.window_range(now) {
                             backoff.range = Some(r);
                         }
@@ -809,7 +856,6 @@ impl VrrPacer {
                             backoff.reset_shift();
                         }
                         backoff.last_sample = cur;
-                        backoff.last_sample_at = now;
                         backoff.next_resample = now + FIXED_RESAMPLE;
                         backoff.next_relearn = now + FIXED_RESAMPLE;
                         backoff.follow_up = if is_immediate_jump {
@@ -821,96 +867,89 @@ impl VrrPacer {
                         self.stretch_probe = None;
                         return false;
                     }
-                    backoff.last_sample = cur;
-                    backoff.last_sample_at = now;
-                    backoff.follow_up = if ambiguous {
-                        FollowUp::ConfirmStretched
-                    } else {
-                        FollowUp::ConfirmNext
-                    };
-                    backoff.reset_shift();
-                    self.fixed_backoff = Some(backoff);
-                    self.stretch_probe = None;
-                    return false;
-                }
+                    SampleVerdict::Ambiguous | SampleVerdict::Unavailable => {
+                        backoff.last_sample = cur;
+                        backoff.follow_up = FollowUp::Confirm;
+                        backoff.reset_shift();
+                        self.fixed_backoff = Some(backoff);
+                        self.stretch_probe = None;
+                        return false;
+                    }
+                },
                 BackoffProbe::Jump => {
                     let was_follow_up = backoff.follow_up == FollowUp::NominalJump;
                     let long_span =
-                        now.saturating_duration_since(backoff.last_sample_at) >= FIXED_RESAMPLE / 2;
-                    if stretched {
-                        if was_follow_up || long_span {
-                            self.activate_vrr();
-                            return true;
-                        }
-                        backoff.last_sample = cur;
-                        backoff.last_sample_at = now;
-                        backoff.follow_up = FollowUp::ConfirmStretched;
-                        backoff.reset_shift();
-                        self.fixed_backoff = Some(backoff);
-                        self.stretch_probe = None;
-                        return false;
-                    }
-                    if nominal {
-                        let outside = backoff.recent.count_outside(now, |w| {
-                            backoff.band_side(w).is_some()
-                                || backoff.immediate_jump_side(w).is_some()
-                        });
-                        if outside >= 2 {
-                            // Prefer the trimmed [2nd_min, 2nd_max] range whenever it already
-                            // covers this wake so a single expiring old extreme is not dragged
-                            // along; fall back to full [min, max] for fresh opposite-side
-                            // alternating pairs (e.g. [7.25, 7.25, 5.76, 8.74]).
-                            let trimmed = backoff.recent.window_range(now);
-                            let covers_current = trimmed
-                                .zip(current_waited)
-                                .is_some_and(|((lo, hi), w)| w >= lo && w <= hi);
-                            backoff.range = if covers_current {
-                                trimmed
-                            } else {
-                                backoff.recent.window_full_range(now)
-                            };
-                            backoff.next_relearn = now + FIXED_RESAMPLE;
-                            backoff.follow_up = FollowUp::None;
-                        } else {
-                            if now >= backoff.next_relearn {
-                                if let Some(r) = backoff.recent.window_range(now) {
-                                    backoff.range = Some(r);
-                                }
-                                backoff.next_relearn = now + FIXED_RESAMPLE;
+                        now.saturating_duration_since(backoff.last_sample.at) >= FIXED_RESAMPLE / 2;
+                    match verdict {
+                        SampleVerdict::Stretched => {
+                            if was_follow_up || long_span {
+                                self.activate_vrr();
+                                return true;
                             }
-                            backoff.follow_up = FollowUp::NominalJump;
+                            backoff.last_sample = cur;
+                            backoff.follow_up = FollowUp::Confirm;
+                            backoff.reset_shift();
+                            self.fixed_backoff = Some(backoff);
+                            self.stretch_probe = None;
+                            return false;
                         }
-                        backoff.reset_shift();
-                        backoff.last_sample = cur;
-                        backoff.last_sample_at = now;
-                        backoff.next_resample = now + FIXED_RESAMPLE;
-                        self.fixed_backoff = Some(backoff);
-                        self.stretch_probe = None;
-                        return false;
+                        SampleVerdict::Nominal => {
+                            let outside = backoff.recent.count_outside(now, |w| {
+                                backoff.band_side(w).is_some()
+                                    || backoff.immediate_jump_side(w).is_some()
+                            });
+                            if outside >= 2 {
+                                // Prefer the trimmed [2nd_min, 2nd_max] range whenever it already
+                                // covers this wake so a single expiring old extreme is not dragged
+                                // along; fall back to full [min, max] for fresh opposite-side
+                                // alternating pairs (e.g. [7.25, 7.25, 5.76, 8.74]).
+                                let trimmed = backoff.recent.window_range(now);
+                                let covers_current = trimmed
+                                    .zip(current_waited)
+                                    .is_some_and(|((lo, hi), w)| w >= lo && w <= hi);
+                                backoff.range = if covers_current {
+                                    trimmed
+                                } else {
+                                    backoff.recent.window_full_range(now)
+                                };
+                                backoff.next_relearn = now + FIXED_RESAMPLE;
+                                backoff.follow_up = FollowUp::None;
+                            } else {
+                                if now >= backoff.next_relearn {
+                                    if let Some(r) = backoff.recent.window_range(now) {
+                                        backoff.range = Some(r);
+                                    }
+                                    backoff.next_relearn = now + FIXED_RESAMPLE;
+                                }
+                                backoff.follow_up = FollowUp::NominalJump;
+                            }
+                            backoff.reset_shift();
+                            backoff.last_sample = cur;
+                            backoff.next_resample = now + FIXED_RESAMPLE;
+                            self.fixed_backoff = Some(backoff);
+                            self.stretch_probe = None;
+                            return false;
+                        }
+                        SampleVerdict::Ambiguous | SampleVerdict::Unavailable => {
+                            backoff.last_sample = cur;
+                            backoff.follow_up = FollowUp::Confirm;
+                            backoff.reset_shift();
+                            self.fixed_backoff = Some(backoff);
+                            self.stretch_probe = None;
+                            return false;
+                        }
                     }
-                    backoff.last_sample = cur;
-                    backoff.last_sample_at = now;
-                    backoff.follow_up = if ambiguous {
-                        FollowUp::ConfirmStretched
-                    } else {
-                        FollowUp::ConfirmNext
-                    };
-                    backoff.reset_shift();
-                    self.fixed_backoff = Some(backoff);
-                    self.stretch_probe = None;
-                    return false;
                 }
-                BackoffProbe::SustainedShift => {
-                    if stretched {
+                BackoffProbe::SustainedShift => match verdict {
+                    SampleVerdict::Stretched => {
                         self.activate_vrr();
                         return true;
                     }
-                    if nominal {
+                    SampleVerdict::Nominal => {
                         if let Some(r) = backoff.recent.window_range(now) {
                             backoff.range = Some(r);
                         }
                         backoff.last_sample = cur;
-                        backoff.last_sample_at = now;
                         backoff.next_resample = now + FIXED_RESAMPLE;
                         backoff.next_relearn = now + FIXED_RESAMPLE;
                         backoff.reset_shift();
@@ -919,27 +958,24 @@ impl VrrPacer {
                         self.stretch_probe = None;
                         return false;
                     }
-                    backoff.last_sample = cur;
-                    backoff.last_sample_at = now;
-                    backoff.follow_up = if ambiguous {
-                        FollowUp::ConfirmStretched
-                    } else {
-                        FollowUp::ConfirmNext
-                    };
-                    backoff.reset_shift();
-                    self.fixed_backoff = Some(backoff);
-                    self.stretch_probe = None;
-                    return false;
-                }
-                BackoffProbe::Confirm => {
-                    if stretched {
+                    SampleVerdict::Ambiguous | SampleVerdict::Unavailable => {
+                        backoff.last_sample = cur;
+                        backoff.follow_up = FollowUp::Confirm;
+                        backoff.reset_shift();
+                        self.fixed_backoff = Some(backoff);
+                        self.stretch_probe = None;
+                        return false;
+                    }
+                },
+                BackoffProbe::Confirm => match verdict {
+                    SampleVerdict::Stretched => {
                         self.activate_vrr();
                         return true;
                     }
-                    if nominal {
+                    SampleVerdict::Nominal => {
                         if current_waited.is_some_and(|w| backoff.in_band(w)) {
                             if now >= backoff.next_relearn
-                                || now.saturating_duration_since(backoff.last_sample_at)
+                                || now.saturating_duration_since(backoff.last_sample.at)
                                     >= FIXED_RESAMPLE / 2
                             {
                                 if let Some(r) = backoff.recent.window_range(now) {
@@ -948,7 +984,6 @@ impl VrrPacer {
                                 backoff.next_relearn = now + FIXED_RESAMPLE;
                             }
                             backoff.last_sample = cur;
-                            backoff.last_sample_at = now;
                             backoff.next_resample = now + FIXED_RESAMPLE;
                             backoff.reset_shift();
                             backoff.follow_up = FollowUp::None;
@@ -965,61 +1000,58 @@ impl VrrPacer {
                         self.stretch_probe = Some(cur);
                         return false;
                     }
-                    if ambiguous {
+                    SampleVerdict::Ambiguous => {
                         backoff.last_sample = cur;
-                        backoff.last_sample_at = now;
-                        backoff.follow_up = FollowUp::ConfirmStretched;
+                        backoff.follow_up = FollowUp::Confirm;
                         backoff.reset_shift();
                         self.fixed_backoff = Some(backoff);
                         self.stretch_probe = None;
                         return false;
                     }
-                    self.reset_fixed_confirm();
-                    self.stretch_probe = Some(cur);
-                    return false;
-                }
+                    SampleVerdict::Unavailable => {
+                        self.reset_fixed_confirm();
+                        self.stretch_probe = Some(cur);
+                        return false;
+                    }
+                },
             }
         }
 
         // Cross-frame confirmation against the previous stretched wake's swap/compositor sample.
         if let Some(prev) = self.stretch_probe {
-            let swap_ticks = prev
-                .sample
-                .zip(sample)
-                .and_then(|(a, b)| measured_ticks_from_swap_range(a, b, 1, MAX_RESAMPLE_REFRESHES));
-            let comp_ticks = prev
-                .comp
-                .zip(comp)
-                .and_then(|(a, b)| measured_ticks_from_comp(a, b, 1, MAX_RESAMPLE_REFRESHES));
-            let stretched = swap_ticks.is_some_and(|ticks| ticks > threshold)
-                || comp_ticks.is_some_and(|ticks| ticks > threshold);
-            if stretched {
-                self.activate_vrr();
-                return true;
-            }
-            let ambiguous = swap_ticks.is_some_and(|ticks| ticks > fixed_ceiling)
-                || comp_ticks.is_some_and(|ticks| ticks > fixed_ceiling);
-            if !ambiguous && (swap_ticks.is_some() || comp_ticks.is_some()) {
-                self.fixed_confirm_streak = self.fixed_confirm_streak.saturating_add(1);
-                if self.fixed_confirm_streak >= FIXED_CONFIRM_STREAK {
-                    let first = self
-                        .first_confirm_wait
-                        .take()
-                        .filter(|&(at, _)| now.saturating_duration_since(at) < FIXED_RESAMPLE / 2);
-                    self.fixed_backoff =
-                        Some(FixedBackoffState::new(now, first, current_waited, cur));
+            let verdict = measure_interval(
+                prev,
+                cur,
+                now,
+                CONFIRM_MAX_SPAN,
+                threshold,
+                fixed_ceiling,
+                qpc_freq,
+            );
+            match verdict {
+                SampleVerdict::Stretched => {
+                    self.activate_vrr();
+                    return true;
+                }
+                SampleVerdict::Nominal => {
+                    self.fixed_confirm_streak = self.fixed_confirm_streak.saturating_add(1);
+                    if self.fixed_confirm_streak >= FIXED_CONFIRM_STREAK {
+                        let first = self.first_confirm_wait.take().filter(|&(at, _)| {
+                            now.saturating_duration_since(at) < FIXED_RESAMPLE / 2
+                        });
+                        self.fixed_backoff =
+                            Some(FixedBackoffState::new(now, first, current_waited, cur));
+                        self.reset_fixed_confirm();
+                        self.stretch_probe = None;
+                        return false;
+                    }
+                    if self.first_confirm_wait.is_none() {
+                        self.first_confirm_wait = current_waited.map(|w| (now, w));
+                    }
+                }
+                SampleVerdict::Ambiguous | SampleVerdict::Unavailable => {
                     self.reset_fixed_confirm();
-                    self.stretch_probe = None;
-                    return false;
                 }
-                if self.first_confirm_wait.is_none() {
-                    self.first_confirm_wait = current_waited.map(|w| (now, w));
-                }
-            } else if ambiguous {
-                self.reset_fixed_confirm();
-                self.confirm_overdraft = true;
-            } else if swap_ticks.is_some() || comp_ticks.is_some() {
-                self.reset_fixed_confirm();
             }
         }
 
@@ -1282,12 +1314,11 @@ impl VrrPacer {
     }
 
     /// Records a completed present at `present_done` and disarms any pending drag cooldown timer.
+    /// Idle gaps discard detection history without touching [`Self::probe_limiter`].
     pub(crate) fn note_present(&mut self, present_done: Instant) {
         if let Some(prev) = self.last_present_at
             && present_done.saturating_duration_since(prev) >= VRR_IDLE_RECHECK
         {
-            self.stretch_probe = None;
-            self.fixed_budget = None;
             self.clear_fixed_backoff();
         }
         self.disarm_cooldown();
@@ -1303,6 +1334,69 @@ impl VrrPacer {
     }
 }
 
+/// Classifies a stretch-probe interval `(prev, cur)` against `threshold` and `fixed_ceiling`.
+/// Stretched and ambiguous verdicts apply across the full `[1, MAX_RESAMPLE_REFRESHES]` span;
+/// a `Nominal` verdict additionally requires both the wall-clock age and measured QPC span to stay
+/// within `max_nominal_span` so stale or long-dormant baselines cannot dilute a fresh VRR switch.
+fn measure_interval(
+    prev: StretchProbe,
+    cur: StretchProbe,
+    now: Instant,
+    max_nominal_span: Duration,
+    threshold: f64,
+    fixed_ceiling: f64,
+    qpc_freq: i64,
+) -> SampleVerdict {
+    let swap_meas = prev
+        .sample
+        .zip(cur.sample)
+        .and_then(|(a, b)| measured_swap_interval(a, b, 1, MAX_RESAMPLE_REFRESHES));
+    let comp_meas = prev
+        .comp
+        .zip(cur.comp)
+        .and_then(|(a, b)| measured_comp_interval(a, b, 1, MAX_RESAMPLE_REFRESHES));
+    if swap_meas.is_some_and(|(ticks, _)| ticks > threshold)
+        || comp_meas.is_some_and(|(ticks, _)| ticks > threshold)
+    {
+        return SampleVerdict::Stretched;
+    }
+    if swap_meas.is_some_and(|(ticks, _)| ticks > fixed_ceiling)
+        || comp_meas.is_some_and(|(ticks, _)| ticks > fixed_ceiling)
+    {
+        return SampleVerdict::Ambiguous;
+    }
+    if swap_meas.is_none() && comp_meas.is_none() {
+        return SampleVerdict::Unavailable;
+    }
+    let max_span_ticks = (qpc_freq as f64 * max_nominal_span.as_secs_f64()) as u64;
+    let wall_ok = now.saturating_duration_since(prev.at) <= max_nominal_span;
+    let swap_ok = swap_meas.is_none_or(|(_, dt)| dt <= max_span_ticks);
+    let comp_ok = comp_meas.is_none_or(|(_, dt)| dt <= max_span_ticks);
+    if wall_ok && swap_ok && comp_ok {
+        SampleVerdict::Nominal
+    } else {
+        SampleVerdict::Unavailable
+    }
+}
+
+/// Measured `(ticks_per_refresh, total_qpc_ticks)` from two swap-chain statistics samples within
+/// `[min_refreshes, max_refreshes]`.
+fn measured_swap_interval(
+    prev: SwapSample,
+    now: SwapSample,
+    min_refreshes: u32,
+    max_refreshes: u32,
+) -> Option<(f64, u64)> {
+    let dr = now
+        .sync_refresh_count
+        .checked_sub(prev.sync_refresh_count)?;
+    if dr < min_refreshes || dr > max_refreshes || now.sync_qpc <= prev.sync_qpc {
+        return None;
+    }
+    let dt = (now.sync_qpc - prev.sync_qpc) as u64;
+    Some((dt as f64 / f64::from(dr), dt))
+}
+
 /// Measured QPC ticks per display refresh from two swap-chain statistics samples within
 /// `[min_refreshes, max_refreshes]`.
 fn measured_ticks_from_swap_range(
@@ -1311,13 +1405,25 @@ fn measured_ticks_from_swap_range(
     min_refreshes: u32,
     max_refreshes: u32,
 ) -> Option<f64> {
-    let dr = now
-        .sync_refresh_count
-        .checked_sub(prev.sync_refresh_count)?;
-    if dr < min_refreshes || dr > max_refreshes || now.sync_qpc <= prev.sync_qpc {
+    measured_swap_interval(prev, now, min_refreshes, max_refreshes).map(|(ticks, _)| ticks)
+}
+
+/// Measured `(ticks_per_refresh, total_qpc_ticks)` from two compositor target statistics snapshots.
+fn measured_comp_interval(
+    prev: DetailedCounts,
+    now: DetailedCounts,
+    min_refreshes: u32,
+    max_refreshes: u32,
+) -> Option<(f64, u64)> {
+    let dr = now.refreshes.wrapping_sub(prev.refreshes);
+    if dr < min_refreshes || dr > max_refreshes {
         return None;
     }
-    Some((now.sync_qpc - prev.sync_qpc) as f64 / f64::from(dr))
+    let dt = now.presented_time.checked_sub(prev.presented_time)?;
+    if dt == 0 {
+        return None;
+    }
+    Some((dt as f64 / f64::from(dr), dt))
 }
 
 /// Measured QPC ticks per display refresh from two compositor target statistics snapshots.
@@ -1327,15 +1433,7 @@ fn measured_ticks_from_comp(
     min_refreshes: u32,
     max_refreshes: u32,
 ) -> Option<f64> {
-    let dr = now.refreshes.wrapping_sub(prev.refreshes);
-    if dr < min_refreshes || dr > max_refreshes {
-        return None;
-    }
-    let dt = now.presented_time.checked_sub(prev.presented_time)?;
-    if dt == 0 {
-        return None;
-    }
-    Some(dt as f64 / f64::from(dr))
+    measured_comp_interval(prev, now, min_refreshes, max_refreshes).map(|(ticks, _)| ticks)
 }
 
 #[cfg(test)]
@@ -2749,8 +2847,8 @@ mod tests {
             "steady fixed 240 Hz must never allocate or enter backoff state"
         );
         assert!(
-            p240.fixed_budget.is_none(),
-            "steady fixed 240 Hz must never touch or initialize the fixed-rate token bucket"
+            p240.probe_limiter.is_none(),
+            "steady fixed 240 Hz must never touch or initialize the probe rate limiter"
         );
         assert!(!p240.is_vrr_active());
 
@@ -2852,8 +2950,8 @@ mod tests {
         }
         assert!(!p_stale.is_vrr_active());
         assert!(
-            stale_reqs <= 10,
-            "Astra Finding 1 repro (3x 8 ms / 3x 11 ms with group-boundary stale snapshots, 936 ms): expected <= 10 stats requests across backoff exits/rebuilds, got {stale_reqs}"
+            stale_reqs <= PROBE_MAX_PER_SEC,
+            "Astra Finding 1 repro (3x 8 ms / 3x 11 ms with group-boundary stale snapshots, 936 ms): expected <= {PROBE_MAX_PER_SEC} stats requests across backoff exits/rebuilds, got {stale_reqs}"
         );
 
         // Round 7 Astra Finding 2 repros: a short-span (< 125 ms) stretched Jump bought late when
@@ -2922,6 +3020,143 @@ mod tests {
             );
             assert!(p_sj.is_vrr_active());
         }
+
+        // Round 8 Astra Finding 1 repro: repeating [8, 8, 8, 150] ms five times then [8, 8, 8]
+        // (894 ms total) must not refill or reset the rate limiter across VRR_IDLE_RECHECK idle
+        // gaps (was 18 requests in 894 ms on adae1f5f).
+        let mut p_idle_cap = VrrPacer::new();
+        p_idle_cap.set_nominal_for_test(Some(P240));
+        let t_ic0 = Instant::now();
+        let mut t_ic = t_ic0;
+        p_idle_cap.note_present(t_ic);
+        let mut idle_cap_reqs = 0u32;
+        let mut idle_seq = Vec::with_capacity(23);
+        for _ in 0..5 {
+            idle_seq.extend_from_slice(&[8u64, 8, 8, 150]);
+        }
+        idle_seq.extend_from_slice(&[8, 8, 8]);
+        for ms in idle_seq {
+            t_ic += Duration::from_millis(ms);
+            if p_idle_cap.on_signal_wake(t_ic) {
+                idle_cap_reqs += 1;
+                let elapsed_ticks = t_ic.saturating_duration_since(t_ic0).as_micros() as u64 * 10;
+                let r_ic = (elapsed_ticks / P240_TICKS as u64) as u32;
+                let snap = comp(
+                    u64::from(r_ic),
+                    r_ic,
+                    P240_TICKS as u64,
+                    1_000_000 + u64::from(r_ic) * P240_TICKS as u64,
+                );
+                assert!(
+                    !p_idle_cap.observe_stretch(t_ic, None, Some(snap), FREQ),
+                    "Round 8 Finding 1 repro must not activate VRR on fixed 240 Hz"
+                );
+            }
+            p_idle_cap.note_present(t_ic);
+        }
+        assert!(!p_idle_cap.is_vrr_active());
+
+        // Round 8 Astra Finding 2 repro: replay the false-alarm Confirm path (8x3, 11x2, 8x9,
+        // 14x1, transient stretched 18 ms Jump, nominal 18 ms Confirm outside band), then switch
+        // immediately to sustained 18 ms VRR (both directly and after invalidate_display). Both
+        // must confirm within 330 ms (was wake 24 / 432 ms on adae1f5f).
+        let mut finding2_results = Vec::new();
+        for invalidate_after_false_alarm in [false, true] {
+            let mut p_fa = VrrPacer::new();
+            p_fa.set_nominal_for_test(Some(P240));
+            let mut t_fa = Instant::now();
+            p_fa.note_present(t_fa);
+            let mut r_fa = 0u32;
+            let mut pt_fa = 1_000_000u64;
+            let period_ticks = P240_TICKS as u64;
+            for ms in [8u64, 8, 8, 11, 11, 8, 8, 8, 8, 8, 8, 8, 8, 8, 14] {
+                t_fa += Duration::from_millis(ms);
+                let dr = ((ms * 10_000 + period_ticks / 2) / period_ticks).max(1) as u32;
+                r_fa = r_fa.wrapping_add(dr);
+                pt_fa += u64::from(dr) * period_ticks;
+                if p_fa.on_signal_wake(t_fa) {
+                    assert!(!p_fa.observe_stretch(
+                        t_fa,
+                        None,
+                        Some(comp(u64::from(r_fa), r_fa, period_ticks, pt_fa)),
+                        FREQ,
+                    ));
+                }
+                p_fa.note_present(t_fa);
+            }
+            // Wait until the first stretched Jump fires (transient stretched sample), then feed
+            // one nominal Confirm (false alarm).
+            let mut saw_jump_confirm = false;
+            for _ in 0..20 {
+                t_fa += Duration::from_millis(18);
+                r_fa = r_fa.wrapping_add(1);
+                pt_fa += 180_000;
+                if p_fa.on_signal_wake(t_fa) {
+                    assert!(!p_fa.observe_stretch(
+                        t_fa,
+                        None,
+                        Some(comp(u64::from(r_fa), r_fa, period_ticks, pt_fa)),
+                        FREQ,
+                    ));
+                    p_fa.note_present(t_fa);
+                    saw_jump_confirm = true;
+                    break;
+                }
+                p_fa.note_present(t_fa);
+            }
+            assert!(saw_jump_confirm, "expected transient stretched Jump probe");
+            // Nominal Confirm wake (false alarm).
+            t_fa += Duration::from_millis(18);
+            r_fa = r_fa.wrapping_add(4);
+            pt_fa += 4 * period_ticks;
+            assert!(
+                p_fa.on_signal_wake(t_fa),
+                "false-alarm Confirm must probe immediately after stretched Jump"
+            );
+            assert!(!p_fa.observe_stretch(
+                t_fa,
+                None,
+                Some(comp(u64::from(r_fa), r_fa, period_ticks, pt_fa)),
+                FREQ,
+            ));
+            p_fa.note_present(t_fa);
+            if invalidate_after_false_alarm {
+                p_fa.invalidate_display();
+            }
+            // Immediately switch to sustained 18 ms VRR wakes.
+            let sw_at = t_fa;
+            let mut confirmed = None;
+            for wake_idx in 1..=30u32 {
+                t_fa += Duration::from_millis(18);
+                r_fa = r_fa.wrapping_add(1);
+                pt_fa += 180_000;
+                if p_fa.on_signal_wake(t_fa)
+                    && p_fa.observe_stretch(
+                        t_fa,
+                        None,
+                        Some(comp(u64::from(r_fa), r_fa, period_ticks, pt_fa)),
+                        FREQ,
+                    )
+                {
+                    confirmed = Some((wake_idx, t_fa.saturating_duration_since(sw_at)));
+                    p_fa.note_present(t_fa);
+                    break;
+                }
+                p_fa.note_present(t_fa);
+            }
+            finding2_results.push((invalidate_after_false_alarm, confirmed));
+            assert!(p_fa.is_vrr_active());
+        }
+        for (invalidate_after_false_alarm, confirmed) in finding2_results {
+            assert!(
+                confirmed.is_some_and(|(_, d)| d <= Duration::from_millis(330)),
+                "Round 8 Astra Finding 2 repro (invalidate={invalidate_after_false_alarm}): expected VRR confirmation within 330 ms after false alarm, got {confirmed:?}"
+            );
+        }
+        assert!(
+            idle_cap_reqs <= PROBE_MAX_PER_SEC,
+            "Round 8 Astra Finding 1 repro ([8,8,8,150]x5 + [8,8,8] in 894 ms): expected <= {PROBE_MAX_PER_SEC} stats requests across idle gaps, got {idle_cap_reqs}"
+        );
     }
 
     /// Failing-first test for Fix 2: an immediate jump retains the learned `[lo, hi]` band as
@@ -3445,8 +3680,7 @@ mod tests {
             }
         }
 
-        let max_per_sec_window = BACKOFF_BUDGET_BURST as usize
-            + (Duration::from_secs(1).as_nanos() / BACKOFF_BUDGET_REFILL.as_nanos()) as usize;
+        let max_per_sec_window = PROBE_MAX_PER_SEC as usize;
 
         // Part 1: 4,000 seeded random fixed-rate jitter sequences (including stale snapshots and
         // zero-refresh-delta wakes) never exceed the persistent token-bucket cap at any wake or in
@@ -3524,8 +3758,8 @@ mod tests {
                         "seed {seed} (regime {regime}, snap_mode {snap_mode}) wake {i}: {in_1s} fixed-rate requests in <= 1 s exceeds cap {max_per_sec_window}"
                     );
                     let elapsed = now.saturating_duration_since(first);
-                    let max_allowed = BACKOFF_BUDGET_BURST
-                        + (elapsed.as_nanos() / BACKOFF_BUDGET_REFILL.as_nanos()) as u32;
+                    let max_allowed = PROBE_BUDGET_BURST
+                        + (elapsed.as_nanos() / PROBE_BUDGET_REFILL.as_nanos()) as u32;
                     assert!(
                         total_requests <= max_allowed,
                         "seed {seed} (regime {regime}, snap_mode {snap_mode}) wake {i}: {total_requests} fixed-rate requests in {elapsed:?} exceeds structural cap {max_allowed}"
@@ -3750,11 +3984,60 @@ mod tests {
         }
     }
 
-    /// Verifies that the bounded confirmation overdraft on `ConfirmStretched` permits at most one
-    /// borrowed token (`credit_ns >= -cost_ns`), refuses a second overdraft while in debt, and is
-    /// repaid by subsequent refills before normal probes resume.
+    /// Verifies that the standalone [`ProbeRateLimiter`] reserves one full confirmation token
+    /// against ordinary backoff probes, counts every ordinary and reserved request in the hard
+    /// cap (`<= PROBE_MAX_PER_SEC = 12` per 1 s), never resets across idle gaps, display
+    /// invalidation, session recovery, or VRR transitions, and recovers immediately after a false
+    /// alarm so a subsequent sustained VRR switch still confirms well within 330 ms.
     #[test]
-    fn fixed_rate_confirm_overdraft_is_bounded_to_one_token_and_repaid_by_refills() {
+    fn probe_rate_limiter_reserve_floor_and_reset_invariance() {
+        // 1. Direct ProbeRateLimiter invariants: ordinary probes stop at the reserved floor,
+        //    reserved probes can spend the reserve down to zero, a second reserved probe waits
+        //    one refill (143 ms), and an ordinary probe waits two refills (286 ms).
+        let t0 = Instant::now();
+        let mut lim = ProbeRateLimiter::new(t0);
+        for _ in 0..(PROBE_BUDGET_BURST - PROBE_BUDGET_RESERVE) {
+            assert!(lim.try_take(t0, ProbeTier::Ordinary));
+        }
+        assert_eq!(lim.credit_ns, ProbeRateLimiter::reserve_ns());
+        assert!(
+            !lim.try_take(t0, ProbeTier::Ordinary),
+            "ordinary probes must stop at the reserved floor"
+        );
+        assert!(
+            lim.try_take(t0, ProbeTier::Reserved),
+            "confirmation probe may spend the reserved token"
+        );
+        assert_eq!(lim.credit_ns, 0);
+        assert!(
+            !lim.try_take(t0, ProbeTier::Reserved),
+            "credit must never go below zero"
+        );
+        assert!(
+            !lim.try_take(t0 + Duration::from_millis(142), ProbeTier::Reserved),
+            "reserved probe stays blocked before one full refill"
+        );
+        assert!(
+            lim.try_take(t0 + PROBE_BUDGET_REFILL, ProbeTier::Reserved),
+            "one full refill (143 ms) restores the reserved confirmation token"
+        );
+        assert_eq!(lim.credit_ns, 0);
+        assert!(
+            !lim.try_take(
+                t0 + PROBE_BUDGET_REFILL + Duration::from_millis(285),
+                ProbeTier::Ordinary,
+            ),
+            "ordinary probe requires two full refills from zero to preserve the reserve"
+        );
+        assert!(
+            lim.try_take(t0 + PROBE_BUDGET_REFILL * 3, ProbeTier::Ordinary),
+            "after two full refills (286 ms), ordinary probe succeeds leaving the reserve intact"
+        );
+        assert_eq!(lim.credit_ns, ProbeRateLimiter::reserve_ns());
+
+        // 2. Every reset path (idle gaps in on_signal_wake and note_present, clear_fixed_backoff,
+        //    invalidate_display, reset_session, activate_vrr, clear_vrr) must leave the limiter's
+        //    credit strictly intact (never granting extra tokens).
         let mut p = VrrPacer::new();
         p.set_nominal_for_test(Some(P240));
         let mut now = Instant::now();
@@ -3762,128 +4045,75 @@ mod tests {
         let mut r = 0u32;
         let mut pt = 1_000_000u64;
         let period_ticks = P240_TICKS as u64;
-
-        // Drain the persistent bucket down to ~124 ms via 8x3, 11x2, 8x9, 14x1.
-        for ms in [8u64, 8, 8, 11, 11, 8, 8, 8, 8, 8, 8, 8, 8, 8, 14] {
-            now += Duration::from_millis(ms);
-            let dr = ((ms * 10_000 + period_ticks / 2) / period_ticks).max(1) as u32;
-            r = r.wrapping_add(dr);
-            pt += u64::from(dr) * period_ticks;
-            if p.on_signal_wake(now) {
-                assert!(!p.observe_stretch(
-                    now,
-                    None,
-                    Some(comp(u64::from(r), r, period_ticks, pt)),
-                    FREQ,
-                ));
-            }
-            p.note_present(now);
-        }
-
-        // Wait 108 ms (6 x 18 ms) so the bucket has just 1 token (+7 ms), then deliver one
-        // transient stretched Jump (span 108 ms < 125 ms -> schedules ConfirmStretched).
-        for _ in 0..5 {
-            now += Duration::from_millis(18);
-            r = r.wrapping_add(1);
-            pt += 180_000;
-            assert!(!p.on_signal_wake(now));
-            p.note_present(now);
-        }
-        now += Duration::from_millis(18);
-        r = r.wrapping_add(1);
-        pt += 180_000;
-        assert!(p.on_signal_wake(now), "first available token buys Jump");
-        assert!(!p.observe_stretch(
-            now,
-            None,
-            Some(comp(u64::from(r), r, period_ticks, pt)),
-            FREQ,
-        ));
-        assert_eq!(
-            p.fixed_backoff.map(|b| b.follow_up),
-            Some(FollowUp::ConfirmStretched)
-        );
-        p.note_present(now);
-
-        // Next wake (18 ms later, only 25 ms credit) uses the bounded 1-token overdraft
-        // (leaving credit ~ -200 ms) and receives a nominal sample (false alarm).
-        now += Duration::from_millis(18);
-        r = r.wrapping_add(4);
-        pt += 4 * period_ticks;
-        assert!(
-            p.on_signal_wake(now),
-            "ConfirmStretched must draw 1 bounded overdraft token immediately"
-        );
-        assert!(
-            p.fixed_budget
-                .is_some_and(|b| b.credit_ns < 0 && b.credit_ns >= -TokenBucket::cost_ns()),
-            "overdraft must stay strictly within [-cost_ns, 0), got {:?}",
-            p.fixed_budget
-        );
-        // The 18 ms wake is outside [8, 11], so the nominal Confirm drops backoff and seeds
-        // streak = 1; verify no subsequent probe runs until refills repay the ~200 ms overdraft
-        // plus one full 225 ms token (>= 420 ms).
-        assert!(!p.observe_stretch(
-            now,
-            None,
-            Some(comp(u64::from(r), r, period_ticks, pt)),
-            FREQ,
-        ));
-        p.note_present(now);
-
-        let overdraft_at = now;
-        let mut next_probe_elapsed = None;
-        for _ in 0..60 {
-            now += Duration::from_millis(10);
-            r = r.wrapping_add(2);
+        // Drain all burst tokens via invalidate_display + stretched probes in < 50 ms.
+        for _ in 0..PROBE_BUDGET_BURST {
+            p.invalidate_display();
+            now += Duration::from_millis(8);
+            r += 2;
             pt += 2 * period_ticks;
-            if p.on_signal_wake(now) {
-                next_probe_elapsed = Some(now.saturating_duration_since(overdraft_at));
-                assert!(!p.observe_stretch(
-                    now,
-                    None,
-                    Some(comp(u64::from(r), r, period_ticks, pt)),
-                    FREQ,
-                ));
+            assert!(p.on_signal_wake(now));
+            assert!(!p.observe_stretch(
+                now,
+                None,
+                Some(comp(u64::from(r), r, period_ticks, pt)),
+                FREQ,
+            ));
+            p.note_present(now);
+        }
+        // Limiter is nearly empty (< 1 token); none of the reset paths may restore credit.
+        let credit_before = p.probe_limiter.expect("limiter initialized").credit_ns;
+        assert!(credit_before < ProbeRateLimiter::cost_ns());
+        p.clear_fixed_backoff();
+        assert_eq!(p.probe_limiter.unwrap().credit_ns, credit_before);
+        p.invalidate_display();
+        assert_eq!(p.probe_limiter.unwrap().credit_ns, credit_before);
+        p.reset_session();
+        assert_eq!(p.probe_limiter.unwrap().credit_ns, credit_before);
+        p.activate_vrr();
+        assert_eq!(p.probe_limiter.unwrap().credit_ns, credit_before);
+        p.clear_vrr();
+        assert_eq!(p.probe_limiter.unwrap().credit_ns, credit_before);
+        // Immediate wake after all resets must still be blocked by the empty limiter.
+        p.note_present(now);
+        now += Duration::from_millis(8);
+        assert!(
+            !p.on_signal_wake(now),
+            "resets must never refill the probe rate limiter"
+        );
+        p.note_present(now);
+        // Repeating invalidate_display / reset_session + 8 ms wakes for 1 full second stays
+        // strictly within PROBE_MAX_PER_SEC = 12 total requests.
+        let win_start = now;
+        let mut win_reqs = 0u32;
+        for step in 0..125u32 {
+            if step % 3 == 0 {
+                p.invalidate_display();
+            } else if step % 3 == 1 {
+                p.reset_session();
                 p.note_present(now);
+            } else {
+                p.clear_fixed_backoff();
+            }
+            now += Duration::from_millis(8);
+            r += 2;
+            pt += 2 * period_ticks;
+            if now.saturating_duration_since(win_start) > Duration::from_secs(1) {
                 break;
             }
+            if p.on_signal_wake(now) {
+                win_reqs += 1;
+                assert!(!p.observe_stretch(
+                    now,
+                    None,
+                    Some(comp(u64::from(r), r, period_ticks, pt)),
+                    FREQ,
+                ));
+            }
             p.note_present(now);
         }
         assert!(
-            next_probe_elapsed.is_some_and(|d| d >= Duration::from_millis(420)),
-            "subsequent refills must repay the overdraft (~200 ms) plus 1 full token (225 ms) before the next normal probe, got {next_probe_elapsed:?}"
-        );
-
-        // Also directly test TokenBucket: a second overdraft while credit_ns < 0 is rejected.
-        let t0 = Instant::now();
-        let mut bucket = TokenBucket::new(t0);
-        for _ in 0..BACKOFF_BUDGET_BURST {
-            assert!(bucket.try_take(t0, false));
-        }
-        assert!(
-            !bucket.try_take(t0, false),
-            "empty bucket blocks normal take"
-        );
-        assert!(
-            bucket.try_take(t0, true),
-            "first overdraft allowed at credit == 0"
-        );
-        assert!(
-            !bucket.try_take(t0, true),
-            "second overdraft must be refused while credit < 0"
-        );
-        assert!(
-            !bucket.try_take(t0 + Duration::from_millis(224), true),
-            "overdraft stays refused until debt is fully repaid"
-        );
-        assert!(
-            !bucket.try_take(t0 + Duration::from_millis(225), false),
-            "at credit == 0 after repayment, normal take still needs one full refill"
-        );
-        assert!(
-            bucket.try_take(t0 + Duration::from_millis(450), false),
-            "after repaying debt plus one full refill (450 ms), normal take succeeds"
+            win_reqs <= PROBE_MAX_PER_SEC,
+            "requests across continuous display/session resets in 1 s must stay <= {PROBE_MAX_PER_SEC}, got {win_reqs}"
         );
     }
 }
