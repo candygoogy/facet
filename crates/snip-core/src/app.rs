@@ -3213,7 +3213,7 @@ impl App {
         };
         crate::turn_watch::wait_ends(waiting);
         let woke = Instant::now();
-        let woke_qpc = frame_trace::on().then(vblank_guard::qpc_now);
+        let woke_qpc = (frame_trace::on() || frame_trace::editor_on()).then(vblank_guard::qpc_now);
         let signalled = wait
             .0
             .checked_sub(WAIT_OBJECT_0.0)
@@ -3295,7 +3295,7 @@ impl App {
             }
         }
         for editor in &self.editors {
-            editor.on_frame(signalled);
+            editor.on_frame_timed(signalled, woke, woke_qpc);
         }
         self.drain();
         true

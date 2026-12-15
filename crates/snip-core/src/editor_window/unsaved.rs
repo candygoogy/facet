@@ -106,7 +106,7 @@ impl State {
                     // frame under that dialog no longer shows it.
                     self.question_motion =
                         snip_render::Appearing::new(snip_render::FLYOUT, self.animations, same);
-                    self.paint_logged();
+                    self.paint_logged(false);
                 }
                 if self.save_over_file() {
                     self.close_now();

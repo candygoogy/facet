@@ -511,6 +511,7 @@ impl PinManager {
         if !together {
             window.show_at(rect, under, show);
         }
+        window.refresh_boost_gate();
         if let Some((c, margin)) = chrome {
             window.state.follower.set(Some((c, margin)));
             match (together, keep_z) {
@@ -520,6 +521,15 @@ impl PinManager {
             }
         }
         info!(id = id.0, w = size.w, h = size.h, "pin: shown");
+        if window.state.trace_on() {
+            window.state.record_trace(
+                window.hwnd,
+                crate::frame_trace::PinTraceKind::Show,
+                None,
+                None,
+                None,
+            );
+        }
         window::made(window.hwnd);
         self.pins.push(Pin {
             id,
@@ -1004,7 +1014,7 @@ impl PinManager {
     pub fn set_opacity(&self, id: PinId, percent: u8) {
         if let Some(p) = self.find(id).filter(|p| !p.window.state.closing.get()) {
             let percent = percent.clamp(snip_geometry::PIN_MIN_OPACITY, 100);
-            window::set_opacity(&p.window.state, percent, false);
+            window::set_opacity(p.window.hwnd, &p.window.state, percent, false);
         }
     }
 

@@ -2930,9 +2930,11 @@ impl Target {
             return false;
         };
         let mut ready = false;
-        // The object counts the frames the display took; a frame painted without waiting
-        // leaves one signal over. A few rounds clear them (bounded, should it stay set).
-        for _ in 0..8 {
+        // The object counts the frames the display took; frames painted without waiting
+        // (such as immediate presents under VRR) can stack multiple credits on retirement.
+        // Drain up to 64 rounds (breaks immediately on the first WAIT_TIMEOUT, so fixed-rate
+        // desktops do at most 1-2 iterations while clearing any stacked VRR burst credits).
+        for _ in 0..64 {
             // SAFETY: a live handle owned by this target; a zero timeout never blocks.
             if unsafe { WaitForSingleObject(h, 0) } != WAIT_OBJECT_0 {
                 break;
@@ -3003,6 +3005,18 @@ impl Target {
         let w = self.window.as_ref()?;
         // SAFETY: a live swap chain; plain query.
         unsafe { w.swap.GetLastPresentCount() }.ok()
+    }
+
+    /// When the desktop compositor expects its next frame (`IDCompositionDevice::
+    /// GetFrameStatistics`, `nextEstimatedFrameTime`) in `QueryPerformanceCounter` ticks,
+    /// for a transparent window target backed by DirectComposition. `None` for non-composed
+    /// targets, or when Windows cannot say or reports a different clock rate.
+    pub fn compositor_next_frame_qpc(&self, qpc_freq: i64) -> Option<i64> {
+        let comp = self.window.as_ref()?.composition.as_ref()?;
+        // SAFETY: a live DirectComposition device; fills in the statistics.
+        let stats = unsafe { comp.device.GetFrameStatistics() }.ok()?;
+        (stats.timeFrequency == qpc_freq && stats.nextEstimatedFrameTime > 0)
+            .then_some(stats.nextEstimatedFrameTime)
     }
 
     /// The pixels last painted, as premultiplied BGRA. For a window, call it before

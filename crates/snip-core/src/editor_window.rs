@@ -88,19 +88,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MINMAXINFO, PostMessageW, SHOW_WINDOW_CMD, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE,
     SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WA_INACTIVE, WM_ACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED,
-    WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
+    WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::compositor_stats;
 use crate::editor::{
     ArrowMods, AutoCopy, EditorKey, MAX_ZOOM, ZOOM_STEP, Zoom, canvas_area, centred, clamp_pan,
     crop_handle_at, drag_crop, editor_key, fit_viewport, notches, outer_px, shown_rect,
     window_size, window_title, zoom_at_slider, zoom_slider_position,
 };
+use crate::frame_trace::{EditorTrace, EditorTraceKind, EditorTraceRow, EditorTrigger};
 use crate::markup::{InkTrail, Markup, PointerKind, Route, text_tools_for};
 use crate::picker::{BarKey, bar_again, bar_key, copy_format, show_colour};
 use crate::scan_state::{self, AfterScan, QuickRedact, ScanState, remove_redactions_at};
@@ -109,6 +112,8 @@ use crate::text_actions::{
     redaction_kind, remove_all_redactions, status_kind,
 };
 use crate::tool_memory::ToolMemory;
+use crate::vblank_guard;
+use crate::vrr_pacer::VrrPacer;
 use crate::win_input::{MK_LBUTTON, client_point, copy_text_now, key_down, open_address_now};
 
 mod keys;
@@ -621,6 +626,8 @@ struct State {
     reusable_reply: Option<ForegroundReplySlot>,
     /// Platform foreground/visibility/clip hooks (replaced in unit tests).
     fg_hooks: EditorForegroundHooks,
+    /// The compositor's clock boosted while a VRR/DRR animation runs without a held press.
+    anim_boost: Option<snip_render::ClockBoost>,
     /// We are letting go of the capture ourselves: its WM_CAPTURECHANGED is no loss.
     releasing: bool,
     /// The colour picker's colour, `[b, g, r, a]`; alpha 0 before the first pick since it
@@ -690,6 +697,26 @@ struct State {
     whole: bool,
     /// A frame waits for the display.
     deferred: bool,
+    /// Adaptive VRR detector and input-after-gap immediate-present gate (passive on fixed-rate
+    /// desktops).
+    pacer: VrrPacer,
+    /// When true, the next `paint_now()` call submits with `SyncInterval = 0` (`present_immediate`
+    /// / `present_parts_immediate`). Only set for input-driven changed frames after a gap under VRR.
+    present_immediate_next: bool,
+    /// Tracks whether the previous `paint_now()` left an animation deferred, so settling
+    /// captures one idle compositor snapshot when VRR is active.
+    was_animating: bool,
+    /// True after at least one `SyncInterval = 0` present on this swap chain so subsequent
+    /// `frame_waitable` signal wakes drain any stacked retirement credits before painting.
+    /// Always `false` on fixed-rate desktops (zero extra syscalls).
+    waitable_stale: bool,
+    #[cfg(test)]
+    stretch_samples: std::collections::VecDeque<(
+        Option<snip_render::SwapSample>,
+        Option<compositor_stats::DetailedCounts>,
+    )>,
+    #[cfg(test)]
+    recheck_samples: std::collections::VecDeque<Option<compositor_stats::DetailedCounts>>,
     /// `collect_changes()` was deferred during a `driven()` drag so 1-8 kHz input does not
     /// re-hash `shown_now()` until the swap chain's next frame signal.
     schedule_pending: bool,
@@ -772,6 +799,14 @@ struct State {
     flyout_looks: FlyoutLooks,
     /// A zoom from the buttons, their keys or Fit, while it glides ([`ZOOM_GLIDE`]).
     zoom_glide: Option<ZoomGlide>,
+    /// Opt-in per-window presentation trace (`SNIP_EDITOR_FRAME_TRACE`), `None` when off.
+    trace: Option<EditorTrace>,
+    /// Coalesced input events awaiting the next traced frame (used only when `trace` is on).
+    trace_input_count: u32,
+    trace_first_input_qpc: Option<i64>,
+    trace_last_input_qpc: Option<i64>,
+    trace_woke_qpc: Option<i64>,
+    trace_trigger: EditorTrigger,
     /// The tooltip, fading in and out ([`snip_render::TIP`]).
     tip_motion: Appearing<Tooltip>,
     /// The zoom chip, fading in and out as a tooltip.
@@ -1130,6 +1165,7 @@ impl Editor {
             foreground_pending: None,
             reusable_reply: None,
             fg_hooks,
+            anim_boost: None,
             releasing: false,
             picked: [0; 4],
             picker: None,
@@ -1160,6 +1196,14 @@ impl Editor {
             parts: Vec::new(),
             whole: true,
             deferred: false,
+            pacer: VrrPacer::new(),
+            present_immediate_next: false,
+            was_animating: false,
+            waitable_stale: false,
+            #[cfg(test)]
+            stretch_samples: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            recheck_samples: std::collections::VecDeque::new(),
             schedule_pending: false,
             frame_in_hand: false,
             wheeled: false,
@@ -1202,6 +1246,12 @@ impl Editor {
             row_looks: BarLooks::new(animations),
             flyout_looks: FlyoutLooks::new(animations),
             zoom_glide: None,
+            trace: EditorTrace::for_window(),
+            trace_input_count: 0,
+            trace_first_input_qpc: None,
+            trace_last_input_qpc: None,
+            trace_woke_qpc: None,
+            trace_trigger: EditorTrigger::Direct,
             picker_leaving: None,
             tip_motion: Appearing::new(snip_render::TIP, animations, |_, _| true),
             zoom_chip_motion: Appearing::new(snip_render::TIP, animations, |_, _| true),
@@ -1616,25 +1666,95 @@ impl Editor {
         if s.closed || !s.deferred {
             return None;
         }
-        s.target.as_ref().and_then(Target::frame_waitable)
+        s.pacer
+            .cooldown_handle()
+            .or_else(|| s.target.as_ref().and_then(Target::frame_waitable))
     }
 
     /// Paints the frame that waits, when `signalled` is this window's handle from
     /// [`Editor::frame_waits`] (whose signal the wait took), or `None` (the wait timed out),
     /// or the swap chain is ready anyway.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn on_frame(&self, signalled: Option<HANDLE>) {
+        self.on_frame_timed(signalled, Instant::now(), None);
+    }
+
+    /// Like [`Editor::on_frame`], reusing the loop's `woke` timestamp and carrying `woke_qpc`
+    /// when the editor's frame trace is on.
+    pub fn on_frame_timed(&self, signalled: Option<HANDLE>, woke: Instant, woke_qpc: Option<i64>) {
         let Ok(mut s) = self.state.try_borrow_mut() else {
             return;
         };
         if s.closed || !s.deferred {
             return;
         }
+        if let Some(cd) = s.pacer.cooldown_handle() {
+            // An armed VRR drag cooldown timer is exclusive: foreign wakes (e.g. a toast or
+            // second editor), early wait timeouts, and a stale timer wake whose handle was
+            // rearmed during message draining must not fall into the waitable Ready/Timeout
+            // branches or consume the newly armed deadline. Only a due cooldown wake (at or
+            // past the current deadline within `DUE_SLACK`) may fire it.
+            let trigger = if signalled == Some(cd) && s.pacer.cooldown_due(woke) {
+                s.pacer.take_cooldown();
+                Some(EditorTrigger::Cooldown)
+            } else if signalled.is_none() && s.pacer.cooldown_due(woke) {
+                s.pacer.disarm_cooldown();
+                Some(EditorTrigger::Timeout)
+            } else {
+                None
+            };
+            let Some(trigger) = trigger else {
+                return;
+            };
+            let took_signal = s.target.as_mut().is_some_and(Target::frame_ready);
+            if s.pacer.is_vrr_active() && s.driven() {
+                s.present_immediate_next = true;
+            }
+            if s.trace.is_some() {
+                s.trace_trigger = trigger;
+                s.trace_woke_qpc = woke_qpc.or_else(|| Some(vblank_guard::qpc_now()));
+            }
+            s.paint_logged(took_signal);
+            return;
+        }
         let mine = s.target.as_ref().and_then(Target::frame_waitable);
-        let ready = signalled.is_none()
-            || (signalled.is_some() && signalled == mine)
-            || s.target.as_mut().is_some_and(Target::frame_ready);
-        if ready {
-            s.paint_logged();
+        let (trigger, took_signal) = if signalled.is_some() && signalled == mine {
+            (Some(EditorTrigger::Signal), true)
+        } else if signalled.is_none() {
+            let took = s.target.as_mut().is_some_and(Target::frame_ready);
+            (Some(EditorTrigger::Timeout), took)
+        } else if s.target.as_mut().is_some_and(Target::frame_ready) {
+            (Some(EditorTrigger::Ready), true)
+        } else {
+            (None, false)
+        };
+        if let Some(trigger) = trigger {
+            if trigger == EditorTrigger::Signal {
+                if s.waitable_stale {
+                    // Drain any extra semaphore credits released by prior SyncInterval=0
+                    // retirements so a transition back to waitable animation pacing cannot
+                    // burst back-to-back frames inside one refresh.
+                    let _ = s.target.as_mut().map(Target::frame_ready);
+                    if !s.pacer.is_vrr_active() {
+                        s.waitable_stale = false;
+                    }
+                }
+                if s.show && !s.pacer.is_vrr_active() {
+                    let hwnd = s.hwnd;
+                    s.pacer.ensure_nominal(hwnd);
+                    if s.pacer.on_signal_wake(woke) {
+                        let (sample, comp) = s.sample_for_stretch();
+                        let _ =
+                            s.pacer
+                                .observe_stretch(woke, sample, comp, vblank_guard::qpc_freq());
+                    }
+                }
+            }
+            if s.trace.is_some() {
+                s.trace_trigger = trigger;
+                s.trace_woke_qpc = woke_qpc.or_else(|| Some(vblank_guard::qpc_now()));
+            }
+            s.paint_logged(took_signal);
         }
     }
 
@@ -1650,7 +1770,7 @@ impl Editor {
             return;
         }
         if s.recover() {
-            s.paint_logged();
+            s.paint_logged(false);
         }
     }
 }
@@ -2024,13 +2144,19 @@ impl State {
     // ---------- Messages ----------
 
     fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        if snip_win::invalidate_monitors_if_changed(msg, wp.0) {
+            self.pacer.invalidate_display();
+        }
         self.sync_handle_scale();
         self.read_answers(msg == WM_EDITOR_WAKE);
         self.poll_copy();
         // Losing the activation comes before any paste in another window: a held copy goes
         // now. Before the unsaved question, which takes most messages while it asks.
-        if msg == WM_ACTIVATE && (wp.0 & 0xffff) as u32 == WA_INACTIVE {
-            self.fire_held_copy(true);
+        if msg == WM_ACTIVATE {
+            self.pacer.clear_fixed_backoff();
+            if (wp.0 & 0xffff) as u32 == WA_INACTIVE {
+                self.fire_held_copy(true);
+            }
         }
         if msg == WM_TIMER && wp.0 == AUTO_COPY_TIMER {
             self.fire_held_copy(false);
@@ -2072,6 +2198,14 @@ impl State {
                 }
                 None
             }
+            WM_DISPLAYCHANGE => {
+                self.pacer.invalidate_display();
+                None
+            }
+            WM_EXITSIZEMOVE => {
+                self.pacer.check_monitor_changed(self.hwnd);
+                None
+            }
             WM_POWERBROADCAST => {
                 // The energy saver may have come on or gone off.
                 self.acrylic_changed();
@@ -2100,6 +2234,7 @@ impl State {
                 Some(LRESULT(0))
             }
             WM_MBUTTONDOWN => {
+                self.note_trace_input();
                 self.hide_tooltip();
                 if !self.pressing {
                     self.pan_drag = Some((client_point(lp), self.pan));
@@ -2108,6 +2243,7 @@ impl State {
                 Some(LRESULT(0))
             }
             WM_MBUTTONUP => {
+                self.note_trace_input();
                 if self.pan_drag.take().is_some() {
                     self.release();
                 }
@@ -2158,6 +2294,15 @@ impl State {
                 if std::mem::take(&mut self.wheeling) {
                     // The settled frame: the picture with its fine interpolation.
                     self.parts.push(self.canvas());
+                }
+                if self.pacer.is_vrr_active() {
+                    self.pacer
+                        .note_burst_settled(compositor_stats::detailed_counts_for_target(
+                            self.pacer.target_key(),
+                        ));
+                }
+                if let Some(trace) = &mut self.trace {
+                    trace.flush();
                 }
                 Some(LRESULT(0))
             }
@@ -2273,6 +2418,16 @@ impl State {
     fn release(&mut self) {
         self.pressing = false;
         self.press_boost = None;
+        self.pacer.disarm_cooldown();
+        if self.pacer.is_vrr_active() {
+            self.pacer
+                .note_burst_settled(compositor_stats::detailed_counts_for_target(
+                    self.pacer.target_key(),
+                ));
+        }
+        if let Some(trace) = &mut self.trace {
+            trace.flush();
+        }
         if self.show {
             self.releasing = true;
             // SAFETY: plain call; it sends WM_CAPTURECHANGED, which `releasing` marks ours.
@@ -2289,6 +2444,7 @@ impl State {
         }
         self.pressing = false;
         self.press_boost = None;
+        self.pacer.disarm_cooldown();
         if let Some(id) = self.scan.chip_press.take() {
             self.chip_look(id, ControlState::Normal);
         }
@@ -2317,6 +2473,7 @@ impl State {
     }
 
     fn left_down(&mut self, p: Point, mods: Mods) {
+        self.note_trace_input();
         self.hide_tooltip();
         self.row_focus = None;
         self.flyout_focus = None;
@@ -2419,6 +2576,7 @@ impl State {
 
     /// `buttons` is the message's MK_ flags.
     fn mouse_move(&mut self, p: Point, mods: Mods, buttons: usize) {
+        self.note_trace_input();
         let held = if self.pan_drag.is_some() {
             MK_MBUTTON
         } else {
@@ -2555,6 +2713,7 @@ impl State {
     }
 
     fn left_up(&mut self, p: Point, mods: Mods) {
+        self.note_trace_input();
         if self.crop_drag.take().is_some() {
             self.release();
             return;
@@ -2691,6 +2850,7 @@ impl State {
     /// A wheel message at `now`: a zoom (Ctrl) about the pointer or a scroll, at once. A
     /// zoom still gliding stops where it shows, and the wheel starts from there.
     fn wheel(&mut self, horizontal: bool, wp: WPARAM, lp: LPARAM, now: Instant) {
+        self.note_trace_input();
         self.wheeled = true;
         if self.zoom_glide.is_some() {
             (self.zoom, self.pan) = self.shown_view_at(now);
@@ -4527,7 +4687,13 @@ impl State {
                 }
             }
         }
+        if let Some(trace) = &mut self.trace {
+            trace.flush();
+        }
         self.closed = true;
+        self.press_boost = None;
+        self.anim_boost = None;
+        self.pacer.disarm_cooldown();
         // The blurs' scratch bitmaps and the ink tessellations go back to the video memory
         // now, not when Core next drops closed editors.
         if let Some(t) = &mut self.target {
@@ -4577,7 +4743,7 @@ impl State {
         self.whole = true;
         // At once, so the window never shows a stretched or missing frame while resized.
         self.place_chips();
-        self.paint_logged();
+        self.paint_logged(false);
     }
 
     /// WM_DPICHANGED, before the window takes its suggested rectangle (the window
@@ -4592,6 +4758,7 @@ impl State {
     /// WM_DPICHANGED, after the window took its new rectangle (its WM_SIZE recorded the
     /// size): laid out again at the new scale.
     fn dpi_changed(&mut self) {
+        self.pacer.invalidate_display();
         self.relayout();
         self.whole = true;
     }
@@ -5131,11 +5298,55 @@ impl State {
     /// take a frame, else when it can ([`Editor::on_frame`]).
     fn schedule(&mut self) {
         let driven = self.driven();
+        let in_hand = self.frame_in_hand;
+        if self.show && self.pacer.is_vrr_active() {
+            self.pacer.ensure_nominal(self.hwnd);
+            let now = Instant::now();
+            if self.pacer.needs_idle_recheck(now) {
+                let comp = self.sample_for_recheck();
+                self.pacer
+                    .finish_idle_recheck(now, comp, vblank_guard::qpc_freq());
+            } else if driven && self.pacer.needs_active_recheck(now) {
+                let (swap, comp) = self.sample_for_active_recheck();
+                self.pacer
+                    .finish_active_recheck(now, swap, comp, vblank_guard::qpc_freq());
+            }
+            if self.pacer.input_immediate_due(now) {
+                self.pacer.disarm_cooldown();
+                self.schedule_pending = false;
+                self.collect_changes();
+                if !self.whole && self.parts.is_empty() {
+                    self.deferred = false;
+                    return;
+                }
+                let took_signal = self.target.as_mut().is_some_and(Target::frame_ready);
+                self.present_immediate_next = true;
+                if self.trace.is_some() {
+                    self.trace_trigger = EditorTrigger::Input;
+                    self.trace_woke_qpc = Some(vblank_guard::qpc_now());
+                }
+                self.paint_logged(took_signal);
+                return;
+            }
+            if driven
+                && self.pacer.is_vrr_active()
+                && self.last.is_some()
+                && self.pacer.arm_drag_cooldown(now).is_some()
+            {
+                // Coalesce rapid drag input inside the minimum VRR interval onto a lazy
+                // one-shot timer (SyncInterval = 0) instead of falling onto frame_waitable
+                // (SyncInterval = 1), which would interleave non-discardable presents and
+                // build a multi-frame DWM queue backlog on FLIP_SEQUENTIAL swap chains.
+                self.schedule_pending = true;
+                self.deferred = true;
+                return;
+            }
+            self.pacer.disarm_cooldown();
+        }
         // During a paced drag or wheel burst on a shown window, `presents_now` always defers
         // to the swap chain's next frame signal: coalesce `shown_now()` diffing to once per
         // frame in `paint_now` instead of running on every 1-8 kHz mouse move. With the
         // signal in hand already, no other comes: this change paints now.
-        let in_hand = self.frame_in_hand;
         if driven && self.show && self.last.is_some() && !in_hand {
             self.schedule_pending = true;
             self.deferred = true;
@@ -5147,14 +5358,120 @@ impl State {
             return;
         }
         let target = &mut self.target;
+        let mut took_signal = false;
         // In hand, any signal over is taken too, so it does not count for a later frame.
         if presents_now(self.show, driven && !in_hand, || {
-            target.as_mut().is_some_and(Target::frame_ready)
+            let ready = target.as_mut().is_some_and(Target::frame_ready);
+            took_signal = ready;
+            ready
         }) || in_hand
         {
-            self.paint_logged();
+            if self.trace.is_some() {
+                self.trace_trigger = EditorTrigger::Input;
+                self.trace_woke_qpc = Some(vblank_guard::qpc_now());
+            }
+            self.paint_logged(took_signal);
         } else {
             self.deferred = true;
+        }
+    }
+
+    fn sample_for_stretch(
+        &mut self,
+    ) -> (
+        Option<snip_render::SwapSample>,
+        Option<compositor_stats::DetailedCounts>,
+    ) {
+        #[cfg(test)]
+        if let Some(pair) = self.stretch_samples.pop_front() {
+            return pair;
+        }
+        self.pacer.check_monitor_changed(self.hwnd);
+        self.pacer.ensure_nominal(self.hwnd);
+        (
+            self.target.as_ref().and_then(Target::swap_sample),
+            compositor_stats::detailed_counts_for_target(self.pacer.target_key()),
+        )
+    }
+
+    fn sample_for_recheck(&mut self) -> Option<compositor_stats::DetailedCounts> {
+        #[cfg(test)]
+        if let Some(sample) = self.recheck_samples.pop_front() {
+            return sample;
+        }
+        self.pacer.check_monitor_changed(self.hwnd);
+        self.pacer.ensure_nominal(self.hwnd);
+        compositor_stats::detailed_counts_for_target(self.pacer.target_key())
+    }
+
+    fn sample_for_active_recheck(
+        &mut self,
+    ) -> (
+        Option<snip_render::SwapSample>,
+        Option<compositor_stats::DetailedCounts>,
+    ) {
+        #[cfg(test)]
+        if let Some(sample) = self.recheck_samples.pop_front() {
+            let swap = if sample.is_none() {
+                self.target.as_ref().and_then(Target::swap_sample)
+            } else {
+                None
+            };
+            return (swap, sample);
+        }
+        self.pacer.check_monitor_changed(self.hwnd);
+        self.pacer.ensure_nominal(self.hwnd);
+        let comp = compositor_stats::detailed_counts_for_target(self.pacer.target_key());
+        let swap = if comp.is_none() {
+            self.target.as_ref().and_then(Target::swap_sample)
+        } else {
+            None
+        };
+        (swap, comp)
+    }
+
+    fn note_trace_input(&mut self) {
+        if self.trace.is_none() {
+            return;
+        }
+        let q = vblank_guard::qpc_now();
+        self.trace_input_count = self.trace_input_count.saturating_add(1);
+        if self.trace_first_input_qpc.is_none() {
+            self.trace_first_input_qpc = Some(q);
+        }
+        self.trace_last_input_qpc = Some(q);
+    }
+
+    fn trace_kind_at(&self, now: Instant) -> EditorTraceKind {
+        if self.markup.drags() {
+            EditorTraceKind::Markup
+        } else if self.pan_drag.is_some() {
+            EditorTraceKind::Pan
+        } else if self.crop_drag.is_some() {
+            EditorTraceKind::Crop
+        } else if self.wheeled || self.wheeling {
+            EditorTraceKind::Wheel
+        } else if self.zoom_gliding(now)
+            || self.flyout_reveal().is_some()
+            || self.flyout_motion.running(now)
+            || self.flyout_looks.running(now)
+            || self.row_motion.running(now)
+            || self.row_looks.running(now)
+            || self.crop_motion.running(now)
+            || self.tip_motion.running(now)
+            || self.zoom_chip_motion.running(now)
+            || self.picker.as_ref().is_some_and(|k| k.motion.running(now))
+            || self.picker_leaving.is_some()
+            || self.words_motion.running(now)
+            || self.chips_motion.running(now)
+            || self.chip_copies.running(now)
+            || self.toast.is_some()
+            || self.scan_glow.is_some()
+            || self.question_moving(now)
+        {
+            EditorTraceKind::Anim
+        } else {
+            EditorTraceKind::Other
         }
     }
 
@@ -5307,12 +5624,12 @@ impl State {
     /// Paints the frame; after a graphics reset (seen here or by another window sharing
     /// the renderer), recovers and tries once more. A device lost again then gives this
     /// frame up (the next one recovers again), so recovery never calls itself.
-    fn paint_logged(&mut self) {
-        if let Err(e) = self.paint_now() {
+    fn paint_logged(&mut self, took_signal: bool) {
+        if let Err(e) = self.paint_now_with(took_signal) {
             warn!("editor: cannot paint: {e}");
             if self.needs_recovery()
                 && self.recover()
-                && let Err(e) = self.paint_now()
+                && let Err(e) = self.paint_now_with(false)
             {
                 warn!("editor: cannot paint after the graphics reset; frame given up: {e}");
             }
@@ -5344,6 +5661,9 @@ impl State {
         match made {
             Ok((t, i)) => {
                 self.built_on = self.renderer.generation();
+                self.pacer.reset_session();
+                self.waitable_stale = false;
+                self.frame_in_hand = false;
                 self.target = Some(t);
                 self.image = Some(i);
                 self.whole = true;
@@ -5368,12 +5688,21 @@ impl State {
 
     /// Paints what waits ([`State::parts`], or everything) and presents it.
     fn paint_now(&mut self) -> Result<(), WinError> {
+        self.paint_now_with(false)
+    }
+
+    /// Like [`State::paint_now`], recording whether this turn actually consumed a swap-chain
+    /// waitable signal so unchanged ticks never bank a fictitious [`State::frame_in_hand`] credit.
+    fn paint_now_with(&mut self, took_signal: bool) -> Result<(), WinError> {
+        let immediate = std::mem::take(&mut self.present_immediate_next);
+        let had_signal = took_signal || std::mem::take(&mut self.frame_in_hand);
         self.deferred = false;
         if std::mem::take(&mut self.schedule_pending) {
             self.collect_changes();
             if !self.whole && self.parts.is_empty() {
-                // The signal this frame came on was taken: kept for the next change.
-                self.frame_in_hand = true;
+                // Keep the display's signal only if one was actually taken for this turn.
+                self.frame_in_hand = had_signal;
+                self.anim_boost = None;
                 return Ok(());
             }
         }
@@ -5390,8 +5719,8 @@ impl State {
             return Ok(());
         };
         let parts = (!self.whole && target.can_present_parts()).then(|| merge(&self.parts));
-        // Parts all off the window present nothing (a last frame asked for with none): the
-        // signal stays in hand as above.
+        // Parts all off the window present nothing (a last frame asked for with none): keep any
+        // real signal that was taken for this turn.
         let size = target.size();
         let bounds = Rect {
             left: 0,
@@ -5399,10 +5728,19 @@ impl State {
             right: size.w as i32,
             bottom: size.h as i32,
         };
-        self.frame_in_hand = parts
+        let skipped_present = parts
             .as_ref()
             .is_some_and(|p| p.iter().all(|r| r.intersect(&bounds).is_none()));
+        self.frame_in_hand = skipped_present && had_signal;
         let now = Instant::now();
+        let tracing = self.trace.is_some();
+        let paint_start_qpc = tracing.then(vblank_guard::qpc_now);
+        let trace_kind = tracing.then(|| self.trace_kind_at(now));
+        let trace_trigger = std::mem::replace(&mut self.trace_trigger, EditorTrigger::Direct);
+        let trace_woke_qpc = self.trace_woke_qpc.take();
+        let trace_input_count = std::mem::take(&mut self.trace_input_count);
+        let trace_first_input_qpc = self.trace_first_input_qpc.take();
+        let trace_last_input_qpc = self.trace_last_input_qpc.take();
         if let Some(k) = &mut self.picker {
             k.motion.update(&k.bar, None, now);
         }
@@ -5444,10 +5782,63 @@ impl State {
         {
             self.presented = parts.clone();
         }
-        let presented = painted.and_then(|()| match &parts {
-            Some(p) => target.present_parts(p),
-            None => target.present(),
+        let paint_done_qpc = tracing.then(vblank_guard::qpc_now);
+        let sync_interval = u32::from(!immediate);
+        let presented = painted.and_then(|()| match (&parts, immediate) {
+            (Some(p), true) => target.present_parts_immediate(p),
+            (Some(p), false) => target.present_parts(p),
+            (None, true) => target.present_immediate(),
+            (None, false) => target.present(),
         });
+        let present_ts = if immediate || self.pacer.is_vrr_active() {
+            Instant::now()
+        } else {
+            now
+        };
+        if presented.is_ok() && !skipped_present {
+            if immediate {
+                self.waitable_stale = true;
+            }
+            self.pacer.note_present(present_ts);
+        }
+        if let (Some(trace), Some(start_qpc), Ok(())) =
+            (&mut self.trace, paint_start_qpc, &presented)
+            && !skipped_present
+        {
+            let present_done_qpc = vblank_guard::qpc_now();
+            let dirty_px = match &parts {
+                Some(p) => p
+                    .iter()
+                    .filter_map(|r| r.intersect(&bounds))
+                    .map(|r| u64::from(r.width()) * u64::from(r.height()))
+                    .sum(),
+                None => u64::from(size.w) * u64::from(size.h),
+            };
+            let freq = vblank_guard::qpc_freq();
+            trace.push(EditorTraceRow {
+                window: 0,
+                frame: 0,
+                kind: trace_kind.unwrap_or(EditorTraceKind::Other),
+                trigger: trace_trigger,
+                input_count: trace_input_count,
+                first_input_qpc: trace_first_input_qpc,
+                last_input_qpc: trace_last_input_qpc,
+                woke_qpc: trace_woke_qpc,
+                paint_start_qpc: start_qpc,
+                paint_done_qpc,
+                present_done_qpc: Some(present_done_qpc),
+                sync_interval: Some(sync_interval),
+                present_id: target.last_present_count(),
+                sample: target.swap_sample(),
+                present_mode: target.presentation_mode(),
+                dirty_px,
+                comp_next_frame_qpc: target.compositor_next_frame_qpc(freq),
+                comp: match self.pacer.target_key() {
+                    Some(key) => compositor_stats::detailed_counts_for_target(Some(key)),
+                    None => compositor_stats::detailed_counts_for_window(self.hwnd),
+                },
+            });
+        }
         if self.picker.is_some()
             && let Some((opened, ready)) = self.picker_opened.take()
         {
@@ -5599,6 +5990,34 @@ impl State {
             self.whole = true;
             self.deferred = true;
         }
+        if self.deferred && self.show {
+            if self.pacer.is_vrr_active() {
+                if self.driven() {
+                    // While a drag is still active under confirmed VRR, keep co-running
+                    // button/hover fades on the drag cooldown timer rather than falling onto
+                    // frame_waitable (which would interleave sync_interval = 1 mid-drag).
+                    self.pacer.arm_drag_cooldown(present_ts);
+                } else {
+                    self.pacer.disarm_cooldown();
+                    if self.press_boost.is_none() && self.anim_boost.is_none() {
+                        self.anim_boost = snip_render::ClockBoost::start();
+                    }
+                }
+            } else {
+                self.pacer.disarm_cooldown();
+                self.anim_boost = None;
+            }
+        } else {
+            self.pacer.disarm_cooldown();
+            self.anim_boost = None;
+            if self.was_animating && self.pacer.is_vrr_active() {
+                self.pacer
+                    .note_burst_settled(compositor_stats::detailed_counts_for_target(
+                        self.pacer.target_key(),
+                    ));
+            }
+        }
+        self.was_animating = self.deferred;
         presented
     }
 
@@ -6334,7 +6753,7 @@ mod tests {
         let mut s = e.state.borrow_mut();
         s.lose_paints = (3, 0);
         s.whole = true;
-        s.paint_logged();
+        s.paint_logged(false);
         assert_eq!(s.lose_paints, (1, 2), "(losses left, paints tried)");
     }
 
@@ -9706,5 +10125,924 @@ mod tests {
         );
         assert_eq!(SYNC_SET_FG_CALLS.get(), 0);
         ed.state.borrow_mut().close_now();
+    }
+
+    /// The editor's per-window presentation trace records painted frames (markup strokes,
+    /// pan, and wheel) with input counts and timestamps, flushes on release/close, and stays
+    /// off by default.
+    #[test]
+    fn editor_presentation_trace_records_frames_and_flushes() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-editor-trace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("editor-trace.csv");
+
+        let e = plain_editor(None, false);
+        assert!(e.state.borrow().trace.is_none(), "off unless configured");
+        e.state.borrow_mut().trace = Some(EditorTrace::for_path_for_test(
+            file.clone(),
+            vblank_guard::qpc_freq(),
+            7,
+        ));
+        click(&e, ControlId::Pen);
+        let a = over(&e, 40.0, 20.0);
+        let b = over(&e, 140.0, 70.0);
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, a);
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, b);
+        send(&e, WM_LBUTTONUP, 0, b);
+        assert!(file.exists(), "flushed on mouse release");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some(crate::frame_trace::EDITOR_COLUMNS));
+        let session = lines.next().expect("session header");
+        assert!(session.starts_with("# editor_session window=7 qpc_freq="));
+        let data: Vec<&str> = lines.collect();
+        assert!(!data.is_empty(), "at least one traced frame");
+        let cols = crate::frame_trace::EDITOR_COLUMNS.split(',').count();
+        for row in &data {
+            assert_eq!(row.split(',').count(), cols, "row={row}");
+        }
+        assert!(
+            data.iter().any(|r| r.contains(",markup,")),
+            "records markup stroke frames: {data:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When the editor runs over a stretched VRR display, input-driven changed frames after a
+    /// gap past `1.25 * nominal_period` present immediately (`sync_interval = 0`), while fast
+    /// moves inside that window defer cleanly to `frame_waitable` (`sync_interval = 1`),
+    /// fixed-rate desktops stay untouched, `WM_DISPLAYCHANGE` clears VRR, and idle leaves zero
+    /// pending waits.
+    #[test]
+    fn editor_vrr_pacing_uses_rate_limited_immediate_presents_without_idle_wakeups() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-editor-vrr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("editor-vrr.csv");
+
+        let e = animated_editor_with_text(false);
+        let freq = vblank_guard::qpc_freq();
+        let p240 = Duration::from_nanos(4_166_667);
+        let p60_ticks = (freq as f64 / 60.0).round() as i64;
+        let waitable = {
+            let mut s = e.state.borrow_mut();
+            s.pacer.set_nominal_for_test(Some(p240));
+            s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 11));
+            s.paint_now().unwrap();
+            s.show = true;
+            // Two 60 Hz VRR swap-chain samples for the two stretched waits below.
+            s.stretch_samples.push_back((
+                Some(snip_render::SwapSample {
+                    present_count: 1,
+                    present_refresh_count: 100,
+                    sync_refresh_count: 100,
+                    sync_qpc: 1_000_000,
+                }),
+                None,
+            ));
+            s.stretch_samples.push_back((
+                Some(snip_render::SwapSample {
+                    present_count: 2,
+                    present_refresh_count: 101,
+                    sync_refresh_count: 101,
+                    sync_qpc: 1_000_000 + p60_ticks,
+                }),
+                None,
+            ));
+            s.target.as_ref().and_then(Target::frame_waitable).unwrap()
+        };
+        click(&e, ControlId::Pen);
+        if e.frame_waits().is_some() {
+            e.on_frame(Some(waitable));
+        }
+        assert!(
+            !e.state.borrow().pacer.is_vrr_active(),
+            "ordinary clicks stay fixed-rate"
+        );
+
+        let a = over(&e, 40.0, 40.0);
+        let b = over(&e, 80.0, 50.0);
+        let c = over(&e, 120.0, 60.0);
+        let d = over(&e, 160.0, 70.0);
+        let f_pt = over(&e, 190.0, 75.0);
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, a);
+        if e.frame_waits().is_some() {
+            e.on_frame(Some(waitable));
+        }
+        // Two consecutive stretched waits (> 1.35 * 4.167 ms) confirm VRR via the 60 Hz samples.
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, b);
+        std::thread::sleep(Duration::from_millis(8));
+        e.on_frame(Some(waitable));
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, c);
+        std::thread::sleep(Duration::from_millis(8));
+        e.on_frame(Some(waitable));
+        assert!(e.state.borrow().pacer.is_vrr_active(), "VRR confirmed");
+
+        // Move immediately inside the 7.3 ms VRR drag interval coalesces onto the lazy
+        // drag cooldown timer (sync_interval = 0) instead of interleaving frame_waitable
+        // (sync_interval = 1).
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, d);
+        let cd_h = e
+            .frame_waits()
+            .expect("coalesced fast VRR move arms cooldown timer");
+        assert_ne!(
+            cd_h, waitable,
+            "fast move inside VRR drag interval must not interleave frame_waitable"
+        );
+        let cd_due = e.state.borrow().pacer.cooldown_deadline().unwrap();
+        e.on_frame_timed(Some(cd_h), cd_due, None);
+        assert!(e.frame_waits().is_none(), "cooldown cleared after paint");
+
+        // Move past the 7.3 ms gap presents immediately with sync_interval = 0.
+        std::thread::sleep(Duration::from_millis(9));
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, f_pt);
+        assert!(
+            e.frame_waits().is_none(),
+            "move past VRR drag interval presented immediately"
+        );
+        send(&e, WM_LBUTTONUP, 0, f_pt);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+        assert!(e.frame_waits().is_none(), "no idle waits once stroke ends");
+
+        // WM_DISPLAYCHANGE clears VRR mode cleanly.
+        send(&e, WM_DISPLAYCHANGE, 0, Point { x: 0, y: 0 });
+        assert!(
+            !e.state.borrow().pacer.is_vrr_active(),
+            "display change resets VRR state"
+        );
+
+        let text = std::fs::read_to_string(&file).unwrap();
+        let rows: Vec<Vec<&str>> = text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.starts_with("window,"))
+            .map(|l| l.split(',').collect())
+            .collect();
+        let input_sync0 = rows
+            .iter()
+            .any(|r| r.get(3).copied() == Some("input") && r.get(11).copied() == Some("0"));
+        let signal_sync0 = rows
+            .iter()
+            .any(|r| r.get(3).copied() == Some("signal") && r.get(11).copied() == Some("0"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            input_sync0,
+            "expected input-triggered immediate present (sync_interval=0) past 1.25x gap"
+        );
+        assert!(
+            !signal_sync0,
+            "signal wakes must stay sync_interval=1 under VRR"
+        );
+    }
+
+    /// Under confirmed VRR, continuous animations (such as zoom glide) must pace on the swap
+    /// chain's `frame_waitable` with `sync_interval = 1` rather than spinning a cooldown timer
+    /// at 240 Hz with `sync_interval = 0` (which drops >55% of frames when DWM is capped by an
+    /// unoccluded VRR game), while holding `anim_boost` until settled.
+    #[test]
+    fn editor_vrr_animations_stay_waitable_and_never_spin_sync0() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-ed-vrr-anim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("trace.csv");
+        let e = animated_editor_with_text(true);
+        let freq = vblank_guard::qpc_freq();
+        let waitable = {
+            let mut s = e.state.borrow_mut();
+            s.pacer
+                .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
+            s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 12));
+            s.paint_now().unwrap();
+            s.show = true;
+            let stretched = (freq as f64 / 60.0).round() as u64;
+            assert!(s.pacer.observe_stretch(
+                Instant::now(),
+                None,
+                Some(compositor_stats::DetailedCounts {
+                    frame: 10,
+                    presents: 10,
+                    refreshes: 10,
+                    vblank_duration: stretched,
+                    presented_time: 1_000_000,
+                }),
+                freq,
+            ));
+            s.target.as_ref().and_then(Target::frame_waitable).unwrap()
+        };
+        // Trigger zoom glide (Ctrl+=): the next frame is a continuous animation tick.
+        press_with(
+            &e,
+            windows::Win32::UI::Input::KeyboardAndMouse::VK_OEM_PLUS,
+            &[VK_CONTROL],
+            false,
+            false,
+        );
+        let h = e.frame_waits().expect("zoom glide waits for next frame");
+        assert_eq!(
+            h, waitable,
+            "VRR animations must pace on frame_waitable, not a 240 Hz cooldown timer"
+        );
+        // Step one animation frame and settle.
+        {
+            let mut s = e.state.borrow_mut();
+            if let Some(g) = &mut s.zoom_glide {
+                g.since = Instant::now() - Duration::from_secs(1);
+            }
+            s.zoom_chip_motion = Appearing::new(snip_render::TIP, false, |_, _| true);
+        }
+        e.on_frame(Some(h));
+        assert!(
+            e.frame_waits().is_none(),
+            "zero idle wakeups once animation settles"
+        );
+        assert!(
+            e.state.borrow().anim_boost.is_none(),
+            "anim_boost must drop once the VRR animation settles"
+        );
+        {
+            let mut s = e.state.borrow_mut();
+            if let Some(t) = s.trace.as_mut() {
+                t.flush();
+            }
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let anim_syncs: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.starts_with("window,"))
+            .map(|l| l.split(',').collect::<Vec<_>>())
+            .filter(|r| r.get(3).copied() != Some("input") && r.get(3).copied() != Some("direct"))
+            .filter_map(|r| r.get(11).copied())
+            .collect();
+        assert!(
+            !anim_syncs.is_empty() && anim_syncs.iter().all(|&s| s == "1"),
+            "non-input animation wakes must use sync_interval=1; got {anim_syncs:?}"
+        );
+    }
+
+    /// Failing-first test: under confirmed VRR, rapid 250 Hz pen drag moves inside the minimum
+    /// VRR present interval must coalesce onto a lazy one-shot cooldown timer and present with
+    /// `sync_interval = 0` rather than falling onto `frame_waitable` with `sync_interval = 1`
+    /// (interleaving `Present(0)` and `Present(1)` on a `FLIP_SEQUENTIAL` swap chain causes a
+    /// 40-56 frame / >300 ms DWM presentation backlog). Ending the drag must disarm the cooldown
+    /// timer immediately so animations return cleanly to `frame_waitable`.
+    #[test]
+    fn editor_vrr_fast_drag_never_interleaves_sync1_or_leaks_waitable_credits() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-ed-vrr-no-interleave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("trace.csv");
+        let e = animated_editor_with_text(false);
+        let freq = vblank_guard::qpc_freq();
+        let waitable = {
+            let mut s = e.state.borrow_mut();
+            s.pacer
+                .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
+            s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 32));
+            s.paint_now().unwrap();
+            s.show = true;
+            let stretched = (freq as f64 / 60.0).round() as u64;
+            assert!(s.pacer.observe_stretch(
+                Instant::now(),
+                None,
+                Some(compositor_stats::DetailedCounts {
+                    frame: 10,
+                    presents: 10,
+                    refreshes: 10,
+                    vblank_duration: stretched,
+                    presented_time: 1_000_000,
+                }),
+                freq,
+            ));
+            s.target.as_ref().and_then(Target::frame_waitable).unwrap()
+        };
+
+        click(&e, ControlId::Pen);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+
+        let p0 = over(&e, 40.0, 40.0);
+        let p1 = over(&e, 70.0, 50.0);
+        let p2 = over(&e, 100.0, 60.0);
+        let p3 = over(&e, 130.0, 70.0);
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+
+        // First move after a >8 ms gap presents immediately with sync_interval = 0.
+        std::thread::sleep(Duration::from_millis(9));
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
+        assert!(
+            e.frame_waits().is_none(),
+            "post-gap VRR drag move presents immediately"
+        );
+
+        // Rapid move inside the 7.3 ms VRR drag interval must coalesce on the cooldown timer,
+        // NOT on frame_waitable (which would interleave a non-discardable sync_interval = 1 frame).
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
+        let wait_h = e
+            .frame_waits()
+            .expect("coalesced rapid VRR drag move must wait for cooldown");
+        assert_ne!(
+            wait_h, waitable,
+            "coalesced rapid VRR drag move must not wait on frame_waitable or interleave sync_interval = 1"
+        );
+        // Firing the cooldown handle at its deadline paints with sync_interval = 0 and clears the wait.
+        let cd_due = e.state.borrow().pacer.cooldown_deadline().unwrap();
+        e.on_frame_timed(Some(wait_h), cd_due, None);
+        assert!(
+            e.frame_waits().is_none(),
+            "cooldown timer must disarm after painting the coalesced drag frame"
+        );
+
+        // Another rapid move followed immediately by WM_LBUTTONUP must disarm the cooldown timer.
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p3);
+        send(&e, WM_LBUTTONUP, 0, p3);
+        if let Some(h) = e.frame_waits() {
+            assert_eq!(
+                h, waitable,
+                "post-drag animation must wait on frame_waitable, not the drag cooldown timer"
+            );
+            e.on_frame(Some(h));
+        }
+
+        {
+            let mut s = e.state.borrow_mut();
+            if let Some(t) = s.trace.as_mut() {
+                t.flush();
+            }
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let markup_syncs: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.starts_with("window,"))
+            .map(|l| l.split(',').collect::<Vec<_>>())
+            .filter(|r| r.get(2).copied() == Some("markup"))
+            .filter_map(|r| r.get(11).copied())
+            .collect();
+        assert!(
+            markup_syncs.len() >= 2 && markup_syncs.iter().all(|&s| s == "0"),
+            "confirmed-VRR markup drag frames must never interleave sync_interval=1; got {markup_syncs:?}"
+        );
+    }
+
+    /// Failing-first test: while a VRR drag cooldown timer is armed, a foreign window's wake
+    /// (with a ready swap chain) and an early wait timeout must not paint early, cancel the
+    /// cooldown, consume waitable credits, or interleave `sync_interval = 1`. Once the cooldown
+    /// deadline passes, a timeout fallback must still present with `sync_interval = 0`.
+    #[test]
+    fn editor_vrr_armed_cooldown_ignores_foreign_wakes_and_early_timeouts() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-ed-vrr-foreign-wake-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("trace.csv");
+        let e = animated_editor_with_text(false);
+        let freq = vblank_guard::qpc_freq();
+        let waitable = {
+            let mut s = e.state.borrow_mut();
+            // 80 ms nominal -> 80 ms VRR drag cooldown interval so Move 1 retires onto
+            // `frame_waitable` well before the cooldown deadline expires.
+            s.pacer
+                .set_nominal_for_test(Some(Duration::from_millis(80)));
+            s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 33));
+            s.paint_now().unwrap();
+            s.show = true;
+            let stretched = (freq as f64 / 5.0).round() as u64;
+            assert!(s.pacer.observe_stretch(
+                Instant::now(),
+                None,
+                Some(compositor_stats::DetailedCounts {
+                    frame: 10,
+                    presents: 10,
+                    refreshes: 10,
+                    vblank_duration: stretched,
+                    presented_time: 1_000_000,
+                }),
+                freq,
+            ));
+            s.target.as_ref().and_then(Target::frame_waitable).unwrap()
+        };
+
+        click(&e, ControlId::Pen);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+
+        let p0 = over(&e, 40.0, 40.0);
+        let p1 = over(&e, 75.0, 50.0);
+        let p2 = over(&e, 115.0, 62.0);
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+
+        // Wait past 80 ms so Move 1 presents immediately with sync_interval = 0.
+        std::thread::sleep(Duration::from_millis(90));
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
+        assert!(
+            e.frame_waits().is_none(),
+            "post-gap VRR drag move presents immediately"
+        );
+
+        // Let Move 1 retire so `frame_waitable` holds a ready credit while still well inside
+        // the 80 ms cooldown interval.
+        {
+            let s = e.state.borrow();
+            let _ = s
+                .target
+                .as_ref()
+                .map(|t| t.wait_for_gpu(Duration::from_millis(200)));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Rapid move inside the 80 ms cooldown interval arms the drag cooldown timer.
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
+        let cd_h = e
+            .frame_waits()
+            .expect("rapid VRR move inside interval must arm drag cooldown");
+        assert_ne!(cd_h, waitable);
+
+        let taken_before = e.state.borrow().target.as_ref().unwrap().signals_taken();
+
+        // 1. Foreign window wake (e.g. a toast or second editor) with our swap chain ready
+        //    must NOT paint early, must NOT cancel cooldown, and must NOT consume credits.
+        let foreign = HANDLE(0x1234 as *mut std::ffi::c_void);
+        assert_ne!(foreign, cd_h);
+        assert_ne!(foreign, waitable);
+        e.on_frame(Some(foreign));
+        assert_eq!(
+            e.frame_waits(),
+            Some(cd_h),
+            "foreign wake must leave armed drag cooldown exclusive"
+        );
+        assert_eq!(
+            e.state.borrow().target.as_ref().unwrap().signals_taken(),
+            taken_before,
+            "foreign wake must not drain swap-chain credits while cooldown is armed"
+        );
+
+        // 2. Early timeout (`None`, e.g. 1 ms OCR poll limit) before the cooldown deadline
+        //    must also leave cooldown armed without painting early or consuming credits.
+        e.on_frame(None);
+        assert_eq!(
+            e.frame_waits(),
+            Some(cd_h),
+            "early timeout before cooldown deadline must not bypass drag pacing"
+        );
+        assert_eq!(
+            e.state.borrow().target.as_ref().unwrap().signals_taken(),
+            taken_before,
+            "early timeout must not drain swap-chain credits while cooldown is armed"
+        );
+
+        // 3. Once the cooldown deadline has elapsed, a timeout fallback must fire the frame
+        //    with sync_interval = 0 and drain the swap chain's ready credit.
+        std::thread::sleep(Duration::from_millis(70));
+        e.on_frame(None);
+        assert!(
+            e.frame_waits().is_none(),
+            "past-deadline timeout fallback must paint and disarm cooldown"
+        );
+        let taken_after = e.state.borrow().target.as_ref().unwrap().signals_taken();
+        assert!(
+            taken_after > taken_before,
+            "swap chain had a ready credit ({taken_before} -> {taken_after}) that foreign/early wakes left untouched"
+        );
+
+        send(&e, WM_LBUTTONUP, 0, p2);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+        {
+            let mut s = e.state.borrow_mut();
+            if let Some(t) = s.trace.as_mut() {
+                t.flush();
+            }
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let markup_syncs: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.starts_with("window,"))
+            .map(|l| l.split(',').collect::<Vec<_>>())
+            .filter(|r| r.get(2).copied() == Some("markup"))
+            .filter_map(|r| r.get(11).copied())
+            .collect();
+        assert!(
+            markup_syncs.len() >= 2 && markup_syncs.iter().all(|&s| s == "0"),
+            "foreign wake and timeout fallback must never interleave sync_interval=1; got {markup_syncs:?}"
+        );
+    }
+
+    /// Failing-first test: an unchanged cooldown timer tick must only keep `frame_in_hand`
+    /// when `Target::frame_ready()` actually drained a swap-chain credit, never banking a
+    /// fictitious credit when the drain took zero signals.
+    #[test]
+    fn editor_vrr_unchanged_cooldown_tick_tracks_credits_without_banking_fictitious_signal() {
+        let e = animated_editor_with_text(false);
+        let freq = vblank_guard::qpc_freq();
+        {
+            let mut s = e.state.borrow_mut();
+            s.pacer
+                .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
+            s.paint_now().unwrap();
+            s.show = true;
+            let stretched = (freq as f64 / 60.0).round() as u64;
+            assert!(s.pacer.observe_stretch(
+                Instant::now(),
+                None,
+                Some(compositor_stats::DetailedCounts {
+                    frame: 10,
+                    presents: 10,
+                    refreshes: 10,
+                    vblank_duration: stretched,
+                    presented_time: 1_000_000,
+                }),
+                freq,
+            ));
+        }
+
+        click(&e, ControlId::Pen);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+
+        let p0 = over(&e, 40.0, 40.0);
+        let p1 = over(&e, 90.0, 55.0);
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+
+        // Present one VRR frame and let it fully retire, then drain all waitable credits so
+        // zero credits remain on the swap chain.
+        std::thread::sleep(Duration::from_millis(10));
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
+        let (taken_empty, cd_h) = {
+            let mut s = e.state.borrow_mut();
+            let _ = s
+                .target
+                .as_ref()
+                .map(|t| t.wait_for_gpu(Duration::from_millis(200)));
+            std::thread::sleep(Duration::from_millis(25));
+            let _ = s.target.as_mut().map(Target::frame_ready);
+            assert!(
+                !s.target.as_mut().unwrap().frame_ready(),
+                "swap chain must have zero remaining waitable credits"
+            );
+            s.frame_in_hand = false;
+            s.whole = false;
+            s.parts.clear();
+            s.schedule_pending = true;
+            s.deferred = true;
+            let cd = s.pacer.arm_drag_cooldown(Instant::now()).unwrap();
+            (s.target.as_ref().unwrap().signals_taken(), cd)
+        };
+
+        // Cooldown fires at its deadline with zero credits available and nothing changed -> must
+        // NOT bank a fictitious credit in `frame_in_hand`.
+        let cd_due = e.state.borrow().pacer.cooldown_deadline().unwrap();
+        e.on_frame_timed(Some(cd_h), cd_due, None);
+        {
+            let s = e.state.borrow();
+            assert_eq!(
+                s.target.as_ref().unwrap().signals_taken(),
+                taken_empty,
+                "drain must report zero credits taken when waitable was empty"
+            );
+            assert!(
+                !s.frame_in_hand,
+                "unchanged cooldown tick with zero drained credits must not bank frame_in_hand"
+            );
+        }
+
+        // Now present another frame, wait for a real retirement credit to land on `frame_waitable`,
+        // and fire an unchanged cooldown tick -> the drain takes >= 1 real credit, so
+        // `frame_in_hand` MUST preserve that real credit.
+        let p2 = over(&e, 140.0, 70.0);
+        std::thread::sleep(Duration::from_millis(10));
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
+        let (taken_ready, cd_h2) = {
+            let mut s = e.state.borrow_mut();
+            let _ = s
+                .target
+                .as_ref()
+                .map(|t| t.wait_for_gpu(Duration::from_millis(200)));
+            std::thread::sleep(Duration::from_millis(25));
+            s.frame_in_hand = false;
+            s.whole = false;
+            s.parts.clear();
+            s.schedule_pending = true;
+            s.deferred = true;
+            let cd = s.pacer.arm_drag_cooldown(Instant::now()).unwrap();
+            (s.target.as_ref().unwrap().signals_taken(), cd)
+        };
+        let cd_due2 = e.state.borrow().pacer.cooldown_deadline().unwrap();
+        e.on_frame_timed(Some(cd_h2), cd_due2, None);
+        {
+            let s = e.state.borrow();
+            assert!(
+                s.target.as_ref().unwrap().signals_taken() > taken_ready,
+                "unchanged cooldown tick should drain the real retirement credit"
+            );
+            assert!(
+                s.frame_in_hand,
+                "unchanged cooldown tick that actually drained a credit must preserve frame_in_hand"
+            );
+        }
+        send(&e, WM_LBUTTONUP, 0, p2);
+    }
+
+    /// Failing-first test: if VRR ends mid-drag without a display mode change or a 150 ms
+    /// idle pause (e.g. a borderless game exits behind the editor during continuous drawing),
+    /// periodic active rechecks must detect sustained nominal refresh and lift the 137 Hz
+    /// throttle back to `frame_waitable` within a bounded time.
+    #[test]
+    fn editor_vrr_mid_drag_return_to_fixed_refresh_lifts_throttle() {
+        let e = animated_editor_with_text(false);
+        let freq = vblank_guard::qpc_freq();
+        let p240_ticks = (freq as f64 / 240.0).round() as u64;
+        let p88_ticks = (freq as f64 / 88.0).round() as u64;
+        let waitable = {
+            let mut s = e.state.borrow_mut();
+            s.pacer
+                .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
+            s.paint_now().unwrap();
+            s.show = true;
+            let stretched = (freq as f64 / 60.0).round() as u64;
+            assert!(s.pacer.observe_stretch(
+                Instant::now(),
+                None,
+                Some(compositor_stats::DetailedCounts {
+                    frame: 10,
+                    presents: 10,
+                    refreshes: 10,
+                    vblank_duration: stretched,
+                    presented_time: 1_000_000,
+                }),
+                freq,
+            ));
+            // Queue deterministic compositor snapshots:
+            // 1. Seed snapshot at t=0.
+            // 2. After 250 ms: still 88 Hz VRR (22 refreshes) -> must stay VRR.
+            // 3. After 500 ms: restored fixed 240 Hz (60 refreshes) -> 1st fixed window.
+            // 4. After 750 ms: sustained fixed 240 Hz (60 more refreshes) -> lifts VRR mid-drag.
+            let t0 = 10_000_000u64;
+            let t1 = t0 + 22 * p88_ticks;
+            let t2 = t1 + 60 * p240_ticks;
+            let t3 = t2 + 60 * p240_ticks;
+            for (r, pt) in [(100u32, t0), (122, t1), (182, t2), (242, t3)] {
+                s.recheck_samples
+                    .push_back(Some(compositor_stats::DetailedCounts {
+                        frame: u64::from(r),
+                        presents: r,
+                        refreshes: r,
+                        vblank_duration: p240_ticks,
+                        presented_time: pt,
+                    }));
+            }
+            s.target.as_ref().and_then(Target::frame_waitable).unwrap()
+        };
+
+        click(&e, ControlId::Pen);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+        let p0 = over(&e, 30.0, 40.0);
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+
+        // Continuously drag for up to 1.1 s with 10 ms gaps (never triggering the 150 ms idle
+        // recheck and sending no WM_DISPLAYCHANGE). Early moves stay on the VRR cooldown timer;
+        // once sustained 240 Hz samples arrive, VRR must clear mid-drag and return to waitable.
+        let started = Instant::now();
+        let mut step = 0i32;
+        let mut lifted_at = None;
+        while started.elapsed() < Duration::from_millis(1_100) {
+            step += 1;
+            let x = 40.0 + ((step * 3) % 160) as f32;
+            let y = 45.0 + ((step * 2) % 40) as f32;
+            send(&e, WM_MOUSEMOVE, MK_LBUTTON, over(&e, x, y));
+            if let Some(h) = e.frame_waits() {
+                if !e.state.borrow().pacer.is_vrr_active() {
+                    assert_eq!(
+                        h, waitable,
+                        "once VRR lifts mid-drag, drag must immediately return to frame_waitable"
+                    );
+                    lifted_at = Some(started.elapsed());
+                    e.on_frame(Some(h));
+                    break;
+                }
+                assert_ne!(h, waitable, "while VRR is still active, stay on cooldown");
+                let due = e
+                    .state
+                    .borrow()
+                    .pacer
+                    .cooldown_deadline()
+                    .unwrap_or_else(Instant::now);
+                e.on_frame_timed(Some(h), due, None);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        send(&e, WM_LBUTTONUP, 0, p0);
+        assert!(
+            lifted_at.is_some(),
+            "continuous drag without a 150 ms pause must lift VRR throttle within bounded time once 240 Hz returns"
+        );
+        assert!(
+            !e.state.borrow().pacer.is_vrr_active(),
+            "VRR must be cleared after sustained 240 Hz active rechecks"
+        );
+    }
+
+    /// Failing-first test: if drag cooldown timer `H` wakes `MsgWaitForMultipleObjectsEx` at
+    /// `woke`, and queued messages drained before `on_frame_timed` present immediately and rearm
+    /// the same handle `H` for a later deadline (via either a second queued move or an
+    /// overlapping fade animation), delivering the saved `(Some(H), woke)` must NOT consume
+    /// the newly armed deadline or trigger a second interval-zero paint in the same turn.
+    #[test]
+    fn editor_vrr_consumed_cooldown_wake_does_not_fire_rearmed_cooldown_early() {
+        let e = animated_editor_with_text(false);
+        let freq = vblank_guard::qpc_freq();
+        {
+            let mut s = e.state.borrow_mut();
+            s.pacer
+                .set_nominal_for_test(Some(Duration::from_millis(40)));
+            s.paint_now().unwrap();
+            s.show = true;
+            let stretched = (freq as f64 / 5.0).round() as u64;
+            assert!(s.pacer.observe_stretch(
+                Instant::now(),
+                None,
+                Some(compositor_stats::DetailedCounts {
+                    frame: 10,
+                    presents: 10,
+                    refreshes: 10,
+                    vblank_duration: stretched,
+                    presented_time: 1_000_000,
+                }),
+                freq,
+            ));
+        }
+
+        click(&e, ControlId::Pen);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+
+        let p0 = over(&e, 30.0, 40.0);
+        let p1 = over(&e, 60.0, 48.0);
+        let p2 = over(&e, 90.0, 56.0);
+        let p3 = over(&e, 120.0, 64.0);
+        let p4 = over(&e, 150.0, 72.0);
+        let p5 = over(&e, 180.0, 80.0);
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+
+        // Present p1 immediately, then arm cooldown timer H on rapid move p2.
+        std::thread::sleep(Duration::from_millis(45));
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
+        assert!(e.frame_waits().is_none());
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
+        let h = e.frame_waits().expect("rapid move must arm cooldown H");
+        let d1 = e
+            .state
+            .borrow()
+            .pacer
+            .cooldown_deadline()
+            .expect("cooldown deadline d1");
+
+        // Case A: timer H expires and wakes the loop at `woke`. Before `on_frame_timed` runs,
+        // queued moves p3 (due -> presents immediately) and p4 (rearms H -> new deadline d2)
+        // are drained.
+        std::thread::sleep(Duration::from_millis(45));
+        let woke = Instant::now();
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p3);
+        assert!(e.frame_waits().is_none(), "due move p3 presented directly");
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p4);
+        assert_eq!(e.frame_waits(), Some(h), "p4 rearms the same handle H");
+        let d2 = e
+            .state
+            .borrow()
+            .pacer
+            .cooldown_deadline()
+            .expect("rearmed deadline d2");
+        assert!(d2 > d1, "new cooldown deadline must advance past d1");
+        let presents_after_drain = e
+            .state
+            .borrow()
+            .target
+            .as_ref()
+            .unwrap()
+            .last_present_count();
+
+        // Deliver the saved wake `(Some(h), woke)` from before the message drain: d2 must survive
+        // and no second present may occur in this turn.
+        e.on_frame_timed(Some(h), woke, None);
+        assert_eq!(
+            e.frame_waits(),
+            Some(h),
+            "stale timer wake must not consume the newly armed cooldown H"
+        );
+        assert_eq!(
+            e.state.borrow().pacer.cooldown_deadline(),
+            Some(d2),
+            "newly armed deadline d2 must survive delivery of the stale wake"
+        );
+        assert_eq!(
+            e.state
+                .borrow()
+                .target
+                .as_ref()
+                .unwrap()
+                .last_present_count(),
+            presents_after_drain,
+            "stale timer wake must not trigger a second present in the same turn"
+        );
+
+        // Case B: overlapping fade during drag rearms H inside `paint_now_with` when queued move
+        // p5 presents immediately after `woke2`.
+        std::thread::sleep(Duration::from_millis(45));
+        let woke2 = Instant::now();
+        {
+            let mut s = e.state.borrow_mut();
+            s.animations = true;
+            s.show_toast(ToastKind::Problem, "saved".into());
+        }
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p5);
+        assert_eq!(
+            e.frame_waits(),
+            Some(h),
+            "overlapping fade after p5 present rearms H"
+        );
+        let d3 = e
+            .state
+            .borrow()
+            .pacer
+            .cooldown_deadline()
+            .expect("fade-rearmed deadline d3");
+        assert!(d3 > d2);
+        let presents_after_fade_drain = e
+            .state
+            .borrow()
+            .target
+            .as_ref()
+            .unwrap()
+            .last_present_count();
+
+        e.on_frame_timed(Some(h), woke2, None);
+        assert_eq!(
+            e.frame_waits(),
+            Some(h),
+            "stale timer wake must not consume the fade-rearmed cooldown H"
+        );
+        assert_eq!(
+            e.state.borrow().pacer.cooldown_deadline(),
+            Some(d3),
+            "fade-rearmed deadline d3 must survive delivery of the stale wake"
+        );
+        assert_eq!(
+            e.state
+                .borrow()
+                .target
+                .as_ref()
+                .unwrap()
+                .last_present_count(),
+            presents_after_fade_drain,
+            "stale timer wake must not trigger a second present over an active fade"
+        );
+
+        // A genuine wake at or after `d3` DOES fire and present.
+        e.on_frame_timed(Some(h), d3 + Duration::from_millis(1), None);
+        assert!(
+            e.state
+                .borrow()
+                .target
+                .as_ref()
+                .unwrap()
+                .last_present_count()
+                > presents_after_fade_drain,
+            "genuine due cooldown wake must still present"
+        );
+        send(&e, WM_LBUTTONUP, 0, p5);
     }
 }
