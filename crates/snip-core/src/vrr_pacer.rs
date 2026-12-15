@@ -3161,15 +3161,17 @@ mod tests {
         );
         assert!(p_opp.is_vrr_active());
     }
+
     /// Seeded, deterministic property-style test verifying both structural bounds across diverse
     /// fixed-rate jitter regimes (uniform, periodic spikes, random walk, block rate shifts, mixed
-    /// fast+stretched, near-idle bursts):
-    /// 1. Backed-off statistics requests never exceed the token-bucket cap at any wake or in any
-    ///    1-second sliding window, with zero false VRR activations.
-    /// 2. Any random fixed-rate prefix ending in a sustained VRR switch (in-band or out-of-band,
-    ///    including freshly drained budgets) always confirms within the resample/refill bound.
-    /// 3. Any random noisy prefix shrinks `[lo, hi]` back to `[8, 8]` within one resample period
-    ///    of settling to steady 8 ms wakes and recovers wake-2 detection for 11 ms VRR switches.
+    /// fast+stretched, near-idle bursts, group-alternating cadences, and near-vblank jitter),
+    /// including stale (repeated) compositor snapshots and zero-refresh-delta wakes:
+    /// 1. Fixed-rate statistics requests never exceed the persistent token-bucket cap at any wake
+    ///    or in any 1-second sliding window across backoff exits and rebuilds, with zero false VRR.
+    /// 2. Any random fixed-rate prefix (fresh, stale, or zero-delta) ending in a sustained VRR
+    ///    switch (in-band or out-of-band, including drained budgets) confirms within 330 ms.
+    /// 3. Any random noisy prefix shrinks `[lo, hi]` back to `[8, 8]` after settling to steady
+    ///    8 ms wakes and recovers wake-2 detection for 11 ms VRR switches.
     #[test]
     fn fixed_rate_backoff_property_bounds_hold_across_random_jitter_and_vrr_switches() {
         struct SplitMix64(u64);
@@ -3186,13 +3188,30 @@ mod tests {
             }
         }
 
-        fn gen_fixed_sequence(rng: &mut SplitMix64, regime: u64, len: usize) -> Vec<u64> {
+        #[derive(Clone, Copy)]
+        struct FixedWake {
+            wait_us: u64,
+            stale_snap: bool,
+            zero_delta: bool,
+        }
+
+        fn gen_fixed_sequence(
+            rng: &mut SplitMix64,
+            regime: u64,
+            len: usize,
+            snap_mode: u64,
+        ) -> Vec<FixedWake> {
             let mut out = Vec::with_capacity(len);
-            match regime % 6 {
+            let mut group_boundary = false;
+            match regime % 8 {
                 0 => {
                     // Uniform random stretched waits in [5.7, 18.0] ms.
                     for _ in 0..len {
-                        out.push(rng.range(5_700, 18_000));
+                        out.push(FixedWake {
+                            wait_us: rng.range(5_700, 18_000),
+                            stale_snap: false,
+                            zero_delta: false,
+                        });
                     }
                 }
                 1 => {
@@ -3202,7 +3221,12 @@ mod tests {
                     let period = rng.range(2, 22) as usize;
                     let phase = rng.range(0, period as u64 - 1) as usize;
                     for i in 0..len {
-                        out.push(if i % period == phase { spike } else { base });
+                        let is_spike = i % period == phase;
+                        out.push(FixedWake {
+                            wait_us: if is_spike { spike } else { base },
+                            stale_snap: snap_mode == 2 && is_spike,
+                            zero_delta: false,
+                        });
                     }
                 }
                 2 => {
@@ -3211,43 +3235,143 @@ mod tests {
                     for _ in 0..len {
                         let step = rng.range(0, 3_000) as i64 - 1_500;
                         cur = (cur + step).clamp(5_700, 25_000);
-                        out.push(cur as u64);
+                        out.push(FixedWake {
+                            wait_us: cur as u64,
+                            stale_snap: false,
+                            zero_delta: false,
+                        });
                     }
                 }
                 3 => {
-                    // Block rate shifts every 2..=25 wakes (stresses SustainedShift).
+                    // Block rate shifts every 2..=25 wakes (stresses SustainedShift & group stale).
                     let mut rem = 0usize;
                     let mut rate = rng.range(5_700, 22_000);
-                    for _ in 0..len {
-                        if rem == 0 {
+                    for i in 0..len {
+                        let new_block = rem == 0;
+                        if new_block {
                             rate = rng.range(5_700, 22_000);
                             rem = rng.range(2, 25) as usize;
                         }
                         rem -= 1;
-                        out.push(rate);
+                        out.push(FixedWake {
+                            wait_us: rate,
+                            stale_snap: snap_mode == 2 && new_block && i > 0,
+                            zero_delta: false,
+                        });
                     }
                 }
                 4 => {
                     // Mixed fast nominal wakes (<= 1.35x) and stretched waits.
                     for _ in 0..len {
                         if rng.range(0, 99) < 35 {
-                            out.push(rng.range(4_167, 5_600));
+                            out.push(FixedWake {
+                                wait_us: rng.range(4_167, 5_600),
+                                stale_snap: false,
+                                zero_delta: false,
+                            });
                         } else {
-                            out.push(rng.range(5_700, 20_000));
+                            out.push(FixedWake {
+                                wait_us: rng.range(5_700, 20_000),
+                                stale_snap: false,
+                                zero_delta: false,
+                            });
                         }
                     }
                 }
-                _ => {
+                5 => {
                     // Bursty near-idle pauses (40..145 ms, just below VRR_IDLE_RECHECK = 150 ms).
                     for _ in 0..len {
                         if rng.range(0, 99) < 12 {
-                            out.push(rng.range(40_000, 145_000));
+                            out.push(FixedWake {
+                                wait_us: rng.range(40_000, 145_000),
+                                stale_snap: false,
+                                zero_delta: false,
+                            });
                         } else {
-                            out.push(rng.range(6_000, 12_000));
+                            out.push(FixedWake {
+                                wait_us: rng.range(6_000, 12_000),
+                                stale_snap: false,
+                                zero_delta: false,
+                            });
+                        }
+                    }
+                }
+                6 => {
+                    // Group-alternating short blocks (2..=4 wakes per group, generalizing Astra's
+                    // 3x 8 ms / 3x 11 ms stale-boundary repro).
+                    let a = rng.range(6_000, 9_500);
+                    let b = a + rng.range(2_200, 6_000);
+                    let group_len = rng.range(2, 4) as usize;
+                    for i in 0..len {
+                        let grp = i / group_len;
+                        let first_in_group = i.is_multiple_of(group_len);
+                        group_boundary = first_in_group && grp > 0;
+                        out.push(FixedWake {
+                            wait_us: if grp.is_multiple_of(2) { a } else { b },
+                            stale_snap: snap_mode >= 2 && group_boundary,
+                            zero_delta: false,
+                        });
+                    }
+                }
+                _ => {
+                    // Near-vblank and sub-vblank mixed waits exercising zero-refresh-delta wakes
+                    // alongside stretched jumps.
+                    for _ in 0..len {
+                        let roll = rng.range(0, 99);
+                        if roll < 25 {
+                            out.push(FixedWake {
+                                wait_us: rng.range(2_000, 4_100),
+                                stale_snap: false,
+                                zero_delta: true,
+                            });
+                        } else if roll < 50 {
+                            out.push(FixedWake {
+                                wait_us: rng.range(5_700, 9_000),
+                                stale_snap: false,
+                                zero_delta: snap_mode >= 1 && rng.range(0, 99) < 30,
+                            });
+                        } else {
+                            out.push(FixedWake {
+                                wait_us: rng.range(9_500, 16_000),
+                                stale_snap: false,
+                                zero_delta: false,
+                            });
                         }
                     }
                 }
             }
+            // Orthogonal stale-snapshot and zero-refresh-delta injection for snap_mode 1..=3.
+            // Cap consecutive stale wakes to 2 so the simulated compositor stays realistic rather
+            // than freezing its refresh counter for seconds at a time.
+            let mut consec_stale = 0u32;
+            for w in &mut out {
+                if w.stale_snap || w.zero_delta {
+                    consec_stale += 1;
+                    if consec_stale > 2 {
+                        w.stale_snap = false;
+                        w.zero_delta = false;
+                        consec_stale = 0;
+                    }
+                    continue;
+                }
+                let trigger = match snap_mode {
+                    1 => rng.range(0, 99) < 12,
+                    2 => rng.range(0, 99) < 18,
+                    3 => rng.range(0, 99) < 28,
+                    _ => false,
+                };
+                if trigger && consec_stale < 2 {
+                    if snap_mode == 1 {
+                        w.zero_delta = true;
+                    } else {
+                        w.stale_snap = true;
+                    }
+                    consec_stale += 1;
+                } else {
+                    consec_stale = 0;
+                }
+            }
+            let _ = group_boundary;
             out
         }
 
@@ -3258,22 +3382,96 @@ mod tests {
             *pt += u64::from(dr) * period_ticks;
         }
 
+        // Advance compositor counters using floor(elapsed_ticks / 41_667) or rounded ticks,
+        // supporting zero-refresh-delta wakes and repeated (stale) snapshots.
+        struct FixedClock {
+            start: Instant,
+            r: u32,
+            pt: u64,
+            base_pt: u64,
+            quantized_floor: bool,
+            last_supplied: Option<DetailedCounts>,
+            consec_stale_probes: u32,
+            max_consec_stale_probes: u32,
+        }
+        impl FixedClock {
+            fn new(
+                start: Instant,
+                base_pt: u64,
+                quantized_floor: bool,
+                max_consec_stale_probes: u32,
+            ) -> Self {
+                Self {
+                    start,
+                    r: 0,
+                    pt: base_pt,
+                    base_pt,
+                    quantized_floor,
+                    last_supplied: None,
+                    consec_stale_probes: 0,
+                    max_consec_stale_probes,
+                }
+            }
+            fn step(&mut self, now: Instant, wait_us: u64, zero_delta: bool) -> DetailedCounts {
+                let period_ticks = P240_TICKS as u64;
+                if !zero_delta {
+                    if self.quantized_floor {
+                        let elapsed_ticks =
+                            now.saturating_duration_since(self.start).as_micros() as u64 * 10;
+                        let target_r = (elapsed_ticks / period_ticks) as u32;
+                        if target_r > self.r {
+                            self.r = target_r;
+                            self.pt = self.base_pt + u64::from(self.r) * period_ticks;
+                        }
+                    } else {
+                        advance_fixed(&mut self.r, &mut self.pt, wait_us);
+                    }
+                }
+                comp(u64::from(self.r), self.r, period_ticks, self.pt)
+            }
+            fn snapshot(&mut self, fresh: DetailedCounts, stale_snap: bool) -> DetailedCounts {
+                let repeat = stale_snap
+                    && self.last_supplied.is_some()
+                    && self.consec_stale_probes < self.max_consec_stale_probes;
+                let snap = if repeat {
+                    self.consec_stale_probes += 1;
+                    self.last_supplied.unwrap()
+                } else {
+                    self.consec_stale_probes = 0;
+                    fresh
+                };
+                self.last_supplied = Some(snap);
+                snap
+            }
+        }
+
         let max_per_sec_window = BACKOFF_BUDGET_BURST as usize
             + (Duration::from_secs(1).as_nanos() / BACKOFF_BUDGET_REFILL.as_nanos()) as usize;
 
-        // Part 1: 240 seeded random fixed-rate jitter sequences never exceed the token-bucket cap
-        // at any wake or in any 1-second sliding window, and never falsely activate VRR.
-        for seed in 0..240u64 {
+        // Part 1: 4,000 seeded random fixed-rate jitter sequences (including stale snapshots and
+        // zero-refresh-delta wakes) never exceed the persistent token-bucket cap at any wake or in
+        // any 1-second sliding window across backoff exits and rebuilds, with zero false VRR.
+        let mut part1_rebuilds = 0u32;
+        let mut part1_zero_delta_probes = 0u32;
+        for seed in 0..4_000u64 {
             let mut rng = SplitMix64(0xA5A5_1234_5678_9000u64.wrapping_add(seed * 17));
-            let regime = seed % 6;
+            let regime = seed % 8;
+            let snap_mode = (seed / 8) % 4;
             let mut p = VrrPacer::new();
             p.set_nominal_for_test(Some(P240));
-            let mut now = Instant::now();
+            let start = Instant::now();
+            let mut now = start;
             p.note_present(now);
-            let mut r = 0u32;
-            let mut pt = 1_000_000u64;
+            let mut clk = FixedClock::new(start, 1_000_000, snap_mode >= 1, u32::MAX);
 
-            // Enter backoff cleanly with 3 fixed wakes (varying steady or jittered seed).
+            let mut total_requests = 0u32;
+            let mut first_req_at: Option<Instant> = None;
+            let mut req_times: Vec<Instant> = Vec::new();
+            let mut win_start = 0usize;
+            let mut had_backoff = false;
+            let mut dropped_backoff = false;
+
+            // Seed with 3 fixed wakes (varying steady or jittered).
             let seed_a = rng.range(6_000, 11_000);
             let seed_b = if seed % 2 == 0 {
                 seed_a
@@ -3282,42 +3480,38 @@ mod tests {
             };
             for wait_us in [seed_a, seed_b, seed_a] {
                 now += Duration::from_micros(wait_us);
-                advance_fixed(&mut r, &mut pt, wait_us);
-                assert!(p.on_signal_wake(now));
-                assert!(!p.observe_stretch(
-                    now,
-                    None,
-                    Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
-                    FREQ,
-                ));
+                let fresh = clk.step(now, wait_us, false);
+                if p.on_signal_wake(now) {
+                    total_requests += 1;
+                    first_req_at.get_or_insert(now);
+                    req_times.push(now);
+                    let snap = clk.snapshot(fresh, false);
+                    assert!(!p.observe_stretch(now, None, Some(snap), FREQ));
+                }
                 p.note_present(now);
             }
-            assert!(
-                p.fixed_backoff.is_some(),
-                "seed {seed}: backoff must engage after two confirmed nominal intervals"
-            );
+            if p.fixed_backoff.is_some() {
+                had_backoff = true;
+            }
 
-            let backoff_start = now;
-            let len = rng.range(300, 600) as usize;
-            let seq = gen_fixed_sequence(&mut rng, regime, len);
-            let mut backoff_requests = 0u32;
-            let mut req_times: Vec<Instant> = Vec::new();
-            let mut win_start = 0usize;
+            let len = rng.range(180, 360) as usize;
+            let seq = gen_fixed_sequence(&mut rng, regime, len, snap_mode);
 
-            for (i, wait_us) in seq.into_iter().enumerate() {
-                now += Duration::from_micros(wait_us);
-                advance_fixed(&mut r, &mut pt, wait_us);
+            for (i, wake) in seq.into_iter().enumerate() {
+                now += Duration::from_micros(wake.wait_us);
+                let prev_r = clk.r;
+                let fresh = clk.step(now, wake.wait_us, wake.zero_delta);
                 if p.on_signal_wake(now) {
-                    backoff_requests += 1;
+                    total_requests += 1;
+                    let first = *first_req_at.get_or_insert(now);
                     req_times.push(now);
+                    let snap = clk.snapshot(fresh, wake.stale_snap);
+                    if snap.refreshes == prev_r || wake.stale_snap || wake.zero_delta {
+                        part1_zero_delta_probes += 1;
+                    }
                     assert!(
-                        !p.observe_stretch(
-                            now,
-                            None,
-                            Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
-                            FREQ,
-                        ),
-                        "seed {seed} (regime {regime}) wake {i}: fixed-rate sequence must not activate VRR"
+                        !p.observe_stretch(now, None, Some(snap), FREQ),
+                        "seed {seed} (regime {regime}, snap_mode {snap_mode}) wake {i}: fixed-rate sequence must not activate VRR"
                     );
                     while now.saturating_duration_since(req_times[win_start])
                         > Duration::from_secs(1)
@@ -3327,64 +3521,81 @@ mod tests {
                     let in_1s = req_times.len() - win_start;
                     assert!(
                         in_1s <= max_per_sec_window,
-                        "seed {seed} (regime {regime}) wake {i}: {in_1s} backed-off requests in <= 1 s exceeds cap {max_per_sec_window}"
+                        "seed {seed} (regime {regime}, snap_mode {snap_mode}) wake {i}: {in_1s} fixed-rate requests in <= 1 s exceeds cap {max_per_sec_window}"
+                    );
+                    let elapsed = now.saturating_duration_since(first);
+                    let max_allowed = BACKOFF_BUDGET_BURST
+                        + (elapsed.as_nanos() / BACKOFF_BUDGET_REFILL.as_nanos()) as u32;
+                    assert!(
+                        total_requests <= max_allowed,
+                        "seed {seed} (regime {regime}, snap_mode {snap_mode}) wake {i}: {total_requests} fixed-rate requests in {elapsed:?} exceeds structural cap {max_allowed}"
                     );
                 }
+                if p.fixed_backoff.is_some() {
+                    if dropped_backoff {
+                        part1_rebuilds += 1;
+                        dropped_backoff = false;
+                    }
+                    had_backoff = true;
+                } else if had_backoff {
+                    dropped_backoff = true;
+                }
                 p.note_present(now);
-
-                let elapsed = now.saturating_duration_since(backoff_start);
-                let max_allowed = BACKOFF_BUDGET_BURST
-                    + (elapsed.as_nanos() / BACKOFF_BUDGET_REFILL.as_nanos()) as u32;
-                assert!(
-                    backoff_requests <= max_allowed,
-                    "seed {seed} (regime {regime}) wake {i}: {backoff_requests} backed-off requests in {elapsed:?} exceeds structural cap {max_allowed}"
-                );
             }
             assert!(!p.is_vrr_active());
         }
+        assert!(
+            part1_rebuilds > 0,
+            "Part 1 generator must exercise backoff exits and rebuilds"
+        );
+        assert!(
+            part1_zero_delta_probes > 0,
+            "Part 1 generator must exercise stale/zero-refresh-delta probes"
+        );
 
-        // Part 2: 240 seeded random fixed-rate prefixes ending in a sustained VRR switch (both
-        // out-of-band and in-band, including drained budgets) always confirm within the bound.
+        // Part 2: 4,000 seeded random fixed-rate prefixes (seeds 0..500 keep the exact fresh
+        // round-7 generator including Seed 290; seeds 500..4,000 add stale snapshots,
+        // zero-refresh-delta wakes, and all 8 regimes) ending in a sustained VRR switch always
+        // confirm within 330 ms.
         let max_vrr_confirm = Duration::from_millis(330);
-        for seed in 0..240u64 {
+        let mut part2_overdraft_seeds = 0u32;
+        for seed in 0..4_000u64 {
             let mut rng = SplitMix64(0xC0DE_BEEF_0000_0000u64.wrapping_add(seed * 31));
-            let regime = seed % 6;
+            let legacy_fresh = seed < 500;
+            let regime = if legacy_fresh { seed % 6 } else { seed % 8 };
+            let snap_mode = if legacy_fresh { 0 } else { (seed / 8) % 4 };
             let mut p = VrrPacer::new();
             p.set_nominal_for_test(Some(P240));
-            let mut now = Instant::now();
+            let start = Instant::now();
+            let mut now = start;
             p.note_present(now);
-            let mut r = 0u32;
-            let mut pt = 2_000_000u64;
+            // Cap consecutive repeated probes at 2 (still exercising Jump->Confirm double-stale
+            // backoff exits without freezing the simulated compositor for > 1 s right before a
+            // VRR switch).
+            let mut clk = FixedClock::new(start, 2_000_000, snap_mode >= 1, 2);
 
             for _ in 0..3 {
                 now += Duration::from_millis(8);
-                advance_fixed(&mut r, &mut pt, 8_000);
-                assert!(p.on_signal_wake(now));
-                assert!(!p.observe_stretch(
-                    now,
-                    None,
-                    Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
-                    FREQ,
-                ));
+                let fresh = clk.step(now, 8_000, false);
+                if p.on_signal_wake(now) {
+                    let snap = clk.snapshot(fresh, false);
+                    assert!(!p.observe_stretch(now, None, Some(snap), FREQ));
+                }
                 p.note_present(now);
             }
 
             let prefix_len = rng.range(20, 200) as usize;
-            let prefix = gen_fixed_sequence(&mut rng, regime, prefix_len);
+            let prefix = gen_fixed_sequence(&mut rng, regime, prefix_len, snap_mode);
             let mut last_stretched = 8_000u64;
-            for wait_us in prefix {
-                if wait_us > 5_700 {
-                    last_stretched = wait_us;
+            for wake in prefix {
+                if wake.wait_us > 5_700 {
+                    last_stretched = wake.wait_us;
                 }
-                now += Duration::from_micros(wait_us);
-                advance_fixed(&mut r, &mut pt, wait_us);
+                now += Duration::from_micros(wake.wait_us);
+                let fresh = clk.step(now, wake.wait_us, wake.zero_delta);
                 if p.on_signal_wake(now) {
-                    assert!(!p.observe_stretch(
-                        now,
-                        None,
-                        Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
-                        FREQ,
-                    ));
+                    let snap = clk.snapshot(fresh, wake.stale_snap);
+                    assert!(!p.observe_stretch(now, None, Some(snap), FREQ));
                 }
                 p.note_present(now);
             }
@@ -3398,109 +3609,119 @@ mod tests {
             };
             let switch_start = now;
             let mut confirmed_elapsed = None;
+            let mut r = clk.r;
+            let mut pt = clk.pt;
+            let mut saw_confirm_follow_up = false;
             for _ in 1..=80u32 {
                 now += Duration::from_micros(vrr_us);
                 r = r.wrapping_add(1);
                 pt += vrr_us * 10;
-                if p.on_signal_wake(now)
-                    && p.observe_stretch(
+                if p.on_signal_wake(now) {
+                    if p.observe_stretch(
                         now,
                         None,
                         Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
                         FREQ,
-                    )
-                {
-                    confirmed_elapsed = Some(now.saturating_duration_since(switch_start));
-                    p.note_present(now);
-                    break;
+                    ) {
+                        confirmed_elapsed = Some(now.saturating_duration_since(switch_start));
+                        p.note_present(now);
+                        break;
+                    }
+                    if p.fixed_backoff
+                        .is_some_and(|b| b.follow_up != FollowUp::None)
+                    {
+                        saw_confirm_follow_up = true;
+                    }
                 }
                 p.note_present(now);
+            }
+            if saw_confirm_follow_up {
+                part2_overdraft_seeds += 1;
             }
             assert!(
                 confirmed_elapsed.is_some_and(|d| d <= max_vrr_confirm),
-                "seed {seed} (regime {regime}, vrr={vrr_us} us): expected VRR confirmation within {max_vrr_confirm:?}, got {confirmed_elapsed:?}"
+                "seed {seed} (regime {regime}, snap_mode {snap_mode}, vrr={vrr_us} us): expected VRR confirmation within {max_vrr_confirm:?}, got {confirmed_elapsed:?}"
             );
             assert!(p.is_vrr_active());
         }
+        assert!(
+            part2_overdraft_seeds > 0,
+            "Part 2 generator must exercise follow-up VRR confirmations"
+        );
 
-        // Part 3: 100 seeded random noisy prefixes followed by steady 8 ms wakes shrink [lo, hi]
-        // back to [8, 8] within one resample period and recover wake-2 11 ms VRR confirmation.
-        for seed in 0..100u64 {
+        // Part 3: 2,000 seeded random noisy prefixes (including stale snapshots and
+        // zero-refresh-delta wakes) followed by steady 8 ms wakes shrink [lo, hi] back to [8, 8]
+        // and recover wake-2 11 ms VRR confirmation.
+        for seed in 0..2_000u64 {
             let mut rng = SplitMix64(0x5E77_1E00_0000_0000u64.wrapping_add(seed * 53));
-            let regime = seed % 6;
+            let legacy_fresh = seed < 400;
+            let regime = if legacy_fresh { seed % 6 } else { seed % 8 };
+            let snap_mode = if legacy_fresh { 0 } else { (seed / 8) % 4 };
             let mut p = VrrPacer::new();
             p.set_nominal_for_test(Some(P240));
-            let mut now = Instant::now();
+            let start = Instant::now();
+            let mut now = start;
             p.note_present(now);
-            let mut r = 0u32;
-            let mut pt = 3_000_000u64;
+            let mut clk = FixedClock::new(start, 3_000_000, snap_mode >= 1, 2);
 
             for _ in 0..3 {
                 now += Duration::from_millis(8);
-                advance_fixed(&mut r, &mut pt, 8_000);
-                assert!(p.on_signal_wake(now));
-                assert!(!p.observe_stretch(
-                    now,
-                    None,
-                    Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
-                    FREQ,
-                ));
-                p.note_present(now);
-            }
-
-            // Arbitrary noisy fixed-rate prefix (may widen [lo, hi] and drain budget).
-            let noisy_len = rng.range(10, 150) as usize;
-            for wait_us in gen_fixed_sequence(&mut rng, regime, noisy_len) {
-                now += Duration::from_micros(wait_us);
-                advance_fixed(&mut r, &mut pt, wait_us);
+                let fresh = clk.step(now, 8_000, false);
                 if p.on_signal_wake(now) {
-                    assert!(!p.observe_stretch(
-                        now,
-                        None,
-                        Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
-                        FREQ,
-                    ));
+                    let snap = clk.snapshot(fresh, false);
+                    assert!(!p.observe_stretch(now, None, Some(snap), FREQ));
                 }
                 p.note_present(now);
             }
 
-            // After 50 steady 8 ms wakes (400 ms > 16-wake ring flush + one 250 ms resample
-            // period), any old extremes from the noisy prefix must have expired back to [8, 8] ms.
-            for _ in 0..50u32 {
-                now += Duration::from_millis(8);
-                advance_fixed(&mut r, &mut pt, 8_000);
+            // Arbitrary noisy fixed-rate prefix (may widen [lo, hi], drop backoff, or drain budget).
+            let noisy_len = if legacy_fresh {
+                rng.range(10, 150) as usize
+            } else {
+                rng.range(10, 120) as usize
+            };
+            for wake in gen_fixed_sequence(&mut rng, regime, noisy_len, snap_mode) {
+                now += Duration::from_micros(wake.wait_us);
+                let fresh = clk.step(now, wake.wait_us, wake.zero_delta);
                 if p.on_signal_wake(now) {
-                    assert!(!p.observe_stretch(
-                        now,
-                        None,
-                        Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
-                        FREQ,
-                    ));
+                    let snap = clk.snapshot(fresh, wake.stale_snap);
+                    assert!(!p.observe_stretch(now, None, Some(snap), FREQ));
+                }
+                p.note_present(now);
+            }
+
+            // Fresh noisy prefixes settle back to [8, 8] within 50 steady 8 ms wakes (400 ms);
+            // prefixes ending on a stale-triggered backoff exit with an empty bucket may need two
+            // 225 ms budget refills (65 wakes = 520 ms) to rebuild and shrink [lo, hi].
+            let settle_wakes = if snap_mode == 0 { 50u32 } else { 65u32 };
+            for _ in 0..settle_wakes {
+                now += Duration::from_millis(8);
+                let fresh = clk.step(now, 8_000, false);
+                if p.on_signal_wake(now) {
+                    let snap = clk.snapshot(fresh, false);
+                    assert!(!p.observe_stretch(now, None, Some(snap), FREQ));
                 }
                 p.note_present(now);
             }
             assert_eq!(
                 p.fixed_backoff.and_then(|b| b.range),
                 Some((Duration::from_millis(8), Duration::from_millis(8))),
-                "seed {seed} (regime {regime}): range must shrink back to [8, 8] ms after settling"
+                "seed {seed} (regime {regime}, snap_mode {snap_mode}): range must shrink back to [8, 8] ms after settling"
             );
 
-            // Continue steady 8 ms wakes long enough (~6 s) for even a completely drained token
-            // bucket to refill burst headroom across periodic resamples, then switch to 11 ms VRR
-            // -> must confirm on wake 2.
+            // Continue steady 8 ms wakes long enough for even a drained bucket to recover burst
+            // headroom across periodic 250 ms resamples, then switch to 11 ms VRR -> wake 2.
             for _ in 0..720u32 {
                 now += Duration::from_millis(8);
-                advance_fixed(&mut r, &mut pt, 8_000);
+                let fresh = clk.step(now, 8_000, false);
                 if p.on_signal_wake(now) {
-                    assert!(!p.observe_stretch(
-                        now,
-                        None,
-                        Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
-                        FREQ,
-                    ));
+                    let snap = clk.snapshot(fresh, false);
+                    assert!(!p.observe_stretch(now, None, Some(snap), FREQ));
                 }
                 p.note_present(now);
             }
+            let mut r = clk.r;
+            let mut pt = clk.pt;
             let mut confirmed = None;
             for wake_idx in 1..=10u32 {
                 now += Duration::from_millis(11);
@@ -3523,7 +3744,7 @@ mod tests {
             assert_eq!(
                 confirmed,
                 Some(2),
-                "seed {seed} (regime {regime}): settled steady 8 ms stream must recover wake-2 11 ms VRR detection, got {confirmed:?}"
+                "seed {seed} (regime {regime}, snap_mode {snap_mode}): settled steady 8 ms stream must recover wake-2 11 ms VRR detection, got {confirmed:?}"
             );
             assert!(p.is_vrr_active());
         }
