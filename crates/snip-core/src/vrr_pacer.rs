@@ -92,11 +92,17 @@ const FIXED_CONFIRM_STREAK: u8 = 2;
 /// wakes shifting from 8 ms to 11 ms) is detected immediately without losing a full second.
 const BACKOFF_SPACING_CHANGE_FACTOR: f64 = 0.20;
 
+/// Minimum absolute shift in wake spacing before breaking [`FIXED_PROBE_BACKOFF`], keeping
+/// ordinary ~1 ms USB/timer jitter around the representative confirmation spacing from
+/// defeating fixed-rate backoff on faster streams (e.g. 6-8 ms wakes on 240+ Hz displays).
+const BACKOFF_SPACING_JITTER_ALLOWANCE: Duration = Duration::from_micros(1_500);
+
 /// Previous sample captured on a stretched wake while confirming VRR.
 #[derive(Debug, Clone, Copy)]
 struct StretchProbe {
     sample: Option<SwapSample>,
     comp: Option<DetailedCounts>,
+    waited: Option<Duration>,
 }
 
 /// Snapshot captured once when an active VRR interaction settles, used on the next interaction
@@ -124,11 +130,16 @@ pub(crate) struct VrrPacer {
     /// Suppresses repeat stretch probes for [`FIXED_PROBE_BACKOFF`] once display statistics
     /// confirm fixed nominal refresh on a slower input stream (e.g. 125 Hz drag at 240 Hz).
     fixed_confirmed_until: Option<Instant>,
-    /// Wake spacing observed when [`Self::fixed_confirmed_until`] was engaged, so a material
-    /// shift in wake spacing ends the backoff early.
+    /// Representative wake spacing across the confirmation samples when
+    /// [`Self::fixed_confirmed_until`] was engaged, so a material shift in wake spacing ends the
+    /// backoff early without tripping on ordinary alternating jitter.
     fixed_backoff_waited: Option<Duration>,
     /// Consecutive nominal-rate intervals seen during stretch probing before engaging backoff.
     fixed_confirm_streak: u8,
+    /// Min/max wake spacing seen across the current fixed-rate confirmation streak (including its
+    /// seed wake) to compute a phase-symmetric representative spacing for
+    /// [`Self::fixed_backoff_waited`].
+    fixed_confirm_waited_range: Option<(Duration, Duration)>,
     /// Wake spacing of the most recent stretched signal wake awaiting `observe_stretch`.
     last_probe_waited: Option<Duration>,
     /// Confirmed VRR mode: input-driven changed frames use `SyncInterval = 0` rate-limited to
@@ -173,6 +184,7 @@ impl VrrPacer {
             fixed_confirmed_until: None,
             fixed_backoff_waited: None,
             fixed_confirm_streak: 0,
+            fixed_confirm_waited_range: None,
             last_probe_waited: None,
             vrr_active: false,
             idle_snap: None,
@@ -245,13 +257,26 @@ impl VrrPacer {
         self.nominal_period = None;
     }
 
+    /// Resets in-progress fixed-rate confirmation tracking without clearing an active backoff.
+    fn reset_fixed_confirm(&mut self) {
+        self.fixed_confirm_streak = 0;
+        self.fixed_confirm_waited_range = None;
+        self.last_probe_waited = None;
+    }
+
+    fn record_confirm_waited(&mut self, waited: Duration) {
+        self.fixed_confirm_waited_range = Some(match self.fixed_confirm_waited_range {
+            Some((lo, hi)) => (lo.min(waited), hi.max(waited)),
+            None => (waited, waited),
+        });
+    }
+
     /// Clears the fixed-rate probe backoff (e.g. on window activation, when a VRR game may
     /// have just appeared behind the editor). Zero syscalls.
     pub(crate) fn clear_fixed_backoff(&mut self) {
         self.fixed_confirmed_until = None;
         self.fixed_backoff_waited = None;
-        self.fixed_confirm_streak = 0;
-        self.last_probe_waited = None;
+        self.reset_fixed_confirm();
     }
 
     /// Checks whether `hwnd` moved onto a different monitor (e.g. from a 240 Hz VRR monitor
@@ -300,8 +325,9 @@ impl VrrPacer {
         }
         if let Some(until) = self.fixed_confirmed_until {
             let spacing_changed = self.fixed_backoff_waited.is_some_and(|base| {
-                waited.abs_diff(base).as_secs_f64()
-                    > base.as_secs_f64() * BACKOFF_SPACING_CHANGE_FACTOR
+                let allowance = (base.as_secs_f64() * BACKOFF_SPACING_CHANGE_FACTOR)
+                    .max(BACKOFF_SPACING_JITTER_ALLOWANCE.as_secs_f64());
+                waited.abs_diff(base).as_secs_f64() > allowance
             });
             if now < until && !spacing_changed {
                 self.stretch_probe = None;
@@ -314,8 +340,7 @@ impl VrrPacer {
             true
         } else {
             self.stretch_probe = None;
-            self.fixed_confirm_streak = 0;
-            self.last_probe_waited = None;
+            self.reset_fixed_confirm();
             false
         }
     }
@@ -341,6 +366,7 @@ impl VrrPacer {
         if qpc_freq <= 0 {
             return false;
         }
+        let current_waited = self.last_probe_waited.take();
         let nominal_ticks = qpc_freq as f64 * period.as_secs_f64();
         let threshold = nominal_ticks * VRR_PERIOD_FACTOR;
 
@@ -385,21 +411,34 @@ impl VrrPacer {
             if swap_ticks.is_some_and(|ticks| ticks <= fixed_ceiling)
                 || comp_ticks.is_some_and(|ticks| ticks <= fixed_ceiling)
             {
+                if self.fixed_confirm_streak == 0
+                    && let Some(seed_waited) = prev.waited
+                {
+                    self.record_confirm_waited(seed_waited);
+                }
+                if let Some(w) = current_waited {
+                    self.record_confirm_waited(w);
+                }
                 self.fixed_confirm_streak = self.fixed_confirm_streak.saturating_add(1);
                 if self.fixed_confirm_streak >= FIXED_CONFIRM_STREAK {
                     self.fixed_confirmed_until = Some(now + FIXED_PROBE_BACKOFF);
-                    self.fixed_backoff_waited = self.last_probe_waited;
-                    self.fixed_confirm_streak = 0;
-                    self.last_probe_waited = None;
+                    self.fixed_backoff_waited = self
+                        .fixed_confirm_waited_range
+                        .map(|(lo, hi)| lo.saturating_add(hi) / 2);
+                    self.reset_fixed_confirm();
                     self.stretch_probe = None;
                     return false;
                 }
             } else if swap_ticks.is_some() || comp_ticks.is_some() {
-                self.fixed_confirm_streak = 0;
+                self.reset_fixed_confirm();
             }
         }
 
-        self.stretch_probe = Some(StretchProbe { sample, comp });
+        self.stretch_probe = Some(StretchProbe {
+            sample,
+            comp,
+            waited: current_waited,
+        });
         false
     }
 
@@ -1284,6 +1323,83 @@ mod tests {
             p_sync.on_signal_wake(ts),
             "post-idle direct present via note_present must clear fixed-rate backoff"
         );
+    }
+
+    /// Failing-first test (Astra jitter repro): ordinary ~1 ms wake-spacing jitter around 125 Hz
+    /// (alternating 7 ms and 9 ms wakes in both phases: 7/9 and 9/7, plus a faster 5.76/8.74 ms
+    /// jittered stream exercising the 1.5 ms jitter floor) on a fixed 240 Hz display must keep
+    /// fixed-rate backoff intact across 120 wakes with only the 3 initial confirmation statistics
+    /// requests instead of breaking backoff on every cycle, while still breaking backoff on wake 1
+    /// and confirming VRR on wake 2 if wakes shift to 11 ms inside the backoff window.
+    #[test]
+    fn fixed_rate_backoff_survives_alternating_spacing_jitter_and_still_catches_vrr_switch() {
+        for (phase_name, first_us, second_us) in [
+            ("7/9", 7_000u64, 9_000u64),
+            ("9/7", 9_000u64, 7_000u64),
+            ("5.76/8.74", 5_760u64, 8_740u64),
+        ] {
+            let mut p = VrrPacer::new();
+            p.set_nominal_for_test(Some(P240));
+            let mut now = Instant::now();
+            p.note_present(now);
+
+            let mut r = 0u32;
+            let mut pt = 1_000_000u64;
+            let mut stats_requests = 0u32;
+            for i in 0..120u32 {
+                let wait_us = if i % 2 == 0 { first_us } else { second_us };
+                now += Duration::from_micros(wait_us);
+                r += 2;
+                pt += 83_334;
+                if p.on_signal_wake(now) {
+                    stats_requests += 1;
+                    assert!(
+                        !p.observe_stretch(
+                            now,
+                            None,
+                            Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
+                            FREQ,
+                        ),
+                        "phase {phase_name} wake {i} must stay fixed-rate"
+                    );
+                }
+                p.note_present(now);
+            }
+            assert!(!p.is_vrr_active(), "phase {phase_name}: VRR must stay off");
+            assert_eq!(
+                stats_requests, 3,
+                "phase {phase_name}: 120 alternating {first_us}/{second_us} us wakes must only request stats 3 times to confirm fixed rate, got {stats_requests}"
+            );
+
+            // Still inside the 1 s backoff window (870-960 ms elapsed since wake 0; backoff
+            // started around 20-25 ms -> expires at 1020-1025 ms): switching to 11 ms stretched
+            // wakes must still break backoff on wake 1 and confirm VRR on wake 2.
+            let mut confirmed_at_wake = None;
+            for wake_idx in 1..=10u32 {
+                now += Duration::from_millis(11);
+                r += 1;
+                pt += 110_000;
+                if p.on_signal_wake(now)
+                    && p.observe_stretch(
+                        now,
+                        None,
+                        Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
+                        FREQ,
+                    )
+                {
+                    confirmed_at_wake = Some(wake_idx);
+                    p.note_present(now);
+                    break;
+                }
+                p.note_present(now);
+            }
+            assert_eq!(
+                confirmed_at_wake,
+                Some(2),
+                "phase {phase_name}: switching to 11 ms inside backoff must confirm VRR on wake 2, got {confirmed_at_wake:?}"
+            );
+            assert!(p.is_vrr_active());
+        }
     }
 
     /// Multi-monitor test (Astra repro + reversed target order + swap-chain fallback):
