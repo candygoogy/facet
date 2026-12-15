@@ -313,6 +313,8 @@ fn on_foreground_done_retries_on_helper_and_never_calls_take_foreground_on_ui_th
     HANDED.set(Vec::new());
     TAKEN.set(0);
     CLIP_FREED.set(0);
+    overlay.set_full_screen_open_check(Some((GAME, true)));
+    overlay.set_full_screen_game(Some(Some(rect(0, 0, 640, 360))));
     let frozen = grey_frozen(&mut overlay, &layout);
     overlay
         .show(frozen, Vec::new(), Mode::Rectangle, true)
@@ -350,6 +352,8 @@ fn on_foreground_done_retries_on_helper_and_never_calls_take_foreground_on_ui_th
     HANDED.set(Vec::new());
     TAKEN.set(0);
     CLIP_FREED.set(0);
+    overlay.set_full_screen_open_check(Some((GAME, true)));
+    overlay.set_full_screen_game(Some(Some(rect(0, 0, 640, 360))));
     let frozen = grey_frozen(&mut overlay, &layout);
     overlay
         .show(frozen, Vec::new(), Mode::Rectangle, true)
@@ -4070,12 +4074,12 @@ fn desktop_show_and_helper_reply_make_no_extra_foreground_reads() {
         overlay.take_result(),
         Some((OverlayResult::Copy(..), _))
     ));
-    // Only `restore_foreground_if_ours` inside `hide()` calls `bound_check_with` (1 check);
-    // `on_key` and `close_as` skipped the game guard (`needs_bound_guard() == false`).
+    // Ordinary desktop Copy commit and hide skip the game foreground guard completely
+    // (0 `bound_check_with` calls, matching 20f6f5e).
     assert_eq!(
         overlay.state.borrow().bound_guard_checks.get(),
-        checks_before_commit + 1,
-        "focused desktop Copy commit must skip input/commit foreground guards"
+        checks_before_commit,
+        "focused desktop Copy commit and hide must skip game foreground guards"
     );
 }
 
@@ -7030,23 +7034,22 @@ fn p8_watch_repair_focus_cancels_on_mid_tick_foreign_switch() {
     ));
 }
 
-/// Pass 8 Finding 2 (`review_timeout_copy`): a desktop `Show` timeout cancels the helper job
-/// and stays open in `Activation::Unfocused` so normal desktop captures are not lost, BUT
-/// commits MUST stay blocked until the cancelled worker actually finishes and publishes its
-/// observations. Once the worker publishes a clean reply, normal desktop selection + Enter
-/// commits `Copy`; if the worker observed a foreign app, the session cancels immediately.
+/// Pass 8 Finding 2 / Pass 9 Game Scope: when a game session downgrades while a helper job is
+/// still in flight, commits MUST stay blocked until the cancelled game worker publishes its
+/// observations (or [`CANCELLED_FOREGROUND_GRACE`] expires, closing with no result). Once the
+/// worker publishes a clean reply, normal game selection + Enter commits `Copy`; if the worker
+/// observed a foreign app, the session cancels immediately; Esc always closes immediately.
 #[test]
-fn p8_desktop_show_timeout_blocks_commits_until_cancelled_worker_publishes() {
+fn p8_cancelled_game_worker_blocks_commits_until_published_or_grace_expires() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 
-    const DESKTOP: isize = 0x7792;
     const THIRD: isize = 0x7793;
 
-    struct DesktopWorkerOps {
+    struct GameWorkerOps {
         fg: isize,
         allow_set: bool,
     }
-    impl snip_win::TestForegroundOps for DesktopWorkerOps {
+    impl snip_win::TestForegroundOps for GameWorkerOps {
         fn get_foreground(&mut self) -> isize {
             self.fg
         }
@@ -7074,20 +7077,22 @@ fn p8_desktop_show_timeout_blocks_commits_until_cancelled_worker_publishes() {
     }
 
     thread_local! {
-        static FG: Cell<isize> = const { Cell::new(DESKTOP) };
+        static FG: Cell<isize> = const { Cell::new(GAME) };
         static REQS: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
     }
 
     let bounds = rect(0, 0, 1280, 720);
-    let make_timed_out_desktop = || {
+    let make_cancelled_game = || {
         let (mut overlay, layout) = hidden_overlay(bounds, false);
-        overlay.set_full_screen_open_check(Some((DESKTOP, false)));
-        FG.set(DESKTOP);
+        overlay.set_full_screen_open_check(Some((GAME, true)));
+        overlay.set_full_screen_game(Some(Some(bounds)));
+        FG.set(GAME);
         REQS.with(|q| q.borrow_mut().clear());
         {
             let mut st = overlay.state.borrow_mut();
             st.foreground = || FG.get();
             st.owns_window = |_| false;
+            st.full_screen_check = || (FG.get() == GAME).then_some(GAME);
             st.take_foreground_on_helper = |req| {
                 REQS.with(|q| q.borrow_mut().push(req));
                 true
@@ -7103,30 +7108,28 @@ fn p8_desktop_show_timeout_blocks_commits_until_cancelled_worker_publishes() {
                 Activation::Focused,
             )
             .unwrap();
-        let req = REQS.with(|q| q.borrow_mut().pop()).expect("desktop req");
+        let req = REQS.with(|q| q.borrow_mut().pop()).expect("game req");
         {
             let mut st = overlay.state.borrow_mut();
-            let p = st.foreground_pending.as_mut().unwrap();
-            assert!(!p.over_game);
-            p.since = Instant::now() - Duration::from_secs(2);
-            st.focus_moved(DESKTOP, true);
+            assert!(st.foreground_pending.as_ref().unwrap().over_game);
+            st.fallback_to_unfocused();
         }
         settle_frames(&mut overlay);
         (overlay, req)
     };
 
-    // 1. After desktop timeout, worker has NOT published yet -> commits blocked, overlay stays open,
-    //    then once worker publishes clean reply, selection + Enter commits Copy cleanly.
+    // 1. After downgrade, cancelled game worker has NOT published yet -> commits blocked,
+    //    then once worker publishes clean reply, game selection + Enter commits Copy cleanly.
     {
-        let (mut overlay, req) = make_timed_out_desktop();
-        assert!(overlay.is_open(), "desktop timeout must keep overlay open");
+        let (mut overlay, req) = make_cancelled_game();
+        assert!(overlay.is_open());
         assert!(
             overlay.state.borrow().has_unresolved_foreground_job(),
-            "unpublished cancelled worker must count as an unresolved foreground job"
+            "unpublished cancelled game worker must count as an unresolved foreground job"
         );
         assert!(
             overlay.state.borrow_mut().guard_commit_result().is_none(),
-            "commits must stay blocked until cancelled desktop worker publishes its observations"
+            "commits must stay blocked until cancelled game worker publishes its observations"
         );
         {
             let mut st = overlay.state.borrow_mut();
@@ -7143,20 +7146,20 @@ fn p8_desktop_show_timeout_blocks_commits_until_cancelled_worker_publishes() {
         });
         assert!(
             overlay.take_result().is_none(),
-            "Enter while cancelled desktop Show worker is still unpublished must NOT commit Copy"
+            "Enter while cancelled game worker is still unpublished must NOT commit Copy"
         );
         assert!(overlay.is_open());
 
-        // Real worker finishes cleanly (aborts on cancelled token and publishes empty/clean reply).
-        let mut ops = DesktopWorkerOps {
-            fg: DESKTOP,
+        // Real worker finishes cleanly (aborts on cancelled token and publishes clean reply).
+        let mut ops = GameWorkerOps {
+            fg: GAME,
             allow_set: false,
         };
         let _ = snip_win::run_foreground_helper_for_test(&req, &mut ops);
         assert!(req.reply.is_ready());
         assert!(
             !overlay.state.borrow().has_unresolved_foreground_job(),
-            "published clean reply resolves the cancelled job"
+            "published clean reply resolves the cancelled game job"
         );
         assert!(overlay.state.borrow_mut().guard_commit_result().is_some());
         {
@@ -7174,13 +7177,13 @@ fn p8_desktop_show_timeout_blocks_commits_until_cancelled_worker_publishes() {
         });
         assert!(
             matches!(overlay.take_result(), Some((OverlayResult::Copy(..), _))),
-            "after cancelled desktop worker publishes cleanly, normal drag + Enter must commit Copy"
+            "after cancelled game worker publishes cleanly, drag + Enter must commit Copy"
         );
     }
 
-    // 2. Esc still closes immediately while cancelled desktop worker is unpublished.
+    // 2. Esc still closes immediately while cancelled game worker is unpublished.
     {
-        let (mut overlay, _req) = make_timed_out_desktop();
+        let (mut overlay, _req) = make_cancelled_game();
         overlay.on_hook_key(snip_win::OverlayKey {
             vk: VK_ESCAPE.0,
             ctrl: false,
@@ -7195,13 +7198,13 @@ fn p8_desktop_show_timeout_blocks_commits_until_cancelled_worker_publishes() {
         ));
     }
 
-    // 3. If cancelled desktop worker observed a foreign window before finishing, publishing its
+    // 3. If cancelled game worker observed a foreign window before finishing, publishing its
     //    reply must cancel the session immediately instead of allowing Copy.
     {
-        let (mut overlay, req) = make_timed_out_desktop();
+        let (mut overlay, req) = make_cancelled_game();
         req.reply.store(snip_win::ForegroundReply {
             set: false,
-            observed: [DESKTOP, THIRD].into(),
+            observed: [GAME, THIRD].into(),
             observed_foreground: THIRD,
         });
         assert!(overlay.state.borrow_mut().guard_commit_result().is_none());
@@ -7266,6 +7269,12 @@ fn p8_game_drag_succeeds_when_clean_show_reply_awaits_dispatch() {
             st.on_foreground_done(p.generation, true);
         }
         st.on_down(Point { x: 200, y: 250 });
+        assert!(
+            st.foreground_pending.is_none()
+                && st.session.as_ref().unwrap().had_focus
+                && st.session.as_ref().unwrap().press.is_some(),
+            "published clean Show reply must be eagerly dispatched on mouse-down (early={early})"
+        );
         if early {
             st.on_foreground_done(p.generation, true);
         }
@@ -7471,6 +7480,819 @@ fn p8_unopened_full_screen_record_proof_rejects_active_session_and_allows_unopen
             OWNS_CALLS.get(),
             0,
             "stable unopened desktop unified Win+Shift+R must make 0 owns_window lookups"
+        );
+    }
+}
+
+/// Pass 9 Desktop Scope: ordinary desktop sessions (no verified full-screen game) follow
+/// 20f6f5e behaviour:
+/// - never block commits on a helper job;
+/// - never time out into a stuck state (no `cancelled_foreground` blocking);
+/// - never lose a pointer press (even before helper reply or after timeout);
+/// - make no extra foreground reads, `owns_window` lookups, or guard checks vs 20f6f5e.
+#[test]
+fn p9_desktop_20f6f5e_never_blocks_commits_never_sticks_on_timeout_never_loses_press() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
+
+    const DESKTOP: isize = 0x77A0;
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(DESKTOP) };
+        static FG_CALLS: Cell<usize> = const { Cell::new(0) };
+        static OWNS_CALLS: Cell<usize> = const { Cell::new(0) };
+        static SYNC_TAKE: Cell<usize> = const { Cell::new(0) };
+    }
+    let bounds = rect(0, 0, 1280, 720);
+    let make_desktop = || {
+        let (mut overlay, layout) = hidden_overlay(bounds, false);
+        overlay.set_full_screen_open_check(Some((DESKTOP, false)));
+        FG.set(DESKTOP);
+        FG_CALLS.set(0);
+        OWNS_CALLS.set(0);
+        SYNC_TAKE.set(0);
+        {
+            let mut st = overlay.state.borrow_mut();
+            st.foreground = || {
+                FG_CALLS.set(FG_CALLS.get() + 1);
+                FG.get()
+            };
+            st.owns_window = |_| {
+                OWNS_CALLS.set(OWNS_CALLS.get() + 1);
+                false
+            };
+            st.take_foreground_on_helper = |_| true;
+            st.take_foreground = |h| {
+                SYNC_TAKE.set(SYNC_TAKE.get() + 1);
+                FG.set(h);
+                true
+            };
+        }
+        let frozen = grey_frozen(&mut overlay, &layout);
+        overlay
+            .show_with(
+                frozen,
+                Vec::new(),
+                Mode::Rectangle,
+                true,
+                Activation::Focused,
+            )
+            .unwrap();
+        settle_frames(&mut overlay);
+        overlay
+    };
+
+    // 1. Helper job STILL in flight (never returned): desktop press + drag + Enter must
+    //    succeed immediately with zero lost presses and zero foreground reads during input.
+    {
+        let mut overlay = make_desktop();
+        assert!(overlay.state.borrow().foreground_pending.is_some());
+        assert!(
+            !overlay.state.borrow().has_unresolved_foreground_job(),
+            "desktop helper must never block commits as an unresolved game job"
+        );
+        FG_CALLS.set(0);
+        OWNS_CALLS.set(0);
+        {
+            let mut st = overlay.state.borrow_mut();
+            st.on_down(Point { x: 200, y: 250 });
+            st.on_move(Point { x: 520, y: 500 }, true);
+            st.on_up(Point { x: 520, y: 500 });
+            assert!(
+                st.session.as_ref().unwrap().selection.region().is_some(),
+                "desktop press before helper reply must never be lost"
+            );
+            assert_eq!(FG_CALLS.get(), 0, "desktop pointer input makes 0 FG reads");
+            assert_eq!(
+                OWNS_CALLS.get(),
+                0,
+                "desktop pointer input makes 0 owns lookups"
+            );
+            st.on_key(VK_RETURN.0, NO_MODS);
+        }
+        assert!(
+            matches!(overlay.take_result(), Some((OverlayResult::Copy(..), _))),
+            "desktop Copy must commit even while desktop helper is still pending"
+        );
+        assert_eq!(OWNS_CALLS.get(), 0);
+    }
+
+    // 2. Desktop helper times out (worker stalled forever): must NOT stick in blocked state;
+    //    drag and hook Enter commit Copy immediately without waiting for the stalled worker.
+    {
+        let mut overlay = make_desktop();
+        {
+            let mut st = overlay.state.borrow_mut();
+            let p = st.foreground_pending.as_mut().unwrap();
+            assert!(!p.over_game);
+            p.since = Instant::now() - Duration::from_secs(2);
+            st.focus_moved(DESKTOP, true);
+            assert!(
+                st.cancelled_foreground.is_empty(),
+                "desktop timeout must not trap the session on a cancelled_foreground slot"
+            );
+            assert!(
+                !st.has_unresolved_foreground_job(),
+                "desktop timeout must never leave an unresolved job blocking commits"
+            );
+            st.on_down(Point { x: 200, y: 250 });
+            st.on_move(Point { x: 520, y: 500 }, true);
+            st.on_up(Point { x: 520, y: 500 });
+            assert!(
+                st.session.as_ref().unwrap().selection.region().is_some(),
+                "desktop drag after timeout must produce selection without worker reply"
+            );
+        }
+        overlay.on_hook_key(snip_win::OverlayKey {
+            vk: VK_RETURN.0,
+            ctrl: false,
+            ctrl_used: false,
+            shift: false,
+            alt: false,
+        });
+        assert!(
+            matches!(overlay.take_result(), Some((OverlayResult::Copy(..), _))),
+            "desktop Enter after helper timeout must commit Copy immediately"
+        );
+    }
+
+    // 3. Desktop `on_foreground_done` matches 20f6f5e: when helper reports set=false (or not
+    //    yet in front), finishes inline via `take_foreground` on the desktop UI thread.
+    {
+        let overlay = make_desktop();
+        let generation = overlay
+            .state
+            .borrow()
+            .foreground_pending
+            .as_ref()
+            .unwrap()
+            .generation;
+        SYNC_TAKE.set(0);
+        overlay
+            .state
+            .borrow_mut()
+            .on_foreground_done(generation, false);
+        assert_eq!(
+            SYNC_TAKE.get(),
+            1,
+            "20f6f5e desktop on_foreground_done falls back to inline take_foreground when helper did not take focus"
+        );
+        assert!(overlay.state.borrow().session.as_ref().unwrap().had_focus);
+        overlay.state.borrow_mut().close();
+    }
+}
+
+/// Pass 9 Finding 1 (High): a stalled helper worker that never returns must not hold up the
+/// user:
+/// - the game session closes within the bound with no result (both active pending job and
+///   cancelled in-flight game job);
+/// - Esc always closes immediately;
+/// - the next desktop capture works normally;
+/// - the next game session moves to a fresh worker rather than queueing behind the stall;
+/// - a late completion from the stalled worker is fenced and cannot affect the newer session.
+#[test]
+fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_late_reply() {
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+
+    const DESKTOP: isize = 0x77A1;
+    const OTHER: isize = 0x77A9;
+
+    struct StallTakeOps {
+        stall_gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+        stall_once: Arc<AtomicBool>,
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        fg: Arc<AtomicIsize>,
+    }
+    impl snip_win::TestForegroundOps for StallTakeOps {
+        fn get_foreground(&mut self) -> isize {
+            self.fg.load(Ordering::SeqCst)
+        }
+        fn is_window_visible(&mut self, _hwnd: isize) -> bool {
+            true
+        }
+        fn window_thread(&mut self, hwnd: isize) -> u32 {
+            if hwnd == 0 { 0 } else { 42 }
+        }
+        fn current_thread(&self) -> u32 {
+            99
+        }
+        fn attach_thread_input(&mut self, _from: u32, _to: u32, attach: bool) -> bool {
+            if attach && self.stall_once.swap(false, Ordering::SeqCst) {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let (lock, cv) = &*self.stall_gate;
+                let mut g = lock.lock().unwrap();
+                g.0 = true;
+                while !g.1 {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            true
+        }
+        fn set_foreground(&mut self, hwnd: isize) -> bool {
+            self.fg.store(hwnd, Ordering::SeqCst);
+            true
+        }
+        fn sleep(&mut self, _d: Duration) {}
+    }
+
+    struct StubRestoreOps;
+    impl snip_win::TestRestoreOps for StubRestoreOps {
+        fn get_foreground(&mut self) -> isize {
+            0
+        }
+        fn is_window_restorable(&mut self, _hwnd: isize) -> bool {
+            true
+        }
+        fn set_foreground(&mut self, _hwnd: isize) -> bool {
+            true
+        }
+        fn now(&self) -> Instant {
+            Instant::now()
+        }
+    }
+
+    thread_local! {
+        static HELPER: RefCell<Option<Arc<snip_win::TestForegroundHelper>>> = const { RefCell::new(None) };
+        static LIVE_FG: RefCell<Option<Arc<AtomicIsize>>> = const { RefCell::new(None) };
+    }
+
+    let stall_gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let stall_once = Arc::new(AtomicBool::new(true));
+    let fg = Arc::new(AtomicIsize::new(GAME));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let (posted_tx, posted_rx) = mpsc::channel();
+    let posted_tx = Arc::new(Mutex::new(posted_tx));
+
+    let helper = Arc::new(snip_win::TestForegroundHelper::new(
+        Duration::from_millis(250),
+        4,
+        {
+            let stall_gate = Arc::clone(&stall_gate);
+            let stall_once = Arc::clone(&stall_once);
+            let entered_tx = Arc::clone(&entered_tx);
+            let fg = Arc::clone(&fg);
+            move || StallTakeOps {
+                stall_gate: Arc::clone(&stall_gate),
+                stall_once: Arc::clone(&stall_once),
+                entered_tx: Mutex::new(entered_tx.lock().unwrap().take()),
+                fg: Arc::clone(&fg),
+            }
+        },
+        || StubRestoreOps,
+        move |_hwnd, _msg, wparam, set| {
+            let _ = posted_tx.lock().unwrap().send((wparam, set));
+        },
+    ));
+    HELPER.with(|h| *h.borrow_mut() = Some(Arc::clone(&helper)));
+    LIVE_FG.with(|f| *f.borrow_mut() = Some(Arc::clone(&fg)));
+
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.foreground =
+            || LIVE_FG.with(|f| f.borrow().as_ref().map_or(0, |a| a.load(Ordering::SeqCst)));
+        st.owns_window = |_| false;
+        st.full_screen_check = || {
+            let cur = LIVE_FG.with(|f| f.borrow().as_ref().map_or(0, |a| a.load(Ordering::SeqCst)));
+            (cur == GAME).then_some(GAME)
+        };
+        st.take_foreground_on_helper =
+            |req| HELPER.with(|h| h.borrow().as_ref().is_some_and(|p| p.enqueue_take(req)));
+        st.restore_foreground_on_helper = |_| true;
+    }
+
+    // 1. Game session 1: worker 1 stalls inside AttachThreadInput. Timeout closes session 1
+    //    within FOREGROUND_HELPER_WAIT with no result.
+    fg.store(GAME, Ordering::SeqCst);
+    overlay.set_full_screen_open_check(Some((GAME, true)));
+    overlay.set_full_screen_game(Some(Some(bounds)));
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            true,
+            Activation::Focused,
+        )
+        .unwrap();
+    let (stalled_gen, stalled_reply) = {
+        let st = overlay.state.borrow();
+        let p = st.foreground_pending.as_ref().unwrap();
+        (p.generation, p.reply.clone())
+    };
+    entered_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("worker 1 must enter stalled AttachThreadInput");
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.foreground_pending.as_mut().unwrap().since = Instant::now() - Duration::from_secs(1);
+        st.watch();
+    }
+    assert!(
+        !overlay.is_open(),
+        "stalled game worker must close the session within the bound"
+    );
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Cancelled, _))
+    ));
+    assert_eq!(helper.active_epoch(), 1);
+
+    // 2. While worker 1 is STILL blocked, next desktop capture works normally (drag + Copy).
+    fg.store(DESKTOP, Ordering::SeqCst);
+    overlay.set_full_screen_open_check(Some((DESKTOP, false)));
+    overlay.set_full_screen_game(None);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            true,
+            Activation::Focused,
+        )
+        .unwrap();
+    settle_frames(&mut overlay);
+    let (desk_gen, desk_set) = posted_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("desktop capture must run on fresh worker while worker 1 stays stalled");
+    assert!(desk_set);
+    assert_eq!(helper.active_epoch(), 2);
+    assert_eq!(helper.retired_workers(), 1);
+    overlay
+        .state
+        .borrow_mut()
+        .on_foreground_done(desk_gen, desk_set);
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.on_down(Point { x: 100, y: 100 });
+        st.on_move(Point { x: 300, y: 260 }, true);
+        st.on_up(Point { x: 300, y: 260 });
+        st.on_key(VK_RETURN.0, NO_MODS);
+    }
+    assert!(
+        matches!(overlay.take_result(), Some((OverlayResult::Copy(..), _))),
+        "next desktop capture must complete normally while old worker is stalled"
+    );
+    overlay.end_exit();
+
+    // 3. While worker 1 is STILL blocked, next game session must NOT queue behind the stall:
+    //    it completes on worker epoch 2, confirms ownership, and late completion from worker 1
+    //    is fenced and cannot cancel or revoke session 3.
+    fg.store(GAME, Ordering::SeqCst);
+    overlay.set_full_screen_open_check(Some((GAME, true)));
+    overlay.set_full_screen_game(Some(Some(bounds)));
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            true,
+            Activation::Focused,
+        )
+        .unwrap();
+    settle_frames(&mut overlay);
+    let (game3_gen, game3_set) = posted_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("next game session must not queue behind stalled worker 1");
+    assert!(game3_set);
+    overlay
+        .state
+        .borrow_mut()
+        .on_foreground_done(game3_gen, game3_set);
+    assert!(overlay.state.borrow().session.as_ref().unwrap().had_focus);
+
+    // Unblock stalled worker 1 now and deliver a late reply for `stalled_gen` during session 3!
+    {
+        let (lock, cv) = &*stall_gate;
+        let mut g = lock.lock().unwrap();
+        g.1 = true;
+        cv.notify_all();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while helper.retired_workers() != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(helper.retired_workers(), 0);
+    // Even if a late WM_OVERLAY_FOREGROUND for `stalled_gen` arrives carrying a FOREIGN
+    // observation now, strict session fencing must keep session 3 open and restore unrevoked.
+    stalled_reply.store(snip_win::ForegroundReply {
+        set: false,
+        observed: [GAME, OTHER].into(),
+        observed_foreground: OTHER,
+    });
+    overlay
+        .state
+        .borrow_mut()
+        .on_foreground_done(stalled_gen, false);
+    assert!(
+        overlay.is_open(),
+        "late completion from old stalled worker must be fenced from newer game session"
+    );
+    assert!(!overlay.state.borrow().restore_revoked);
+
+    // Esc always closes.
+    overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS);
+    assert!(!overlay.is_open());
+
+    // 4. Cancelled in-flight game job stalled in `cancelled_foreground`: closes within
+    //    `CANCELLED_FOREGROUND_GRACE` with no result rather than staying blocked forever.
+    {
+        let (mut overlay2, layout2) = hidden_overlay(bounds, false);
+        overlay2.set_full_screen_open_check(Some((GAME, true)));
+        overlay2.set_full_screen_game(Some(Some(bounds)));
+        fg.store(GAME, Ordering::SeqCst);
+        {
+            let mut st = overlay2.state.borrow_mut();
+            st.foreground =
+                || LIVE_FG.with(|f| f.borrow().as_ref().map_or(0, |a| a.load(Ordering::SeqCst)));
+            st.owns_window = |_| false;
+            st.full_screen_check = || Some(GAME);
+            st.take_foreground_on_helper = |_| true;
+        }
+        let frozen = grey_frozen(&mut overlay2, &layout2);
+        overlay2
+            .show_with(
+                frozen,
+                Vec::new(),
+                Mode::Rectangle,
+                true,
+                Activation::Focused,
+            )
+            .unwrap();
+        {
+            let mut st = overlay2.state.borrow_mut();
+            st.fallback_to_unfocused();
+            assert!(
+                st.has_unresolved_foreground_job(),
+                "unreplied cancelled game job stays unresolved within grace"
+            );
+            st.cancelled_foreground.back_mut().unwrap().cancelled_at =
+                Instant::now() - Duration::from_secs(1);
+            st.watch();
+        }
+        assert!(
+            !overlay2.is_open(),
+            "stalled cancelled game job past CANCELLED_FOREGROUND_GRACE must close session"
+        );
+        assert!(matches!(
+            overlay2.take_result(),
+            Some((OverlayResult::Cancelled, _))
+        ));
+    }
+
+    HELPER.with(|h| *h.borrow_mut() = None);
+    LIVE_FG.with(|f| *f.borrow_mut() = None);
+}
+
+/// Pass 9 Finding 2 (Medium, `astra_game_drag`): in a game session, a mouse-down (and motion)
+/// arriving just before the worker reply is published must be retained until the reply is
+/// verified clean, producing the selection once verified, while keeping commits blocked
+/// meanwhile and discarding on foreign switch or cancellation.
+#[test]
+fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_foreign_or_cancel() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+
+    const OTHER: isize = 0x77A2;
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(GAME) };
+    }
+    let bounds = rect(0, 0, 1280, 720);
+    let make_game = |quick_markup: bool| {
+        let (mut overlay, layout) = hidden_overlay(bounds, false);
+        overlay.set_full_screen_open_check(Some((GAME, true)));
+        overlay.set_full_screen_game(Some(Some(bounds)));
+        FG.set(GAME);
+        {
+            let mut st = overlay.state.borrow_mut();
+            st.foreground = || FG.get();
+            st.owns_window = |_| false;
+            st.full_screen_check = || (FG.get() == GAME).then_some(GAME);
+            st.take_foreground_on_helper = |_| true;
+        }
+        let frozen = grey_frozen(&mut overlay, &layout);
+        overlay
+            .show_with(
+                frozen,
+                Vec::new(),
+                Mode::Rectangle,
+                quick_markup,
+                Activation::Focused,
+            )
+            .unwrap();
+        settle_frames(&mut overlay);
+        overlay
+    };
+
+    // 1. Astra `astra_game_drag` exact sequence: down BEFORE reply publication, then clean
+    //    reply + on_foreground_done, then move + up -> must produce selection.
+    {
+        let overlay = make_game(true);
+        let mut st = overlay.state.borrow_mut();
+        let p = st.foreground_pending.clone().unwrap();
+        let hwnd = p.target.0 as isize;
+        FG.set(hwnd);
+        st.on_down(Point { x: 200, y: 250 });
+        assert!(
+            st.session.as_ref().unwrap().press.is_none(),
+            "buffered press must not mutate live press or commit while job is unresolved"
+        );
+        p.reply.store(snip_win::ForegroundReply {
+            set: true,
+            observed: [GAME, hwnd].into(),
+            observed_foreground: hwnd,
+        });
+        st.on_foreground_done(p.generation, true);
+        st.on_move(Point { x: 520, y: 500 }, true);
+        st.on_up(Point { x: 520, y: 500 });
+        assert!(
+            st.session.as_ref().unwrap().selection.region().is_some(),
+            "astra_game_drag: press before reply publication must produce selection once verified clean"
+        );
+    }
+
+    // 2. Press + intermediate motion BEFORE publication; clean publication before move/up
+    //    (even if on_move arrives before on_foreground_done): selection appears cleanly.
+    {
+        let overlay = make_game(true);
+        let mut st = overlay.state.borrow_mut();
+        let p = st.foreground_pending.clone().unwrap();
+        let hwnd = p.target.0 as isize;
+        FG.set(hwnd);
+        st.on_down(Point { x: 180, y: 220 });
+        st.on_move(Point { x: 340, y: 360 }, true);
+        p.reply.store(snip_win::ForegroundReply {
+            set: true,
+            observed: [GAME, hwnd].into(),
+            observed_foreground: hwnd,
+        });
+        st.on_move(Point { x: 520, y: 500 }, true);
+        st.on_up(Point { x: 520, y: 500 });
+        assert!(
+            st.session.as_ref().unwrap().selection.region().is_some(),
+            "buffered press + motion must produce selection once clean reply publishes"
+        );
+    }
+
+    // 3. Commits stay blocked while job is unresolved (quick_markup=false, down+move+up before
+    //    reply must NOT commit Copy while job is in flight).
+    {
+        let mut overlay = make_game(false);
+        {
+            let mut st = overlay.state.borrow_mut();
+            let p = st.foreground_pending.clone().unwrap();
+            FG.set(p.target.0 as isize);
+            st.on_down(Point { x: 200, y: 250 });
+            st.on_move(Point { x: 520, y: 500 }, true);
+            st.on_up(Point { x: 520, y: 500 });
+        }
+        assert!(
+            overlay.take_result().is_none(),
+            "commits must stay blocked while game foreground job is unresolved"
+        );
+        assert!(overlay.is_open());
+    }
+
+    // 4. Foreign reply discards buffered press + motion and cancels with no result.
+    {
+        let mut overlay = make_game(false);
+        {
+            let mut st = overlay.state.borrow_mut();
+            let p = st.foreground_pending.clone().unwrap();
+            let hwnd = p.target.0 as isize;
+            FG.set(hwnd);
+            st.on_down(Point { x: 200, y: 250 });
+            st.on_move(Point { x: 520, y: 500 }, true);
+            st.on_up(Point { x: 520, y: 500 });
+            p.reply.store(snip_win::ForegroundReply {
+                set: false,
+                observed: [GAME, OTHER].into(),
+                observed_foreground: OTHER,
+            });
+            st.on_foreground_done(p.generation, false);
+        }
+        assert!(!overlay.is_open());
+        assert!(matches!(
+            overlay.take_result(),
+            Some((OverlayResult::Cancelled, _))
+        ));
+    }
+
+    // 5. Esc during buffered press closes immediately with no result.
+    {
+        let mut overlay = make_game(false);
+        {
+            let mut st = overlay.state.borrow_mut();
+            let p = st.foreground_pending.clone().unwrap();
+            FG.set(p.target.0 as isize);
+            st.on_down(Point { x: 200, y: 250 });
+            st.on_move(Point { x: 400, y: 400 }, true);
+        }
+        overlay.on_hook_key(snip_win::OverlayKey {
+            vk: VK_ESCAPE.0,
+            ctrl: false,
+            ctrl_used: false,
+            shift: false,
+            alt: false,
+        });
+        assert!(!overlay.is_open());
+        assert!(matches!(
+            overlay.take_result(),
+            Some((OverlayResult::Cancelled, _))
+        ));
+    }
+
+    // 6. Expired buffered press is discarded when reply finally arrives.
+    {
+        let overlay = make_game(true);
+        let mut st = overlay.state.borrow_mut();
+        let p = st.foreground_pending.clone().unwrap();
+        let hwnd = p.target.0 as isize;
+        FG.set(hwnd);
+        st.on_down(Point { x: 200, y: 250 });
+        st.pending_game_pointer.as_mut().unwrap().since = Instant::now() - Duration::from_secs(2);
+        p.reply.store(snip_win::ForegroundReply {
+            set: true,
+            observed: [GAME, hwnd].into(),
+            observed_foreground: hwnd,
+        });
+        st.on_foreground_done(p.generation, true);
+        st.on_move(Point { x: 520, y: 500 }, true);
+        st.on_up(Point { x: 520, y: 500 });
+        assert!(
+            st.session.as_ref().unwrap().selection.region().is_none(),
+            "expired buffered press must be discarded instead of replayed"
+        );
+    }
+}
+
+/// Pass 9 Finding 3 (Medium, `astra_race` on a game session): requiring every relevant game
+/// slot to be ready FIRST before inspecting those replies prevents a publication race where
+/// a cancelled slot publishes a foreign reply after the observation poll skipped it and before
+/// the readiness check ran.
+#[test]
+fn p9_game_slot_publication_race_never_authorizes_commit_or_input() {
+    const OTHER: isize = 0x77A3;
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(GAME) };
+        static INJECT_SLOT: RefCell<Option<snip_win::ForegroundReplySlot>> = const { RefCell::new(None) };
+    }
+    let bounds = rect(0, 0, 1280, 720);
+    let setup_race = || {
+        let (mut overlay, layout) = hidden_overlay(bounds, false);
+        overlay.set_full_screen_open_check(Some((GAME, true)));
+        overlay.set_full_screen_game(Some(Some(bounds)));
+        FG.set(GAME);
+        INJECT_SLOT.with(|s| *s.borrow_mut() = None);
+        {
+            let mut st = overlay.state.borrow_mut();
+            st.foreground = || FG.get();
+            st.owns_window = |_| {
+                // Simulate worker thread publishing a FOREIGN reply into the unready slot
+                // right in the middle of inspecting another slot (or between poll & readiness).
+                if let Some(slot) = INJECT_SLOT.with(|s| s.borrow_mut().take()) {
+                    slot.store(snip_win::ForegroundReply {
+                        set: false,
+                        observed: [GAME, OTHER].into(),
+                        observed_foreground: OTHER,
+                    });
+                }
+                false
+            };
+            st.full_screen_check = || (FG.get() == GAME).then_some(GAME);
+            st.take_foreground_on_helper = |_| true;
+        }
+        let frozen = grey_frozen(&mut overlay, &layout);
+        overlay
+            .show_with(
+                frozen,
+                Vec::new(),
+                Mode::Rectangle,
+                true,
+                Activation::Focused,
+            )
+            .unwrap();
+        settle_frames(&mut overlay);
+        // Downgrade Show (gen 1) into cancelled_foreground (unready), then queue & cancel a
+        // second game job (gen 2) whose reply is already ready & clean [GAME].
+        // Order in `cancelled_foreground`: [gen1 (UNREADY), gen2 (READY CLEAN)].
+        // Under the buggy Pass-8 order (poll before readiness):
+        //   1. poll inspects gen1 -> NOT ready -> skips;
+        //   2. poll inspects gen2 -> calls owns_window(GAME) -> injects FOREIGN into gen1!
+        //   3. readiness checks gen1.is_ready() -> TRUE! -> authorizes commit/input!
+        let unready_slot = {
+            let mut st = overlay.state.borrow_mut();
+            let sid = st.session.as_ref().unwrap().session_id;
+            st.fallback_to_unfocused();
+            let gen1_slot = st.cancelled_foreground.back().unwrap().reply.clone();
+            assert!(!gen1_slot.is_ready());
+            let clean_slot = snip_win::ForegroundReplySlot::new();
+            clean_slot.store(snip_win::ForegroundReply {
+                set: false,
+                observed: [GAME].into(),
+                observed_foreground: GAME,
+            });
+            let next_gen = st.foreground_generation + 99;
+            st.cancelled_foreground.push_back(CancelledForeground {
+                generation: next_gen,
+                session_id: sid,
+                shown_over: GAME,
+                over_game: true,
+                cancelled_at: Instant::now(),
+                reply: clean_slot,
+            });
+            gen1_slot
+        };
+        INJECT_SLOT.with(|s| *s.borrow_mut() = Some(unready_slot));
+        overlay
+    };
+
+    // 1. Commit path (`guard_commit_result`): must NEVER mint a CommitToken across the race!
+    {
+        let overlay = setup_race();
+        let token = overlay.state.borrow_mut().guard_commit_result();
+        assert!(
+            token.is_none(),
+            "slot publication race must NEVER authorize a CommitToken"
+        );
+    }
+
+    // 2. Input path (`guard_game_input(false)`): must NEVER allow non-Esc input across the race!
+    {
+        let overlay = setup_race();
+        let allowed = overlay.state.borrow_mut().guard_game_input(false);
+        assert!(
+            !allowed,
+            "slot publication race must NEVER authorize non-Esc game input"
+        );
+    }
+
+    INJECT_SLOT.with(|s| *s.borrow_mut() = None);
+}
+
+/// Pass 9 Finding 4 (Low, `astra_refusal`): pointer input while a final clean `Promote`
+/// refusal is published and awaiting notification must leave the refusal pending and commit
+/// no result (neither screenshot Copy nor quiet video Record).
+#[test]
+fn p9_pointer_down_never_eagerly_dispatches_final_promote_refusal() {
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(GAME) };
+    }
+    let bounds = rect(0, 0, 1280, 720);
+    for video in [false, true] {
+        let (mut overlay, layout) = hidden_overlay(bounds, false);
+        overlay.set_full_screen_open_check(Some((GAME, true)));
+        overlay.set_full_screen_game(Some(Some(bounds)));
+        if video {
+            overlay.set_video(true, true);
+        }
+        FG.set(GAME);
+        {
+            let mut st = overlay.state.borrow_mut();
+            st.foreground = || FG.get();
+            st.owns_window = |_| false;
+            st.full_screen_check = || (FG.get() == GAME).then_some(GAME);
+            st.take_foreground_on_helper = |_| true;
+        }
+        let frozen = grey_frozen(&mut overlay, &layout);
+        overlay
+            .show_with(
+                frozen,
+                Vec::new(),
+                Mode::Rectangle,
+                false,
+                Activation::Unfocused,
+            )
+            .unwrap();
+        settle_frames(&mut overlay);
+        {
+            let mut st = overlay.state.borrow_mut();
+            st.promote_to_focused();
+            let p = st.foreground_pending.as_mut().unwrap();
+            p.attempts = FOREGROUND_HELPER_MAX_ATTEMPTS;
+            p.reply.store(snip_win::ForegroundReply {
+                set: false,
+                observed: [GAME].into(),
+                observed_foreground: GAME,
+            });
+            st.on_down(Point { x: 200, y: 250 });
+            st.on_move(Point { x: 400, y: 400 }, true);
+            st.on_up(Point { x: 400, y: 400 });
+            assert!(
+                st.foreground_pending.is_some(),
+                "video={video}: pointer input must leave final Promote refusal pending"
+            );
+        }
+        assert!(overlay.is_open());
+        assert!(
+            overlay.take_result().is_none(),
+            "video={video}: pointer input must not commit refusal action before notification"
         );
     }
 }

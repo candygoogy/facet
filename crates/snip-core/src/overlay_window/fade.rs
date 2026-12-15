@@ -436,6 +436,7 @@ impl State {
                 self.picker_format = picker.format;
             }
         }
+        self.pending_game_pointer = None;
         self.markup_style = *session.markup.tools.style();
         log_highlight(
             &session.highlight,
@@ -489,7 +490,11 @@ impl State {
     /// Hides the windows and lets their pictures go; the device's GPU priority and, with
     /// `session` dropped, the process's priorities go back.
     fn hide(&mut self, mut session: Session) {
-        self.poll_worker_observations();
+        self.pending_game_pointer = None;
+        let over_game = session.is_game_session();
+        if over_game {
+            self.poll_worker_observations();
+        }
         self.cancel_foreground_helper(false);
         if let Some(before) = session.gpu_priority_before {
             self.renderer.set_gpu_priority(before);
@@ -523,9 +528,6 @@ impl State {
         // before the post-hide foreign check completes.
         let fg = (self.foreground)();
         let fg_index = self.windows.iter().position(|w| w.hwnd.0 as isize == fg);
-        let over_game = session.restore_over_game
-            || session.full_screen_game.is_some()
-            || session.open_full_screen_app.1;
         let pre_hide_game_ours = if over_game {
             self.can_queue_hide_game_restore(&mut session, fg)
         } else {
@@ -687,23 +689,40 @@ impl State {
     /// ([`State::restore_foreground_if_ours`]); once handed back, it is not ours and the
     /// hide leaves it.
     pub(super) fn hand_back_if_ours(&mut self) {
-        if self.poll_worker_observations() {
-            return;
-        }
-        let Some((restore_allowed, target, had_focus)) = self.exit.as_ref().map(|e| {
-            (
-                e.session.restore_allowed,
-                e.session.shown_over,
-                e.session.had_focus,
-            )
-        }) else {
+        let Some((over_game, activation, restore_allowed, target, had_focus)) =
+            self.exit.as_ref().map(|e| {
+                (
+                    e.session.is_game_session(),
+                    e.session.activation,
+                    e.session.restore_allowed,
+                    e.session.shown_over,
+                    e.session.had_focus,
+                )
+            })
+        else {
             return;
         };
+        if !over_game {
+            // Ordinary desktop (20f6f5e): direct ownership check with zero game guard lookups.
+            if activation != super::Activation::Focused && !had_focus {
+                return;
+            }
+            let ours: Vec<isize> = self.windows.iter().map(|w| w.hwnd.0 as isize).collect();
+            if target == 0 || ours.contains(&target) {
+                return;
+            }
+            if ours.contains(&(self.foreground)()) {
+                (self.hand_back)(target, ours, self.session_restore_revoke.clone());
+            }
+            return;
+        }
+        if self.verify_game_worker_slots() != super::WorkerSlotsStatus::CleanAndReady {
+            return;
+        }
         if self.restore_revoked
             || self.session_restore_revoke.is_revoked()
             || !restore_allowed
             || !had_focus
-            || self.has_unresolved_foreground_job()
         {
             return;
         }
