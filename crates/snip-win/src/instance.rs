@@ -502,7 +502,8 @@ mod tests {
             .unwrap()
             .expect("fresh test mutex should be unclaimed");
         let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(120));
+            // Past the first 20 ms retry, so the launch has seen the mutex taken.
+            std::thread::sleep(Duration::from_millis(40));
             drop(held);
         });
         let launch = single_instance(&name, &[]).unwrap();
