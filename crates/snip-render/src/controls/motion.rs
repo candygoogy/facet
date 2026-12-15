@@ -1553,7 +1553,6 @@ impl BarAnimations {
                 .chain(bar.menu.items.iter().map(|i| (i.id, item_state(bar, i))))
                 .chain(strip)
         };
-        self.looks.retain(|l| current().any(|(id, _)| id == l.id));
         // The chevrons follow the press itself, not an open menu's pressed look.
         let pressed = bar
             .controls
@@ -1561,6 +1560,21 @@ impl BarAnimations {
             .chain(strip.into_iter().flat_map(|s| s.controls.iter()))
             .map(|c| (c.id, c.state));
         self.dips.update(pressed, now);
+        self.update_looks(current, now);
+        let strip_ink = strip.map_or(&[][..], |s| &s.ink[..]);
+        self.inks.update(&[&bar.ink, strip_ink], now);
+    }
+
+    fn update_looks<I>(&mut self, current: impl Fn() -> I, now: Instant)
+    where
+        I: Iterator<Item = (ControlId, ControlState)>,
+    {
+        // During a drag or a blend most frames have the same targets. motion()
+        // still advances the blend from the original timestamps.
+        if self.looks.iter().map(|l| (l.id, l.to)).eq(current()) {
+            return;
+        }
+        self.looks.retain(|l| current().any(|(id, _)| id == l.id));
         for (id, state) in current() {
             match self.looks.iter_mut().find(|l| l.id == id) {
                 None => self.looks.push(Look {
@@ -1600,8 +1614,6 @@ impl BarAnimations {
                 Some(_) => {}
             }
         }
-        let strip_ink = strip.map_or(&[][..], |s| &s.ink[..]);
-        self.inks.update(&[&bar.ink, strip_ink], now);
     }
 
     /// Starts the cross-fade of each of `chips`' copy buttons whose check came or went
@@ -1765,6 +1777,27 @@ mod tests {
             bottom: 600,
         };
         text_menu(false, Point { x: 100, y: 100 }, bounds, 100)
+    }
+
+    #[test]
+    fn an_unchanged_bar_visits_each_control_once_while_hover_blends() {
+        let now = Instant::now();
+        let mut b = bar();
+        let mut a = settled(&b, now);
+        b.controls[0].state = ControlState::Hovered;
+        a.update(&b, None, now);
+        let next = now + Duration::from_millis(10);
+        let visits = std::cell::Cell::new(0);
+        let current = || {
+            b.controls
+                .iter()
+                .map(|c| (c.id, shown_state(&b, c)))
+                .chain(b.menu.items.iter().map(|i| (i.id, item_state(&b, i))))
+                .inspect(|_| visits.set(visits.get() + 1))
+        };
+        a.update_looks(current, next);
+        assert!(a.motion(next).blend(b.controls[0].id).is_some());
+        assert_eq!(visits.get(), b.controls.len() + b.menu.items.len());
     }
 
     #[test]
