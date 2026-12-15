@@ -6518,10 +6518,11 @@ impl State {
                 set_no_activate(w.hwnd, true);
             }
         }
-        if let Some(s) = self.session.as_mut()
-            && s.cursor_trap.is_none()
-        {
-            s.cursor_trap = Some(cursor_trap::CursorTrap::new());
+        if let Some(s) = self.session.as_mut() {
+            s.had_focus = false;
+            if s.cursor_trap.is_none() {
+                s.cursor_trap = Some(cursor_trap::CursorTrap::new());
+            }
         }
         self.start_cursor_trap_raw_input();
         self.set_activation(Activation::Unfocused);
