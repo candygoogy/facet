@@ -113,9 +113,10 @@ const FIXED_CONFIRM_STREAK: u8 = 2;
 
 /// Consecutive fast nominal-rate wakes (`<= STRETCH_WAIT_FACTOR * nominal`) required to clear a
 /// pre-backoff [`StretchProbe`] or cancel an already-pending `BackoffProbe::Confirm`. An
-/// isolated fast wake (such as alternating `[16, 5.7]` ms VRR waits whose short wait measures
-/// `<= 5.625 ms` after paint-timestamp offset) still marks an unconfirmed backoff baseline
-/// interrupted, but does not discard a fresh confirmation baseline or cancel `FollowUp::Confirm`.
+/// isolated fast wake between consecutive successful probes (such as alternating `[16, 5.7]` ms
+/// VRR waits whose short wait measures `<= 5.625 ms` after paint-timestamp offset) keeps the
+/// confirmation baseline eligible, whereas a baseline spanning both a fast wake and a
+/// rate-limited (skipped) stretched wake requires a fresh delta.
 const FAST_INTERRUPT_STREAK: u8 = 2;
 
 /// Immediate backoff-break ratio: break immediately when wake spacing rises above
@@ -379,10 +380,10 @@ struct FixedBackoffState {
     recent: RecentWaits,
     last_sample: StretchProbe,
     /// Set when a fast nominal-rate wake (`<= STRETCH_WAIT_FACTOR * nominal`) occurs after an
-    /// unconfirmed `last_sample`, or when a run of at least [`FAST_INTERRUPT_STREAK`] consecutive
-    /// fast wakes cancels `FollowUp::Confirm`, marking `[last_sample, cur]` as crossing a
-    /// fast-wake interruption so a prior VRR burst cannot falsely trigger VRR after returning to
-    /// fixed rate.
+    /// unconfirmed `last_sample`, when a run of at least [`FAST_INTERRUPT_STREAK`] consecutive
+    /// fast wakes cancels `FollowUp::Confirm`, or when a `FollowUp::Confirm` baseline spans both a
+    /// fast wake and a rate-limited (skipped) probe, marking `[last_sample, cur]` as interrupted so
+    /// a prior VRR burst cannot falsely trigger VRR after returning to fixed rate.
     sample_interrupted: bool,
     shift_side: Option<ShiftSide>,
     shift_streak: u8,
@@ -518,6 +519,30 @@ struct StretchProbe {
     at: Instant,
     sample: Option<SwapSample>,
     comp: Option<DetailedCounts>,
+    /// A fast nominal-rate wake (`<= STRETCH_WAIT_FACTOR * nominal`) occurred after this sample
+    /// was captured.
+    saw_fast_wake: bool,
+    /// A stretched wake's probe was denied by [`ProbeRateLimiter`] after this sample was captured.
+    saw_skipped_probe: bool,
+}
+
+impl StretchProbe {
+    fn new(at: Instant, sample: Option<SwapSample>, comp: Option<DetailedCounts>) -> Self {
+        Self {
+            at,
+            sample,
+            comp,
+            saw_fast_wake: false,
+            saw_skipped_probe: false,
+        }
+    }
+
+    /// True when the interval from this baseline spans both a fast nominal-rate wake and a
+    /// rate-limited (skipped) stretched wake, so a stretched average could mix an unprobed past
+    /// VRR burst with a later return to fixed rate.
+    fn spans_fast_and_skipped(self) -> bool {
+        self.saw_fast_wake && self.saw_skipped_probe
+    }
 }
 
 /// Classification of a refresh interval between two [`StretchProbe`] samples.
@@ -780,6 +805,11 @@ impl VrrPacer {
             self.reset_fixed_confirm();
             if self.fast_wake_streak >= FAST_INTERRUPT_STREAK {
                 self.stretch_probe = None;
+            } else if let Some(probe) = self.stretch_probe.as_mut() {
+                probe.saw_fast_wake = true;
+                if probe.spans_fast_and_skipped() {
+                    self.stretch_probe = None;
+                }
             }
             if let Some(backoff) = self.fixed_backoff.as_mut() {
                 backoff.pending_probe = None;
@@ -791,6 +821,11 @@ impl VrrPacer {
                     if self.fast_wake_streak >= FAST_INTERRUPT_STREAK {
                         backoff.follow_up = FollowUp::None;
                         backoff.sample_interrupted = true;
+                    } else {
+                        backoff.last_sample.saw_fast_wake = true;
+                        if backoff.last_sample.spans_fast_and_skipped() {
+                            backoff.sample_interrupted = true;
+                        }
                     }
                 } else {
                     backoff.sample_interrupted = true;
@@ -816,6 +851,10 @@ impl VrrPacer {
                 if backoff.follow_up == FollowUp::NominalJump {
                     backoff.follow_up = FollowUp::None;
                 }
+                backoff.last_sample.saw_skipped_probe = true;
+                if backoff.last_sample.spans_fast_and_skipped() {
+                    backoff.sample_interrupted = true;
+                }
                 self.fixed_backoff = Some(backoff);
                 self.stretch_probe = None;
                 return false;
@@ -826,6 +865,12 @@ impl VrrPacer {
             return true;
         }
         if !self.take_probe_budget(now, ProbeTier::Reserved) {
+            if let Some(probe) = self.stretch_probe.as_mut() {
+                probe.saw_skipped_probe = true;
+                if probe.spans_fast_and_skipped() {
+                    self.stretch_probe = None;
+                }
+            }
             return false;
         }
         self.last_probe_waited = Some(waited);
@@ -857,11 +902,7 @@ impl VrrPacer {
         let nominal_ticks = qpc_freq as f64 * period.as_secs_f64();
         let threshold = nominal_ticks * VRR_PERIOD_FACTOR;
         let fixed_ceiling = nominal_ticks * FIXED_PERIOD_FACTOR;
-        let cur = StretchProbe {
-            at: now,
-            sample,
-            comp,
-        };
+        let cur = StretchProbe::new(now, sample, comp);
 
         // Instant confirmation if DWM target stats directly report a stretched vblank duration.
         if let Some(c) = comp
@@ -3523,6 +3564,106 @@ mod tests {
                 "Round 10 Astra repro (prefix_backoff={prefix_backoff}): alternating [16, 5.7] ms VRR with 100 us offset must confirm across isolated short wakes, got {confirmed:?} (reqs={reqs})"
             );
             assert!(p_alt.is_vrr_active());
+        }
+
+        // Round 11 Astra Finding repro (Medium): pre-backoff, when the rate limiter denies probes
+        // during a brief VRR burst and a single fast fixed wake follows on return to fixed rate,
+        // the next successful probe must not activate VRR from the mixed average across both a
+        // fast wake and a skipped probe.
+        {
+            let mut p_mix = VrrPacer::new();
+            p_mix.set_nominal_for_test(Some(P240));
+            let mut t_mix = Instant::now();
+            let t_mix0 = t_mix;
+            p_mix.note_present(t_mix);
+            let mut r_mix = 0u32;
+            let mut q_mix = 1_000_000i64;
+            let mut reqs = 0u32;
+
+            let step = |p: &mut VrrPacer,
+                        t_mix: &mut Instant,
+                        r_mix: &mut u32,
+                        q_mix: &mut i64,
+                        reqs: &mut u32,
+                        dr: u32,
+                        dt_ticks: i64|
+             -> bool {
+                *t_mix += Duration::from_nanos((dt_ticks as u64) * 100);
+                *r_mix += dr;
+                *q_mix += dt_ticks;
+                let probed = p.on_signal_wake(*t_mix);
+                if probed {
+                    *reqs += 1;
+                    assert!(
+                        !p.observe_stretch(*t_mix, Some(swap(*r_mix, *r_mix, *q_mix)), None, FREQ),
+                        "Round 11 Astra repro: mixed VRR+fixed baseline spanning fast wake and skipped probe must not activate VRR (req {}, t={:?})",
+                        *reqs,
+                        t_mix.saturating_duration_since(t_mix0),
+                    );
+                }
+                p.note_present(*t_mix);
+                probed
+            };
+
+            // 1. Repeat [2 fixed refreshes, 1 fixed refresh] 12 times, then 2 fixed refreshes
+            //    -> Request 7 at 158.3346 ms leaves 7.0012 ms credit.
+            for _ in 0..12 {
+                step(
+                    &mut p_mix,
+                    &mut t_mix,
+                    &mut r_mix,
+                    &mut q_mix,
+                    &mut reqs,
+                    2,
+                    2 * P240_TICKS,
+                );
+                step(
+                    &mut p_mix, &mut t_mix, &mut r_mix, &mut q_mix, &mut reqs, 1, P240_TICKS,
+                );
+            }
+            assert!(step(
+                &mut p_mix,
+                &mut t_mix,
+                &mut r_mix,
+                &mut q_mix,
+                &mut reqs,
+                2,
+                2 * P240_TICKS,
+            ));
+            assert_eq!(reqs, 7);
+            assert_eq!(
+                t_mix.saturating_duration_since(t_mix0),
+                Duration::from_nanos(158_334_600)
+            );
+
+            // 2. Two 16 ms VRR wakes (+1 refresh, +160_000 ticks each): neither gets a probe.
+            assert!(!step(
+                &mut p_mix, &mut t_mix, &mut r_mix, &mut q_mix, &mut reqs, 1, 160_000,
+            ));
+            assert!(!step(
+                &mut p_mix, &mut t_mix, &mut r_mix, &mut q_mix, &mut reqs, 1, 160_000,
+            ));
+            assert_eq!(reqs, 7);
+
+            // 3. Return to fixed for 1 single-refresh wake, then 12 double-refresh wakes:
+            //    Request 8 fires 104.1675 ms after returning to fixed and must stay fixed.
+            assert!(!step(
+                &mut p_mix, &mut t_mix, &mut r_mix, &mut q_mix, &mut reqs, 1, P240_TICKS,
+            ));
+            for i in 1..=12u32 {
+                let probed = step(
+                    &mut p_mix,
+                    &mut t_mix,
+                    &mut r_mix,
+                    &mut q_mix,
+                    &mut reqs,
+                    2,
+                    2 * P240_TICKS,
+                );
+                assert_eq!(probed, i == 12, "only wake 12 should get Request 8");
+            }
+            assert_eq!(reqs, 8);
+            assert!(!p_mix.is_vrr_active());
         }
     }
 
