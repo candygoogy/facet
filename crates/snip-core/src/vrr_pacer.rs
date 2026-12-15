@@ -111,6 +111,13 @@ const RESAMPLE_MAX_SPAN: Duration = Duration::from_millis(300);
 /// VRR detection.
 const FIXED_CONFIRM_STREAK: u8 = 2;
 
+/// Consecutive fast nominal-rate wakes (`<= STRETCH_WAIT_FACTOR * nominal`) required to clear a
+/// pre-backoff [`StretchProbe`] or cancel an already-pending `BackoffProbe::Confirm`. An
+/// isolated fast wake (such as alternating `[16, 5.7]` ms VRR waits whose short wait measures
+/// `<= 5.625 ms` after paint-timestamp offset) still marks an unconfirmed backoff baseline
+/// interrupted, but does not discard a fresh confirmation baseline or cancel `FollowUp::Confirm`.
+const FAST_INTERRUPT_STREAK: u8 = 2;
+
 /// Immediate backoff-break ratio: break immediately when wake spacing rises above
 /// `hi * 6 / 5` (+20%) or drops below `lo * 4 / 5` (-20%) relative to the confirmed baseline
 /// range `[lo, hi]`, so sudden VRR switches (such as `8 -> 11 ms` or `6 -> 7.4 ms`) probe on
@@ -371,9 +378,11 @@ struct FixedBackoffState {
     range: Option<(Duration, Duration)>,
     recent: RecentWaits,
     last_sample: StretchProbe,
-    /// Set whenever a fast nominal-rate wake (`<= STRETCH_WAIT_FACTOR * nominal`) occurs after
-    /// `last_sample`, marking `[last_sample, cur]` as crossing a fast-wake interruption so a
-    /// prior VRR burst cannot falsely trigger VRR after the display has returned to fixed rate.
+    /// Set when a fast nominal-rate wake (`<= STRETCH_WAIT_FACTOR * nominal`) occurs after an
+    /// unconfirmed `last_sample`, or when a run of at least [`FAST_INTERRUPT_STREAK`] consecutive
+    /// fast wakes cancels `FollowUp::Confirm`, marking `[last_sample, cur]` as crossing a
+    /// fast-wake interruption so a prior VRR burst cannot falsely trigger VRR after returning to
+    /// fixed rate.
     sample_interrupted: bool,
     shift_side: Option<ShiftSide>,
     shift_streak: u8,
@@ -546,6 +555,10 @@ pub(crate) struct VrrPacer {
     last_present_at: Option<Instant>,
     /// Prior stretched-wait sample awaiting confirmation on the next stretched wake.
     stretch_probe: Option<StretchProbe>,
+    /// Consecutive fast nominal-rate wakes (`<= STRETCH_WAIT_FACTOR * nominal`). Only a run of at
+    /// least [`FAST_INTERRUPT_STREAK`] consecutive fast wakes clears `stretch_probe` or cancels a
+    /// pending `FollowUp::Confirm`.
+    fast_wake_streak: u8,
     /// Suppresses repeat stretch probes once display statistics confirm fixed nominal refresh on
     /// a slower input stream (e.g. 125 Hz drag at 240 Hz), taking a periodic [`FIXED_RESAMPLE`]
     /// sample every 250 ms and relearning `[lo, hi]` from recent waits.
@@ -601,6 +614,7 @@ impl VrrPacer {
             nominal_period: None,
             last_present_at: None,
             stretch_probe: None,
+            fast_wake_streak: 0,
             fixed_backoff: None,
             probe_limiter: None,
             fixed_confirm_streak: 0,
@@ -668,6 +682,7 @@ impl VrrPacer {
         self.disarm_cooldown();
         self.vrr_active = false;
         self.stretch_probe = None;
+        self.fast_wake_streak = 0;
         self.idle_snap = None;
         self.active_recheck_at = None;
         self.active_snap = None;
@@ -703,6 +718,7 @@ impl VrrPacer {
     pub(crate) fn clear_fixed_backoff(&mut self) {
         self.fixed_backoff = None;
         self.stretch_probe = None;
+        self.fast_wake_streak = 0;
         self.reset_fixed_confirm();
     }
 
@@ -748,6 +764,7 @@ impl VrrPacer {
     pub(crate) fn on_signal_wake(&mut self, now: Instant) -> bool {
         let Some(period) = self.nominal_period else {
             self.stretch_probe = None;
+            self.fast_wake_streak = 0;
             return false;
         };
         let Some(from) = self.last_present_at else {
@@ -759,16 +776,29 @@ impl VrrPacer {
             return false;
         }
         if waited.as_secs_f64() <= period.as_secs_f64() * STRETCH_WAIT_FACTOR {
+            self.fast_wake_streak = self.fast_wake_streak.saturating_add(1);
             self.reset_fixed_confirm();
-            self.stretch_probe = None;
+            if self.fast_wake_streak >= FAST_INTERRUPT_STREAK {
+                self.stretch_probe = None;
+            }
             if let Some(backoff) = self.fixed_backoff.as_mut() {
                 backoff.pending_probe = None;
                 backoff.reset_shift();
-                backoff.follow_up = FollowUp::None;
-                backoff.sample_interrupted = true;
+                if backoff.follow_up == FollowUp::NominalJump {
+                    backoff.follow_up = FollowUp::None;
+                }
+                if backoff.follow_up == FollowUp::Confirm {
+                    if self.fast_wake_streak >= FAST_INTERRUPT_STREAK {
+                        backoff.follow_up = FollowUp::None;
+                        backoff.sample_interrupted = true;
+                    }
+                } else {
+                    backoff.sample_interrupted = true;
+                }
             }
             return false;
         }
+        self.fast_wake_streak = 0;
         if let Some(mut backoff) = self.fixed_backoff.take() {
             let Some(probe) = backoff.evaluate(now, waited) else {
                 self.fixed_backoff = Some(backoff);
@@ -3441,6 +3471,59 @@ mod tests {
             "Round 9 Finding 2 repro (delayed pre-switch sample): expected VRR confirmation within 330 ms of first wake, got {delay_confirmed:?}"
         );
         assert!(p_delay.is_vrr_active());
+
+        // Round 10 Astra Finding repro (Medium): alternating [16, 5.7] ms VRR wakes with
+        // `note_present(t + 100 us)` makes the 5.7 ms wait measure 5.6 ms (<= 5.625 ms fast
+        // wake). An isolated fast wake must neither discard the pre-backoff sample nor cancel a
+        // pending backoff Confirm (reproduced both without backoff and prefixed by 3 x 8 ms fixed
+        // backoff).
+        for prefix_backoff in [false, true] {
+            let mut p_alt = VrrPacer::new();
+            p_alt.set_nominal_for_test(Some(P240));
+            let mut t_alt = Instant::now();
+            p_alt.note_present(t_alt);
+            let mut r_alt = 0u32;
+            let mut q_alt = 1_000_000i64;
+            if prefix_backoff {
+                for _ in 0..3 {
+                    t_alt += Duration::from_millis(8);
+                    r_alt += 2;
+                    q_alt += 83_334;
+                    assert!(p_alt.on_signal_wake(t_alt));
+                    assert!(!p_alt.observe_stretch(
+                        t_alt,
+                        Some(swap(r_alt, r_alt, q_alt)),
+                        None,
+                        FREQ,
+                    ));
+                    p_alt.note_present(t_alt);
+                }
+                assert!(p_alt.fixed_backoff.is_some());
+            }
+            let sw_at = t_alt;
+            let mut reqs = 0u32;
+            let mut confirmed = None;
+            for wake_idx in 1..=200u32 {
+                let interval_us = if wake_idx % 2 == 1 { 16_000 } else { 5_700 };
+                t_alt += Duration::from_micros(interval_us);
+                r_alt += 1;
+                q_alt += (interval_us * 10) as i64;
+                if p_alt.on_signal_wake(t_alt) {
+                    reqs += 1;
+                    if p_alt.observe_stretch(t_alt, Some(swap(r_alt, r_alt, q_alt)), None, FREQ) {
+                        confirmed = Some((wake_idx, t_alt.saturating_duration_since(sw_at)));
+                        p_alt.note_present(t_alt + Duration::from_micros(100));
+                        break;
+                    }
+                }
+                p_alt.note_present(t_alt + Duration::from_micros(100));
+            }
+            assert!(
+                confirmed.is_some_and(|(w, d)| w <= 3 && d <= Duration::from_millis(50)),
+                "Round 10 Astra repro (prefix_backoff={prefix_backoff}): alternating [16, 5.7] ms VRR with 100 us offset must confirm across isolated short wakes, got {confirmed:?} (reqs={reqs})"
+            );
+            assert!(p_alt.is_vrr_active());
+        }
     }
 
     /// Failing-first test for Fix 2: an immediate jump retains the learned `[lo, hi]` band as
