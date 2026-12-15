@@ -582,6 +582,8 @@ struct State {
         Option<snip_render::SwapSample>,
         Option<compositor_stats::DetailedCounts>,
     )>,
+    #[cfg(test)]
+    recheck_samples: std::collections::VecDeque<Option<compositor_stats::DetailedCounts>>,
     /// `collect_changes()` was deferred during a `driven()` drag so 1-8 kHz input does not
     /// re-hash `shown_now()` until the swap chain's next frame signal.
     schedule_pending: bool,
@@ -1005,6 +1007,8 @@ impl Editor {
             waitable_stale: false,
             #[cfg(test)]
             stretch_samples: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            recheck_samples: std::collections::VecDeque::new(),
             schedule_pending: false,
             frame_in_hand: false,
             wheeled: false,
@@ -4897,10 +4901,13 @@ impl State {
             self.pacer.ensure_nominal(self.hwnd);
             let now = Instant::now();
             if self.pacer.needs_idle_recheck(now) {
-                self.pacer.finish_idle_recheck(
-                    compositor_stats::detailed_counts(),
-                    vblank_guard::qpc_freq(),
-                );
+                let comp = self.sample_for_recheck();
+                self.pacer
+                    .finish_idle_recheck(now, comp, vblank_guard::qpc_freq());
+            } else if driven && self.pacer.needs_active_recheck(now) {
+                let comp = self.sample_for_recheck();
+                self.pacer
+                    .finish_active_recheck(now, comp, vblank_guard::qpc_freq());
             }
             if self.pacer.input_immediate_due(now) {
                 self.pacer.disarm_cooldown();
@@ -4985,6 +4992,14 @@ impl State {
             self.target.as_ref().and_then(Target::swap_sample),
             compositor_stats::detailed_counts(),
         )
+    }
+
+    fn sample_for_recheck(&mut self) -> Option<compositor_stats::DetailedCounts> {
+        #[cfg(test)]
+        if let Some(sample) = self.recheck_samples.pop_front() {
+            return sample;
+        }
+        compositor_stats::detailed_counts()
     }
 
     fn note_trace_input(&mut self) {
@@ -9801,5 +9816,102 @@ mod tests {
             );
         }
         send(&e, WM_LBUTTONUP, 0, p2);
+    }
+
+    /// Failing-first test: if VRR ends mid-drag without a display mode change or a 150 ms
+    /// idle pause (e.g. a borderless game exits behind the editor during continuous drawing),
+    /// periodic active rechecks must detect sustained nominal refresh and lift the 137 Hz
+    /// throttle back to `frame_waitable` within a bounded time.
+    #[test]
+    fn editor_vrr_mid_drag_return_to_fixed_refresh_lifts_throttle() {
+        let e = animated_editor_with_text(false);
+        let freq = vblank_guard::qpc_freq();
+        let p240_ticks = (freq as f64 / 240.0).round() as u64;
+        let p88_ticks = (freq as f64 / 88.0).round() as u64;
+        let waitable = {
+            let mut s = e.state.borrow_mut();
+            s.pacer
+                .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
+            s.paint_now().unwrap();
+            s.show = true;
+            let stretched = (freq as f64 / 60.0).round() as u64;
+            assert!(s.pacer.observe_stretch(
+                None,
+                Some(compositor_stats::DetailedCounts {
+                    frame: 10,
+                    presents: 10,
+                    refreshes: 10,
+                    vblank_duration: stretched,
+                    presented_time: 1_000_000,
+                }),
+                freq,
+            ));
+            // Queue deterministic compositor snapshots:
+            // 1. Seed snapshot at t=0.
+            // 2. After 250 ms: still 88 Hz VRR (22 refreshes) -> must stay VRR.
+            // 3. After 500 ms: restored fixed 240 Hz (60 refreshes) -> 1st fixed window.
+            // 4. After 750 ms: sustained fixed 240 Hz (60 more refreshes) -> lifts VRR mid-drag.
+            let t0 = 10_000_000u64;
+            let t1 = t0 + 22 * p88_ticks;
+            let t2 = t1 + 60 * p240_ticks;
+            let t3 = t2 + 60 * p240_ticks;
+            for (r, pt) in [(100u32, t0), (122, t1), (182, t2), (242, t3)] {
+                s.recheck_samples
+                    .push_back(Some(compositor_stats::DetailedCounts {
+                        frame: u64::from(r),
+                        presents: r,
+                        refreshes: r,
+                        vblank_duration: p240_ticks,
+                        presented_time: pt,
+                    }));
+            }
+            s.target.as_ref().and_then(Target::frame_waitable).unwrap()
+        };
+
+        click(&e, ControlId::Pen);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+        let p0 = over(&e, 30.0, 40.0);
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+
+        // Continuously drag for up to 1.1 s with 10 ms gaps (never triggering the 150 ms idle
+        // recheck and sending no WM_DISPLAYCHANGE). Early moves stay on the VRR cooldown timer;
+        // once sustained 240 Hz samples arrive, VRR must clear mid-drag and return to waitable.
+        let started = Instant::now();
+        let mut step = 0i32;
+        let mut lifted_at = None;
+        while started.elapsed() < Duration::from_millis(1_100) {
+            step += 1;
+            let x = 40.0 + ((step * 3) % 160) as f32;
+            let y = 45.0 + ((step * 2) % 40) as f32;
+            send(&e, WM_MOUSEMOVE, MK_LBUTTON, over(&e, x, y));
+            if let Some(h) = e.frame_waits() {
+                if !e.state.borrow().pacer.is_vrr_active() {
+                    assert_eq!(
+                        h, waitable,
+                        "once VRR lifts mid-drag, drag must immediately return to frame_waitable"
+                    );
+                    lifted_at = Some(started.elapsed());
+                    e.on_frame(Some(h));
+                    break;
+                }
+                assert_ne!(h, waitable, "while VRR is still active, stay on cooldown");
+                e.on_frame(Some(h));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        send(&e, WM_LBUTTONUP, 0, p0);
+        assert!(
+            lifted_at.is_some(),
+            "continuous drag without a 150 ms pause must lift VRR throttle within bounded time once 240 Hz returns"
+        );
+        assert!(
+            !e.state.borrow().pacer.is_vrr_active(),
+            "VRR must be cleared after sustained 240 Hz active rechecks"
+        );
     }
 }
