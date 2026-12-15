@@ -7947,8 +7947,10 @@ impl State {
             return;
         };
         if let Some(s) = self.session.as_mut() {
-            // Pause trap re-triggers while the helper request is in flight.
+            // Pause trap re-triggers while the helper request is in flight, and clear any
+            // stale `had_focus` since foreground is currently on the game.
             s.cursor_trap = None;
+            s.had_focus = false;
         }
         if !self.test_mode {
             for w in &self.windows {

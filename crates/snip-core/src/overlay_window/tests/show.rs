@@ -4406,14 +4406,37 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
         /// `allow_none_until = Some(80 ms)` is queued directly for worker deadline/revocation races.
         FocusedClosingGame { already_hidden: bool },
         /// Opens focused over desktop (`DESKTOP_APP`) with `full_screen_open_check = Some((DESKTOP_APP, false))`:
-        /// verifies 0 `owns_window` / `full_screen_check` lookups on open, `restore_revoke: None`,
-        /// reply consumption & slot reuse, and (when `!immediate_clean_reply`) enters the randomized
-        /// event loop.
+        /// verifies `20f6f5e` desktop invariants (0 `owns_window` / `full_screen_check` lookups,
+        /// `!req.over_game`, `restore_revoke: None`, never blocks commits or loses presses on a
+        /// pending helper job, reply consumption & slot reuse), and (when `!immediate_clean_reply`)
+        /// enters the randomized event loop.
         DesktopStable { immediate_clean_reply: bool },
         /// Opens focused over desktop (`DESKTOP_APP`), times out the `Show` helper job via a real
-        /// `watch()` tick so the unpublished job moves into `cancelled_foreground`, and enters the
-        /// randomized event loop (exercising Pass 8 Finding 2 under arbitrary commit/worker races).
+        /// `watch()` tick, and asserts `20f6f5e` desktop timeout behaviour (stays open in
+        /// `Activation::Unfocused`, never queues `cancelled_foreground`, never blocks commits or
+        /// loses drags).
         DesktopTimedOut,
+        /// Opens focused over verified `GAME` and downgrades via `fallback_to_unfocused()` so an
+        /// unpublished game job sits in `cancelled_foreground`. When `expire_grace` is true,
+        /// verifies bounded `CANCELLED_FOREGROUND_GRACE` expiry closes the session with no result
+        /// and strict session fencing protects a subsequent game session from late foreign replies
+        /// (Pass 9 Finding 1). When false, enters the event loop with the cancelled game job live
+        /// (Pass 8 Finding 2).
+        GameCancelledPending { expire_grace: bool },
+        /// Opens focused over verified `GAME` and sends `on_down` + motion BEFORE worker reply
+        /// publication (Pass 9 Finding 2 / `astra_game_drag`): verifies commits stay blocked while
+        /// in flight, a clean reply replays the drag into a selection, and a foreign reply
+        /// discards the buffered drag and cancels with no result.
+        GameDragBeforeReply { foreign_reply: bool },
+        /// Injects Astra's `astra_race` publication race into a game session's `cancelled_foreground`
+        /// (Pass 9 Finding 3): verifies two-phase slot verification (readiness first, observation
+        /// inspection second) never authorizes a `CommitToken` or non-Esc game input.
+        GameSlotPublicationRace { check_input: bool },
+        /// Starts from an unfocused verified `GAME` session whose final `Promote` worker has
+        /// published a clean refusal (`set: false, observed: [GAME]`) awaiting notification,
+        /// sends pointer-down before `on_foreground_done`, and asserts the refusal stays pending
+        /// with no result (Pass 9 Finding 4 / `astra_refusal`).
+        GamePromoteRefusalPending { video_mode: bool },
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -4567,6 +4590,14 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                 1 => Just(OpenMode::DesktopStable { immediate_clean_reply: false }),
             ],
             2 => Just(OpenMode::DesktopTimedOut),
+            3 => any::<bool>()
+                .prop_map(|expire_grace| OpenMode::GameCancelledPending { expire_grace }),
+            2 => any::<bool>()
+                .prop_map(|foreign_reply| OpenMode::GameDragBeforeReply { foreign_reply }),
+            2 => any::<bool>()
+                .prop_map(|check_input| OpenMode::GameSlotPublicationRace { check_input }),
+            2 => any::<bool>()
+                .prop_map(|video_mode| OpenMode::GamePromoteRefusalPending { video_mode }),
         ]
     }
 
@@ -4729,6 +4760,8 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
         static FS_CHECK_COUNT: Cell<usize> = const { Cell::new(0) };
         static FS_OVERRIDE: Cell<Option<Option<isize>>> = const { Cell::new(None) };
         static OVERLAY_HWND: Cell<isize> = const { Cell::new(0) };
+        static DESKTOP_MODE: Cell<bool> = const { Cell::new(false) };
+        static RACE_INJECT: RefCell<Option<snip_win::ForegroundReplySlot>> = const { RefCell::new(None) };
         static BAD_CLIP_RELEASE: Cell<bool> = const { Cell::new(false) };
         static EVER_CONFIRMED_CLIP: Cell<bool> = const { Cell::new(false) };
         static SYNC_RESTORE_CALLED: Cell<bool> = const { Cell::new(false) };
@@ -4753,6 +4786,13 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
         state.foreground = next_fg;
         state.owns_window = |_| {
             OWNS_COUNT.set(OWNS_COUNT.get() + 1);
+            if let Some(slot) = RACE_INJECT.with(|c| c.borrow_mut().take()) {
+                slot.store(snip_win::ForegroundReply {
+                    set: false,
+                    observed: [GAME, FOREIGN].into(),
+                    observed_foreground: FOREIGN,
+                });
+            }
             false
         };
         state.pointer_now = || Some(at(200, 200));
@@ -4764,7 +4804,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
             }
         };
         state.free_clip = || {
-            if LAST_FG_READ.get() != OVERLAY_HWND.get() {
+            if !DESKTOP_MODE.get() && LAST_FG_READ.get() != OVERLAY_HWND.get() {
                 BAD_CLIP_RELEASE.set(true);
             } else {
                 EVER_CONFIRMED_CLIP.set(true);
@@ -4838,6 +4878,8 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                 open_mode,
                 OpenMode::DesktopStable { .. } | OpenMode::DesktopTimedOut
             );
+            DESKTOP_MODE.set(desktop_mode);
+            RACE_INJECT.with(|c| *c.borrow_mut() = None);
             let bound_app = if desktop_mode { DESKTOP_APP } else { GAME };
             let resolve_fg = |t: FgTarget| match t {
                 FgTarget::Game => bound_app,
@@ -4881,10 +4923,22 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                     );
                     if let Some(req) = TAKE_QUEUE.with(|q| q.borrow().last().cloned()) {
                         prop_assert!(
+                            !req.over_game,
+                            "desktop helper request must run in single-shot desktop mode (!over_game)"
+                        );
+                        prop_assert!(
                             req.restore_revoke.is_none(),
                             "desktop helper request must not allocate a RestoreRevoke handle"
                         );
                     }
+                    prop_assert!(
+                        !overlay.state.borrow().has_unresolved_foreground_job(),
+                        "desktop helper must never block commits as an unresolved game job"
+                    );
+                    prop_assert!(
+                        overlay.state.borrow_mut().guard_commit_result().is_some(),
+                        "desktop commits must never block while a desktop Show helper is pending"
+                    );
                     if immediate_clean_reply {
                         if let Some(req) = TAKE_QUEUE.with(|q| q.borrow_mut().pop()) {
                             let slot1_addr = req.reply.ptr_addr();
@@ -4921,6 +4975,23 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         overlay.state.borrow_mut().close();
                         overlay.end_exit();
                         return Ok(());
+                    } else {
+                        // Desktop press before helper reply must never be lost (20f6f5e).
+                        {
+                            let mut st = overlay.state.borrow_mut();
+                            st.on_down(at(100, 100));
+                            st.on_move(at(280, 220), true);
+                            st.on_up(at(280, 220));
+                        }
+                        prop_assert!(
+                            overlay
+                                .state
+                                .borrow()
+                                .session
+                                .as_ref()
+                                .is_some_and(|s| s.selection.region().is_some()),
+                            "desktop drag before helper reply must never lose the press"
+                        );
                     }
                 }
                 OpenMode::DesktopTimedOut => {
@@ -4954,15 +5025,178 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         Some(Activation::Unfocused),
                         "desktop Show timeout must fall back to unfocused hook routing"
                     );
+                    let sid = overlay.state.borrow().session.as_ref().unwrap().session_id;
                     prop_assert!(
-                        overlay
+                        !overlay
                             .state
                             .borrow()
                             .cancelled_foreground
                             .iter()
-                            .any(|c| !c.reply.is_ready()),
-                        "desktop Show timeout must retain unpublished job in cancelled_foreground"
+                            .any(|c| c.session_id == sid),
+                        "desktop Show timeout must not trap the session in cancelled_foreground"
                     );
+                    prop_assert!(
+                        !overlay.state.borrow().has_unresolved_foreground_job(),
+                        "desktop Show timeout must never leave an unresolved job blocking commits"
+                    );
+                    prop_assert!(
+                        overlay.state.borrow_mut().guard_commit_result().is_some(),
+                        "desktop Show timeout must keep commits unblocked"
+                    );
+                    {
+                        let mut st = overlay.state.borrow_mut();
+                        st.on_down(at(100, 100));
+                        st.on_move(at(280, 220), true);
+                        st.on_up(at(280, 220));
+                    }
+                    prop_assert!(
+                        overlay
+                            .state
+                            .borrow()
+                            .session
+                            .as_ref()
+                            .is_some_and(|s| s.selection.region().is_some()),
+                        "desktop drag after helper timeout must produce selection without worker reply"
+                    );
+                }
+                OpenMode::GameDragBeforeReply { foreign_reply } => {
+                    overlay.set_unified_overlay(false);
+                    overlay.set_video(false, false);
+                    overlay.set_full_screen_open_check(Some((GAME, true)));
+                    overlay.set_full_screen_game(Some(Some(bounds)));
+                    overlay.set_full_screen_app(Some(Some(bounds)));
+                    FG.set(GAME);
+                    LAST_FG_READ.set(GAME);
+                    let frozen = grey_frozen(&mut overlay, &layout);
+                    overlay
+                        .show_with(
+                            frozen,
+                            Vec::new(),
+                            Mode::Rectangle,
+                            true,
+                            Activation::Focused,
+                        )
+                        .unwrap();
+                    let p = overlay
+                        .state
+                        .borrow()
+                        .foreground_pending
+                        .clone()
+                        .expect("game show pending");
+                    FG.set(overlay_hwnd);
+                    LAST_FG_READ.set(overlay_hwnd);
+                    {
+                        let mut st = overlay.state.borrow_mut();
+                        st.on_down(at(100, 100));
+                        st.on_move(at(200, 180), true);
+                        prop_assert!(
+                            st.session.as_ref().unwrap().press.is_none(),
+                            "press before reply publication must stay buffered without mutating live press"
+                        );
+                    }
+                    prop_assert!(overlay.take_result().is_none());
+                    if foreign_reply {
+                        p.reply.store(snip_win::ForegroundReply {
+                            set: false,
+                            observed: [GAME, FOREIGN].into(),
+                            observed_foreground: FOREIGN,
+                        });
+                        overlay
+                            .state
+                            .borrow_mut()
+                            .on_foreground_done(p.generation, false);
+                        prop_assert!(
+                            !overlay.is_open(),
+                            "foreign reply must discard buffered game drag and cancel immediately"
+                        );
+                        prop_assert!(matches!(
+                            overlay.take_result(),
+                            Some((OverlayResult::Cancelled, _))
+                        ));
+                    } else {
+                        p.reply.store(snip_win::ForegroundReply {
+                            set: true,
+                            observed: [GAME, overlay_hwnd].into(),
+                            observed_foreground: overlay_hwnd,
+                        });
+                        {
+                            let mut st = overlay.state.borrow_mut();
+                            st.on_foreground_done(p.generation, true);
+                            st.on_move(at(280, 220), true);
+                            st.on_up(at(280, 220));
+                        }
+                        prop_assert!(
+                            overlay
+                                .state
+                                .borrow()
+                                .session
+                                .as_ref()
+                                .is_some_and(|s| s.selection.region().is_some()),
+                            "astra_game_drag: press before reply publication must produce selection once verified clean"
+                        );
+                    }
+                    overlay.state.borrow_mut().close();
+                    overlay.end_exit();
+                    return Ok(());
+                }
+                OpenMode::GameSlotPublicationRace { check_input } => {
+                    overlay.set_unified_overlay(false);
+                    overlay.set_video(false, false);
+                    overlay.set_full_screen_open_check(Some((GAME, true)));
+                    overlay.set_full_screen_game(Some(Some(bounds)));
+                    overlay.set_full_screen_app(Some(Some(bounds)));
+                    FG.set(GAME);
+                    LAST_FG_READ.set(GAME);
+                    let frozen = grey_frozen(&mut overlay, &layout);
+                    overlay
+                        .show_with(
+                            frozen,
+                            Vec::new(),
+                            Mode::Rectangle,
+                            true,
+                            Activation::Focused,
+                        )
+                        .unwrap();
+                    let unready_slot = {
+                        let mut st = overlay.state.borrow_mut();
+                        let sid = st.session.as_ref().unwrap().session_id;
+                        st.fallback_to_unfocused();
+                        let gen1_slot = st.cancelled_foreground.back().unwrap().reply.clone();
+                        let clean_slot = snip_win::ForegroundReplySlot::new();
+                        clean_slot.store(snip_win::ForegroundReply {
+                            set: false,
+                            observed: [GAME].into(),
+                            observed_foreground: GAME,
+                        });
+                        let next_gen = st.foreground_generation + 99;
+                        st.cancelled_foreground.push_back(CancelledForeground {
+                            generation: next_gen,
+                            session_id: sid,
+                            shown_over: GAME,
+                            over_game: true,
+                            cancelled_at: Instant::now(),
+                            reply: clean_slot,
+                        });
+                        gen1_slot
+                    };
+                    RACE_INJECT.with(|c| *c.borrow_mut() = Some(unready_slot));
+                    if check_input {
+                        let allowed = overlay.state.borrow_mut().guard_game_input(false);
+                        prop_assert!(
+                            !allowed,
+                            "astra_race: game slot publication race must never authorize non-Esc input"
+                        );
+                    } else {
+                        let token = overlay.state.borrow_mut().guard_commit_result();
+                        prop_assert!(
+                            token.is_none(),
+                            "astra_race: game slot publication race must never authorize a CommitToken"
+                        );
+                    }
+                    RACE_INJECT.with(|c| *c.borrow_mut() = None);
+                    overlay.state.borrow_mut().close();
+                    overlay.end_exit();
+                    return Ok(());
                 }
                 OpenMode::UnifiedFullScreenRecord {
                     verified_game,
@@ -5013,7 +5247,9 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                 | OpenMode::UnknownZeroGame { .. }
                 | OpenMode::GameShowReplyPending
                 | OpenMode::FocusedGame { .. }
-                | OpenMode::FocusedClosingGame { .. } => {}
+                | OpenMode::FocusedClosingGame { .. }
+                | OpenMode::GameCancelledPending { .. }
+                | OpenMode::GamePromoteRefusalPending { .. } => {}
             }
 
             let mut foreign_observed = false;
@@ -5033,6 +5269,14 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                     OpenMode::FocusedGame { post_confirm_fg } => Some(post_confirm_fg),
                     _ => None,
                 };
+                let cancelled_pending_expire = match open_mode {
+                    OpenMode::GameCancelledPending { expire_grace } => Some(expire_grace),
+                    _ => None,
+                };
+                let promote_refusal_pending = matches!(
+                    open_mode,
+                    OpenMode::GamePromoteRefusalPending { .. }
+                );
                 let (start_focused, video_mode, pre_show_fg) = match open_mode {
                     OpenMode::VerifiedGame {
                         start_focused,
@@ -5046,9 +5290,15 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                     OpenMode::GameShowReplyPending => (true, false, FgTarget::Game),
                     OpenMode::FocusedGame { .. } => (true, true, FgTarget::Game),
                     OpenMode::FocusedClosingGame { .. } => (true, false, FgTarget::Game),
+                    OpenMode::GameCancelledPending { .. } => (true, false, FgTarget::Game),
+                    OpenMode::GamePromoteRefusalPending { video_mode } => {
+                        (false, video_mode, FgTarget::Game)
+                    }
                     OpenMode::DesktopStable { .. }
                     | OpenMode::DesktopTimedOut
-                    | OpenMode::UnifiedFullScreenRecord { .. } => {
+                    | OpenMode::UnifiedFullScreenRecord { .. }
+                    | OpenMode::GameDragBeforeReply { .. }
+                    | OpenMode::GameSlotPublicationRace { .. } => {
                         unreachable!()
                     }
                 };
@@ -5201,6 +5451,116 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                             LAST_FG_READ.set(fg);
                         }
                     }
+                } else if let Some(expire_grace) = cancelled_pending_expire {
+                    // Downgrade focused game Show so its unpublished job enters `cancelled_foreground`.
+                    overlay.state.borrow_mut().fallback_to_unfocused();
+                    prop_assert!(
+                        overlay.state.borrow().has_unresolved_foreground_job(),
+                        "unpublished cancelled game job must count as unresolved"
+                    );
+                    prop_assert!(
+                        overlay.state.borrow_mut().guard_commit_result().is_none(),
+                        "unpublished cancelled game job must block commits"
+                    );
+                    if expire_grace {
+                        let (old_gen, old_slot) = {
+                            let mut st = overlay.state.borrow_mut();
+                            let c = st.cancelled_foreground.back_mut().unwrap();
+                            c.cancelled_at = Instant::now() - Duration::from_secs(1);
+                            (c.generation, c.reply.clone())
+                        };
+                        overlay.state.borrow_mut().watch();
+                        prop_assert!(
+                            !overlay.is_open(),
+                            "cancelled game job past CANCELLED_FOREGROUND_GRACE must close session"
+                        );
+                        prop_assert!(matches!(
+                            overlay.take_result(),
+                            Some((OverlayResult::Cancelled, _))
+                        ));
+                        // Open a brand-new game session and deliver a late FOREIGN reply for
+                        // `old_gen`: strict session fencing must keep the newer session intact!
+                        overlay.end_exit();
+                        TAKE_QUEUE.with(|q| q.borrow_mut().clear());
+                        FG.set(GAME);
+                        LAST_FG_READ.set(GAME);
+                        overlay.set_full_screen_open_check(Some((GAME, true)));
+                        overlay.set_full_screen_game(Some(Some(bounds)));
+                        let frozen_next = grey_frozen(&mut overlay, &layout);
+                        overlay
+                            .show_with(
+                                frozen_next,
+                                Vec::new(),
+                                Mode::Rectangle,
+                                true,
+                                Activation::Focused,
+                            )
+                            .unwrap();
+                        if let Some(req_next) = TAKE_QUEUE.with(|q| q.borrow_mut().pop()) {
+                            req_next.reply.store(snip_win::ForegroundReply {
+                                set: true,
+                                observed: [GAME, overlay_hwnd].into(),
+                                observed_foreground: overlay_hwnd,
+                            });
+                            FG.set(overlay_hwnd);
+                            LAST_FG_READ.set(overlay_hwnd);
+                            overlay
+                                .state
+                                .borrow_mut()
+                                .on_foreground_done(req_next.wparam, true);
+                        }
+                        old_slot.store(snip_win::ForegroundReply {
+                            set: false,
+                            observed: [GAME, FOREIGN].into(),
+                            observed_foreground: FOREIGN,
+                        });
+                        overlay
+                            .state
+                            .borrow_mut()
+                            .on_foreground_done(old_gen, false);
+                        prop_assert!(
+                            overlay.is_open() && !overlay.state.borrow().restore_revoked,
+                            "late FOREIGN reply from an earlier stalled session must be fenced from newer game session"
+                        );
+                        overlay.state.borrow_mut().close();
+                        overlay.end_exit();
+                        return Ok(());
+                    }
+                } else if promote_refusal_pending {
+                    // Pass 9 Finding 4 (`astra_refusal`): final clean Promote refusal published
+                    // before notification; pointer-down must leave refusal pending with no result.
+                    overlay.state.borrow_mut().promote_to_focused();
+                    let req = TAKE_QUEUE
+                        .with(|q| q.borrow_mut().pop())
+                        .expect("promote queued");
+                    {
+                        let mut st = overlay.state.borrow_mut();
+                        let p = st.foreground_pending.as_mut().unwrap();
+                        p.attempts = FOREGROUND_HELPER_MAX_ATTEMPTS;
+                        p.reply.store(snip_win::ForegroundReply {
+                            set: false,
+                            observed: [GAME].into(),
+                            observed_foreground: GAME,
+                        });
+                        st.on_down(at(100, 100));
+                        prop_assert!(
+                            st.foreground_pending.is_some(),
+                            "astra_refusal: pointer-down must leave final Promote refusal pending"
+                        );
+                    }
+                    prop_assert!(
+                        overlay.is_open() && overlay.take_result().is_none(),
+                        "astra_refusal: pointer-down before notification must commit no result"
+                    );
+                    take_completed.push(CompletedTake {
+                        generation: req.wparam,
+                        set: false,
+                        post: true,
+                        saw_foreign: false,
+                        confirm_race: None,
+                        hwnd: req.hwnd,
+                        reply_slot: req.reply,
+                    });
                 }
             }
 
@@ -5264,7 +5624,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                                 "Esc must stay routed through hook whenever ownership is not confirmed"
                             );
                         }
-                    } else {
+                    } else if !desktop_mode {
                         prop_assert!(
                             EVER_CONFIRMED_CLIP.get(),
                             "had_focus must never be true without confirmed overlay ownership"
@@ -5274,14 +5634,16 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         let oracle_unresolved = st
                             .foreground_pending
                             .as_ref()
-                            .is_some_and(|p| p.session_id == sid)
-                            || st
-                                .cancelled_foreground
-                                .iter()
-                                .any(|c| c.session_id == sid && !c.reply.is_ready());
+                            .is_some_and(|p| {
+                                (p.over_game || p.purpose == ForegroundPurpose::Promote)
+                                    && p.session_id == sid
+                            })
+                            || st.cancelled_foreground.iter().any(|c| {
+                                c.session_id == sid && c.over_game && !c.reply.is_ready()
+                            });
                         prop_assert!(
                             !oracle_unresolved,
-                            "had_focus must never be true while any session foreground job is unresolved"
+                            "had_focus must never be true while any session game foreground job is unresolved"
                         );
                     }
                 }
@@ -5314,11 +5676,13 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         .as_ref()
                         .map_or(st.current_session_id, |s| s.session_id);
                     let completed_foreign = st.foreground_pending.as_ref().is_some_and(|p| {
-                        take_completed
-                            .iter()
-                            .any(|c| c.generation == p.generation && c.saw_foreign)
+                        (p.over_game || p.purpose == ForegroundPurpose::Promote)
+                            && take_completed
+                                .iter()
+                                .any(|c| c.generation == p.generation && c.saw_foreign)
                     }) || st.cancelled_foreground.iter().any(|c| {
                         c.session_id == sid
+                            && c.over_game
                             && take_completed
                                 .iter()
                                 .any(|done| done.generation == c.generation && done.saw_foreign)
@@ -5326,11 +5690,14 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                     let unresolved = st
                         .foreground_pending
                         .as_ref()
-                        .is_some_and(|p| st.session.is_none() || p.session_id == sid)
+                        .is_some_and(|p| {
+                            (p.over_game || p.purpose == ForegroundPurpose::Promote)
+                                && (st.session.is_none() || p.session_id == sid)
+                        })
                         || st
                             .cancelled_foreground
                             .iter()
-                            .any(|c| c.session_id == sid && !c.reply.is_ready());
+                            .any(|c| c.session_id == sid && c.over_game && !c.reply.is_ready());
                     (completed_foreign, unresolved)
                 };
                 match ev {
@@ -5368,6 +5735,16 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         };
                         if let Some(generation) = ready_clean_show {
                             overlay.state.borrow_mut().on_down(at(100, 100));
+                            prop_assert!(
+                                overlay.state.borrow().foreground_pending.is_none()
+                                    && overlay
+                                        .state
+                                        .borrow()
+                                        .session
+                                        .as_ref()
+                                        .is_some_and(|s| s.had_focus && s.press.is_some()),
+                                "clean published Show reply must be eagerly dispatched on mouse-down"
+                            );
                             take_completed.retain(|c| c.generation != generation);
                             overlay
                                 .state
@@ -5497,9 +5874,11 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         let cur = FG.get();
                         let second_fg = mid_tick_fg.map(resolve_fg);
                         let mid_tick_foreign = will_repair_focus
+                            && !desktop_mode
                             && !unknown_zero_open
                             && second_fg == Some(FOREIGN);
                         if was_open
+                            && !desktop_mode
                             && !unknown_zero_open
                             && (cur == FOREIGN || pending_has_completed_foreign || mid_tick_foreign)
                         {
@@ -5513,6 +5892,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                         overlay.state.borrow_mut().watch();
                         FG_SCRIPT.with(|q| q.borrow_mut().clear());
                         if was_open
+                            && !desktop_mode
                             && !unknown_zero_open
                             && (cur == FOREIGN || pending_has_completed_foreign || mid_tick_foreign)
                         {
@@ -5552,18 +5932,21 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                     }
                     FgEvent::TriggerPromote => {
                         let was_open = overlay.is_open();
+                        let was_unfocused = overlay.activation() == Some(Activation::Unfocused);
                         let fg_before = FG.get();
                         let guarded = overlay.state.borrow().needs_bound_guard();
                         if was_open
                             && !unknown_zero_open
-                            && ((guarded && fg_before == FOREIGN) || pending_has_completed_foreign)
+                            && ((was_unfocused && guarded && fg_before == FOREIGN)
+                                || pending_has_completed_foreign)
                         {
                             foreign_observed = true;
                         }
                         overlay.state.borrow_mut().promote_to_focused();
                         if was_open
                             && !unknown_zero_open
-                            && ((guarded && fg_before == FOREIGN) || pending_has_completed_foreign)
+                            && ((was_unfocused && guarded && fg_before == FOREIGN)
+                                || pending_has_completed_foreign)
                         {
                             prop_assert!(
                                 !overlay.is_open(),
@@ -5632,10 +6015,12 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                             };
                             let (set, post, observed) =
                                 snip_win::run_foreground_helper_for_test(&req, &mut ops);
-                            prop_assert!(
-                                !ops.stole_foreign,
-                                "real foreground helper worker must never call SetForegroundWindow while FOREIGN is in front"
-                            );
+                            if req.over_game {
+                                prop_assert!(
+                                    !ops.stole_foreign,
+                                    "real game foreground helper worker must never call SetForegroundWindow while FOREIGN is in front"
+                                );
+                            }
                             if ops.set_landed {
                                 FG.set(req.hwnd);
                                 LAST_FG_READ.set(req.hwnd);
@@ -5669,6 +6054,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                                         .any(|c| c.generation == req.wparam && c.session_id == sid)
                             };
                             if overlay.is_open()
+                                && req.over_game
                                 && active_or_cancelled_same_session
                                 && !unknown_zero_open
                                 && saw_foreign
@@ -5728,6 +6114,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                                 }
                             }
                             if is_active_pending
+                                && !desktop_mode
                                 && !unknown_zero_open
                                 && (done.saw_foreign
                                     || (done.confirm_race.is_none() && FG.get() == FOREIGN))
@@ -5749,10 +6136,15 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                                 }
                             }
                             FG_SCRIPT.with(|q| q.borrow_mut().clear());
-                            if is_active_pending && !unknown_zero_open && done.saw_foreign && done.post {
+                            if is_active_pending
+                                && !desktop_mode
+                                && !unknown_zero_open
+                                && done.saw_foreign
+                                && done.post
+                            {
                                 prop_assert!(
                                     !overlay.is_open(),
-                                    "dispatching a worker reply that observed FOREIGN must cancel immediately"
+                                    "dispatching a game worker reply that observed FOREIGN must cancel immediately"
                                 );
                             }
                             if foreign_observed {
@@ -6143,13 +6535,13 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
 
 #[test]
 fn game_foreground_state_machine_invariants_hold_under_random_interleavings() {
-    // Fixed ChaCha seed so CI is 100% deterministic; 640 cases densely cover all Pass 8 & earlier classes.
+    // Fixed ChaCha seed so CI is 100% deterministic; 768 cases densely cover all Pass 9 & earlier classes.
     let seed = [
         0x53, 0x4E, 0x49, 0x50, 0x50, 0x37, 0x46, 0x47, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
         0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
         0x08, 0x09,
     ];
-    run_game_foreground_proptest(seed, 640);
+    run_game_foreground_proptest(seed, 768);
 }
 
 /// Pass 7 Finding 1 (`p6_timeout_before_reply_copy` & `p6_timeout_before_reply_record`):
