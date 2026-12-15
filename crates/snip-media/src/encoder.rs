@@ -150,12 +150,12 @@ impl Drop for MfRuntime {
     }
 }
 
-/// A Media Foundation failure as a `MediaError`: a full disk is `Disk`, the rest `Encoder`.
+/// A Media Foundation failure as a `MediaError`: a full disk is `DiskFull`, the rest `Encoder`.
 pub(crate) fn mf(context: &'static str) -> impl FnOnce(windows::core::Error) -> MediaError {
     move |e| {
         let code = e.code();
         if code == ERROR_DISK_FULL.to_hresult() || code == ERROR_HANDLE_DISK_FULL.to_hresult() {
-            MediaError::Disk(format!("{context}: {e}"))
+            MediaError::DiskFull
         } else {
             MediaError::Encoder(format!("{context}: {e}"))
         }
@@ -875,6 +875,8 @@ pub struct VideoWriter {
     video_end: Ticks,
     audio_end: Ticks,
     dropped_busy: u64,
+    /// Video samples successfully submitted to `IMFSinkWriter::WriteSample`.
+    video_samples: u64,
     /// Cached contiguous byte length of the GPU NV12 sample pool's buffers (invariant for `size`).
     gpu_nv12_len: Option<u32>,
     /// Software encoder: read-back buffers, reused once no sample holds them
@@ -943,6 +945,7 @@ impl VideoWriter {
             video_end: 0,
             audio_end: 0,
             dropped_busy: 0,
+            video_samples: 0,
             gpu_nv12_len: None,
             cpu_buffers: Vec::new(),
             cpu_queued: None,
@@ -1024,6 +1027,11 @@ impl VideoWriter {
     /// Frames dropped so far because the encoder was still busy with earlier ones.
     pub fn dropped_busy(&self) -> u64 {
         self.dropped_busy
+    }
+
+    /// Video samples successfully submitted to the sink writer so far.
+    pub fn video_samples(&self) -> u64 {
+        self.video_samples
     }
 
     /// Adds `frame` at `media_time`. A frame less than a frame slot after the previous one is
@@ -1134,6 +1142,17 @@ impl VideoWriter {
 
     /// Writes the last frame, fills missing sound at the end with silence and closes the file.
     pub fn finish(mut self) -> Result<(), MediaError> {
+        self.finish_inner()
+    }
+
+    /// Like [`VideoWriter::finish`], also returning how many video samples were actually
+    /// submitted to the sink writer (including any flushed during finalization).
+    pub(crate) fn finish_counting(mut self) -> (Result<(), MediaError>, u64) {
+        let result = self.finish_inner();
+        (result, self.video_samples)
+    }
+
+    fn finish_inner(&mut self) -> Result<(), MediaError> {
         if let Some((sample, t, s)) = self.read_back_queued()? {
             self.place(sample, t, s)?;
         }
@@ -1171,6 +1190,7 @@ impl VideoWriter {
                 .WriteSample(self.video, s)
                 .map_err(mf("WriteSample video"))?;
         }
+        self.video_samples += 1;
         self.video_end = self.video_end.max(time + duration);
         Ok(())
     }

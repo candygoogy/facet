@@ -501,6 +501,9 @@ trait Out {
     /// Writes a frame; `false` when the encoder had no room and dropped it.
     fn frame(&mut self, f: &Self::Frame, media: Ticks) -> Result<bool, MediaError>;
     fn sound(&mut self, samples: &[f32], media: Ticks) -> Result<(), MediaError>;
+    /// Video samples successfully submitted to the underlying writer so far (including any
+    /// flushed during [`Out::finish`]).
+    fn video_samples(&self) -> u64;
     /// Closes the file.
     fn finish(&mut self) -> Result<(), MediaError>;
     /// Called just before [`Out::finish`] for a clip that is kept: work that can run while
@@ -562,10 +565,45 @@ unsafe impl Send for SharedTexture {}
 /// limit), the file is gone (its disk or folder went away), or else the encoder.
 fn classify(e: &MediaError, free_low: bool, file_present: bool) -> StopReason {
     match e {
-        MediaError::Disk(_) => StopReason::DiskFull,
+        MediaError::DiskFull | MediaError::Disk(_) => StopReason::DiskFull,
         _ if free_low => StopReason::DiskFull,
         _ if !file_present => StopReason::WriteFailed,
         _ => StopReason::EncoderFailed,
+    }
+}
+
+/// The error for a recording that left no kept clip (zero video samples submitted, or the
+/// file is missing after a failed finish), carrying the original stop reason through.
+fn unkept_error(
+    reason: StopReason,
+    write_err: Option<MediaError>,
+    free_low: bool,
+    file_present: bool,
+) -> MediaError {
+    let effective = match reason {
+        StopReason::User => match &write_err {
+            Some(e) => classify(e, free_low, file_present),
+            None => StopReason::EncoderFailed,
+        },
+        other => other,
+    };
+    match effective {
+        StopReason::TargetClosed => MediaError::TargetGone,
+        StopReason::TooSmall => MediaError::TooSmall,
+        StopReason::DisplayLost => MediaError::DisplayLost,
+        StopReason::DiskFull => MediaError::DiskFull,
+        StopReason::WriteFailed => MediaError::Disk(
+            write_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "the recording file could not be written".into()),
+        ),
+        StopReason::NoMediaFeatures => MediaError::NoMediaFeatures,
+        StopReason::User | StopReason::EncoderFailed | StopReason::HelperCrashed => match write_err
+        {
+            Some(e @ MediaError::Encoder(_)) => e,
+            Some(e) => MediaError::Encoder(e.to_string()),
+            None => MediaError::Encoder("no video frames were captured".into()),
+        },
     }
 }
 
@@ -726,7 +764,7 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
     let fps = i128::from(ctx.fps);
     let tps = i128::from(TICKS_PER_SECOND);
     let mut last_slot: Option<i64> = None;
-    let (mut written, mut dropped) = (0u64, 0u64);
+    let (mut accepted, mut dropped) = (0u64, 0u64);
     let mut first_frame_at: Option<Ticks> = None;
     // The newest frame written (frame 0 included): written again at Stop, so a still screen
     // at the end does not cut the video track short.
@@ -758,7 +796,7 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
             return Ok(());
         }
         if out.frame(f, media)? {
-            written += 1;
+            accepted += 1;
             *last_slot = Some(slot);
             first_frame_at.get_or_insert(F::capture_time(f) - start);
         } else {
@@ -889,11 +927,13 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
         return Ok(Ended::Discarded);
     };
     let duration = st.elapsed_at(at);
+    let mut stop_write_err: Option<MediaError> = None;
     if !st.clock.is_paused()
         && let Some(f) = latest
         && let Err(e) = write(out, &mut last_slot, &f, (duration - frame_ticks).max(0))
     {
         tracing::warn!("the last frame was not written: {e}");
+        stop_write_err = Some(e);
     }
     let stopping = Instant::now();
     let deadline = stopping + SOUND_DONE_WAIT;
@@ -915,38 +955,40 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
         }
     }
     let sound_ms = stopping.elapsed().as_millis() as u64;
-    if duration >= TOO_SHORT && written > 0 {
+    if duration >= TOO_SHORT && accepted > 0 {
         out.finishing();
     }
     let finalizing = Instant::now();
     let finished = out.finish();
+    let video_samples = out.video_samples();
     tracing::info!(
         sound_ms,
         finalize_ms = finalizing.elapsed().as_millis() as u64,
+        video_samples,
         "recording stop: the file is finished"
     );
     if duration < TOO_SHORT {
         return Ok(Ended::TooShort);
     }
-    if written == 0 {
-        return Err(match reason {
-            StopReason::TargetClosed => MediaError::TargetGone,
-            StopReason::DisplayLost => MediaError::DisplayLost,
-            _ => finished
-                .err()
-                .unwrap_or_else(|| MediaError::Encoder("no video frames were captured".into())),
-        });
+    if video_samples == 0 {
+        let write_err = stop_write_err.or_else(|| finished.err());
+        return Err(unkept_error(
+            reason,
+            write_err,
+            free_low(),
+            ctx.path.exists(),
+        ));
     }
     if let Err(e) = finished {
         // A fragmented file plays up to its last fragment: keep it if it is there.
         tracing::warn!("finishing the clip failed: {e}");
         if !ctx.path.exists() {
-            return Err(e);
+            return Err(unkept_error(reason, Some(e), free_low(), false));
         }
     }
     Ok(Ended::Kept(Done {
         duration,
-        written,
+        written: video_samples,
         dropped,
         lost_sound: sound_done,
         first_frame_at,
@@ -964,6 +1006,8 @@ struct Picture {
 /// The video writer, keeping a copy of the first frame for the thumbnail.
 struct WriterOut {
     writer: Option<VideoWriter>,
+    /// Video samples actually submitted, preserved once `writer` is consumed by [`Out::finish`].
+    video_samples: u64,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     /// A copy of the first frame written, shared with the owner as well.
@@ -987,6 +1031,7 @@ impl WriterOut {
             .map_err(|e| dev_err("GetImmediateContext", &e))?;
         Ok(WriterOut {
             writer: Some(writer),
+            video_samples: 0,
             device,
             context,
             first: None,
@@ -1196,9 +1241,19 @@ impl Out for WriterOut {
         }
     }
 
+    fn video_samples(&self) -> u64 {
+        self.writer
+            .as_ref()
+            .map_or(self.video_samples, VideoWriter::video_samples)
+    }
+
     fn finish(&mut self) -> Result<(), MediaError> {
         match self.writer.take() {
-            Some(w) => w.finish(),
+            Some(w) => {
+                let (result, samples) = w.finish_counting();
+                self.video_samples = samples;
+                result
+            }
             None => Ok(()),
         }
     }
@@ -2182,9 +2237,40 @@ mod tests {
         busy_every: Option<usize>,
         /// From the n-th frame offered on, the encoder fails: that frame and the finish.
         fails_from: Option<usize>,
+        /// Fail the n-th audio block with an encoder error.
+        sound_fails_from: Option<usize>,
+        /// Mirror `VideoWriter` with `FrameTiming::Real`: hold each accepted frame until the
+        /// next frame or `finish()` attempts the real submission.
+        deferred: bool,
+        /// When `deferred` is true, fail the n-th real sample submission (1-indexed).
+        fail_deferred_write_at: Option<u64>,
+        /// Fail `finish()` after flushing any pending deferred sample (simulating `Finalize`
+        /// failing after at least one video sample was really written).
+        fail_finalize: bool,
+        pending: Option<(Ticks, Ticks)>,
+        write_attempts: u64,
+        submitted: u64,
         offered: usize,
         finishing_called: bool,
         finished: bool,
+    }
+
+    impl Written {
+        fn flush_pending(&mut self) -> Result<(), MediaError> {
+            let Some(frame) = self.pending.take() else {
+                return Ok(());
+            };
+            self.write_attempts += 1;
+            if self
+                .fail_deferred_write_at
+                .is_some_and(|n| self.write_attempts >= n)
+            {
+                return Err(MediaError::Encoder("WriteSample video: failed".into()));
+            }
+            self.submitted += 1;
+            self.frames.push(frame);
+            Ok(())
+        }
     }
 
     impl Out for Written {
@@ -2201,22 +2287,40 @@ mod tests {
             {
                 return Ok(false);
             }
+            if self.deferred {
+                self.flush_pending()?;
+                self.pending = Some((*f, media));
+                return Ok(true);
+            }
+            self.submitted += 1;
             self.frames.push((*f, media));
             Ok(true)
         }
         fn sound(&mut self, _: &[f32], _: Ticks) -> Result<(), MediaError> {
             self.sound_blocks += 1;
+            if self
+                .sound_fails_from
+                .is_some_and(|n| self.sound_blocks >= n)
+            {
+                return Err(MediaError::Encoder("WriteSample audio: failed".into()));
+            }
             Ok(())
+        }
+        fn video_samples(&self) -> u64 {
+            self.submitted
         }
         fn finishing(&mut self) {
             self.finishing_called = true;
         }
         fn finish(&mut self) -> Result<(), MediaError> {
             self.finished = true;
-            match self.fails_from {
-                Some(_) => Err(MediaError::Encoder("cannot finalize".into())),
-                None => Ok(()),
+            if self.deferred {
+                self.flush_pending()?;
             }
+            if self.fail_finalize || self.fails_from.is_some() {
+                return Err(MediaError::Encoder("cannot finalize".into()));
+            }
+            Ok(())
         }
     }
 
@@ -2668,6 +2772,161 @@ mod tests {
         assert!(!thumb.exists(), "thumbnail file must be removed");
     }
 
+    /// With real frame timing or deferred software read-back, accepting frame 0 does not
+    /// submit a video sample yet. If the first real write fails at Stop (even when a header
+    /// or audio-only file already exists on disk), the recording must fail rather than keep a
+    /// zero-sample clip; once at least one sample is really submitted (including during
+    /// finalization), a later failure keeps the partial fragmented clip.
+    #[test]
+    fn a_deferred_first_write_failure_rejects_clip_even_if_file_exists_and_keeps_partial_once_written()
+     {
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ));
+        std::fs::create_dir_all(dir).unwrap();
+        let pid = std::process::id();
+
+        // Case 1: unpaused static recording; frame 0 accepted, Stop's repeat write fails the
+        // very first deferred WriteSample, and finish() then has nothing pending and returns Ok.
+        let mut r = rig(u64::MAX);
+        r.ctx.path = dir.join(format!("unit-deferred-stop-fail-{pid}.mp4"));
+        std::fs::write(&r.ctx.path, b"ftyp+audio-only").unwrap();
+        let s = audio::now() - S;
+        let steps = vec![
+            r.start(s),
+            Step::Frame(s),
+            Step::Send(ToFrames::Stop(s + S)),
+        ];
+        let mut out = Written {
+            deferred: true,
+            fail_deferred_write_at: Some(1),
+            ..Written::default()
+        };
+        let ended = r.try_run(steps, &mut out);
+        let _ = std::fs::remove_file(&r.ctx.path);
+        assert!(
+            matches!(ended, Err(MediaError::Encoder(_))),
+            "zero submitted video samples must fail even when the file exists, got {ended:?}"
+        );
+        assert_eq!(out.submitted, 0);
+        assert!(out.finished);
+
+        // Case 2: paused static recording; frame 0 accepted, first deferred WriteSample fails
+        // inside finish() while the file exists on disk. Thumbnail work may have started in
+        // parallel with finish(), so cleanup_unkept must remove both clip and thumbnail.
+        let mut r = rig(u64::MAX);
+        r.ctx.path = dir.join(format!("unit-deferred-finish-fail-{pid}.mp4"));
+        let thumb = dir.join(format!("unit-deferred-finish-fail-{pid}.png"));
+        std::fs::write(&r.ctx.path, b"ftyp+audio-only").unwrap();
+        let s = audio::now() - S;
+        let steps = vec![
+            r.start(s),
+            Step::Frame(s),
+            Step::Send(ToFrames::Pause(s + S)),
+            Step::Send(ToFrames::Stop(s + S + 100 * MS)),
+        ];
+        let mut out = Written {
+            deferred: true,
+            fail_deferred_write_at: Some(1),
+            ..Written::default()
+        };
+        let ended = r.try_run(steps, &mut out);
+        assert!(
+            matches!(ended, Err(MediaError::Encoder(_))),
+            "first deferred write failing during finish must fail, got {ended:?}"
+        );
+        assert_eq!(out.submitted, 0);
+        assert!(out.finishing_called);
+        assert!(out.finished);
+        let thumb_path = thumb.clone();
+        let handle = std::thread::spawn(move || {
+            std::fs::write(&thumb_path, b"thumb").map_err(|e| e.to_string())
+        });
+        cleanup_unkept(&r.ctx.path, &thumb, Some(handle));
+        assert!(!r.ctx.path.exists(), "rejected clip file must be removed");
+        assert!(!thumb.exists(), "rejected thumbnail file must be removed");
+
+        // Case 3: paused static recording; frame 0 is really written during finish(), then
+        // Finalize fails while the fragmented file exists on disk -> keep partial clip.
+        let mut r = rig(u64::MAX);
+        r.ctx.path = dir.join(format!("unit-deferred-finish-partial-{pid}.mp4"));
+        std::fs::write(&r.ctx.path, b"fragmented-with-video").unwrap();
+        let s = audio::now() - S;
+        let steps = vec![
+            r.start(s),
+            Step::Frame(s),
+            Step::Send(ToFrames::Pause(s + S)),
+            Step::Send(ToFrames::Stop(s + S + 100 * MS)),
+        ];
+        let mut out = Written {
+            deferred: true,
+            fail_finalize: true,
+            ..Written::default()
+        };
+        let ended = r.try_run(steps, &mut out);
+        let _ = std::fs::remove_file(&r.ctx.path);
+        let Ok(Ended::Kept(done)) = ended else {
+            panic!(
+                "partial clip with a video sample written during finish must be kept, got {ended:?}"
+            );
+        };
+        assert_eq!(done.written, 1);
+        assert_eq!(out.submitted, 1);
+        assert!(out.finished);
+    }
+
+    /// A zero-frame stop caused by a full disk or write failure must preserve its original
+    /// stop reason instead of collapsing into a generic encoder error.
+    #[test]
+    fn zero_frame_stops_carry_disk_full_and_write_failed_reasons() {
+        // Low free space triggers DiskFull with zero video frames captured.
+        let r = rig(100 * 1024 * 1024);
+        let s = audio::now();
+        let mut out = Written::default();
+        let ended = r.try_run(vec![r.start(s)], &mut out);
+        assert_eq!(*r.stops.lock().unwrap(), vec![StopReason::DiskFull]);
+        assert!(
+            matches!(ended, Err(MediaError::DiskFull)),
+            "zero-frame DiskFull stop must return MediaError::DiskFull, got {ended:?}"
+        );
+
+        // A static recording that accepts frame 0 and fails its first deferred write at Stop
+        // while disk space is low also surfaces MediaError::DiskFull.
+        let r = rig(100 * 1024 * 1024);
+        let s = audio::now() - S;
+        let steps = vec![
+            r.start(s),
+            Step::Frame(s),
+            Step::Send(ToFrames::Stop(s + S)),
+        ];
+        let mut out = Written {
+            deferred: true,
+            fail_deferred_write_at: Some(1),
+            ..Written::default()
+        };
+        let ended = r.try_run(steps, &mut out);
+        assert!(
+            matches!(ended, Err(MediaError::DiskFull)),
+            "deferred first-write failure on a low disk must return MediaError::DiskFull, got {ended:?}"
+        );
+
+        // A write error while the clip file is missing triggers WriteFailed with zero video frames.
+        let r = rig(u64::MAX);
+        let s = audio::now() - S;
+        let steps = vec![r.start(s), Step::Send(ToFrames::Sound(vec![0.1, -0.1], 0))];
+        let mut out = Written {
+            sound_fails_from: Some(1),
+            ..Written::default()
+        };
+        let ended = r.try_run(steps, &mut out);
+        assert_eq!(*r.stops.lock().unwrap(), vec![StopReason::WriteFailed]);
+        assert!(
+            matches!(ended, Err(MediaError::Disk(_))),
+            "zero-frame WriteFailed stop must map to MediaError::Disk, got {ended:?}"
+        );
+    }
+
     #[test]
     fn discard_while_armed_or_recording_keeps_nothing() {
         let r = rig(u64::MAX);
@@ -2898,6 +3157,10 @@ mod tests {
     #[test]
     fn write_errors_name_their_cause() {
         let enc = MediaError::Encoder("WriteSample video: failed".into());
+        assert_eq!(
+            classify(&MediaError::DiskFull, false, true),
+            StopReason::DiskFull
+        );
         assert_eq!(
             classify(&MediaError::Disk("full".into()), false, true),
             StopReason::DiskFull

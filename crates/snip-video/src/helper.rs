@@ -396,6 +396,7 @@ pub fn reason_of(e: &MediaError) -> StopReason {
         MediaError::TargetGone => StopReason::TargetClosed,
         MediaError::TooSmall => StopReason::TooSmall,
         MediaError::DisplayLost => StopReason::DisplayLost,
+        MediaError::DiskFull => StopReason::DiskFull,
         MediaError::Disk(_) => StopReason::WriteFailed,
         MediaError::NoMediaFeatures => StopReason::NoMediaFeatures,
         _ => StopReason::EncoderFailed,
@@ -2610,6 +2611,8 @@ mod tests {
     fn recorder_errors_map_to_their_reasons() {
         assert_eq!(reason_of(&MediaError::TargetGone), StopReason::TargetClosed);
         assert_eq!(reason_of(&MediaError::TooSmall), StopReason::TooSmall);
+        assert_eq!(reason_of(&MediaError::DisplayLost), StopReason::DisplayLost);
+        assert_eq!(reason_of(&MediaError::DiskFull), StopReason::DiskFull);
         assert_eq!(
             reason_of(&MediaError::Disk("full".into())),
             StopReason::WriteFailed

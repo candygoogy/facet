@@ -179,6 +179,13 @@ fn assert_key_frames(path: &Path) {
 /// Two seconds through `writer`, then the checks before and after the remux.
 fn round_trip(clip: &Clip, mut writer: VideoWriter, device: &GraphicsDevice) {
     write(&mut writer, device, 120, |_| false);
+    let deferred = match (FRAME_TIMING, writer.kind()) {
+        (FrameTiming::Real, EncoderKind::Hardware) => 1,
+        (FrameTiming::Real, EncoderKind::Software) => 2,
+        (FrameTiming::Fixed, EncoderKind::Hardware) => 0,
+        (FrameTiming::Fixed, EncoderKind::Software) => 1,
+    };
+    assert_eq!(writer.video_samples(), 120 - deferred);
     writer.finish().unwrap();
     let fragmented = inspect(&clip.0).unwrap();
     eprintln!("fragmented: {fragmented:?}");

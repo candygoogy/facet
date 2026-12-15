@@ -1767,6 +1767,10 @@ mod tests {
     fn the_saved_clip_s_message_follows_why_it_stopped() {
         assert_eq!(finished_line(StopReason::User, false), None);
         assert_eq!(finished_line(StopReason::DiskFull, false), Some(DISK_FULL));
+        assert_eq!(failed_line(StopReason::DiskFull, false), DISK_FULL);
+        assert_eq!(failed_line(StopReason::DiskFull, true), DISK_FULL);
+        assert_eq!(failed_line(StopReason::DisplayLost, false), DISPLAY_LOST);
+        assert_eq!(failed_line(StopReason::TargetClosed, false), FAILED);
         assert_eq!(failed_line(StopReason::EncoderFailed, false), FAILED);
         assert_eq!(
             finished_line(StopReason::TargetClosed, false),

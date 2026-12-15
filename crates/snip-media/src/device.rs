@@ -40,6 +40,8 @@ pub enum MediaError {
     Encoder(String),
     /// The audio side failed.
     Audio(String),
+    /// The disk is full (Windows reported no space, or free space fell below the limit).
+    DiskFull,
     /// Writing to disk failed.
     Disk(String),
     /// The recording is shorter than `TOO_SHORT`.
@@ -61,6 +63,7 @@ impl fmt::Display for MediaError {
             MediaError::Device(e) => write!(f, "{e}"),
             MediaError::Encoder(s) => write!(f, "encoder: {s}"),
             MediaError::Audio(s) => write!(f, "audio: {s}"),
+            MediaError::DiskFull => f.write_str("the disk is full"),
             MediaError::Disk(s) => write!(f, "disk: {s}"),
             MediaError::TooShort => f.write_str("the recording is too short"),
             MediaError::Cancelled => f.write_str("cancelled"),
