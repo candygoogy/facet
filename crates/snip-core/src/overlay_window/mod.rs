@@ -11702,6 +11702,8 @@ impl State {
                     }
                     Some(StripStep::Place(bounds)) => {
                         s.markup.close_flyout();
+                        s.markup
+                            .set_picked_window(s.selection.picked_window().map(|w| w.bounds));
                         s.markup.place_toolbar(&self.layout, bounds);
                         s.markup.hover(cursor_pos());
                     }
@@ -11722,6 +11724,8 @@ impl State {
                     instant_record: false,
                     ..
                 } => {
+                    s.markup
+                        .set_picked_window(s.selection.picked_window().map(|w| w.bounds));
                     s.markup.place_toolbar(&self.layout, region_bounds(&region));
                     self.redraw();
                 }
@@ -11748,6 +11752,8 @@ impl State {
                             .record_action(self.video_available, s.selection.mode()),
                     );
                     let bounds = region_bounds(&region);
+                    s.markup
+                        .set_picked_window(s.selection.picked_window().map(|w| w.bounds));
                     s.markup.place_toolbar(&self.layout, bounds);
                     self.redraw();
                 }

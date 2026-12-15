@@ -169,6 +169,8 @@ impl State {
         }
         if let Some(bounds) = s.selection.region().map(region_bounds) {
             if video || s.keeps_selection() {
+                s.markup
+                    .set_picked_window(s.selection.picked_window().map(|w| w.bounds));
                 s.markup.place_toolbar(&self.layout, bounds);
             } else {
                 let _ = s.selection.clear_any();
@@ -228,9 +230,14 @@ impl State {
             }
         );
         let is_window = matches!(selection, RecordSelection::Window { .. });
+        // A window's record bar goes by the whole window, as the helper places it.
+        let recorded = match &selection {
+            RecordSelection::Window { bounds, .. } => *bounds,
+            RecordSelection::Zone { .. } => region_bounds(&region),
+        };
         let morph_target = (!quiet_game && s.markup.shown_toolbar().is_some()).then(|| {
             s.markup
-                .record_bar_target(&self.layout, region_bounds(&region), is_window)
+                .record_bar_target(&self.layout, recorded, is_window)
         });
         self.record_from_start_bar = from_start_bar;
         self.record_quiet_game = quiet_game;

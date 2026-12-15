@@ -119,6 +119,23 @@ fn a_window_partly_off_the_screen_is_judged_by_its_whole_size() {
     overlay.state.borrow_mut().on_down(at(50, 300));
     overlay.state.borrow_mut().on_up(at(50, 300));
     settle_frames(&mut overlay);
+    // The Start bar shows the size recorded, the whole window's.
+    let shown = {
+        let state = overlay.state.borrow();
+        let strip = state
+            .session
+            .as_ref()
+            .unwrap()
+            .markup
+            .toolbar
+            .as_ref()
+            .unwrap();
+        strip.bar.controls.iter().find_map(|c| match c.id {
+            ControlId::RecZoneSize(size) => Some(size),
+            _ => None,
+        })
+    };
+    assert_eq!(shown, Some(snip_geometry::Size { w: 600, h: 420 }));
     let start = toolbar_button(&overlay, ControlId::RecStart);
     click_at(&mut overlay, start);
     match overlay.take_result() {

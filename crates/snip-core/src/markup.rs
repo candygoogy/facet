@@ -14,7 +14,7 @@ use snip_draw::{
     Mods, Object, PALETTE, ShapeKind, Style, Tool, ToolState, bounds, covered_reach,
     rotation_handle,
 };
-use snip_geometry::video::recording_zone;
+use snip_geometry::video::{even_size, recording_zone};
 use snip_geometry::{
     Handle, Layout, Point, PointF, Rect, RectF, Region, Selection, Size, add_part, dip_to_px,
 };
@@ -234,6 +234,9 @@ pub struct Markup {
     video: bool,
     /// The Start bar's sound switches: the system sound, the microphone.
     record_sound: (bool, bool),
+    /// The bounds of the window picked in Window mode, which is recorded whole, parts off
+    /// the screen too: the Start bar shows its size, not the part on the desktop.
+    picked_window: Option<Rect>,
     /// The work area of the monitor of these bounds: the Start bar stays inside it, as
     /// the record bar that takes its place does. Tests replace it.
     work_area: fn(Rect) -> Rect,
@@ -358,6 +361,7 @@ impl Markup {
             video: false,
             scanning: false,
             record_sound: (true, false),
+            picked_window: None,
             work_area: if cfg!(test) { |m| m } else { work_area_of },
             start_glide: None,
         }
@@ -392,6 +396,12 @@ impl Markup {
     /// ([`snip_render::start_bar`]), and nothing is drawn.
     pub(crate) fn set_video(&mut self, on: bool) {
         self.video = on;
+    }
+
+    /// The window picked in Window mode (its bounds), or `None`: set before the toolbar is
+    /// placed for a selection, so the Start bar shows the size recorded.
+    pub(crate) fn set_picked_window(&mut self, bounds: Option<Rect>) {
+        self.picked_window = bounds;
     }
 
     /// The Start bar's sound switches (`[recording] system_sound`, `microphone`): the
@@ -1139,7 +1149,10 @@ impl Markup {
             None => (m, bounds),
         };
         let area = (self.work_area)(m.bounds);
-        let state = self.start_state(start_size(bounds, &monitors));
+        let size = self
+            .picked_window
+            .map_or_else(|| start_size(bounds, &monitors), |w| even_size(w.size()));
+        let state = self.start_state(size);
         Some((zone, area, m.scale_percent, state))
     }
 
