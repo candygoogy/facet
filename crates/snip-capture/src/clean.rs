@@ -13,12 +13,12 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
 use snip_geometry::Rect;
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 
-use crate::freeze::{Gpu, Screen, Shot, WgcCache, clean_shot};
-use crate::patch::{PointerAt, pointer_parts};
+use crate::freeze::{Gpu, Screen, Shot, WgcCache, check_parts, clean_shot};
+use crate::patch::{CleanFit, PointerAt, pointer_footprints, pointer_parts};
 use crate::{CaptureError, Method};
 
 /// Called on the worker thread when a slot is filled.
@@ -107,8 +107,8 @@ impl<T> Slot<T> {
 }
 
 /// The parts of a monitor (its own pixels) to take from its pointer-free picture, the second
-/// empty when one is enough; or why the whole picture must be taken.
-pub(crate) type CleanParts = Result<[Rect; 2], &'static str>;
+/// empty when one is enough; or how that picture is used instead (whole, or not at all).
+pub(crate) type CleanParts = Result<[Rect; 2], CleanFit>;
 
 /// Where the worker puts one monitor's pointer-free picture, with the parts of it to take,
 /// or why there is none.
@@ -116,6 +116,8 @@ pub(crate) type CleanSlot = Slot<Result<(Method, Shot, CleanParts), CaptureError
 
 /// One monitor to capture again, with the methods left to try in order.
 pub(crate) struct Job {
+    /// The picture kept with the pointer in it, compared with the pointer-free one.
+    pub(crate) frozen: ID3D11Texture2D,
     pub(crate) device: ID3D11Device,
     pub(crate) context: ID3D11DeviceContext,
     /// The monitor's `HMONITOR`, as a number so the job can cross threads.
@@ -199,24 +201,31 @@ fn run(rx: Receiver<Work>) {
                     &job.methods,
                     &mut cache,
                 );
-                // Off the open's path: the pointer's size takes a few system calls.
-                let shot = shot.map(|(method, shot)| (method, shot, parts(&job)));
+                // Off the open's path: the pointer's size takes a few system calls, and the
+                // comparison of the two pictures a small readback.
+                let shot = shot.map(|(method, shot)| {
+                    let parts = parts(&job, &gpu, shot.texture());
+                    (method, shot, parts)
+                });
                 slot.put(shot);
             }
         }
     }
 }
 
-/// The parts of `job`'s monitor its pointer can cover ([`pointer_parts`]); the whole picture
-/// on a monitor in HDR, whose two pictures come through different colour conversions.
-fn parts(job: &Job) -> CleanParts {
+/// The parts of `job`'s monitor its pointer can cover ([`pointer_parts`]), when `clean`
+/// agrees with the frozen picture around them ([`check_parts`]); the whole picture on a
+/// monitor in HDR, whose two pictures come through different colour conversions.
+fn parts(job: &Job, gpu: &Gpu<'_>, clean: &ID3D11Texture2D) -> CleanParts {
     if job.hdr {
-        return Err("HDR monitor");
+        return Err(CleanFit::Whole("HDR monitor"));
     }
-    let pointer = job.pointer?;
-    let extent =
-        snip_win::pointer_extent(pointer.handle, job.monitor).ok_or("pointer size unknown")?;
-    pointer_parts(&pointer, job.bounds, extent)
+    let pointer = job.pointer.map_err(CleanFit::Whole)?;
+    let extent = snip_win::pointer_extent(pointer.handle, job.monitor)
+        .ok_or(CleanFit::Whole("pointer size unknown"))?;
+    let parts = pointer_parts(&pointer, job.bounds, extent).map_err(CleanFit::Whole)?;
+    let footprints = pointer_footprints(&pointer, job.bounds, extent);
+    check_parts(gpu, &job.frozen, clean, parts, footprints)
 }
 
 #[cfg(test)]

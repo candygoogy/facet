@@ -60,7 +60,7 @@ use windows::core::{IInspectable, Interface};
 
 use crate::clean::{self, CleanParts, CleanSlot, Job, Notify};
 use crate::hdr::HalfToSrgb8;
-use crate::patch::{CleanFit, PointerAt, box_of, copy_parts, ring_agrees, ring_around};
+use crate::patch::{CleanFit, PointerAt, box_of, copy_parts, outside_agrees, ring_around};
 use crate::warm::{WarmDuplication, WarmSet};
 use crate::{CaptureError, Method};
 
@@ -240,60 +240,121 @@ impl FrozenMonitor {
 }
 
 impl FrozenMonitor {
-    /// Copies `parts` of `clean` into this monitor's picture; the reason it did not, for the
-    /// whole picture to be taken instead, or for none of it when `clean` no longer shows
-    /// what this picture does around the pointer.
+    /// Copies `parts` of `clean` into this monitor's picture; else how the pointer-free
+    /// picture is used instead: whole, or not at all ([`CleanFit::Kept`], decided on the
+    /// worker by [`check_parts`]).
     fn fit_clean(&self, gpu: &Gpu<'_>, clean: &ID3D11Texture2D, parts: CleanParts) -> CleanFit {
         let parts = match parts {
             Ok(_) if self.hdr => return CleanFit::Whole("HDR monitor"),
             Ok(parts) => parts,
-            Err(why) => return CleanFit::Whole(why),
+            Err(fit) => return fit,
         };
-        match self.rings_agree(gpu, clean, &parts) {
-            Ok(true) => {}
-            Ok(false) => return CleanFit::Kept("the screen around the pointer changed"),
-            Err(_) => return CleanFit::Kept("the pictures could not be compared"),
-        }
         match copy_parts(gpu.context, &self.texture, clean, &parts) {
             Ok(()) => CleanFit::Pointer(parts),
             Err(why) => CleanFit::Whole(why),
         }
     }
+}
 
-    /// Whether `clean` shows what this picture does just outside each of `parts`
-    /// ([`ring_agrees`]). A part pasted from a picture that differs there would show a hole
-    /// where a window was (one Windows Graphics Capture leaves out) or a square of a screen
-    /// that changed in between. Reads back only the few small boxes around the parts.
-    fn rings_agree(
-        &self,
-        gpu: &Gpu<'_>,
-        clean: &ID3D11Texture2D,
-        parts: &[Rect; 2],
-    ) -> Result<bool, CaptureError> {
-        let (w, h) = (self.bounds.width(), self.bounds.height());
-        let mut staged = Vec::with_capacity(parts.len());
-        for part in parts.iter().filter(|r| !r.is_empty()) {
-            let outer = ring_around(*part, w, h);
-            let Some(area) = box_of(outer, w, h) else {
-                continue;
-            };
-            let (Some(a), Some(b)) = (
-                gpu.stage(&self.texture, &area, DXGI_FORMAT_B8G8R8A8_UNORM)?,
-                gpu.stage(clean, &area, DXGI_FORMAT_B8G8R8A8_UNORM)?,
-            ) else {
-                continue;
-            };
-            staged.push((outer, *part, a, b));
+/// How long [`check_parts`] waits for the graphics card to copy the boxes it compares.
+const COMPARE_WAIT: Duration = Duration::from_millis(100);
+
+/// `parts` of the pointer-free picture `clean` to copy into the frozen one, `frozen` (both
+/// the monitor's size), when `clean` still shows what `frozen` does around them outside the
+/// pointer's `footprints` ([`outside_agrees`]); else how `clean` is used instead. A part
+/// pasted from a picture that differs there would show a hole where a window was (one
+/// Windows Graphics Capture leaves out) or a square of a screen that changed in between: the
+/// first picture stays then, pointer and all ([`CleanFit::Kept`]).
+///
+/// For the clean worker, off the thread that draws the overlay: only the few small boxes
+/// around the parts are read back, copies and maps are single calls on the shared context,
+/// and the maps are polled without waiting (`D3D11_MAP_FLAG_DO_NOT_WAIT`), so the overlay's
+/// thread never waits on this.
+pub(crate) fn check_parts(
+    gpu: &Gpu<'_>,
+    frozen: &ID3D11Texture2D,
+    clean: &ID3D11Texture2D,
+    parts: [Rect; 2],
+    footprints: [Rect; 2],
+) -> CleanParts {
+    let (mut a, mut b) = (
+        D3D11_TEXTURE2D_DESC::default(),
+        D3D11_TEXTURE2D_DESC::default(),
+    );
+    // SAFETY: plain getters with valid out pointers.
+    unsafe {
+        frozen.GetDesc(&mut a);
+        clean.GetDesc(&mut b);
+    }
+    if (a.Width, a.Height, a.Format) != (b.Width, b.Height, b.Format)
+        || a.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+    {
+        return Err(CleanFit::Whole("the pictures differ in size or format"));
+    }
+    match compare_outside(gpu, frozen, clean, (a.Width, a.Height), &parts, &footprints) {
+        Ok(true) => Ok(parts),
+        Ok(false) => Err(CleanFit::Kept("the screen around the pointer changed")),
+        Err(_) => Err(CleanFit::Kept("the pictures could not be compared")),
+    }
+}
+
+/// [`check_parts`]'s comparison of two BGRA8 textures of `size`.
+fn compare_outside(
+    gpu: &Gpu<'_>,
+    frozen: &ID3D11Texture2D,
+    clean: &ID3D11Texture2D,
+    (w, h): (u32, u32),
+    parts: &[Rect; 2],
+    footprints: &[Rect; 2],
+) -> Result<bool, CaptureError> {
+    let mut staged = Vec::with_capacity(parts.len());
+    for part in parts.iter().filter(|r| !r.is_empty()) {
+        let outer = ring_around(*part, w, h);
+        let Some(area) = box_of(outer, w, h) else {
+            continue;
+        };
+        let (Some(a), Some(b)) = (
+            gpu.stage(frozen, &area, DXGI_FORMAT_B8G8R8A8_UNORM)?,
+            gpu.stage(clean, &area, DXGI_FORMAT_B8G8R8A8_UNORM)?,
+        ) else {
+            continue;
+        };
+        staged.push((outer, a, b));
+    }
+    // SAFETY: plain call: sends the copies to the graphics card, which a map that does not
+    // wait would not do.
+    unsafe { gpu.context.Flush() };
+    let until = Instant::now() + COMPARE_WAIT;
+    for (outer, a, b) in &staged {
+        let (a, b) = (map_by(a, until)?, map_by(b, until)?);
+        if !outside_agrees(
+            (a.data(), a.pitch()),
+            (b.data(), b.pitch()),
+            *outer,
+            footprints,
+        ) {
+            return Ok(false);
         }
-        for (outer, part, a, b) in &staged {
-            let (Some(a), Some(b)) = (a.map(true)?, b.map(true)?) else {
-                return Err(CaptureError::Unsupported);
-            };
-            if !ring_agrees((a.data(), a.pitch()), (b.data(), b.pitch()), *outer, *part) {
-                return Ok(false);
-            }
+    }
+    Ok(true)
+}
+
+/// Maps `staged` once the graphics card has copied it, asking without waiting until `until`.
+fn map_by(staged: &Staged, until: Instant) -> Result<Mapped, CaptureError> {
+    let started = Instant::now();
+    loop {
+        if let Some(m) = staged.map(false)? {
+            return Ok(m);
         }
-        Ok(true)
+        let now = Instant::now();
+        if now >= until {
+            return Err(CaptureError::Unsupported);
+        }
+        if now.saturating_duration_since(started) < Duration::from_millis(2) {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -525,12 +586,13 @@ impl Frozen {
         index: usize,
         clean: Option<snip_geometry::Bitmap>,
         after: Duration,
-        parts: CleanParts,
+        parts: Result<[Rect; 2], &'static str>,
     ) -> Result<(), CaptureError> {
         let m = self
             .monitors
             .get_mut(index)
             .ok_or(CaptureError::Unsupported)?;
+        let frozen = m.texture.clone();
         let slot = CleanSlot::new();
         let size = m.bounds.size();
         let device = self.device.clone();
@@ -553,6 +615,10 @@ impl Frozen {
                     Use::Shown,
                     Some(&picture.bgra),
                 )?;
+                // As the worker does, with the pointer anywhere in its part.
+                let parts = parts
+                    .map_err(CleanFit::Whole)
+                    .and_then(|p| check_parts(&gpu, &frozen, &texture, p, p));
                 Ok((
                     Method::GraphicsCapture,
                     Shot {
@@ -672,13 +738,6 @@ enum PointerAction {
     DeferToWorker,
     /// Keep as fallback and continue synchronously to the next method in `rest`.
     TryNextSync,
-}
-
-#[cfg(test)]
-impl Shot {
-    pub(crate) fn texture(&self) -> &ID3D11Texture2D {
-        &self.texture
-    }
 }
 
 /// Whether a picture from `method` that may hold the pointer is kept for now while the
@@ -831,6 +890,7 @@ fn freeze_methods(
                                 let slot = CleanSlot::new();
                                 let pointer = drawn_pointer(live, duplication_pointer, m.bounds);
                                 let job = Job {
+                                    frozen: shot.texture.clone(),
                                     device: device.clone(),
                                     context: context.clone(),
                                     monitor: screen.handle.0 as isize,
@@ -967,6 +1027,13 @@ pub(crate) struct Shot {
     /// the context ([`Gpu::owns_context`]); the owner converts it with this SDR white level
     /// ([`finish_shot`]) before it is shown.
     unconverted: Option<f32>,
+}
+
+impl Shot {
+    /// The picture, for the clean worker's comparison ([`check_parts`]).
+    pub(crate) fn texture(&self) -> &ID3D11Texture2D {
+        &self.texture
+    }
 }
 
 /// Whether a monitor's picture may hold the pointer: Desktop Duplication's as its frames tell

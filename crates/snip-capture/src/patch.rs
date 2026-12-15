@@ -111,17 +111,42 @@ pub(crate) fn copy_parts(
     Ok(())
 }
 
-/// Pixels just outside each part where the two pictures must agree before the part is
-/// copied in.
+/// Pixels just outside each part, compared too: a window missing from the pointer-free
+/// picture shows there even when it covers the whole part.
 pub(crate) const RING_PX: i32 = 3;
 
-/// How far a colour channel may move between the two pictures for a ring pixel to still
-/// agree: a playing video or a blinking caret moves a little, a window missing from the
-/// pointer-free picture (one in a band Windows Graphics Capture leaves out, such as a
-/// launcher with UI Access) or one that closed in between moves a lot.
-const RING_TOLERANCE: u8 = 32;
+/// How far a colour channel may move between the two pictures for a pixel to still agree: a
+/// playing video or a blinking caret moves a little; a window missing from the pointer-free
+/// picture (one in a band Windows Graphics Capture leaves out, such as a launcher with UI
+/// Access) or one that closed in between moves a lot.
+const TOLERANCE: u8 = 32;
 
-/// `part` with [`RING_PX`] added on every side, clipped to a `w` x `h` picture.
+/// The side of the square blocks the compared pixels are judged in.
+const BLOCK: i32 = 8;
+
+/// Where `pointer` itself can be drawn on `monitor` (its own pixels), shadow included: its
+/// largest side `extent` every way from each place it was seen. The pixels of a part outside
+/// these are the safety margin [`pointer_reach`] adds, and show the same in both pictures.
+pub(crate) fn pointer_footprints(pointer: &PointerAt, monitor: Rect, extent: u32) -> [Rect; 2] {
+    let footprint = |at: Point| {
+        let reach = i32::try_from(extent.saturating_add(SHADOW_PX)).ok()?;
+        Rect {
+            left: at.x.saturating_sub(reach),
+            top: at.y.saturating_sub(reach),
+            right: at.x.saturating_add(reach).saturating_add(1),
+            bottom: at.y.saturating_add(reach).saturating_add(1),
+        }
+        .intersect(&monitor)
+        .map(|r| r.translate(-monitor.left, -monitor.top))
+    };
+    [
+        footprint(pointer.at).unwrap_or_default(),
+        pointer.duplication.and_then(footprint).unwrap_or_default(),
+    ]
+}
+
+/// `part` with [`RING_PX`] added on every side, clipped to a `w` x `h` picture: the box
+/// compared around it ([`outside_agrees`]).
 pub(crate) fn ring_around(part: Rect, w: u32, h: u32) -> Rect {
     let picture = Rect {
         left: 0,
@@ -139,42 +164,51 @@ pub(crate) fn ring_around(part: Rect, w: u32, h: u32) -> Rect {
     .unwrap_or_default()
 }
 
-/// Whether the pointer-free picture still shows what the frozen one did around `part`:
-/// at most a quarter of the pixels of `outer` outside `part` moved further than
-/// [`RING_TOLERANCE`]. `frozen` and `clean` are BGRA8 rows of `outer`, `pitch` bytes apart
-/// in each; `outer` and `part` are in the same pixels. Alpha is left out: the methods fill
-/// it differently. With no ring left (the part covers the whole of `outer`), nothing tells
-/// them apart, and they agree.
-pub(crate) fn ring_agrees(
+/// Whether the pointer-free picture still shows what the frozen one did in `outer`, outside
+/// the pointer's `footprints`: no [`BLOCK`]-sided square of those pixels has more than half
+/// of them moved further than [`TOLERANCE`]. So a small window missing anywhere there counts,
+/// while a caret or a video's slight motion does not. `frozen` and `clean` are BGRA8 rows of
+/// `outer`, `pitch` bytes apart in each; all rectangles are in the same pixels. Alpha is left
+/// out: the methods fill it differently.
+pub(crate) fn outside_agrees(
     frozen: (&[u8], usize),
     clean: (&[u8], usize),
     outer: Rect,
-    part: Rect,
+    footprints: &[Rect],
 ) -> bool {
-    let (mut ring, mut moved) = (0usize, 0usize);
-    for (row, y) in (outer.top..outer.bottom).enumerate() {
-        for (col, x) in (outer.left..outer.right).enumerate() {
-            if part.contains(Point { x, y }) {
-                continue;
+    let mut by = outer.top;
+    while by < outer.bottom {
+        let mut bx = outer.left;
+        while bx < outer.right {
+            let (mut seen, mut moved) = (0u32, 0u32);
+            for y in by..(by + BLOCK).min(outer.bottom) {
+                for x in bx..(bx + BLOCK).min(outer.right) {
+                    if footprints.iter().any(|f| f.contains(Point { x, y })) {
+                        continue;
+                    }
+                    let (row, col) = ((y - outer.top) as usize, (x - outer.left) as usize);
+                    let (Some(a), Some(b)) = (pixel(frozen, row, col), pixel(clean, row, col))
+                    else {
+                        return false;
+                    };
+                    seen += 1;
+                    if a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > TOLERANCE) {
+                        moved += 1;
+                    }
+                }
             }
-            let (Some(a), Some(b)) = (ring_pixel(frozen, row, col), ring_pixel(clean, row, col))
-            else {
+            if moved * 2 > seen {
                 return false;
-            };
-            ring += 1;
-            if a.iter()
-                .zip(b)
-                .any(|(a, b)| a.abs_diff(*b) > RING_TOLERANCE)
-            {
-                moved += 1;
             }
+            bx += BLOCK;
         }
+        by += BLOCK;
     }
-    moved * 4 <= ring
+    true
 }
 
 /// The colour channels of the pixel at `row`, `col` of BGRA8 rows `pitch` bytes apart.
-fn ring_pixel((data, pitch): (&[u8], usize), row: usize, col: usize) -> Option<&[u8]> {
+fn pixel((data, pitch): (&[u8], usize), row: usize, col: usize) -> Option<&[u8]> {
     data.get(row * pitch + col * 4..)?.get(..3)
 }
 
@@ -302,43 +336,37 @@ mod tests {
         assert!(box_of(Rect::default(), 3840, 2160).is_none());
     }
 
-    /// A ring that moved a little (a video playing under the pointer) still agrees; one
-    /// that moved a lot over more than a quarter of it (a window missing) does not.
+    /// Slight motion everywhere (a video under the pointer) still agrees; a small window
+    /// missing anywhere outside the pointer's footprint does not, even inside the part, and
+    /// inside the footprint anything goes: that is the pointer.
     #[test]
-    fn a_ring_agrees_through_small_moves_but_not_a_missing_window() {
+    fn the_pictures_agree_through_slight_motion_but_not_a_missing_window() {
         let outer = Rect {
             left: 0,
             top: 0,
-            right: 8,
-            bottom: 8,
+            right: 32,
+            bottom: 32,
         };
-        let part = Rect {
-            left: 2,
-            top: 2,
-            right: 6,
-            bottom: 6,
+        let footprint = Rect {
+            left: 8,
+            top: 8,
+            right: 24,
+            bottom: 24,
         };
-        let frozen = vec![100u8; 8 * 8 * 4];
-        let with = |moved: &dyn Fn(usize) -> u8| {
+        let frozen = vec![100u8; 32 * 32 * 4];
+        let with = |moved: &dyn Fn(i32, i32) -> bool| {
             let mut clean = frozen.clone();
             for (i, px) in clean.chunks_mut(4).enumerate() {
-                px[1] = moved(i);
+                let (x, y) = ((i % 32) as i32, (i / 32) as i32);
+                px[1] = if moved(x, y) { 0 } else { 100 + TOLERANCE };
             }
-            ring_agrees((&frozen, 32), (&clean, 32), outer, part)
+            outside_agrees((&frozen, 32 * 4), (&clean, 32 * 4), outer, &[footprint])
         };
-        assert!(with(&|_| 100 + RING_TOLERANCE));
-        // Inside the part anything goes: that is the pointer.
-        assert!(with(&|i| if part.contains(Point {
-            x: (i % 8) as i32,
-            y: (i / 8) as i32
-        }) {
-            0
-        } else {
-            100
-        }));
-        // The ring has 48 pixels: the first 12 moving far is a quarter, 13 too many.
-        let far = |n: usize| move |i: usize| if i < n { 0 } else { 100 };
-        assert!(with(&far(12)));
-        assert!(!with(&far(13)));
+        assert!(with(&|_, _| false));
+        assert!(with(&|x, y| footprint.contains(Point { x, y })));
+        // A 6 x 6 window gone from the margin, inside one block: caught.
+        assert!(!with(&|x, y| (1..7).contains(&x) && (1..7).contains(&y)));
+        // A caret, 2 pixels wide: not.
+        assert!(with(&|x, _| x == 3 || x == 4));
     }
 }
