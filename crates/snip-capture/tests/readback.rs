@@ -373,6 +373,26 @@ fn clean_pictures(layout: &Layout) -> Vec<Bitmap> {
     out
 }
 
+/// Monitor `index`'s picture, with the clean pictures' pixels only inside `part` (its own
+/// pixels).
+fn clean_inside(layout: &Layout, index: usize, part: Rect) -> Bitmap {
+    let mut b = pictures(layout).remove(index);
+    let clean = clean_pictures(layout).remove(index);
+    let w = layout.monitors()[index].bounds.width() as i32;
+    let pixels = b.bgra.as_chunks_mut::<4>().0;
+    for (i, (px, c)) in pixels
+        .iter_mut()
+        .zip(clean.bgra.as_chunks::<4>().0)
+        .enumerate()
+    {
+        let (x, y) = (i as i32 % w, i as i32 / w);
+        if part.contains(snip_geometry::Point { x, y }) {
+            *px = *c;
+        }
+    }
+    b
+}
+
 #[test]
 fn a_capture_confirmed_before_the_pointer_free_picture_waits_for_it() {
     use snip_capture::CleanPicture;
@@ -443,9 +463,10 @@ fn only_the_pointers_part_of_the_pointer_free_picture_is_taken() {
     use snip_capture::{CleanFit, CleanPicture};
     let layout = layout();
     let mut frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
-    let clean = clean_pictures(&layout).remove(1);
-    // Monitor 2 starts at desktop x 64; the part is in its own pixels.
+    // Monitor 2 starts at desktop x 64; the part is in its own pixels. Only the pointer's
+    // pixels differ, as in a real pointer-free picture.
     let part = rect(4, 4, 12, 10);
+    let clean = clean_inside(&layout, 1, part);
     frozen
         .clean_later_over(1, clean, Duration::ZERO, part)
         .unwrap();
@@ -471,4 +492,27 @@ fn only_the_pointers_part_of_the_pointer_free_picture_is_taken() {
     assert_eq!(at(64 + 30, 20), Some([94, 20, 100, 255]));
     // The other monitor needed nothing.
     assert_eq!(at(10, 10), Some([10, 10, 50, 255]));
+}
+
+/// A pointer-free picture that no longer shows what was around the pointer (a launcher
+/// window Windows Graphics Capture leaves out, a menu that closed) is not pasted in: the
+/// part would show a square of what was behind. The first picture stays, pointer and all.
+#[test]
+fn a_pointer_free_picture_that_differs_around_the_pointer_is_not_pasted_in() {
+    use snip_capture::{CleanFit, CleanPicture};
+    let layout = layout();
+    let mut frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
+    let part = rect(4, 4, 12, 10);
+    // Different everywhere, the ring around the part included.
+    let clean = clean_pictures(&layout).remove(1);
+    frozen
+        .clean_later_over(1, clean, Duration::ZERO, part)
+        .unwrap();
+    assert_eq!(frozen.settle(), vec![MonitorId(2)]);
+    let note = frozen.notes()[1];
+    assert_eq!(note.clean(), CleanPicture::NotDelivered);
+    assert!(matches!(note.clean_fit(), Some(CleanFit::Kept(_))));
+    assert!(note.pointer_in_picture() && !note.pointer_avoided());
+    let picture = read_region(&frozen, &Region::Rect(rect(64 + 4, 4, 64 + 5, 5))).unwrap();
+    assert_eq!(picture.pixel(0, 0), Some([68, 4, 100, 255]));
 }

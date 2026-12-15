@@ -60,7 +60,7 @@ use windows::core::{IInspectable, Interface};
 
 use crate::clean::{self, CleanParts, CleanSlot, Job, Notify};
 use crate::hdr::HalfToSrgb8;
-use crate::patch::{CleanFit, PointerAt, copy_parts};
+use crate::patch::{CleanFit, PointerAt, box_of, copy_parts, ring_agrees, ring_around};
 use crate::warm::{WarmDuplication, WarmSet};
 use crate::{CaptureError, Method};
 
@@ -216,6 +216,12 @@ impl FrozenMonitor {
                 // Only the pointer's parts when they are known, so everything else stays as it
                 // was at the key; else the whole picture, as before.
                 let fit = self.fit_clean(gpu, &shot.texture, parts);
+                if let CleanFit::Kept(_) = fit {
+                    // The first picture stays, pointer and all, rather than a wrong patch.
+                    self.clean_fit = Some(fit);
+                    self.clean = Clean::NotDelivered;
+                    return true;
+                }
                 if matches!(fit, CleanFit::Whole(_)) {
                     self.texture = shot.texture;
                 }
@@ -235,18 +241,59 @@ impl FrozenMonitor {
 
 impl FrozenMonitor {
     /// Copies `parts` of `clean` into this monitor's picture; the reason it did not, for the
-    /// whole picture to be taken instead.
+    /// whole picture to be taken instead, or for none of it when `clean` no longer shows
+    /// what this picture does around the pointer.
     fn fit_clean(&self, gpu: &Gpu<'_>, clean: &ID3D11Texture2D, parts: CleanParts) -> CleanFit {
-        let copied = parts.and_then(|parts| {
-            if self.hdr {
-                return Err("HDR monitor");
-            }
-            copy_parts(gpu.context, &self.texture, clean, &parts).map(|()| parts)
-        });
-        match copied {
-            Ok(parts) => CleanFit::Pointer(parts),
+        let parts = match parts {
+            Ok(_) if self.hdr => return CleanFit::Whole("HDR monitor"),
+            Ok(parts) => parts,
+            Err(why) => return CleanFit::Whole(why),
+        };
+        match self.rings_agree(gpu, clean, &parts) {
+            Ok(true) => {}
+            Ok(false) => return CleanFit::Kept("the screen around the pointer changed"),
+            Err(_) => return CleanFit::Kept("the pictures could not be compared"),
+        }
+        match copy_parts(gpu.context, &self.texture, clean, &parts) {
+            Ok(()) => CleanFit::Pointer(parts),
             Err(why) => CleanFit::Whole(why),
         }
+    }
+
+    /// Whether `clean` shows what this picture does just outside each of `parts`
+    /// ([`ring_agrees`]). A part pasted from a picture that differs there would show a hole
+    /// where a window was (one Windows Graphics Capture leaves out) or a square of a screen
+    /// that changed in between. Reads back only the few small boxes around the parts.
+    fn rings_agree(
+        &self,
+        gpu: &Gpu<'_>,
+        clean: &ID3D11Texture2D,
+        parts: &[Rect; 2],
+    ) -> Result<bool, CaptureError> {
+        let (w, h) = (self.bounds.width(), self.bounds.height());
+        let mut staged = Vec::with_capacity(parts.len());
+        for part in parts.iter().filter(|r| !r.is_empty()) {
+            let outer = ring_around(*part, w, h);
+            let Some(area) = box_of(outer, w, h) else {
+                continue;
+            };
+            let (Some(a), Some(b)) = (
+                gpu.stage(&self.texture, &area, DXGI_FORMAT_B8G8R8A8_UNORM)?,
+                gpu.stage(clean, &area, DXGI_FORMAT_B8G8R8A8_UNORM)?,
+            ) else {
+                continue;
+            };
+            staged.push((outer, *part, a, b));
+        }
+        for (outer, part, a, b) in &staged {
+            let (Some(a), Some(b)) = (a.map(true)?, b.map(true)?) else {
+                return Err(CaptureError::Unsupported);
+            };
+            if !ring_agrees((a.data(), a.pitch()), (b.data(), b.pitch()), *outer, *part) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
