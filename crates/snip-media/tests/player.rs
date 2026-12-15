@@ -193,6 +193,55 @@ fn seeks_are_exact(player: &mut Player, device: &GraphicsDevice) {
     }
 }
 
+/// Key frames every second, each an IDR picture and no other frame marked as one; a seek
+/// to a quarter into a frame starts decoding on an IDR picture at most a key interval before
+/// it and decodes that frame. Fixed pseudo-random frames, plus ones the player once got
+/// wrong.
+fn container_seeks_land_on_key_frames(path: &Path) {
+    let key_every = usize::from(FPS);
+    let coded = coded_frames(path).unwrap();
+    let keys: Vec<usize> = (0..coded.len()).filter(|&i| coded[i].key).collect();
+    let idr: Vec<usize> = (0..coded.len()).filter(|&i| coded[i].idr()).collect();
+    let want: Vec<usize> = (0..coded.len()).step_by(key_every).collect();
+    assert_eq!(keys, want, "key frames");
+    assert_eq!(idr, want, "IDR frames");
+    let mut frames = vec![137u64, 465, 30, 19, 59, 0, 599];
+    let mut x = 0x2545_f491u64;
+    for _ in 0..20 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        frames.push(x % TOTAL);
+    }
+    let times: Vec<Ticks> = frames
+        .iter()
+        .map(|&n| time_of(n, FPS) + frame_duration(FPS) / 4)
+        .collect();
+    let landings: Vec<Option<CodedFrame>> = times
+        .iter()
+        .map(|&t| seek_landing(path, t).unwrap())
+        .collect();
+    let bad: Vec<(u64, &Option<CodedFrame>)> = frames
+        .iter()
+        .zip(&times)
+        .zip(&landings)
+        .filter(|((_, t), l)| {
+            !l.as_ref().is_some_and(|l| {
+                l.idr() && l.time <= **t && **t - l.time < key_every as i64 * frame_duration(FPS)
+            })
+        })
+        .map(|((n, _), l)| (*n, l))
+        .collect();
+    assert!(bad.is_empty(), "(asked, landed on): {bad:?}");
+    let wrong: Vec<(u64, Option<u64>)> = frames
+        .iter()
+        .zip(&times)
+        .map(|(&n, &t)| (n, counter_at(path, t).unwrap()))
+        .filter(|(n, shown)| *shown != Some(*n))
+        .collect();
+    assert!(wrong.is_empty(), "(asked, shown): {wrong:?}");
+}
+
 #[test]
 #[ignore = "media: needs the GPU's video engine"]
 fn player_is_frame_exact() {
@@ -283,9 +332,12 @@ fn player_is_frame_exact() {
     assert!(wraps >= 2, "{wraps}");
 }
 
-/// A fragmented file (a crash's leftover) does not seek exactly as it is, so the clip window
-/// remuxes it before playing it: once remuxed, it seeks exactly. Also the time from opening
-/// to the first frame (provisional: a run at lower priority).
+/// A fragmented file (a crash's leftover; every Stop remuxes) does not seek exactly as it
+/// is: its fragments start on P-frames, so the clip window remuxes it before playing it.
+/// Once remuxed it has an IDR key frame each second, each seek lands on one at most a key
+/// interval before the frame, the decoded frame is the one asked for, and the player seeks
+/// exactly. Also the time from opening to the first frame (provisional: a run at lower
+/// priority).
 #[test]
 #[ignore = "media: needs the GPU's video engine"]
 fn fragmented_clip_once_remuxed_seeks_exactly() {
@@ -296,6 +348,7 @@ fn fragmented_clip_once_remuxed_seeks_exactly() {
     remux_to_plain(&clip.0, Duration::from_secs(30)).unwrap();
     eprintln!("remux of a 10 s clip: {:?}", remux.elapsed());
     assert!(!clip_is_fragmented(&clip.0).unwrap());
+    container_seeks_land_on_key_frames(&clip.0);
     let opened = Instant::now();
     let mut p = Player::open(&clip.0, &device).unwrap();
     p.set_muted(true);

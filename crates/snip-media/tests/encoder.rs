@@ -311,66 +311,6 @@ fn writer_dropped_without_finish_leaves_a_clip() {
     assert!(r.fragmented, "{r:?}");
 }
 
-/// A fragmented clip (a crash's leftover; every Stop remuxes) opens and holds every frame;
-/// once remuxed, it seeks to the exact frame. The fragmented file itself does not: its
-/// fragments start on P-frames, so it is remuxed before it is opened.
-#[test]
-#[ignore = "media: needs the GPU encoder and takes 10 s; run with --ignored"]
-fn fragmented_clip_once_remuxed_seeks_exactly() {
-    let device = GraphicsDevice::new().unwrap();
-    let clip = Clip::new("seek");
-    let mut writer = VideoWriter::create(&clip.0, SIZE, FPS, &device).unwrap();
-    write(&mut writer, &device, 600, |_| false);
-    writer.finish().unwrap();
-    let r = inspect(&clip.0).unwrap();
-    assert!(r.fragmented, "{r:?}");
-    assert_eq!((r.frames, r.counter_gaps), (600, 0), "{r:?}");
-    remux_to_plain(&clip.0, Duration::from_secs(30)).unwrap();
-    assert_key_frames(&clip.0);
-    // Fixed pseudo-random frames, plus the ones the player's test saw go wrong.
-    let mut frames = vec![137u64, 465, 30, 19, 59, 0, 599];
-    let mut x = 0x2545_f491u64;
-    for _ in 0..20 {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        frames.push(x % 600);
-    }
-    // A quarter into each frame, as the player seeks.
-    let times: Vec<Ticks> = frames
-        .iter()
-        .map(|&n| time_of(n, FPS) + frame_duration(FPS) / 4)
-        .collect();
-    // Each seek starts decoding on an IDR picture at most a key interval before the frame.
-    let landings: Vec<Option<CodedFrame>> = times
-        .iter()
-        .map(|&t| seek_landing(&clip.0, t).unwrap())
-        .collect();
-    let bad: Vec<(u64, &Option<CodedFrame>)> = frames
-        .iter()
-        .zip(&times)
-        .zip(&landings)
-        .filter(|((_, t), l)| {
-            !l.as_ref().is_some_and(|l| {
-                l.idr() && l.time <= **t && **t - l.time < KEY_EVERY as i64 * frame_duration(FPS)
-            })
-        })
-        .map(|((n, _), l)| (*n, l))
-        .collect();
-    assert!(bad.is_empty(), "(asked, landed on): {bad:?}");
-    let shown: Vec<Option<u64>> = times
-        .iter()
-        .map(|&t| counter_at(&clip.0, t).unwrap())
-        .collect();
-    let wrong: Vec<(u64, Option<u64>)> = frames
-        .iter()
-        .zip(&shown)
-        .filter(|(n, s)| **s != Some(**n))
-        .map(|(n, s)| (*n, *s))
-        .collect();
-    assert!(wrong.is_empty(), "(asked, shown): {wrong:?}");
-}
-
 #[test]
 fn remux_past_its_time_keeps_the_file() {
     let clip = Clip::new("remux-timeout");
