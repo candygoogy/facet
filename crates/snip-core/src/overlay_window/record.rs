@@ -38,11 +38,15 @@ pub(crate) fn record_selection(
     window: Option<&WindowInfo>,
     monitors: Vec<Rect>,
 ) -> Option<RecordSelection> {
-    let bounds = region_bounds(region);
     if let (Mode::Window, Some(w)) = (mode, window) {
-        return zone_is_recordable(bounds.size())
-            .then_some(RecordSelection::Window { hwnd: w.id, bounds });
+        // Graphics Capture records the whole window, parts off the screen too: its own
+        // bounds decide, not the part of it on the desktop.
+        return zone_is_recordable(w.bounds.size()).then_some(RecordSelection::Window {
+            hwnd: w.id,
+            bounds: w.bounds,
+        });
     }
+    let bounds = region_bounds(region);
     let (_, part) = recording_zone(bounds, &monitors)?;
     zone_is_recordable(part.size()).then_some(RecordSelection::Zone {
         zone: bounds,
@@ -208,7 +212,9 @@ impl State {
                     ..
                 }
             ) {
-                let _ = s.selection.clear();
+                // Any mode: a window picked stays picked otherwise, and the next click
+                // picks nothing.
+                let _ = s.selection.clear_any();
             }
             self.show_toast(ToastKind::Note, Cow::Borrowed(SELECT_BIGGER), ToastOn::Bar);
             return;

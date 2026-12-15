@@ -99,6 +99,88 @@ fn start_in_window_mode_records_the_window_not_its_rectangle() {
     }
 }
 
+/// A window partly off the screen is recorded whole, so its own size decides whether it can
+/// be: here only 100 pixels of its 600 show (found in review).
+#[test]
+fn a_window_partly_off_the_screen_is_judged_by_its_whole_size() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let window = WindowInfo {
+        id: 0x5_0a2c,
+        bounds: rect(-500, 80, 100, 500),
+        title: "pattern".to_owned(),
+    };
+    overlay.set_video(true, true);
+    overlay
+        .show(frozen, vec![window.clone()], Mode::Window, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(50, 300), false);
+    overlay.state.borrow_mut().on_down(at(50, 300));
+    overlay.state.borrow_mut().on_up(at(50, 300));
+    settle_frames(&mut overlay);
+    let start = toolbar_button(&overlay, ControlId::RecStart);
+    click_at(&mut overlay, start);
+    match overlay.take_result() {
+        Some((OverlayResult::Record(selection), _)) => assert_eq!(
+            selection,
+            crate::record_flow::RecordSelection::Window {
+                hwnd: window.id,
+                bounds: window.bounds,
+            }
+        ),
+        other => panic!("Start records the whole window, not {other:?}"),
+    }
+}
+
+/// Win+Shift+R in combined mode, Window mode: a click on a window too small to record says
+/// so, and the next click still picks another window (found in review).
+#[test]
+fn instant_record_picks_a_window_after_one_too_small() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_unified_overlay(true);
+    overlay.set_video(true, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let small = WindowInfo {
+        id: 0x5_0a2d,
+        bounds: rect(50, 50, 150, 150),
+        title: "small".to_owned(),
+    };
+    let big = WindowInfo {
+        id: 0x5_0a2e,
+        bounds: rect(300, 200, 900, 600),
+        title: "big".to_owned(),
+    };
+    overlay
+        .show(frozen, vec![small, big.clone()], Mode::Window, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    let click = |overlay: &mut Overlay, p: Point| {
+        overlay.state.borrow_mut().on_move(p, false);
+        overlay.state.borrow_mut().on_down(p);
+        overlay.state.borrow_mut().on_up(p);
+        settle_frames(overlay);
+    };
+    click(&mut overlay, at(100, 100));
+    assert!(overlay.is_open());
+    assert!(overlay.take_result().is_none());
+    assert_eq!(
+        toast_says(&overlay).as_deref(),
+        Some("Select a bigger area")
+    );
+    click(&mut overlay, at(600, 400));
+    match overlay.take_result() {
+        Some((OverlayResult::Record(selection), _)) => assert_eq!(
+            selection,
+            crate::record_flow::RecordSelection::Window {
+                hwnd: big.id,
+                bounds: big.bounds,
+            }
+        ),
+        other => panic!("the second click records the big window, not {other:?}"),
+    }
+}
+
 /// A picked window's rectangle changed by a handle is a zone again: Start records the
 /// rectangle as it now is, not the window (found in review).
 #[test]
