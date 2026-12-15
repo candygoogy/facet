@@ -215,6 +215,8 @@ pub enum StopReason {
     User,
     /// The recorded window closed.
     TargetClosed,
+    /// The window to record became smaller than any encoder takes before recording began.
+    TooSmall,
     /// The screen being recorded went away.
     DisplayLost,
     /// The disk is full.

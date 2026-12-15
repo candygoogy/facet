@@ -393,6 +393,7 @@ fn process_age_ms() -> Option<u64> {
 pub fn reason_of(e: &MediaError) -> StopReason {
     match e {
         MediaError::TargetGone => StopReason::TargetClosed,
+        MediaError::TooSmall => StopReason::TooSmall,
         MediaError::DisplayLost => StopReason::DisplayLost,
         MediaError::Disk(_) => StopReason::WriteFailed,
         MediaError::NoMediaFeatures => StopReason::NoMediaFeatures,
@@ -2604,6 +2605,7 @@ mod tests {
     #[test]
     fn recorder_errors_map_to_their_reasons() {
         assert_eq!(reason_of(&MediaError::TargetGone), StopReason::TargetClosed);
+        assert_eq!(reason_of(&MediaError::TooSmall), StopReason::TooSmall);
         assert_eq!(
             reason_of(&MediaError::Disk("full".into())),
             StopReason::WriteFailed

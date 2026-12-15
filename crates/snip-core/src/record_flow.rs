@@ -41,6 +41,10 @@ pub(crate) const WRITE_FAILED_TEMPORARY: &str = "Facet can\u{2019}t write your v
                                                  then record again.";
 /// A recording of a window that was closed.
 pub(crate) const TARGET_CLOSED: &str = "The window you were recording was closed.";
+/// A window that shrank below the smallest recordable size between the pick and the start:
+/// Facet's own words, as Snipping Tool's are not known.
+pub(crate) const TOO_SMALL: &str =
+    "The window is too small to record. Make it bigger, then try again.";
 pub(crate) const DISPLAY_LOST: &str =
     "A display has been disconnected. Check the connection, then try again.";
 pub(crate) const ENCODER_FAILED: &str =
@@ -1085,6 +1089,7 @@ fn finished_line(stopped: StopReason, copied: bool) -> Option<&'static str> {
     match stopped {
         StopReason::User => None,
         StopReason::TargetClosed => Some(TARGET_CLOSED),
+        StopReason::TooSmall => Some(TOO_SMALL),
         StopReason::DiskFull => Some(DISK_FULL),
         StopReason::WriteFailed => Some(WRITE_FAILED),
         StopReason::DisplayLost => Some(DISPLAY_LOST),
@@ -1142,6 +1147,7 @@ pub(crate) fn failed_line(reason: StopReason, copying: bool) -> &'static str {
         StopReason::WriteFailed if copying => WRITE_FAILED_TEMPORARY,
         StopReason::WriteFailed => WRITE_FAILED,
         StopReason::DisplayLost => DISPLAY_LOST,
+        StopReason::TooSmall => TOO_SMALL,
         StopReason::User
         | StopReason::TargetClosed
         | StopReason::EncoderFailed

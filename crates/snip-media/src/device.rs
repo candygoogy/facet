@@ -28,6 +28,9 @@ pub enum MediaError {
     Unsupported(&'static str),
     /// The window or screen being recorded is gone.
     TargetGone,
+    /// The window to record is smaller than any encoder takes
+    /// ([`snip_geometry::video::zone_is_recordable`]): it shrank after it was picked.
+    TooSmall,
     /// The display was lost (mode change, lock, driver reset).
     DisplayLost,
     /// A Windows call failed.
@@ -52,6 +55,7 @@ impl fmt::Display for MediaError {
         match self {
             MediaError::Unsupported(s) => write!(f, "not supported: {s}"),
             MediaError::TargetGone => f.write_str("the recorded window or screen is gone"),
+            MediaError::TooSmall => f.write_str("the window is too small to record"),
             MediaError::DisplayLost => f.write_str("the display was lost"),
             MediaError::Device(e) => write!(f, "{e}"),
             MediaError::Encoder(s) => write!(f, "encoder: {s}"),

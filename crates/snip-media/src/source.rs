@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use snip_geometry::video::even_size;
+use snip_geometry::video::{even_size, zone_is_recordable};
 use snip_geometry::{Rect, Size};
 use snip_ipc::Target;
 use windows::Foundation::{TimeSpan, TypedEventHandler};
@@ -534,10 +534,7 @@ impl Source {
                 // The window's size at the start is what Graphics Capture delivers, so its
                 // frames are copied, not resampled.
                 let size = item.Size().map_err(err("GraphicsCaptureItem::Size"))?;
-                let video = even_size(Size {
-                    w: size.Width.max(0) as u32,
-                    h: size.Height.max(0) as u32,
-                });
+                let video = window_video(size.Width, size.Height)?;
                 let b: Rect = (*bounds).into();
                 if even_size(b.size()) != video {
                     tracing::info!(
@@ -1046,9 +1043,33 @@ fn frame_texture(device: &ID3D11Device, s: Size) -> Result<ID3D11Texture2D, Medi
     t.ok_or(MediaError::Unsupported("no frame texture"))
 }
 
+/// The size a window's capture records at: its capture's `w` x `h`, made even. `TooSmall`
+/// when no encoder takes that, as for a window that shrank after it was picked (Core and
+/// the job's check saw its size at the pick).
+fn window_video(w: i32, h: i32) -> Result<Size, MediaError> {
+    let video = even_size(Size {
+        w: w.max(0) as u32,
+        h: h.max(0) as u32,
+    });
+    if zone_is_recordable(video) {
+        Ok(video)
+    } else {
+        Err(MediaError::TooSmall)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window that shrank below what the encoders take after it was picked is refused
+    /// as too small, not handed to them to fail (found in review).
+    #[test]
+    fn a_window_too_small_to_encode_is_refused_as_such() {
+        assert!(matches!(window_video(30, 30), Err(MediaError::TooSmall)));
+        assert!(matches!(window_video(145, 400), Err(MediaError::TooSmall)));
+        assert_eq!(window_video(301, 200).ok(), Some(Size { w: 300, h: 200 }));
+    }
 
     fn sz(w: u32, h: u32) -> Size {
         Size { w, h }

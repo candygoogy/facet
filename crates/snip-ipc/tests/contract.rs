@@ -441,6 +441,7 @@ fn v013_video_replies_decode_to_expected_values() {
     // Verify all remaining StopReason variants decode cleanly.
     for (wire, expected) in [
         ("TargetClosed", StopReason::TargetClosed),
+        ("TooSmall", StopReason::TooSmall),
         ("DisplayLost", StopReason::DisplayLost),
         ("WriteFailed", StopReason::WriteFailed),
         ("EncoderFailed", StopReason::EncoderFailed),
