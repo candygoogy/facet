@@ -420,9 +420,13 @@ impl VrrPacer {
             .map(LatchTimer::handle)
     }
 
-    /// Whether `h` is the currently armed drag cooldown timer handle.
-    pub(crate) fn is_cooldown_handle(&self, h: HANDLE) -> bool {
-        self.cooldown_handle() == Some(h)
+    /// Whether the armed drag cooldown timer's deadline is reached (within
+    /// [`late_latch::DUE_SLACK`]), for deadline-aware timeout fallbacks.
+    pub(crate) fn cooldown_due(&self, now: Instant) -> bool {
+        self.drag_timer
+            .as_ref()
+            .and_then(LatchTimer::armed)
+            .is_some_and(|at| at <= now + late_latch::DUE_SLACK)
     }
 
     /// Marks the drag cooldown timer as having fired (its wait consumed the signal).

@@ -3268,7 +3268,7 @@ impl App {
             }
         }
         for editor in &self.editors {
-            editor.on_frame_timed(signalled, woke_qpc);
+            editor.on_frame_timed(signalled, woke, woke_qpc);
         }
         self.drain();
         true

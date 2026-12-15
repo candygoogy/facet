@@ -1452,39 +1452,56 @@ impl Editor {
     /// or the swap chain is ready anyway.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn on_frame(&self, signalled: Option<HANDLE>) {
-        self.on_frame_timed(signalled, None);
+        self.on_frame_timed(signalled, Instant::now(), None);
     }
 
-    /// Like [`Editor::on_frame`], carrying `woke_qpc` when the editor's frame trace is on.
-    pub fn on_frame_timed(&self, signalled: Option<HANDLE>, woke_qpc: Option<i64>) {
+    /// Like [`Editor::on_frame`], reusing the loop's `woke` timestamp and carrying `woke_qpc`
+    /// when the editor's frame trace is on.
+    pub fn on_frame_timed(&self, signalled: Option<HANDLE>, woke: Instant, woke_qpc: Option<i64>) {
         let Ok(mut s) = self.state.try_borrow_mut() else {
             return;
         };
         if s.closed || !s.deferred {
             return;
         }
-        if signalled.is_some_and(|h| s.pacer.is_cooldown_handle(h)) {
-            s.pacer.take_cooldown();
-            let _ = s.target.as_mut().map(Target::frame_ready);
+        if let Some(cd) = s.pacer.cooldown_handle() {
+            // An armed VRR drag cooldown timer is exclusive: foreign wakes (e.g. a toast or
+            // second editor) and early wait timeouts must not fall into the waitable Ready/Timeout
+            // branches, which would paint early with sync_interval = 1 and reopen the mixed-interval
+            // backlog path. Only the timer handle itself or a past-deadline timeout may fire it.
+            let trigger = if signalled == Some(cd) {
+                s.pacer.take_cooldown();
+                Some(EditorTrigger::Cooldown)
+            } else if signalled.is_none() && s.pacer.cooldown_due(woke) {
+                s.pacer.disarm_cooldown();
+                Some(EditorTrigger::Timeout)
+            } else {
+                None
+            };
+            let Some(trigger) = trigger else {
+                return;
+            };
+            let took_signal = s.target.as_mut().is_some_and(Target::frame_ready);
             if s.pacer.is_vrr_active() && s.driven() {
                 s.present_immediate_next = true;
             }
             if s.trace.is_some() {
-                s.trace_trigger = EditorTrigger::Cooldown;
+                s.trace_trigger = trigger;
                 s.trace_woke_qpc = woke_qpc.or_else(|| Some(vblank_guard::qpc_now()));
             }
-            s.paint_logged();
+            s.paint_logged(took_signal);
             return;
         }
         let mine = s.target.as_ref().and_then(Target::frame_waitable);
-        let trigger = if signalled.is_some() && signalled == mine {
-            Some(EditorTrigger::Signal)
+        let (trigger, took_signal) = if signalled.is_some() && signalled == mine {
+            (Some(EditorTrigger::Signal), true)
         } else if signalled.is_none() {
-            Some(EditorTrigger::Timeout)
+            let took = s.target.as_mut().is_some_and(Target::frame_ready);
+            (Some(EditorTrigger::Timeout), took)
         } else if s.target.as_mut().is_some_and(Target::frame_ready) {
-            Some(EditorTrigger::Ready)
+            (Some(EditorTrigger::Ready), true)
         } else {
-            None
+            (None, false)
         };
         if let Some(trigger) = trigger {
             if trigger == EditorTrigger::Signal {
@@ -1500,7 +1517,7 @@ impl Editor {
                 if s.show && !s.pacer.is_vrr_active() {
                     let hwnd = s.hwnd;
                     s.pacer.ensure_nominal(hwnd);
-                    if s.pacer.on_signal_wake(Instant::now()) {
+                    if s.pacer.on_signal_wake(woke) {
                         let (sample, comp) = s.sample_for_stretch();
                         let _ = s
                             .pacer
@@ -1512,7 +1529,7 @@ impl Editor {
                 s.trace_trigger = trigger;
                 s.trace_woke_qpc = woke_qpc.or_else(|| Some(vblank_guard::qpc_now()));
             }
-            s.paint_logged();
+            s.paint_logged(took_signal);
         }
     }
 
@@ -1528,7 +1545,7 @@ impl Editor {
             return;
         }
         if s.recover() {
-            s.paint_logged();
+            s.paint_logged(false);
         }
     }
 }
@@ -4320,7 +4337,7 @@ impl State {
         self.whole = true;
         // At once, so the window never shows a stretched or missing frame while resized.
         self.place_chips();
-        self.paint_logged();
+        self.paint_logged(false);
     }
 
     /// WM_DPICHANGED, before the window takes its suggested rectangle (the window
@@ -4893,23 +4910,26 @@ impl State {
                     self.deferred = false;
                     return;
                 }
-                let _ = self.target.as_mut().map(Target::frame_ready);
+                let took_signal = self.target.as_mut().is_some_and(Target::frame_ready);
                 self.present_immediate_next = true;
                 if self.trace.is_some() {
                     self.trace_trigger = EditorTrigger::Input;
                     self.trace_woke_qpc = Some(vblank_guard::qpc_now());
                 }
-                self.paint_logged();
+                self.paint_logged(took_signal);
                 return;
             }
-            if driven && self.pacer.is_vrr_active() && self.last.is_some() && !in_hand {
+            if driven
+                && self.pacer.is_vrr_active()
+                && self.last.is_some()
+                && self.pacer.arm_drag_cooldown(now).is_some()
+            {
                 // Coalesce rapid drag input inside the minimum VRR interval onto a lazy
                 // one-shot timer (SyncInterval = 0) instead of falling onto frame_waitable
                 // (SyncInterval = 1), which would interleave non-discardable presents and
                 // build a multi-frame DWM queue backlog on FLIP_SEQUENTIAL swap chains.
                 self.schedule_pending = true;
                 self.deferred = true;
-                self.pacer.arm_drag_cooldown(now);
                 return;
             }
             self.pacer.disarm_cooldown();
@@ -4930,16 +4950,19 @@ impl State {
             return;
         }
         let target = &mut self.target;
+        let mut took_signal = false;
         // In hand, any signal over is taken too, so it does not count for a later frame.
         if presents_now(self.show, driven && !in_hand, || {
-            target.as_mut().is_some_and(Target::frame_ready)
+            let ready = target.as_mut().is_some_and(Target::frame_ready);
+            took_signal = ready;
+            ready
         }) || in_hand
         {
             if self.trace.is_some() {
                 self.trace_trigger = EditorTrigger::Input;
                 self.trace_woke_qpc = Some(vblank_guard::qpc_now());
             }
-            self.paint_logged();
+            self.paint_logged(took_signal);
         } else {
             self.deferred = true;
             if self.show {
@@ -5158,12 +5181,12 @@ impl State {
     /// Paints the frame; after a graphics reset (seen here or by another window sharing
     /// the renderer), recovers and tries once more. A device lost again then gives this
     /// frame up (the next one recovers again), so recovery never calls itself.
-    fn paint_logged(&mut self) {
-        if let Err(e) = self.paint_now() {
+    fn paint_logged(&mut self, took_signal: bool) {
+        if let Err(e) = self.paint_now_with(took_signal) {
             warn!("editor: cannot paint: {e}");
             if self.needs_recovery()
                 && self.recover()
-                && let Err(e) = self.paint_now()
+                && let Err(e) = self.paint_now_with(false)
             {
                 warn!("editor: cannot paint after the graphics reset; frame given up: {e}");
             }
@@ -5197,6 +5220,7 @@ impl State {
                 self.built_on = self.renderer.generation();
                 self.pacer.reset_session();
                 self.waitable_stale = false;
+                self.frame_in_hand = false;
                 self.target = Some(t);
                 self.image = Some(i);
                 self.whole = true;
@@ -5221,13 +5245,20 @@ impl State {
 
     /// Paints what waits ([`State::parts`], or everything) and presents it.
     fn paint_now(&mut self) -> Result<(), WinError> {
+        self.paint_now_with(false)
+    }
+
+    /// Like [`State::paint_now`], recording whether this turn actually consumed a swap-chain
+    /// waitable signal so unchanged ticks never bank a fictitious [`State::frame_in_hand`] credit.
+    fn paint_now_with(&mut self, took_signal: bool) -> Result<(), WinError> {
         let immediate = std::mem::take(&mut self.present_immediate_next);
+        let had_signal = took_signal || std::mem::take(&mut self.frame_in_hand);
         self.deferred = false;
         if std::mem::take(&mut self.schedule_pending) {
             self.collect_changes();
             if !self.whole && self.parts.is_empty() {
-                // The signal this frame came on was taken: kept for the next change.
-                self.frame_in_hand = true;
+                // Keep the display's signal only if one was actually taken for this turn.
+                self.frame_in_hand = had_signal;
                 self.anim_boost = None;
                 return Ok(());
             }
@@ -5245,8 +5276,8 @@ impl State {
             return Ok(());
         };
         let parts = (!self.whole && target.can_present_parts()).then(|| merge(&self.parts));
-        // Parts all off the window present nothing (a last frame asked for with none): the
-        // signal stays in hand as above.
+        // Parts all off the window present nothing (a last frame asked for with none): keep any
+        // real signal that was taken for this turn.
         let size = target.size();
         let bounds = Rect {
             left: 0,
@@ -5254,9 +5285,10 @@ impl State {
             right: size.w as i32,
             bottom: size.h as i32,
         };
-        self.frame_in_hand = parts
+        let skipped_present = parts
             .as_ref()
             .is_some_and(|p| p.iter().all(|r| r.intersect(&bounds).is_none()));
+        self.frame_in_hand = skipped_present && had_signal;
         let now = Instant::now();
         let tracing = self.trace.is_some();
         let paint_start_qpc = tracing.then(vblank_guard::qpc_now);
@@ -5320,7 +5352,7 @@ impl State {
         } else {
             now
         };
-        if presented.is_ok() && !self.frame_in_hand {
+        if presented.is_ok() && !skipped_present {
             if immediate {
                 self.waitable_stale = true;
             }
@@ -5328,7 +5360,7 @@ impl State {
         }
         if let (Some(trace), Some(start_qpc), Ok(())) =
             (&mut self.trace, paint_start_qpc, &presented)
-            && !self.frame_in_hand
+            && !skipped_present
         {
             let present_done_qpc = vblank_guard::qpc_now();
             let dirty_px = match &parts {
@@ -6274,7 +6306,7 @@ mod tests {
         let mut s = e.state.borrow_mut();
         s.lose_paints = (3, 0);
         s.whole = true;
-        s.paint_logged();
+        s.paint_logged(false);
         assert_eq!(s.lose_paints, (1, 2), "(losses left, paints tried)");
     }
 
@@ -9504,5 +9536,270 @@ mod tests {
             markup_syncs.len() >= 2 && markup_syncs.iter().all(|&s| s == "0"),
             "confirmed-VRR markup drag frames must never interleave sync_interval=1; got {markup_syncs:?}"
         );
+    }
+
+    /// Failing-first test: while a VRR drag cooldown timer is armed, a foreign window's wake
+    /// (with a ready swap chain) and an early wait timeout must not paint early, cancel the
+    /// cooldown, consume waitable credits, or interleave `sync_interval = 1`. Once the cooldown
+    /// deadline passes, a timeout fallback must still present with `sync_interval = 0`.
+    #[test]
+    fn editor_vrr_armed_cooldown_ignores_foreign_wakes_and_early_timeouts() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-ed-vrr-foreign-wake-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("trace.csv");
+        let e = animated_editor_with_text(false);
+        let freq = vblank_guard::qpc_freq();
+        let waitable = {
+            let mut s = e.state.borrow_mut();
+            // 80 ms nominal -> 80 ms VRR drag cooldown interval so Move 1 retires onto
+            // `frame_waitable` well before the cooldown deadline expires.
+            s.pacer
+                .set_nominal_for_test(Some(Duration::from_millis(80)));
+            s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 33));
+            s.paint_now().unwrap();
+            s.show = true;
+            let stretched = (freq as f64 / 5.0).round() as u64;
+            assert!(s.pacer.observe_stretch(
+                None,
+                Some(compositor_stats::DetailedCounts {
+                    frame: 10,
+                    presents: 10,
+                    refreshes: 10,
+                    vblank_duration: stretched,
+                    presented_time: 1_000_000,
+                }),
+                freq,
+            ));
+            s.target.as_ref().and_then(Target::frame_waitable).unwrap()
+        };
+
+        click(&e, ControlId::Pen);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+
+        let p0 = over(&e, 40.0, 40.0);
+        let p1 = over(&e, 75.0, 50.0);
+        let p2 = over(&e, 115.0, 62.0);
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+
+        // Wait past 80 ms so Move 1 presents immediately with sync_interval = 0.
+        std::thread::sleep(Duration::from_millis(90));
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
+        assert!(
+            e.frame_waits().is_none(),
+            "post-gap VRR drag move presents immediately"
+        );
+
+        // Let Move 1 retire so `frame_waitable` holds a ready credit while still well inside
+        // the 80 ms cooldown interval.
+        {
+            let s = e.state.borrow();
+            let _ = s
+                .target
+                .as_ref()
+                .map(|t| t.wait_for_gpu(Duration::from_millis(200)));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Rapid move inside the 80 ms cooldown interval arms the drag cooldown timer.
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
+        let cd_h = e
+            .frame_waits()
+            .expect("rapid VRR move inside interval must arm drag cooldown");
+        assert_ne!(cd_h, waitable);
+
+        let taken_before = e.state.borrow().target.as_ref().unwrap().signals_taken();
+
+        // 1. Foreign window wake (e.g. a toast or second editor) with our swap chain ready
+        //    must NOT paint early, must NOT cancel cooldown, and must NOT consume credits.
+        let foreign = HANDLE(0x1234 as *mut std::ffi::c_void);
+        assert_ne!(foreign, cd_h);
+        assert_ne!(foreign, waitable);
+        e.on_frame(Some(foreign));
+        assert_eq!(
+            e.frame_waits(),
+            Some(cd_h),
+            "foreign wake must leave armed drag cooldown exclusive"
+        );
+        assert_eq!(
+            e.state.borrow().target.as_ref().unwrap().signals_taken(),
+            taken_before,
+            "foreign wake must not drain swap-chain credits while cooldown is armed"
+        );
+
+        // 2. Early timeout (`None`, e.g. 1 ms OCR poll limit) before the cooldown deadline
+        //    must also leave cooldown armed without painting early or consuming credits.
+        e.on_frame(None);
+        assert_eq!(
+            e.frame_waits(),
+            Some(cd_h),
+            "early timeout before cooldown deadline must not bypass drag pacing"
+        );
+        assert_eq!(
+            e.state.borrow().target.as_ref().unwrap().signals_taken(),
+            taken_before,
+            "early timeout must not drain swap-chain credits while cooldown is armed"
+        );
+
+        // 3. Once the cooldown deadline has elapsed, a timeout fallback must fire the frame
+        //    with sync_interval = 0 and drain the swap chain's ready credit.
+        std::thread::sleep(Duration::from_millis(70));
+        e.on_frame(None);
+        assert!(
+            e.frame_waits().is_none(),
+            "past-deadline timeout fallback must paint and disarm cooldown"
+        );
+        let taken_after = e.state.borrow().target.as_ref().unwrap().signals_taken();
+        assert!(
+            taken_after > taken_before,
+            "swap chain had a ready credit ({taken_before} -> {taken_after}) that foreign/early wakes left untouched"
+        );
+
+        send(&e, WM_LBUTTONUP, 0, p2);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+        {
+            let mut s = e.state.borrow_mut();
+            if let Some(t) = s.trace.as_mut() {
+                t.flush();
+            }
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let markup_syncs: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.starts_with("window,"))
+            .map(|l| l.split(',').collect::<Vec<_>>())
+            .filter(|r| r.get(2).copied() == Some("markup"))
+            .filter_map(|r| r.get(11).copied())
+            .collect();
+        assert!(
+            markup_syncs.len() >= 2 && markup_syncs.iter().all(|&s| s == "0"),
+            "foreign wake and timeout fallback must never interleave sync_interval=1; got {markup_syncs:?}"
+        );
+    }
+
+    /// Failing-first test: an unchanged cooldown timer tick must only keep `frame_in_hand`
+    /// when `Target::frame_ready()` actually drained a swap-chain credit, never banking a
+    /// fictitious credit when the drain took zero signals.
+    #[test]
+    fn editor_vrr_unchanged_cooldown_tick_tracks_credits_without_banking_fictitious_signal() {
+        let e = animated_editor_with_text(false);
+        let freq = vblank_guard::qpc_freq();
+        {
+            let mut s = e.state.borrow_mut();
+            s.pacer
+                .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
+            s.paint_now().unwrap();
+            s.show = true;
+            let stretched = (freq as f64 / 60.0).round() as u64;
+            assert!(s.pacer.observe_stretch(
+                None,
+                Some(compositor_stats::DetailedCounts {
+                    frame: 10,
+                    presents: 10,
+                    refreshes: 10,
+                    vblank_duration: stretched,
+                    presented_time: 1_000_000,
+                }),
+                freq,
+            ));
+        }
+
+        click(&e, ControlId::Pen);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+
+        let p0 = over(&e, 40.0, 40.0);
+        let p1 = over(&e, 90.0, 55.0);
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
+        if let Some(h) = e.frame_waits() {
+            e.on_frame(Some(h));
+        }
+
+        // Present one VRR frame and let it fully retire, then drain all waitable credits so
+        // zero credits remain on the swap chain.
+        std::thread::sleep(Duration::from_millis(10));
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
+        let (taken_empty, cd_h) = {
+            let mut s = e.state.borrow_mut();
+            let _ = s
+                .target
+                .as_ref()
+                .map(|t| t.wait_for_gpu(Duration::from_millis(200)));
+            std::thread::sleep(Duration::from_millis(25));
+            let _ = s.target.as_mut().map(Target::frame_ready);
+            assert!(
+                !s.target.as_mut().unwrap().frame_ready(),
+                "swap chain must have zero remaining waitable credits"
+            );
+            s.frame_in_hand = false;
+            s.whole = false;
+            s.parts.clear();
+            s.schedule_pending = true;
+            s.deferred = true;
+            let cd = s.pacer.arm_drag_cooldown(Instant::now()).unwrap();
+            (s.target.as_ref().unwrap().signals_taken(), cd)
+        };
+
+        // Cooldown fires with zero credits available and nothing changed -> must NOT bank
+        // a fictitious credit in `frame_in_hand`.
+        e.on_frame(Some(cd_h));
+        {
+            let s = e.state.borrow();
+            assert_eq!(
+                s.target.as_ref().unwrap().signals_taken(),
+                taken_empty,
+                "drain must report zero credits taken when waitable was empty"
+            );
+            assert!(
+                !s.frame_in_hand,
+                "unchanged cooldown tick with zero drained credits must not bank frame_in_hand"
+            );
+        }
+
+        // Now present another frame, wait for a real retirement credit to land on `frame_waitable`,
+        // and fire an unchanged cooldown tick -> the drain takes >= 1 real credit, so
+        // `frame_in_hand` MUST preserve that real credit.
+        let p2 = over(&e, 140.0, 70.0);
+        std::thread::sleep(Duration::from_millis(10));
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
+        let (taken_ready, cd_h2) = {
+            let mut s = e.state.borrow_mut();
+            let _ = s
+                .target
+                .as_ref()
+                .map(|t| t.wait_for_gpu(Duration::from_millis(200)));
+            std::thread::sleep(Duration::from_millis(25));
+            s.frame_in_hand = false;
+            s.whole = false;
+            s.parts.clear();
+            s.schedule_pending = true;
+            s.deferred = true;
+            let cd = s.pacer.arm_drag_cooldown(Instant::now()).unwrap();
+            (s.target.as_ref().unwrap().signals_taken(), cd)
+        };
+        e.on_frame(Some(cd_h2));
+        {
+            let s = e.state.borrow();
+            assert!(
+                s.target.as_ref().unwrap().signals_taken() > taken_ready,
+                "unchanged cooldown tick should drain the real retirement credit"
+            );
+            assert!(
+                s.frame_in_hand,
+                "unchanged cooldown tick that actually drained a credit must preserve frame_in_hand"
+            );
+        }
+        send(&e, WM_LBUTTONUP, 0, p2);
     }
 }
