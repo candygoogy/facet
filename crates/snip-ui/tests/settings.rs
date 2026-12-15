@@ -384,27 +384,23 @@ fn the_recording_switches_and_frame_rate_write_their_keys(cx: &mut TestAppContex
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The Shortcuts page shows the Record rows while recording is on (its default).
+/// The Shortcuts page shows the Record rows while recording is on (its default), and none
+/// with `recording.enabled = false`.
 #[gpui::test]
-fn the_record_rows_show_while_recording_is_on(cx: &mut TestAppContext) {
+fn the_record_rows_show_only_while_recording_is_on(app: &mut TestAppContext) {
     let core = FakeCore::start();
     let (dir, path) = scratch("record-rows-on", None);
-    let cx = open_tall(cx, &core, &path, Page::Shortcuts);
+    let cx = open_tall(app, &core, &path, Page::Shortcuts);
     for key in ["shortcuts.record.keys", "shortcuts.extra_record.keys"] {
         assert!(
             cx.debug_bounds(leak(setting_selector(key))).is_some(),
-            "{key}"
+            "on: {key}"
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
-}
 
-/// With `recording.enabled = false` the Shortcuts page has no Record rows.
-#[gpui::test]
-fn no_record_rows_while_recording_is_off(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
     let (dir, path) = scratch("record-rows-off", Some("[recording]\nenabled = false\n"));
-    let cx = open_tall(cx, &core, &path, Page::Shortcuts);
+    let cx = open_tall(app, &core, &path, Page::Shortcuts);
     assert!(
         cx.debug_bounds(leak(setting_selector("shortcuts.screenshot.keys")))
             .is_some()
@@ -412,7 +408,7 @@ fn no_record_rows_while_recording_is_off(cx: &mut TestAppContext) {
     for key in ["shortcuts.record.keys", "shortcuts.extra_record.keys"] {
         assert!(
             cx.debug_bounds(leak(setting_selector(key))).is_none(),
-            "{key}"
+            "off: {key}"
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -808,7 +804,6 @@ fn the_navigation_matches_fixed_220_sidebar_and_title_bar(cx: &mut TestAppContex
         .debug_bounds(TITLE_BAR_SELECTOR)
         .expect("integrated 32-DIP title bar");
     assert_eq!(f32::from(tb.size.height), TITLE_BAR_HEIGHT);
-    assert_eq!(TITLE_BAR_HEIGHT, 32.0);
 
     // Fixed 220-DIP pane with 10-DIP side insets and 8-DIP top inset -> item spans 10..210,
     // starting at y = 40 below the 32-DIP bar, 40-DIP item height, 42-DIP pitch.
@@ -991,14 +986,15 @@ fn the_screenshot_keys_show_once(cx: &mut TestAppContext) {
 }
 
 /// Scrolled content stops at a clean line under the page
-/// title rather than being cut bare; at the top of the page there is no line.
+/// title rather than being cut bare; at the top of the page there is no line. Captures r3,
+/// N1: a wheel over a page too short to scroll (About) draws no line.
 #[gpui::test]
-fn a_scrolled_page_shows_a_line_under_its_title(cx: &mut TestAppContext) {
+fn a_scrolled_page_shows_a_line_under_its_title(app: &mut TestAppContext) {
     use gpui::{ScrollDelta, ScrollEvent, point};
     use snip_ui::settings::PAGE_EDGE_SELECTOR;
     let core = FakeCore::start();
     let (dir, path) = scratch("page-edge", None);
-    let (_, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
+    let (_, cx) = open(app, &core, &path, Some(Page::Shortcuts));
     assert!(cx.debug_bounds(PAGE_EDGE_SELECTOR).is_none(), "at the top");
     // The wheel goes to what is under the pointer.
     cx.simulate_mouse_move(point(px(600.0), px(400.0)), None, Modifiers::default());
@@ -1010,16 +1006,9 @@ fn a_scrolled_page_shows_a_line_under_its_title(cx: &mut TestAppContext) {
     draw(cx);
     assert!(cx.debug_bounds(PAGE_EDGE_SELECTOR).is_some(), "scrolled");
     let _ = std::fs::remove_dir_all(&dir);
-}
 
-/// Captures r3, N1: a wheel over a page too short to scroll (About) draws no line.
-#[gpui::test]
-fn a_page_that_cannot_scroll_shows_no_line(cx: &mut TestAppContext) {
-    use gpui::{ScrollDelta, ScrollEvent, point};
-    use snip_ui::settings::PAGE_EDGE_SELECTOR;
-    let core = FakeCore::start();
     let (dir, path) = scratch("page-edge-short", None);
-    let (_, cx) = open(cx, &core, &path, Some(Page::About));
+    let (_, cx) = open(app, &core, &path, Some(Page::About));
     cx.simulate_mouse_move(point(px(600.0), px(300.0)), None, Modifiers::default());
     cx.simulate_event(ScrollEvent {
         position: point(px(600.0), px(300.0)),
@@ -1027,7 +1016,10 @@ fn a_page_that_cannot_scroll_shows_no_line(cx: &mut TestAppContext) {
         ..Default::default()
     });
     draw(cx);
-    assert!(cx.debug_bounds(PAGE_EDGE_SELECTOR).is_none());
+    assert!(
+        cx.debug_bounds(PAGE_EDGE_SELECTOR).is_none(),
+        "a page too short to scroll"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

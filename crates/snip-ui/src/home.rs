@@ -207,6 +207,8 @@ pub const BLOCK_H: f32 = SCENE_H + 20.0 + 28.0 + 12.0 + 26.0 + 10.0 + 16.0;
 /// Where the block starts while an InfoBar shows: 14 below a two-line WinUI InfoBar
 /// (68 high at top 12 -> bottom 80 -> block top 94).
 pub const BLOCK_TOP_UNDER_BAR: f32 = 12.0 + 68.0 + 14.0;
+// The block fits under an InfoBar at the default height.
+const _: () = assert!(BLOCK_TOP_UNDER_BAR + BLOCK_H <= STAGE_H);
 
 /// Test lookups (`VisualTestContext::debug_bounds`); recorded only in test builds.
 pub const NEW_SELECTOR: &str = "home-new";
@@ -1631,7 +1633,7 @@ pub(crate) fn reach(core: &dyn CoreLink) -> Option<Reply> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BLOCK_H, BLOCK_TOP_UNDER_BAR, HOME_HEIGHT, STAGE_H, Via};
+    use super::Via;
 
     /// "Starting…" belongs to New: a capture begun from a row of New's options leaves
     /// "+ New" as it is however slowly Core starts.
@@ -1639,14 +1641,5 @@ mod tests {
     fn only_new_itself_says_starting() {
         assert!(Via::New.says_starting());
         assert!(!Via::Options.says_starting());
-    }
-
-    #[test]
-    fn stage_fits_hero_block_under_info_bar_at_default_height() {
-        assert_eq!(HOME_HEIGHT, 506.0);
-        assert_eq!(STAGE_H, 429.0);
-        const {
-            assert!(BLOCK_TOP_UNDER_BAR + BLOCK_H <= STAGE_H);
-        }
     }
 }

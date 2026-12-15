@@ -892,11 +892,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn deactivated_opacity_matches_winui3() {
-        assert_eq!(super::DEACTIVATED_OPACITY, 0.5);
-    }
-
     #[gpui::test]
     fn title_bar_inactive_dims_title_and_caption_and_hc_stays_opaque(cx: &mut TestAppContext) {
         let (_, cx) = cx.add_window_view(|_, _| BarHost {
@@ -913,6 +908,11 @@ mod tests {
             !window.is_window_active()
         });
         assert!(inactive, "test window renders cleanly when inactive");
+        assert_eq!(
+            super::DEACTIVATED_OPACITY,
+            0.5,
+            "WinUI 3's inactive caption opacity"
+        );
 
         cx.update(|window, _| {
             window.activate_window();
