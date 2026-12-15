@@ -434,14 +434,13 @@ impl ToolState {
 
     /// Picture pixels touched since the last call, for partial presents. `None` if none.
     pub fn changed_area(&mut self) -> Option<RectF> {
-        std::mem::take(&mut self.changed)
-            .into_iter()
-            .reduce(|a, b| a.union(&b))
+        self.changed_areas().reduce(|a, b| a.union(&b))
     }
 
     /// [`ToolState::changed_area`] as up to [`CHANGED_PARTS`] rectangles that cover it.
-    pub fn changed_areas(&mut self) -> Vec<RectF> {
-        std::mem::take(&mut self.changed)
+    /// Drain them so the next pointer move can reuse their storage.
+    pub fn changed_areas(&mut self) -> std::vec::Drain<'_, RectF> {
+        self.changed.drain(..)
     }
 
     fn history_step(&mut self, doc: &mut Document, step: fn(&mut Document) -> bool) -> Effect {
@@ -1350,6 +1349,19 @@ mod tests {
     }
 
     #[test]
+    fn taking_dirty_areas_keeps_the_buffer_for_the_next_move() {
+        let (mut t, mut d) = setup(Tool::Pen);
+        t.on_input(&mut d, Input::Down(p(0.0, 0.0)), NO);
+        let mut cold_moves = 0;
+        for i in 1..=50 {
+            drop(t.changed_areas());
+            cold_moves += usize::from(t.changed.capacity() == 0);
+            t.on_input(&mut d, Input::Move(p(i as f32 * 2.0, 0.0)), NO);
+        }
+        assert_eq!(cold_moves, 0);
+    }
+
+    #[test]
     fn a_shape_moved_far_marks_where_it_was_and_where_it_is_not_between() {
         // Two rectangles, not their union.
         let (mut t, mut d) = setup(Tool::Shape(ShapeKind::Rectangle));
@@ -1359,6 +1371,7 @@ mod tests {
         let _ = t.changed_areas();
         t.on_input(&mut d, Input::Move(p(70.0, 80.0)), NO);
         let parts = t.changed_areas();
+        let parts = parts.as_slice();
         assert_eq!(parts.len(), 2, "{parts:?}");
         let between = p(50.0, 50.0);
         assert!(
