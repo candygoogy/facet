@@ -553,6 +553,9 @@ struct Ctx {
     ending: Arc<AtomicU8>,
     /// The first frame written, for the owner ([`Recorder::first_frame`]).
     first: Arc<Mutex<Option<SharedTexture>>>,
+    /// Signalled once when `run` enters the post-stop `sound_done` wait loop.
+    #[cfg(test)]
+    on_sound_wait: Option<Sender<()>>,
 }
 
 /// A texture handed from the frame thread to the owner.
@@ -995,6 +998,12 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
     }
     let stopping = Instant::now();
     let deadline = stopping + SOUND_DONE_WAIT;
+    #[cfg(test)]
+    if sound_done.is_none()
+        && let Some(tx) = &ctx.on_sound_wait
+    {
+        let _ = tx.send(());
+    }
     while sound_done.is_none() {
         let left = deadline.saturating_duration_since(Instant::now());
         match ctx.rx.recv_timeout(left) {
@@ -1994,6 +2003,8 @@ impl Recorder {
             fps: job.fps,
             ending: Arc::clone(&ending),
             first: Arc::clone(&first),
+            #[cfg(test)]
+            on_sound_wait: None,
         };
         let (d, j) = (device.device().clone(), job.clone());
         let thread = std::thread::Builder::new()
@@ -2470,6 +2481,7 @@ mod tests {
                 fps: 60,
                 ending: Arc::new(AtomicU8::new(KEEP)),
                 first: Arc::new(Mutex::new(None)),
+                on_sound_wait: None,
             },
             tx,
             sound,
@@ -3064,12 +3076,16 @@ mod tests {
         // Case A: Sound arrives during the post-stop `while sound_done.is_none()` wait.
         for (err_kind, expect_disk_full) in [(SimErr::DiskFull, true), (SimErr::Disk, false)] {
             let mut r = rig(u64::MAX);
+            let (wait_tx, wait_rx) = mpsc::channel();
+            r.ctx.on_sound_wait = Some(wait_tx);
             r.ctx.path = dir.join(format!("unit-audio-post-stop-{pid}.mp4"));
             std::fs::write(&r.ctx.path, b"header").unwrap();
             let s = audio::now() - S;
             let tx = r.tx.clone();
             let sender = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(20));
+                wait_rx
+                    .recv()
+                    .expect("run must enter the post-stop sound_done wait loop");
                 tx.send(ToFrames::Sound(vec![0.1, -0.1], 0)).unwrap();
                 tx.send(ToFrames::SoundDone(false)).unwrap();
             });
@@ -3083,6 +3099,8 @@ mod tests {
                 ..Written::default()
             };
             let ended = run(&mut feed, &mut out, &r.ctx, Primed::default());
+            // Drop the hook sender so `sender` cannot block if `run` ever skips the wait loop.
+            r.ctx.on_sound_wait = None;
             sender.join().unwrap();
             let _ = std::fs::remove_file(&r.ctx.path);
             assert_eq!(out.sound_blocks, 1);

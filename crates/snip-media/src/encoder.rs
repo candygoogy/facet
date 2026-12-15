@@ -10,7 +10,14 @@ use std::path::Path;
 use snip_geometry::Size;
 use snip_geometry::video::{even_size, uses_hardware_encoder};
 use windows::Win32::Foundation::{
-    E_NOTIMPL, ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL, HGLOBAL, RECT,
+    E_NOTIMPL, ERROR_ACCESS_DENIED, ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_CRC,
+    ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED, ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND,
+    ERROR_HANDLE_DISK_FULL, ERROR_IO_DEVICE, ERROR_LOCK_VIOLATION, ERROR_NETNAME_DELETED,
+    ERROR_NETWORK_ACCESS_DENIED, ERROR_NETWORK_BUSY, ERROR_NETWORK_UNREACHABLE, ERROR_NOT_READY,
+    ERROR_PATH_NOT_FOUND, ERROR_READ_FAULT, ERROR_SHARING_VIOLATION, ERROR_UNEXP_NET_ERR,
+    ERROR_WRITE_FAULT, ERROR_WRITE_PROTECT, HGLOBAL, RECT, STG_E_ACCESSDENIED,
+    STG_E_DISKISWRITEPROTECTED, STG_E_FILENOTFOUND, STG_E_LOCKVIOLATION, STG_E_MEDIUMFULL,
+    STG_E_PATHNOTFOUND, STG_E_READFAULT, STG_E_SHAREVIOLATION, STG_E_WRITEFAULT,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
@@ -32,24 +39,25 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
     IMF2DBuffer, IMFAttributes, IMFByteStream, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer,
     IMFMediaType, IMFSample, IMFSinkWriter, IMFSinkWriterEx, IMFTransform,
-    IMFVideoSampleAllocatorEx, MF_E_SAMPLEALLOCATOR_EMPTY, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
-    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
-    MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SA_D3D11_BINDFLAGS,
-    MF_SINK_WRITER_D3D_MANAGER, MF_SINK_WRITER_DISABLE_THROTTLING, MF_SINK_WRITER_STATISTICS,
-    MF_TRANSCODE_CONTAINERTYPE, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
-    MFCreateAttributes, MFCreateMFByteStreamOnStream, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFCreateSinkWriterFromURL, MFCreateVideoSampleAllocatorEx, MFMediaType_Audio,
-    MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_FULL, MFShutdown, MFStartup,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_HARDWARE_URL_Attribute, MFTranscodeContainerType_FMPEG4,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
-    MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, eAVEncH264VProfile_High,
+    IMFVideoSampleAllocatorEx, MF_E_NET_WRITE, MF_E_SAMPLEALLOCATOR_EMPTY,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SA_D3D11_BINDFLAGS, MF_SINK_WRITER_D3D_MANAGER, MF_SINK_WRITER_DISABLE_THROTTLING,
+    MF_SINK_WRITER_STATISTICS, MF_TRANSCODE_CONTAINERTYPE, MF_VERSION, MFAudioFormat_AAC,
+    MFAudioFormat_PCM, MFCreateAttributes, MFCreateMFByteStreamOnStream, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+    MFCreateVideoSampleAllocatorEx, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
+    MFSTARTUP_FULL, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_HARDWARE_URL_Attribute, MFTranscodeContainerType_FMPEG4, MFVideoFormat_H264,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+    MFVideoTransferMatrix_BT709, eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::core::{GUID, HSTRING, Interface, PCWSTR};
+use windows::core::{GUID, HRESULT, HSTRING, Interface, PCWSTR};
 
 use crate::deferred::Deferred;
 use crate::timeline::{TICKS_PER_SECOND, Ticks, bitrate_bps, frame_duration, nearest_frame};
@@ -150,12 +158,54 @@ impl Drop for MfRuntime {
     }
 }
 
-/// A Media Foundation failure as a `MediaError`: a full disk is `DiskFull`, the rest `Encoder`.
+const DISK_FULL_CODES: &[HRESULT] = &[
+    ERROR_DISK_FULL.to_hresult(),
+    ERROR_HANDLE_DISK_FULL.to_hresult(),
+    STG_E_MEDIUMFULL,
+];
+
+const DISK_IO_CODES: &[HRESULT] = &[
+    ERROR_FILE_NOT_FOUND.to_hresult(),
+    ERROR_PATH_NOT_FOUND.to_hresult(),
+    // Also matches E_ACCESSDENIED (0x80070005).
+    ERROR_ACCESS_DENIED.to_hresult(),
+    ERROR_WRITE_PROTECT.to_hresult(),
+    ERROR_NOT_READY.to_hresult(),
+    ERROR_CRC.to_hresult(),
+    ERROR_WRITE_FAULT.to_hresult(),
+    ERROR_READ_FAULT.to_hresult(),
+    ERROR_SHARING_VIOLATION.to_hresult(),
+    ERROR_LOCK_VIOLATION.to_hresult(),
+    ERROR_BAD_NETPATH.to_hresult(),
+    ERROR_NETWORK_BUSY.to_hresult(),
+    ERROR_DEV_NOT_EXIST.to_hresult(),
+    ERROR_UNEXP_NET_ERR.to_hresult(),
+    ERROR_NETNAME_DELETED.to_hresult(),
+    ERROR_NETWORK_ACCESS_DENIED.to_hresult(),
+    ERROR_BAD_NET_NAME.to_hresult(),
+    ERROR_IO_DEVICE.to_hresult(),
+    ERROR_DEVICE_NOT_CONNECTED.to_hresult(),
+    ERROR_NETWORK_UNREACHABLE.to_hresult(),
+    STG_E_FILENOTFOUND,
+    STG_E_PATHNOTFOUND,
+    STG_E_ACCESSDENIED,
+    STG_E_DISKISWRITEPROTECTED,
+    STG_E_WRITEFAULT,
+    STG_E_READFAULT,
+    STG_E_SHAREVIOLATION,
+    STG_E_LOCKVIOLATION,
+    MF_E_NET_WRITE,
+];
+
+/// A Media Foundation failure as a `MediaError`: a full disk is `DiskFull`, file or storage I/O
+/// failures are `Disk`, and the rest are `Encoder`.
 pub(crate) fn mf(context: &'static str) -> impl FnOnce(windows::core::Error) -> MediaError {
     move |e| {
         let code = e.code();
-        if code == ERROR_DISK_FULL.to_hresult() || code == ERROR_HANDLE_DISK_FULL.to_hresult() {
+        if DISK_FULL_CODES.contains(&code) {
             MediaError::DiskFull
+        } else if DISK_IO_CODES.contains(&code) {
+            MediaError::Disk(format!("{context}: {e}"))
         } else {
             MediaError::Encoder(format!("{context}: {e}"))
         }
@@ -1403,6 +1453,93 @@ mod tests {
         for (&v, &pair) in samples.iter().zip(bytes.as_chunks::<2>().0) {
             let expected = (v.clamp(-1.0, 1.0) * 32767.0).round_ties_even() as i16;
             assert_eq!(i16::from_le_bytes(pair), expected, "sample {v}");
+        }
+    }
+
+    #[test]
+    fn mf_maps_disk_full_file_io_and_encoder_hresults() {
+        use windows::Win32::Foundation::{
+            E_ACCESSDENIED, E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, E_UNEXPECTED, ERROR_ACCESS_DENIED,
+            ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH, ERROR_CRC, ERROR_DEV_NOT_EXIST,
+            ERROR_DEVICE_NOT_CONNECTED, ERROR_DISK_FULL, ERROR_FILE_NOT_FOUND,
+            ERROR_HANDLE_DISK_FULL, ERROR_IO_DEVICE, ERROR_LOCK_VIOLATION, ERROR_NETNAME_DELETED,
+            ERROR_NETWORK_ACCESS_DENIED, ERROR_NETWORK_BUSY, ERROR_NETWORK_UNREACHABLE,
+            ERROR_NOT_READY, ERROR_PATH_NOT_FOUND, ERROR_READ_FAULT, ERROR_SHARING_VIOLATION,
+            ERROR_UNEXP_NET_ERR, ERROR_WRITE_FAULT, ERROR_WRITE_PROTECT, STG_E_ACCESSDENIED,
+            STG_E_DISKISWRITEPROTECTED, STG_E_FILENOTFOUND, STG_E_LOCKVIOLATION, STG_E_MEDIUMFULL,
+            STG_E_PATHNOTFOUND, STG_E_READFAULT, STG_E_SHAREVIOLATION, STG_E_WRITEFAULT,
+        };
+        use windows::Win32::Media::MediaFoundation::{
+            MF_E_INVALIDMEDIATYPE, MF_E_NET_WRITE, MF_E_NOTACCEPTING, MF_E_SHUTDOWN,
+            MF_E_TRANSFORM_TYPE_NOT_SET,
+        };
+
+        for code in [
+            ERROR_DISK_FULL.to_hresult(),
+            ERROR_HANDLE_DISK_FULL.to_hresult(),
+            STG_E_MEDIUMFULL,
+        ] {
+            let err = mf("Finalize")(windows::core::Error::from(code));
+            assert!(
+                matches!(err, MediaError::DiskFull),
+                "expected DiskFull for {code:?}, got {err:?}"
+            );
+        }
+
+        for code in [
+            ERROR_WRITE_FAULT.to_hresult(),
+            ERROR_ACCESS_DENIED.to_hresult(),
+            E_ACCESSDENIED,
+            ERROR_SHARING_VIOLATION.to_hresult(),
+            ERROR_LOCK_VIOLATION.to_hresult(),
+            ERROR_BAD_NETPATH.to_hresult(),
+            ERROR_NETWORK_BUSY.to_hresult(),
+            ERROR_UNEXP_NET_ERR.to_hresult(),
+            ERROR_NETNAME_DELETED.to_hresult(),
+            ERROR_NETWORK_ACCESS_DENIED.to_hresult(),
+            ERROR_BAD_NET_NAME.to_hresult(),
+            ERROR_NETWORK_UNREACHABLE.to_hresult(),
+            ERROR_DEV_NOT_EXIST.to_hresult(),
+            ERROR_DEVICE_NOT_CONNECTED.to_hresult(),
+            ERROR_NOT_READY.to_hresult(),
+            ERROR_FILE_NOT_FOUND.to_hresult(),
+            ERROR_PATH_NOT_FOUND.to_hresult(),
+            ERROR_IO_DEVICE.to_hresult(),
+            ERROR_CRC.to_hresult(),
+            ERROR_WRITE_PROTECT.to_hresult(),
+            ERROR_READ_FAULT.to_hresult(),
+            STG_E_WRITEFAULT,
+            STG_E_ACCESSDENIED,
+            STG_E_SHAREVIOLATION,
+            STG_E_LOCKVIOLATION,
+            STG_E_DISKISWRITEPROTECTED,
+            STG_E_FILENOTFOUND,
+            STG_E_PATHNOTFOUND,
+            STG_E_READFAULT,
+            MF_E_NET_WRITE,
+        ] {
+            let err = mf("WriteSample video")(windows::core::Error::from(code));
+            assert!(
+                matches!(err, MediaError::Disk(ref msg) if msg.starts_with("WriteSample video:")),
+                "expected Disk for {code:?}, got {err:?}"
+            );
+        }
+
+        for code in [
+            E_FAIL,
+            E_INVALIDARG,
+            E_UNEXPECTED,
+            E_OUTOFMEMORY,
+            MF_E_INVALIDMEDIATYPE,
+            MF_E_TRANSFORM_TYPE_NOT_SET,
+            MF_E_SHUTDOWN,
+            MF_E_NOTACCEPTING,
+        ] {
+            let err = mf("WriteSample video")(windows::core::Error::from(code));
+            assert!(
+                matches!(err, MediaError::Encoder(ref msg) if msg.starts_with("WriteSample video:")),
+                "expected Encoder for {code:?}, got {err:?}"
+            );
         }
     }
 }
