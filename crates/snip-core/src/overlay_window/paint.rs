@@ -444,6 +444,7 @@ impl State {
                 toast,
                 notice,
                 snap_guides: s.magnetic.view_guides(now, s.last_pointer, s.animations),
+                selection_on_marks: false,
             }
         };
         let mut fades_started: Option<Instant> = None;
@@ -526,6 +527,22 @@ impl State {
             let tip = s.hint.as_ref().map(|(t, _)| t).or(s.hint_leaving.as_ref());
             tip.zip(opacity)
         };
+        let freeze_exit = exiting && !held && !record_handoff;
+        let snap_guides_now = (!exiting && !picking)
+            .then(|| s.magnetic.view_guides(now, s.last_pointer, s.animations))
+            .flatten();
+        let want_selection_now = (!pictures_only && !freeze_exit)
+            .then(|| {
+                snip_render::selection_line_of(
+                    selection,
+                    &motion,
+                    sel_extractor.as_ref(),
+                    snap_guides_now,
+                    s.accent,
+                    exiting,
+                )
+            })
+            .flatten();
         // What every window's frame key shares, hashed once for this pass at the first
         // window that needs a key ([`frame_key_shared`]).
         let mut shared_key: Option<DefaultHasher> = None;
@@ -533,16 +550,26 @@ impl State {
             if w.image.is_none() || !pick(w) {
                 continue;
             }
-            let Some(image) = &w.image else { continue };
             let origin = w.monitor.bounds;
+            if want_selection_now.is_none() && !freeze_exit {
+                w.selection_line.fallback_marks = false;
+            }
+            let mut selection_on_marks = if freeze_exit {
+                w.marks
+                    .presented
+                    .as_ref()
+                    .is_some_and(Footprint::selection_on_marks)
+            } else {
+                w.selection_line.fallback_marks
+            };
             // The compositor's dim, in window pixels; `None` when the marks layer paints it.
-            // While the colour picker fades the dim out (`picker_fading_out`), keep the
-            // underlying selection's bands so DirectComposition smoothly fades them to 0
-            // instead of snapping them off; once at 0 (or with animations off) clear them.
-            // Over a window its hole is the light, flying with the line: the bands are
-            // committed with each of the flight's frames, on whole pixels, and nothing is
-            // painted.
-            let bands = if picker_fading_out {
+            // On an ordinary exit (`freeze_exit`), dim bands stay frozen at the last displayed
+            // geometry right alongside `SelectionLine`, `marks`, `ZoneLine`, and `UnderlayLayer`
+            // so a release straight into instant copy (or cancel after an unpresented move)
+            // can never split dim and outline on the way out.
+            let mut bands = if freeze_exit || selection_on_marks {
+                None
+            } else if picker_fading_out {
                 Some(
                     dim_bands(&s.selection, &motion.marks, origin)
                         .map(|b| b.map(|r| r.translate(-origin.left, -origin.top)))
@@ -554,10 +581,22 @@ impl State {
                 dim_bands(selection, &motion.marks, origin)
                     .map(|b| b.map(|r| r.translate(-origin.left, -origin.top)))
             };
-            let wanted = bands.map_or([None; 4], |b| b.map(|r| Some(r).filter(|r| !r.is_empty())));
-            let bands_due = w.stack.bands() != wanted;
-            let painted_dim = bands.is_none();
-            let dim = if picking {
+            let mut bands_due = if freeze_exit {
+                false
+            } else {
+                let wanted =
+                    bands.map_or([None; 4], |b| b.map(|r| Some(r).filter(|r| !r.is_empty())));
+                w.stack.bands() != wanted
+            };
+            let mut painted_dim = if freeze_exit {
+                w.marks
+                    .presented
+                    .as_ref()
+                    .is_some_and(Footprint::painted_dim)
+            } else {
+                bands.is_none()
+            };
+            let mut dim = if picking {
                 0.0
             } else if painted_dim {
                 base_dim * risen * picker_factor
@@ -565,6 +604,7 @@ impl State {
                 base_dim
             };
             let mut markup = markup_now();
+            markup.selection_on_marks = selection_on_marks;
             // Inside the lens the outside of the selection is as dim as on this window.
             if let Some(l) = &mut markup.lens {
                 l.dim = dim;
@@ -574,14 +614,14 @@ impl State {
                     selection, &s.bar, strip, &markup, focus, &motion, exiting, picking,
                 )
             });
-            let key = frame_key_finish(shared, markup.lens.as_ref(), dim);
+            let mut key = frame_key_finish(shared, markup.lens.as_ref(), dim, selection_on_marks);
             let picture_due = !w.picture_shown;
             // At the exit the marks layer keeps its last frame (bars, selection, toolbar,
             // flyout) and the compositor fades it out: no frames of ours. Not
             // while the Text extractor's glow holds the windows: its "Text copied" toast
             // comes in at once over its bar, which fades out meanwhile ([`QUICK_LEAVE`]),
             // so they cross-fade instead of stacking.
-            let marks_due = if pictures_only {
+            let mut marks_due = if pictures_only {
                 false
             } else if exiting && !held {
                 w.marks.presented.is_none() || (record_handoff && w.marks.shown_key != Some(key))
@@ -663,6 +703,7 @@ impl State {
                 w.stale = true;
                 continue;
             }
+            let mut go_opt: Option<Go> = None;
             if picture_due || marks_due {
                 let shown_yet = w.picture_shown || w.marks.presented.is_some();
                 let taken = w.signal_taken;
@@ -728,6 +769,67 @@ impl State {
                     w.marks_waiting = true;
                     continue;
                 }
+                go_opt = Some(go);
+            }
+            // Update `SelectionLine` before painting `marks` and before `set_bands`:
+            // - On normal frames (including while `w.veiled`, since `SelectionLine` holds no
+            //   stale previous-capture swap-chain buffer), it updates right alongside
+            //   `set_bands` before the single `w.stack.commit()` below.
+            // - If `show_selection_line` fails, it falls back immediately to painting both dim
+            //   and rectangle frame on `marks` (and clears compositor dim bands so a commit
+            //   never leaves a bare dim hole without a frame).
+            let mut sel_changed = false;
+            let mut fallback_marks_pending = false;
+            if !pictures_only && !freeze_exit && !selection_on_marks {
+                let sel_look = LineLook {
+                    scale,
+                    dim,
+                    dark: s.dark,
+                };
+                let sel_done =
+                    w.put_selection_line(&self.renderer, want_selection_now, sel_look)?;
+                sel_changed = sel_done.changed;
+                if sel_done.fallback_marks {
+                    selection_on_marks = true;
+                    bands = None;
+                    bands_due = w.stack.bands() != [None; 4];
+                    painted_dim = true;
+                    dim = if picking {
+                        0.0
+                    } else {
+                        base_dim * risen * picker_factor
+                    };
+                    markup.selection_on_marks = true;
+                    if let Some(l) = &mut markup.lens {
+                        l.dim = dim;
+                    }
+                    key = frame_key_finish(shared, markup.lens.as_ref(), dim, selection_on_marks);
+                    ahead = None;
+                    let can_present_now = match go_opt {
+                        Some(go) => go.presents(),
+                        None => {
+                            let shown_yet = w.picture_shown || w.marks.presented.is_some();
+                            let taken = w.signal_taken;
+                            let go = if latch_held || cooldown_until.is_some() {
+                                Go::Wait
+                            } else {
+                                ready(&mut w.marks.target, shown_yet, taken, false)
+                            };
+                            go_opt = Some(go);
+                            go.presents()
+                        }
+                    };
+                    if can_present_now {
+                        marks_due = true;
+                    } else {
+                        marks_due = false;
+                        fallback_marks_pending = true;
+                    }
+                }
+            }
+            if picture_due || marks_due {
+                let go = go_opt.unwrap_or(Go::Wait);
+                let Some(image) = &w.image else { continue };
                 let size_label = if exiting {
                     None
                 } else {
@@ -1042,7 +1144,7 @@ impl State {
             }
             // Coalesce any pending compositor property changes now that this window is
             // actually committing (deferred frames above left `commit_pending` untouched).
-            let mut commit = std::mem::take(&mut w.commit_pending);
+            let mut commit = std::mem::take(&mut w.commit_pending) || sel_changed;
             // The zone line goes where it is at this frame, in the commit of the light it lies
             // on (and of the marks just presented, or already shown). At the exit it keeps
             // what it shows until the fade.
@@ -1160,31 +1262,6 @@ impl State {
                     commit = true;
                 }
             }
-            // The rectangle selection line updates right alongside `set_bands` before the
-            // single `w.stack.commit()` below, so the outline and the dim bands always change
-            // in the same compositor frame. During an unheld non-handoff exit it stays frozen
-            // where it was and fades out on the compositor via `selection_line_exit`.
-            if !exiting || held || record_handoff {
-                let snap_guides = (!exiting && !picking)
-                    .then(|| s.magnetic.view_guides(now, s.last_pointer, s.animations))
-                    .flatten();
-                let want_selection = if w.veiled {
-                    None
-                } else {
-                    snip_render::selection_line_of(
-                        selection,
-                        &motion,
-                        sel_extractor.as_ref(),
-                        snap_guides,
-                        s.accent,
-                        exiting,
-                    )
-                };
-                let sel_done = w.put_selection_line(&self.renderer, want_selection, look)?;
-                if sel_done.changed {
-                    commit = true;
-                }
-            }
             // Quick markup drawings and Scan text highlights sit on `Layers::underlay`
             // (directly above the frozen picture and below `dim_group` and `SelectionLine`).
             // Updated in the same commit as `dim_bands` and `SelectionLine` so resizing a
@@ -1240,9 +1317,11 @@ impl State {
             // (or returns from the colour picker) needs the next frame too, and so do marks
             // still held back for their frame.
             w.stale = moving
+                || fallback_marks_pending
                 || (painted_dim && (rising || picker_running))
                 || (w.veiled && w.unveil_tries > 0);
             w.marks_waiting = marks_animating
+                || fallback_marks_pending
                 || !w.picture_shown
                 || w.marks.presented.is_none()
                 || (painted_dim && (rising || picker_running))
@@ -1668,17 +1747,28 @@ fn frame_key(
     let shared = frame_key_shared(
         selection, bar, strip, markup, focus, motion, exiting, picking,
     );
-    frame_key_finish(&shared, markup.lens.as_ref(), dim)
+    frame_key_finish(
+        &shared,
+        markup.lens.as_ref(),
+        dim,
+        markup.selection_on_marks,
+    )
 }
 
-/// A window's frame key ([`frame_key`]) from the pass's `shared` part, with its `lens` and
-/// `dim`.
-fn frame_key_finish(shared: &DefaultHasher, lens: Option<&LensView>, dim: f32) -> u64 {
+/// A window's frame key ([`frame_key`]) from the pass's `shared` part, with its `lens`,
+/// `dim`, and whether the selection frame fell back onto `marks`.
+fn frame_key_finish(
+    shared: &DefaultHasher,
+    lens: Option<&LensView>,
+    dim: f32,
+    selection_on_marks: bool,
+) -> u64 {
     let mut h = shared.clone();
     if let Some(l) = lens {
         l.hash_into(&mut h);
     }
     dim.to_bits().hash(&mut h);
+    selection_on_marks.hash(&mut h);
     h.finish()
 }
 
@@ -1953,8 +2043,8 @@ mod key_tests {
             )
         };
         let shared = frame_key_shared(&selection, &bar, None, &markup, None, &motion, false, false);
-        assert_eq!(frame_key_finish(&shared, None, 0.5), alone(0.5));
-        assert_eq!(frame_key_finish(&shared, None, 0.3), alone(0.3));
+        assert_eq!(frame_key_finish(&shared, None, 0.5, false), alone(0.5));
+        assert_eq!(frame_key_finish(&shared, None, 0.3, false), alone(0.3));
         assert_ne!(alone(0.5), alone(0.3));
     }
 

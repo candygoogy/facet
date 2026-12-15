@@ -1366,18 +1366,44 @@ fn zone_line_flight_waits_on_compositor_clock_not_marks_swap_chain() {
 }
 
 /// Extracts the single rectangular hole left by the compositor's four dim bands on a window of
-/// `bounds` (in window-local pixels), or `None` if no hole exists.
+/// `bounds` (in window-local pixels), or `None` if no compositor dim hole exists (either full
+/// monitor dimmed or all bands cleared for painted dim).
 fn hole_of_bands(bands: [Option<Rect>; 4], bounds: Rect) -> Option<Rect> {
+    if bands.iter().all(Option::is_none) {
+        return None;
+    }
     let w = bounds.width() as i32;
     let h = bounds.height() as i32;
+    if bands[0] == Some(rect(0, 0, w, h)) && bands[1..].iter().all(Option::is_none) {
+        return None;
+    }
     let top = bands[0].map_or(0, |r| r.bottom);
     let bottom = bands[1].map_or(h, |r| r.top);
     let left = bands[2].map_or(0, |r| r.right);
     let right = bands[3].map_or(w, |r| r.left);
-    if bands[0] == Some(rect(0, 0, w, h)) && bands[1..].iter().all(Option::is_none) {
-        return None;
-    }
     Some(rect(left, top, right, bottom))
+}
+
+/// Asserts that EVERY recorded `Layers::commit()` snapshot on window 0 kept `dim_bands`'s
+/// hole, `SelectionLine`'s placed rect, and any active `UnderlayLayer` clip in lockstep.
+#[track_caller]
+fn assert_commits_lockstep(overlay: &Overlay, bounds: Rect, context: &str) {
+    let commits = overlay.state.borrow().windows[0].stack.commits();
+    for (i, snap) in commits.iter().enumerate() {
+        let hole = hole_of_bands(snap.bands, bounds);
+        assert_eq!(
+            hole, snap.selection_placed,
+            "{context}: commit #{i} split dim bands hole {hole:?} from SelectionLine {:?} ({snap:?})",
+            snap.selection_placed
+        );
+        if let Some(clip) = snap.underlay_clip {
+            assert_eq!(
+                Some(clip),
+                hole,
+                "{context}: commit #{i} split underlay clip {clip:?} from dim bands hole {hole:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1422,22 +1448,53 @@ fn a_rectangle_drag_updates_selection_line_and_dim_bands_in_one_commit() {
     };
 
     // Start dragging, sweep, then jump BIG -> SMALL -> BIG (mirroring the split probe).
+    let commit_count = |overlay: &Overlay| overlay.state.borrow().windows[0].stack.commits().len();
+    overlay.state.borrow().windows[0].stack.clear_commits();
     overlay.state.borrow_mut().on_down(at(100, 120));
     turn(&mut overlay);
+    assert_commits_lockstep(&overlay, bounds, "drag down");
+    let before = commit_count(&overlay);
     overlay.state.borrow_mut().on_move(at(500, 420), true);
     turn(&mut overlay);
+    assert_commits_lockstep(&overlay, bounds, "drag sweep 1");
+    assert_eq!(
+        commit_count(&overlay) - before,
+        1,
+        "drag sweep 1 must update dim bands and SelectionLine in one commit"
+    );
     check_lockstep(&overlay, rect(100, 120, 501, 421), false, "drag sweep 1");
 
+    let before = commit_count(&overlay);
     overlay.state.borrow_mut().on_move(at(1100, 640), true);
     turn(&mut overlay);
+    assert_commits_lockstep(&overlay, bounds, "drag jump BIG");
+    assert_eq!(
+        commit_count(&overlay) - before,
+        1,
+        "drag jump BIG must update dim bands and SelectionLine in one commit"
+    );
     check_lockstep(&overlay, rect(100, 120, 1101, 641), false, "drag jump BIG");
 
+    let before = commit_count(&overlay);
     overlay.state.borrow_mut().on_move(at(220, 200), true);
     turn(&mut overlay);
+    assert_commits_lockstep(&overlay, bounds, "drag jump SMALL");
+    assert_eq!(
+        commit_count(&overlay) - before,
+        1,
+        "drag jump SMALL must update dim bands and SelectionLine in one commit"
+    );
     check_lockstep(&overlay, rect(100, 120, 221, 201), false, "drag jump SMALL");
 
+    let before = commit_count(&overlay);
     overlay.state.borrow_mut().on_move(at(980, 580), true);
     turn(&mut overlay);
+    assert_commits_lockstep(&overlay, bounds, "drag jump BIG 2");
+    assert_eq!(
+        commit_count(&overlay) - before,
+        1,
+        "drag jump BIG 2 must update dim bands and SelectionLine in one commit"
+    );
     check_lockstep(&overlay, rect(100, 120, 981, 581), false, "drag jump BIG 2");
 
     // Release mouse button: handles appear on SelectionLine in lockstep with dim bands.
@@ -1468,6 +1525,9 @@ fn a_rectangle_drag_updates_selection_line_and_dim_bands_in_one_commit() {
         overlay.state.borrow().windows[0].stack.selection_set(),
         snip_render::MarksSet::Fading { to, .. } if to == 0.0
     ));
+    let recorded = overlay.state.borrow().windows[0].stack.commits().len();
+    assert!(recorded >= 5, "expected multiple commits, saw {recorded}");
+    assert_commits_lockstep(&overlay, bounds, "rectangle drag, jumps, resize, and exit");
     end_fades(&mut overlay);
     assert!(
         overlay.state.borrow().windows[0]
@@ -1479,4 +1539,342 @@ fn a_rectangle_drag_updates_selection_line_and_dim_bands_in_one_commit() {
         overlay.state.borrow().windows[0].stack.selection_set(),
         snip_render::MarksSet::Held(0.0)
     );
+}
+
+/// Finding 1: releasing straight into an instant copy at a newer pointer position (without an
+/// intervening move frame, or after release snapping) must never split dim bands from
+/// `SelectionLine` on the exit fade.
+#[test]
+fn instant_copy_release_freezes_dim_bands_and_selection_line_together() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    end_fades(&mut overlay);
+    overlay.state.borrow().windows[0].stack.clear_commits();
+
+    overlay.state.borrow_mut().on_down(at(100, 120));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(500, 420), true);
+    turn(&mut overlay);
+    let displayed = rect(100, 120, 501, 421);
+    assert_eq!(
+        hole_of_bands(overlay.state.borrow().windows[0].stack.bands(), bounds),
+        Some(displayed)
+    );
+    assert_eq!(
+        overlay.state.borrow().windows[0].selection_line.placed(),
+        Some(displayed)
+    );
+
+    // Release at a different point without another move frame: goes straight into instant copy.
+    overlay.state.borrow_mut().on_up(at(700, 520));
+    let _ = overlay.finish_copy_exit();
+    assert!(run_until(&mut overlay, Duration::from_millis(200), |o| {
+        o.state.borrow().windows[0].fade.is_some()
+    }));
+
+    assert_commits_lockstep(&overlay, bounds, "instant copy release exit");
+    let state = overlay.state.borrow();
+    let w = &state.windows[0];
+    assert_eq!(
+        hole_of_bands(w.stack.bands(), bounds),
+        Some(displayed),
+        "instant copy exit must keep dim bands frozen at last displayed rect"
+    );
+    assert_eq!(
+        w.selection_line.placed(),
+        Some(displayed),
+        "instant copy exit must keep SelectionLine frozen at last displayed rect"
+    );
+    assert!(matches!(
+        w.stack.selection_set(),
+        snip_render::MarksSet::Fading { to, .. } if to == 0.0
+    ));
+    drop(state);
+    end_fades(&mut overlay);
+}
+
+/// Finding 1: cancelling an overlay right after an unpresented drag move must keep dim bands
+/// and `SelectionLine` frozen together on the exit fade.
+#[test]
+fn cancel_exit_after_unpresented_move_never_splits_bands_and_line() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    end_fades(&mut overlay);
+    overlay.state.borrow().windows[0].stack.clear_commits();
+
+    overlay.state.borrow_mut().on_down(at(100, 120));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(500, 420), true);
+    turn(&mut overlay);
+    let displayed = rect(100, 120, 501, 421);
+
+    // Queue a newer move that has not presented yet, then cancel immediately.
+    still_showing_its_last_frame(&overlay);
+    overlay.state.borrow_mut().on_move(at(760, 540), true);
+    overlay.state.borrow_mut().finish_cancelled();
+    assert!(run_until(&mut overlay, Duration::from_millis(200), |o| {
+        o.state.borrow().windows[0].fade.is_some()
+    }));
+
+    assert_commits_lockstep(&overlay, bounds, "cancel exit after unpresented move");
+    let state = overlay.state.borrow();
+    let w = &state.windows[0];
+    assert_eq!(hole_of_bands(w.stack.bands(), bounds), Some(displayed));
+    assert_eq!(w.selection_line.placed(), Some(displayed));
+    drop(state);
+    end_fades(&mut overlay);
+}
+
+/// Finding 1: an early rectangle drag while `Window::veiled` is still true (GPU delayed on
+/// first frame reveal) must update `SelectionLine` in the same commit as `dim_bands`.
+#[test]
+fn early_drag_while_veiled_never_splits_dim_bands_and_selection_line() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    // Simulate GPU busy on frame 1 so `w.veiled` stays true for the first turns.
+    overlay.state.borrow_mut().frame_drawn = |_| false;
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    assert!(
+        overlay.state.borrow().windows[0].veiled,
+        "window must remain veiled while frame_drawn returns false"
+    );
+    overlay.state.borrow().windows[0].stack.clear_commits();
+
+    overlay.state.borrow_mut().on_down(at(100, 120));
+    overlay.state.borrow_mut().on_move(at(500, 420), true);
+    turn(&mut overlay);
+
+    assert_commits_lockstep(&overlay, bounds, "early drag while veiled");
+    let state = overlay.state.borrow();
+    let w = &state.windows[0];
+    assert_eq!(
+        hole_of_bands(w.stack.bands(), bounds),
+        Some(rect(100, 120, 501, 421))
+    );
+    assert_eq!(w.selection_line.placed(), Some(rect(100, 120, 501, 421)));
+    drop(state);
+    overlay.state.borrow_mut().finish_cancelled();
+    end_fades(&mut overlay);
+}
+
+/// Finding 1: if `show_selection_line` fails, the overlay must never commit a bare dim hole
+/// with no frame; it falls back to painting both dim and rectangle frame on `marks` (with
+/// compositor bands cleared).
+#[test]
+fn selection_line_failure_falls_back_to_marks_without_leaving_a_bare_dim_hole() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    end_fades(&mut overlay);
+    overlay.state.borrow().windows[0].stack.clear_commits();
+    overlay.state.borrow_mut().windows[0]
+        .selection_line
+        .fail_next_show = true;
+
+    overlay.state.borrow_mut().on_down(at(100, 120));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(500, 420), true);
+    turn(&mut overlay);
+
+    // No commit may ever show a compositor dim hole without SelectionLine.
+    assert_commits_lockstep(&overlay, bounds, "SelectionLine failure fallback");
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert_eq!(
+            w.stack.bands(),
+            [None; 4],
+            "fallback must clear compositor bands so dim and frame paint together on marks"
+        );
+        assert_eq!(w.stack.selection_set(), snip_render::MarksSet::Held(0.0));
+        assert!(
+            w.marks
+                .presented
+                .as_ref()
+                .is_some_and(|f| f.painted_dim() && f.selection_on_marks()),
+            "fallback marks frame must paint both dim and selection frame"
+        );
+    }
+
+    // Releasing and clearing the selection ends cleanly; next capture recovers.
+    overlay.state.borrow_mut().on_up(at(500, 420));
+    settle_frames(&mut overlay);
+    assert_commits_lockstep(&overlay, bounds, "SelectionLine failure fallback standing");
+    overlay.state.borrow_mut().finish_cancelled();
+    end_fades(&mut overlay);
+}
+
+/// Cost note: Text extractor pre-warms the `thin` variant of `SelectionLine` (both on direct
+/// `show_extractor` and when switching from the capture bar via `open_extractor`) so the first
+/// thin drag paints zero base/dash surfaces.
+#[test]
+fn text_extractor_warms_thin_selection_line_so_first_drag_paints_zero_surfaces() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.text = TextActions::with_submit(true, keep_job);
+        state.text_sink = Some(TextSink::new(|_| {}));
+    }
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_extractor(
+            frozen,
+            ExtractorOptions {
+                auto_copy: false,
+                remove_line_breaks: false,
+            },
+            Activation::Focused,
+        )
+        .unwrap();
+    settle_frames(&mut overlay);
+    let (base_after_open, dash_after_open) = {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert!(
+            w.selection_line.prepared_for(true),
+            "thin variant must be pre-warmed"
+        );
+        (
+            w.selection_line.base_paints(),
+            w.selection_line.dash_paints(),
+        )
+    };
+    overlay.state.borrow_mut().on_down(at(100, 120));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(500, 420), true);
+    turn(&mut overlay);
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert_eq!(
+            w.selection_line.base_paints(),
+            base_after_open,
+            "first direct Text extractor drag must repaint zero standard base surfaces"
+        );
+        assert_eq!(
+            w.selection_line.dash_paints(),
+            dash_after_open,
+            "first direct Text extractor drag must repaint zero dash strips"
+        );
+    }
+    overlay.state.borrow_mut().finish_cancelled();
+    end_fades(&mut overlay);
+
+    // Also test switching into Text extractor from normal Rectangle mode via the capture bar.
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    assert!(
+        overlay.state.borrow().windows[0]
+            .selection_line
+            .prepared_for(false),
+        "normal Rectangle open must warm thin=false (zero cost added for thin)"
+    );
+    overlay.state.borrow_mut().open_extractor();
+    settle_frames(&mut overlay);
+    let (base_after_switch, dash_after_switch) = {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert!(
+            w.selection_line.prepared_for(true),
+            "open_extractor must pre-warm the thin SelectionLine variant"
+        );
+        (
+            w.selection_line.base_paints(),
+            w.selection_line.dash_paints(),
+        )
+    };
+    overlay.state.borrow_mut().on_down(at(120, 140));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(520, 440), true);
+    turn(&mut overlay);
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert_eq!(
+            w.selection_line.base_paints(),
+            base_after_switch,
+            "first drag after open_extractor must repaint zero standard base surfaces"
+        );
+        assert_eq!(
+            w.selection_line.dash_paints(),
+            dash_after_switch,
+            "first drag after open_extractor must repaint zero dash strips"
+        );
+    }
+    overlay.state.borrow_mut().finish_cancelled();
+    end_fades(&mut overlay);
+}
+
+/// Cost note: `Overlay::trim_idle` releases all virtual surfaces, targets/contexts, and visual
+/// bindings for `SelectionLine` and `UnderlayLayer`, and the next capture re-warms cleanly.
+#[test]
+fn trim_idle_releases_selection_line_and_underlay_surfaces_and_rewarms_cleanly() {
+    let (mut overlay, layout) = overlay_with_the_pen();
+    // Draw a stroke so both SelectionLine (base/dashes/handles) and UnderlayLayer allocate surfaces.
+    overlay.state.borrow_mut().on_down(at(250, 260));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(450, 320), true);
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_up(at(450, 320));
+    settle_frames(&mut overlay);
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert!(w.selection_line.has_surfaces());
+        assert!(w.underlay.has_surface());
+    }
+    overlay.state.borrow_mut().finish_cancelled();
+    end_fades(&mut overlay);
+
+    overlay.trim_idle();
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert!(
+            !w.selection_line.has_surfaces(),
+            "trim_idle must drop SelectionLine's virtual surfaces, targets, and contexts"
+        );
+        assert!(
+            !w.underlay.has_surface(),
+            "trim_idle must drop UnderlayLayer's virtual surface, target, and context"
+        );
+    }
+
+    // Next capture re-warms and commits atomically with zero errors.
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    settle_frames(&mut overlay);
+    let bounds = rect(0, 0, 1280, 720);
+    overlay.state.borrow().windows[0].stack.clear_commits();
+    overlay.state.borrow_mut().on_down(at(100, 120));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(500, 420), true);
+    turn(&mut overlay);
+    assert_commits_lockstep(&overlay, bounds, "re-warmed capture after trim_idle");
+    assert_eq!(
+        overlay.state.borrow().windows[0].selection_line.placed(),
+        Some(rect(100, 120, 501, 421))
+    );
+    overlay.state.borrow_mut().finish_cancelled();
+    end_fades(&mut overlay);
 }

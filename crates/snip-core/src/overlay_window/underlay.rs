@@ -84,7 +84,7 @@ impl Window {
     /// Releases the underlay layer's virtual surface, Direct2D target/context, and visual
     /// binding completely when the overlay goes idle.
     pub(super) fn underlay_release(&mut self) -> Result<bool, WinError> {
-        if let Some(l) = &mut self.underlay.layer {
+        if let Some(mut l) = self.underlay.layer.take() {
             l.release(&self.stack)
         } else {
             Ok(false)

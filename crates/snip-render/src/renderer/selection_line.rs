@@ -54,8 +54,14 @@ pub struct SelectionLine {
     handle_white_pieces: [IDCompositionVisual; 8],
     /// Active snapped corner's accent bracket arm(s), above the white handles.
     snap_bracket_piece: IDCompositionVisual,
-    /// Base template surface and what it holds.
+    /// Base template surface for standard (non-tiny) rectangles and what it holds.
     base: Option<BaseSurface>,
+    /// Separate base template surface for tiny rectangles (`w < 2 * inner` or `h < 2 * inner`,
+    /// such as the transient 1x1 rect on mouse-down), kept apart from `base` so a tiny rect
+    /// never evicts the pre-warmed standard base surface.
+    base_tiny: Option<BaseSurface>,
+    /// Whether `base_pieces` are currently bound to `base_tiny` (`true`) or `base` (`false`).
+    base_bound_tiny: bool,
     /// Horizontal and vertical dash strip surfaces and what they hold.
     dashes: Option<DashSurfaces>,
     /// Handles template surface and what it holds (allocated lazily on first `handles: true`).
@@ -76,6 +82,12 @@ pub struct SelectionLine {
     handles_shown: bool,
     /// Whether any snap visual may currently carry a non-empty clip.
     snap_shown: bool,
+    /// How many paint passes repainted at least one template surface, for tests.
+    paints: u32,
+    /// How many times the standard base template was repainted, for tests.
+    base_paints: u32,
+    /// How many times the dash strips were repainted, for tests.
+    dash_paints: u32,
 }
 
 /// Look key for [`BaseSurface`]:
@@ -84,6 +96,7 @@ type BaseLook = (u32, u32, bool, bool, bool, u32, Size);
 
 struct BaseSurface {
     target: Target,
+    surface: IDCompositionSurface,
     at: LineTemplate,
     look: Option<BaseLook>,
 }
@@ -189,6 +202,8 @@ impl Renderer {
             handle_white_pieces,
             snap_bracket_piece,
             base: None,
+            base_tiny: None,
+            base_bound_tiny: false,
             dashes: None,
             handles: None,
             snap: None,
@@ -199,6 +214,9 @@ impl Renderer {
             placed_snap: None,
             handles_shown: false,
             snap_shown: false,
+            paints: 0,
+            base_paints: 0,
+            dash_paints: 0,
         })
     }
 }
@@ -210,7 +228,7 @@ fn make_virtual_surface(
     layers: &Layers,
     size: Size,
     visuals: &[IDCompositionVisual],
-) -> Result<Target, WinError> {
+) -> Result<(Target, IDCompositionSurface), WinError> {
     let size = Size {
         w: size.w.max(1),
         h: size.h.max(1),
@@ -234,20 +252,21 @@ fn make_virtual_surface(
         (v, s)
     };
     let ctx = renderer.context()?;
-    renderer.surface_target(
+    let target = renderer.surface_target(
         ctx,
         size,
         SurfaceLayer {
             device: layers.device.clone(),
             visual: visuals[0].clone(),
-            surface,
+            surface: surface.clone(),
             opaque: false,
             drawing: None,
             area: None,
             origin: None,
             trim: Some(virtual_surface),
         },
-    )
+    )?;
+    Ok((target, surface))
 }
 
 impl SelectionLine {
@@ -285,6 +304,9 @@ impl SelectionLine {
         if view.handles && view.snap.is_some() {
             painted |= self.paint_snap(renderer, layers, view, scale_percent)?;
         }
+        if painted {
+            self.paints = self.paints.saturating_add(1);
+        }
         Ok(painted)
     }
 
@@ -298,6 +320,8 @@ impl SelectionLine {
         dark: bool,
     ) -> Result<bool, WinError> {
         let at = selection_base_template_for(scale_percent, view.thin, view.rect.size());
+        let is_tiny =
+            (at.window.width() as i32) < 2 * at.inner || (at.window.height() as i32) < 2 * at.inner;
         let look = Some((
             scale_percent,
             dim.to_bits(),
@@ -307,33 +331,59 @@ impl SelectionLine {
             view.outline_opacity.to_bits(),
             at.window.size(),
         ));
-        if self
-            .base
+        let slot = if is_tiny {
+            &mut self.base_tiny
+        } else {
+            &mut self.base
+        };
+        let mut need_rebind = self.base_bound_tiny != is_tiny;
+        let already_painted = slot
             .as_ref()
-            .is_some_and(|b| b.at.size == at.size && b.look == look)
-        {
+            .is_some_and(|b| b.at.size == at.size && b.look == look);
+        if already_painted {
+            if need_rebind && let Some(b) = slot.as_ref() {
+                for vis in &self.base_pieces {
+                    // SAFETY: plain call on live visual and surface of one device.
+                    unsafe { vis.SetContent(&b.surface) }
+                        .map_err(win("render: SelectionLine rebind base"))?;
+                }
+                self.base_bound_tiny = is_tiny;
+                self.placed_base = None;
+            }
             return Ok(false);
         }
-        if self.base.as_ref().is_none_or(|b| b.at.size != at.size) {
-            self.base = None;
+        if slot.as_ref().is_none_or(|b| b.at.size != at.size) {
+            *slot = None;
             self.placed = None;
             self.placed_base = None;
             let side = at.size.max(1) as u32;
-            let target = make_virtual_surface(
+            let (target, surface) = make_virtual_surface(
                 renderer,
                 layers,
                 Size { w: side, h: side },
                 &self.base_pieces,
             )?;
-            self.base = Some(BaseSurface {
+            *slot = Some(BaseSurface {
                 target,
+                surface,
                 at,
                 look: None,
             });
+            self.base_bound_tiny = is_tiny;
+            need_rebind = false;
         }
-        let Some(b) = self.base.as_mut() else {
+        let Some(b) = slot.as_mut() else {
             return Ok(false);
         };
+        if need_rebind {
+            for vis in &self.base_pieces {
+                // SAFETY: plain call on live visual and surface of one device.
+                unsafe { vis.SetContent(&b.surface) }
+                    .map_err(win("render: SelectionLine rebind base"))?;
+            }
+            self.base_bound_tiny = is_tiny;
+            self.placed_base = None;
+        }
         b.look = None;
         b.at = at;
         let mut p = b.target.begin()?;
@@ -350,6 +400,9 @@ impl SelectionLine {
         );
         p.finish()?;
         b.look = look;
+        if !is_tiny {
+            self.base_paints = self.base_paints.saturating_add(1);
+        }
         Ok(true)
     }
 
@@ -382,13 +435,13 @@ impl SelectionLine {
             self.dashes = None;
             self.placed = None;
             self.placed_dashes = None;
-            let horiz = make_virtual_surface(
+            let (horiz, _) = make_virtual_surface(
                 renderer,
                 layers,
                 horiz_size,
                 &[self.dash_pieces[0].clone(), self.dash_pieces[2].clone()],
             )?;
-            let vert = make_virtual_surface(
+            let (vert, _) = make_virtual_surface(
                 renderer,
                 layers,
                 vert_size,
@@ -424,6 +477,7 @@ impl SelectionLine {
         upload(&mut d.horiz, true, horiz_size)?;
         upload(&mut d.vert, false, vert_size)?;
         d.look = look;
+        self.dash_paints = self.dash_paints.saturating_add(1);
         Ok(true)
     }
 
@@ -456,7 +510,7 @@ impl SelectionLine {
             let mut visuals = Vec::with_capacity(16);
             visuals.extend(self.handle_halo_pieces.iter().cloned());
             visuals.extend(self.handle_white_pieces.iter().cloned());
-            let target = make_virtual_surface(renderer, layers, at.size, &visuals)?;
+            let (target, _) = make_virtual_surface(renderer, layers, at.size, &visuals)?;
             self.handles = Some(HandlesSurface {
                 target,
                 at,
@@ -500,7 +554,7 @@ impl SelectionLine {
             let mut visuals = Vec::with_capacity(7);
             visuals.extend(self.snap_edge_pieces.iter().cloned());
             visuals.push(self.snap_bracket_piece.clone());
-            let target = make_virtual_surface(renderer, layers, at.size, &visuals)?;
+            let (target, _) = make_virtual_surface(renderer, layers, at.size, &visuals)?;
             self.snap = Some(SnapSurface {
                 target,
                 at,
@@ -525,12 +579,18 @@ impl SelectionLine {
     /// Returns `true` when any visual property changed.
     pub fn place(
         &mut self,
+        layers: &Layers,
         view: &SelectionLineView,
         local_rect: Rect,
         scale_percent: u32,
         monitor_size: Size,
     ) -> Result<bool, WinError> {
-        let Some(base) = &self.base else {
+        let active_base = if self.base_bound_tiny {
+            self.base_tiny.as_ref()
+        } else {
+            self.base.as_ref()
+        };
+        let Some(base) = active_base else {
             return Ok(false);
         };
         let mut changed = false;
@@ -653,8 +713,36 @@ impl SelectionLine {
             changed = true;
         }
 
-        self.placed = Some(local_rect);
+        self.placed = (!local_rect.is_empty()).then_some(local_rect);
+        #[cfg(any(test, feature = "test-support"))]
+        layers.note_selection_placed(self.placed);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = layers;
         Ok(changed)
+    }
+
+    /// How many paint passes repainted at least one template surface, for tests.
+    pub fn paints(&self) -> u32 {
+        self.paints
+    }
+
+    /// How many times the standard base template was repainted, for tests.
+    pub fn base_paints(&self) -> u32 {
+        self.base_paints
+    }
+
+    /// How many times the dash strips were repainted, for tests.
+    pub fn dash_paints(&self) -> u32 {
+        self.dash_paints
+    }
+
+    /// Whether any template surface/target is currently allocated, for tests.
+    pub fn has_surfaces(&self) -> bool {
+        self.base.is_some()
+            || self.base_tiny.is_some()
+            || self.dashes.is_some()
+            || self.handles.is_some()
+            || self.snap.is_some()
     }
 
     /// Where the selection line is placed (window pixels), if it is.
@@ -669,8 +757,16 @@ impl SelectionLine {
             && self.dashes.as_ref().is_some_and(|d| d.look.is_some())
     }
 
+    /// Whether the standard base and dash surfaces are currently painted for `thin`.
+    pub fn is_painted_for(&self, thin: bool) -> bool {
+        self.base
+            .as_ref()
+            .is_some_and(|b| b.look.is_some_and(|l| l.3 == thin))
+            && self.dashes.as_ref().is_some_and(|d| d.look.is_some())
+    }
+
     /// Clears cached placement while keeping painted template surfaces warm across captures
-    /// until [`SelectionLine::release`] trims them on idle.
+    /// until [`SelectionLine::release`] drops them on idle.
     pub fn hide(&mut self) {
         self.placed = None;
         self.placed_base = None;
@@ -685,6 +781,9 @@ impl SelectionLine {
         if let Some(b) = &mut self.base {
             b.look = None;
         }
+        if let Some(b) = &mut self.base_tiny {
+            b.look = None;
+        }
         if let Some(d) = &mut self.dashes {
             d.look = None;
         }
@@ -697,27 +796,56 @@ impl SelectionLine {
         self.hide();
     }
 
-    /// Trims every virtual surface to release its GPU memory on idle; repaints before showing
-    /// next.
-    pub fn release(&mut self) -> Result<(), WinError> {
+    /// Releases every virtual surface, Direct2D target/context, scratch buffer, and child
+    /// visual binding on idle. Returns `Ok(true)` so callers commit the visual tree update.
+    pub fn release(&mut self, layers: &Layers) -> Result<bool, WinError> {
         self.hide();
-        if let Some(b) = &mut self.base {
-            b.look = None;
-            b.target.trim_surface(&[])?;
+        if let Some(mut b) = self.base.take() {
+            let _ = b.target.trim_surface(&[]);
+            b.target.trim();
         }
-        if let Some(d) = &mut self.dashes {
-            d.look = None;
-            d.horiz.trim_surface(&[])?;
-            d.vert.trim_surface(&[])?;
+        if let Some(mut b) = self.base_tiny.take() {
+            let _ = b.target.trim_surface(&[]);
+            b.target.trim();
         }
-        if let Some(h) = &mut self.handles {
-            h.look = None;
-            h.target.trim_surface(&[])?;
+        self.base_bound_tiny = false;
+        if let Some(mut d) = self.dashes.take() {
+            let _ = d.horiz.trim_surface(&[]);
+            d.horiz.trim();
+            let _ = d.vert.trim_surface(&[]);
+            d.vert.trim();
         }
-        if let Some(s) = &mut self.snap {
-            s.painted = false;
-            s.target.trim_surface(&[])?;
+        if let Some(mut h) = self.handles.take() {
+            let _ = h.target.trim_surface(&[]);
+            h.target.trim();
         }
-        Ok(())
+        if let Some(mut s) = self.snap.take() {
+            let _ = s.target.trim_surface(&[]);
+            s.target.trim();
+        }
+        self.handles_shown = false;
+        self.snap_shown = false;
+        for visual in self
+            .base_pieces
+            .iter()
+            .chain(&self.handle_halo_pieces)
+            .chain(&self.dash_pieces)
+            .chain(&self.snap_edge_pieces)
+            .chain(&self.handle_white_pieces)
+            .chain(std::iter::once(&self.snap_bracket_piece))
+        {
+            // SAFETY: plain calls on live visuals of this device.
+            unsafe {
+                let _ = visual.SetContent(None::<&windows::core::IUnknown>);
+                let _ = visual.SetClip2(&D2D_RECT_F::default());
+            }
+        }
+        // SAFETY: plain call on a live visual of this device; detaches all 35 piece visuals
+        // so dropping `SelectionLine` frees them completely.
+        unsafe {
+            let _ = layers.selection.RemoveAllVisuals();
+        }
+        layers.hide_selection()?;
+        Ok(true)
     }
 }

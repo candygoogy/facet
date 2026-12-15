@@ -826,6 +826,7 @@ fn view<'a>(
             extractor: None,
             scan_glow: None,
             snap_guides: None,
+            selection_on_marks: false,
         },
     }
 }

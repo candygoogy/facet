@@ -911,6 +911,10 @@ impl Renderer {
                 selection_effect,
                 selection_opacity_anim,
                 selection_set: Cell::new(MarksSet::Held(0.0)),
+                #[cfg(any(test, feature = "test-support"))]
+                selection_placed: Cell::new(None),
+                #[cfg(any(test, feature = "test-support"))]
+                commits: RefCell::new(Vec::new()),
                 hint,
                 hint_effect,
                 hint_opacity_anim,
@@ -1675,6 +1679,13 @@ pub struct Layers {
     selection_opacity_anim: IDCompositionAnimation,
     /// How the selection line's opacity was last set ([`Layers::selection_set`]).
     selection_set: Cell<MarksSet>,
+    /// Where [`SelectionLine::place`] last placed the selection line (window pixels), for
+    /// commit-snapshot atomicity tests.
+    #[cfg(any(test, feature = "test-support"))]
+    selection_placed: Cell<Option<Rect>>,
+    /// Snapshots recorded at every [`Layers::commit`], for commit-atomicity tests.
+    #[cfg(any(test, feature = "test-support"))]
+    commits: RefCell<Vec<CommitSnapshot>>,
     /// Above `marks`: the overlay's hint / zones breadcrumb ([`Renderer::hint_layer`]),
     /// animated in and out natively by DirectComposition without repaints.
     hint: IDCompositionVisual,
@@ -1733,6 +1744,26 @@ pub struct HighlightEntrance {
     pub scale_y: CubicCurve,
     /// How far into the curves the compositor's current frame is.
     pub elapsed: Duration,
+}
+
+/// Snapshot of compositor visual state recorded at each [`Layers::commit`] call in test
+/// builds, used to prove that dim bands, `SelectionLine`, and `UnderlayLayer` never split
+/// across separate commits.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CommitSnapshot {
+    /// Dim bands active at this commit (window pixels).
+    pub bands: [Option<Rect>; 4],
+    /// Where `SelectionLine` was placed at this commit (window pixels), `None` when hidden.
+    pub selection_placed: Option<Rect>,
+    /// Opacity state of `Layers::selection` at this commit.
+    pub selection_set: MarksSet,
+    /// Opacity state of `Layers::highlight` (`ZoneLine`) at this commit.
+    pub highlight_set: MarksSet,
+    /// Hardware clip active on `Layers::underlay` at this commit (window pixels).
+    pub underlay_clip: Option<Rect>,
+    /// Opacity state of `Layers::underlay` at this commit.
+    pub underlay_set: MarksSet,
 }
 
 /// How [`Layers`] last set the opacity of the marks (or of the highlight's layer, which
@@ -2253,7 +2284,28 @@ impl Layers {
         set_opacity(&self.selection, &self.selection_effect, 0.0)
             .map_err(win("render: Layers::hide_selection"))?;
         self.selection_set.set(MarksSet::Held(0.0));
+        #[cfg(any(test, feature = "test-support"))]
+        self.selection_placed.set(None);
         Ok(())
+    }
+
+    /// Records the selection line's placed rectangle for commit-snapshot assertions.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn note_selection_placed(&self, rect: Option<Rect>) {
+        self.selection_placed.set(rect);
+    }
+
+    /// Returns all [`CommitSnapshot`]s recorded since creation or the last
+    /// [`Layers::clear_commits`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn commits(&self) -> Vec<CommitSnapshot> {
+        self.commits.borrow().clone()
+    }
+
+    /// Clears recorded [`CommitSnapshot`]s.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clear_commits(&self) {
+        self.commits.borrow_mut().clear();
     }
 
     /// How the selection line's opacity was last set: held, or the curve it follows.
@@ -2379,7 +2431,25 @@ impl Layers {
     /// of its frames.
     pub fn commit(&self) -> Result<(), WinError> {
         // SAFETY: a plain call on a live device.
-        unsafe { self.device.Commit() }.map_err(win("render: IDCompositionDevice::Commit"))
+        unsafe { self.device.Commit() }.map_err(win("render: IDCompositionDevice::Commit"))?;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let selection_set = self.selection_set.get();
+            let selection_placed = if selection_set == MarksSet::Held(0.0) {
+                None
+            } else {
+                self.selection_placed.get()
+            };
+            self.commits.borrow_mut().push(CommitSnapshot {
+                bands: self.shown.get(),
+                selection_placed,
+                selection_set,
+                highlight_set: self.highlight_set.get(),
+                underlay_clip: self.underlay_clip.get(),
+                underlay_set: self.underlay_set.get(),
+            });
+        }
+        Ok(())
     }
 
     /// Whether the opacities are applied as they are composed (DirectComposition's multiply

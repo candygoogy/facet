@@ -245,6 +245,7 @@ impl Frame {
                 }),
                 extractor: None,
                 snap_guides: self.snap_guides,
+                selection_on_marks: false,
             },
         }
     }

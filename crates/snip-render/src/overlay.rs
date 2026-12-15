@@ -117,6 +117,10 @@ pub struct MarkupView<'a> {
     /// Magnetic snap guides while dragging or resizing a rectangle with magnetic edges on.
     /// `None` when no edge is snapped (the default).
     pub snap_guides: Option<SnapGuides>,
+    /// Fallback mode when the compositor's [`SelectionLine`](crate::SelectionLine) failed:
+    /// paints both the dim around a rectangular selection and its outline/handles directly
+    /// on the marks layer so the user never sees a dim hole without a frame.
+    pub selection_on_marks: bool,
 }
 
 /// Magnetic snap feedback while dragging or resizing a rectangle: the snapped moving corner,
@@ -2659,7 +2663,7 @@ fn paint_overlay_in(
         });
     }
     let alpha = dim_alpha(view.dim);
-    if alpha > 0 && (!marks_only || dim_painted(shape)) {
+    if alpha > 0 && (!marks_only || dim_painted(shape, view.markup.selection_on_marks)) {
         match shape.dim_hole(&moving) {
             Some(r) => {
                 p.fill_vignette_around(monitor, RectF::from(r), view.dim, edge);
@@ -2864,7 +2868,9 @@ fn paint_overlay_in(
     match shape {
         _ if !marks_touch || marks_hidden => {}
         Shape::Rect(r, handles) => {
-            let compositor_line = marks_only && !extractor.is_some_and(|e| e.lines.is_some());
+            let compositor_line = marks_only
+                && !view.markup.selection_on_marks
+                && !extractor.is_some_and(|e| e.lines.is_some());
             if !compositor_line {
                 // The Text extractor's thin outline lies just outside the edge.
                 let line = if thin {
@@ -3800,9 +3806,10 @@ pub fn dim_alpha(dim: f32) -> u8 {
 }
 
 /// Whether the dim around `shape` is painted into the marks layer: a selected freeform
-/// shape's ([`dim_bands`]).
-fn dim_painted(shape: &Shape<'_>) -> bool {
-    matches!(shape, Shape::Path(..))
+/// shape's ([`dim_bands`]), or a rectangle falling back to `marks` when `SelectionLine`
+/// failed (`selection_on_marks`).
+fn dim_painted(shape: &Shape<'_>, selection_on_marks: bool) -> bool {
+    matches!(shape, Shape::Path(..)) || (selection_on_marks && matches!(shape, Shape::Rect(..)))
 }
 
 /// Paints only `parts` of one monitor's marks layer (virtual-desktop pixels), each clipped
@@ -3939,6 +3946,18 @@ impl Footprint {
         self.whole.exiting
     }
 
+    /// Whether the dim was painted directly into the marks layer (freeform shape or
+    /// selection-line fallback) rather than by compositor dim bands.
+    pub fn painted_dim(&self) -> bool {
+        self.whole.painted_dim
+    }
+
+    /// Whether the rectangle selection frame was painted on `marks` as a fallback because
+    /// the compositor `SelectionLine` failed.
+    pub fn selection_on_marks(&self) -> bool {
+        self.whole.selection_on_marks
+    }
+
     /// Whether the frame shows a selection's marks (its outline, handles, or a shape's):
     /// never for a window or zone lit, whose line is the compositor's zone line alone.
     pub fn shows_marks(&self) -> bool {
@@ -3949,8 +3968,11 @@ impl Footprint {
 #[derive(Debug, Clone, PartialEq)]
 struct Whole {
     monitor: Rect,
-    /// The dim is painted into the layer (a selected freeform shape), not the compositor's.
+    /// The dim is painted into the layer (a selected freeform shape or selection-line fallback),
+    /// not the compositor's.
     painted_dim: bool,
+    /// Rectangle selection fallback: both dim and selection frame paint on `marks`.
+    selection_on_marks: bool,
     dark: bool,
     accent: [u8; 4],
     transparency: bool,
@@ -4953,7 +4975,8 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
             accent: view.accent,
             transparency: view.transparency,
             exiting: view.exiting,
-            painted_dim: dim_painted(&shape),
+            painted_dim: dim_painted(&shape, view.markup.selection_on_marks),
+            selection_on_marks: view.markup.selection_on_marks,
             scale,
             thin: view.markup.extractor.is_some(),
         },
@@ -5136,6 +5159,7 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
             &now.mark,
             reach,
             inner_reach,
+            now.whole.selection_on_marks,
             acrylic,
             &mut parts,
         );
@@ -5574,10 +5598,20 @@ fn mark_parts_bands(
     b: &Mark,
     out_reach: i32,
     inner_reach: i32,
+    painted_rect: bool,
     bars: &[Option<Rect>],
     parts: &mut Vec<Rect>,
 ) {
     match (a, b) {
+        (Mark::Rect(ra), Mark::Rect(rb)) if painted_rect => {
+            if ra == rb {
+                let (buf, n) = ring_bands(*ra, out_reach, inner_reach);
+                parts.extend_from_slice(&buf[..n]);
+            } else {
+                let (buf, n) = rect_change_bands(*ra, *rb, out_reach, inner_reach);
+                parts.extend_from_slice(&buf[..n]);
+            }
+        }
         (Mark::Points(sa), Mark::Points(sb)) if grew(sa, sb).is_some() => {
             // A freeform shape being drawn grew: only its new end changed, from the last
             // segment it had (whose end becomes a join). No cutout shadow while drawing.
@@ -5587,13 +5621,19 @@ fn mark_parts_bands(
         }
         _ => {
             for mark in [a, b] {
-                if let Mark::Points(stroke) = mark {
-                    let pad = if stroke.closed {
-                        out_reach
-                    } else {
-                        inner_reach
-                    };
-                    parts.push(grow_px(stroke.bounds, pad));
+                match mark {
+                    Mark::Points(stroke) => {
+                        let pad = if stroke.closed {
+                            out_reach
+                        } else {
+                            inner_reach
+                        };
+                        parts.push(grow_px(stroke.bounds, pad));
+                    }
+                    Mark::Rect(r) if painted_rect => {
+                        parts.push(grow_px(*r, out_reach));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -5620,7 +5660,7 @@ fn mark_parts_bands(
 
 #[cfg(test)]
 fn mark_parts(a: &Mark, b: &Mark, reach: i32, bars: &[Option<Rect>], parts: &mut Vec<Rect>) {
-    mark_parts_bands(a, b, reach, reach, bars, parts);
+    mark_parts_bands(a, b, reach, reach, false, bars, parts);
 }
 
 /// The undimmed hole of `mark`, as far as the bars' acrylic can tell: a rectangle's, or a

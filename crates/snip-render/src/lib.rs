@@ -155,6 +155,8 @@ pub use pin_chrome::{
     pin_close_button, text_on_accent,
 };
 pub use pin_layer::{PinCompositorStats, PinLayer};
+#[cfg(feature = "test-support")]
+pub use renderer::CommitSnapshot;
 pub use renderer::{
     Backend, CompositorClock, DimSet, Dot, DotOpacity, HighlightEntrance, HintLayer, HintView,
     Image, Layers, MarksSet, ReadBack, Renderer, SelectionLine, SwapSample, Target, UnderlayLayer,
