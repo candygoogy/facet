@@ -722,7 +722,7 @@ impl State {
                 let go = if held {
                     Go::Wait
                 } else {
-                    let since = w.presented_at.map(|at| now.saturating_duration_since(at));
+                    let since = last_submit_at(w).map(|at| now.saturating_duration_since(at));
                     let on_game_output = window_on_game_output(origin, s.full_screen_game);
                     let input_due = taker == Taker::Input
                         && frame_driven
@@ -1277,7 +1277,17 @@ impl State {
             // Updated in the same commit as `dim_bands` and `SelectionLine` so resizing a
             // selection across a drawing clips atomically in hardware with zero repaints.
             let mut underlay_painted = false;
-            if !pictures_only && (!exiting || held || record_handoff) {
+            let underlay_period = w
+                .vblank
+                .nominal_period()
+                .unwrap_or(Duration::from_millis(16));
+            let underlay_waiting = frame_driven
+                && !picture_due
+                && !presented_marks
+                && !unveiling
+                && w.underlay_paced_at
+                    .is_some_and(|at| now.saturating_duration_since(at) < underlay_period);
+            if !pictures_only && !underlay_waiting && (!exiting || held || record_handoff) {
                 let mut underlay_markup = markup_now();
                 if let Some(d) = &mut underlay_markup.drawing {
                     d.dirty = (!w.drawing_dirty.is_empty()).then_some(w.drawing_dirty.as_slice());
@@ -1328,6 +1338,7 @@ impl State {
             // still held back for their frame.
             w.stale = moving
                 || fallback_marks_pending
+                || underlay_waiting
                 || (painted_dim && (rising || picker_running))
                 || (w.veiled && w.unveil_tries > 0);
             w.marks_waiting = marks_animating
@@ -1564,50 +1575,32 @@ impl State {
         for w in &mut self.windows {
             w.stale = true;
         }
-        // Fast-path during paced drags (`frame_driven`): on 1-8 kHz mice, most `WM_MOUSEMOVE`
-        // calls arrive while every window is waiting for its next frame signal or held on a
-        // post-immediate cooldown. Skip building `Motion` snapshots, `dim_bands`, and
-        // `frame_key()` hashes when no window can present now; `on_frame` will paint once at
-        // the swap chain signal or cooldown deadline with the latest state.
+        // Per-output pacing during frame-driven drags (`frame_driven`): on 1-8 kHz mice,
+        // `WM_MOUSEMOVE` calls arrive while an output is still waiting for its next frame
+        // signal, compositor clock refresh (for underlay ink), or post-immediate cooldown.
+        // Decide waiting per output so an idle second monitor never defeats coalescing on the
+        // active drawing monitor, and skip `Motion` / `dim_bands` / `frame_key()` work
+        // altogether when every output waits.
+        const STACK_SKIP: usize = 16;
+        let mut skip_stack = [windows::Win32::Foundation::HWND::default(); STACK_SKIP];
+        let mut skip_len = 0usize;
+        let mut skip_extra = Vec::new();
         if frame_driven && !self.windows.is_empty() {
             let now = Instant::now();
             let game_ctx = self
                 .session
                 .as_ref()
                 .map(|s| (s.activation, s.full_screen_game));
-            let all_wait = self.windows.iter().all(|w| {
-                let shown_yet = w.picture_shown || w.marks.presented.is_some();
-                let cooldown = active_immediate_cooldown(w.immediate_cooldown_until, now).is_some();
-                let held = cooldown || w.latch.is_some_and(|l| !l.due);
-                if shown_yet && held {
-                    return true;
-                }
-                let since = w.presented_at.map(|at| now.saturating_duration_since(at));
-                let game_input_due = taker == Taker::Input
-                    && game_ctx.is_some_and(|(activation, game)| {
-                        unfocused_game_input_due(
-                            activation,
-                            window_on_game_output(w.monitor.bounds, game),
-                            since,
-                            w.vblank.nominal_period(),
-                        )
-                    });
-                let input_due = !held
-                    && taker == Taker::Input
-                    && (w.vblank.input_frame_due(since) || game_input_due);
-                let waits_for_marks = !w.signal_taken && w.marks.target.frame_waitable().is_some();
-                let underlay_period = w
-                    .vblank
-                    .nominal_period()
-                    .unwrap_or(Duration::from_millis(16));
-                let waits_for_clock = w.signal_taken
-                    && w.underlay_paced_at
-                        .is_some_and(|at| now.saturating_duration_since(at) < underlay_period);
-                shown_yet && (waits_for_marks || waits_for_clock) && !w.commit_pending && !input_due
-            });
-            if all_wait {
-                let mut armed_cooldown = false;
-                for w in &mut self.windows {
+            let mut all_wait = true;
+            let mut armed_cooldown = false;
+            for w in &mut self.windows {
+                if window_waits_frame_driven(w, now, taker, game_ctx) {
+                    if skip_len < STACK_SKIP {
+                        skip_stack[skip_len] = w.hwnd;
+                        skip_len += 1;
+                    } else {
+                        skip_extra.push(w.hwnd);
+                    }
                     if !w.signal_taken {
                         w.marks_waiting = true;
                     }
@@ -1621,10 +1614,14 @@ impl State {
                         });
                         armed_cooldown = true;
                     }
+                } else {
+                    all_wait = false;
                 }
-                if armed_cooldown {
-                    self.arm_latch_timer();
-                }
+            }
+            if armed_cooldown {
+                self.arm_latch_timer();
+            }
+            if all_wait {
                 if let Some(s) = self.session.as_mut() {
                     s.motion.set_bar_away(bar_away(s), now);
                 }
@@ -1633,7 +1630,10 @@ impl State {
         }
         let painted = self.paint_windows(
             taker,
-            |_| true,
+            |w| {
+                !skip_stack[..skip_len].contains(&w.hwnd)
+                    && (skip_extra.is_empty() || !skip_extra.contains(&w.hwnd))
+            },
             |t, shown, taken, input_due| {
                 let paced = t.frame_waitable().is_some();
                 let waits_for_signal = frame_driven && !input_due;
@@ -1950,6 +1950,58 @@ pub(super) fn window_on_game_output(
 /// triggers false-positive 1 ms UI-thread spin waits.
 pub(super) fn use_vblank_guard(activation: super::Activation, on_game_output: bool) -> bool {
     !(activation == super::Activation::Unfocused && on_game_output)
+}
+
+/// Most recent time `w` submitted a visual update (either a `marks` swap-chain present or a
+/// compositor `underlay` ink paint during a frame-driven drag).
+fn last_submit_at(w: &Window) -> Option<Instant> {
+    match (w.presented_at, w.underlay_paced_at) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Whether `w` should wait during a `frame_driven` redraw instead of painting immediately.
+///
+/// Counts both `marks` presents and fresh `underlay` ink submissions so an unfocused
+/// full-screen game's `1.25 * nominal_period` shortcut only fires when this output is
+/// genuinely overdue, and applies independently per output.
+fn window_waits_frame_driven(
+    w: &Window,
+    now: Instant,
+    taker: Taker,
+    game_ctx: Option<(super::Activation, Option<Option<Rect>>)>,
+) -> bool {
+    let shown_yet = w.picture_shown || w.marks.presented.is_some();
+    if !shown_yet {
+        return false;
+    }
+    let cooldown = active_immediate_cooldown(w.immediate_cooldown_until, now).is_some();
+    let held = cooldown || w.latch.is_some_and(|l| !l.due);
+    if held {
+        return true;
+    }
+    let since = last_submit_at(w).map(|at| now.saturating_duration_since(at));
+    let game_input_due = taker == Taker::Input
+        && game_ctx.is_some_and(|(activation, game)| {
+            unfocused_game_input_due(
+                activation,
+                window_on_game_output(w.monitor.bounds, game),
+                since,
+                w.vblank.nominal_period(),
+            )
+        });
+    let input_due =
+        taker == Taker::Input && (w.vblank.input_frame_due(since) || game_input_due);
+    let waits_for_marks = !w.signal_taken && w.marks.target.frame_waitable().is_some();
+    let underlay_period = w
+        .vblank
+        .nominal_period()
+        .unwrap_or(Duration::from_millis(16));
+    let waits_for_clock = w.signal_taken
+        && w.underlay_paced_at
+            .is_some_and(|at| now.saturating_duration_since(at) < underlay_period);
+    (waits_for_marks || waits_for_clock) && !w.commit_pending && !input_due
 }
 
 /// Whether input during a frame-driven drag on an unfocused full-screen game output should
