@@ -1009,7 +1009,7 @@ impl PinManager {
     pub fn set_opacity(&self, id: PinId, percent: u8) {
         if let Some(p) = self.find(id).filter(|p| !p.window.state.closing.get()) {
             let percent = percent.clamp(snip_geometry::PIN_MIN_OPACITY, 100);
-            window::set_opacity(&p.window.state, percent, false);
+            window::set_opacity(p.window.hwnd, &p.window.state, percent, false);
         }
     }
 

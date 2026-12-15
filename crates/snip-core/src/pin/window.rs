@@ -93,8 +93,13 @@ pub(super) const TIMER_LANDED: usize = 8;
 /// shadow over 250 ms, the badge 83 ms later) and the overlay of the capture it was made
 /// from, which fades out over it for 350 ms, has gone.
 const LANDED_MS: u32 = 500;
+/// Timer id: drops the compositor clock boost once a zoom burst or animation settles.
+const TIMER_BOOST: usize = 9;
+/// How long a zoom step or DirectComposition animation holds a compositor clock boost before
+/// dropping cleanly (covers `motion::FAST_MS` = 167 ms and consecutive wheel steps).
+const BOOST_MS: u32 = 260;
 /// Every timer a pin window sets.
-const TIMERS: [usize; 7] = [
+const TIMERS: [usize; 8] = [
     TIMER_CLOSED,
     TIMER_HINT,
     TIMER_TIP,
@@ -102,6 +107,7 @@ const TIMERS: [usize; 7] = [
     TIMER_COVER,
     TIMER_SETTLE,
     TIMER_LANDED,
+    TIMER_BOOST,
 ];
 /// The window class of a click-through pin's badge ([`sync_badge`]).
 const BADGE_CLASS: PCWSTR = w!("snip.pinbadge");
@@ -157,6 +163,9 @@ pub(super) struct PinState {
     grab: Cell<Option<Drag>>,
     /// The compositor's clock boosted while it is dragged ([`snip_render::ClockBoost`]).
     drag_boost: Cell<Option<snip_render::ClockBoost>>,
+    /// The compositor's clock boosted while it zooms or plays a DirectComposition animation
+    /// (hover, opacity fade, close/hide/show), released by [`TIMER_BOOST`] or hide/park/close.
+    motion_boost: Cell<Option<snip_render::ClockBoost>>,
     hovered: Cell<bool>,
     /// A `WM_MOUSELEAVE` is asked for ([`track_leave`]) and has not come yet. Forgotten at a
     /// give-back, as whatever Windows tracked went with the overlay: the next move over the
@@ -306,6 +315,14 @@ impl PinState {
         self.trace_active.get()
     }
 
+    #[cfg(test)]
+    fn has_motion_boost(&self) -> bool {
+        let held = self.motion_boost.take();
+        let has = held.is_some();
+        self.motion_boost.set(held);
+        has
+    }
+
     pub(super) fn set_trace(&self, trace: Option<PinTrace>) {
         self.trace_active.set(trace.is_some());
         self.trace.replace(trace);
@@ -398,6 +415,7 @@ impl PinWindow {
             opacity: Cell::new(100),
             grab: Cell::new(None),
             drag_boost: Cell::new(None),
+            motion_boost: Cell::new(None),
             hovered: Cell::new(false),
             tracked: Cell::new(false),
             settle_ticks: Cell::new(0),
@@ -443,6 +461,7 @@ impl PinWindow {
         s.label_shown.set(false);
         s.opacity.set(100);
         s.drag_boost.take();
+        s.motion_boost.take();
         s.grab.set(None);
         s.hovered.set(false);
         s.tracked.set(false);
@@ -493,6 +512,7 @@ impl PinWindow {
         self.state.flush_trace();
         self.state.set_trace(None);
         self.state.drag_boost.take();
+        self.state.motion_boost.take();
         self.state.grab.set(None);
         if let Some(c) = self.state.chrome.borrow().as_ref() {
             let _ = c.layer.hide_now();
@@ -526,6 +546,7 @@ impl PinWindow {
 impl Drop for PinWindow {
     fn drop(&mut self) {
         self.state.drag_boost.take();
+        self.state.motion_boost.take();
         self.state.dropping.set(true);
         if self.state.destroyed.get() {
             // Its handle may name another window by now.
@@ -564,6 +585,8 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
     if s.animate.get() && !s.hidden.get() {
         let size = window_rect(hwnd).size();
         let opacity = f32::from(s.opacity.get()) / 100.0;
+        let ms = motion::FAST_MS as u32 + 17;
+        boost_motion(hwnd, s, ms);
         let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
         let faded = s
             .layer
@@ -580,7 +603,6 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
             .inspect_err(|e| s.failed("its close", e));
         s.flush_trace();
         // A grace frame or two after the curve, so its last frame has shown.
-        let ms = motion::FAST_MS as u32 + 17;
         // SAFETY: our window, on this thread; no callback, so WM_TIMER is posted to it.
         if faded.is_ok() && unsafe { SetTimer(Some(hwnd), TIMER_CLOSED, ms, None) } != 0 {
             return;
@@ -625,12 +647,13 @@ pub(super) fn hide(hwnd: HWND, s: &PinState, animate: bool) {
     if animate && s.animate.get() {
         let size = window_rect(hwnd).size();
         let opacity = f32::from(s.opacity.get()) / 100.0;
+        let ms = motion::FAST_MS as u32 + 17;
+        boost_motion(hwnd, s, ms);
         let faded = s
             .layer
             .fade_out(size, opacity)
             .and_then(|()| s.layer.commit())
             .inspect_err(|e| s.failed("its hiding", e));
-        let ms = motion::FAST_MS as u32 + 17;
         // SAFETY: our window, on this thread; no callback, so WM_TIMER is posted to it.
         if faded.is_ok() && unsafe { SetTimer(Some(hwnd), TIMER_HIDDEN, ms, None) } != 0 {
             return;
@@ -664,6 +687,7 @@ pub(super) fn show(hwnd: HWND, s: &PinState, visible: bool) {
     let size = window_rect(hwnd).size();
     let opacity = f32::from(s.opacity.get()) / 100.0;
     let shown = if s.animate.get() {
+        boost_motion(hwnd, s, BOOST_MS);
         s.layer.fade_in(size, opacity)
     } else {
         s.layer.unfade(opacity)
@@ -772,6 +796,7 @@ fn is_close_request(msg: u32, wp: WPARAM) -> bool {
 
 /// Hides the pin's window and its chrome's (whose frame would stay without it).
 fn hide_windows(hwnd: HWND, s: &PinState) {
+    drop_motion_boost(hwnd, s);
     // SAFETY: our windows, on this thread.
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -779,6 +804,29 @@ fn hide_windows(hwnd: HWND, s: &PinState) {
             let _ = ShowWindow(c.hwnd, SW_HIDE);
         }
     }
+}
+
+/// Holds a compositor clock boost for `ms` ms while a pin zooms or plays a DirectComposition
+/// animation, refreshing [`TIMER_BOOST`] without stacking extra boost calls. Drops cleanly if
+/// the timer cannot be armed so a boost never leaks.
+fn boost_motion(hwnd: HWND, s: &PinState, ms: u32) {
+    let held = s
+        .motion_boost
+        .take()
+        .or_else(snip_render::ClockBoost::start);
+    if held.is_some() {
+        // SAFETY: our window, on this thread; setting the same timer id replaces its deadline.
+        if unsafe { SetTimer(Some(hwnd), TIMER_BOOST, ms, None) } != 0 {
+            s.motion_boost.set(held);
+        }
+    }
+}
+
+/// Drops any active [`PinState::motion_boost`] and cancels [`TIMER_BOOST`].
+fn drop_motion_boost(hwnd: HWND, s: &PinState) {
+    // SAFETY: our window's timer, on this thread; one not set only makes the call fail.
+    let _ = unsafe { KillTimer(Some(hwnd), TIMER_BOOST) };
+    s.motion_boost.take();
 }
 
 /// The chrome shows what the pin's state asks: the ring's glow while it is hovered, dragged
@@ -1200,6 +1248,7 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
         return;
     }
     let was = placed_now(hwnd, s);
+    boost_motion(hwnd, s, BOOST_MS);
     let before = was.view;
     let view = pin_zoom_around(before, s.picture.get(), zoom, anchor);
     s.zoom.set(zoom);
@@ -1449,7 +1498,7 @@ fn zoomed_point(at: Point, before: Rect, after: Rect, anchor: Point, ratio: f32)
 
 /// Sets the pin's opacity, in percent: with `fade` (and animations on) over
 /// [`motion::FASTER_MS`], else at once.
-pub(super) fn set_opacity(s: &PinState, percent: u8, fade: bool) {
+pub(super) fn set_opacity(hwnd: HWND, s: &PinState, percent: u8, fade: bool) {
     let before = s.opacity.get();
     if percent == before {
         return;
@@ -1458,6 +1507,7 @@ pub(super) fn set_opacity(s: &PinState, percent: u8, fade: bool) {
     s.opacity.set(percent);
     let to = f32::from(percent) / 100.0;
     let shown = if fade && s.animate.get() {
+        boost_motion(hwnd, s, BOOST_MS);
         s.layer.fade_to(f32::from(before) / 100.0, to)
     } else {
         s.layer.set_opacity(to)
@@ -1481,7 +1531,7 @@ pub(super) fn reset_view(hwnd: HWND, s: &PinState) {
     s.zoom_held.set(0);
     s.opacity_rest.set(0);
     // The opacity first: the zoom's news comes last, so the label shows "100%".
-    set_opacity(s, 100, true);
+    set_opacity(hwnd, s, 100, true);
     set_zoom(hwnd, s, 1.0, centre(window_rect(hwnd)));
 }
 
@@ -1855,6 +1905,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 /// The window is destroyed. Only its [`PinWindow`]'s drop destroys it; should anything
 /// else, the pin is gone at once (the manager hears it, and never reuses the window).
 fn destroyed(s: &PinState) {
+    s.drag_boost.take();
+    s.motion_boost.take();
     s.destroyed.set(true);
     if s.dropping.get() {
         return;
@@ -1955,6 +2007,9 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
                 let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
                 s.hovered.set(true);
                 s.note(PinEvent::HoverEnter(id));
+                if s.animate.get() {
+                    boost_motion(hwnd, s, BOOST_MS);
+                }
                 sync_chrome(s);
                 let cs = s.trace_on().then(vblank_guard::qpc_now);
                 s.commit("its chrome");
@@ -2010,7 +2065,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
                         percent,
                     });
                 } else {
-                    set_opacity(s, percent, false);
+                    set_opacity(hwnd, s, percent, false);
                 }
             } else if wp.0 & MK_CONTROL != 0 {
                 wheel_zoom(hwnd, s, delta, screen_point(lp));
@@ -2162,6 +2217,10 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
             s.notes.borrow_mut().push_back(Note::Gone(id));
             Some(LRESULT(0))
         }
+        WM_TIMER if wp.0 == TIMER_BOOST => {
+            drop_motion_boost(hwnd, s);
+            Some(LRESULT(0))
+        }
         _ => None,
     }
 }
@@ -2187,6 +2246,9 @@ fn leave(hwnd: HWND, s: &PinState) {
     if s.hovered.replace(false) {
         let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
         s.note(PinEvent::HoverLeave(s.id.get()));
+        if s.animate.get() {
+            boost_motion(hwnd, s, BOOST_MS);
+        }
         sync_chrome(s);
         let cs = s.trace_on().then(vblank_guard::qpc_now);
         s.commit("its chrome");
@@ -3149,5 +3211,92 @@ mod tests {
             "records nudge events: {data:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Failing-first test: zooming, animated hover/leave, and animated close hold a timed
+    /// compositor clock boost (`motion_boost`) and drop it cleanly on timer expiry, hide,
+    /// close completion, park, and reset (zero idle boosts or timers).
+    #[test]
+    fn pin_zoom_hover_and_close_hold_timed_motion_boost_without_leaking() {
+        let Some(probe) = snip_render::ClockBoost::start() else {
+            return;
+        };
+        drop(probe);
+
+        let (_pins, hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
+        assert!(
+            !s.has_motion_boost(),
+            "idle pin holds no motion clock boost"
+        );
+
+        // 1. Ctrl+wheel zoom holds motion_boost and drops it when TIMER_BOOST fires.
+        ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
+        assert!(
+            s.has_motion_boost(),
+            "Ctrl+wheel zoom must acquire a timed motion clock boost"
+        );
+        send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
+        assert!(
+            !s.has_motion_boost(),
+            "TIMER_BOOST expiry must drop motion_boost"
+        );
+
+        // 2. Hover enter/leave with animations off does not acquire a boost; with animations on
+        //    it acquires motion_boost and drops it cleanly on TIMER_BOOST.
+        send(hwnd, WM_MOUSEMOVE, 0, Point { x: 40, y: 40 });
+        assert!(
+            !s.has_motion_boost(),
+            "non-animated hover must not acquire motion_boost"
+        );
+        send(hwnd, WM_MOUSELEAVE, 0, Point::default());
+        s.animate.set(true);
+        send(hwnd, WM_MOUSEMOVE, 0, Point { x: 40, y: 40 });
+        assert!(
+            s.has_motion_boost(),
+            "animated hover enter must acquire motion_boost"
+        );
+        send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
+        assert!(!s.has_motion_boost());
+        send(hwnd, WM_MOUSELEAVE, 0, Point::default());
+        assert!(
+            s.has_motion_boost(),
+            "animated hover leave must acquire motion_boost"
+        );
+        send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
+        assert!(!s.has_motion_boost());
+
+        // 3. Animated close holds motion_boost during the fade and drops it on TIMER_CLOSED.
+        start_close(hwnd, &s);
+        assert!(
+            s.has_motion_boost(),
+            "animated close fade must hold motion_boost"
+        );
+        send(hwnd, WM_TIMER, TIMER_CLOSED, Point::default());
+        assert!(
+            !s.has_motion_boost(),
+            "completed close must drop motion_boost"
+        );
+
+        // 4. Non-animated hide, park, and reset mid-zoom never leak motion_boost.
+        let (pins, hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
+        ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
+        assert!(s.has_motion_boost());
+        hide(hwnd, &s, false);
+        assert!(!s.has_motion_boost(), "hide must drop motion_boost");
+
+        let w = &pins.pins[0].window;
+        w.reset(PinId(77), Size { w: 120, h: 80 }, false);
+        fake_screen(&s);
+        ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
+        assert!(s.has_motion_boost());
+        w.park();
+        assert!(!s.has_motion_boost(), "park must drop motion_boost");
+
+        w.reset(PinId(78), Size { w: 120, h: 80 }, false);
+        fake_screen(&s);
+        ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
+        assert!(s.has_motion_boost());
+        w.reset(PinId(79), Size { w: 120, h: 80 }, false);
+        assert!(!s.has_motion_boost(), "reset must drop motion_boost");
     }
 }
