@@ -11556,10 +11556,18 @@ enabled = false
         assert_eq!(pin_key(u16::from(b'C'), false, false), None);
     }
 
+    /// A fresh data folder for one test. It never has a `..` part: the recording job's
+    /// path checks refuse those, as they must for a real data folder.
     fn scratch_dir(tag: &str) -> PathBuf {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .ancestors()
+                    .nth(2)
+                    .expect("the crate sits two folders below the workspace")
+                    .join("target")
+            });
         let dir = base.join("tmp").join(format!(
             "snip-core-{tag}-{}-{:?}",
             std::process::id(),
