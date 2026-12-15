@@ -131,16 +131,16 @@ use snip_render::{Bar, ControlId, FlyoutKind, ToolbarKind};
 use super::{Args, Ctx};
 
 /// The two pointer speeds, in pixels per second.
-const SLOW: f64 = 500.0;
-const FAST: f64 = 4000.0;
+pub(super) const SLOW: f64 = 500.0;
+pub(super) const FAST: f64 = 4000.0;
 /// Pointer moves per second: most mice's 1 kHz, and a gaming mouse's 8 kHz.
-const MOUSE_RATE: f64 = 1000.0;
+pub(super) const MOUSE_RATE: f64 = 1000.0;
 const GAMING_RATE: f64 = 8000.0;
 /// An office mouse's 125 moves per second (a Logitech MX Master, say): with fewer moves than
 /// refreshes, the display's refresh dropped in real use (2026-11-28) where 1 kHz kept it up.
 const OFFICE_RATE: f64 = 125.0;
 /// The speed of the drags that only set a scenario up.
-const SETUP_SPEED: f64 = 8000.0;
+pub(super) const SETUP_SPEED: f64 = 8000.0;
 /// How long the overlay stays still after opening before the `after still` drags press.
 const STILL_BEFORE_MS: u64 = 6000;
 /// The `zones settle` scenarios' travel: well over the 600 px/s below which the first zone
@@ -501,22 +501,22 @@ fn chosen(only: &[String], drags_only: bool) -> Vec<Scenario> {
 // ---------- Geometry ----------
 
 /// Where everything is on the primary monitor.
-struct Geo {
-    p: Rect,
-    scale: u32,
+pub(super) struct Geo {
+    pub(super) p: Rect,
+    pub(super) scale: u32,
     vb: Rect,
-    bar: Bar,
+    pub(super) bar: Bar,
     /// Where the pointer waits when the overlay opens: away from the bar, the card and the
     /// pattern's extra windows.
-    park: (i32, i32),
+    pub(super) park: (i32, i32),
     /// The rows whose hashes tell which frames changed.
     rows: Vec<u32>,
     /// The pattern's extra windows (`pattern.exe --windows`), left to right.
-    parts: Vec<Rect>,
+    pub(super) parts: Vec<Rect>,
 }
 
 impl Geo {
-    fn new(ctx: &Ctx) -> Result<Geo, String> {
+    pub(super) fn new(ctx: &Ctx) -> Result<Geo, String> {
         let primary = ctx.primary().clone();
         let p = primary.bounds;
         if p.left != 0 || p.top != 0 {
@@ -562,7 +562,7 @@ impl Geo {
         })
     }
 
-    fn px(&self, dip: f32) -> i32 {
+    pub(super) fn px(&self, dip: f32) -> i32 {
         dip_to_px(dip, self.scale)
     }
 
@@ -578,7 +578,7 @@ impl Geo {
     }
 
     /// Where a selection may start: below the bar and its menu.
-    fn top_min(&self) -> i32 {
+    pub(super) fn top_min(&self) -> i32 {
         self.bar.rect.bottom.max(self.bar.menu.rect.bottom) + self.px(24.0)
     }
 
@@ -593,7 +593,7 @@ impl Geo {
         ((x, top), (x + w, top + h), row)
     }
 
-    fn margin(&self) -> i32 {
+    pub(super) fn margin(&self) -> i32 {
         self.px(40.0)
     }
 
@@ -611,7 +611,7 @@ impl Geo {
 
 /// One step of scripted input.
 #[derive(Debug, Clone, Copy)]
-enum Step {
+pub(super) enum Step {
     /// To this point at this speed, at the rate given to [`play`].
     Move((i32, i32), f64),
     /// As [`Step::Move`], each move set off up or down by up to this many pixels, to and fro
@@ -626,9 +626,9 @@ enum Step {
 /// What was sent: every move with its time (when its `SendInput` call returned: the move
 /// exists for snip only from then), each Move step's range of moves, each hold.
 #[derive(Debug, Default)]
-struct Played {
-    moves: Vec<(i64, i32, i32)>,
-    segments: Vec<(usize, usize)>,
+pub(super) struct Played {
+    pub(super) moves: Vec<(i64, i32, i32)>,
+    pub(super) segments: Vec<(usize, usize)>,
     holds: Vec<(i64, i64, (i32, i32))>,
     /// When each move's `SendInput` call began (ticks): one slow to return (another
     /// program's mouse hook, the harness's thread put aside) delivers its move late, and the
@@ -637,7 +637,7 @@ struct Played {
 }
 
 /// Plays `steps` from `from`, the moves `rate` per second (busy-waiting between them).
-fn play(clock: &Qpc, from: (i32, i32), steps: &[Step], rate: f64) -> Played {
+pub(super) fn play(clock: &Qpc, from: (i32, i32), steps: &[Step], rate: f64) -> Played {
     let mut out = Played::default();
     let mut at = from;
     let interval_ms = 1000.0 / rate;
@@ -769,7 +769,7 @@ fn crossings(parts: &[Rect], start: i32, moves: &[(i64, i32, i32)]) -> Vec<i64> 
 }
 
 /// Puts the pointer at `at` and lets the picture settle.
-fn place(at: (i32, i32), settle_ms: u64) {
+pub(super) fn place(at: (i32, i32), settle_ms: u64) {
     sys::move_to(at.0, at.1);
     std::thread::sleep(Duration::from_millis(settle_ms));
 }
@@ -808,7 +808,7 @@ fn visible(pid: u32, class: &str) -> bool {
 }
 
 /// Waits for the overlay, and unless `keep_card` the card and the toast, to be gone.
-fn wait_idle(pid: u32, keep_card: bool) {
+pub(super) fn wait_idle(pid: u32, keep_card: bool) {
     sys::wait_for(Duration::from_secs(7), || {
         !visible(pid, OVERLAY) && (keep_card || (!visible(pid, CARD) && !visible(pid, TOAST)))
     });
@@ -816,7 +816,7 @@ fn wait_idle(pid: u32, keep_card: bool) {
 }
 
 /// Opens the overlay with the pointer at the parking place and waits for its entrance.
-fn open_overlay(ctx: &Ctx, pid: u32, geo: &Geo) -> Result<(), String> {
+pub(super) fn open_overlay(ctx: &Ctx, pid: u32, geo: &Geo) -> Result<(), String> {
     open_with(ctx, pid, geo, sys::press_win_shift_s)
 }
 
@@ -837,7 +837,7 @@ fn open_with(ctx: &Ctx, pid: u32, geo: &Geo, press: fn(&Qpc) -> Option<i64>) -> 
 
 /// Closes the overlay if it is open: Esc, then the bar's Close button (also after closing
 /// the mode menu). Returns how it closed; an error when it stays open.
-fn close_overlay(pid: u32, geo: &Geo) -> Result<Option<&'static str>, String> {
+pub(super) fn close_overlay(pid: u32, geo: &Geo) -> Result<Option<&'static str>, String> {
     if !visible(pid, OVERLAY) {
         return Ok(None);
     }
@@ -1035,7 +1035,11 @@ fn job_within(
             beside: beside.iter().map(|&y| row(y)).collect(),
         }
     });
-    Job { strips, probe }
+    Job {
+        strips,
+        probe,
+        ..Job::default()
+    }
 }
 
 /// The blur's pixelated span: what it changed on the probe row.
@@ -2887,7 +2891,7 @@ pub(crate) fn smooth(args: &Args) -> Result<bool, String> {
     Ok(passed)
 }
 
-fn write_report(out: &Path, text: &str) -> Result<(), String> {
+pub(super) fn write_report(out: &Path, text: &str) -> Result<(), String> {
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     }

@@ -1,8 +1,9 @@
-//! `cargo xtask smooth [--only <name,...>] [--no-recorder] [--unfocused] [--out <file>]
-//! [--dir <folder>]`:
+//! `cargo xtask smooth [--only <name,...>] [--no-recorder] [--unfocused] [--split]
+//! [--out <file>] [--dir <folder>]`:
 //! builds optimised programs and measures how smoothly the overlay, the toast and the corner card
 //! move: late frames and input-to-display latency per scenario (`harness smooth`, which
-//! documents the method).
+//! documents the method). `--split` runs the split probe instead (`harness split`, backlog
+//! row 6).
 //!
 //! It takes over the screen, the keyboard, the mouse and the clipboard for about two
 //! minutes: run it only when nobody uses the PC. Like the benchmark, its numbers count only
@@ -16,8 +17,8 @@ use crate::e2e;
 
 /// What `--help` prints.
 pub const USAGE: &str = "\
-usage: cargo xtask smooth [--only <name,...>] [--no-recorder] [--unfocused] [--out <file>]
-                          [--dir <folder>]
+usage: cargo xtask smooth [--only <name,...>] [--no-recorder] [--unfocused] [--split]
+                          [--out <file>] [--dir <folder>]
 
 Measures Facet's smoothness over the full-screen test pattern: every frame Windows composes
 (Desktop Duplication), late frames (gaps over 1.5 refresh intervals while the picture
@@ -60,6 +61,12 @@ frame, from its swap chains' frame statistics (DXGI).
   --unfocused     the pattern's main window, over every monitor, holds the foreground, so
                   every overlay opens as over a full-screen program, without the focus
                   (Facet's game rule; what earlier runs measured)
+  --split         instead of the scenarios, the split probe (backlog 6, about a minute):
+                  rectangle drags swept hard at 1000 moves/s, every frame read for the
+                  dim's edge apart from the selection's outline; a zones sweep (not
+                  judged); 24 openings read frame by frame for the capture bar over an
+                  undimmed screen or a fade that steps back. Report split-<time>.md;
+                  --only, --no-recorder and --unfocused do not apply
   --out <file>    the report (default smooth-<time>.md in %SNIP_RESULTS_DIR%, or
                   target\\results when it is not set)
   --dir <folder>  scratch folder for Facet's data, deleted afterwards
@@ -74,6 +81,8 @@ pub struct Options {
     pub harness: Vec<String>,
     /// The scratch folder, if given.
     pub dir: Option<String>,
+    /// `--split`: the split probe instead of the scenarios.
+    pub split: bool,
 }
 
 /// Reads the arguments after `smooth`.
@@ -83,6 +92,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "--help" | "-h" => o.help = true,
+            "--split" => o.split = true,
             "--no-recorder" | "--unfocused" => o.harness.push(flag.clone()),
             "--only" | "--out" | "--dir" => {
                 let value = it
@@ -96,6 +106,14 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             }
             _ => return Err(format!("unknown argument {flag}\n\n{USAGE}")),
         }
+    }
+    if o.split
+        && !o
+            .harness
+            .iter()
+            .all(|a| a == "--out" || !a.starts_with("--"))
+    {
+        return Err(format!("--split takes only --out and --dir\n\n{USAGE}"));
     }
     Ok(o)
 }
@@ -113,7 +131,8 @@ pub fn smooth(cargo: &OsString, root: &std::path::Path, args: &[String]) -> Resu
         .unwrap_or_else(|| e2e::default_dir("-smooth"));
     let programs = e2e::build(cargo, root, true)?;
     let extra: Vec<OsString> = o.harness.into_iter().map(OsString::from).collect();
-    e2e::run_harness(&programs, "smooth", &dir, &extra)
+    let command = if o.split { "split" } else { "smooth" };
+    e2e::run_harness(&programs, command, &dir, &extra)
 }
 
 #[cfg(test)]
@@ -149,8 +168,16 @@ mod tests {
                     "a.md"
                 ]),
                 dir: Some("D:\\x".to_owned()),
+                split: false,
             })
         );
+        // The split probe hands only the report's path on.
+        let o = parse(&args(&["--split", "--out", "s.md"]));
+        assert!(
+            o.as_ref()
+                .is_ok_and(|o| o.split && o.harness == args(&["--out", "s.md"]))
+        );
+        assert!(parse(&args(&["--split", "--only", "resize"])).is_err());
         assert!(parse(&args(&["--only"])).is_err());
         assert!(parse(&args(&["--runs", "3"])).is_err());
         // `--help` builds nothing.
