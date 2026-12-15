@@ -616,8 +616,28 @@ struct CachedMonitors {
     layout: Layout,
 }
 
+/// Hardware display-path identifier for a monitor, matching DirectComposition's
+/// `COMPOSITION_TARGET_ID` (`displayAdapterLuid`, `vidPnSourceId`, `vidPnTargetId`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayTargetKey {
+    /// Low 32 bits of the display adapter LUID (`targetInfo.adapterId.LowPart`).
+    pub adapter_low: u32,
+    /// High 32 bits of the display adapter LUID (`targetInfo.adapterId.HighPart`).
+    pub adapter_high: i32,
+    /// VidPN source ID (`sourceInfo.id`).
+    pub vid_pn_source_id: u32,
+    /// VidPN target ID (`targetInfo.id`).
+    pub vid_pn_target_id: u32,
+}
+
+struct CachedDisplayTargets {
+    fingerprint: MonitorFingerprint,
+    targets: Vec<(String, DisplayTargetKey)>,
+}
+
 static MONITORS_EPOCH: AtomicU64 = AtomicU64::new(0);
 static MONITORS_CACHE: Mutex<Option<CachedMonitors>> = Mutex::new(None);
+static DISPLAY_TARGETS_CACHE: Mutex<Option<CachedDisplayTargets>> = Mutex::new(None);
 
 /// Invalidates the cached monitor [`Layout`] returned by [`monitors`]. Call this on
 /// `WM_DISPLAYCHANGE`, `WM_DPICHANGED`, `WM_SETTINGCHANGE` (`SPI_SETWORKAREA`), or whenever
@@ -795,6 +815,88 @@ unsafe extern "system" fn collect_monitor(h: HMONITOR, _: HDC, _: *mut RECT, dat
 fn display_number(device: &str) -> Option<u32> {
     let digits = device.trim_start_matches(|c: char| !c.is_ascii_digit());
     digits.parse().ok()
+}
+
+/// Resolves `monitor` (a raw `HMONITOR` handle) to its hardware [`DisplayTargetKey`] so
+/// DirectComposition per-target statistics can be matched to that specific display.
+///
+/// Results are cached against the display topology fingerprint and [`invalidate_monitors_cache`]
+/// epoch so repeated lookups skip `QueryDisplayConfig`. Callers should also cache the returned
+/// key per window and refresh only on monitor/display changes.
+pub fn display_target_for_monitor(monitor: isize) -> Option<DisplayTargetKey> {
+    if monitor == 0 {
+        return None;
+    }
+    let hmon = HMONITOR(monitor as *mut std::ffi::c_void);
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `hmon` is a monitor handle and `info` is a live `MONITORINFOEXW` with `cbSize` set.
+    if !unsafe { GetMonitorInfoW(hmon, (&raw mut info).cast::<MONITORINFO>()) }.as_bool() {
+        return None;
+    }
+    let device = until_nul(&info.szDevice);
+    if device.is_empty() {
+        return None;
+    }
+    let fp = monitor_fingerprint();
+    {
+        let cache = crate::lock(&DISPLAY_TARGETS_CACHE);
+        if let Some(cached) = cache.as_ref()
+            && cached.fingerprint == fp
+        {
+            return cached
+                .targets
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&device))
+                .map(|(_, key)| *key);
+        }
+    }
+    let targets = display_targets_by_device();
+    let matched = targets
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(&device))
+        .map(|(_, key)| *key);
+    if !targets.is_empty() && MONITORS_EPOCH.load(Ordering::Acquire) == fp.epoch {
+        let mut cache = crate::lock(&DISPLAY_TARGETS_CACHE);
+        *cache = Some(CachedDisplayTargets {
+            fingerprint: fp,
+            targets,
+        });
+    }
+    matched
+}
+
+/// For each active display path: its GDI device name and hardware [`DisplayTargetKey`].
+fn display_targets_by_device() -> Vec<(String, DisplayTargetKey)> {
+    let Some(paths) = active_paths() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(paths.len());
+    for p in &paths {
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: p.sourceInfo.adapterId,
+                id: p.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        // SAFETY: the header describes `source`, whose size it states.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0 {
+            continue;
+        }
+        out.push((
+            until_nul(&source.viewGdiDeviceName),
+            DisplayTargetKey {
+                adapter_low: p.targetInfo.adapterId.LowPart,
+                adapter_high: p.targetInfo.adapterId.HighPart,
+                vid_pn_source_id: p.sourceInfo.id,
+                vid_pn_target_id: p.targetInfo.id,
+            },
+        ));
+    }
+    out
 }
 
 /// For each active display path: its GDI device name and whether HDR is on.

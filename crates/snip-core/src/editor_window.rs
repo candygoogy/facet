@@ -2070,7 +2070,9 @@ impl State {
                 }
                 if self.pacer.is_vrr_active() {
                     self.pacer
-                        .note_burst_settled(compositor_stats::detailed_counts());
+                        .note_burst_settled(compositor_stats::detailed_counts_for_target(
+                            self.pacer.target_key(),
+                        ));
                 }
                 if let Some(trace) = &mut self.trace {
                     trace.flush();
@@ -2192,7 +2194,9 @@ impl State {
         self.pacer.disarm_cooldown();
         if self.pacer.is_vrr_active() {
             self.pacer
-                .note_burst_settled(compositor_stats::detailed_counts());
+                .note_burst_settled(compositor_stats::detailed_counts_for_target(
+                    self.pacer.target_key(),
+                ));
         }
         if let Some(trace) = &mut self.trace {
             trace.flush();
@@ -4909,9 +4913,9 @@ impl State {
                 self.pacer
                     .finish_idle_recheck(now, comp, vblank_guard::qpc_freq());
             } else if driven && self.pacer.needs_active_recheck(now) {
-                let comp = self.sample_for_recheck();
+                let (swap, comp) = self.sample_for_active_recheck();
                 self.pacer
-                    .finish_active_recheck(now, comp, vblank_guard::qpc_freq());
+                    .finish_active_recheck(now, swap, comp, vblank_guard::qpc_freq());
             }
             if self.pacer.input_immediate_due(now) {
                 self.pacer.disarm_cooldown();
@@ -4988,9 +4992,11 @@ impl State {
         if let Some(pair) = self.stretch_samples.pop_front() {
             return pair;
         }
+        self.pacer.check_monitor_changed(self.hwnd);
+        self.pacer.ensure_nominal(self.hwnd);
         (
             self.target.as_ref().and_then(Target::swap_sample),
-            compositor_stats::detailed_counts(),
+            compositor_stats::detailed_counts_for_target(self.pacer.target_key()),
         )
     }
 
@@ -4999,7 +5005,35 @@ impl State {
         if let Some(sample) = self.recheck_samples.pop_front() {
             return sample;
         }
-        compositor_stats::detailed_counts()
+        self.pacer.check_monitor_changed(self.hwnd);
+        self.pacer.ensure_nominal(self.hwnd);
+        compositor_stats::detailed_counts_for_target(self.pacer.target_key())
+    }
+
+    fn sample_for_active_recheck(
+        &mut self,
+    ) -> (
+        Option<snip_render::SwapSample>,
+        Option<compositor_stats::DetailedCounts>,
+    ) {
+        #[cfg(test)]
+        if let Some(sample) = self.recheck_samples.pop_front() {
+            let swap = if sample.is_none() {
+                self.target.as_ref().and_then(Target::swap_sample)
+            } else {
+                None
+            };
+            return (swap, sample);
+        }
+        self.pacer.check_monitor_changed(self.hwnd);
+        self.pacer.ensure_nominal(self.hwnd);
+        let comp = compositor_stats::detailed_counts_for_target(self.pacer.target_key());
+        let swap = if comp.is_none() {
+            self.target.as_ref().and_then(Target::swap_sample)
+        } else {
+            None
+        };
+        (swap, comp)
     }
 
     fn note_trace_input(&mut self) {
@@ -5405,7 +5439,10 @@ impl State {
                 present_mode: target.presentation_mode(),
                 dirty_px,
                 comp_next_frame_qpc: target.compositor_next_frame_qpc(freq),
-                comp: compositor_stats::detailed_counts(),
+                comp: match self.pacer.target_key() {
+                    Some(key) => compositor_stats::detailed_counts_for_target(Some(key)),
+                    None => compositor_stats::detailed_counts_for_window(self.hwnd),
+                },
             });
         }
         if self.picker.is_some()
@@ -5581,7 +5618,9 @@ impl State {
             self.anim_boost = None;
             if self.was_animating && self.pacer.is_vrr_active() {
                 self.pacer
-                    .note_burst_settled(compositor_stats::detailed_counts());
+                    .note_burst_settled(compositor_stats::detailed_counts_for_target(
+                        self.pacer.target_key(),
+                    ));
             }
         }
         self.was_animating = self.deferred;

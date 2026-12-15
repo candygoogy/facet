@@ -32,6 +32,7 @@ use tracing::warn;
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -238,6 +239,8 @@ pub(super) struct PinState {
     boost_samples: RefCell<std::collections::VecDeque<Option<compositor_stats::DetailedCounts>>>,
     #[cfg(test)]
     boost_sample_queries: Cell<u32>,
+    #[cfg(test)]
+    test_screen_hz: RefCell<Vec<(Rect, f64)>>,
     notes: Notes,
 }
 
@@ -249,8 +252,10 @@ pub(super) struct PinState {
 /// `DCompositionBoostCompositorClock` nor arm `TIMER_BOOST`.
 #[derive(Debug, Clone, Copy, Default)]
 struct PinBoostGate {
+    monitor: isize,
     nominal_checked: bool,
     nominal_period: Option<std::time::Duration>,
+    target_key: Option<snip_win::DisplayTargetKey>,
     comp_snap: Option<compositor_stats::DetailedCounts>,
     last_stretched: bool,
     fixed_zoom_skips: u16,
@@ -259,14 +264,50 @@ struct PinBoostGate {
 }
 
 impl PinBoostGate {
-    fn ensure_nominal(&mut self, hwnd: HWND) {
-        if self.nominal_checked {
+    fn target_key(&self) -> Option<snip_win::DisplayTargetKey> {
+        self.target_key
+    }
+
+    fn has_baseline(&self) -> bool {
+        self.comp_snap.is_some()
+    }
+
+    fn check_monitor_changed(&mut self, hwnd: HWND) -> bool {
+        #[cfg(test)]
+        if self.test_period_locked {
+            return false;
+        }
+        if !self.nominal_checked {
+            return false;
+        }
+        // SAFETY: plain handle lookup on our window.
+        let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize;
+        if mon != self.monitor {
+            self.invalidate_display();
+            return true;
+        }
+        false
+    }
+
+    fn ensure_nominal_with(&mut self, hwnd: HWND, hz_lookup: impl FnOnce(HWND) -> Option<f64>) {
+        #[cfg(test)]
+        if self.test_period_locked {
             return;
         }
+        // SAFETY: plain handle lookup on our window.
+        let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize;
+        if self.nominal_checked {
+            if mon == self.monitor {
+                return;
+            }
+            self.invalidate_display();
+        }
         self.nominal_checked = true;
-        self.nominal_period = crate::late_latch::monitor_hz(hwnd)
+        self.monitor = mon;
+        self.nominal_period = hz_lookup(hwnd)
             .filter(|&hz| hz > 0.0)
             .map(|hz| std::time::Duration::from_secs_f64(1.0 / hz));
+        self.target_key = snip_win::display_target_for_monitor(mon);
     }
 
     fn invalidate_display(&mut self) {
@@ -277,8 +318,10 @@ impl PinBoostGate {
         if self.test_period_locked {
             return;
         }
+        self.monitor = 0;
         self.nominal_checked = false;
         self.nominal_period = None;
+        self.target_key = None;
     }
 
     fn seed_baseline(&mut self, comp: Option<compositor_stats::DetailedCounts>) {
@@ -298,7 +341,10 @@ impl PinBoostGate {
         &mut self,
         hwnd: HWND,
         from_zoom: bool,
-        sample_fn: impl FnOnce() -> Option<compositor_stats::DetailedCounts>,
+        hz_lookup: impl FnOnce(HWND) -> Option<f64>,
+        sample_fn: impl FnOnce(
+            Option<snip_win::DisplayTargetKey>,
+        ) -> Option<compositor_stats::DetailedCounts>,
         qpc_freq: i64,
     ) -> bool {
         if from_zoom && self.fixed_zoom_skips > 0 {
@@ -308,14 +354,14 @@ impl PinBoostGate {
         if !from_zoom {
             self.fixed_zoom_skips = 0;
         }
-        self.ensure_nominal(hwnd);
+        self.ensure_nominal_with(hwnd, hz_lookup);
         let Some(period) = self.nominal_period else {
             return false;
         };
         if qpc_freq <= 0 {
             return false;
         }
-        let Some(now_comp) = sample_fn() else {
+        let Some(now_comp) = sample_fn(self.target_key) else {
             return false;
         };
         let nominal_ticks = qpc_freq as f64 * period.as_secs_f64();
@@ -463,7 +509,24 @@ impl PinState {
         has
     }
 
-    fn sample_boost_comp(&self) -> Option<compositor_stats::DetailedCounts> {
+    fn lookup_monitor_hz(&self, hwnd: HWND) -> Option<f64> {
+        #[cfg(test)]
+        {
+            let map = self.test_screen_hz.borrow();
+            if !map.is_empty() {
+                let screen = self.placed.get().screen;
+                if let Some(&(_, hz)) = map.iter().find(|&&(r, _)| r == screen) {
+                    return Some(hz);
+                }
+            }
+        }
+        crate::late_latch::monitor_hz(hwnd)
+    }
+
+    fn sample_boost_comp(
+        &self,
+        target: Option<snip_win::DisplayTargetKey>,
+    ) -> Option<compositor_stats::DetailedCounts> {
         #[cfg(test)]
         {
             self.boost_sample_queries
@@ -472,7 +535,7 @@ impl PinState {
                 return sample;
             }
         }
-        compositor_stats::detailed_counts()
+        compositor_stats::detailed_counts_for_target(target)
     }
 
     pub(super) fn set_trace(&self, trace: Option<PinTrace>) {
@@ -491,6 +554,7 @@ impl PinState {
 
     pub(super) fn record_trace(
         &self,
+        hwnd: HWND,
         kind: PinTraceKind,
         msg_qpc: Option<i64>,
         place_qpc: Option<(i64, i64)>,
@@ -502,6 +566,10 @@ impl PinState {
         };
         let freq = vblank_guard::qpc_freq();
         let rect = self.placed.get().window;
+        let comp = match self.boost_gate.get().target_key() {
+            Some(key) => compositor_stats::detailed_counts_for_target(Some(key)),
+            None => compositor_stats::detailed_counts_for_window(hwnd),
+        };
         trace.push(PinTraceRow {
             pin_id: self.id.get().0,
             event: 0,
@@ -519,7 +587,7 @@ impl PinState {
             w: rect.width(),
             h: rect.height(),
             dcomp: self.layer.compositor_frame_stats(freq),
-            comp: compositor_stats::detailed_counts(),
+            comp,
         });
     }
 }
@@ -569,11 +637,7 @@ impl PinWindow {
             drag_boost: Cell::new(None),
             motion_boost: Cell::new(None),
             boost_extended: Cell::new(false),
-            boost_gate: Cell::new({
-                let mut g = PinBoostGate::default();
-                g.seed_baseline(compositor_stats::detailed_counts());
-                g
-            }),
+            boost_gate: Cell::new(PinBoostGate::default()),
             hovered: Cell::new(false),
             tracked: Cell::new(false),
             settle_ticks: Cell::new(0),
@@ -604,6 +668,8 @@ impl PinWindow {
             boost_samples: RefCell::new(std::collections::VecDeque::new()),
             #[cfg(test)]
             boost_sample_queries: Cell::new(0),
+            #[cfg(test)]
+            test_screen_hz: RefCell::new(Vec::new()),
             notes: Rc::clone(notes),
         });
         // The window procedure holds one count of the state until WM_NCDESTROY.
@@ -629,7 +695,6 @@ impl PinWindow {
         s.boost_extended.set(false);
         let mut gate = s.boost_gate.get();
         gate.invalidate_display();
-        gate.seed_baseline(compositor_stats::detailed_counts());
         s.boost_gate.set(gate);
         s.grab.set(None);
         s.hovered.set(false);
@@ -652,6 +717,18 @@ impl PinWindow {
         s.set_trace(PinTrace::for_pin(id.0));
         set_click_through(self.hwnd, false);
         sync_badge(self.hwnd, s);
+    }
+
+    /// Refreshes the boost gate's cached monitor, nominal refresh period, and target-matched
+    /// compositor baseline once the pin window is placed on its monitor.
+    pub(super) fn refresh_boost_gate(&self) {
+        let mut gate = self.state.boost_gate.get();
+        if gate.check_monitor_changed(self.hwnd) || !gate.has_baseline() {
+            gate.ensure_nominal_with(self.hwnd, |h| self.state.lookup_monitor_hz(h));
+            let key = gate.target_key();
+            gate.seed_baseline(compositor_stats::detailed_counts_for_target(key));
+        }
+        self.state.boost_gate.set(gate);
     }
 
     /// Puts the window at `rect` on the virtual desktop and shows it without taking the
@@ -773,7 +850,7 @@ pub(super) fn start_close(hwnd: HWND, s: &PinState) {
                 let r = s.layer.commit();
                 let ce = s.trace_on().then(vblank_guard::qpc_now);
                 if r.is_ok() {
-                    s.record_trace(PinTraceKind::Close, msg_qpc, None, cs.zip(ce));
+                    s.record_trace(hwnd, PinTraceKind::Close, msg_qpc, None, cs.zip(ce));
                 }
                 r
             })
@@ -1005,7 +1082,8 @@ fn boost_motion(hwnd: HWND, s: &PinState, ms: u32, from_zoom: bool) {
     let need = gate.needs_boost(
         hwnd,
         from_zoom,
-        || s.sample_boost_comp(),
+        |h| s.lookup_monitor_hz(h),
+        |key| s.sample_boost_comp(key),
         vblank_guard::qpc_freq(),
     );
     s.boost_gate.set(gate);
@@ -1031,7 +1109,7 @@ fn drop_motion_boost(hwnd: HWND, s: &PinState) {
         // SAFETY: our window's timer, on this thread.
         let _ = unsafe { KillTimer(Some(hwnd), TIMER_BOOST) };
         let mut gate = s.boost_gate.get();
-        gate.note_boost_dropped(s.sample_boost_comp());
+        gate.note_boost_dropped(s.sample_boost_comp(gate.target_key()));
         s.boost_gate.set(gate);
     }
 }
@@ -1455,6 +1533,12 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
         return;
     }
     let was = placed_now(hwnd, s);
+    let screen = screen_at(s, anchor);
+    if was.screen != Rect::default() && screen != was.screen {
+        let mut gate = s.boost_gate.get();
+        gate.invalidate_display();
+        s.boost_gate.set(gate);
+    }
     boost_motion(hwnd, s, BOOST_MS, true);
     let before = was.view;
     let view = pin_zoom_around(before, s.picture.get(), zoom, anchor);
@@ -1463,7 +1547,7 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
         drag.at = zoomed_point(drag.at, before, view, anchor, zoom / old);
         s.grab.set(Some(drag));
     }
-    let placed = place_view(view, screen_at(s, anchor), margin_of(s), zoom);
+    let placed = place_view(view, screen, margin_of(s), zoom);
     s.placed.set(placed);
     if let Err(e) = s.layer.set_zoom(zoom, placed.offset) {
         warn!("pin: cannot zoom: {e}");
@@ -1495,7 +1579,7 @@ pub(super) fn set_zoom(hwnd: HWND, s: &PinState, zoom: f32, anchor: Point) {
     let cs = s.trace_on().then(vblank_guard::qpc_now);
     s.commit("the zoom");
     let ce = s.trace_on().then(vblank_guard::qpc_now);
-    s.record_trace(PinTraceKind::Zoom, msg_qpc, place_qpc, cs.zip(ce));
+    s.record_trace(hwnd, PinTraceKind::Zoom, msg_qpc, place_qpc, cs.zip(ce));
     s.label_shown.set(labelled);
     s.note(PinEvent::Zoomed {
         id: s.id.get(),
@@ -1605,13 +1689,26 @@ pub(super) fn placed_now(hwnd: HWND, s: &PinState) -> Placed {
         return placed;
     }
     let (dx, dy) = (now.left - placed.window.left, now.top - placed.window.top);
+    let view = placed.view.translate(dx, dy);
+    let screen = with_screens(s, |l| screen_in(Some(l), view)).unwrap_or(placed.screen);
     let moved = Placed {
-        view: placed.view.translate(dx, dy),
+        view,
         window: placed.window.translate(dx, dy),
         chrome: placed.chrome.translate(dx, dy),
+        screen,
         ..placed
     };
     s.placed.set(moved);
+    if placed.screen != Rect::default() && moved.screen != placed.screen {
+        let mut gate = s.boost_gate.get();
+        gate.invalidate_display();
+        s.boost_gate.set(gate);
+    } else {
+        let mut gate = s.boost_gate.get();
+        if gate.check_monitor_changed(hwnd) {
+            s.boost_gate.set(gate);
+        }
+    }
     moved
 }
 
@@ -1635,6 +1732,11 @@ fn move_view_traced(
     let was = s.placed.get();
     let placed = place_view(view, screen, margin_of(s), s.zoom.get());
     s.placed.set(placed);
+    if was.screen != Rect::default() && placed.screen != was.screen {
+        let mut gate = s.boost_gate.get();
+        gate.invalidate_display();
+        s.boost_gate.set(gate);
+    }
     let mut changed = false;
     if placed.offset != was.offset {
         if let Err(e) = s.layer.set_zoom(s.zoom.get(), placed.offset) {
@@ -1680,7 +1782,7 @@ fn move_view_traced(
     if let Some(kind) = trace_kind
         && s.trace_on()
     {
-        s.record_trace(kind, msg_qpc, place_qpc, commit_qpc);
+        s.record_trace(hwnd, kind, msg_qpc, place_qpc, commit_qpc);
     }
 }
 
@@ -1725,7 +1827,7 @@ pub(super) fn set_opacity(hwnd: HWND, s: &PinState, percent: u8, fade: bool) {
     if let Err(e) = res {
         s.failed("its opacity", &e);
     } else if s.trace_on() {
-        s.record_trace(PinTraceKind::Opacity, msg_qpc, None, cs.zip(ce));
+        s.record_trace(hwnd, PinTraceKind::Opacity, msg_qpc, None, cs.zip(ce));
     }
     s.note(PinEvent::Opacity {
         id: s.id.get(),
@@ -1762,14 +1864,8 @@ fn nudge(hwnd: HWND, s: &PinState, dx: i32, dy: i32) {
         return;
     }
     let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
-    move_view_traced(
-        hwnd,
-        s,
-        to,
-        placed.screen,
-        msg_qpc,
-        Some(PinTraceKind::Nudge),
-    );
+    let screen = with_screens(s, |l| screen_in(Some(l), to)).unwrap_or(placed.screen);
+    move_view_traced(hwnd, s, to, screen, msg_qpc, Some(PinTraceKind::Nudge));
     s.note(PinEvent::Moved {
         id: s.id.get(),
         rect: s.placed.get().window,
@@ -2134,6 +2230,9 @@ fn destroyed(s: &PinState) {
 fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     if snip_win::invalidate_monitors_if_changed(msg, wp.0) {
         s.screens.replace(None);
+        let mut gate = s.boost_gate.get();
+        gate.invalidate_display();
+        s.boost_gate.set(gate);
     }
     let id = s.id.get();
     if is_close_request(msg, wp) {
@@ -2223,7 +2322,7 @@ fn handle(hwnd: HWND, s: &PinState, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
                 s.commit("its chrome");
                 let ce = s.trace_on().then(vblank_guard::qpc_now);
                 if s.trace_on() {
-                    s.record_trace(PinTraceKind::Hover, msg_qpc, None, cs.zip(ce));
+                    s.record_trace(hwnd, PinTraceKind::Hover, msg_qpc, None, cs.zip(ce));
                 }
             }
             if let Some(drag) = s.grab.get() {
@@ -2470,7 +2569,7 @@ fn leave(hwnd: HWND, s: &PinState) {
         s.commit("its chrome");
         let ce = s.trace_on().then(vblank_guard::qpc_now);
         if s.trace_on() {
-            s.record_trace(PinTraceKind::Hover, msg_qpc, None, cs.zip(ce));
+            s.record_trace(hwnd, PinTraceKind::Hover, msg_qpc, None, cs.zip(ce));
             s.flush_trace();
         }
     }
@@ -2685,13 +2784,20 @@ fn end_drag(hwnd: HWND, s: &PinState) {
         set_cursor(IDC_ARROW);
         lift(s, false);
     }
+    let mut gate = s.boost_gate.get();
+    if gate.check_monitor_changed(hwnd) || !gate.has_baseline() {
+        gate.ensure_nominal_with(hwnd, |h| s.lookup_monitor_hz(h));
+        let key = gate.target_key();
+        gate.seed_baseline(compositor_stats::detailed_counts_for_target(key));
+    }
+    s.boost_gate.set(gate);
     let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
     sync_chrome(s);
     let cs = s.trace_on().then(vblank_guard::qpc_now);
     s.commit("its drop");
     let ce = s.trace_on().then(vblank_guard::qpc_now);
     if s.trace_on() {
-        s.record_trace(PinTraceKind::DragDrop, msg_qpc, None, cs.zip(ce));
+        s.record_trace(hwnd, PinTraceKind::DragDrop, msg_qpc, None, cs.zip(ce));
         s.flush_trace();
     }
     s.note(PinEvent::Moved {
@@ -2816,7 +2922,7 @@ fn drag_to(hwnd: HWND, s: &PinState, mut drag: Drag, client: Point) {
         s.commit("its lift");
         let ce = s.trace_on().then(vblank_guard::qpc_now);
         if s.trace_on() {
-            s.record_trace(PinTraceKind::DragLift, msg_qpc, None, cs.zip(ce));
+            s.record_trace(hwnd, PinTraceKind::DragLift, msg_qpc, None, cs.zip(ce));
         }
     }
     let view = placed.view;
@@ -3082,6 +3188,11 @@ mod tests {
             hdr: false,
         };
         s.screens.replace(Some(Layout::new(vec![screen]).unwrap()));
+        let mut placed = s.placed.get();
+        if placed.screen != Rect::default() {
+            placed.screen = SCREEN;
+            s.placed.set(placed);
+        }
     }
 
     fn send(hwnd: HWND, msg: u32, wp: usize, p: Point) {
@@ -3624,5 +3735,134 @@ mod tests {
             !s.has_motion_boost(),
             "idle TIMER_BOOST tick must drop motion_boost"
         );
+    }
+
+    /// Failing-first test: moving a pin at identical DPI from a 60 Hz monitor to a 240 Hz
+    /// monitor (no `WM_DPICHANGED` or `WM_DISPLAYCHANGE`) must invalidate `PinBoostGate`'s
+    /// cached nominal period and fixed-zoom skip counter so VRR stretching (e.g. 90 Hz /
+    /// 11.1 ms, which is faster than 60 Hz's 16.67 ms) is detected on the 240 Hz monitor.
+    #[test]
+    fn pin_same_dpi_move_from_60hz_to_240hz_invalidates_cached_nominal_period() {
+        let Some(probe) = snip_render::ClockBoost::start() else {
+            return;
+        };
+        drop(probe);
+
+        let screen_60 = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let screen_240 = Rect {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let (_pins, hwnd, s) = pin(120, 80, Point { x: 100, y: 100 });
+        let layout = Layout::new(vec![
+            Monitor {
+                id: MonitorId(1),
+                bounds: screen_60,
+                scale_percent: 100,
+                hdr: false,
+            },
+            Monitor {
+                id: MonitorId(2),
+                bounds: screen_240,
+                scale_percent: 100,
+                hdr: false,
+            },
+        ])
+        .unwrap();
+        s.screens.replace(Some(layout));
+        s.test_screen_hz
+            .replace(vec![(screen_60, 60.0), (screen_240, 240.0)]);
+        move_view(
+            hwnd,
+            &s,
+            Rect {
+                left: 100,
+                top: 100,
+                right: 220,
+                bottom: 180,
+            },
+            screen_60,
+        );
+
+        let freq = vblank_guard::qpc_freq();
+        let p60_ticks = (freq as f64 / 60.0).round() as u64;
+        let p90_ticks = (freq as f64 / 90.0).round() as u64;
+        let p240_ticks = (freq as f64 / 240.0).round() as u64;
+
+        // Seed fresh gate on the 60 Hz monitor (no test_period_locked!) and confirm fixed 60 Hz
+        // during zoom (which caches nominal_period = 16.67 ms and sets fixed_zoom_skips = 64).
+        let mut gate = PinBoostGate::default();
+        gate.seed_baseline(Some(pin_comp(100, p60_ticks, 10_000_000)));
+        s.boost_gate.set(gate);
+        {
+            let mut q = s.boost_samples.borrow_mut();
+            q.clear();
+            q.push_back(Some(pin_comp(120, p60_ticks, 10_000_000 + 20 * p60_ticks)));
+        }
+        ctrl_wheel(hwnd, 1, Point { x: 160, y: 140 });
+        assert!(
+            !s.has_motion_boost(),
+            "fixed 60 Hz screen must not acquire motion_boost"
+        );
+        let p60 = s
+            .boost_gate
+            .get()
+            .nominal_period
+            .expect("60 Hz nominal period cached");
+        assert!(
+            (p60.as_secs_f64() - 1.0 / 60.0).abs() < 1e-4,
+            "expected ~60 Hz cached period, got {p60:?}"
+        );
+
+        // Move the pin at identical 100% DPI onto the 240 Hz screen (no WM_DPICHANGED /
+        // WM_DISPLAYCHANGE).
+        move_view(
+            hwnd,
+            &s,
+            Rect {
+                left: 2020,
+                top: 100,
+                right: 2140,
+                bottom: 180,
+            },
+            screen_240,
+        );
+        assert!(
+            s.boost_gate.get().nominal_period.is_none(),
+            "moving pin to another screen at the same DPI must invalidate cached nominal_period"
+        );
+
+        // Now zoom on the 240 Hz screen while VRR is stretched to 90 Hz (11.1 ms/refresh:
+        // stretched relative to 240 Hz's 4.17 ms, but faster than the old 60 Hz's 16.67 ms!).
+        {
+            let mut q = s.boost_samples.borrow_mut();
+            q.clear();
+            q.push_back(Some(pin_comp(200, p240_ticks, 20_000_000)));
+            q.push_back(Some(pin_comp(220, p240_ticks, 20_000_000 + 20 * p90_ticks)));
+        }
+        ctrl_wheel(hwnd, 1, Point { x: 2080, y: 140 });
+        ctrl_wheel(hwnd, 1, Point { x: 2080, y: 140 });
+        let p240 = s
+            .boost_gate
+            .get()
+            .nominal_period
+            .expect("240 Hz nominal period refreshed on new screen");
+        assert!(
+            (p240.as_secs_f64() - 1.0 / 240.0).abs() < 1e-4,
+            "expected ~240 Hz refreshed period after move, got {p240:?}"
+        );
+        assert!(
+            s.has_motion_boost(),
+            "90 Hz VRR on 240 Hz screen must acquire motion_boost after same-DPI move from 60 Hz"
+        );
+        send(hwnd, WM_TIMER, TIMER_BOOST, Point::default());
+        assert!(!s.has_motion_boost());
     }
 }
