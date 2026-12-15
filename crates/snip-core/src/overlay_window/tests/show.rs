@@ -6949,3 +6949,139 @@ fn p8_game_drag_succeeds_when_clean_show_reply_awaits_dispatch() {
         assert!(overlay.take_result().is_none());
     }
 }
+
+/// Pass 8 Finding 4: the unopened unified full-screen recording path commits internally inside
+/// `fg_tokens` using a proof derived strictly from actual open state (`PreShowCheck`), exposing
+/// no general boolean-minted `CommitToken`. Active sessions, exit fades, and late session opens
+/// are all rejected even if given desktop pre-show arguments, while unopened desktop unified
+/// `Win+Shift+R` commits with zero extra `owns_window` lookups.
+#[test]
+fn p8_unopened_full_screen_record_proof_rejects_active_session_and_allows_unopened_desktop() {
+    const DESKTOP: isize = 0x7795;
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(GAME) };
+        static OWNS_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+    let bounds = rect(0, 0, 640, 360);
+    let sel = || crate::record_flow::RecordSelection::Zone {
+        zone: bounds,
+        monitors: vec![bounds],
+    };
+
+    // 1. Active game session: calling `begin_pre_show_check` + `commit_unopened_full_screen_record`
+    //    even with desktop arguments must refuse (`Err`) and leave result empty.
+    {
+        let (mut overlay, layout) = hidden_overlay(bounds, true);
+        overlay.set_full_screen_open_check(Some((GAME, true)));
+        overlay.set_full_screen_game(Some(Some(bounds)));
+        FG.set(GAME);
+        {
+            let mut st = overlay.state.borrow_mut();
+            st.foreground = || FG.get();
+            st.owns_window = |_| false;
+            st.full_screen_check = || (FG.get() == GAME).then_some(GAME);
+            st.take_foreground_on_helper = |_| true;
+        }
+        let frozen_before = grey_frozen(&mut overlay, &layout);
+        // Capture an unopened PreShowCheck BEFORE opening, then open the session to prove
+        // `commit_unopened_full_screen_record` ALSO re-checks live `self.session.is_some()`.
+        FG.set(DESKTOP);
+        let pre_opened_proof =
+            overlay
+                .state
+                .borrow_mut()
+                .begin_pre_show_check(Some((DESKTOP, false)), None, None);
+        FG.set(GAME);
+        let frozen_show = grey_frozen(&mut overlay, &layout);
+        overlay
+            .show_with(
+                frozen_show,
+                Vec::new(),
+                Mode::Rectangle,
+                true,
+                Activation::Unfocused,
+            )
+            .unwrap();
+        assert!(overlay.is_open());
+
+        // 1a. Fresh pre-show check during active session must reject.
+        let frozen_attempt1 = grey_frozen(&mut overlay, &layout);
+        {
+            let mut st = overlay.state.borrow_mut();
+            let check = st.begin_pre_show_check(Some((DESKTOP, false)), None, None);
+            assert!(
+                st.commit_unopened_full_screen_record(check, sel(), frozen_attempt1)
+                    .is_err(),
+                "unopened commit path must fail while a session is active"
+            );
+        }
+        assert!(overlay.take_result().is_none());
+
+        // 1b. Pre-captured proof used after a session opened must also reject.
+        {
+            let mut st = overlay.state.borrow_mut();
+            assert!(
+                st.commit_unopened_full_screen_record(pre_opened_proof, sel(), frozen_before)
+                    .is_err(),
+                "pre-captured unopened proof must fail once a session is open"
+            );
+        }
+        assert!(overlay.take_result().is_none());
+
+        // 1c. Active exit fade (`exit.is_some()`) must also reject.
+        overlay.state.borrow_mut().finish_cancelled();
+        let _ = overlay.take_result();
+        assert!(overlay.state.borrow().exit.is_some());
+        let frozen_attempt3 = grey_frozen(&mut overlay, &layout);
+        {
+            let mut st = overlay.state.borrow_mut();
+            let check = st.begin_pre_show_check(Some((DESKTOP, false)), None, None);
+            assert!(
+                st.commit_unopened_full_screen_record(check, sel(), frozen_attempt3)
+                    .is_err(),
+                "unopened commit path must fail while an exit fade is active"
+            );
+        }
+        assert!(overlay.take_result().is_none());
+        overlay.end_exit();
+    }
+
+    // 2. Unopened desktop unified Win+Shift+R commits cleanly with 0 owns_window lookups.
+    {
+        let (mut overlay, layout) = hidden_overlay(bounds, false);
+        overlay.set_unified_overlay(true);
+        overlay.set_video(true, true);
+        overlay.set_full_screen_open_check(Some((DESKTOP, false)));
+        overlay.set_full_screen_game(None);
+        overlay.set_full_screen_app(None);
+        FG.set(DESKTOP);
+        OWNS_CALLS.set(0);
+        {
+            let mut st = overlay.state.borrow_mut();
+            st.foreground = || FG.get();
+            st.owns_window = |_| {
+                OWNS_CALLS.set(OWNS_CALLS.get() + 1);
+                false
+            };
+        }
+        let frozen = grey_frozen(&mut overlay, &layout);
+        overlay
+            .show_with(
+                frozen,
+                Vec::new(),
+                Mode::FullScreen,
+                false,
+                Activation::Unfocused,
+            )
+            .unwrap();
+        assert!(
+            matches!(overlay.take_result(), Some((OverlayResult::Record(..), _))),
+            "unopened desktop unified Win+Shift+R must commit Record"
+        );
+        assert_eq!(
+            OWNS_CALLS.get(),
+            0,
+            "stable unopened desktop unified Win+Shift+R must make 0 owns_window lookups"
+        );
+    }
+}

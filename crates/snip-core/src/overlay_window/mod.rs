@@ -352,7 +352,7 @@ const RESTORE_ALLOW_NONE_WINDOW: Duration = Duration::from_millis(80);
 mod fg_tokens {
     use super::{
         Activation, BoundForeground, CaptureSource, FOREGROUND_HELPER_MAX_ATTEMPTS,
-        ForegroundPending, ForegroundPurpose, Frozen, OverlayResult, State,
+        ForegroundPending, ForegroundPurpose, Frozen, OverlayResult, Rect, State,
     };
 
     /// Private storage for the overlay's committed outcome: non-`Cancelled` results can ONLY
@@ -402,6 +402,33 @@ mod fg_tokens {
     #[must_use]
     pub(super) struct RefusalToken {
         _priv: (),
+    }
+
+    /// Private proof that [`State::begin_pre_show_check`] ran while no overlay session,
+    /// exit fade, or unresolved foreground job was active. Never leaves `fg_tokens`.
+    struct UnopenedProof {
+        _priv: (),
+    }
+
+    impl UnopenedProof {
+        fn into_commit_token(self) -> CommitToken {
+            CommitToken { _priv: () }
+        }
+    }
+
+    /// Foreground classification established before opening overlay windows in [`State::show`].
+    /// Callers cannot construct an unopened commit proof from booleans; `unopened` is derived
+    /// directly from actual open state inside [`State::begin_pre_show_check`] and consumed
+    /// internally by [`State::commit_unopened_full_screen_record`].
+    pub(super) struct PreShowCheck {
+        unopened: Option<UnopenedProof>,
+        pub(super) bound_foreground: isize,
+        pub(super) over_game: bool,
+        pub(super) game_check_unverified: bool,
+        pub(super) full_screen_game: Option<Option<Rect>>,
+        pub(super) full_screen_app: Option<Option<Rect>>,
+        pub(super) cancelled_foreign: bool,
+        pub(super) previous_foreground: isize,
     }
 
     impl RefusalToken {
@@ -458,33 +485,153 @@ mod fg_tokens {
             }
         }
 
-        /// Positive foreground guard for committing unified `Win+Shift+R` (`Mode::FullScreen`)
-        /// before opening overlay windows over a full-screen game (or an unverifiable game
-        /// check). Requires a fresh live read positively confirming the verified bound game
-        /// owns foreground right now; fails closed (`None`) on `Unknown` (`0`), Facet, or
-        /// `Foreign`.
-        pub(super) fn guard_early_game_commit(&mut self, bound_hwnd: isize) -> Option<CommitToken> {
-            let live_fg = (self.foreground)();
-            match self.bound_check_with(bound_hwnd, live_fg) {
-                BoundForeground::Game(h) if h == bound_hwnd && bound_hwnd != 0 => {
-                    Some(CommitToken { _priv: () })
+        /// Classifies the live foreground window at the start of [`State::show`] before
+        /// opening overlay windows, capturing an internal [`UnopenedProof`] strictly from
+        /// actual runtime open state (`session.is_none() && exit.is_none() &&
+        /// !has_unresolved_foreground_job()`).
+        ///
+        /// Structural rules preserved:
+        /// - No binding without a verified non-zero, non-Facet game HWND.
+        /// - Compare HWNDs FIRST on desktop opens (`Some((checked_fg, false))`) so stable
+        ///   desktop opens make zero extra `owns_window` or `full_screen_check` calls.
+        /// - Verdict and HWND travel together: bind EXACTLY the HWND returned by
+        ///   `full_screen_check`.
+        pub(super) fn begin_pre_show_check(
+            &mut self,
+            full_screen_open: Option<(isize, bool)>,
+            full_screen_game: Option<Option<Rect>>,
+            full_screen_app: Option<Option<Rect>>,
+        ) -> PreShowCheck {
+            let unopened = (self.session.is_none()
+                && self.exit.is_none()
+                && !self.has_unresolved_foreground_job())
+            .then_some(UnopenedProof { _priv: () });
+            let previous_foreground = (self.foreground)();
+            let mut cancelled_foreign = false;
+            let (
+                bound_foreground,
+                over_game,
+                game_check_unverified,
+                full_screen_game,
+                full_screen_app,
+            ) = match full_screen_open {
+                Some((checked_fg, true)) => {
+                    if checked_fg == 0 || self.is_app_hwnd(checked_fg) {
+                        (0, false, true, None, None)
+                    } else if matches!(
+                        self.bound_check_with(checked_fg, previous_foreground),
+                        BoundForeground::Foreign(_)
+                    ) {
+                        cancelled_foreign = true;
+                        (checked_fg, true, false, full_screen_game, full_screen_app)
+                    } else {
+                        (checked_fg, true, false, full_screen_game, full_screen_app)
+                    }
                 }
-                BoundForeground::Foreign(_) => {
-                    self.revoke_all_restore();
-                    None
+                Some((checked_fg, false)) => {
+                    if checked_fg != 0 && checked_fg == previous_foreground {
+                        (previous_foreground, false, false, None, None)
+                    } else if let Some(fs_hwnd) =
+                        (self.full_screen_check)().filter(|&h| h != 0 && !self.is_app_hwnd(h))
+                    {
+                        (fs_hwnd, true, false, full_screen_game, full_screen_app)
+                    } else {
+                        (previous_foreground, false, false, None, None)
+                    }
                 }
-                _ => None,
+                None => {
+                    if let Some(fs_hwnd) =
+                        (self.full_screen_check)().filter(|&h| h != 0 && !self.is_app_hwnd(h))
+                    {
+                        (fs_hwnd, true, false, full_screen_game, full_screen_app)
+                    } else if (full_screen_game.is_some() || full_screen_app.is_some())
+                        && previous_foreground != 0
+                        && !self.is_app_hwnd(previous_foreground)
+                    {
+                        (
+                            previous_foreground,
+                            true,
+                            false,
+                            full_screen_game,
+                            full_screen_app,
+                        )
+                    } else {
+                        let had_unverified_game =
+                            full_screen_game.is_some() || full_screen_app.is_some();
+                        (
+                            if had_unverified_game {
+                                0
+                            } else {
+                                previous_foreground
+                            },
+                            false,
+                            had_unverified_game,
+                            None,
+                            None,
+                        )
+                    }
+                }
+            };
+            PreShowCheck {
+                unopened,
+                bound_foreground,
+                over_game,
+                game_check_unverified,
+                full_screen_game,
+                full_screen_app,
+                cancelled_foreign,
+                previous_foreground,
             }
         }
 
-        /// Mints a [`CommitToken`] for the desktop-only unopened unified `Mode::FullScreen`
-        /// recording path (when no full-screen game and no unverified game check was present).
-        pub(super) fn desktop_unopened_commit_token(
-            &self,
-            over_game: bool,
-            game_check_unverified: bool,
-        ) -> Option<CommitToken> {
-            (!over_game && !game_check_unverified).then_some(CommitToken { _priv: () })
+        /// Commits an unopened unified `Win+Shift+R` (`Mode::FullScreen`) recording internally
+        /// before any overlay session opens.
+        ///
+        /// Never returns or exposes a [`CommitToken`]. Requires both the [`UnopenedProof`]
+        /// derived from actual open state in [`State::begin_pre_show_check`] AND live
+        /// `self.session.is_none() && self.exit.is_none() && !self.has_unresolved_foreground_job()`.
+        /// Over a full-screen game (or unverified game check), requires a fresh live foreground
+        /// read positively confirming `BoundForeground::Game(bound_hwnd)`.
+        pub(super) fn commit_unopened_full_screen_record(
+            &mut self,
+            pre_show: PreShowCheck,
+            selection: crate::record_flow::RecordSelection,
+            frozen: Frozen,
+        ) -> Result<(), Frozen> {
+            let Some(proof) = pre_show.unopened else {
+                return Err(frozen);
+            };
+            if pre_show.cancelled_foreign
+                || self.session.is_some()
+                || self.exit.is_some()
+                || self.has_unresolved_foreground_job()
+                || pre_show.game_check_unverified
+            {
+                return Err(frozen);
+            }
+            if pre_show.over_game {
+                let live_fg = (self.foreground)();
+                match self.bound_check_with(pre_show.bound_foreground, live_fg) {
+                    BoundForeground::Game(h)
+                        if h == pre_show.bound_foreground && pre_show.bound_foreground != 0 => {}
+                    BoundForeground::Foreign(_) => {
+                        self.revoke_all_restore();
+                        return Err(frozen);
+                    }
+                    _ => return Err(frozen),
+                }
+            } else if pre_show.full_screen_game.is_some() || pre_show.full_screen_app.is_some() {
+                return Err(frozen);
+            }
+            let token = proof.into_commit_token();
+            self.record_from_start_bar = false;
+            self.record_bar_reveal_delay_ms = 0;
+            self.record_quiet_game =
+                super::record::selection_is_quiet_game(&selection, pre_show.full_screen_app);
+            self.record_countdown_override = None;
+            self.result
+                .commit_result(OverlayResult::Record(selection), frozen.into(), token);
+            Ok(())
         }
 
         /// Validates that a final `Promote` helper reply authorizes the refusal action:
@@ -4358,84 +4505,23 @@ impl State {
         let full_screen_open = self.full_screen_open_next.take();
         let zone_game = self.zone_game_next.take();
         // Record the live foreground window BEFORE showing our windows or calling
-        // `take_foreground`.
-        // Structural rules:
-        // - No binding without a verified non-zero, non-Facet game HWND.
-        // - Compare HWNDs FIRST on desktop opens (`Some((checked_fg, false))`) so stable
-        //   desktop opens make zero extra `owns_window` or `full_screen_check` calls.
-        // - Verdict and HWND travel together: bind EXACTLY the HWND returned by
-        //   `full_screen_check`.
-        let previous_foreground = (self.foreground)();
-        let (bound_foreground, over_game, game_check_unverified, full_screen_game, full_screen_app) =
-            match full_screen_open {
-                Some((checked_fg, true)) => {
-                    if checked_fg == 0 || self.is_app_hwnd(checked_fg) {
-                        (0, false, true, None, None)
-                    } else {
-                        if matches!(
-                            self.bound_check_with(checked_fg, previous_foreground),
-                            BoundForeground::Foreign(_)
-                        ) {
-                            self.picker_next = false;
-                            self.video_next = false;
-                            if let Some(zones) = self.zone_source.as_mut() {
-                                zones.drop_ahead();
-                            }
-                            self.commit_cancelled(frozen);
-                            info!(
-                                game_hwnd = checked_fg,
-                                previous_foreground,
-                                "overlay: foreground switched to a foreign app during freeze; cancelling before show"
-                            );
-                            return Ok(());
-                        }
-                        (checked_fg, true, false, full_screen_game, full_screen_app)
-                    }
-                }
-                Some((checked_fg, false)) => {
-                    if checked_fg != 0 && checked_fg == previous_foreground {
-                        (previous_foreground, false, false, None, None)
-                    } else if let Some(fs_hwnd) =
-                        (self.full_screen_check)().filter(|&h| h != 0 && !self.is_app_hwnd(h))
-                    {
-                        (fs_hwnd, true, false, full_screen_game, full_screen_app)
-                    } else {
-                        (previous_foreground, false, false, None, None)
-                    }
-                }
-                None => {
-                    if let Some(fs_hwnd) =
-                        (self.full_screen_check)().filter(|&h| h != 0 && !self.is_app_hwnd(h))
-                    {
-                        (fs_hwnd, true, false, full_screen_game, full_screen_app)
-                    } else if (full_screen_game.is_some() || full_screen_app.is_some())
-                        && previous_foreground != 0
-                        && !self.is_app_hwnd(previous_foreground)
-                    {
-                        (
-                            previous_foreground,
-                            true,
-                            false,
-                            full_screen_game,
-                            full_screen_app,
-                        )
-                    } else {
-                        let had_unverified_game =
-                            full_screen_game.is_some() || full_screen_app.is_some();
-                        (
-                            if had_unverified_game {
-                                0
-                            } else {
-                                previous_foreground
-                            },
-                            false,
-                            had_unverified_game,
-                            None,
-                            None,
-                        )
-                    }
-                }
-            };
+        // `take_foreground`, capturing an internal open-state proof inside `fg_tokens`.
+        let pre_show =
+            self.begin_pre_show_check(full_screen_open, full_screen_game, full_screen_app);
+        if pre_show.cancelled_foreign {
+            self.picker_next = false;
+            self.video_next = false;
+            if let Some(zones) = self.zone_source.as_mut() {
+                zones.drop_ahead();
+            }
+            self.commit_cancelled(frozen);
+            info!(
+                game_hwnd = pre_show.bound_foreground,
+                previous_foreground = pre_show.previous_foreground,
+                "overlay: foreground switched to a foreign app during freeze; cancelling before show"
+            );
+            return Ok(());
+        }
         // Opened by the colour picker's key: no dim, no entrance; the picker replaces the
         // capture bar before the first frame.
         let picker = std::mem::take(&mut self.picker_next) && extractor.is_none();
@@ -4458,19 +4544,27 @@ impl State {
             mode
         };
         // In combined capture mode (`unified_overlay`), Win+Shift+R with remembered
-        // `Mode::FullScreen` records the monitor under the pointer at once: produce the
-        // result before showing any overlay window or taking foreground, so
-        // `set_mode(Mode::FullScreen)` never tears down `self.session` mid-`State::show()`.
-        // Over a full-screen game (or unverified game check), require a positive live
-        // foreground check confirming the bound game owns foreground right now; fail closed
-        // (`Cancelled`) on null (`0`) or foreign.
+        // `Mode::FullScreen` records the monitor under the pointer at once: commit internally
+        // inside `fg_tokens` with the open-state `PreShowCheck` proof before showing any
+        // overlay window or taking foreground. Over a full-screen game (or unverified game
+        // check), requires a positive live foreground check confirming the bound game owns
+        // foreground right now; fails closed (`Cancelled`) on null (`0`) or foreign.
         if video && self.unified_overlay && mode == Mode::FullScreen {
-            let token = if over_game || game_check_unverified {
-                self.guard_early_game_commit(bound_foreground)
-            } else {
-                self.desktop_unopened_commit_token(over_game, game_check_unverified)
+            let bound_foreground = pre_show.bound_foreground;
+            let over_game = pre_show.over_game;
+            let game_check_unverified = pre_show.game_check_unverified;
+            let monitors: Vec<Rect> = self.layout.monitors().iter().map(|m| m.bounds).collect();
+            let bounds = monitor
+                .bounds
+                .intersect(&self.layout.virtual_bounds())
+                .unwrap_or(monitor.bounds);
+            let selection = crate::record_flow::RecordSelection::Zone {
+                zone: bounds,
+                monitors,
             };
-            let Some(token) = token else {
+            if let Err(frozen) =
+                self.commit_unopened_full_screen_record(pre_show, selection, frozen)
+            {
                 self.picker_next = false;
                 self.video_next = false;
                 if let Some(zones) = self.zone_source.as_mut() {
@@ -4483,24 +4577,17 @@ impl State {
                     game_check_unverified,
                     "overlay: unified full-screen recording did not confirm game foreground; cancelling"
                 );
-                return Ok(());
-            };
-            let monitors: Vec<Rect> = self.layout.monitors().iter().map(|m| m.bounds).collect();
-            let bounds = monitor
-                .bounds
-                .intersect(&self.layout.virtual_bounds())
-                .unwrap_or(monitor.bounds);
-            let selection = crate::record_flow::RecordSelection::Zone {
-                zone: bounds,
-                monitors,
-            };
-            self.record_from_start_bar = false;
-            self.record_bar_reveal_delay_ms = 0;
-            self.record_quiet_game = record::selection_is_quiet_game(&selection, full_screen_app);
-            self.record_countdown_override = None;
-            self.commit_result(OverlayResult::Record(selection), frozen.into(), token);
+            }
             return Ok(());
         }
+        let fg_tokens::PreShowCheck {
+            bound_foreground,
+            over_game,
+            full_screen_game,
+            full_screen_app,
+            previous_foreground,
+            ..
+        } = pre_show;
         self.await_clean(&mut frozen);
         for w in &mut self.windows {
             w.forget_frames();
