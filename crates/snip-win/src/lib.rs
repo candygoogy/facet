@@ -147,7 +147,7 @@ pub use system::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use system::{
-    TestForegroundOps, TestRestoreOps, run_foreground_helper_for_test,
+    TestForegroundHelper, TestForegroundOps, TestRestoreOps, run_foreground_helper_for_test,
     run_restore_foreground_for_test,
 };
 pub use tray::{Tray, TrayCommand, app_icon_bitmap, pale_icon_pixels};

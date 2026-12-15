@@ -4380,6 +4380,7 @@ impl State {
             token,
             reply: reply.clone(),
             restore_revoke: None,
+            over_game: true,
         };
         if !(self.fg_hooks.take_foreground_on_helper)(req) {
             self.recycle_reply(reply);
@@ -4484,6 +4485,7 @@ impl State {
                 token,
                 reply: reply.clone(),
                 restore_revoke: None,
+                over_game: true,
             };
             if (self.fg_hooks.take_foreground_on_helper)(req) {
                 self.foreground_pending = Some(EditorForegroundPending {

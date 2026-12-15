@@ -6694,6 +6694,7 @@ impl State {
             token: self.foreground_gate.next_token(),
             reply: reply.clone(),
             restore_revoke: over_game.then(|| self.session_restore_revoke.clone()),
+            over_game: over_game || purpose == ForegroundPurpose::Promote,
         };
         if !(self.take_foreground_on_helper)(req) {
             self.recycle_take_reply(reply);
