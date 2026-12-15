@@ -32,7 +32,7 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, HSTRING, Interface};
 
 use crate::MediaError;
-use crate::encoder::{MfRuntime, attributes, loaded_hardware_encoder, mf, video_type};
+use crate::encoder::{MfRuntime, attributes, loaded_hardware_encoder, mf, mf_write, video_type};
 use crate::mp4box::{Malformed, Reader, children, first, header_timescale};
 use crate::remux::temporary_path;
 use crate::timeline::{
@@ -173,8 +173,10 @@ fn transcode_with_fallback(
         sound,
         &mut hardware_failed,
     );
-    if hardware_failed && let Err(MediaError::Encoder(e)) = &r {
-        // The hardware encoder failed mid-way: once more with Windows' software one.
+    if hardware_failed && let Err(MediaError::Encoder(e) | MediaError::Disk(e)) = &r {
+        // The hardware encoder failed mid-way (or surfaced an ambiguous device HRESULT through
+        // `WriteSample` / `Finalize`): once more with Windows' software one. If the cause is a
+        // real disk error, the software pass fails with `Disk` too; `DiskFull` skips the retry.
         tracing::warn!("trim: the hardware encoder failed ({e}); again in software");
         let _ = std::fs::remove_file(temp);
         r = encode(
@@ -1443,7 +1445,7 @@ impl Writer {
             set(a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4))?;
             set(a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0))?;
             let w = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &a)
-                .map_err(mf("MFCreateSinkWriterFromURL"))?;
+                .map_err(mf_write("MFCreateSinkWriterFromURL"))?;
             let video = w.AddStream(native_video).map_err(mf("AddStream video"))?;
             let audio = match audio {
                 Some(a) => {
@@ -1462,7 +1464,7 @@ impl Writer {
                 }
                 None => None,
             };
-            w.BeginWriting().map_err(mf("BeginWriting"))?;
+            w.BeginWriting().map_err(mf_write("BeginWriting"))?;
             Ok(Writer {
                 writer: w,
                 video,
@@ -1517,7 +1519,7 @@ impl Writer {
                 u32::from(hardware),
             ))?;
             let w = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &a)
-                .map_err(mf("MFCreateSinkWriterFromURL"))?;
+                .map_err(mf_write("MFCreateSinkWriterFromURL"))?;
 
             let h264 = video_type(&MFVideoFormat_H264, size, fps)?;
             let set = |r: windows::core::Result<()>| r.map_err(mf("H.264 type"));
@@ -1548,7 +1550,7 @@ impl Writer {
                 }
                 None => None,
             };
-            w.BeginWriting().map_err(mf("BeginWriting"))?;
+            w.BeginWriting().map_err(mf_write("BeginWriting"))?;
             let hardware = loaded_hardware_encoder(&w, video);
             tracing::info!(
                 "trim: {}x{} at {fps} fps, {bitrate} bit/s, {} encoder",
@@ -1591,7 +1593,7 @@ impl Writer {
                 .map_err(mf("SetSampleDuration"))?;
             let r = self.writer.WriteSample(stream, s);
             self.failed |= r.is_err();
-            r.map_err(mf("WriteSample"))
+            r.map_err(mf_write("WriteSample"))
         }
     }
 
@@ -1599,7 +1601,7 @@ impl Writer {
         // SAFETY: plain call on a live writer.
         let r = unsafe { self.writer.Finalize() };
         self.failed |= r.is_err();
-        r.map_err(mf("Finalize"))
+        r.map_err(mf_write("Finalize"))
     }
 }
 

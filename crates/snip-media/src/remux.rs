@@ -25,7 +25,7 @@ use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingl
 use windows::core::HSTRING;
 
 use crate::MediaError;
-use crate::encoder::{MfRuntime, attributes, mf};
+use crate::encoder::{MfRuntime, attributes, mf, mf_write};
 use crate::finish::{InPlace, already_plain, finish_in_place};
 
 /// A temporary beside `path`, named as `snip-output` names its temporaries:
@@ -253,7 +253,7 @@ fn copy(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<(), MediaError> {
         a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)
             .map_err(mf("throttling"))?;
         let writer = MFCreateSinkWriterFromURL(&HSTRING::from(to.as_os_str()), None, &a)
-            .map_err(mf("MFCreateSinkWriterFromURL"))?;
+            .map_err(mf_write("MFCreateSinkWriterFromURL"))?;
         // Each stream in its stored (compressed) type: without an input type the sink writer
         // passes the samples through.
         let mut streams = Vec::new();
@@ -271,7 +271,7 @@ fn copy(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<(), MediaError> {
                 Err(e) => return Err(mf("GetNativeMediaType")(e)),
             }
         }
-        writer.BeginWriting().map_err(mf("BeginWriting"))?;
+        writer.BeginWriting().map_err(mf_write("BeginWriting"))?;
         let mut ended = vec![false; streams.len()];
         while ended.contains(&false) {
             if cancel.load(Ordering::Relaxed) {
@@ -301,7 +301,9 @@ fn copy(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<(), MediaError> {
                 if h264.get(index as usize).copied().unwrap_or(false) {
                     keep_key_flag_on_idr_only(&s)?;
                 }
-                writer.WriteSample(out, &s).map_err(mf("WriteSample"))?;
+                writer
+                    .WriteSample(out, &s)
+                    .map_err(mf_write("WriteSample"))?;
             }
             if flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 != 0 {
                 writer
@@ -312,7 +314,7 @@ fn copy(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<(), MediaError> {
                 ended[index as usize] = true;
             }
         }
-        writer.Finalize().map_err(mf("Finalize"))
+        writer.Finalize().map_err(mf_write("Finalize"))
     }
 }
 

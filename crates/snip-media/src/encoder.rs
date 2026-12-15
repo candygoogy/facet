@@ -197,9 +197,24 @@ const DISK_IO_CODES: &[HRESULT] = &[
     MF_E_NET_WRITE,
 ];
 
-/// A Media Foundation failure as a `MediaError`: a full disk is `DiskFull`, file or storage I/O
-/// failures are `Disk`, and the rest are `Encoder`.
+/// A Media Foundation failure as a `MediaError`: a full disk is `DiskFull`, the rest `Encoder`.
+///
+/// Only file-writing sink-writer calls use [`mf_write`]; GPU allocator, decoder, and media-type
+/// calls stay here so ambiguous HRESULTs (such as `E_ACCESSDENIED` or `ERROR_DEV_NOT_EXIST`) are
+/// not misreported as disk errors.
 pub(crate) fn mf(context: &'static str) -> impl FnOnce(windows::core::Error) -> MediaError {
+    move |e| {
+        if DISK_FULL_CODES.contains(&e.code()) {
+            MediaError::DiskFull
+        } else {
+            MediaError::Encoder(format!("{context}: {e}"))
+        }
+    }
+}
+
+/// A Media Foundation file-write failure as a `MediaError`: a full disk is `DiskFull`, file or
+/// storage I/O failures are `Disk`, and the rest are `Encoder`.
+pub(crate) fn mf_write(context: &'static str) -> impl FnOnce(windows::core::Error) -> MediaError {
     move |e| {
         let code = e.code();
         if DISK_FULL_CODES.contains(&code) {
@@ -505,11 +520,12 @@ fn sink_writer_into(
         let w = match into {
             Output::File(path) => {
                 MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &a)
+                    .map_err(mf_write("MFCreateSinkWriterFromURL"))?
             }
             // No URL: the container type comes from the attributes.
-            Output::Stream(bytes) => MFCreateSinkWriterFromURL(PCWSTR::null(), bytes, &a),
-        }
-        .map_err(mf("MFCreateSinkWriterFromURL"))?;
+            Output::Stream(bytes) => MFCreateSinkWriterFromURL(PCWSTR::null(), bytes, &a)
+                .map_err(mf("MFCreateSinkWriterFromURL"))?,
+        };
 
         let out = video_type(&MFVideoFormat_H264, size, fps)?;
         let set = |r: windows::core::Result<()>| r.map_err(mf("H.264 type"));
@@ -534,7 +550,7 @@ fn sink_writer_into(
         w.SetInputMediaType(audio, &pcm, None)
             .map_err(mf("SetInputMediaType audio"))?;
         if let Output::File(_) = into {
-            w.BeginWriting().map_err(mf("BeginWriting"))?;
+            w.BeginWriting().map_err(mf_write("BeginWriting"))?;
         }
         Ok((w, video, audio))
     }
@@ -1184,7 +1200,7 @@ impl VideoWriter {
                 .map_err(mf("SetSampleDuration"))?;
             self.writer
                 .WriteSample(self.audio, &sample)
-                .map_err(mf("WriteSample audio"))?;
+                .map_err(mf_write("WriteSample audio"))?;
         }
         self.audio_end = self.audio_end.max(media_time + duration);
         Ok(())
@@ -1223,7 +1239,7 @@ impl VideoWriter {
             }
         }
         // SAFETY: plain call on a live writer.
-        unsafe { self.writer.Finalize() }.map_err(mf("Finalize"))
+        unsafe { self.writer.Finalize() }.map_err(mf_write("Finalize"))
     }
 
     fn write_video(
@@ -1239,7 +1255,7 @@ impl VideoWriter {
                 .map_err(mf("SetSampleDuration"))?;
             self.writer
                 .WriteSample(self.video, s)
-                .map_err(mf("WriteSample video"))?;
+                .map_err(mf_write("WriteSample video"))?;
         }
         self.video_samples += 1;
         self.video_end = self.video_end.max(time + duration);
@@ -1479,11 +1495,15 @@ mod tests {
             ERROR_HANDLE_DISK_FULL.to_hresult(),
             STG_E_MEDIUMFULL,
         ] {
-            let err = mf("Finalize")(windows::core::Error::from(code));
-            assert!(
-                matches!(err, MediaError::DiskFull),
-                "expected DiskFull for {code:?}, got {err:?}"
-            );
+            for err in [
+                mf("AllocateSample")(windows::core::Error::from(code)),
+                mf_write("Finalize")(windows::core::Error::from(code)),
+            ] {
+                assert!(
+                    matches!(err, MediaError::DiskFull),
+                    "expected DiskFull for {code:?}, got {err:?}"
+                );
+            }
         }
 
         for code in [
@@ -1518,10 +1538,15 @@ mod tests {
             STG_E_READFAULT,
             MF_E_NET_WRITE,
         ] {
-            let err = mf("WriteSample video")(windows::core::Error::from(code));
+            let write_err = mf_write("WriteSample video")(windows::core::Error::from(code));
             assert!(
-                matches!(err, MediaError::Disk(ref msg) if msg.starts_with("WriteSample video:")),
-                "expected Disk for {code:?}, got {err:?}"
+                matches!(write_err, MediaError::Disk(ref msg) if msg.starts_with("WriteSample video:")),
+                "expected mf_write() to return Disk for {code:?}, got {write_err:?}"
+            );
+            let non_write_err = mf("AllocateSample")(windows::core::Error::from(code));
+            assert!(
+                matches!(non_write_err, MediaError::Encoder(ref msg) if msg.starts_with("AllocateSample:")),
+                "expected non-write mf() to stay Encoder for {code:?}, got {non_write_err:?}"
             );
         }
 
@@ -1535,10 +1560,15 @@ mod tests {
             MF_E_SHUTDOWN,
             MF_E_NOTACCEPTING,
         ] {
-            let err = mf("WriteSample video")(windows::core::Error::from(code));
+            let write_err = mf_write("WriteSample video")(windows::core::Error::from(code));
             assert!(
-                matches!(err, MediaError::Encoder(ref msg) if msg.starts_with("WriteSample video:")),
-                "expected Encoder for {code:?}, got {err:?}"
+                matches!(write_err, MediaError::Encoder(ref msg) if msg.starts_with("WriteSample video:")),
+                "expected mf_write() to return Encoder for {code:?}, got {write_err:?}"
+            );
+            let non_write_err = mf("AllocateSample")(windows::core::Error::from(code));
+            assert!(
+                matches!(non_write_err, MediaError::Encoder(ref msg) if msg.starts_with("AllocateSample:")),
+                "expected non-write mf() to return Encoder for {code:?}, got {non_write_err:?}"
             );
         }
     }
