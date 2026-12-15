@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use snip_geometry::{Point, Rect, WindowInfo, Zone, ZoneKind, ZoneScale, ZoneTree};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, FindWindowExW, GetClassNameW, GetParent, GetWindowRect,
-    GetWindowThreadProcessId, IsWindowVisible,
+    EnumChildWindows, FindWindowExW, GWL_STYLE, GetClassNameW, GetParent, GetWindowLongW,
+    GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, WS_VISIBLE,
 };
 use windows::core::{BOOL, w};
 
@@ -43,28 +43,34 @@ pub fn child_zones(hwnd: HWND) -> Vec<Zone> {
     let Some(window) = top_level_bounds(hwnd) else {
         return Vec::new();
     };
-    child_zones_in(hwnd, window)
+    collect_children(hwnd, window, false, false).0
 }
 
-/// [`child_zones`] with the top-level window's visible frame already known.
+/// [`child_zones`] with the top-level window's visible frame already known, for a window
+/// that was visible in the frozen picture (even if it hid itself since).
 fn child_zones_in(hwnd: HWND, window: Rect) -> Vec<Zone> {
-    collect_children(hwnd, window, false).0
+    collect_children(hwnd, window, false, true).0
 }
 
 /// [`child_zones_in`] plus any visible descendant `Chrome_RenderWidgetHostHWND` renderers
 /// (such as WebView2 hosted inside a WPF/Win32 window), in `ZoneTree` z-order (topmost last).
 fn child_zones_and_renderers(hwnd: HWND, window: Rect) -> (Vec<Zone>, Vec<(HWND, Rect)>) {
-    collect_children(hwnd, window, true)
+    collect_children(hwnd, window, true, true)
 }
 
 fn collect_children(
     hwnd: HWND,
     window: Rect,
     collect_renderers: bool,
+    allow_hidden_top: bool,
 ) -> (Vec<Zone>, Vec<(HWND, Rect)>) {
+    // SAFETY: plain read-only query.
+    let top_visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
     let mut state = ChildState {
         top: hwnd,
         window,
+        top_visible,
+        allow_hidden_top,
         clips: IdMap::default(),
         zones: Vec::new(),
         collect_renderers,
@@ -110,11 +116,55 @@ fn window_rect(hwnd: HWND) -> Option<Rect> {
 struct ChildState {
     top: HWND,
     window: Rect,
+    top_visible: bool,
+    allow_hidden_top: bool,
     /// Only visible, nonempty clips can contribute to a descendant.
     clips: IdMap<isize, Rect>,
     zones: Vec<Zone>,
     collect_renderers: bool,
     renderers: Vec<(HWND, Rect)>,
+}
+
+impl ChildState {
+    fn visit(
+        &mut self,
+        h: HWND,
+        parent: impl FnOnce() -> HWND,
+        is_visible: impl FnOnce() -> bool,
+        style: impl FnOnce() -> u32,
+        rect: impl FnOnce() -> Option<Rect>,
+        is_renderer: impl FnOnce() -> bool,
+    ) {
+        let visible = if self.top_visible || !self.allow_hidden_top {
+            is_visible()
+        } else {
+            style() & WS_VISIBLE.0 != 0
+        };
+        if !visible {
+            return;
+        }
+        let parent = parent();
+        let parent_clip = if parent == self.top {
+            Some(self.window)
+        } else {
+            self.clips.get(&(parent.0 as isize)).copied()
+        };
+        let Some(clip) = parent_clip.and_then(|p| rect()?.intersect(&p)) else {
+            return;
+        };
+        self.clips.insert(h.0 as isize, clip);
+        if clip.width() >= MIN_CHILD_PX && clip.height() >= MIN_CHILD_PX {
+            self.zones.push(Zone {
+                rect: clip,
+                kind: ZoneKind::Child,
+                depth: 1,
+                control: 0,
+            });
+            if self.collect_renderers && is_renderer() {
+                self.renderers.push((h, clip));
+            }
+        }
+    }
 }
 
 fn is_chrome_renderer(h: HWND) -> bool {
@@ -130,32 +180,18 @@ unsafe extern "system" fn collect_child(h: HWND, data: LPARAM) -> BOOL {
     // SAFETY: `data` is the `&mut ChildState` that `collect_children` passed, alive during the
     // enumeration and used by nothing else meanwhile.
     let state = unsafe { &mut *(data.0 as *mut ChildState) };
-    // SAFETY: plain read-only query; false when an ancestor is hidden too.
-    if !unsafe { IsWindowVisible(h) }.as_bool() {
-        return BOOL(1);
-    }
-    // SAFETY: plain read-only query. Children come after their parent in the enumeration.
-    let parent = unsafe { GetParent(h) }.unwrap_or(state.top);
-    let parent_clip = if parent == state.top {
-        Some(state.window)
-    } else {
-        state.clips.get(&(parent.0 as isize)).copied()
-    };
-    let Some(clip) = parent_clip.and_then(|p| window_rect(h)?.intersect(&p)) else {
-        return BOOL(1);
-    };
-    state.clips.insert(h.0 as isize, clip);
-    if clip.width() >= MIN_CHILD_PX && clip.height() >= MIN_CHILD_PX {
-        state.zones.push(Zone {
-            rect: clip,
-            kind: ZoneKind::Child,
-            depth: 1,
-            control: 0,
-        });
-        if state.collect_renderers && is_chrome_renderer(h) {
-            state.renderers.push((h, clip));
-        }
-    }
+    let top = state.top;
+    state.visit(
+        h,
+        // SAFETY: plain read-only query. Children come after their parent in the enumeration.
+        || unsafe { GetParent(h) }.unwrap_or(top),
+        // SAFETY: plain read-only query; false when an ancestor is hidden too.
+        || unsafe { IsWindowVisible(h) }.as_bool(),
+        // SAFETY: plain read-only query on the enumerated child handle.
+        || unsafe { GetWindowLongW(h, GWL_STYLE) as u32 },
+        || window_rect(h),
+        || is_chrome_renderer(h),
+    );
     BOOL(1)
 }
 
@@ -1354,6 +1390,59 @@ mod tests {
     use windows::core::{PCWSTR, w};
 
     use super::*;
+
+    #[test]
+    fn self_hidden_launcher_keeps_visible_styled_children_and_renderer_while_skipping_hidden_ones()
+    {
+        // A self-hiding launcher (Raycast) clears WS_VISIBLE on its top-level HWND while
+        // leaving WS_VISIBLE set on its WebView2 chain. IsWindowVisible reports false for
+        // every descendant, yet the session worker must still find the active renderer and
+        // still drop genuinely hidden subtrees (such as a hidden tab or container).
+        let h = |id: usize| HWND(id as *mut core::ffi::c_void);
+        let (top, static_host, w0, w1, renderer, hidden_box, under_hidden) =
+            (h(1), h(2), h(3), h(4), h(5), h(6), h(7));
+        let window = rect(1358, 391, 2483, 1104);
+        let renderer_raw = rect(1358, 391, 2483, 1105);
+        let vis = WS_VISIBLE.0;
+
+        let run = |allow_hidden_top| {
+            let mut state = ChildState {
+                top,
+                window,
+                top_visible: false,
+                allow_hidden_top,
+                clips: IdMap::default(),
+                zones: Vec::new(),
+                collect_renderers: true,
+                renderers: Vec::new(),
+            };
+            for (child, parent, style, r, is_rend) in [
+                (static_host, top, vis, window, false),
+                (w0, static_host, vis, window, false),
+                (w1, w0, vis, window, false),
+                (renderer, w1, vis, renderer_raw, true),
+                (hidden_box, top, 0, rect(1400, 420, 1800, 600), false),
+                (
+                    under_hidden,
+                    hidden_box,
+                    vis,
+                    rect(1410, 430, 1790, 590),
+                    true,
+                ),
+            ] {
+                state.visit(child, || parent, || false, || style, || Some(r), || is_rend);
+            }
+            (state.zones, state.renderers)
+        };
+
+        let (zones, renderers) = run(true);
+        assert_eq!(zones.len(), 4);
+        assert_eq!(renderers, [(renderer, window)]);
+
+        let (zones, renderers) = run(false);
+        assert!(zones.is_empty());
+        assert!(renderers.is_empty());
+    }
 
     #[test]
     fn embedded_webview_host_snapshots_renderer_when_host_uia_stops_at_wrapper() {
