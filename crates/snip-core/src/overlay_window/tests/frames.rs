@@ -1674,11 +1674,11 @@ fn early_drag_while_veiled_never_splits_dim_bands_and_selection_line() {
     end_fades(&mut overlay);
 }
 
-/// Finding 1 & Round 3 Finding 4: if `show_selection_line` fails once, the overlay must never
-/// commit a bare dim hole with no frame (falling back to painting both dim and frame on `marks`
-/// with compositor bands cleared), must retry and recover atomically on the next eligible frame
-/// (clearing fallback pixels on `marks` together with restoring compositor layers), and must
-/// keep painting the recording hand-off exit fade on `marks` while fallback is active.
+/// Finding 1 & Round 4: if `show_selection_line` fails, the overlay must never commit a bare
+/// dim hole with no frame (falling back to painting both dim and frame on `marks` with
+/// compositor bands cleared), must stay in fallback for the remainder of that capture session
+/// (including recording hand-off exit fade), and must start on the compositor line again on the
+/// next capture after closing.
 #[test]
 fn selection_line_failure_falls_back_to_marks_without_leaving_a_bare_dim_hole() {
     let bounds = rect(0, 0, 1280, 720);
@@ -1692,7 +1692,7 @@ fn selection_line_failure_falls_back_to_marks_without_leaving_a_bare_dim_hole() 
 
     overlay.state.borrow_mut().on_down(at(100, 120));
     turn(&mut overlay);
-    // Inject a one-time failure before moving to x=500, then continue moving to 600 and 700.
+    // Inject a failure before moving to x=500, then continue moving to 600.
     overlay.state.borrow_mut().windows[0]
         .selection_line
         .fail_next_show = true;
@@ -1720,47 +1720,68 @@ fn selection_line_failure_falls_back_to_marks_without_leaving_a_bare_dim_hole() 
         );
     }
 
-    // Move 2 (x=600): retries and recovers atomically back to compositor SelectionLine + bands.
+    // Move 2 (x=600): stays on marks fallback for the rest of this session (no mid-session
+    // recovery handoff back to compositor layers).
     overlay.state.borrow_mut().on_move(at(600, 420), true);
     turn(&mut overlay);
-    assert_commits_lockstep(&overlay, bounds, "SelectionLine recovery move 2");
+    assert_commits_lockstep(&overlay, bounds, "SelectionLine sticky fallback move 2");
     {
         let state = overlay.state.borrow();
         let w = &state.windows[0];
         assert!(
-            !w.selection_line.fallback_marks,
-            "one-time SelectionLine failure must recover on the next eligible frame"
+            w.selection_line.fallback_marks,
+            "window must remain in marks fallback until the overlay closes"
         );
-        assert_eq!(w.selection_line.placed(), Some(rect(100, 120, 601, 421)));
-        assert_eq!(
-            hole_of_bands(w.stack.bands(), bounds),
-            Some(rect(100, 120, 601, 421))
-        );
+        assert_eq!(w.stack.bands(), [None; 4]);
+        assert_eq!(w.stack.selection_set(), snip_render::MarksSet::Held(0.0));
         assert!(
             w.marks
                 .presented
                 .as_ref()
-                .is_some_and(|f| !f.painted_dim() && !f.selection_on_marks()),
-            "recovering to compositor layers must clear fallback dim and frame pixels from marks"
+                .is_some_and(|f| f.painted_dim() && f.selection_on_marks()),
+            "subsequent moves in the same session must keep painting dim and frame on marks"
         );
     }
 
-    // Move 3 (x=700): stays on compositor SelectionLine + bands.
+    // Close the overlay and open a new capture: starts on the compositor SelectionLine again.
+    overlay.state.borrow_mut().on_up(at(600, 420));
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().finish_cancelled();
+    end_fades(&mut overlay);
+    assert!(
+        !overlay.state.borrow().windows[0]
+            .selection_line
+            .fallback_marks,
+        "closing the overlay must reset marks fallback for the next capture"
+    );
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    end_fades(&mut overlay);
+    overlay.state.borrow().windows[0].stack.clear_commits();
+    overlay.state.borrow_mut().on_down(at(100, 120));
+    turn(&mut overlay);
     overlay.state.borrow_mut().on_move(at(700, 420), true);
     turn(&mut overlay);
-    assert_commits_lockstep(&overlay, bounds, "SelectionLine recovered move 3");
-    assert_eq!(
-        overlay.state.borrow().windows[0].selection_line.placed(),
-        Some(rect(100, 120, 701, 421))
-    );
-
-    // Recording hand-off with a failure right before clicking Record: paints fallback fade on
-    // marks while held, then recovers on the next frame turn.
+    assert_commits_lockstep(&overlay, bounds, "next capture starts on compositor line");
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert!(!w.selection_line.fallback_marks);
+        assert_eq!(w.selection_line.placed(), Some(rect(100, 120, 701, 421)));
+        assert_eq!(
+            hole_of_bands(w.stack.bands(), bounds),
+            Some(rect(100, 120, 701, 421))
+        );
+    }
     overlay.state.borrow_mut().on_up(at(700, 420));
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().finish_cancelled();
     end_fades(&mut overlay);
 
+    // Recording hand-off with a failure right before clicking Record: paints fallback dim +
+    // fading frame on marks and stays on marks throughout the hand-off fade.
     let (mut rec, rec_layout) = hidden_overlay(bounds, false);
     rec.set_video(true, false);
     rec.set_unified_overlay(true);
@@ -1802,25 +1823,22 @@ fn selection_line_failure_falls_back_to_marks_without_leaving_a_bare_dim_hole() 
             "recording hand-off fallback must paint dim and exit frame on marks"
         );
     }
-    // Next frame turn recovers cleanly back to compositor SelectionLine + dim bands.
+    // Next frame turn stays on marks fallback without attempting mid-session recovery.
     turn(&mut rec);
-    assert_commits_lockstep(&rec, bounds, "recording hand-off recovery");
+    assert_commits_lockstep(&rec, bounds, "recording hand-off sticky fallback");
     {
         let state = rec.state.borrow();
         let w = &state.windows[0];
         assert!(
-            !w.selection_line.fallback_marks,
-            "recording hand-off must recover SelectionLine on the next eligible frame"
+            w.selection_line.fallback_marks,
+            "recording hand-off must stay in marks fallback until the overlay closes"
         );
-        assert_eq!(
-            hole_of_bands(w.stack.bands(), bounds),
-            Some(rect(200, 200, 801, 601))
-        );
+        assert_eq!(w.stack.bands(), [None; 4]);
         assert!(
             w.marks
                 .presented
                 .as_ref()
-                .is_some_and(|f| !f.painted_dim() && !f.selection_on_marks())
+                .is_some_and(|f| f.painted_dim() && f.selection_on_marks())
         );
     }
     rec.release_record_hold();
@@ -2053,6 +2071,132 @@ fn late_pointer_free_picture_commits_atomically_with_line_and_bands() {
         hole_of_bands(overlay.state.borrow().windows[0].stack.bands(), bounds),
         Some(rect(100, 120, 701, 521))
     );
+    overlay.state.borrow_mut().finish_cancelled();
+    end_fades(&mut overlay);
+}
+
+/// Round 4 Finding 2: if `show_selection_line` fails on a turn where `marks` cannot present
+/// (e.g. a second monitor whose `marks` are unchanged and whose swap chain is busy), the
+/// overlay must keep the last complete visual state untouched (never hiding `SelectionLine`,
+/// clearing `dim_bands`, or committing a blank frame) and enter the `marks` fallback only once
+/// `marks` can present.
+#[test]
+fn selection_line_failure_while_marks_busy_keeps_last_visual_state_until_fallback_presents() {
+    let left_bounds = rect(0, 0, 1280, 720);
+    let right_bounds = rect(1280, 0, 2560, 720);
+    let layout = Layout::new(vec![
+        Monitor {
+            id: snip_geometry::MonitorId(1),
+            bounds: left_bounds,
+            scale_percent: 100,
+            hdr: false,
+        },
+        Monitor {
+            id: snip_geometry::MonitorId(2),
+            bounds: right_bounds,
+            scale_percent: 100,
+            hdr: false,
+        },
+    ])
+    .unwrap();
+    let (mut overlay, layout) = hidden_overlay_on(layout, false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    settle_frames(&mut overlay);
+
+    // Drag across both monitors to (1800, 600) and present so both outputs have a complete frame.
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(1800, 600), true);
+    turn(&mut overlay);
+
+    let prev_right_bands = {
+        let mut state = overlay.state.borrow_mut();
+        for w in &mut state.windows {
+            w.stack.clear_commits();
+            w.signal_taken = false;
+        }
+        let right = &state.windows[1];
+        assert_eq!(
+            right.stack.selection_set(),
+            snip_render::MarksSet::Held(1.0)
+        );
+        assert_eq!(
+            right.selection_line.placed(),
+            Some(rect(200 - 1280, 200, 1801 - 1280, 601))
+        );
+        let bands = right.stack.bands();
+        assert_eq!(
+            hole_of_bands(bands, right_bounds),
+            Some(rect(0, 200, 521, 601))
+        );
+        bands
+    };
+
+    // Queue (1900, 600), inject a line failure on the right output, and run a frame turn with
+    // busy marks (`Go::Wait`). Neither output may commit a bare frame without dim or outline.
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.on_move(at(1900, 600), true);
+        state.windows[1].selection_line.fail_next_show = true;
+        state
+            .paint_windows(Taker::Frame, |w| w.stale, |_, _, _, _| Go::Wait)
+            .unwrap();
+    }
+    {
+        let state = overlay.state.borrow();
+        let right = &state.windows[1];
+        assert!(
+            right.stack.commits().is_empty(),
+            "busy marks must not commit an empty-band hidden-line frame (saw {:?})",
+            right.stack.commits()
+        );
+        assert_eq!(
+            right.stack.bands(),
+            prev_right_bands,
+            "busy marks must keep previous dim bands intact until fallback can present"
+        );
+        assert_eq!(
+            right.stack.selection_set(),
+            snip_render::MarksSet::Held(1.0),
+            "busy marks must not hide SelectionLine before fallback paints on marks"
+        );
+        assert!(
+            right.stale && right.marks_waiting,
+            "deferred fallback window must stay stale and marks_waiting for the next signal"
+        );
+    }
+
+    // Once marks can present, the right output enters fallback atomically with dim + outline on
+    // marks and cleared compositor bands + hidden SelectionLine.
+    {
+        let mut state = overlay.state.borrow_mut();
+        state
+            .paint_windows(Taker::Frame, |w| w.stale, |_, _, _, _| Go::Always)
+            .unwrap();
+    }
+    {
+        let state = overlay.state.borrow();
+        let right = &state.windows[1];
+        assert!(right.selection_line.fallback_marks);
+        assert_eq!(right.stack.bands(), [None; 4]);
+        assert_eq!(
+            right.stack.selection_set(),
+            snip_render::MarksSet::Held(0.0)
+        );
+        assert!(
+            right
+                .marks
+                .presented
+                .as_ref()
+                .is_some_and(|f| f.painted_dim() && f.selection_on_marks()),
+            "fallback must paint dim and selection outline on marks once marks can present"
+        );
+    }
+
+    overlay.state.borrow_mut().on_up(at(1900, 600));
+    settle_frames(&mut overlay);
     overlay.state.borrow_mut().finish_cancelled();
     end_fades(&mut overlay);
 }
