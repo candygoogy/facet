@@ -1449,10 +1449,16 @@ fn a_rectangle_drag_updates_selection_line_and_dim_bands_in_one_commit() {
 
     // Start dragging, sweep, then jump BIG -> SMALL -> BIG (mirroring the split probe).
     let commit_count = |overlay: &Overlay| overlay.state.borrow().windows[0].stack.commits().len();
+    let line_paints_before = overlay.state.borrow().windows[0].selection_line.paints();
     overlay.state.borrow().windows[0].stack.clear_commits();
     overlay.state.borrow_mut().on_down(at(100, 120));
     turn(&mut overlay);
     assert_commits_lockstep(&overlay, bounds, "drag down");
+    assert_eq!(
+        overlay.state.borrow().windows[0].selection_line.paints(),
+        line_paints_before,
+        "initial tiny 1x1 press must reuse pre-warmed base with zero template paints"
+    );
     let before = commit_count(&overlay);
     overlay.state.borrow_mut().on_move(at(500, 420), true);
     turn(&mut overlay);

@@ -36,8 +36,9 @@ use crate::overlay::{
     HandlesTemplate, LinePiece, LineTemplate, SelectionDashSpec, SelectionHandlePieces,
     SelectionLineView, SelectionSnapPieces, SelectionSnapTemplate, handles_template_for,
     line_pieces, paint_dash_strip, paint_selection_base, paint_selection_handles,
-    paint_selection_snap, selection_base_template_for, selection_dash_pieces, selection_dash_spec,
-    selection_handle_pieces, selection_snap_pieces, selection_snap_template,
+    paint_selection_snap, selection_base_template, selection_base_template_for,
+    selection_dash_pieces, selection_dash_spec, selection_handle_pieces, selection_snap_pieces,
+    selection_snap_template,
 };
 
 /// The rectangle selection line of one overlay window ([`Renderer::selection_line`]).
@@ -56,9 +57,9 @@ pub struct SelectionLine {
     snap_bracket_piece: IDCompositionVisual,
     /// Base template surface for standard (non-tiny) rectangles and what it holds.
     base: Option<BaseSurface>,
-    /// Separate base template surface for tiny rectangles (`w < 2 * inner` or `h < 2 * inner`,
-    /// such as the transient 1x1 rect on mouse-down), kept apart from `base` so a tiny rect
-    /// never evicts the pre-warmed standard base surface.
+    /// Separate base template surface for standing rectangles narrower than the outline width
+    /// (e.g. a 4×4 standing selection at >= 250% DPI), kept apart from `base` so it never evicts
+    /// the pre-warmed standard base surface.
     base_tiny: Option<BaseSurface>,
     /// Whether `base_pieces` are currently bound to `base_tiny` (`true`) or `base` (`false`).
     base_bound_tiny: bool,
@@ -321,9 +322,16 @@ impl SelectionLine {
         dim: f32,
         dark: bool,
     ) -> Result<bool, WinError> {
-        let at = selection_base_template_for(scale_percent, view.thin, view.rect.size());
-        let is_tiny =
-            (at.window.width() as i32) < 2 * at.inner || (at.window.height() as i32) < 2 * at.inner;
+        let standard = selection_base_template(scale_percent, view.thin);
+        // On a dragging press (`!view.handles`), a transient 1×1..3×3 rect disappears on the
+        // first mouse move; reuse the pre-warmed standard base directly so the press path
+        // allocates and paints zero extra surfaces.
+        let at = if view.handles {
+            selection_base_template_for(scale_percent, view.thin, view.rect.size())
+        } else {
+            standard
+        };
+        let is_tiny = at.window != standard.window;
         let look = Some((
             scale_percent,
             dim.to_bits(),

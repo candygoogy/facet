@@ -85,6 +85,14 @@ impl SelectionOutline {
         self.pieces.as_ref().is_some_and(|p| p.is_painted_for(thin))
     }
 
+    /// How many paint passes repainted any template surface (including tiny base), for tests.
+    #[cfg(test)]
+    pub(super) fn paints(&self) -> u32 {
+        self.pieces
+            .as_ref()
+            .map_or(0, snip_render::SelectionLine::paints)
+    }
+
     /// How many times the standard base template was repainted, for tests.
     #[cfg(test)]
     pub(super) fn base_paints(&self) -> u32 {

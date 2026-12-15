@@ -1108,20 +1108,25 @@ fn selection_outline_line(rect: Rect, width: f32, thin: bool) -> RectF {
 }
 
 /// [`LineTemplate`] for the selection line's base layer (cutout shadow and outline dark
-/// halo) at `scale_percent` and `thin`, clamping any tiny axis (`< 2 * inner`) to `rect_size`
-/// inside the same surface allocation so opposite halos match `paint_overlay` pixel-for-pixel.
+/// halo) at `scale_percent` and `thin`, clamping any axis narrower than the outline width
+/// (`!thin && side < width`) inside the same surface allocation so opposite halos match
+/// `paint_overlay` pixel-for-pixel.
 pub fn selection_base_template_for(
     scale_percent: u32,
     thin: bool,
     rect_size: Size,
 ) -> LineTemplate {
     let mut t = selection_base_template(scale_percent, thin);
+    if thin {
+        return t;
+    }
+    let min_side = selection_marks_style(scale_percent, false).width as i32;
     let w = rect_size.w as i32;
     let h = rect_size.h as i32;
-    if w > 0 && w < 2 * t.inner {
+    if w > 0 && w < min_side {
         t.window.right = t.window.left + w;
     }
-    if h > 0 && h < 2 * t.inner {
+    if h > 0 && h < min_side {
         t.window.bottom = t.window.top + h;
     }
     t
