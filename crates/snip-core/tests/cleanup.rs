@@ -445,12 +445,18 @@ fn uninstall_cleanup_ends_the_recording_helper_beside_it() {
         .env("SNIP_NO_SYSTEM_CHANGES", "1")
         .spawn()
         .unwrap();
-    // Running, not refused: it stays up as a Core of its own data folder would.
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(
-        stand_in.try_wait().unwrap().is_none(),
-        "the stand-in ended at once"
-    );
+    // Running, not refused: it answers on its own data folder's pipe as a Core would.
+    let pipe = snip_ipc::session_pipe_name(Some(&helper_data)).unwrap();
+    let up = wait_until(Duration::from_secs(10), || {
+        snip_ipc::send(&pipe, &snip_ipc::Request::Status, 200).is_ok()
+    });
+    let running = stand_in.try_wait().unwrap().is_none();
+    if !(up && running) {
+        let _ = stand_in.kill();
+        let _ = stand_in.wait();
+    }
+    assert!(up, "the stand-in never answered as a Core");
+    assert!(running, "the stand-in ended at once");
 
     let out = sb
         .command_at(&facet, &["uninstall-cleanup"])
