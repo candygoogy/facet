@@ -6,7 +6,7 @@ A free, open-source replacement for Windows 11's Snipping Tool, written in Rust.
   <img src="docs/images/hero.gif" width="800" alt="Win+Shift+S over a desktop with a document window: the screen dims, a rectangle is dragged over the document, a red arrow is drawn on its chart with Quick markup, and Enter copies it, with a 'Screenshot copied to clipboard' notice.">
 </p>
 
-**Status:** version 0.3.0, by one person. Download the installer from [Releases](https://github.com/candygoogy/facet/releases) or [build it from source](#build-from-source). Windows 11 22H2 or later, x64 only. MIT or Apache-2.0.
+**Status:** version 0.4.0, by one person. Download the installer from [Releases](https://github.com/candygoogy/facet/releases) or [build it from source](#build-from-source). Windows 11 22H2 or later, x64 only. MIT or Apache-2.0.
 
 ## Why Facet
 
@@ -85,7 +85,7 @@ To remove it, use Windows' Installed apps. The uninstaller puts back every Windo
 | Win+Shift+C | Colour picker: click a pixel to copy its colour as HEX or RGB and close; Shift+click copies and keeps picking |
 | Alt+PrtScn | Windows copies the active window, as it always did; Facet adds a short message to confirm it |
 
-On the capture screen, Enter or Ctrl+C copies the selection, Ctrl+S saves it under a name you choose, Ctrl+T pins it to the screen, and Esc closes. The arrow keys move the pointer one pixel at a time, and Alt shows a letter beside each button so you can work without the mouse.
+On the capture screen, Enter or Ctrl+C copies the selection (or the lit part), Ctrl+S saves it under a name you choose, Ctrl+T pins it to the screen, and Esc closes. The arrow keys move the pointer one pixel at a time, and Alt shows a letter beside each button so you can work without the mouse.
 
 Each key has its own switch in Settings, under Shortcuts, where you can also add a shortcut of your own for screenshots and one for recordings. "Pause shortcuts" turns Facet's keys off until you resume them, even across a restart.
 
@@ -108,7 +108,7 @@ The animations were filmed by `cargo xtask demo` over a made-up desktop it draws
 
 ### Screenshots
 
-Capture a rectangle, a window, a whole screen or a freeform shape. In Rectangle mode, the window or the part of a window under the pointer (a panel, a sidebar, a button, a card on a web page) lights up before you press: click to take it, drag to draw your own rectangle, or scroll to pick a larger or smaller part. A rectangle has resize handles and a size label, and holding Ctrl brings up a magnifier (×4, ×6 or ×10) on the exact pixel under the corner you are placing (Settings also offers opt-in border snapping and a combined capture mode that lets you select an area first, then copy, mark up, scan text or start recording it without switching modes). The capture goes to the clipboard and, unless you turn that off, to your Screenshots folder as PNG or JPEG. A Windows notification follows, or a card in the corner of the screen if you prefer. From the Home window you can delay a capture by 3, 5 or 10 seconds.
+Capture a rectangle, a window, a whole screen or a freeform shape. In Rectangle mode, the window or the part of a window under the pointer (a panel, a sidebar, a button, a card on a web page) lights up before you press: click to take it, drag to draw your own rectangle, or scroll to pick a larger or smaller part (a small breadcrumb beside it names the part and its size). With a part lit, Ctrl+C, Ctrl+S and Ctrl+T copy, save or pin it straight away, and Space lights the part under the pointer when nothing is lit. A rectangle has resize handles and a size label, and holding Ctrl brings up a magnifier (×4, ×6 or ×10) on the exact pixel under the corner you are placing (Settings also offers opt-in border snapping and a combined capture mode that lets you select an area first, then copy, mark up, scan text or start recording it without switching modes). The capture goes to the clipboard and, unless you turn that off, to your Screenshots folder as PNG or JPEG. A Windows notification follows, or a card in the corner of the screen if you prefer. From the Home window you can delay a capture by 3, 5 or 10 seconds.
 
 <p align="center">
   <picture>
