@@ -159,7 +159,7 @@ pub enum RecordRefusal {
     Off,
     /// A recording is under way.
     AlreadyRunning,
-    /// Below [`zone_is_recordable`]'s minimum size (146 by 50 pixels once even), or on no
+    /// Below [`zone_is_recordable`]'s minimum size (48 by 48 pixels once even), or on no
     /// monitor.
     ZoneTooSmall,
     /// `facet-video.exe` cannot be started.
@@ -1303,12 +1303,22 @@ mod tests {
             monitors: monitors.clone(),
         };
         assert_eq!(target_for(&off), Err(RecordRefusal::ZoneTooSmall));
-        // 147 wide is 146 once even; 49 high rounds down to 48, below the minimum height.
+        // 49 wide is 48 once even; 47 high rounds down to 46, below the minimum height.
         let thin = RecordSelection::Zone {
-            zone: r(0, 0, 147, 49),
-            monitors,
+            zone: r(0, 0, 49, 47),
+            monitors: monitors.clone(),
         };
         assert_eq!(target_for(&thin), Err(RecordRefusal::ZoneTooSmall));
+        let narrow = RecordSelection::Zone {
+            zone: r(0, 0, 47, 49),
+            monitors: monitors.clone(),
+        };
+        assert_eq!(target_for(&narrow), Err(RecordRefusal::ZoneTooSmall));
+        let min_ok = RecordSelection::Zone {
+            zone: r(0, 0, 49, 49),
+            monitors,
+        };
+        assert!(target_for(&min_ok).is_ok());
     }
 
     /// The answer to Stop (`Finishing`) handled after the report

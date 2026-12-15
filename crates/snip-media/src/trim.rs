@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use snip_geometry::Size;
+use snip_geometry::video::uses_hardware_encoder;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, IMF2DBuffer2, IMFMediaBuffer,
     IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
@@ -1472,8 +1473,9 @@ impl Writer {
         }
     }
 
-    /// With `hardware`, tries a hardware encoder first (it takes the frames from memory), then
-    /// Windows' software one; without, only the software one.
+    /// With `hardware` (and a size accepted by hardware encoders, [`uses_hardware_encoder`]),
+    /// tries a hardware encoder first (it takes the frames from memory), then Windows'
+    /// software one; otherwise only the software one.
     fn create(
         path: &Path,
         size: Size,
@@ -1482,6 +1484,7 @@ impl Writer {
         audio: Option<&AudioIn>,
         hardware: bool,
     ) -> Result<Writer, MediaError> {
+        let hardware = hardware && uses_hardware_encoder(size);
         match Writer::open(path, size, fps, bitrate, audio, hardware) {
             Ok(w) => Ok(w),
             Err(e) if hardware => {

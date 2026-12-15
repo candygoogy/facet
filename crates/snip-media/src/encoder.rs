@@ -8,6 +8,7 @@ use std::cell::Cell;
 use std::path::Path;
 
 use snip_geometry::Size;
+use snip_geometry::video::{even_size, uses_hardware_encoder};
 use windows::Win32::Foundation::{
     E_NOTIMPL, ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL, HGLOBAL, RECT,
 };
@@ -176,10 +177,7 @@ pub(crate) fn attributes(n: u32) -> Result<IMFAttributes, MediaError> {
 }
 
 fn even(s: Size) -> Size {
-    Size {
-        w: s.w & !1,
-        h: s.h & !1,
-    }
+    even_size(s)
 }
 
 fn pack(hi: u32, lo: u32) -> u64 {
@@ -323,8 +321,9 @@ fn warm_slot() -> std::sync::MutexGuard<'static, WarmSlot> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// [`warm_writer`]'s kept writer: made, begun and left in [`WARM`] if it loaded the
-/// hardware encoder and no recording has made its writer yet.
+/// [`warm_writer`]'s kept writer: made, begun and left in [`WARM`] if `size` is large
+/// enough for hardware encoders ([`uses_hardware_encoder`]), it loaded the hardware encoder
+/// and no recording has made its writer yet.
 fn keep_warm_writer(
     device: &GraphicsDevice,
     size: Size,
@@ -333,6 +332,9 @@ fn keep_warm_writer(
 ) -> Result<bool, MediaError> {
     if size.w == 0 || size.h == 0 || fps == 0 {
         return Err(MediaError::Unsupported("empty video size or rate"));
+    }
+    if !uses_hardware_encoder(size) {
+        return Ok(false);
     }
     let (stream, handle) = Deferred::new();
     // SAFETY: wraps a live stream; the byte stream holds its own reference.
@@ -405,6 +407,13 @@ fn take_warm(
         return None;
     }
     Some((warm.writer.clone(), warm.video, warm.audio))
+}
+
+/// Lets any kept writer go and closes the slot so a late warm-up does not keep one.
+fn discard_warm() {
+    if let WarmSlot::Ready(warm) = std::mem::replace(&mut *warm_slot(), WarmSlot::Closed) {
+        let_go(warm);
+    }
 }
 
 /// Lets a writer made ahead go on a thread of its own: releasing a begun hardware encoder
@@ -883,7 +892,9 @@ pub struct VideoWriter {
 
 impl VideoWriter {
     /// Creates the file at `path` (a fragmented MP4) for frames of `size` (made even) at `fps`,
-    /// always with a sound track. Tries the hardware encoder, then Windows' software one.
+    /// always with a sound track. Tries the hardware encoder when `size` meets
+    /// [`uses_hardware_encoder`], otherwise goes straight to Windows' software one (also the
+    /// fallback if hardware is unavailable).
     pub fn create(
         path: &Path,
         size: Size,
@@ -939,7 +950,8 @@ impl VideoWriter {
             reused: false,
             _mf: mf,
         };
-        if hardware {
+        let try_hardware = hardware && uses_hardware_encoder(size);
+        if try_hardware {
             let kept = take_warm(path, size, fps, device);
             let reused = kept.is_some();
             let gpu = kept
@@ -961,6 +973,15 @@ impl VideoWriter {
                     tracing::warn!("hardware encoder unavailable ({e}); using the software one");
                     let _ = std::fs::remove_file(path);
                 }
+            }
+        } else {
+            discard_warm();
+            if hardware {
+                tracing::info!(
+                    w = size.w,
+                    h = size.h,
+                    "encoder: below hardware minimum; using the software one"
+                );
             }
         }
         let d = device.device();

@@ -14,6 +14,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use snip_geometry::Rect;
+use snip_geometry::video::{even_size, uses_hardware_encoder};
 use snip_ipc::{
     JobError, RecState, RecordJob, Server, StopReason, Target, VideoProtocol, VideoReply,
     VideoRequest, clip_path_allowed, validate, video_pipe_name,
@@ -607,10 +608,10 @@ fn job_size(job: &RecordJob) -> (snip_geometry::Size, u8) {
         Target::Zone { rect, .. } => rect,
         Target::Window { bounds, .. } => bounds,
     };
-    let size = snip_geometry::Size {
-        w: u32::try_from(r.right - r.left).unwrap_or(0) & !1,
-        h: u32::try_from(r.bottom - r.top).unwrap_or(0) & !1,
-    };
+    let size = even_size(snip_geometry::Size {
+        w: u32::try_from(r.right - r.left).unwrap_or(0),
+        h: u32::try_from(r.bottom - r.top).unwrap_or(0),
+    });
     (size, job.fps)
 }
 
@@ -631,18 +632,24 @@ fn parse_record_size(text: &str) -> Option<(snip_geometry::Size, u8)> {
     (w > 0 && h > 0 && parts.next().is_none()).then_some((snip_geometry::Size { w, h }, fps))
 }
 
-/// The last recording's size and rate ([`RECORD_SIZE_FILE`]), if there was one.
+/// The last recording's size and rate ([`RECORD_SIZE_FILE`]), if there was one large enough
+/// for a pre-warmed hardware writer ([`uses_hardware_encoder`]).
 fn last_record_size() -> Option<(snip_geometry::Size, u8)> {
     let path = link::data_dir()?.join(RECORD_SIZE_FILE);
     parse_record_size(&std::fs::read_to_string(path).ok()?)
+        .filter(|&(size, _)| uses_hardware_encoder(size))
 }
 
-/// Keeps `job`'s size and rate for the next helper's warm-up, unless they are kept already.
+/// Keeps `job`'s size and rate for the next helper's hardware warm-up, unless they are kept
+/// already or the size records in software ([`uses_hardware_encoder`]).
 fn remember_record_size(job: &RecordJob) {
     let Some(dir) = link::data_dir() else {
         return;
     };
     let (size, fps) = job_size(job);
+    if !uses_hardware_encoder(size) {
+        return;
+    }
     if last_record_size() == Some((size, fps)) {
         return;
     }

@@ -4,18 +4,26 @@ use crate::{Rect, Size};
 
 /// The smallest recordable width, in pixels, after rounding down to even.
 ///
-/// Covers every H.264 encoder Facet can pick (NVIDIA NVENC on Turing+ requires at least
-/// 145 px wide, so 146 even; AMD `AMDh264Encoder` requires 96 px; Microsoft's software
-/// H.264 encoder MFT requires 34 px; Intel Quick Sync requires 32 px).
-const MIN_WIDTH: u32 = 146;
+/// Microsoft's H.264 video decoder MFT documents 48 by 48 pixels as its minimum (while
+/// Microsoft's software H.264 encoder MFT takes 34 by 34), so 48 is the floor for a clip
+/// that still plays in Facet's clip window, trim thumbnails and Windows' players.
+const MIN_WIDTH: u32 = 48;
 
 /// The smallest recordable height, in pixels, after rounding down to even.
 ///
-/// Covers every H.264 encoder Facet can pick (NVIDIA NVENC on Turing+ requires at least
-/// 49 px tall, so 50 even; Microsoft's H.264 video decoder documents 48 px; Microsoft's
-/// software H.264 encoder MFT requires 34 px; AMD `AMDh264Encoder` and Intel Quick Sync
-/// require 32 px).
-const MIN_HEIGHT: u32 = 50;
+/// See [`MIN_WIDTH`].
+const MIN_HEIGHT: u32 = 48;
+
+/// The smallest width, in pixels after rounding down to even, that every hardware H.264
+/// encoder Facet can pick is known to take: NVIDIA NVENC on Turing+ requires at least
+/// 145 px wide (146 even); AMD `AMDh264Encoder` requires 96 px; Intel Quick Sync requires
+/// 32 px.
+pub const HARDWARE_MIN_WIDTH: u32 = 146;
+
+/// The smallest height, in pixels after rounding down to even, that every hardware H.264
+/// encoder Facet can pick is known to take: NVIDIA NVENC on Turing+ requires at least
+/// 49 px tall (50 even); AMD `AMDh264Encoder` and Intel Quick Sync require 32 px.
+pub const HARDWARE_MIN_HEIGHT: u32 = 50;
 
 /// `s` with each side rounded down to an even number (video needs even sides).
 pub fn even_size(s: Size) -> Size {
@@ -25,11 +33,22 @@ pub fn even_size(s: Size) -> Size {
     }
 }
 
-/// True when `s`, after [`even_size`], is at least 146 by 50 pixels so every H.264
-/// encoder Facet can pick accepts it.
+/// True when `s`, after [`even_size`], is at least 48 by 48 pixels so it can be encoded
+/// and decoded by Media Foundation's H.264 pipeline.
 pub fn zone_is_recordable(s: Size) -> bool {
     let e = even_size(s);
     e.w >= MIN_WIDTH && e.h >= MIN_HEIGHT
+}
+
+/// True when `s`, after [`even_size`], is at least [`HARDWARE_MIN_WIDTH`] by
+/// [`HARDWARE_MIN_HEIGHT`] pixels so every hardware H.264 encoder Facet can pick accepts it.
+///
+/// Smaller recordable sizes go straight to Windows' software H.264 encoder, skipping the
+/// hardware attempt: tiny frames cost almost nothing in software, and skipping avoids a
+/// failing hardware init on cards (such as NVIDIA NVENC) with a higher floor.
+pub fn uses_hardware_encoder(s: Size) -> bool {
+    let e = even_size(s);
+    e.w >= HARDWARE_MIN_WIDTH && e.h >= HARDWARE_MIN_HEIGHT
 }
 
 /// The monitor that holds most of `zone` (the first one on a tie), and the zone clipped to
@@ -70,13 +89,33 @@ mod tests {
     fn tiny_zone_is_refused() {
         assert!(!zone_is_recordable(Size { w: 24, h: 44 }));
         assert!(!zone_is_recordable(Size { w: 30, h: 30 }));
-        assert!(!zone_is_recordable(Size { w: 145, h: 50 }));
-        assert!(!zone_is_recordable(Size { w: 146, h: 49 }));
-        assert!(!zone_is_recordable(Size { w: 144, h: 400 }));
-        assert!(!zone_is_recordable(Size { w: 400, h: 48 }));
+        assert!(!zone_is_recordable(Size { w: 47, h: 48 }));
+        assert!(!zone_is_recordable(Size { w: 48, h: 47 }));
+        assert!(!zone_is_recordable(Size { w: 46, h: 400 }));
+        assert!(!zone_is_recordable(Size { w: 400, h: 46 }));
+        assert!(zone_is_recordable(Size { w: 48, h: 48 }));
+        assert!(zone_is_recordable(Size { w: 49, h: 49 }));
+        assert!(zone_is_recordable(Size { w: 50, h: 48 }));
+        assert!(zone_is_recordable(Size { w: 48, h: 50 }));
+        assert!(zone_is_recordable(Size { w: 96, h: 48 }));
         assert!(zone_is_recordable(Size { w: 146, h: 50 }));
-        assert!(zone_is_recordable(Size { w: 147, h: 51 }));
         assert!(zone_is_recordable(Size { w: 198, h: 56 }));
+    }
+
+    #[test]
+    fn small_recordable_zones_skip_hardware_encoder() {
+        assert!(!uses_hardware_encoder(Size { w: 48, h: 48 }));
+        assert!(!uses_hardware_encoder(Size { w: 50, h: 48 }));
+        assert!(!uses_hardware_encoder(Size { w: 48, h: 50 }));
+        assert!(!uses_hardware_encoder(Size { w: 96, h: 48 }));
+        assert!(!uses_hardware_encoder(Size { w: 145, h: 50 }));
+        assert!(!uses_hardware_encoder(Size { w: 146, h: 49 }));
+        assert!(!uses_hardware_encoder(Size { w: 144, h: 400 }));
+        assert!(!uses_hardware_encoder(Size { w: 400, h: 48 }));
+        assert!(uses_hardware_encoder(Size { w: 146, h: 50 }));
+        assert!(uses_hardware_encoder(Size { w: 147, h: 51 }));
+        assert!(uses_hardware_encoder(Size { w: 198, h: 56 }));
+        assert!(uses_hardware_encoder(Size { w: 1920, h: 1080 }));
     }
 
     #[test]

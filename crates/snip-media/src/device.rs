@@ -230,6 +230,8 @@ pub fn warm_encoder(device: &GraphicsDevice) -> Result<bool, MediaError> {
 /// [`warm_encoder`] for a recording expected at `size` (made even) and `fps`: the writer is
 /// kept, begun, for the recording's [`crate::VideoWriter::create`] to take when its size,
 /// rate and device match, so its writer exists already.
+/// Sizes below [`snip_geometry::video::uses_hardware_encoder`] record in software, so no
+/// hardware writer is made and this returns `Ok(false)`.
 /// It holds no file: the recording's is made when it takes the writer. One that does not
 /// match, or comes after a recording made its writer, is let go.
 pub fn warm_encoder_for(

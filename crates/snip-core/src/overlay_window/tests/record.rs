@@ -160,7 +160,7 @@ fn instant_record_picks_a_window_after_one_too_small() {
     let frozen = grey_frozen(&mut overlay, &layout);
     let small = WindowInfo {
         id: 0x5_0a2d,
-        bounds: rect(50, 50, 150, 150),
+        bounds: rect(50, 50, 90, 90),
         title: "small".to_owned(),
     };
     let big = WindowInfo {
@@ -178,7 +178,7 @@ fn instant_record_picks_a_window_after_one_too_small() {
         overlay.state.borrow_mut().on_up(p);
         settle_frames(overlay);
     };
-    click(&mut overlay, at(100, 100));
+    click(&mut overlay, at(70, 70));
     assert!(overlay.is_open());
     assert!(overlay.take_result().is_none());
     assert_eq!(

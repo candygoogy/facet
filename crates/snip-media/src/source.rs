@@ -1067,7 +1067,10 @@ mod tests {
     #[test]
     fn a_window_too_small_to_encode_is_refused_as_such() {
         assert!(matches!(window_video(30, 30), Err(MediaError::TooSmall)));
-        assert!(matches!(window_video(145, 400), Err(MediaError::TooSmall)));
+        assert!(matches!(window_video(47, 400), Err(MediaError::TooSmall)));
+        assert!(matches!(window_video(400, 47), Err(MediaError::TooSmall)));
+        assert_eq!(window_video(48, 48).ok(), Some(Size { w: 48, h: 48 }));
+        assert_eq!(window_video(49, 49).ok(), Some(Size { w: 48, h: 48 }));
         assert_eq!(window_video(301, 200).ok(), Some(Size { w: 300, h: 200 }));
     }
 
