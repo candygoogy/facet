@@ -1211,6 +1211,9 @@ pub struct BarAnimations {
     /// `hint_hidden` so the overlay's hint layer fades without repaints.
     hint_opacity: Option<HintOpacity>,
     looks: Vec<Look>,
+    /// Whether `looks` is in the order of the last frame's controls, each id once, so an
+    /// unchanged frame can be recognised in one pass ([`BarAnimations::update_looks`]).
+    looks_ordered: bool,
     /// The drop-down chevrons' dip while their buttons are pressed.
     dips: Dips,
     /// The bar's copy buttons' glyphs, and the QR chips' ([`BarAnimations::update_chips`]).
@@ -1254,6 +1257,7 @@ impl BarAnimations {
             hint_hidden: None,
             hint_opacity: None,
             looks: Vec::new(),
+            looks_ordered: false,
             dips: Dips::new(enabled),
             copies: CopyFades::new(enabled),
             chip_copies: CopyFades::new(enabled),
@@ -1571,7 +1575,7 @@ impl BarAnimations {
     {
         // During a drag or a blend most frames have the same targets. motion()
         // still advances the blend from the original timestamps.
-        if self.looks.iter().map(|l| (l.id, l.to)).eq(current()) {
+        if self.looks_ordered && self.looks.iter().map(|l| (l.id, l.to)).eq(current()) {
             return;
         }
         self.looks.retain(|l| current().any(|(id, _)| id == l.id));
@@ -1614,6 +1618,21 @@ impl BarAnimations {
                 Some(_) => {}
             }
         }
+        // Put the looks in the controls' order, so the next unchanged frame passes the
+        // check above. An id shown twice (two Close buttons) can never pass it: skip the
+        // check then, rather than walk the list for nothing at every frame.
+        let mut placed = 0;
+        let mut ordered = true;
+        for (id, _) in current() {
+            match self.looks[placed..].iter().position(|l| l.id == id) {
+                Some(at) => {
+                    self.looks.swap(placed, placed + at);
+                    placed += 1;
+                }
+                None => ordered = false,
+            }
+        }
+        self.looks_ordered = ordered;
     }
 
     /// Starts the cross-fade of each of `chips`' copy buttons whose check came or went
@@ -1797,6 +1816,22 @@ mod tests {
         };
         a.update_looks(current, next);
         assert!(a.motion(next).blend(b.controls[0].id).is_some());
+        assert_eq!(visits.get(), b.controls.len() + b.menu.items.len());
+
+        // A control that leaves and comes back in the middle keeps the fast path.
+        let gone = b.controls.remove(1);
+        a.update(&b, None, next);
+        b.controls.insert(1, gone);
+        a.update(&b, None, next);
+        visits.set(0);
+        let current = || {
+            b.controls
+                .iter()
+                .map(|c| (c.id, shown_state(&b, c)))
+                .chain(b.menu.items.iter().map(|i| (i.id, item_state(&b, i))))
+                .inspect(|_| visits.set(visits.get() + 1))
+        };
+        a.update_looks(current, next + Duration::from_millis(10));
         assert_eq!(visits.get(), b.controls.len() + b.menu.items.len());
     }
 
