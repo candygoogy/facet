@@ -92,7 +92,9 @@ pub(super) fn dismiss_step(v: DismissView) -> DismissStep {
 /// the foreground back, or its keys come from the hook, instead of cancelling. A second
 /// leaves ten times that margin for a slow or busy PC while being shorter than anyone
 /// takes to look at the frozen picture and switch away on purpose; the user's first press
-/// or key in the overlay ends it sooner, as any focus loss after that is theirs.
+/// or key in the overlay ends it sooner, as any focus loss after that is theirs. It runs
+/// too from an overlay refused the foreground over another window, which may be a launcher
+/// that hides itself as the overlay shows (Raycast's, 2026-12-15: about 230 ms after).
 pub(super) const HANDOVER_GRACE: Duration = Duration::from_secs(1);
 
 /// The shell's handover after a dismissal, while [`HANDOVER_GRACE`] runs.

@@ -6131,6 +6131,11 @@ impl State {
                         self.start_slow_pointer();
                         self.set_activation(Activation::Focused);
                     } else {
+                        // Refused: its keys come from the hook over what is in front now,
+                        // which the next tick then leaves alone.
+                        if !app && let Some(s) = self.session.as_mut() {
+                            s.shown_over = foreground;
+                        }
                         self.fallback_to_unfocused();
                     }
                     info!(
@@ -8298,8 +8303,15 @@ impl State {
                     self.begin_shell_entrance(now);
                     if !ours {
                         // Refused the foreground over a non-shell window (e.g. an elevated
-                        // app or game): hand keys to the hook right away instead of waiting
-                        // for the next WATCH_TIMER tick.
+                        // app, or a launcher such as Raycast, whose UIAccess helper ranks
+                        // above snip): hand keys to the hook right away instead of waiting
+                        // for the next WATCH_TIMER tick. Such a launcher hides itself as the
+                        // overlay shows and Windows hands the foreground to the window
+                        // below, no switch of the user's: as after a shell surface, the
+                        // handover's grace takes the foreground back instead of closing.
+                        if let Some(s) = self.session.as_mut() {
+                            s.handover = Some(Handover { target, since: now });
+                        }
                         self.focus_moved(foreground, true);
                     }
                     return;

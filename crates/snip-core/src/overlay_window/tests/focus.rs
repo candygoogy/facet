@@ -115,6 +115,45 @@ fn an_overlay_that_never_had_the_focus_is_not_cancelled_by_an_activation_change(
     settle_frames(&mut overlay);
 }
 
+/// Refused the foreground over a window that is no shell surface (Raycast's launcher, whose
+/// helper ranks above snip), the overlay takes its keys from the hook. The launcher then
+/// hides itself and Windows hands the foreground to the window below: no switch of the
+/// user's, so the overlay stays, over that window; after the user's first key, a change
+/// is theirs and closes it.
+#[test]
+fn a_launcher_that_hides_itself_as_the_overlay_shows_does_not_close_the_overlay() {
+    const LAUNCHER: isize = 0x500;
+    const BELOW: isize = 0x600;
+    let mut overlay = overlay_for_focus(Activation::Focused, false);
+    let hwnd = {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground = || LAUNCHER;
+        let target = state.windows[0].hwnd;
+        let s = state.session.as_mut().unwrap();
+        s.shown_over = LAUNCHER;
+        s.shell = ShellCheck::Pending {
+            target: target.0 as isize,
+        };
+        target
+    };
+    overlay.state.borrow_mut().on_shell_timer(hwnd);
+    assert!(overlay.is_open());
+    assert_eq!(overlay.activation(), Some(Activation::Unfocused));
+    // The launcher hid itself: the window below is in front, on the next watch ticks too.
+    overlay.state.borrow_mut().foreground = || BELOW;
+    for _ in 0..2 {
+        overlay.state.borrow_mut().focus_moved(BELOW, true);
+        assert!(overlay.is_open());
+    }
+    // A key in the overlay: a change from now on is the user's.
+    let mut state = overlay.state.borrow_mut();
+    state.session.as_mut().unwrap().handover = None;
+    state.focus_moved(OTHER, true);
+    drop(state);
+    assert!(!overlay.is_open());
+    settle_frames(&mut overlay);
+}
+
 /// Opened under Start with Win still held: the foreground is tried a few times, an Esc
 /// waits until Win, Ctrl and Alt are up and goes only to the surface in front, once per
 /// gap; once Start has gone the overlay takes the foreground, and it gives up in time.
