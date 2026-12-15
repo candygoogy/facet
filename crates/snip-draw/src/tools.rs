@@ -573,7 +573,13 @@ impl ToolState {
         };
         let mut area = None;
         if let Some(old) = old {
-            s.points = vec![*start, p];
+            // Only the endpoint moves while Shift stays down. Switching from a long
+            // freehand stroke still releases its buffer before the line enters history.
+            if let [_, end] = &mut s.points[..] {
+                *end = p;
+            } else {
+                s.points = vec![*start, p];
+            }
             area = Some(old.union(&segment_area(*start, p, s.width)));
         } else if let Some(&last) = s.points.last()
             && distance(last, p) >= MIN_POINT_DISTANCE
@@ -1245,14 +1251,22 @@ mod tests {
     }
 
     #[test]
-    fn shift_pen_is_a_straight_line() {
+    fn shift_pen_reuses_the_two_points_of_a_straight_line() {
         let (mut t, mut d) = setup(Tool::Pen);
         t.on_input(&mut d, Input::Down(p(0.0, 0.0)), SHIFT);
+        let mut previous = None;
+        let mut replacements = 0;
         for i in 1..=50 {
             t.on_input(&mut d, Input::Move(p(i as f32, (i % 7) as f32)), SHIFT);
+            let Some(Object::Stroke(s)) = t.in_progress() else {
+                panic!("expected a stroke");
+            };
+            let points = s.points.as_ptr();
+            replacements += usize::from(previous.replace(points).is_some_and(|p| p != points));
         }
         t.on_input(&mut d, Input::Up(p(50.0, 1.0)), SHIFT);
         assert_eq!(stroke(&d).points, vec![p(0.0, 0.0), p(50.0, 1.0)]);
+        assert_eq!(replacements, 0);
     }
 
     #[test]
