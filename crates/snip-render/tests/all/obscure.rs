@@ -648,9 +648,10 @@ fn each_blur_depends_on_objects_through_its_own_position() {
 fn a_blur_dragged_larger_makes_few_scratch_bitmaps() {
     // A bitmap larger than every kept one is made half as large
     // again. A blur dragged from 100 to 2800 pixels in 300-pixel moves outgrows a 256-pixel
-    // step on every frame, so steps alone would make two bitmaps (what is under it, and its
-    // result) on each of the 10 frames: 20. Growing makes 13, as the larger frames fit in
-    // what the earlier ones made. Few frames, as each pixelates on the software renderer.
+    // step on every frame: in 256-pixel steps alone its scratch bitmaps number 11; growing
+    // makes 7, as the larger frames fit in what the earlier ones made. Few frames, as each
+    // pixelates on the software renderer; smaller moves (under a step) would not tell the two
+    // apart.
     let r = Renderer::new(Backend::Software).unwrap();
     let size = Size { w: 2900, h: 2900 };
     let image = r.image(&varied(size)).unwrap();
@@ -676,7 +677,7 @@ fn a_blur_dragged_larger_makes_few_scratch_bitmaps() {
         pt.finish().unwrap();
     }
     let made = t.scratch_made();
-    assert!(made <= 14, "{made} scratch bitmaps made");
+    assert!(made <= 8, "{made} scratch bitmaps made");
 }
 
 #[test]
