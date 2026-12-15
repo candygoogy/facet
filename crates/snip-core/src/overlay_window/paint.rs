@@ -781,6 +781,7 @@ impl State {
                     }
                     w.stale = true;
                     w.marks_waiting = true;
+                    latch_cleared |= w.hover_check.take().is_some();
                     continue;
                 }
                 go_opt = Some(go);
@@ -816,6 +817,7 @@ impl State {
                                 w.selection_line.fallback_pending = true;
                                 w.stale = true;
                                 w.marks_waiting = true;
+                                latch_cleared |= w.hover_check.take().is_some();
                                 continue;
                             }
                             sel_changed = w.enter_selection_fallback();
@@ -1374,6 +1376,9 @@ impl State {
                 || w.marks.presented.is_none()
                 || (painted_dim && (rising || picker_running))
                 || (w.veiled && w.unveil_tries > 0);
+            if w.marks_waiting {
+                latch_cleared |= w.hover_check.take().is_some();
+            }
             // Both layers show what the fade needs: the compositor takes it from here.
             if let Some(curve) = &curve
                 && w.fade.is_none()
@@ -1561,6 +1566,11 @@ impl State {
                 *since = started;
             }
             self.extend_fade(started + fade_length);
+        }
+        if !self.hover_latches() {
+            for w in &mut self.windows {
+                latch_cleared |= w.hover_check.take().is_some();
+            }
         }
         if latch_cleared || cooldown_armed {
             self.arm_latch_timer();

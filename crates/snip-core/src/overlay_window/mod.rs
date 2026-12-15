@@ -1209,6 +1209,11 @@ struct Window {
     /// ([`late_latch`]): its frame signal was taken, and moves only mark it stale until the
     /// latch timer fires.
     latch: Option<Latch>,
+    /// Non-blocking late pointer check for the current compositor refresh: after an early
+    /// compositor-clock commit (or idle watch tick) near an edge, wakes at
+    /// [`HOVER_LATCH_MARGIN`] before the compositor's next frame and re-commits only if the
+    /// pointer crossed into a new hover target.
+    hover_check: Option<Instant>,
     /// The refresh rate of this window's monitor (`None` inside when Windows cannot say),
     /// looked up at its first late latch; `None` until then.
     refresh_hz: Option<Option<f64>>,
@@ -1445,19 +1450,16 @@ fn target_may_change(lit: Option<Rect>, watch: &PointerWatch) -> bool {
     lit.is_none_or(|r| !r.contains(watch.ahead(HOVER_AHEAD)))
 }
 
-/// The late latch of a hover's frame on `w`, whose frame signal was just taken
-/// ([`late_latch`]): painted `margin` before the compositor's next frame (`clock`, from the
-/// window's DirectComposition device). `None`, and the frame is painted now as without late
-/// latching, when the compositor cannot say when its next frame comes, when the window's
-/// monitor does not refresh at the compositor's rate (another monitor sets the compositor's
-/// pace, and this one takes its frames at other times), or when [`late_latch::plan`] says
-/// so: a margin too wide for the refresh, or too little time left.
-fn latch_window(
+/// When a hover late latch or late pointer check should wake on `w` (`margin` before the
+/// compositor's next frame `clock`). `None` when the compositor cannot say when its next
+/// frame comes, when `w`'s monitor rate does not match the compositor's (e.g. a VRR rate
+/// mismatch or another monitor's rate), or when [`late_latch::plan`] says to act now.
+fn latch_at(
     w: &mut Window,
     clock: Option<CompositorClock>,
     margin: Duration,
     monitor_hz: fn(HWND) -> Option<f64>,
-) -> Option<Latch> {
+) -> Option<Instant> {
     let clock = clock?;
     let hz = w.refresh_hz(monitor_hz);
     if !hz.is_some_and(|hz| late_latch::rate_matches(hz, clock.period)) {
@@ -1466,13 +1468,26 @@ fn latch_window(
     let now = Instant::now();
     let target = late_latch::upcoming(clock.next, clock.period, now)?;
     match late_latch::plan(now, target, clock.period, margin) {
-        Plan::Latch { at } => Some(Latch {
-            at,
-            due: false,
-            kind: LatchKind::Hover,
-        }),
+        Plan::Latch { at } => Some(at),
         Plan::Now => None,
     }
+}
+
+/// The late latch of a hover's frame on `w`, whose frame signal was just taken
+/// ([`late_latch`]): painted `margin` before the compositor's next frame (`clock`, from the
+/// window's DirectComposition device). `None`, and the frame is painted now as without late
+/// latching, when [`latch_at`] returns `None`.
+fn latch_window(
+    w: &mut Window,
+    clock: Option<CompositorClock>,
+    margin: Duration,
+    monitor_hz: fn(HWND) -> Option<f64>,
+) -> Option<Latch> {
+    latch_at(w, clock, margin, monitor_hz).map(|at| Latch {
+        at,
+        due: false,
+        kind: LatchKind::Hover,
+    })
 }
 
 /// Where the main button went down.
@@ -4045,6 +4060,7 @@ impl Overlay {
             waits.push(h);
         }
         let latch_active = state.latch_active();
+        let hover_latches = state.hover_latches();
         let watching = state.watching();
         let frame_driven = state.frame_driven();
         let polling = state.catches_up();
@@ -4063,8 +4079,9 @@ impl Overlay {
             let hover_held = latch_active
                 && w.latch
                     .is_some_and(|l| !l.due && l.kind == LatchKind::Hover);
+            let hover_check = hover_latches && w.hover_check.is_some();
             let held = cooldown_held || hover_held;
-            latched |= held;
+            latched |= held || hover_check;
             let needs = !held && (w.stale || polling);
             if !needs {
                 continue;
@@ -4437,6 +4454,7 @@ impl State {
                 unveil_waited: Duration::ZERO,
                 signal_taken: false,
                 latch: None,
+                hover_check: None,
                 refresh_hz: None,
                 took: None,
                 presented_at: None,
@@ -11102,11 +11120,56 @@ impl State {
             self.on_lens_clock(Instant::now());
             return;
         }
+        let timer_signalled = self
+            .latch
+            .timer
+            .as_ref()
+            .is_some_and(|t| signalled == Some(t.handle()));
+        if let Some(timer) = &mut self.latch.timer
+            && timer_signalled
+        {
+            timer.fired();
+        }
+        let latch_active = self.latch_active();
+        let hover_latches = self.hover_latches();
+        if timer_signalled {
+            // Wakeup solely for a non-blocking late hover pointer check (no blocking Hover
+            // or Cooldown latch is due yet): stay in the same compositor frame turn so a
+            // crossing replaces the early commit in place via `marks_times`, and re-commit
+            // only if the pointer actually crossed into a new hover target.
+            let now = Instant::now();
+            let blocking_due = self.windows.iter().any(|w| {
+                w.latch.is_some_and(|l| {
+                    l.due
+                        || (l.at <= now + late_latch::DUE_SLACK
+                            && (latch_active || l.kind == LatchKind::Cooldown))
+                })
+            });
+            if !blocking_due {
+                let mut check_due = false;
+                for w in &mut self.windows {
+                    if !hover_latches {
+                        w.hover_check = None;
+                    } else if w
+                        .hover_check
+                        .is_some_and(|at| at <= now + late_latch::DUE_SLACK)
+                    {
+                        w.hover_check = None;
+                        check_due = true;
+                    }
+                }
+                if check_due {
+                    self.extractor_due(now);
+                    self.watch_pointer();
+                }
+                self.arm_latch_timer();
+                return;
+            }
+        }
         self.frame_turns = self.frame_turns.wrapping_add(1);
         // The Text extractor's next step, at the first frame it is due.
         self.extractor_due(Instant::now());
         let frame_driven = self.frame_driven();
-        let latch_active = self.latch_active();
         let latch_margin = self
             .latch
             .timer
@@ -11114,11 +11177,6 @@ impl State {
             .then(|| self.latch_margin())
             .flatten();
         let latching = latch_margin.is_some();
-        if let Some(timer) = &mut self.latch.timer
-            && signalled == Some(timer.handle())
-        {
-            timer.fired();
-        }
         let mut held_now = false;
         let mut cooldown_held = false;
         let monitor_hz = self.monitor_hz;
@@ -11128,6 +11186,9 @@ impl State {
         let clock_signalled =
             signalled.is_some() && snip_render::window::transient::is_frame(signalled);
         for w in &mut self.windows {
+            if clock_signalled {
+                w.hover_check = None;
+            }
             if clock_signalled
                 || signalled.is_none()
                 || (signalled.is_some() && w.pacer().frame_waitable() == signalled)
@@ -11192,6 +11253,12 @@ impl State {
             if paint::active_immediate_cooldown(w.immediate_cooldown_until, now).is_none() {
                 w.immediate_cooldown_until = None;
             }
+            if !hover_latches
+                || w.hover_check
+                    .is_some_and(|at| at <= now + late_latch::DUE_SLACK)
+            {
+                w.hover_check = None;
+            }
             if !latch_active && w.latch.is_some_and(|l| l.kind == LatchKind::Hover) {
                 // The drag or hover sweep ended while a hover latch waited: show as other frames do.
                 w.latch = None;
@@ -11250,6 +11317,36 @@ impl State {
                 w.latch = None;
             }
         }
+        // After an early compositor-clock commit (or idle watch tick) while approaching an
+        // edge, arm a non-blocking late pointer check at `HOVER_LATCH_MARGIN` before the
+        // compositor's next frame. Uses `latch_at`, so VRR rate mismatches skip it.
+        if clock_signalled
+            && let Some(margin) = self
+                .latch
+                .timer
+                .is_some()
+                .then(|| self.latch_margin())
+                .flatten()
+        {
+            let pointer_window = self
+                .session
+                .as_ref()
+                .and_then(|s| s.last_pointer)
+                .and_then(|p| {
+                    self.windows
+                        .iter()
+                        .position(|w| w.image.is_some() && w.monitor.bounds.contains(p))
+                });
+            for (idx, w) in self.windows.iter_mut().enumerate() {
+                if pointer_window.is_some_and(|i| i != idx) {
+                    continue;
+                }
+                if w.image.is_some() && w.latch.is_none() && !w.marks_waiting {
+                    let clock = w.stack.compositor_clock();
+                    w.hover_check = latch_at(w, clock, margin, monitor_hz);
+                }
+            }
+        }
         self.arm_latch_timer();
     }
 
@@ -11305,19 +11402,23 @@ impl State {
         true
     }
 
-    /// Arms the latch timer for the earliest late-latched or cooldown-held frame with pending
-    /// work, or disarms it when none waits.
+    /// Arms the latch timer for the earliest late-latched, cooldown-held, or late hover
+    /// pointer-check deadline, or disarms it when none waits.
     fn arm_latch_timer(&mut self) {
         let latch_active = self.latch_active();
+        let hover_latches = self.hover_latches();
         let next = self
             .windows
             .iter()
-            .filter_map(|w| {
-                w.latch
+            .flat_map(|w| {
+                let latch = w
+                    .latch
                     .filter(|l| {
                         !l.due && (latch_active || (l.kind == LatchKind::Cooldown && w.stale))
                     })
-                    .map(|l| l.at)
+                    .map(|l| l.at);
+                let check = hover_latches.then_some(w.hover_check).flatten();
+                [latch, check].into_iter().flatten()
             })
             .min();
         if let Some(timer) = &mut self.latch.timer {
@@ -11335,6 +11436,7 @@ impl State {
             if w.latch.is_some_and(|l| l.kind == LatchKind::Hover) {
                 w.latch = None;
             }
+            w.hover_check = None;
         }
         self.arm_latch_timer();
     }
@@ -11343,6 +11445,7 @@ impl State {
     pub(super) fn clear_all_latches(&mut self) {
         for w in &mut self.windows {
             w.latch = None;
+            w.hover_check = None;
             w.immediate_cooldown_until = None;
         }
         if let Some(timer) = &mut self.latch.timer {
