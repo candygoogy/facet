@@ -536,9 +536,10 @@ impl State {
         };
         let place = self.place;
         let hide_one = |w: &mut super::Window| {
-            // The zone line and hint layer show nothing; their small virtual surfaces stay
-            // warm across captures until `trim_idle` releases them.
+            // The zone line, selection line and hint layer show nothing; their small virtual
+            // surfaces stay warm across captures until `trim_idle` releases them.
             let _ = w.line_hidden();
+            let _ = w.selection_line_hidden();
             let _ = w.hint_hidden();
             let _ = w.stack.show_light_cover(None);
             w.image = None;

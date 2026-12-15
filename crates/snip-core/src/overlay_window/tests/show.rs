@@ -2265,7 +2265,7 @@ fn mixed_output_drag_uses_immediate_present_only_on_game_output() {
         .show_with(
             frozen,
             Vec::new(),
-            Mode::Rectangle,
+            Mode::Freeform,
             false,
             Activation::Unfocused,
         )
@@ -2281,7 +2281,9 @@ fn mixed_output_drag_uses_immediate_present_only_on_game_output() {
         state.windows[1].vblank.set_rate(Some(60.0), freq);
     }
 
-    // Start a drag spanning BOTH monitors.
+    // Start a freeform drag spanning BOTH monitors so the size label sits on output 0 while
+    // the growing stroke end draws on output 1 (dirtying `marks` on both monitors; rectangular
+    // outlines live in DComp's SelectionLine and do not dirty `marks` on output 1).
     overlay.state.borrow_mut().on_down(at(100, 100));
     overlay.state.borrow_mut().on_move(at(900, 260), true);
     turn(&mut overlay);

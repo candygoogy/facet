@@ -99,6 +99,7 @@ mod picker;
 mod prefix;
 mod record;
 mod scan;
+mod selection_line;
 mod shell;
 mod slow_pointer;
 use shell::{
@@ -1180,6 +1181,10 @@ struct Window {
     /// on the highlight layer, changed only through [`Window::put_line`] (and at the exit
     /// and the hide).
     line: line::HighlightLine,
+    /// The rectangle selection line (cutout shadow, dark halo, dashed white border, corner
+    /// brackets and side handles) on DirectComposition (`Layers::selection`), updated in the
+    /// same commit as the dim bands so outline and dim never split by a frame.
+    selection_line: selection_line::SelectionOutline,
     /// The overlay's hint / zones breadcrumb layer on DirectComposition (`Layers::hint`),
     /// animated in and out natively without painting into the 4K `marks` swap chain.
     hint: hint::OverlayHint,
@@ -1320,8 +1325,10 @@ impl Window {
 
     /// What the marks layer shows is unknown: its next frame paints it whole.
     fn forget_marks(&mut self) {
-        // The zone line is painted again too (a theme's change), where it is.
+        // The zone line and selection line are painted again too (a theme's change), where
+        // they are.
         self.line.forget();
+        self.selection_line.forget();
         self.hint.forget();
         self.marks.presented = None;
         self.marks.shown_key = None;
@@ -3999,6 +4006,7 @@ impl Overlay {
         for w in &mut state.windows {
             w.backdrop.trim_idle();
             let _ = w.line_release();
+            let _ = w.selection_line_release();
             let _ = w.hint_release();
         }
         if let Some(zones) = state.zone_source.as_mut() {
@@ -4401,6 +4409,7 @@ impl State {
                 marks_waiting: false,
                 fade: None,
                 line: line::HighlightLine::new(),
+                selection_line: selection_line::SelectionOutline::new(),
                 hint: hint::OverlayHint::new(),
                 veiled: false,
                 unveil_tries: 0,
@@ -5788,6 +5797,7 @@ impl State {
                 Mode::Rectangle => self.rectangle_zones != RectangleZones::Off,
                 _ => false,
             };
+        let selection_line_shows = !s.is_picker() && s.selection.mode() == Mode::Rectangle;
         let line_look = line::LineLook { scale, dim, dark };
         let nowhere = snip_geometry::RectF {
             left: 0.0,
@@ -5801,6 +5811,9 @@ impl State {
             }
             if line_shows {
                 let _ = other.prepare_line(&self.renderer, line_look);
+            }
+            if selection_line_shows {
+                let _ = other.prepare_selection_line(&self.renderer, line_look);
             }
             let _ = other.prepare_hint_layer(&self.renderer);
             if i == bar_window {

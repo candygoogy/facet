@@ -1364,3 +1364,119 @@ fn zone_line_flight_waits_on_compositor_clock_not_marks_swap_chain() {
         "bar animation must wait on the marks swap chain handle"
     );
 }
+
+/// Extracts the single rectangular hole left by the compositor's four dim bands on a window of
+/// `bounds` (in window-local pixels), or `None` if no hole exists.
+fn hole_of_bands(bands: [Option<Rect>; 4], bounds: Rect) -> Option<Rect> {
+    let w = bounds.width() as i32;
+    let h = bounds.height() as i32;
+    let top = bands[0].map_or(0, |r| r.bottom);
+    let bottom = bands[1].map_or(h, |r| r.top);
+    let left = bands[2].map_or(0, |r| r.right);
+    let right = bands[3].map_or(w, |r| r.left);
+    if bands[0] == Some(rect(0, 0, w, h)) && bands[1..].iter().all(Option::is_none) {
+        return None;
+    }
+    Some(rect(left, top, right, bottom))
+}
+
+#[test]
+fn a_rectangle_drag_updates_selection_line_and_dim_bands_in_one_commit() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    end_fades(&mut overlay);
+    // Warm-up pre-creates and paints the selection line's templates off the open path.
+    assert!(overlay.state.borrow().windows[0].selection_line.prepared());
+    assert_eq!(
+        overlay.state.borrow().windows[0].stack.selection_set(),
+        snip_render::MarksSet::Held(0.0)
+    );
+
+    let check_lockstep = |overlay: &Overlay, expected: Rect, handles: bool, label: &str| {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert_eq!(
+            hole_of_bands(w.stack.bands(), bounds),
+            Some(expected),
+            "{label}: dim bands hole"
+        );
+        assert_eq!(
+            w.selection_line.placed(),
+            Some(expected),
+            "{label}: selection line placed"
+        );
+        assert_eq!(
+            w.selection_line.shown().map(|v| (v.rect, v.handles)),
+            Some((expected, handles)),
+            "{label}: selection line view"
+        );
+        assert_eq!(
+            w.stack.selection_set(),
+            snip_render::MarksSet::Held(1.0),
+            "{label}: selection layer visible"
+        );
+    };
+
+    // Start dragging, sweep, then jump BIG -> SMALL -> BIG (mirroring the split probe).
+    overlay.state.borrow_mut().on_down(at(100, 120));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(500, 420), true);
+    turn(&mut overlay);
+    check_lockstep(&overlay, rect(100, 120, 501, 421), false, "drag sweep 1");
+
+    overlay.state.borrow_mut().on_move(at(1100, 640), true);
+    turn(&mut overlay);
+    check_lockstep(&overlay, rect(100, 120, 1101, 641), false, "drag jump BIG");
+
+    overlay.state.borrow_mut().on_move(at(220, 200), true);
+    turn(&mut overlay);
+    check_lockstep(&overlay, rect(100, 120, 221, 201), false, "drag jump SMALL");
+
+    overlay.state.borrow_mut().on_move(at(980, 580), true);
+    turn(&mut overlay);
+    check_lockstep(&overlay, rect(100, 120, 981, 581), false, "drag jump BIG 2");
+
+    // Release mouse button: handles appear on SelectionLine in lockstep with dim bands.
+    overlay.state.borrow_mut().on_up(at(980, 580));
+    settle_frames(&mut overlay);
+    check_lockstep(&overlay, rect(100, 120, 981, 581), true, "standing");
+
+    // Resize standing selection via SE corner jump: handles stay on SelectionLine in lockstep.
+    overlay.state.borrow_mut().on_down(at(980, 580));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(420, 360), true);
+    turn(&mut overlay);
+    check_lockstep(
+        &overlay,
+        rect(100, 120, 421, 361),
+        true,
+        "standing resize jump",
+    );
+    overlay.state.borrow_mut().on_up(at(420, 360));
+    settle_frames(&mut overlay);
+
+    // Cancel exit: SelectionLine fades out with the marks layer and hides when the fade ends.
+    overlay.state.borrow_mut().finish_cancelled();
+    assert!(run_until(&mut overlay, Duration::from_millis(200), |o| {
+        o.state.borrow().windows[0].fade.is_some()
+    }));
+    assert!(matches!(
+        overlay.state.borrow().windows[0].stack.selection_set(),
+        snip_render::MarksSet::Fading { to, .. } if to == 0.0
+    ));
+    end_fades(&mut overlay);
+    assert!(
+        overlay.state.borrow().windows[0]
+            .selection_line
+            .shown()
+            .is_none()
+    );
+    assert_eq!(
+        overlay.state.borrow().windows[0].stack.selection_set(),
+        snip_render::MarksSet::Held(0.0)
+    );
+}

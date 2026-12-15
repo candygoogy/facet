@@ -186,7 +186,8 @@ impl State {
         };
         let mut marks_sample_at: Option<Instant> = None;
         let (motion, moving, marks_animating) = if exiting {
-            let moving = leaving.is_some() || morph_moving || marks_fade.is_some();
+            let marks_animating = leaving.is_some() || morph_moving;
+            let moving = marks_animating || marks_fade.is_some();
             let motion = Motion {
                 bar_ghost: leaving.map(|(bar, opacity)| {
                     let e = Entrance {
@@ -199,7 +200,7 @@ impl State {
                 exiting_marks_fade: marks_fade,
                 ..Motion::SETTLED
             };
-            (motion, moving, moving)
+            (motion, moving, marks_animating)
         } else {
             let picking = s.is_picker();
             // The copy buttons shown: the bar's, and the QR chips' in Scan text mode.
@@ -304,9 +305,6 @@ impl State {
             let bar_moving = s.motion.running_without_hint(now);
             let marks_needs_swap = marks_moving
                 && (motion.marks.ghost.is_some()
-                    || motion.marks.gap.is_some()
-                    || motion.marks.step.is_some()
-                    || motion.marks.handles.is_some()
                     || motion.marks.label_fade.is_some()
                     || motion.marks.closing.is_some());
             let marks_animating = bar_moving
@@ -377,6 +375,7 @@ impl State {
         // Quick markup's part, the same for every window but for what its drawing changed
         // since that window's last frame (set per window below). Nothing of it at the exit.
         let extractor = extractor_view(s, &self.text, now, exiting);
+        let sel_extractor = extractor.filter(|_| !picking);
         // Scan text's glow round the selection while a slow scan reads it.
         let scan_glow = scan_glow_view(s, now).filter(|_| !exiting);
         // A message's toast beside its bar (the picker's while picking, its toolbar hidden);
@@ -1166,6 +1165,26 @@ impl State {
                     commit = true;
                 }
             }
+            // The rectangle selection line updates right alongside `set_bands` before the
+            // single `w.stack.commit()` below, so the outline and the dim bands always change
+            // in the same compositor frame. During an unheld non-handoff exit it stays frozen
+            // where it was and fades out on the compositor via `selection_line_exit`.
+            if !exiting || held || record_handoff {
+                let want_selection = if w.veiled {
+                    None
+                } else {
+                    snip_render::selection_line_of(
+                        selection,
+                        &motion,
+                        sel_extractor.as_ref(),
+                        exiting,
+                    )
+                };
+                let sel_done = w.put_selection_line(&self.renderer, want_selection, look)?;
+                if sel_done.changed {
+                    commit = true;
+                }
+            }
             // Still at `now` means this frame is the final one; a painted dim that rises
             // (or returns from the colour picker) needs the next frame too, and so do marks
             // still held back for their frame.
@@ -1201,6 +1220,7 @@ impl State {
                     };
                     w.stack.fade_marks(&exit_marks_curve)?;
                     w.line_exit()?;
+                    w.selection_line_exit(&exit_marks_curve)?;
                     w.hint_exit(&exit_marks_curve)?;
                 } else {
                     // The entrance: begun a frame back, so the dim's first visible step
