@@ -12,9 +12,10 @@ use snip_render::{
     Painter, Renderer, START_OVER_HINT, assert_picture, bar_key_tips, capture_bar, dim_bands,
     dim_edge, dim_for_theme, handles_template_for, hint_beside, hint_text_width, line_pieces,
     paint_dash_strip, paint_marks, paint_overlay, paint_picture, paint_selection_base,
-    paint_selection_handles, paint_selection_snap, prepare_overlay, selection_base_template_for,
-    selection_dash_pieces, selection_dash_spec, selection_handle_pieces, selection_line_of,
-    selection_snap_pieces, selection_snap_template, selection_strip, vignette_alpha,
+    paint_selection_handles, paint_selection_snap, paint_underlay, prepare_overlay,
+    selection_base_template_for, selection_dash_pieces, selection_dash_spec,
+    selection_handle_pieces, selection_line_of, selection_snap_pieces, selection_snap_template,
+    selection_strip, vignette_alpha,
 };
 
 use crate::common::{default_accent, write_readme_still};
@@ -889,11 +890,13 @@ fn selection_line_layer(r: &Renderer, view: &OverlayView<'_>) -> Option<Bitmap> 
 }
 
 /// What an overlay window shows of `view`, composed as the desktop compositor composes its
-/// layers: the picture, the vignette dim's bands ([`dim_bands`]) at opacity `k`, the
-/// compositor's selection line, and the marks layer.
+/// layers: the picture, the underlay (Quick markup drawing and Scan text highlights), the
+/// vignette dim's bands ([`dim_bands`]) at opacity `k`, the compositor's selection line, and
+/// the marks layer (bars, size label, lens, freeform dim/outline, Text extractor lines).
 fn layered(r: &Renderer, image: &Image, view: &OverlayView<'_>, k: f32) -> Bitmap {
     let m = view.monitor;
     let picture = paint(r, m, |p| paint_picture(p, image, m));
+    let underlay = paint(r, m, |p| paint_underlay(p, image, view));
     let marks = paint(r, m, |p| paint_marks(p, image, view));
     let full_center = dim_for_theme(view.dark);
     let edge = if view.dim <= 0.0 {
@@ -932,7 +935,8 @@ fn layered(r: &Renderer, image: &Image, view: &OverlayView<'_>, k: f32) -> Bitma
             }
         }
     }
-    let with_dim = compose(&picture, &dim, k);
+    let with_underlay = compose(&picture, &underlay, 1.0);
+    let with_dim = compose(&with_underlay, &dim, k);
     let with_sel = match selection_line_layer(r, view) {
         Some(sel) => compose(&with_dim, &sel, 1.0),
         None => with_dim,
@@ -1160,6 +1164,136 @@ fn the_layers_compose_into_the_overlay() {
         &view(&selection, &bar, &monitor, &backdrop, None),
     );
     assert!(d <= 2, "selected: off by {d}");
+}
+
+/// Finding 2: Quick markup drawings and Scan text highlights must sit BELOW the selection
+/// frame (dashed outline, corner brackets and side handles), while bars, the size label and
+/// the lens sit ABOVE it.
+#[test]
+fn quick_markup_and_text_highlights_sit_under_the_selection_frame() {
+    use snip_draw::{Color, Document, Object, Stroke};
+    use snip_geometry::PointF;
+    use snip_render::{DrawingView, TextView, WordLines};
+    use snip_text::{Line, Recognised, Word, WordIndex};
+    use std::sync::Arc;
+
+    with_selected(true, 150, 0.6, false, |r, image, base_view| {
+        // Thick opaque red stroke crossing across the top-left corner bracket, top dashed
+        // edge, top side pill, and left edge of the selection (100, 100, 401, 301).
+        let mut doc = Document::new(MONITOR.size());
+        doc.add(Object::Stroke(Stroke {
+            points: vec![PointF { x: 80.0, y: 102.0 }, PointF { x: 420.0, y: 102.0 }],
+            color: Color {
+                r: 230,
+                g: 20,
+                b: 20,
+                a: 255,
+            },
+            width: 24.0,
+            highlighter: false,
+        }));
+        doc.add(Object::Stroke(Stroke {
+            points: vec![PointF { x: 102.0, y: 80.0 }, PointF { x: 102.0, y: 320.0 }],
+            color: Color {
+                r: 20,
+                g: 180,
+                b: 40,
+                a: 255,
+            },
+            width: 20.0,
+            highlighter: false,
+        }));
+        // Scan text word whose highlight box reaches the top-left and bottom edges.
+        let words = Arc::new(Recognised {
+            lines: vec![Line {
+                words: vec![Word {
+                    text: "Edge".into(),
+                    rect: Rect {
+                        left: 0,
+                        top: 0,
+                        right: 120,
+                        bottom: 40,
+                    }
+                    .into(),
+                }],
+            }],
+        });
+        let lines = Arc::new(WordLines::of(&words));
+        let idx = WordIndex { line: 0, word: 0 };
+        let v = OverlayView {
+            markup: MarkupView {
+                drawing: Some(DrawingView {
+                    doc: &doc,
+                    in_progress: None,
+                    hidden: None,
+                    selected: None,
+                    handle_scale: 1.0,
+                    revision: 1,
+                    dirty: None,
+                }),
+                text: Some(TextView {
+                    words: &words,
+                    lines: &lines,
+                    selected: Some((idx, idx)),
+                    hovered: None,
+                    origin: Point { x: 100, y: 100 },
+                    revision: 1,
+                }),
+                ..MarkupView::default()
+            },
+            ..OverlayView {
+                size_label: base_view.size_label.clone(),
+                ..*base_view
+            }
+        };
+        let d = layered_difference(r, image, &v);
+        assert!(
+            d <= 2,
+            "drawing and text highlights over selection edge differed from paint_overlay by {d}"
+        );
+        // `paint_marks` must carry ZERO drawing or Scan text pixels so it can never cover
+        // `SelectionLine`, while keeping size label, bars, and lens above `SelectionLine`.
+        let marks_with = paint(r, v.monitor, |p| paint_marks(p, image, &v));
+        let marks_base = paint(r, base_view.monitor, |p| paint_marks(p, image, base_view));
+        assert!(
+            marks_with == marks_base,
+            "Quick markup drawing and Scan text highlights must not paint on marks"
+        );
+        // Also verify with a lens overlapping the selection corner: lens sits on `marks`
+        // strictly above `SelectionLine`, while drawing/text stay strictly below it.
+        let lens_view = snip_render::LensView {
+            lens: snip_render::lens(
+                Point { x: 100, y: 100 },
+                Point { x: 100, y: 100 },
+                v.monitor,
+                150,
+                snip_render::LensZoom::X6.cell_px(150),
+            ),
+            selection: Some(Rect {
+                left: 100,
+                top: 100,
+                right: 401,
+                bottom: 301,
+            }),
+            dim: v.dim,
+            opacity: 1.0,
+        };
+        let v_lens = OverlayView {
+            markup: MarkupView {
+                lens: Some(lens_view),
+                ..v.markup
+            },
+            ..OverlayView {
+                size_label: v.size_label.clone(),
+                ..v
+            }
+        };
+        let d_lens = layered_difference(r, image, &v_lens);
+        assert!(
+            d_lens <= 2,
+            "lens + size label + bar above SelectionLine with drawing/text below differed by {d_lens}"
+        );
+    });
 }
 
 #[test]

@@ -579,3 +579,87 @@ fn pin_button_and_ctrl_t_pin_the_selection() {
         );
     }
 }
+
+#[test]
+fn underlay_is_lazy_clips_atomically_on_shrink_and_repaints_on_grow() {
+    let (mut overlay, _layout) = overlay_with_the_pen();
+    // Before anything is drawn, no underlay virtual surface is allocated (zero memory cost).
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert!(
+            !w.underlay.has_surface(),
+            "underlay surface must stay unallocated until markup or scan text shows"
+        );
+        assert_eq!(w.stack.underlay_clip(), None);
+        assert_eq!(w.stack.underlay_set(), snip_render::MarksSet::Held(0.0));
+    }
+
+    // Draw a horizontal stroke from x=220 to x=780 across the 200..801 selection.
+    overlay.state.borrow_mut().on_down(at(220, 350));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(500, 350), true);
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(780, 350), true);
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_up(at(780, 350));
+    settle_frames(&mut overlay);
+
+    let paints_after_draw = {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert!(w.underlay.has_surface());
+        assert_eq!(w.stack.underlay_clip(), Some(rect(200, 200, 801, 601)));
+        assert_eq!(w.stack.underlay_set(), snip_render::MarksSet::Held(1.0));
+        w.underlay.paints()
+    };
+    assert!(paints_after_draw > 0);
+
+    // Shrink the selection's right edge across the stroke (800 -> 500): the hardware visual
+    // clip shrinks atomically with dim_bands and SelectionLine with ZERO underlay repaints.
+    overlay.state.borrow_mut().on_down(at(800, 400));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(500, 400), true);
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_up(at(500, 400));
+    settle_frames(&mut overlay);
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert_eq!(w.stack.underlay_clip(), Some(rect(200, 200, 501, 601)));
+        assert_eq!(w.selection_line.placed(), Some(rect(200, 200, 501, 601)));
+        assert_eq!(
+            w.underlay.paints(),
+            paints_after_draw,
+            "shrinking selection across a drawing must clip in hardware without repainting"
+        );
+    }
+
+    // Grow the selection back (500 -> 760): the newly exposed strip repaints cleanly.
+    overlay.state.borrow_mut().on_down(at(500, 400));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(760, 400), true);
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_up(at(760, 400));
+    settle_frames(&mut overlay);
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert_eq!(w.stack.underlay_clip(), Some(rect(200, 200, 761, 601)));
+        assert_eq!(w.selection_line.placed(), Some(rect(200, 200, 761, 601)));
+        assert!(
+            w.underlay.paints() > paints_after_draw,
+            "growing selection back must repaint newly exposed underlay pixels"
+        );
+    }
+
+    // Undo the stroke: underlay hides cleanly.
+    assert!(overlay.state.borrow_mut().on_key(u16::from(b'Z'), CTRL));
+    settle_frames(&mut overlay);
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert_eq!(w.stack.underlay_clip(), None);
+        assert_eq!(w.stack.underlay_set(), snip_render::MarksSet::Held(0.0));
+    }
+}

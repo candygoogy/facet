@@ -21,9 +21,10 @@ use snip_render::{
     WordLines, capture_bar, changed_parts, color_picker_bar, flyout, footprint,
     handles_template_for, hint_beside, lens, line_pieces, line_template, paint_dash_strip,
     paint_highlight, paint_marks, paint_marks_parts, paint_overlay, paint_selection_base,
-    paint_selection_handles, paint_selection_snap, qr_chip, selection_base_template_for,
-    selection_dash_pieces, selection_dash_spec, selection_handle_pieces, selection_line_of,
-    selection_snap_pieces, selection_snap_template, selection_strip, tooltip_for,
+    paint_selection_handles, paint_selection_snap, paint_underlay, paint_underlay_parts, qr_chip,
+    selection_base_template_for, selection_dash_pieces, selection_dash_spec,
+    selection_handle_pieces, selection_line_of, selection_snap_pieces, selection_snap_template,
+    selection_strip, tooltip_for, underlay_changed_parts, underlay_footprint,
 };
 use snip_text::{Line, Recognised, Word, WordIndex};
 
@@ -277,8 +278,13 @@ fn selected_with_a_drawing() -> Frame {
 fn a_stroke_added_repaints_only_its_area() {
     let before = selected_with_a_drawing();
     let after = before.clone().draw(pen(&[(300.5, 500.5), (340.5, 520.5)]));
-    let changed = check(&before, &after);
-    assert!(covered(&changed) < 80 * 50, "{changed:?}");
+    // Drawing edits live on `Layers::underlay` and never dirty `marks`.
+    assert_eq!(check(&before, &after), Changed::Parts(Vec::new()));
+    let changed = check_underlay(&before, &after);
+    assert!(
+        covered(&changed) > 0 && covered(&changed) < 80 * 50,
+        "{changed:?}"
+    );
 }
 
 #[test]
@@ -290,11 +296,13 @@ fn a_drawing_stays_put_when_the_selection_shrinks_and_moves() {
     after.selection.on_pointer(Pointer::Move(at(520, 420)));
     after.selection.on_pointer(Pointer::Up(at(520, 420)));
     check(&before, &after);
+    check_underlay(&before, &after);
     let mut moved = after.clone();
     moved.selection.on_pointer(Pointer::Down(at(400, 300)));
     moved.selection.on_pointer(Pointer::Move(at(700, 330)));
     moved.selection.on_pointer(Pointer::Up(at(700, 330)));
     check(&after, &moved);
+    check_underlay(&after, &moved);
 }
 
 #[test]
@@ -303,7 +311,9 @@ fn the_drawing_going_away_repaints_its_clip() {
     let mut after = before.clone();
     after.doc.undo();
     after.revision += 1;
-    check(&before, &after);
+    assert_eq!(check(&before, &after), Changed::Parts(Vec::new()));
+    let changed = check_underlay(&before, &after);
+    assert!(covered(&changed) > 0, "{changed:?}");
 }
 
 #[test]
@@ -524,7 +534,8 @@ fn select_lines(mut f: Frame, first: usize, last: usize) -> Frame {
 fn a_selection_grown_by_a_line_repaints_only_that_line() {
     let before = select_lines(with_words(), 1, 2);
     let after = select_lines(before.clone(), 1, 3);
-    let changed = check(&before, &after);
+    assert_eq!(check(&before, &after), Changed::Parts(Vec::new()));
+    let changed = check_underlay(&before, &after);
     // Line 3 (the fourth) lies at y 310.25..328.25 and x 210.5..560.5 on the screen: only
     // it is repainted, with a few pixels round it.
     let band = Rect {
@@ -545,11 +556,13 @@ fn a_selection_grown_by_a_line_repaints_only_that_line() {
         WordIndex { line: 4, word: 2 },
     ));
     one.text_revision += 1;
-    check(&after, &one);
+    assert_eq!(check(&after, &one), Changed::Parts(Vec::new()));
+    check_underlay(&after, &one);
     let mut none = one.clone();
     none.selected = None;
     none.text_revision += 1;
-    check(&one, &none);
+    assert_eq!(check(&one, &none), Changed::Parts(Vec::new()));
+    check_underlay(&one, &none);
 }
 
 #[test]
@@ -557,12 +570,14 @@ fn new_words_repaint_where_they_show() {
     let before = select_lines(with_words(), 1, 2);
     let mut after = with_words();
     after.text_revision = before.text_revision + 1;
-    check(&before, &after);
+    assert_eq!(check(&before, &after), Changed::Parts(Vec::new()));
+    let changed = check_underlay(&before, &after);
+    assert!(covered(&changed) > 0, "{changed:?}");
 }
 
 /// Scan text's highlights fading in, shown, and fading out once Scan text is off ([`TIP`]):
-/// each frame repaints round the words only, never the whole selection, and comes out as
-/// painted whole.
+/// each frame repaints round the words only on `Layers::underlay`, never the whole selection
+/// and never `marks`, and comes out as painted whole.
 ///
 /// [`TIP`]: snip_render::TIP
 #[test]
@@ -603,7 +618,8 @@ fn highlights_fading_in_and_out_repaint_only_round_their_words() {
         none.clone(),
     ];
     for pair in frames.windows(2) {
-        let changed = check(&pair[0], &pair[1]);
+        assert_eq!(check(&pair[0], &pair[1]), Changed::Parts(Vec::new()));
+        let changed = check_underlay(&pair[0], &pair[1]);
         assert!(covered(&changed) > 0, "{changed:?}");
         for r in parts(&changed) {
             assert!(r.intersect(&round) == Some(*r), "{r:?} outside {round:?}");
@@ -621,11 +637,17 @@ fn hovering_a_word_repaints_only_the_affected_line() {
     hover_line_2.hovered = Some(WordIndex { line: 2, word: 0 });
     hover_line_2.text_revision = 2;
 
-    let first = check(&base, &hover_line_0);
+    assert_eq!(check(&base, &hover_line_0), Changed::Parts(Vec::new()));
+    let first = check_underlay(&base, &hover_line_0);
     assert_eq!(parts(&first).len(), 1, "{first:?}");
-    let moved = check(&hover_line_0, &hover_line_2);
+    assert_eq!(
+        check(&hover_line_0, &hover_line_2),
+        Changed::Parts(Vec::new())
+    );
+    let moved = check_underlay(&hover_line_0, &hover_line_2);
     assert_eq!(parts(&moved).len(), 2, "{moved:?}");
-    let left = check(&hover_line_2, &base);
+    assert_eq!(check(&hover_line_2, &base), Changed::Parts(Vec::new()));
+    let left = check_underlay(&hover_line_2, &base);
     assert_eq!(parts(&left).len(), 1, "{left:?}");
 }
 
@@ -730,6 +752,54 @@ fn check(before: &Frame, after: &Frame) -> Changed {
     assert!(
         wrong.is_empty(),
         "{} pixels differ, first at {:?}; parts {changed:?}",
+        wrong.len(),
+        wrong.first()
+    );
+    changed
+}
+
+/// Paints `before`'s underlay layer whole, then `after` by the parts
+/// [`underlay_changed_parts`] finds, and checks pixel-for-pixel equality against `after`
+/// painted whole.
+fn check_underlay(before: &Frame, after: &Frame) -> Changed {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let image = r.image(&pattern()).unwrap();
+    let backdrop = Backdrop::new(0.6);
+    let size = Size { w: W, h: H };
+
+    let before_m = before.motion();
+    let after_m = after.motion();
+    let mut t = r.offscreen(size).unwrap();
+    let mut p = t.begin().unwrap();
+    paint_underlay(&mut p, &image, &before.view(&backdrop, &before_m));
+    p.finish().unwrap();
+    let changed = underlay_changed_parts(
+        Some(&underlay_footprint(&before.view(&backdrop, &before_m))),
+        &underlay_footprint(&after.view(&backdrop, &after_m)),
+    );
+    let mut p = t.begin().unwrap();
+    match &changed {
+        Changed::Whole => paint_underlay(&mut p, &image, &after.view(&backdrop, &after_m)),
+        Changed::Parts(parts) => {
+            paint_underlay_parts(&mut p, &image, &after.view(&backdrop, &after_m), parts);
+        }
+    }
+    p.finish().unwrap();
+    let partial = t.read_back().unwrap();
+
+    let mut fresh = r.offscreen(size).unwrap();
+    let mut p = fresh.begin().unwrap();
+    paint_underlay(&mut p, &image, &after.view(&backdrop, &after_m));
+    p.finish().unwrap();
+    let whole = fresh.read_back().unwrap();
+
+    let wrong = (0..H)
+        .flat_map(|y| (0..W).map(move |x| (x, y)))
+        .filter(|&(x, y)| partial.pixel(x, y) != whole.pixel(x, y))
+        .collect::<Vec<_>>();
+    assert!(
+        wrong.is_empty(),
+        "underlay: {} pixels differ, first at {:?}; parts {changed:?}",
         wrong.len(),
         wrong.first()
     );

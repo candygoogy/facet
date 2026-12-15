@@ -79,11 +79,13 @@ mod content_fade;
 mod dot;
 mod hint_layer;
 mod selection_line;
+mod underlay;
 mod zone_line;
 use crate::painter::{FormatCache, InkCache, Painter, Scratch, SharedFormats};
 pub use dot::{Dot, DotOpacity, pulse_opacity};
 pub use hint_layer::{HintLayer, HintView};
 pub use selection_line::SelectionLine;
+pub use underlay::{UnderlayLayer, UnderlayUpdate};
 pub use zone_line::ZoneLine;
 
 /// Maps a `windows` error to a [`WinError`] with `context`.
@@ -718,7 +720,8 @@ impl Renderer {
                     .CreateEffectGroup()
                     .map_err(win("render: CreateEffectGroup"))
             };
-            let (root, dim_group, marks) = (visual()?, visual()?, visual()?);
+            let (root, underlay, dim_group, marks) = (visual()?, visual()?, visual()?, visual()?);
+            let underlay_effect = effect()?;
             let highlight = visual()?;
             let highlight_effect = effect()?;
             let highlight_scale = device
@@ -729,6 +732,7 @@ impl Renderer {
                     .CreateAnimation()
                     .map_err(win("render: CreateAnimation"))
             };
+            let underlay_opacity_anim = anim()?;
             let (highlight_scale_x_anim, highlight_scale_y_anim, highlight_opacity_anim) =
                 (anim()?, anim()?, anim()?);
             let selection = visual()?;
@@ -777,6 +781,18 @@ impl Renderer {
                     .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY))
                     .is_ok()
             });
+            // The underlay layer ([`UnderlayLayer`]) sits directly above the frozen picture
+            // and below `dim_group` and `SelectionLine`, holding Quick markup drawings and
+            // Scan text highlights. Its virtual surface is created lazily only when a drawing
+            // or Scan text highlight actually shows, so normal opens and drags pay zero cost.
+            let _ = underlay
+                .cast::<IDCompositionVisual2>()
+                .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY));
+            underlay
+                .SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)
+                .and_then(|()| underlay.SetClip2(&D2D_RECT_F::default()))
+                .map_err(win("render: underlay setup"))?;
+            set_opacity(&underlay, &underlay_effect, 0.0).map_err(win("render: underlay setup"))?;
             // Linear filtering stretches the 256x144 inner vignette smoothly across the
             // monitor (a 1-px clamped pad around the surface keeps atlas neighbours out);
             // hard border mode keeps band clip edges pixel-exact with no seam.
@@ -848,6 +864,7 @@ impl Renderer {
                 .map_err(win("render: the picture's content"))?;
             root.SetContent(&picture_content)
                 .and_then(|()| marks.SetContent(&marks_swap))
+                .and_then(|()| root.AddVisual(&underlay, false, None::<&IDCompositionVisual>))
                 .and_then(|()| root.AddVisual(&dim_group, false, None::<&IDCompositionVisual>))
                 .and_then(|()| root.AddVisual(&highlight, false, None::<&IDCompositionVisual>))
                 .and_then(|()| root.AddVisual(&selection, false, None::<&IDCompositionVisual>))
@@ -860,6 +877,11 @@ impl Renderer {
                 device,
                 _target: target,
                 _root: root,
+                underlay,
+                underlay_effect,
+                underlay_opacity_anim,
+                underlay_set: Cell::new(MarksSet::Held(0.0)),
+                underlay_clip: Cell::new(None),
                 dim: dim_group,
                 band_clips,
                 bands,
@@ -1591,8 +1613,17 @@ pub struct Layers {
     device: IDCompositionDevice,
     _target: IDCompositionTarget,
     /// The root: its content is the picture (a surface), its children the
-    /// dim and the marks above it.
+    /// underlay, dim, highlight, selection, marks, and hint above it.
     _root: IDCompositionVisual,
+    /// Directly above the picture and below `dim` and `selection`: Quick markup drawings and
+    /// Scan text highlights ([`Renderer::underlay_layer`]), clipped atomically in hardware.
+    pub(crate) underlay: IDCompositionVisual,
+    underlay_effect: IDCompositionEffectGroup,
+    underlay_opacity_anim: IDCompositionAnimation,
+    /// How the underlay layer's opacity was last set ([`Layers::underlay_set`]).
+    underlay_set: Cell<MarksSet>,
+    /// Hardware clip rect currently set on `underlay` (window pixels); `None`: empty clip.
+    underlay_clip: Cell<Option<Rect>>,
     /// The dim's bands, under one visual whose opacity is the dim's.
     dim: IDCompositionVisual,
     /// Per-band clip visuals (identity transform, monitor-pixel clip rects) so the
@@ -2228,6 +2259,73 @@ impl Layers {
     /// How the selection line's opacity was last set: held, or the curve it follows.
     pub fn selection_set(&self) -> MarksSet {
         self.selection_set.get()
+    }
+
+    /// Sets `underlay`'s hardware clip rectangle (window pixels; `None`: empty clip). Returns
+    /// `Ok(true)` if the clip changed and needs a commit.
+    pub fn set_underlay_clip(&self, clip: Option<Rect>) -> Result<bool, WinError> {
+        let clip = clip.filter(|r| !r.is_empty());
+        if self.underlay_clip.get() == clip {
+            return Ok(false);
+        }
+        let d2d = clip.map_or_else(D2D_RECT_F::default, |r| D2D_RECT_F {
+            left: r.left as f32,
+            top: r.top as f32,
+            right: r.right as f32,
+            bottom: r.bottom as f32,
+        });
+        // SAFETY: plain call on a live visual of this device.
+        unsafe { self.underlay.SetClip2(&d2d) }
+            .map_err(win("render: Layers::set_underlay_clip"))?;
+        self.underlay_clip.set(clip);
+        Ok(true)
+    }
+
+    /// Sets the underlay layer's opacity (`0.0` to `1.0`) from the next commit.
+    pub fn set_underlay(&self, opacity: f32) -> Result<(), WinError> {
+        let o = opacity.clamp(0.0, 1.0);
+        set_opacity(&self.underlay, &self.underlay_effect, o)
+            .map_err(win("render: Layers::set_underlay"))?;
+        self.underlay_set.set(MarksSet::Held(o));
+        Ok(())
+    }
+
+    /// The underlay layer's opacity follows `curve` from the compositor's current time and
+    /// holds at its end, from the next commit.
+    pub fn fade_underlay(&self, curve: &CubicCurve) -> Result<(), WinError> {
+        if curve.duration <= 0.0 {
+            return self.set_underlay(curve.end);
+        }
+        // SAFETY: plain calls on live objects of one device; the animation is copied by
+        // SetOpacity, so refilling it later changes nothing already set.
+        unsafe {
+            let begin = self.begin_for_elapsed(Duration::ZERO);
+            fill_animation(&self.underlay_opacity_anim, curve, begin)
+                .and_then(|()| self.underlay_effect.SetOpacity(&self.underlay_opacity_anim))
+                .and_then(|()| self.underlay.SetEffect(&self.underlay_effect))
+        }
+        .map_err(win("render: Layers::fade_underlay"))?;
+        self.underlay_set.set(MarksSet::of(curve));
+        Ok(())
+    }
+
+    /// Hides the underlay layer (opacity `0.0` and empty clip) from the next commit.
+    pub fn hide_underlay(&self) -> Result<(), WinError> {
+        self.set_underlay_clip(None)?;
+        set_opacity(&self.underlay, &self.underlay_effect, 0.0)
+            .map_err(win("render: Layers::hide_underlay"))?;
+        self.underlay_set.set(MarksSet::Held(0.0));
+        Ok(())
+    }
+
+    /// How the underlay layer's opacity was last set: held, or the curve it follows.
+    pub fn underlay_set(&self) -> MarksSet {
+        self.underlay_set.get()
+    }
+
+    /// Hardware clip currently set on the underlay layer (window pixels), if any.
+    pub fn underlay_clip(&self) -> Option<Rect> {
+        self.underlay_clip.get()
     }
 
     /// The hint layer's opacity follows `curve`, begun `elapsed` before the compositor's

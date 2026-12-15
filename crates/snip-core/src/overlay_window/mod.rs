@@ -108,6 +108,7 @@ use shell::{
 mod access_keys;
 mod toolbar_keys;
 mod tooltips;
+mod underlay;
 mod zones;
 use access_keys::{AccessKeys, is_alt};
 pub(crate) use zones::ZoneProvider;
@@ -1185,6 +1186,9 @@ struct Window {
     /// brackets and side handles) on DirectComposition (`Layers::selection`), updated in the
     /// same commit as the dim bands so outline and dim never split by a frame.
     selection_line: selection_line::SelectionOutline,
+    /// Quick markup drawings and Scan text highlights on DirectComposition (`Layers::underlay`,
+    /// strictly below the dim bands and `SelectionLine`), allocated lazily only when used.
+    underlay: underlay::OverlayUnderlay,
     /// The overlay's hint / zones breadcrumb layer on DirectComposition (`Layers::hint`),
     /// animated in and out natively without painting into the 4K `marks` swap chain.
     hint: hint::OverlayHint,
@@ -1213,6 +1217,10 @@ struct Window {
     took: Option<(Taker, Instant)>,
     /// When the marks layer last presented.
     presented_at: Option<Instant>,
+    /// When `underlay` last painted and committed during a frame-driven markup drag without a
+    /// matching `marks` present, so 1-8 kHz mouse moves coalesce until the compositor clock's
+    /// next refresh instead of flooding `BeginDraw`/`Commit`.
+    underlay_paced_at: Option<Instant>,
     /// Deadline until which an unfocused game output holds subsequent presents after a
     /// non-unveil `SyncInterval = 0` present so an immediate DXGI `frame_waitable` re-signal
     /// or early pointer move cannot present again inside the same nominal refresh. Kept across
@@ -1303,6 +1311,8 @@ impl Window {
         self.marks.presented = None;
         self.marks.shown_key = None;
         self.drawing_dirty.clear();
+        self.underlay.forget();
+        self.underlay_paced_at = None;
         self.hint.forget();
         self.immediate_cooldown_until = None;
     }
@@ -1329,6 +1339,7 @@ impl Window {
         // they are.
         self.line.forget();
         self.selection_line.forget();
+        self.underlay.forget();
         self.hint.forget();
         self.marks.presented = None;
         self.marks.shown_key = None;
@@ -4007,6 +4018,7 @@ impl Overlay {
             w.backdrop.trim_idle();
             let _ = w.line_release();
             let _ = w.selection_line_release();
+            let _ = w.underlay_release();
             let _ = w.hint_release();
         }
         if let Some(zones) = state.zone_source.as_mut() {
@@ -4410,6 +4422,7 @@ impl State {
                 fade: None,
                 line: line::HighlightLine::new(),
                 selection_line: selection_line::SelectionOutline::new(),
+                underlay: underlay::OverlayUnderlay::new(),
                 hint: hint::OverlayHint::new(),
                 veiled: false,
                 unveil_tries: 0,
@@ -4419,6 +4432,7 @@ impl State {
                 refresh_hz: None,
                 took: None,
                 presented_at: None,
+                underlay_paced_at: None,
                 immediate_cooldown_until: None,
                 deferred: None,
                 signal_seen: None,
@@ -11104,6 +11118,12 @@ impl State {
         let clock_signalled =
             signalled.is_some() && snip_render::window::transient::is_frame(signalled);
         for w in &mut self.windows {
+            if clock_signalled
+                || signalled.is_none()
+                || (signalled.is_some() && w.pacer().frame_waitable() == signalled)
+            {
+                w.underlay_paced_at = None;
+            }
             // The wait took this signal: the display can take a frame, whether or not this
             // window paints one now (the next input may paint it at once).
             if signalled.is_some() && w.pacer().frame_waitable() == signalled {

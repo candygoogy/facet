@@ -515,6 +515,43 @@ fn bounds(points: &[Point]) -> Option<Rect> {
     }))
 }
 
+/// Whether Quick markup drawings and Scan text highlights belong on the compositor underlay
+/// layer (`Layers::underlay`, strictly below the dim bands and `SelectionLine`) rather than
+/// on `marks`. Only Text extractor's settled `lines` view stays on `marks`, where its
+/// interior dim, line boxes, word highlights, and static thin frame paint together in order.
+pub(crate) fn underlay_owns_markup(extractor: Option<&ExtractorView<'_>>) -> bool {
+    extractor.is_none_or(|e| e.lines.is_none())
+}
+
+/// Per-frame precomputed underlay state, built once across all dirty parts of a frame.
+pub(crate) struct UnderlayPrep<'a> {
+    clip: Option<Rect>,
+    drawing: Option<PaintList<'a>>,
+}
+
+impl<'a> UnderlayPrep<'a> {
+    pub(crate) fn new(view: &OverlayView<'a>, parts: Option<&[Rect]>) -> UnderlayPrep<'a> {
+        if view.exiting || !underlay_owns_markup(view.markup.extractor.as_ref()) {
+            return UnderlayPrep {
+                clip: None,
+                drawing: None,
+            };
+        }
+        let shape = Shape::of(view.selection);
+        let clip = drawing_clip(&shape);
+        let drawing = clip.and_then(|clip| {
+            let d = view.markup.drawing?;
+            if let Some(parts) = parts
+                && !parts.iter().any(|a| a.intersect(&clip).is_some())
+            {
+                return None;
+            }
+            Some(paint_list(d.doc, d.in_progress, d.hidden))
+        });
+        UnderlayPrep { clip, drawing }
+    }
+}
+
 /// Per-frame precomputed selection geometry and drawing order, hoisted outside the
 /// dirty-rectangle loop in [`paint_marks_parts`] so freeform polygons and drawing lists
 /// are built once per frame rather than once per dirty part.
@@ -540,7 +577,8 @@ impl<'a> FramePrep<'a> {
             Shape::of(view.selection).lit(&moving)
         };
         let hole = shape.hole();
-        let drawing = (!view.exiting)
+        let paint_drawing_here = !marks || !underlay_owns_markup(view.markup.extractor.as_ref());
+        let drawing = (paint_drawing_here && !view.exiting)
             .then(|| {
                 let d = view.markup.drawing?;
                 let clip = drawing_clip(&shape)?;
@@ -2388,12 +2426,106 @@ pub fn selection_snap_pieces(t: &SelectionSnapTemplate, rect: Rect) -> Selection
     SelectionSnapPieces { edges, bracket }
 }
 
+/// Paints one monitor's compositor underlay layer (`Layers::underlay`, directly above the
+/// frozen picture and below the dim bands and `SelectionLine`): Scan text highlights and
+/// Quick markup drawings, clipped to the active selection. Transparent elsewhere (and empty
+/// for Text extractor's settled `lines` view, which paints over its interior dim on `marks`).
+pub fn paint_underlay(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayView<'_>) {
+    let prep = UnderlayPrep::new(view, None);
+    paint_underlay_in(p, frozen_part, view, None, &prep);
+}
+
+/// Paints only `parts` of one monitor's underlay layer (virtual-desktop pixels), each clipped
+/// on its own, leaving every other pixel of the target as it was.
+pub fn paint_underlay_parts(
+    p: &mut Painter<'_>,
+    frozen_part: &Image,
+    view: &OverlayView<'_>,
+    parts: &[Rect],
+) {
+    if parts.is_empty() {
+        return;
+    }
+    let prep = UnderlayPrep::new(view, Some(parts));
+    for part in parts {
+        p.clip(RectF::from(*part), |p| {
+            paint_underlay_in(p, frozen_part, view, Some(*part), &prep);
+        });
+    }
+}
+
+/// Paints a single already-clipped dirty `part` (virtual-desktop pixels) into an underlay
+/// surface using a precomputed [`UnderlayPrep`].
+pub(crate) fn paint_underlay_part(
+    p: &mut Painter<'_>,
+    frozen_part: &Image,
+    view: &OverlayView<'_>,
+    part: Rect,
+    prep: &UnderlayPrep<'_>,
+) {
+    paint_underlay_in(p, frozen_part, view, Some(part), prep);
+}
+
+fn paint_underlay_in(
+    p: &mut Painter<'_>,
+    frozen_part: &Image,
+    view: &OverlayView<'_>,
+    only: Option<Rect>,
+    prep: &UnderlayPrep<'_>,
+) {
+    p.clear([0, 0, 0, 0]);
+    if view.exiting || !underlay_owns_markup(view.markup.extractor.as_ref()) {
+        return;
+    }
+    let Some(clip) = prep.clip else {
+        return;
+    };
+    let Some(area) = only.map_or(Some(clip), |a| a.intersect(&clip)) else {
+        return;
+    };
+    let at = Point {
+        x: view.monitor.left,
+        y: view.monitor.top,
+    };
+    let place = |origin: Point| ViewTransform {
+        scale: 1.0,
+        offset: PointF {
+            x: origin.x as f32,
+            y: origin.y as f32,
+        },
+    };
+    p.clip(RectF::from(area), |p| {
+        if let Some((g, opacity)) = &view.motion.words_ghost {
+            let at = place(g.origin);
+            let (words, accent) = (&*g.words, view.accent);
+            paint_text_highlights(
+                p, words, &g.lines, g.selected, g.hovered, at, accent, true, *opacity,
+            );
+        }
+        if let Some(t) = &view.markup.text {
+            let opacity = view.motion.words_fade.unwrap_or(1.0);
+            let at = place(t.origin);
+            let accent = view.accent;
+            paint_text_highlights(
+                p, t.words, t.lines, t.selected, t.hovered, at, accent, true, opacity,
+            );
+        }
+        if let (Some(d), Some(list)) = (&view.markup.drawing, prep.drawing.as_ref()) {
+            let backing = Backing {
+                image: frozen_part,
+                origin: at,
+            };
+            paint_drawing(p, d, list, &backing, area, view.accent);
+        }
+    });
+}
+
 /// The top layer of one monitor's overlay window, transparent but for what lies over the
 /// dim: the selection's marks, the size label, the Window-mode message and the bars (whose
 /// acrylic still shows the frozen picture dimmed by `view.dim` around the hole). The dim of
 /// a selected freeform shape is painted here too, at `view.dim` ([`dim_bands`]). Composed
-/// over [`paint_picture`] and the dim of [`dim_bands`], it shows what [`paint_overlay`]
-/// paints. With `view.exiting`, only that freeform dim.
+/// over [`paint_picture`], [`paint_underlay`], the dim of [`dim_bands`], and the selection
+/// line, it shows what [`paint_overlay`] paints. With `view.exiting`, only that freeform dim.
 pub fn paint_marks(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayView<'_>) {
     let prep = FramePrep::new(view, None, true);
     paint_overlay_in(p, frozen_part, view, None, true, &prep);
@@ -2473,7 +2605,11 @@ fn paint_overlay_in(
     }
     // Scan text's highlights lie on the picture: under the drawing, the dim and the bars.
     // They fade in and out ([`crate::TIP`]); those that went fade out under the ones shown.
-    if !view.exiting
+    // On `marks` they paint only for Text extractor's settled `lines` view; otherwise
+    // `Layers::underlay` owns them below `SelectionLine`.
+    let paint_markup_here = !marks_only || !underlay_owns_markup(extractor);
+    if paint_markup_here
+        && !view.exiting
         && let Some(clip) = drawing_clip(shape)
         && let Some(area) = only.map_or(Some(clip), |a| a.intersect(&clip))
     {
@@ -2505,7 +2641,8 @@ fn paint_overlay_in(
     }
     // The drawing goes under the dim: a selected freeform shape's painted dim covers what
     // lies outside the shape, as on the picture; a rectangle's hole is the clip itself.
-    if !view.exiting
+    if paint_markup_here
+        && !view.exiting
         && let (Some(d), Some(list), Some(clip)) = (
             &view.markup.drawing,
             prep.drawing.as_ref(),
@@ -3977,6 +4114,77 @@ struct DrawingPrint {
     revision: u64,
     clip: Rect,
     dirty: Option<Vec<Rect>>,
+    /// True when `doc` has no committed objects and no object is selected (e.g. starting the
+    /// first stroke on a blank canvas), so `dirty` alone covers the entire non-transparent
+    /// drawing when painting onto a blank virtual surface.
+    only_in_progress: bool,
+}
+
+/// What one frame of an overlay window's compositor underlay layer (`Layers::underlay`)
+/// shows: Quick markup drawings and Scan text highlights, clipped to the active selection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnderlayFootprint {
+    monitor: Rect,
+    accent: [u8; 4],
+    exiting: bool,
+    clip: Option<Rect>,
+    drawing: Option<DrawingPrint>,
+    text: Option<TextPrint>,
+    text_ghost: Option<TextPrint>,
+}
+
+impl UnderlayFootprint {
+    /// Whether nothing shows on this monitor's underlay layer.
+    pub fn is_empty(&self) -> bool {
+        self.exiting
+            || self.clip.is_none()
+            || (self.drawing.is_none() && self.text.is_none() && self.text_ghost.is_none())
+    }
+
+    /// The selection clip intersected with this monitor (virtual-desktop pixels), if
+    /// anything shows on this monitor.
+    pub fn clip_on_monitor(&self) -> Option<Rect> {
+        if self.is_empty() {
+            return None;
+        }
+        self.clip?
+            .intersect(&self.monitor)
+            .filter(|r| !r.is_empty())
+    }
+
+    /// An empty footprint matching this monitor and accent, used when painting onto a freshly
+    /// created or trimmed blank virtual surface.
+    pub(crate) fn empty_like(&self) -> UnderlayFootprint {
+        UnderlayFootprint {
+            monitor: self.monitor,
+            accent: self.accent,
+            exiting: false,
+            clip: None,
+            drawing: None,
+            text: None,
+            text_ghost: None,
+        }
+    }
+
+    /// Whether `self` and `other` show the exact same underlay content and clip (ignoring
+    /// per-frame `dirty` hints when revisions are equal).
+    pub(crate) fn same_content(&self, other: &UnderlayFootprint) -> bool {
+        self.monitor == other.monitor
+            && self.accent == other.accent
+            && self.exiting == other.exiting
+            && self.clip == other.clip
+            && self.text == other.text
+            && self.text_ghost == other.text_ghost
+            && match (&self.drawing, &other.drawing) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.revision == b.revision && a.clip == b.clip,
+                _ => false,
+            }
+    }
+
+    pub(crate) fn has_drawing(&self) -> bool {
+        self.drawing.is_some()
+    }
 }
 
 /// Which slots of [`Bars::slots`] paint acrylic over the frozen picture (`Under`), so a
@@ -4592,6 +4800,12 @@ pub fn scan_motion_hash(m: &Motion, h: &mut DefaultHasher) {
         .as_ref()
         .map(|(w, o)| (w.lines.id(), w.selected, w.origin, o.to_bits()))
         .hash(h);
+    chips_motion_hash(m, h);
+}
+
+/// How far Scan text's QR chips are in their fading in or out, into `h` (the part owned by
+/// `marks` when `Layers::underlay` owns word highlights).
+pub fn chips_motion_hash(m: &Motion, h: &mut DefaultHasher) {
     m.chips_fade.map(f32::to_bits).hash(h);
     m.chips_ghost
         .as_ref()
@@ -4642,33 +4856,43 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
         view.markup.label_fade.map(f32::to_bits).hash(&mut h);
         (h.finish(), label_area(r))
     });
+    let marks_owns_markup = !underlay_owns_markup(view.markup.extractor.as_ref());
     let drawing = view
         .markup
         .drawing
-        .filter(|d| !view.exiting && (d.doc.objects().next().is_some() || d.in_progress.is_some()))
+        .filter(|d| {
+            marks_owns_markup
+                && !view.exiting
+                && (d.doc.objects().next().is_some() || d.in_progress.is_some())
+        })
         .and_then(|d| {
             Some(DrawingPrint {
                 revision: d.revision,
                 clip: drawing_clip(&shape)?,
                 dirty: d.dirty.map(<[Rect]>::to_vec),
+                only_in_progress: d.doc.objects().next().is_none() && d.selected.is_none(),
             })
         });
     let m = &view.motion;
-    let text = view.markup.text.filter(|_| !view.exiting).and_then(|t| {
-        Some(TextPrint {
-            revision: t.revision,
-            clip: drawing_clip(&shape)?,
-            origin: t.origin,
-            selected: t.selected,
-            hovered: t.hovered,
-            lines: SameLines(Arc::clone(t.lines)),
-            opacity: m.words_fade.unwrap_or(1.0).to_bits(),
-        })
-    });
+    let text = view
+        .markup
+        .text
+        .filter(|_| marks_owns_markup && !view.exiting)
+        .and_then(|t| {
+            Some(TextPrint {
+                revision: t.revision,
+                clip: drawing_clip(&shape)?,
+                origin: t.origin,
+                selected: t.selected,
+                hovered: t.hovered,
+                lines: SameLines(Arc::clone(t.lines)),
+                opacity: m.words_fade.unwrap_or(1.0).to_bits(),
+            })
+        });
     let text_ghost = m
         .words_ghost
         .as_ref()
-        .filter(|_| !view.exiting)
+        .filter(|_| marks_owns_markup && !view.exiting)
         .and_then(|(g, opacity)| {
             Some(TextPrint {
                 revision: 0,
@@ -5086,6 +5310,231 @@ fn extractor_parts(
 
 fn area(r: &Rect) -> u64 {
     u64::from(r.width()) * u64::from(r.height())
+}
+
+/// What `view` shows on the compositor underlay layer (`Layers::underlay`), for
+/// [`underlay_changed_parts`].
+pub fn underlay_footprint(view: &OverlayView<'_>) -> UnderlayFootprint {
+    let owns = !view.exiting && underlay_owns_markup(view.markup.extractor.as_ref());
+    let clip = owns
+        .then(|| drawing_clip(&Shape::of(view.selection)))
+        .flatten();
+    let drawing = clip.and_then(|clip| {
+        let d = view
+            .markup
+            .drawing
+            .filter(|d| d.doc.objects().next().is_some() || d.in_progress.is_some())?;
+        Some(DrawingPrint {
+            revision: d.revision,
+            clip,
+            dirty: d.dirty.map(<[Rect]>::to_vec),
+            only_in_progress: d.doc.objects().next().is_none() && d.selected.is_none(),
+        })
+    });
+    let m = &view.motion;
+    let text = clip.and_then(|clip| {
+        let t = view.markup.text?;
+        Some(TextPrint {
+            revision: t.revision,
+            clip,
+            origin: t.origin,
+            selected: t.selected,
+            hovered: t.hovered,
+            lines: SameLines(Arc::clone(t.lines)),
+            opacity: m.words_fade.unwrap_or(1.0).to_bits(),
+        })
+    });
+    let text_ghost = clip.and_then(|clip| {
+        let (g, opacity) = m.words_ghost.as_ref()?;
+        Some(TextPrint {
+            revision: 0,
+            clip,
+            origin: g.origin,
+            selected: g.selected,
+            hovered: g.hovered,
+            lines: SameLines(Arc::clone(&g.lines)),
+            opacity: opacity.to_bits(),
+        })
+    });
+    UnderlayFootprint {
+        monitor: view.monitor,
+        accent: view.accent,
+        exiting: view.exiting,
+        clip,
+        drawing,
+        text,
+        text_ghost,
+    }
+}
+
+/// Which parts of the monitor differ on the underlay layer between `before` and `now`, for
+/// off-screen targets without a hardware visual clip ([`paint_underlay_parts`]).
+pub fn underlay_changed_parts(
+    before: Option<&UnderlayFootprint>,
+    now: &UnderlayFootprint,
+) -> Changed {
+    let Some(before) = before else {
+        return Changed::Whole;
+    };
+    if before.monitor != now.monitor || before.accent != now.accent || before.exiting != now.exiting
+    {
+        return Changed::Whole;
+    }
+    let mut parts = Vec::new();
+    drawing_parts(before.drawing.as_ref(), now.drawing.as_ref(), &mut parts);
+    text_parts(before.text.as_ref(), now.text.as_ref(), &mut parts);
+    text_parts(
+        before.text_ghost.as_ref(),
+        now.text_ghost.as_ref(),
+        &mut parts,
+    );
+    let monitor = now.monitor;
+    parts.retain_mut(|r| {
+        if let Some(c) = r.intersect(&monitor) {
+            *r = c;
+            true
+        } else {
+            false
+        }
+    });
+    let parts = merge(parts);
+    let covered: u64 = parts.iter().map(area).sum();
+    if covered as f64 > WHOLE_SHARE * area(&monitor) as f64 {
+        return Changed::Whole;
+    }
+    Changed::Parts(parts)
+}
+
+/// Dirty rectangles (virtual-desktop pixels, intersected with `now.clip_on_monitor()`) that
+/// [`UnderlayLayer`] must repaint into its virtual surface, knowing DirectComposition clips
+/// the visual to `now.clip_on_monitor()` atomically in hardware.
+///
+/// Shrinking the selection clip returns an empty `Vec` (zero pixels painted; only the visual
+/// clip updates in the same commit as `dim_bands` and `SelectionLine`). Growing or moving
+/// repaints only the newly exposed strips inside `now.clip_on_monitor()`.
+pub(crate) fn underlay_surface_parts(
+    before: Option<&UnderlayFootprint>,
+    now: &UnderlayFootprint,
+    initial_drawing_bounds: Option<Rect>,
+) -> Vec<Rect> {
+    let Some(clip_on_mon) = now.clip_on_monitor() else {
+        return Vec::new();
+    };
+    let Some(before) = before else {
+        return vec![clip_on_mon];
+    };
+    if before.monitor != now.monitor || before.accent != now.accent || before.exiting != now.exiting
+    {
+        return vec![clip_on_mon];
+    }
+    let mut parts = Vec::new();
+    match (before.drawing.as_ref(), now.drawing.as_ref()) {
+        (None, None) => {}
+        (Some(a), Some(b)) => {
+            if a.clip != b.clip {
+                let (buf, n) = rect_change_bands(a.clip, b.clip, 0, 0);
+                for r in &buf[..n] {
+                    if let Some(exposed) = r.intersect(&b.clip) {
+                        parts.push(exposed);
+                    }
+                }
+            }
+            if a.revision != b.revision {
+                match &b.dirty {
+                    Some(dirty) => parts.extend(
+                        dirty
+                            .iter()
+                            .filter_map(|d| d.intersect(&b.clip))
+                            .map(|r| grow_px(r, 1)),
+                    ),
+                    None => parts.push(b.clip),
+                }
+            }
+        }
+        (None, Some(b)) => {
+            if b.only_in_progress
+                && let Some(dirty) = &b.dirty
+            {
+                parts.extend(
+                    dirty
+                        .iter()
+                        .filter_map(|d| d.intersect(&b.clip))
+                        .map(|r| grow_px(r, 1)),
+                );
+            } else if let Some(bounds) = initial_drawing_bounds {
+                if let Some(r) = grow_px(bounds, 2).intersect(&b.clip) {
+                    parts.push(r);
+                }
+            } else {
+                parts.push(b.clip);
+            }
+        }
+        (Some(a), None) => {
+            if let Some(r) = a.clip.intersect(&clip_on_mon) {
+                parts.push(r);
+            }
+        }
+    }
+    for (a, b) in [
+        (before.text.as_ref(), now.text.as_ref()),
+        (before.text_ghost.as_ref(), now.text_ghost.as_ref()),
+    ] {
+        match (a, b) {
+            (Some(a), Some(b))
+                if a.clip != b.clip
+                    && a.origin == b.origin
+                    && a.lines == b.lines
+                    && a.selected == b.selected
+                    && a.hovered == b.hovered
+                    && a.opacity == b.opacity =>
+            {
+                let (buf, n) = rect_change_bands(a.clip, b.clip, 0, 0);
+                for r in &buf[..n] {
+                    if let Some(exposed) = r.intersect(&b.clip) {
+                        if let Some(wa) = words_area(b) {
+                            if let Some(hit) = exposed.intersect(&wa) {
+                                parts.push(hit);
+                            }
+                        } else {
+                            parts.push(exposed);
+                        }
+                    }
+                }
+            }
+            _ => text_parts(a, b, &mut parts),
+        }
+    }
+    parts.retain_mut(|r| {
+        if let Some(c) = r.intersect(&clip_on_mon) {
+            *r = c;
+            true
+        } else {
+            false
+        }
+    });
+    merge(parts)
+}
+
+/// Bounding box of all drawn objects in `d` (virtual-desktop pixels), or `None` when a
+/// selected object's transform frame extends beyond object bounds.
+pub(crate) fn drawing_content_bounds(d: &DrawingView<'_>) -> Option<Rect> {
+    if d.selected.is_some() {
+        return None;
+    }
+    let mut bounds: Option<Rect> = None;
+    let mut add = |o: &snip_draw::Object| {
+        let r = outer(snip_draw::bounds(o));
+        bounds = Some(bounds.map_or(r, |a| a.union(&r)));
+    };
+    for (id, o) in d.doc.objects() {
+        if d.hidden != Some(id) {
+            add(o);
+        }
+    }
+    if let Some(o) = d.in_progress {
+        add(o);
+    }
+    bounds
 }
 
 /// Adds the parts where the drawing changed from `a` to `b`: where it changed inside the

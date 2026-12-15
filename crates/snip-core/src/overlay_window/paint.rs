@@ -565,9 +565,6 @@ impl State {
                 base_dim
             };
             let mut markup = markup_now();
-            if let Some(d) = &mut markup.drawing {
-                d.dirty = (!w.drawing_dirty.is_empty()).then_some(w.drawing_dirty.as_slice());
-            }
             // Inside the lens the outside of the selection is as dim as on this window.
             if let Some(l) = &mut markup.lens {
                 l.dim = dim;
@@ -821,7 +818,6 @@ impl State {
                     if matches!(&changed, Changed::Parts(parts) if parts.is_empty()) {
                         // Nothing changed on this layer.
                         layer.shown_key = Some(key);
-                        w.drawing_dirty.clear();
                     } else {
                         // A signal left from an earlier frame must not start the next one
                         // early.
@@ -933,7 +929,6 @@ impl State {
                                 ));
                         layer.presented = Some(shows);
                         layer.shown_key = Some(key);
-                        w.drawing_dirty.clear();
                         self.paints += 1;
                         painted = true;
                         whole |= matches!(changed, Changed::Whole);
@@ -1190,6 +1185,57 @@ impl State {
                     commit = true;
                 }
             }
+            // Quick markup drawings and Scan text highlights sit on `Layers::underlay`
+            // (directly above the frozen picture and below `dim_group` and `SelectionLine`).
+            // Updated in the same commit as `dim_bands` and `SelectionLine` so resizing a
+            // selection across a drawing clips atomically in hardware with zero repaints.
+            let mut underlay_painted = false;
+            if !pictures_only && (!exiting || held || record_handoff) {
+                let mut underlay_markup = markup_now();
+                if let Some(d) = &mut underlay_markup.drawing {
+                    d.dirty = (!w.drawing_dirty.is_empty()).then_some(w.drawing_dirty.as_slice());
+                }
+                let underlay_view = OverlayView {
+                    selection,
+                    bar: &s.bar,
+                    strip,
+                    focus,
+                    monitor: origin,
+                    dim,
+                    size_label: None,
+                    dark: s.dark,
+                    accent: s.accent,
+                    motion: &motion,
+                    backdrop: &w.backdrop,
+                    transparency: s.transparency,
+                    exiting,
+                    markup: underlay_markup,
+                };
+                let underlay_done = if let Some(img) = w.image.as_ref() {
+                    w.underlay
+                        .update(&self.renderer, &w.stack, img, &underlay_view)?
+                } else {
+                    snip_render::UnderlayUpdate::default()
+                };
+                w.drawing_dirty.clear();
+                if underlay_done.changed {
+                    commit = true;
+                }
+                if underlay_done.painted_px > 0 {
+                    underlay_painted = true;
+                    if !presented_marks {
+                        self.paints += 1;
+                        self.marks_px = underlay_done.painted_px;
+                    } else {
+                        self.marks_px = self.marks_px.saturating_add(underlay_done.painted_px);
+                    }
+                }
+            }
+            if presented_marks || !frame_driven {
+                w.underlay_paced_at = None;
+            } else if underlay_painted {
+                w.underlay_paced_at = Some(now);
+            }
             // Still at `now` means this frame is the final one; a painted dim that rises
             // (or returns from the colour picker) needs the next frame too, and so do marks
             // still held back for their frame.
@@ -1226,6 +1272,7 @@ impl State {
                     w.stack.fade_marks(&exit_marks_curve)?;
                     w.line_exit()?;
                     w.selection_line_exit(&exit_marks_curve)?;
+                    w.underlay_exit(&exit_marks_curve)?;
                     w.hint_exit(&exit_marks_curve)?;
                 } else {
                     // The entrance: begun a frame back, so the dim's first visible step
@@ -1459,16 +1506,22 @@ impl State {
                 let input_due = !held
                     && taker == Taker::Input
                     && (w.vblank.input_frame_due(since) || game_input_due);
-                shown_yet
-                    && !w.signal_taken
-                    && !w.commit_pending
-                    && w.marks.target.frame_waitable().is_some()
-                    && !input_due
+                let waits_for_marks = !w.signal_taken && w.marks.target.frame_waitable().is_some();
+                let underlay_period = w
+                    .vblank
+                    .nominal_period()
+                    .unwrap_or(Duration::from_millis(16));
+                let waits_for_clock = w.signal_taken
+                    && w.underlay_paced_at
+                        .is_some_and(|at| now.saturating_duration_since(at) < underlay_period);
+                shown_yet && (waits_for_marks || waits_for_clock) && !w.commit_pending && !input_due
             });
             if all_wait {
                 let mut armed_cooldown = false;
                 for w in &mut self.windows {
-                    w.marks_waiting = true;
+                    if !w.signal_taken {
+                        w.marks_waiting = true;
+                    }
                     if let Some(until) = active_immediate_cooldown(w.immediate_cooldown_until, now)
                         && w.latch.is_none()
                     {
@@ -1671,8 +1724,13 @@ fn frame_key_shared(
     }
     bar.hash(&mut h);
     strip.hash(&mut h);
-    markup.drawing.map(|d| d.revision).hash(&mut h);
-    markup.text.map(|t| t.revision).hash(&mut h);
+    // Quick markup drawings and Scan text word highlights live on `Layers::underlay` except
+    // for Text extractor's settled `lines` view, so they never dirty `marks`'s frame key.
+    let marks_owns_markup = markup.extractor.as_ref().is_some_and(|e| e.lines.is_some());
+    if marks_owns_markup {
+        markup.drawing.map(|d| d.revision).hash(&mut h);
+        markup.text.map(|t| t.revision).hash(&mut h);
+    }
     markup.chips.hash(&mut h);
     markup.flyout.hash(&mut h);
     markup.tooltip.hash(&mut h);
@@ -1680,7 +1738,11 @@ fn frame_key_shared(
     markup.hint.hash(&mut h);
     focus.hash(&mut h);
     snip_render::motion_hash(motion, &mut h);
-    snip_render::scan_motion_hash(motion, &mut h);
+    if marks_owns_markup {
+        snip_render::scan_motion_hash(motion, &mut h);
+    } else {
+        snip_render::chips_motion_hash(motion, &mut h);
+    }
     motion.border_flash.map(f32::to_bits).hash(&mut h);
     if markup.hint.is_some() {
         motion.hint_fade.map(f32::to_bits).hash(&mut h);

@@ -536,16 +536,18 @@ impl State {
         };
         let place = self.place;
         let hide_one = |w: &mut super::Window| {
-            // The zone line, selection line and hint layer show nothing; their small virtual
-            // surfaces stay warm across captures until `trim_idle` releases them.
+            // The zone line, selection line, underlay and hint layer show nothing; small
+            // virtual surfaces stay warm across captures until `trim_idle` releases them.
             let _ = w.line_hidden();
             let _ = w.selection_line_hidden();
+            let _ = w.underlay_hidden();
             let _ = w.hint_hidden();
             let _ = w.stack.show_light_cover(None);
             w.image = None;
             w.backdrop.clear();
             w.stale = false;
             w.marks_waiting = false;
+            w.underlay_paced_at = None;
             w.fade = None;
             w.forget_frames();
             // The blurs' scratch bitmaps and the ink tessellations go back to the video
