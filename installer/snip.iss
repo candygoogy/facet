@@ -37,6 +37,8 @@ AppId={{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}
 AppName=Facet
 AppVersion={#AppVersion}
 AppVerName=Facet {#AppVersion}
+; The Publisher of the Apps list entry (and of winget's manifest, which matches it).
+AppPublisher=candygoogy
 UninstallDisplayName=Facet
 UninstallDisplayIcon={app}\facet.exe
 ; Setup's own icon: the app icon both exes carry (relative to this script).
