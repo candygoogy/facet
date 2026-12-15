@@ -87,22 +87,99 @@ const FIXED_PROBE_BACKOFF: Duration = Duration::from_secs(1);
 /// VRR drag from locking out VRR detection.
 const FIXED_CONFIRM_STREAK: u8 = 2;
 
-/// Relative change in wake spacing (`|waited - base| / base`) that breaks
-/// [`FIXED_PROBE_BACKOFF`] early so a background game starting to stretch refresh (for example
-/// wakes shifting from 8 ms to 11 ms) is detected immediately without losing a full second.
-const BACKOFF_SPACING_CHANGE_FACTOR: f64 = 0.20;
+/// Immediate backoff-break ratio: break immediately when wake spacing rises above
+/// `hi * 6 / 5` (+20%) or drops below `lo * 4 / 5` (-20%) relative to the confirmed baseline
+/// range `[lo, hi]`, so sudden VRR switches (such as `8 -> 11 ms` or `6 -> 7.4 ms`) probe on
+/// wake 1 and confirm VRR on wake 2.
+const BACKOFF_IMMEDIATE_NUM_HI: u128 = 6;
+const BACKOFF_IMMEDIATE_NUM_LO: u128 = 4;
+const BACKOFF_IMMEDIATE_DEN: u128 = 5;
 
-/// Minimum absolute shift in wake spacing before breaking [`FIXED_PROBE_BACKOFF`], keeping
-/// ordinary ~1 ms USB/timer jitter around the representative confirmation spacing from
-/// defeating fixed-rate backoff on faster streams (e.g. 6-8 ms wakes on 240+ Hz displays).
-const BACKOFF_SPACING_JITTER_ALLOWANCE: Duration = Duration::from_micros(1_500);
+/// Minimum margin around the confirmed spacing range `[lo, hi]` before counting a wake toward a
+/// sustained same-side shift.
+const BACKOFF_SHIFT_MIN_MARGIN: Duration = Duration::from_micros(500);
+
+/// Relative margin around `[lo, hi]` (6% of midrange), paired with
+/// [`BACKOFF_SHIFT_MIN_MARGIN`] as `max(0.5 ms, 6% of midrange)`.
+const BACKOFF_SHIFT_MARGIN_PCT: u128 = 6;
+
+/// Consecutive wakes outside `[lo - margin, hi + margin]` on the same side required to break
+/// [`FIXED_PROBE_BACKOFF`], catching sustained moderate shifts (such as `8 -> 9.5 ms`) and slow
+/// ramps while resetting on isolated spikes or alternating jitter.
+const BACKOFF_SHIFT_STREAK: u8 = 3;
+const _: () = assert!(BACKOFF_SHIFT_STREAK >= 2);
+
+/// Direction of an out-of-band wake spacing excursion during [`FIXED_PROBE_BACKOFF`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShiftSide {
+    Below,
+    Above,
+}
+
+/// Active [`FIXED_PROBE_BACKOFF`] window, holding the confirmed spacing range `[lo, hi]` and
+/// consecutive same-side excursion counter.
+#[derive(Debug, Clone, Copy)]
+struct FixedBackoffState {
+    until: Instant,
+    range: Option<(Duration, Duration)>,
+    shift_side: Option<ShiftSide>,
+    shift_streak: u8,
+}
+
+impl FixedBackoffState {
+    fn should_break(&mut self, now: Instant, waited: Duration) -> bool {
+        if now >= self.until {
+            return true;
+        }
+        let Some((lo, hi)) = self.range else {
+            return false;
+        };
+        let waited_ns = waited.as_nanos();
+        let lo_ns = lo.as_nanos();
+        let hi_ns = hi.as_nanos();
+
+        if waited_ns.saturating_mul(BACKOFF_IMMEDIATE_DEN)
+            > hi_ns.saturating_mul(BACKOFF_IMMEDIATE_NUM_HI)
+            || waited_ns.saturating_mul(BACKOFF_IMMEDIATE_DEN)
+                < lo_ns.saturating_mul(BACKOFF_IMMEDIATE_NUM_LO)
+        {
+            return true;
+        }
+
+        let mid_ns = lo_ns.saturating_add(hi_ns) / 2;
+        let margin_ns = (mid_ns.saturating_mul(BACKOFF_SHIFT_MARGIN_PCT) / 100)
+            .max(BACKOFF_SHIFT_MIN_MARGIN.as_nanos());
+        let side = if waited_ns > hi_ns.saturating_add(margin_ns) {
+            Some(ShiftSide::Above)
+        } else if waited_ns < lo_ns.saturating_sub(margin_ns) {
+            Some(ShiftSide::Below)
+        } else {
+            None
+        };
+        match side {
+            Some(side) if self.shift_side == Some(side) => {
+                self.shift_streak = self.shift_streak.saturating_add(1);
+                self.shift_streak >= BACKOFF_SHIFT_STREAK
+            }
+            Some(side) => {
+                self.shift_side = Some(side);
+                self.shift_streak = 1;
+                false
+            }
+            None => {
+                self.shift_side = None;
+                self.shift_streak = 0;
+                false
+            }
+        }
+    }
+}
 
 /// Previous sample captured on a stretched wake while confirming VRR.
 #[derive(Debug, Clone, Copy)]
 struct StretchProbe {
     sample: Option<SwapSample>,
     comp: Option<DetailedCounts>,
-    waited: Option<Duration>,
 }
 
 /// Snapshot captured once when an active VRR interaction settles, used on the next interaction
@@ -128,17 +205,13 @@ pub(crate) struct VrrPacer {
     /// Prior stretched-wait sample awaiting confirmation on the next stretched wake.
     stretch_probe: Option<StretchProbe>,
     /// Suppresses repeat stretch probes for [`FIXED_PROBE_BACKOFF`] once display statistics
-    /// confirm fixed nominal refresh on a slower input stream (e.g. 125 Hz drag at 240 Hz).
-    fixed_confirmed_until: Option<Instant>,
-    /// Representative wake spacing across the confirmation samples when
-    /// [`Self::fixed_confirmed_until`] was engaged, so a material shift in wake spacing ends the
-    /// backoff early without tripping on ordinary alternating jitter.
-    fixed_backoff_waited: Option<Duration>,
+    /// confirm fixed nominal refresh on a slower input stream (e.g. 125 Hz drag at 240 Hz),
+    /// breaking early on large jumps or sustained same-side spacing shifts.
+    fixed_backoff: Option<FixedBackoffState>,
     /// Consecutive nominal-rate intervals seen during stretch probing before engaging backoff.
     fixed_confirm_streak: u8,
-    /// Min/max wake spacing seen across the current fixed-rate confirmation streak (including its
-    /// seed wake) to compute a phase-symmetric representative spacing for
-    /// [`Self::fixed_backoff_waited`].
+    /// Min/max wake spacing observed across the confirmed nominal-rate intervals of the current
+    /// streak (excluding the pre-streak seed gap), used as the `[lo, hi]` backoff baseline.
     fixed_confirm_waited_range: Option<(Duration, Duration)>,
     /// Wake spacing of the most recent stretched signal wake awaiting `observe_stretch`.
     last_probe_waited: Option<Duration>,
@@ -181,8 +254,7 @@ impl VrrPacer {
             nominal_period: None,
             last_present_at: None,
             stretch_probe: None,
-            fixed_confirmed_until: None,
-            fixed_backoff_waited: None,
+            fixed_backoff: None,
             fixed_confirm_streak: 0,
             fixed_confirm_waited_range: None,
             last_probe_waited: None,
@@ -274,8 +346,7 @@ impl VrrPacer {
     /// Clears the fixed-rate probe backoff (e.g. on window activation, when a VRR game may
     /// have just appeared behind the editor). Zero syscalls.
     pub(crate) fn clear_fixed_backoff(&mut self) {
-        self.fixed_confirmed_until = None;
-        self.fixed_backoff_waited = None;
+        self.fixed_backoff = None;
         self.reset_fixed_confirm();
     }
 
@@ -323,13 +394,8 @@ impl VrrPacer {
             self.clear_fixed_backoff();
             return false;
         }
-        if let Some(until) = self.fixed_confirmed_until {
-            let spacing_changed = self.fixed_backoff_waited.is_some_and(|base| {
-                let allowance = (base.as_secs_f64() * BACKOFF_SPACING_CHANGE_FACTOR)
-                    .max(BACKOFF_SPACING_JITTER_ALLOWANCE.as_secs_f64());
-                waited.abs_diff(base).as_secs_f64() > allowance
-            });
-            if now < until && !spacing_changed {
+        if let Some(backoff) = self.fixed_backoff.as_mut() {
+            if !backoff.should_break(now, waited) {
                 self.stretch_probe = None;
                 return false;
             }
@@ -411,20 +477,17 @@ impl VrrPacer {
             if swap_ticks.is_some_and(|ticks| ticks <= fixed_ceiling)
                 || comp_ticks.is_some_and(|ticks| ticks <= fixed_ceiling)
             {
-                if self.fixed_confirm_streak == 0
-                    && let Some(seed_waited) = prev.waited
-                {
-                    self.record_confirm_waited(seed_waited);
-                }
                 if let Some(w) = current_waited {
                     self.record_confirm_waited(w);
                 }
                 self.fixed_confirm_streak = self.fixed_confirm_streak.saturating_add(1);
                 if self.fixed_confirm_streak >= FIXED_CONFIRM_STREAK {
-                    self.fixed_confirmed_until = Some(now + FIXED_PROBE_BACKOFF);
-                    self.fixed_backoff_waited = self
-                        .fixed_confirm_waited_range
-                        .map(|(lo, hi)| lo.saturating_add(hi) / 2);
+                    self.fixed_backoff = Some(FixedBackoffState {
+                        until: now + FIXED_PROBE_BACKOFF,
+                        range: self.fixed_confirm_waited_range,
+                        shift_side: None,
+                        shift_streak: 0,
+                    });
                     self.reset_fixed_confirm();
                     self.stretch_probe = None;
                     return false;
@@ -434,11 +497,7 @@ impl VrrPacer {
             }
         }
 
-        self.stretch_probe = Some(StretchProbe {
-            sample,
-            comp,
-            waited: current_waited,
-        });
+        self.stretch_probe = Some(StretchProbe { sample, comp });
         false
     }
 
@@ -1327,10 +1386,10 @@ mod tests {
 
     /// Failing-first test (Astra jitter repro): ordinary ~1 ms wake-spacing jitter around 125 Hz
     /// (alternating 7 ms and 9 ms wakes in both phases: 7/9 and 9/7, plus a faster 5.76/8.74 ms
-    /// jittered stream exercising the 1.5 ms jitter floor) on a fixed 240 Hz display must keep
-    /// fixed-rate backoff intact across 120 wakes with only the 3 initial confirmation statistics
-    /// requests instead of breaking backoff on every cycle, while still breaking backoff on wake 1
-    /// and confirming VRR on wake 2 if wakes shift to 11 ms inside the backoff window.
+    /// jittered stream) on a fixed 240 Hz display must keep fixed-rate backoff intact across 120
+    /// wakes with only the 3 initial confirmation statistics requests instead of breaking backoff
+    /// on every cycle, while still breaking backoff on wake 1 and confirming VRR on wake 2 if
+    /// wakes shift to 11 ms inside the backoff window.
     #[test]
     fn fixed_rate_backoff_survives_alternating_spacing_jitter_and_still_catches_vrr_switch() {
         for (phase_name, first_us, second_us) in [
@@ -1610,5 +1669,314 @@ mod tests {
             !p2.is_vrr_active(),
             "two consecutive 240 Hz SwapSample windows must clear VRR when per-target comp stats are unavailable"
         );
+    }
+
+    /// Failing-first table-driven test for fixed-rate backoff break rules, run through the real
+    /// `VrrPacer` at 240 Hz / 10 MHz QPC (with nominal vblank duration so VRR confirmation must
+    /// come from actual cross-frame refresh deltas).
+    ///
+    /// Covers:
+    /// - alternating jitter (`7/9`, `9/7`, `5.76/8.74` ms): 3 stats requests across 120 wakes,
+    ///   then 11 ms VRR switch confirms on wake 2;
+    /// - isolated single spike(s) and alternating outside-band jitter around steady 8 ms: no break;
+    /// - large jumps (`8 -> 11 ms`, `6 -> 7.4 ms`): immediate break, VRR confirmed by wake 2;
+    /// - sustained shifts below the 20% immediate threshold (`6 -> 7.0 ms`, `8 -> 9.5 ms`,
+    ///   downward `10 -> 9.0 ms`): VRR confirmed within a few wakes;
+    /// - slow `+0.1 ms/wake` ramp from 8 to 9.5 ms then holding: VRR confirmed within a few wakes
+    ///   of leaving the baseline range;
+    /// - pre-burst `120 ms` gap before steady 8 ms confirmation: must not poison the baseline
+    ///   range and hide subsequent `11 ms` or `9.5 ms` VRR switches.
+    #[test]
+    fn fixed_rate_backoff_break_table() {
+        enum Followup {
+            StayFixed {
+                wakes: u32,
+                wait_us: fn(u32) -> u64,
+                then_switch_11ms: bool,
+            },
+            SwitchVrr {
+                max_wakes: u32,
+                wait_us: fn(u32) -> u64,
+                max_confirm_wake: u32,
+            },
+        }
+
+        struct Case {
+            name: &'static str,
+            confirm_us: [u64; 3],
+            followup: Followup,
+        }
+
+        let cases = [
+            Case {
+                name: "jitter 7/9 (120 wakes) + 11 ms switch",
+                confirm_us: [7_000, 9_000, 7_000],
+                followup: Followup::StayFixed {
+                    wakes: 117,
+                    wait_us: |i| if i % 2 == 0 { 9_000 } else { 7_000 },
+                    then_switch_11ms: true,
+                },
+            },
+            Case {
+                name: "jitter 9/7 (120 wakes) + 11 ms switch",
+                confirm_us: [9_000, 7_000, 9_000],
+                followup: Followup::StayFixed {
+                    wakes: 117,
+                    wait_us: |i| if i % 2 == 0 { 7_000 } else { 9_000 },
+                    then_switch_11ms: true,
+                },
+            },
+            Case {
+                name: "jitter 5.76/8.74 (120 wakes) + 11 ms switch",
+                confirm_us: [5_760, 8_740, 5_760],
+                followup: Followup::StayFixed {
+                    wakes: 117,
+                    wait_us: |i| if i % 2 == 0 { 8_740 } else { 5_760 },
+                    then_switch_11ms: true,
+                },
+            },
+            Case {
+                name: "single 9.5 ms spike within steady 8 ms",
+                confirm_us: [8_000, 8_000, 8_000],
+                followup: Followup::StayFixed {
+                    wakes: 100,
+                    wait_us: |i| if i == 10 { 9_500 } else { 8_000 },
+                    then_switch_11ms: false,
+                },
+            },
+            Case {
+                name: "repeated isolated spikes within steady 8 ms (inside-band resets streak)",
+                confirm_us: [8_000, 8_000, 8_000],
+                followup: Followup::StayFixed {
+                    wakes: 100,
+                    wait_us: |i| match i {
+                        5 | 15 | 25 | 35 => 9_500,
+                        45 | 55 | 65 | 75 => 6_800,
+                        _ => 8_000,
+                    },
+                    then_switch_11ms: false,
+                },
+            },
+            Case {
+                name: "alternating 7/9 ms outside steady 8 ms band (side flip resets streak)",
+                confirm_us: [8_000, 8_000, 8_000],
+                followup: Followup::StayFixed {
+                    wakes: 100,
+                    wait_us: |i| if i % 2 == 0 { 7_000 } else { 9_000 },
+                    then_switch_11ms: false,
+                },
+            },
+            Case {
+                name: "8 -> 11 ms sustained (immediate break)",
+                confirm_us: [8_000, 8_000, 8_000],
+                followup: Followup::SwitchVrr {
+                    max_wakes: 150,
+                    wait_us: |_| 11_000,
+                    max_confirm_wake: 2,
+                },
+            },
+            Case {
+                name: "6 -> 7.4 ms sustained (Astra repro)",
+                confirm_us: [6_000, 6_000, 6_000],
+                followup: Followup::SwitchVrr {
+                    max_wakes: 150,
+                    wait_us: |_| 7_400,
+                    max_confirm_wake: 2,
+                },
+            },
+            Case {
+                name: "6 -> 7.0 ms sustained (below 20% immediate threshold)",
+                confirm_us: [6_000, 6_000, 6_000],
+                followup: Followup::SwitchVrr {
+                    max_wakes: 150,
+                    wait_us: |_| 7_000,
+                    max_confirm_wake: 4,
+                },
+            },
+            Case {
+                name: "8 -> 9.5 ms sustained (was wake 107)",
+                confirm_us: [8_000, 8_000, 8_000],
+                followup: Followup::SwitchVrr {
+                    max_wakes: 150,
+                    wait_us: |_| 9_500,
+                    max_confirm_wake: 4,
+                },
+            },
+            Case {
+                name: "10 -> 9.0 ms downward sustained shift",
+                confirm_us: [10_000, 10_000, 10_000],
+                followup: Followup::SwitchVrr {
+                    max_wakes: 150,
+                    wait_us: |_| 9_000,
+                    max_confirm_wake: 4,
+                },
+            },
+            Case {
+                name: "ramp +0.1 ms/wake from 8 to 9.5 ms then holding (was wake 108)",
+                confirm_us: [8_000, 8_000, 8_000],
+                followup: Followup::SwitchVrr {
+                    max_wakes: 150,
+                    // Leaves [7.5, 8.5] at wake 6 (8.6 ms); must confirm within a few wakes after.
+                    wait_us: |k| (8_000 + u64::from(k) * 100).min(9_500),
+                    max_confirm_wake: 9,
+                },
+            },
+            Case {
+                name: "pre-burst 120 ms gap before steady 8 ms -> 11 ms VRR",
+                confirm_us: [120_000, 8_000, 8_000],
+                followup: Followup::SwitchVrr {
+                    max_wakes: 150,
+                    wait_us: |_| 11_000,
+                    max_confirm_wake: 2,
+                },
+            },
+            Case {
+                name: "pre-burst 120 ms gap before steady 8 ms -> 9.5 ms VRR",
+                confirm_us: [120_000, 8_000, 8_000],
+                followup: Followup::SwitchVrr {
+                    max_wakes: 150,
+                    wait_us: |_| 9_500,
+                    max_confirm_wake: 4,
+                },
+            },
+        ];
+
+        for case in cases {
+            let mut p = VrrPacer::new();
+            p.set_nominal_for_test(Some(P240));
+            let mut now = Instant::now();
+            p.note_present(now);
+
+            let mut r = 0u32;
+            let mut pt = 1_000_000u64;
+            let mut stats_requests = 0u32;
+            for wait_us in case.confirm_us {
+                now += Duration::from_micros(wait_us);
+                r += 2;
+                pt += 83_334;
+                assert!(
+                    p.on_signal_wake(now),
+                    "{}: confirmation wake must probe",
+                    case.name
+                );
+                stats_requests += 1;
+                assert!(
+                    !p.observe_stretch(
+                        now,
+                        None,
+                        Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
+                        FREQ,
+                    ),
+                    "{}: confirmation wake must stay fixed-rate",
+                    case.name
+                );
+                p.note_present(now);
+            }
+            assert_eq!(
+                stats_requests, 3,
+                "{}: expected 3 confirm probes",
+                case.name
+            );
+
+            match case.followup {
+                Followup::StayFixed {
+                    wakes,
+                    wait_us,
+                    then_switch_11ms,
+                } => {
+                    for i in 0..wakes {
+                        now += Duration::from_micros(wait_us(i));
+                        r += 2;
+                        pt += 83_334;
+                        if p.on_signal_wake(now) {
+                            stats_requests += 1;
+                            assert!(
+                                !p.observe_stretch(
+                                    now,
+                                    None,
+                                    Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
+                                    FREQ,
+                                ),
+                                "{}: fixed wake {i} must not activate VRR",
+                                case.name
+                            );
+                        }
+                        p.note_present(now);
+                    }
+                    assert!(
+                        !p.is_vrr_active(),
+                        "{}: VRR must remain inactive",
+                        case.name
+                    );
+                    assert_eq!(
+                        stats_requests,
+                        3,
+                        "{}: expected 3 stats requests across {} wakes, got {stats_requests}",
+                        case.name,
+                        wakes + 3
+                    );
+                    if then_switch_11ms {
+                        let mut confirmed = None;
+                        for wake_idx in 1..=10u32 {
+                            now += Duration::from_millis(11);
+                            r += 1;
+                            pt += 110_000;
+                            if p.on_signal_wake(now)
+                                && p.observe_stretch(
+                                    now,
+                                    None,
+                                    Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
+                                    FREQ,
+                                )
+                            {
+                                confirmed = Some(wake_idx);
+                                p.note_present(now);
+                                break;
+                            }
+                            p.note_present(now);
+                        }
+                        assert_eq!(
+                            confirmed,
+                            Some(2),
+                            "{}: subsequent 11 ms VRR switch must confirm by wake 2, got {confirmed:?}",
+                            case.name
+                        );
+                        assert!(p.is_vrr_active());
+                    }
+                }
+                Followup::SwitchVrr {
+                    max_wakes,
+                    wait_us,
+                    max_confirm_wake,
+                } => {
+                    let mut confirmed = None;
+                    for wake_idx in 1..=max_wakes {
+                        let w = wait_us(wake_idx);
+                        now += Duration::from_micros(w);
+                        r += 1;
+                        pt += w * 10; // 10 MHz QPC = 10 ticks/us
+                        if p.on_signal_wake(now)
+                            && p.observe_stretch(
+                                now,
+                                None,
+                                Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
+                                FREQ,
+                            )
+                        {
+                            confirmed = Some(wake_idx);
+                            p.note_present(now);
+                            break;
+                        }
+                        p.note_present(now);
+                    }
+                    assert!(
+                        confirmed.is_some_and(|w| w <= max_confirm_wake),
+                        "{}: expected VRR confirmation by wake <= {max_confirm_wake}, got {confirmed:?}",
+                        case.name
+                    );
+                    assert!(p.is_vrr_active());
+                }
+            }
+        }
     }
 }
