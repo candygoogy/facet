@@ -1147,7 +1147,8 @@ impl VideoWriter {
 
     /// Like [`VideoWriter::finish`], also returning how many video samples were actually
     /// submitted to the sink writer (including any flushed during finalization).
-    pub(crate) fn finish_counting(mut self) -> (Result<(), MediaError>, u64) {
+    #[doc(hidden)]
+    pub fn finish_counting(mut self) -> (Result<(), MediaError>, u64) {
         let result = self.finish_inner();
         (result, self.video_samples)
     }

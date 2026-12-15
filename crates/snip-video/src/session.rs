@@ -156,7 +156,11 @@ impl Session {
                 path: summary.path,
                 duration_ms: u64::try_from(summary.duration / (TICKS_PER_SECOND / 1000))
                     .unwrap_or(0),
-                stopped: self.stopped,
+                stopped: if summary.stopped != StopReason::User {
+                    summary.stopped
+                } else {
+                    self.stopped
+                },
                 without_sound: summary.without_sound,
                 thumbnail: summary.thumbnail,
                 opened: false,

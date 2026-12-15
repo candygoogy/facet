@@ -99,6 +99,9 @@ pub struct Summary {
     /// Frame 0's capture time minus the start (negative: the newest frame from before the
     /// start, the screen as it still was then); `None` when no frame came.
     pub first_frame_at: Option<Ticks>,
+    /// Why the recording stopped (`StopReason::User`, or an error such as `DiskFull` /
+    /// `WriteFailed` when stopping or finalizing failed while keeping a partial clip).
+    pub stopped: StopReason,
 }
 
 /// What the recorder asks of the system, stubbed in tests.
@@ -562,30 +565,76 @@ struct SharedTexture(ID3D11Texture2D);
 unsafe impl Send for SharedTexture {}
 
 /// Why a write failed: the disk is full (Windows said so, or free space is under the
-/// limit), the file is gone (its disk or folder went away), or else the encoder.
+/// limit), a disk write error or missing file (`WriteFailed`), a lost source, or else the
+/// encoder.
 fn classify(e: &MediaError, free_low: bool, file_present: bool) -> StopReason {
     match e {
-        MediaError::DiskFull | MediaError::Disk(_) => StopReason::DiskFull,
+        MediaError::DiskFull => StopReason::DiskFull,
         _ if free_low => StopReason::DiskFull,
+        MediaError::Disk(_) => StopReason::WriteFailed,
+        MediaError::TargetGone => StopReason::TargetClosed,
+        MediaError::DisplayLost => StopReason::DisplayLost,
+        MediaError::TooSmall => StopReason::TooSmall,
+        MediaError::NoMediaFeatures => StopReason::NoMediaFeatures,
         _ if !file_present => StopReason::WriteFailed,
         _ => StopReason::EncoderFailed,
     }
 }
 
+/// Specificity order for write/stop errors: `DiskFull` > `Disk` (`WriteFailed`) >
+/// `TargetGone`/`DisplayLost` > generic `Encoder` or other errors.
+fn error_rank(e: &MediaError) -> u8 {
+    match e {
+        MediaError::DiskFull => 4,
+        MediaError::Disk(_) => 3,
+        MediaError::TargetGone
+        | MediaError::DisplayLost
+        | MediaError::TooSmall
+        | MediaError::NoMediaFeatures => 2,
+        _ => 1,
+    }
+}
+
+/// Keeps the more specific error, breaking ties in favor of the earlier one.
+fn merge_error(current: &mut Option<MediaError>, next: MediaError) {
+    if current
+        .as_ref()
+        .is_none_or(|existing| error_rank(&next) > error_rank(existing))
+    {
+        *current = Some(next);
+    }
+}
+
+/// Specificity order for [`StopReason`], matching [`error_rank`].
+fn reason_rank(r: StopReason) -> u8 {
+    match r {
+        StopReason::DiskFull => 4,
+        StopReason::WriteFailed => 3,
+        StopReason::TargetClosed
+        | StopReason::DisplayLost
+        | StopReason::TooSmall
+        | StopReason::NoMediaFeatures => 2,
+        StopReason::EncoderFailed | StopReason::HelperCrashed => 1,
+        StopReason::User => 0,
+    }
+}
+
 /// The error for a recording that left no kept clip (zero video samples submitted, or the
-/// file is missing after a failed finish), carrying the original stop reason through.
+/// file is missing after a failed finish), carrying the most specific stop reason through.
 fn unkept_error(
     reason: StopReason,
     write_err: Option<MediaError>,
     free_low: bool,
     file_present: bool,
 ) -> MediaError {
-    let effective = match reason {
-        StopReason::User => match &write_err {
-            Some(e) => classify(e, free_low, file_present),
-            None => StopReason::EncoderFailed,
-        },
-        other => other,
+    let classified = write_err
+        .as_ref()
+        .map(|e| classify(e, free_low, file_present));
+    let effective = match (reason, classified) {
+        (StopReason::User, Some(c)) => c,
+        (StopReason::User, None) => StopReason::EncoderFailed,
+        (r, Some(c)) if reason_rank(c) > reason_rank(r) => c,
+        (r, _) => r,
     };
     match effective {
         StopReason::TargetClosed => MediaError::TargetGone,
@@ -610,16 +659,16 @@ fn unkept_error(
 /// Takes every message waiting for the frame thread: pauses and resumes for the stamper,
 /// sound for the writer, a stop. `true` when told to discard.
 fn take_messages<O: Out>(
-    rx: &Receiver<ToFrames>,
-    audio_recycle: Option<&Sender<Vec<f32>>>,
+    ctx: &Ctx,
     st: &mut Stamper,
     out: &mut O,
     stop: &mut Option<(Ticks, StopReason)>,
+    stop_write_err: &mut Option<MediaError>,
     sound_done: &mut Option<bool>,
     on_error: &dyn Fn(&MediaError) -> Option<(Ticks, StopReason)>,
 ) -> bool {
     loop {
-        match rx.try_recv() {
+        match ctx.rx.try_recv() {
             Ok(ToFrames::Pause(at)) => st.push(at, Toggle::Pause),
             Ok(ToFrames::Resume(at)) => st.push(at, Toggle::Resume),
             Ok(ToFrames::Stop(at)) => {
@@ -627,12 +676,15 @@ fn take_messages<O: Out>(
             }
             Ok(ToFrames::Discard) => return true,
             Ok(ToFrames::Sound(v, m)) => {
-                if let Err(e) = out.sound(&v, m)
-                    && stop.is_none()
-                {
-                    *stop = on_error(&e);
+                if let Err(e) = out.sound(&v, m) {
+                    if stop.is_none() {
+                        *stop = on_error(&e);
+                    } else {
+                        tracing::warn!("sound write after stop failed: {e}");
+                        merge_error(stop_write_err, e);
+                    }
                 }
-                if let Some(pool) = audio_recycle
+                if let Some(pool) = ctx.audio_recycle.as_ref()
                     && v.capacity() <= MAX_RECYCLED_AUDIO_CAP
                 {
                     let _ = pool.send(v);
@@ -785,6 +837,7 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
     };
     let on_error = |e: &MediaError| stop_by_itself(failed(e));
     let mut stop: Option<(Ticks, StopReason)> = gone.and_then(&stop_by_itself);
+    let mut stop_write_err: Option<MediaError> = None;
     // Writes one frame at most once per frame slot, as the writer would.
     let mut write = |out: &mut O,
                      last_slot: &mut Option<i64>,
@@ -811,21 +864,24 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
     let mut late_media: Ticks = 0;
     if let Some(h) = held.take() {
         opened = true;
-        if let Err(e) = write(out, &mut last_slot, &h, 0)
-            && stop.is_none()
-        {
-            stop = stop_by_itself(failed(&e));
+        if let Err(e) = write(out, &mut last_slot, &h, 0) {
+            if stop.is_none() {
+                stop = stop_by_itself(failed(&e));
+            } else {
+                tracing::warn!("frame 0 write after stop failed: {e}");
+                merge_error(&mut stop_write_err, e);
+            }
         }
         latest = Some(h);
     }
 
     while stop.is_none() {
         if take_messages(
-            &ctx.rx,
-            ctx.audio_recycle.as_ref(),
+            ctx,
             &mut st,
             out,
             &mut stop,
+            &mut stop_write_err,
             &mut sound_done,
             &on_error,
         ) {
@@ -863,11 +919,11 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
         // A pause, resume or stop asked while the source waited counts before this frame is
         // stamped.
         if take_messages(
-            &ctx.rx,
-            ctx.audio_recycle.as_ref(),
+            ctx,
             &mut st,
             out,
             &mut stop,
+            &mut stop_write_err,
             &mut sound_done,
             &on_error,
         ) {
@@ -916,10 +972,13 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
             }
             Some(Event::Other) | None => Ok(()),
         };
-        if let Err(e) = wrote
-            && stop.is_none()
-        {
-            stop = stop_by_itself(failed(&e));
+        if let Err(e) = wrote {
+            if stop.is_none() {
+                stop = stop_by_itself(failed(&e));
+            } else {
+                tracing::warn!("frame write after stop failed: {e}");
+                merge_error(&mut stop_write_err, e);
+            }
         }
     }
 
@@ -927,13 +986,12 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
         return Ok(Ended::Discarded);
     };
     let duration = st.elapsed_at(at);
-    let mut stop_write_err: Option<MediaError> = None;
     if !st.clock.is_paused()
         && let Some(f) = latest
         && let Err(e) = write(out, &mut last_slot, &f, (duration - frame_ticks).max(0))
     {
         tracing::warn!("the last frame was not written: {e}");
-        stop_write_err = Some(e);
+        merge_error(&mut stop_write_err, e);
     }
     let stopping = Instant::now();
     let deadline = stopping + SOUND_DONE_WAIT;
@@ -943,6 +1001,7 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
             Ok(ToFrames::Sound(v, m)) => {
                 if let Err(e) = out.sound(&v, m) {
                     tracing::warn!("the last sound was not written: {e}");
+                    merge_error(&mut stop_write_err, e);
                 }
             }
             Ok(ToFrames::SoundDone(lost)) => sound_done = Some(lost),
@@ -955,7 +1014,7 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
         }
     }
     let sound_ms = stopping.elapsed().as_millis() as u64;
-    if duration >= TOO_SHORT && accepted > 0 {
+    if duration >= TOO_SHORT && accepted > 0 && ctx.ending.load(Ordering::SeqCst) == KEEP {
         out.finishing();
     }
     let finalizing = Instant::now();
@@ -971,19 +1030,36 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
         return Ok(Ended::TooShort);
     }
     if video_samples == 0 {
-        let write_err = stop_write_err.or_else(|| finished.err());
+        if let Err(e) = finished {
+            merge_error(&mut stop_write_err, e);
+        }
         return Err(unkept_error(
             reason,
-            write_err,
+            stop_write_err,
             free_low(),
             ctx.path.exists(),
         ));
     }
+    let mut final_reason = reason;
     if let Err(e) = finished {
         // A fragmented file plays up to its last fragment: keep it if it is there.
         tracing::warn!("finishing the clip failed: {e}");
+        merge_error(&mut stop_write_err, e);
         if !ctx.path.exists() {
-            return Err(unkept_error(reason, Some(e), free_low(), false));
+            return Err(unkept_error(reason, stop_write_err, free_low(), false));
+        }
+        if let Some(err) = &stop_write_err {
+            let classified = classify(err, free_low(), true);
+            if reason_rank(classified) > reason_rank(final_reason) {
+                final_reason = classified;
+            }
+        }
+    } else if let Some(err) = &stop_write_err {
+        let classified = classify(err, free_low(), true);
+        if matches!(classified, StopReason::DiskFull | StopReason::WriteFailed)
+            && reason_rank(classified) > reason_rank(final_reason)
+        {
+            final_reason = classified;
         }
     }
     Ok(Ended::Kept(Done {
@@ -992,7 +1068,7 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
         dropped,
         lost_sound: sound_done,
         first_frame_at,
-        reason,
+        reason: final_reason,
     }))
 }
 
@@ -1747,6 +1823,7 @@ fn frame_thread(
         thumbnail,
         remux_ms,
         first_frame_at: done.first_frame_at,
+        stopped: done.reason,
     })
 }
 
@@ -1800,6 +1877,14 @@ impl Link {
     fn stop_at(&self, at: Ticks) {
         let _ = self.frames.send(ToFrames::Stop(at));
         let _ = self.sound.send(ToSound::Stop(at));
+    }
+
+    /// Stops and finishes the file without remuxing or writing a thumbnail, returning the
+    /// frame thread's real result.
+    fn stop_without_remux(&mut self) -> Result<Summary, MediaError> {
+        self.ending.store(FINISH_ONLY, Ordering::SeqCst);
+        self.stop_at(audio::now());
+        self.join()
     }
 }
 
@@ -2054,6 +2139,18 @@ impl Recorder {
         l.join()
     }
 
+    /// Stops and finishes the clip without remuxing (and without writing a thumbnail),
+    /// returning the frame thread's real result.
+    ///
+    /// Used on shutdown (Core's `Finish`) so the fragmented clip closes quickly while still
+    /// reporting `TooShort` or failure when no clip was kept.
+    pub fn stop_without_remux(mut self) -> Result<Summary, MediaError> {
+        let Some(mut l) = self.link.take() else {
+            return Err(MediaError::Cancelled);
+        };
+        l.stop_without_remux()
+    }
+
     /// Stops and deletes the clip.
     pub fn discard(mut self) {
         if let Some(mut l) = self.link.take() {
@@ -2069,9 +2166,7 @@ impl Drop for Recorder {
     /// open can remux it. Bounded by the sound wait (at most 5 s) and the file's finish.
     fn drop(&mut self) {
         if let Some(mut l) = self.link.take() {
-            l.ending.store(FINISH_ONLY, Ordering::SeqCst);
-            l.stop_at(audio::now());
-            let _ = l.join();
+            let _ = l.stop_without_remux();
         }
     }
 }
@@ -2227,6 +2322,24 @@ mod tests {
         }
     }
 
+    #[derive(Default, Clone, Copy)]
+    enum SimErr {
+        #[default]
+        Encoder,
+        DiskFull,
+        Disk,
+    }
+
+    impl SimErr {
+        fn make(self, context: &str) -> MediaError {
+            match self {
+                SimErr::Encoder => MediaError::Encoder(context.into()),
+                SimErr::DiskFull => MediaError::DiskFull,
+                SimErr::Disk => MediaError::Disk(context.into()),
+            }
+        }
+    }
+
     #[derive(Default)]
     struct Written {
         /// (capture time, media time) of each frame taken.
@@ -2237,16 +2350,22 @@ mod tests {
         busy_every: Option<usize>,
         /// From the n-th frame offered on, the encoder fails: that frame and the finish.
         fails_from: Option<usize>,
-        /// Fail the n-th audio block with an encoder error.
+        /// Fail the n-th audio block with `sound_err`.
         sound_fails_from: Option<usize>,
+        /// Error kind returned when `sound_fails_from` triggers.
+        sound_err: SimErr,
         /// Mirror `VideoWriter` with `FrameTiming::Real`: hold each accepted frame until the
         /// next frame or `finish()` attempts the real submission.
         deferred: bool,
         /// When `deferred` is true, fail the n-th real sample submission (1-indexed).
         fail_deferred_write_at: Option<u64>,
+        /// Error kind returned when `fail_deferred_write_at` triggers.
+        deferred_err: SimErr,
         /// Fail `finish()` after flushing any pending deferred sample (simulating `Finalize`
         /// failing after at least one video sample was really written).
         fail_finalize: bool,
+        /// Error kind returned when `fail_finalize` triggers.
+        finalize_err: SimErr,
         pending: Option<(Ticks, Ticks)>,
         write_attempts: u64,
         submitted: u64,
@@ -2265,7 +2384,7 @@ mod tests {
                 .fail_deferred_write_at
                 .is_some_and(|n| self.write_attempts >= n)
             {
-                return Err(MediaError::Encoder("WriteSample video: failed".into()));
+                return Err(self.deferred_err.make("WriteSample video: failed"));
             }
             self.submitted += 1;
             self.frames.push(frame);
@@ -2302,7 +2421,7 @@ mod tests {
                 .sound_fails_from
                 .is_some_and(|n| self.sound_blocks >= n)
             {
-                return Err(MediaError::Encoder("WriteSample audio: failed".into()));
+                return Err(self.sound_err.make("WriteSample audio: failed"));
             }
             Ok(())
         }
@@ -2317,7 +2436,10 @@ mod tests {
             if self.deferred {
                 self.flush_pending()?;
             }
-            if self.fail_finalize || self.fails_from.is_some() {
+            if self.fail_finalize {
+                return Err(self.finalize_err.make("cannot finalize"));
+            }
+            if self.fails_from.is_some() {
                 return Err(MediaError::Encoder("cannot finalize".into()));
             }
             Ok(())
@@ -2927,6 +3049,304 @@ mod tests {
         );
     }
 
+    /// Bug 1: a final audio write failing with DiskFull or Disk after a user stop (both in
+    /// the post-stop SoundDone wait loop and in take_messages right after Stop) must not be
+    /// lost into a generic encoder error when zero video samples were written.
+    #[test]
+    fn audio_write_errors_after_stop_preserve_disk_full_and_write_failed() {
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ));
+        std::fs::create_dir_all(dir).unwrap();
+        let pid = std::process::id();
+
+        // Case A: Sound arrives during the post-stop `while sound_done.is_none()` wait.
+        for (err_kind, expect_disk_full) in [(SimErr::DiskFull, true), (SimErr::Disk, false)] {
+            let mut r = rig(u64::MAX);
+            r.ctx.path = dir.join(format!("unit-audio-post-stop-{pid}.mp4"));
+            std::fs::write(&r.ctx.path, b"header").unwrap();
+            let s = audio::now() - S;
+            let tx = r.tx.clone();
+            let sender = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                tx.send(ToFrames::Sound(vec![0.1, -0.1], 0)).unwrap();
+                tx.send(ToFrames::SoundDone(false)).unwrap();
+            });
+            let mut feed = Script {
+                steps: vec![r.start(s), Step::Send(ToFrames::Stop(s + S))].into(),
+                tx: r.tx.clone(),
+            };
+            let mut out = Written {
+                sound_fails_from: Some(1),
+                sound_err: err_kind,
+                ..Written::default()
+            };
+            let ended = run(&mut feed, &mut out, &r.ctx, Primed::default());
+            sender.join().unwrap();
+            let _ = std::fs::remove_file(&r.ctx.path);
+            assert_eq!(out.sound_blocks, 1);
+            if expect_disk_full {
+                assert!(
+                    matches!(ended, Err(MediaError::DiskFull)),
+                    "post-stop audio DiskFull must surface MediaError::DiskFull, got {ended:?}"
+                );
+            } else {
+                assert!(
+                    matches!(ended, Err(MediaError::Disk(_))),
+                    "post-stop audio Disk error must surface MediaError::Disk, got {ended:?}"
+                );
+            }
+        }
+
+        // Case B: Stop and Sound are drained together in take_messages (Sound arrives right
+        // after Stop sets `stop`).
+        let mut r = rig(u64::MAX);
+        r.ctx.path = dir.join(format!("unit-audio-after-stop-msg-{pid}.mp4"));
+        std::fs::write(&r.ctx.path, b"header").unwrap();
+        let s = audio::now() - S;
+        let stops = Arc::clone(&r.stops);
+        r.tx.send(ToFrames::Start(
+            s,
+            Box::new(move |why| stops.lock().unwrap().push(why)),
+        ))
+        .unwrap();
+        r.tx.send(ToFrames::Stop(s + S)).unwrap();
+        r.tx.send(ToFrames::Sound(vec![0.1, -0.1], 0)).unwrap();
+        r.tx.send(ToFrames::SoundDone(false)).unwrap();
+        let mut feed = Script {
+            steps: VecDeque::new(),
+            tx: r.tx.clone(),
+        };
+        let mut out = Written {
+            sound_fails_from: Some(1),
+            sound_err: SimErr::DiskFull,
+            ..Written::default()
+        };
+        let ended = run(&mut feed, &mut out, &r.ctx, Primed::default());
+        let _ = std::fs::remove_file(&r.ctx.path);
+        assert_eq!(out.sound_blocks, 1);
+        assert!(
+            matches!(ended, Err(MediaError::DiskFull)),
+            "audio DiskFull drained right after Stop must surface MediaError::DiskFull, got {ended:?}"
+        );
+    }
+
+    /// Bug 2: a user-stopped partial clip (>=1 submitted video sample) whose Finalize fails
+    /// because the disk filled or writing failed is kept, and its reason must reflect
+    /// DiskFull / WriteFailed rather than staying StopReason::User.
+    #[test]
+    fn user_stopped_partial_clip_surfaces_disk_full_and_write_failed_when_finalize_fails() {
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ));
+        std::fs::create_dir_all(dir).unwrap();
+        let pid = std::process::id();
+
+        for (label, free, finalize_err, expected) in [
+            (
+                "disk-full",
+                u64::MAX,
+                SimErr::DiskFull,
+                StopReason::DiskFull,
+            ),
+            (
+                "low-space",
+                100 * 1024 * 1024,
+                SimErr::Encoder,
+                StopReason::DiskFull,
+            ),
+            (
+                "write-failed",
+                u64::MAX,
+                SimErr::Disk,
+                StopReason::WriteFailed,
+            ),
+        ] {
+            let mut r = rig(free);
+            r.ctx.path = dir.join(format!("unit-partial-finalize-{label}-{pid}.mp4"));
+            std::fs::write(&r.ctx.path, b"fragmented-with-video").unwrap();
+            let s = audio::now() - S;
+            let steps = vec![
+                r.start(s),
+                Step::Frame(s),
+                Step::Send(ToFrames::Pause(s + S)),
+                Step::Send(ToFrames::Stop(s + S + 100 * MS)),
+            ];
+            let mut out = Written {
+                deferred: true,
+                fail_finalize: true,
+                finalize_err,
+                ..Written::default()
+            };
+            let ended = r.try_run(steps, &mut out);
+            let _ = std::fs::remove_file(&r.ctx.path);
+            let Ok(Ended::Kept(done)) = ended else {
+                panic!("{label}: partial clip must be kept, got {ended:?}");
+            };
+            assert_eq!(done.written, 1, "{label}");
+            assert_eq!(
+                done.reason, expected,
+                "{label}: kept partial clip must report {expected:?}, not {:?}",
+                done.reason
+            );
+        }
+    }
+
+    /// Bug 4: a generic last-frame failure must not mask a more specific DiskFull or Disk
+    /// error from finalization, and an earlier DiskFull must not be masked by a later generic
+    /// encoder error.
+    #[test]
+    fn more_specific_finalize_error_is_not_masked_by_earlier_generic_stop_error() {
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ));
+        std::fs::create_dir_all(dir).unwrap();
+        let pid = std::process::id();
+
+        // Generic last-frame failure followed by explicit DiskFull from Finalize -> DiskFull.
+        let mut r = rig(u64::MAX);
+        r.ctx.path = dir.join(format!("unit-mask-diskfull-{pid}.mp4"));
+        std::fs::write(&r.ctx.path, b"header").unwrap();
+        let s = audio::now() - S;
+        let steps = vec![
+            r.start(s),
+            Step::Frame(s),
+            Step::Send(ToFrames::Stop(s + S)),
+        ];
+        let mut out = Written {
+            deferred: true,
+            fail_deferred_write_at: Some(1),
+            deferred_err: SimErr::Encoder,
+            fail_finalize: true,
+            finalize_err: SimErr::DiskFull,
+            ..Written::default()
+        };
+        let ended = r.try_run(steps, &mut out);
+        let _ = std::fs::remove_file(&r.ctx.path);
+        assert!(
+            matches!(ended, Err(MediaError::DiskFull)),
+            "DiskFull from Finalize must beat earlier generic Encoder error, got {ended:?}"
+        );
+
+        // Generic last-frame failure followed by explicit Disk error from Finalize -> Disk.
+        let mut r = rig(u64::MAX);
+        r.ctx.path = dir.join(format!("unit-mask-disk-{pid}.mp4"));
+        std::fs::write(&r.ctx.path, b"header").unwrap();
+        let s = audio::now() - S;
+        let steps = vec![
+            r.start(s),
+            Step::Frame(s),
+            Step::Send(ToFrames::Stop(s + S)),
+        ];
+        let mut out = Written {
+            deferred: true,
+            fail_deferred_write_at: Some(1),
+            deferred_err: SimErr::Encoder,
+            fail_finalize: true,
+            finalize_err: SimErr::Disk,
+            ..Written::default()
+        };
+        let ended = r.try_run(steps, &mut out);
+        let _ = std::fs::remove_file(&r.ctx.path);
+        assert!(
+            matches!(ended, Err(MediaError::Disk(_))),
+            "Disk error from Finalize must beat earlier generic Encoder error, got {ended:?}"
+        );
+
+        // Explicit DiskFull at Stop followed by generic Finalize failure -> stays DiskFull.
+        let mut r = rig(u64::MAX);
+        r.ctx.path = dir.join(format!("unit-keep-diskfull-{pid}.mp4"));
+        std::fs::write(&r.ctx.path, b"header").unwrap();
+        let s = audio::now() - S;
+        let steps = vec![
+            r.start(s),
+            Step::Frame(s),
+            Step::Send(ToFrames::Stop(s + S)),
+        ];
+        let mut out = Written {
+            deferred: true,
+            fail_deferred_write_at: Some(1),
+            deferred_err: SimErr::DiskFull,
+            fail_finalize: true,
+            finalize_err: SimErr::Encoder,
+            ..Written::default()
+        };
+        let ended = r.try_run(steps, &mut out);
+        let _ = std::fs::remove_file(&r.ctx.path);
+        assert!(
+            matches!(ended, Err(MediaError::DiskFull)),
+            "earlier DiskFull must not be masked by generic Finalize error, got {ended:?}"
+        );
+    }
+
+    /// Bug 3 (`Recorder::stop_without_remux`): sets `FINISH_ONLY` (skipping remux and
+    /// thumbnail work) and returns the frame thread's real result instead of swallowing a
+    /// zero-sample rejection.
+    #[test]
+    fn stop_without_remux_sets_finish_only_and_returns_real_outcome() {
+        let r = rig(u64::MAX);
+        let ending = Arc::clone(&r.ctx.ending);
+        let s = audio::now() - S;
+        r.tx.send(ToFrames::Start(s, Box::new(|_| {}))).unwrap();
+        r.tx.send(ToFrames::SoundDone(false)).unwrap();
+        let tx = r.tx.clone();
+        let ctx = r.ctx;
+        let path = ctx.path.clone();
+        let thread = std::thread::spawn(move || {
+            let mut feed = Script {
+                steps: VecDeque::new(),
+                tx: tx.clone(),
+            };
+            let mut out = Written::default();
+            match run(&mut feed, &mut out, &ctx, Primed::default()) {
+                Ok(Ended::Kept(done)) => Ok(Summary {
+                    path: ctx.path.clone(),
+                    duration: done.duration,
+                    frames_written: done.written,
+                    frames_dropped: done.dropped,
+                    encoder: EncoderKind::Hardware,
+                    without_sound: false,
+                    thumbnail: None,
+                    remux_ms: 0,
+                    first_frame_at: done.first_frame_at,
+                    stopped: done.reason,
+                }),
+                Ok(Ended::TooShort) => Err(MediaError::TooShort),
+                Ok(Ended::Discarded) => Err(MediaError::Cancelled),
+                Err(e) => Err(e),
+            }
+        });
+        let sound_rx = r.sound;
+        let (sound_tx, _) = mpsc::channel();
+        let recorder = Recorder {
+            link: Some(Link {
+                frames: r.tx,
+                sound: sound_tx,
+                thread: Some(thread),
+                sound_thread: None,
+                mic: Arc::new(Mutex::new(AudioSourceState::Silent(Silent::Off))),
+                mic_level: MicLevel::default(),
+                stopped_at: Arc::new(AtomicI64::new(i64::MAX)),
+                out_path: path.clone(),
+                thumbnail_path: path,
+                ending: Arc::clone(&ending),
+                first: Arc::new(Mutex::new(None)),
+            }),
+            timing: Stamper::new(s),
+            mic_level: MicLevel::default(),
+        };
+        let result = recorder.stop_without_remux();
+        drop(sound_rx);
+        assert_eq!(ending.load(Ordering::SeqCst), FINISH_ONLY);
+        assert!(
+            matches!(result, Err(MediaError::Encoder(_))),
+            "zero-sample shutdown stop must surface its error, got {result:?}"
+        );
+    }
+
     #[test]
     fn discard_while_armed_or_recording_keeps_nothing() {
         let r = rig(u64::MAX);
@@ -3162,8 +3582,20 @@ mod tests {
             StopReason::DiskFull
         );
         assert_eq!(
-            classify(&MediaError::Disk("full".into()), false, true),
+            classify(&MediaError::Disk("write failed".into()), false, true),
+            StopReason::WriteFailed
+        );
+        assert_eq!(
+            classify(&MediaError::Disk("write failed".into()), true, true),
             StopReason::DiskFull
+        );
+        assert_eq!(
+            classify(&MediaError::TargetGone, false, true),
+            StopReason::TargetClosed
+        );
+        assert_eq!(
+            classify(&MediaError::DisplayLost, false, true),
+            StopReason::DisplayLost
         );
         assert_eq!(classify(&enc, true, true), StopReason::DiskFull);
         assert_eq!(classify(&enc, false, false), StopReason::WriteFailed);

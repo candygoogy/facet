@@ -302,11 +302,8 @@ enum Event {
     Prepared(u64, Result<Armed, MediaError>),
     /// The recording of job `.0` stopped by itself.
     StoppedByItself(u64, StopReason),
-    /// `Recorder::stop` of job `.0` is done.
+    /// `Recorder::stop` or `Recorder::stop_without_remux` of job `.0` is done.
     Stopped(u64, Result<Summary, MediaError>),
-    /// The recorder of job `.0` was dropped for a `Finish`: the file is closed, not
-    /// remuxed.
-    Kept(u64, Summary),
     /// A worker that gives nothing back ended (a discard).
     WorkerDone,
     /// A second launch's arguments.
@@ -1014,32 +1011,8 @@ impl App {
                             "recording stop: the file is closed"
                         );
                     }
-                    let cmd = match r {
-                        Ok(s) => {
-                            info!(
-                                duration_ms = s.duration / (TICKS_PER_SECOND / 1000),
-                                frames = s.frames_written,
-                                dropped = s.frames_dropped,
-                                remux_ms = s.remux_ms,
-                                "recording saved"
-                            );
-                            Cmd::Finished(s)
-                        }
-                        Err(MediaError::TooShort) => Cmd::TooShort,
-                        Err(e) => {
-                            warn!("the recording could not be finished: {e}");
-                            Cmd::Failed(reason_of(&e))
-                        }
-                    };
+                    let cmd = cmd_for_stop(r);
                     let _ = self.apply(cmd);
-                }
-                Event::Kept(job, s) => {
-                    self.workers = self.workers.saturating_sub(1);
-                    if job == self.job_id {
-                        let _ = self.apply(Cmd::Finished(s));
-                    } else {
-                        warn!(job, "a kept file of an earlier recording; ignored");
-                    }
                 }
                 Event::WorkerDone => self.workers = self.workers.saturating_sub(1),
                 Event::Args(a) => match parse_command(&a).map(|(_, l)| l) {
@@ -1782,42 +1755,26 @@ impl App {
         }
     }
 
-    /// Stops the recorder on a worker: `stop` (finish and remux), or for Core's `Finish` a
-    /// drop (the file finished, not remuxed, bounded), so Core is answered quickly.
+    /// Stops the recorder on a worker: `stop` (finish and remux), or for Core's `Finish`
+    /// `stop_without_remux` (the file finished, not remuxed, bounded), so Core is answered
+    /// quickly while still reporting the real outcome.
     fn stop_recorder(&mut self) -> Option<Cmd> {
         let _recording_span = info_span!("recording").entered();
         let Rec::Running(recorder) = std::mem::replace(&mut self.rec, Rec::None) else {
             return Some(Cmd::Failed(StopReason::EncoderFailed));
         };
         let (tx, waker, id) = (self.tx.clone(), self.waker, self.job_id);
-        let for_quit = self.quitting.stop_kind() == StopKind::DropForQuit;
-        let job = self.job.clone();
+        let stop_kind = self.quitting.stop_kind();
         let spawned = std::thread::Builder::new()
             .name("facet-video-stop".into())
             .spawn(move || {
-                let event = if for_quit {
-                    // A dropped recorder gives no summary: the path and the time recorded
-                    // are real; `encoder`, `without_sound` and the counts are placeholders,
-                    // and there is no thumbnail (Core is quitting and shows no notice).
-                    let duration = recorder.elapsed();
-                    drop(recorder);
-                    Event::Kept(
-                        id,
-                        Summary {
-                            path: job.as_ref().map(|j| j.out_path.clone()).unwrap_or_default(),
-                            duration,
-                            frames_written: 0,
-                            frames_dropped: 0,
-                            encoder: snip_media::EncoderKind::Hardware,
-                            without_sound: false,
-                            thumbnail: None,
-                            remux_ms: 0,
-                            first_frame_at: None,
-                        },
-                    )
-                } else {
-                    Event::Stopped(id, recorder.stop())
-                };
+                let event = stop_event_with(
+                    id,
+                    stop_kind,
+                    recorder,
+                    Recorder::stop,
+                    Recorder::stop_without_remux,
+                );
                 let _ = tx.send(event);
                 waker.wake();
             });
@@ -2313,9 +2270,45 @@ impl App {
 enum StopKind {
     /// `Recorder::stop`: the file finished and remuxed, a summary and a thumbnail.
     Finish,
-    /// Core is quitting: the recorder dropped (the file finished, not remuxed, bounded), so
-    /// Core is answered quickly.
+    /// Core is quitting: `Recorder::stop_without_remux` (the file finished without remuxing
+    /// or thumbnail work, bounded), so Core is answered quickly while keeping the real result.
     DropForQuit,
+}
+
+fn stop_event_with<R>(
+    id: u64,
+    stop_kind: StopKind,
+    recorder: R,
+    stop: impl FnOnce(R) -> Result<Summary, MediaError>,
+    stop_for_quit: impl FnOnce(R) -> Result<Summary, MediaError>,
+) -> Event {
+    let result = match stop_kind {
+        StopKind::Finish => stop(recorder),
+        StopKind::DropForQuit => stop_for_quit(recorder),
+    };
+    Event::Stopped(id, result)
+}
+
+/// Converts a recorder stop outcome (`Recorder::stop` or `Recorder::stop_without_remux`) into
+/// the session command to apply.
+fn cmd_for_stop(result: Result<Summary, MediaError>) -> Cmd {
+    match result {
+        Ok(s) => {
+            info!(
+                duration_ms = s.duration / (TICKS_PER_SECOND / 1000),
+                frames = s.frames_written,
+                dropped = s.frames_dropped,
+                remux_ms = s.remux_ms,
+                "recording saved"
+            );
+            Cmd::Finished(s)
+        }
+        Err(MediaError::TooShort) => Cmd::TooShort,
+        Err(e) => {
+            warn!("the recording could not be finished: {e}");
+            Cmd::Failed(reason_of(&e))
+        }
+    }
 }
 
 /// Core's `Finish`: its answer waiting, and how a stop ends the recorder meanwhile.
@@ -2721,6 +2714,75 @@ mod tests {
         // A file containing a software-only size is ignored when reading back.
         std::fs::write(dir.join(RECORD_SIZE_FILE), "96 48 60").unwrap();
         assert_eq!(last_record_size_in(&dir), None);
+    }
+
+    /// Bug 3: on shutdown (`StopKind::DropForQuit`), a zero-sample clip that was rejected
+    /// and deleted must not produce `RecState::Finished` with a nonexistent path; it must
+    /// report the real stop result (failure / `TooShort` / real `Summary`).
+    #[test]
+    fn shutdown_stop_reports_failure_instead_of_kept_when_clip_was_rejected() {
+        let event = stop_event_with(
+            7,
+            StopKind::DropForQuit,
+            (),
+            |_| panic!("normal stop must not run for DropForQuit"),
+            |_| Err(MediaError::Encoder("no video frames were captured".into())),
+        );
+        let Event::Stopped(7, res) = event else {
+            panic!("expected Event::Stopped for rejected shutdown stop");
+        };
+        assert_eq!(cmd_for_stop(res), Cmd::Failed(StopReason::EncoderFailed));
+
+        // DiskFull during shutdown stop also surfaces as Failed(DiskFull), never Finished.
+        let event = stop_event_with(
+            8,
+            StopKind::DropForQuit,
+            (),
+            |_| panic!("normal stop must not run for DropForQuit"),
+            |_| Err(MediaError::DiskFull),
+        );
+        let Event::Stopped(8, res) = event else {
+            panic!("expected Event::Stopped");
+        };
+        assert_eq!(cmd_for_stop(res), Cmd::Failed(StopReason::DiskFull));
+
+        // TooShort during shutdown stop maps to TooShort, never Finished.
+        let event = stop_event_with(
+            9,
+            StopKind::DropForQuit,
+            (),
+            |_| panic!("normal stop must not run for DropForQuit"),
+            |_| Err(MediaError::TooShort),
+        );
+        let Event::Stopped(9, res) = event else {
+            panic!("expected Event::Stopped");
+        };
+        assert_eq!(cmd_for_stop(res), Cmd::TooShort);
+
+        // Kept clip during shutdown stop carries the real summary through.
+        let kept = Summary {
+            path: PathBuf::from(r"C:\v\kept.mp4"),
+            duration: 2 * TICKS_PER_SECOND,
+            frames_written: 120,
+            frames_dropped: 0,
+            encoder: snip_media::EncoderKind::Hardware,
+            without_sound: false,
+            thumbnail: None,
+            remux_ms: 0,
+            first_frame_at: Some(0),
+            stopped: StopReason::User,
+        };
+        let event = stop_event_with(
+            10,
+            StopKind::DropForQuit,
+            (),
+            |_| panic!("normal stop must not run for DropForQuit"),
+            |_| Ok(kept.clone()),
+        );
+        let Event::Stopped(10, res) = event else {
+            panic!("expected Event::Stopped");
+        };
+        assert_eq!(cmd_for_stop(res), Cmd::Finished(kept));
     }
 
     #[test]

@@ -49,6 +49,7 @@ fn summary() -> Summary {
         thumbnail: Some(PathBuf::from(r"C:\d\notifications\t.png")),
         remux_ms: 10,
         first_frame_at: Some(0),
+        stopped: StopReason::User,
     }
 }
 
@@ -291,4 +292,37 @@ fn quiet_game_suppresses_review_and_runs_state_machine_smoothly() {
         s.opened(),
         RecState::Finished { opened: false, .. }
     ));
+}
+
+/// A user-stopped recording whose Finalize failed because the disk filled (or writing
+/// failed) keeps the partial clip, carries the failure stop reason in `RecState::Finished`
+/// so Core shows its warning, and does not silently open for review as a clean user stop.
+#[test]
+fn user_stop_carries_finalize_disk_full_or_write_failed_reason_and_skips_review() {
+    for reason in [StopReason::DiskFull, StopReason::WriteFailed] {
+        let mut s = Session::new();
+        s.on(Cmd::Start(RecordJob {
+            review: true,
+            ..job(false)
+        }))
+        .unwrap();
+        s.on(Cmd::Prepared).unwrap();
+        assert_eq!(s.on(Cmd::Stop), Ok(RecState::Finishing));
+        let partial = Summary {
+            stopped: reason,
+            ..summary()
+        };
+        assert_eq!(
+            s.on(Cmd::Finished(partial)),
+            Ok(RecState::Finished {
+                path: PathBuf::from(r"C:\v\Screen Recording.mp4"),
+                duration_ms: 4000,
+                stopped: reason,
+                without_sound: false,
+                thumbnail: Some(PathBuf::from(r"C:\d\notifications\t.png")),
+                opened: false,
+            })
+        );
+        assert_eq!(s.to_review(), None);
+    }
 }
