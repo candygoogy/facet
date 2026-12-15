@@ -340,6 +340,8 @@ struct Entry {
     parts_ahead: bool,
     page: Option<Rect>,
     panels: State,
+    /// True while `tree` holds pixel-inferred panels installed by [`Stage::Panels`].
+    inferred_panels: bool,
     /// Prepared on the worker only if the interior lacks useful parts.
     panel_native: Option<Arc<[Zone]>>,
 }
@@ -360,6 +362,34 @@ fn page_surface(w: Rect, z: &Zone) -> bool {
         && r.bottom.abs_diff(w.bottom) <= w.height() / 16
 }
 
+/// True when `z` (clipped to `r`) is a substantial interior control: at least 48x48 px,
+/// or a selectable/list row at least 20 px tall (such as 36 px-high Raycast list items
+/// at 100 % DPI).
+fn useful_interior_part(z: &Zone, r: Rect) -> bool {
+    if r.width() >= 48 && r.height() >= 48 {
+        return true;
+    }
+    match z.control {
+        // Selectable list/menu/tree/data rows: ListItem, MenuItem, TreeItem, DataItem.
+        50_007 | 50_011 | 50_024 | 50_029 => r.width() >= 48 && r.height() >= 20,
+        // Wide Group rows (e.g. Raycast exposes list items as ControlView Groups).
+        50_026 => r.width() >= 96 && r.height() >= 20,
+        _ => false,
+    }
+}
+
+/// True when `tree` contains at least one UI Automation part beyond near-full window/page
+/// surfaces or a bare `Document`.
+fn has_real_parts(tree: &ZoneTree) -> bool {
+    let w = tree.window().rect;
+    tree.zones().skip(1).any(|z| {
+        z.kind == ZoneKind::Part
+            && z.control != 50_030
+            && !fills_client(w, z.rect)
+            && !page_surface(w, &z)
+    })
+}
+
 /// Ignore title-bar controls and near-full client surfaces when deciding
 /// whether an app exposes its layout. Chromium can have dozens of toolbar
 /// buttons before it exposes the first page control. Worker threads only.
@@ -377,13 +407,12 @@ fn sparse(tree: &ZoneTree) -> bool {
         return !tree.zones().any(|z| {
             z.rect
                 .intersect(&page.rect)
-                .is_some_and(|r| r.width() >= 48 && r.height() >= 48 && !fills_client(page.rect, r))
+                .is_some_and(|r| useful_interior_part(&z, r) && !fills_client(page.rect, r))
         });
     }
     !tree.zones().skip(1).any(|z| {
         let r = z.rect;
-        r.width() >= 48
-            && r.height() >= 48
+        useful_interior_part(&z, r)
             && r.bottom.abs_diff(w.top) > w.height() / 8
             && r.top.abs_diff(w.bottom) > w.height() / 8
             && !fills_client(w, r)
@@ -747,7 +776,9 @@ impl ZoneSource {
                 (Stage::Children, Outcome::Tree(tree)) => {
                     entry.children = State::Done;
                     // A tree with parts holds the child windows already.
-                    if entry.page.is_none() && (entry.parts != State::Done || entry.tree.len() == 1)
+                    if entry.page.is_none()
+                        && !entry.inferred_panels
+                        && (entry.parts != State::Done || entry.tree.len() == 1)
                     {
                         entry.panel_native = done.panel_native;
                         entry.tree = tree;
@@ -757,6 +788,12 @@ impl ZoneSource {
                 (Stage::Children, _) => entry.children = State::Done,
                 (Stage::Windows | Stage::Wake, _) => continue,
                 (Stage::Parts | Stage::Browser, Outcome::Tree(tree) | Outcome::Page(tree, _)) => {
+                    // Keep pixel-inferred panels when a late/retry parts pass is still sparse.
+                    if entry.inferred_panels && done.panel_native.is_some() {
+                        entry.parts = State::Done;
+                        entry.parts_ahead = false;
+                        continue;
+                    }
                     // A prefetched page already contains the native children.
                     if entry.page.is_some() && entry.children == State::NotAsked {
                         entry.children = State::Done;
@@ -769,6 +806,7 @@ impl ZoneSource {
                         State::Done
                     };
                     entry.parts_ahead = false;
+                    entry.inferred_panels = false;
                     entry.panel_native = done.panel_native;
                     entry.tree = tree;
                     changed = true;
@@ -796,6 +834,7 @@ impl ZoneSource {
                         && entry.panel_native.take().is_some()
                     {
                         entry.tree = tree;
+                        entry.inferred_panels = true;
                         changed = true;
                     }
                 }
@@ -838,6 +877,7 @@ impl Entry {
             parts_ahead: false,
             page: None,
             panels: State::NotAsked,
+            inferred_panels: false,
             panel_native: None,
         }
     }
@@ -1256,14 +1296,13 @@ fn host_document_state(area: Rect, parts: &[Zone], occluders: &[Rect]) -> HostDo
 }
 
 /// True when unoccluded `parts` inside `area` contain no substantial interior control
-/// (at least 48x48 px and smaller than the renderer area), matching `sparse`'s
-/// page-content rule.
+/// (see [`useful_interior_part`]), matching `sparse`'s page-content rule.
 fn renderer_sparse(area: Rect, parts: &[Zone], occluders: &[Rect]) -> bool {
     !parts.iter().any(|z| {
         occluders.iter().all(|c| z.rect.intersect(c).is_none())
             && z.rect
                 .intersect(&area)
-                .is_some_and(|r| r.width() >= 48 && r.height() >= 48 && !fills_client(area, r))
+                .is_some_and(|r| useful_interior_part(z, r) && !fills_client(area, r))
     })
 }
 
@@ -1718,6 +1757,7 @@ fn parts_worker_with<E: PartsEnv>(
         };
         let retry = (is_chromium && tree.as_ref().is_some_and(sparse)) || embedded_incomplete;
         let first_sparse = retry && !job.ahead && !is_chromium && tree.as_ref().is_none_or(sparse);
+        let first_had_real_parts = tree.as_ref().is_some_and(has_real_parts);
         // A Chromium window or embedded renderer asked for ahead that is still bringing up
         // its accessibility is asked again when the pointer gets there, with the retry below.
         let outcome = if retry && job.ahead {
@@ -1769,6 +1809,7 @@ fn parts_worker_with<E: PartsEnv>(
                             && !retry_incomplete
                             && (!sparse(&tree) || retry_useful > 0))
                         || (first_sparse && !sparse(&tree))
+                        || (!first_had_real_parts && has_real_parts(&tree))
                 };
                 if improved
                     && job.session == session.load(Ordering::Relaxed)
@@ -3327,6 +3368,328 @@ mod tests {
         );
         assert_eq!(host_calls, 2);
         assert_eq!(worker_rend_calls, 0);
+    }
+
+    #[test]
+    fn empty_bounds_native_sibling_does_not_inflate_child_depth_into_bare_document() {
+        let h = |id: usize| HWND(id as *mut core::ffi::c_void);
+        let raw = |rect, parent, control| snip_geometry::RawPart {
+            rect,
+            parent,
+            control,
+            skip: false,
+        };
+        let window = rect(0, 0, 1200, 800);
+        let inset_area = rect(260, 60, 1200, 800);
+        let overlap_btn = rect(300, 120, 380, 220);
+        let webview_card = rect(520, 180, 960, 380);
+
+        // An empty-bounds native sibling wrapper is dropped during clipping, while its
+        // visible overlapping button survives. Its button must NOT inherit an inflated
+        // depth that makes it look like a descendant of the preceding bare Document.
+        let cold_raw = [
+            raw(window, None, 50_033),
+            raw(inset_area, Some(0), 50_030),
+            raw(Rect::default(), Some(0), 50_033),
+            raw(overlap_btn, Some(2), 50_000),
+        ];
+        let cold_host = snip_geometry::clip_parts_to_ancestors(window, &cold_raw);
+
+        // Conversely, an empty-bounds wrapper INSIDE the Document must still keep its
+        // real WebView2 descendant inside the Document's subtree.
+        let warm_raw = [
+            raw(window, None, 50_033),
+            raw(inset_area, Some(0), 50_030),
+            raw(Rect::default(), Some(1), 50_026),
+            raw(webview_card, Some(2), 50_026),
+            raw(Rect::default(), Some(0), 50_033),
+            raw(overlap_btn, Some(4), 50_000),
+        ];
+        let warm_host = snip_geometry::clip_parts_to_ancestors(window, &warm_raw);
+
+        let t0 = Instant::now();
+        let deadline = t0 + crate::uia::DEADLINE;
+        let mut rend_calls = 0usize;
+        let mut zones = Vec::new();
+        let WindowSnapshot::Done {
+            embedded_incomplete,
+            useful_renderers,
+            ..
+        } = snapshot_window_parts(
+            WindowKind::Other,
+            window,
+            window,
+            100,
+            &mut zones,
+            &[(h(98), inset_area)],
+            t0,
+            deadline,
+            || false,
+            |target, _, _, _, _| {
+                if target.is_some() {
+                    rend_calls += 1;
+                    (None, t0)
+                } else {
+                    (Some(cold_host.clone()), t0)
+                }
+            },
+        )
+        else {
+            panic!("expected host snapshot");
+        };
+        assert!(
+            embedded_incomplete,
+            "child of dropped empty-bounds native sibling must not mark bare Document warm"
+        );
+        assert_eq!(useful_renderers, 0);
+        assert_eq!(rend_calls, 0);
+
+        let mut zones = Vec::new();
+        let WindowSnapshot::Done {
+            embedded_incomplete: warm_incomplete,
+            useful_renderers: warm_useful,
+            ..
+        } = snapshot_window_parts(
+            WindowKind::Other,
+            window,
+            window,
+            100,
+            &mut zones,
+            &[(h(98), inset_area)],
+            t0,
+            deadline,
+            || false,
+            |target, _, _, _, _| {
+                if target.is_some() {
+                    rend_calls += 1;
+                    (None, t0)
+                } else {
+                    (Some(warm_host.clone()), t0)
+                }
+            },
+        )
+        else {
+            panic!("expected warm host snapshot");
+        };
+        assert!(
+            !warm_incomplete,
+            "descendant through an empty wrapper inside the Document must mark it warm"
+        );
+        assert_eq!(warm_useful, 1);
+        assert_eq!(rend_calls, 0);
+    }
+
+    #[test]
+    fn full_window_webview_retry_accepts_36px_rows_and_fallback_parts_without_overwriting_panels() {
+        let part = |control, r, depth| Zone {
+            rect: r,
+            kind: ZoneKind::Part,
+            control,
+            depth,
+        };
+        let window = rect(0, 0, 800, 600);
+        // Typical Raycast-style 36 px-high selectable rows at 100 % DPI.
+        let row1 = rect(12, 120, 788, 156);
+        let row2 = rect(12, 156, 788, 192);
+        let row3 = rect(12, 192, 788, 228);
+        // Sub-48 px non-row control near the top (still sparse by itself).
+        let search_box = rect(12, 16, 788, 52);
+
+        let rows_app = 94u64;
+        let rows_rend = 95u64;
+        let sparse_no_panels_app = 96u64;
+        let sparse_no_panels_rend = 97u64;
+        let sparse_with_panels_app = 98u64;
+        let sparse_with_panels_rend = 99u64;
+
+        let panel_grid = Arc::new(LumaGrid {
+            size: window.size(),
+            luma: (0..800 * 600)
+                .map(|p| if p % 800 < 200 { 24 } else { 28 })
+                .collect(),
+        });
+
+        let (rows_hit, rows_sparse, fallback_hit, protected_panel_hit) =
+            std::thread::scope(|scope| {
+                let (children_tx, children_rx) = channel();
+                let (parts_tx, parts_rx) = channel();
+                let (done_tx, done_rx) = channel();
+                let session = Arc::new(AtomicU64::new(0));
+                let mut source = ZoneSource {
+                    children: children_tx,
+                    parts: parts_tx,
+                    done: done_rx,
+                    session: Arc::clone(&session),
+                    wake: None,
+                    cache: IdMap::default(),
+                    windows: None,
+                    windows_asked: false,
+                    desktop: RefCell::default(),
+                    ahead: None,
+                };
+                source.begin_session(Arc::new(|| {}));
+
+                let (done1_tx, done1_rx) = channel();
+                let (done2_tx, done2_rx) = channel();
+                let (enter3_tx, enter3_rx) = channel();
+                let (allow3_tx, allow3_rx) = channel();
+                let (done3_tx, done3_rx) = channel();
+
+                let worker_done_tx = done_tx.clone();
+                let worker_session = Arc::clone(&session);
+                let worker = scope.spawn(move || {
+                    let mut calls: HashMap<u64, usize> = HashMap::new();
+                    let mut env = FakePartsEnv {
+                        now: Instant::now(),
+                        retry_gap: Duration::ZERO,
+                        retry_gaps: 0,
+                        renderers: HashMap::from([
+                            (rows_app, vec![(hwnd_of(rows_rend), window)]),
+                            (
+                                sparse_no_panels_app,
+                                vec![(hwnd_of(sparse_no_panels_rend), window)],
+                            ),
+                            (
+                                sparse_with_panels_app,
+                                vec![(hwnd_of(sparse_with_panels_rend), window)],
+                            ),
+                        ]),
+                        on_snapshot: |clock: &mut Instant,
+                                      hwnd: HWND,
+                                      _area: Rect,
+                                      _deadline: Instant| {
+                            *clock += Duration::from_millis(5);
+                            let id = hwnd.0 as usize as u64;
+                            let n = calls.entry(id).or_default();
+                            *n += 1;
+                            if *n == 1 {
+                                return None;
+                            }
+                            if id == rows_app || id == sparse_no_panels_app {
+                                Some(Vec::new())
+                            } else if id == rows_rend {
+                                let _ = done1_tx.send(());
+                                Some(vec![
+                                    part(50_030, window, 1),
+                                    part(50_026, row1, 2),
+                                    part(50_007, row2, 2),
+                                    part(50_026, row3, 2),
+                                ])
+                            } else if id == sparse_no_panels_rend {
+                                let _ = done2_tx.send(());
+                                Some(vec![part(50_030, window, 1), part(50_004, search_box, 2)])
+                            } else if id == sparse_with_panels_app {
+                                let _ = enter3_tx.send(());
+                                let _ = allow3_rx.recv();
+                                Some(Vec::new())
+                            } else if id == sparse_with_panels_rend {
+                                let _ = done3_tx.send(());
+                                Some(vec![part(50_030, window, 1), part(50_004, search_box, 2)])
+                            } else {
+                                None
+                            }
+                        },
+                    };
+                    parts_worker_with(&mut env, &parts_rx, &worker_done_tx, &worker_session);
+                });
+
+                // 1. After Outcome::Nothing with no inferred panels, 36 px-high selectable rows
+                //    must be accepted (and treated as non-sparse useful content).
+                source.request(rows_app, window, true);
+                let child1 = children_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                finish(
+                    &done_tx,
+                    &child1,
+                    Stage::Children,
+                    Outcome::Tree(ZoneTree::new(window, [])),
+                );
+                done1_rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .expect("rows_app retry completed");
+                // 2. After Outcome::Nothing with no inferred panels, even still-sparse real parts
+                //    (a 36 px Edit search box) must replace an empty window.
+                source.request(sparse_no_panels_app, window, true);
+                let child2 = children_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                finish(
+                    &done_tx,
+                    &child2,
+                    Stage::Children,
+                    Outcome::Tree(ZoneTree::new(window, [])),
+                );
+                done2_rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .expect("sparse_no_panels_app retry completed");
+                // 3. When inferred panels ARE installed before a still-sparse retry finishes,
+                //    the still-sparse retry must keep the inferred panels intact.
+                source.request(sparse_with_panels_app, window, true);
+                let child3 = children_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                enter3_rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .expect("app3 retry entered");
+                finish(
+                    &done_tx,
+                    &child3,
+                    Stage::Children,
+                    Outcome::Tree(ZoneTree::new(window, [])),
+                );
+                assert!(source.poll());
+                assert!(source.needs_panels(sparse_with_panels_app));
+                source.request_panels(sparse_with_panels_app, window, &panel_grid, &[]);
+                let panel3 = children_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                let panel3_out = panel3.picture.as_ref().unwrap().detect(window, 100);
+                finish(&done_tx, &panel3, Stage::Panels, panel3_out);
+                assert!(source.poll());
+
+                allow3_tx.send(()).unwrap();
+                done3_rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .expect("app3 retry completed");
+
+                let (dummy_tx, _dummy_rx) = channel();
+                let _ = std::mem::replace(&mut source.parts, dummy_tx);
+                worker.join().unwrap();
+                source.poll();
+
+                let rows_tree = source.get(rows_app).unwrap();
+                let rows_hit = rows_tree
+                    .chain(Point { x: 400, y: 138 })
+                    .last()
+                    .map(|z| z.rect);
+                let rows_sparse = sparse(rows_tree);
+                let fallback_hit = source
+                    .get(sparse_no_panels_app)
+                    .unwrap()
+                    .chain(Point { x: 400, y: 34 })
+                    .last()
+                    .map(|z| z.rect);
+                let protected_panel_hit = source
+                    .get(sparse_with_panels_app)
+                    .unwrap()
+                    .chain(Point { x: 100, y: 300 })
+                    .last()
+                    .map(|z| z.rect);
+                (rows_hit, rows_sparse, fallback_hit, protected_panel_hit)
+            });
+
+        assert_eq!(
+            rows_hit,
+            Some(row1),
+            "36 px selectable rows recovered on retry must not be discarded"
+        );
+        assert!(
+            !rows_sparse,
+            "36 px selectable rows must count as non-sparse content"
+        );
+        assert_eq!(
+            fallback_hit,
+            Some(search_box),
+            "real parts recovered after Outcome::Nothing must be used when no panels exist"
+        );
+        assert_eq!(
+            protected_panel_hit,
+            Some(rect(0, 0, 200, 600)),
+            "still-sparse retry must not overwrite inferred panels"
+        );
     }
 
     #[test]

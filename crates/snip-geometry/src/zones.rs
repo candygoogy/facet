@@ -183,44 +183,49 @@ fn is_bar(control: u16) -> bool {
 /// skipped subtrees, scrolled-out elements and parts that fail [`zone_large_enough`].
 ///
 /// An unskipped element with an empty bounding rectangle is not emitted itself, but passes
-/// its parent's clip down to its children so purely structural wrappers do not wipe out
-/// visible descendants; a bar ([`is_bar`]) with no bounds hides its subtree.
+/// its parent's clip and emitted depth down to its children so purely structural wrappers
+/// do not wipe out visible descendants or inflate their depth; a bar ([`is_bar`]) with no
+/// bounds hides its subtree.
 pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
     if root_clip.is_empty() || raw.is_empty() {
         return Vec::new();
     }
-    // Per element: the clip it passes to its children (empty for none) and its depth.
+    // Per element: the clip and emitted depth it passes to its children (empty clip for none;
+    // depth 0 at the top-level window so emitted depths form a valid pre-order tree).
     let mut clips: Vec<(Rect, u16)> = Vec::with_capacity(raw.len());
     let mut out = Vec::with_capacity(raw.len());
     let none = Rect::default();
     for (i, part) in raw.iter().enumerate() {
-        let (pclip, depth) = match part.parent {
-            None => (root_clip, 1u16),
-            Some(p) if p < i => (clips[p].0, clips[p].1.saturating_add(1)),
-            Some(_) => (none, 1u16),
+        let (pclip, pdepth) = match part.parent {
+            None => (root_clip, 0u16),
+            Some(p) if p < i => clips[p],
+            Some(_) => (none, 0u16),
         };
         if part.skip || pclip.is_empty() {
-            clips.push((none, depth));
+            clips.push((none, pdepth));
             continue;
         }
         if part.rect.is_empty() {
             // A bar with no bounds is hidden (Edge's favourites bar off the new-tab page),
             // and its contents keep stale bounds; a plain wrapper with none is structure.
-            clips.push((if is_bar(part.control) { none } else { pclip }, depth));
+            clips.push((if is_bar(part.control) { none } else { pclip }, pdepth));
             continue;
         }
         let Some(rect) = part.rect.intersect(&pclip) else {
-            clips.push((none, depth));
+            clips.push((none, pdepth));
             continue;
         };
-        clips.push((rect, depth));
         if zone_large_enough(&rect) {
+            let depth = pdepth.saturating_add(1);
+            clips.push((rect, depth));
             out.push(Zone {
                 rect,
                 kind: ZoneKind::Part,
                 depth,
                 control: part.control,
             });
+        } else {
+            clips.push((none, pdepth));
         }
     }
     out
