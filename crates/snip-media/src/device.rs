@@ -28,8 +28,9 @@ pub enum MediaError {
     Unsupported(&'static str),
     /// The window or screen being recorded is gone.
     TargetGone,
-    /// The window to record is smaller than any encoder takes
-    /// ([`snip_geometry::video::zone_is_recordable`]): it shrank after it was picked.
+    /// The window to record is smaller than the minimum recordable size (48x48, Microsoft's
+    /// H.264 decoder MFT floor, checked by [`snip_geometry::video::zone_is_recordable`]): it
+    /// shrank after it was picked.
     TooSmall,
     /// The display was lost (mode change, lock, driver reset).
     DisplayLost,

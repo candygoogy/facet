@@ -371,17 +371,21 @@ fn small_texture(device: &GraphicsDevice, size: Size, n: u64) -> ID3D11Texture2D
 fn small_zones_use_software_and_decode_thumbnail_and_play() {
     let pre = MediaDevice::new().unwrap();
     let device = pre.device();
-    for size in [
+    let sizes = [
         Size { w: 48, h: 48 },
         Size { w: 50, h: 48 },
         Size { w: 48, h: 50 },
         Size { w: 96, h: 48 },
-    ] {
-        // Pre-warm must skip hardware for small sizes.
+    ];
+    // Pre-warm must skip hardware for all four small sizes while the process-wide warm slot
+    // is still open (the first VideoWriter::create closes it).
+    for size in sizes {
         assert!(
             !warm_encoder_for(device, size, FPS).unwrap(),
             "warm_encoder_for({size:?}) should skip hardware"
         );
+    }
+    for size in sizes {
         let clip = Clip::new(&format!("small-{}x{}", size.w, size.h));
         let mut writer = VideoWriter::create(&clip.0, size, FPS, device).unwrap();
         assert_eq!(writer.kind(), EncoderKind::Software, "{size:?}");
@@ -465,4 +469,57 @@ fn small_zones_use_software_and_decode_thumbnail_and_play() {
         );
         assert_eq!((desc.Width, desc.Height), (size.w, size.h), "{size:?}");
     }
+}
+
+/// Priming a large hardware warm writer and then recording a small clip must not reuse
+/// the large writer and must discard it (closing the slot rather than leaking it).
+/// One per process (nextest): the writer made ahead is the process's.
+#[test]
+#[ignore = "media: needs the GPU encoder; run with --ignored"]
+fn a_large_warm_writer_is_discarded_when_recording_a_small_clip() {
+    let pre = MediaDevice::new().unwrap();
+    let device = pre.device();
+    assert!(
+        warm_encoder_for(device, SIZE, FPS).unwrap(),
+        "expected a hardware encoder to warm for {SIZE:?}"
+    );
+
+    let small = Size { w: 96, h: 48 };
+    let clip = Clip::new("small-after-large-warm");
+    let mut writer = VideoWriter::create(&clip.0, small, FPS, device).unwrap();
+    assert_eq!(writer.kind(), EncoderKind::Software);
+    assert!(!writer.reused());
+
+    let start = Instant::now();
+    let total = 30u64;
+    for n in 0..total {
+        let t = time_of(n, FPS);
+        let due = start + Duration::from_nanos(t as u64 * 100);
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        let frame = SourceFrame {
+            texture: small_texture(device, small, n),
+            capture_time: t,
+            content_size: small,
+        };
+        writer.write_frame(&frame, t).unwrap();
+        writer.write_audio(&sound_for(n), t).unwrap();
+    }
+    assert_eq!(writer.dropped_busy(), 0);
+    writer.finish().unwrap();
+
+    let report = inspect(&clip.0).unwrap();
+    assert_eq!(report.frames, total, "{report:?}");
+    assert_eq!(report.size, small, "{report:?}");
+    assert!(report.has_audio, "{report:?}");
+    assert!(report.fragmented, "{report:?}");
+
+    // The slot must now be closed and the primed large writer discarded (not leaked in
+    // the warm slot for a later large recording to pick up).
+    assert!(!warm_encoder_for(device, SIZE, FPS).unwrap());
+    let large_clip = Clip::new("large-after-small-warm-check");
+    let large_writer = VideoWriter::create(&large_clip.0, SIZE, FPS, device).unwrap();
+    assert!(
+        !large_writer.reused(),
+        "primed large writer must have been discarded by the small recording"
+    );
 }

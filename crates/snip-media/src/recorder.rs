@@ -915,7 +915,7 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
         }
     }
     let sound_ms = stopping.elapsed().as_millis() as u64;
-    if duration >= TOO_SHORT {
+    if duration >= TOO_SHORT && written > 0 {
         out.finishing();
     }
     let finalizing = Instant::now();
@@ -927,6 +927,15 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
     );
     if duration < TOO_SHORT {
         return Ok(Ended::TooShort);
+    }
+    if written == 0 {
+        return Err(match reason {
+            StopReason::TargetClosed => MediaError::TargetGone,
+            StopReason::DisplayLost => MediaError::DisplayLost,
+            _ => finished
+                .err()
+                .unwrap_or_else(|| MediaError::Encoder("no video frames were captured".into())),
+        });
     }
     if let Err(e) = finished {
         // A fragmented file plays up to its last fragment: keep it if it is there.
@@ -1455,6 +1464,20 @@ fn remove_clip(path: &Path) {
     tracing::warn!("{} could not be removed", path.display());
 }
 
+/// Removes the clip and any thumbnail (waiting for its writer thread first) when a recording
+/// ends without a kept clip.
+fn cleanup_unkept(
+    out_path: &Path,
+    thumbnail_path: &Path,
+    thumbnail: Option<JoinHandle<Result<(), String>>>,
+) {
+    remove_clip(out_path);
+    if let Some(t) = thumbnail {
+        let _ = t.join();
+    }
+    remove_clip(thumbnail_path);
+}
+
 /// The graphics device lent to the encoder thread while the frame thread keeps capturing.
 struct SharedDevice<'a>(&'a GraphicsDevice);
 
@@ -1506,7 +1529,7 @@ fn frame_thread(
     device: ID3D11Device,
     job: RecordJob,
     ctx: Ctx,
-    ready: Sender<Result<(EncoderKind, FramePhases), MediaError>>,
+    ready: Sender<Result<(Size, EncoderKind, FramePhases), MediaError>>,
 ) -> Result<Summary, MediaError> {
     let mmcss = audio::MmcssGuard::enter(w!("Capture"));
     // This thread uses the writer the encoder thread makes: in the same (multithreaded) COM
@@ -1574,36 +1597,42 @@ fn frame_thread(
                 return Err(e);
             }
         };
-        Ok((source, out, (kind, phases), primed.unwrap_or_default()))
+        Ok((
+            source,
+            out,
+            (size, kind, phases),
+            primed.unwrap_or_default(),
+        ))
     });
-    let (mut source, mut out, (kind, phases), primed) = match prepared {
+    let (mut source, mut out, (size, kind, phases), primed) = match prepared {
         Ok(p) => p,
         Err(e) => {
             let _ = ready.send(Err(e));
             return Err(MediaError::Cancelled);
         }
     };
-    let _ = ready.send(Ok((kind, phases)));
+    let _ = ready.send(Ok((size, kind, phases)));
     let ended = run(&mut source, &mut out, &ctx, primed);
     source.close();
     let done = match ended {
         Ok(Ended::Kept(d)) => d,
         Ok(Ended::TooShort) => {
+            let thumbnail = out.thumbnail.take();
             drop(out);
-            remove_clip(&job.out_path);
+            cleanup_unkept(&job.out_path, &job.thumbnail_path, thumbnail);
             return Err(MediaError::TooShort);
         }
         Ok(Ended::Discarded) => {
+            let thumbnail = out.thumbnail.take();
             drop(out);
-            remove_clip(&job.out_path);
+            cleanup_unkept(&job.out_path, &job.thumbnail_path, thumbnail);
             return Err(MediaError::Cancelled);
         }
         Err(e) => {
-            // No clip: no thumbnail either.
-            if let Some(t) = out.thumbnail.take() {
-                let _ = t.join();
-                remove_clip(&job.thumbnail_path);
-            }
+            // No clip: remove any partial clip file and thumbnail.
+            let thumbnail = out.thumbnail.take();
+            drop(out);
+            cleanup_unkept(&job.out_path, &job.thumbnail_path, thumbnail);
             return Err(e);
         }
     };
@@ -1722,9 +1751,16 @@ impl Link {
 /// A recording prepared during the countdown; dropping it throws it away.
 pub struct Armed {
     link: Option<Link>,
+    video_size: Size,
 }
 
 impl Armed {
+    /// The actual capture size the recorder was prepared at (even pixels: the zone's size, or
+    /// the window's live capture size rather than its requested bounds).
+    pub fn video_size(&self) -> Size {
+        self.video_size
+    }
+
     /// Starts the clocks: time 0 is now. `on_stopped_by_itself` is called (once) when the
     /// recording stops without being asked; call [`Recorder::stop`] then for the summary.
     ///
@@ -1844,7 +1880,7 @@ impl Recorder {
             ending,
             first,
         };
-        let (kind, phases) = match ready.recv() {
+        let (video_size, kind, phases) = match ready.recv() {
             Ok(Ok(made)) => made,
             Ok(Err(e)) => {
                 let _ = link.sound.send(ToSound::Discard);
@@ -1862,6 +1898,8 @@ impl Recorder {
         tracing::info!(
             prepare_ms = t0.elapsed().as_millis() as u64,
             encoder = ?kind,
+            w = video_size.w,
+            h = video_size.h,
             frames_ready_ms,
             source_ms = phases.source_ms,
             encoder_ms = phases.encoder_ms,
@@ -1869,7 +1907,10 @@ impl Recorder {
             sound_ready_ms,
             "recording prepared"
         );
-        Ok(Armed { link: Some(link) })
+        Ok(Armed {
+            link: Some(link),
+            video_size,
+        })
     }
 
     /// Pauses; the paused time is left out of the clip.
@@ -1987,6 +2028,15 @@ mod tests {
 
     const S: Ticks = TICKS_PER_SECOND;
     const MS: Ticks = TICKS_PER_SECOND / 1000;
+
+    #[test]
+    fn armed_reports_its_prepared_video_size() {
+        let armed = Armed {
+            link: None,
+            video_size: Size { w: 96, h: 48 },
+        };
+        assert_eq!(armed.video_size(), Size { w: 96, h: 48 });
+    }
 
     #[test]
     fn stamper_leaves_out_the_pause_even_when_told_early() {
@@ -2126,11 +2176,14 @@ mod tests {
     struct Written {
         /// (capture time, media time) of each frame taken.
         frames: Vec<(Ticks, Ticks)>,
+        /// Audio blocks written.
+        sound_blocks: usize,
         /// Every n-th frame offered is dropped as if the encoder were busy.
         busy_every: Option<usize>,
         /// From the n-th frame offered on, the encoder fails: that frame and the finish.
         fails_from: Option<usize>,
         offered: usize,
+        finishing_called: bool,
         finished: bool,
     }
 
@@ -2152,7 +2205,11 @@ mod tests {
             Ok(true)
         }
         fn sound(&mut self, _: &[f32], _: Ticks) -> Result<(), MediaError> {
+            self.sound_blocks += 1;
             Ok(())
+        }
+        fn finishing(&mut self) {
+            self.finishing_called = true;
         }
         fn finish(&mut self) -> Result<(), MediaError> {
             self.finished = true;
@@ -2203,14 +2260,18 @@ mod tests {
             ))
         }
 
-        fn run(&self, steps: Vec<Step>, out: &mut Written) -> Ended {
+        fn try_run(&self, steps: Vec<Step>, out: &mut Written) -> Result<Ended, MediaError> {
             // The sound thread's answer to Stop, queued ahead.
             self.tx.send(ToFrames::SoundDone(false)).unwrap();
             let mut feed = Script {
                 steps: steps.into(),
                 tx: self.tx.clone(),
             };
-            run(&mut feed, out, &self.ctx, Primed::default()).unwrap()
+            run(&mut feed, out, &self.ctx, Primed::default())
+        }
+
+        fn run(&self, steps: Vec<Step>, out: &mut Written) -> Ended {
+            self.try_run(steps, out).unwrap()
         }
     }
 
@@ -2518,6 +2579,93 @@ mod tests {
         let mut out = Written::default();
         assert!(matches!(r.run(steps, &mut out), Ended::TooShort));
         assert!(out.finished, "the file is closed so it can be removed");
+    }
+
+    /// A window minimised before its first frame delivers no video frames while sound arrives
+    /// past `TOO_SHORT`: it must fail rather than report a saved zero-frame clip.
+    #[test]
+    fn a_recording_with_no_video_frames_fails_even_past_too_short() {
+        // Sound alone past TOO_SHORT, stopped by the user.
+        let r = rig(u64::MAX);
+        let s = audio::now();
+        let steps = vec![
+            r.start(s),
+            Step::Send(ToFrames::Sound(vec![0.1, -0.1], 0)),
+            Step::Nothing,
+            Step::Send(ToFrames::Sound(vec![0.1, -0.1], 500 * MS)),
+            Step::Send(ToFrames::Stop(s + S)),
+        ];
+        let mut out = Written::default();
+        let ended = r.try_run(steps, &mut out);
+        assert!(
+            matches!(ended, Err(MediaError::Encoder(_))),
+            "expected encoder error for zero video frames, got {ended:?}"
+        );
+        assert_eq!(out.sound_blocks, 2);
+        assert!(out.finished, "the writer must close before file cleanup");
+        assert!(
+            !out.finishing_called,
+            "no thumbnail work should start for a zero-frame clip"
+        );
+
+        // Every offered frame dropped by a busy encoder past TOO_SHORT.
+        let r = rig(u64::MAX);
+        let s = audio::now();
+        let mut steps = vec![r.start(s)];
+        steps.extend(frames(s, s + S));
+        steps.push(Step::Send(ToFrames::Stop(s + S)));
+        let mut out = Written {
+            busy_every: Some(1),
+            ..Written::default()
+        };
+        let ended = r.try_run(steps, &mut out);
+        assert!(
+            matches!(ended, Err(MediaError::Encoder(_))),
+            "expected encoder error when every frame was dropped, got {ended:?}"
+        );
+        assert!(out.finished);
+        assert!(!out.finishing_called);
+
+        // Target closed or display lost past TOO_SHORT with no video frames captured.
+        for (event, check) in [
+            (
+                Step::Closed,
+                (|e: &MediaError| matches!(e, MediaError::TargetGone)) as fn(&MediaError) -> bool,
+            ),
+            (Step::DisplayLost, |e: &MediaError| {
+                matches!(e, MediaError::DisplayLost)
+            }),
+        ] {
+            let r = rig(u64::MAX);
+            let s = audio::now() - S;
+            let steps = vec![r.start(s), event];
+            let mut out = Written::default();
+            let ended = r.try_run(steps, &mut out);
+            assert!(
+                matches!(&ended, Err(e) if check(e)),
+                "unexpected result for zero-frame loss: {ended:?}"
+            );
+            assert!(out.finished);
+            assert!(!out.finishing_called);
+        }
+
+        // Cleanup removes both the clip file and any thumbnail file.
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ));
+        std::fs::create_dir_all(dir).unwrap();
+        let pid = std::process::id();
+        let clip = dir.join(format!("unit-zero-frames-{pid}.mp4"));
+        let thumb = dir.join(format!("unit-zero-frames-{pid}.png"));
+        std::fs::write(&clip, b"audio-only fragments").unwrap();
+        let thumb_path = thumb.clone();
+        let handle = std::thread::spawn(move || {
+            std::fs::write(&thumb_path, b"thumb").map_err(|e| e.to_string())
+        });
+        cleanup_unkept(&clip, &thumb, Some(handle));
+        assert!(!clip.exists(), "zero-frame clip file must be removed");
+        assert!(!thumb.exists(), "thumbnail file must be removed");
     }
 
     #[test]

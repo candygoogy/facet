@@ -215,7 +215,8 @@ pub enum StopReason {
     User,
     /// The recorded window closed.
     TargetClosed,
-    /// The window to record became smaller than any encoder takes before recording began.
+    /// The window to record became smaller than the minimum recordable size (48x48,
+    /// Microsoft's H.264 decoder MFT floor) before recording began.
     TooSmall,
     /// The screen being recorded went away.
     DisplayLost,

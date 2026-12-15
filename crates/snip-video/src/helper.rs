@@ -7,7 +7,7 @@
 //! `Finish` is answered once the file is closed. State reports to Core go out on their own
 //! thread ([`link::report`]), never waited for.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -600,21 +600,6 @@ fn spawn_prewarm_thread(
 /// next helper's encoder warm-up ([`warm_encoder_for`]): `<width> <height> <fps>`.
 const RECORD_SIZE_FILE: &str = "recorder-size.txt";
 
-/// The size (made even) and rate `job` records at, as far as the job says: a zone's own,
-/// a window's bounds at the start (its capture may differ; then the writer kept for it is
-/// not used).
-fn job_size(job: &RecordJob) -> (snip_geometry::Size, u8) {
-    let r = match &job.target {
-        Target::Zone { rect, .. } => rect,
-        Target::Window { bounds, .. } => bounds,
-    };
-    let size = even_size(snip_geometry::Size {
-        w: u32::try_from(r.right - r.left).unwrap_or(0),
-        h: u32::try_from(r.bottom - r.top).unwrap_or(0),
-    });
-    (size, job.fps)
-}
-
 /// The text [`RECORD_SIZE_FILE`] holds for a recording at `size` and `fps`.
 fn record_size_text(size: snip_geometry::Size, fps: u8) -> String {
     format!("{} {} {fps}", size.w, size.h)
@@ -632,30 +617,42 @@ fn parse_record_size(text: &str) -> Option<(snip_geometry::Size, u8)> {
     (w > 0 && h > 0 && parts.next().is_none()).then_some((snip_geometry::Size { w, h }, fps))
 }
 
-/// The last recording's size and rate ([`RECORD_SIZE_FILE`]), if there was one large enough
-/// for a pre-warmed hardware writer ([`uses_hardware_encoder`]).
-fn last_record_size() -> Option<(snip_geometry::Size, u8)> {
-    let path = link::data_dir()?.join(RECORD_SIZE_FILE);
+/// Reads the remembered recording size and rate from `dir`, if large enough for a
+/// pre-warmed hardware writer ([`uses_hardware_encoder`]).
+fn last_record_size_in(dir: &Path) -> Option<(snip_geometry::Size, u8)> {
+    let path = dir.join(RECORD_SIZE_FILE);
     parse_record_size(&std::fs::read_to_string(path).ok()?)
         .filter(|&(size, _)| uses_hardware_encoder(size))
 }
 
-/// Keeps `job`'s size and rate for the next helper's hardware warm-up, unless they are kept
-/// already or the size records in software ([`uses_hardware_encoder`]).
-fn remember_record_size(job: &RecordJob) {
-    let Some(dir) = link::data_dir() else {
-        return;
-    };
-    let (size, fps) = job_size(job);
+/// The last recording's size and rate ([`RECORD_SIZE_FILE`]), if there was one large enough
+/// for a pre-warmed hardware writer ([`uses_hardware_encoder`]).
+fn last_record_size() -> Option<(snip_geometry::Size, u8)> {
+    last_record_size_in(&link::data_dir()?)
+}
+
+/// Keeps the prepared capture `size` (made even) and `fps` in `dir` for the next helper's
+/// hardware warm-up, unless they are kept already or the size records in software
+/// ([`uses_hardware_encoder`]).
+fn remember_record_size_in(dir: &Path, size: snip_geometry::Size, fps: u8) {
+    let size = even_size(size);
     if !uses_hardware_encoder(size) {
         return;
     }
-    if last_record_size() == Some((size, fps)) {
+    if last_record_size_in(dir) == Some((size, fps)) {
         return;
     }
     if let Err(e) = std::fs::write(dir.join(RECORD_SIZE_FILE), record_size_text(size, fps)) {
         warn!("cannot keep the recording's size for the next warm-up: {e}");
     }
+}
+
+/// Keeps the actual prepared capture `size` and `fps` for the next helper's hardware warm-up.
+fn remember_record_size(size: snip_geometry::Size, fps: u8) {
+    let Some(dir) = link::data_dir() else {
+        return;
+    };
+    remember_record_size_in(&dir, size, fps);
 }
 
 /// A loop turn longer than this during the countdown's first [`SLOW_TURN_WINDOW`] is logged
@@ -1598,11 +1595,11 @@ impl App {
                     ok = r.is_ok(),
                     "prepare done"
                 );
-                let ok = r.is_ok();
+                let prepared_size = r.as_ref().ok().map(Armed::video_size);
                 let _ = tx.send(Event::Prepared(id, r));
                 waker.wake();
-                if ok {
-                    remember_record_size(&job);
+                if let Some(size) = prepared_size {
+                    remember_record_size(size, job.fps);
                 }
             });
         let follow_up = match spawned {
@@ -2679,6 +2676,48 @@ mod tests {
         ] {
             assert_eq!(parse_record_size(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn remember_record_size_uses_actual_prepared_size_and_skips_software_sizes() {
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ))
+        .join(format!("record-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        // A window requested at 160x100 that shrank to 96x48 before capture records in
+        // software and must not write a hardware warm-up size.
+        remember_record_size_in(&dir, snip_geometry::Size { w: 96, h: 48 }, 60);
+        assert!(!dir.join(RECORD_SIZE_FILE).exists());
+        assert_eq!(last_record_size_in(&dir), None);
+
+        // A hardware-sized capture is remembered (rounded down to even).
+        remember_record_size_in(&dir, snip_geometry::Size { w: 321, h: 201 }, 60);
+        assert_eq!(
+            last_record_size_in(&dir),
+            Some((snip_geometry::Size { w: 320, h: 200 }, 60))
+        );
+
+        // A later software-sized capture leaves the remembered hardware size alone.
+        remember_record_size_in(&dir, snip_geometry::Size { w: 96, h: 48 }, 30);
+        assert_eq!(
+            last_record_size_in(&dir),
+            Some((snip_geometry::Size { w: 320, h: 200 }, 60))
+        );
+
+        // A file containing a software-only size is ignored when reading back.
+        std::fs::write(dir.join(RECORD_SIZE_FILE), "96 48 60").unwrap();
+        assert_eq!(last_record_size_in(&dir), None);
     }
 
     #[test]
