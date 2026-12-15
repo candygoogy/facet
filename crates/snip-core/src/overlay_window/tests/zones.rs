@@ -319,44 +319,46 @@ fn zone_hover_just_beside_a_part_keeps_the_part_lit() {
     assert_eq!(lit(&overlay), Some(pane()), "further away the pane lights");
 }
 
+/// A click on a lit zone takes it: copied at once without Quick markup; with it, a press
+/// that slips within 4 DIP (diagonally, then along one axis) is still a click.
 #[test]
-fn zone_click_takes_the_lit_zone() {
+fn zone_click_takes_the_lit_zone_and_a_press_slips_4_dip_and_still_clicks() {
     let mut overlay = overlay_with_zones(false, RectangleZones::Parts);
     click_at(&mut overlay, ON_BUTTON);
-    assert_eq!(copied(&mut overlay), Some(Region::Rect(button())));
-}
+    assert_eq!(
+        copied(&mut overlay),
+        Some(Region::Rect(button())),
+        "a plain click copies"
+    );
 
-#[test]
-fn zone_press_that_moves_less_than_the_drag_threshold_is_a_click() {
-    let overlay = overlay_with_zones(true, RectangleZones::Parts);
-    let near = at(ON_BUTTON.x + MIN_DRAG_PX - 1, ON_BUTTON.y + MIN_DRAG_PX - 1);
-    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
-    overlay.state.borrow_mut().on_down(ON_BUTTON);
-    overlay.state.borrow_mut().on_move(near, true);
-    assert_eq!(lit(&overlay), Some(button()), "still lit while a click");
-    overlay.state.borrow_mut().on_up(near);
-    let (region, strip, _) = selection_and_strip(&overlay);
-    assert_eq!(region, Some(Region::Rect(button())));
-    assert_eq!(strip, Some(button()), "standing, with its toolbar");
-}
-
-#[test]
-fn zone_press_slips_4_dip_and_still_clicks() {
     assert_eq!(
         [100, 125, 150, 200].map(click_slop_px),
         [4, 5, 6, 8],
         "4 DIP at each scale"
     );
     // At 100 %, 3 px on one axis was a drag before; it is a click now.
+    drop(overlay);
     let overlay = overlay_with_zones(true, RectangleZones::Parts);
+    let near = at(ON_BUTTON.x + MIN_DRAG_PX - 1, ON_BUTTON.y + MIN_DRAG_PX - 1);
     let slipped = at(ON_BUTTON.x + MIN_DRAG_PX, ON_BUTTON.y);
     overlay.state.borrow_mut().on_move(ON_BUTTON, false);
     overlay.state.borrow_mut().on_down(ON_BUTTON);
+    overlay.state.borrow_mut().on_move(near, true);
+    assert_eq!(
+        lit(&overlay),
+        Some(button()),
+        "still lit, slipped diagonally"
+    );
     overlay.state.borrow_mut().on_move(slipped, true);
-    assert_eq!(lit(&overlay), Some(button()), "still lit while a click");
+    assert_eq!(
+        lit(&overlay),
+        Some(button()),
+        "still lit, slipped on one axis"
+    );
     overlay.state.borrow_mut().on_up(slipped);
-    let (region, _, _) = selection_and_strip(&overlay);
+    let (region, strip, _) = selection_and_strip(&overlay);
     assert_eq!(region, Some(Region::Rect(button())));
+    assert_eq!(strip, Some(button()), "standing, with its toolbar");
 }
 
 #[test]
@@ -529,58 +531,78 @@ fn zone_shortcut(overlay: &Overlay, letter: u8) {
     zone_ctrl(overlay, false);
 }
 
+/// Ctrl+C, Ctrl+S and Ctrl+T act on a lit zone directly, without entering Quick markup;
+/// a recording overlay ignores them.
 #[test]
-fn ctrl_c_copies_the_painted_wheel_level_without_entering_markup() {
+fn image_shortcuts_act_on_a_lit_zone() {
+    // Ctrl+C copies the level the wheel painted.
     let mut overlay = painted_button(true);
     assert!(overlay.state.borrow_mut().on_wheel(120, false));
     settle_frames(&mut overlay);
     zone_shortcut(&overlay, b'C');
-    assert_eq!(copied(&mut overlay), Some(Region::Rect(pane())));
-}
+    assert_eq!(
+        copied(&mut overlay),
+        Some(Region::Rect(pane())),
+        "Ctrl+C: the wheel's level"
+    );
 
-#[test]
-fn ctrl_c_copies_a_zone_with_markup_and_magnifier_off() {
+    drop(overlay);
     let mut overlay = painted_button(false);
     overlay.set_selection_magnifier(snip_settings::MagnifierMode::Off);
     zone_shortcut(&overlay, b'C');
-    assert_eq!(copied(&mut overlay), Some(Region::Rect(button())));
-}
+    assert_eq!(
+        copied(&mut overlay),
+        Some(Region::Rect(button())),
+        "Ctrl+C with markup and magnifier off"
+    );
 
-#[test]
-fn ctrl_s_saves_the_lit_zone_directly() {
+    drop(overlay);
     let mut overlay = painted_button(true);
     zone_shortcut(&overlay, b'S');
-    assert!(matches!(overlay.take_result(),
-        Some((OverlayResult::SaveAs(Region::Rect(r), None), _)) if r == button()));
-}
+    assert!(
+        matches!(overlay.take_result(),
+            Some((OverlayResult::SaveAs(Region::Rect(r), None), _)) if r == button()),
+        "Ctrl+S saves the lit zone"
+    );
 
-#[test]
-fn ctrl_t_pins_the_lit_zone_only_when_enabled() {
+    drop(overlay);
     let mut overlay = painted_button(true);
     overlay.set_pins(false);
     zone_shortcut(&overlay, b'T');
-    assert!(overlay.take_result().is_none());
+    assert!(overlay.take_result().is_none(), "Ctrl+T with pins off");
     overlay.set_pins(true);
     settle_frames(&mut overlay);
     zone_shortcut(&overlay, b'T');
-    assert!(matches!(overlay.take_result(),
-        Some((OverlayResult::Pin(Region::Rect(r), None), _)) if r == button()));
-}
+    assert!(
+        matches!(overlay.take_result(),
+            Some((OverlayResult::Pin(Region::Rect(r), None), _)) if r == button()),
+        "Ctrl+T pins the lit zone"
+    );
 
-#[test]
-fn combined_snip_copies_a_lit_zone_without_a_standing_selection() {
+    drop(overlay);
     let mut overlay = painted_button_with(false, |o| o.set_unified_overlay(true));
     zone_shortcut(&overlay, b'C');
-    assert_eq!(copied(&mut overlay), Some(Region::Rect(button())));
-}
+    assert_eq!(
+        copied(&mut overlay),
+        Some(Region::Rect(button())),
+        "combined snip: no standing selection needed"
+    );
 
-#[test]
-fn record_ignores_image_shortcuts_over_a_lit_zone() {
+    drop(overlay);
     let mut overlay = painted_button_with(false, |o| o.set_video(true, true));
     for letter in *b"CST" {
-        assert_eq!(lit(&overlay), Some(button()));
+        assert_eq!(
+            lit(&overlay),
+            Some(button()),
+            "record, Ctrl+{}",
+            letter as char
+        );
         zone_shortcut(&overlay, letter);
-        assert!(overlay.is_open() && overlay.take_result().is_none());
+        assert!(
+            overlay.is_open() && overlay.take_result().is_none(),
+            "record ignores Ctrl+{}",
+            letter as char
+        );
     }
 }
 
@@ -3004,6 +3026,8 @@ fn window_lit_while_gathering() -> (Overlay, Instant) {
     (overlay, lit_at)
 }
 
+/// Parts that come late light the part under a resting pointer once; not after 250 ms, and
+/// not after a wheel step.
 #[test]
 fn late_parts_light_the_part_under_a_resting_pointer_once() {
     let (overlay, lit_at) = window_lit_while_gathering();
@@ -3021,21 +3045,21 @@ fn late_parts_light_the_part_under_a_resting_pointer_once() {
         .state
         .borrow_mut()
         .take_zones_at(lit_at + Duration::from_millis(150));
-    assert_eq!(lit(&overlay), Some(pane()));
-}
+    assert_eq!(
+        lit(&overlay),
+        Some(pane()),
+        "parts coming again change nothing"
+    );
 
-#[test]
-fn late_parts_after_250_ms_change_nothing() {
+    drop(overlay);
     let (overlay, lit_at) = window_lit_while_gathering();
     overlay
         .state
         .borrow_mut()
         .take_zones_at(lit_at + LATE_PARTS + Duration::from_millis(1));
-    assert_eq!(lit(&overlay), Some(window()), "read by then: nothing moves");
-}
+    assert_eq!(lit(&overlay), Some(window()), "after 250 ms: nothing moves");
 
-#[test]
-fn late_parts_after_a_wheel_step_change_nothing() {
+    drop(overlay);
     let (overlay, lit_at) = window_lit_while_gathering();
     assert!(overlay.state.borrow_mut().zone_wheel(120));
     assert_eq!(lit(&overlay), Some(window()), "the largest already");

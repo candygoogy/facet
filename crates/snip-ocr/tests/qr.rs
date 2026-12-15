@@ -100,11 +100,12 @@ fn reads_an_inverted_code() {
     assert!(around(&hits[0], code, 4), "{:?} vs {code:?}", hits[0].rect);
 }
 
-/// The e2e test pattern, 4K-sized: coloured gradients, no code. Both passes run on it, so
-/// it also times the slowest case.
+/// The e2e test pattern: coloured gradients, no code. 640 x 480 is past `PARALLEL_PIXELS`
+/// (256 Ki), so the luma strips and both passes run in parallel as on a 4K capture, and
+/// neither finds a code.
 #[test]
 fn no_code_no_hits() {
-    let (w, h) = (3840u32, 2160u32);
+    let (w, h) = (640u32, 480u32);
     let mut bgra = Vec::with_capacity(w as usize * h as usize * 4);
     for y in 0..h {
         for x in 0..w {
@@ -118,7 +119,7 @@ fn no_code_no_hits() {
     let start = Instant::now();
     let hits = read_qr(&b);
     println!(
-        "read_qr 3840x2160, no code: {:?} (provisional)",
+        "read_qr {w}x{h}, no code: {:?} (provisional)",
         start.elapsed()
     );
     assert!(hits.is_empty(), "{hits:?}");

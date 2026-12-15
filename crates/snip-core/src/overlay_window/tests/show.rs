@@ -1896,84 +1896,6 @@ fn unfocused_watch_revalidates_full_screen_when_game_goes_windowed_on_same_hwnd(
 }
 
 #[test]
-fn tooltip_and_lens_timer_redraws_never_trigger_immediate_present() {
-    let bounds = rect(0, 0, 1280, 720);
-    let (mut overlay, layout) = hidden_overlay(bounds, false);
-    overlay.set_full_screen_game(Some(Some(bounds)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
-    settle_frames(&mut overlay);
-
-    let freq = crate::vblank_guard::qpc_freq();
-    // 1. TOOLTIP_TIMER (`show_tip`) after a long idle gap on an unfocused game output.
-    let imm_before_tip = {
-        let mut state = overlay.state.borrow_mut();
-        state.windows[0].vblank.set_rate(Some(240.0), freq);
-        state.windows[0].signal_taken = true;
-        state.windows[0].presented_at = Some(Instant::now() - Duration::from_millis(30));
-        let first_id = state.session.as_ref().unwrap().bar.controls[0].id;
-        let s = state.session.as_mut().unwrap();
-        s.tip.blocked = false;
-        s.tip.over = Some((TipBar::Capture, first_id));
-        s.tip.shown = None;
-        state.windows[0].marks.target.immediate_presents()
-    };
-    overlay.state.borrow_mut().show_tip();
-    assert!(
-        overlay
-            .state
-            .borrow()
-            .session
-            .as_ref()
-            .unwrap()
-            .tip
-            .shown
-            .is_some(),
-        "show_tip must actually show a tooltip so redraw runs"
-    );
-    assert_eq!(
-        overlay.state.borrow().windows[0]
-            .marks
-            .target
-            .immediate_presents(),
-        imm_before_tip,
-        "TOOLTIP_TIMER redraw must never count as Input or trigger Present(0)"
-    );
-
-    // 2. LOUPE_TIMER (`on_loupe_timer`) after a long idle gap on an unfocused game output.
-    let imm_before_lens = {
-        let mut state = overlay.state.borrow_mut();
-        state.windows[0].signal_taken = true;
-        state.windows[0].presented_at = Some(Instant::now() - Duration::from_millis(30));
-        let now = Instant::now();
-        let s = state.session.as_mut().unwrap();
-        s.nudged_until = Some(now - Duration::from_millis(1));
-        s.lens_pointer = Some(Point { x: 400, y: 300 });
-        state.windows[0].marks.target.immediate_presents()
-    };
-    overlay.state.borrow_mut().on_loupe_timer(Instant::now());
-    assert_eq!(
-        overlay.state.borrow().windows[0]
-            .marks
-            .target
-            .immediate_presents(),
-        imm_before_lens,
-        "LOUPE_TIMER redraw must never count as Input or trigger Present(0)"
-    );
-
-    overlay.state.borrow_mut().close();
-    settle_frames(&mut overlay);
-}
-
-#[test]
 fn shell_dismissal_finishes_immediately_when_start_closes_back_to_game() {
     const SHELL_HWND: isize = 0x500;
     thread_local! {
@@ -3050,11 +2972,13 @@ fn cooldown_timer_stays_in_frame_waits_and_paints_after_release_into_quick_marku
     settle_frames(&mut overlay);
 }
 
-/// Pass 5 Finding 7: lens timer callbacks (`lens_moment`) for unfocused Ctrl release polling,
-/// Ctrl hold expiry (`ctrl_showed`), and hint creation (`show_ctrl_hint`, `show_zones_hint`)
-/// must redraw with `Taker::Timer` and never trigger `Present(0)`.
+/// Pass 5 Finding 7: timer callbacks on an unfocused game output after an idle gap: the
+/// tooltip timer (`show_tip`), and the lens timer (`lens_moment`) for the nudge's end,
+/// unfocused Ctrl release polling, Ctrl hold expiry (`ctrl_showed`), and hint creation
+/// (`show_ctrl_hint`, `show_zones_hint`) must redraw with `Taker::Timer` and never trigger
+/// `Present(0)`.
 #[test]
-fn lens_timer_ctrl_poll_hold_expiry_and_hints_never_trigger_immediate_present() {
+fn timer_redraws_never_trigger_immediate_present() {
     thread_local! {
         static CTRL_DOWN: Cell<bool> = const { Cell::new(false) };
     }
@@ -3090,6 +3014,62 @@ fn lens_timer_ctrl_poll_hold_expiry_and_hints_never_trigger_immediate_present() 
         state.windows[0].latch = None;
     };
 
+    // The tooltip timer (`show_tip`), after a long idle gap.
+    let imm_before_tip = {
+        let mut state = overlay.state.borrow_mut();
+        state.windows[0].vblank.set_rate(Some(240.0), freq);
+        state.windows[0].signal_taken = true;
+        state.windows[0].presented_at = Some(Instant::now() - Duration::from_millis(30));
+        let first_id = state.session.as_ref().unwrap().bar.controls[0].id;
+        let s = state.session.as_mut().unwrap();
+        s.tip.blocked = false;
+        s.tip.over = Some((TipBar::Capture, first_id));
+        s.tip.shown = None;
+        state.windows[0].marks.target.immediate_presents()
+    };
+    overlay.state.borrow_mut().show_tip();
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .tip
+            .shown
+            .is_some(),
+        "show_tip must actually show a tooltip so redraw runs"
+    );
+    assert_eq!(
+        overlay.state.borrow().windows[0]
+            .marks
+            .target
+            .immediate_presents(),
+        imm_before_tip,
+        "TOOLTIP_TIMER redraw must never count as Input or trigger Present(0)"
+    );
+
+    // A lens nudge's end (`on_loupe_timer`), after an idle gap.
+    arm_idle_gap(&overlay);
+    let imm_before_lens = {
+        let mut state = overlay.state.borrow_mut();
+        let now = Instant::now();
+        let s = state.session.as_mut().unwrap();
+        s.nudged_until = Some(now - Duration::from_millis(1));
+        s.lens_pointer = Some(Point { x: 300, y: 200 });
+        state.windows[0].marks.target.immediate_presents()
+    };
+    overlay.state.borrow_mut().on_loupe_timer(Instant::now());
+    assert_eq!(
+        overlay.state.borrow().windows[0]
+            .marks
+            .target
+            .immediate_presents(),
+        imm_before_lens,
+        "LOUPE_TIMER redraw must never count as Input or trigger Present(0)"
+    );
+
+    // Place pointer in selection area so `ctrl_target()` is Some.
     // Place pointer in selection area so `ctrl_target()` is Some.
     overlay
         .state

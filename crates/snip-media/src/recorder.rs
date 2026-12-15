@@ -2653,7 +2653,8 @@ mod tests {
         r.tx.send(ToFrames::SoundDone(false)).unwrap();
         let (tx, stops) = (r.tx.clone(), Arc::clone(&r.stops));
         let starter = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
+            // A countdown that polled the closed source would call it thousands of times here.
+            std::thread::sleep(Duration::from_millis(50));
             let cb: OnStop = Box::new(move |reason| stops.lock().unwrap().push(reason));
             tx.send(ToFrames::Start(audio::now(), cb)).unwrap();
         });

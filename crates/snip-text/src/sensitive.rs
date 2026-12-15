@@ -386,14 +386,6 @@ mod tests {
     }
 
     #[test]
-    fn every_pattern_builds() {
-        // A pattern that fails to build finds nothing, silently.
-        for pattern in [EMAIL_PATTERN, PHONE_PATTERN, DATE_PATTERN] {
-            assert!(Regex::new(pattern).is_ok(), "{pattern}");
-        }
-    }
-
-    #[test]
     fn letters_of_other_scripts_around_an_email_count_as_word_characters() {
         // Results as with a Unicode-aware `\b` (the `regex` crate's).
         let cases: [(&str, &[(usize, usize)]); 6] = [

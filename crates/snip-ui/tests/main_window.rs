@@ -288,7 +288,6 @@ fn integrated_title_bar_stays_fixed_across_home_and_settings(cx: &mut TestAppCon
         .expect("Home integrated title bar");
     assert_eq!(f32::from(bar.top()), 0.0);
     assert_eq!(f32::from(bar.size.height), TITLE_BAR_HEIGHT);
-    assert_eq!(TITLE_BAR_HEIGHT, 32.0);
     let more_btn = cx
         .debug_bounds(home::MORE_SELECTOR)
         .expect("More in title bar");

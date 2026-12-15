@@ -1173,7 +1173,6 @@ mod tests {
     use super::*;
     use crate::palette::default_style;
     use snip_geometry::Size;
-    use std::time::Instant;
 
     fn p(x: f32, y: f32) -> PointF {
         PointF { x, y }
@@ -1493,7 +1492,9 @@ mod tests {
 
     #[test]
     fn sixty_thousand_point_stroke_is_one_undo_step() {
-        let start = Instant::now();
+        // Each move reads only its new segment (and a chunk's points once it is complete):
+        // a stroke read again on each move would read about 1.8 billion points here.
+        crate::hit::POINTS_READ.with(|n| n.set(0));
         let (mut t, mut d) = setup(Tool::Pen);
         t.on_input(&mut d, Input::Down(p(0.0, 0.0)), NO);
         for i in 1..=60_000 {
@@ -1506,7 +1507,11 @@ mod tests {
         assert_eq!(d.objects().count(), 1);
         assert_eq!(t.undo(&mut d), Effect::Changed);
         assert_eq!(d.objects().count(), 0);
-        assert!(start.elapsed().as_millis() < 200, "{:?}", start.elapsed());
+        let read = crate::hit::POINTS_READ.with(std::cell::Cell::get);
+        assert!(
+            read <= 3 * 60_000,
+            "{read} points read for a 60 000-point stroke"
+        );
     }
 
     #[test]

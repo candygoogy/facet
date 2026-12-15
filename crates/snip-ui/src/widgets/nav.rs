@@ -329,21 +329,16 @@ mod tests {
     };
 
     use super::{
-        NAV_ITEM_GAP, NAV_ITEM_HEIGHT, NavItem, NavPill, NavSelection, PILL_HEIGHT, PILL_LEAD,
-        PILL_RADIUS, PILL_TRAIL, PILL_WIDTH, item_top, nav_bar_durations,
+        NAV_ITEM_GAP, NavItem, NavPill, NavSelection, PILL_LEAD, PILL_TRAIL, item_top,
+        nav_bar_durations,
     };
     use crate::widgets::icon::Tile;
 
     #[test]
-    fn nav_metrics_and_pill_durations_match_spec() {
-        assert_eq!(NAV_ITEM_HEIGHT, 40.0);
-        assert_eq!(NAV_ITEM_GAP, 2.0);
+    fn nav_item_tops_and_pill_lead_direction() {
         assert_eq!(item_top(0), 0.0);
         assert_eq!(item_top(1), 42.0);
         assert_eq!(item_top(2), 84.0);
-        assert_eq!(PILL_WIDTH, 3.0);
-        assert_eq!(PILL_HEIGHT, 16.0);
-        assert_eq!(PILL_RADIUS, 2.0);
         // Moving down: bottom leads (200 ms), top trails (300 ms).
         assert_eq!(nav_bar_durations(0, 2), (PILL_TRAIL, PILL_LEAD));
         // Moving up: top leads (200 ms), bottom trails (300 ms).

@@ -5,7 +5,7 @@
 
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use snip_geometry::Size;
 use snip_media::*;
@@ -277,102 +277,4 @@ fn a_file_the_pass_refuses_is_copied() {
     assert!(std::fs::metadata(&frag.0).unwrap().len() < odd.len() as u64);
     let r = assert_plays(&frag.0);
     assert!(!r.fragmented, "{r:?}");
-}
-
-/// Provisional timing of the pass against the copy on a longer clip of noise (which the
-/// encoder cannot squeeze): `SNIP_FINISH_SECONDS` (default 20) at 1920x1080, 60 fps.
-#[test]
-#[ignore = "timing: run by hand with --ignored --nocapture"]
-fn in_place_against_the_copy_timing() {
-    let seconds: u64 = std::env::var("SNIP_FINISH_SECONDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(20);
-    let size = Size { w: 1920, h: 1080 };
-    let device = GraphicsDevice::new().unwrap();
-    let frag = Clip::new("timing");
-    let noise: Vec<_> = (0..8u32).map(|k| noise_texture(&device, size, k)).collect();
-    let mut writer = VideoWriter::create(&frag.0, size, FPS, &device).unwrap();
-    let silence = vec![0.0f32; AUDIO_RATE as usize / usize::from(FPS) * 2];
-    let start = Instant::now();
-    for n in 0..seconds * u64::from(FPS) {
-        let t = time_of(n, FPS);
-        // Twice real time: the encoder keeps up without dropping.
-        let due = start + Duration::from_nanos(t as u64 * 50);
-        std::thread::sleep(due.saturating_duration_since(Instant::now()));
-        let frame = SourceFrame {
-            texture: noise[(n % 8) as usize].clone(),
-            capture_time: t,
-            content_size: size,
-        };
-        writer.write_frame(&frame, t).unwrap();
-        writer.write_audio(&silence, t).unwrap();
-    }
-    writer.finish().unwrap();
-    let bytes = std::fs::metadata(&frag.0).unwrap().len();
-    let copied = frag.copy("timing-copy");
-    let finished = frag.copy("timing-in-place");
-    let t0 = Instant::now();
-    remux_by_copy(&copied.0, Duration::from_secs(600)).unwrap();
-    let copy_ms = t0.elapsed().as_millis();
-    let t0 = Instant::now();
-    remux_to_plain(&finished.0, Duration::from_secs(600)).unwrap();
-    let in_place_ms = t0.elapsed().as_millis();
-    eprintln!(
-        "{seconds} s, {} MB: copy {copy_ms} ms, in place {in_place_ms} ms (provisional)",
-        bytes >> 20
-    );
-    assert_same_index(&copied.0, &finished.0);
-}
-
-/// A BGRA texture of pseudo-random noise.
-fn noise_texture(
-    device: &GraphicsDevice,
-    size: Size,
-    seed: u32,
-) -> windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
-    use windows::Win32::Graphics::Direct3D11::{
-        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA,
-        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    };
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-    let mut x = 0x9e37_79b9u32 ^ seed.wrapping_mul(0x85eb_ca6b);
-    let bgra: Vec<u8> = (0..size.w * size.h * 4)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            x as u8
-        })
-        .collect();
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: size.w,
-        Height: size.h,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let data = D3D11_SUBRESOURCE_DATA {
-        pSysMem: bgra.as_ptr().cast(),
-        SysMemPitch: size.w * 4,
-        SysMemSlicePitch: 0,
-    };
-    let mut texture = None;
-    // SAFETY: `desc` and `data` describe `bgra`, which outlives the call; the out pointer is
-    // valid.
-    unsafe {
-        device
-            .device()
-            .CreateTexture2D(&desc, Some(&data), Some(&mut texture))
-    }
-    .unwrap();
-    texture.unwrap()
 }

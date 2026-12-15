@@ -942,9 +942,9 @@ fn unified_sheet_and_balanced_44px_command_bar_layout(cx: &mut TestAppContext) {
     let modes = cx.debug_bounds(home::MODE_SELECTOR).expect("Modes");
     let delay = cx.debug_bounds(home::DELAY_SELECTOR).expect("Delay");
 
-    assert_eq!(TITLE_BAR_HEIGHT, 32.0);
     assert_eq!(home::BAR_H, 44.0);
     assert_eq!(home::HOME_HEIGHT, 506.0);
+    assert_eq!(home::STAGE_H, 429.0);
     assert_eq!(f32::from(title.size.height), TITLE_BAR_HEIGHT);
     assert_eq!(f32::from(more.size.height), 28.0);
     assert_eq!(f32::from(more.center().y), 16.0);
@@ -1037,29 +1037,27 @@ fn a_bar_going_away_takes_no_clicks(reduce: bool, tag: &str, cx: &mut TestAppCon
     let cx = open(cx, core.clone(), settings(tag, false));
     cx.update(|_, cx| cx.set_reduce_motion(reduce));
     draw(cx);
-    let resume = cx.debug_bounds(home::RESUME_SELECTOR).expect("Resume");
+    let resume = cx
+        .debug_bounds(home::RESUME_SELECTOR)
+        .unwrap_or_else(|| panic!("{tag}: Resume"));
 
     core.gone.store(true, Ordering::Relaxed);
     cx.deactivate_window();
     cx.update(|window, _| window.activate_window());
     draw(cx);
-    assert!(cx.debug_bounds(home::PROBLEM_SELECTOR).is_some());
+    assert!(cx.debug_bounds(home::PROBLEM_SELECTOR).is_some(), "{tag}");
 
     // The 83 ms cross-fade is over.
     cx.executor().advance_clock(Duration::from_millis(100));
     draw(cx);
     cx.simulate_click(resume.center(), Modifiers::default());
     cx.run_until_parked();
-    assert_eq!(core.resumes.load(Ordering::Relaxed), 0);
+    assert_eq!(core.resumes.load(Ordering::Relaxed), 0, "{tag}");
 }
 
 #[gpui::test]
-fn a_bar_going_away_takes_no_clicks_with_animations(cx: &mut TestAppContext) {
+fn a_bar_going_away_takes_no_clicks_with_and_without_animations(cx: &mut TestAppContext) {
     a_bar_going_away_takes_no_clicks(false, "bar-away-on", cx);
-}
-
-#[gpui::test]
-fn a_bar_going_away_takes_no_clicks_without_animations(cx: &mut TestAppContext) {
     a_bar_going_away_takes_no_clicks(true, "bar-away-off", cx);
 }
 
@@ -1160,11 +1158,11 @@ fn rest_on_new_then_leave(cx: &mut VisualTestContext) {
 }
 
 /// A tooltip fades out as the renderer's do once the pointer leaves: still drawn, at about
-/// half its strength 83 ms on (linear), gone at 167 ms.
+/// half its strength 83 ms on (linear), gone at 167 ms; at once with animation effects off.
 #[gpui::test]
-fn a_tooltip_fades_out_after_the_pointer_leaves(cx: &mut TestAppContext) {
+fn a_tooltip_fades_out_after_the_pointer_leaves(app: &mut TestAppContext) {
     let core = FakeCore::start();
-    let cx = open(cx, core.link(), settings("tip-out", false));
+    let cx = open(app, core.link(), settings("tip-out", false));
     cx.update(|_, cx| cx.set_reduce_motion(false));
     rest_on_new_then_leave(cx);
     assert_eq!(
@@ -1190,16 +1188,16 @@ fn a_tooltip_fades_out_after_the_pointer_leaves(cx: &mut TestAppContext) {
         0,
         "nothing runs once it has gone"
     );
-}
 
-/// With Windows' animation effects off, a tooltip goes at once.
-#[gpui::test]
-fn a_tooltip_goes_at_once_without_animations(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let cx = open(cx, core.link(), settings("tip-out-reduced", false));
+    // With Windows' animation effects off, a tooltip goes at once.
+    let cx = open(app, core.link(), settings("tip-out-reduced", false));
     cx.update(|_, cx| cx.set_reduce_motion(true));
     rest_on_new_then_leave(cx);
-    assert_eq!(tip_opacity(cx), None, "gone as the pointer leaves");
+    assert_eq!(
+        tip_opacity(cx),
+        None,
+        "without animations: gone as the pointer leaves"
+    );
 }
 
 /// Once one toolbar tooltip has opened — even if the user dwells reading it for a full second

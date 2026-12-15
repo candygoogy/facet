@@ -324,45 +324,4 @@ mod tests {
         let names: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(names.len(), 1, "a temporary file was left");
     }
-
-    /// Provisional timing of what a remembered choice costs the thread that gives it: the
-    /// write itself before (read, edit, flush to disk, rename), the hand-over to the writer
-    /// after. Release: `cargo nextest run -p snip-settings --cargo-profile release
-    /// --run-ignored only --no-capture write_cost`
-    #[test]
-    #[ignore = "timing, run by hand"]
-    fn write_cost_timing() {
-        use std::time::Instant;
-        let dir = scratch("timing");
-        let file = dir.join("settings.toml");
-        let seed = format!("{}\n", crate::to_toml(&Settings::default()));
-        std::fs::write(&file, seed).expect("seed");
-        let writer = Writer::start(file.clone());
-        let median = |mut v: Vec<f64>| {
-            v.sort_by(f64::total_cmp);
-            v[v.len() / 2]
-        };
-        let (mut before, mut after) = (Vec::new(), Vec::new());
-        for round in 0..41 {
-            let name = if round % 2 == 0 { "window" } else { "freeform" };
-            let t = Instant::now();
-            write_values(&file, &[mode(name)], |_| true).expect("written");
-            before.push(t.elapsed().as_secs_f64() * 1000.0);
-            let name = if round % 2 == 0 {
-                "rectangle"
-            } else {
-                "window"
-            };
-            let t = Instant::now();
-            writer.write(mode(name), |_| true);
-            after.push(t.elapsed().as_secs_f64() * 1000.0);
-            writer.flush();
-        }
-        println!(
-            "caller's cost of one remembered choice: before (write_values) {:.3} ms, after \
-             (Writer::write) {:.4} ms, medians of 41",
-            median(before),
-            median(after)
-        );
-    }
 }

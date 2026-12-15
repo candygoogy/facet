@@ -1948,7 +1948,8 @@ mod tests {
                 }
             }
         }
-        values.extend((0..200_000).map(|i| i as f32 * 0.001_37 - 3.0));
+        // Every tie, integer edge and clamp end is probed above; a sweep between them.
+        values.extend((0..2_000).map(|i| i as f32 * 0.137 - 3.0));
         for x in values {
             assert_eq!(round_to_u8(x), reference(x), "{x:e} ({:#x})", x.to_bits());
         }

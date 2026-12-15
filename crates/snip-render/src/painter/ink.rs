@@ -67,6 +67,12 @@ pub(crate) struct InkCache {
     summaries: HashMap<u64, (Rc<Summary>, u64)>,
     /// How many summaries were made: for tests that check they are kept.
     summaries_made: usize,
+    /// How many finished chunks were made and how many chunks were drawn: for tests that
+    /// check chunks are kept and the clip skips the rest.
+    #[cfg(feature = "test-support")]
+    chunks_made: usize,
+    #[cfg(feature = "test-support")]
+    chunks_drawn: usize,
     frame: u64,
 }
 
@@ -135,6 +141,12 @@ impl InkCache {
         self.chunks.len()
     }
 
+    /// How many finished chunks were made, and how many chunks were drawn.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn chunk_counts(&self) -> (usize, usize) {
+        (self.chunks_made, self.chunks_drawn)
+    }
+
     /// A new frame starts: when the cache is over its size, drops what the last two frames
     /// did not draw.
     pub(crate) fn next_frame(&mut self) {
@@ -149,6 +161,15 @@ impl InkCache {
         if self.summaries.len() > KEEP_SUMMARIES {
             self.summaries.retain(|_, (_, used)| *used >= recent);
         }
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl crate::renderer::Target {
+    /// How many finished ink chunks it has made, and how many chunks it has drawn, for
+    /// tests that check chunks are kept and a clip skips the others.
+    pub fn ink_chunk_counts(&self) -> (usize, usize) {
+        self.res.ink.chunk_counts()
     }
 }
 
@@ -254,6 +275,10 @@ impl<'a> Painter<'a> {
             if !self.visible(reach) {
                 continue;
             }
+            #[cfg(feature = "test-support")]
+            {
+                self.target.res.ink.chunks_drawn += 1;
+            }
             // The stroke in progress has no summary; its last chunk grows until it has all
             // its segments (the tools repaint it whole then). Skip hashing while growing.
             let growing = summary.is_none() && start == last && chunk.len() <= CHUNK;
@@ -301,6 +326,10 @@ impl<'a> Painter<'a> {
             None => Kept::Plain(geometry),
         };
         res.ink.chunks.insert(key, (kept.clone(), frame));
+        #[cfg(feature = "test-support")]
+        {
+            res.ink.chunks_made += 1;
+        }
         Ok(kept)
     }
 
