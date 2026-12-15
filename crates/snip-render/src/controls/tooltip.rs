@@ -1203,7 +1203,9 @@ mod tests {
         use crate::backdrop::dim_for_theme;
 
         let r = Renderer::new(Backend::Software).unwrap();
-        let (w_img, h_img) = (1920u32, 1080u32);
+        // 576 rows hold every panel: the lowest bottom is 290 + 33 + 48 = 371 px at 150 %,
+        // plus at most 50 px of shadow, so nothing reaches the bottom edge or flips above.
+        let (w_img, h_img) = (1920u32, 576u32);
         let mut bmp = Bitmap::new(Size { w: w_img, h: h_img });
         for (i, px) in bmp.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (i as u32 % w_img, i as u32 / w_img);
