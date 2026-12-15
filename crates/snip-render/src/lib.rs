@@ -134,12 +134,15 @@ pub use flatten::{
     start_flatten_parts,
 };
 pub use overlay::{
-    Changed, ChipsView, DrawingView, ExtractorView, FRAME_REACH_PX, Footprint, LinePiece,
-    LineTemplate, MarkupView, OverlayView, SnapGuides, TOOLBAR_GAP_DIP, TextView, changed_parts,
-    dim_alpha, dim_bands, footprint, line_pieces, line_template, motion_hash, paint_highlight,
-    paint_marks, paint_marks_parts, paint_overlay, paint_picture, prepare_chips, prepare_flyout,
-    prepare_overlay, prepare_overlay_with, prepare_toast, scan_motion_hash, size_label_at,
-    warm_marks, warm_up,
+    Changed, ChipsView, DrawingView, ExtractorView, FRAME_REACH_PX, Footprint, HandlesTemplate,
+    LinePiece, LineTemplate, MarkupView, OverlayView, SelectionDashSpec, SelectionHandlePieces,
+    SelectionLineView, SnapGuides, TOOLBAR_GAP_DIP, TextView, changed_parts, dim_alpha, dim_bands,
+    footprint, handles_template, line_pieces, line_template, motion_hash, paint_dash_strip,
+    paint_highlight, paint_marks, paint_marks_parts, paint_overlay, paint_picture,
+    paint_selection_base, paint_selection_handles, prepare_chips, prepare_flyout, prepare_overlay,
+    prepare_overlay_with, prepare_toast, scan_motion_hash, selection_base_template,
+    selection_dash_pieces, selection_dash_spec, selection_handle_pieces, selection_line_of,
+    size_label_at, warm_marks, warm_up,
 };
 pub use painter::{Backdrop, Dashes, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
 #[cfg(feature = "test-support")]
@@ -151,7 +154,8 @@ pub use pin_chrome::{
 pub use pin_layer::{PinCompositorStats, PinLayer};
 pub use renderer::{
     Backend, CompositorClock, DimSet, Dot, DotOpacity, HighlightEntrance, HintLayer, HintView,
-    Image, Layers, MarksSet, ReadBack, Renderer, SwapSample, Target, ZoneLine, pulse_opacity,
+    Image, Layers, MarksSet, ReadBack, Renderer, SelectionLine, SwapSample, Target, ZoneLine,
+    pulse_opacity,
 };
 
 /// Counts this thread's heap allocations, for unit tests that check a frame's work makes

@@ -853,6 +853,809 @@ pub fn line_pieces(t: &LineTemplate, rect: Rect) -> [LinePiece; 8] {
     ]
 }
 
+/// What the compositor's selection line ([`crate::SelectionLine`]) shows for a rectangle
+/// selection on one frame, in virtual-desktop pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelectionLineView {
+    /// The selection rectangle (virtual-desktop pixels).
+    pub rect: Rect,
+    /// Corner brackets and side handles are shown (`true`: selected rectangle; `false`:
+    /// dragging).
+    pub handles: bool,
+    /// The Text extractor's 1-pixel dashed outline just outside `rect` (`true`) or the
+    /// normal 2-DIP outline just inside `rect` (`false`).
+    pub thin: bool,
+    /// Outer 14-DIP cutout lift shadow is shown (`false` during recording hand-off fade).
+    pub shadow: bool,
+    /// Outline's dash gaps as a share of the selection's gap (`0.0`: solid; `1.0`: dashed).
+    pub gap: f32,
+    /// Outline's clockwise dash step as a share of one dash and gap (`0.0`: at rest).
+    pub step: f32,
+    /// Outline opacity (`0.0` to `1.0`).
+    pub outline_opacity: f32,
+    /// Corner-bracket and side-handle grow progress (`0.0` to `1.0`) when `handles`.
+    pub handle_grow: f32,
+    /// Corner-bracket and side-handle opacity (`0.0` to `1.0`) when `handles`.
+    pub handle_opacity: f32,
+}
+
+/// What the compositor's selection line shows for `selection`, `motion`, `extractor` and
+/// `exiting` (virtual-desktop pixels); `None` when no rectangle selection's marks are shown.
+/// During an unheld exit (`exiting` with no `exiting_marks_fade`), callers keep the line
+/// frozen where it was and fade the layer on the compositor.
+pub fn selection_line_of(
+    selection: &Selection,
+    motion: &Motion,
+    extractor: Option<&ExtractorView<'_>>,
+    exiting: bool,
+) -> Option<SelectionLineView> {
+    let thin = extractor.is_some();
+    let moving = if thin {
+        SelectionMotion::SETTLED
+    } else {
+        motion.marks
+    };
+    let shape = Shape::of(selection).lit_marks(&moving);
+    if exiting {
+        let fade = motion.exiting_marks_fade.filter(|&f| f > 0.0)?;
+        let Shape::Rect(rect, handles) = shape else {
+            return None;
+        };
+        return Some(SelectionLineView {
+            rect,
+            handles,
+            thin: false,
+            shadow: false,
+            gap: 1.0,
+            step: 0.0,
+            outline_opacity: fade,
+            handle_grow: if handles { 0.35 + 0.65 * fade } else { 0.0 },
+            handle_opacity: if handles { fade } else { 0.0 },
+        });
+    }
+    if extractor.is_some_and(|e| !e.marks || e.lines.is_some()) {
+        return None;
+    }
+    let Shape::Rect(rect, handles) = shape else {
+        return None;
+    };
+    let (gap, step, handle_grow, handle_opacity) = if handles {
+        let (grow, opacity) = moving.handles.unwrap_or((1.0, 1.0));
+        (
+            moving.gap.unwrap_or(1.0),
+            moving.step.unwrap_or(0.0),
+            grow,
+            opacity,
+        )
+    } else {
+        (1.0, 0.0, 0.0, 0.0)
+    };
+    Some(SelectionLineView {
+        rect,
+        handles,
+        thin,
+        shadow: true,
+        gap,
+        step,
+        outline_opacity: 1.0,
+        handle_grow,
+        handle_opacity,
+    })
+}
+
+/// The [`Marks`] parameters for `scale_percent` and `thin` (Text extractor's 1-pixel line).
+fn selection_marks_style(scale_percent: u32, thin: bool) -> Marks {
+    let px = |dip: f32| dip_to_px(dip, scale_percent) as f32;
+    if thin {
+        Marks {
+            width: 1.0,
+            halo: 1.0,
+            dashes: Dashes {
+                dash: px(THIN_DASH_DIP).max(1.0),
+                gap: px(THIN_GAP_DIP).max(1.0),
+                offset: 0.0,
+            },
+        }
+    } else {
+        Marks {
+            width: px(OUTLINE_DIP).max(1.0),
+            halo: px(HALO_DIP).max(1.0),
+            dashes: OUTLINE_DASHES,
+        }
+    }
+}
+
+/// The centre line of a rectangle selection's outline: inset by half the white width for a
+/// normal selection, or expanded by half a pixel outside `rect` for the Text extractor.
+fn selection_outline_line(rect: Rect, width: f32, thin: bool) -> RectF {
+    if thin {
+        RectF::from(rect).grow(width / 2.0)
+    } else {
+        inset(RectF::from(rect), width / 2.0)
+    }
+}
+
+/// [`LineTemplate`] for the selection line's base layer (cutout shadow and outline dark
+/// halo) at `scale_percent` and `thin`.
+pub fn selection_base_template(scale_percent: u32, thin: bool) -> LineTemplate {
+    let marks = selection_marks_style(scale_percent, thin);
+    let out = marks_reach(scale_percent).max(dip_to_px(CUTOUT_SHADOW_REACH_DIP, scale_percent)) + 2;
+    let inner = if thin {
+        (marks.halo as i32).max(1) + 2
+    } else {
+        ((marks.width + marks.halo) as i32).max(1) + 2
+    };
+    const RUN: i32 = 8;
+    let side = 2 * inner + 2 * RUN;
+    LineTemplate {
+        out,
+        inner,
+        window: Rect {
+            left: out,
+            top: out,
+            right: out + side,
+            bottom: out + side,
+        },
+        size: 2 * out + side,
+    }
+}
+
+/// Paints the selection line's uniform base layer (cutout lift shadow and solid outline
+/// dark halo) round `window` into the template surface of [`selection_base_template`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "selection base look parameters match overlay painting"
+)]
+pub fn paint_selection_base(
+    p: &mut Painter<'_>,
+    window: Rect,
+    scale_percent: u32,
+    dim: f32,
+    dark: bool,
+    thin: bool,
+    shadow: bool,
+    outline_opacity: f32,
+) {
+    let marks = selection_marks_style(scale_percent, thin);
+    let shadow_opacity = if shadow && dim > 0.0 {
+        (dim / dim_for_theme(dark)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if shadow_opacity > 0.0 {
+        p.glow_around_rect(
+            window,
+            dip_to_px(CUTOUT_SHADOW_REACH_DIP, scale_percent),
+            &CUTOUT_SHADOW_STOPS,
+            DIM_RGB,
+            shadow_opacity,
+        );
+    }
+    if outline_opacity > 0.0 {
+        let line = selection_outline_line(window, marks.width, thin);
+        marks.outline_halo(p, line, outline_opacity);
+    }
+}
+
+/// The integer pixel dash specification for the compositor's dashed white outline
+/// ([`selection_dash_spec`], [`selection_dash_pieces`], [`paint_dash_strip`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionDashSpec {
+    /// White line thickness in physical pixels (`>= 1`).
+    pub width: u32,
+    /// Lit dash run length in physical pixels (`>= 1`).
+    pub dash: u32,
+    /// Transparent gap length in physical pixels (`0`: solid white line).
+    pub gap: u32,
+    /// Pattern period (`dash + gap`, `>= 1`).
+    pub period: u32,
+    /// Clockwise pattern offset in physical pixels (`0..period`).
+    pub skip: i32,
+    /// `true` when the white outline sits outside `rect` (Text extractor), `false` inside.
+    pub outside: bool,
+    /// Premultiplied white alpha byte (`0..=255`).
+    pub alpha: u8,
+}
+
+/// Computes the exact pixel [`SelectionDashSpec`] matching [`Marks::outline_white`] and
+/// [`Painter::stroke_rect_dashed_faded`].
+pub fn selection_dash_spec(
+    scale_percent: u32,
+    thin: bool,
+    gap: f32,
+    step: f32,
+    opacity: f32,
+) -> SelectionDashSpec {
+    let marks = selection_marks_style(scale_percent, thin);
+    let width_f = marks.width;
+    let width = width_f.round().max(1.0) as u32;
+    let alpha = (255.0 * opacity.clamp(0.0, 1.0)).round() as u8;
+    let d = marks.dashes;
+    let px = |v: f32| (v * width_f).round().max(0.0) as u32;
+    if gap <= 0.0 {
+        let period = (px(d.dash).max(1) + px(d.gap)).max(1);
+        return SelectionDashSpec {
+            width,
+            dash: period,
+            gap: 0,
+            period,
+            skip: 0,
+            outside: thin,
+            alpha,
+        };
+    }
+    let period_units = d.dash + d.gap;
+    let gap_units = d.gap * gap.min(1.0);
+    let dash_units = period_units - gap_units;
+    let offset = d.offset - period_units * step;
+    let dash = px(dash_units).max(1);
+    let gap_px = px(gap_units);
+    let period = dash + gap_px;
+    let skip = (offset * width_f).rem_euclid(period as f32).round() as i32 % period as i32;
+    SelectionDashSpec {
+        width,
+        dash,
+        gap: gap_px,
+        period,
+        skip,
+        outside: thin,
+        alpha,
+    }
+}
+
+/// Builds the premultiplied-BGRA horizontal (`length × spec.width`) or vertical
+/// (`spec.width × length`) dash strip bitmap for [`SelectionDashSpec`].
+pub fn paint_dash_strip(horizontal: bool, spec: &SelectionDashSpec, length: u32) -> Bitmap {
+    let length = length.max(1);
+    let w_px = spec.width.max(1);
+    let size = if horizontal {
+        Size { w: length, h: w_px }
+    } else {
+        Size { w: w_px, h: length }
+    };
+    let mut bmp = Bitmap::new(size);
+    if spec.alpha == 0 {
+        return bmp;
+    }
+    let lit = [spec.alpha; 4];
+    let period = spec.period.max(1);
+    if horizontal {
+        let row_bytes = (length as usize) * 4;
+        for x in 0..length {
+            if x % period < spec.dash {
+                let off = (x as usize) * 4;
+                bmp.bgra[off..off + 4].copy_from_slice(&lit);
+            }
+        }
+        for y in 1..w_px as usize {
+            let dst = y * row_bytes;
+            bmp.bgra.copy_within(0..row_bytes, dst);
+        }
+    } else {
+        for y in 0..length {
+            if y % period < spec.dash {
+                let row = (y * w_px) as usize * 4;
+                for x in 0..w_px as usize {
+                    let off = row + x * 4;
+                    bmp.bgra[off..off + 4].copy_from_slice(&lit);
+                }
+            }
+        }
+    }
+    bmp
+}
+
+/// The four dashed white outline pieces (`[top, right, bottom, left]`) for `rect` (window
+/// pixels) on a monitor of `monitor_size`: `top` and `bottom` index into the horizontal
+/// strip of length `monitor_size.w + spec.period`, `right` and `left` into the vertical
+/// strip of length `monitor_size.h + spec.period`. Every piece has scale `(1, 1)` and
+/// matches [`Painter::stroke_rect_dashed_faded`] pixel for pixel.
+pub fn selection_dash_pieces(
+    spec: &SelectionDashSpec,
+    rect: Rect,
+    monitor_size: Size,
+) -> [LinePiece; 4] {
+    let empty = LinePiece {
+        clip: Rect::default(),
+        scale: (1, 1),
+        offset: (0, 0),
+    };
+    if rect.is_empty() || spec.alpha == 0 || monitor_size.w == 0 || monitor_size.h == 0 {
+        return [empty; 4];
+    }
+    let w_px = spec.width as i32;
+    let o = if spec.outside {
+        grow_px(rect, w_px)
+    } else {
+        rect
+    };
+    let mon = Rect {
+        left: 0,
+        top: 0,
+        right: i32::try_from(monitor_size.w).unwrap_or(i32::MAX),
+        bottom: i32::try_from(monitor_size.h).unwrap_or(i32::MAX),
+    };
+    let period = spec.period.max(1) as i32;
+    let dash = spec.dash as i32;
+    let skip = spec.skip;
+
+    let horiz = |band: Rect, phase_at: i32| -> LinePiece {
+        let Some(v) = band.intersect(&mon).filter(|r| !r.is_empty()) else {
+            return empty;
+        };
+        let sx = (v.left - phase_at).rem_euclid(period);
+        LinePiece {
+            clip: Rect {
+                left: sx,
+                top: 0,
+                right: sx + (v.right - v.left),
+                bottom: v.bottom - v.top,
+            },
+            scale: (1, 1),
+            offset: (v.left - sx, v.top),
+        }
+    };
+    let vert = |band: Rect, phase_at: i32| -> LinePiece {
+        let Some(v) = band.intersect(&mon).filter(|r| !r.is_empty()) else {
+            return empty;
+        };
+        let sy = (v.top - phase_at).rem_euclid(period);
+        LinePiece {
+            clip: Rect {
+                left: 0,
+                top: sy,
+                right: v.right - v.left,
+                bottom: sy + (v.bottom - v.top),
+            },
+            scale: (1, 1),
+            offset: (v.left, v.top - sy),
+        }
+    };
+
+    let top = horiz(
+        Rect {
+            bottom: (o.top + w_px).min(o.bottom),
+            ..o
+        },
+        o.left - skip,
+    );
+    let right = vert(
+        Rect {
+            left: (o.right - w_px).max(o.left),
+            ..o
+        },
+        o.top - skip,
+    );
+    let bottom = horiz(
+        Rect {
+            top: (o.bottom - w_px).max(o.top),
+            ..o
+        },
+        o.right - dash + skip,
+    );
+    let left = vert(
+        Rect {
+            right: (o.left + w_px).min(o.right),
+            ..o
+        },
+        o.bottom - dash + skip,
+    );
+    [top, right, bottom, left]
+}
+
+/// Layout of the small template surface holding the selection's corner brackets and side
+/// pills (halo and white passes) for one `(scale_percent, thin, grow)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HandlesTemplate {
+    /// Surface dimensions in physical pixels.
+    pub size: Size,
+    /// Padding outside the template rectangle in each corner box.
+    pub out: i32,
+    /// How far a corner bracket's halo reaches inward from the rectangle's edge.
+    pub corner_in: i32,
+    /// Side length of the square halo and white corner boxes (`white` starts at `x = corner_box`).
+    pub corner_box: i32,
+    /// Template rectangle in the halo corner box (`[0..corner_box, 0..corner_box]`).
+    pub window: Rect,
+    /// Whether corner brackets have non-zero length (`grown >= 0.5`).
+    pub brackets_shown: bool,
+    /// Outline centre-line inset from the rectangle's outer edge (`-0.5` for `thin`).
+    inset_f: f32,
+    /// Corner bracket stroke thickness in pixels.
+    thick: f32,
+    /// Corner bracket arm length (minus half thickness) when apart.
+    arm: f32,
+    /// Minimum side length for side pills to show.
+    room: f32,
+    /// Straight horizontal/vertical bracket arm reach inward from the rectangle's edge,
+    /// for bridging tiny rectangles where corners meet.
+    straight_in: i32,
+    /// Horizontal pill cell dimensions and row origin `y` (`[halo_even, halo_odd, white_even, white_odd]`).
+    h_pill: (i32, i32, i32),
+    /// Vertical pill cell dimensions and row origin `y` (`[halo_even, halo_odd, white_even, white_odd]`).
+    v_pill: (i32, i32, i32),
+    /// Pill length and thickness in pixels.
+    pill_long: f32,
+    pill_short: f32,
+    /// Dark halo width in pixels.
+    halo: f32,
+}
+
+/// Computes the [`HandlesTemplate`] layout for `scale_percent`, `thin` and `grow` (`0.0..=1.0`).
+pub fn handles_template(scale_percent: u32, thin: bool, grow: f32) -> HandlesTemplate {
+    let px = |dip: f32| dip_to_px(dip, scale_percent) as f32;
+    let marks = selection_marks_style(scale_percent, thin);
+    let thick = px(BRACKET_DIP);
+    let halo = marks.halo;
+    let inset_f = if thin { -0.5 } else { marks.width / 2.0 };
+    let grow = grow.clamp(0.0, 1.0);
+    let max_arm = (px(BRACKET_ARM_DIP) - thick / 2.0).max(0.0);
+    let grown = px(BRACKET_ARM_DIP) * grow;
+    let brackets_shown = grown >= 0.5;
+    let arm = (grown - thick / 2.0).max(0.0);
+    let max_pill_long = px(PILL_LENGTH_DIP);
+    let max_pill_short = px(PILL_DIP);
+    let pill_scale = 0.5 + 0.5 * grow;
+    let pill_long = max_pill_long * pill_scale;
+    let pill_short = max_pill_short * pill_scale;
+    let room = 2.0 * px(BRACKET_ARM_DIP) + px(PILL_LENGTH_DIP) + 2.0 * px(PILL_ROOM_DIP);
+    let out = ((thick.max(max_pill_short) / 2.0 + halo - inset_f).ceil() as i32).max(0) + 2;
+    let reach_in = |a: f32| {
+        ((inset_f + a + thick / 2.0 + halo).ceil() as i32)
+            .max((inset_f + a + thick).ceil() as i32)
+            .max(1)
+            + 2
+    };
+    // Box dimensions use full `grow = 1.0` so handle-grow / recording-retract animations
+    // reuse one virtual surface without reallocating it per frame.
+    let box_in = reach_in(max_arm);
+    let corner_in = reach_in(arm).min(box_in);
+    let corner_side = 2 * box_in + 8;
+    let corner_box = 2 * out + corner_side;
+    let window = Rect {
+        left: out,
+        top: out,
+        right: out + corner_side,
+        bottom: out + corner_side,
+    };
+    let straight_start = (inset_f + thick / 2.0 + halo).ceil() as i32;
+    let straight_end = (inset_f + arm).floor() as i32;
+    let straight_in = if straight_end > straight_start {
+        straight_end
+    } else {
+        0
+    };
+    let h_pill_w = (max_pill_long + 2.0 * halo).ceil() as i32 + 4;
+    let h_pill_h = (max_pill_short + 2.0 * halo).ceil() as i32 + 4;
+    let v_pill_w = h_pill_h;
+    let v_pill_h = h_pill_w;
+    let h_y = corner_box;
+    let v_y = h_y + h_pill_h;
+    let total_w = (2 * corner_box).max(4 * h_pill_w).max(4 * v_pill_w).max(1) as u32;
+    let total_h = (v_y + v_pill_h).max(1) as u32;
+    HandlesTemplate {
+        size: Size {
+            w: total_w,
+            h: total_h,
+        },
+        out,
+        corner_in,
+        corner_box,
+        window,
+        brackets_shown,
+        inset_f,
+        thick,
+        arm,
+        room,
+        straight_in,
+        h_pill: (h_pill_w, h_pill_h, h_y),
+        v_pill: (v_pill_w, v_pill_h, v_y),
+        pill_long,
+        pill_short,
+        halo,
+    }
+}
+
+/// Paints the corner brackets and side pills (halo and white passes) into the template
+/// surface laid out by `t` at `opacity` (`0.0` to `1.0`).
+pub fn paint_selection_handles(p: &mut Painter<'_>, t: &HandlesTemplate, opacity: f32) {
+    if opacity <= 0.0 {
+        return;
+    }
+    let dark = faded(HALO, opacity);
+    let white = faded(WHITE, opacity);
+    let arm = t.arm;
+    let thick = t.thick;
+    let halo = t.halo;
+    if t.brackets_shown {
+        for (dx, width, color) in [(0, thick + 2.0 * halo, dark), (t.corner_box, thick, white)] {
+            let tw = t.window.translate(dx, 0);
+            let line = RectF {
+                left: tw.left as f32 + t.inset_f,
+                top: tw.top as f32 + t.inset_f,
+                right: tw.right as f32 - t.inset_f,
+                bottom: tw.bottom as f32 - t.inset_f,
+            };
+            let brackets = [
+                (line.left, line.top, 1.0, 1.0),
+                (line.right, line.top, -1.0, 1.0),
+                (line.right, line.bottom, -1.0, -1.0),
+                (line.left, line.bottom, 1.0, -1.0),
+            ]
+            .map(|(x, y, sx, sy)| {
+                [
+                    PointF { x, y: y + sy * arm },
+                    PointF { x, y },
+                    PointF { x: x + sx * arm, y },
+                ]
+            });
+            let slices: [&[PointF]; 4] = [&brackets[0], &brackets[1], &brackets[2], &brackets[3]];
+            if let Some(geom) = p.build_polylines(&slices, false) {
+                p.stroke_path_round(&geom, width, color);
+            }
+        }
+    }
+    let edge_phase = t.inset_f.rem_euclid(1.0);
+    let (hw, hh, hy) = t.h_pill;
+    for slot in 0..4i32 {
+        let is_white = slot >= 2;
+        let odd = (slot % 2) != 0;
+        let cx = (slot * hw + hw / 2) as f32 + if odd { 0.5 } else { 0.0 };
+        let cy = (hy + hh / 2) as f32 + edge_phase;
+        let r = RectF {
+            left: cx - t.pill_long / 2.0,
+            top: cy - t.pill_short / 2.0,
+            right: cx + t.pill_long / 2.0,
+            bottom: cy + t.pill_short / 2.0,
+        };
+        if is_white {
+            p.fill_round_rect(r, t.pill_short / 2.0, white);
+        } else {
+            p.fill_round_rect(r.grow(halo), t.pill_short / 2.0 + halo, dark);
+        }
+    }
+    let (vw, vh, vy) = t.v_pill;
+    for slot in 0..4i32 {
+        let is_white = slot >= 2;
+        let odd = (slot % 2) != 0;
+        let cx = (slot * vw + vw / 2) as f32 + edge_phase;
+        let cy = (vy + vh / 2) as f32 + if odd { 0.5 } else { 0.0 };
+        let r = RectF {
+            left: cx - t.pill_short / 2.0,
+            top: cy - t.pill_long / 2.0,
+            right: cx + t.pill_short / 2.0,
+            bottom: cy + t.pill_long / 2.0,
+        };
+        if is_white {
+            p.fill_round_rect(r, t.pill_short / 2.0, white);
+        } else {
+            p.fill_round_rect(r.grow(halo), t.pill_short / 2.0 + halo, dark);
+        }
+    }
+}
+
+/// The handle pieces of [`selection_handle_pieces`]: eight halo pieces (four corners, then
+/// top, bottom, left and right side pills or tiny-rect bridges) drawn below the dashed white
+/// line, and eight matching white pieces drawn above it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionHandlePieces {
+    /// Four corner halos and four pill/bridge halos (below the dashed white outline).
+    pub halo: [LinePiece; 8],
+    /// Four corner whites and four pill/bridge whites (above the dashed white outline).
+    pub white: [LinePiece; 8],
+}
+
+/// Computes the 8 halo and 8 white pieces of template `t` for `rect` (window pixels),
+/// matching [`paint_frame`]'s corner brackets and side pills without overlapping pieces.
+pub fn selection_handle_pieces(t: &HandlesTemplate, rect: Rect) -> SelectionHandlePieces {
+    let empty = LinePiece {
+        clip: Rect::default(),
+        scale: (1, 1),
+        offset: (0, 0),
+    };
+    if rect.is_empty() {
+        return SelectionHandlePieces {
+            halo: [empty; 8],
+            white: [empty; 8],
+        };
+    }
+    let (w, h) = (rect.width() as i32, rect.height() as i32);
+    let line_w = (w as f32 - 2.0 * t.inset_f).max(0.0);
+    let line_h = (h as f32 - 2.0 * t.inset_f).max(0.0);
+    let apart_x = line_w / 2.0 - t.arm >= t.thick;
+    let apart_y = line_h / 2.0 - t.arm >= t.thick;
+    let (l, tp, r, b) = (rect.left, rect.top, rect.right, rect.bottom);
+    let tw = t.window;
+    let o = t.out;
+
+    // Corner inward reach along each axis: full `corner_in` when apart; when corners meet
+    // on a tiny rectangle, split at the midpoint (clamped to the straight segment so a
+    // middle bridge fills any remaining pixels up to `2 * (arm + thick)`).
+    let split = |side: i32, apart: bool| -> (i32, i32, i32) {
+        if apart {
+            let a = t.corner_in.min(side / 2).max(0);
+            let b = t.corner_in.min(side - a).max(0);
+            (a, b, 0)
+        } else {
+            let cap = if t.straight_in > 0 {
+                t.straight_in
+            } else {
+                t.corner_in
+            };
+            let a = (side / 2).min(cap).max(0);
+            let b = (side - a).min(cap).max(0);
+            (a, b, (side - a - b).max(0))
+        }
+    };
+    let (left_in, right_in, bridge_x) = split(w, apart_x);
+    let (top_in, bot_in, bridge_y) = split(h, apart_y);
+
+    let pass = |white: bool| -> [LinePiece; 8] {
+        let dx_box = if white { t.corner_box } else { 0 };
+        let c = |left: i32, top: i32, right: i32, bottom: i32, ox: i32, oy: i32| {
+            if !t.brackets_shown || left >= right || top >= bottom {
+                empty
+            } else {
+                LinePiece {
+                    clip: Rect {
+                        left: left + dx_box,
+                        top,
+                        right: right + dx_box,
+                        bottom,
+                    },
+                    scale: (1, 1),
+                    offset: (ox - dx_box, oy),
+                }
+            }
+        };
+        let tl = c(
+            tw.left - o,
+            tw.top - o,
+            tw.left + left_in,
+            tw.top + top_in,
+            l - tw.left,
+            tp - tw.top,
+        );
+        let tr = c(
+            tw.right - right_in,
+            tw.top - o,
+            tw.right + o,
+            tw.top + top_in,
+            r - tw.right,
+            tp - tw.top,
+        );
+        let bl = c(
+            tw.left - o,
+            tw.bottom - bot_in,
+            tw.left + left_in,
+            tw.bottom + o,
+            l - tw.left,
+            b - tw.bottom,
+        );
+        let br = c(
+            tw.right - right_in,
+            tw.bottom - bot_in,
+            tw.right + o,
+            tw.bottom + o,
+            r - tw.right,
+            b - tw.bottom,
+        );
+
+        let (hw, hh, hy) = t.h_pill;
+        let (vw, vh, vy) = t.v_pill;
+        let base_slot = if white { 2 } else { 0 };
+        let h_pill_at = |line_y: f32| -> LinePiece {
+            let odd = (l + r).rem_euclid(2) != 0;
+            let slot = base_slot + i32::from(odd);
+            let cell_x = slot * hw;
+            let cx_int = cell_x + hw / 2;
+            let cy_int = hy + hh / 2;
+            let mid_x_floor = (l + r).div_euclid(2);
+            let y_floor = line_y.floor() as i32;
+            LinePiece {
+                clip: Rect {
+                    left: cell_x,
+                    top: hy,
+                    right: cell_x + hw,
+                    bottom: hy + hh,
+                },
+                scale: (1, 1),
+                offset: (mid_x_floor - cx_int, y_floor - cy_int),
+            }
+        };
+        let v_pill_at = |line_x: f32| -> LinePiece {
+            let odd = (tp + b).rem_euclid(2) != 0;
+            let slot = base_slot + i32::from(odd);
+            let cell_x = slot * vw;
+            let cx_int = cell_x + vw / 2;
+            let cy_int = vy + vh / 2;
+            let x_floor = line_x.floor() as i32;
+            let mid_y_floor = (tp + b).div_euclid(2);
+            LinePiece {
+                clip: Rect {
+                    left: cell_x,
+                    top: vy,
+                    right: cell_x + vw,
+                    bottom: vy + vh,
+                },
+                scale: (1, 1),
+                offset: (x_floor - cx_int, mid_y_floor - cy_int),
+            }
+        };
+
+        let (top_mid, bot_mid) = if line_w >= t.room {
+            (
+                h_pill_at(tp as f32 + t.inset_f),
+                h_pill_at(b as f32 - t.inset_f),
+            )
+        } else if t.brackets_shown && !apart_x && bridge_x > 0 && t.straight_in > 0 {
+            let sx = tw.left + t.straight_in - 1 + dx_box;
+            let top_b = LinePiece {
+                clip: Rect {
+                    left: sx,
+                    top: tw.top - o,
+                    right: sx + 1,
+                    bottom: tw.top + top_in,
+                },
+                scale: (bridge_x, 1),
+                offset: (l + left_in - sx * bridge_x, tp - tw.top),
+            };
+            let bot_b = LinePiece {
+                clip: Rect {
+                    left: sx,
+                    top: tw.bottom - bot_in,
+                    right: sx + 1,
+                    bottom: tw.bottom + o,
+                },
+                scale: (bridge_x, 1),
+                offset: (l + left_in - sx * bridge_x, b - tw.bottom),
+            };
+            (top_b, bot_b)
+        } else {
+            (empty, empty)
+        };
+
+        let (left_mid, right_mid) = if line_h >= t.room {
+            (
+                v_pill_at(l as f32 + t.inset_f),
+                v_pill_at(r as f32 - t.inset_f),
+            )
+        } else if t.brackets_shown && !apart_y && bridge_y > 0 && t.straight_in > 0 {
+            let sy = tw.top + t.straight_in - 1;
+            let left_b = LinePiece {
+                clip: Rect {
+                    left: tw.left - o + dx_box,
+                    top: sy,
+                    right: tw.left + left_in + dx_box,
+                    bottom: sy + 1,
+                },
+                scale: (1, bridge_y),
+                offset: (l - tw.left - dx_box, tp + top_in - sy * bridge_y),
+            };
+            let right_b = LinePiece {
+                clip: Rect {
+                    left: tw.right - right_in + dx_box,
+                    top: sy,
+                    right: tw.right + o + dx_box,
+                    bottom: sy + 1,
+                },
+                scale: (1, bridge_y),
+                offset: (r - tw.right - dx_box, tp + top_in - sy * bridge_y),
+            };
+            (left_b, right_b)
+        } else {
+            (empty, empty)
+        };
+
+        [tl, tr, bl, br, top_mid, bot_mid, left_mid, right_mid]
+    };
+
+    SelectionHandlePieces {
+        halo: pass(false),
+        white: pass(true),
+    }
+}
+
 /// The top layer of one monitor's overlay window, transparent but for what lies over the
 /// dim: the selection's marks, the size label, the Window-mode message and the bars (whose
 /// acrylic still shows the frozen picture dimmed by `view.dim` around the hole). The dim of
@@ -1052,7 +1855,9 @@ fn paint_overlay_in(
         glow(p);
         // During a recording hand-off, smoothly retract and fade the selection's brackets,
         // side pills and dashed border right as the 2-DIP accent recording border fades in.
-        if let Some(fade) = view.motion.exiting_marks_fade
+        // On the marks layer, the compositor's selection line owns this fade.
+        if !marks_only
+            && let Some(fade) = view.motion.exiting_marks_fade
             && fade > 0.0
             && let Shape::Rect(r, handles) = shape
             && touches(grow_px(*r, marks_reach(scale)))
@@ -1190,30 +1995,55 @@ fn paint_overlay_in(
     match shape {
         _ if !marks_touch || marks_hidden => {}
         Shape::Rect(r, handles) => {
-            if shadow_opacity > 0.0 {
-                p.glow_around_rect(
-                    *r,
-                    shadow_reach,
-                    &CUTOUT_SHADOW_STOPS,
-                    DIM_RGB,
-                    shadow_opacity,
-                );
-            }
             // The Text extractor's thin outline lies just outside the edge.
             let line = if thin {
                 RectF::from(*r).grow(marks.width / 2.0)
             } else {
                 inset(RectF::from(*r), marks.width / 2.0)
             };
-            if *handles {
-                let snap = view
-                    .markup
-                    .snap_guides
-                    .filter(|g| !g.is_point() && g.fade > 0)
-                    .map(|g| (*r, g, accent));
-                paint_frame(p, line, &marks, &px, FrameLook::of(&moving), snap);
+            let compositor_line = marks_only && !extractor.is_some_and(|e| e.lines.is_some());
+            if compositor_line {
+                // On the marks layer, the compositor's selection line owns the cutout shadow,
+                // outline halo, dashed white outline, corner brackets and side handles so they
+                // commit atomically with the dim bands. Paint only the magnetic snap overlay
+                // (luminous snapped edges + handles above them + accent bracket) when snapped.
+                if *handles
+                    && let Some(guides) = view
+                        .markup
+                        .snap_guides
+                        .filter(|g| !g.is_point() && g.fade > 0)
+                {
+                    paint_snap_frame_overlay(
+                        p,
+                        *r,
+                        line,
+                        &marks,
+                        &px,
+                        FrameLook::of(&moving),
+                        guides,
+                        accent,
+                    );
+                }
             } else {
-                marks.rect(p, line);
+                if shadow_opacity > 0.0 {
+                    p.glow_around_rect(
+                        *r,
+                        shadow_reach,
+                        &CUTOUT_SHADOW_STOPS,
+                        DIM_RGB,
+                        shadow_opacity,
+                    );
+                }
+                if *handles {
+                    let snap = view
+                        .markup
+                        .snap_guides
+                        .filter(|g| !g.is_point() && g.fade > 0)
+                        .map(|g| (*r, g, accent));
+                    paint_frame(p, line, &marks, &px, FrameLook::of(&moving), snap);
+                } else {
+                    marks.rect(p, line);
+                }
             }
         }
         // Over a window, the line is the compositor's zone line, and nothing of it is drawn
@@ -2225,10 +3055,9 @@ pub struct Footprint {
     toast: Option<(u64, Rect)>,
     /// The same of the lasting notice under the capture bar.
     notice: Option<(u64, Rect)>,
-    /// Magnetic snap guides and the area they paint (including any tinted corner bracket).
-    snap_guides: Option<(SnapGuides, Rect)>,
-    /// Selection frame fade-out opacity (by bits) during a recording hand-off (`view.exiting`).
-    exiting_marks_fade: Option<u32>,
+    /// Magnetic snap guides, whether handles are shown, and the area they paint (including any
+    /// tinted corner bracket).
+    snap_guides: Option<(SnapGuides, bool, Rect)>,
     /// A hash of the colour picker bar's value (its ink), and where it paints: kept out of
     /// the bar's slot, so a live colour that follows the pointer repaints only the value.
     bar_value: Option<(u64, Rect)>,
@@ -2241,6 +3070,7 @@ pub struct Footprint {
 struct ExtractorPrint {
     /// The glow: its turn, width and opacity, by their bits.
     glow: Option<[u32; 3]>,
+    /// Whether the extractor's thin marks are shown alongside its lines overlay.
     marks: bool,
     /// The lines shown, by their id, and the read picture's top-left.
     lines: Option<(u64, Point)>,
@@ -2287,12 +3117,10 @@ struct Whole {
 #[derive(Debug, Clone, PartialEq)]
 enum Mark {
     None,
-    /// A rectangle selected (`handles`) or being dragged; its marks' outer edge is `line`.
-    Rect {
-        rect: Rect,
-        handles: bool,
-        line: Rect,
-    },
+    /// A rectangle selected or being dragged: its outline, shadow and handles live in the
+    /// compositor's selection line, so the marks layer only depends on its hole (for acrylic,
+    /// glows, flashes and Text extractor overlays).
+    Rect(Rect),
     /// The light over the window or zone lit, where it is: no marks (its line is the
     /// compositor's zone line), but the hole the bars' acrylic shows round.
     Light(Rect),
@@ -3091,11 +3919,7 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
     let shape = Shape::of(view.selection).lit_marks(&moving);
     let mark = match &shape {
         Shape::None => Mark::None,
-        Shape::Rect(rect, handles) => Mark::Rect {
-            rect: *rect,
-            handles: *handles,
-            line: *rect,
-        },
+        Shape::Rect(rect, _) => Mark::Rect(*rect),
         // The compositor's zone line, not the marks': only the light, which the bars'
         // acrylic shows round.
         Shape::Window(rect) => Mark::Light(*rect),
@@ -3174,9 +3998,9 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
         && let Some(g) = view.markup.snap_guides
     {
         if g.is_point() {
-            snap_point_area(g, scale).map(|area| (g, area))
-        } else if let Shape::Rect(r, _) = &shape {
-            snap_guides_area(*r, g, scale).map(|area| (g, area))
+            snap_point_area(g, scale).map(|area| (g, false, area))
+        } else if let Shape::Rect(r, handles) = &shape {
+            snap_guides_area(*r, g, scale).map(|area| (g, *handles, area))
         } else {
             None
         }
@@ -3253,12 +4077,6 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
         toast: view.markup.toast.map(toast_print),
         notice: view.markup.notice.map(toast_print),
         snap_guides,
-        exiting_marks_fade: view
-            .exiting
-            .then_some(view.motion.exiting_marks_fade)
-            .flatten()
-            .filter(|f| *f > 0.0)
-            .map(f32::to_bits),
         bar_value,
         bars,
     }
@@ -3361,21 +4179,14 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
                     .map(|(_, r)| *r),
             );
         }
-        let marks_shown = !now.whole.exiting && !now.extractor.as_ref().is_some_and(|e| !e.marks);
-        if marks_shown {
-            let shadow_reach = dip_to_px(CUTOUT_SHADOW_REACH_DIP, now.whole.scale);
-            for mark in [&before.mark, &now.mark] {
-                if let Mark::Rect { line, .. } = mark {
-                    parts.extend(ring_outside(*line, shadow_reach));
-                }
-            }
-        }
+        // Cutout lift shadow for `Mark::Rect` is owned by the compositor's selection line,
+        // so `dim` changes no longer dirty the rectangle's shadow ring on the marks layer.
         if before.extractor.as_ref().is_some_and(|e| e.lines.is_some())
             || now.extractor.as_ref().is_some_and(|e| e.lines.is_some())
         {
             for mark in [&before.mark, &now.mark] {
-                if let Mark::Rect { rect, .. } = mark {
-                    parts.push(grow_px(*rect, 1));
+                if let Mark::Rect(rect) = mark {
+                    parts.push(grow_px(*rect, reach));
                 }
             }
         }
@@ -3453,13 +4264,15 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
     if before.lens != now.lens {
         parts.extend(before.lens.iter().chain(&now.lens).map(|(_, r)| *r));
     }
-    if before.flash != now.flash {
+    if before.flash != now.flash
+        || ((before.flash.is_some() || now.flash.is_some()) && before.mark != now.mark)
+    {
         // The pulse glows just outside the selection's edge: a ring round a rectangle.
         let glow = glow_reach(now.whole.scale);
         for mark in [&before.mark, &now.mark] {
             match mark {
                 Mark::None => {}
-                Mark::Rect { rect, .. } | Mark::Light(rect) => {
+                Mark::Rect(rect) | Mark::Light(rect) => {
                     parts.extend(ring_outside(*rect, glow));
                 }
                 Mark::Points(stroke) => parts.push(grow_px(stroke.bounds, glow)),
@@ -3469,20 +4282,22 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
     if before.hint != now.hint {
         parts.extend(before.hint.iter().chain(&now.hint).map(|(_, r)| *r));
     }
-    if before.extractor != now.extractor {
+    if before.extractor != now.extractor
+        || ((before.extractor.is_some() || now.extractor.is_some()) && before.mark != now.mark)
+    {
         extractor_parts(
             (before.extractor.as_ref(), &before.mark),
             (now.extractor.as_ref(), &now.mark),
-            reach,
-            inner_reach,
             now.whole.scale,
             &mut parts,
         );
     }
-    if before.scan_glow != now.scan_glow {
+    if before.scan_glow != now.scan_glow
+        || ((before.scan_glow.is_some() || now.scan_glow.is_some()) && before.mark != now.mark)
+    {
         let glow = glow_reach_px(now.whole.scale);
         for m in [&before.mark, &now.mark] {
-            if let Mark::Rect { rect, .. } = m {
+            if let Mark::Rect(rect) = m {
                 parts.extend(ring_outside(*rect, glow));
             }
         }
@@ -3493,22 +4308,17 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
     if before.notice != now.notice {
         parts.extend(before.notice.iter().chain(&now.notice).map(|(_, r)| *r));
     }
-    if before.snap_guides != now.snap_guides {
+    if before.snap_guides != now.snap_guides
+        || ((before.snap_guides.is_some() || now.snap_guides.is_some())
+            && (before.mark != now.mark || before.marks_look != now.marks_look))
+    {
         parts.extend(
             before
                 .snap_guides
                 .iter()
                 .chain(&now.snap_guides)
-                .map(|(_, r)| *r),
+                .map(|(_, _, r)| *r),
         );
-    }
-    if before.exiting_marks_fade != now.exiting_marks_fade {
-        for m in [&before.mark, &now.mark] {
-            if let Mark::Rect { rect, .. } = m {
-                let (buf, n) = ring(*rect, inner_reach);
-                parts.extend_from_slice(&buf[..n]);
-            }
-        }
     }
     for (a, b) in before.bars.slots.iter().zip(&now.bars.slots) {
         if a != b {
@@ -3533,34 +4343,34 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
 }
 
 /// Adds the parts where the Text extractor's part changed from `a` to `b`, each with the
-/// selection's mark it went with: the ring the glow paints, the selection's marks, its
-/// inside where the lines dim it.
+/// selection's mark it went with: the ring the glow paints and its inside where the lines
+/// dim it (the selection's outline and handles are owned by the compositor's selection line).
 fn extractor_parts(
     a: (Option<&ExtractorPrint>, &Mark),
     b: (Option<&ExtractorPrint>, &Mark),
-    out_reach: i32,
-    inner_reach: i32,
     scale: u32,
     parts: &mut Vec<Rect>,
 ) {
     let rects = [a.1, b.1].map(|m| match m {
-        Mark::Rect { rect, .. } | Mark::Light(rect) => Some(*rect),
+        Mark::Rect(rect) | Mark::Light(rect) => Some(*rect),
         Mark::None | Mark::Points(_) => None,
     });
     let rects = rects.iter().flatten();
     let (ea, eb) = (a.0, b.0);
-    if ea.map(|e| e.glow) != eb.map(|e| e.glow) {
+    if ea.map(|e| e.glow) != eb.map(|e| e.glow)
+        || (a.1 != b.1 && (ea.and_then(|e| e.glow).is_some() || eb.and_then(|e| e.glow).is_some()))
+    {
         let glow = glow_reach_px(scale);
         parts.extend(rects.clone().flat_map(|r| ring_outside(*r, glow)));
     }
-    if ea.map(|e| e.marks) != eb.map(|e| e.marks) {
-        for r in rects.clone() {
-            let (buf, n) = ring_bands(*r, out_reach, inner_reach);
-            parts.extend_from_slice(&buf[..n]);
-        }
-    }
-    if ea.map(|e| e.lines) != eb.map(|e| e.lines) {
-        parts.extend(rects.map(|r| grow_px(*r, 1)));
+    let lines_changed = ea.map(|e| (e.lines, e.marks && e.lines.is_some()))
+        != eb.map(|e| (e.lines, e.marks && e.lines.is_some()));
+    if lines_changed
+        || (a.1 != b.1
+            && (ea.and_then(|e| e.lines).is_some() || eb.and_then(|e| e.lines).is_some()))
+    {
+        let reach = marks_reach(scale);
+        parts.extend(rects.map(|r| grow_px(*r, reach)));
     }
 }
 
@@ -3595,11 +4405,11 @@ fn drawing_parts(a: Option<&DrawingPrint>, b: Option<&DrawingPrint>, parts: &mut
 }
 
 /// Adds the parts of the marks layer where a change of the selection from `a` to `b` can
-/// change pixels: within `out_reach` outside and `inner_reach` inside either's edge, where
-/// the marks and cutout shadow are (a freeform shape's marks and painted dim, within its
-/// bounds); and, under the bars (`bars`: where they paint), wherever the hole changed, as
-/// their acrylic shows the picture dimmed around it. Elsewhere the layer is transparent in
-/// both frames: the dim that moves with the hole is the compositor's.
+/// change pixels: a freeform shape's marks and painted dim within its bounds; and, under
+/// the bars (`bars`: where they paint), wherever the hole changed, as their acrylic shows
+/// the picture dimmed around it. Rectangular selection outlines, shadows and handles are
+/// owned by the compositor's selection line (`SelectionLine`), and zone lines by `ZoneLine`,
+/// so neither dirties rings on the marks layer.
 fn mark_parts_bands(
     a: &Mark,
     b: &Mark,
@@ -3609,25 +4419,6 @@ fn mark_parts_bands(
     parts: &mut Vec<Rect>,
 ) {
     match (a, b) {
-        (Mark::Rect { line: ra, .. }, Mark::Rect { line: rb, .. }) => {
-            // Both rings, or the frame between both rectangles (which holds them, and
-            // costs less when they are close: a small move), whichever covers less. Where
-            // the marks are, not the hole: the dim that moves with it is the compositor's.
-            let (frame_buf, frame_n) = rect_change_bands(*ra, *rb, out_reach, inner_reach);
-            let frame = &frame_buf[..frame_n];
-            let (ra_buf, ra_n) = ring_bands(*ra, out_reach, inner_reach);
-            let (rb_buf, rb_n) = ring_bands(*rb, out_reach, inner_reach);
-            let mut rings_buf = [Rect::default(); 8];
-            rings_buf[..ra_n].copy_from_slice(&ra_buf[..ra_n]);
-            rings_buf[ra_n..ra_n + rb_n].copy_from_slice(&rb_buf[..rb_n]);
-            let rings = &rings_buf[..ra_n + rb_n];
-            let total = |v: &[Rect]| v.iter().map(area).sum::<u64>();
-            parts.extend_from_slice(if total(frame) <= total(rings) {
-                frame
-            } else {
-                rings
-            });
-        }
         (Mark::Points(sa), Mark::Points(sb)) if grew(sa, sb).is_some() => {
             // A freeform shape being drawn grew: only its new end changed, from the last
             // segment it had (whose end becomes a join). No cutout shadow while drawing.
@@ -3637,20 +4428,13 @@ fn mark_parts_bands(
         }
         _ => {
             for mark in [a, b] {
-                match mark {
-                    Mark::None | Mark::Light(_) => {}
-                    Mark::Rect { line, .. } => {
-                        let (buf, n) = ring_bands(*line, out_reach, inner_reach);
-                        parts.extend_from_slice(&buf[..n]);
-                    }
-                    Mark::Points(stroke) => {
-                        let pad = if stroke.closed {
-                            out_reach
-                        } else {
-                            inner_reach
-                        };
-                        parts.push(grow_px(stroke.bounds, pad));
-                    }
+                if let Mark::Points(stroke) = mark {
+                    let pad = if stroke.closed {
+                        out_reach
+                    } else {
+                        inner_reach
+                    };
+                    parts.push(grow_px(stroke.bounds, pad));
                 }
             }
         }
@@ -3684,7 +4468,7 @@ fn mark_parts(a: &Mark, b: &Mark, reach: i32, bars: &[Option<Rect>], parts: &mut
 /// selected freeform shape's bounds (inside which its hole lies). `None` without one.
 fn mark_hole(mark: &Mark) -> Option<Rect> {
     match mark {
-        Mark::Rect { rect, .. } | Mark::Light(rect) => Some(*rect),
+        Mark::Rect(rect) | Mark::Light(rect) => Some(*rect),
         Mark::Points(stroke) if stroke.closed => Some(stroke.bounds),
         Mark::None | Mark::Points(_) => None,
     }
@@ -4407,6 +5191,130 @@ fn paint_frame(
         && brackets_shown
         && guides.fade > 0
     {
+        let east = guides.corner.x >= guides.anchor.x;
+        let south = guides.corner.y >= guides.anchor.y;
+        let idx = match (east, south) {
+            (false, false) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+            (false, true) => 3,
+        };
+        let b = &brackets[idx];
+        let snap_alpha = look.handles * (f32::from(guides.fade) / 255.0);
+        let color = faded(accent, snap_alpha);
+        if guides.x.is_some() {
+            p.round_line(b[0], b[1], thick, color);
+        }
+        if guides.y.is_some() {
+            p.round_line(b[1], b[2], thick, color);
+        }
+    }
+    for r in pills {
+        p.fill_round_rect(*r, short / 2.0, white);
+    }
+}
+
+/// Paints only the magnetic snap edge highlight and the white/accent handles above it on
+/// the marks layer when `SelectionLine` owns the rectangle's outline, shadow and base handles.
+#[allow(clippy::too_many_arguments, reason = "matches paint_frame parameters")]
+fn paint_snap_frame_overlay(
+    p: &mut Painter<'_>,
+    outer_rect: Rect,
+    line: RectF,
+    marks: &Marks,
+    px: &impl Fn(f32) -> f32,
+    look: FrameLook,
+    guides: SnapGuides,
+    accent: [u8; 4],
+) {
+    let thick = px(BRACKET_DIP);
+    let (w, h) = (line.right - line.left, line.bottom - line.top);
+    let grown = px(BRACKET_ARM_DIP) * look.grow;
+    let brackets_shown = grown >= 0.5;
+    let arm = (grown - thick / 2.0).max(0.0);
+    let fit = |side: f32| {
+        if side / 2.0 - arm < thick {
+            (side / 2.0 + thick / 2.0).min(side)
+        } else {
+            arm
+        }
+    };
+    let (arm_x, arm_y) = (fit(w), fit(h));
+    let brackets = [
+        (line.left, line.top, 1.0, 1.0),
+        (line.right, line.top, -1.0, 1.0),
+        (line.right, line.bottom, -1.0, -1.0),
+        (line.left, line.bottom, 1.0, -1.0),
+    ]
+    .map(|(x, y, sx, sy)| {
+        [
+            PointF {
+                x,
+                y: y + sy * arm_y,
+            },
+            PointF { x, y },
+            PointF {
+                x: x + sx * arm_x,
+                y,
+            },
+        ]
+    });
+    let size = 0.5 + 0.5 * look.grow;
+    let (long, short) = (px(PILL_LENGTH_DIP) * size, px(PILL_DIP) * size);
+    let room = 2.0 * px(BRACKET_ARM_DIP) + px(PILL_LENGTH_DIP) + 2.0 * px(PILL_ROOM_DIP);
+    let (mid_x, mid_y) = (
+        (line.left + line.right) / 2.0,
+        (line.top + line.bottom) / 2.0,
+    );
+    let along_x = |y: f32| RectF {
+        left: mid_x - long / 2.0,
+        top: y - short / 2.0,
+        right: mid_x + long / 2.0,
+        bottom: y + short / 2.0,
+    };
+    let along_y = |x: f32| RectF {
+        left: x - short / 2.0,
+        top: mid_y - long / 2.0,
+        right: x + short / 2.0,
+        bottom: mid_y + long / 2.0,
+    };
+    let halo = marks.halo;
+    let mut pills = [RectF::default(); 4];
+    let mut pills_len = 0;
+    let mut push_pill = |r: RectF| {
+        if p.visible(r.grow(halo)) {
+            pills[pills_len] = r;
+            pills_len += 1;
+        }
+    };
+    if w >= room {
+        push_pill(along_x(line.top));
+        push_pill(along_x(line.bottom));
+    }
+    if h >= room {
+        push_pill(along_y(line.left));
+        push_pill(along_y(line.right));
+    }
+    let pills = &pills[..pills_len];
+
+    paint_snap_edges(p, outer_rect, true, guides, accent, px);
+    let reach = thick / 2.0 + halo;
+    let apart = arm_x == arm && arm_y == arm;
+    let mut shown = [&[][..]; 4];
+    let mut shown_len = 0;
+    if brackets_shown {
+        for b in &brackets {
+            if !apart || p.visible(points_bounds(b.as_slice()).grow(reach)) {
+                shown[shown_len] = b.as_slice();
+                shown_len += 1;
+            }
+        }
+    }
+    let white = faded(WHITE, look.handles);
+    if let Some(g) = p.build_polylines(&shown[..shown_len], false) {
+        p.stroke_path_round(&g, thick, white);
+    }
+    if brackets_shown && guides.fade > 0 {
         let east = guides.corner.x >= guides.anchor.x;
         let south = guides.corner.y >= guides.anchor.y;
         let idx = match (east, south) {
@@ -5154,33 +6062,15 @@ mod tests {
     }
 
     #[test]
-    fn a_glide_frame_repaints_two_thin_rings_not_the_windows() {
-        // A large window lit at once, far from the one before; the line has flown 30 px of
-        // the way. The frame repaints at most the line's old and new rings, never either
-        // window's inside, whatever the hole did.
+    fn a_rectangle_selection_change_dirties_nothing_away_from_bars() {
+        // Rectangle selection outlines, shadows and handles are owned by the compositor's
+        // selection line: moving a rectangle with no bars overlapping it dirties no pixels
+        // on the marks layer.
         let reach = marks_reach(150);
         let (from, to) = (rect(0, 0, 1600, 1000), rect(2000, 900, 3600, 1900));
-        let (la, lb) = (rect(10, 8, 1610, 1008), rect(40, 30, 1640, 1030));
         let mut parts = Vec::new();
-        let window = |rect, line| Mark::Rect {
-            rect,
-            handles: false,
-            line,
-        };
-        mark_parts(&window(from, la), &window(to, lb), reach, &[], &mut parts);
-        let (ra, ra_n) = ring(la, reach);
-        let (rb, rb_n) = ring(lb, reach);
-        let rings: u64 = ra[..ra_n].iter().chain(&rb[..rb_n]).map(area).sum();
-        let painted: u64 = parts.iter().map(area).sum();
-        assert!(painted <= rings, "{painted} px > {rings} px: {parts:?}");
-        for p in [pt(800, 500), pt(2800, 1400), pt(1900, 950)] {
-            assert!(!covered_by(&parts, p), "{p:?} in {parts:?}");
-        }
-        // A seated line over the new window, a frame later: only its ring.
-        let mut parts = Vec::new();
-        mark_parts(&window(to, to), &window(to, to), reach, &[], &mut parts);
-        let (rt, rt_n) = ring(to, reach);
-        assert!(parts.iter().map(area).sum::<u64>() <= rt[..rt_n].iter().map(area).sum());
+        mark_parts(&Mark::Rect(from), &Mark::Rect(to), reach, &[], &mut parts);
+        assert!(parts.is_empty(), "{parts:?}");
     }
 
     #[test]
@@ -5552,46 +6442,17 @@ mod tests {
             y in -20..620i32,
         ) {
             let mut parts = Vec::new();
-            let mark = |rect| Mark::Rect { rect, handles: true, line: rect };
-            mark_parts(&mark(a), &mark(b), reach, &[Some(bar), None, None], &mut parts);
+            mark_parts(&Mark::Rect(a), &Mark::Rect(b), reach, &[Some(bar), None, None], &mut parts);
             let p = Point { x, y };
-            // In the marks layer, a pixel changes within `reach` of either's edge (the
-            // marks), or under the bar where it is inside one and not the other (the
-            // acrylic shows the dim around the hole). The dim itself is the compositor's.
-            let near_edge = |r: Rect| grow_px(r, reach).contains(p) && !grow_px(r, -reach).contains(p);
+            // On the marks layer, a rectangular selection's outline, shadow and handles live
+            // in the compositor's selection line, so only pixels under the bar where the hole
+            // changed (acrylic dimmed vs undimmed) change on `marks`.
             let under_bar = bar.contains(p) && a.contains(p) != b.contains(p);
-            if near_edge(a) || near_edge(b) || under_bar {
+            if under_bar {
                 prop_assert!(covered_by(&parts, p), "{p:?} for {a:?} -> {b:?}, parts {parts:?}");
             }
-            // And nothing far from both edges away from the bar.
-            let far = |r: Rect| !grow_px(r, reach).contains(p) || grow_px(r, -reach).contains(p);
-            if far(a) && far(b) && !bar.contains(p) {
+            if !bar.contains(p) {
                 prop_assert!(!covered_by(&parts, p), "{p:?} for {a:?} -> {b:?}, parts {parts:?}");
-            }
-        }
-
-        #[test]
-        fn a_flying_line_repaints_its_rings_whatever_the_hole_does(
-            holes in (any_rect(), any_rect()),
-            lines in (any_rect(), any_rect()),
-            reach in 1..12i32,
-            x in -20..620i32,
-            y in -20..620i32,
-        ) {
-            // The hole jumps from window to window (the compositor's bands); the line flies
-            // from `la` to `lb` behind it. No bar: only the line's pixels can change.
-            let ((a, b), (la, lb)) = (holes, lines);
-            let mut parts = Vec::new();
-            let window = |rect, line| Mark::Rect { rect, handles: false, line };
-            mark_parts(&window(a, la), &window(b, lb), reach, &[None, None, None], &mut parts);
-            let p = Point { x, y };
-            let near_edge = |r: Rect| grow_px(r, reach).contains(p) && !grow_px(r, -reach).contains(p);
-            if near_edge(la) || near_edge(lb) {
-                prop_assert!(covered_by(&parts, p), "{p:?} for {la:?} -> {lb:?}, parts {parts:?}");
-            }
-            let far = |r: Rect| !grow_px(r, reach).contains(p) || grow_px(r, -reach).contains(p);
-            if far(la) && far(lb) {
-                prop_assert!(!covered_by(&parts, p), "{p:?} for {la:?} -> {lb:?}, parts {parts:?}");
             }
         }
 

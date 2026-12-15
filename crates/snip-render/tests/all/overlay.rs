@@ -8,10 +8,13 @@ use snip_geometry::{
     Size, WindowInfo,
 };
 use snip_render::{
-    Backdrop, Backend, Bar, ControlId, DIM_RGB, Image, MarkupView, Motion, OverlayView, Painter,
-    Renderer, START_OVER_HINT, assert_picture, bar_key_tips, capture_bar, dim_bands, dim_edge,
-    dim_for_theme, hint_beside, hint_text_width, paint_marks, paint_overlay, paint_picture,
-    prepare_overlay, selection_strip, vignette_alpha,
+    Backdrop, Backend, Bar, ControlId, DIM_RGB, Image, LinePiece, MarkupView, Motion, OverlayView,
+    Painter, Renderer, START_OVER_HINT, assert_picture, bar_key_tips, capture_bar, dim_bands,
+    dim_edge, dim_for_theme, handles_template, hint_beside, hint_text_width, line_pieces,
+    paint_dash_strip, paint_marks, paint_overlay, paint_picture, paint_selection_base,
+    paint_selection_handles, prepare_overlay, selection_base_template, selection_dash_pieces,
+    selection_dash_spec, selection_handle_pieces, selection_line_of, selection_strip,
+    vignette_alpha,
 };
 
 use crate::common::{default_accent, write_readme_still};
@@ -774,8 +777,101 @@ fn differences(a: &Bitmap, b: &Bitmap, on: impl Fn(i32, i32) -> bool) -> (u8, u8
     worst
 }
 
+/// Composites a slice of [`LinePiece`]s from `src` (premultiplied BGRA) onto `dst` with
+/// source-over blending and nearest-neighbor integer scaling, matching DirectComposition.
+fn blit_pieces(dst: &mut Bitmap, src: &Bitmap, pieces: &[LinePiece]) {
+    let (w, h) = (dst.size.w as i32, dst.size.h as i32);
+    for piece in pieces {
+        let shown = piece.shown();
+        for y in shown.top.max(0)..shown.bottom.min(h) {
+            let sy = (y - piece.offset.1).div_euclid(piece.scale.1);
+            for x in shown.left.max(0)..shown.right.min(w) {
+                let sx = (x - piece.offset.0).div_euclid(piece.scale.0);
+                let Some(s) = src.pixel(sx as u32, sy as u32) else {
+                    continue;
+                };
+                if s[3] == 0 {
+                    continue;
+                }
+                let at = ((y as u32 * dst.size.w + x as u32) * 4) as usize;
+                let keep = 1.0 - f32::from(s[3]) / 255.0;
+                for c in 0..4 {
+                    let v = f32::from(s[c]) + keep * f32::from(dst.bgra[at + c]);
+                    dst.bgra[at + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Renders the compositor's [`snip_render::SelectionLine`] layer for `view` (monitor-local
+/// premultiplied BGRA) from its templates and pieces, matching `SelectionLine::paint` and
+/// `SelectionLine::place`.
+fn selection_line_layer(r: &Renderer, view: &OverlayView<'_>) -> Option<Bitmap> {
+    let sel = selection_line_of(
+        view.selection,
+        view.motion,
+        view.markup.extractor.as_ref(),
+        view.exiting,
+    )?;
+    let m = view.monitor;
+    let size = m.size();
+    let local = sel.rect.translate(-m.left, -m.top);
+    let scale = view.bar.scale_percent;
+    let mut layer = Bitmap::new(size);
+
+    let base_tpl = selection_base_template(scale, sel.thin);
+    let side = base_tpl.size as u32;
+    let mut base_target = r.offscreen(Size { w: side, h: side }).unwrap();
+    let mut p = base_target.begin().unwrap();
+    p.clear([0, 0, 0, 0]);
+    paint_selection_base(
+        &mut p,
+        base_tpl.window,
+        scale,
+        view.dim,
+        view.dark,
+        sel.thin,
+        sel.shadow,
+        sel.outline_opacity,
+    );
+    p.finish().unwrap();
+    let base_bmp = base_target.read_back().unwrap();
+    blit_pieces(&mut layer, &base_bmp, &line_pieces(&base_tpl, local));
+
+    let handles = (sel.handles && sel.handle_opacity > 0.0).then(|| {
+        let tpl = handles_template(scale, sel.thin, sel.handle_grow);
+        let mut t = r.offscreen(tpl.size).unwrap();
+        let mut p = t.begin().unwrap();
+        p.clear([0, 0, 0, 0]);
+        paint_selection_handles(&mut p, &tpl, sel.handle_opacity);
+        p.finish().unwrap();
+        let bmp = t.read_back().unwrap();
+        let pieces = selection_handle_pieces(&tpl, local);
+        (bmp, pieces)
+    });
+    if let Some((bmp, pieces)) = &handles {
+        blit_pieces(&mut layer, bmp, &pieces.halo);
+    }
+
+    let spec = selection_dash_spec(scale, sel.thin, sel.gap, sel.step, sel.outline_opacity);
+    let horiz = paint_dash_strip(true, &spec, size.w + spec.period);
+    let vert = paint_dash_strip(false, &spec, size.h + spec.period);
+    let dp = selection_dash_pieces(&spec, local, size);
+    blit_pieces(&mut layer, &horiz, &[dp[0]]);
+    blit_pieces(&mut layer, &vert, &[dp[1]]);
+    blit_pieces(&mut layer, &horiz, &[dp[2]]);
+    blit_pieces(&mut layer, &vert, &[dp[3]]);
+
+    if let Some((bmp, pieces)) = &handles {
+        blit_pieces(&mut layer, bmp, &pieces.white);
+    }
+    Some(layer)
+}
+
 /// What an overlay window shows of `view`, composed as the desktop compositor composes its
-/// layers: the picture, the vignette dim's bands ([`dim_bands`]) at opacity `k`, the marks layer.
+/// layers: the picture, the vignette dim's bands ([`dim_bands`]) at opacity `k`, the
+/// compositor's selection line, and the marks layer.
 fn layered(r: &Renderer, image: &Image, view: &OverlayView<'_>, k: f32) -> Bitmap {
     let m = view.monitor;
     let picture = paint(r, m, |p| paint_picture(p, image, m));
@@ -817,7 +913,12 @@ fn layered(r: &Renderer, image: &Image, view: &OverlayView<'_>, k: f32) -> Bitma
             }
         }
     }
-    compose(&compose(&picture, &dim, k), &marks, 1.0)
+    let with_dim = compose(&picture, &dim, k);
+    let with_sel = match selection_line_layer(r, view) {
+        Some(sel) => compose(&with_dim, &sel, 1.0),
+        None => with_dim,
+    };
+    compose(&with_sel, &marks, 1.0)
 }
 
 /// The light coming in and going (`SelectionMotion::light_fade`): the compositor's cover
@@ -1093,12 +1194,20 @@ fn cutout_lift_shadow_paints_outside_selection_and_leaves_inside_untouched() {
     // 30 px left of the selection (clear of bar, strip, label, and 14 px shadow).
     assert_eq!(active.pixel(70, 200), dim_only.pixel(70, 200));
 
-    // Also verify the marks layer itself has non-zero alpha outside and zero alpha inside.
-    let marks = with_selected(true, 100, full, false, |r, image, view| {
-        paint(r, view.monitor, |p| paint_marks(p, image, view))
+    // Verify the compositor's selection line owns the cutout shadow (non-zero alpha outside,
+    // zero alpha inside and far outside), while the marks layer has zero alpha there.
+    let (sel_layer, marks) = with_selected(true, 100, full, false, |r, image, view| {
+        (
+            selection_line_layer(r, view).unwrap(),
+            paint(r, view.monitor, |p| paint_marks(p, image, view)),
+        )
     });
-    assert!(marks.pixel(96, 200).unwrap()[3] > 0);
-    assert!(marks.pixel(405, 200).unwrap()[3] > 0);
+    assert!(sel_layer.pixel(96, 200).unwrap()[3] > 0);
+    assert!(sel_layer.pixel(405, 200).unwrap()[3] > 0);
+    assert_eq!(sel_layer.pixel(250, 200).unwrap()[3], 0);
+    assert_eq!(sel_layer.pixel(70, 200).unwrap()[3], 0);
+    assert_eq!(marks.pixel(96, 200).unwrap()[3], 0);
+    assert_eq!(marks.pixel(405, 200).unwrap()[3], 0);
     assert_eq!(marks.pixel(250, 200).unwrap()[3], 0);
     assert_eq!(marks.pixel(70, 200).unwrap()[3], 0);
 }

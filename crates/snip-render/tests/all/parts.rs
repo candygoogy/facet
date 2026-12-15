@@ -16,11 +16,13 @@ use snip_geometry::{
 };
 use snip_render::{
     Backdrop, Backend, Bar, Blend, Changed, Chip, ChipsView, ColorFormat, ControlId, ControlState,
-    DrawingView, Flyout, FlyoutKind, Highlights, LensView, LensZoom, MarkupView, Motion,
-    OverlayView, Renderer, START_OVER_HINT, TextView, Tooltip, WordLines, capture_bar,
-    changed_parts, color_picker_bar, flyout, footprint, hint_beside, lens, line_pieces,
-    line_template, paint_highlight, paint_marks, paint_marks_parts, qr_chip, selection_strip,
-    tooltip_for,
+    DrawingView, ExtractorView, Flyout, FlyoutKind, Highlights, LensView, LensZoom, LinePiece,
+    MarkupView, Motion, OverlayView, Renderer, START_OVER_HINT, SelectionMotion, TextView, Tooltip,
+    WordLines, capture_bar, changed_parts, color_picker_bar, flyout, footprint, handles_template,
+    hint_beside, lens, line_pieces, line_template, paint_dash_strip, paint_highlight, paint_marks,
+    paint_marks_parts, paint_overlay, paint_selection_base, paint_selection_handles, qr_chip,
+    selection_base_template, selection_dash_pieces, selection_dash_spec, selection_handle_pieces,
+    selection_line_of, selection_strip, tooltip_for,
 };
 use snip_text::{Line, Recognised, Word, WordIndex};
 
@@ -2033,4 +2035,481 @@ fn the_zone_line_is_its_template_s_pieces_and_never_the_marks() {
         }
         assert!(worst <= 2, "{window:?}: the pieces differ by {worst}");
     }
+}
+
+/// A rectangle selection's cutout shadow, outline halo, dashed white line, corner brackets
+/// and side handles are owned by the compositor's selection line (committed atomically with
+/// the dim's bands): the marks layer draws nothing of them, and the selection line's pieces
+/// compose identically (within 2/255) to `paint_overlay` across dragging, standing (even/odd
+/// and tiny rects), Text extractor (`thin`), animated `gap`/`step`/`grow`/`opacity`, and
+/// off-monitor clipping at 100% and 150% DPI.
+#[test]
+fn the_selection_line_is_its_pieces_and_never_the_marks() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let image = r.image(&pattern()).unwrap();
+    let backdrop = Backdrop::new(0.6);
+    let size = Size { w: W, h: H };
+    let marks = |frame: &Frame| {
+        let m = frame.motion();
+        let mut t = r.offscreen(size).unwrap();
+        let mut p = t.begin().unwrap();
+        paint_marks(&mut p, &image, &frame.view(&backdrop, &m));
+        p.finish().unwrap();
+        t.read_back().unwrap()
+    };
+    let none = Frame::new(Mode::Rectangle, Vec::new());
+    // Dragging below the capture bar (so bar acrylic does not overlap the hole), with no
+    // size label: the marks layer must match having no selection at all.
+    let mut dragging = none
+        .clone()
+        .pointer(&[Pointer::Down(at(200, 300)), Pointer::Move(at(700, 650))]);
+    dragging.label = None;
+    assert!(
+        marks(&dragging).bgra == marks(&none).bgra,
+        "the marks layer drew a dragging rectangle's outline or shadow"
+    );
+    // Released (standing selection with handles), still below the bar and without a label:
+    // the marks layer draws none of the outline, shadow, corner brackets or side handles.
+    let mut selected = dragging.clone().pointer(&[Pointer::Up(at(700, 650))]);
+    selected.label = None;
+    assert!(
+        marks(&selected).bgra == marks(&none).bgra,
+        "the marks layer drew a selected rectangle's outline, shadow or handles"
+    );
+
+    // Helper: source-over blit of pieces onto a monitor-sized premultiplied bitmap, checking
+    // that non-overlapping groups never double-cover a pixel.
+    let blit = |dst: &mut Bitmap, src: &Bitmap, pieces: &[LinePiece], check_disjoint: bool| {
+        let mut seen = if check_disjoint {
+            vec![false; (W * H) as usize]
+        } else {
+            Vec::new()
+        };
+        for piece in pieces {
+            let shown = piece.shown();
+            for y in shown.top.max(0)..shown.bottom.min(H as i32) {
+                let sy = (y - piece.offset.1).div_euclid(piece.scale.1);
+                for x in shown.left.max(0)..shown.right.min(W as i32) {
+                    let i = (y as u32 * W + x as u32) as usize;
+                    if check_disjoint {
+                        assert!(!seen[i], "pieces overlap at ({x}, {y})");
+                        seen[i] = true;
+                    }
+                    let sx = (x - piece.offset.0).div_euclid(piece.scale.0);
+                    let s = src.pixel(sx as u32, sy as u32).unwrap();
+                    if s[3] == 0 {
+                        continue;
+                    }
+                    let at = i * 4;
+                    let keep = 1.0 - f32::from(s[3]) / 255.0;
+                    for c in 0..4 {
+                        let v = f32::from(s[c]) + keep * f32::from(dst.bgra[at + c]);
+                        dst.bgra[at + c] = v.round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+    };
+
+    // Compare `paint_overlay` on a uniform scene (picture + dim + SelectionLine + marks) with
+    // `paint_overlay` directly across scales, sizes, parity, thin mode, and morph phases.
+    let check_case = |label: &str,
+                      scale: u32,
+                      rect: Rect,
+                      handles: bool,
+                      thin: bool,
+                      gap: f32,
+                      step: f32,
+                      handle_grow: f32,
+                      handle_opacity: f32,
+                      exiting_fade: Option<f32>| {
+        let mon = Monitor {
+            id: MonitorId(1),
+            bounds: MONITOR,
+            scale_percent: scale,
+            hdr: false,
+        };
+        let layout = Layout::new(vec![mon.clone()]).unwrap();
+        let mut selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 1);
+        selection.on_pointer(Pointer::Down(at(rect.left, rect.top)));
+        selection.on_pointer(Pointer::Move(at(rect.right - 1, rect.bottom - 1)));
+        if handles {
+            selection.on_pointer(Pointer::Up(at(rect.right - 1, rect.bottom - 1)));
+        }
+        let bar = capture_bar(&mon, Mode::Rectangle, false, false, false, false);
+        let motion = Motion {
+            bar_away: true,
+            marks: SelectionMotion {
+                gap: Some(gap),
+                step: Some(step),
+                handles: Some((handle_grow, handle_opacity)),
+                ..SelectionMotion::SETTLED
+            },
+            exiting_marks_fade: exiting_fade,
+            ..Motion::SETTLED
+        };
+        let extractor = thin.then_some(ExtractorView {
+            glow: None,
+            marks: true,
+            lines: None,
+        });
+        let view = OverlayView {
+            selection: &selection,
+            bar: &bar,
+            strip: None,
+            focus: None,
+            monitor: MONITOR,
+            dim: 0.6,
+            size_label: None,
+            dark: true,
+            accent: [0xd4, 0x78, 0x00, 0xff],
+            motion: &motion,
+            backdrop: &backdrop,
+            transparency: true,
+            exiting: exiting_fade.is_some(),
+            markup: MarkupView {
+                extractor,
+                ..MarkupView::default()
+            },
+        };
+        let sel = selection_line_of(
+            &selection,
+            &motion,
+            view.markup.extractor.as_ref(),
+            view.exiting,
+        )
+        .expect("selection_line_of returned None");
+        let mut layer = Bitmap::new(size);
+        let base_tpl = selection_base_template(scale, sel.thin);
+        let side = base_tpl.size as u32;
+        let mut bt = r.offscreen(Size { w: side, h: side }).unwrap();
+        let mut bp = bt.begin().unwrap();
+        bp.clear([0, 0, 0, 0]);
+        paint_selection_base(
+            &mut bp,
+            base_tpl.window,
+            scale,
+            view.dim,
+            view.dark,
+            sel.thin,
+            sel.shadow,
+            sel.outline_opacity,
+        );
+        bp.finish().unwrap();
+        let base_bmp = bt.read_back().unwrap();
+        blit(
+            &mut layer,
+            &base_bmp,
+            &line_pieces(&base_tpl, sel.rect),
+            true,
+        );
+
+        let handle_data = (sel.handles && sel.handle_opacity > 0.0).then(|| {
+            let tpl = handles_template(scale, sel.thin, sel.handle_grow);
+            let mut ht = r.offscreen(tpl.size).unwrap();
+            let mut hp = ht.begin().unwrap();
+            hp.clear([0, 0, 0, 0]);
+            paint_selection_handles(&mut hp, &tpl, sel.handle_opacity);
+            hp.finish().unwrap();
+            let bmp = ht.read_back().unwrap();
+            let pieces = selection_handle_pieces(&tpl, sel.rect);
+            (bmp, pieces)
+        });
+        if let Some((bmp, pieces)) = &handle_data {
+            blit(&mut layer, bmp, &pieces.halo, true);
+        }
+        let spec = selection_dash_spec(scale, sel.thin, sel.gap, sel.step, sel.outline_opacity);
+        let horiz = paint_dash_strip(true, &spec, W + spec.period);
+        let vert = paint_dash_strip(false, &spec, H + spec.period);
+        let dp = selection_dash_pieces(&spec, sel.rect, size);
+        blit(&mut layer, &horiz, &[dp[0]], false);
+        blit(&mut layer, &vert, &[dp[1]], false);
+        blit(&mut layer, &horiz, &[dp[2]], false);
+        blit(&mut layer, &vert, &[dp[3]], false);
+        if let Some((bmp, pieces)) = &handle_data {
+            blit(&mut layer, bmp, &pieces.white, true);
+        }
+
+        // Paint `direct` first, then compose `layer` over the dim-only baseline (an `exiting`
+        // frame with no fade) and compare pixel-for-pixel.
+        let mut direct_t = r.offscreen(size).unwrap();
+        let mut direct_p = direct_t.begin().unwrap();
+        paint_overlay(&mut direct_p, &image, &view);
+        direct_p.finish().unwrap();
+        let direct = direct_t.read_back().unwrap();
+
+        let no_fade = Motion {
+            bar_away: true,
+            ..Motion::SETTLED
+        };
+        let base_view = OverlayView {
+            exiting: true,
+            motion: &no_fade,
+            markup: MarkupView::default(),
+            ..view
+        };
+        let mut bg_t = r.offscreen(size).unwrap();
+        let mut bg_p = bg_t.begin().unwrap();
+        paint_overlay(&mut bg_p, &image, &base_view);
+        bg_p.finish().unwrap();
+        let mut composed = bg_t.read_back().unwrap();
+        for (dst, src) in composed
+            .bgra
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(layer.bgra.as_chunks::<4>().0)
+        {
+            if src[3] == 0 {
+                continue;
+            }
+            let keep = 1.0 - f32::from(src[3]) / 255.0;
+            for c in 0..4 {
+                let v = f32::from(src[c]) + keep * f32::from(dst[c]);
+                dst[c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+
+        let mut worst = 0u8;
+        let mut worst_at = (0u32, 0u32);
+        for y in 0..H {
+            for x in 0..W {
+                let a = composed.pixel(x, y).unwrap();
+                let b = direct.pixel(x, y).unwrap();
+                let d = (0..4).map(|k| a[k].abs_diff(b[k])).max().unwrap_or(0);
+                if d > worst {
+                    worst = d;
+                    worst_at = (x, y);
+                }
+            }
+        }
+        assert!(
+            worst <= 2,
+            "{label}: SelectionLine pieces differ from paint_overlay by {worst} at {worst_at:?}"
+        );
+    };
+
+    let r_even = Rect {
+        left: 200,
+        top: 200,
+        right: 640,
+        bottom: 520,
+    };
+    let r_odd = Rect {
+        left: 201,
+        top: 201,
+        right: 642,
+        bottom: 522,
+    };
+    let r_tiny_sq = Rect {
+        left: 300,
+        top: 300,
+        right: 316,
+        bottom: 316,
+    };
+    let r_small_sq = Rect {
+        left: 300,
+        top: 300,
+        right: 340,
+        bottom: 340,
+    };
+    let r_narrow = Rect {
+        left: 300,
+        top: 200,
+        right: 340,
+        bottom: 440,
+    };
+    let r_short = Rect {
+        left: 200,
+        top: 300,
+        right: 440,
+        bottom: 340,
+    };
+    let r_clip = Rect {
+        left: -40,
+        top: -30,
+        right: 320,
+        bottom: 260,
+    };
+
+    check_case(
+        "drag 100%",
+        100,
+        r_even,
+        false,
+        false,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        None,
+    );
+    check_case(
+        "drag 150%",
+        150,
+        r_odd,
+        false,
+        false,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        None,
+    );
+    check_case(
+        "standing even 100%",
+        100,
+        r_even,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "standing odd 100%",
+        100,
+        r_odd,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "standing even 150%",
+        150,
+        r_even,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "standing odd 150%",
+        150,
+        r_odd,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "tiny 16x16",
+        100,
+        r_tiny_sq,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "small 40x40",
+        100,
+        r_small_sq,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "narrow 40x240",
+        100,
+        r_narrow,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "short 240x40",
+        100,
+        r_short,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "extractor thin 150%",
+        150,
+        r_even,
+        true,
+        true,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
+    check_case(
+        "zone morph solid",
+        150,
+        r_even,
+        true,
+        false,
+        0.0,
+        0.0,
+        0.4,
+        0.6,
+        None,
+    );
+    check_case(
+        "zone morph mid",
+        150,
+        r_even,
+        true,
+        false,
+        0.5,
+        0.35,
+        0.65,
+        0.8,
+        None,
+    );
+    check_case(
+        "exiting marks fade",
+        125,
+        r_even,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        Some(0.55),
+    );
+    check_case(
+        "clipped off-monitor",
+        100,
+        r_clip,
+        true,
+        false,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        None,
+    );
 }

@@ -218,7 +218,7 @@ impl ZoneLine {
 }
 
 /// One piece of the line shows its part of the template where [`LinePiece`] puts it.
-fn set_piece(
+pub(super) fn set_piece(
     visual: &IDCompositionVisual,
     piece: &LinePiece,
     previous: Option<&LinePiece>,

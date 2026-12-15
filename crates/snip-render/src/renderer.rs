@@ -78,10 +78,12 @@ use crate::easing::CubicCurve;
 mod content_fade;
 mod dot;
 mod hint_layer;
+mod selection_line;
 mod zone_line;
 use crate::painter::{FormatCache, InkCache, Painter, Scratch, SharedFormats};
 pub use dot::{Dot, DotOpacity, pulse_opacity};
 pub use hint_layer::{HintLayer, HintView};
+pub use selection_line::SelectionLine;
 pub use zone_line::ZoneLine;
 
 /// Maps a `windows` error to a [`WinError`] with `context`.
@@ -729,6 +731,9 @@ impl Renderer {
             };
             let (highlight_scale_x_anim, highlight_scale_y_anim, highlight_opacity_anim) =
                 (anim()?, anim()?, anim()?);
+            let selection = visual()?;
+            let selection_effect = effect()?;
+            let selection_opacity_anim = anim()?;
             let hint = visual()?;
             let hint_effect = effect()?;
             let hint_opacity_anim = anim()?;
@@ -792,6 +797,17 @@ impl Renderer {
                 .map_err(win("render: highlight setup"))?;
             set_opacity(&highlight, &highlight_effect, 0.0)
                 .map_err(win("render: highlight setup"))?;
+            // The selection line layer ([`SelectionLine`]) sits between highlight and marks,
+            // hidden at 0 until a rectangle selection shows. Nearest-neighbor + hard border
+            // mode keep stretched 1-px template edges and integer clips crisp. Leave default
+            // layer opacity mode so overlapping base/dashes/handles fade cleanly together on
+            // exit (when opacity == 1.0, `set_opacity` clears the effect at zero cost).
+            selection
+                .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)
+                .and_then(|()| selection.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD))
+                .map_err(win("render: selection setup"))?;
+            set_opacity(&selection, &selection_effect, 0.0)
+                .map_err(win("render: selection setup"))?;
             // The hint/breadcrumb layer sits above marks, hidden at 0 until a hint shows,
             // with opacity multiplied in as composed so fades need no off-screen pass.
             let _ = hint
@@ -834,6 +850,7 @@ impl Renderer {
                 .and_then(|()| marks.SetContent(&marks_swap))
                 .and_then(|()| root.AddVisual(&dim_group, false, None::<&IDCompositionVisual>))
                 .and_then(|()| root.AddVisual(&highlight, false, None::<&IDCompositionVisual>))
+                .and_then(|()| root.AddVisual(&selection, false, None::<&IDCompositionVisual>))
                 .and_then(|()| root.AddVisual(&marks, false, None::<&IDCompositionVisual>))
                 .and_then(|()| root.AddVisual(&hint, false, None::<&IDCompositionVisual>))
                 .and_then(|()| target.SetRoot(&root))
@@ -868,6 +885,10 @@ impl Renderer {
                 highlight_scale_y_anim,
                 highlight_opacity_anim,
                 highlight_set: Cell::new(MarksSet::Held(0.0)),
+                selection,
+                selection_effect,
+                selection_opacity_anim,
+                selection_set: Cell::new(MarksSet::Held(0.0)),
                 hint,
                 hint_effect,
                 hint_opacity_anim,
@@ -1616,6 +1637,13 @@ pub struct Layers {
     highlight_opacity_anim: IDCompositionAnimation,
     /// How the highlight's opacity was last set ([`Layers::highlight_set`]).
     highlight_set: Cell<MarksSet>,
+    /// Between `highlight` and `marks`: the rectangle selection line ([`Renderer::selection_line`]),
+    /// updated in the same commit as the dim bands so outline and dim never split by a frame.
+    pub(crate) selection: IDCompositionVisual,
+    selection_effect: IDCompositionEffectGroup,
+    selection_opacity_anim: IDCompositionAnimation,
+    /// How the selection line's opacity was last set ([`Layers::selection_set`]).
+    selection_set: Cell<MarksSet>,
     /// Above `marks`: the overlay's hint / zones breadcrumb ([`Renderer::hint_layer`]),
     /// animated in and out natively by DirectComposition without repaints.
     hint: IDCompositionVisual,
@@ -2155,6 +2183,51 @@ impl Layers {
     /// How the highlight's opacity was last set: held, or the curve it follows.
     pub fn highlight_set(&self) -> MarksSet {
         self.highlight_set.get()
+    }
+
+    /// The selection line's layer shows at `opacity` (0.0 to 1.0), held there, from the next
+    /// commit.
+    pub fn set_selection(&self, opacity: f32) -> Result<(), WinError> {
+        set_opacity(&self.selection, &self.selection_effect, opacity)
+            .map_err(win("render: Layers::set_selection"))?;
+        self.selection_set.set(MarksSet::Held(opacity));
+        Ok(())
+    }
+
+    /// The selection line's opacity follows `curve` from the compositor's current time and
+    /// holds at its end, from the next commit.
+    pub fn fade_selection(&self, curve: &CubicCurve) -> Result<(), WinError> {
+        if curve.duration <= 0.0 {
+            return self.set_selection(curve.end);
+        }
+        // SAFETY: plain calls on live objects of one device; the animation is copied by
+        // SetOpacity, so refilling it later changes nothing already set.
+        unsafe {
+            let begin = self.begin_for_elapsed(Duration::ZERO);
+            fill_animation(&self.selection_opacity_anim, curve, begin)
+                .and_then(|()| {
+                    self.selection_effect
+                        .SetOpacity(&self.selection_opacity_anim)
+                })
+                .and_then(|()| self.selection.SetEffect(&self.selection_effect))
+        }
+        .map_err(win("render: Layers::fade_selection"))?;
+        self.selection_set.set(MarksSet::of(curve));
+        Ok(())
+    }
+
+    /// The selection line's layer shows nothing from the next commit (what was painted into
+    /// its surfaces stays warm until released).
+    pub fn hide_selection(&self) -> Result<(), WinError> {
+        set_opacity(&self.selection, &self.selection_effect, 0.0)
+            .map_err(win("render: Layers::hide_selection"))?;
+        self.selection_set.set(MarksSet::Held(0.0));
+        Ok(())
+    }
+
+    /// How the selection line's opacity was last set: held, or the curve it follows.
+    pub fn selection_set(&self) -> MarksSet {
+        self.selection_set.get()
     }
 
     /// The hint layer's opacity follows `curve`, begun `elapsed` before the compositor's
