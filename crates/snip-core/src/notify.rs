@@ -6,6 +6,7 @@
 //! needs the thread. The worker makes the small picture, writes it, builds the XML and asks
 //! Windows to show it.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
@@ -933,17 +934,27 @@ fn composite_corner_pixel(d: &mut [u8; 4], s: &[u8; 4], c: f32) {
     }
 }
 
+const HERO_FIT: Size = Size {
+    w: HERO.w - 2 * HERO_SIDE,
+    h: HERO.h - HERO_TOP - HERO_BOTTOM,
+};
+
+fn hero_thumbnail(capture: &Bitmap) -> Cow<'_, Bitmap> {
+    let Size { w, h } = capture.size;
+    if (1..=HERO_FIT.w).contains(&w) && (1..=HERO_FIT.h).contains(&h) {
+        Cow::Borrowed(capture)
+    } else {
+        Cow::Owned(thumbnail(capture, HERO_FIT))
+    }
+}
+
 /// The notification's picture: `capture` fitted into [`HERO`] inside its margins, never
 /// enlarged, centred across and in the space between the top and bottom margins, its corners
 /// rounded, over a soft shadow, on transparency. Premultiplied BGRA, as [`Bitmap`]. Pure.
 pub(crate) fn hero_picture(capture: &Bitmap) -> Bitmap {
-    let fit = Size {
-        w: HERO.w - 2 * HERO_SIDE,
-        h: HERO.h - HERO_TOP - HERO_BOTTOM,
-    };
-    let pic = thumbnail(capture, fit);
+    let pic = hero_thumbnail(capture);
     let (pw, ph) = (pic.size.w, pic.size.h);
-    let (x0, y0) = ((HERO.w - pw) / 2, HERO_TOP + (fit.h - ph) / 2);
+    let (x0, y0) = ((HERO.w - pw) / 2, HERO_TOP + (HERO_FIT.h - ph) / 2);
     let w = HERO.w as usize;
     let coverage = Coverage::new(pw, ph);
     let mut out = Bitmap::new(HERO);
@@ -1863,6 +1874,12 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_capture_that_fits_the_notification_lends_its_pixels() {
+        let b = Bitmap::new(HERO_FIT);
+        assert!(std::ptr::eq(hero_thumbnail(&b).as_ref(), &b));
     }
 
     #[test]

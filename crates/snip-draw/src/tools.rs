@@ -434,14 +434,13 @@ impl ToolState {
 
     /// Picture pixels touched since the last call, for partial presents. `None` if none.
     pub fn changed_area(&mut self) -> Option<RectF> {
-        std::mem::take(&mut self.changed)
-            .into_iter()
-            .reduce(|a, b| a.union(&b))
+        self.changed_areas().reduce(|a, b| a.union(&b))
     }
 
     /// [`ToolState::changed_area`] as up to [`CHANGED_PARTS`] rectangles that cover it.
-    pub fn changed_areas(&mut self) -> Vec<RectF> {
-        std::mem::take(&mut self.changed)
+    /// Drain them so the next pointer move can reuse their storage.
+    pub fn changed_areas(&mut self) -> std::vec::Drain<'_, RectF> {
+        self.changed.drain(..)
     }
 
     fn history_step(&mut self, doc: &mut Document, step: fn(&mut Document) -> bool) -> Effect {
@@ -573,7 +572,13 @@ impl ToolState {
         };
         let mut area = None;
         if let Some(old) = old {
-            s.points = vec![*start, p];
+            // Only the endpoint moves while Shift stays down. Switching from a long
+            // freehand stroke still releases its buffer before the line enters history.
+            if let [_, end] = &mut s.points[..] {
+                *end = p;
+            } else {
+                s.points = vec![*start, p];
+            }
             area = Some(old.union(&segment_area(*start, p, s.width)));
         } else if let Some(&last) = s.points.last()
             && distance(last, p) >= MIN_POINT_DISTANCE
@@ -1245,14 +1250,22 @@ mod tests {
     }
 
     #[test]
-    fn shift_pen_is_a_straight_line() {
+    fn shift_pen_reuses_the_two_points_of_a_straight_line() {
         let (mut t, mut d) = setup(Tool::Pen);
         t.on_input(&mut d, Input::Down(p(0.0, 0.0)), SHIFT);
+        let mut previous = None;
+        let mut replacements = 0;
         for i in 1..=50 {
             t.on_input(&mut d, Input::Move(p(i as f32, (i % 7) as f32)), SHIFT);
+            let Some(Object::Stroke(s)) = t.in_progress() else {
+                panic!("expected a stroke");
+            };
+            let points = s.points.as_ptr();
+            replacements += usize::from(previous.replace(points).is_some_and(|p| p != points));
         }
         t.on_input(&mut d, Input::Up(p(50.0, 1.0)), SHIFT);
         assert_eq!(stroke(&d).points, vec![p(0.0, 0.0), p(50.0, 1.0)]);
+        assert_eq!(replacements, 0);
     }
 
     #[test]
@@ -1336,6 +1349,19 @@ mod tests {
     }
 
     #[test]
+    fn taking_dirty_areas_keeps_the_buffer_for_the_next_move() {
+        let (mut t, mut d) = setup(Tool::Pen);
+        t.on_input(&mut d, Input::Down(p(0.0, 0.0)), NO);
+        let mut cold_moves = 0;
+        for i in 1..=50 {
+            drop(t.changed_areas());
+            cold_moves += usize::from(t.changed.capacity() == 0);
+            t.on_input(&mut d, Input::Move(p(i as f32 * 2.0, 0.0)), NO);
+        }
+        assert_eq!(cold_moves, 0);
+    }
+
+    #[test]
     fn a_shape_moved_far_marks_where_it_was_and_where_it_is_not_between() {
         // Two rectangles, not their union.
         let (mut t, mut d) = setup(Tool::Shape(ShapeKind::Rectangle));
@@ -1345,6 +1371,7 @@ mod tests {
         let _ = t.changed_areas();
         t.on_input(&mut d, Input::Move(p(70.0, 80.0)), NO);
         let parts = t.changed_areas();
+        let parts = parts.as_slice();
         assert_eq!(parts.len(), 2, "{parts:?}");
         let between = p(50.0, 50.0);
         assert!(

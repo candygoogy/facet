@@ -632,18 +632,20 @@ impl Markup {
     /// Takes what the tools changed into the dirty area, with the selected shape's frame
     /// before (`frame_before`) and now.
     fn absorb(&mut self, effect: Effect, frame_before: Option<Rect>) -> Effect {
+        let reach = self.frame_reach();
         let changed = self.tools.changed_areas();
-        for &c in &changed {
-            self.mark(outer(c, self.frame_reach()));
+        let count = changed.len();
+        for c in changed {
+            add_part(&mut self.dirty, outer(c, reach), CHANGED_PARTS);
         }
-        let changed = (!changed.is_empty()).then_some(());
+        self.revision += count as u64;
         let frame_now = self.frame_area();
         if frame_before != frame_now || (effect != Effect::None && frame_now.is_some()) {
             for r in [frame_before, frame_now].into_iter().flatten() {
                 self.mark(r);
             }
         }
-        if effect != Effect::None && changed.is_none() && frame_now.is_none() {
+        if effect != Effect::None && count == 0 && frame_now.is_none() {
             self.revision += 1;
         }
         effect

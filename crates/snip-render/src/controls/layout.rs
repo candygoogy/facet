@@ -83,18 +83,18 @@ pub(crate) fn row(
             (controls, inset)
         })
         .collect();
-    let content: i32 = groups
-        .iter()
-        .map(|(g, inset)| {
-            let widths: i32 = g.iter().map(|(_, w)| w).sum();
-            widths + (g.len() as i32 - 1).max(0) * m.gap + 2 * inset
-        })
-        .sum();
+    let mut count = 0;
+    let mut content = 0;
+    for (group, inset) in &groups {
+        count += group.len();
+        let widths: i32 = group.iter().map(|(_, w)| w).sum();
+        content += widths + (group.len() as i32 - 1).max(0) * m.gap + 2 * inset;
+    }
     let dividers = (groups.len() as i32 - 1).max(0);
     let width = 2 * m.padding() + content + dividers * m.divider_room();
     let left = centre_x - width / 2;
     let mut x = left + m.padding();
-    let mut controls = Vec::new();
+    let mut controls = Vec::with_capacity(count);
     for (g, (group, inset)) in groups.into_iter().enumerate() {
         if g > 0 {
             x += m.divider_room();
@@ -223,4 +223,29 @@ pub fn place_toolbar(selection: Rect, toolbar: Size, monitor: Rect, gap_px: i32)
         x: x.min(monitor.right.saturating_sub(w)).max(monitor.left),
         y: y.min(monitor.bottom.saturating_sub(h)).max(monitor.top),
     }
+}
+
+#[test]
+fn laying_out_a_bar_allocates_only_the_final_control_list() {
+    use super::{ControlState, capture_bar::new_control};
+    use ControlId::*;
+
+    let group = |ids: &[ControlId]| Group {
+        controls: ids
+            .iter()
+            .map(|&id| (new_control(id, ControlState::Normal), BUTTON_DIP))
+            .collect(),
+        track: false,
+    };
+    let groups = vec![
+        group(&[Select, Pen, Highlighter, Eraser, Shapes, Blur]),
+        group(&[]),
+        group(&[Undo, Redo]),
+        group(&[Pin, Copy, Save, Discard]),
+    ];
+    let made = crate::allocations::during(|| {
+        let (_, controls) = row(groups, 150, 500, 20);
+        assert_eq!(controls.len(), 12);
+    });
+    assert_eq!(made, 1);
 }
