@@ -2852,9 +2852,11 @@ impl Target {
             return false;
         };
         let mut ready = false;
-        // The object counts the frames the display took; a frame painted without waiting
-        // leaves one signal over. A few rounds clear them (bounded, should it stay set).
-        for _ in 0..8 {
+        // The object counts the frames the display took; frames painted without waiting
+        // (such as immediate presents under VRR) can stack multiple credits on retirement.
+        // Drain up to 64 rounds (breaks immediately on the first WAIT_TIMEOUT, so fixed-rate
+        // desktops do at most 1-2 iterations while clearing any stacked VRR burst credits).
+        for _ in 0..64 {
             // SAFETY: a live handle owned by this target; a zero timeout never blocks.
             if unsafe { WaitForSingleObject(h, 0) } != WAIT_OBJECT_0 {
                 break;

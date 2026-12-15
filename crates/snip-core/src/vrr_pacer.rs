@@ -15,22 +15,27 @@
 //! confirms VRR from the display's actual refresh period (`IDXGISwapChain::GetFrameStatistics`
 //! or `DCompositionGetTargetStatistics`), rejecting isolated CPU scheduler stalls on fixed-rate
 //! monitors. While VRR is confirmed:
-//! - Input-driven changed frames arriving after a known gap past `IMMEDIATE_GAP_FACTOR` times
-//!   the nominal period (`1.25x`, matching the overlay's unfocused-game VRR guard) present
-//!   immediately (`SyncInterval = 0`) so fresh input bypasses stretched idle VRR vblanks.
-//! - Fast bursts within `1.25x` nominal period and continuous animations (zoom glide, toolbar
-//!   fades) stay paced by `frame_waitable` (`SyncInterval = 1`), matching DWM's actual scanout
-//!   without spinning a timer or dropping overwritten frames when DWM is capped by a visible game.
-//! - Zero idle wakeups and zero idle presents once the window settles.
+//! - Input-driven changed frames arriving past the VRR input interval (`max(nominal_period,
+//!   MIN_VRR_DRAG_INTERVAL)`) present immediately (`SyncInterval = 0`) so fresh input bypasses
+//!   stretched VRR vblanks and avoids building a DWM `FLIP_SEQUENTIAL` presentation queue.
+//! - Rapid drag moves arriving inside that interval coalesce onto a lazy one-shot waitable timer
+//!   (still presenting `SyncInterval = 0` at `<= ~137 Hz`) instead of falling onto
+//!   `frame_waitable` with `SyncInterval = 1`: interleaving `Present(0)` and `Present(1)` on a
+//!   `FLIP_SEQUENTIAL` swap chain leaks waitable semaphore credits and builds a 40-56 frame
+//!   (>300 ms) DWM backlog when DWM is capped by an unoccluded VRR game.
+//! - Continuous non-drag animations (zoom glide, toolbar/button fades) stay paced by
+//!   `frame_waitable` (`SyncInterval = 1`), matching DWM's actual scanout without spinning a
+//!   240 Hz timer or dropping overwritten frames.
+//! - Zero idle wakeups, zero idle timers, and zero idle presents once the window settles.
 
 use std::time::{Duration, Instant};
 
 use snip_render::SwapSample;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 
 use crate::compositor_stats::DetailedCounts;
-use crate::late_latch;
+use crate::late_latch::{self, LatchTimer};
 
 /// A deferred wait longer than this multiple of the monitor's nominal refresh period triggers
 /// display-refresh confirmation (5.63 ms at 240 Hz; 22.5 ms at 60 Hz).
@@ -40,12 +45,14 @@ const STRETCH_WAIT_FACTOR: f64 = 1.35;
 /// confirms VRR stretching (4.79 ms at 240 Hz; 19.17 ms at 60 Hz).
 const VRR_PERIOD_FACTOR: f64 = 1.15;
 
-/// Minimum elapsed time since the previous completed present, as a multiple of nominal period,
-/// before an input-driven changed frame under confirmed VRR bypasses `frame_waitable` with
-/// `SyncInterval = 0` (5.21 ms at 240 Hz; 20.84 ms at 60 Hz). Fast nominal-rate bursts stay
-/// vblank-paced (`SyncInterval = 1`) while sparse input (e.g. 125 Hz = 8 ms at 240 Hz) or first
-/// moves after idle present immediately.
-const IMMEDIATE_GAP_FACTOR: f64 = 1.25;
+/// Minimum interval between `SyncInterval = 0` VRR drag presents (7.3 ms = ~137 Hz ceiling on
+/// 240+ Hz displays). Lets 125 Hz (8.0 ms) mouse input present immediately with zero timer
+/// overhead while keeping 250-8000 Hz drags below the ~200+ Hz threshold that contends with
+/// DWM over an unoccluded VRR game (60-120 Hz monitors still honor their longer `nominal_period`).
+const MIN_VRR_DRAG_INTERVAL: Duration = Duration::from_micros(7_300);
+
+/// Shortest wait armed on the lazy drag cooldown timer (below this, present directly).
+const MIN_COOLDOWN_SLEEP: Duration = Duration::from_micros(250);
 
 /// A measured idle refresh period at or below this multiple of the monitor's nominal period
 /// confirms the display has returned to fixed-rate refresh.
@@ -89,11 +96,15 @@ pub(crate) struct VrrPacer {
     last_present_at: Option<Instant>,
     /// Prior stretched-wait sample awaiting confirmation on the next stretched wake.
     stretch_probe: Option<StretchProbe>,
-    /// Confirmed VRR mode: input-driven changed frames past `IMMEDIATE_GAP_FACTOR` use
-    /// `SyncInterval = 0`; continuous bursts and animations stay paced by `frame_waitable`.
+    /// Confirmed VRR mode: input-driven changed frames use `SyncInterval = 0` rate-limited to
+    /// `vrr_input_interval()`, coalescing faster drag moves onto a lazy one-shot timer; non-drag
+    /// animations stay paced by `frame_waitable` (`SyncInterval = 1`).
     vrr_active: bool,
     /// Snapshot captured when the last VRR burst settled (for idle return-to-fixed checks).
     idle_snap: Option<IdleSnap>,
+    /// Lazy one-shot waitable timer used only to flush a coalesced VRR drag move when input
+    /// arrives faster than `vrr_input_interval()`. Never allocated on fixed-rate desktops.
+    drag_timer: Option<LatchTimer>,
     /// Locks `nominal_period` across display invalidations in deterministic unit tests.
     #[cfg(test)]
     test_period_locked: bool,
@@ -117,6 +128,7 @@ impl VrrPacer {
             stretch_probe: None,
             vrr_active: false,
             idle_snap: None,
+            drag_timer: None,
             #[cfg(test)]
             test_period_locked: false,
         }
@@ -151,6 +163,7 @@ impl VrrPacer {
     /// Display mode or DPI changed: forgets the cached refresh rate and clears VRR state so
     /// the new display mode is measured afresh.
     pub(crate) fn invalidate_display(&mut self) {
+        self.disarm_cooldown();
         #[cfg(test)]
         if self.test_period_locked {
             self.vrr_active = false;
@@ -183,6 +196,7 @@ impl VrrPacer {
 
     /// Resets transient session timing after swap-chain recovery.
     pub(crate) fn reset_session(&mut self) {
+        self.disarm_cooldown();
         self.demand_at = None;
         self.last_present_at = None;
         self.stretch_probe = None;
@@ -319,6 +333,7 @@ impl VrrPacer {
                 measured_ticks_from_comp(prev.comp, now_comp, MIN_IDLE_REFRESHES, u32::MAX / 2)
         {
             if measured <= nominal_ticks * FIXED_PERIOD_FACTOR {
+                self.disarm_cooldown();
                 self.vrr_active = false;
                 self.stretch_probe = None;
                 self.idle_snap = None;
@@ -328,6 +343,7 @@ impl VrrPacer {
         } else {
             // No prior idle snapshot to compare against: probe once via fixed-rate path so a
             // closed game never leaves VRR latched indefinitely.
+            self.disarm_cooldown();
             self.vrr_active = false;
             self.stretch_probe = None;
             self.idle_snap = None;
@@ -344,23 +360,82 @@ impl VrrPacer {
         }
     }
 
+    /// Minimum interval between `SyncInterval = 0` VRR input presents: at least
+    /// [`MIN_VRR_DRAG_INTERVAL`] (7.3 ms, ~137 Hz cap on 240+ Hz displays) and at least the
+    /// monitor's nominal refresh period (e.g. 16.67 ms at 60 Hz, 8.33 ms at 120 Hz).
+    pub(crate) fn vrr_input_interval(&self) -> Option<Duration> {
+        self.nominal_period.map(|p| p.max(MIN_VRR_DRAG_INTERVAL))
+    }
+
     /// Whether an input-driven changed frame at `now` should present immediately
-    /// (`SyncInterval = 0`) instead of waiting on `frame_waitable`: requires confirmed VRR,
-    /// a known nominal refresh period, and a known gap since the previous completed present
-    /// of at least [`IMMEDIATE_GAP_FACTOR`] times that period (5.21 ms at 240 Hz).
+    /// (`SyncInterval = 0`) instead of waiting: requires confirmed VRR, a known nominal refresh
+    /// period, and a known gap since the previous completed present of at least
+    /// [`Self::vrr_input_interval`] (or within [`MIN_COOLDOWN_SLEEP`] of it).
     pub(crate) fn input_immediate_due(&self, now: Instant) -> bool {
         if !self.vrr_active {
             return false;
         }
-        let (Some(period), Some(last)) = (self.nominal_period, self.last_present_at) else {
+        let (Some(interval), Some(last)) = (self.vrr_input_interval(), self.last_present_at) else {
             return false;
         };
-        now.saturating_duration_since(last).as_secs_f64()
-            >= period.as_secs_f64() * IMMEDIATE_GAP_FACTOR
+        let elapsed = now.saturating_duration_since(last);
+        elapsed.saturating_add(MIN_COOLDOWN_SLEEP) >= interval
     }
 
-    /// Records a completed present at `present_done`, clearing pending demand.
+    /// Arms the lazy one-shot drag cooldown timer when a VRR drag move arrives inside
+    /// [`Self::vrr_input_interval`]. No-op if already armed (so high-rate mouse streams incur
+    /// zero extra timer syscalls while waiting). Returns the waitable timer handle if armed.
+    pub(crate) fn arm_drag_cooldown(&mut self, now: Instant) -> Option<HANDLE> {
+        if !self.vrr_active {
+            return None;
+        }
+        if let Some(t) = &self.drag_timer
+            && t.armed().is_some()
+        {
+            return Some(t.handle());
+        }
+        let interval = self.vrr_input_interval()?;
+        let base = self.last_present_at.unwrap_or(now);
+        let at = (base + interval).max(now + MIN_COOLDOWN_SLEEP);
+        if self.drag_timer.is_none() {
+            self.drag_timer = LatchTimer::new();
+        }
+        let t = self.drag_timer.as_mut()?;
+        t.arm(at);
+        t.armed().map(|_| t.handle())
+    }
+
+    /// Disarms the VRR drag cooldown timer if currently armed.
+    pub(crate) fn disarm_cooldown(&mut self) {
+        if let Some(t) = &mut self.drag_timer {
+            t.disarm();
+        }
+    }
+
+    /// Waitable handle of the drag cooldown timer while it is armed, else `None`.
+    pub(crate) fn cooldown_handle(&self) -> Option<HANDLE> {
+        self.drag_timer
+            .as_ref()
+            .filter(|t| t.armed().is_some())
+            .map(LatchTimer::handle)
+    }
+
+    /// Whether `h` is the currently armed drag cooldown timer handle.
+    pub(crate) fn is_cooldown_handle(&self, h: HANDLE) -> bool {
+        self.cooldown_handle() == Some(h)
+    }
+
+    /// Marks the drag cooldown timer as having fired (its wait consumed the signal).
+    pub(crate) fn take_cooldown(&mut self) {
+        if let Some(t) = &mut self.drag_timer {
+            t.fired();
+        }
+    }
+
+    /// Records a completed present at `present_done`, clearing pending demand and disarming
+    /// any pending drag cooldown timer.
     pub(crate) fn note_present(&mut self, present_done: Instant) {
+        self.disarm_cooldown();
         self.last_present_at = Some(present_done);
         self.demand_at = None;
     }
@@ -508,12 +583,18 @@ mod tests {
         assert!(p.is_vrr_active());
         p.note_present(t2);
 
-        // Fast nominal-rate input (< 1.25 * 4.167 ms = 5.21 ms) stays vblank-paced.
+        // Fast drag input inside 7.3 ms (< MIN_VRR_DRAG_INTERVAL) coalesces on the lazy
+        // cooldown timer rather than interleaving sync_interval=1; 125 Hz (8 ms) presents directly.
         assert!(!p.input_immediate_due(t2 + Duration::from_millis(2)));
         assert!(!p.input_immediate_due(t2 + P240));
-        // Input after a gap past 1.25x nominal period (e.g. 125 Hz = 8 ms) presents immediately.
-        assert!(p.input_immediate_due(t2 + Duration::from_millis(6)));
+        assert!(!p.input_immediate_due(t2 + Duration::from_millis(6)));
+        assert!(p.cooldown_handle().is_none());
+        let h = p.arm_drag_cooldown(t2 + Duration::from_millis(4));
+        assert!(h.is_some());
+        assert_eq!(p.cooldown_handle(), h);
         assert!(p.input_immediate_due(t2 + Duration::from_millis(8)));
+        p.disarm_cooldown();
+        assert!(p.cooldown_handle().is_none());
 
         // Settle snapshot at 60 Hz idle -> stays VRR after 200 ms idle.
         p.note_burst_settled(Some(comp(60, 60, P240_TICKS as u64, 6_000_000)));

@@ -404,6 +404,8 @@ impl EditorTraceKind {
 pub(crate) enum EditorTrigger {
     /// Painted directly inside `schedule()` in response to input.
     Input,
+    /// Painted when the VRR drag cooldown timer fired for a coalesced rapid drag move.
+    Cooldown,
     /// Painted when this editor's swap-chain waitable object signalled.
     Signal,
     /// Painted when the event loop's frame wait timed out.
@@ -419,6 +421,7 @@ impl EditorTrigger {
     fn name(self) -> &'static str {
         match self {
             EditorTrigger::Input => "input",
+            EditorTrigger::Cooldown => "cooldown",
             EditorTrigger::Signal => "signal",
             EditorTrigger::Timeout => "timeout",
             EditorTrigger::Ready => "ready",
