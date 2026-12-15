@@ -5,6 +5,7 @@
 //! Walking the cached tree preserves exact parent-child links so every part is clipped to
 //! every ancestor's bounding rectangle.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use snip_geometry::{RawPart, Rect, Zone, clip_parts_to_ancestors};
@@ -39,8 +40,27 @@ pub(crate) enum View {
 /// only there.
 pub(crate) struct Client {
     uia: IUIAutomation,
+    uia2: Option<IUIAutomation2>,
+    timeout_ms: Cell<u32>,
     cache: IUIAutomationCacheRequest,
     group_cache: IUIAutomationCacheRequest,
+}
+
+/// Remaining budget until `deadline` as a non-zero UIA timeout in milliseconds,
+/// capped at [`DEADLINE`]. `None` once `now` reaches or passes `deadline`.
+fn remaining_timeout_ms(now: Instant, deadline: Instant) -> Option<u32> {
+    let remaining = deadline.checked_duration_since(now)?;
+    if remaining.is_zero() {
+        return None;
+    }
+    let max_ms = DEADLINE.as_millis() as u32;
+    // Round up so a fresh `now + DEADLINE` stays at `DEADLINE` (no redundant COM timeout call).
+    let ms = remaining
+        .as_nanos()
+        .saturating_add(999_999)
+        .div_euclid(1_000_000)
+        .min(u128::from(max_ms)) as u32;
+    Some(ms.max(1))
 }
 
 impl Client {
@@ -51,7 +71,8 @@ impl Client {
         // SAFETY: plain COM calls on this thread, which is in COM's multithreaded apartment.
         unsafe {
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
-            if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
+            let uia2 = uia.cast::<IUIAutomation2>().ok();
+            if let Some(uia2) = &uia2 {
                 let _ = uia2.SetConnectionTimeout(ms);
                 let _ = uia2.SetTransactionTimeout(ms);
             }
@@ -90,17 +111,33 @@ impl Client {
             group_cache.SetTreeFilter(&uia.CreateOrCondition(&view, &extra)?)?;
             Ok(Client {
                 uia,
+                uia2,
+                timeout_ms: Cell::new(ms),
                 cache,
                 group_cache,
             })
         }
     }
 
+    fn set_timeout_ms(&self, ms: u32) {
+        if self.timeout_ms.get() == ms {
+            return;
+        }
+        if let Some(uia2) = &self.uia2 {
+            // SAFETY: plain COM calls on the MTA thread that created `uia2`.
+            unsafe {
+                let _ = uia2.SetConnectionTimeout(ms);
+                let _ = uia2.SetTransactionTimeout(ms);
+            }
+        }
+        self.timeout_ms.set(ms);
+    }
+
     /// The parts of top-level window `hwnd` clipped to every UIA ancestor's rect and to
     /// `clip` (the window's visible frame clipped to the screen), on screen and passing
     /// [`snip_geometry::zone_large_enough`], in pre-order (a later sibling is on top of an
-    /// earlier one it overlaps). `None` when the application does not answer, or not within
-    /// [`DEADLINE`].
+    /// earlier one it overlaps). `None` when the application does not answer, or not before
+    /// `deadline`.
     pub(crate) fn snapshot(
         &self,
         hwnd: HWND,
@@ -108,6 +145,7 @@ impl Client {
         children: &[Zone],
         scale: u32,
         view: View,
+        deadline: Instant,
     ) -> Option<Vec<Zone>> {
         let include_groups = !matches!(view, View::Controls);
         let cache = if include_groups {
@@ -119,7 +157,7 @@ impl Client {
             View::Browser(bounds) => Some(bounds),
             _ => None,
         };
-        let mut raw = self.raw_parts(hwnd, cache, page)?;
+        let mut raw = self.raw_parts_until(hwnd, cache, page, deadline)?;
         correct_host_bounds(&mut raw, clip, children, scale);
         let mut parts = clip_parts_to_ancestors(clip, &raw);
         if include_groups {
@@ -134,24 +172,26 @@ impl Client {
     /// for [`Client::snapshot`].
     pub(crate) fn part_rects(&self, hwnd: HWND) -> Option<impl Iterator<Item = Rect>> {
         Some(
-            self.raw_parts(hwnd, &self.cache, None)?
+            self.raw_parts_until(hwnd, &self.cache, None, Instant::now() + DEADLINE)?
                 .into_iter()
                 .map(|p| p.rect),
         )
     }
 
-    /// The parts of `hwnd` in pre-order with their parents, unclipped.
-    fn raw_parts(
+    /// The parts of `hwnd` in pre-order with their parents, unclipped, bounded by `deadline`.
+    fn raw_parts_until(
         &self,
         hwnd: HWND,
         cache: &IUIAutomationCacheRequest,
         page: Option<Rect>,
+        deadline: Instant,
     ) -> Option<Vec<RawPart>> {
-        let start = Instant::now();
+        let ms = remaining_timeout_ms(Instant::now(), deadline)?;
+        self.set_timeout_ms(ms);
         // SAFETY: plain COM call on the thread that made the client; the handle is only
         // passed on, and a closed window makes the call fail.
         let root = unsafe { self.uia.ElementFromHandleBuildCache(hwnd, cache) }.ok()?;
-        if start.elapsed() > DEADLINE {
+        if Instant::now() > deadline {
             return None;
         }
         Some(walk(&root, page, push_cached_children, cached_part))
@@ -301,6 +341,38 @@ fn push_cached_children(
 mod tests {
     use super::*;
     use snip_geometry::ZoneKind;
+
+    #[test]
+    fn remaining_timeout_ms_uses_remaining_budget_and_rejects_expired_deadline() {
+        let t0 = Instant::now();
+        let deadline = t0 + DEADLINE;
+        assert_eq!(remaining_timeout_ms(t0, deadline), Some(150));
+        assert_eq!(
+            remaining_timeout_ms(t0 + Duration::from_micros(50), deadline),
+            Some(150)
+        );
+        assert_eq!(
+            remaining_timeout_ms(t0 + Duration::from_millis(140), deadline),
+            Some(10)
+        );
+        assert_eq!(
+            remaining_timeout_ms(
+                t0 + Duration::from_millis(149) + Duration::from_micros(500),
+                deadline
+            ),
+            Some(1)
+        );
+        assert_eq!(remaining_timeout_ms(deadline, deadline), None);
+        assert_eq!(
+            remaining_timeout_ms(deadline + Duration::from_millis(5), deadline),
+            None
+        );
+        // Capped at DEADLINE even if caller passed a longer window.
+        assert_eq!(
+            remaining_timeout_ms(t0, t0 + Duration::from_secs(1)),
+            Some(150)
+        );
+    }
 
     #[test]
     fn a_delivered_page_cannot_exhaust_the_browser_walk_before_the_tabs() {

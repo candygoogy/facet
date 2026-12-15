@@ -53,7 +53,8 @@ fn child_zones_in(hwnd: HWND, window: Rect) -> Vec<Zone> {
 }
 
 /// [`child_zones_in`] plus any visible descendant `Chrome_RenderWidgetHostHWND` renderers
-/// (such as WebView2 hosted inside a WPF/Win32 window), in `ZoneTree` z-order (topmost last).
+/// (such as WebView2 hosted inside a WPF/Win32 window), topmost first (as `EnumChildWindows`
+/// enumerates them).
 fn child_zones_and_renderers(hwnd: HWND, window: Rect) -> (Vec<Zone>, Vec<(HWND, Rect)>) {
     collect_children(hwnd, window, true, true)
 }
@@ -85,10 +86,7 @@ fn collect_children(
             LPARAM((&raw mut state) as isize),
         )
     };
-    // `EnumChildWindows` lists siblings in z-order, topmost first; the tree wants it last.
-    state.zones.reverse();
-    state.renderers.reverse();
-    (state.zones, state.renderers)
+    state.finish()
 }
 
 /// The visible frame of top-level window `hwnd`, or `None` when it is gone or cloaked.
@@ -126,6 +124,14 @@ struct ChildState {
 }
 
 impl ChildState {
+    fn finish(mut self) -> (Vec<Zone>, Vec<(HWND, Rect)>) {
+        // `EnumChildWindows` lists siblings in z-order, topmost first: the tree wants child
+        // zones bottommost first (topmost last), while embedded renderers are snapshotted
+        // topmost first so foreground renderers take priority and occlude ones below them.
+        self.zones.reverse();
+        (self.zones, self.renderers)
+    }
+
     fn visit(
         &mut self,
         h: HWND,
@@ -1029,6 +1035,7 @@ fn browser_page(
     hwnd: HWND,
     job: &Job,
     clip: Rect,
+    deadline: Instant,
 ) -> Option<(ZoneTree, Rect, BrowserPage)> {
     let window = job.window;
     let mut previous = None;
@@ -1076,6 +1083,7 @@ fn browser_page(
         &zones,
         scale,
         View::Groups,
+        deadline,
     )?;
     if !parts
         .iter()
@@ -1145,6 +1153,48 @@ fn next_parts_job(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingHover {
+    None,
+    PromoteSelf,
+    Other,
+}
+
+/// Drains pending jobs from `jobs` into `queued` (newest hover, deferring older hovers)
+/// and `ahead` (prefetches). Promotes `current` if a hover for the same window arrived;
+/// signals `Other` when a hover for a different window or stage is waiting.
+fn check_pending_hover(
+    jobs: &Receiver<Job>,
+    done: &Sender<Done>,
+    queued: &mut Option<Job>,
+    ahead: &mut VecDeque<Job>,
+    current: &Job,
+) -> Result<PendingHover, ()> {
+    loop {
+        match jobs.try_recv() {
+            Ok(next) if next.ahead => ahead.push_back(next),
+            Ok(next) => {
+                if let Some(old) = queued.replace(next)
+                    && !finish(done, &old, old.stage, Outcome::Later)
+                {
+                    return Err(());
+                }
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        }
+    }
+    let Some(pending) = queued.as_ref() else {
+        return Ok(PendingHover::None);
+    };
+    if pending.stage == Stage::Parts && pending.id == current.id && pending.window == current.window
+    {
+        *queued = None;
+        Ok(PendingHover::PromoteSelf)
+    } else {
+        Ok(PendingHover::Other)
+    }
+}
+
 /// At most this many embedded `Chrome_RenderWidgetHostHWND` renderers are snapshotted for
 /// one non-Chromium host window, keeping total latency bounded.
 const MAX_EMBEDDED_RENDERERS: usize = 4;
@@ -1162,60 +1212,277 @@ fn needs_embedded_snapshot(parts: &[Zone], area: Rect) -> bool {
     })
 }
 
+/// True when an embedded renderer's own unoccluded parts contain no substantial interior
+/// control (at least 48x48 px and smaller than the renderer area), matching `sparse`'s
+/// page-content rule.
+fn renderer_sparse(area: Rect, parts: &[Zone]) -> bool {
+    !parts.iter().any(|z| {
+        z.rect
+            .intersect(&area)
+            .is_some_and(|r| r.width() >= 48 && r.height() >= 48 && !fills_client(area, r))
+    })
+}
+
+enum WindowSnapshot {
+    Done {
+        tree: ZoneTree,
+        /// True when at least one eligible embedded renderer could hold interior controls
+        /// but returned none (empty, bare Document, failed, or ran out of budget).
+        embedded_incomplete: bool,
+        /// How many attempted embedded renderers produced useful interior controls.
+        useful_renderers: usize,
+    },
+    Yielded,
+    None,
+}
+
 /// Builds a window's zone tree from its native children, its top-level UI Automation
-/// snapshot, and any embedded `Chrome_RenderWidgetHostHWND` renderers whose contents the
-/// host window's own UIA tree did not reach. Returns `(tree, has_embedded_renderer)`.
-fn snapshot_window_parts<F>(
+/// snapshot, and any embedded `Chrome_RenderWidgetHostHWND` renderers (topmost first) whose
+/// contents the host window's own UIA tree did not reach, sharing one absolute `deadline`.
+#[expect(clippy::too_many_arguments)]
+fn snapshot_window_parts<Yield, F>(
     kind: WindowKind,
     window: Rect,
     clip: Rect,
     scale: u32,
     zones: &mut Vec<Zone>,
     renderers: &[(HWND, Rect)],
+    start: Instant,
+    deadline: Instant,
+    mut should_yield: Yield,
     mut snapshot_one: F,
-) -> Option<(ZoneTree, bool)>
+) -> WindowSnapshot
 where
-    F: FnMut(Option<HWND>, Rect, &[Zone], View) -> Option<Vec<Zone>>,
+    Yield: FnMut() -> bool,
+    F: FnMut(Option<HWND>, Rect, &[Zone], View, Instant) -> (Option<Vec<Zone>>, Instant),
 {
     let view = match kind {
         WindowKind::Chromium | WindowKind::Taskbar => View::Groups,
         WindowKind::Other => View::Controls,
     };
-    let top_parts = snapshot_one(None, clip, zones, view);
+    let mut now = start;
+    let top_parts = if now < deadline {
+        let (res, after) = snapshot_one(None, clip, zones, view, deadline);
+        now = after;
+        res.filter(|_| now <= deadline)
+    } else {
+        None
+    };
     let mut got_snapshot = top_parts.is_some();
-    let mut parts = top_parts.unwrap_or_default();
-    let has_embedded = kind == WindowKind::Other && !renderers.is_empty();
-    if has_embedded {
-        for &(renderer, area) in renderers.iter().take(MAX_EMBEDDED_RENDERERS) {
+    let host_parts = top_parts.unwrap_or_default();
+    let mut renderer_parts: Vec<Vec<Zone>> = Vec::new();
+    let mut embedded_incomplete = false;
+    let mut useful_renderers = 0usize;
+    if kind == WindowKind::Other && !renderers.is_empty() {
+        let mut above: Vec<Rect> = Vec::new();
+        let mut scratch = snip_geometry::OccludeScratch::default();
+        let mut uncovered = Vec::new();
+        let mut attempted = 0usize;
+        for &(renderer, area) in renderers {
+            if attempted >= MAX_EMBEDDED_RENDERERS {
+                break;
+            }
             let Some(area) = area.intersect(&clip) else {
                 continue;
             };
-            if !needs_embedded_snapshot(&parts, area) {
+            let above_len = above.len();
+            let (covered, can_have_controls) = if above_len > 0 {
+                if snip_geometry::occlude_rects(area, &above, true, &mut scratch, &mut uncovered) {
+                    (
+                        uncovered.is_empty(),
+                        uncovered
+                            .iter()
+                            .any(|r| r.width() >= 48 && r.height() >= 48),
+                    )
+                } else {
+                    (false, area.width() >= 64 && area.height() >= 64)
+                }
+            } else {
+                (false, area.width() >= 64 && area.height() >= 64)
+            };
+            if covered {
                 continue;
             }
-            if let Some(sub) = snapshot_one(Some(renderer), area, zones, View::Controls) {
-                parts.extend(sub);
-                got_snapshot = true;
+            above.push(area);
+            if !needs_embedded_snapshot(&host_parts, area) {
+                continue;
+            }
+            if should_yield() {
+                return WindowSnapshot::Yielded;
+            }
+            if now >= deadline {
+                if can_have_controls {
+                    embedded_incomplete = true;
+                }
+                break;
+            }
+            attempted += 1;
+            let (res, after) = snapshot_one(Some(renderer), area, zones, View::Controls, deadline);
+            now = after;
+            if now > deadline {
+                if can_have_controls {
+                    embedded_incomplete = true;
+                }
+                break;
+            }
+            match res {
+                Some(mut sub) => {
+                    let occluders = &above[..above_len];
+                    if !occluders.is_empty() {
+                        sub.retain(|z| occluders.iter().all(|c| z.rect.intersect(c).is_none()));
+                    }
+                    if can_have_controls {
+                        if renderer_sparse(area, &sub) {
+                            embedded_incomplete = true;
+                        } else {
+                            useful_renderers += 1;
+                        }
+                    }
+                    renderer_parts.push(sub);
+                    got_snapshot = true;
+                }
+                None => {
+                    if can_have_controls {
+                        embedded_incomplete = true;
+                    }
+                }
             }
         }
     }
     if !got_snapshot {
-        return None;
+        return WindowSnapshot::None;
     }
-    zones.extend(parts);
+    zones.extend(host_parts);
+    // Append embedded renderers bottommost first (topmost last), matching ZoneTree z-order.
+    for sub in renderer_parts.into_iter().rev() {
+        zones.extend(sub);
+    }
     if kind == WindowKind::Taskbar {
         crate::bands::taskbar(window, zones);
     } else {
         crate::bands::top(window, zones, scale, None);
     }
-    Some((
-        ZoneTree::at_scale(window, zones.iter().copied(), ZoneScale::new(scale)),
-        has_embedded,
-    ))
+    WindowSnapshot::Done {
+        tree: ZoneTree::at_scale(window, zones.iter().copied(), ZoneScale::new(scale)),
+        embedded_incomplete,
+        useful_renderers,
+    }
+}
+
+trait PartsEnv {
+    fn has_client(&self) -> bool;
+    fn is_own(&mut self, hwnd: HWND) -> bool;
+    fn clip(&mut self, window: Rect) -> Rect;
+    fn window_kind(&mut self, hwnd: HWND) -> WindowKind;
+    fn scale(&mut self, window: Rect) -> u32;
+    fn children_and_renderers(
+        &mut self,
+        hwnd: HWND,
+        window: Rect,
+        kind: WindowKind,
+    ) -> (Vec<Zone>, Vec<(HWND, Rect)>);
+    fn now(&mut self) -> Instant;
+    fn retry_gap(&self) -> Duration {
+        Duration::from_millis(90)
+    }
+    fn snapshot_one(
+        &mut self,
+        hwnd: HWND,
+        area: Rect,
+        children: &[Zone],
+        scale: u32,
+        view: View,
+        deadline: Instant,
+    ) -> Option<Vec<Zone>>;
+    fn browser_page(
+        &mut self,
+        hwnd: HWND,
+        job: &Job,
+        clip: Rect,
+        deadline: Instant,
+    ) -> Option<(ZoneTree, Rect, BrowserPage)>;
+}
+
+struct LivePartsEnv<'a> {
+    client: Option<&'a crate::uia::Client>,
+}
+
+impl PartsEnv for LivePartsEnv<'_> {
+    fn has_client(&self) -> bool {
+        self.client.is_some()
+    }
+
+    fn is_own(&mut self, hwnd: HWND) -> bool {
+        is_own_window(hwnd)
+    }
+
+    fn clip(&mut self, window: Rect) -> Rect {
+        virtual_screen_bounds()
+            .and_then(|vs| window.intersect(&vs))
+            .unwrap_or(window)
+    }
+
+    fn window_kind(&mut self, hwnd: HWND) -> WindowKind {
+        window_kind(hwnd)
+    }
+
+    fn scale(&mut self, window: Rect) -> u32 {
+        snip_win::scale_percent_of(window)
+    }
+
+    fn children_and_renderers(
+        &mut self,
+        hwnd: HWND,
+        window: Rect,
+        kind: WindowKind,
+    ) -> (Vec<Zone>, Vec<(HWND, Rect)>) {
+        if kind == WindowKind::Other {
+            child_zones_and_renderers(hwnd, window)
+        } else {
+            (child_zones_in(hwnd, window), Vec::new())
+        }
+    }
+
+    fn now(&mut self) -> Instant {
+        Instant::now()
+    }
+
+    fn snapshot_one(
+        &mut self,
+        hwnd: HWND,
+        area: Rect,
+        children: &[Zone],
+        scale: u32,
+        view: View,
+        deadline: Instant,
+    ) -> Option<Vec<Zone>> {
+        self.client?
+            .snapshot(hwnd, area, children, scale, view, deadline)
+    }
+
+    fn browser_page(
+        &mut self,
+        hwnd: HWND,
+        job: &Job,
+        clip: Rect,
+        deadline: Instant,
+    ) -> Option<(ZoneTree, Rect, BrowserPage)> {
+        browser_page(self.client?, hwnd, job, clip, deadline)
+    }
 }
 
 fn parts_worker(
     client: Option<&crate::uia::Client>,
+    jobs: &Receiver<Job>,
+    done: &Sender<Done>,
+    session: &AtomicU64,
+) {
+    let mut env = LivePartsEnv { client };
+    parts_worker_with(&mut env, jobs, done, session);
+}
+
+fn parts_worker_with<E: PartsEnv>(
+    env: &mut E,
     jobs: &Receiver<Job>,
     done: &Sender<Done>,
     session: &AtomicU64,
@@ -1227,7 +1494,7 @@ fn parts_worker(
     let mut taken: (u64, HashSet<(u64, Rect)>) = (0, HashSet::new());
     // The pages delivered this session whose browser controls are still to be read.
     let mut pages: HashMap<(u64, Rect), BrowserPage> = HashMap::new();
-    while let Some(job) = next_parts_job(jobs, done, &mut queued, &mut ahead) {
+    while let Some(mut job) = next_parts_job(jobs, done, &mut queued, &mut ahead) {
         let now = session.load(Ordering::Relaxed);
         if job.session != now {
             continue;
@@ -1240,18 +1507,21 @@ fn parts_worker(
             continue;
         }
         let hwnd = hwnd_of(job.id);
-        let clip = virtual_screen_bounds()
-            .and_then(|vs| job.window.intersect(&vs))
-            .unwrap_or(job.window);
+        let clip = env.clip(job.window);
         if job.stage == Stage::Browser {
             let key = (job.id, job.window);
             let tree = pages.get(&key).and_then(|page| {
-                let parts = client.filter(|_| !is_own_window(hwnd))?.snapshot(
+                if !env.has_client() || env.is_own(hwnd) {
+                    return None;
+                }
+                let deadline = env.now() + crate::uia::DEADLINE;
+                let parts = env.snapshot_one(
                     hwnd,
                     clip,
                     page.native(),
                     page.scale,
                     View::Browser(page.bounds),
+                    deadline,
                 )?;
                 page.with_controls(job.window, parts)
             });
@@ -1273,14 +1543,12 @@ fn parts_worker(
             }
             continue;
         }
-        let kind = window_kind(hwnd);
+        let kind = env.window_kind(hwnd);
         let is_chromium = kind == WindowKind::Chromium;
-        if is_chromium
-            && let Some(client) = client
-            && !is_own_window(hwnd)
-        {
-            let start = Instant::now();
-            let page = browser_page(client, hwnd, &job, clip);
+        if is_chromium && env.has_client() && !env.is_own(hwnd) {
+            let start = env.now();
+            let deadline = start + crate::uia::DEADLINE;
+            let page = env.browser_page(hwnd, &job, clip, deadline);
             if job.session != session.load(Ordering::Relaxed) {
                 continue;
             }
@@ -1292,47 +1560,97 @@ fn parts_worker(
                 queue_browser(&mut ahead, &job);
                 continue;
             }
-            if start.elapsed() >= crate::uia::DEADLINE {
+            if env.now().saturating_duration_since(start) >= crate::uia::DEADLINE {
                 if !finish(done, &job, Stage::Parts, Outcome::Nothing) {
                     return;
                 }
                 continue;
             }
         }
-        let snapshot = || {
-            let client = client.filter(|_| !is_own_window(hwnd))?;
-            let start = Instant::now();
-            let scale = snip_win::scale_percent_of(job.window);
-            let (mut zones, renderers) = if kind == WindowKind::Other {
-                child_zones_and_renderers(hwnd, job.window)
-            } else {
-                (child_zones_in(hwnd, job.window), Vec::new())
-            };
-            snapshot_window_parts(
+        let run_snapshot = |env: &mut E,
+                            job: &mut Job,
+                            queued: &mut Option<Job>,
+                            ahead: &mut VecDeque<Job>|
+         -> Option<WindowSnapshot> {
+            if !env.has_client() || env.is_own(hwnd) {
+                return Some(WindowSnapshot::None);
+            }
+            let start = env.now();
+            let deadline = start + crate::uia::DEADLINE;
+            let scale = env.scale(job.window);
+            let (mut zones, renderers) = env.children_and_renderers(hwnd, job.window, kind);
+            let mut disconnected = false;
+            let mut promoted = false;
+            let snap = snapshot_window_parts(
                 kind,
                 job.window,
                 clip,
                 scale,
                 &mut zones,
                 &renderers,
-                |target, area, children, view| {
-                    if target.is_some() && start.elapsed() >= crate::uia::DEADLINE {
-                        return None;
+                start,
+                deadline,
+                || {
+                    if job.session != session.load(Ordering::Relaxed) {
+                        return true;
                     }
-                    client.snapshot(target.unwrap_or(hwnd), area, children, scale, view)
+                    match check_pending_hover(jobs, done, queued, ahead, job) {
+                        Ok(PendingHover::None) => false,
+                        Ok(PendingHover::PromoteSelf) => {
+                            promoted = true;
+                            false
+                        }
+                        Ok(PendingHover::Other) => true,
+                        Err(()) => {
+                            disconnected = true;
+                            true
+                        }
+                    }
                 },
-            )
+                |target, area, children, view, deadline| {
+                    let res = env.snapshot_one(
+                        target.unwrap_or(hwnd),
+                        area,
+                        children,
+                        scale,
+                        view,
+                        deadline,
+                    );
+                    (res, env.now())
+                },
+            );
+            if disconnected {
+                return None;
+            }
+            if promoted {
+                job.ahead = false;
+            }
+            Some(snap)
         };
-        let (tree, has_embedded) = match snapshot() {
-            Some((tree, embedded)) => (Some(tree), embedded),
-            None => (None, false),
+        let Some(first) = run_snapshot(env, &mut job, &mut queued, &mut ahead) else {
+            return;
         };
         if job.session != session.load(Ordering::Relaxed) {
             continue;
         }
-        let retry = (is_chromium || has_embedded) && tree.as_ref().is_some_and(sparse);
-        // A Chromium window asked for ahead that is still bringing up its accessibility is
-        // asked again when the pointer gets there, with the retry below.
+        let (tree, embedded_incomplete, useful_renderers) = match first {
+            WindowSnapshot::Done {
+                tree,
+                embedded_incomplete,
+                useful_renderers,
+            } => (Some(tree), embedded_incomplete, useful_renderers),
+            WindowSnapshot::Yielded => {
+                taken.1.remove(&(job.id, job.window));
+                if !finish(done, &job, Stage::Parts, Outcome::Later) {
+                    return;
+                }
+                continue;
+            }
+            WindowSnapshot::None => (None, false, 0),
+        };
+        let retry = (is_chromium && tree.as_ref().is_some_and(sparse)) || embedded_incomplete;
+        // A Chromium window or embedded renderer asked for ahead that is still bringing up
+        // its accessibility is asked again when the pointer gets there, with the retry below.
         let outcome = match tree {
             Some(_) if retry && job.ahead => {
                 taken.1.remove(&(job.id, job.window));
@@ -1350,7 +1668,7 @@ fn parts_worker(
         // Publish the first result immediately. Allow one follow-up only in
         // an idle gap, with the next window always taking priority (windows asked for
         // ahead wait).
-        let gap = Instant::now() + Duration::from_millis(90);
+        let gap = Instant::now() + env.retry_gap();
         let idle = loop {
             match jobs.recv_timeout(gap.saturating_duration_since(Instant::now())) {
                 Ok(next) if next.ahead => ahead.push_back(next),
@@ -1362,14 +1680,28 @@ fn parts_worker(
                 Err(RecvTimeoutError::Timeout) => break true,
             }
         };
-        if idle
-            && job.session == session.load(Ordering::Relaxed)
-            && let Some((tree, _)) = snapshot()
-            && !sparse(&tree)
-            && job.session == session.load(Ordering::Relaxed)
-            && !finish(done, &job, Stage::Parts, Outcome::Tree(tree))
-        {
-            return;
+        if idle && job.session == session.load(Ordering::Relaxed) {
+            let Some(second) = run_snapshot(env, &mut job, &mut queued, &mut ahead) else {
+                return;
+            };
+            if let WindowSnapshot::Done {
+                tree,
+                embedded_incomplete: retry_incomplete,
+                useful_renderers: retry_useful,
+            } = second
+            {
+                let improved = if is_chromium {
+                    !sparse(&tree)
+                } else {
+                    retry_useful > useful_renderers || (embedded_incomplete && !retry_incomplete)
+                };
+                if improved
+                    && job.session == session.load(Ordering::Relaxed)
+                    && !finish(done, &job, Stage::Parts, Outcome::Tree(tree))
+                {
+                    return;
+                }
+            }
         }
     }
 }
@@ -1478,6 +1810,8 @@ mod tests {
 
         // 1. Host UIA stopped at Static: embedded renderer must be snapshotted with Controls
         // view so 57 px list rows and 64 px action bar survive and light up as defaults.
+        let t0 = Instant::now();
+        let deadline = t0 + crate::uia::DEADLINE;
         let mut renderer_views = Vec::new();
         let mut zones = vec![Zone {
             rect: window,
@@ -1485,24 +1819,35 @@ mod tests {
             depth: 1,
             control: 0,
         }];
-        let (tree, has_embedded) = snapshot_window_parts(
+        let WindowSnapshot::Done {
+            tree,
+            embedded_incomplete,
+            useful_renderers,
+        } = snapshot_window_parts(
             WindowKind::Other,
             window,
             window,
             150,
             &mut zones,
             &[(renderer, window)],
-            |target, _, _, view| {
-                if target == Some(renderer) {
+            t0,
+            deadline,
+            || false,
+            |target, _, _, view, _| {
+                let res = if target == Some(renderer) {
                     renderer_views.push(matches!(view, View::Controls));
                     Some(webview_parts.clone())
                 } else {
                     Some(host_only.clone())
-                }
+                };
+                (res, t0)
             },
         )
-        .expect("tree from embedded renderer");
-        assert!(has_embedded);
+        else {
+            panic!("tree from embedded renderer");
+        };
+        assert!(!embedded_incomplete);
+        assert_eq!(useful_renderers, 1);
         assert_eq!(renderer_views, [true]);
         assert!(!sparse(&tree), "real UIA parts must bypass pixel panels");
         let scale = ZoneScale::new(150);
@@ -1521,36 +1866,769 @@ mod tests {
         // 2. Host UIA already bridged into the Document: skip redundant renderer snapshot.
         let mut renderer_calls = 0usize;
         let mut zones = Vec::new();
-        let _ = snapshot_window_parts(
-            WindowKind::Other,
-            window,
-            window,
-            150,
-            &mut zones,
-            &[(renderer, window)],
-            |target, _, _, _| {
-                if target.is_some() {
-                    renderer_calls += 1;
-                }
-                Some(webview_parts.clone())
-            },
-        )
-        .unwrap();
+        assert!(matches!(
+            snapshot_window_parts(
+                WindowKind::Other,
+                window,
+                window,
+                150,
+                &mut zones,
+                &[(renderer, window)],
+                t0,
+                deadline,
+                || false,
+                |target, _, _, _, _| {
+                    if target.is_some() {
+                        renderer_calls += 1;
+                    }
+                    (Some(webview_parts.clone()), t0)
+                },
+            ),
+            WindowSnapshot::Done { .. }
+        ));
         assert_eq!(renderer_calls, 0);
 
         // 3. Host top-level UIA fails fast while embedded renderer still answers: succeed.
         let mut zones = Vec::new();
-        let (fallback, _) = snapshot_window_parts(
+        let WindowSnapshot::Done { tree: fallback, .. } = snapshot_window_parts(
             WindowKind::Other,
             window,
             window,
             150,
             &mut zones,
             &[(renderer, window)],
-            |target, _, _, _| (target == Some(renderer)).then(|| webview_parts.clone()),
-        )
-        .expect("embedded renderer rescues failed host snapshot");
+            t0,
+            deadline,
+            || false,
+            |target, _, _, _, _| {
+                (
+                    (target == Some(renderer)).then(|| webview_parts.clone()),
+                    t0,
+                )
+            },
+        ) else {
+            panic!("embedded renderer rescues failed host snapshot");
+        };
         assert!(!sparse(&fallback));
+    }
+
+    #[test]
+    fn embedded_renderer_cap_counts_only_eligible_attempts() {
+        let h = |id: usize| HWND(id as *mut core::ffi::c_void);
+        let part = |control, r, depth| Zone {
+            rect: r,
+            kind: ZoneKind::Part,
+            control,
+            depth,
+        };
+        let t0 = Instant::now();
+        let deadline = t0 + crate::uia::DEADLINE;
+        let window = rect(0, 0, 1200, 800);
+        let clip = rect(0, 0, 1000, 800);
+        let host_doc1 = rect(0, 0, 300, 400);
+        let host_doc2 = rect(0, 400, 300, 800);
+        let fifth_area = rect(400, 100, 900, 700);
+        let fifth_btn = rect(450, 150, 650, 220);
+
+        let host_parts = vec![part(50_030, host_doc1, 1), part(50_030, host_doc2, 1)];
+        // Four ineligible candidates (two off-screen, two already covered by host Documents)
+        // followed by a fifth eligible renderer: the fifth must still be snapshotted.
+        let renderers = [
+            (h(1), rect(1050, 0, 1200, 400)),
+            (h(2), rect(1050, 400, 1200, 800)),
+            (h(3), host_doc1),
+            (h(4), host_doc2),
+            (h(5), fifth_area),
+        ];
+        let mut attempted = Vec::new();
+        let mut zones = Vec::new();
+        let WindowSnapshot::Done { tree, .. } = snapshot_window_parts(
+            WindowKind::Other,
+            window,
+            clip,
+            100,
+            &mut zones,
+            &renderers,
+            t0,
+            deadline,
+            || false,
+            |target, _, _, _, _| {
+                let res = if let Some(t) = target {
+                    attempted.push(t);
+                    Some(vec![
+                        part(50_030, fifth_area, 1),
+                        part(50_000, fifth_btn, 2),
+                    ])
+                } else {
+                    Some(host_parts.clone())
+                };
+                (res, t0)
+            },
+        ) else {
+            panic!("window snapshot");
+        };
+        assert_eq!(attempted, [h(5)]);
+        assert_eq!(
+            tree.chain(Point { x: 500, y: 180 }).last().map(|z| z.rect),
+            Some(fifth_btn)
+        );
+
+        // Five eligible renderers still stop at MAX_EMBEDDED_RENDERERS attempts.
+        let eligible = [
+            (h(11), rect(0, 0, 180, 300)),
+            (h(12), rect(200, 0, 380, 300)),
+            (h(13), rect(400, 0, 580, 300)),
+            (h(14), rect(600, 0, 780, 300)),
+            (h(15), rect(800, 0, 980, 300)),
+        ];
+        let mut attempted = Vec::new();
+        let mut zones = Vec::new();
+        assert!(matches!(
+            snapshot_window_parts(
+                WindowKind::Other,
+                window,
+                clip,
+                100,
+                &mut zones,
+                &eligible,
+                t0,
+                deadline,
+                || false,
+                |target, area, _, _, _| {
+                    let res = if let Some(t) = target {
+                        attempted.push(t);
+                        Some(vec![part(50_030, area, 1)])
+                    } else {
+                        Some(Vec::new())
+                    };
+                    (res, t0)
+                },
+            ),
+            WindowSnapshot::Done { .. }
+        ));
+        assert_eq!(attempted.len(), MAX_EMBEDDED_RENDERERS);
+    }
+
+    #[test]
+    fn foreground_embedded_renderer_beats_overlapping_background_renderer() {
+        let h = |id: usize| HWND(id as *mut core::ffi::c_void);
+        let part = |control, r, depth| Zone {
+            rect: r,
+            kind: ZoneKind::Part,
+            control,
+            depth,
+        };
+        let t0 = Instant::now();
+        let deadline = t0 + crate::uia::DEADLINE;
+        let window = rect(0, 0, 1000, 800);
+        let top_host = h(1);
+        let top_area = rect(400, 0, 1000, 800);
+        let bot_area = window;
+        let top_rend = h(2);
+        let bot_rend = h(3);
+
+        // 1. Partial overlap: EnumChildWindows visits topmost (foreground) first.
+        let mut state = ChildState {
+            top: top_host,
+            window,
+            top_visible: true,
+            allow_hidden_top: true,
+            clips: IdMap::default(),
+            zones: Vec::new(),
+            collect_renderers: true,
+            renderers: Vec::new(),
+        };
+        for (child, r) in [(top_rend, top_area), (bot_rend, bot_area)] {
+            state.visit(
+                child,
+                || top_host,
+                || true,
+                || WS_VISIBLE.0,
+                || Some(r),
+                || true,
+            );
+        }
+        let (mut zones, renderers) = state.finish();
+
+        let top_btn = rect(500, 100, 700, 180);
+        let bot_visible_btn = rect(50, 100, 250, 180);
+        let bot_obscured_btn = rect(750, 350, 900, 450);
+        let bot_straddling_card = rect(300, 500, 600, 620);
+
+        let mut attempted = Vec::new();
+        let WindowSnapshot::Done { tree, .. } = snapshot_window_parts(
+            WindowKind::Other,
+            window,
+            window,
+            100,
+            &mut zones,
+            &renderers,
+            t0,
+            deadline,
+            || false,
+            |target, _, _, _, _| {
+                let res = match target {
+                    None => Some(vec![part(50_033, window, 1)]),
+                    Some(t) if t == top_rend => {
+                        attempted.push(t);
+                        Some(vec![part(50_030, top_area, 1), part(50_000, top_btn, 2)])
+                    }
+                    Some(t) if t == bot_rend => {
+                        attempted.push(t);
+                        Some(vec![
+                            part(50_030, bot_area, 1),
+                            part(50_000, bot_visible_btn, 2),
+                            part(50_000, bot_obscured_btn, 2),
+                            part(50_026, bot_straddling_card, 2),
+                        ])
+                    }
+                    _ => None,
+                };
+                (res, t0)
+            },
+        ) else {
+            panic!("window snapshot");
+        };
+
+        assert_eq!(attempted, [top_rend, bot_rend]);
+        assert_eq!(
+            tree.chain(Point { x: 550, y: 140 }).last().map(|z| z.rect),
+            Some(top_btn)
+        );
+        assert_eq!(
+            tree.chain(Point { x: 800, y: 400 }).last().map(|z| z.rect),
+            Some(top_area),
+            "obscured background control must not leak through empty space of foreground renderer"
+        );
+        assert_eq!(
+            tree.chain(Point { x: 150, y: 140 }).last().map(|z| z.rect),
+            Some(bot_visible_btn)
+        );
+        let rects: Vec<Rect> = tree.zones().map(|z| z.rect).collect();
+        assert!(!rects.contains(&bot_obscured_btn));
+        assert!(!rects.contains(&bot_straddling_card));
+
+        // 2. Full overlap: foreground renderer completely covers background renderer.
+        let top_full = h(4);
+        let bot_full = h(5);
+        let mut state = ChildState {
+            top: top_host,
+            window,
+            top_visible: true,
+            allow_hidden_top: true,
+            clips: IdMap::default(),
+            zones: Vec::new(),
+            collect_renderers: true,
+            renderers: Vec::new(),
+        };
+        for child in [top_full, bot_full] {
+            state.visit(
+                child,
+                || top_host,
+                || true,
+                || WS_VISIBLE.0,
+                || Some(window),
+                || true,
+            );
+        }
+        let (mut zones, renderers) = state.finish();
+        let top_only_btn = rect(100, 100, 300, 180);
+        let bot_hidden_btn = rect(500, 300, 700, 380);
+        let mut attempted = Vec::new();
+        let WindowSnapshot::Done { tree, .. } = snapshot_window_parts(
+            WindowKind::Other,
+            window,
+            window,
+            100,
+            &mut zones,
+            &renderers,
+            t0,
+            deadline,
+            || false,
+            |target, _, _, _, _| {
+                let res = match target {
+                    None => Some(Vec::new()),
+                    Some(t) if t == top_full => {
+                        attempted.push(t);
+                        Some(vec![part(50_030, window, 1), part(50_000, top_only_btn, 2)])
+                    }
+                    Some(t) if t == bot_full => {
+                        attempted.push(t);
+                        Some(vec![
+                            part(50_030, window, 1),
+                            part(50_000, bot_hidden_btn, 2),
+                        ])
+                    }
+                    _ => None,
+                };
+                (res, t0)
+            },
+        ) else {
+            panic!("window snapshot");
+        };
+        assert_eq!(attempted, [top_full]);
+        assert_eq!(
+            tree.chain(Point { x: 200, y: 140 }).last().map(|z| z.rect),
+            Some(top_only_btn)
+        );
+        assert!(!tree.zones().any(|z| z.rect == bot_hidden_btn));
+    }
+
+    struct FakePartsEnv<F> {
+        now: Instant,
+        retry_gap: Duration,
+        renderers: HashMap<u64, Vec<(HWND, Rect)>>,
+        on_snapshot: F,
+    }
+
+    impl<F> PartsEnv for FakePartsEnv<F>
+    where
+        F: FnMut(&mut Instant, HWND, Rect, Instant) -> Option<Vec<Zone>>,
+    {
+        fn has_client(&self) -> bool {
+            true
+        }
+
+        fn is_own(&mut self, _hwnd: HWND) -> bool {
+            false
+        }
+
+        fn clip(&mut self, window: Rect) -> Rect {
+            window
+        }
+
+        fn window_kind(&mut self, _hwnd: HWND) -> WindowKind {
+            WindowKind::Other
+        }
+
+        fn scale(&mut self, _window: Rect) -> u32 {
+            100
+        }
+
+        fn children_and_renderers(
+            &mut self,
+            hwnd: HWND,
+            _window: Rect,
+            _kind: WindowKind,
+        ) -> (Vec<Zone>, Vec<(HWND, Rect)>) {
+            let list = self
+                .renderers
+                .get(&(hwnd.0 as usize as u64))
+                .cloned()
+                .unwrap_or_default();
+            let children = list
+                .iter()
+                .rev()
+                .map(|&(_, r)| Zone {
+                    rect: r,
+                    kind: ZoneKind::Child,
+                    depth: 1,
+                    control: 0,
+                })
+                .collect();
+            (children, list)
+        }
+
+        fn now(&mut self) -> Instant {
+            self.now
+        }
+
+        fn retry_gap(&self) -> Duration {
+            self.retry_gap
+        }
+
+        fn snapshot_one(
+            &mut self,
+            hwnd: HWND,
+            area: Rect,
+            _children: &[Zone],
+            _scale: u32,
+            _view: View,
+            deadline: Instant,
+        ) -> Option<Vec<Zone>> {
+            (self.on_snapshot)(&mut self.now, hwnd, area, deadline)
+        }
+
+        fn browser_page(
+            &mut self,
+            _hwnd: HWND,
+            _job: &Job,
+            _clip: Rect,
+            _deadline: Instant,
+        ) -> Option<(ZoneTree, Rect, BrowserPage)> {
+            None
+        }
+    }
+
+    fn test_parts_job(id: u64, window: Rect, ahead: bool) -> Job {
+        Job {
+            stage: Stage::Parts,
+            pointer: None,
+            session: 0,
+            id,
+            window,
+            wake: None,
+            picture: None,
+            ahead,
+        }
+    }
+
+    #[test]
+    fn shared_deadline_bounds_host_and_embedded_renderers_and_keeps_host_snapshot() {
+        let part = |control, r, depth| Zone {
+            rect: r,
+            kind: ZoneKind::Part,
+            control,
+            depth,
+        };
+        let window = rect(0, 0, 1000, 800);
+        let host_id = 10u64;
+        let r1_id = 11u64;
+        let r2_id = 12u64;
+        let r1_area = rect(250, 0, 620, 800);
+        let r2_area = rect(630, 0, 1000, 800);
+        let host_btn = rect(20, 150, 220, 220);
+        let late_r1_btn = rect(300, 150, 500, 220);
+
+        let (tx, rx) = channel();
+        let (done_tx, done_rx) = channel();
+        let session = AtomicU64::new(0);
+        tx.send(test_parts_job(host_id, window, false)).unwrap();
+
+        let t0 = Instant::now();
+        let (done, budgets, r2_called) = std::thread::scope(|scope| {
+            let session_ref = &session;
+            let worker = scope.spawn(move || {
+                let mut budgets = Vec::new();
+                let mut r2_called = false;
+                let mut env = FakePartsEnv {
+                    now: t0,
+                    retry_gap: Duration::from_secs(10),
+                    renderers: HashMap::from([(
+                        host_id,
+                        vec![(hwnd_of(r1_id), r1_area), (hwnd_of(r2_id), r2_area)],
+                    )]),
+                    on_snapshot: |clock: &mut Instant,
+                                  hwnd: HWND,
+                                  _area: Rect,
+                                  deadline: Instant| {
+                        let id = hwnd.0 as usize as u64;
+                        let remaining = deadline.saturating_duration_since(*clock);
+                        budgets.push((id, remaining));
+                        if id == host_id {
+                            // Host takes 140 ms (within 150 ms DEADLINE) and succeeds.
+                            *clock += Duration::from_millis(140);
+                            Some(vec![part(50_000, host_btn, 1)])
+                        } else if id == r1_id {
+                            // Renderer takes 20 ms (160 ms total > 150 ms DEADLINE), returning late.
+                            *clock += Duration::from_millis(20);
+                            Some(vec![part(50_030, r1_area, 1), part(50_000, late_r1_btn, 2)])
+                        } else {
+                            r2_called = true;
+                            Some(vec![part(50_030, r2_area, 1)])
+                        }
+                    },
+                };
+                parts_worker_with(&mut env, &rx, &done_tx, session_ref);
+                (budgets, r2_called)
+            });
+            let first = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            drop(tx);
+            let (budgets, r2_called) = worker.join().unwrap();
+            (first, budgets, r2_called)
+        });
+
+        // Host snapshot gets full DEADLINE; renderer 1 gets only the remaining 10 ms.
+        assert_eq!(
+            budgets,
+            [
+                (host_id, crate::uia::DEADLINE),
+                (r1_id, Duration::from_millis(10)),
+            ]
+        );
+        assert!(
+            !r2_called,
+            "second renderer must not run once deadline passed"
+        );
+        // Successful host snapshot is kept, while the late renderer result is rejected.
+        let Outcome::Tree(tree) = done.outcome else {
+            panic!("expected host tree to be kept");
+        };
+        assert_eq!(
+            tree.chain(Point { x: 100, y: 180 }).last().map(|z| z.rect),
+            Some(host_btn)
+        );
+        assert!(
+            !tree.zones().any(|z| z.rect == late_r1_btn),
+            "late renderer result past the shared deadline must be rejected"
+        );
+    }
+
+    #[test]
+    fn waiting_hover_preempts_prefetch_embedded_renderer_work() {
+        let part = |control, r, depth| Zone {
+            rect: r,
+            kind: ZoneKind::Part,
+            control,
+            depth,
+        };
+        let window = rect(0, 0, 1000, 800);
+        let webview_id = 20u64;
+        let renderer_id = 21u64;
+        let explorer_id = 30u64;
+        let explorer_btn = rect(40, 150, 240, 220);
+        let webview_btn = rect(300, 150, 500, 220);
+
+        let (tx, rx) = channel();
+        let (done_tx, done_rx) = channel();
+        let session = AtomicU64::new(0);
+        // Start with a background prefetch of a WebView2 host.
+        tx.send(test_parts_job(webview_id, window, true)).unwrap();
+
+        let mut tx_from_host = Some(tx.clone());
+        let outcomes = std::thread::scope(|scope| {
+            let session_ref = &session;
+            let worker = scope.spawn(move || {
+                let mut call_order = Vec::new();
+                let mut env = FakePartsEnv {
+                    now: Instant::now(),
+                    retry_gap: Duration::ZERO,
+                    renderers: HashMap::from([(webview_id, vec![(hwnd_of(renderer_id), window)])]),
+                    on_snapshot: |clock: &mut Instant,
+                                  hwnd: HWND,
+                                  _area: Rect,
+                                  _deadline: Instant| {
+                        let id = hwnd.0 as usize as u64;
+                        *clock += Duration::from_millis(5);
+                        call_order.push(id);
+                        if id == webview_id {
+                            // While the prefetch's host snapshot runs, the user hovers Explorer.
+                            if let Some(sender) = tx_from_host.take() {
+                                sender
+                                    .send(test_parts_job(explorer_id, window, false))
+                                    .unwrap();
+                            }
+                            Some(vec![part(50_033, window, 1)])
+                        } else if id == explorer_id {
+                            Some(vec![part(50_000, explorer_btn, 1)])
+                        } else if id == renderer_id {
+                            Some(vec![part(50_030, window, 1), part(50_000, webview_btn, 2)])
+                        } else {
+                            None
+                        }
+                    },
+                };
+                parts_worker_with(&mut env, &rx, &done_tx, session_ref);
+                call_order
+            });
+            let first = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let second = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            // Now the user hovers the WebView2 window later; it must run and read the renderer.
+            tx.send(test_parts_job(webview_id, window, false)).unwrap();
+            let third = done_rx.recv_timeout(Duration::from_millis(100)).ok();
+            drop(tx);
+            let calls = worker.join().unwrap();
+            (first, second, third, calls)
+        });
+
+        // Explorer's hover must run BEFORE the prefetch's embedded renderer.
+        assert_eq!(
+            outcomes.3,
+            [webview_id, explorer_id, webview_id, renderer_id]
+        );
+        assert_eq!(outcomes.0.id, webview_id);
+        assert!(matches!(outcomes.0.outcome, Outcome::Later));
+        assert_eq!(outcomes.1.id, explorer_id);
+        assert!(matches!(outcomes.1.outcome, Outcome::Tree(_)));
+        let third = outcomes
+            .2
+            .expect("hovered WebView2 must run after deferral");
+        assert_eq!(third.id, webview_id);
+        let Outcome::Tree(tree) = third.outcome else {
+            panic!("expected hovered WebView2 tree");
+        };
+        assert_eq!(
+            tree.chain(Point { x: 400, y: 180 }).last().map(|z| z.rect),
+            Some(webview_btn)
+        );
+    }
+
+    #[test]
+    fn cold_embedded_renderer_retries_even_when_native_sidebar_makes_tree_non_sparse() {
+        let part = |control, r, depth| Zone {
+            rect: r,
+            kind: ZoneKind::Part,
+            control,
+            depth,
+        };
+        let window = rect(0, 0, 1200, 800);
+        let sidebar_btn1 = rect(20, 140, 220, 210);
+        let sidebar_btn2 = rect(20, 230, 220, 300);
+        let host_parts = vec![part(50_000, sidebar_btn1, 1), part(50_000, sidebar_btn2, 1)];
+        let inset_area = rect(260, 60, 1200, 800);
+        let webview_card = rect(320, 140, 900, 340);
+
+        let app_id = 40u64;
+        let rend_id = 41u64;
+        let app2_id = 50u64;
+        let rend2_id = 51u64;
+        let other_id = 60u64;
+        let other_btn = rect(40, 150, 240, 220);
+
+        // Sanity check: the native sidebar alone makes the combined tree non-sparse.
+        let combined = ZoneTree::new(
+            window,
+            host_parts
+                .iter()
+                .copied()
+                .chain([part(50_030, inset_area, 1)]),
+        );
+        assert!(
+            !sparse(&combined),
+            "native sidebar makes whole-window sparse() return false"
+        );
+
+        let (tx, rx) = channel();
+        let (done_tx, done_rx) = channel();
+        let session = AtomicU64::new(0);
+
+        // 1. Prefetch while the inset renderer is cold: must defer (Outcome::Later), not
+        // finalize the host-only tree.
+        tx.send(test_parts_job(app_id, window, true)).unwrap();
+
+        let mut tx_interrupt = Some(tx.clone());
+        let (
+            prefetch_out,
+            hover_initial,
+            hover_retry,
+            app2_out,
+            other_out,
+            rend_calls,
+            rend2_calls,
+        ) = std::thread::scope(|scope| {
+            let session_ref = &session;
+            let worker = scope.spawn(move || {
+                let mut rend_calls = 0usize;
+                let mut rend2_calls = 0usize;
+                let mut env = FakePartsEnv {
+                    now: Instant::now(),
+                    retry_gap: Duration::ZERO,
+                    renderers: HashMap::from([
+                        (app_id, vec![(hwnd_of(rend_id), inset_area)]),
+                        (app2_id, vec![(hwnd_of(rend2_id), inset_area)]),
+                    ]),
+                    on_snapshot: |clock: &mut Instant,
+                                  hwnd: HWND,
+                                  _area: Rect,
+                                  _deadline: Instant| {
+                        *clock += Duration::from_millis(5);
+                        let id = hwnd.0 as usize as u64;
+                        if id == app_id || id == app2_id {
+                            Some(host_parts.clone())
+                        } else if id == rend_id {
+                            rend_calls += 1;
+                            // Attempts 1 (prefetch) and 2 (initial hover): cold bare Document.
+                            // Attempt 3 (idle-gap retry): warm with real interior controls.
+                            if rend_calls < 3 {
+                                Some(vec![part(50_030, inset_area, 1)])
+                            } else {
+                                Some(vec![
+                                    part(50_030, inset_area, 1),
+                                    part(50_026, webview_card, 2),
+                                ])
+                            }
+                        } else if id == rend2_id {
+                            rend2_calls += 1;
+                            // Queue a newer hover before the idle gap starts so retry is skipped.
+                            if let Some(sender) = tx_interrupt.take() {
+                                sender
+                                    .send(test_parts_job(other_id, window, false))
+                                    .unwrap();
+                            }
+                            Some(vec![part(50_030, inset_area, 1)])
+                        } else if id == other_id {
+                            Some(vec![part(50_000, other_btn, 1)])
+                        } else {
+                            None
+                        }
+                    },
+                };
+                parts_worker_with(&mut env, &rx, &done_tx, session_ref);
+                (rend_calls, rend2_calls)
+            });
+
+            let prefetch_out = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+            // 2. Hover the same window: initial tree publishes immediately, then one idle-gap
+            // retry delivers the warmed-up inset WebView2 card.
+            tx.send(test_parts_job(app_id, window, false)).unwrap();
+            let hover_initial = done_rx.recv_timeout(Duration::from_millis(100)).ok();
+            let hover_retry = done_rx.recv_timeout(Duration::from_millis(100)).ok();
+
+            // 3. Hover another window with a cold renderer, interrupted by a newer hover:
+            // the newer hover preempts the idle-gap retry.
+            tx.send(test_parts_job(app2_id, window, false)).unwrap();
+            let app2_out = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let other_out = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+            drop(tx);
+            let (rend_calls, rend2_calls) = worker.join().unwrap();
+            (
+                prefetch_out,
+                hover_initial,
+                hover_retry,
+                app2_out,
+                other_out,
+                rend_calls,
+                rend2_calls,
+            )
+        });
+
+        assert_eq!(prefetch_out.id, app_id);
+        assert!(
+            matches!(prefetch_out.outcome, Outcome::Later),
+            "cold embedded renderer prefetch must be deferred even when host sidebar is non-sparse"
+        );
+
+        let hover_initial = hover_initial.expect("initial hover tree");
+        assert_eq!(hover_initial.id, app_id);
+        let Outcome::Tree(initial_tree) = hover_initial.outcome else {
+            panic!("expected initial hover tree");
+        };
+        assert_eq!(
+            initial_tree
+                .chain(Point { x: 100, y: 170 })
+                .last()
+                .map(|z| z.rect),
+            Some(sidebar_btn1)
+        );
+        assert!(!initial_tree.zones().any(|z| z.rect == webview_card));
+
+        let hover_retry = hover_retry.expect("idle-gap retry tree with warmed-up renderer");
+        assert_eq!(hover_retry.id, app_id);
+        let Outcome::Tree(retry_tree) = hover_retry.outcome else {
+            panic!("expected retry tree");
+        };
+        assert_eq!(
+            retry_tree
+                .chain(Point { x: 500, y: 200 })
+                .last()
+                .map(|z| z.rect),
+            Some(webview_card)
+        );
+        assert_eq!(
+            rend_calls, 3,
+            "prefetch + initial hover + single idle retry"
+        );
+
+        assert_eq!(app2_out.id, app2_id);
+        assert!(matches!(app2_out.outcome, Outcome::Tree(_)));
+        assert_eq!(other_out.id, other_id);
+        assert!(matches!(other_out.outcome, Outcome::Tree(_)));
+        assert_eq!(
+            rend2_calls, 1,
+            "newer hover during idle gap must cancel the cold-renderer retry"
+        );
     }
 
     #[test]
@@ -2151,7 +3229,14 @@ mod tests {
                 let mut runs = Vec::new();
                 for _ in 0..3 {
                     let start = Instant::now();
-                    let parts = client.snapshot(hwnd, bounds, &[], 100, View::Controls);
+                    let parts = client.snapshot(
+                        hwnd,
+                        bounds,
+                        &[],
+                        100,
+                        View::Controls,
+                        start + crate::uia::DEADLINE,
+                    );
                     runs.push((start.elapsed(), parts));
                 }
                 let _ = tx.send(runs);
