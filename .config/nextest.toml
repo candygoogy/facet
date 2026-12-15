@@ -3,15 +3,13 @@
 # Every test runs even after one fails, so one failure does not hide the others.
 fail-fast = false
 # GitHub's Windows runners have no GPU: Direct3D falls back to the software rasterizer, which
-# has no video device and draws several times slower. Left out there, and run on a PC:
-# - tests that encode or decode video need ID3D11VideoDevice;
-# - timing tests whose bounds are set for real hardware.
+# has no video device and draws several times slower. Left out there, and run on a PC: tests
+# that encode or decode video need ID3D11VideoDevice.
 default-filter = '''
 not (
     test(/^demo::gif::tests::/)
     | test(=renderer::with_device_recovers_with_video_support)
     | test(=light_mode_record_bar_keeps_blend_alpha_alongside_media_converter_and_encoder)
-    | test(=long_stroke_paints_fast)
 )
 '''
 

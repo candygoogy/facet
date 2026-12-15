@@ -3,8 +3,6 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use std::time::Instant;
-
 use snip_draw::{
     Color, Document, Input, Mods, Object, Redaction, Shape, ShapeKind, Stroke, Tool, ToolState,
     default_style,
@@ -253,54 +251,45 @@ fn long_stroke() -> Object {
     stroke(points, RED, 4.0, false)
 }
 
+/// A long stroke repainted whole (undo, zoom) draws from the chunks it keeps, made once; a
+/// repaint clipped to a small area (what drawing costs per frame) draws only the chunks
+/// there. Counted, not timed: without the kept chunks a whole repaint took about 25 ms.
 #[test]
-fn long_stroke_paints_fast() {
+fn a_long_stroke_repaints_from_kept_chunks_and_a_clip_draws_only_its_own() {
     let r = Renderer::new(Backend::Software).unwrap();
     let size = Size { w: 1000, h: 600 };
     let d = doc(size, vec![long_stroke()]);
     let mut t = r.offscreen(size).unwrap();
-    let mut times = Vec::new();
-    for _ in 0..4 {
-        let start = Instant::now();
+    let chunks = 59_999_usize.div_ceil(snip_draw::INK_CHUNK);
+    for _ in 0..3 {
         let mut pt = t.begin().unwrap();
         pt.clear(WHITE);
         paint_document(&mut pt, None, &d, None, None, ViewTransform::IDENTITY);
         pt.finish().unwrap();
-        times.push(start.elapsed());
     }
+    assert_eq!(
+        t.ink_chunk_counts(),
+        (chunks, 3 * chunks),
+        "made once, drawn whole"
+    );
     let near = RectF {
         left: 500.0,
         top: 300.0,
         right: 520.0,
         bottom: 320.0,
     };
-    // The best of three, as for the whole repaint: one run can be slowed by other work on
-    // the machine (2.1 ms once in a full parallel run, 2026-11-27).
-    let clipped = (0..3)
-        .map(|_| {
-            let start = Instant::now();
-            let mut pt = t.begin().unwrap();
-            pt.clip(near, |pt| {
-                pt.fill_rect(near, WHITE);
-                paint_document(pt, None, &d, None, None, ViewTransform::IDENTITY);
-            });
-            pt.finish().unwrap();
-            start.elapsed()
-        })
-        .min()
-        .unwrap();
-    let cached = times[1..].iter().min().unwrap();
-    eprintln!("long stroke paints: {times:?}, clipped to 20 x 20: {clipped:?}");
-    // What drawing costs per frame: a small area repainted over the whole stroke.
+    let mut pt = t.begin().unwrap();
+    pt.clip(near, |pt| {
+        pt.fill_rect(near, WHITE);
+        paint_document(pt, None, &d, None, None, ViewTransform::IDENTITY);
+    });
+    pt.finish().unwrap();
+    let (made, drawn) = t.ink_chunk_counts();
+    let clipped = drawn - 3 * chunks;
+    assert_eq!(made, chunks, "nothing made again");
     assert!(
-        clipped.as_secs_f64() * 1000.0 < 2.0,
-        "clipped paint {clipped:?}"
-    );
-    // A whole repaint (undo, zoom) from the kept tessellation; without it, about 25 ms.
-    // The software renderer spends ~6 ms filling the pixels (hardware: ~3.6 ms).
-    assert!(
-        cached.as_secs_f64() * 1000.0 < 12.0,
-        "cached paint {cached:?}"
+        (1..=10).contains(&clipped),
+        "{clipped} of {chunks} chunks drawn for a 20 x 20 clip"
     );
 }
 
