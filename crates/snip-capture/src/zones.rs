@@ -48,11 +48,27 @@ pub fn child_zones(hwnd: HWND) -> Vec<Zone> {
 
 /// [`child_zones`] with the top-level window's visible frame already known.
 fn child_zones_in(hwnd: HWND, window: Rect) -> Vec<Zone> {
+    collect_children(hwnd, window, false).0
+}
+
+/// [`child_zones_in`] plus any visible descendant `Chrome_RenderWidgetHostHWND` renderers
+/// (such as WebView2 hosted inside a WPF/Win32 window), in `ZoneTree` z-order (topmost last).
+fn child_zones_and_renderers(hwnd: HWND, window: Rect) -> (Vec<Zone>, Vec<(HWND, Rect)>) {
+    collect_children(hwnd, window, true)
+}
+
+fn collect_children(
+    hwnd: HWND,
+    window: Rect,
+    collect_renderers: bool,
+) -> (Vec<Zone>, Vec<(HWND, Rect)>) {
     let mut state = ChildState {
         top: hwnd,
         window,
         clips: IdMap::default(),
         zones: Vec::new(),
+        collect_renderers,
+        renderers: Vec::new(),
     };
     // SAFETY: the callback only accesses `state`, which outlives the call. A failed
     // enumeration leaves what was collected so far.
@@ -65,7 +81,8 @@ fn child_zones_in(hwnd: HWND, window: Rect) -> Vec<Zone> {
     };
     // `EnumChildWindows` lists siblings in z-order, topmost first; the tree wants it last.
     state.zones.reverse();
-    state.zones
+    state.renderers.reverse();
+    (state.zones, state.renderers)
 }
 
 /// The visible frame of top-level window `hwnd`, or `None` when it is gone or cloaked.
@@ -96,10 +113,21 @@ struct ChildState {
     /// Only visible, nonempty clips can contribute to a descendant.
     clips: IdMap<isize, Rect>,
     zones: Vec<Zone>,
+    collect_renderers: bool,
+    renderers: Vec<(HWND, Rect)>,
+}
+
+fn is_chrome_renderer(h: HWND) -> bool {
+    const NAME: &str = "Chrome_RenderWidgetHostHWND";
+    // Room beyond NAME.len() (27) so a longer class sharing the prefix is not truncated to it.
+    let mut buf = [0u16; 32];
+    // SAFETY: the stack buffer is valid for its slice length.
+    let n = unsafe { GetClassNameW(h, &mut buf) };
+    n > 0 && buf[..n as usize].iter().copied().eq(NAME.encode_utf16())
 }
 
 unsafe extern "system" fn collect_child(h: HWND, data: LPARAM) -> BOOL {
-    // SAFETY: `data` is the `&mut ChildState` that `child_zones_in` passed, alive during the
+    // SAFETY: `data` is the `&mut ChildState` that `collect_children` passed, alive during the
     // enumeration and used by nothing else meanwhile.
     let state = unsafe { &mut *(data.0 as *mut ChildState) };
     // SAFETY: plain read-only query; false when an ancestor is hidden too.
@@ -124,6 +152,9 @@ unsafe extern "system" fn collect_child(h: HWND, data: LPARAM) -> BOOL {
             depth: 1,
             control: 0,
         });
+        if state.collect_renderers && is_chrome_renderer(h) {
+            state.renderers.push((h, clip));
+        }
     }
     BOOL(1)
 }
@@ -1078,6 +1109,75 @@ fn next_parts_job(
     }
 }
 
+/// At most this many embedded `Chrome_RenderWidgetHostHWND` renderers are snapshotted for
+/// one non-Chromium host window, keeping total latency bounded.
+const MAX_EMBEDDED_RENDERERS: usize = 4;
+
+/// True when `parts` from a host window's own UI Automation snapshot do not already include
+/// a `Document` (`UIA_DocumentControlTypeId`) covering an embedded Chromium/WebView2
+/// renderer's `area` (for example WPF's `HwndHost` -> `Static` -> `Chrome_WidgetWin_0` ->
+/// `Chrome_WidgetWin_1` -> `Chrome_RenderWidgetHostHWND`, where UIA stops at `Static`).
+fn needs_embedded_snapshot(parts: &[Zone], area: Rect) -> bool {
+    !parts.iter().any(|z| {
+        z.control == 50_030
+            && z.rect
+                .intersect(&area)
+                .is_some_and(|r| fills_client(area, r))
+    })
+}
+
+/// Builds a window's zone tree from its native children, its top-level UI Automation
+/// snapshot, and any embedded `Chrome_RenderWidgetHostHWND` renderers whose contents the
+/// host window's own UIA tree did not reach. Returns `(tree, has_embedded_renderer)`.
+fn snapshot_window_parts<F>(
+    kind: WindowKind,
+    window: Rect,
+    clip: Rect,
+    scale: u32,
+    zones: &mut Vec<Zone>,
+    renderers: &[(HWND, Rect)],
+    mut snapshot_one: F,
+) -> Option<(ZoneTree, bool)>
+where
+    F: FnMut(Option<HWND>, Rect, &[Zone], View) -> Option<Vec<Zone>>,
+{
+    let view = match kind {
+        WindowKind::Chromium | WindowKind::Taskbar => View::Groups,
+        WindowKind::Other => View::Controls,
+    };
+    let top_parts = snapshot_one(None, clip, zones, view);
+    let mut got_snapshot = top_parts.is_some();
+    let mut parts = top_parts.unwrap_or_default();
+    let has_embedded = kind == WindowKind::Other && !renderers.is_empty();
+    if has_embedded {
+        for &(renderer, area) in renderers.iter().take(MAX_EMBEDDED_RENDERERS) {
+            let Some(area) = area.intersect(&clip) else {
+                continue;
+            };
+            if !needs_embedded_snapshot(&parts, area) {
+                continue;
+            }
+            if let Some(sub) = snapshot_one(Some(renderer), area, zones, View::Controls) {
+                parts.extend(sub);
+                got_snapshot = true;
+            }
+        }
+    }
+    if !got_snapshot {
+        return None;
+    }
+    zones.extend(parts);
+    if kind == WindowKind::Taskbar {
+        crate::bands::taskbar(window, zones);
+    } else {
+        crate::bands::top(window, zones, scale, None);
+    }
+    Some((
+        ZoneTree::at_scale(window, zones.iter().copied(), ZoneScale::new(scale)),
+        has_embedded,
+    ))
+}
+
 fn parts_worker(
     client: Option<&crate::uia::Client>,
     jobs: &Receiver<Job>,
@@ -1165,26 +1265,36 @@ fn parts_worker(
         }
         let snapshot = || {
             let client = client.filter(|_| !is_own_window(hwnd))?;
+            let start = Instant::now();
             let scale = snip_win::scale_percent_of(job.window);
-            let mut zones = child_zones_in(hwnd, job.window);
-            let view = match kind {
-                WindowKind::Chromium | WindowKind::Taskbar => View::Groups,
-                WindowKind::Other => View::Controls,
-            };
-            let parts = client.snapshot(hwnd, clip, &zones, scale, view)?;
-            zones.extend(parts);
-            if kind == WindowKind::Taskbar {
-                crate::bands::taskbar(job.window, &mut zones);
+            let (mut zones, renderers) = if kind == WindowKind::Other {
+                child_zones_and_renderers(hwnd, job.window)
             } else {
-                crate::bands::top(job.window, &mut zones, scale, None);
-            }
-            Some(ZoneTree::at_scale(job.window, zones, ZoneScale::new(scale)))
+                (child_zones_in(hwnd, job.window), Vec::new())
+            };
+            snapshot_window_parts(
+                kind,
+                job.window,
+                clip,
+                scale,
+                &mut zones,
+                &renderers,
+                |target, area, children, view| {
+                    if target.is_some() && start.elapsed() >= crate::uia::DEADLINE {
+                        return None;
+                    }
+                    client.snapshot(target.unwrap_or(hwnd), area, children, scale, view)
+                },
+            )
         };
-        let tree = snapshot();
+        let (tree, has_embedded) = match snapshot() {
+            Some((tree, embedded)) => (Some(tree), embedded),
+            None => (None, false),
+        };
         if job.session != session.load(Ordering::Relaxed) {
             continue;
         }
-        let retry = is_chromium && tree.as_ref().is_some_and(sparse);
+        let retry = (is_chromium || has_embedded) && tree.as_ref().is_some_and(sparse);
         // A Chromium window asked for ahead that is still bringing up its accessibility is
         // asked again when the pointer gets there, with the retry below.
         let outcome = match tree {
@@ -1218,7 +1328,7 @@ fn parts_worker(
         };
         if idle
             && job.session == session.load(Ordering::Relaxed)
-            && let Some(tree) = snapshot()
+            && let Some((tree, _)) = snapshot()
             && !sparse(&tree)
             && job.session == session.load(Ordering::Relaxed)
             && !finish(done, &job, Stage::Parts, Outcome::Tree(tree))
@@ -1244,6 +1354,115 @@ mod tests {
     use windows::core::{PCWSTR, w};
 
     use super::*;
+
+    #[test]
+    fn embedded_webview_host_snapshots_renderer_when_host_uia_stops_at_wrapper() {
+        // Raycast at 150 %: WPF HwndHost -> Static stops top-level UIA before the nested
+        // WebView2 Chrome_RenderWidgetHostHWND; its list items are 57 px (38 DIP) ControlView
+        // Groups and its action bar is 64 px (43 DIP).
+        let window = rect(1358, 391, 2483, 1104);
+        let renderer = HWND(0x3BC0AEEusize as *mut core::ffi::c_void);
+        let part = |control, r, depth| Zone {
+            rect: r,
+            kind: ZoneKind::Part,
+            control,
+            depth,
+        };
+        let host_only = vec![part(50_033, window, 1), part(50_020, window, 2)];
+        let nav = rect(1358, 392, 2483, 491);
+        let search = rect(1433, 417, 2441, 466);
+        let list = rect(1358, 491, 2483, 1042);
+        let item1 = rect(1370, 539, 2471, 596);
+        let item2 = rect(1370, 596, 2471, 653);
+        let action_bar = rect(1358, 1041, 2483, 1104);
+        let action_btn = rect(2089, 1053, 2287, 1093);
+        let webview_parts = vec![
+            part(50_030, rect(1358, 392, 2483, 1104), 1),
+            part(50_026, nav, 2),
+            part(50_004, search, 3),
+            part(50_026, list, 2),
+            part(50_026, item1, 3),
+            part(50_026, item2, 3),
+            part(50_026, action_bar, 2),
+            part(50_000, action_btn, 3),
+        ];
+
+        // 1. Host UIA stopped at Static: embedded renderer must be snapshotted with Controls
+        // view so 57 px list rows and 64 px action bar survive and light up as defaults.
+        let mut renderer_views = Vec::new();
+        let mut zones = vec![Zone {
+            rect: window,
+            kind: ZoneKind::Child,
+            depth: 1,
+            control: 0,
+        }];
+        let (tree, has_embedded) = snapshot_window_parts(
+            WindowKind::Other,
+            window,
+            window,
+            150,
+            &mut zones,
+            &[(renderer, window)],
+            |target, _, _, view| {
+                if target == Some(renderer) {
+                    renderer_views.push(matches!(view, View::Controls));
+                    Some(webview_parts.clone())
+                } else {
+                    Some(host_only.clone())
+                }
+            },
+        )
+        .expect("tree from embedded renderer");
+        assert!(has_embedded);
+        assert_eq!(renderer_views, [true]);
+        assert!(!sparse(&tree), "real UIA parts must bypass pixel panels");
+        let scale = ZoneScale::new(150);
+        for (p, want) in [
+            (Point { x: 1600, y: 440 }, search),
+            (Point { x: 1600, y: 565 }, item1),
+            (Point { x: 1600, y: 620 }, item2),
+            (Point { x: 1700, y: 1070 }, action_bar),
+            (Point { x: 2150, y: 1070 }, action_btn),
+        ] {
+            let mut chain = tree.chain(p);
+            let pick = snip_geometry::ZoneLevel::default().build(&mut chain, scale);
+            assert_eq!(pick.map(|z| z.rect), Some(want), "at {p:?}");
+        }
+
+        // 2. Host UIA already bridged into the Document: skip redundant renderer snapshot.
+        let mut renderer_calls = 0usize;
+        let mut zones = Vec::new();
+        let _ = snapshot_window_parts(
+            WindowKind::Other,
+            window,
+            window,
+            150,
+            &mut zones,
+            &[(renderer, window)],
+            |target, _, _, _| {
+                if target.is_some() {
+                    renderer_calls += 1;
+                }
+                Some(webview_parts.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(renderer_calls, 0);
+
+        // 3. Host top-level UIA fails fast while embedded renderer still answers: succeed.
+        let mut zones = Vec::new();
+        let (fallback, _) = snapshot_window_parts(
+            WindowKind::Other,
+            window,
+            window,
+            150,
+            &mut zones,
+            &[(renderer, window)],
+            |target, _, _, _| (target == Some(renderer)).then(|| webview_parts.clone()),
+        )
+        .expect("embedded renderer rescues failed host snapshot");
+        assert!(!sparse(&fallback));
+    }
 
     #[test]
     fn page_bounds_match_the_full_tree_even_with_fractional_client_rounding() {
