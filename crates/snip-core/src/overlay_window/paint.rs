@@ -827,6 +827,8 @@ impl State {
                     }
                 }
             }
+            // Whether painting the picture surface needs the window's single compositor commit.
+            let mut picture_needs_commit = false;
             if picture_due || marks_due {
                 let go = go_opt.unwrap_or(Go::Wait);
                 let Some(image) = &w.image else { continue };
@@ -878,10 +880,17 @@ impl State {
                         paint_picture(p, image, origin);
                     });
                     p.finish()?;
-                    let presenting = Instant::now();
-                    w.picture.present()?;
+                    // The picture surface lives on `w.stack`'s DirectComposition device: defer
+                    // its submission to the single `w.stack.commit()` below so a replacement
+                    // picture never commits a newer SelectionLine ahead of dim bands / underlay.
+                    if w.picture.is_surface() {
+                        picture_needs_commit = true;
+                    } else {
+                        let presenting = Instant::now();
+                        w.picture.present()?;
+                        self.presenting = self.presenting.saturating_add(presenting.elapsed());
+                    }
                     w.picture_paints += 1;
-                    self.presenting = self.presenting.saturating_add(presenting.elapsed());
                     w.picture_shown = true;
                     self.paints += 1;
                     painted = true;
@@ -1144,7 +1153,8 @@ impl State {
             }
             // Coalesce any pending compositor property changes now that this window is
             // actually committing (deferred frames above left `commit_pending` untouched).
-            let mut commit = std::mem::take(&mut w.commit_pending) || sel_changed;
+            let mut commit =
+                std::mem::take(&mut w.commit_pending) || sel_changed || picture_needs_commit;
             // The zone line goes where it is at this frame, in the commit of the light it lies
             // on (and of the marks just presented, or already shown). At the exit it keeps
             // what it shows until the fade.

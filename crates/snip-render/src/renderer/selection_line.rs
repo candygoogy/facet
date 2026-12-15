@@ -264,6 +264,8 @@ fn make_virtual_surface(
             area: None,
             origin: None,
             trim: Some(virtual_surface),
+            #[cfg(any(test, feature = "test-support"))]
+            commit_tracker: Some(layers.commit_tracker()),
         },
     )?;
     Ok((target, surface))

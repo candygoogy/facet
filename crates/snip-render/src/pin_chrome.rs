@@ -2116,6 +2116,8 @@ impl PinChrome {
                 area: None,
                 origin: None,
                 trim: None,
+                #[cfg(any(test, feature = "test-support"))]
+                commit_tracker: None,
             },
         )?;
         let mut p = target.begin()?;
@@ -2145,6 +2147,8 @@ impl PinChrome {
                 area: None,
                 origin: None,
                 trim: None,
+                #[cfg(any(test, feature = "test-support"))]
+                commit_tracker: None,
             },
         )?;
         let mut p = target.begin()?;

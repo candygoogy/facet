@@ -873,6 +873,8 @@ impl Renderer {
                 .and_then(|()| target.SetRoot(&root))
                 .and_then(|()| device.Commit())
                 .map_err(win("render: DirectComposition setup"))?;
+            #[cfg(any(test, feature = "test-support"))]
+            let commit_tracker = Rc::new(CommitTracker::new());
             let layers = Layers {
                 device,
                 _target: target,
@@ -912,9 +914,7 @@ impl Renderer {
                 selection_opacity_anim,
                 selection_set: Cell::new(MarksSet::Held(0.0)),
                 #[cfg(any(test, feature = "test-support"))]
-                selection_placed: Cell::new(None),
-                #[cfg(any(test, feature = "test-support"))]
-                commits: RefCell::new(Vec::new()),
+                commit_tracker,
                 hint,
                 hint_effect,
                 hint_opacity_anim,
@@ -945,6 +945,8 @@ impl Renderer {
             area: None,
             origin: None,
             trim: None,
+            #[cfg(any(test, feature = "test-support"))]
+            commit_tracker: Some(layers.commit_tracker()),
         });
         let marks = self.swap_chain_target(marks_swap, size, true, paced, true, None)?;
         Ok((picture, marks, layers))
@@ -1458,6 +1460,55 @@ pub(crate) struct SurfaceLayer {
     /// A virtual surface, which keeps memory only for the parts painted, and lets go of the
     /// others ([`Target::trim_surface`]).
     pub(crate) trim: Option<IDCompositionVirtualSurface>,
+    /// Shared test-only commit tracker for surfaces attached to a [`Layers`] device so direct
+    /// device commits (`Target::present` / `Target::present_immediate`) record snapshots too.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) commit_tracker: Option<Rc<CommitTracker>>,
+}
+
+/// Test-only tracker shared between a [`Layers`] instance and every [`SurfaceLayer`] on its
+/// DirectComposition device so every `IDCompositionDevice::Commit()` records a [`CommitSnapshot`].
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) struct CommitTracker {
+    bands: Cell<[Option<Rect>; 4]>,
+    selection_placed: Cell<Option<Rect>>,
+    selection_set: Cell<MarksSet>,
+    highlight_set: Cell<MarksSet>,
+    underlay_clip: Cell<Option<Rect>>,
+    underlay_set: Cell<MarksSet>,
+    commits: RefCell<Vec<CommitSnapshot>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl CommitTracker {
+    fn new() -> Self {
+        Self {
+            bands: Cell::new([None; 4]),
+            selection_placed: Cell::new(None),
+            selection_set: Cell::new(MarksSet::Held(0.0)),
+            highlight_set: Cell::new(MarksSet::Held(0.0)),
+            underlay_clip: Cell::new(None),
+            underlay_set: Cell::new(MarksSet::Held(0.0)),
+            commits: RefCell::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn record(&self) {
+        let selection_set = self.selection_set.get();
+        let selection_placed = if selection_set == MarksSet::Held(0.0) {
+            None
+        } else {
+            self.selection_placed.get()
+        };
+        self.commits.borrow_mut().push(CommitSnapshot {
+            bands: self.bands.get(),
+            selection_placed,
+            selection_set,
+            highlight_set: self.highlight_set.get(),
+            underlay_clip: self.underlay_clip.get(),
+            underlay_set: self.underlay_set.get(),
+        });
+    }
 }
 
 impl SurfaceLayer {
@@ -1679,13 +1730,10 @@ pub struct Layers {
     selection_opacity_anim: IDCompositionAnimation,
     /// How the selection line's opacity was last set ([`Layers::selection_set`]).
     selection_set: Cell<MarksSet>,
-    /// Where [`SelectionLine::place`] last placed the selection line (window pixels), for
-    /// commit-snapshot atomicity tests.
+    /// Shared test-only tracker recording every commit on `self.device` (including direct
+    /// surface commits via `Target::present`, `make_strip`, and `mirror_strip`).
     #[cfg(any(test, feature = "test-support"))]
-    selection_placed: Cell<Option<Rect>>,
-    /// Snapshots recorded at every [`Layers::commit`], for commit-atomicity tests.
-    #[cfg(any(test, feature = "test-support"))]
-    commits: RefCell<Vec<CommitSnapshot>>,
+    commit_tracker: Rc<CommitTracker>,
     /// Above `marks`: the overlay's hint / zones breadcrumb ([`Renderer::hint_layer`]),
     /// animated in and out natively by DirectComposition without repaints.
     hint: IDCompositionVisual,
@@ -1838,6 +1886,8 @@ impl Layers {
             .map_err(win("render: Layers::set_bands"))?;
             shown[i] = want;
             self.shown.set(shown);
+            #[cfg(any(test, feature = "test-support"))]
+            self.commit_tracker.bands.set(shown);
         }
         Ok(())
     }
@@ -2051,6 +2101,8 @@ impl Layers {
                 root.AddVisual(&dim, false, None::<&IDCompositionVisual>)?;
                 target.SetRoot(&root)?;
                 self.device.Commit()?;
+                #[cfg(any(test, feature = "test-support"))]
+                self.commit_tracker.record();
                 Ok(Strip {
                     _target: target,
                     _root: root,
@@ -2125,6 +2177,8 @@ impl Layers {
             }
         };
         mirror().map_err(win("render: Layers::mirror_strip"))?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker.record();
         s.mirrored = Some(dim_set);
         Ok(true)
     }
@@ -2215,6 +2269,10 @@ impl Layers {
             set_opacity(&self.highlight, &self.highlight_effect, curve.end)
                 .map_err(win("render: Layers::fade_highlight"))?;
             self.highlight_set.set(MarksSet::Held(curve.end));
+            #[cfg(any(test, feature = "test-support"))]
+            self.commit_tracker
+                .highlight_set
+                .set(MarksSet::Held(curve.end));
             return Ok(());
         }
         // SAFETY: plain calls on live objects of one device; the animation is copied by
@@ -2229,7 +2287,10 @@ impl Layers {
                 .and_then(|()| self.highlight.SetEffect(&self.highlight_effect))
         }
         .map_err(win("render: Layers::fade_highlight"))?;
-        self.highlight_set.set(MarksSet::of(curve));
+        let set = MarksSet::of(curve);
+        self.highlight_set.set(set);
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker.highlight_set.set(set);
         Ok(())
     }
 
@@ -2239,6 +2300,8 @@ impl Layers {
         set_opacity(&self.highlight, &self.highlight_effect, 0.0)
             .map_err(win("render: Layers::hide_highlight"))?;
         self.highlight_set.set(MarksSet::Held(0.0));
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker.highlight_set.set(MarksSet::Held(0.0));
         Ok(())
     }
 
@@ -2253,6 +2316,10 @@ impl Layers {
         set_opacity(&self.selection, &self.selection_effect, opacity)
             .map_err(win("render: Layers::set_selection"))?;
         self.selection_set.set(MarksSet::Held(opacity));
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker
+            .selection_set
+            .set(MarksSet::Held(opacity));
         Ok(())
     }
 
@@ -2274,7 +2341,10 @@ impl Layers {
                 .and_then(|()| self.selection.SetEffect(&self.selection_effect))
         }
         .map_err(win("render: Layers::fade_selection"))?;
-        self.selection_set.set(MarksSet::of(curve));
+        let set = MarksSet::of(curve);
+        self.selection_set.set(set);
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker.selection_set.set(set);
         Ok(())
     }
 
@@ -2285,27 +2355,36 @@ impl Layers {
             .map_err(win("render: Layers::hide_selection"))?;
         self.selection_set.set(MarksSet::Held(0.0));
         #[cfg(any(test, feature = "test-support"))]
-        self.selection_placed.set(None);
+        {
+            self.commit_tracker.selection_set.set(MarksSet::Held(0.0));
+            self.commit_tracker.selection_placed.set(None);
+        }
         Ok(())
+    }
+
+    /// Returns a clone of the shared commit tracker for surfaces created on `self.device`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn commit_tracker(&self) -> Rc<CommitTracker> {
+        Rc::clone(&self.commit_tracker)
     }
 
     /// Records the selection line's placed rectangle for commit-snapshot assertions.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn note_selection_placed(&self, rect: Option<Rect>) {
-        self.selection_placed.set(rect);
+        self.commit_tracker.selection_placed.set(rect);
     }
 
     /// Returns all [`CommitSnapshot`]s recorded since creation or the last
     /// [`Layers::clear_commits`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn commits(&self) -> Vec<CommitSnapshot> {
-        self.commits.borrow().clone()
+        self.commit_tracker.commits.borrow().clone()
     }
 
     /// Clears recorded [`CommitSnapshot`]s.
     #[cfg(any(test, feature = "test-support"))]
     pub fn clear_commits(&self) {
-        self.commits.borrow_mut().clear();
+        self.commit_tracker.commits.borrow_mut().clear();
     }
 
     /// How the selection line's opacity was last set: held, or the curve it follows.
@@ -2330,6 +2409,8 @@ impl Layers {
         unsafe { self.underlay.SetClip2(&d2d) }
             .map_err(win("render: Layers::set_underlay_clip"))?;
         self.underlay_clip.set(clip);
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker.underlay_clip.set(clip);
         Ok(true)
     }
 
@@ -2339,6 +2420,8 @@ impl Layers {
         set_opacity(&self.underlay, &self.underlay_effect, o)
             .map_err(win("render: Layers::set_underlay"))?;
         self.underlay_set.set(MarksSet::Held(o));
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker.underlay_set.set(MarksSet::Held(o));
         Ok(())
     }
 
@@ -2357,7 +2440,10 @@ impl Layers {
                 .and_then(|()| self.underlay.SetEffect(&self.underlay_effect))
         }
         .map_err(win("render: Layers::fade_underlay"))?;
-        self.underlay_set.set(MarksSet::of(curve));
+        let set = MarksSet::of(curve);
+        self.underlay_set.set(set);
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker.underlay_set.set(set);
         Ok(())
     }
 
@@ -2367,6 +2453,8 @@ impl Layers {
         set_opacity(&self.underlay, &self.underlay_effect, 0.0)
             .map_err(win("render: Layers::hide_underlay"))?;
         self.underlay_set.set(MarksSet::Held(0.0));
+        #[cfg(any(test, feature = "test-support"))]
+        self.commit_tracker.underlay_set.set(MarksSet::Held(0.0));
         Ok(())
     }
 
@@ -2433,22 +2521,7 @@ impl Layers {
         // SAFETY: a plain call on a live device.
         unsafe { self.device.Commit() }.map_err(win("render: IDCompositionDevice::Commit"))?;
         #[cfg(any(test, feature = "test-support"))]
-        {
-            let selection_set = self.selection_set.get();
-            let selection_placed = if selection_set == MarksSet::Held(0.0) {
-                None
-            } else {
-                self.selection_placed.get()
-            };
-            self.commits.borrow_mut().push(CommitSnapshot {
-                bands: self.shown.get(),
-                selection_placed,
-                selection_set,
-                highlight_set: self.highlight_set.get(),
-                underlay_clip: self.underlay_clip.get(),
-                underlay_set: self.underlay_set.get(),
-            });
-        }
+        self.commit_tracker.record();
         Ok(())
     }
 
@@ -2908,7 +2981,14 @@ impl Target {
             {
                 self.dev.mark_lost();
             }
-            return hr.map_err(win("render: IDCompositionDevice::Commit"));
+            let res = hr.map_err(win("render: IDCompositionDevice::Commit"));
+            #[cfg(any(test, feature = "test-support"))]
+            if res.is_ok()
+                && let Some(tracker) = &s.commit_tracker
+            {
+                tracker.record();
+            }
+            return res;
         }
         let Some(w) = &self.window else {
             return Ok(());
@@ -2941,7 +3021,14 @@ impl Target {
             {
                 self.dev.mark_lost();
             }
-            return hr.map_err(win("render: IDCompositionDevice::Commit"));
+            let res = hr.map_err(win("render: IDCompositionDevice::Commit"));
+            #[cfg(any(test, feature = "test-support"))]
+            if res.is_ok()
+                && let Some(tracker) = &s.commit_tracker
+            {
+                tracker.record();
+            }
+            return res;
         }
         let Some(w) = &self.window else {
             return Ok(());

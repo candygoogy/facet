@@ -137,6 +137,8 @@ impl ZoneLine {
                     area: None,
                     origin: None,
                     trim: Some(virtual_surface),
+                    #[cfg(any(test, feature = "test-support"))]
+                    commit_tracker: Some(layers.commit_tracker()),
                 },
             )?;
             self.template = Some(Template {

@@ -1878,3 +1878,72 @@ fn trim_idle_releases_selection_line_and_underlay_surfaces_and_rewarms_cleanly()
     overlay.state.borrow_mut().finish_cancelled();
     end_fades(&mut overlay);
 }
+
+/// Round 3 Finding 1: a late pointer-free replacement picture must submit its surface update in
+/// the SAME DirectComposition device commit as SelectionLine, dim bands, and underlay clip
+/// (never an intermediate `w.picture.present()` commit with the new line and old dim hole).
+#[test]
+fn late_pointer_free_picture_commits_atomically_with_line_and_bands() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    let mut frozen = grey_frozen(&mut overlay, &layout);
+    frozen
+        .clean_later(0, Some(white(&layout)), Duration::from_millis(80))
+        .unwrap();
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    end_fades(&mut overlay);
+
+    overlay.state.borrow_mut().on_down(at(100, 120));
+    overlay.state.borrow_mut().on_move(at(500, 420), true);
+    turn(&mut overlay);
+    assert_eq!(
+        overlay.state.borrow().windows[0].selection_line.placed(),
+        Some(rect(100, 120, 501, 421))
+    );
+
+    // Clear recorded commits, simulate a queued move before the replacement picture arrives,
+    // wait for the replacement to become ready, and invoke `take_clean()`.
+    {
+        let mut state = overlay.state.borrow_mut();
+        let w = &mut state.windows[0];
+        w.stack.clear_commits();
+        w.signal_taken = false;
+        w.vblank.forget_rate();
+        state.on_move(at(700, 520), true);
+    }
+    let paints_before = overlay.state.borrow().windows[0].picture_paints;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        overlay.state.borrow_mut().take_clean();
+        if overlay.state.borrow().windows[0].picture_paints > paints_before
+            || Instant::now() >= deadline
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        overlay.state.borrow().windows[0].picture_paints > paints_before,
+        "replacement picture did not arrive before deadline"
+    );
+
+    let commits = overlay.state.borrow().windows[0].stack.commits();
+    assert_eq!(
+        commits.len(),
+        1,
+        "replacement picture, SelectionLine, dim bands, and underlay must submit in one device commit (saw {commits:?})"
+    );
+    assert_commits_lockstep(&overlay, bounds, "late pointer-free picture replacement");
+    assert_eq!(
+        overlay.state.borrow().windows[0].selection_line.placed(),
+        Some(rect(100, 120, 701, 521))
+    );
+    assert_eq!(
+        hole_of_bands(overlay.state.borrow().windows[0].stack.bands(), bounds),
+        Some(rect(100, 120, 701, 521))
+    );
+    overlay.state.borrow_mut().finish_cancelled();
+    end_fades(&mut overlay);
+}
