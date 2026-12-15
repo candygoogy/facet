@@ -6473,3 +6473,156 @@ fn p8_helper_reply_consumed_on_dispatch_and_storage_reused() {
     overlay.state.borrow_mut().close();
     overlay.end_exit();
 }
+
+/// Pass 8 Finding 1 (`review_repair_foreign`): within a single `watch()` tick after a confirmed
+/// game takeover, if `focus_moved` reads the overlay HWND and `repair_focus` then reads a
+/// foreign HWND, `repair_focus` must classify that second sample against the bound game, cancel
+/// immediately, and permanently revoke restore BEFORE checking keyboard focus.
+#[test]
+fn p8_watch_repair_focus_cancels_on_mid_tick_foreign_switch() {
+    const OTHER: isize = 0x7791;
+    struct RestoreCheckOps {
+        fg: isize,
+        now: Instant,
+    }
+    impl snip_win::TestRestoreOps for RestoreCheckOps {
+        fn get_foreground(&mut self) -> isize {
+            self.fg
+        }
+        fn is_window_restorable(&mut self, _hwnd: isize) -> bool {
+            true
+        }
+        fn set_foreground(&mut self, hwnd: isize) -> bool {
+            self.fg = hwnd;
+            true
+        }
+        fn now(&self) -> Instant {
+            self.now
+        }
+    }
+
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(GAME) };
+        static READ_N: Cell<usize> = const { Cell::new(0) };
+        static FOCUS_NOW_CALLS: Cell<usize> = const { Cell::new(0) };
+        static SET_FOCUS_CALLS: Cell<usize> = const { Cell::new(0) };
+        static OWNS_CALLS: Cell<usize> = const { Cell::new(0) };
+        static RESTORES: RefCell<Vec<snip_win::RestoreForegroundRequest>> = const { RefCell::new(Vec::new()) };
+    }
+
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let overlay_hwnd = overlay.state.borrow().windows[0].hwnd.0 as isize;
+    overlay.set_full_screen_open_check(Some((GAME, true)));
+    overlay.set_full_screen_game(Some(Some(bounds)));
+    FG.set(GAME);
+    RESTORES.with(|r| r.borrow_mut().clear());
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.foreground = || FG.get();
+        st.owns_window = |_| {
+            OWNS_CALLS.set(OWNS_CALLS.get() + 1);
+            false
+        };
+        st.full_screen_check = || (FG.get() == GAME).then_some(GAME);
+        st.take_foreground_on_helper = |_| true;
+        st.restore_foreground_on_helper = |req| {
+            RESTORES.with(|q| q.borrow_mut().push(req));
+            true
+        };
+        st.focus_now = || {
+            FOCUS_NOW_CALLS.set(FOCUS_NOW_CALLS.get() + 1);
+            0
+        };
+        st.set_focus = |_| {
+            SET_FOCUS_CALLS.set(SET_FOCUS_CALLS.get() + 1);
+        };
+    }
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            true,
+            Activation::Focused,
+        )
+        .unwrap();
+    let generation = overlay
+        .state
+        .borrow()
+        .foreground_pending
+        .as_ref()
+        .unwrap()
+        .generation;
+    FG.set(overlay_hwnd);
+    overlay
+        .state
+        .borrow_mut()
+        .on_foreground_done(generation, true);
+    assert!(overlay.state.borrow().session.as_ref().unwrap().had_focus);
+
+    // 1. Steady-state watch tick with overlay in front: repairs focus with 0 owns_window lookups.
+    FOCUS_NOW_CALLS.set(0);
+    SET_FOCUS_CALLS.set(0);
+    OWNS_CALLS.set(0);
+    overlay.state.borrow_mut().watch();
+    assert_eq!(SET_FOCUS_CALLS.get(), 1);
+    assert_eq!(
+        OWNS_CALLS.get(),
+        0,
+        "steady-state repair_focus with overlay in front must make 0 owns_window lookups"
+    );
+
+    // 2. Within one watch() tick: sample 1 sees overlay_hwnd, sample 2 in repair_focus sees OTHER.
+    READ_N.set(0);
+    FOCUS_NOW_CALLS.set(0);
+    SET_FOCUS_CALLS.set(0);
+    RESTORES.with(|r| r.borrow_mut().clear());
+    overlay.state.borrow_mut().foreground = || {
+        let n = READ_N.get() + 1;
+        READ_N.set(n);
+        if n == 2 { OTHER } else { FG.get() }
+    };
+    overlay.state.borrow_mut().watch();
+    assert!(
+        READ_N.get() >= 2,
+        "watch() must read foreground for focus_moved and repair_focus"
+    );
+    assert_eq!(
+        FOCUS_NOW_CALLS.get(),
+        0,
+        "repair_focus must cancel on Foreign BEFORE checking keyboard focus"
+    );
+    assert_eq!(SET_FOCUS_CALLS.get(), 0);
+    assert!(
+        !overlay.is_open(),
+        "mid-tick Foreign in repair_focus must cancel the session immediately"
+    );
+    assert!(
+        overlay.state.borrow().session_restore_revoke.is_revoked(),
+        "mid-tick Foreign in repair_focus must permanently revoke restore"
+    );
+    assert!(overlay.state.borrow().restore_revoked);
+
+    // Overlay returns in front and user presses Esc / exit finishes: must NEVER restore GAME.
+    overlay.state.borrow_mut().foreground = || FG.get();
+    FG.set(overlay_hwnd);
+    overlay.state.borrow_mut().finish_cancelled();
+    overlay.end_exit();
+    for req in RESTORES.with(|r| std::mem::take(&mut *r.borrow_mut())) {
+        let mut ops = RestoreCheckOps {
+            fg: overlay_hwnd,
+            now: Instant::now(),
+        };
+        assert!(
+            !snip_win::run_restore_foreground_for_test(&req, &mut ops),
+            "no restore worker may restore GAME after mid-tick Foreign in repair_focus"
+        );
+        assert_ne!(ops.fg, GAME);
+    }
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Cancelled, _))
+    ));
+}

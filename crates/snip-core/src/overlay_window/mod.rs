@@ -5713,17 +5713,42 @@ impl State {
     /// A focused session whose window is in front but without the keyboard focus (the
     /// activation that should have brought it did not, [`State::on_foreground_done`]): the focus
     /// goes to that window, as the helper's answer once did at once.
+    ///
+    /// Classifies the fresh foreground sample against the bound window through
+    /// [`State::bound_check_with`] BEFORE checking keyboard focus so a mid-tick switch to a
+    /// foreign window cancels immediately and revokes restore permission permanently.
     fn repair_focus(&mut self) {
-        let Some(s) = &self.session else { return };
-        if s.activation != Activation::Focused || !s.had_focus || self.foreground_pending.is_some()
-        {
+        if self.session.is_none() || self.poll_worker_observations() {
+            return;
+        }
+        let Some((activation, had_focus, shown_over, over_game, has_handover)) =
+            self.session.as_ref().map(|s| {
+                (
+                    s.activation,
+                    s.had_focus,
+                    s.shown_over,
+                    s.restore_over_game || s.full_screen_game.is_some(),
+                    s.handover.is_some(),
+                )
+            })
+        else {
+            return;
+        };
+        if activation != Activation::Focused || !had_focus || self.has_unresolved_foreground_job() {
             return;
         }
         let front = (self.foreground)();
-        let ours = |h: isize| self.windows.iter().any(|w| w.hwnd.0 as isize == h);
-        if front != 0 && ours(front) && !ours((self.focus_now)()) {
-            info!("overlay: the focus had not come with the activation; set it");
-            (self.set_focus)(front);
+        match self.bound_check_with(shown_over, front) {
+            BoundForeground::Facet { overlay: true, .. } => {
+                if !self.is_overlay_hwnd((self.focus_now)()) {
+                    info!("overlay: the focus had not come with the activation; set it");
+                    (self.set_focus)(front);
+                }
+            }
+            BoundForeground::Foreign(_) if over_game || !has_handover => {
+                self.cancel_foreign_loss();
+            }
+            _ => {}
         }
     }
 
@@ -7226,6 +7251,13 @@ impl State {
 
     /// Reads foreground once and delegates to [`State::restore_foreground_if_ours_with`].
     pub(super) fn restore_foreground_if_ours(&mut self, session: &mut Session, hiding: bool) {
+        if self.restore_revoked
+            || self.session_restore_revoke.is_revoked()
+            || !session.restore_allowed
+            || !session.had_focus
+        {
+            return;
+        }
         let current = (self.foreground)();
         let _ = self.restore_foreground_if_ours_with(session, hiding, current);
     }
