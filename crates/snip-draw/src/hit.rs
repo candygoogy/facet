@@ -217,8 +217,17 @@ pub(crate) fn ink_area(points: &[PointF], width: f32) -> RectF {
     around(points.iter().copied()).grow(width / 2.0)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Points [`around`] has read on this thread: tests bound a stroke's work with it.
+    pub(crate) static POINTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn around(points: impl IntoIterator<Item = PointF>) -> RectF {
-    let mut it = points.into_iter();
+    let it = points.into_iter();
+    #[cfg(test)]
+    let it = it.inspect(|_| POINTS_READ.with(|n| n.set(n.get() + 1)));
+    let mut it = it;
     let Some(first) = it.next() else {
         return RectF::default();
     };
