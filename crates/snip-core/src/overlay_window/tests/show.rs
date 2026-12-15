@@ -5522,6 +5522,76 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                             overlay.is_open() && !overlay.state.borrow().restore_revoked,
                             "late FOREIGN reply from an earlier stalled session must be fenced from newer game session"
                         );
+                        // Also verify fencing when an earlier downgraded session closed normally
+                        // via Esc (leaving `cancelled.shown_over == GAME` non-zero) and its late
+                        // worker reply arrives carrying FOREIGN during a newer focused game session.
+                        overlay.state.borrow_mut().close();
+                        overlay.end_exit();
+                        TAKE_QUEUE.with(|q| q.borrow_mut().clear());
+                        FG.set(GAME);
+                        LAST_FG_READ.set(GAME);
+                        overlay.set_full_screen_open_check(Some((GAME, true)));
+                        overlay.set_full_screen_game(Some(Some(bounds)));
+                        let frozen_esc = grey_frozen(&mut overlay, &layout);
+                        overlay
+                            .show_with(
+                                frozen_esc,
+                                Vec::new(),
+                                Mode::Rectangle,
+                                true,
+                                Activation::Focused,
+                            )
+                            .unwrap();
+                        overlay.state.borrow_mut().fallback_to_unfocused();
+                        let (esc_gen, esc_slot) = {
+                            let st = overlay.state.borrow();
+                            let c = st.cancelled_foreground.back().unwrap();
+                            (c.generation, c.reply.clone())
+                        };
+                        overlay.state.borrow_mut().finish_cancelled();
+                        let _ = overlay.take_result();
+                        overlay.end_exit();
+                        TAKE_QUEUE.with(|q| q.borrow_mut().clear());
+                        FG.set(GAME);
+                        LAST_FG_READ.set(GAME);
+                        overlay.set_full_screen_open_check(Some((GAME, true)));
+                        overlay.set_full_screen_game(Some(Some(bounds)));
+                        let frozen_next2 = grey_frozen(&mut overlay, &layout);
+                        overlay
+                            .show_with(
+                                frozen_next2,
+                                Vec::new(),
+                                Mode::Rectangle,
+                                true,
+                                Activation::Focused,
+                            )
+                            .unwrap();
+                        if let Some(req_next2) = TAKE_QUEUE.with(|q| q.borrow_mut().pop()) {
+                            req_next2.reply.store(snip_win::ForegroundReply {
+                                set: true,
+                                observed: [GAME, overlay_hwnd].into(),
+                                observed_foreground: overlay_hwnd,
+                            });
+                            FG.set(overlay_hwnd);
+                            LAST_FG_READ.set(overlay_hwnd);
+                            overlay
+                                .state
+                                .borrow_mut()
+                                .on_foreground_done(req_next2.wparam, true);
+                        }
+                        esc_slot.store(snip_win::ForegroundReply {
+                            set: false,
+                            observed: [GAME, FOREIGN].into(),
+                            observed_foreground: FOREIGN,
+                        });
+                        overlay
+                            .state
+                            .borrow_mut()
+                            .on_foreground_done(esc_gen, false);
+                        prop_assert!(
+                            overlay.is_open() && !overlay.state.borrow().restore_revoked,
+                            "late FOREIGN reply from an Esc-closed prior session must be fenced from newer game session"
+                        );
                         overlay.state.borrow_mut().close();
                         overlay.end_exit();
                         return Ok(());
@@ -8337,6 +8407,74 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
             overlay2.take_result(),
             Some((OverlayResult::Cancelled, _))
         ));
+        overlay2.end_exit();
+
+        // 5. Downgraded game session closed by user Esc (keeping `cancelled.shown_over == GAME`)
+        //    followed by a newer focused game session: a late FOREIGN reply from the older
+        //    session's cancelled worker must be fenced and must never cancel or revoke the newer
+        //    session.
+        fg.store(GAME, Ordering::SeqCst);
+        overlay2.set_full_screen_open_check(Some((GAME, true)));
+        overlay2.set_full_screen_game(Some(Some(bounds)));
+        let frozen_esc = grey_frozen(&mut overlay2, &layout2);
+        overlay2
+            .show_with(
+                frozen_esc,
+                Vec::new(),
+                Mode::Rectangle,
+                true,
+                Activation::Focused,
+            )
+            .unwrap();
+        let (esc_gen, esc_slot) = {
+            let mut st = overlay2.state.borrow_mut();
+            st.fallback_to_unfocused();
+            let c = st.cancelled_foreground.back().unwrap();
+            (c.generation, c.reply.clone())
+        };
+        overlay2.state.borrow_mut().finish_cancelled();
+        let _ = overlay2.take_result();
+        overlay2.end_exit();
+
+        fg.store(GAME, Ordering::SeqCst);
+        overlay2.set_full_screen_open_check(Some((GAME, true)));
+        overlay2.set_full_screen_game(Some(Some(bounds)));
+        let frozen_new = grey_frozen(&mut overlay2, &layout2);
+        overlay2
+            .show_with(
+                frozen_new,
+                Vec::new(),
+                Mode::Rectangle,
+                true,
+                Activation::Focused,
+            )
+            .unwrap();
+        let (new_gen, new_hwnd) = {
+            let st = overlay2.state.borrow();
+            let p = st.foreground_pending.as_ref().unwrap();
+            (p.generation, p.target.0 as isize)
+        };
+        fg.store(new_hwnd, Ordering::SeqCst);
+        overlay2
+            .state
+            .borrow_mut()
+            .on_foreground_done(new_gen, true);
+        assert!(overlay2.state.borrow().session.as_ref().unwrap().had_focus);
+
+        esc_slot.store(snip_win::ForegroundReply {
+            set: false,
+            observed: [GAME, OTHER].into(),
+            observed_foreground: OTHER,
+        });
+        overlay2
+            .state
+            .borrow_mut()
+            .on_foreground_done(esc_gen, false);
+        assert!(
+            overlay2.is_open() && !overlay2.state.borrow().restore_revoked,
+            "late FOREIGN reply from an Esc-closed prior session must be fenced from newer game session"
+        );
+        overlay2.state.borrow_mut().close();
     }
 
     HELPER.with(|h| *h.borrow_mut() = None);
