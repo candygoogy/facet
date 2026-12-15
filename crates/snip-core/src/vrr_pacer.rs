@@ -1,31 +1,36 @@
-//! Automatic variable-refresh-rate (VRR) pacing for windowed DirectComposition swap chains
+//! Adaptive variable-refresh-rate (VRR) pacing for windowed DirectComposition swap chains
 //! (currently the editor; reusable by any paced window).
 //!
-//! Over a visible VRR game (e.g. a 60 fps menu behind a smaller editor window), DWM leaves
-//! FreeSync/G-Sync active on the display even when our window holds foreground. Calling
-//! `Present(1)` and waiting on the swap chain's frame-latency waitable object then stalls on
-//! stretched VRR vblanks (~11-16 ms on a 240 Hz display, throttling drags and animations to
-//! ~60-88 Hz).
+//! Over a VRR display (FreeSync/G-Sync idling below its maximum refresh rate, or an unoccluded
+//! full-screen VRR game behind a smaller window), DWM stretches idle vblanks well past the
+//! monitor's nominal refresh period. Calling `Present(1)` and waiting on the swap chain's
+//! frame-latency waitable object on input after an idle gap then stalls behind that stretched
+//! vblank (~11-20 ms on a 240 Hz display).
 //!
 //! On an ordinary fixed-rate desktop, `frame_waitable` wakes every nominal refresh period
 //! (`<= 1.35 * nominal_period`), so this pacer stays completely passive: zero `GetFrameStatistics`
-//! or DWM statistics queries per frame, zero waitable timers allocated, and 100% `Present(1)`.
+//! or DWM statistics queries per frame, zero extra timers, and 100% `Present(1)`.
 //!
 //! When a deferred frame wait stretches past `STRETCH_WAIT_FACTOR * nominal_period`, the pacer
 //! confirms VRR from the display's actual refresh period (`IDXGISwapChain::GetFrameStatistics`
 //! or `DCompositionGetTargetStatistics`), rejecting isolated CPU scheduler stalls on fixed-rate
-//! monitors. While VRR is confirmed, changed frames present immediately (`SyncInterval = 0`)
-//! rate-limited to one nominal refresh period by a lazily created high-resolution [`LatchTimer`],
-//! and disarm completely whenever the window settles (zero idle wakeups, zero idle presents).
+//! monitors. While VRR is confirmed:
+//! - Input-driven changed frames arriving after a known gap past `IMMEDIATE_GAP_FACTOR` times
+//!   the nominal period (`1.25x`, matching the overlay's unfocused-game VRR guard) present
+//!   immediately (`SyncInterval = 0`) so fresh input bypasses stretched idle VRR vblanks.
+//! - Fast bursts within `1.25x` nominal period and continuous animations (zoom glide, toolbar
+//!   fades) stay paced by `frame_waitable` (`SyncInterval = 1`), matching DWM's actual scanout
+//!   without spinning a timer or dropping overwritten frames when DWM is capped by a visible game.
+//! - Zero idle wakeups and zero idle presents once the window settles.
 
 use std::time::{Duration, Instant};
 
 use snip_render::SwapSample;
-use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 
 use crate::compositor_stats::DetailedCounts;
-use crate::late_latch::{self, LatchTimer};
+use crate::late_latch;
 
 /// A deferred wait longer than this multiple of the monitor's nominal refresh period triggers
 /// display-refresh confirmation (5.63 ms at 240 Hz; 22.5 ms at 60 Hz).
@@ -34,6 +39,13 @@ const STRETCH_WAIT_FACTOR: f64 = 1.35;
 /// A measured display refresh period longer than this multiple of the monitor's nominal period
 /// confirms VRR stretching (4.79 ms at 240 Hz; 19.17 ms at 60 Hz).
 const VRR_PERIOD_FACTOR: f64 = 1.15;
+
+/// Minimum elapsed time since the previous completed present, as a multiple of nominal period,
+/// before an input-driven changed frame under confirmed VRR bypasses `frame_waitable` with
+/// `SyncInterval = 0` (5.21 ms at 240 Hz; 20.84 ms at 60 Hz). Fast nominal-rate bursts stay
+/// vblank-paced (`SyncInterval = 1`) while sparse input (e.g. 125 Hz = 8 ms at 240 Hz) or first
+/// moves after idle present immediately.
+const IMMEDIATE_GAP_FACTOR: f64 = 1.25;
 
 /// A measured idle refresh period at or below this multiple of the monitor's nominal period
 /// confirms the display has returned to fixed-rate refresh.
@@ -46,7 +58,7 @@ const MAX_CONFIRM_REFRESHES: u32 = 240;
 const MIN_IDLE_REFRESHES: u32 = 4;
 
 /// Idle gap without presents after which the next interaction re-checks whether VRR is still
-/// active, so closing a game behind an open window cleanly returns it to `Present(1)`.
+/// active, so closing a game behind an open window cleanly returns it to fixed-rate pacing.
 pub(crate) const VRR_IDLE_RECHECK: Duration = Duration::from_millis(150);
 
 /// Previous sample captured on a stretched wake while confirming VRR.
@@ -63,7 +75,7 @@ struct IdleSnap {
     comp: DetailedCounts,
 }
 
-/// Per-window VRR detector and cooldown pacer.
+/// Per-window VRR detector and input-after-gap immediate-present gate.
 pub(crate) struct VrrPacer {
     /// Cached monitor handle (`HMONITOR` as raw integer) for cheap monitor-change checks.
     monitor: isize,
@@ -75,20 +87,14 @@ pub(crate) struct VrrPacer {
     demand_at: Option<Instant>,
     /// Timestamp of the last presented frame's completion.
     last_present_at: Option<Instant>,
-    /// Start timestamp of the last presented frame's paint, for drift-free cooldown pacing.
-    last_paint_start: Option<Instant>,
     /// Prior stretched-wait sample awaiting confirmation on the next stretched wake.
     stretch_probe: Option<StretchProbe>,
-    /// Confirmed VRR mode: changed frames use rate-limited `SyncInterval = 0` with cooldown.
+    /// Confirmed VRR mode: input-driven changed frames past `IMMEDIATE_GAP_FACTOR` use
+    /// `SyncInterval = 0`; continuous bursts and animations stay paced by `frame_waitable`.
     vrr_active: bool,
     /// Snapshot captured when the last VRR burst settled (for idle return-to-fixed checks).
     idle_snap: Option<IdleSnap>,
-    /// High-resolution cooldown timer; created lazily only when VRR activates.
-    timer: Option<LatchTimer>,
-    /// Deadline currently armed on `timer`, when a deferred VRR frame is waiting for cooldown.
-    cooldown_until: Option<Instant>,
-    /// For tests without a real OS timer wakeup: overrides `cooldown_until` handle presence
-    /// while still using a real `LatchTimer` when available.
+    /// Locks `nominal_period` across display invalidations in deterministic unit tests.
     #[cfg(test)]
     test_period_locked: bool,
 }
@@ -108,18 +114,15 @@ impl VrrPacer {
             nominal_period: None,
             demand_at: None,
             last_present_at: None,
-            last_paint_start: None,
             stretch_probe: None,
             vrr_active: false,
             idle_snap: None,
-            timer: None,
-            cooldown_until: None,
             #[cfg(test)]
             test_period_locked: false,
         }
     }
 
-    /// Whether VRR immediate pacing is currently active.
+    /// Whether VRR mode is currently active.
     pub(crate) fn is_vrr_active(&self) -> bool {
         self.vrr_active
     }
@@ -154,7 +157,6 @@ impl VrrPacer {
             self.stretch_probe = None;
             self.idle_snap = None;
             self.demand_at = None;
-            self.disarm_cooldown();
             return;
         }
         self.monitor = 0;
@@ -164,7 +166,6 @@ impl VrrPacer {
         self.stretch_probe = None;
         self.idle_snap = None;
         self.demand_at = None;
-        self.disarm_cooldown();
     }
 
     /// Checks whether `hwnd` moved onto a different monitor (e.g. from a 240 Hz VRR monitor
@@ -184,17 +185,23 @@ impl VrrPacer {
     pub(crate) fn reset_session(&mut self) {
         self.demand_at = None;
         self.last_present_at = None;
-        self.last_paint_start = None;
         self.stretch_probe = None;
         self.vrr_active = false;
         self.idle_snap = None;
-        self.disarm_cooldown();
     }
 
     /// Records that a new frame is demanded at `now` (kept as the earliest demand since the
     /// last present). Zero syscalls.
     pub(crate) fn note_demand(&mut self, now: Instant) {
         self.demand_at.get_or_insert(now);
+    }
+
+    /// Records that a new frame is demanded now, skipping `Instant::now()` if a demand is
+    /// already recorded for this pending frame (keeps high-rate fixed-desktop drags syscall-free).
+    pub(crate) fn note_demand_lazy(&mut self) {
+        if self.demand_at.is_none() {
+            self.demand_at = Some(Instant::now());
+        }
     }
 
     /// Called when `frame_waitable` signals on the fixed-rate path (`!vrr_active`).
@@ -292,7 +299,6 @@ impl VrrPacer {
         let Some(period) = self.nominal_period else {
             self.vrr_active = false;
             self.idle_snap = None;
-            self.disarm_cooldown();
             return;
         };
         if qpc_freq <= 0 {
@@ -316,7 +322,6 @@ impl VrrPacer {
                 self.vrr_active = false;
                 self.stretch_probe = None;
                 self.idle_snap = None;
-                self.disarm_cooldown();
             } else {
                 self.idle_snap = Some(IdleSnap { comp: now_comp });
             }
@@ -326,7 +331,6 @@ impl VrrPacer {
             self.vrr_active = false;
             self.stretch_probe = None;
             self.idle_snap = None;
-            self.disarm_cooldown();
         }
     }
 
@@ -340,78 +344,25 @@ impl VrrPacer {
         }
     }
 
-    /// Earliest instant at which the next immediate present is allowed under the one-period
-    /// cooldown: targets `last_paint_start + nominal_period` so normal paint cost does not drag
-    /// cadence below the monitor's refresh rate, while guaranteeing at least 85% of a period
-    /// after `last_present_at` so a slow frame cannot cause back-to-back double-presents.
-    pub(crate) fn cooldown_deadline(&self) -> Option<Instant> {
-        let period = self.nominal_period?;
-        let present = self.last_present_at?;
-        let min_gap = period.mul_f64(0.85);
-        let floor = present + min_gap;
-        let target = self.last_paint_start.unwrap_or(present) + period;
-        Some(target.max(floor))
-    }
-
-    /// Whether enough time (`>= nominal_period`) has passed since the last present to allow
-    /// an immediate `SyncInterval = 0` present right now.
-    pub(crate) fn cooldown_elapsed(&self, now: Instant) -> bool {
-        self.cooldown_deadline().is_none_or(|due| now >= due)
-    }
-
-    /// Arms the lazily created high-resolution cooldown timer for `last_present_at + period`
-    /// (or `now + period` if no prior present). Returns `true` if armed.
-    pub(crate) fn arm_cooldown(&mut self, now: Instant) -> bool {
-        let Some(period) = self.nominal_period else {
+    /// Whether an input-driven changed frame at `now` should present immediately
+    /// (`SyncInterval = 0`) instead of waiting on `frame_waitable`: requires confirmed VRR,
+    /// a known nominal refresh period, and a known gap since the previous completed present
+    /// of at least [`IMMEDIATE_GAP_FACTOR`] times that period (5.21 ms at 240 Hz).
+    pub(crate) fn input_immediate_due(&self, now: Instant) -> bool {
+        if !self.vrr_active {
+            return false;
+        }
+        let (Some(period), Some(last)) = (self.nominal_period, self.last_present_at) else {
             return false;
         };
-        let due = self.cooldown_deadline().unwrap_or(now + period);
-        if self.timer.is_none() {
-            self.timer = LatchTimer::new();
-        }
-        let Some(timer) = self.timer.as_mut() else {
-            return false;
-        };
-        timer.arm(due);
-        self.cooldown_until = timer.armed();
-        self.cooldown_until.is_some()
+        now.saturating_duration_since(last).as_secs_f64()
+            >= period.as_secs_f64() * IMMEDIATE_GAP_FACTOR
     }
 
-    /// Disarms any pending cooldown timer (used when idle or leaving VRR).
-    pub(crate) fn disarm_cooldown(&mut self) {
-        self.cooldown_until = None;
-        if let Some(timer) = self.timer.as_mut() {
-            timer.disarm();
-        }
-    }
-
-    /// Handle of the armed cooldown timer, if a deferred VRR frame is waiting on cooldown.
-    pub(crate) fn cooldown_handle(&self) -> Option<HANDLE> {
-        self.cooldown_until?;
-        self.timer.as_ref().map(LatchTimer::handle)
-    }
-
-    /// Whether an armed cooldown deadline has arrived (within [`late_latch::DUE_SLACK`]).
-    pub(crate) fn cooldown_due(&self, now: Instant) -> bool {
-        self.cooldown_until
-            .is_some_and(|due| now + late_latch::DUE_SLACK >= due)
-    }
-
-    /// Clears armed state after the event loop took the cooldown timer's signal.
-    pub(crate) fn on_cooldown_fired(&mut self) {
-        self.cooldown_until = None;
-        if let Some(timer) = self.timer.as_mut() {
-            timer.fired();
-        }
-    }
-
-    /// Records a completed present (painted starting at `paint_start`, presented at
-    /// `present_done`), clearing pending demand and any armed cooldown.
-    pub(crate) fn note_present(&mut self, paint_start: Instant, present_done: Instant) {
-        self.last_paint_start = Some(paint_start);
+    /// Records a completed present at `present_done`, clearing pending demand.
+    pub(crate) fn note_present(&mut self, present_done: Instant) {
         self.last_present_at = Some(present_done);
         self.demand_at = None;
-        self.disarm_cooldown();
     }
 
     /// Locks the nominal period for deterministic unit tests regardless of host display rate.
@@ -420,12 +371,6 @@ impl VrrPacer {
         self.nominal_checked = true;
         self.nominal_period = period;
         self.test_period_locked = true;
-    }
-
-    /// Whether the OS `LatchTimer` has been allocated yet (for desktop zero-overhead tests).
-    #[cfg(test)]
-    pub(crate) fn has_timer(&self) -> bool {
-        self.timer.is_some()
     }
 }
 
@@ -487,25 +432,25 @@ mod tests {
     }
 
     #[test]
-    fn fixed_rate_desktop_never_activates_vrr_or_allocates_timer() {
+    fn fixed_rate_desktop_never_activates_vrr_or_allows_immediate_presents() {
         let mut p = VrrPacer::new();
         p.set_nominal_for_test(Some(P240));
         assert_eq!(p.nominal_period(), Some(P240));
         let t0 = Instant::now();
-        p.note_present(t0, t0);
+        p.note_present(t0);
         // Steady 240 Hz wakes: on_signal_wake never asks to sample statistics.
         for i in 1..=20u64 {
             let wake = t0 + Duration::from_micros(i * 4_167);
             p.note_demand(t0 + Duration::from_micros((i - 1) * 4_167));
             assert!(!p.on_signal_wake(wake), "frame {i} should stay fixed-rate");
-            p.note_present(wake, wake);
+            assert!(!p.input_immediate_due(wake + Duration::from_millis(20)));
+            p.note_present(wake);
         }
         assert!(!p.is_vrr_active());
-        assert!(!p.has_timer(), "desktop must allocate no LatchTimer");
 
         // Even an isolated 12 ms CPU stall on a fixed 240 Hz monitor is rejected by Stage 2.
         let base = t0 + Duration::from_millis(100);
-        p.note_present(base, base);
+        p.note_present(base);
         p.note_demand(base);
         let stalled = base + Duration::from_millis(12);
         assert!(p.on_signal_wake(stalled));
@@ -516,7 +461,7 @@ mod tests {
         ));
         // Second stall, still 240 Hz actual display refreshes -> still rejected.
         let base2 = stalled + Duration::from_millis(1);
-        p.note_present(base2, base2);
+        p.note_present(base2);
         p.note_demand(base2);
         let stalled2 = base2 + Duration::from_millis(12);
         assert!(p.on_signal_wake(stalled2));
@@ -531,16 +476,15 @@ mod tests {
             FREQ,
         ));
         assert!(!p.is_vrr_active());
-        assert!(!p.has_timer());
     }
 
     #[test]
-    fn stretched_vrr_refreshes_activate_vrr_and_idle_return_clears_it() {
+    fn stretched_vrr_gates_immediate_presents_to_known_gaps_and_clears_on_fixed_idle() {
         let mut p = VrrPacer::new();
         p.set_nominal_for_test(Some(P240));
         assert_eq!(p.nominal_period(), Some(P240));
         let t0 = Instant::now();
-        p.note_present(t0, t0);
+        p.note_present(t0);
         p.note_demand(t0);
 
         // Two consecutive 11.3 ms stretched waits with matching SwapSample refresh intervals.
@@ -551,7 +495,7 @@ mod tests {
             Some(comp(50, 50, P240_TICKS as u64, 5_000_000)),
             FREQ,
         ));
-        p.note_present(t1, t1);
+        p.note_present(t1);
         p.note_demand(t1);
 
         let t2 = t1 + Duration::from_micros(11_300);
@@ -562,15 +506,14 @@ mod tests {
             FREQ,
         ));
         assert!(p.is_vrr_active());
-        p.note_present(t2, t2);
+        p.note_present(t2);
 
-        // Cooldown enforces >= 1 nominal period between immediate presents.
-        assert!(!p.cooldown_elapsed(t2 + Duration::from_millis(2)));
-        assert!(p.cooldown_elapsed(t2 + P240));
-        assert!(p.arm_cooldown(t2 + Duration::from_millis(2)));
-        assert!(p.cooldown_handle().is_some());
-        p.disarm_cooldown();
-        assert!(p.cooldown_handle().is_none());
+        // Fast nominal-rate input (< 1.25 * 4.167 ms = 5.21 ms) stays vblank-paced.
+        assert!(!p.input_immediate_due(t2 + Duration::from_millis(2)));
+        assert!(!p.input_immediate_due(t2 + P240));
+        // Input after a gap past 1.25x nominal period (e.g. 125 Hz = 8 ms) presents immediately.
+        assert!(p.input_immediate_due(t2 + Duration::from_millis(6)));
+        assert!(p.input_immediate_due(t2 + Duration::from_millis(8)));
 
         // Settle snapshot at 60 Hz idle -> stays VRR after 200 ms idle.
         p.note_burst_settled(Some(comp(60, 60, P240_TICKS as u64, 6_000_000)));
@@ -598,6 +541,21 @@ mod tests {
             FREQ,
         );
         assert!(!p.is_vrr_active(), "returned to fixed 240 Hz");
-        assert!(p.cooldown_handle().is_none());
+        assert!(!p.input_immediate_due(after_idle + Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn immediate_present_requires_known_period_and_known_prior_present() {
+        let mut p = VrrPacer::new();
+        p.set_nominal_for_test(Some(P240));
+        let now = Instant::now();
+        assert!(p.observe_stretch(None, Some(comp(1, 1, P60_TICKS as u64, 1_000_000)), FREQ));
+        // No prior present recorded yet -> must stay vblank-paced.
+        assert!(!p.input_immediate_due(now + Duration::from_millis(20)));
+
+        let mut unknown = VrrPacer::new();
+        unknown.set_nominal_for_test(None);
+        unknown.note_present(now);
+        assert!(!unknown.input_immediate_due(now + Duration::from_millis(20)));
     }
 }
