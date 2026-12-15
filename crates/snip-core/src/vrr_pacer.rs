@@ -4116,4 +4116,813 @@ mod tests {
             "requests across continuous display/session resets in 1 s must stay <= {PROBE_MAX_PER_SEC}, got {win_reqs}"
         );
     }
+
+    /// Deterministic seeded adversarial search (random restarts + hill climbing, zero external
+    /// dependencies) actively trying to break both provable bounds and post-settle recovery:
+    /// 1. Campaign A maximizes `on_signal_wake` statistics requests in any closed 1 s sliding
+    ///    window across mixed waits, stale snapshots, zero-delta wakes, idle gaps at/around
+    ///    `VRR_IDLE_RECHECK`, display invalidations, session recoveries, activation clears, false
+    ///    alarms, and multi-switch sequences (asserts `<= PROBE_MAX_PER_SEC = 12` everywhere).
+    /// 2. Campaign B maximizes VRR switch confirmation latency across the full stretched 48-175 Hz
+    ///    VRR range (`5.7..=20.833 ms`), including switches right after false alarms, stale
+    ///    snapshots, display invalidations, idle gaps, and multiple switches per sequence (asserts
+    ///    `<= 330 ms` from `switch_start` everywhere, stricter than from first wake).
+    /// 3. Campaign C maximizes post-settle `11 ms` VRR switch latency after an arbitrary noisy
+    ///    prefix + 110 steady `8 ms` wakes (asserts wake-2 confirmation `<= 22 ms`, catching
+    ///    monotonic range widening).
+    #[test]
+    fn fixed_rate_backoff_adversarial_search_respects_rate_and_confirm_bounds() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn range(&mut self, lo: u64, hi_inclusive: u64) -> u64 {
+                lo + self.next_u64() % (hi_inclusive - lo + 1)
+            }
+            fn pick_usize(&mut self, n: usize) -> usize {
+                (self.next_u64() as usize) % n
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum AdvSnap {
+            Fresh,
+            Stale,
+            ZeroDelta,
+            FalseAlarm,
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum AdvReset {
+            None,
+            InvalidateDisplay,
+            ResetSession,
+            ClearBackoff,
+        }
+
+        #[derive(Clone, Copy)]
+        struct AdvStep {
+            wait_us: u64,
+            snap: AdvSnap,
+            reset: AdvReset,
+            /// `0` = stay fixed; otherwise trigger a sustained VRR switch at this wake spacing
+            /// (`5_700..=20_833` us) immediately after this step, then return to fixed rate.
+            switch_vrr_us: u32,
+            /// Optional alternating VRR wake spacing (`0` = uniform `switch_vrr_us`, otherwise
+            /// alternates `switch_vrr_us` / `switch_vrr_alt_us` to stress non-uniform VRR).
+            switch_vrr_alt_us: u32,
+            /// How to exit VRR after a mid-sequence switch (`0..4`).
+            exit_mode: u8,
+        }
+
+        #[derive(Clone, Copy)]
+        struct EvalSummary {
+            max_in_1s: usize,
+            total_reqs: usize,
+            max_confirm_us: u64,
+            switches_tested: u32,
+            false_alarms_triggered: u32,
+            resets_applied: u32,
+        }
+
+        fn random_wait_us(rng: &mut SplitMix64) -> u64 {
+            match rng.range(0, 99) {
+                0..=12 => rng.range(4_167, 5_600),     // fast nominal (<= 1.35x)
+                13..=54 => rng.range(5_700, 14_000),   // common stretched mouse cadences
+                55..=72 => rng.range(14_001, 28_000),  // slower stretched wakes / jumps
+                73..=84 => rng.range(40_000, 148_500), // near-idle pauses (< 150 ms)
+                85..=92 => match rng.range(0, 4) {
+                    0 => 149_000,
+                    1 => 149_999,
+                    2 => 150_000,
+                    3 => 150_001,
+                    _ => 151_000,
+                }, // right around VRR_IDLE_RECHECK
+                _ => rng.range(155_000, 230_000),      // idle gaps >= 150 ms
+            }
+        }
+
+        fn random_step(rng: &mut SplitMix64, allow_switch: bool) -> AdvStep {
+            let snap = match rng.range(0, 99) {
+                0..=61 => AdvSnap::Fresh,
+                62..=75 => AdvSnap::Stale,
+                76..=85 => AdvSnap::ZeroDelta,
+                _ => AdvSnap::FalseAlarm,
+            };
+            let reset = match rng.range(0, 99) {
+                0..=81 => AdvReset::None,
+                82..=88 => AdvReset::InvalidateDisplay,
+                89..=94 => AdvReset::ResetSession,
+                _ => AdvReset::ClearBackoff,
+            };
+            let (switch_vrr_us, switch_vrr_alt_us) = if allow_switch && rng.range(0, 99) < 8 {
+                let v1 = rng.range(5_700, 20_833) as u32;
+                let v2 = if rng.range(0, 2) == 0 {
+                    rng.range(5_700, 20_833) as u32
+                } else {
+                    0
+                };
+                (v1, v2)
+            } else {
+                (0, 0)
+            };
+            AdvStep {
+                wait_us: random_wait_us(rng),
+                snap,
+                reset,
+                switch_vrr_us,
+                switch_vrr_alt_us,
+                exit_mode: rng.range(0, 3) as u8,
+            }
+        }
+
+        fn make_genome(rng: &mut SplitMix64, template: usize, campaign: u8) -> Vec<AdvStep> {
+            let len = match campaign {
+                0 => rng.range(48, 120) as usize,
+                1 => rng.range(16, 72) as usize,
+                _ => rng.range(12, 48) as usize,
+            };
+            let mut g = Vec::with_capacity(len);
+            match template % 7 {
+                0 => {
+                    // Unconstrained random mix.
+                    for _ in 0..len {
+                        g.push(random_step(rng, campaign != 2));
+                    }
+                }
+                1 => {
+                    // Periodic idle-boundary bursts (generalizes [8,8,8,150] ms).
+                    let burst = rng.range(2, 4) as usize;
+                    let w = rng.range(6_000, 12_000);
+                    let gap = [149_000u64, 150_000, 150_500, 160_000][rng.pick_usize(4)];
+                    for i in 0..len {
+                        let is_gap = i % (burst + 1) == burst;
+                        g.push(AdvStep {
+                            wait_us: if is_gap { gap } else { w },
+                            snap: AdvSnap::Fresh,
+                            reset: AdvReset::None,
+                            switch_vrr_us: 0,
+                            switch_vrr_alt_us: 0,
+                            exit_mode: 0,
+                        });
+                    }
+                }
+                2 => {
+                    // Group-alternating stale-boundary blocks (generalizes 3x8 / 3x11 + stale).
+                    let a = rng.range(6_000, 9_500);
+                    let b = a + rng.range(2_000, 7_000);
+                    let grp_len = rng.range(2, 4) as usize;
+                    for i in 0..len {
+                        let grp = i / grp_len;
+                        let boundary = i > 0 && i.is_multiple_of(grp_len);
+                        g.push(AdvStep {
+                            wait_us: if grp.is_multiple_of(2) { a } else { b },
+                            snap: if boundary {
+                                AdvSnap::Stale
+                            } else {
+                                AdvSnap::Fresh
+                            },
+                            reset: AdvReset::None,
+                            switch_vrr_us: 0,
+                            switch_vrr_alt_us: 0,
+                            exit_mode: 1,
+                        });
+                    }
+                }
+                3 => {
+                    // Periodic spike cadence (generalizes 10.5, 8, 8 ms spikes).
+                    let base = rng.range(6_500, 10_000);
+                    let spike = base + rng.range(2_200, 9_000);
+                    let period = rng.range(2, 6) as usize;
+                    for i in 0..len {
+                        let is_spike = i >= 3 && (i - 3).is_multiple_of(period);
+                        g.push(AdvStep {
+                            wait_us: if is_spike { spike } else { base },
+                            snap: if is_spike && rng.range(0, 3) == 0 {
+                                AdvSnap::Stale
+                            } else {
+                                AdvSnap::Fresh
+                            },
+                            reset: AdvReset::None,
+                            switch_vrr_us: 0,
+                            switch_vrr_alt_us: 0,
+                            exit_mode: 2,
+                        });
+                    }
+                }
+                4 => {
+                    // False-alarm + immediate switch (with or without display invalidation).
+                    let mut idx = 0usize;
+                    while idx < len {
+                        let w = if idx < 3 {
+                            8_000
+                        } else if idx.is_multiple_of(7) {
+                            rng.range(11_000, 18_000)
+                        } else {
+                            rng.range(7_000, 10_000)
+                        };
+                        let is_fa = idx >= 4 && idx % 6 == 4;
+                        let is_post_fa_switch = campaign != 2 && idx >= 5 && idx % 6 == 5;
+                        g.push(AdvStep {
+                            wait_us: if is_fa || is_post_fa_switch {
+                                18_000
+                            } else {
+                                w
+                            },
+                            snap: if is_fa {
+                                AdvSnap::FalseAlarm
+                            } else {
+                                AdvSnap::Fresh
+                            },
+                            reset: if is_post_fa_switch && rng.range(0, 1) == 0 {
+                                AdvReset::InvalidateDisplay
+                            } else {
+                                AdvReset::None
+                            },
+                            switch_vrr_us: if is_post_fa_switch {
+                                rng.range(5_700, 20_833) as u32
+                            } else {
+                                0
+                            },
+                            switch_vrr_alt_us: 0,
+                            exit_mode: rng.range(0, 3) as u8,
+                        });
+                        idx += 1;
+                    }
+                }
+                5 => {
+                    // Reset-spam + multi-switch stress.
+                    for i in 0..len {
+                        let reset = match i % 5 {
+                            0 => AdvReset::InvalidateDisplay,
+                            2 => AdvReset::ResetSession,
+                            4 => AdvReset::ClearBackoff,
+                            _ => AdvReset::None,
+                        };
+                        g.push(AdvStep {
+                            wait_us: rng.range(6_000, 18_000),
+                            snap: if i % 4 == 1 {
+                                AdvSnap::ZeroDelta
+                            } else {
+                                AdvSnap::Fresh
+                            },
+                            reset,
+                            switch_vrr_us: if campaign != 2 && i % 15 == 14 {
+                                rng.range(5_700, 20_833) as u32
+                            } else {
+                                0
+                            },
+                            switch_vrr_alt_us: 0,
+                            exit_mode: (i % 4) as u8,
+                        });
+                    }
+                }
+                _ => {
+                    // Long prefix aiming to land right near resample / dilution edge before switch.
+                    let base = rng.range(6_500, 11_000);
+                    for i in 0..len {
+                        let wait_us = if i == 3 || i == 5 {
+                            base + rng.range(2_500, 6_000)
+                        } else if rng.range(0, 9) == 0 {
+                            rng.range(4_167, 5_600)
+                        } else {
+                            base
+                        };
+                        g.push(AdvStep {
+                            wait_us,
+                            snap: if rng.range(0, 7) == 0 {
+                                AdvSnap::Stale
+                            } else if rng.range(0, 9) == 0 {
+                                AdvSnap::FalseAlarm
+                            } else {
+                                AdvSnap::Fresh
+                            },
+                            reset: AdvReset::None,
+                            switch_vrr_us: 0,
+                            switch_vrr_alt_us: 0,
+                            exit_mode: 0,
+                        });
+                    }
+                }
+            }
+            if campaign == 1 && !g.iter().any(|s| s.switch_vrr_us > 0) {
+                let last = g.len() - 1;
+                g[last].switch_vrr_us = rng.range(5_700, 20_833) as u32;
+            }
+            g
+        }
+
+        fn mutate_genome(rng: &mut SplitMix64, g: &mut Vec<AdvStep>, campaign: u8) {
+            let n = g.len();
+            if n == 0 {
+                return;
+            }
+            match rng.range(0, 7) {
+                0 => {
+                    // Perturb one step's wait_us.
+                    let i = rng.pick_usize(n);
+                    g[i].wait_us = random_wait_us(rng);
+                }
+                1 => {
+                    // Mutate snapshot kind (Fresh / Stale / ZeroDelta / FalseAlarm).
+                    let i = rng.pick_usize(n);
+                    g[i].snap = match rng.range(0, 3) {
+                        0 => AdvSnap::Fresh,
+                        1 => AdvSnap::Stale,
+                        2 => AdvSnap::ZeroDelta,
+                        _ => AdvSnap::FalseAlarm,
+                    };
+                }
+                2 => {
+                    // Mutate reset kind (None / InvalidateDisplay / ResetSession / ClearBackoff).
+                    let i = rng.pick_usize(n);
+                    g[i].reset = match rng.range(0, 3) {
+                        0 => AdvReset::None,
+                        1 => AdvReset::InvalidateDisplay,
+                        2 => AdvReset::ResetSession,
+                        _ => AdvReset::ClearBackoff,
+                    };
+                }
+                3 => {
+                    // Mutate switch placement / VRR period / exit mode.
+                    let i = rng.pick_usize(n);
+                    if campaign == 2 {
+                        g[i].wait_us = rng.range(5_700, 20_000);
+                    } else if g[i].switch_vrr_us > 0 && rng.range(0, 2) == 0 {
+                        g[i].switch_vrr_us = 0;
+                        g[i].switch_vrr_alt_us = 0;
+                    } else {
+                        g[i].switch_vrr_us = rng.range(5_700, 20_833) as u32;
+                        g[i].switch_vrr_alt_us = if rng.range(0, 2) == 0 {
+                            rng.range(5_700, 20_833) as u32
+                        } else {
+                            0
+                        };
+                        g[i].exit_mode = rng.range(0, 3) as u8;
+                    }
+                }
+                4 => {
+                    // Periodic motif stamp: repeats a 2..=6 step pattern across a slice (finds
+                    // periodic spike, idle-gap, and stale-group attacks rapidly).
+                    let motif_len = rng.range(2, 6.min(n as u64)) as usize;
+                    let src = rng.pick_usize(n - motif_len + 1);
+                    let motif: Vec<AdvStep> = g[src..src + motif_len].to_vec();
+                    let dst = rng.pick_usize(n);
+                    let max_span = (n - dst).max(1) as u64;
+                    let span =
+                        rng.range(motif_len.min(max_span as usize) as u64, max_span) as usize;
+                    for k in 0..span.min(n - dst) {
+                        g[dst + k] = motif[k % motif_len];
+                    }
+                }
+                5 => {
+                    // Inject a FalseAlarm -> fresh Confirm (+ optional reset) -> immediate switch
+                    // pair at a random position (targets false-alarm recovery).
+                    if n >= 3 {
+                        let i = rng.pick_usize(n - 2);
+                        g[i].wait_us = rng.range(11_000, 20_000);
+                        g[i].snap = AdvSnap::FalseAlarm;
+                        g[i].switch_vrr_us = 0;
+                        g[i].switch_vrr_alt_us = 0;
+                        g[i + 1].wait_us = rng.range(11_000, 20_000);
+                        g[i + 1].snap = AdvSnap::Fresh;
+                        g[i + 1].reset = match rng.range(0, 2) {
+                            0 => AdvReset::None,
+                            1 => AdvReset::InvalidateDisplay,
+                            _ => AdvReset::ClearBackoff,
+                        };
+                        if campaign != 2 {
+                            g[i + 1].switch_vrr_us = rng.range(5_700, 20_833) as u32;
+                            g[i + 1].switch_vrr_alt_us = 0;
+                            g[i + 1].exit_mode = rng.range(0, 3) as u8;
+                        }
+                    }
+                }
+                6 => {
+                    // Shift phase: insert or delete one step to sweep resample/refill alignment.
+                    if rng.range(0, 1) == 0 && n < 128 {
+                        let i = rng.pick_usize(n);
+                        let step = random_step(rng, campaign != 2);
+                        g.insert(i, step);
+                    } else if n > 8 {
+                        let i = rng.pick_usize(n);
+                        g.remove(i);
+                    }
+                }
+                _ => {
+                    // Fine-tune an existing switch's VRR period or wait near thresholds.
+                    if let Some(s) = g.iter_mut().rev().find(|s| s.switch_vrr_us > 0) {
+                        let delta = rng.range(0, 2_000) as i64 - 1_000;
+                        s.switch_vrr_us =
+                            (i64::from(s.switch_vrr_us) + delta).clamp(5_700, 20_833) as u32;
+                    } else {
+                        let i = rng.pick_usize(n);
+                        let delta = rng.range(0, 2_000) as i64 - 1_000;
+                        g[i].wait_us = (g[i].wait_us as i64 + delta).clamp(4_167, 220_000) as u64;
+                    }
+                }
+            }
+            if campaign == 1 && !g.iter().any(|s| s.switch_vrr_us > 0) {
+                let last = g.len() - 1;
+                g[last].switch_vrr_us = rng.range(5_700, 20_833) as u32;
+            }
+        }
+
+        fn evaluate(genome: &[AdvStep], post_settle_check: bool) -> EvalSummary {
+            let period_ticks = P240_TICKS as u64;
+            let mut p = VrrPacer::new();
+            p.set_nominal_for_test(Some(P240));
+            let t0 = Instant::now();
+            let mut now = t0;
+            p.note_present(now);
+
+            let mut r = 0u32;
+            let mut pt = 1_000_000u64;
+            let mut clk_t0 = t0;
+            let mut clk_r0 = 0u32;
+            let mut clk_pt0 = pt;
+            let mut last_supplied: Option<DetailedCounts> = None;
+            let mut req_times: Vec<Instant> = Vec::new();
+            let mut win_start = 0usize;
+            let mut max_in_1s = 0usize;
+            let mut max_confirm_us = 0u64;
+            let mut switches_tested = 0u32;
+            let mut false_alarms_triggered = 0u32;
+            let mut resets_applied = 0u32;
+
+            let record_req = |now: Instant,
+                              req_times: &mut Vec<Instant>,
+                              win_start: &mut usize,
+                              max_in_1s: &mut usize| {
+                req_times.push(now);
+                while now.saturating_duration_since(req_times[*win_start]) > Duration::from_secs(1)
+                {
+                    *win_start += 1;
+                }
+                let in_1s = req_times.len() - *win_start;
+                if in_1s > *max_in_1s {
+                    *max_in_1s = in_1s;
+                }
+                assert!(
+                    in_1s <= PROBE_MAX_PER_SEC as usize,
+                    "adversarial search broke 1 s rate cap: {in_1s} requests in <= 1 s (limit {PROBE_MAX_PER_SEC})"
+                );
+            };
+
+            let advance_fixed_clock = |now: Instant,
+                                       clk_t0: Instant,
+                                       clk_r0: u32,
+                                       clk_pt0: u64,
+                                       r: &mut u32,
+                                       pt: &mut u64| {
+                let elapsed_ticks = now.saturating_duration_since(clk_t0).as_micros() as u64 * 10;
+                let dr = (elapsed_ticks / period_ticks) as u32;
+                let target_r = clk_r0.wrapping_add(dr);
+                if target_r.wrapping_sub(*r) > 0 && target_r.wrapping_sub(*r) < u32::MAX / 2 {
+                    *r = target_r;
+                    *pt = clk_pt0 + u64::from(dr) * period_ticks;
+                }
+            };
+
+            let run_vrr_switch = |p: &mut VrrPacer,
+                                  now: &mut Instant,
+                                  r: &mut u32,
+                                  pt: &mut u64,
+                                  vrr_us: u64,
+                                  vrr_alt_us: u64,
+                                  req_times: &mut Vec<Instant>,
+                                  win_start: &mut usize,
+                                  max_in_1s: &mut usize,
+                                  limit: Duration|
+             -> Duration {
+                let sw_start = *now;
+                let mut confirmed = None;
+                for wake_idx in 1..=90u32 {
+                    let w = if vrr_alt_us > 0 && wake_idx.is_multiple_of(2) {
+                        vrr_alt_us
+                    } else {
+                        vrr_us
+                    };
+                    *now += Duration::from_micros(w);
+                    *r = r.wrapping_add(1);
+                    *pt += w * 10;
+                    if p.on_signal_wake(*now) {
+                        record_req(*now, req_times, win_start, max_in_1s);
+                        if p.observe_stretch(
+                            *now,
+                            None,
+                            Some(comp(u64::from(*r), *r, period_ticks, *pt)),
+                            FREQ,
+                        ) {
+                            confirmed = Some(now.saturating_duration_since(sw_start));
+                            p.note_present(*now);
+                            break;
+                        }
+                    }
+                    p.note_present(*now);
+                }
+                assert!(
+                    confirmed.is_some_and(|d| d <= limit),
+                    "adversarial search broke VRR confirm bound (vrr={vrr_us}/{vrr_alt_us} us, limit {limit:?}): got {confirmed:?}"
+                );
+                assert!(p.is_vrr_active());
+                confirmed.unwrap()
+            };
+
+            for step in genome {
+                now += Duration::from_micros(step.wait_us);
+                if step.snap != AdvSnap::ZeroDelta {
+                    advance_fixed_clock(now, clk_t0, clk_r0, clk_pt0, &mut r, &mut pt);
+                }
+                if p.on_signal_wake(now) {
+                    record_req(now, &mut req_times, &mut win_start, &mut max_in_1s);
+                    let snap = match step.snap {
+                        AdvSnap::Fresh | AdvSnap::ZeroDelta => {
+                            comp(u64::from(r), r, period_ticks, pt)
+                        }
+                        AdvSnap::Stale => {
+                            last_supplied.unwrap_or_else(|| comp(u64::from(r), r, period_ticks, pt))
+                        }
+                        AdvSnap::FalseAlarm => {
+                            // Inject a realistic false alarm (short-span transient stretched Jump,
+                            // or ambiguous 1.10x delta on any other probe) that exercises Confirm
+                            // without legitimately meeting the sustained VRR activation rule.
+                            let short_jump = p.fixed_backoff.is_some_and(|b| {
+                                b.pending_probe == Some(BackoffProbe::Jump)
+                                    && b.follow_up != FollowUp::NominalJump
+                                    && now.saturating_duration_since(b.last_sample.at)
+                                        < FIXED_RESAMPLE / 2
+                            });
+                            let base_comp = p
+                                .fixed_backoff
+                                .and_then(|b| b.last_sample.comp)
+                                .or_else(|| p.stretch_probe.and_then(|s| s.comp));
+                            if short_jump {
+                                false_alarms_triggered += 1;
+                                if let Some(prev) = base_comp {
+                                    r = prev.refreshes.wrapping_add(1);
+                                    pt = prev.presented_time + 180_000;
+                                } else {
+                                    r = r.wrapping_add(1);
+                                    pt += 180_000;
+                                }
+                                clk_t0 = now;
+                                clk_r0 = r;
+                                clk_pt0 = pt;
+                                comp(u64::from(r), r, period_ticks, pt)
+                            } else if let Some(prev) = base_comp {
+                                false_alarms_triggered += 1;
+                                // 45_834 ticks/refresh = 1.10x nominal: strictly in (1.05x, 1.15x].
+                                let dr = r.wrapping_sub(prev.refreshes).clamp(1, 32);
+                                r = prev.refreshes.wrapping_add(dr);
+                                pt = prev.presented_time + u64::from(dr) * 45_834;
+                                clk_t0 = now;
+                                clk_r0 = r;
+                                clk_pt0 = pt;
+                                comp(u64::from(r), r, period_ticks, pt)
+                            } else {
+                                comp(u64::from(r), r, period_ticks, pt)
+                            }
+                        }
+                    };
+                    last_supplied = Some(snap);
+                    assert!(
+                        !p.observe_stretch(now, None, Some(snap), FREQ),
+                        "adversarial fixed-rate prefix must not activate VRR"
+                    );
+                }
+                p.note_present(now);
+
+                match step.reset {
+                    AdvReset::None => {}
+                    AdvReset::InvalidateDisplay => {
+                        resets_applied += 1;
+                        p.invalidate_display();
+                    }
+                    AdvReset::ResetSession => {
+                        resets_applied += 1;
+                        p.reset_session();
+                    }
+                    AdvReset::ClearBackoff => {
+                        resets_applied += 1;
+                        p.clear_fixed_backoff();
+                    }
+                }
+
+                if step.switch_vrr_us > 0 {
+                    switches_tested += 1;
+                    let d = run_vrr_switch(
+                        &mut p,
+                        &mut now,
+                        &mut r,
+                        &mut pt,
+                        u64::from(step.switch_vrr_us),
+                        u64::from(step.switch_vrr_alt_us),
+                        &mut req_times,
+                        &mut win_start,
+                        &mut max_in_1s,
+                        Duration::from_millis(330),
+                    );
+                    max_confirm_us = max_confirm_us.max(d.as_micros() as u64);
+
+                    // Return from VRR to fixed 240 Hz via one of the four real exit paths so
+                    // subsequent steps can exercise additional switches in the same run.
+                    match step.exit_mode % 4 {
+                        0 => {
+                            p.invalidate_display();
+                        }
+                        1 => {
+                            p.reset_session();
+                            p.note_present(now);
+                        }
+                        2 => {
+                            let s0 = comp(u64::from(r), r, period_ticks, pt);
+                            p.note_burst_settled(Some(s0));
+                            now += Duration::from_millis(200);
+                            r = r.wrapping_add(48);
+                            pt += 48 * period_ticks;
+                            let s1 = comp(u64::from(r), r, period_ticks, pt);
+                            p.finish_idle_recheck(now, Some(s1), FREQ);
+                            assert!(!p.is_vrr_active());
+                            p.note_present(now);
+                        }
+                        _ => {
+                            let s0 = comp(u64::from(r), r, period_ticks, pt);
+                            p.finish_active_recheck(now, None, Some(s0), FREQ);
+                            for _ in 0..ACTIVE_FIXED_STREAK {
+                                now += VRR_ACTIVE_RECHECK;
+                                r = r.wrapping_add(60);
+                                pt += 60 * period_ticks;
+                                let s = comp(u64::from(r), r, period_ticks, pt);
+                                p.finish_active_recheck(now, None, Some(s), FREQ);
+                            }
+                            assert!(!p.is_vrr_active());
+                            p.note_present(now);
+                        }
+                    }
+                    clk_t0 = now;
+                    clk_r0 = r;
+                    clk_pt0 = pt;
+                    last_supplied = Some(comp(u64::from(r), r, period_ticks, pt));
+                }
+            }
+
+            if post_settle_check {
+                // Settle on steady 8 ms fixed-rate wakes: after 80 wakes (640 ms) the learned
+                // range must have shrunk back to [8, 8] ms (catching monotonic range widening),
+                // and after 220 wakes (1.76 s) ordinary credit is guaranteed to stay above the
+                // reserve floor even immediately after a resample so 11 ms VRR confirms on wake 2.
+                for wake_i in 0..220u32 {
+                    now += Duration::from_millis(8);
+                    r = r.wrapping_add(2);
+                    pt += 2 * period_ticks;
+                    if p.on_signal_wake(now) {
+                        record_req(now, &mut req_times, &mut win_start, &mut max_in_1s);
+                        let snap = comp(u64::from(r), r, period_ticks, pt);
+                        assert!(!p.observe_stretch(now, None, Some(snap), FREQ));
+                    }
+                    p.note_present(now);
+                    if wake_i == 79 {
+                        assert_eq!(
+                            p.fixed_backoff.and_then(|b| b.range),
+                            Some((Duration::from_millis(8), Duration::from_millis(8))),
+                            "adversarial search: range must shrink back to [8, 8] ms within 640 ms of steady 8 ms wakes"
+                        );
+                    }
+                }
+                switches_tested += 1;
+                let d = run_vrr_switch(
+                    &mut p,
+                    &mut now,
+                    &mut r,
+                    &mut pt,
+                    11_000,
+                    0,
+                    &mut req_times,
+                    &mut win_start,
+                    &mut max_in_1s,
+                    Duration::from_millis(22),
+                );
+                max_confirm_us = max_confirm_us.max(d.as_micros() as u64);
+            }
+
+            EvalSummary {
+                max_in_1s,
+                total_reqs: req_times.len(),
+                max_confirm_us,
+                switches_tested,
+                false_alarms_triggered,
+                resets_applied,
+            }
+        }
+
+        let mut rng = SplitMix64(0xAD7E_5A21_0009_2026);
+        let mut best_in_1s = 0usize;
+        let mut best_confirm_us = 0u64;
+        let mut total_switches = 0u32;
+        let mut total_false_alarms = 0u32;
+        let mut total_resets = 0u32;
+
+        // Campaign A: 240 random restarts x 80 hill-climbing steps maximizing 1 s request count.
+        for restart in 0..240usize {
+            let mut cur = make_genome(&mut rng, restart, 0);
+            let mut cur_eval = evaluate(&cur, false);
+            best_in_1s = best_in_1s.max(cur_eval.max_in_1s);
+            best_confirm_us = best_confirm_us.max(cur_eval.max_confirm_us);
+            total_switches += cur_eval.switches_tested;
+            total_false_alarms += cur_eval.false_alarms_triggered;
+            total_resets += cur_eval.resets_applied;
+
+            for _ in 0..80usize {
+                let mut cand = cur.clone();
+                mutate_genome(&mut rng, &mut cand, 0);
+                let cand_eval = evaluate(&cand, false);
+                best_in_1s = best_in_1s.max(cand_eval.max_in_1s);
+                best_confirm_us = best_confirm_us.max(cand_eval.max_confirm_us);
+                total_switches += cand_eval.switches_tested;
+                total_false_alarms += cand_eval.false_alarms_triggered;
+                total_resets += cand_eval.resets_applied;
+                if (cand_eval.max_in_1s, cand_eval.total_reqs)
+                    >= (cur_eval.max_in_1s, cur_eval.total_reqs)
+                {
+                    cur = cand;
+                    cur_eval = cand_eval;
+                }
+            }
+        }
+
+        // Campaign B: 240 random restarts x 80 hill-climbing steps maximizing VRR confirm latency.
+        for restart in 0..240usize {
+            let mut cur = make_genome(&mut rng, restart, 1);
+            let mut cur_eval = evaluate(&cur, false);
+            best_in_1s = best_in_1s.max(cur_eval.max_in_1s);
+            best_confirm_us = best_confirm_us.max(cur_eval.max_confirm_us);
+            total_switches += cur_eval.switches_tested;
+            total_false_alarms += cur_eval.false_alarms_triggered;
+            total_resets += cur_eval.resets_applied;
+
+            for _ in 0..80usize {
+                let mut cand = cur.clone();
+                mutate_genome(&mut rng, &mut cand, 1);
+                let cand_eval = evaluate(&cand, false);
+                best_in_1s = best_in_1s.max(cand_eval.max_in_1s);
+                best_confirm_us = best_confirm_us.max(cand_eval.max_confirm_us);
+                total_switches += cand_eval.switches_tested;
+                total_false_alarms += cand_eval.false_alarms_triggered;
+                total_resets += cand_eval.resets_applied;
+                if cand_eval.max_confirm_us >= cur_eval.max_confirm_us {
+                    cur = cand;
+                    cur_eval = cand_eval;
+                }
+            }
+        }
+
+        // Campaign C: 64 random restarts x 30 hill-climbing steps maximizing post-settle 11 ms
+        // VRR confirmation latency after steady 8 ms wakes (catches monotonic widening).
+        for restart in 0..64usize {
+            let mut cur = make_genome(&mut rng, restart, 2);
+            let mut cur_eval = evaluate(&cur, true);
+            best_in_1s = best_in_1s.max(cur_eval.max_in_1s);
+            total_switches += cur_eval.switches_tested;
+            total_false_alarms += cur_eval.false_alarms_triggered;
+            total_resets += cur_eval.resets_applied;
+
+            for _ in 0..30usize {
+                let mut cand = cur.clone();
+                mutate_genome(&mut rng, &mut cand, 2);
+                let cand_eval = evaluate(&cand, true);
+                best_in_1s = best_in_1s.max(cand_eval.max_in_1s);
+                total_switches += cand_eval.switches_tested;
+                total_false_alarms += cand_eval.false_alarms_triggered;
+                total_resets += cand_eval.resets_applied;
+                if cand_eval.max_confirm_us >= cur_eval.max_confirm_us {
+                    cur = cand;
+                    cur_eval = cand_eval;
+                }
+            }
+        }
+
+        println!(
+            "adversarial_search: best_in_1s={best_in_1s}/{PROBE_MAX_PER_SEC}, best_confirm_ms={:.3}, switches={total_switches}, false_alarms={total_false_alarms}, resets={total_resets}",
+            best_confirm_us as f64 / 1000.0
+        );
+
+        // Sanity checks confirming the search actually drove the limiter and switch paths hard.
+        assert!(
+            best_in_1s == PROBE_MAX_PER_SEC as usize,
+            "adversarial search must reach the tight 1 s cap {PROBE_MAX_PER_SEC}, only reached {best_in_1s}"
+        );
+        assert!(
+            (280_000..=330_000).contains(&best_confirm_us),
+            "adversarial search must stress VRR confirm latency near the bound (280..=330 ms), got {best_confirm_us} us"
+        );
+        assert!(total_switches > 5_000);
+        assert!(total_false_alarms > 5_000);
+        assert!(total_resets > 5_000);
+    }
 }
