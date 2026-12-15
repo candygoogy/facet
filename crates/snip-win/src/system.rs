@@ -1319,8 +1319,9 @@ pub fn full_screen_game_monitor() -> FullScreenCheck {
 }
 
 /// Lowercase executable basenames of desktop apps that commonly enter `QUNS_BUSY`
-/// full-screen (e.g. F11 browsers, slide decks, editors, terminals, shell) where users
-/// pressing the record shortcut still expect the region-selection overlay.
+/// full-screen (F11 browsers, slide decks, editors, terminals, the shell, video players,
+/// calls, document viewers) where users pressing the record shortcut still expect the
+/// region-selection overlay, and the saved-clip card after a recording.
 const NON_GAME_EXES: &[&str] = &[
     "msedge.exe",
     "chrome.exe",
@@ -1343,6 +1344,36 @@ const NON_GAME_EXES: &[&str] = &[
     "devenv.exe",
     "idea64.exe",
     "notepad++.exe",
+    "notepad.exe",
+    "winword.exe",
+    "excel.exe",
+    // Terminal and script hosts (a full-screen WinForms or WPF window from a script).
+    "pwsh.exe",
+    "powershell.exe",
+    "cmd.exe",
+    // Video and media players.
+    "vlc.exe",
+    "mpv.exe",
+    "mpc-hc64.exe",
+    "mpc-be64.exe",
+    "potplayermini64.exe",
+    "wmplayer.exe",
+    "microsoft.media.player.exe",
+    "kodi.exe",
+    "plex.exe",
+    "spotify.exe",
+    // Calls, chat and streaming tools.
+    "ms-teams.exe",
+    "teams.exe",
+    "zoom.exe",
+    "discord.exe",
+    "slack.exe",
+    "obs64.exe",
+    // Document and picture viewers.
+    "acrobat.exe",
+    "acrord32.exe",
+    "sumatrapdf.exe",
+    "photos.exe",
 ];
 
 /// True when `image_path` (UTF-16) has an executable basename matching [`NON_GAME_EXES`]
@@ -3243,6 +3274,23 @@ mod tests {
         ));
         assert!(!is_non_game_exe(
             r"C:\Riot Games\League of Legends\Game\League of Legends.exe"
+        ));
+        // Full-screen video, calls, documents and script windows are not games either
+        // (backlog 2026-12-10: game mode hid the saved-clip card over one of these).
+        for app in [
+            r"C:\Program Files\VideoLAN\VLC\vlc.exe",
+            r"C:\Program Files\mpv\mpv.exe",
+            r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\ms-teams.exe",
+            r"C:\Users\u\AppData\Roaming\Zoom\bin\Zoom.exe",
+            r"C:\Users\u\AppData\Local\Discord\app-1.0.9\Discord.exe",
+            r"C:\Program Files\Adobe\Acrobat DC\Acrobat\Acrobat.exe",
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            r"C:\Program Files\obs-studio\bin\64bit\obs64.exe",
+        ] {
+            assert!(is_non_game_exe(app), "{app}");
+        }
+        assert!(!is_non_game_exe(
+            r"D:\SteamLibrary\steamapps\common\Deadlock\game\bin\win64\project8.exe"
         ));
     }
 
