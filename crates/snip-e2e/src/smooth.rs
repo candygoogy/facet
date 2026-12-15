@@ -464,7 +464,10 @@ pub fn nothing_due(
         if !chain.iter().any(|f| f.at >= near_from && f.at <= near_to) {
             continue;
         }
-        let mut at: Vec<f64> = chain.iter().filter_map(TracedFrame::handed).collect();
+        let mut at: Vec<f64> = chain
+            .iter()
+            .filter_map(|f| f.present.map(|p| p.1))
+            .collect();
         at.sort_by(f64::total_cmp);
         let next = at.partition_point(|&t| t <= a);
         let Some(&close) = at.get(next).filter(|&&t| t <= b) else {
@@ -511,7 +514,10 @@ pub fn snip_kept_pace(
             continue;
         }
         concerned = true;
-        let mut at: Vec<f64> = chain.iter().filter_map(TracedFrame::handed).collect();
+        let mut at: Vec<f64> = chain
+            .iter()
+            .filter_map(|f| f.present.map(|p| p.1))
+            .collect();
         at.sort_by(f64::total_cmp);
         let (Some(start), Some(end)) = (
             at.iter().rposition(|&t| t <= from),
@@ -1399,28 +1405,15 @@ pub struct TraceSession {
     pub rows: Vec<TraceRow>,
 }
 
-/// A traced frame on the analysis' clock (ms), for [`snip_on_time`], [`snip_kept_pace`],
-/// [`nothing_due`] and [`trace_context`].
+/// A traced frame on the analysis' clock (ms), for [`snip_on_time`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TracedFrame {
-    /// When the frame was handed to the compositor (its present's return, or its commit's
-    /// return for a `layers_only` frame; when its paint began, if neither is known).
+    /// When the frame's present returned (when its paint began, if that is not known).
     pub at: f64,
     /// Its present's number and when that present returned, when both are known.
     pub present: Option<(u32, f64)>,
-    /// When its compositor commit returned for a `layers_only` frame (underlay ink,
-    /// zone-line flight); `None` for swap-chain frames.
-    pub commit: Option<f64>,
     /// Its swap chain's statistics, with the refresh's time in ms.
     pub shown: Option<TracedShown>,
-}
-
-impl TracedFrame {
-    /// When this frame was handed to the compositor: its swap-chain present's return, or
-    /// its commit's return for a `layers_only` frame. `None` when neither returned.
-    pub fn handed(&self) -> Option<f64> {
-        self.present.map(|p| p.1).or(self.commit)
-    }
 }
 
 /// [`TraceSample`] with its time in ms.
@@ -1473,43 +1466,6 @@ impl TraceSession {
             .collect()
     }
 
-    /// The session's frames per overlay window (in window order), including frames of the
-    /// compositor's layers alone (`layers_only`, such as quick-markup underlay commits and
-    /// zone-line flights), times converted to ms by `ms`. `layers_only` frames carry only
-    /// their commit return (`commit`) and no swap-chain `present` or `shown`, so they vouch
-    /// for Facet's submission pace in [`snip_kept_pace`] and quiet spells in [`nothing_due`]
-    /// without ever vouching in [`snip_on_time`].
-    pub fn window_frames(&self, ms: impl Fn(i64) -> f64) -> Vec<Vec<TracedFrame>> {
-        let mut out: Vec<Vec<TracedFrame>> = Vec::new();
-        for r in &self.rows {
-            if out.len() <= r.window {
-                out.resize_with(r.window + 1, Vec::new);
-            }
-            if r.layers_only {
-                out[r.window].push(TracedFrame {
-                    at: ms(r.commit_done_qpc.unwrap_or(r.paint_start_qpc)),
-                    present: None,
-                    commit: r.commit_done_qpc.map(&ms),
-                    shown: None,
-                });
-            } else {
-                out[r.window].push(TracedFrame {
-                    at: ms(r.present_done_qpc.unwrap_or(r.paint_start_qpc)),
-                    present: r.present_id.zip(r.present_done_qpc.map(&ms)),
-                    commit: None,
-                    shown: r.sample.map(|s| TracedShown {
-                        present_count: s.present_count,
-                        present_refresh_count: s.present_refresh_count,
-                        sync_refresh_count: s.sync_refresh_count,
-                        sync_at: ms(s.sync_qpc),
-                    }),
-                });
-            }
-        }
-        out.retain(|c| !c.is_empty());
-        out
-    }
-
     /// The session's frames per swap chain (one per window, in window order), times
     /// converted to ms by `ms`. Every kind of a window's frames goes in its chain: they
     /// share its marks layer's swap chain and the numbering of its presents. Frames of the
@@ -1523,7 +1479,6 @@ impl TraceSession {
             out[r.window].push(TracedFrame {
                 at: ms(r.present_done_qpc.unwrap_or(r.paint_start_qpc)),
                 present: r.present_id.zip(r.present_done_qpc.map(&ms)),
-                commit: None,
                 shown: r.sample.map(|s| TracedShown {
                     present_count: s.present_count,
                     present_refresh_count: s.present_refresh_count,
@@ -1879,32 +1834,23 @@ pub fn trace_context(
             .collect();
         presents.sort_by_key(|p| p.0);
         presents.dedup_by_key(|p| p.0);
-        if !presents.is_empty() {
-            let refreshes: Vec<Option<i64>> = presents
-                .iter()
-                .map(|p| shown_at.get(&p.0).copied().flatten())
-                .collect();
-            let base = refreshes.iter().flatten().min().copied();
-            let list: Vec<String> = presents
-                .iter()
-                .zip(&refreshes)
-                .map(|(p, r)| match (r, base) {
-                    (Some(r), Some(base)) => format!("{:.1} r{}", p.1, r - base),
-                    _ => format!("{:.1} r?", p.1),
-                })
-                .collect();
-            parts.push(format!("chain {k}: {}", list.join(", ")));
+        if presents.is_empty() {
+            continue;
         }
-        let mut commits: Vec<f64> = chain
+        let refreshes: Vec<Option<i64>> = presents
             .iter()
-            .filter_map(|f| f.commit)
-            .filter(|&t| t >= from && t <= to)
+            .map(|p| shown_at.get(&p.0).copied().flatten())
             .collect();
-        commits.sort_by(f64::total_cmp);
-        if !commits.is_empty() {
-            let list: Vec<String> = commits.iter().map(|t| format!("{t:.1}")).collect();
-            parts.push(format!("layers {k}: {}", list.join(", ")));
-        }
+        let base = refreshes.iter().flatten().min().copied();
+        let list: Vec<String> = presents
+            .iter()
+            .zip(&refreshes)
+            .map(|(p, r)| match (r, base) {
+                (Some(r), Some(base)) => format!("{:.1} r{}", p.1, r - base),
+                _ => format!("{:.1} r?", p.1),
+            })
+            .collect();
+        parts.push(format!("chain {k}: {}", list.join(", ")));
     }
     (!parts.is_empty()).then(|| parts.join("; "))
 }
@@ -2197,7 +2143,6 @@ mod tests {
                     TracedFrame {
                         at,
                         present: Some((100 + j, at)),
-                        commit: None,
                         shown: None,
                     }
                 })
@@ -2225,110 +2170,6 @@ mod tests {
         assert_eq!(pacing(&stall, &chain(Some((10, 11)))), (0, false));
         // A stall and no trace near the gap: counted.
         assert_eq!(pacing(&stall, &[]), (0, false));
-    }
-
-    #[test]
-    fn layers_only_commits_vouch_across_a_pc_stall_and_report_in_trace_context() {
-        let p = trace_period();
-        // A markup drag on Layers::underlay (`layers_only = 1`): commits 1 ms past each
-        // refresh, with `hole` omitting commits in that range.
-        let build = |hole: Option<(u32, u32)>| {
-            let mut text = format!(
-                "{TRACE_COLUMNS},kind,marks_begun_qpc,marks_painted_qpc,highlight,layers_only\n\
-                 # session qpc_freq={TRACE_FREQ}\n"
-            );
-            for j in 0..30u32 {
-                if hole.is_some_and(|(s, e)| j >= s && j <= e) {
-                    continue;
-                }
-                let start = i64::from(j) * TRACE_PERIOD + 8_000;
-                let commit = start + 2_000;
-                text.push_str(&format!(
-                    "0,{j},,,,0,,{start},,{commit},,5,100,100,0,,markup,,,0,1\n"
-                ));
-            }
-            let sessions = frame_trace(&text);
-            let ms = |q: i64| q as f64 * 1000.0 / TRACE_FREQ as f64;
-            let chains: Vec<Vec<TracedFrame>> =
-                sessions.iter().flat_map(|s| s.chains(ms)).collect();
-            let frames: Vec<Vec<TracedFrame>> =
-                sessions.iter().flat_map(|s| s.window_frames(ms)).collect();
-            (chains, frames)
-        };
-        // Recorded frames 0..=20, frame 11 late by one refresh.
-        let times: Vec<f64> = (0..=20u32)
-            .map(|j| f64::from(j) * p + 1.5 + if j >= 11 { p } else { 0.0 })
-            .collect();
-        let moves: Vec<f64> = (0..90).map(f64::from).collect();
-        let windows = [(0.0, 90.0)];
-        let stall = [(10.0 * p, 10.0 * p + 3.7)];
-
-        let (chains, steady) = build(None);
-        // Layers-only frames never populate swap-chain `chains` and never vouch without a stall.
-        assert!(chains.is_empty());
-        let mut pc = late_frames(&times, &[], &windows, &moves, p);
-        assert_eq!(
-            pc.excuse_confirmed_on_time(&times, &windows, &moves, &steady, p),
-            0
-        );
-        assert_eq!(
-            pc.excuse_input_stall(&times, &windows, &moves, &[], &steady, p),
-            0
-        );
-        // With a PC stall and steady underlay commits: excused.
-        assert_eq!(
-            pc.excuse_input_stall(&times, &windows, &moves, &stall, &steady, p),
-            1
-        );
-        assert!(pc.passes());
-
-        // With a PC stall and a 2-refresh hole in underlay commits: still counted.
-        let (_, gapped) = build(Some((10, 11)));
-        let mut pc_gap = late_frames(&times, &[], &windows, &moves, p);
-        assert_eq!(
-            pc_gap.excuse_input_stall(&times, &windows, &moves, &stall, &gapped, p),
-            0
-        );
-        assert!(!pc_gap.passes());
-
-        // Counted late frame around layers-only commits lists those commits in trace_context.
-        let ctx = trace_context(&steady, (times[10], times[11]), p).unwrap_or_default();
-        assert!(
-            ctx.starts_with("layers 0:"),
-            "expected layers-only commits in trace_context, got {ctx:?}"
-        );
-
-        // Zones quiet spell ended by a layers-only commit right at a crossing: excused.
-        let mut ztext = format!(
-            "{TRACE_COLUMNS},kind,marks_begun_qpc,marks_painted_qpc,highlight,layers_only\n\
-             # session qpc_freq={TRACE_FREQ}\n"
-        );
-        // Commits up to frame 10, quiet across frames 11..14, then one commit at the crossing.
-        let q = |ms: f64| (ms * TRACE_FREQ as f64 / 1000.0).round() as i64;
-        for j in 0..=10u32 {
-            let c = q(f64::from(j) * p + 0.5);
-            ztext.push_str(&format!(
-                "0,{j},,,,0,,{},,{c},,5,100,100,0,,free,,,0,1\n",
-                c - 200
-            ));
-        }
-        let cross_ms = 14.0 * p + 0.5;
-        let c_cross = q(cross_ms);
-        ztext.push_str(&format!(
-            "0,11,,,,0,,{},,{c_cross},,5,100,100,0,,free,,,1,1\n",
-            c_cross - 200
-        ));
-        let zframes: Vec<Vec<TracedFrame>> = frame_trace(&ztext)
-            .iter()
-            .flat_map(|s| s.window_frames(|t| t as f64 * 1000.0 / TRACE_FREQ as f64))
-            .collect();
-        let ztimes: Vec<f64> = (0..=10u32)
-            .map(|j| f64::from(j) * p + 1.5)
-            .chain([14.0 * p + 1.5, 15.0 * p + 1.5])
-            .collect();
-        let mut zpc = late_frames(&ztimes, &[], &[(0.0, 100.0)], &[], p);
-        assert_eq!(zpc.excuse_nothing_due(&ztimes, &[cross_ms], &zframes, p), 1);
-        assert!(zpc.passes());
     }
 
     #[test]
@@ -2380,7 +2221,6 @@ mod tests {
                 .map(|(j, at)| TracedFrame {
                     at,
                     present: Some((j, at)),
-                    commit: None,
                     shown: None,
                 })
                 .collect();

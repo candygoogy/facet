@@ -1829,7 +1829,6 @@ impl Run<'_> {
                 self.begin(out, job(ctx, geo, None))?;
                 let played = play(clock, a, &[Step::Move(b, speed)], sc.rate);
                 self.end(out, 300)?;
-                note_input(clock, out, &played, false);
                 out.crossings = crossings(&geo.parts, a.0, &played.moves);
             }
             Kind::ZonesSettle => {
@@ -1941,7 +1940,6 @@ impl Run<'_> {
                 self.begin(out, job(ctx, geo, Some((row, inside_spec(geo)))))?;
                 let played = play(clock, a, &[Step::Move(b, speed)], sc.rate);
                 self.end(out, 300)?;
-                note_input(clock, out, &played, false);
                 let state = |x: i32| {
                     geo.parts
                         .iter()
@@ -2199,7 +2197,7 @@ fn context_lines(
                     );
                 }
                 if let Some(trace) = an::trace_context(chains, (a, b), refresh) {
-                    let _ = write!(counted, "; Facet's frames {trace}");
+                    let _ = write!(counted, "; Facet's presents {trace}");
                 }
             }
             format!(
@@ -2240,19 +2238,15 @@ fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo:
     // So is one where snip's own trace shows each present shown on time, at the input's pace.
     let chains: Vec<Vec<TracedFrame>> = o.trace.iter().flat_map(|t| t.chains(ms)).collect();
     pacing.excuse_confirmed_on_time(times, windows, &s.moves, &chains, refresh);
-    // For PC stalls, quiet spells and counted-frame diagnostics, include layers-only commits
-    // too (quick-markup underlay ink and compositor-driven zone flights).
-    let window_frames: Vec<Vec<TracedFrame>> =
-        o.trace.iter().flat_map(|t| t.window_frames(ms)).collect();
     // And one in a stall of the PC itself (the harness's input stalled), snip on its pace.
-    pacing.excuse_input_stall(times, windows, &s.moves, &s.stalls, &window_frames, refresh);
+    pacing.excuse_input_stall(times, windows, &s.moves, &s.stalls, &chains, refresh);
     // Where the trace covers nothing (pins, the editor): a late frame no longer than the
     // PC's stall it lies in plus a refresh.
     if !o.scenario.kind.traced() {
         pacing.excuse_untraced_stall(times, &s.stalls, refresh);
     }
     // And a quiet spell of the zones' highlight: landed, nothing due until the pointer left.
-    pacing.excuse_nothing_due(times, &s.crossings, &window_frames, refresh);
+    pacing.excuse_nothing_due(times, &s.crossings, &chains, refresh);
     // The edge each frame's probe row shows, where the scenario reads one.
     let edges: Option<Vec<Option<i32>>> = match &o.judge {
         Judge::Bursts | Judge::Settle { .. } => None,
@@ -2565,7 +2559,7 @@ fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo:
         &pacing,
         &grid,
         edges.as_deref(),
-        &window_frames,
+        &chains,
         refresh,
     ));
     if let Some(d) = &o.drag {
@@ -3219,12 +3213,12 @@ fn report(
          allows (k below), on every swap chain with a traced frame within 8 intervals of it \
          (recorder only, Facet's frames on time); so is one in a stall of the PC itself (one \
          of the harness's SendInput calls took over 1 ms from an interval before the gap to \
-         its end) where the trace shows Facet's presents or layer commits across it no further \
-         apart than the input allows plus half an interval, or, in the pin and editor scenarios \
-         the trace does not cover, where the gap is no longer than the stall (first call's start \
-         to last call's return) plus an interval (PC stall, no trace); so is one in the zones \
-         sweeps where the trace shows no present or layer commit between the last one before the \
-         gap and the one ending it, that one within 2 ms of the pointer crossing a window's edge \
+         its end) where the trace shows Facet's presents across it no further apart than the \
+         input allows plus half an interval, or, in the pin and editor scenarios the trace \
+         does not cover, where the gap is no longer than the stall (first call's start to \
+         last call's return) plus an interval (PC stall, no trace); so is one in the zones \
+         sweeps where the trace shows no present between the last one before the gap and \
+         the one ending it, that one within 2 ms of the pointer crossing a window's edge \
          (nothing to show: the highlight had landed). The trace covers every frame the overlay \
          presents (drags of the selection, markup strokes, presses on controls, and with \
          no button held: hover blends, the colour picker's moves, the highlight), not a \
