@@ -86,6 +86,11 @@ const FIXED_PROBE_BACKOFF: Duration = Duration::from_secs(1);
 /// VRR drag from locking out VRR detection.
 const FIXED_CONFIRM_STREAK: u8 = 2;
 
+/// Relative change in wake spacing (`|waited - base| / base`) that breaks
+/// [`FIXED_PROBE_BACKOFF`] early so a background game starting to stretch refresh (for example
+/// wakes shifting from 8 ms to 11 ms) is detected immediately without losing a full second.
+const BACKOFF_SPACING_CHANGE_FACTOR: f64 = 0.20;
+
 /// Previous sample captured on a stretched wake while confirming VRR.
 #[derive(Debug, Clone, Copy)]
 struct StretchProbe {
@@ -115,8 +120,13 @@ pub(crate) struct VrrPacer {
     /// Suppresses repeat stretch probes for [`FIXED_PROBE_BACKOFF`] once display statistics
     /// confirm fixed nominal refresh on a slower input stream (e.g. 125 Hz drag at 240 Hz).
     fixed_confirmed_until: Option<Instant>,
+    /// Wake spacing observed when [`Self::fixed_confirmed_until`] was engaged, so a material
+    /// shift in wake spacing ends the backoff early.
+    fixed_backoff_waited: Option<Duration>,
     /// Consecutive nominal-rate intervals seen during stretch probing before engaging backoff.
     fixed_confirm_streak: u8,
+    /// Wake spacing of the most recent stretched signal wake awaiting `observe_stretch`.
+    last_probe_waited: Option<Duration>,
     /// Confirmed VRR mode: input-driven changed frames use `SyncInterval = 0` rate-limited to
     /// `vrr_input_interval()`, coalescing faster drag moves onto a lazy one-shot timer; non-drag
     /// animations stay paced by `frame_waitable` (`SyncInterval = 1`).
@@ -153,7 +163,9 @@ impl VrrPacer {
             last_present_at: None,
             stretch_probe: None,
             fixed_confirmed_until: None,
+            fixed_backoff_waited: None,
             fixed_confirm_streak: 0,
+            last_probe_waited: None,
             vrr_active: false,
             idle_snap: None,
             active_recheck_at: None,
@@ -206,8 +218,7 @@ impl VrrPacer {
     /// the new display mode is measured afresh.
     pub(crate) fn invalidate_display(&mut self) {
         self.clear_vrr();
-        self.fixed_confirmed_until = None;
-        self.fixed_confirm_streak = 0;
+        self.clear_fixed_backoff();
         #[cfg(test)]
         if self.test_period_locked {
             return;
@@ -221,7 +232,9 @@ impl VrrPacer {
     /// have just appeared behind the editor). Zero syscalls.
     pub(crate) fn clear_fixed_backoff(&mut self) {
         self.fixed_confirmed_until = None;
+        self.fixed_backoff_waited = None;
         self.fixed_confirm_streak = 0;
+        self.last_probe_waited = None;
     }
 
     /// Checks whether `hwnd` moved onto a different monitor (e.g. from a 240 Hz VRR monitor
@@ -241,8 +254,7 @@ impl VrrPacer {
     pub(crate) fn reset_session(&mut self) {
         self.clear_vrr();
         self.last_present_at = None;
-        self.fixed_confirmed_until = None;
-        self.fixed_confirm_streak = 0;
+        self.clear_fixed_backoff();
     }
 
     /// Called when `frame_waitable` signals on the fixed-rate path (`!vrr_active`), reusing
@@ -256,24 +268,33 @@ impl VrrPacer {
             self.stretch_probe = None;
             return false;
         };
-        if self.fixed_confirmed_until.is_some_and(|until| now < until) {
-            self.stretch_probe = None;
-            return false;
-        }
         let Some(from) = self.last_present_at else {
             return false;
         };
         let waited = now.saturating_duration_since(from);
         if waited >= VRR_IDLE_RECHECK {
             self.stretch_probe = None;
-            self.fixed_confirm_streak = 0;
+            self.clear_fixed_backoff();
             return false;
         }
+        if let Some(until) = self.fixed_confirmed_until {
+            let spacing_changed = self.fixed_backoff_waited.is_some_and(|base| {
+                waited.abs_diff(base).as_secs_f64()
+                    > base.as_secs_f64() * BACKOFF_SPACING_CHANGE_FACTOR
+            });
+            if now < until && !spacing_changed {
+                self.stretch_probe = None;
+                return false;
+            }
+            self.clear_fixed_backoff();
+        }
         if waited.as_secs_f64() > period.as_secs_f64() * STRETCH_WAIT_FACTOR {
+            self.last_probe_waited = Some(waited);
             true
         } else {
             self.stretch_probe = None;
             self.fixed_confirm_streak = 0;
+            self.last_probe_waited = None;
             false
         }
     }
@@ -309,8 +330,7 @@ impl VrrPacer {
         {
             self.vrr_active = true;
             self.stretch_probe = None;
-            self.fixed_confirmed_until = None;
-            self.fixed_confirm_streak = 0;
+            self.clear_fixed_backoff();
             self.active_recheck_at = None;
             self.active_snap = None;
             self.active_fixed_streak = 0;
@@ -332,8 +352,7 @@ impl VrrPacer {
             {
                 self.vrr_active = true;
                 self.stretch_probe = None;
-                self.fixed_confirmed_until = None;
-                self.fixed_confirm_streak = 0;
+                self.clear_fixed_backoff();
                 self.active_recheck_at = None;
                 self.active_snap = None;
                 self.active_fixed_streak = 0;
@@ -346,7 +365,9 @@ impl VrrPacer {
                 self.fixed_confirm_streak = self.fixed_confirm_streak.saturating_add(1);
                 if self.fixed_confirm_streak >= FIXED_CONFIRM_STREAK {
                     self.fixed_confirmed_until = Some(now + FIXED_PROBE_BACKOFF);
+                    self.fixed_backoff_waited = self.last_probe_waited;
                     self.fixed_confirm_streak = 0;
+                    self.last_probe_waited = None;
                     self.stretch_probe = None;
                     return false;
                 }
@@ -574,6 +595,12 @@ impl VrrPacer {
 
     /// Records a completed present at `present_done` and disarms any pending drag cooldown timer.
     pub(crate) fn note_present(&mut self, present_done: Instant) {
+        if let Some(prev) = self.last_present_at
+            && present_done.saturating_duration_since(prev) >= VRR_IDLE_RECHECK
+        {
+            self.stretch_probe = None;
+            self.clear_fixed_backoff();
+        }
         self.disarm_cooldown();
         self.last_present_at = Some(present_done);
     }
@@ -1010,5 +1037,147 @@ mod tests {
             "VRR must confirm on the immediately following stretched refresh"
         );
         assert!(p.is_vrr_active());
+    }
+
+    /// Failing-first test (Astra switch repro): after confirming fixed 240 Hz on three 8 ms
+    /// wakes, a background game begins stretching refresh to 11 ms without activation, monitor,
+    /// or mode changes — and without clearing backoff by hand. The material change in wake
+    /// spacing must break fixed-rate backoff immediately rather than losing ~90 wakes (1 s),
+    /// and an idle boundary inside the backoff window must also reset backoff before the idle
+    /// guard.
+    #[test]
+    fn fixed_rate_backoff_breaks_on_spacing_change_and_resets_across_idle() {
+        let mut p = VrrPacer::new();
+        p.set_nominal_for_test(Some(P240));
+        let t0 = Instant::now();
+        p.note_present(t0);
+
+        // Seed and confirm fixed 240 Hz across three 8 ms wakes (refreshes 2, 4, 6; 83,334 ticks
+        // apart at 10 MHz -> 41,667 ticks/refresh = 240 Hz).
+        let mut now = t0;
+        let mut r = 0u32;
+        let mut pt = 1_000_000u64;
+        for _ in 0..3 {
+            now += Duration::from_millis(8);
+            r += 2;
+            pt += 83_334;
+            assert!(p.on_signal_wake(now));
+            assert!(!p.observe_stretch(
+                now,
+                None,
+                Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
+                FREQ,
+            ));
+            p.note_present(now);
+        }
+
+        // Steady 8 ms wakes inside the 1 s backoff still skip probing (jitter-free fixed desktop).
+        for k in 1..=5u32 {
+            now += Duration::from_millis(8);
+            assert!(
+                !p.on_signal_wake(now),
+                "steady 8 ms fixed-rate wake {k} must stay backed off"
+            );
+            p.note_present(now);
+        }
+
+        // Background game starts stretching refresh to 11 ms without activation, monitor, or mode
+        // changes, and without manually calling `clear_fixed_backoff`.
+        let mut confirmed_at_wake = None;
+        for wake_idx in 1..=90u32 {
+            now += Duration::from_millis(11);
+            r += 1;
+            pt += 110_000;
+            if p.on_signal_wake(now)
+                && p.observe_stretch(
+                    now,
+                    None,
+                    Some(comp(u64::from(r), r, P240_TICKS as u64, pt)),
+                    FREQ,
+                )
+            {
+                confirmed_at_wake = Some(wake_idx);
+                p.note_present(now);
+                break;
+            }
+            p.note_present(now);
+        }
+        assert_eq!(
+            confirmed_at_wake,
+            Some(2),
+            "material shift from 8 ms to 11 ms wakes must break backoff on wake 1 and confirm VRR on wake 2; got {confirmed_at_wake:?}"
+        );
+        assert!(p.is_vrr_active());
+
+        // Part 2: an idle boundary (>= VRR_IDLE_RECHECK) inside the 1 s backoff window must reset
+        // backoff BEFORE the idle guard returns false, so subsequent same-spacing 8 ms wakes probe
+        // fresh instead of staying suppressed for the rest of the second.
+        let mut p_idle = VrrPacer::new();
+        p_idle.set_nominal_for_test(Some(P240));
+        let mut t = Instant::now();
+        p_idle.note_present(t);
+        let mut ri = 0u32;
+        let mut pti = 2_000_000u64;
+        for _ in 0..3 {
+            t += Duration::from_millis(8);
+            ri += 2;
+            pti += 83_334;
+            assert!(p_idle.on_signal_wake(t));
+            assert!(!p_idle.observe_stretch(
+                t,
+                None,
+                Some(comp(u64::from(ri), ri, P240_TICKS as u64, pti)),
+                FREQ,
+            ));
+            p_idle.note_present(t);
+        }
+        // Still inside backoff before idle.
+        t += Duration::from_millis(8);
+        assert!(!p_idle.on_signal_wake(t));
+        p_idle.note_present(t);
+
+        // Idle gap of 200 ms (< 1 s backoff, >= 150 ms VRR_IDLE_RECHECK): idle guard returns
+        // false on the post-idle wake itself, while resetting backoff so the next 8 ms wake probes.
+        t += Duration::from_millis(200);
+        assert!(
+            !p_idle.on_signal_wake(t),
+            "idle guard must still skip probing on the post-idle wake itself"
+        );
+        p_idle.note_present(t);
+        t += Duration::from_millis(8);
+        assert!(
+            p_idle.on_signal_wake(t),
+            "idle boundary inside backoff must reset backoff for subsequent wakes"
+        );
+
+        // Part 3: an idle gap where the first post-idle frame presents synchronously via
+        // `note_present` (bypassing `on_signal_wake`) must also clear backoff.
+        let mut p_sync = VrrPacer::new();
+        p_sync.set_nominal_for_test(Some(P240));
+        let mut ts = Instant::now();
+        p_sync.note_present(ts);
+        let mut rs = 0u32;
+        let mut pts = 3_000_000u64;
+        for _ in 0..3 {
+            ts += Duration::from_millis(8);
+            rs += 2;
+            pts += 83_334;
+            assert!(p_sync.on_signal_wake(ts));
+            assert!(!p_sync.observe_stretch(
+                ts,
+                None,
+                Some(comp(u64::from(rs), rs, P240_TICKS as u64, pts)),
+                FREQ,
+            ));
+            p_sync.note_present(ts);
+        }
+        // First post-idle frame presents directly via schedule() -> note_present().
+        ts += Duration::from_millis(200);
+        p_sync.note_present(ts);
+        ts += Duration::from_millis(8);
+        assert!(
+            p_sync.on_signal_wake(ts),
+            "post-idle direct present via note_present must clear fixed-rate backoff"
+        );
     }
 }
