@@ -2491,6 +2491,10 @@ struct State {
     restore_generation: usize,
     /// Pending close-time helper restore for the active exit (with its shared reply slot).
     exit_restore_pending: Option<PendingRestore>,
+    /// Recycled Take reply slot reused across captures once prior workers drop their clone.
+    reusable_take_reply: Option<snip_win::ForegroundReplySlot>,
+    /// Recycled Restore reply slot reused across game exits once prior workers drop their clone.
+    reusable_restore_reply: Option<snip_win::RestoreReplySlot>,
     /// Permanently revokes restore permission for the current/closing session once a confirmed
     /// foreign foreground switch is observed (reset only when a new `State::show` begins).
     restore_revoked: bool,
@@ -2841,6 +2845,8 @@ impl Overlay {
             session_restore_revoke: snip_win::RestoreRevoke::new(),
             restore_generation: 0,
             exit_restore_pending: None,
+            reusable_take_reply: None,
+            reusable_restore_reply: None,
             restore_revoked: false,
             #[cfg(any(debug_assertions, test))]
             bound_guard_checks: Cell::new(0),
@@ -4346,7 +4352,7 @@ impl State {
         self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
         let session_id = self.next_session_id;
         self.current_session_id = session_id;
-        self.session_restore_revoke = snip_win::RestoreRevoke::new();
+        self.session_restore_revoke.reset_for_new_session();
         let full_screen_app = self.full_screen_next.take();
         let full_screen_game = self.full_screen_game_next.take();
         let full_screen_open = self.full_screen_open_next.take();
@@ -6061,12 +6067,12 @@ impl State {
     /// Returns `true` if a foreign observation was detected (permanently revoking restore
     /// and cancelling any open session with no result).
     pub(super) fn poll_worker_observations(&mut self) -> bool {
-        if let Some((shown_over, over_game, reply)) = self
-            .foreground_pending
-            .as_ref()
-            .and_then(|p| p.reply.load().map(|r| (p.shown_over, p.over_game, r)))
-            && self.reply_has_foreign(shown_over, over_game, &reply.observed)
-        {
+        let pending_foreign = self.foreground_pending.as_ref().is_some_and(|p| {
+            p.reply
+                .inspect(|r| self.reply_has_foreign(p.shown_over, p.over_game, &r.observed))
+                .unwrap_or(false)
+        });
+        if pending_foreign {
             if self.session.is_some() {
                 self.cancel_foreign_loss();
             } else {
@@ -6078,8 +6084,8 @@ impl State {
         let cancelled_foreign = self.cancelled_foreground.iter().any(|c| {
             c.session_id == current_sid
                 && c.reply
-                    .load()
-                    .is_some_and(|r| self.reply_has_foreign(c.shown_over, c.over_game, &r.observed))
+                    .inspect(|r| self.reply_has_foreign(c.shown_over, c.over_game, &r.observed))
+                    .unwrap_or(false)
         });
         if cancelled_foreign {
             if self.session.is_some() {
@@ -6089,21 +6095,30 @@ impl State {
             }
             return true;
         }
-        if let Some((target, reply)) = self
-            .exit_restore_pending
-            .as_ref()
-            .and_then(|r| r.reply.load().map(|rep| (r.target, rep)))
-        {
-            if self.reply_has_foreign(target, true, &reply.observed) {
-                self.exit_restore_pending = None;
+        if let Some((saw_foreign, restored)) = self.exit_restore_pending.as_ref().and_then(|r| {
+            r.reply.inspect(|rep| {
+                (
+                    self.reply_has_foreign(r.target, true, &rep.observed),
+                    rep.restored,
+                )
+            })
+        }) {
+            if saw_foreign {
+                if let Some(pending) = self.exit_restore_pending.take() {
+                    let _ = pending.reply.take();
+                    self.recycle_restore_reply(pending.reply);
+                }
                 self.revoke_all_restore();
                 return true;
             }
-            if reply.restored {
+            if restored {
                 if let Some(exit) = self.exit.as_mut() {
                     exit.session.shown_over = 0;
                 }
-                self.exit_restore_pending = None;
+                if let Some(pending) = self.exit_restore_pending.take() {
+                    let _ = pending.reply.take();
+                    self.recycle_restore_reply(pending.reply);
+                }
             }
         }
         if self.session_restore_revoke.is_revoked() && !self.restore_revoked {
@@ -6474,6 +6489,36 @@ impl State {
         )
     }
 
+    fn take_or_alloc_take_reply(&mut self) -> snip_win::ForegroundReplySlot {
+        if let Some(mut slot) = self.reusable_take_reply.take()
+            && slot.try_reset()
+        {
+            return slot;
+        }
+        snip_win::ForegroundReplySlot::new()
+    }
+
+    fn recycle_take_reply(&mut self, mut slot: snip_win::ForegroundReplySlot) {
+        if slot.try_reset() || self.reusable_take_reply.is_none() {
+            self.reusable_take_reply = Some(slot);
+        }
+    }
+
+    fn take_or_alloc_restore_reply(&mut self) -> snip_win::RestoreReplySlot {
+        if let Some(mut slot) = self.reusable_restore_reply.take()
+            && slot.try_reset()
+        {
+            return slot;
+        }
+        snip_win::RestoreReplySlot::new()
+    }
+
+    fn recycle_restore_reply(&mut self, mut slot: snip_win::RestoreReplySlot) {
+        if slot.try_reset() || self.reusable_restore_reply.is_none() {
+            self.reusable_restore_reply = Some(slot);
+        }
+    }
+
     fn queue_foreground_on_helper(
         &mut self,
         target: HWND,
@@ -6492,7 +6537,7 @@ impl State {
             .session
             .as_ref()
             .map_or(self.current_session_id, |s| s.session_id);
-        let reply = snip_win::ForegroundReplySlot::new();
+        let reply = self.take_or_alloc_take_reply();
         let req = snip_win::ForegroundRequest {
             hwnd: target.0 as isize,
             msg: WM_OVERLAY_FOREGROUND,
@@ -6500,13 +6545,10 @@ impl State {
             expected_foreground: shown_over,
             token: self.foreground_gate.next_token(),
             reply: reply.clone(),
-            restore_revoke: if over_game {
-                self.session_restore_revoke.clone()
-            } else {
-                snip_win::RestoreRevoke::new()
-            },
+            restore_revoke: over_game.then(|| self.session_restore_revoke.clone()),
         };
         if !(self.take_foreground_on_helper)(req) {
+            self.recycle_take_reply(reply);
             return false;
         }
         self.foreground_pending = Some(ForegroundPending {
@@ -6534,7 +6576,7 @@ impl State {
     ) -> Option<snip_win::RestoreReplySlot> {
         if over_game {
             let expected_ours = self.windows.iter().map(|w| w.hwnd.0 as isize).collect();
-            let reply = snip_win::RestoreReplySlot::new();
+            let reply = self.take_or_alloc_restore_reply();
             let req = snip_win::RestoreForegroundRequest {
                 target,
                 expected_ours,
@@ -6553,6 +6595,7 @@ impl State {
             };
             let ok = (self.restore_foreground_on_helper)(req);
             if !ok {
+                self.recycle_restore_reply(reply);
                 warn!(
                     target,
                     take_generation, "overlay: could not queue game foreground restore on helper"
@@ -6562,7 +6605,7 @@ impl State {
             Some(reply)
         } else {
             (self.restore_foreground)(target);
-            Some(snip_win::RestoreReplySlot::new())
+            None
         }
     }
 
@@ -6577,10 +6620,11 @@ impl State {
         else {
             return;
         };
+        let worker_reply = pending.reply.take();
+        self.recycle_restore_reply(pending.reply);
         let worker_saw_foreign = self.session_restore_revoke.is_revoked()
-            || pending
-                .reply
-                .load()
+            || worker_reply
+                .as_ref()
                 .is_some_and(|rep| self.reply_has_foreign(pending.target, true, &rep.observed));
         if worker_saw_foreign {
             info!(
@@ -6612,7 +6656,9 @@ impl State {
     fn repair_cancelled_foreground(&mut self, cancelled: CancelledForeground, set: bool) {
         // Principle 2: inspect EVERY HWND observed by a same-session cancelled worker BEFORE
         // skipping repair for newer generations, so a foreign switch is never silently lost.
-        if let Some(reply) = cancelled.reply.load()
+        let reply = cancelled.reply.take();
+        self.recycle_take_reply(cancelled.reply);
+        if let Some(reply) = reply
             && self.reply_has_foreign(cancelled.shown_over, cancelled.over_game, &reply.observed)
         {
             if cancelled.session_id == self.current_session_id {
@@ -6726,8 +6772,18 @@ impl State {
             }
             return;
         };
+        let worker_reply = p.reply.take();
+        self.on_foreground_done_inner(&p, set, worker_reply);
+        self.recycle_take_reply(p.reply);
+    }
+
+    fn on_foreground_done_inner(
+        &mut self,
+        p: &ForegroundPending,
+        set: bool,
+        worker_reply: Option<snip_win::ForegroundReply>,
+    ) {
         let waited_ms = snip_capture::ms(p.since.elapsed());
-        let worker_reply = p.reply.load();
         // Principle 2: the worker's reply is the single source of truth for what happened
         // during the job. ANY foreign observation cancels immediately with no result and
         // permanently revokes restore permission.
@@ -6968,7 +7024,7 @@ impl State {
                         // confirming the bound game owned foreground throughout with nothing
                         // foreign or unknown seen, immediately revalidated on the UI thread.
                         if let Some(refusal) =
-                            self.validate_final_worker_refusal(&p, worker_reply.as_ref())
+                            self.validate_final_worker_refusal(p, worker_reply.as_ref())
                         {
                             self.finish_promote_refused(refusal);
                         } else {

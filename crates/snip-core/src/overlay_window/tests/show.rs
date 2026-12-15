@@ -3581,7 +3581,7 @@ fn unknown_zero_full_screen_open_never_binds_or_adopts_foreign_app() {
         };
         let reply = snip_win::ForegroundReply {
             set: false,
-            observed: vec![OTHER],
+            observed: [OTHER].into(),
             observed_foreground: OTHER,
         };
         assert!(
@@ -4016,7 +4016,7 @@ fn desktop_show_and_helper_reply_make_no_extra_foreground_reads() {
     // and 0 owns_window lookups even when the worker observed [DESKTOP_APP, overlay_hwnd].
     req.reply.store(snip_win::ForegroundReply {
         set: true,
-        observed: vec![DESKTOP_APP, overlay_hwnd],
+        observed: [DESKTOP_APP, overlay_hwnd].into(),
         observed_foreground: overlay_hwnd,
     });
     FG.set(overlay_hwnd);
@@ -4264,7 +4264,7 @@ fn every_game_decision_point_invokes_the_unified_foreground_guard() {
                 };
                 let reply = snip_win::ForegroundReply {
                     set: false,
-                    observed: vec![GAME],
+                    observed: [GAME].into(),
                     observed_foreground: GAME,
                 };
                 let token = st
@@ -4811,7 +4811,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                     if let Some(req) = TAKE_QUEUE.with(|q| q.borrow_mut().pop()) {
                         req.reply.store(snip_win::ForegroundReply {
                             set: true,
-                            observed: vec![DESKTOP_APP, overlay_hwnd],
+                            observed: [DESKTOP_APP, overlay_hwnd].into(),
                             observed_foreground: overlay_hwnd,
                         });
                         FG.set(overlay_hwnd);
@@ -6345,7 +6345,7 @@ fn p7_refusal_requires_clean_final_worker_reply_with_live_ui_revalidation() {
         let reply = reply_obs.map(|observed| snip_win::ForegroundReply {
             set: reply_set,
             observed_foreground: *observed.last().unwrap_or(&0),
-            observed,
+            observed: observed.into(),
         });
         let token = st.validate_final_worker_refusal(&pending, reply.as_ref());
         assert_eq!(
@@ -6354,4 +6354,122 @@ fn p7_refusal_requires_clean_final_worker_reply_with_live_ui_revalidation() {
             "case `{label}` expected token.is_some()=={expect_some}"
         );
     }
+}
+
+/// Pass 8 Finding 5: helper reply is consumed on dispatch (not left cloned in the slot),
+/// desktop helper requests allocate no `RestoreRevoke`, and consecutive shows reuse both
+/// the reply slot and `session_restore_revoke` storage once prior workers drop their clones.
+#[test]
+fn p8_helper_reply_consumed_on_dispatch_and_storage_reused() {
+    const DESKTOP: isize = 0x7790;
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(DESKTOP) };
+        static REQS: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
+    }
+    let bounds = rect(0, 0, 640, 360);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let overlay_hwnd = overlay.state.borrow().windows[0].hwnd.0 as isize;
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.foreground = || FG.get();
+        st.owns_window = |_| false;
+        st.take_foreground_on_helper = |req| {
+            REQS.with(|q| q.borrow_mut().push(req));
+            true
+        };
+    }
+    REQS.with(|q| q.borrow_mut().clear());
+    FG.set(DESKTOP);
+    overlay.set_full_screen_open_check(Some((DESKTOP, false)));
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            true,
+            Activation::Focused,
+        )
+        .unwrap();
+    let req1 = REQS
+        .with(|q| q.borrow_mut().pop())
+        .expect("desktop show req1");
+    assert!(
+        req1.restore_revoke.is_none(),
+        "ordinary desktop helper request must not allocate a RestoreRevoke handle"
+    );
+    let revoke1_addr = overlay.state.borrow().session_restore_revoke.ptr_addr();
+    let slot1_addr = req1.reply.ptr_addr();
+    let gen1 = req1.wparam;
+    // Simulate the worker publishing its reply and dropping its request clone before dispatch.
+    req1.reply.store(snip_win::ForegroundReply {
+        set: true,
+        observed: [DESKTOP, overlay_hwnd].into(),
+        observed_foreground: overlay_hwnd,
+    });
+    drop(req1);
+    FG.set(overlay_hwnd);
+    overlay.state.borrow_mut().on_foreground_done(gen1, true);
+    {
+        let st = overlay.state.borrow();
+        let cached = st
+            .reusable_take_reply
+            .as_ref()
+            .expect("on_foreground_done must recycle take reply slot");
+        assert_eq!(cached.ptr_addr(), slot1_addr);
+        assert!(
+            cached.load().is_none() && !cached.is_ready(),
+            "on_foreground_done must consume the published reply on dispatch instead of cloning it"
+        );
+    }
+    overlay.state.borrow_mut().close();
+    overlay.end_exit();
+
+    // Second desktop show must reuse the exact same reply slot AND session_restore_revoke Arc!
+    FG.set(DESKTOP);
+    overlay.set_full_screen_open_check(Some((DESKTOP, false)));
+    let frozen2 = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen2,
+            Vec::new(),
+            Mode::Rectangle,
+            true,
+            Activation::Focused,
+        )
+        .unwrap();
+    assert_eq!(
+        overlay.state.borrow().session_restore_revoke.ptr_addr(),
+        revoke1_addr,
+        "consecutive shows with no lingering workers must reuse session_restore_revoke storage"
+    );
+    let req2 = REQS
+        .with(|q| q.borrow_mut().pop())
+        .expect("desktop show req2");
+    assert!(req2.restore_revoke.is_none());
+    assert_eq!(
+        req2.reply.ptr_addr(),
+        slot1_addr,
+        "consecutive shows must reuse the recycled ForegroundReplySlot storage"
+    );
+    req2.reply.store(snip_win::ForegroundReply {
+        set: true,
+        observed: [DESKTOP, overlay_hwnd].into(),
+        observed_foreground: overlay_hwnd,
+    });
+    let gen2 = req2.wparam;
+    drop(req2);
+    FG.set(overlay_hwnd);
+    overlay.state.borrow_mut().on_foreground_done(gen2, true);
+    assert!(
+        overlay
+            .state
+            .borrow()
+            .reusable_take_reply
+            .as_ref()
+            .is_some_and(|c| c.ptr_addr() == slot1_addr && c.load().is_none() && !c.is_ready()),
+        "second dispatch must also consume and recycle the exact reply slot"
+    );
+    overlay.state.borrow_mut().close();
+    overlay.end_exit();
 }

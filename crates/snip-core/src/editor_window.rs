@@ -70,8 +70,8 @@ use snip_render::{
 use snip_settings::{ImageFormat, PickerCopyFormat};
 use snip_text::{QR_TEXT_COPIED, Recognised, WordIndex};
 use snip_win::{
-    CloseChoice, ForegroundGate, ForegroundReplySlot, ForegroundRequest, MovePoint, RestoreRevoke,
-    WinError, take_foreground_on_helper,
+    CloseChoice, ForegroundGate, ForegroundReplySlot, ForegroundRequest, MovePoint, WinError,
+    take_foreground_on_helper,
 };
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -617,6 +617,8 @@ struct State {
     foreground_gen: usize,
     /// Active off-thread foreground acquisition when opened over a full-screen game.
     foreground_pending: Option<EditorForegroundPending>,
+    /// Recycled Take reply slot reused across editor foreground requests.
+    reusable_reply: Option<ForegroundReplySlot>,
     /// Platform foreground/visibility/clip hooks (replaced in unit tests).
     fg_hooks: EditorForegroundHooks,
     /// We are letting go of the capture ourselves: its WM_CAPTURECHANGED is no loss.
@@ -1126,6 +1128,7 @@ impl Editor {
             foreground_gate: ForegroundGate::new(),
             foreground_gen: 0,
             foreground_pending: None,
+            reusable_reply: None,
             fg_hooks,
             releasing: false,
             picked: [0; 4],
@@ -4347,13 +4350,28 @@ impl State {
         self.foreground_pending = None;
     }
 
+    fn take_or_alloc_reply(&mut self) -> ForegroundReplySlot {
+        if let Some(mut slot) = self.reusable_reply.take()
+            && slot.try_reset()
+        {
+            return slot;
+        }
+        ForegroundReplySlot::new()
+    }
+
+    fn recycle_reply(&mut self, mut slot: ForegroundReplySlot) {
+        if slot.try_reset() || self.reusable_reply.is_none() {
+            self.reusable_reply = Some(slot);
+        }
+    }
+
     /// Queues an off-thread foreground acquisition over `expected_foreground` so the UI
     /// thread never attaches to a full-screen game's input queue.
     fn queue_foreground_on_helper(&mut self, expected_foreground: isize, before: String) -> bool {
         self.foreground_gen = self.foreground_gen.wrapping_add(1).max(1);
         let generation = self.foreground_gen;
         let token = self.foreground_gate.next_token();
-        let reply = ForegroundReplySlot::new();
+        let reply = self.take_or_alloc_reply();
         let req = ForegroundRequest {
             hwnd: self.hwnd.0 as isize,
             msg: WM_EDITOR_FOREGROUND_DONE,
@@ -4361,9 +4379,10 @@ impl State {
             expected_foreground,
             token,
             reply: reply.clone(),
-            restore_revoke: RestoreRevoke::new(),
+            restore_revoke: None,
         };
         if !(self.fg_hooks.take_foreground_on_helper)(req) {
+            self.recycle_reply(reply);
             self.foreground_gate.cancel();
             self.foreground_pending = None;
             return false;
@@ -4397,7 +4416,9 @@ impl State {
         };
         // Principle 2: inspect EVERY HWND observed by the worker during backoff/attach/settle;
         // any foreign observation aborts takeover even if the game returned before dispatch.
-        if let Some(reply) = p.reply.load()
+        let worker_reply = p.reply.take();
+        self.recycle_reply(p.reply);
+        if let Some(reply) = worker_reply
             && reply.observed.iter().any(|&worker_fg| {
                 worker_fg != 0
                     && worker_fg != self.hwnd.0 as isize
@@ -4454,7 +4475,7 @@ impl State {
             self.foreground_gen = self.foreground_gen.wrapping_add(1).max(1);
             let next_gen = self.foreground_gen;
             let token = self.foreground_gate.next_token();
-            let reply = ForegroundReplySlot::new();
+            let reply = self.take_or_alloc_reply();
             let req = ForegroundRequest {
                 hwnd: self.hwnd.0 as isize,
                 msg: WM_EDITOR_FOREGROUND_DONE,
@@ -4462,7 +4483,7 @@ impl State {
                 expected_foreground: p.expected_foreground,
                 token,
                 reply: reply.clone(),
-                restore_revoke: RestoreRevoke::new(),
+                restore_revoke: None,
             };
             if (self.fg_hooks.take_foreground_on_helper)(req) {
                 self.foreground_pending = Some(EditorForegroundPending {
@@ -4475,6 +4496,7 @@ impl State {
                 });
                 return;
             }
+            self.recycle_reply(reply);
             self.foreground_gate.cancel();
         }
         warn!(

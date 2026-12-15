@@ -133,8 +133,8 @@ pub use sound::{play_capture_sound, warm_capture_sound};
 pub use system::{
     AccentTextColors, ColourWatch, ForegroundGate, ForegroundReply, ForegroundReplySlot,
     ForegroundRequest, ForegroundToken, ForegroundTry, FullScreenCheck, HighContrastColors,
-    MMCSS_TASK, NotificationState, PriorityBoost, RestoreForegroundRequest, RestoreReply,
-    RestoreReplySlot, RestoreRevoke, accent_color, accent_color_for_theme,
+    MMCSS_TASK, NotificationState, ObservedHwnds, PriorityBoost, RestoreForegroundRequest,
+    RestoreReply, RestoreReplySlot, RestoreRevoke, accent_color, accent_color_for_theme,
     accent_text_colors_for_theme, acrylic_allowed, allow_foreground, animations_enabled,
     bring_to_front, desktop_is_interactive, energy_saver_on, full_screen_app_hwnd,
     full_screen_game_monitor, high_contrast_colors, invalidate_monitors_cache,

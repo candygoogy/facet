@@ -1467,6 +1467,17 @@ impl RestoreRevoke {
         Self::default()
     }
 
+    /// Resets this handle for a new session, reusing its `Arc` allocation when no prior
+    /// worker still holds a clone (`Arc::get_mut`), and allocating a fresh handle only if an
+    /// earlier session's worker is still in flight.
+    pub fn reset_for_new_session(&mut self) {
+        if let Some(flag) = Arc::get_mut(&mut self.revoked) {
+            *flag.get_mut() = false;
+        } else {
+            self.revoked = Arc::new(AtomicBool::new(false));
+        }
+    }
+
     /// Permanently revokes restore permission for this session.
     pub fn revoke(&self) {
         self.revoked.store(true, Ordering::SeqCst);
@@ -1477,21 +1488,156 @@ impl RestoreRevoke {
     pub fn is_revoked(&self) -> bool {
         self.revoked.load(Ordering::SeqCst)
     }
+
+    /// True when `self` and `other` share the same underlying revocation allocation.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.revoked, &other.revoked)
+    }
+
+    /// Underlying allocation address for test-only reuse assertions without retaining a clone.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ptr_addr(&self) -> usize {
+        Arc::as_ptr(&self.revoked) as usize
+    }
+}
+
+/// Inline bounded log of foreground HWNDs observed by a helper worker (zero heap
+/// allocations). Consecutive duplicates are collapsed while preserving transition order
+/// (e.g. `[GAME, OTHER, GAME]` or `[GAME, 0, GAME]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ObservedHwnds {
+    entries: [isize; Self::CAP],
+    len: u8,
+}
+
+impl ObservedHwnds {
+    /// Maximum distinct consecutive foreground transitions stored inline.
+    pub const CAP: usize = 16;
+
+    /// Empty observation log.
+    pub const fn new() -> Self {
+        Self {
+            entries: [0; Self::CAP],
+            len: 0,
+        }
+    }
+
+    /// Appends `hwnd` if it differs from the previous recorded entry.
+    pub fn push_dedup(&mut self, hwnd: isize) {
+        let len = self.len as usize;
+        if len > 0 && self.entries[len - 1] == hwnd {
+            return;
+        }
+        if len < Self::CAP {
+            self.entries[len] = hwnd;
+            self.len += 1;
+        }
+    }
+
+    /// Appends a decisive foreign HWND even if the inline buffer reached capacity, replacing
+    /// the final slot so a foreign observation is never dropped.
+    pub fn push_foreign(&mut self, hwnd: isize) {
+        let len = self.len as usize;
+        if len > 0 && self.entries[len - 1] == hwnd {
+            return;
+        }
+        if len < Self::CAP {
+            self.entries[len] = hwnd;
+            self.len += 1;
+        } else {
+            self.entries[Self::CAP - 1] = hwnd;
+        }
+    }
+
+    /// Recorded HWNDs as a borrowed slice.
+    pub fn as_slice(&self) -> &[isize] {
+        &self.entries[..self.len as usize]
+    }
+
+    /// Builds an [`ObservedHwnds`] from a slice (keeping up to [`Self::CAP`] entries).
+    pub fn from_slice(slice: &[isize]) -> Self {
+        let mut out = Self::new();
+        for &h in slice.iter().take(Self::CAP) {
+            out.entries[out.len as usize] = h;
+            out.len += 1;
+        }
+        out
+    }
+}
+
+impl std::ops::Deref for ObservedHwnds {
+    type Target = [isize];
+
+    fn deref(&self) -> &[isize] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[isize]> for ObservedHwnds {
+    fn as_ref(&self) -> &[isize] {
+        self.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a ObservedHwnds {
+    type Item = &'a isize;
+    type IntoIter = std::slice::Iter<'a, isize>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<const N: usize> From<[isize; N]> for ObservedHwnds {
+    fn from(values: [isize; N]) -> Self {
+        Self::from_slice(&values)
+    }
+}
+
+impl From<&[isize]> for ObservedHwnds {
+    fn from(values: &[isize]) -> Self {
+        Self::from_slice(values)
+    }
+}
+
+impl From<Vec<isize>> for ObservedHwnds {
+    fn from(values: Vec<isize>) -> Self {
+        Self::from_slice(&values)
+    }
+}
+
+impl PartialEq<[isize]> for ObservedHwnds {
+    fn eq(&self, other: &[isize]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl<const N: usize> PartialEq<[isize; N]> for ObservedHwnds {
+    fn eq(&self, other: &[isize; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<Vec<isize>> for ObservedHwnds {
+    fn eq(&self, other: &Vec<isize>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
 }
 
 /// Outcome recorded by the foreground helper worker for a [`ForegroundRequest`], carrying
 /// every foreground HWND observed during the job so the UI thread has a single source of
 /// truth for what happened to the foreground (including switches during backoff, attach,
 /// or settle).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForegroundReply {
     /// Whether `SetForegroundWindow` reported success (or target was already in front)
     /// without observing a foreign foreground switch.
     pub set: bool,
     /// Every foreground HWND observed by the helper worker during this job (consecutive
     /// duplicates collapsed while preserving transition order, e.g. `[GAME, OTHER, GAME]`
-    /// or `[GAME, 0, GAME]`).
-    pub observed: Vec<isize>,
+    /// or `[GAME, 0, GAME]`). Stored inline with zero heap allocations.
+    pub observed: ObservedHwnds,
     /// Decisive foreground HWND observed by the helper (preserving the first foreign window
     /// observed if any, otherwise the last observed HWND; `0` when none).
     pub observed_foreground: isize,
@@ -1499,7 +1645,8 @@ pub struct ForegroundReply {
 
 /// Reply slot attached to a [`ForegroundRequest`] so the helper thread publishes
 /// [`ForegroundReply`] (including every observed HWND) before posting the completion
-/// message back to the UI window. Polling an unfinished slot is a single atomic load.
+/// message back to the UI window. Polling an unfinished slot is a single atomic load;
+/// dispatch consumes the reply via [`Self::take`] and reuses the slot via [`Self::try_reset`].
 #[derive(Clone, Debug, Default)]
 pub struct ForegroundReplySlot {
     inner: Arc<(AtomicBool, Mutex<Option<ForegroundReply>>)>,
@@ -1511,35 +1658,88 @@ impl ForegroundReplySlot {
         Self::default()
     }
 
+    /// True once the helper worker has published its final [`ForegroundReply`] (single
+    /// acquire atomic load, no lock).
+    pub fn is_ready(&self) -> bool {
+        self.inner.0.load(Ordering::Acquire)
+    }
+
     /// Publishes `reply` with release semantics before notifying the UI thread.
     pub fn store(&self, reply: ForegroundReply) {
         *crate::lock(&self.inner.1) = Some(reply);
         self.inner.0.store(true, Ordering::Release);
     }
 
-    /// Reads the published [`ForegroundReply`], or `None` if nothing has been stored yet.
+    /// Borrows the published [`ForegroundReply`] under the lock without cloning, or returns
+    /// `None` if nothing has been published yet.
+    pub fn inspect<R>(&self, f: impl FnOnce(&ForegroundReply) -> R) -> Option<R> {
+        if !self.inner.0.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = crate::lock(&self.inner.1);
+        guard.as_ref().map(f)
+    }
+
+    /// Consumes and returns the published [`ForegroundReply`] on dispatch, clearing the slot
+    /// so it can be recycled by a subsequent helper request.
+    pub fn take(&self) -> Option<ForegroundReply> {
+        if !self.inner.0.load(Ordering::Acquire) {
+            return None;
+        }
+        let reply = crate::lock(&self.inner.1).take();
+        self.inner.0.store(false, Ordering::Release);
+        reply
+    }
+
+    /// Reads the published [`ForegroundReply`] without consuming it, or `None` if nothing has
+    /// been stored yet.
     pub fn load(&self) -> Option<ForegroundReply> {
         if !self.inner.0.load(Ordering::Acquire) {
             return None;
         }
-        crate::lock(&self.inner.1).clone()
+        *crate::lock(&self.inner.1)
+    }
+
+    /// Resets this slot in place when no helper worker still holds a clone (`Arc::get_mut`),
+    /// avoiding a heap allocation on the next helper request. Returns `true` if reused.
+    pub fn try_reset(&mut self) -> bool {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            *inner.0.get_mut() = false;
+            *inner.1.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True when `self` and `other` share the same underlying slot allocation.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Underlying allocation address for test-only reuse assertions without retaining a clone.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ptr_addr(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
     }
 }
 
 /// Outcome recorded by the restore helper worker for a [`RestoreForegroundRequest`],
 /// carrying every foreground HWND observed so the UI thread permanently revokes restore
 /// permission on any foreign observation instead of retrying at hide time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestoreReply {
     /// Whether foreground reached (or was already on) `req.target`.
     pub restored: bool,
-    /// Every foreground HWND observed by the restore worker during this job.
-    pub observed: Vec<isize>,
+    /// Every foreground HWND observed by the restore worker during this job (inline, zero
+    /// heap allocations).
+    pub observed: ObservedHwnds,
 }
 
 /// Reply slot attached to a [`RestoreForegroundRequest`] so the restore helper publishes
 /// [`RestoreReply`] before posting its completion message. Polling an unfinished slot is
-/// a single atomic load.
+/// a single atomic load; dispatch consumes via [`Self::take`] and reuses via [`Self::try_reset`].
 #[derive(Clone, Debug, Default)]
 pub struct RestoreReplySlot {
     inner: Arc<(AtomicBool, Mutex<Option<RestoreReply>>)>,
@@ -1551,18 +1751,68 @@ impl RestoreReplySlot {
         Self::default()
     }
 
+    /// True once the restore worker has published its final [`RestoreReply`].
+    pub fn is_ready(&self) -> bool {
+        self.inner.0.load(Ordering::Acquire)
+    }
+
     /// Publishes `reply` with release semantics before notifying the UI thread.
     pub fn store(&self, reply: RestoreReply) {
         *crate::lock(&self.inner.1) = Some(reply);
         self.inner.0.store(true, Ordering::Release);
     }
 
-    /// Reads the published [`RestoreReply`], or `None` if nothing has been stored yet.
+    /// Borrows the published [`RestoreReply`] under the lock without cloning, or returns
+    /// `None` if nothing has been published yet.
+    pub fn inspect<R>(&self, f: impl FnOnce(&RestoreReply) -> R) -> Option<R> {
+        if !self.inner.0.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = crate::lock(&self.inner.1);
+        guard.as_ref().map(f)
+    }
+
+    /// Consumes and returns the published [`RestoreReply`] on dispatch.
+    pub fn take(&self) -> Option<RestoreReply> {
+        if !self.inner.0.load(Ordering::Acquire) {
+            return None;
+        }
+        let reply = crate::lock(&self.inner.1).take();
+        self.inner.0.store(false, Ordering::Release);
+        reply
+    }
+
+    /// Reads the published [`RestoreReply`] without consuming it, or `None` if nothing has
+    /// been stored yet.
     pub fn load(&self) -> Option<RestoreReply> {
         if !self.inner.0.load(Ordering::Acquire) {
             return None;
         }
-        crate::lock(&self.inner.1).clone()
+        *crate::lock(&self.inner.1)
+    }
+
+    /// Resets this slot in place when no restore worker still holds a clone (`Arc::get_mut`),
+    /// avoiding a heap allocation on the next restore request. Returns `true` if reused.
+    pub fn try_reset(&mut self) -> bool {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            *inner.0.get_mut() = false;
+            *inner.1.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True when `self` and `other` share the same underlying slot allocation.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Underlying allocation address for test-only reuse assertions without retaining a clone.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ptr_addr(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
     }
 }
 
@@ -1585,9 +1835,10 @@ pub struct ForegroundRequest {
     /// Shared reply slot populated by the helper before posting `msg` so the UI thread learns
     /// every foreground HWND observed during the job (including switches during backoff).
     pub reply: ForegroundReplySlot,
-    /// Per-session permanent restore revocation flag tripped if the helper observes a
-    /// foreign foreground window.
-    pub restore_revoke: RestoreRevoke,
+    /// Optional per-session permanent restore revocation flag tripped if the helper observes
+    /// a foreign foreground window (`None` on ordinary desktop or editor jobs to avoid
+    /// unnecessary allocations).
+    pub restore_revoke: Option<RestoreRevoke>,
 }
 
 const HELPER_RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(8);
@@ -1690,26 +1941,28 @@ fn run_foreground_helper_job(
     let mut set = false;
     let mut switched = false;
     struct ObservedFg {
-        all: Vec<isize>,
+        all: ObservedHwnds,
         last: isize,
         foreign: Option<isize>,
     }
     impl ObservedFg {
         fn note(&mut self, req: &ForegroundRequest, fg: isize) {
-            if self.all.last().copied() != Some(fg) {
-                self.all.push(fg);
-            }
             self.last = fg;
             if is_foreign_to_request(req, fg) {
+                self.all.push_foreign(fg);
                 if self.foreign.is_none() {
                     self.foreign = Some(fg);
                 }
-                req.restore_revoke.revoke();
+                if let Some(revoke) = &req.restore_revoke {
+                    revoke.revoke();
+                }
+            } else {
+                self.all.push_dedup(fg);
             }
         }
     }
     let mut obs = ObservedFg {
-        all: Vec::new(),
+        all: ObservedHwnds::new(),
         last: 0,
         foreign: None,
     };
@@ -1905,7 +2158,7 @@ impl RestoreOps for Win32RestoreOps {
 }
 
 fn run_restore_foreground_job(req: &RestoreForegroundRequest, ops: &mut impl RestoreOps) -> bool {
-    let mut observed = Vec::new();
+    let mut observed = ObservedHwnds::new();
     if req.target == 0
         || !req.token.is_live()
         || req.restore_revoke.is_revoked()
@@ -1918,7 +2171,7 @@ fn run_restore_foreground_job(req: &RestoreForegroundRequest, ops: &mut impl Res
         return false;
     }
     let current = ops.get_foreground();
-    observed.push(current);
+    observed.push_dedup(current);
     if current == req.target {
         req.reply.store(RestoreReply {
             restored: true,
@@ -2810,7 +3063,7 @@ mod tests {
             expected_foreground: GAME,
             token: gate.next_token(),
             reply: ForegroundReplySlot::new(),
-            restore_revoke: RestoreRevoke::new(),
+            restore_revoke: None,
         };
         let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |_, _, n| {
             if n == 1 {
@@ -2848,7 +3101,7 @@ mod tests {
             expected_foreground: GAME,
             token: gate.next_token(),
             reply: ForegroundReplySlot::new(),
-            restore_revoke: revoke.clone(),
+            restore_revoke: Some(revoke.clone()),
         };
         let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |fg, _, n| {
             if n == 1 {
@@ -2873,7 +3126,7 @@ mod tests {
             req.reply.load(),
             Some(ForegroundReply {
                 set: false,
-                observed: vec![GAME, OTHER],
+                observed: [GAME, OTHER].into(),
                 observed_foreground: OTHER,
             }),
             "reply slot must expose every observed HWND including the foreign switch"
@@ -2887,7 +3140,7 @@ mod tests {
             expected_foreground: GAME,
             token: gate.next_token(),
             reply: ForegroundReplySlot::new(),
-            restore_revoke: RestoreRevoke::new(),
+            restore_revoke: None,
         };
         let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |_, vis, n| {
             if n == 1 {
@@ -2910,7 +3163,7 @@ mod tests {
             expected_foreground: GAME,
             token,
             reply: ForegroundReplySlot::new(),
-            restore_revoke: RestoreRevoke::new(),
+            restore_revoke: None,
         };
         let mut ops = MockForegroundOps::new(GAME, true, vec![true], |_, _, _| {});
         let outcome = run_foreground_helper_job(&req, &mut ops);
@@ -2980,7 +3233,7 @@ mod tests {
             expected_foreground: GAME,
             token: gate.next_token(),
             reply: ForegroundReplySlot::new(),
-            restore_revoke: RestoreRevoke::new(),
+            restore_revoke: None,
         };
         let mut ops = AttachMutationOps {
             foreground: GAME,
@@ -3013,7 +3266,7 @@ mod tests {
             expected_foreground: GAME,
             token: gate.next_token(),
             reply: ForegroundReplySlot::new(),
-            restore_revoke: revoke.clone(),
+            restore_revoke: Some(revoke.clone()),
         };
         let mut ops = AttachMutationOps {
             foreground: GAME,
@@ -3044,7 +3297,7 @@ mod tests {
             req.reply.load(),
             Some(ForegroundReply {
                 set: false,
-                observed: vec![GAME, OTHER],
+                observed: [GAME, OTHER].into(),
                 observed_foreground: OTHER,
             })
         );
@@ -3058,7 +3311,7 @@ mod tests {
             expected_foreground: GAME,
             token: gate.next_token(),
             reply: ForegroundReplySlot::new(),
-            restore_revoke: RestoreRevoke::new(),
+            restore_revoke: None,
         };
         let mut ops = AttachMutationOps {
             foreground: GAME,
@@ -3150,7 +3403,7 @@ mod tests {
             req.reply.load(),
             Some(RestoreReply {
                 restored: true,
-                observed: vec![OVERLAY],
+                observed: [OVERLAY].into(),
             })
         );
 
@@ -3195,7 +3448,7 @@ mod tests {
             req.reply.load(),
             Some(RestoreReply {
                 restored: false,
-                observed: vec![OTHER],
+                observed: [OTHER].into(),
             })
         );
         assert!(session_revoke.is_revoked());
@@ -3248,5 +3501,88 @@ mod tests {
         assert!(run_restore_foreground_job(&req_within, &mut ops));
         assert_eq!(ops.set_calls, 1);
         assert_eq!(ops.foreground, GAME);
+    }
+
+    #[test]
+    fn observed_hwnds_and_reply_slot_reuse_and_consume_without_cloning() {
+        // 1. ObservedHwnds collapses consecutive duplicates and never drops a foreign HWND
+        //    even after exceeding inline capacity.
+        let mut obs = ObservedHwnds::new();
+        for i in 1..=(ObservedHwnds::CAP as isize + 4) {
+            obs.push_dedup(i);
+            obs.push_dedup(i);
+        }
+        assert_eq!(obs.len(), ObservedHwnds::CAP);
+        const FOREIGN: isize = 0x9999;
+        obs.push_foreign(FOREIGN);
+        assert_eq!(obs.len(), ObservedHwnds::CAP);
+        assert!(obs.contains(&FOREIGN));
+
+        // 2. ForegroundReplySlot::take consumes the reply; try_reset reuses the Arc when
+        //    uniquely owned and refuses while a worker clone is still alive.
+        let mut slot = ForegroundReplySlot::new();
+        let worker_clone = slot.clone();
+        assert!(!slot.is_ready());
+        worker_clone.store(ForegroundReply {
+            set: true,
+            observed: [1, 2].into(),
+            observed_foreground: 2,
+        });
+        assert!(slot.is_ready());
+        assert_eq!(slot.inspect(|r| r.observed.len()), Some(2));
+        let taken = slot.take().expect("published reply consumed");
+        assert_eq!(taken.observed, [1, 2]);
+        assert!(!slot.is_ready());
+        assert!(slot.load().is_none());
+        assert!(
+            !slot.try_reset(),
+            "must not reset slot while worker clone is alive"
+        );
+        drop(worker_clone);
+        assert!(
+            slot.try_reset(),
+            "must reuse slot in place once worker clone drops"
+        );
+
+        // 3. RestoreReplySlot mirrors consume + in-place reuse.
+        let mut rslot = RestoreReplySlot::new();
+        let rworker = rslot.clone();
+        rworker.store(RestoreReply {
+            restored: true,
+            observed: [10].into(),
+        });
+        assert!(rslot.is_ready());
+        assert_eq!(rslot.inspect(|r| r.restored), Some(true));
+        let rtaken = rslot.take().expect("restore reply consumed");
+        assert!(rtaken.restored);
+        assert!(!rslot.is_ready());
+        assert!(!rslot.try_reset());
+        drop(rworker);
+        assert!(rslot.try_reset());
+
+        // 4. RestoreRevoke::reset_for_new_session reuses allocation when uniquely owned,
+        //    and isolates from an old session's lingering worker clone when shared.
+        let mut revoke = RestoreRevoke::new();
+        revoke.revoke();
+        assert!(revoke.is_revoked());
+        let id_before = Arc::as_ptr(&revoke.revoked);
+        revoke.reset_for_new_session();
+        assert!(!revoke.is_revoked());
+        assert_eq!(
+            Arc::as_ptr(&revoke.revoked),
+            id_before,
+            "uniquely owned RestoreRevoke must reset in place with zero allocation"
+        );
+        let old_worker = revoke.clone();
+        revoke.reset_for_new_session();
+        assert!(
+            !revoke.ptr_eq(&old_worker),
+            "shared RestoreRevoke must allocate fresh handle so old worker cannot revoke new session"
+        );
+        old_worker.revoke();
+        assert!(
+            !revoke.is_revoked(),
+            "old worker revoking its handle must never affect the new session"
+        );
     }
 }
