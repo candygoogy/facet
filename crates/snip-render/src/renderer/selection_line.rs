@@ -1,16 +1,19 @@
 //! The rectangle selection line's one drawer on the selection layer of one overlay window
 //! ([`Layers`]), between the highlight layer and the marks swap chain.
 //!
-//! It keeps four visual groups under [`Layers::selection`] in exact painting order:
+//! It keeps six visual groups under [`Layers::selection`] in exact painting order:
 //! 1. `base_pieces` (8 visuals): the cutout lift shadow and solid dark outline halo from one
-//!    small template surface ([`selection_base_template`], [`line_pieces`]).
+//!    small template surface ([`selection_base_template_for`], [`line_pieces`]).
 //! 2. `handle_halo_pieces` (8 visuals): the corner brackets' and side pills' dark halo, below
-//!    the white dashes ([`handles_template`], [`selection_handle_pieces`]).
+//!    the white dashes ([`handles_template_for`], [`selection_handle_pieces`]).
 //! 3. `dash_pieces` (4 visuals): the top, right, bottom and left dashed white edges, sliced
 //!    from one horizontal and one vertical dash strip ([`paint_dash_strip`],
 //!    [`selection_dash_pieces`]).
-//! 4. `handle_white_pieces` (8 visuals): the corner brackets' and side pills' white fill,
-//!    above the white dashes.
+//! 4. `snap_edge_pieces` (6 visuals): luminous magnetic snap edge 3-slices (vertical + horizontal),
+//!    above the white dashes and strictly below the single white handle pass.
+//! 5. `handle_white_pieces` (8 visuals): the single white pass of corner brackets and side pills.
+//! 6. `snap_bracket_piece` (1 visual): the active snapped corner's accent bracket arm(s), above
+//!    the white handle pass.
 //!
 //! Moving, resizing or jumping a rectangle updates only piece clips and transforms in the
 //! same [`Layers::commit`] as [`Layers::set_bands`], so the selection outline and the dim
@@ -31,9 +34,10 @@ use super::zone_line::set_piece;
 use super::{Layers, Renderer, SurfaceLayer, Target, win};
 use crate::overlay::{
     HandlesTemplate, LinePiece, LineTemplate, SelectionDashSpec, SelectionHandlePieces,
-    SelectionLineView, handles_template_for, line_pieces, paint_dash_strip, paint_selection_base,
-    paint_selection_handles, selection_base_template_for, selection_dash_pieces,
-    selection_dash_spec, selection_handle_pieces,
+    SelectionLineView, SelectionSnapPieces, SelectionSnapTemplate, handles_template_for,
+    line_pieces, paint_dash_strip, paint_selection_base, paint_selection_handles,
+    paint_selection_snap, selection_base_template_for, selection_dash_pieces, selection_dash_spec,
+    selection_handle_pieces, selection_snap_pieces, selection_snap_template,
 };
 
 /// The rectangle selection line of one overlay window ([`Renderer::selection_line`]).
@@ -44,14 +48,20 @@ pub struct SelectionLine {
     handle_halo_pieces: [IDCompositionVisual; 8],
     /// Dashed white outline (`[top, right, bottom, left]`).
     dash_pieces: [IDCompositionVisual; 4],
-    /// Handle white strokes/fills (4 corners + 4 pills/bridges), above the dashed white line.
+    /// Luminous magnetic snap edges (3 vertical + 3 horizontal), below white handles.
+    snap_edge_pieces: [IDCompositionVisual; 6],
+    /// Handle white strokes/fills (4 corners + 4 pills/bridges), above the snapped edges.
     handle_white_pieces: [IDCompositionVisual; 8],
+    /// Active snapped corner's accent bracket arm(s), above the white handles.
+    snap_bracket_piece: IDCompositionVisual,
     /// Base template surface and what it holds.
     base: Option<BaseSurface>,
     /// Horizontal and vertical dash strip surfaces and what they hold.
     dashes: Option<DashSurfaces>,
     /// Handles template surface and what it holds (allocated lazily on first `handles: true`).
     handles: Option<HandlesSurface>,
+    /// Snap highlight template surface (allocated lazily on first snapped standing resize).
+    snap: Option<SnapSurface>,
     /// Last placed rectangle (window pixels), cleared when surfaces repaint or hidden.
     placed: Option<Rect>,
     /// Last applied base piece clips/transforms, to skip unchanged COM calls.
@@ -60,8 +70,12 @@ pub struct SelectionLine {
     placed_dashes: Option<[LinePiece; 4]>,
     /// Last applied handle piece clips/transforms (`None` when handles are hidden or reset).
     placed_handles: Option<SelectionHandlePieces>,
+    /// Last applied snap piece clips/transforms (`None` when unsnapped or reset).
+    placed_snap: Option<SelectionSnapPieces>,
     /// Whether any handle visual may currently carry a non-empty clip.
     handles_shown: bool,
+    /// Whether any snap visual may currently carry a non-empty clip.
+    snap_shown: bool,
 }
 
 /// Look key for [`BaseSurface`]:
@@ -93,6 +107,12 @@ struct HandlesSurface {
     target: Target,
     at: HandlesTemplate,
     look: Option<HandlesLook>,
+}
+
+struct SnapSurface {
+    target: Target,
+    at: SelectionSnapTemplate,
+    painted: bool,
 }
 
 const EMPTY_PIECE: LinePiece = LinePiece {
@@ -131,15 +151,27 @@ impl Renderer {
         let base_pieces = make8()?;
         let handle_halo_pieces = make8()?;
         let dash_pieces = [visual()?, visual()?, visual()?, visual()?];
+        let snap_edge_pieces = [
+            visual()?,
+            visual()?,
+            visual()?,
+            visual()?,
+            visual()?,
+            visual()?,
+        ];
         let handle_white_pieces = make8()?;
+        let snap_bracket_piece = visual()?;
         for p in base_pieces
             .iter()
             .chain(&handle_halo_pieces)
             .chain(&dash_pieces)
+            .chain(&snap_edge_pieces)
             .chain(&handle_white_pieces)
+            .chain(std::iter::once(&snap_bracket_piece))
         {
             // SAFETY: plain calls on live objects of one device. Children added in z-order:
-            // base (shadow + outline halo) -> handle halo -> white dashes -> handle white.
+            // base (shadow + outline halo) -> handle halo -> white dashes -> snap edges ->
+            // handle white (single pass) -> snap accent bracket.
             unsafe {
                 p.SetClip2(&D2D_RECT_F::default()).and_then(|()| {
                     layers
@@ -153,15 +185,20 @@ impl Renderer {
             base_pieces,
             handle_halo_pieces,
             dash_pieces,
+            snap_edge_pieces,
             handle_white_pieces,
+            snap_bracket_piece,
             base: None,
             dashes: None,
             handles: None,
+            snap: None,
             placed: None,
             placed_base: None,
             placed_dashes: None,
             placed_handles: None,
+            placed_snap: None,
             handles_shown: false,
+            snap_shown: false,
         })
     }
 }
@@ -244,6 +281,9 @@ impl SelectionLine {
         painted |= self.paint_dashes(renderer, layers, &spec, monitor_size)?;
         if view.handles && view.handle_opacity > 0.0 {
             painted |= self.paint_handles(renderer, layers, view, scale_percent)?;
+        }
+        if view.handles && view.snap.is_some() {
+            painted |= self.paint_snap(renderer, layers, view, scale_percent)?;
         }
         Ok(painted)
     }
@@ -436,6 +476,50 @@ impl SelectionLine {
         Ok(true)
     }
 
+    fn paint_snap(
+        &mut self,
+        renderer: &Renderer,
+        layers: &Layers,
+        view: &SelectionLineView,
+        scale_percent: u32,
+    ) -> Result<bool, WinError> {
+        let Some(at) = selection_snap_template(scale_percent, view) else {
+            return Ok(false);
+        };
+        if self
+            .snap
+            .as_ref()
+            .is_some_and(|s| s.painted && s.at.size == at.size && s.at.look_key() == at.look_key())
+        {
+            return Ok(false);
+        }
+        if self.snap.as_ref().is_none_or(|s| s.at.size != at.size) {
+            self.snap = None;
+            self.placed = None;
+            self.placed_snap = None;
+            let mut visuals = Vec::with_capacity(7);
+            visuals.extend(self.snap_edge_pieces.iter().cloned());
+            visuals.push(self.snap_bracket_piece.clone());
+            let target = make_virtual_surface(renderer, layers, at.size, &visuals)?;
+            self.snap = Some(SnapSurface {
+                target,
+                at,
+                painted: false,
+            });
+        }
+        let Some(s) = self.snap.as_mut() else {
+            return Ok(false);
+        };
+        s.painted = false;
+        s.at = at;
+        let mut p = s.target.begin()?;
+        p.clear([0, 0, 0, 0]);
+        paint_selection_snap(&mut p, &at);
+        p.finish()?;
+        s.painted = true;
+        Ok(true)
+    }
+
     /// Places the selection line round `local_rect` (window pixels) for `view` from the next
     /// [`Layers::commit`], painting nothing. Paint first ([`SelectionLine::paint`]).
     /// Returns `true` when any visual property changed.
@@ -527,6 +611,48 @@ impl SelectionLine {
             changed = true;
         }
 
+        if view.handles
+            && view.snap.is_some()
+            && !local_rect.is_empty()
+            && let Some(s) = self.snap.as_ref().filter(|s| s.painted)
+        {
+            let snap_pieces = selection_snap_pieces(&s.at, local_rect);
+            if self.placed_snap.as_ref() != Some(&snap_pieces) {
+                let prev = self.placed_snap.take();
+                self.snap_shown = true;
+                for (i, (visual, piece)) in self
+                    .snap_edge_pieces
+                    .iter()
+                    .zip(&snap_pieces.edges)
+                    .enumerate()
+                {
+                    set_piece(visual, piece, prev.as_ref().map(|old| &old.edges[i]))
+                        .map_err(win("render: SelectionLine::place (snap edges)"))?;
+                }
+                set_piece(
+                    &self.snap_bracket_piece,
+                    &snap_pieces.bracket,
+                    prev.as_ref().map(|old| &old.bracket),
+                )
+                .map_err(win("render: SelectionLine::place (snap bracket)"))?;
+                self.placed_snap = Some(snap_pieces);
+                changed = true;
+            }
+        } else if self.snap_shown {
+            self.placed_snap = None;
+            for visual in self
+                .snap_edge_pieces
+                .iter()
+                .chain(std::iter::once(&self.snap_bracket_piece))
+            {
+                // SAFETY: plain call on a live visual; empty clip hides the snap piece.
+                unsafe { visual.SetClip2(&D2D_RECT_F::default()) }
+                    .map_err(win("render: SelectionLine::place (clear snap)"))?;
+            }
+            self.snap_shown = false;
+            changed = true;
+        }
+
         self.placed = Some(local_rect);
         Ok(changed)
     }
@@ -550,6 +676,7 @@ impl SelectionLine {
         self.placed_base = None;
         self.placed_dashes = None;
         self.placed_handles = None;
+        self.placed_snap = None;
     }
 
     /// Marks every template surface as unknown (e.g. theme or DPI change) so it repaints
@@ -563,6 +690,9 @@ impl SelectionLine {
         }
         if let Some(h) = &mut self.handles {
             h.look = None;
+        }
+        if let Some(s) = &mut self.snap {
+            s.painted = false;
         }
         self.hide();
     }
@@ -583,6 +713,10 @@ impl SelectionLine {
         if let Some(h) = &mut self.handles {
             h.look = None;
             h.target.trim_surface(&[])?;
+        }
+        if let Some(s) = &mut self.snap {
+            s.painted = false;
+            s.target.trim_surface(&[])?;
         }
         Ok(())
     }

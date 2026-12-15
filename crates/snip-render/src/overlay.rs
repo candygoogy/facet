@@ -917,6 +917,18 @@ pub fn line_pieces(t: &LineTemplate, rect: Rect) -> [LinePiece; 8] {
     ]
 }
 
+/// Active magnetic snap highlight carried by [`SelectionLineView`] when resizing a standing
+/// rectangle against a magnetic edge (`!guides.is_point() && guides.fade > 0`), so the
+/// luminous snapped edge composites strictly beneath the single white handle pass and the
+/// accent corner bracket composites above it in the same commit as the dim bands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionSnapView {
+    /// Active magnetic snap guides (virtual-desktop pixels).
+    pub guides: SnapGuides,
+    /// Theme accent colour (BGRA).
+    pub accent: [u8; 4],
+}
+
 /// What the compositor's selection line ([`crate::SelectionLine`]) shows for a rectangle
 /// selection on one frame, in virtual-desktop pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -941,16 +953,21 @@ pub struct SelectionLineView {
     pub handle_grow: f32,
     /// Corner-bracket and side-handle opacity (`0.0` to `1.0`) when `handles`.
     pub handle_opacity: f32,
+    /// Active magnetic snap highlight for a standing selection (`handles == true`).
+    pub snap: Option<SelectionSnapView>,
 }
 
-/// What the compositor's selection line shows for `selection`, `motion`, `extractor` and
-/// `exiting` (virtual-desktop pixels); `None` when no rectangle selection's marks are shown.
-/// During an unheld exit (`exiting` with no `exiting_marks_fade`), callers keep the line
-/// frozen where it was and fade the layer on the compositor.
+/// What the compositor's selection line shows for `selection`, `motion`, `extractor`,
+/// `snap_guides`, `accent` and `exiting` (virtual-desktop pixels); `None` when no rectangle
+/// selection's marks are shown. During an unheld exit (`exiting` with no
+/// `exiting_marks_fade`), callers keep the line frozen where it was and fade the layer on
+/// the compositor.
 pub fn selection_line_of(
     selection: &Selection,
     motion: &Motion,
     extractor: Option<&ExtractorView<'_>>,
+    snap_guides: Option<SnapGuides>,
+    accent: [u8; 4],
     exiting: bool,
 ) -> Option<SelectionLineView> {
     let thin = extractor.is_some();
@@ -975,6 +992,7 @@ pub fn selection_line_of(
             outline_opacity: fade,
             handle_grow: if handles { 0.35 + 0.65 * fade } else { 0.0 },
             handle_opacity: if handles { fade } else { 0.0 },
+            snap: None,
         });
     }
     if extractor.is_some_and(|e| !e.marks || e.lines.is_some()) {
@@ -994,6 +1012,13 @@ pub fn selection_line_of(
     } else {
         (1.0, 0.0, 0.0, 0.0)
     };
+    let snap = if handles {
+        snap_guides
+            .filter(|g| !g.is_point() && g.fade > 0 && (g.x.is_some() || g.y.is_some()))
+            .map(|guides| SelectionSnapView { guides, accent })
+    } else {
+        None
+    };
     Some(SelectionLineView {
         rect,
         handles,
@@ -1004,6 +1029,7 @@ pub fn selection_line_of(
         outline_opacity: 1.0,
         handle_grow,
         handle_opacity,
+        snap,
     })
 }
 
@@ -1872,6 +1898,496 @@ pub fn selection_handle_pieces(t: &HandlesTemplate, rect: Rect) -> SelectionHand
     }
 }
 
+/// Layout of the small lazy virtual surface holding the magnetic snap edge 3-slice strips
+/// (composited below white handles) and the active snapped corner's accent bracket arm(s)
+/// (composited above white handles).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelectionSnapTemplate {
+    /// Surface dimensions in physical pixels (constant for a given `(scale, thin)` so pulse
+    /// and slide updates never reallocate the virtual surface).
+    pub size: Size,
+    scale_percent: u32,
+    thin: bool,
+    outline_w: f32,
+    edge_pad: i32,
+    cap_in: i32,
+    /// Vertical strip cell `[0..v_w, 0..v_len]` (`exact_y` clamps `v_len` to tiny heights).
+    v_w: i32,
+    v_len: i32,
+    exact_y: bool,
+    /// Horizontal strip cell `[0..h_len, h_y..h_y + h_h]` (`exact_x` clamps `h_len` to tiny widths).
+    h_y: i32,
+    h_h: i32,
+    h_len: i32,
+    exact_x: bool,
+    /// Active snapped corner accent bracket cell.
+    b_cell: Rect,
+    b_pad: i32,
+    thick: f32,
+    brackets_shown: bool,
+    arm_x: f32,
+    arm_y: f32,
+    east: bool,
+    south: bool,
+    has_x: bool,
+    has_y: bool,
+    /// Subpixel phase `[0, 1)` of the snapped corner vertex (`cx_f.fract()`, `cy_f.fract()`).
+    cx_frac: f32,
+    cy_frac: f32,
+    accent: [u8; 4],
+    fade: u8,
+    pulse: u8,
+    handle_opacity: f32,
+}
+
+impl SelectionSnapTemplate {
+    /// Exact bit-equality look key so [`crate::SelectionLine`] repaints the snap template only
+    /// when painted pixels actually change (never during steady slides along a snapped edge).
+    pub(crate) fn look_key(&self) -> impl Eq + Copy {
+        (
+            (self.scale_percent, self.thin, self.v_len, self.h_len),
+            (
+                self.brackets_shown,
+                self.arm_x.to_bits(),
+                self.arm_y.to_bits(),
+            ),
+            (self.east, self.south, self.has_x, self.has_y),
+            (self.cx_frac.to_bits(), self.cy_frac.to_bits()),
+            (
+                self.accent,
+                self.fade,
+                self.pulse,
+                self.handle_opacity.to_bits(),
+            ),
+        )
+    }
+}
+
+/// Pieces produced by [`selection_snap_pieces`]: 6 edge pieces (3 vertical `[top, mid, bot]`
+/// then 3 horizontal `[left, mid, right]`) placed below the white handles, and 1 accent
+/// corner bracket piece placed above the white handles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionSnapPieces {
+    /// Luminous snapped edge 3-slices (vertical 0..3, horizontal 3..6), below white handles.
+    pub edges: [LinePiece; 6],
+    /// Snapped corner accent bracket arm(s), above white handles.
+    pub bracket: LinePiece,
+}
+
+/// Computes the [`SelectionSnapTemplate`] for `view` (must have `view.snap.is_some()` and
+/// `view.handles`) at `scale_percent`.
+pub fn selection_snap_template(
+    scale_percent: u32,
+    view: &SelectionLineView,
+) -> Option<SelectionSnapTemplate> {
+    let snap = view.snap?;
+    if !view.handles || view.rect.is_empty() {
+        return None;
+    }
+    let guides = snap.guides;
+    if (guides.x.is_none() && guides.y.is_none()) || guides.fade == 0 || guides.is_point() {
+        return None;
+    }
+    let px = |dip: f32| dip_to_px(dip, scale_percent) as f32;
+    let marks = selection_marks_style(scale_percent, view.thin);
+    let outline_w = px(OUTLINE_DIP).max(1.0);
+    let outline_w_i = outline_w as i32;
+    let edge_pad = ((outline_w + px(8.5)) / 2.0).ceil() as i32 + 2;
+    let cap_in = (outline_w / 2.0).ceil() as i32 + 2;
+    let max_strip_len = 2 * cap_in + 4;
+    let v_w = 2 * edge_pad + outline_w_i;
+    let h_h = v_w;
+    let (rw, rh) = (view.rect.width() as i32, view.rect.height() as i32);
+    let exact_x = rw < max_strip_len;
+    let exact_y = rh < max_strip_len;
+    let v_len = if exact_y { rh } else { max_strip_len };
+    let h_len = if exact_x { rw } else { max_strip_len };
+
+    let thick = px(BRACKET_DIP);
+    let grown = px(BRACKET_ARM_DIP) * view.handle_grow.clamp(0.0, 1.0);
+    let brackets_shown = grown >= 0.5 && view.handle_opacity > 0.0;
+    let arm = (grown - thick / 2.0).max(0.0);
+    let max_arm = (px(BRACKET_ARM_DIP) - thick / 2.0).max(0.0);
+    let line = selection_outline_line(view.rect, marks.width, view.thin);
+    let fit = |side: f32| {
+        if side / 2.0 - arm < thick {
+            (side / 2.0 + thick / 2.0).min(side)
+        } else {
+            arm
+        }
+    };
+    let arm_x = fit((line.right - line.left).max(0.0));
+    let arm_y = fit((line.bottom - line.top).max(0.0));
+    let east = guides.corner.x >= guides.anchor.x;
+    let south = guides.corner.y >= guides.anchor.y;
+    let cx_f = if east { line.right } else { line.left };
+    let cy_f = if south { line.bottom } else { line.top };
+    let cx_frac = cx_f - cx_f.floor();
+    let cy_frac = cy_f - cy_f.floor();
+
+    let b_pad = (thick / 2.0).ceil() as i32 + 3;
+    let b_side = 2 * b_pad + max_arm.ceil() as i32 + 2;
+    let h_y = max_strip_len + 2;
+    let b_y = h_y + h_h + 2;
+    let b_cell = Rect {
+        left: 0,
+        top: b_y,
+        right: b_side,
+        bottom: b_y + b_side,
+    };
+    let total_w = v_w.max(max_strip_len).max(b_side).max(1) as u32;
+    let total_h = b_cell.bottom.max(1) as u32;
+
+    Some(SelectionSnapTemplate {
+        size: Size {
+            w: total_w,
+            h: total_h,
+        },
+        scale_percent,
+        thin: view.thin,
+        outline_w,
+        edge_pad,
+        cap_in,
+        v_w,
+        v_len,
+        exact_y,
+        h_y,
+        h_h,
+        h_len,
+        exact_x,
+        b_cell,
+        b_pad,
+        thick,
+        brackets_shown,
+        arm_x,
+        arm_y,
+        east,
+        south,
+        has_x: guides.x.is_some(),
+        has_y: guides.y.is_some(),
+        cx_frac,
+        cy_frac,
+        accent: snap.accent,
+        fade: guides.fade,
+        pulse: guides.pulse,
+        handle_opacity: view.handle_opacity,
+    })
+}
+
+/// Paints the luminous snapped edge 3-slice strips and the active snapped corner's accent
+/// bracket arm(s) into the virtual surface laid out by `t`.
+pub fn paint_selection_snap(p: &mut Painter<'_>, t: &SelectionSnapTemplate) {
+    let px = |dip: f32| dip_to_px(dip, t.scale_percent) as f32;
+    let fade = f32::from(t.fade) / 255.0;
+    let pulse = f32::from(t.pulse) / 255.0;
+    let [b, g, red, _] = t.accent;
+    let alpha_u8 = |a: f32| (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let accent_at = |a: f32| [b, g, red, alpha_u8(a * fade)];
+    let outline_w = t.outline_w;
+    let outline_w_i = outline_w as i32;
+
+    let paint_edge = |p: &mut Painter<'_>, a: PointF, z: PointF| {
+        let bloom_layers = [
+            (outline_w + px(5.5 + 3.0 * pulse), 0.10 + 0.10 * pulse),
+            (outline_w + px(3.0 + 1.5 * pulse), 0.22 + 0.14 * pulse),
+            (outline_w + px(1.2), 0.36 + 0.12 * pulse),
+        ];
+        for (w, a_val) in bloom_layers {
+            p.line(a, z, w, accent_at(a_val));
+        }
+        p.line(
+            a,
+            z,
+            outline_w + px(1.0).max(1.0),
+            [0, 0, 0, alpha_u8(0.22 * fade)],
+        );
+        p.line(a, z, outline_w, accent_at(1.0));
+        if pulse > 0.02 {
+            p.line(
+                a,
+                z,
+                px(1.0).max(1.0),
+                [0xff, 0xff, 0xff, alpha_u8(0.55 * pulse * fade)],
+            );
+        }
+    };
+
+    if t.has_x && t.v_len > 0 {
+        let v_clip = RectF::from(Rect {
+            left: 0,
+            top: 0,
+            right: t.v_w,
+            bottom: t.v_len,
+        });
+        let v_rect = Rect {
+            left: t.edge_pad,
+            top: 0,
+            right: t.edge_pad + outline_w_i,
+            bottom: t.v_len,
+        };
+        let v_line = inset(RectF::from(v_rect), outline_w / 2.0);
+        let tx = t.edge_pad as f32 + outline_w / 2.0;
+        p.clip(v_clip, |p| {
+            paint_edge(
+                p,
+                PointF {
+                    x: tx,
+                    y: v_line.top,
+                },
+                PointF {
+                    x: tx,
+                    y: v_line.bottom,
+                },
+            );
+        });
+    }
+
+    if t.has_y && t.h_len > 0 {
+        let h_clip = RectF::from(Rect {
+            left: 0,
+            top: t.h_y,
+            right: t.h_len,
+            bottom: t.h_y + t.h_h,
+        });
+        let h_rect = Rect {
+            left: 0,
+            top: t.h_y + t.edge_pad,
+            right: t.h_len,
+            bottom: t.h_y + t.edge_pad + outline_w_i,
+        };
+        let h_line = inset(RectF::from(h_rect), outline_w / 2.0);
+        let ty = (t.h_y + t.edge_pad) as f32 + outline_w / 2.0;
+        p.clip(h_clip, |p| {
+            paint_edge(
+                p,
+                PointF {
+                    x: h_line.left,
+                    y: ty,
+                },
+                PointF {
+                    x: h_line.right,
+                    y: ty,
+                },
+            );
+        });
+    }
+
+    if t.brackets_shown {
+        let ax = if t.east {
+            t.b_cell.right - t.b_pad
+        } else {
+            t.b_cell.left + t.b_pad
+        };
+        let ay = if t.south {
+            t.b_cell.bottom - t.b_pad
+        } else {
+            t.b_cell.top + t.b_pad
+        };
+        let vx = ax as f32 + t.cx_frac;
+        let vy = ay as f32 + t.cy_frac;
+        let sx = if t.east { -1.0 } else { 1.0 };
+        let sy = if t.south { -1.0 } else { 1.0 };
+        let snap_alpha = t.handle_opacity * fade;
+        let color = faded(t.accent, snap_alpha);
+        let corner = PointF { x: vx, y: vy };
+        p.clip(RectF::from(t.b_cell), |p| {
+            if t.has_x {
+                p.round_line(
+                    PointF {
+                        x: vx,
+                        y: vy + sy * t.arm_y,
+                    },
+                    corner,
+                    t.thick,
+                    color,
+                );
+            }
+            if t.has_y {
+                p.round_line(
+                    corner,
+                    PointF {
+                        x: vx + sx * t.arm_x,
+                        y: vy,
+                    },
+                    t.thick,
+                    color,
+                );
+            }
+        });
+    }
+}
+
+/// Computes the 6 snapped edge pieces (below white handles) and 1 accent corner bracket piece
+/// (above white handles) for `rect` (window pixels) from template `t`.
+pub fn selection_snap_pieces(t: &SelectionSnapTemplate, rect: Rect) -> SelectionSnapPieces {
+    let empty = LinePiece {
+        clip: Rect::default(),
+        scale: (1, 1),
+        offset: (0, 0),
+    };
+    if rect.is_empty() {
+        return SelectionSnapPieces {
+            edges: [empty; 6],
+            bracket: empty,
+        };
+    }
+    let outline_w_i = t.outline_w as i32;
+    let (rw, rh) = (rect.width() as i32, rect.height() as i32);
+    let mut edges = [empty; 6];
+
+    if t.has_x {
+        let ex = if t.east {
+            rect.right - outline_w_i
+        } else {
+            rect.left
+        };
+        let ox = ex - t.edge_pad;
+        if t.exact_y && rh == t.v_len {
+            edges[0] = LinePiece {
+                clip: Rect {
+                    left: 0,
+                    top: 0,
+                    right: t.v_w,
+                    bottom: t.v_len,
+                },
+                scale: (1, 1),
+                offset: (ox, rect.top),
+            };
+        } else {
+            let top_in = t.cap_in.min(rh / 2).max(0);
+            let bot_in = t.cap_in.min(rh - top_in).max(0);
+            let mid = (rh - top_in - bot_in).max(0);
+            if top_in > 0 {
+                edges[0] = LinePiece {
+                    clip: Rect {
+                        left: 0,
+                        top: 0,
+                        right: t.v_w,
+                        bottom: top_in,
+                    },
+                    scale: (1, 1),
+                    offset: (ox, rect.top),
+                };
+            }
+            if mid > 0 {
+                let sy = t.cap_in;
+                edges[1] = LinePiece {
+                    clip: Rect {
+                        left: 0,
+                        top: sy,
+                        right: t.v_w,
+                        bottom: sy + 1,
+                    },
+                    scale: (1, mid),
+                    offset: (ox, rect.top + top_in - sy * mid),
+                };
+            }
+            if bot_in > 0 {
+                edges[2] = LinePiece {
+                    clip: Rect {
+                        left: 0,
+                        top: t.v_len - bot_in,
+                        right: t.v_w,
+                        bottom: t.v_len,
+                    },
+                    scale: (1, 1),
+                    offset: (ox, rect.bottom - t.v_len),
+                };
+            }
+        }
+    }
+
+    if t.has_y {
+        let ey = if t.south {
+            rect.bottom - outline_w_i
+        } else {
+            rect.top
+        };
+        let oy = ey - (t.h_y + t.edge_pad);
+        if t.exact_x && rw == t.h_len {
+            edges[3] = LinePiece {
+                clip: Rect {
+                    left: 0,
+                    top: t.h_y,
+                    right: t.h_len,
+                    bottom: t.h_y + t.h_h,
+                },
+                scale: (1, 1),
+                offset: (rect.left, oy),
+            };
+        } else {
+            let left_in = t.cap_in.min(rw / 2).max(0);
+            let right_in = t.cap_in.min(rw - left_in).max(0);
+            let mid = (rw - left_in - right_in).max(0);
+            if left_in > 0 {
+                edges[3] = LinePiece {
+                    clip: Rect {
+                        left: 0,
+                        top: t.h_y,
+                        right: left_in,
+                        bottom: t.h_y + t.h_h,
+                    },
+                    scale: (1, 1),
+                    offset: (rect.left, oy),
+                };
+            }
+            if mid > 0 {
+                let sx = t.cap_in;
+                edges[4] = LinePiece {
+                    clip: Rect {
+                        left: sx,
+                        top: t.h_y,
+                        right: sx + 1,
+                        bottom: t.h_y + t.h_h,
+                    },
+                    scale: (mid, 1),
+                    offset: (rect.left + left_in - sx * mid, oy),
+                };
+            }
+            if right_in > 0 {
+                edges[5] = LinePiece {
+                    clip: Rect {
+                        left: t.h_len - right_in,
+                        top: t.h_y,
+                        right: t.h_len,
+                        bottom: t.h_y + t.h_h,
+                    },
+                    scale: (1, 1),
+                    offset: (rect.right - t.h_len, oy),
+                };
+            }
+        }
+    }
+
+    let bracket = if t.brackets_shown {
+        let marks = selection_marks_style(t.scale_percent, t.thin);
+        let line = selection_outline_line(rect, marks.width, t.thin);
+        let cx_f = if t.east { line.right } else { line.left };
+        let cy_f = if t.south { line.bottom } else { line.top };
+        let cx_floor = cx_f.floor() as i32;
+        let cy_floor = cy_f.floor() as i32;
+        let ax = if t.east {
+            t.b_cell.right - t.b_pad
+        } else {
+            t.b_cell.left + t.b_pad
+        };
+        let ay = if t.south {
+            t.b_cell.bottom - t.b_pad
+        } else {
+            t.b_cell.top + t.b_pad
+        };
+        LinePiece {
+            clip: t.b_cell,
+            scale: (1, 1),
+            offset: (cx_floor - ax, cy_floor - ay),
+        }
+    } else {
+        empty
+    };
+
+    SelectionSnapPieces { edges, bracket }
+}
+
 /// The top layer of one monitor's overlay window, transparent but for what lies over the
 /// dim: the selection's marks, the size label, the Window-mode message and the bars (whose
 /// acrylic still shows the frozen picture dimmed by `view.dim` around the hole). The dim of
@@ -2211,36 +2727,14 @@ fn paint_overlay_in(
     match shape {
         _ if !marks_touch || marks_hidden => {}
         Shape::Rect(r, handles) => {
-            // The Text extractor's thin outline lies just outside the edge.
-            let line = if thin {
-                RectF::from(*r).grow(marks.width / 2.0)
-            } else {
-                inset(RectF::from(*r), marks.width / 2.0)
-            };
             let compositor_line = marks_only && !extractor.is_some_and(|e| e.lines.is_some());
-            if compositor_line {
-                // On the marks layer, the compositor's selection line owns the cutout shadow,
-                // outline halo, dashed white outline, corner brackets and side handles so they
-                // commit atomically with the dim bands. Paint only the magnetic snap overlay
-                // (luminous snapped edges + handles above them + accent bracket) when snapped.
-                if *handles
-                    && let Some(guides) = view
-                        .markup
-                        .snap_guides
-                        .filter(|g| !g.is_point() && g.fade > 0)
-                {
-                    paint_snap_frame_overlay(
-                        p,
-                        *r,
-                        line,
-                        &marks,
-                        &px,
-                        FrameLook::of(&moving),
-                        guides,
-                        accent,
-                    );
-                }
-            } else {
+            if !compositor_line {
+                // The Text extractor's thin outline lies just outside the edge.
+                let line = if thin {
+                    RectF::from(*r).grow(marks.width / 2.0)
+                } else {
+                    inset(RectF::from(*r), marks.width / 2.0)
+                };
                 if shadow_opacity > 0.0 {
                     p.glow_around_rect(
                         *r,
@@ -5407,130 +5901,6 @@ fn paint_frame(
         && brackets_shown
         && guides.fade > 0
     {
-        let east = guides.corner.x >= guides.anchor.x;
-        let south = guides.corner.y >= guides.anchor.y;
-        let idx = match (east, south) {
-            (false, false) => 0,
-            (true, false) => 1,
-            (true, true) => 2,
-            (false, true) => 3,
-        };
-        let b = &brackets[idx];
-        let snap_alpha = look.handles * (f32::from(guides.fade) / 255.0);
-        let color = faded(accent, snap_alpha);
-        if guides.x.is_some() {
-            p.round_line(b[0], b[1], thick, color);
-        }
-        if guides.y.is_some() {
-            p.round_line(b[1], b[2], thick, color);
-        }
-    }
-    for r in pills {
-        p.fill_round_rect(*r, short / 2.0, white);
-    }
-}
-
-/// Paints only the magnetic snap edge highlight and the white/accent handles above it on
-/// the marks layer when `SelectionLine` owns the rectangle's outline, shadow and base handles.
-#[allow(clippy::too_many_arguments, reason = "matches paint_frame parameters")]
-fn paint_snap_frame_overlay(
-    p: &mut Painter<'_>,
-    outer_rect: Rect,
-    line: RectF,
-    marks: &Marks,
-    px: &impl Fn(f32) -> f32,
-    look: FrameLook,
-    guides: SnapGuides,
-    accent: [u8; 4],
-) {
-    let thick = px(BRACKET_DIP);
-    let (w, h) = (line.right - line.left, line.bottom - line.top);
-    let grown = px(BRACKET_ARM_DIP) * look.grow;
-    let brackets_shown = grown >= 0.5;
-    let arm = (grown - thick / 2.0).max(0.0);
-    let fit = |side: f32| {
-        if side / 2.0 - arm < thick {
-            (side / 2.0 + thick / 2.0).min(side)
-        } else {
-            arm
-        }
-    };
-    let (arm_x, arm_y) = (fit(w), fit(h));
-    let brackets = [
-        (line.left, line.top, 1.0, 1.0),
-        (line.right, line.top, -1.0, 1.0),
-        (line.right, line.bottom, -1.0, -1.0),
-        (line.left, line.bottom, 1.0, -1.0),
-    ]
-    .map(|(x, y, sx, sy)| {
-        [
-            PointF {
-                x,
-                y: y + sy * arm_y,
-            },
-            PointF { x, y },
-            PointF {
-                x: x + sx * arm_x,
-                y,
-            },
-        ]
-    });
-    let size = 0.5 + 0.5 * look.grow;
-    let (long, short) = (px(PILL_LENGTH_DIP) * size, px(PILL_DIP) * size);
-    let room = 2.0 * px(BRACKET_ARM_DIP) + px(PILL_LENGTH_DIP) + 2.0 * px(PILL_ROOM_DIP);
-    let (mid_x, mid_y) = (
-        (line.left + line.right) / 2.0,
-        (line.top + line.bottom) / 2.0,
-    );
-    let along_x = |y: f32| RectF {
-        left: mid_x - long / 2.0,
-        top: y - short / 2.0,
-        right: mid_x + long / 2.0,
-        bottom: y + short / 2.0,
-    };
-    let along_y = |x: f32| RectF {
-        left: x - short / 2.0,
-        top: mid_y - long / 2.0,
-        right: x + short / 2.0,
-        bottom: mid_y + long / 2.0,
-    };
-    let halo = marks.halo;
-    let mut pills = [RectF::default(); 4];
-    let mut pills_len = 0;
-    let mut push_pill = |r: RectF| {
-        if p.visible(r.grow(halo)) {
-            pills[pills_len] = r;
-            pills_len += 1;
-        }
-    };
-    if w >= room {
-        push_pill(along_x(line.top));
-        push_pill(along_x(line.bottom));
-    }
-    if h >= room {
-        push_pill(along_y(line.left));
-        push_pill(along_y(line.right));
-    }
-    let pills = &pills[..pills_len];
-
-    paint_snap_edges(p, outer_rect, true, guides, accent, px);
-    let reach = thick / 2.0 + halo;
-    let apart = arm_x == arm && arm_y == arm;
-    let mut shown = [&[][..]; 4];
-    let mut shown_len = 0;
-    if brackets_shown {
-        for b in &brackets {
-            if !apart || p.visible(points_bounds(b.as_slice()).grow(reach)) {
-                shown[shown_len] = b.as_slice();
-                shown_len += 1;
-            }
-        }
-    }
-    let white = faded(WHITE, look.handles);
-    if let Some(g) = p.build_polylines(&shown[..shown_len], false) {
-        p.stroke_path_round(&g, thick, white);
-    }
-    if brackets_shown && guides.fade > 0 {
         let east = guides.corner.x >= guides.anchor.x;
         let south = guides.corner.y >= guides.anchor.y;
         let idx = match (east, south) {

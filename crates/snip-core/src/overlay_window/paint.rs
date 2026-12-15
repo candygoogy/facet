@@ -1170,6 +1170,9 @@ impl State {
             // in the same compositor frame. During an unheld non-handoff exit it stays frozen
             // where it was and fades out on the compositor via `selection_line_exit`.
             if !exiting || held || record_handoff {
+                let snap_guides = (!exiting && !picking)
+                    .then(|| s.magnetic.view_guides(now, s.last_pointer, s.animations))
+                    .flatten();
                 let want_selection = if w.veiled {
                     None
                 } else {
@@ -1177,6 +1180,8 @@ impl State {
                         selection,
                         &motion,
                         sel_extractor.as_ref(),
+                        snap_guides,
+                        s.accent,
                         exiting,
                     )
                 };

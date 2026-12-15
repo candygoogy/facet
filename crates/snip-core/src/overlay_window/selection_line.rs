@@ -195,6 +195,7 @@ impl Window {
             outline_opacity: 1.0,
             handle_grow: 0.0,
             handle_opacity: 0.0,
+            snap: None,
         };
         pieces.paint(
             renderer,

@@ -10,11 +10,11 @@ use snip_geometry::{
 use snip_render::{
     Backdrop, Backend, Bar, ControlId, DIM_RGB, Image, LinePiece, MarkupView, Motion, OverlayView,
     Painter, Renderer, START_OVER_HINT, assert_picture, bar_key_tips, capture_bar, dim_bands,
-    dim_edge, dim_for_theme, handles_template, hint_beside, hint_text_width, line_pieces,
+    dim_edge, dim_for_theme, handles_template_for, hint_beside, hint_text_width, line_pieces,
     paint_dash_strip, paint_marks, paint_overlay, paint_picture, paint_selection_base,
-    paint_selection_handles, prepare_overlay, selection_base_template, selection_dash_pieces,
-    selection_dash_spec, selection_handle_pieces, selection_line_of, selection_strip,
-    vignette_alpha,
+    paint_selection_handles, paint_selection_snap, prepare_overlay, selection_base_template_for,
+    selection_dash_pieces, selection_dash_spec, selection_handle_pieces, selection_line_of,
+    selection_snap_pieces, selection_snap_template, selection_strip, vignette_alpha,
 };
 
 use crate::common::{default_accent, write_readme_still};
@@ -812,6 +812,8 @@ fn selection_line_layer(r: &Renderer, view: &OverlayView<'_>) -> Option<Bitmap> 
         view.selection,
         view.motion,
         view.markup.extractor.as_ref(),
+        view.markup.snap_guides,
+        view.accent,
         view.exiting,
     )?;
     let m = view.monitor;
@@ -820,7 +822,7 @@ fn selection_line_layer(r: &Renderer, view: &OverlayView<'_>) -> Option<Bitmap> 
     let scale = view.bar.scale_percent;
     let mut layer = Bitmap::new(size);
 
-    let base_tpl = selection_base_template(scale, sel.thin);
+    let base_tpl = selection_base_template_for(scale, sel.thin, local.size());
     let side = base_tpl.size as u32;
     let mut base_target = r.offscreen(Size { w: side, h: side }).unwrap();
     let mut p = base_target.begin().unwrap();
@@ -840,7 +842,7 @@ fn selection_line_layer(r: &Renderer, view: &OverlayView<'_>) -> Option<Bitmap> 
     blit_pieces(&mut layer, &base_bmp, &line_pieces(&base_tpl, local));
 
     let handles = (sel.handles && sel.handle_opacity > 0.0).then(|| {
-        let tpl = handles_template(scale, sel.thin, sel.handle_grow);
+        let tpl = handles_template_for(scale, sel.thin, sel.handle_grow, local.size());
         let mut t = r.offscreen(tpl.size).unwrap();
         let mut p = t.begin().unwrap();
         p.clear([0, 0, 0, 0]);
@@ -863,8 +865,25 @@ fn selection_line_layer(r: &Renderer, view: &OverlayView<'_>) -> Option<Bitmap> 
     blit_pieces(&mut layer, &horiz, &[dp[2]]);
     blit_pieces(&mut layer, &vert, &[dp[3]]);
 
+    let snap = selection_snap_template(scale, &sel).map(|tpl| {
+        let mut t = r.offscreen(tpl.size).unwrap();
+        let mut p = t.begin().unwrap();
+        p.clear([0, 0, 0, 0]);
+        paint_selection_snap(&mut p, &tpl);
+        p.finish().unwrap();
+        let bmp = t.read_back().unwrap();
+        let pieces = selection_snap_pieces(&tpl, local);
+        (bmp, pieces)
+    });
+    if let Some((bmp, pieces)) = &snap {
+        blit_pieces(&mut layer, bmp, &pieces.edges);
+    }
+
     if let Some((bmp, pieces)) = &handles {
         blit_pieces(&mut layer, bmp, &pieces.white);
+    }
+    if let Some((bmp, pieces)) = &snap {
+        blit_pieces(&mut layer, bmp, &[pieces.bracket]);
     }
     Some(layer)
 }
