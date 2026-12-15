@@ -28,6 +28,11 @@ use gpui::{
 
 /// The space between cards.
 pub const CARD_GAP: f32 = 4.0;
+/// The space between the controls at a card's end (and an [`InlineReveal`]'s default,
+/// which it gives back while folded).
+///
+/// [`InlineReveal`]: crate::widgets::motion::InlineReveal
+pub const CONTROLS_GAP: f32 = 8.0;
 /// A card's corners (WinUI 3 `ControlCornerRadius`).
 pub const CARD_RADIUS: f32 = 4.0;
 /// Left padding inside a normal `SettingsCard`'s 1 px left border (`1 + 15 = 16` outer inset).
@@ -433,7 +438,7 @@ impl RenderOnce for SettingsCard {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(CONTROLS_GAP))
                         .when_some(controls_selector, |this, s| {
                             this.debug_selector(move || s.format_with(".controls"))
                         })
@@ -1015,7 +1020,7 @@ impl RenderOnce for SummaryCard {
                                 .flex()
                                 .flex_none()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(CONTROLS_GAP))
                                 .when_some(actions_selector, |this, s| {
                                     this.debug_selector(move || s.format_with("-actions"))
                                 })
@@ -1066,6 +1071,56 @@ mod tests {
                     .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
             )
         }
+    }
+
+    /// Two cards with the same control; the second also holds two folded reveals after it,
+    /// as an unset shortcut's row does (Cancel and Reset slots).
+    struct FoldHost;
+
+    impl Render for FoldHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let control = |id: &'static str| {
+                div()
+                    .debug_selector(move || id.to_owned())
+                    .w(gpui::px(120.0))
+                    .h(gpui::px(32.0))
+            };
+            div()
+                .w(gpui::px(600.0))
+                .flex()
+                .flex_col()
+                .child(SettingsCard::new("plain-row", "Plain").child(control("plain.ctl")))
+                .child(
+                    SettingsCard::new("folded-row", "Folded")
+                        .child(control("folded.ctl"))
+                        .child(crate::widgets::motion::InlineReveal::new(
+                            "folded.a",
+                            false,
+                            div(),
+                        ))
+                        .child(crate::widgets::motion::InlineReveal::new(
+                            "folded.b",
+                            false,
+                            div(),
+                        )),
+                )
+        }
+    }
+
+    /// Folded reveals give back exactly the card's control gap, so a control keeps the
+    /// same right edge whether or not folded slots follow it.
+    #[gpui::test]
+    fn folded_reveals_keep_controls_on_the_card_edge(cx: &mut TestAppContext) {
+        let (_host, cx) = cx.add_window_view(|_, _| FoldHost);
+        draw(cx);
+        let plain = cx.debug_bounds("plain.ctl").expect("plain control drawn");
+        let folded = cx.debug_bounds("folded.ctl").expect("folded control drawn");
+        assert!(
+            (f32::from(plain.right()) - f32::from(folded.right())).abs() < 0.01,
+            "plain right {:?}, folded right {:?}",
+            plain.right(),
+            folded.right()
+        );
     }
 
     fn draw(cx: &mut VisualTestContext) {

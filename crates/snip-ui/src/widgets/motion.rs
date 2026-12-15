@@ -654,7 +654,7 @@ impl InlineReveal {
             width: 32.0,
             natural: false,
             height: 32.0,
-            gap: 10.0,
+            gap: crate::widgets::card::CONTROLS_GAP,
             snap: false,
             child: child.into_any_element(),
         }
