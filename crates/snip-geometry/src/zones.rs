@@ -398,9 +398,10 @@ impl ZoneTree {
     ///
     /// Each zone is clipped to the window; empty ones and ones under the floor
     /// ([`ZoneScale::large_enough`]) are dropped. A zone's parent is the deepest zone that
-    /// holds it whole (the topmost of equally deep ones). A zone that is one level with its
+    /// holds it whole (the topmost of equally deep ones). A web menu's rows stay with it
+    /// over a deeper background branch. A zone that is one level with its
     /// parent ([`ZoneScale::near`]) collapses into it: the parent keeps its rectangle, the
-    /// inner control wins unless it is text or the parent is the top-level window.
+    /// inner control wins except for text, a menu's matching group or the top-level window.
     /// Among overlapping siblings, one later in `inner` is on top.
     pub fn at_scale(
         window: Rect,
@@ -459,6 +460,7 @@ impl ZoneTree {
         // Zones that cover every cell are listed once here instead of in each cell.
         let mut everywhere: Vec<u32> = Vec::new();
         let mut links: Vec<(u32, usize)> = Vec::with_capacity(count * 2);
+        let mut wrapped_menus: Vec<usize> = Vec::new();
         for (i, zone) in input {
             let r = &zone.rect;
             let mut parent = 0usize;
@@ -480,7 +482,27 @@ impl ZoneTree {
                 consider(c as usize);
                 l = next;
             }
+            // A sidebar behind a popup can hold a row but miss the menu by a few
+            // pixels. The walk takes the later menu branch, so keep its rows there.
+            if zone.control == 50_011 {
+                for &menu in &wrapped_menus {
+                    if order[parent] < order[menu]
+                        && order[menu] < i as u32
+                        && holds(&zones[menu].rect, r)
+                    {
+                        parent = menu;
+                    }
+                }
+            }
             if scale.near(&zones[parent].rect, r) {
+                // Chromium wraps the rows in a Group identical to the Menu.
+                if zones[parent].control == 50_009
+                    && zone.control == 50_026
+                    && zones[parent].rect == *r
+                {
+                    wrapped_menus.push(parent);
+                    continue;
+                }
                 zones[parent].merge_inner(zone);
                 continue;
             }
@@ -1153,6 +1175,41 @@ mod tests {
                 [window, upper, child],
             );
         }
+    }
+
+    #[test]
+    fn web_menu_rows_stay_with_the_menu_over_a_deeper_sidebar() {
+        let page = rect(279, 227, 2625, 1397);
+        let menu = rect(291, 873, 699, 1334);
+        let row = rect(300, 1282, 690, 1325);
+        let part = |rect, parent, control| RawPart {
+            rect,
+            parent,
+            control,
+            skip: false,
+        };
+        // Edge at 150%. The sidebar list holds the row but ends 4 px above the menu.
+        let parts = clip_parts_to_ancestors(
+            page,
+            &[
+                part(page, None, 50_030),
+                part(rect(279, 227, 711, 1397), Some(0), 50_026),
+                part(rect(279, 294, 710, 1330), Some(1), 50_026),
+                part(rect(291, 606, 695, 1330), Some(2), 50_026),
+                part(rect(291, 1122, 695, 1330), Some(3), 50_008),
+                part(menu, Some(0), 50_026),
+                part(menu, Some(5), 50_009),
+                part(menu, Some(6), 50_026),
+                part(row, Some(7), 50_011),
+            ],
+        );
+        let scale = ZoneScale::new(150);
+        let tree = ZoneTree::at_scale(page, parts, scale);
+        let mut chain = tree.chain(Point { x: 495, y: 1303 });
+        let mut level = ZoneLevel::default();
+        assert_eq!(level.build(&mut chain, scale).unwrap().rect, row);
+        let up = level.wheel(&chain, 1).unwrap();
+        assert_eq!((up.rect, up.control), (menu, 50_009));
     }
 
     #[test]
