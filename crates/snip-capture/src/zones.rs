@@ -261,6 +261,10 @@ enum Stage {
     /// Upgrade an already loaded web page to the whole browser.
     Browser,
     Panels,
+    /// Narrow the shell band windows of the window list to the cards they show in the
+    /// frozen picture ([`ZoneSource::request_cards`]); the job's `id` and `window` are
+    /// unused.
+    Cards,
 }
 
 struct Job {
@@ -281,6 +285,8 @@ struct PanelJob {
     bounds: Rect,
     above: Vec<Rect>,
     native: Arc<[Zone]>,
+    /// For [`Stage::Cards`]: the shell band windows, each by id with its box.
+    cards: Vec<(u64, Rect)>,
 }
 
 impl PanelJob {
@@ -302,8 +308,11 @@ impl PanelJob {
 }
 
 enum Outcome {
-    /// The top-level windows, front to back.
-    Windows(Vec<WindowInfo>),
+    /// The top-level windows, front to back, and the shell band windows among them, each
+    /// by id with its box, to narrow to their cards ([`ZoneSource::request_cards`]).
+    Windows(Vec<WindowInfo>, Vec<(u64, Rect)>),
+    /// The shell band windows whose cards were found, each by id with its card.
+    Cards(Vec<(u64, Rect)>),
     /// The tree with this stage's zones.
     Tree(ZoneTree),
     /// A page and the area where the browser's own controls are still far away.
@@ -513,6 +522,10 @@ pub struct ZoneSource {
     /// The session whose window list was asked for at the key press
     /// ([`ZoneSource::windows_ahead`]).
     ahead: Option<u64>,
+    /// The shell band windows of the window list, each by id with its box: they get no
+    /// pixel-inferred panels, and wait for their cards ([`ZoneSource::request_cards`]).
+    cards: Vec<(u64, Rect)>,
+    cards_state: State,
 }
 
 impl ZoneSource {
@@ -555,6 +568,8 @@ impl ZoneSource {
             windows_asked: false,
             desktop: RefCell::default(),
             ahead: None,
+            cards: Vec::new(),
+            cards_state: State::NotAsked,
         })
     }
 
@@ -570,7 +585,7 @@ impl ZoneSource {
         let ahead = self.ahead == Some(session) && self.wake.is_none();
         if !ahead {
             self.end_session();
-            self.windows = None;
+            self.forget_windows();
         }
         self.cache.clear();
         // windows_ahead cleared the previous list. A poll between the key
@@ -581,9 +596,10 @@ impl ZoneSource {
             if ahead
                 && !self.windows_asked
                 && done.session == session
-                && let Outcome::Windows(list) = done.outcome
+                && let Outcome::Windows(list, cards) = done.outcome
             {
                 self.windows = Some(list);
+                self.cards = cards;
                 self.windows_asked = true;
             }
         }
@@ -608,7 +624,8 @@ impl ZoneSource {
         }
         self.cache = IdMap::default();
         self.ahead = None;
-        self.windows = None;
+        self.forget_windows();
+        self.cards = Vec::new();
         self.windows_asked = false;
         *self.desktop.get_mut() = IdMap::default();
         while self.done.try_recv().is_ok() {}
@@ -696,13 +713,17 @@ impl ZoneSource {
     }
 
     /// Only after both native results, once per window in this session.
+    /// Never for a shell band window: its zone is the whole card it shows.
     pub fn needs_panels(&self, id: u64) -> bool {
-        self.cache.get(&id).and_then(Entry::panel_input).is_some()
+        !self.is_band(id) && self.cache.get(&id).and_then(Entry::panel_input).is_some()
     }
 
     /// Shares the session's frozen pixels with the child-window worker. Called
     /// on readback completion, never from a mouse move.
     pub fn request_panels(&mut self, id: u64, bounds: Rect, grid: &Arc<LumaGrid>, above: &[Rect]) {
+        if self.is_band(id) {
+            return;
+        }
         let Some(entry) = self.cache.get_mut(&id) else {
             return;
         };
@@ -721,6 +742,7 @@ impl ZoneSource {
                 bounds,
                 above: above.to_vec(),
                 native: Arc::clone(native),
+                cards: Vec::new(),
             }),
             ahead: false,
         };
@@ -743,7 +765,7 @@ impl ZoneSource {
         // The session starts here for the workers: what the last one left queued is
         // skipped from now on, and this job is the new one's first.
         let session = self.session.fetch_add(1, Ordering::Relaxed) + 1;
-        self.windows = None;
+        self.forget_windows();
         self.windows_asked = false;
         self.ahead = Some(session);
         let _ = self.children.send(Job {
@@ -766,8 +788,59 @@ impl ZoneSource {
             return;
         }
         self.session.fetch_add(1, Ordering::Relaxed);
-        self.windows = None;
+        self.forget_windows();
         self.windows_asked = false;
+    }
+
+    fn forget_windows(&mut self) {
+        self.windows = None;
+        self.cards.clear();
+        self.cards_state = State::NotAsked;
+    }
+
+    /// True for a shell band window of this session's list ([`ZoneSource::request_cards`]).
+    fn is_band(&self, id: u64) -> bool {
+        self.cards.iter().any(|&(c, _)| c == id)
+    }
+
+    /// True once this session's window list holds shell band windows (the Search panel,
+    /// Start, a jump list) whose cards were not asked for yet: the overlay then reads its
+    /// frozen picture back for [`ZoneSource::request_cards`]. At idle none is shown.
+    pub fn needs_cards(&self) -> bool {
+        self.cards_state == State::NotAsked && !self.cards.is_empty()
+    }
+
+    /// Shares the session's frozen pixels (`grid`, covering `bounds`) with the child-window
+    /// worker, which narrows each shell band window of the list to the card it shows
+    /// ([`crate::Hug::cards`]). Once a session; called once the picture is read back,
+    /// never from a mouse move. [`ZoneSource::windows`] has the narrowed list after a
+    /// [`ZoneSource::poll`] that returned true: one spanning its monitor is out of reach
+    /// until then, and stays so if no card is found.
+    pub fn request_cards(&mut self, bounds: Rect, grid: &Arc<LumaGrid>) {
+        if !self.needs_cards() {
+            return;
+        }
+        let job = Job {
+            stage: Stage::Cards,
+            pointer: None,
+            session: self.session.load(Ordering::Relaxed),
+            id: 0,
+            window: Rect::default(),
+            wake: self.wake.clone(),
+            picture: Some(PanelJob {
+                grid: Arc::clone(grid),
+                bounds,
+                above: Vec::new(),
+                native: Arc::from([]),
+                cards: self.cards.clone(),
+            }),
+            ahead: false,
+        };
+        self.cards_state = if self.children.send(job).is_ok() {
+            State::Waiting
+        } else {
+            State::Done
+        };
     }
 
     /// Asks once per session for the top-level windows, listed on a worker thread as
@@ -825,9 +898,25 @@ impl ZoneSource {
             if done.session != session {
                 continue;
             }
-            if let Outcome::Windows(list) = done.outcome {
+            if let Outcome::Windows(list, cards) = done.outcome {
                 // A session's first list stands.
                 if self.windows.is_none() {
+                    self.windows = Some(list);
+                    self.cards = cards;
+                    changed = true;
+                }
+                continue;
+            }
+            if let Outcome::Cards(found) = done.outcome {
+                self.cards_state = State::Done;
+                if let Some(list) = &self.windows
+                    && !found.is_empty()
+                {
+                    // A new list, made while the old one still holds its memory: the
+                    // overlay knows a list by its address and length, and must take the
+                    // narrowed windows as a new one.
+                    let mut list = list.clone();
+                    crate::Hugged(found).apply(&mut list);
                     self.windows = Some(list);
                     changed = true;
                 }
@@ -860,7 +949,7 @@ impl ZoneSource {
                     }
                 }
                 (Stage::Children, _) => entry.children = State::Done,
-                (Stage::Windows | Stage::Wake, _) => continue,
+                (Stage::Windows | Stage::Wake | Stage::Cards, _) => continue,
                 (Stage::Parts | Stage::Browser, Outcome::Tree(tree) | Outcome::Page(tree, _)) => {
                     // Keep pixel-inferred panels when a late/retry parts pass is still sparse.
                     if entry.inferred_panels && done.panel_native.is_some() {
@@ -885,7 +974,10 @@ impl ZoneSource {
                     entry.tree = tree;
                     changed = true;
                 }
-                (Stage::Parts | Stage::Browser, Outcome::Nothing | Outcome::Windows(_)) => {
+                (
+                    Stage::Parts | Stage::Browser,
+                    Outcome::Nothing | Outcome::Windows(..) | Outcome::Cards(_),
+                ) => {
                     entry.parts = State::Done;
                     entry.parts_ahead = false;
                 }
@@ -1008,19 +1100,28 @@ fn children_worker(jobs: &Receiver<Job>, done: &Sender<Done>, session: &AtomicU6
         }
         if job.stage == Stage::Windows {
             // As `crate::window_snapshot` lists them.
+            // Its shell band windows wait for the frozen picture (`request_cards`).
             let (mut list, hug) = crate::window_snapshot_quick();
-            if let Some(hug) = hug {
+            let mut cards = Vec::new();
+            if let Some(mut hug) = hug {
+                cards = hug.take_cards();
                 hug.run_on(&mut hug_client).apply(&mut list);
             }
-            if !finish(done, &job, Stage::Windows, Outcome::Windows(list)) {
+            if !finish(done, &job, Stage::Windows, Outcome::Windows(list, cards)) {
                 return;
             }
             continue;
         }
         if let Some(picture) = &job.picture {
-            let outcome = picture.detect(job.window, snip_win::scale_percent_of(job.window));
+            let outcome = if job.stage == Stage::Cards {
+                let found =
+                    crate::windows::find_cards(&picture.cards, &picture.grid, picture.bounds);
+                Outcome::Cards(found.0)
+            } else {
+                picture.detect(job.window, snip_win::scale_percent_of(job.window))
+            };
             if job.session == session.load(Ordering::Relaxed)
-                && !finish(done, &job, Stage::Panels, outcome)
+                && !finish(done, &job, job.stage, outcome)
             {
                 return;
             }
@@ -3133,6 +3234,8 @@ mod tests {
                     windows_asked: false,
                     desktop: RefCell::default(),
                     ahead: None,
+                    cards: Vec::new(),
+                    cards_state: State::NotAsked,
                 };
                 source.begin_session(Arc::new(|| {}));
 
@@ -3615,6 +3718,8 @@ mod tests {
                     windows_asked: false,
                     desktop: RefCell::default(),
                     ahead: None,
+                    cards: Vec::new(),
+                    cards_state: State::NotAsked,
                 };
                 source.begin_session(Arc::new(|| {}));
 
@@ -4222,6 +4327,8 @@ mod tests {
             windows_asked: false,
             desktop: RefCell::default(),
             ahead: None,
+            cards: Vec::new(),
+            cards_state: State::NotAsked,
         };
         source.begin_session(Arc::new(|| {}));
         let window = rect(0, 0, 1200, 900);
@@ -4365,6 +4472,7 @@ mod tests {
             bounds: w,
             above: vec![],
             native: Arc::from(native.as_slice()),
+            cards: Vec::new(),
         };
         let Outcome::Tree(tree) = job.detect(w, 100) else {
             panic!("no panels")
@@ -4392,6 +4500,8 @@ mod tests {
             windows_asked: false,
             desktop: RefCell::default(),
             ahead: None,
+            cards: Vec::new(),
+            cards_state: State::NotAsked,
         };
         source.begin_session(Arc::new(|| {}));
         let bounds = rect(0, 0, 800, 600);
@@ -4445,6 +4555,7 @@ mod tests {
                 raw_depth: 0,
                 control: 0,
             }]),
+            cards: Vec::new(),
         };
         let Outcome::Tree(tree) = job.detect(window, 100) else {
             panic!("no panels")
@@ -4470,6 +4581,8 @@ mod tests {
             windows_asked: false,
             desktop: RefCell::default(),
             ahead: None,
+            cards: Vec::new(),
+            cards_state: State::NotAsked,
         };
         source.begin_session(Arc::new(|| {}));
         let bounds = rect(0, 0, 800, 600);
@@ -4751,6 +4864,8 @@ mod tests {
             windows_asked: false,
             desktop: RefCell::default(),
             ahead: None,
+            cards: Vec::new(),
+            cards_state: State::NotAsked,
         };
         let wakes = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&wakes);
@@ -4831,6 +4946,8 @@ mod tests {
             windows_asked: false,
             desktop: RefCell::default(),
             ahead: None,
+            cards: Vec::new(),
+            cards_state: State::NotAsked,
         };
         source.begin_session(Arc::new(|| {}));
         let (a, b, c) = (
@@ -4883,6 +5000,8 @@ mod tests {
             windows_asked: false,
             desktop: RefCell::default(),
             ahead: None,
+            cards: Vec::new(),
+            cards_state: State::NotAsked,
         };
         source.begin_session(Arc::new(|| {}));
         let a = rect(0, 0, 400, 300);
@@ -4915,6 +5034,8 @@ mod tests {
             windows_asked: false,
             desktop: RefCell::default(),
             ahead: None,
+            cards: Vec::new(),
+            cards_state: State::NotAsked,
         };
         (source, children_jobs, done_tx)
     }
@@ -4926,11 +5047,14 @@ mod tests {
             id: 0,
             window: Rect::default(),
             stage: Stage::Windows,
-            outcome: Outcome::Windows(vec![WindowInfo {
-                id,
-                bounds: rect(0, 0, 400, 300),
-                title: String::new(),
-            }]),
+            outcome: Outcome::Windows(
+                vec![WindowInfo {
+                    id,
+                    bounds: rect(0, 0, 400, 300),
+                    title: String::new(),
+                }],
+                Vec::new(),
+            ),
             panel_native: None,
         }
     }
@@ -5083,6 +5207,77 @@ mod tests {
         assert_eq!(listed_ids(&source), Some(vec![3]));
     }
 
+    /// Start's host spans the work area with no UI Automation parts: out of reach until
+    /// the card it shows is found in the frozen picture, which is then its zone. With no
+    /// card found it stays out of reach, and the window behind is hit as without it.
+    #[test]
+    fn a_spanning_band_window_is_its_card_or_out_of_reach() {
+        let screen = rect(0, 0, 1600, 1000);
+        let card = rect(600, 400, 1000, 980);
+        let hit = |source: &ZoneSource, x, y| {
+            let list = source.windows().unwrap();
+            list.iter()
+                .find(|w| w.bounds.contains(Point { x, y }))
+                .map(|w| w.id)
+        };
+        for (shown, want) in [(true, 5), (false, 7)] {
+            let (mut source, jobs, done) = source_without_workers();
+            source.windows_ahead();
+            let job = jobs.try_recv().unwrap();
+            let list = vec![
+                WindowInfo {
+                    id: 5,
+                    bounds: rect(0, 0, 0, 0),
+                    title: "Start".into(),
+                },
+                WindowInfo {
+                    id: 7,
+                    bounds: screen,
+                    title: String::new(),
+                },
+            ];
+            done.send(Done {
+                session: job.session,
+                id: 0,
+                window: Rect::default(),
+                stage: Stage::Windows,
+                outcome: Outcome::Windows(list, vec![(5, screen)]),
+                panel_native: None,
+            })
+            .unwrap();
+            source.begin_session(Arc::new(|| {}));
+            assert_eq!(
+                hit(&source, 800, 700),
+                Some(7),
+                "out of reach before its card"
+            );
+            assert!(source.needs_cards());
+            let luma = (0..1600 * 1000)
+                .map(|i| {
+                    let p = Point {
+                        x: i % 1600,
+                        y: i / 1600,
+                    };
+                    if shown && card.contains(p) { 45 } else { 30 }
+                })
+                .collect();
+            let grid = Arc::new(LumaGrid {
+                size: screen.size(),
+                luma,
+            });
+            source.request_cards(screen, &grid);
+            assert!(!source.needs_cards(), "asked once");
+            let (tx, rx) = channel();
+            tx.send(jobs.try_recv().unwrap()).unwrap();
+            drop(tx);
+            children_worker(&rx, &done, &source.session);
+            assert_eq!(source.poll(), shown);
+            assert_eq!(hit(&source, 800, 700), Some(want));
+            assert_eq!(hit(&source, 100, 100), Some(7));
+            assert!(!source.needs_panels(5));
+        }
+    }
+
     /// The idle trim frees the last session's trees, and leaves an open session's alone.
     #[test]
     fn zone_trees_go_on_the_idle_trim_but_not_during_a_session() {
@@ -5100,6 +5295,8 @@ mod tests {
             windows_asked: false,
             desktop: RefCell::default(),
             ahead: None,
+            cards: Vec::new(),
+            cards_state: State::NotAsked,
         };
         source.begin_session(Arc::new(|| {}));
         let a = rect(0, 0, 400, 300);

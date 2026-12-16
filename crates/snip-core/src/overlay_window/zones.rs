@@ -60,7 +60,7 @@ pub(super) const WM_OVERLAY_ZONES: u32 = WM_APP + 0x47;
 /// Only armed while waiting for the frozen picture of a sparse window.
 pub(super) const PANEL_TIMER: usize = 0x534E_504E;
 
-fn poll_later(hwnd: HWND) {
+pub(super) fn poll_later(hwnd: HWND) {
     // SAFETY: our own window, no callback. A failed timer leaves native zones intact.
     unsafe { SetTimer(Some(hwnd), PANEL_TIMER, 10, None) };
 }
@@ -175,6 +175,12 @@ pub(crate) trait ZoneProvider {
         false
     }
     fn request_panels(&mut self, _id: u64, _bounds: Rect, _grid: &Arc<LumaGrid>, _above: &[Rect]) {}
+    /// True while the window list's shell band windows wait for the frozen picture.
+    fn needs_cards(&self) -> bool {
+        false
+    }
+    /// Hands the frozen picture over: the shell band windows are narrowed to their cards.
+    fn request_cards(&mut self, _bounds: Rect, _grid: &Arc<LumaGrid>) {}
     /// Core is idle: what the last session gathered may go.
     fn trim_idle(&mut self) {}
 }
@@ -218,6 +224,12 @@ impl ZoneProvider for ZoneSource {
     }
     fn request_panels(&mut self, id: u64, bounds: Rect, grid: &Arc<LumaGrid>, above: &[Rect]) {
         ZoneSource::request_panels(self, id, bounds, grid, above);
+    }
+    fn needs_cards(&self) -> bool {
+        ZoneSource::needs_cards(self)
+    }
+    fn request_cards(&mut self, bounds: Rect, grid: &Arc<LumaGrid>) {
+        ZoneSource::request_cards(self, bounds, grid);
     }
     fn trim_idle(&mut self) {
         ZoneSource::trim_idle(self);
@@ -984,6 +996,7 @@ impl State {
         }
         self.prefetch_zones();
         self.zones_came(Instant::now());
+        self.poll_cards();
     }
 
     /// Space with no control focused and no menu open: where zones may show, mutes them for
@@ -1180,6 +1193,7 @@ impl State {
     /// magnetic edges' grid even when snapping itself is off. GPU mapping
     /// belongs on this thread, the divider search on the zones worker.
     pub(super) fn poll_panels(&mut self) {
+        self.poll_cards();
         if self.rectangle_zones != RectangleZones::Parts
             || !self
                 .session
@@ -1211,6 +1225,46 @@ impl State {
             MagneticPixels::Ready(grid) => src.request_panels(id, bounds, grid, &s.zones.occluders),
             MagneticPixels::Reading(_) => poll_later(first.hwnd),
             _ => {}
+        }
+    }
+
+    /// Shell band windows (the Search panel, Start, a jump list) wait for the frozen picture
+    /// to be narrowed to the cards they show: those of the provider's window list
+    /// ([`ZoneProvider::needs_cards`]) while zones may show, and those of Window mode's look
+    /// at what popups show ([`Overlay::hug_later`]). Only then is the picture read back,
+    /// as for the panels (on this thread, polled every 10 ms while the read is under way);
+    /// the cards are found off it. At idle no band window is listed, and this does nothing.
+    ///
+    /// [`Overlay::hug_later`]: super::Overlay::hug_later
+    pub(super) fn poll_cards(&mut self) {
+        let listed = self.session.as_ref().is_some_and(|s| self.zones_allowed(s))
+            && self
+                .zone_source
+                .as_ref()
+                .is_some_and(|src| src.needs_cards());
+        let (Some(s), Some(first)) = (&mut self.session, self.windows.first()) else {
+            return;
+        };
+        if !listed && s.card_picture.is_none() {
+            return;
+        }
+        let Some(frozen) = &s.frozen else { return };
+        let bounds = self.layout.virtual_bounds();
+        s.magnetic.start_pixels(frozen, bounds);
+        s.magnetic.poll_pixels(false);
+        match &s.magnetic.pixels {
+            MagneticPixels::Ready(grid) => {
+                if let Some(tx) = s.card_picture.take() {
+                    let _ = tx.send(Arc::clone(grid));
+                }
+                if listed && let Some(src) = &mut self.zone_source {
+                    src.request_cards(bounds, grid);
+                }
+            }
+            MagneticPixels::Reading(_) => poll_later(first.hwnd),
+            // The look goes on without the cards: panels keep their boxes.
+            MagneticPixels::Failed => s.card_picture = None,
+            MagneticPixels::Idle => {}
         }
     }
 

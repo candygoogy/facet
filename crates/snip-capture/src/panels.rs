@@ -70,6 +70,90 @@ pub(super) fn panels(
     out
 }
 
+/// A straight edge of a shell card at column x, covering [top, bottom), relative to the
+/// window ([`band_card`]).
+#[derive(Clone, Copy)]
+struct Run {
+    x: usize,
+    top: usize,
+    bottom: usize,
+}
+
+/// Most edges one side of [`band_card`] keeps: past this the picture is a pattern.
+const MAX_RUNS: usize = 1024;
+/// How far a card's tone may drift from one pixel to the next along its own edge: acrylic
+/// is a blur of what lies behind it, with a little noise.
+const CARD_DRIFT: u8 = 3;
+
+/// The card a shell band window shows (the Search panel, Start, a jump list): the
+/// `Windows.UI.Core.CoreWindow` spans a see-through margin around it, with no UI
+/// Automation parts and no child windows to say where it is, so it is found in the frozen
+/// picture (`grid`, covering `bounds`) inside the window's box `window`.
+///
+/// What lies behind the margin may be anything, so unlike [`panels`] an edge needs only
+/// its card side to hold: along a straight edge the card's outermost line of pixels
+/// changes smoothly (by at most [`CARD_DRIFT`] a pixel) and differs from what lies just
+/// outside on at least half of it. A left and a right edge of about the same span close
+/// into a card where a row along its top and one along its bottom do the same.
+///
+/// The card picked is the largest that covers at least an eighth of the box and a quarter
+/// of its height, sits at the foot of the box (its bottom within an eighth of the box's
+/// height of the box's bottom: these surfaces open from the taskbar), and holds the box's
+/// middle column or lies against its left or right side (Start beside a left-aligned
+/// taskbar). Smaller cards (Start's search box, a tile, a row) and a window behind the
+/// margin that happens to look like one are not it. `None` when nothing qualifies.
+pub(super) fn band_card(grid: &LumaGrid, bounds: Rect, window: Rect, scale: u32) -> Option<Rect> {
+    let region = bounds.intersect(&window)?;
+    if grid.size != bounds.size()
+        || u64::from(grid.size.w) * u64::from(grid.size.h) != grid.luma.len() as u64
+    {
+        return None;
+    }
+    let picture = Picture {
+        pixels: &grid.luma,
+        bounds,
+        above: &[],
+        scale: scale.clamp(100, 500),
+        cards: Vec::new(),
+        votes: Vec::new(),
+    };
+    let dip = |n: u32| n * picture.scale / 100;
+    if region.width() <= dip(80) || region.height() <= dip(48) {
+        return None;
+    }
+    let area = |r: Rect| u64::from(r.width()) * u64::from(r.height());
+    let middle = region.left + (region.width() / 2) as i32;
+    let fits = |card: Rect| {
+        area(card) * 8 >= area(region)
+            && card.height() * 4 >= region.height()
+            && region.bottom.abs_diff(card.bottom) <= region.height() / 8
+            && ((card.left..card.right).contains(&middle)
+                || card.left.abs_diff(region.left) <= dip(32)
+                || card.right.abs_diff(region.right) <= dip(32))
+    };
+    let lefts = picture.card_sides(region, true);
+    let rights = picture.card_sides(region, false);
+    let near = dip(16) as usize;
+    let mut best: Option<Rect> = None;
+    for left in &lefts {
+        for right in &rights {
+            if right.x < left.x + dip(80) as usize
+                || left.top.abs_diff(right.top) > near
+                || left.bottom.abs_diff(right.bottom) > near
+            {
+                continue;
+            }
+            if let Some(card) = picture.card_ends(region, *left, *right)
+                && fits(card)
+                && best.is_none_or(|b| area(card) > area(b))
+            {
+                best = Some(card);
+            }
+        }
+    }
+    best
+}
+
 /// Returns a 32-bit mask of columns in `0..32` where `|row_l[i] - row_r[i]| >= 2` and both
 /// `row_l[i]` and `row_r[i]` repeat identically on the rows `gap` above and below.
 ///
@@ -356,6 +440,107 @@ impl Picture<'_> {
         })
     }
 
+    /// The straight vertical edges of cards in `r` ([`band_card`]), with the card to the
+    /// right of the edge (`inside_right`, a left edge) or to its left. Rows are sampled
+    /// every 16 DIP; a step there is followed up and down along the card's side of the
+    /// edge while that line changes smoothly, and kept when it is at least 32 DIP long
+    /// with the step on at least half of its rows (where what lies behind the margin
+    /// matches the card, the step is missing for a while).
+    fn card_sides(&self, r: Rect, inside_right: bool) -> Vec<Run> {
+        let stride = self.bounds.width() as usize;
+        let pixels = &self.pixels[self.origin(r)..];
+        let (w, h) = (r.width() as usize, r.height() as usize);
+        let gap = 16 * self.scale as usize / 100;
+        let at = |x: usize, y: usize| pixels[y * stride + x];
+        let mut runs = Vec::new();
+        let mut until = vec![0; w];
+        for y in (gap..h.saturating_sub(gap)).step_by(gap) {
+            for (x, until) in until.iter_mut().enumerate().skip(1) {
+                if y < *until {
+                    continue;
+                }
+                let (inner, outer) = if inside_right { (x, x - 1) } else { (x - 1, x) };
+                if at(inner, y).abs_diff(at(outer, y)) < 3 {
+                    continue;
+                }
+                let step = |y: usize| at(inner, y).abs_diff(at(outer, y)) >= 2;
+                let smooth = |a: usize, b: usize| at(inner, a).abs_diff(at(inner, b)) <= CARD_DRIFT;
+                let mut steps = 1;
+                let (mut end, mut top) = (y, y);
+                while end > 0 && smooth(end - 1, end) {
+                    end -= 1;
+                    if step(end) {
+                        top = end;
+                        steps += 1;
+                    } else if top - end > gap {
+                        break;
+                    }
+                }
+                let (mut end, mut bottom) = (y, y + 1);
+                while end + 1 < h && smooth(end + 1, end) {
+                    end += 1;
+                    if step(end) {
+                        bottom = end + 1;
+                        steps += 1;
+                    } else if end + 1 - bottom > gap {
+                        break;
+                    }
+                }
+                *until = bottom;
+                if bottom - top >= 2 * gap && steps * 2 >= bottom - top {
+                    runs.push(Run { x, top, bottom });
+                    if runs.len() == MAX_RUNS {
+                        return runs;
+                    }
+                }
+            }
+        }
+        runs
+    }
+
+    /// The card a left and a right edge ([`Picture::card_sides`]) close, in desktop
+    /// coordinates: past its rounded corners (and a stretch where a side's step was
+    /// missing), a row along its top and one along its bottom where the card's line
+    /// changes smoothly across the middle of the card and differs from the row outside.
+    fn card_ends(&self, r: Rect, left: Run, right: Run) -> Option<Rect> {
+        let stride = self.bounds.width() as usize;
+        let pixels = &self.pixels[self.origin(r)..];
+        let reach = 40 * self.scale as usize / 100;
+        let span = right.x - left.x;
+        let edge = |inside: usize, outside: usize| {
+            let votes = (2..14)
+                .filter(|i| {
+                    let x = left.x + span * i / 16;
+                    let v = pixels[inside * stride + x];
+                    v.abs_diff(pixels[outside * stride + x]) >= 2
+                        && v.abs_diff(pixels[inside * stride + x - 1]) <= CARD_DRIFT
+                        && v.abs_diff(pixels[inside * stride + x + 1]) <= CARD_DRIFT
+                })
+                .count();
+            votes >= 10
+        };
+        let top = left.top.min(right.top);
+        let bottom = left.bottom.max(right.bottom);
+        let last = r.height() as usize - 1;
+        let mut y0 = (top.saturating_sub(reach).max(1)..=top)
+            .rev()
+            .find(|&y| edge(y, y - 1))?;
+        let mut y1 = (bottom..=(bottom + reach).min(last)).find(|&y| edge(y - 1, y))?;
+        // A one-pixel stroke gives two such rows: the outer one is the card's.
+        if y0 > 1 && edge(y0 - 1, y0 - 2) {
+            y0 -= 1;
+        }
+        if y1 < last && edge(y1, y1 + 1) {
+            y1 += 1;
+        }
+        Some(Rect {
+            left: r.left.saturating_add_unsigned(left.x as u32),
+            right: r.left.saturating_add_unsigned(right.x as u32),
+            top: r.top.saturating_add_unsigned(y0 as u32),
+            bottom: r.top.saturating_add_unsigned(y1 as u32),
+        })
+    }
+
     fn split(&mut self, r: Rect, depth: u16, out: &mut Vec<Zone>) {
         if depth > MAX_DEPTH || out.len() >= 96 {
             return;
@@ -582,6 +767,52 @@ mod tests {
             size: bounds.size(),
             luma,
         }
+    }
+
+    /// A shell card (rounded, with a one-pixel stroke, a faintly noisy acrylic fill and
+    /// content) inside a band window's box, over a busy background that for a stretch
+    /// matches its stroke; a flat window behind the margin, larger than the card but
+    /// clear of the foot of the box, is not taken for it.
+    #[test]
+    fn a_shell_card_on_a_busy_background_is_the_band_window_s_card() {
+        let screen = rect(0, 0, 1600, 1000);
+        let window = rect(100, 40, 1500, 960);
+        let card = rect(600, 420, 1000, 940);
+        let behind = rect(130, 60, 560, 780);
+        let rounded = |c: Rect, radius: i32, x: i32, y: i32| {
+            let dx = x - x.clamp(c.left + radius, c.right - 1 - radius);
+            let dy = y - y.clamp(c.top + radius, c.bottom - 1 - radius);
+            c.contains(Point { x, y }) && dx * dx + dy * dy <= radius * radius
+        };
+        let background = |x: i32, y: i32| {
+            let mut hash =
+                (x as u32).wrapping_mul(0x9e37_79b9) ^ (y as u32).wrapping_mul(0x85eb_ca6b);
+            hash ^= hash >> 15;
+            hash = hash.wrapping_mul(0x2c1b_3c6d);
+            hash ^= hash >> 12;
+            if behind.contains(Point { x, y }) {
+                200
+            } else if (600..620).contains(&y) && x < card.left {
+                75
+            } else {
+                (hash >> 24) as u8
+            }
+        };
+        let inner = rect(card.left + 1, card.top + 1, card.right - 1, card.bottom - 1);
+        let grid = image(screen, |x, y| {
+            if !rounded(card, 18, x, y) {
+                background(x, y)
+            } else if !rounded(inner, 17, x, y) {
+                75
+            } else if x > 650 && x < 950 && y > 480 && y < 880 && x % 60 < 36 && y % 60 < 36 {
+                210
+            } else {
+                40 + ((x * 7 + y * 13) % 2) as u8
+            }
+        });
+        assert_eq!(band_card(&grid, screen, window, 150), Some(card));
+        let bare = image(screen, background);
+        assert_eq!(band_card(&bare, screen, window, 150), None);
     }
 
     #[test]

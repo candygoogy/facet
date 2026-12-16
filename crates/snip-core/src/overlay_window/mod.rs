@@ -2177,6 +2177,9 @@ struct Session {
     /// The answer of Window mode's look at what frameless popups show, while it runs
     /// ([`Overlay::hug_later`]).
     hug: Option<std::sync::mpsc::Receiver<snip_capture::Hugged>>,
+    /// Hands the frozen picture to that look while shell band windows wait for it
+    /// ([`State::poll_cards`]).
+    card_picture: Option<std::sync::mpsc::Sender<Arc<LumaGrid>>>,
     /// `Some(monitor)` when the overlay opened over a full-screen app/game while recording
     /// game mode is enabled (with the app's monitor rect if known); `None` otherwise. Used
     /// to mark recordings started over that monitor with `quiet_game = true`.
@@ -4956,6 +4959,7 @@ impl State {
             last_pointer: cursor,
             windows_deferred,
             hug: None,
+            card_picture: None,
             full_screen_app,
             full_screen_game,
             open_full_screen_app: (bound_foreground, over_game),

@@ -3,10 +3,13 @@
 //! path: the overlay shows with each such window's own bounds, a thread asks UI Automation
 //! what it shows ([`snip_capture::Hug`], up to 150 ms per window from other processes), and
 //! the window is narrowed in the selection when the answer comes ([`WM_OVERLAY_HUGGED`]).
+//! Shell band windows (the Search panel, Start, a jump list) are narrowed in the same
+//! answer to the cards they show in the frozen picture, which the overlay reads back and
+//! hands to the thread ([`State::poll_cards`]).
 
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
-use snip_capture::{Hug, Hugged};
+use snip_capture::{Hug, Hugged, LumaGrid};
 use snip_geometry::Outcome;
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -26,14 +29,25 @@ impl Overlay {
         let mut state = self.state.borrow_mut();
         let hwnd = state.windows.first().map(|w| w.hwnd.0 as isize);
         let test_mode = state.test_mode;
+        let bounds = state.layout.virtual_bounds();
         let (Some(s), Some(hwnd)) = (state.session.as_mut(), hwnd) else {
             return;
         };
         let (tx, rx) = mpsc::channel();
+        let cards = hug.wants_picture().then(|| hug.clone());
+        let wants = cards.is_some();
+        let (picture_tx, picture_rx) = mpsc::channel::<Arc<LumaGrid>>();
         let spawned = std::thread::Builder::new()
             .name("snip-hug".into())
             .spawn(move || {
-                let _ = tx.send(hug.run());
+                let mut narrowed = hug.run();
+                // No picture (a failed read, the session over): panels keep their boxes.
+                if let Some(cards) = cards
+                    && let Ok(grid) = picture_rx.recv()
+                {
+                    narrowed.0.extend(cards.cards(&grid, bounds).0);
+                }
+                let _ = tx.send(narrowed);
                 if test_mode {
                     return;
                 }
@@ -49,7 +63,14 @@ impl Overlay {
                 };
             });
         match spawned {
-            Ok(_) => s.hug = Some(rx),
+            Ok(_) => {
+                s.hug = Some(rx);
+                if wants {
+                    s.card_picture = Some(picture_tx);
+                    // Read back from a timer, off the open's path.
+                    super::zones::poll_later(HWND(hwnd as *mut core::ffi::c_void));
+                }
+            }
             Err(e) => warn!("overlay: the look at what popups show cannot start: {e}"),
         }
     }

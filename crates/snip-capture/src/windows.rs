@@ -1,5 +1,6 @@
 //! The windows on screen, for Window mode.
 
+use crate::LumaGrid;
 use snip_geometry::{Rect, WindowInfo};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
@@ -46,6 +47,10 @@ pub fn window_snapshot() -> Vec<WindowInfo> {
 /// its own bounds, and the [`Hug`] that narrows it comes along (`None` when there is none),
 /// to be run off the caller's thread so the look (up to 150 ms per window, from other
 /// processes) holds up nothing.
+///
+/// A shell band window (the Search panel, Start, a jump list: [`shell_band_windows`]) is
+/// narrowed instead to the card it shows in the frozen picture ([`Hug::cards`]); until
+/// then it keeps its box, but for one spanning its monitor ([`listed_bounds`]).
 pub fn window_snapshot_quick() -> (Vec<WindowInfo>, Option<Hug>) {
     let mut state = CollectState {
         virtual_screen: virtual_screen_bounds(),
@@ -58,34 +63,33 @@ pub fn window_snapshot_quick() -> (Vec<WindowInfo>, Option<Hug>) {
     let CollectState {
         virtual_screen,
         mut windows,
-        mut clear_margin,
+        clear_margin,
     } = state;
+    let mut cards = Vec::new();
     let band = shell_band_windows().filter(|&h| shown(h)).filter_map(|h| {
-        let (raw, bounds) = describe(h, virtual_screen)?;
-        if spans_its_monitor(bounds, snip_win::monitor_bounds_of(bounds)) {
-            return None;
-        }
+        let (_, bounds) = describe(h, virtual_screen)?;
         let id = h.0 as usize as u64;
-        if may_be_clear_margin(h, raw, bounds) && !clear_margin.iter().any(|&(c, _)| c == id) {
-            clear_margin.push((id, bounds));
-        }
+        // UI Automation has nothing on these: the picture narrows them.
+        cards.push((id, bounds));
         Some(WindowInfo {
             id,
-            bounds,
+            bounds: listed_bounds(bounds, snip_win::monitor_bounds_of(bounds)),
             title: title(h),
         })
     });
     put_in_front(&mut windows, band, |a, b| a.id == b.id);
     let asked = clear_margin;
-    let hug = (!asked.is_empty()).then_some(Hug { asked });
+    let hug = (!asked.is_empty() || !cards.is_empty()).then_some(Hug { asked, cards });
     (windows, hug)
 }
 
 /// The frameless popups of a [`window_snapshot_quick`] that may show less than their bounds
-/// (each by id, with those bounds), for [`Hug::run`].
+/// (each by id, with those bounds), for [`Hug::run`], and its shell band windows, each by
+/// id with its box, for [`Hug::cards`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hug {
     asked: Vec<(u64, Rect)>,
+    cards: Vec<(u64, Rect)>,
 }
 
 /// What [`Hug::run`] found: the windows narrowed to what they show, by id.
@@ -131,6 +135,26 @@ impl Hug {
         }
     }
 
+    /// True when shell band windows wait for the frozen picture ([`Hug::cards`]).
+    pub fn wants_picture(&self) -> bool {
+        !self.cards.is_empty()
+    }
+
+    /// Narrows each shell band window to the card it shows in `grid`, the frozen picture
+    /// of `bounds` (as the frozen screen's luma read back). One whose card is not found
+    /// is left out of the answer: a panel keeps its box, and one spanning its monitor
+    /// stays out of reach ([`listed_bounds`]). Scans each window's box in the picture (a
+    /// whole work area for Start): call it off the UI thread.
+    pub fn cards(&self, grid: &LumaGrid, bounds: Rect) -> Hugged {
+        find_cards(&self.cards, grid, bounds)
+    }
+
+    /// The shell band windows, for the zone worker, which narrows them once the overlay
+    /// has the frozen picture.
+    pub(crate) fn take_cards(&mut self) -> Vec<(u64, Rect)> {
+        std::mem::take(&mut self.cards)
+    }
+
     /// Leaves out Facet's own windows and the shell's desktop; true when any is left.
     fn keep_others(&mut self) -> bool {
         let own = std::process::id();
@@ -171,6 +195,20 @@ impl Hugged {
     }
 }
 
+/// Each of the shell band windows `cards` (id and box) narrowed to the card it shows in
+/// `grid`, the picture of `bounds`, where one is found.
+pub(crate) fn find_cards(cards: &[(u64, Rect)], grid: &LumaGrid, bounds: Rect) -> Hugged {
+    Hugged(
+        cards
+            .iter()
+            .filter_map(|&(id, window)| {
+                let scale = snip_win::scale_percent_of(window);
+                crate::panels::band_card(grid, bounds, window, scale).map(|card| (id, card))
+            })
+            .collect(),
+    )
+}
+
 /// Like [`window_snapshot`], returning only visible frame bounds without querying window
 /// titles (`GetWindowTextW`) or allocating `String`s. Used by magnetic edges when the
 /// overlay opens in non-Window modes.
@@ -200,12 +238,9 @@ pub fn window_rects_snapshot() -> Vec<Rect> {
 /// `EnumWindows` never gives, though a `FindWindowExW` walk does. The class filter runs in
 /// the kernel, so the walk touches only these few windows. It also keeps out
 /// `XamlExplorerHostIslandWindow`, the taskbar's hover-preview host: it spans its monitor
-/// with an empty UI Automation tree, so [`Hug`] could not narrow it and it would be a
-/// whole-screen zone. For the same reason the callers leave out a band window that spans
-/// nearly its whole monitor ([`spans_its_monitor`]): with Search or Start open,
-/// `StartMenuExperienceHost`'s "Start" host is shown with the bounds of the monitor's work
-/// area, and where [`Hug`] cannot narrow it (or before it has) it would be one zone over
-/// every window; the panels it shows stay listed as their own band windows. Closed, these
+/// with an empty UI Automation tree and no card to find, so it would be a whole-screen
+/// zone. These windows have no UI Automation parts and no child windows either: each is
+/// narrowed to the card it shows in the frozen picture ([`Hug::cards`]). Closed, these
 /// surfaces are cloaked or empty, and [`describe`] drops them. A window closed during the
 /// walk ends it early.
 fn shell_band_windows() -> impl Iterator<Item = HWND> {
@@ -226,10 +261,27 @@ fn shell_band_windows() -> impl Iterator<Item = HWND> {
     })
 }
 
+/// The bounds a shell band window with box `bounds` is listed with until its card is
+/// known: its box, or an empty rectangle at its corner, which no point hits, for one that
+/// spans its monitor ([`spans_its_monitor`]). Start's host is shown over the monitor's
+/// whole work area; as a zone it would cover every window there, so only its card, once
+/// found, makes it one.
+fn listed_bounds(bounds: Rect, monitor: Option<Rect>) -> Rect {
+    if spans_its_monitor(bounds, monitor) {
+        Rect {
+            right: bounds.left,
+            bottom: bounds.top,
+            ..bounds
+        }
+    } else {
+        bounds
+    }
+}
+
 /// True for a shell band window that spans nearly all of `monitor` (at least 90 % of its
-/// width and of its height), such as Start's host over the whole work area: as a zone it
-/// would cover every window on that monitor. A panel (a jump list, Search, the narrow
-/// Notification Centre) stays. No monitor found keeps the window.
+/// width and of its height), such as Start's host over the whole work area. A panel (a
+/// jump list, Search, the narrow Notification Centre) does not. No monitor found keeps the
+/// window as it is.
 fn spans_its_monitor(bounds: Rect, monitor: Option<Rect>) -> bool {
     monitor.is_some_and(|m| {
         u64::from(bounds.width()) * 10 >= u64::from(m.width()) * 9
@@ -563,16 +615,23 @@ mod tests {
         assert_eq!(empty, [5, 6]);
     }
 
-    /// Start's host over the monitor's work area would be one zone over every window and is
-    /// left out; the jump list, Search and Notification Centre panels stay.
+    /// Start's host over the monitor's work area would be one zone over every window: until
+    /// its card is known no point hits it. The jump list, Search and Notification Centre
+    /// panels keep their boxes.
     #[test]
-    fn a_band_window_spanning_its_monitor_is_left_out() {
+    fn a_band_window_spanning_its_monitor_is_listed_out_of_reach() {
         let monitor = Some(rect(0, 0, 3840, 2160));
-        assert!(spans_its_monitor(rect(0, 0, 3840, 2088), monitor));
-        assert!(!spans_its_monitor(rect(3000, 1699, 3477, 2088), monitor));
-        assert!(!spans_its_monitor(rect(1276, 753, 2563, 2088), monitor));
-        assert!(!spans_its_monitor(rect(3300, 0, 3840, 2088), monitor));
-        assert!(!spans_its_monitor(rect(0, 0, 3840, 2088), None));
+        let start = listed_bounds(rect(0, 0, 3840, 2088), monitor);
+        assert!(start.is_empty());
+        for panel in [
+            rect(1837, 1851, 2314, 2088),
+            rect(1276, 753, 2563, 2088),
+            rect(3300, 0, 3840, 2088),
+        ] {
+            assert_eq!(listed_bounds(panel, monitor), panel);
+        }
+        let unknown = rect(0, 0, 3840, 2088);
+        assert_eq!(listed_bounds(unknown, None), unknown);
     }
 
     #[test]
