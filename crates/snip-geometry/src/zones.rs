@@ -398,9 +398,10 @@ impl ZoneTree {
     ///
     /// Each zone is clipped to the window; empty ones and ones under the floor
     /// ([`ZoneScale::large_enough`]) are dropped. A zone's parent is the deepest zone that
-    /// holds it whole (the topmost of equally deep ones). A zone that is one level with its
+    /// holds it whole (the topmost of equally deep ones). A web menu's parts stay with it
+    /// over a deeper background branch. A zone that is one level with its
     /// parent ([`ZoneScale::near`]) collapses into it: the parent keeps its rectangle, the
-    /// inner control wins unless it is text or the parent is the top-level window.
+    /// inner control wins except for text, a menu's matching group or the top-level window.
     /// Among overlapping siblings, one later in `inner` is on top.
     pub fn at_scale(
         window: Rect,
@@ -459,28 +460,56 @@ impl ZoneTree {
         // Zones that cover every cell are listed once here instead of in each cell.
         let mut everywhere: Vec<u32> = Vec::new();
         let mut links: Vec<(u32, usize)> = Vec::with_capacity(count * 2);
+        let mut wrapped_menus: Vec<usize> = Vec::new();
         for (i, zone) in input {
             let r = &zone.rect;
-            let mut parent = 0usize;
-            let mut best = None;
-            let mut consider = |c: usize| {
-                if holds(&zones[c].rect, r) {
-                    let key = (zones[c].depth, order[c]);
-                    if best.is_none_or(|b| key > b) {
-                        best = Some(key);
-                        parent = c;
+            // The deepest placed zone holding `r` whose input order is at least `from` (the
+            // topmost among equals), else the window.
+            let deepest = |from: u32| {
+                let mut parent = 0usize;
+                let mut best = None;
+                let mut consider = |c: usize| {
+                    if order[c] >= from && holds(&zones[c].rect, r) {
+                        let key = (zones[c].depth, order[c]);
+                        if best.is_none_or(|b| key > b) {
+                            best = Some(key);
+                            parent = c;
+                        }
                     }
+                };
+                for &c in &everywhere {
+                    consider(c as usize);
                 }
+                let mut l = heads[grid.cell(r.left, r.top)];
+                while let Some(&(c, next)) = links.get(l) {
+                    consider(c as usize);
+                    l = next;
+                }
+                parent
             };
-            for &c in &everywhere {
-                consider(c as usize);
-            }
-            let mut l = heads[grid.cell(r.left, r.top)];
-            while let Some(&(c, next)) = links.get(l) {
-                consider(c as usize);
-                l = next;
+            let mut parent = deepest(0);
+            // A sidebar behind a popup menu can hold a part of the menu (a row, its text,
+            // the header) but miss the menu by a few pixels. The part stays in the later
+            // menu branch, which is on top: the deepest holder from the menu on.
+            if let Some(menu) = wrapped_menus
+                .iter()
+                .copied()
+                .filter(|&m| {
+                    order[parent] < order[m] && order[m] < i as u32 && holds(&zones[m].rect, r)
+                })
+                .max_by_key(|&m| order[m])
+            {
+                parent = deepest(order[menu]);
             }
             if scale.near(&zones[parent].rect, r) {
+                // Chromium wraps the rows in a Group identical to the Menu.
+                if zones[parent].control == 50_009
+                    && zone.control == 50_026
+                    && zones[parent].rect == *r
+                {
+                    wrapped_menus.push(parent);
+                    continue;
+                }
                 zones[parent].merge_inner(zone);
                 continue;
             }
@@ -1153,6 +1182,47 @@ mod tests {
                 [window, upper, child],
             );
         }
+    }
+
+    #[test]
+    fn web_menu_rows_stay_with_the_menu_over_a_deeper_sidebar() {
+        let page = rect(279, 227, 2625, 1397);
+        let menu = rect(291, 873, 699, 1334);
+        let row = rect(300, 1282, 690, 1325);
+        let check = rect(300, 1236, 690, 1279);
+        let part = |rect, parent, control| RawPart {
+            rect,
+            parent,
+            control,
+            skip: false,
+        };
+        // Edge at 150%. The sidebar list holds the row but ends 4 px above the menu.
+        let parts = clip_parts_to_ancestors(
+            page,
+            &[
+                part(page, None, 50_030),
+                part(rect(279, 227, 711, 1397), Some(0), 50_026),
+                part(rect(279, 294, 710, 1330), Some(1), 50_026),
+                part(rect(291, 606, 695, 1330), Some(2), 50_026),
+                part(rect(291, 1122, 695, 1330), Some(3), 50_008),
+                part(menu, Some(0), 50_026),
+                part(menu, Some(5), 50_009),
+                part(menu, Some(6), 50_026),
+                part(row, Some(7), 50_011),
+                // A checkbox item is not a MenuItem, yet it belongs to the menu too.
+                part(check, Some(7), 50_002),
+            ],
+        );
+        let scale = ZoneScale::new(150);
+        let tree = ZoneTree::at_scale(page, parts, scale);
+        let mut chain = tree.chain(Point { x: 495, y: 1303 });
+        let mut level = ZoneLevel::default();
+        assert_eq!(level.build(&mut chain, scale).unwrap().rect, row);
+        let up = level.wheel(&chain, 1).unwrap();
+        assert_eq!((up.rect, up.control), (menu, 50_009));
+        let chain = tree.chain(Point { x: 495, y: 1257 });
+        assert_eq!(chain.last().map(|z| z.rect), Some(check));
+        assert!(chain.iter().any(|z| z.rect == menu && z.control == 50_009));
     }
 
     #[test]
