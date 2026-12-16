@@ -57,6 +57,7 @@ pub(super) fn panels(
                 rect,
                 kind: ZoneKind::Part,
                 depth: 1,
+                raw_depth: 0,
                 control: 50_033,
             });
         }
@@ -373,6 +374,7 @@ impl Picture<'_> {
                 rect,
                 kind: ZoneKind::Part,
                 depth,
+                raw_depth: 0,
                 control: 50_033,
             });
             self.split(rect, depth + 1, out);

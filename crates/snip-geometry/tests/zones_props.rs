@@ -18,6 +18,7 @@ fn zone(rect: Rect, child: bool, control: u16) -> Zone {
             ZoneKind::Part
         },
         depth: 0,
+        raw_depth: 0,
         control: if child { 0 } else { control },
     }
 }
@@ -50,6 +51,7 @@ fn chain() -> impl Strategy<Value = Vec<Zone>> {
                 rect: r,
                 kind: ZoneKind::Window,
                 depth: 0,
+                raw_depth: 0,
                 control: 0,
             }];
             for (l, t, rr, b, child, control) in insets {

@@ -154,12 +154,6 @@ impl ZoneScale {
     }
 }
 
-/// Generic container control types (unread 0, Custom, Group, Window, Pane) that should not
-/// overwrite a more specific equal-rect, equal-depth sibling during near-rect merging.
-fn is_generic_container(control: u16) -> bool {
-    matches!(control, 0 | 50_025 | 50_026 | 50_032 | 50_033)
-}
-
 /// One UI Automation element from a window snapshot, in pre-order (every parent before its
 /// children), before clipping to its ancestors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,42 +190,47 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
     if root_clip.is_empty() || raw.is_empty() {
         return Vec::new();
     }
-    // Per element: the clip and emitted depth it passes to its children (empty clip for none;
-    // depth 0 at the top-level window so emitted depths form a valid pre-order tree).
-    let mut clips: Vec<(Rect, u16)> = Vec::with_capacity(raw.len());
+    // Per element: the clip, emitted depth (0 at the top-level window so emitted depths form
+    // a valid pre-order tree), and raw pre-collapse depth it passes to its children.
+    let mut clips: Vec<(Rect, u16, u16)> = Vec::with_capacity(raw.len());
     let mut out = Vec::with_capacity(raw.len());
     let none = Rect::default();
     for (i, part) in raw.iter().enumerate() {
-        let (pclip, pdepth) = match part.parent {
-            None => (root_clip, 0u16),
-            Some(p) if p < i => clips[p],
-            Some(_) => (none, 0u16),
+        let (pclip, pdepth, raw_depth) = match part.parent {
+            None => (root_clip, 0u16, 1u16),
+            Some(p) if p < i => (clips[p].0, clips[p].1, clips[p].2.saturating_add(1)),
+            Some(_) => (none, 0u16, 1u16),
         };
         if part.skip || pclip.is_empty() {
-            clips.push((none, pdepth));
+            clips.push((none, pdepth, raw_depth));
             continue;
         }
         if part.rect.is_empty() {
             // A bar with no bounds is hidden (Edge's favourites bar off the new-tab page),
             // and its contents keep stale bounds; a plain wrapper with none is structure.
-            clips.push((if is_bar(part.control) { none } else { pclip }, pdepth));
+            clips.push((
+                if is_bar(part.control) { none } else { pclip },
+                pdepth,
+                raw_depth,
+            ));
             continue;
         }
         let Some(rect) = part.rect.intersect(&pclip) else {
-            clips.push((none, pdepth));
+            clips.push((none, pdepth, raw_depth));
             continue;
         };
         if zone_large_enough(&rect) {
             let depth = pdepth.saturating_add(1);
-            clips.push((rect, depth));
+            clips.push((rect, depth, raw_depth));
             out.push(Zone {
                 rect,
                 kind: ZoneKind::Part,
                 depth,
+                raw_depth,
                 control: part.control,
             });
         } else {
-            clips.push((none, pdepth));
+            clips.push((none, pdepth, raw_depth));
         }
     }
     out
@@ -248,22 +247,32 @@ pub struct Zone {
     /// How deep it sits: 0 for the top-level window. A [`ZoneTree`] sets it to the zone's
     /// nesting level by containment; sources fill in their own nesting as a hint.
     pub depth: u16,
+    /// Pre-collapse UI Automation tree depth (counting skipped empty-bounds wrappers), used
+    /// only by [`ZoneTree::at_scale`] to tie-break equal-area zones. `0` when unset (falls
+    /// back to [`Zone::depth`]), and cleared to `0` once placed in a [`ZoneTree`].
+    pub raw_depth: u16,
     /// A part's UI Automation ControlType id (`UIA_ButtonControlTypeId` is 50000); 0 for a
     /// window or a child window. Only the type is kept, never the element's name or value.
     pub control: u16,
 }
 
 impl Zone {
+    /// Source depth used by [`ZoneTree::at_scale`] to tie-break equal-area zones.
+    fn sort_depth(self) -> u16 {
+        if self.raw_depth != 0 {
+            self.raw_depth
+        } else {
+            self.depth
+        }
+    }
+
     /// A label filling a control is still part of that control. Losing its
     /// type would demote the whole rectangle to a wheel-only text level.
-    /// Returns `true` when `self`'s kind/control was replaced by `inner`.
-    fn merge_inner(&mut self, inner: Zone) -> bool {
+    fn merge_inner(&mut self, inner: Zone) {
         if self.kind != ZoneKind::Window && inner.control != 50_020 {
             self.kind = inner.kind;
             self.control = inner.control;
-            return true;
         }
-        false
     }
 
     /// What the zone is, in everyday words, for the breadcrumb the wheel shows: "Window",
@@ -402,6 +411,7 @@ impl ZoneTree {
             rect: window,
             kind: ZoneKind::Window,
             depth: 0,
+            raw_depth: 0,
             control: 0,
         };
         let bridge_px = scale.min_side_px;
@@ -429,14 +439,12 @@ impl ZoneTree {
         // Larger first, so every parent is placed before its children; among equals, outer
         // kind and shallower source depth come first, then input order. Input orders are
         // distinct, so an unstable sort gives the same order.
-        input
-            .sort_unstable_by_key(|(i, z)| (std::cmp::Reverse(area(&z.rect)), z.kind, z.depth, *i));
+        input.sort_unstable_by_key(|(i, z)| {
+            (std::cmp::Reverse(area(&z.rect)), z.kind, z.sort_depth(), *i)
+        });
         let mut zones = Vec::with_capacity(count + 1);
         zones.push(root);
-        // Per placed zone: the input depth of the zone whose control it currently holds,
-        // its input order (to keep children in it) and its parent.
-        let mut source_depth = Vec::with_capacity(count + 1);
-        source_depth.push(0u16);
+        // Per placed zone: its input order (to keep children in it) and its parent.
         let mut order = Vec::with_capacity(count + 1);
         order.push(0u32);
         let mut parents = Vec::with_capacity(count + 1);
@@ -473,27 +481,18 @@ impl ZoneTree {
                 l = next;
             }
             if scale.near(&zones[parent].rect, r) {
-                // Keep a more specific control (e.g. a Button emitted at the same depth
-                // after an empty wrapper was dropped) from being overwritten by an
-                // identical-rect, identical-depth generic container sibling, without
-                // disturbing input order or deeper child merges.
-                let keep_specific_sibling = zone.rect == zones[parent].rect
-                    && zone.kind == zones[parent].kind
-                    && zone.depth == source_depth[parent]
-                    && zones[parent].control != 50_020
-                    && !is_generic_container(zones[parent].control)
-                    && is_generic_container(zone.control);
-                if !keep_specific_sibling && zones[parent].merge_inner(zone) {
-                    source_depth[parent] = source_depth[parent].max(zone.depth);
-                }
+                zones[parent].merge_inner(zone);
                 continue;
             }
             let Ok(id) = u32::try_from(zones.len()) else {
                 break;
             };
             let depth = zones[parent].depth.saturating_add(1);
-            zones.push(Zone { depth, ..zone });
-            source_depth.push(zone.depth);
+            zones.push(Zone {
+                depth,
+                raw_depth: 0,
+                ..zone
+            });
             order.push(i as u32);
             parents.push(parent as u32);
             let (c0, r0) = grid.col_row(r.left, r.top);
@@ -1035,6 +1034,7 @@ mod tests {
             rect: r,
             kind,
             depth: 0,
+            raw_depth: 0,
             control: 0,
         }
     }
@@ -1290,6 +1290,7 @@ mod tests {
                 rect: rect(0, 0, w as i32, h as i32),
                 kind: ZoneKind::Part,
                 depth: 0,
+                raw_depth: 0,
                 control,
             };
             let long = area_px.div_ceil(side);
@@ -1350,6 +1351,7 @@ mod tests {
             rect: r,
             kind: ZoneKind::Part,
             depth: 0,
+            raw_depth: 0,
             control,
         };
         let window = rect(0, 0, 2400, 1500);
@@ -1409,6 +1411,7 @@ mod tests {
                 rect: r,
                 kind: ZoneKind::Part,
                 depth: 0,
+                raw_depth: 0,
                 control,
             };
             let px = |dip: i32| dip * scale as i32 / 100;
@@ -1576,12 +1579,14 @@ mod tests {
                     rect: rect(100, 100, 300, 200),
                     kind: ZoneKind::Child,
                     depth: 1,
+                    raw_depth: 0,
                     control: 0,
                 },
                 Zone {
                     rect: rect(103, 104, 296, 197),
                     kind: ZoneKind::Part,
                     depth: 2,
+                    raw_depth: 0,
                     control: 50_000,
                 },
                 // Differs by 5 px on one side: kept as a separate level.
@@ -1589,6 +1594,7 @@ mod tests {
                     rect: rect(100, 100, 295, 200),
                     kind: ZoneKind::Part,
                     depth: 3,
+                    raw_depth: 0,
                     control: 50_020,
                 },
                 // Container equal to its only child: skipped, inner kind wins.
@@ -1596,12 +1602,14 @@ mod tests {
                     rect: rect(400, 100, 600, 200),
                     kind: ZoneKind::Part,
                     depth: 1,
+                    raw_depth: 0,
                     control: 50_026,
                 },
                 Zone {
                     rect: rect(400, 100, 600, 200),
                     kind: ZoneKind::Part,
                     depth: 2,
+                    raw_depth: 0,
                     control: 50_000,
                 },
                 // Under 12 px on a side: dropped.
@@ -1805,6 +1813,7 @@ mod tests {
             rect: r,
             kind: ZoneKind::Part,
             depth: 0,
+            raw_depth: 0,
             control,
         };
         let window = rect(1025, 0, 3840, 2114);
@@ -1908,6 +1917,7 @@ mod tests {
             rect: r,
             kind: ZoneKind::Part,
             depth: 0,
+            raw_depth: 0,
             control: 50_000,
         };
         let window = rect(0, 0, 3021, 2088);
@@ -1961,6 +1971,7 @@ mod tests {
             rect: r,
             kind: ZoneKind::Part,
             depth: 0,
+            raw_depth: 0,
             control,
         };
         let scale = ZoneScale::new(150);
@@ -2071,6 +2082,7 @@ mod tests {
             rect,
             kind: ZoneKind::Part,
             depth: 1,
+            raw_depth: 0,
             control,
         };
         let btn_a = rect(100, 100, 200, 140);
@@ -2099,5 +2111,78 @@ mod tests {
         let picked_a = ZoneLevel::default().build(&mut a_only, scale);
         assert_eq!(picked_a.map(|z| z.rect), Some(btn_a));
         assert_eq!(picked_a.map(|z| z.control), Some(50_000));
+    }
+
+    #[test]
+    fn near_outer_pane_keeps_button_under_empty_wrapper_over_identical_sibling_pane() {
+        let raw = |rect, parent, control| RawPart {
+            rect,
+            parent,
+            control,
+            skip: false,
+        };
+        let outer = rect(99, 99, 141, 133); // 42x34
+        let inner = rect(100, 100, 140, 132); // 40x32, near outer (1 px per edge)
+        // A 42x34 Pane containing a 40x32 Button under an empty wrapper plus an identical
+        // 40x32 sibling Pane: both inner controls emit at depth 2 and merge into the near
+        // outer Pane, so the Button's greater raw UIA depth (3 vs 2) must make it win.
+        let parts = clip_parts_to_ancestors(
+            WINDOW,
+            &[
+                raw(outer, None, 50_033),
+                raw(Rect::default(), Some(0), 50_033),
+                raw(inner, Some(1), 50_000),
+                raw(inner, Some(0), 50_033),
+            ],
+        );
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].depth, 1);
+        assert_eq!(parts[1].depth, 2);
+        assert_eq!(parts[2].depth, 2);
+
+        let scale = ZoneScale::new(100);
+        let tree = ZoneTree::at_scale(WINDOW, parts, scale);
+        let mut chain = tree.chain(Point { x: 120, y: 116 });
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[1].rect, outer);
+        assert_eq!(
+            chain[1].control, 50_000,
+            "Button under empty wrapper must win near-rect merge over identical sibling Pane"
+        );
+        assert!(scale.worth_default(&chain[1]));
+        let picked = ZoneLevel::default().build(&mut chain, scale);
+        assert_eq!(picked.map(|z| z.rect), Some(outer));
+        assert_eq!(picked.map(|z| z.control), Some(50_000));
+    }
+
+    #[test]
+    fn equal_area_progress_bar_followed_by_identical_sibling_pane_lights_pane_on_hover() {
+        let raw = |rect, parent, control| RawPart {
+            rect,
+            parent,
+            control,
+            skip: false,
+        };
+        let bar = rect(100, 100, 300, 124); // 200x24
+        // An ordinary 200x24 ProgressBar followed by an identical sibling Pane at the same
+        // raw depth: pre-f90343d8 lets the later sibling Pane win the merge and light on hover.
+        let parts =
+            clip_parts_to_ancestors(WINDOW, &[raw(bar, None, 50_012), raw(bar, None, 50_033)]);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].depth, 1);
+        assert_eq!(parts[1].depth, 1);
+
+        let scale = ZoneScale::new(100);
+        let tree = ZoneTree::at_scale(WINDOW, parts, scale);
+        let mut chain = tree.chain(Point { x: 200, y: 112 });
+        assert_eq!(chain.len(), 2);
+        assert_eq!(
+            chain[1].control, 50_033,
+            "later identical sibling Pane must win equal-depth merge over ProgressBar"
+        );
+        assert!(scale.worth_default(&chain[1]));
+        let picked = ZoneLevel::default().build(&mut chain, scale);
+        assert_eq!(picked.map(|z| z.rect), Some(bar));
+        assert_eq!(picked.map(|z| z.control), Some(50_033));
     }
 }

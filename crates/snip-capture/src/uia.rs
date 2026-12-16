@@ -634,6 +634,7 @@ mod tests {
                 bottom: height,
             },
             depth,
+            raw_depth: 0,
             control,
             kind: ZoneKind::Part,
         };
@@ -677,6 +678,7 @@ mod tests {
             rect: host,
             kind: ZoneKind::Child,
             depth: 1,
+            raw_depth: 0,
             control: 0,
         };
         let frame = Rect {

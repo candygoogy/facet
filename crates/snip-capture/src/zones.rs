@@ -164,6 +164,7 @@ impl ChildState {
                 rect: clip,
                 kind: ZoneKind::Child,
                 depth: 1,
+                raw_depth: 0,
                 control: 0,
             });
             if self.collect_renderers && is_renderer() {
@@ -1213,6 +1214,7 @@ fn browser_page(
             kind: ZoneKind::Part,
             control: 50_033,
             depth: 1,
+            raw_depth: 0,
         });
     }
     zones.extend(parts);
@@ -1978,6 +1980,7 @@ mod tests {
             kind: ZoneKind::Part,
             control,
             depth,
+            raw_depth: 0,
         };
         let host_only = vec![part(50_033, window, 1), part(50_020, window, 2)];
         let nav = rect(1358, 392, 2483, 491);
@@ -2007,6 +2010,7 @@ mod tests {
             rect: window,
             kind: ZoneKind::Child,
             depth: 1,
+            raw_depth: 0,
             control: 0,
         }];
         let WindowSnapshot::Done {
@@ -2110,6 +2114,7 @@ mod tests {
             kind: ZoneKind::Part,
             control,
             depth,
+            raw_depth: 0,
         };
         let t0 = Instant::now();
         let deadline = t0 + crate::uia::DEADLINE;
@@ -2207,6 +2212,7 @@ mod tests {
             kind: ZoneKind::Part,
             control,
             depth,
+            raw_depth: 0,
         };
         let t0 = Instant::now();
         let deadline = t0 + crate::uia::DEADLINE;
@@ -2414,6 +2420,7 @@ mod tests {
                     rect: r,
                     kind: ZoneKind::Child,
                     depth: 1,
+                    raw_depth: 0,
                     control: 0,
                 })
                 .collect();
@@ -2472,6 +2479,7 @@ mod tests {
             kind: ZoneKind::Part,
             control,
             depth,
+            raw_depth: 0,
         };
         let window = rect(0, 0, 1000, 800);
         let host_id = 10u64;
@@ -2564,6 +2572,7 @@ mod tests {
             kind: ZoneKind::Part,
             control,
             depth,
+            raw_depth: 0,
         };
         let window = rect(0, 0, 1000, 800);
         let webview_id = 20u64;
@@ -2654,6 +2663,7 @@ mod tests {
             kind: ZoneKind::Part,
             control,
             depth,
+            raw_depth: 0,
         };
         let window = rect(0, 0, 1200, 800);
         let sidebar_btn1 = rect(20, 140, 220, 210);
@@ -2833,6 +2843,7 @@ mod tests {
             kind: ZoneKind::Part,
             control,
             depth,
+            raw_depth: 0,
         };
         let window = rect(0, 0, 1200, 800);
         let sidebar_btn1 = rect(20, 140, 220, 210);
@@ -2999,6 +3010,7 @@ mod tests {
             kind: ZoneKind::Part,
             control,
             depth,
+            raw_depth: 0,
         };
         let window = rect(0, 0, 1000, 800);
         let inset_area = rect(200, 60, 1000, 800);
@@ -3087,6 +3099,7 @@ mod tests {
             kind: ZoneKind::Part,
             control,
             depth,
+            raw_depth: 0,
         };
         let window = rect(0, 0, 1000, 800);
         let inset_area = rect(0, 40, 1000, 800);
@@ -3307,6 +3320,7 @@ mod tests {
             kind: ZoneKind::Part,
             control,
             depth,
+            raw_depth: 0,
         };
         let window = rect(0, 0, 1200, 800);
         let inset_area = rect(260, 60, 1200, 800);
@@ -3560,6 +3574,7 @@ mod tests {
             kind: ZoneKind::Part,
             control,
             depth,
+            raw_depth: 0,
         };
         let window = rect(0, 0, 800, 600);
         // Typical Raycast-style 36 px-high selectable rows at 100 % DPI.
@@ -3773,6 +3788,7 @@ mod tests {
             kind: ZoneKind::Part,
             control,
             depth,
+            raw_depth: 0,
         };
         let window = rect(0, 0, 800, 600);
         let single_group = part(50_026, rect(100, 200, 200, 224), 1);
@@ -3897,6 +3913,7 @@ mod tests {
             kind: ZoneKind::Part,
             control,
             depth,
+            raw_depth: 0,
         };
         let window = rect(0, 0, 1200, 800);
         let resized = rect(0, 0, 1000, 700);
@@ -4059,6 +4076,7 @@ mod tests {
             kind: ZoneKind::Child,
             control: 0,
             depth: 1,
+            raw_depth: 0,
         };
         let renderer = rect(137, 240, 2024, 1634);
         let pane = rect(131, 240, 2030, 1640);
@@ -4078,6 +4096,7 @@ mod tests {
             control,
             rect,
             depth: 1,
+            raw_depth: 0,
         };
         let bounds = rect(0, 117, 2000, 1300);
         let page = BrowserPage {
@@ -4113,6 +4132,7 @@ mod tests {
             kind: ZoneKind::Part,
             control,
             depth: 1,
+            raw_depth: 0,
         };
         let page = BrowserPage {
             bounds: rect(131, 240, 2030, 1640),
@@ -4122,6 +4142,7 @@ mod tests {
                     kind: ZoneKind::Child,
                     control: 0,
                     depth: 1,
+                    raw_depth: 0,
                 },
                 part(rect(131, 240, 2030, 1640), 50_033),
                 part(rect(137, 240, 2024, 1634), 50_030),
@@ -4210,6 +4231,7 @@ mod tests {
             kind: ZoneKind::Part,
             control: 50_026,
             depth: 1,
+            raw_depth: 0,
         };
         source.prefetch(77, window);
         let ahead = requests.try_recv().unwrap();
@@ -4292,6 +4314,7 @@ mod tests {
                 kind: ZoneKind::Part,
                 control: 50_000,
                 depth: 2,
+                raw_depth: 0,
             })
             .collect();
         parts.push(Zone {
@@ -4299,6 +4322,7 @@ mod tests {
             kind: ZoneKind::Child,
             control: 0,
             depth: 1,
+            raw_depth: 0,
         });
         assert!(sparse(&ZoneTree::new(w, parts.iter().copied())));
         parts.push(Zone {
@@ -4306,6 +4330,7 @@ mod tests {
             kind: ZoneKind::Part,
             control: 50_007,
             depth: 3,
+            raw_depth: 0,
         });
         assert!(!sparse(&ZoneTree::new(w, parts)));
     }
@@ -4320,6 +4345,7 @@ mod tests {
             rect,
             control,
             depth: 1,
+            raw_depth: 0,
             kind: ZoneKind::Part,
         };
         let mut native = vec![
@@ -4376,6 +4402,7 @@ mod tests {
             kind: ZoneKind::Part,
             control: 50_004,
             depth: 1,
+            raw_depth: 0,
         };
         let inferred = Zone {
             rect: rect(180, 0, 800, 600),
@@ -4415,6 +4442,7 @@ mod tests {
                 rect: surface,
                 kind: ZoneKind::Child,
                 depth: 1,
+                raw_depth: 0,
                 control: 0,
             }]),
         };
@@ -4453,6 +4481,7 @@ mod tests {
             kind: ZoneKind::Part,
             control: 50_000,
             depth: 1,
+            raw_depth: 0,
         };
         finish(
             &done_tx,
@@ -4689,6 +4718,7 @@ mod tests {
                 rect: at((i % 80) * 5, (i / 80) * 6, 4 + i % 3, 5),
                 kind: ZoneKind::Part,
                 depth: 2,
+                raw_depth: 0,
                 control: 0,
             })
             .collect();

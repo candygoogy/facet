@@ -198,6 +198,7 @@ fn app_tree(button: bool) -> ZoneTree {
         rect,
         kind,
         depth: 0,
+        raw_depth: 0,
         control,
     };
     let pane = zone(pane(), ZoneKind::Child, 0);
@@ -867,6 +868,7 @@ fn zone_wheel_step_shows_the_chain_as_a_breadcrumb_with_the_picked_level_bold() 
         rect: window(),
         kind: ZoneKind::Part,
         depth: 0,
+        raw_depth: 0,
         control,
     };
     let mut chain = vec![Zone {
@@ -900,6 +902,7 @@ fn zone_breadcrumb_repeats_plain_names_and_says_page_only_in_a_browser() {
         rect: window(),
         kind: ZoneKind::Part,
         depth: 0,
+        raw_depth: 0,
         control,
     };
     let mut chain = vec![Zone {
@@ -938,6 +941,7 @@ fn zone_breadcrumb_names_the_window_by_its_app() {
         rect: window(),
         kind: ZoneKind::Window,
         depth: 0,
+        raw_depth: 0,
         control: 0,
     }];
     let first = |title: &str| {
@@ -1031,6 +1035,7 @@ fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
             rect: row,
             kind: ZoneKind::Part,
             depth: 1,
+            raw_depth: 0,
             control: 50_007,
         }],
     );
@@ -1222,6 +1227,7 @@ fn a_delivery_keeps_the_occlusion_of_a_window_whose_covers_stayed() {
         rect,
         kind,
         depth: 0,
+        raw_depth: 0,
         control,
     };
     let image = rect(340, 200, 460, 310);
@@ -1295,6 +1301,7 @@ fn a_part_crossing_monitors_is_clipped_even_when_the_listed_frame_is_on_one() {
         rect: rect(500, 200, 700, 310),
         kind: ZoneKind::Part,
         depth: 0,
+        raw_depth: 0,
         control: 50_006,
     };
     let mut source = app_zones(ZoneTree::new(window(), [part]), None);
@@ -1366,12 +1373,14 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
                 rect: wide_row,
                 kind: ZoneKind::Part,
                 depth: 1,
+                raw_depth: 0,
                 control: 50_007,
             },
             Zone {
                 rect: small_btn,
                 kind: ZoneKind::Part,
                 depth: 1,
+                raw_depth: 0,
                 control: 50_006,
             },
         ],
@@ -1690,6 +1699,7 @@ fn two_parts_lit(t0: Instant) -> Overlay {
         rect,
         kind,
         depth: 0,
+        raw_depth: 0,
         control,
     };
     let tree = ZoneTree::new(
@@ -2334,6 +2344,7 @@ fn off_screen_window_steps_cleanly_by_wheel_and_never_self_holds() {
         rect: r,
         kind,
         depth: 0,
+        raw_depth: 0,
         control,
     };
     let tree = ZoneTree::new(
@@ -3449,12 +3460,14 @@ fn breadcrumb_flips_inside_at_top_edge_clamps_right_edge_and_stays_inside_full_m
                 rect: top_panel,
                 kind: ZoneKind::Part,
                 depth: 1,
+                raw_depth: 0,
                 control: 50_033,
             },
             Zone {
                 rect: right_part,
                 kind: ZoneKind::Part,
                 depth: 2,
+                raw_depth: 0,
                 control: 50_006,
             },
         ],
