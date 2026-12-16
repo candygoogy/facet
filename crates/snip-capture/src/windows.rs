@@ -6,13 +6,13 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetSystemMetrics, GetWindowLongW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    WS_CAPTION, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT, WS_POPUP,
-    WS_THICKFRAME,
+    EnumWindows, FindWindowExW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetSystemMetrics,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
+    WS_POPUP, WS_THICKFRAME,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, PCWSTR, w};
 
 /// State passed into the `EnumWindows` callback for full window info.
 struct CollectState {
@@ -55,9 +55,27 @@ pub fn window_snapshot_quick() -> (Vec<WindowInfo>, Option<Hug>) {
     // SAFETY: the callback only accesses `state`, which outlives the call. A failed
     // enumeration leaves what was collected so far.
     let _ = unsafe { EnumWindows(Some(collect), LPARAM((&raw mut state) as isize)) };
-    let asked = state.clear_margin;
+    let CollectState {
+        virtual_screen,
+        mut windows,
+        mut clear_margin,
+    } = state;
+    let band = shell_band_windows().filter(|&h| shown(h)).filter_map(|h| {
+        let (raw, bounds) = describe(h, virtual_screen)?;
+        let id = h.0 as usize as u64;
+        if may_be_clear_margin(h, raw, bounds) && !clear_margin.iter().any(|&(c, _)| c == id) {
+            clear_margin.push((id, bounds));
+        }
+        Some(WindowInfo {
+            id,
+            bounds,
+            title: title(h),
+        })
+    });
+    put_in_front(&mut windows, band, |a, b| a.id == b.id);
+    let asked = clear_margin;
     let hug = (!asked.is_empty()).then_some(Hug { asked });
-    (state.windows, hug)
+    (windows, hug)
 }
 
 /// The frameless popups of a [`window_snapshot_quick`] that may show less than their bounds
@@ -161,7 +179,66 @@ pub fn window_rects_snapshot() -> Vec<Rect> {
     // SAFETY: the callback only accesses `state`, which outlives the call. A failed
     // enumeration leaves what was collected so far.
     let _ = unsafe { EnumWindows(Some(collect_rects), LPARAM((&raw mut state) as isize)) };
-    state.rects
+    let CollectRectsState {
+        virtual_screen,
+        mut rects,
+    } = state;
+    let band = shell_band_windows()
+        .filter(|&h| shown(h))
+        .filter_map(|h| describe(h, virtual_screen).map(|(_, bounds)| bounds));
+    // Equal bounds give the same magnetic edges, so they serve to leave a repeat out.
+    put_in_front(&mut rects, band, |a, b| a == b);
+    rects
+}
+
+/// The top-level `Windows.UI.Core.CoreWindow`s, front to back: the shell's surfaces in the
+/// immersive z-bands (a taskbar jump list, Start, Search, Notification Centre), which
+/// `EnumWindows` never gives, though a `FindWindowExW` walk does. The class filter runs in
+/// the kernel, so the walk touches only these few windows. It also keeps out
+/// `XamlExplorerHostIslandWindow`, the taskbar's hover-preview host: it spans its monitor
+/// with an empty UI Automation tree, so [`Hug`] could not narrow it and it would be a
+/// whole-screen zone. Closed, these surfaces are cloaked or empty, and [`describe`] drops
+/// them. A window closed during the walk ends it early.
+fn shell_band_windows() -> impl Iterator<Item = HWND> {
+    let mut after = None;
+    std::iter::from_fn(move || {
+        // SAFETY: plain read-only query; the class name is a static string.
+        let h = unsafe {
+            FindWindowExW(
+                None,
+                after,
+                w!("Windows.UI.Core.CoreWindow"),
+                PCWSTR::null(),
+            )
+        }
+        .ok()?;
+        after = Some(h);
+        Some(h)
+    })
+}
+
+/// True for a window to look at at all: visible and not minimised. Cheap win32k reads, made
+/// before any DWM call or title query.
+fn shown(h: HWND) -> bool {
+    // SAFETY: plain read-only queries.
+    unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
+}
+
+/// Puts the entries of `band` (front to back) in front of `list` (the windows `EnumWindows`
+/// gave, front to back), keeping their order: the shell's band surfaces draw above every
+/// normal window and the taskbar. One that `list` already holds (`same`) stays where it is.
+fn put_in_front<T>(
+    list: &mut Vec<T>,
+    band: impl IntoIterator<Item = T>,
+    same: impl Fn(&T, &T) -> bool,
+) {
+    let mut front = 0;
+    for entry in band {
+        if !list[front..].iter().any(|w| same(w, &entry)) {
+            list.insert(front, entry);
+            front += 1;
+        }
+    }
 }
 
 pub(crate) fn virtual_screen_bounds() -> Option<Rect> {
@@ -190,9 +267,7 @@ fn rect_on_virtual_screen(rect: Rect, virtual_screen: Option<Rect>) -> bool {
 }
 
 unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
-    // SAFETY: plain read-only queries; skip invisible/minimised windows early before
-    // making any DWM RPC or title calls.
-    if !unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } {
+    if !shown(h) {
         return BOOL(1);
     }
     // SAFETY: `data` is the `&mut CollectState` that `window_snapshot` passed, alive during
@@ -200,11 +275,7 @@ unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
     let state = unsafe { &mut *(data.0 as *mut CollectState) };
     if let Some((raw, bounds)) = describe(h, state.virtual_screen) {
         let id = h.0 as usize as u64;
-        // Only a window without a DWM frame needs a style query, and only a
-        // frameless popup needs the extended style too.
-        // SAFETY: plain read-only query on the enumerated handle.
-        let style = |index| unsafe { GetWindowLongW(h, index) as u32 };
-        if raw == bounds && may_have_clear_margin(style(GWL_STYLE), || style(GWL_EXSTYLE)) {
+        if may_be_clear_margin(h, raw, bounds) {
             state.clear_margin.push((id, bounds));
         }
         state.windows.push(WindowInfo {
@@ -217,9 +288,7 @@ unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
 }
 
 unsafe extern "system" fn collect_rects(h: HWND, data: LPARAM) -> BOOL {
-    // SAFETY: plain read-only queries; skip invisible/minimised windows early before
-    // making any DWM RPC calls.
-    if !unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } {
+    if !shown(h) {
         return BOOL(1);
     }
     // SAFETY: `data` is the `&mut CollectRectsState` that `window_rects_snapshot` passed,
@@ -229,6 +298,15 @@ unsafe extern "system" fn collect_rects(h: HWND, data: LPARAM) -> BOOL {
         state.rects.push(bounds);
     }
     BOOL(1)
+}
+
+/// True when window `h`, with its own bounds `raw` and frame bounds `bounds`, may hold a
+/// clear margin for [`Hug::run`]. Only a window without a DWM frame needs a style query, and
+/// only a frameless popup needs the extended style too.
+fn may_be_clear_margin(h: HWND, raw: Rect, bounds: Rect) -> bool {
+    // SAFETY: plain read-only query on a window handle.
+    let style = |index| unsafe { GetWindowLongW(h, index) as u32 };
+    raw == bounds && may_have_clear_margin(style(GWL_STYLE), || style(GWL_EXSTYLE))
 }
 
 /// The window's own bounds and its visible frame bounds, or `None` if it should not be
@@ -450,6 +528,19 @@ mod tests {
         for ex_style in [layered, through, 0x0020_0088, 0x0020_0100, 0x0000_0088] {
             assert!(!is_overlay(ex_style, monitor, || unreachable!()));
         }
+    }
+
+    /// The jump list and Start (immersive-band `Windows.UI.Core.CoreWindow`s, which
+    /// `EnumWindows` never gives) go in front of the windows it gave, in their own order; one
+    /// it gave too stays where it was.
+    #[test]
+    fn shell_band_windows_go_in_front_once() {
+        let mut list = vec![10u64, 20, 30];
+        put_in_front(&mut list, [40, 20, 60], |a, b| a == b);
+        assert_eq!(list, [40, 60, 10, 20, 30]);
+        let mut empty: Vec<u64> = Vec::new();
+        put_in_front(&mut empty, [5, 6], |a, b| a == b);
+        assert_eq!(empty, [5, 6]);
     }
 
     #[test]
