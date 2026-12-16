@@ -31,6 +31,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
     ID3D11ShaderResourceView, ID3D11Texture2D,
 };
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
@@ -445,6 +446,22 @@ fn colours_of(h: HMONITOR) -> Colours {
     colours(hdr, || snip_capture::sdr_white_level(h.0 as isize))
 }
 
+/// True when DWM keeps window `h` cloaked (hidden while still a window); false when the
+/// read fails.
+fn is_cloaked(h: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: DWMWA_CLOAKED writes one u32 to the pointer, whose size is given.
+    let read = unsafe {
+        DwmGetWindowAttribute(
+            h,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    read.is_ok() && cloaked != 0
+}
+
 /// Now, in the clock of Graphics Capture's `SystemRelativeTime` (QPC, 100 ns).
 fn now_ticks() -> Ticks {
     crate::audio::now()
@@ -524,8 +541,10 @@ impl Source {
             }
             Target::Window { hwnd, bounds } => {
                 let hwnd = HWND(*hwnd as usize as *mut _);
+                // A cloaked window shows nothing, as gone as a closed one: a taskbar jump list
+                // picked in Window mode hides itself as the overlay opens.
                 // SAFETY: a plain query; any value is accepted.
-                if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                if !unsafe { IsWindow(Some(hwnd)) }.as_bool() || is_cloaked(hwnd) {
                     return Err(MediaError::TargetGone);
                 }
                 // SAFETY: `hwnd` is a window, checked above.
