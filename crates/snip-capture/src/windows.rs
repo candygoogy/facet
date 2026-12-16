@@ -62,6 +62,9 @@ pub fn window_snapshot_quick() -> (Vec<WindowInfo>, Option<Hug>) {
     } = state;
     let band = shell_band_windows().filter(|&h| shown(h)).filter_map(|h| {
         let (raw, bounds) = describe(h, virtual_screen)?;
+        if spans_its_monitor(bounds, snip_win::monitor_bounds_of(bounds)) {
+            return None;
+        }
         let id = h.0 as usize as u64;
         if may_be_clear_margin(h, raw, bounds) && !clear_margin.iter().any(|&(c, _)| c == id) {
             clear_margin.push((id, bounds));
@@ -185,7 +188,8 @@ pub fn window_rects_snapshot() -> Vec<Rect> {
     } = state;
     let band = shell_band_windows()
         .filter(|&h| shown(h))
-        .filter_map(|h| describe(h, virtual_screen).map(|(_, bounds)| bounds));
+        .filter_map(|h| describe(h, virtual_screen).map(|(_, bounds)| bounds))
+        .filter(|&bounds| !spans_its_monitor(bounds, snip_win::monitor_bounds_of(bounds)));
     // Equal bounds give the same magnetic edges, so they serve to leave a repeat out.
     put_in_front(&mut rects, band, |a, b| a == b);
     rects
@@ -197,8 +201,13 @@ pub fn window_rects_snapshot() -> Vec<Rect> {
 /// the kernel, so the walk touches only these few windows. It also keeps out
 /// `XamlExplorerHostIslandWindow`, the taskbar's hover-preview host: it spans its monitor
 /// with an empty UI Automation tree, so [`Hug`] could not narrow it and it would be a
-/// whole-screen zone. Closed, these surfaces are cloaked or empty, and [`describe`] drops
-/// them. A window closed during the walk ends it early.
+/// whole-screen zone. For the same reason the callers leave out a band window that spans
+/// nearly its whole monitor ([`spans_its_monitor`]): with Search or Start open,
+/// `StartMenuExperienceHost`'s "Start" host is shown with the bounds of the monitor's work
+/// area, and where [`Hug`] cannot narrow it (or before it has) it would be one zone over
+/// every window; the panels it shows stay listed as their own band windows. Closed, these
+/// surfaces are cloaked or empty, and [`describe`] drops them. A window closed during the
+/// walk ends it early.
 fn shell_band_windows() -> impl Iterator<Item = HWND> {
     let mut after = None;
     std::iter::from_fn(move || {
@@ -214,6 +223,17 @@ fn shell_band_windows() -> impl Iterator<Item = HWND> {
         .ok()?;
         after = Some(h);
         Some(h)
+    })
+}
+
+/// True for a shell band window that spans nearly all of `monitor` (at least 90 % of its
+/// width and of its height), such as Start's host over the whole work area: as a zone it
+/// would cover every window on that monitor. A panel (a jump list, Search, the narrow
+/// Notification Centre) stays. No monitor found keeps the window.
+fn spans_its_monitor(bounds: Rect, monitor: Option<Rect>) -> bool {
+    monitor.is_some_and(|m| {
+        u64::from(bounds.width()) * 10 >= u64::from(m.width()) * 9
+            && u64::from(bounds.height()) * 10 >= u64::from(m.height()) * 9
     })
 }
 
@@ -541,6 +561,18 @@ mod tests {
         let mut empty: Vec<u64> = Vec::new();
         put_in_front(&mut empty, [5, 6], |a, b| a == b);
         assert_eq!(empty, [5, 6]);
+    }
+
+    /// Start's host over the monitor's work area would be one zone over every window and is
+    /// left out; the jump list, Search and Notification Centre panels stay.
+    #[test]
+    fn a_band_window_spanning_its_monitor_is_left_out() {
+        let monitor = Some(rect(0, 0, 3840, 2160));
+        assert!(spans_its_monitor(rect(0, 0, 3840, 2088), monitor));
+        assert!(!spans_its_monitor(rect(3000, 1699, 3477, 2088), monitor));
+        assert!(!spans_its_monitor(rect(1276, 753, 2563, 2088), monitor));
+        assert!(!spans_its_monitor(rect(3300, 0, 3840, 2088), monitor));
+        assert!(!spans_its_monitor(rect(0, 0, 3840, 2088), None));
     }
 
     #[test]
