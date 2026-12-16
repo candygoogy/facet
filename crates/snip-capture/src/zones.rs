@@ -311,8 +311,9 @@ enum Outcome {
     /// The top-level windows, front to back, and the shell band windows among them, each
     /// by id with its box, to narrow to their cards ([`ZoneSource::request_cards`]).
     Windows(Vec<WindowInfo>, Vec<(u64, Rect)>),
-    /// The shell band windows whose cards were found, each by id with its card.
-    Cards(Vec<(u64, Rect)>),
+    /// The shell windows whose cards were found, each by id with its cards, the first one
+    /// first ([`crate::windows::find_cards`]).
+    Cards(Vec<(u64, Vec<Rect>)>),
     /// The tree with this stage's zones.
     Tree(ZoneTree),
     /// A page and the area where the browser's own controls are still far away.
@@ -912,11 +913,39 @@ impl ZoneSource {
                 if let Some(list) = &self.windows
                     && !found.is_empty()
                 {
+                    let narrowed = crate::Hugged(
+                        found
+                            .iter()
+                            .filter_map(|(id, cards)| {
+                                Some((*id, crate::windows::cards_union(cards)?))
+                            })
+                            .collect(),
+                    );
+                    // A window showing two cards (Start and its phone panel) is the pair,
+                    // with each card a zone in it: no worker has more to tell of it.
+                    for (id, cards) in found.iter().filter(|(_, cards)| cards.len() > 1) {
+                        let Some(&(_, window)) = narrowed.0.iter().find(|(n, _)| n == id) else {
+                            continue;
+                        };
+                        let scale = ZoneScale::new(snip_win::scale_percent_of(window));
+                        let panels = cards.iter().map(|&rect| Zone {
+                            rect,
+                            kind: ZoneKind::Part,
+                            depth: 1,
+                            raw_depth: 0,
+                            control: 0,
+                        });
+                        let mut entry = Entry::new(window);
+                        entry.tree = ZoneTree::at_scale(window, panels, scale);
+                        entry.children = State::Done;
+                        entry.parts = State::Done;
+                        self.cache.insert(*id, entry);
+                    }
                     // A new list, made while the old one still holds its memory: the
                     // overlay knows a list by its address and length, and must take the
                     // narrowed windows as a new one.
                     let mut list = list.clone();
-                    crate::Hugged(found).apply(&mut list);
+                    narrowed.apply(&mut list);
                     self.windows = Some(list);
                     changed = true;
                 }
@@ -1114,9 +1143,11 @@ fn children_worker(jobs: &Receiver<Job>, done: &Sender<Done>, session: &AtomicU6
         }
         if let Some(picture) = &job.picture {
             let outcome = if job.stage == Stage::Cards {
-                let found =
-                    crate::windows::find_cards(&picture.cards, &picture.grid, picture.bounds);
-                Outcome::Cards(found.0)
+                Outcome::Cards(crate::windows::find_cards(
+                    &picture.cards,
+                    &picture.grid,
+                    picture.bounds,
+                ))
             } else {
                 picture.detect(job.window, snip_win::scale_percent_of(job.window))
             };
@@ -5208,12 +5239,14 @@ mod tests {
     }
 
     /// Start's host spans the work area with no UI Automation parts: out of reach until
-    /// the card it shows is found in the frozen picture, which is then its zone. With no
-    /// card found it stays out of reach, and the window behind is hit as without it.
+    /// the cards it shows are found in the frozen picture. Start and its phone panel are
+    /// then one zone, each card a zone in it. With no card found it stays out of reach,
+    /// and the window behind is hit as without it.
     #[test]
-    fn a_spanning_band_window_is_its_card_or_out_of_reach() {
+    fn a_spanning_band_window_is_its_cards_or_out_of_reach() {
         let screen = rect(0, 0, 1600, 1000);
         let card = rect(600, 400, 1000, 980);
+        let phone = rect(1006, 400, 1200, 980);
         let hit = |source: &ZoneSource, x, y| {
             let list = source.windows().unwrap();
             list.iter()
@@ -5258,7 +5291,17 @@ mod tests {
                         x: i % 1600,
                         y: i / 1600,
                     };
-                    if shown && card.contains(p) { 45 } else { 30 }
+                    // Rounded as the shell's cards are, so the gap between them is clear.
+                    let rounded = |c: Rect| {
+                        let dx = p.x - p.x.clamp(c.left + 10, c.right - 11);
+                        let dy = p.y - p.y.clamp(c.top + 10, c.bottom - 11);
+                        c.contains(p) && dx * dx + dy * dy <= 100
+                    };
+                    if shown && (rounded(card) || rounded(phone)) {
+                        45
+                    } else {
+                        30
+                    }
                 })
                 .collect();
             let grid = Arc::new(LumaGrid {
@@ -5275,6 +5318,17 @@ mod tests {
             assert_eq!(hit(&source, 800, 700), Some(want));
             assert_eq!(hit(&source, 100, 100), Some(7));
             assert!(!source.needs_panels(5));
+            if shown {
+                let pair = card.union(&phone);
+                let start = source.windows().unwrap()[0].bounds;
+                assert_eq!(start, pair);
+                // Asked for, it is the pair with its two cards, and nothing is queued.
+                source.request(5, pair, true);
+                assert!(jobs.try_recv().is_err());
+                let tree = source.get(5).unwrap();
+                let zones: Vec<Rect> = tree.zones().map(|z| z.rect).collect();
+                assert_eq!(zones, [pair, card, phone]);
+            }
         }
     }
 

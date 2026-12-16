@@ -150,7 +150,7 @@ pub use system::{
     recordings_folder, recordings_path, restore_foreground_on_helper, scale_percent_of,
     screenshots_folder, set_dpi_awareness, show_in_folder, take_foreground,
     take_foreground_on_helper, theme_accent_colors, transparency_effects_enabled, try_foreground,
-    videos_folder, with_mta,
+    videos_folder, with_mta, work_area_of,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use system::{

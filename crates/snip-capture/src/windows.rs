@@ -2,6 +2,7 @@
 
 use crate::LumaGrid;
 use snip_geometry::{Rect, WindowInfo};
+use snip_win::ShellSurface;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -65,18 +66,39 @@ pub fn window_snapshot_quick() -> (Vec<WindowInfo>, Option<Hug>) {
         mut windows,
         clear_margin,
     } = state;
-    let mut cards = Vec::new();
-    let band = shell_band_windows().filter(|&h| shown(h)).filter_map(|h| {
-        let (_, bounds) = describe(h, virtual_screen)?;
-        let id = h.0 as usize as u64;
-        // UI Automation has nothing on these: the picture narrows them.
-        cards.push((id, bounds));
-        Some(WindowInfo {
-            id,
-            bounds: listed_bounds(bounds, snip_win::monitor_bounds_of(bounds)),
-            title: title(h),
+    // The new Search panel (and quick settings) of `ShellHost.exe` is a frameless popup over
+    // its whole monitor whose UI Automation parts miss the panel's own edges: Hug's look
+    // stands until the picture gives the card.
+    let mut cards: Vec<(u64, Rect)> = clear_margin
+        .iter()
+        .filter(|&&(id, _)| {
+            snip_win::shell_surface_of(id as isize) == Some(ShellSurface::ShellHost)
         })
-    });
+        .filter_map(|&(id, bounds)| {
+            let work = snip_win::work_area_of(bounds).unwrap_or(bounds);
+            Some((id, bounds.intersect(&work)?))
+        })
+        .collect();
+    let band: Vec<(HWND, Rect)> = shell_band_windows()
+        .filter(|&h| shown(h))
+        .filter_map(|h| describe(h, virtual_screen).map(|(_, bounds)| (h, bounds)))
+        .collect();
+    let helpers = start_helpers(&band, |h| snip_win::shell_surface_of(h.0 as isize));
+    let band = band
+        .into_iter()
+        .zip(helpers)
+        .filter(|&(_, helper)| !helper)
+        .map(|((h, bounds), _)| {
+            let id = h.0 as usize as u64;
+            // UI Automation has nothing on these: the picture narrows them.
+            cards.push((id, bounds));
+            WindowInfo {
+                id,
+                bounds: listed_bounds(bounds, snip_win::monitor_bounds_of(bounds)),
+                title: title(h),
+            }
+        })
+        .collect::<Vec<_>>();
     put_in_front(&mut windows, band, |a, b| a.id == b.id);
     let asked = clear_margin;
     let hug = (!asked.is_empty() || !cards.is_empty()).then_some(Hug { asked, cards });
@@ -140,13 +162,19 @@ impl Hug {
         !self.cards.is_empty()
     }
 
-    /// Narrows each shell band window to the card it shows in `grid`, the frozen picture
-    /// of `bounds` (as the frozen screen's luma read back). One whose card is not found
+    /// Narrows each shell window to the cards it shows in `grid` (Start with its phone
+    /// panel: the pair), the frozen picture of `bounds` (as the frozen screen's luma read
+    /// back). One whose card is not found
     /// is left out of the answer: a panel keeps its box, and one spanning its monitor
     /// stays out of reach ([`listed_bounds`]). Scans each window's box in the picture (a
     /// whole work area for Start): call it off the UI thread.
     pub fn cards(&self, grid: &LumaGrid, bounds: Rect) -> Hugged {
-        find_cards(&self.cards, grid, bounds)
+        Hugged(
+            find_cards(&self.cards, grid, bounds)
+                .into_iter()
+                .filter_map(|(id, cards)| Some((id, cards_union(&cards)?)))
+                .collect(),
+        )
     }
 
     /// The shell band windows, for the zone worker, which narrows them once the overlay
@@ -185,28 +213,57 @@ impl Hug {
 }
 
 impl Hugged {
-    /// Narrows the windows of `windows` it names to what they show.
+    /// Narrows the windows of `windows` it names to what they show; of two answers for one
+    /// window, the later stands (a card found in the picture over UI Automation's look).
     pub fn apply(&self, windows: &mut [WindowInfo]) {
         for w in windows.iter_mut() {
-            if let Some(&(_, shown)) = self.0.iter().find(|(id, _)| *id == w.id) {
+            if let Some(&(_, shown)) = self.0.iter().rev().find(|(id, _)| *id == w.id) {
                 w.bounds = shown;
             }
         }
     }
 }
 
-/// Each of the shell band windows `cards` (id and box) narrowed to the card it shows in
-/// `grid`, the picture of `bounds`, where one is found.
-pub(crate) fn find_cards(cards: &[(u64, Rect)], grid: &LumaGrid, bounds: Rect) -> Hugged {
-    Hugged(
-        cards
-            .iter()
-            .filter_map(|&(id, window)| {
-                let scale = snip_win::scale_percent_of(window);
-                crate::panels::band_card(grid, bounds, window, scale).map(|card| (id, card))
-            })
-            .collect(),
-    )
+/// The cards each of the shell windows `cards` (id and box) shows in `grid`, the picture
+/// of `bounds`, the first one first, for those where any is found ([`crate::panels::band_cards`]).
+pub(crate) fn find_cards(
+    cards: &[(u64, Rect)],
+    grid: &LumaGrid,
+    bounds: Rect,
+) -> Vec<(u64, Vec<Rect>)> {
+    cards
+        .iter()
+        .filter_map(|&(id, window)| {
+            let scale = snip_win::scale_percent_of(window);
+            let found = crate::panels::band_cards(grid, bounds, window, scale);
+            (!found.is_empty()).then_some((id, found))
+        })
+        .collect()
+}
+
+/// The union of a window's cards ([`find_cards`]): its bounds as a zone.
+pub(crate) fn cards_union(cards: &[Rect]) -> Option<Rect> {
+    cards.iter().copied().reduce(|a, b| a.union(&b))
+}
+
+/// Which of the shell band windows `band` (front to back, with their boxes) are only Start's
+/// helpers: while Start is open, `SearchHost.exe` keeps a window shown over Start's middle
+/// with nothing in it (it fills once something is typed, and Start then closes). It would
+/// be a zone over Start, and its picture holds Start's card, so it is left out. `surface`
+/// tells which shell program draws a window; it is asked only when two or more are shown.
+fn start_helpers<H: Copy>(
+    band: &[(H, Rect)],
+    surface: impl Fn(H) -> Option<ShellSurface>,
+) -> Vec<bool> {
+    if band.len() < 2 {
+        return vec![false; band.len()];
+    }
+    let surfaces: Vec<Option<ShellSurface>> = band.iter().map(|&(h, _)| surface(h)).collect();
+    let start_open = surfaces.contains(&Some(ShellSurface::Start));
+    surfaces
+        .iter()
+        .map(|&s| start_open && s == Some(ShellSurface::Search))
+        .collect()
 }
 
 /// Like [`window_snapshot`], returning only visible frame bounds without querying window
@@ -224,10 +281,19 @@ pub fn window_rects_snapshot() -> Vec<Rect> {
         virtual_screen,
         mut rects,
     } = state;
-    let band = shell_band_windows()
+    let band: Vec<(HWND, Rect)> = shell_band_windows()
         .filter(|&h| shown(h))
-        .filter_map(|h| describe(h, virtual_screen).map(|(_, bounds)| bounds))
-        .filter(|&bounds| !spans_its_monitor(bounds, snip_win::monitor_bounds_of(bounds)));
+        .filter_map(|h| describe(h, virtual_screen).map(|(_, bounds)| (h, bounds)))
+        .collect();
+    let helpers = start_helpers(&band, |h| snip_win::shell_surface_of(h.0 as isize));
+    let band = band
+        .into_iter()
+        .zip(helpers)
+        .filter(|&((_, bounds), helper)| {
+            !helper && !spans_its_monitor(bounds, snip_win::monitor_bounds_of(bounds))
+        })
+        .map(|((_, bounds), _)| bounds)
+        .collect::<Vec<_>>();
     // Equal bounds give the same magnetic edges, so they serve to leave a repeat out.
     put_in_front(&mut rects, band, |a, b| a == b);
     rects
@@ -632,6 +698,28 @@ mod tests {
         }
         let unknown = rect(0, 0, 3840, 2088);
         assert_eq!(listed_bounds(unknown, None), unknown);
+    }
+
+    /// While Start is open, Search's window over its middle is only Start's helper and is
+    /// left out; Search on its own (typing in Start closes Start) and a jump list stay.
+    #[test]
+    fn search_s_window_over_open_start_is_left_out() {
+        let r = rect(0, 0, 10, 10);
+        let surface = |s: Option<ShellSurface>| move |_: u8| s;
+        let both = [(0u8, r), (1, r)];
+        let pick = |h: u8| [Some(ShellSurface::Search), Some(ShellSurface::Start)][h as usize];
+        assert_eq!(start_helpers(&both, pick), [true, false]);
+        assert_eq!(
+            start_helpers(&[(0u8, r)], surface(Some(ShellSurface::Search))),
+            [false]
+        );
+        let jump = |h: u8| {
+            [
+                Some(ShellSurface::ShellExperience),
+                Some(ShellSurface::Search),
+            ][h as usize]
+        };
+        assert_eq!(start_helpers(&both, jump), [false, false]);
     }
 
     #[test]

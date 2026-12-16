@@ -729,6 +729,18 @@ pub fn scale_percent_of(r: Rect) -> u32 {
 /// in physical pixels; `None` when Windows cannot tell. Two cheap calls with no lock or
 /// allocation, for the window list.
 pub fn monitor_bounds_of(r: Rect) -> Option<Rect> {
+    monitor_info_of(r).map(|(monitor, _)| monitor)
+}
+
+/// The work area (the monitor less the taskbar and docked bars) of the monitor that holds
+/// the most of `r` (the nearest one when none does), in physical pixels; `None` when
+/// Windows cannot tell. As cheap as [`monitor_bounds_of`].
+pub fn work_area_of(r: Rect) -> Option<Rect> {
+    monitor_info_of(r).map(|(_, work)| work)
+}
+
+/// The monitor and work area bounds of [`monitor_bounds_of`] and [`work_area_of`].
+fn monitor_info_of(r: Rect) -> Option<(Rect, Rect)> {
     let rc = RECT {
         left: r.left,
         top: r.top,
@@ -748,13 +760,13 @@ pub fn monitor_bounds_of(r: Rect) -> Option<Rect> {
     if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
         return None;
     }
-    let m = info.rcMonitor;
-    Some(Rect {
+    let rect = |m: RECT| Rect {
         left: m.left,
         top: m.top,
         right: m.right,
         bottom: m.bottom,
-    })
+    };
+    Some((rect(info.rcMonitor), rect(info.rcWork)))
 }
 
 fn monitors_uncached() -> Result<Layout, WinError> {
