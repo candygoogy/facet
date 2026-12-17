@@ -138,6 +138,9 @@ struct Foot<'a> {
 const CARD_DRIFT: i32 = 5;
 /// The least step a card's stroke makes against the next column or row, to be taken in.
 const STROKE_STEP: i32 = 6;
+/// How far a stroke's tone stands from the card's fill: further than an anti-aliased
+/// edge pixel or the fill's own drift across a few pixels.
+const UNLIKE_FILL: i32 = 3 * STROKE_STEP;
 
 impl Foot<'_> {
     fn dip(&self, n: i32) -> i32 {
@@ -167,21 +170,103 @@ impl Foot<'_> {
         if right - left < self.dip(48) {
             return None;
         }
-        let (xl, yl) = self.corner(inner, left, -1)?;
-        let (xr, yr) = self.corner(inner, right, 1)?;
+        let (xl, yl, wl) = self.corner(inner, left, -1)?;
+        let (xr, yr, wr) = self.corner(inner, right, 1)?;
         // A corner only widens going up, and a card stands clear of its box's sides: a
         // trace that went inwards or ran out to the box is not a card.
         if xl > left || xr < right || xl <= r.left + 1 || xr >= r.right - 2 {
             return None;
         }
         let straight = self.side_top(xl, -1, yl).min(self.side_top(xr, 1, yr));
-        let top = self.top(xl, xr, straight)?;
+        let (fill_top, mut top) = self.top(xl, xr, straight)?;
+        // A stroke laid over what lies behind (Start's, a jump list's border) can match it
+        // on one side while another shows it: each side that shows none takes the widest.
+        let (sl, sr) = (
+            self.side_stroke(xl, wl, -1, yl),
+            self.side_stroke(xr, wr, 1, yr),
+        );
+        let stroke = sl.max(sr).min(self.dip(2));
+        let (mut xl, mut xr, mut bottom) = (xl, xr, outer);
+        if stroke > 0 {
+            if sl == 0 && self.beyond_side(xl, -1, stroke, yl) {
+                xl -= stroke;
+            }
+            if sr == 0 && self.beyond_side(xr, 1, stroke, yr) {
+                xr += stroke;
+            }
+            if top == fill_top && self.beyond_fill(xl, xr, fill_top, -1, stroke) {
+                top = fill_top - stroke;
+            }
+            if outer == inner && self.beyond_fill(xl, xr, inner - 1, 1, stroke) {
+                bottom = inner + stroke;
+            }
+        }
         (inner - top >= self.dip(32)).then_some(Rect {
             left: xl,
             top,
             right: xr + 1,
-            bottom: outer,
+            bottom,
         })
+    }
+
+    /// How many columns of a side's stroke lie inward from its outer column `edge` up to
+    /// `walked`, where the walk through the card's fill ended (towards `d` is outside): the
+    /// fewest, on the 8 DIP of rows above `y`, that differ clearly from that fill.
+    fn side_stroke(&self, edge: i32, walked: i32, d: i32, y: i32) -> i32 {
+        let span = (walked - edge).abs();
+        (y - self.dip(8)..y)
+            .filter(|&y| y > self.r.top)
+            .map(|y| {
+                let fill = self.at(walked, y);
+                (0..span)
+                    .take_while(|&k| (self.at(edge - d * k, y) - fill).abs() > UNLIKE_FILL)
+                    .count() as i32
+            })
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// True when `(x, y)` is the last pixel of the card's fill going `(dx, dy)`: the `n`
+    /// pixels past it stand clearly apart from it ([`UNLIKE_FILL`]) and the `n + 2` inward
+    /// do not, so a stroke may lie past it (not past an inner rim, as Search's, whose tone
+    /// steps back to the fill only further in).
+    fn ends_fill(&self, (x, y): (i32, i32), (dx, dy): (i32, i32), n: i32) -> bool {
+        let r = self.r;
+        let inside =
+            |(x, y): (i32, i32)| x > r.left && x < r.right - 1 && y > r.top && y < r.bottom;
+        (1..=n).all(|k| {
+            let p = (x + dx * k, y + dy * k);
+            inside(p) && self.step((x, y), p) > UNLIKE_FILL
+        }) && (1..=n + 2).all(|k| {
+            let p = (x - dx * k, y - dy * k);
+            inside(p) && self.step((x, y), p) <= UNLIKE_FILL
+        })
+    }
+
+    /// True when the side's fill ends at column `fill` towards `d` ([`Foot::ends_fill`]),
+    /// with `n` pixels of room past it, on most of the 8 DIP of rows above `y`.
+    fn beyond_side(&self, fill: i32, d: i32, n: i32, y: i32) -> bool {
+        let rows: Vec<i32> = (y - self.dip(8)..y).filter(|&y| y > self.r.top).collect();
+        let held = rows
+            .iter()
+            .filter(|&&y| self.ends_fill((fill, y), (d, 0), n))
+            .count();
+        !rows.is_empty() && held * 4 >= rows.len() * 3
+    }
+
+    /// True when the card's fill ends at row `fill` towards `d` ([`Foot::ends_fill`]), with
+    /// `n` pixels of room past it, across most of the card's middle, between columns `xl`
+    /// and `xr`.
+    fn beyond_fill(&self, xl: i32, xr: i32, fill: i32, d: i32, n: i32) -> bool {
+        let margin = (xr - xl) * 15 / 100;
+        let xs: Vec<i32> = (0..=8)
+            .map(|k| xl + margin + (xr - xl - 2 * margin) * k / 8)
+            .collect();
+        let held = xs
+            .iter()
+            .filter(|&&x| self.ends_fill((x, fill), (0, d), n))
+            .count();
+        held * 4 >= xs.len() * 3
     }
 
     /// The card's bottom near the foot: of the rows within 40 DIP of it where most sampled
@@ -202,7 +287,9 @@ impl Foot<'_> {
         if xs.len() < 4 {
             return None;
         }
-        let inset = self.dip(3);
+        // The fill is read just above the edge: a hovered bottom row's highlight ends 4 DIP
+        // above it.
+        let inset = self.dip(1);
         let mut best: Option<(i32, i32)> = None;
         let lowest = (r.top + self.dip(48)).max(r.bottom - self.dip(40));
         for y in (lowest + 1..r.bottom).rev() {
@@ -213,7 +300,7 @@ impl Foot<'_> {
                 if step >= 2
                     && self.step((x, y - 1), (x + 1, y - 1)) <= CARD_DRIFT
                     && self.step(fill, (x + 1, fill.1)) <= CARD_DRIFT
-                    && self.step(fill, (x, fill.1 - self.dip(2))) <= CARD_DRIFT
+                    && self.step(fill, (x, fill.1 - self.dip(1))) <= CARD_DRIFT
                 {
                     votes += 1;
                     total += step;
@@ -280,9 +367,9 @@ impl Foot<'_> {
 
     /// Follows a bottom corner up from the end `x` of the straight bottom edge, row by row
     /// from just inside the outline of the row below, until the outline stays put for 8
-    /// DIP: the straight side. Gives its outer column (past a stroke, read on the 8 DIP of
-    /// rows above) and that row.
-    fn corner(&self, bottom: i32, x: i32, d: i32) -> Option<(i32, i32)> {
+    /// DIP: the straight side. Gives the side's outer column (past a stroke, read on the 8
+    /// DIP of rows above), that row, and the column the walk ended on (inside any stroke).
+    fn corner(&self, bottom: i32, x: i32, d: i32) -> Option<(i32, i32, i32)> {
         let r = self.r;
         let still = self.dip(8) as usize;
         let mut seen: Vec<(i32, i32)> = Vec::new();
@@ -300,7 +387,7 @@ impl Foot<'_> {
                 // The top of a wide corner already looks straight: its stroke is read on
                 // the rows above, where the side is.
                 let rows: Vec<i32> = (y - still as i32..y).filter(|&y| y > r.top).collect();
-                return Some((self.stroke(&rows, x, d), y));
+                return Some((self.stroke(&rows, x, d), y, x));
             }
         }
         None
@@ -337,7 +424,8 @@ impl Foot<'_> {
 
     /// The highest row of the straight side whose outer column is `x` (outside it,
     /// `x + d`), walking up from `y` while it steps against what lies outside and the card
-    /// just inside runs on smoothly, past stretches of up to 16 DIP where either fails.
+    /// just inside runs on smoothly in its own tone, past stretches of up to 16 DIP where
+    /// any of that fails.
     fn side_top(&self, x: i32, d: i32, y: i32) -> i32 {
         let mut steps: Vec<i32> = (y - self.dip(4)..=y)
             .map(|y| self.step((x, y), (x + d, y)))
@@ -345,12 +433,17 @@ impl Foot<'_> {
         steps.sort_unstable();
         let need = (steps[steps.len() / 2] / 3).max(2);
         let inside = (x - d * self.dip(3)).clamp(self.r.left, self.r.right - 1);
+        // The card's fill just inside, as last seen on the side: past the top corner the
+        // column runs on over what lies behind, which may step and run smoothly too.
+        let mut fill = self.at(inside, y);
         let (mut y, mut last, mut gap) = (y, y, 0);
         while y - 1 > self.r.top {
             y -= 1;
             if self.step((x, y), (x + d, y)) >= need
                 && self.step((inside, y), (inside, y + 1)) <= CARD_DRIFT
+                && (self.at(inside, y) - fill).abs() <= 2 * CARD_DRIFT
             {
+                fill = self.at(inside, y);
                 (last, gap) = (y, 0);
             } else {
                 gap += 1;
@@ -366,8 +459,8 @@ impl Foot<'_> {
     /// (or just below it):
     /// of the rows where most columns across the middle of the card step up out of a
     /// smooth card (not a line or a focus ring inside it), the one that steps the most,
-    /// then past a stroke.
-    fn top(&self, xl: i32, xr: i32, straight: i32) -> Option<i32> {
+    /// then past a stroke. Gives the fill's first row and the top past the stroke.
+    fn top(&self, xl: i32, xr: i32, straight: i32) -> Option<(i32, i32)> {
         let margin = (xr - xl) * 15 / 100;
         let xs: Vec<i32> = (0..=12)
             .map(|k| xl + margin + (xr - xl - 2 * margin) * k / 12)
@@ -410,7 +503,7 @@ impl Foot<'_> {
                 top = y;
             }
         }
-        Some(top)
+        Some((inner, top))
     }
 
     /// A card standing on the same foot as `card` beside it, towards `d`, across a gap of
@@ -1154,6 +1247,81 @@ mod tests {
             }
         });
         assert_eq!(band_cards(&grid, screen, window, 100), vec![card]);
+    }
+
+    /// A jump list over a busy desktop where a dark stripe behind runs along its left side
+    /// and on above it: the side's walk up stops at the card's corner, where the card's
+    /// fill ends, not up the stripe.
+    #[test]
+    fn a_card_s_side_stops_at_its_corner_beside_a_stripe_behind() {
+        let screen = rect(0, 0, 800, 700);
+        let window = rect(100, 100, 577, 600);
+        let card = rect(119, 160, 559, 581);
+        let grid = image(screen, |x, y| {
+            if rounded(card, 12, x, y) {
+                235
+            } else if x < card.left && y >= card.top - 50 {
+                40
+            } else {
+                120
+            }
+        });
+        assert_eq!(band_cards(&grid, screen, window, 150), vec![card]);
+    }
+
+    /// Start's 2 px stroke is laid over what lies behind: here it matches the background
+    /// above and below the card and shows only on the sides. The card still takes it on
+    /// all four sides.
+    #[test]
+    fn a_stroke_that_shows_only_on_the_sides_is_taken_all_round() {
+        let screen = rect(0, 0, 1600, 1000);
+        let window = rect(0, 0, 1600, 960);
+        let card = rect(400, 300, 1200, 942);
+        let grid = image(screen, |x, y| {
+            if !rounded(card, 30, x, y) {
+                if (card.top..card.bottom).contains(&y) {
+                    200
+                } else {
+                    120
+                }
+            } else if !rounded(
+                rect(card.left + 2, card.top + 2, card.right - 2, card.bottom - 2),
+                28,
+                x,
+                y,
+            ) {
+                120
+            } else {
+                232
+            }
+        });
+        assert_eq!(band_cards(&grid, screen, window, 150), vec![card]);
+    }
+
+    /// A jump list over black, its border unseen, with its bottom row hovered: the
+    /// highlight stands 4 DIP in from the sides, where the corner's trace would stop. The
+    /// card keeps its whole width.
+    #[test]
+    fn a_hovered_bottom_row_over_black_keeps_the_card_s_width() {
+        let screen = rect(0, 0, 800, 700);
+        let window = rect(100, 100, 577, 600);
+        let card = rect(119, 119, 559, 581);
+        let hover = rect(
+            card.left + 6,
+            card.bottom - 66,
+            card.right - 6,
+            card.bottom - 6,
+        );
+        let grid = image(screen, |x, y| {
+            if !rounded(card, 12, x, y) {
+                0
+            } else if rounded(hover, 6, x, y) {
+                225
+            } else {
+                245
+            }
+        });
+        assert_eq!(band_cards(&grid, screen, window, 150), vec![card]);
     }
 
     #[test]
