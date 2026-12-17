@@ -721,6 +721,10 @@ struct State {
     /// ([`State::pacer_now`]).
     #[cfg(test)]
     pacer_clock: Option<Instant>,
+    /// The time a frame's motion is worked out at instead of the real clock, when a test
+    /// sets it ([`State::frame_now`]).
+    #[cfg(test)]
+    frame_clock: Option<Instant>,
     /// `collect_changes()` was deferred during a `driven()` drag so 1-8 kHz input does not
     /// re-hash `shown_now()` until the swap chain's next frame signal.
     schedule_pending: bool,
@@ -1210,6 +1214,8 @@ impl Editor {
             recheck_samples: std::collections::VecDeque::new(),
             #[cfg(test)]
             pacer_clock: None,
+            #[cfg(test)]
+            frame_clock: None,
             schedule_pending: false,
             frame_in_hand: false,
             wheeled: false,
@@ -5310,6 +5316,17 @@ impl State {
         Instant::now()
     }
 
+    /// Now, for a frame's motion (what fades, and whether the next frame is needed): the real
+    /// clock, or in a test the time it set, so a fade's tests don't depend on how fast the
+    /// machine paints.
+    fn frame_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.frame_clock {
+            return now;
+        }
+        Instant::now()
+    }
+
     /// Collects what changed since the last frame and paints it now if the display can
     /// take a frame, else when it can ([`Editor::on_frame`]).
     fn schedule(&mut self) {
@@ -5748,7 +5765,7 @@ impl State {
             .as_ref()
             .is_some_and(|p| p.iter().all(|r| r.intersect(&bounds).is_none()));
         self.frame_in_hand = skipped_present && had_signal;
-        let now = Instant::now();
+        let now = self.frame_now();
         let tracing = self.trace.is_some();
         let paint_start_qpc = tracing.then(vblank_guard::qpc_now);
         let trace_kind = tracing.then(|| self.trace_kind_at(now));
@@ -8512,9 +8529,10 @@ mod tests {
                 text: "https://example.com".to_owned(),
                 rect: rect(500, 100, 600, 200),
             };
-            // Read each fade at a moment no later than its start: a loaded machine can pass
-            // the whole fade before `paint_now` returns.
+            // Every frame is worked out at the moment the fade starts: a loaded machine can
+            // otherwise pass the whole fade before `paint_now` reads the clock.
             let answered = Instant::now();
+            e.state.borrow_mut().frame_clock = Some(answered);
             answer(&job, reply, hello_world(), vec![code]);
             assert_eq!(e.toast(), Some(as_toast(DRAG_TO_SELECT)));
             let mut s = e.state.borrow_mut();
@@ -8531,6 +8549,7 @@ mod tests {
             }
             drop(s);
             let turned_off = Instant::now();
+            e.state.borrow_mut().frame_clock = Some(turned_off);
             click(&e, ControlId::ScanText);
             let mut s = e.state.borrow_mut();
             assert!(!s.markup.scan_text_on());
