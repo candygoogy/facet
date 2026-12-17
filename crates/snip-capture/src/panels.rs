@@ -151,6 +151,9 @@ const STROKE_STEP: i32 = 6;
 /// How far a stroke's tone stands from the card's fill: further than an anti-aliased
 /// edge pixel or the fill's own drift across a few pixels.
 const UNLIKE_FILL: i32 = 3 * STROKE_STEP;
+/// How far a card's fill may stand, anywhere up its side, from the tone that side shows at
+/// its foot: a band of another shade lies along the foot of some (Start's bottom bar).
+const LIKE_FOOT: i32 = 2 * UNLIKE_FILL;
 
 impl Foot<'_> {
     fn dip(&self, n: i32) -> i32 {
@@ -201,14 +204,18 @@ impl Foot<'_> {
         // Each side is followed up along its outer column and along the fill's last one: a
         // stroke over a busy desktop can match what lies behind it, where the fill's edge
         // against the stroke still shows.
-        // Once one walk has gone up the whole side, the others start a little below where
-        // it stopped instead of at the foot. They differ from
-        // a walk all the way up only where that one would have broken further down.
         // A walk can climb on over what lies behind, though (light text on a dark window,
         // in nearly the card's shade and ending on its side, steps against the outside row
-        // after row): of the walks, the highest that the card's fill backs on both sides
-        // counts, and none backed keeps the highest.
-        let mut walks = Vec::with_capacity(4);
+        // after row): only a walk that the card's own fill backs on both sides counts, and
+        // the highest of those is where the sides end. The fill is each side's as its foot
+        // shows it, which is surely the card.
+        // Once such a walk has gone up the whole side, the others start a little below
+        // where it stopped instead of at the foot. They differ from a walk all the way up
+        // only where that one would have broken further down. Never below a walk the fill
+        // does not back: started above the card, a walk tells nothing, and with every walk
+        // there the card came out as tall as the text behind it ran (2026-12-17).
+        let foot = yl.max(yr);
+        let sides = self.fill_sides((xl, yl), (xr, yr));
         let mut straight = i32::MAX;
         for (x, d, y, skip) in [
             (xl, -1, yl, false),
@@ -218,20 +225,23 @@ impl Foot<'_> {
         ] {
             if !skip {
                 let walk = self.side_top(x, d, y, y.min(straight.saturating_add(self.dip(24))));
-                straight = straight.min(walk);
-                walks.push(walk);
+                if walk < straight && self.backs(&sides, walk, 0, foot) {
+                    straight = walk;
+                }
             }
         }
-        walks.sort_unstable();
-        let foot = yl.max(yr);
-        let sides = self.fill_sides(walks[walks.len() - 1], (xl, yl), (xr, yr));
-        let straight = walks
-            .iter()
-            .copied()
-            .find(|&s| self.backs(&sides, s, 0, foot))
-            .unwrap_or(straight);
+        // No walk ends on the card's own fill: whatever stands on this foot, its sides
+        // cannot be told from what lies behind, and it is no card rather than a tall one.
+        if straight == i32::MAX {
+            return None;
+        }
         let backed = |y: i32| self.backs(&sides, y, self.dip(4), foot);
-        let (fill_top, mut top) = self.top(xl, xr, straight, &backed)?;
+        let fills = |y: i32| sides.iter().all(|&(x, fill)| self.like(x, y, fill));
+        let (fill_top, mut top) = self.top(xl, xr, straight, &backed, &fills)?;
+        // A card stands clear of its box's top as of its sides.
+        if top <= r.top + 1 {
+            return None;
+        }
         // A stroke laid over what lies behind (Start's, a jump list's border) can match it
         // on one side while another shows it: each side that shows none takes the widest.
         let (sl, sr) = (
@@ -540,29 +550,32 @@ impl Foot<'_> {
     }
 
     /// The columns 3 DIP inside the left side (outer column `xl`, foot `yl`) and the right
-    /// one (`xr`, `yr`), each with the tone it holds just under row `sure`, which is surely
-    /// the card.
-    fn fill_sides(&self, sure: i32, (xl, yl): (i32, i32), (xr, yr): (i32, i32)) -> [(i32, i32); 2] {
+    /// one (`xr`, `yr`), each with the tone it holds at that foot, where the side was found
+    /// straight: surely the card's fill.
+    fn fill_sides(&self, (xl, yl): (i32, i32), (xr, yr): (i32, i32)) -> [(i32, i32); 2] {
         [(xl + self.dip(3), yl), (xr - self.dip(3), yr)].map(|(x, foot)| {
             let x = x.clamp(self.r.left, self.r.right - 1);
-            (x, self.at(x, (sure + self.dip(4)).min(foot)))
+            (x, self.at(x, foot))
         })
+    }
+
+    /// True when `(x, y)` holds a card's fill, `fill` at its side's foot ([`LIKE_FOOT`]).
+    fn like(&self, x: i32, y: i32, fill: i32) -> bool {
+        (self.at(x, y) - fill).abs() <= LIKE_FOOT
     }
 
     /// True when the card's fill backs row `y` on both `sides` ([`Foot::fill_sides`]):
     /// from `skip` rows under it down to 16 DIP under it (and above `foot`), most rows of
     /// both columns hold their tone. What lies behind the card may step like its side or
-    /// its top, but not show its fill on both sides.
+    /// its top, but not show its fill on both sides. Where it does (a dark card over a
+    /// dark window), this tells nothing, and every row is backed.
     fn backs(&self, sides: &[(i32, i32); 2], y: i32, skip: i32, foot: i32) -> bool {
         let rows = (y + skip)..(y + self.dip(16)).min(foot);
         if rows.is_empty() {
             return true;
         }
         sides.iter().all(|&(x, fill)| {
-            let held = rows
-                .clone()
-                .filter(|&r| (self.at(x, r) - fill).abs() <= UNLIKE_FILL)
-                .count();
+            let held = rows.clone().filter(|&r| self.like(x, r, fill)).count();
             held * 4 >= rows.len() * 3
         })
     }
@@ -573,14 +586,22 @@ impl Foot<'_> {
     /// A line inside the card (a separator, a focus ring) steps that way too, but has the
     /// card's fill again just above it: it is taken only when no edge is found. Rows the
     /// card's fill backs on both sides (`backed`) win over any other: a line of text
-    /// behind, just above the card, can step more than the card's own top. Gives the
-    /// fill's first row and the top past the stroke.
+    /// behind, just above the card, can step more than the card's own top.
+    ///
+    /// No row is the top that lies more than 12 DIP above where the card's fill ends on
+    /// both sides going up from `straight` (`fills`: a row holds it on both; rounded
+    /// corners end it that far under the top at most, and a card never reaches above its
+    /// own fill). Where no row shows an edge (text behind along the whole top), the top is
+    /// 2 DIP above that end, as the corners of the shell's cards put it. Where the fill
+    /// does not end (a dark card over a dark window), it bounds nothing, and with no edge
+    /// there is no telling. Gives the fill's first row and the top past the stroke.
     fn top(
         &self,
         xl: i32,
         xr: i32,
         straight: i32,
         backed: &dyn Fn(i32) -> bool,
+        fills: &dyn Fn(i32) -> bool,
     ) -> Option<(i32, i32)> {
         let margin = (xr - xl) * 15 / 100;
         let xs: Vec<i32> = (0..=12)
@@ -592,6 +613,24 @@ impl Foot<'_> {
         let (mut edge, mut line) = (None::<(i32, i32)>, None::<(i32, i32)>);
         let (mut held_edge, mut held_line) = (None::<(i32, i32)>, None::<(i32, i32)>);
         let highest = (self.r.top + 1).max(straight - self.dip(28));
+        // Where the fill ends going up both sides, past a few rows that do not hold it.
+        let (mut ends, mut gap) = (straight, 0);
+        for y in (highest..straight).rev() {
+            if fills(y) {
+                (ends, gap) = (y, 0);
+            } else {
+                gap += 1;
+                if gap > self.dip(3) {
+                    break;
+                }
+            }
+        }
+        let fill_ends = ends > highest;
+        let highest = if fill_ends {
+            highest.max(ends - self.dip(12))
+        } else {
+            highest
+        };
         // A side may read as straight up to the top stroke itself, or a little past the
         // corner over what lies behind.
         for y in (highest..=straight + self.dip(8)).rev() {
@@ -634,7 +673,11 @@ impl Foot<'_> {
                 }
             }
         }
-        let (inner, _) = held_edge.or(held_line).or(edge).or(line)?;
+        let inner = match held_edge.or(held_line).or(edge).or(line) {
+            Some((inner, _)) => inner,
+            None if fill_ends => (ends - self.dip(2)).max(highest),
+            None => return None,
+        };
         let mut top = inner;
         for k in 1..=self.dip(3) {
             let y = inner - k;
@@ -1600,6 +1643,84 @@ mod tests {
             }
         });
         assert_eq!(band_cards(&grid, screen, window, 150), vec![main, phone]);
+    }
+
+    /// Start and its phone panel as they stand on a 4K screen at 150 % (work area 0, 0,
+    /// 3840, 2088; the pair 1083, 771 to 2757, 2070), light, over a dark window with a
+    /// header: the picture with nothing behind the cards' sides but that window, to which
+    /// `behind` adds what lies there (`None`: nothing).
+    fn start_at_4k(behind: impl Fn(i32, i32) -> Option<u8>) -> (LumaGrid, Rect, Rect, [Rect; 2]) {
+        let screen = rect(0, 0, 3840, 2160);
+        let work = rect(0, 0, 3840, 2088);
+        let main = rect(1083, 771, 2334, 2070);
+        let phone = rect(2346, 771, 2757, 2070);
+        let draw_card = |c: Rect, x: i32, y: i32| {
+            if !rounded(c, 12, x, y) {
+                None
+            } else if !rounded(
+                rect(c.left + 2, c.top + 2, c.right - 2, c.bottom - 2),
+                10,
+                x,
+                y,
+            ) {
+                Some(47)
+            } else {
+                Some(227)
+            }
+        };
+        let grid = image(screen, |x, y| {
+            if y >= work.bottom {
+                return 238;
+            }
+            if let Some(v) = draw_card(main, x, y).or_else(|| draw_card(phone, x, y)) {
+                return v;
+            }
+            behind(x, y).unwrap_or(if y < 110 { 22 } else { 30 })
+        });
+        (grid, screen, work, [main, phone])
+    }
+
+    /// Lines of light text behind, in nearly Start's shade, run up from just above Start to
+    /// the header of the window behind and begin right at Start's left side, the first one
+    /// walked: that walk takes line after line for more of the card. The walks after it
+    /// then began above the card, where they told nothing, and none was left to say where
+    /// the card's own fill ends: the card came out up to that header, or not at all.
+    #[test]
+    fn light_text_above_the_side_walked_first_does_not_raise_the_card() {
+        let (grid, screen, work, [main, phone]) = start_at_4k(|x, y| {
+            // Ten rows of every 24, the lowest line ending nine rows above Start.
+            ((112..=762).contains(&y) && (y - 753).rem_euclid(24) < 10 && (1083..1583).contains(&x))
+                .then_some(220)
+        });
+        assert_eq!(band_cards(&grid, screen, work, 150), vec![main, phone]);
+    }
+
+    /// No shell card is taller than its own fill on both of its sides. Here every walk up
+    /// a side of Start is carried on by text behind (lines that begin or end on each of
+    /// the columns walked, on both sides), up to the header of the window behind, whose
+    /// edge then reads as a top: what is found may be Start as it is or nothing, never a
+    /// card that reaches up past Start.
+    #[test]
+    fn a_shell_card_never_reaches_above_its_own_fill() {
+        let (grid, screen, work, [main, _]) = start_at_4k(|x, y| {
+            if !(112..=770).contains(&y) {
+                return None;
+            }
+            // Lines that start on the left side's outer column and end on the right
+            // side's, then lines that start and end two pixels further in (the columns
+            // the fill is walked on), down to just above Start.
+            let inset = match (y - 753).rem_euclid(24) {
+                0..=6 => 0,
+                12..=18 => 2,
+                _ => return None,
+            };
+            ((1083 + inset..1583).contains(&x) || (1834..2334 - inset).contains(&x)).then_some(220)
+        });
+        let found = band_cards(&grid, screen, work, 150);
+        assert!(
+            found.iter().all(|c| c.top >= main.top),
+            "a card above Start's own top: {found:?}"
+        );
     }
 
     #[test]
