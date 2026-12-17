@@ -1129,10 +1129,22 @@ pub fn full_screen_app_hwnd() -> Option<isize> {
         }
         NotificationState::Busy => {
             let (fg, _, covered) = foreground_window_monitor_and_cover();
-            (covered && !fg.is_invalid()).then_some(fg.0 as isize)
+            (covered && !fg.is_invalid() && !is_shell_surface_over_monitor(state, fg))
+                .then_some(fg.0 as isize)
         }
         _ => None,
     }
+}
+
+/// True when `QUNS_BUSY` comes from one of the shell's own surfaces in front: the newer
+/// Search panel of `ShellHost.exe` is a borderless window over its whole monitor, which
+/// Windows reports as a full-screen program. It is no program the overlay must stay out of
+/// the way of: the overlay opens focused over it, as over Start, and its zones stay. Only
+/// asked once the foreground covers its monitor (one cached process lookup).
+fn is_shell_surface_over_monitor(state: NotificationState, foreground: HWND) -> bool {
+    state == NotificationState::Busy
+        && !foreground.is_invalid()
+        && crate::shell_surface_of(foreground.0 as isize).is_some()
 }
 
 /// Fast check for whether a full-screen program is currently in front.
@@ -1311,6 +1323,7 @@ pub fn full_screen_game_monitor() -> FullScreenCheck {
         Err(_) => NotificationState::Unreadable,
     };
     let (foreground, monitor, covers_monitor) = foreground_window_monitor_and_cover();
+    let covers_monitor = covers_monitor && !is_shell_surface_over_monitor(state, foreground);
     // Only query the foreground process image when `QUNS_BUSY` covers its monitor: for
     // normal desktop windows or `QUNS_RUNNING_D3D_FULL_SCREEN`, `is_full_screen_game()`
     // ignores `non_game_app`, so skipping `OpenProcess` + `QueryFullProcessImageNameW`

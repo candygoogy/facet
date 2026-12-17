@@ -373,6 +373,41 @@ pub struct ZoneTree {
     bridge_px: u32,
 }
 
+/// For [`ZoneTree::at_scale`]: the deepest placed zone holding `r` whose input order is at
+/// least `from` (the topmost among equals), else the window. Its candidates are the zones
+/// covering every cell and the chain from `head` through `links`.
+#[inline(always)]
+fn deepest(
+    zones: &[Zone],
+    order: &[u32],
+    everywhere: &[u32],
+    links: &[(u32, usize)],
+    head: usize,
+    r: &Rect,
+    from: u32,
+) -> usize {
+    let mut parent = 0usize;
+    let mut best = None;
+    let mut consider = |c: usize| {
+        if holds(&zones[c].rect, r) && order[c] >= from {
+            let key = (zones[c].depth, order[c]);
+            if best.is_none_or(|b| key > b) {
+                best = Some(key);
+                parent = c;
+            }
+        }
+    };
+    for &c in everywhere {
+        consider(c as usize);
+    }
+    let mut l = head;
+    while let Some(&(c, next)) = links.get(l) {
+        consider(c as usize);
+        l = next;
+    }
+    parent
+}
+
 impl ZoneTree {
     /// [`ZoneTree::at_scale`] at 100 %.
     pub fn new(window: Rect, inner: impl IntoIterator<Item = Zone>) -> ZoneTree {
@@ -463,31 +498,8 @@ impl ZoneTree {
         let mut wrapped_menus: Vec<usize> = Vec::new();
         for (i, zone) in input {
             let r = &zone.rect;
-            // The deepest placed zone holding `r` whose input order is at least `from` (the
-            // topmost among equals), else the window.
-            let deepest = |from: u32| {
-                let mut parent = 0usize;
-                let mut best = None;
-                let mut consider = |c: usize| {
-                    if order[c] >= from && holds(&zones[c].rect, r) {
-                        let key = (zones[c].depth, order[c]);
-                        if best.is_none_or(|b| key > b) {
-                            best = Some(key);
-                            parent = c;
-                        }
-                    }
-                };
-                for &c in &everywhere {
-                    consider(c as usize);
-                }
-                let mut l = heads[grid.cell(r.left, r.top)];
-                while let Some(&(c, next)) = links.get(l) {
-                    consider(c as usize);
-                    l = next;
-                }
-                parent
-            };
-            let mut parent = deepest(0);
+            let cell = heads[grid.cell(r.left, r.top)];
+            let mut parent = deepest(&zones, &order, &everywhere, &links, cell, r, 0);
             // A sidebar behind a popup menu can hold a part of the menu (a row, its text,
             // the header) but miss the menu by a few pixels. The part stays in the later
             // menu branch, which is on top: the deepest holder from the menu on.
@@ -499,7 +511,7 @@ impl ZoneTree {
                 })
                 .max_by_key(|&m| order[m])
             {
-                parent = deepest(order[menu]);
+                parent = deepest(&zones, &order, &everywhere, &links, cell, r, order[menu]);
             }
             if scale.near(&zones[parent].rect, r) {
                 // Chromium wraps the rows in a Group identical to the Menu.

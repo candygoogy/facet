@@ -213,14 +213,44 @@ impl Hug {
 }
 
 impl Hugged {
-    /// Narrows the windows of `windows` it names to what they show; of two answers for one
-    /// window, the later stands (a card found in the picture over UI Automation's look).
+    /// Narrows the windows of `windows` it names to what they show.
     pub fn apply(&self, windows: &mut [WindowInfo]) {
         for w in windows.iter_mut() {
-            if let Some(&(_, shown)) = self.0.iter().rev().find(|(id, _)| *id == w.id) {
+            if let Some(&(_, shown)) = self.0.iter().find(|(id, _)| *id == w.id) {
                 w.bounds = shown;
             }
         }
+    }
+
+    /// Takes the cards `found` in the picture ([`Hug::cards`]) over UI Automation's look
+    /// for the same windows, where they fit it ([`card_fits`]).
+    pub fn take_cards(&mut self, found: Hugged) {
+        for (id, card) in found.0 {
+            let look = self.0.iter().find(|(l, _)| *l == id).map(|&(_, r)| r);
+            if card_fits(card, look) {
+                self.0.retain(|(l, _)| *l != id);
+                self.0.push((id, card));
+            }
+        }
+    }
+}
+
+/// True when `card`, traced on the foot of a window's box, is that window's own and not
+/// another's in the same place: two of `ShellHost.exe`'s popups (media over quick
+/// settings) share a box, and the foot holds only the lower one's card. It is a window's
+/// own when nothing else tells (no `look`, or an empty one: [`listed_bounds`]), or when it
+/// holds UI Automation's `look` of the window or sits inside it.
+pub(crate) fn card_fits(card: Rect, look: Option<Rect>) -> bool {
+    let holds = |outer: Rect, inner: Rect| {
+        outer.left <= inner.left
+            && outer.top <= inner.top
+            && outer.right >= inner.right
+            && outer.bottom >= inner.bottom
+    };
+    match look {
+        None => true,
+        Some(look) if look.is_empty() => true,
+        Some(look) => holds(card, look) || holds(look, card),
     }
 }
 
@@ -631,6 +661,19 @@ mod tests {
 
     /// Styles read on Windows 11 (2026-12-11): the overflow of hidden icons is a candidate;
     /// framed windows (browsers, UWP frames, Terminal) and the redirected taskbar are not.
+    /// Media controls over quick settings: two popups of `ShellHost.exe` share a box, and
+    /// the card on its foot is quick settings'. It stands for the window whose look it
+    /// holds, not for the media controls above it.
+    #[test]
+    fn a_card_stands_only_for_the_window_whose_look_it_holds() {
+        let quick = rect(2900, 1300, 3800, 2070);
+        assert!(card_fits(quick, Some(rect(2912, 1312, 3788, 2000))));
+        assert!(card_fits(quick, Some(rect(0, 0, 3840, 2088))));
+        assert!(card_fits(quick, None));
+        assert!(card_fits(quick, Some(rect(0, 0, 0, 0))));
+        assert!(!card_fits(quick, Some(rect(2900, 900, 3800, 1280))));
+    }
+
     #[test]
     fn only_frameless_composed_popups_may_have_a_clear_margin() {
         // TopLevelWindowForOverflowXamlIsland.

@@ -908,8 +908,17 @@ impl ZoneSource {
                 }
                 continue;
             }
-            if let Outcome::Cards(found) = done.outcome {
+            if let Outcome::Cards(mut found) = done.outcome {
                 self.cards_state = State::Done;
+                if let Some(list) = &self.windows {
+                    // Only a card that fits the window's look stands (two popups of
+                    // ShellHost.exe can share a box: [`crate::windows::card_fits`]).
+                    found.retain(|(id, cards)| {
+                        let look = list.iter().find(|w| w.id == *id).map(|w| w.bounds);
+                        crate::windows::cards_union(cards)
+                            .is_some_and(|union| crate::windows::card_fits(union, look))
+                    });
+                }
                 if let Some(list) = &self.windows
                     && !found.is_empty()
                 {

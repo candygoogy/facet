@@ -76,10 +76,11 @@ pub(super) fn panels(
 /// picture (`grid`, covering `bounds`) inside the box `window`.
 ///
 /// These surfaces open from the taskbar: each card stands on the foot of the box, about a
-/// margin above it. The trace starts at the bottom edge under the box's middle column (or,
-/// for a surface beside a left- or right-aligned taskbar, near the box's left or right
-/// side), follows that edge to the bottom corners, the corners up to the straight sides,
-/// the sides up to the top corners, and takes the top edge there. Only the card's outline
+/// margin above it. The trace starts at the bottom edge under the box's middle column and
+/// near its left and right sides (Start beside a left-aligned taskbar, quick settings at
+/// the right); of what they find, the card nearest that margin wins. Each follows the edge
+/// to the bottom corners, the corners up to the straight sides, the sides up to the top
+/// corners, and takes the top edge there. Only the card's outline
 /// is read, never what it holds, so rows, separators, a focus ring or a search box inside
 /// do not stop it, and nothing about its size is assumed. A second card standing on the
 /// same foot across a narrow gap (Start's phone panel) follows the first.
@@ -104,20 +105,23 @@ pub(super) fn band_cards(grid: &LumaGrid, bounds: Rect, window: Rect, scale: u32
         return Vec::new();
     }
     let middle = region.left + (region.width() / 2) as i32;
-    [
+    // A window behind can stand near the foot too: of what each start finds, the card
+    // whose foot sits nearest the shell's margin (12 DIP above the box's foot) is it.
+    let margin = |c: &Rect| (region.bottom - c.bottom).abs_diff(foot.dip(12));
+    let Some(first) = [
         middle,
         region.left + foot.dip(48),
         region.right - foot.dip(48),
     ]
     .into_iter()
-    .find_map(|x| {
-        let first = foot.card(x, None)?;
-        let mut out = vec![first];
-        out.extend(foot.neighbour(first, 1));
-        out.extend(foot.neighbour(first, -1));
-        Some(out)
-    })
-    .unwrap_or_default()
+    .filter_map(|x| foot.card(x, None))
+    .min_by_key(margin) else {
+        return Vec::new();
+    };
+    let mut out = vec![first];
+    out.extend(foot.neighbour(first, 1));
+    out.extend(foot.neighbour(first, -1));
+    out
 }
 
 /// The frozen picture of [`band_cards`] and the part `r` of it a surface's box covers, read
@@ -165,6 +169,11 @@ impl Foot<'_> {
         }
         let (xl, yl) = self.corner(inner, left, -1)?;
         let (xr, yr) = self.corner(inner, right, 1)?;
+        // A corner only widens going up, and a card stands clear of its box's sides: a
+        // trace that went inwards or ran out to the box is not a card.
+        if xl > left || xr < right || xl <= r.left + 1 || xr >= r.right - 2 {
+            return None;
+        }
         let straight = self.side_top(xl, -1, yl).min(self.side_top(xr, 1, yr));
         let top = self.top(xl, xr, straight)?;
         (inner - top >= self.dip(32)).then_some(Rect {
@@ -299,10 +308,12 @@ impl Foot<'_> {
 
     /// The outermost column within 3 DIP past `x` (towards `d`) that runs on smoothly and
     /// still steps against the next on most of `rows`: a card's stroke, lighter or darker
-    /// than its fill. The top and the bottom take theirs the same way.
+    /// than its fill. A stroke found runs on up to 6 DIP out, past a hovered row's
+    /// highlight (4 DIP in from the sides) where the walk may have stopped. The top and the
+    /// bottom take theirs the same way, within 3 DIP.
     fn stroke(&self, rows: &[i32], x: i32, d: i32) -> i32 {
         let mut edge = x;
-        for k in 1..=self.dip(3) {
+        for k in 1..=self.dip(6) {
             let c = x + d * k;
             if c <= self.r.left || c >= self.r.right - 1 {
                 break;
@@ -314,7 +325,10 @@ impl Foot<'_> {
                         && self.step((c, y), (c, y + 1)) <= CARD_DRIFT
                 })
                 .count();
-            if held * 4 >= rows.len() * 3 {
+            // Past 3 DIP only a stroke already found runs on: a lone step there is a
+            // neighbour's edge across a narrow gap (Start's phone panel).
+            let reach = k <= self.dip(3) || edge == c - d;
+            if held * 4 >= rows.len() * 3 && reach {
                 edge = c;
             }
         }
@@ -330,7 +344,7 @@ impl Foot<'_> {
             .collect();
         steps.sort_unstable();
         let need = (steps[steps.len() / 2] / 3).max(2);
-        let inside = x - d * self.dip(3);
+        let inside = (x - d * self.dip(3)).clamp(self.r.left, self.r.right - 1);
         let (mut y, mut last, mut gap) = (y, y, 0);
         while y - 1 > self.r.top {
             y -= 1;
@@ -1076,6 +1090,70 @@ mod tests {
                 })
         });
         assert_eq!(band_cards(&grid, screen, window, 150), vec![main, phone]);
+    }
+
+    /// Start beside a taskbar on the left, with a window behind it in the middle of the
+    /// work area whose foot is near the box's foot too: Start's card, a margin above the
+    /// foot, is the one, not the window traced at the middle column.
+    #[test]
+    fn start_beside_a_left_taskbar_is_its_card_not_a_window_behind() {
+        let screen = rect(0, 0, 1600, 1000);
+        let window = rect(0, 0, 1600, 960);
+        let start = rect(18, 300, 620, 942);
+        let behind = rect(700, 250, 1500, 930);
+        let card = |c: Rect, fill: i32, x: i32, y: i32| {
+            if !rounded(c, 18, x, y) {
+                None
+            } else if !rounded(
+                rect(c.left + 1, c.top + 1, c.right - 1, c.bottom - 1),
+                17,
+                x,
+                y,
+            ) {
+                Some(170)
+            } else {
+                Some((fill + (x * 7 + y * 13) % 2) as u8)
+            }
+        };
+        let grid = image(screen, |x, y| {
+            card(start, 232, x, y)
+                .or_else(|| card(behind, 210, x, y))
+                .unwrap_or((90 + x / 64 + y / 128) as u8)
+        });
+        assert_eq!(band_cards(&grid, screen, window, 150), vec![start]);
+    }
+
+    /// A jump list at 100 % with its bottom row hovered: the highlight stands 4 DIP in from
+    /// the card's sides, where the corner's trace stops, and the stroke is a little further
+    /// out. The card keeps its whole width.
+    #[test]
+    fn a_jump_list_with_its_bottom_row_hovered_keeps_its_width() {
+        let screen = rect(0, 0, 600, 600);
+        let window = rect(100, 100, 460, 500);
+        let card = rect(112, 112, 448, 488);
+        let hover = rect(
+            card.left + 4,
+            card.bottom - 40,
+            card.right - 4,
+            card.bottom - 4,
+        );
+        let grid = image(screen, |x, y| {
+            if !rounded(card, 8, x, y) {
+                (90 + (x * 5 + y * 3) % 7) as u8
+            } else if !rounded(
+                rect(card.left + 1, card.top + 1, card.right - 1, card.bottom - 1),
+                7,
+                x,
+                y,
+            ) {
+                180
+            } else if rounded(hover, 4, x, y) {
+                225
+            } else {
+                245
+            }
+        });
+        assert_eq!(band_cards(&grid, screen, window, 100), vec![card]);
     }
 
     #[test]

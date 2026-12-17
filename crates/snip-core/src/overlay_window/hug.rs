@@ -45,7 +45,9 @@ impl Overlay {
                 if let Some(cards) = cards
                     && let Ok(grid) = picture_rx.recv()
                 {
-                    narrowed.0.extend(cards.cards(&grid, bounds).0);
+                    // A card found in the picture stands over UI Automation's look (the
+                    // Search panel of ShellHost.exe has both) where it fits it.
+                    narrowed.take_cards(cards.cards(&grid, bounds));
                 }
                 let _ = tx.send(narrowed);
                 if test_mode {
