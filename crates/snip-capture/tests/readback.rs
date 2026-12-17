@@ -320,7 +320,7 @@ fn a_tap_gets_the_rows_bottom_up_before_the_picture() {
 }
 
 /// Magnetic edges' luma of a desktop over `OFF_THREAD_MIN` bytes is converted on the copy
-/// thread, the same grid a waited read gives; one dropped mid-pass stops it.
+/// thread, the same grid a waited read gives; one dropped before its pass is done stops it.
 #[test]
 fn a_large_luma_read_is_converted_on_the_copy_thread() {
     let monitor = |id, bounds| Monitor {
@@ -336,18 +336,27 @@ fn a_large_luma_read_is_converted_on_the_copy_thread() {
     .unwrap();
     let frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
     let bounds = layout.virtual_bounds();
+    // The pass's thread is kept busy until the pass has been seen handed to it: a pass can
+    // otherwise be done before the poll that handed it over returns.
+    let (go, busy) = hold_background_thread();
     let mut readback = start_luma_read(&frozen, bounds, Vec::new()).unwrap();
-    let mut copying = false;
     let deadline = Instant::now() + Duration::from_secs(5);
+    while !readback.copying() {
+        assert!(
+            readback.poll().unwrap().is_none(),
+            "converted on this thread"
+        );
+        assert!(Instant::now() < deadline, "never handed to the copy thread");
+    }
+    go.send(()).unwrap();
+    drop(busy);
     let grid = loop {
         if let Some(grid) = readback.poll().unwrap() {
             break grid;
         }
-        copying |= readback.copying();
         assert!(Instant::now() < deadline, "the luma never became ready");
         std::thread::sleep(Duration::from_millis(1));
     };
-    assert!(copying, "converted on the copy thread");
     let waited = start_luma_read(&frozen, bounds, Vec::new())
         .unwrap()
         .wait()
@@ -358,6 +367,8 @@ fn a_large_luma_read_is_converted_on_the_copy_thread() {
         Some(snip_geometry::luma_bgra([232, 188, 50, 0]))
     );
 
+    // Held again, so the pass is still waiting for its thread when it is dropped.
+    let (go, busy) = hold_background_thread();
     let mut cut_short = start_luma_read(&frozen, bounds, grid.luma).unwrap();
     while !cut_short.copying() {
         assert!(cut_short.poll().unwrap().is_none(), "came back too soon");
@@ -367,6 +378,20 @@ fn a_large_luma_read_is_converted_on_the_copy_thread() {
         cut_short.into_buffer().is_empty(),
         "the stopped pass keeps its buffer"
     );
+    go.send(()).unwrap();
+    drop(busy);
+}
+
+/// Keeps the thread that converts luma busy until the sender is used.
+fn hold_background_thread() -> (std::sync::mpsc::Sender<()>, snip_win::CopyJob<()>) {
+    let (go, hold) = std::sync::mpsc::channel::<()>();
+    let busy = snip_win::background_off_thread(
+        move |_: &std::sync::atomic::AtomicBool| {
+            let _ = hold.recv();
+        },
+        None,
+    );
+    (go, busy)
 }
 
 #[test]

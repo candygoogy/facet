@@ -806,8 +806,8 @@ fn text_outside_the_clip_is_skipped_and_text_drawn_again_is_the_same() {
 
 /// A 4K read-back is copied out of the mapped staging texture on the copy thread, with the
 /// pixels the waited read-back gives, transparent and translucent ones too. Reusing its
-/// texture while the copy thread copies it stops that copy and lets go of the texture
-/// first: the next read-back in it gives the new pixels.
+/// texture before the copy thread is done with it stops that copy and lets go of the
+/// texture first: the next read-back in it gives the new pixels.
 #[test]
 fn a_large_read_back_is_copied_off_this_thread_and_can_be_cut_short() {
     let r = Renderer::new(Backend::Software).unwrap();
@@ -822,21 +822,42 @@ fn a_large_read_back_is_copied_off_this_thread_and_can_be_cut_short() {
         (t.start_read_back(None).unwrap(), expected)
     };
     let (mut first, expected) = paint(RED);
+    // Where the copy ran is told by the thread that is woken once it is done: the copy
+    // thread can finish before `poll` returns, so `copying` may never be seen true.
+    let (on, woken_on) = std::sync::mpsc::channel();
+    first.wake_with(std::sync::Arc::new(move || {
+        let _ = on.send(std::thread::current().name().map(str::to_owned));
+    }));
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut copying = false;
     let got = loop {
         if let Some(b) = first.poll().unwrap() {
             break b;
         }
-        copying |= first.copying();
         assert!(Instant::now() < deadline, "the read-back never came");
         std::thread::sleep(Duration::from_millis(1));
     };
-    assert!(copying, "copied on the copy thread");
+    let woken_on = woken_on
+        .recv_timeout(Duration::from_secs(10))
+        .ok()
+        .flatten();
+    assert_eq!(
+        woken_on.as_deref(),
+        Some("snip-copy"),
+        "copied on the copy thread"
+    );
     assert_eq!(got.pixel(3000, 2000), Some([0, 0, 0, 0]));
     assert!(got == expected, "the same pixels as a waited read-back");
     drop(first);
 
+    // The copy thread is kept busy, so this copy is still waiting for it when the texture is
+    // reused: it is stopped before it runs, however fast the machine copies.
+    let (go, hold) = std::sync::mpsc::channel::<()>();
+    let busy = snip_win::copy_off_thread(
+        move |_: &std::sync::atomic::AtomicBool| {
+            let _ = hold.recv();
+        },
+        None,
+    );
     let (mut cut_short, _) = paint(GREY);
     while !cut_short.copying() {
         assert!(
@@ -851,6 +872,8 @@ fn a_large_read_back_is_copied_off_this_thread_and_can_be_cut_short() {
     p.finish().unwrap();
     let mut again = t.start_read_back(Some(cut_short)).unwrap();
     assert_eq!(r.staging_textures(), 1, "its texture reused");
+    go.send(()).unwrap();
+    drop(busy);
     let got = again.wait().unwrap().unwrap();
     assert_all_fast(&got, WHITE);
 }
