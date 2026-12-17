@@ -132,15 +132,18 @@ fn a_large_selection_is_copied_on_the_copy_thread() {
     .unwrap();
     let frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
     let region = Region::Rect(layout.virtual_bounds());
+    // Where the copy ran, as the tap's thread tells it: `copying()` can be missed when the
+    // copy thread is done before the poll that handed it over returns.
     let read = |frozen: &Frozen| {
+        let (on, thread) = std::sync::mpsc::channel();
         let mut readback = start_read(frozen, &region).unwrap();
-        let mut copying = false;
+        readback.tap(Box::new(Where(on)));
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(picture) = readback.poll().unwrap() {
+                let copying = thread.try_recv().ok().flatten().as_deref() == Some("snip-copy");
                 return (picture, copying);
             }
-            copying |= readback.copying();
             assert!(Instant::now() < deadline, "the readback never became ready");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -180,7 +183,11 @@ fn a_large_selection_is_copied_on_the_copy_thread() {
     assert!(!picture.all_black);
     assert_eq!(read_region(&frozen, &region).unwrap(), picture.bitmap);
 
+    // Cut short while the copy thread is on it: the gate holds the copy until it is let go
+    // just before the drop, so the poll that hands it over can never bring it back done.
+    let (go, gate) = std::sync::mpsc::channel();
     let mut cut_short = start_read(&frozen, &region).unwrap();
+    cut_short.tap(Box::new(Gate(gate)));
     let deadline = Instant::now() + Duration::from_secs(5);
     while !cut_short.copying() {
         assert!(
@@ -189,8 +196,35 @@ fn a_large_selection_is_copied_on_the_copy_thread() {
         );
         assert!(Instant::now() < deadline, "never handed to the copy thread");
     }
+    go.send(()).unwrap();
     drop(cut_short);
     assert_eq!(read(&frozen).0, picture);
+}
+
+/// Tells which thread asks for the rows (only a copy on the copy thread does); asks for none.
+struct Where(std::sync::mpsc::Sender<Option<String>>);
+
+impl Tap for Where {
+    fn rows(&mut self, _: snip_geometry::Size) -> Option<&mut [u8]> {
+        let _ = self
+            .0
+            .send(std::thread::current().name().map(str::to_owned));
+        None
+    }
+
+    fn done(self: Box<Self>, _: bool) {}
+}
+
+/// Holds the copy thread at the start of a copy until the test lets it go; asks for no rows.
+struct Gate(std::sync::mpsc::Receiver<()>);
+
+impl Tap for Gate {
+    fn rows(&mut self, _: snip_geometry::Size) -> Option<&mut [u8]> {
+        let _ = self.0.recv();
+        None
+    }
+
+    fn done(self: Box<Self>, _: bool) {}
 }
 
 /// Keeps the rows a read back writes and hands them over when told they are done.

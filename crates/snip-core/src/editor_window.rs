@@ -8512,13 +8512,15 @@ mod tests {
                 text: "https://example.com".to_owned(),
                 rect: rect(500, 100, 600, 200),
             };
+            // Read each fade at a moment no later than its start: a loaded machine can pass
+            // the whole fade before `paint_now` returns.
+            let answered = Instant::now();
             answer(&job, reply, hello_world(), vec![code]);
             assert_eq!(e.toast(), Some(as_toast(DRAG_TO_SELECT)));
             let mut s = e.state.borrow_mut();
             s.paint_now().unwrap();
-            let now = Instant::now();
-            assert_eq!(s.words_motion.live(now).is_some(), on);
-            assert_eq!(s.chips_motion.live(now).is_some(), on);
+            assert_eq!(s.words_motion.live(answered).is_some(), on);
+            assert_eq!(s.chips_motion.live(answered).is_some(), on);
             // The next frames repaint round the words and the chip, not the canvas.
             let canvas = s.canvas();
             let area = |r: &Rect| u64::from(r.width()) * u64::from(r.height());
@@ -8528,13 +8530,14 @@ mod tests {
                 assert!(area(r) * 4 < area(&canvas), "{r:?} of {canvas:?}");
             }
             drop(s);
+            let turned_off = Instant::now();
             click(&e, ControlId::ScanText);
             let mut s = e.state.borrow_mut();
             assert!(!s.markup.scan_text_on());
             s.paint_now().unwrap();
             let now = Instant::now();
-            assert_eq!(s.words_motion.ghost(now).is_some(), on);
-            assert_eq!(s.chips_motion.ghost(now).is_some(), on);
+            assert_eq!(s.words_motion.ghost(turned_off).is_some(), on);
+            assert_eq!(s.chips_motion.ghost(turned_off).is_some(), on);
             assert!(!s.words_motion.running(now + snip_render::CLOSE));
             assert!(!s.chips_motion.running(now + snip_render::CLOSE));
         }
@@ -9047,6 +9050,7 @@ mod tests {
             assert!(s.picker_scene.is_some() || !s.acrylic, "over its acrylic");
         }
         // Opened again while it fades: it comes back from there, not from nothing.
+        let reopened = Instant::now();
         click(&e, ColorPick);
         {
             let mut s = e.state.borrow_mut();
@@ -9054,7 +9058,7 @@ mod tests {
             s.paint_now().unwrap();
             let k = s.picker.as_ref().unwrap();
             // Resumed (one bar, no second ghost); where from is motion.rs's test.
-            let m = k.motion.motion(Instant::now());
+            let m = k.motion.motion(reopened);
             assert!(m.bar_entrance.is_some() && m.bar_ghost.is_none(), "{m:?}");
         }
         let off = animated_editor(false);
@@ -10287,12 +10291,16 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
+            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
+            // on how fast the machine runs it.
+            s.pacer_clock = Some(Instant::now());
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 32));
             s.paint_now().unwrap();
             s.show = true;
             let stretched = (freq as f64 / 60.0).round() as u64;
+            let now = s.pacer_clock.unwrap();
             assert!(s.pacer.observe_stretch(
-                Instant::now(),
+                now,
                 None,
                 Some(compositor_stats::DetailedCounts {
                     frame: 10,
@@ -10305,10 +10313,16 @@ mod tests {
             ));
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
+        let clock = || e.state.borrow().pacer_clock.unwrap();
+        let advance = |by: Duration| {
+            let mut s = e.state.borrow_mut();
+            s.pacer_clock = s.pacer_clock.map(|t| t + by);
+        };
+        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
 
         click(&e, ControlId::Pen);
         if let Some(h) = e.frame_waits() {
-            e.on_frame(Some(h));
+            frame(h);
         }
 
         let p0 = over(&e, 40.0, 40.0);
@@ -10317,11 +10331,11 @@ mod tests {
         let p3 = over(&e, 130.0, 70.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
         if let Some(h) = e.frame_waits() {
-            e.on_frame(Some(h));
+            frame(h);
         }
 
         // First move after a >8 ms gap presents immediately with sync_interval = 0.
-        std::thread::sleep(Duration::from_millis(9));
+        advance(Duration::from_millis(9));
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
         assert!(
             e.frame_waits().is_none(),
@@ -10340,6 +10354,7 @@ mod tests {
         );
         // Firing the cooldown handle at its deadline paints with sync_interval = 0 and clears the wait.
         let cd_due = e.state.borrow().pacer.cooldown_deadline().unwrap();
+        e.state.borrow_mut().pacer_clock = Some(cd_due);
         e.on_frame_timed(Some(wait_h), cd_due, None);
         assert!(
             e.frame_waits().is_none(),
@@ -10354,7 +10369,7 @@ mod tests {
                 h, waitable,
                 "post-drag animation must wait on frame_waitable, not the drag cooldown timer"
             );
-            e.on_frame(Some(h));
+            frame(h);
         }
 
         {
@@ -10398,12 +10413,16 @@ mod tests {
             // `frame_waitable` well before the cooldown deadline expires.
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_millis(80)));
+            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
+            // on how fast the machine runs it.
+            s.pacer_clock = Some(Instant::now());
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 33));
             s.paint_now().unwrap();
             s.show = true;
             let stretched = (freq as f64 / 5.0).round() as u64;
+            let now = s.pacer_clock.unwrap();
             assert!(s.pacer.observe_stretch(
-                Instant::now(),
+                now,
                 None,
                 Some(compositor_stats::DetailedCounts {
                     frame: 10,
@@ -10417,9 +10436,16 @@ mod tests {
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
 
+        let clock = || e.state.borrow().pacer_clock.unwrap();
+        let advance = |by: Duration| {
+            let mut s = e.state.borrow_mut();
+            s.pacer_clock = s.pacer_clock.map(|t| t + by);
+        };
+        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
+
         click(&e, ControlId::Pen);
         if let Some(h) = e.frame_waits() {
-            e.on_frame(Some(h));
+            frame(h);
         }
 
         let p0 = over(&e, 40.0, 40.0);
@@ -10427,11 +10453,11 @@ mod tests {
         let p2 = over(&e, 115.0, 62.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
         if let Some(h) = e.frame_waits() {
-            e.on_frame(Some(h));
+            frame(h);
         }
 
         // Wait past 80 ms so Move 1 presents immediately with sync_interval = 0.
-        std::thread::sleep(Duration::from_millis(90));
+        advance(Duration::from_millis(90));
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
         assert!(
             e.frame_waits().is_none(),
@@ -10447,7 +10473,9 @@ mod tests {
                 .as_ref()
                 .map(|t| t.wait_for_gpu(Duration::from_millis(200)));
         }
+        // Real time for the credit to land; the pacer's clock moves on by the same.
         std::thread::sleep(Duration::from_millis(25));
+        advance(Duration::from_millis(25));
 
         // Rapid move inside the 80 ms cooldown interval arms the drag cooldown timer.
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
@@ -10463,7 +10491,7 @@ mod tests {
         let foreign = HANDLE(0x1234 as *mut std::ffi::c_void);
         assert_ne!(foreign, cd_h);
         assert_ne!(foreign, waitable);
-        e.on_frame(Some(foreign));
+        e.on_frame_timed(Some(foreign), clock(), None);
         assert_eq!(
             e.frame_waits(),
             Some(cd_h),
@@ -10477,7 +10505,7 @@ mod tests {
 
         // 2. Early timeout (`None`, e.g. 1 ms OCR poll limit) before the cooldown deadline
         //    must also leave cooldown armed without painting early or consuming credits.
-        e.on_frame(None);
+        e.on_frame_timed(None, clock(), None);
         assert_eq!(
             e.frame_waits(),
             Some(cd_h),
@@ -10491,8 +10519,8 @@ mod tests {
 
         // 3. Once the cooldown deadline has elapsed, a timeout fallback must fire the frame
         //    with sync_interval = 0 and drain the swap chain's ready credit.
-        std::thread::sleep(Duration::from_millis(70));
-        e.on_frame(None);
+        advance(Duration::from_millis(70));
+        e.on_frame_timed(None, clock(), None);
         assert!(
             e.frame_waits().is_none(),
             "past-deadline timeout fallback must paint and disarm cooldown"
@@ -10505,7 +10533,7 @@ mod tests {
 
         send(&e, WM_LBUTTONUP, 0, p2);
         if let Some(h) = e.frame_waits() {
-            e.on_frame(Some(h));
+            frame(h);
         }
         {
             let mut s = e.state.borrow_mut();
@@ -10539,11 +10567,15 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
+            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
+            // on how fast the machine runs it.
+            s.pacer_clock = Some(Instant::now());
             s.paint_now().unwrap();
             s.show = true;
             let stretched = (freq as f64 / 60.0).round() as u64;
+            let now = s.pacer_clock.unwrap();
             assert!(s.pacer.observe_stretch(
-                Instant::now(),
+                now,
                 None,
                 Some(compositor_stats::DetailedCounts {
                     frame: 10,
@@ -10556,21 +10588,28 @@ mod tests {
             ));
         }
 
+        let clock = || e.state.borrow().pacer_clock.unwrap();
+        let advance = |by: Duration| {
+            let mut s = e.state.borrow_mut();
+            s.pacer_clock = s.pacer_clock.map(|t| t + by);
+        };
+        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
+
         click(&e, ControlId::Pen);
         if let Some(h) = e.frame_waits() {
-            e.on_frame(Some(h));
+            frame(h);
         }
 
         let p0 = over(&e, 40.0, 40.0);
         let p1 = over(&e, 90.0, 55.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
         if let Some(h) = e.frame_waits() {
-            e.on_frame(Some(h));
+            frame(h);
         }
 
         // Present one VRR frame and let it fully retire, then drain all waitable credits so
         // zero credits remain on the swap chain.
-        std::thread::sleep(Duration::from_millis(10));
+        advance(Duration::from_millis(10));
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
         let (taken_empty, cd_h) = {
             let mut s = e.state.borrow_mut();
@@ -10589,13 +10628,15 @@ mod tests {
             s.parts.clear();
             s.schedule_pending = true;
             s.deferred = true;
-            let cd = s.pacer.arm_drag_cooldown(Instant::now()).unwrap();
+            let now = s.pacer_clock.unwrap();
+            let cd = s.pacer.arm_drag_cooldown(now).unwrap();
             (s.target.as_ref().unwrap().signals_taken(), cd)
         };
 
         // Cooldown fires at its deadline with zero credits available and nothing changed -> must
         // NOT bank a fictitious credit in `frame_in_hand`.
         let cd_due = e.state.borrow().pacer.cooldown_deadline().unwrap();
+        e.state.borrow_mut().pacer_clock = Some(cd_due);
         e.on_frame_timed(Some(cd_h), cd_due, None);
         {
             let s = e.state.borrow();
@@ -10614,7 +10655,7 @@ mod tests {
         // and fire an unchanged cooldown tick -> the drain takes >= 1 real credit, so
         // `frame_in_hand` MUST preserve that real credit.
         let p2 = over(&e, 140.0, 70.0);
-        std::thread::sleep(Duration::from_millis(10));
+        advance(Duration::from_millis(10));
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
         let (taken_ready, cd_h2) = {
             let mut s = e.state.borrow_mut();
@@ -10628,10 +10669,12 @@ mod tests {
             s.parts.clear();
             s.schedule_pending = true;
             s.deferred = true;
-            let cd = s.pacer.arm_drag_cooldown(Instant::now()).unwrap();
+            let now = s.pacer_clock.unwrap();
+            let cd = s.pacer.arm_drag_cooldown(now).unwrap();
             (s.target.as_ref().unwrap().signals_taken(), cd)
         };
         let cd_due2 = e.state.borrow().pacer.cooldown_deadline().unwrap();
+        e.state.borrow_mut().pacer_clock = Some(cd_due2);
         e.on_frame_timed(Some(cd_h2), cd_due2, None);
         {
             let s = e.state.borrow();
@@ -10661,11 +10704,15 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
+            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
+            // on how fast the machine runs it.
+            s.pacer_clock = Some(Instant::now());
             s.paint_now().unwrap();
             s.show = true;
             let stretched = (freq as f64 / 60.0).round() as u64;
+            let now = s.pacer_clock.unwrap();
             assert!(s.pacer.observe_stretch(
-                Instant::now(),
+                now,
                 None,
                 Some(compositor_stats::DetailedCounts {
                     frame: 10,
@@ -10698,23 +10745,30 @@ mod tests {
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
 
+        let clock = || e.state.borrow().pacer_clock.unwrap();
+        let advance = |by: Duration| {
+            let mut s = e.state.borrow_mut();
+            s.pacer_clock = s.pacer_clock.map(|t| t + by);
+        };
+        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
+
         click(&e, ControlId::Pen);
         if let Some(h) = e.frame_waits() {
-            e.on_frame(Some(h));
+            frame(h);
         }
         let p0 = over(&e, 30.0, 40.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
         if let Some(h) = e.frame_waits() {
-            e.on_frame(Some(h));
+            frame(h);
         }
 
         // Continuously drag for up to 1.1 s with 10 ms gaps (never triggering the 150 ms idle
         // recheck and sending no WM_DISPLAYCHANGE). Early moves stay on the VRR cooldown timer;
         // once sustained 240 Hz samples arrive, VRR must clear mid-drag and return to waitable.
-        let started = Instant::now();
+        let started = clock();
         let mut step = 0i32;
         let mut lifted_at = None;
-        while started.elapsed() < Duration::from_millis(1_100) {
+        while clock().saturating_duration_since(started) < Duration::from_millis(1_100) {
             step += 1;
             let x = 40.0 + ((step * 3) % 160) as f32;
             let y = 45.0 + ((step * 2) % 40) as f32;
@@ -10725,8 +10779,8 @@ mod tests {
                         h, waitable,
                         "once VRR lifts mid-drag, drag must immediately return to frame_waitable"
                     );
-                    lifted_at = Some(started.elapsed());
-                    e.on_frame(Some(h));
+                    lifted_at = Some(clock().saturating_duration_since(started));
+                    frame(h);
                     break;
                 }
                 assert_ne!(h, waitable, "while VRR is still active, stay on cooldown");
@@ -10735,10 +10789,11 @@ mod tests {
                     .borrow()
                     .pacer
                     .cooldown_deadline()
-                    .unwrap_or_else(Instant::now);
+                    .unwrap_or_else(clock);
+                e.state.borrow_mut().pacer_clock = Some(due);
                 e.on_frame_timed(Some(h), due, None);
             }
-            std::thread::sleep(Duration::from_millis(10));
+            advance(Duration::from_millis(10));
         }
         send(&e, WM_LBUTTONUP, 0, p0);
         assert!(
@@ -10764,11 +10819,15 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_millis(40)));
+            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
+            // on how fast the machine runs it.
+            s.pacer_clock = Some(Instant::now());
             s.paint_now().unwrap();
             s.show = true;
             let stretched = (freq as f64 / 5.0).round() as u64;
+            let now = s.pacer_clock.unwrap();
             assert!(s.pacer.observe_stretch(
-                Instant::now(),
+                now,
                 None,
                 Some(compositor_stats::DetailedCounts {
                     frame: 10,
@@ -10781,9 +10840,16 @@ mod tests {
             ));
         }
 
+        let clock = || e.state.borrow().pacer_clock.unwrap();
+        let advance = |by: Duration| {
+            let mut s = e.state.borrow_mut();
+            s.pacer_clock = s.pacer_clock.map(|t| t + by);
+        };
+        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
+
         click(&e, ControlId::Pen);
         if let Some(h) = e.frame_waits() {
-            e.on_frame(Some(h));
+            frame(h);
         }
 
         let p0 = over(&e, 30.0, 40.0);
@@ -10794,11 +10860,11 @@ mod tests {
         let p5 = over(&e, 180.0, 80.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
         if let Some(h) = e.frame_waits() {
-            e.on_frame(Some(h));
+            frame(h);
         }
 
         // Present p1 immediately, then arm cooldown timer H on rapid move p2.
-        std::thread::sleep(Duration::from_millis(45));
+        advance(Duration::from_millis(45));
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
         assert!(e.frame_waits().is_none());
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
@@ -10813,8 +10879,8 @@ mod tests {
         // Case A: timer H expires and wakes the loop at `woke`. Before `on_frame_timed` runs,
         // queued moves p3 (due -> presents immediately) and p4 (rearms H -> new deadline d2)
         // are drained.
-        std::thread::sleep(Duration::from_millis(45));
-        let woke = Instant::now();
+        advance(Duration::from_millis(45));
+        let woke = clock();
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p3);
         assert!(e.frame_waits().is_none(), "due move p3 presented directly");
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p4);
@@ -10860,8 +10926,8 @@ mod tests {
 
         // Case B: overlapping fade during drag rearms H inside `paint_now_with` when queued move
         // p5 presents immediately after `woke2`.
-        std::thread::sleep(Duration::from_millis(45));
-        let woke2 = Instant::now();
+        advance(Duration::from_millis(45));
+        let woke2 = clock();
         {
             let mut s = e.state.borrow_mut();
             s.animations = true;
