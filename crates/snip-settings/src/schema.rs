@@ -811,25 +811,50 @@ fn split_key(t: &str) -> Option<(&str, &str)> {
 
 /// The trailing comment of a `key = value` line, as the spaces before it and the comment
 /// from its `#`: the first `#` outside a quoted string after the `=`. `None` without one.
+/// Strings may be in single or triple quotes (`'''it's'''`, which the writer uses for a
+/// value holding both `'` and `\`); only basic (`"`) strings have escapes. Every delimiter
+/// is ASCII, so walking bytes never splits a character.
 fn line_comment(line: &str) -> Option<(&str, &str)> {
-    let eq = line.find('=')?;
-    let mut quote = None;
-    let mut escaped = false;
-    for (i, c) in line.char_indices().skip_while(|&(i, _)| i <= eq) {
-        match quote {
-            Some('"') if escaped => escaped = false,
-            Some('"') if c == '\\' => escaped = true,
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == '"' || c == '\'' => quote = Some(c),
-            None if c == '#' => {
+    let b = line.as_bytes();
+    let mut i = line.find('=')? + 1;
+    while i < b.len() {
+        match b[i] {
+            q @ (b'"' | b'\'') if b[i..].starts_with(&[q, q, q]) => {
+                i = quoted_end(b, i + 3, q, 3);
+            }
+            q @ (b'"' | b'\'') => i = quoted_end(b, i + 1, q, 1),
+            b'#' => {
                 let before = line[..i].trim_end();
                 return Some((&line[before.len()..i], &line[i..]));
             }
-            None => {}
+            _ => i += 1,
         }
     }
     None
+}
+
+/// Where a string opened by `n` (1 or 3) quotes `q` before `from` ends: just past its
+/// closing quotes, or `b.len()` if it never closes. A triple-quoted string's closing run
+/// may be longer than three (up to two quotes belong to the value), so the whole run counts.
+fn quoted_end(b: &[u8], from: usize, q: u8, n: usize) -> usize {
+    let mut j = from;
+    while j < b.len() {
+        if q == b'"' && b[j] == b'\\' {
+            j += 2;
+        } else if b[j] == q {
+            let run = b[j..].iter().take_while(|&&c| c == q).count();
+            if n == 1 {
+                return j + 1;
+            }
+            if run >= n {
+                return j + run;
+            }
+            j += run;
+        } else {
+            j += 1;
+        }
+    }
+    b.len()
 }
 
 /// An image file format, written `png` or `jpg`.
@@ -1548,6 +1573,31 @@ selection_magnifier = {value}
                 value,
             );
             assert_eq!(out, format!("[screenshots]\n{after}\n"), "{before}");
+        }
+    }
+
+    /// The writer puts a folder holding both `'` and `\` in triple quotes; a `#` inside
+    /// them, or a quote just before the closing ones, is still the value, not a comment.
+    #[test]
+    fn a_hash_inside_triple_quotes_is_not_a_comment() {
+        let cases = [
+            (r"folder = '''it's C# \x'''", r"folder = 'E:\c'"),
+            (r"folder = '''a#''''' # mine", r"folder = 'E:\c' # mine"),
+            (
+                r##"folder = """a"#\"""b""" # mine"##,
+                r"folder = 'E:\c' # mine",
+            ),
+        ];
+        for (before, after) in cases {
+            let out = set_value(
+                &format!("[screenshots]\n{before}\n"),
+                "screenshots",
+                "folder",
+                r"'E:\c'",
+            );
+            assert_eq!(out, format!("[screenshots]\n{after}\n"), "{before}");
+            let parsed: toml::Table = toml::from_str(&out).unwrap();
+            assert_eq!(parsed["screenshots"]["folder"].as_str(), Some(r"E:\c"));
         }
     }
 }
