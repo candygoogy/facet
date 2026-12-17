@@ -8,11 +8,11 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetSystemMetrics,
-    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
-    WS_POPUP, WS_THICKFRAME,
+    EnumWindows, FindWindowExW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -66,20 +66,21 @@ pub fn window_snapshot_quick() -> (Vec<WindowInfo>, Option<Hug>) {
         mut windows,
         clear_margin,
     } = state;
+    let shell = shell_in_front();
     // The new Search panel (and quick settings) of `ShellHost.exe` is a frameless popup over
     // its whole monitor whose UI Automation parts miss the panel's own edges: Hug's look
     // stands until the picture gives the card.
     let mut cards: Vec<(u64, Rect)> = clear_margin
         .iter()
         .filter(|&&(id, _)| {
-            snip_win::shell_surface_of(id as isize) == Some(ShellSurface::ShellHost)
+            shell && snip_win::shell_surface_of(id as isize) == Some(ShellSurface::ShellHost)
         })
         .filter_map(|&(id, bounds)| {
             let work = snip_win::work_area_of(bounds).unwrap_or(bounds);
             Some((id, bounds.intersect(&work)?))
         })
         .collect();
-    let band: Vec<(HWND, Rect)> = shell_band_windows()
+    let band: Vec<(HWND, Rect)> = shell_band_windows(shell)
         .filter(|&h| shown(h))
         .filter_map(|h| describe(h, virtual_screen).map(|(_, bounds)| (h, bounds)))
         .collect();
@@ -311,7 +312,7 @@ pub fn window_rects_snapshot() -> Vec<Rect> {
         virtual_screen,
         mut rects,
     } = state;
-    let band: Vec<(HWND, Rect)> = shell_band_windows()
+    let band: Vec<(HWND, Rect)> = shell_band_windows(shell_in_front())
         .filter(|&h| shown(h))
         .filter_map(|h| describe(h, virtual_screen).map(|(_, bounds)| (h, bounds)))
         .collect();
@@ -338,10 +339,14 @@ pub fn window_rects_snapshot() -> Vec<Rect> {
 /// zone. These windows have no UI Automation parts and no child windows either: each is
 /// narrowed to the card it shows in the frozen picture ([`Hug::cards`]). Closed, these
 /// surfaces are cloaked or empty, and [`describe`] drops them. A window closed during the
-/// walk ends it early.
-fn shell_band_windows() -> impl Iterator<Item = HWND> {
+/// walk ends it early. None without `shell` ([`shell_in_front`]).
+fn shell_band_windows(shell: bool) -> impl Iterator<Item = HWND> {
     let mut after = None;
+    let mut going = shell;
     std::iter::from_fn(move || {
+        if !going {
+            return None;
+        }
         // SAFETY: plain read-only query; the class name is a static string.
         let h = unsafe {
             FindWindowExW(
@@ -351,10 +356,23 @@ fn shell_band_windows() -> impl Iterator<Item = HWND> {
                 PCWSTR::null(),
             )
         }
-        .ok()?;
-        after = Some(h);
-        Some(h)
+        .ok();
+        going = h.is_some();
+        after = h;
+        h
     })
+}
+
+/// Whether one of the shell's surfaces (Start, Search, a jump list, the notification
+/// centre) is the foreground window: each takes the foreground as it opens and closes as
+/// it loses it, so with none in front there is no band window to list, and the walk
+/// (about 10 us of kernel calls) is skipped. Asked as a capture starts, before the overlay
+/// can take the foreground: it cannot while a shell surface is up. One cached process
+/// lookup, which the overlay's own check of the same window then finds.
+fn shell_in_front() -> bool {
+    // SAFETY: plain read-only query.
+    let foreground = unsafe { GetForegroundWindow() };
+    !foreground.is_invalid() && snip_win::shell_surface_of(foreground.0 as isize).is_some()
 }
 
 /// The bounds a shell band window with box `bounds` is listed with until its card is
