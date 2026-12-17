@@ -22,6 +22,11 @@ const FOCUS_TRIES: u32 = 3;
 const ESCAPES: u32 = 2;
 /// How long after an Esc the surface is given to go before another is sent.
 const ESCAPE_GAP: Duration = Duration::from_millis(400);
+/// How long, once the surface has gone, no foreground window is taken for a switch under
+/// way before the overlay takes the foreground itself (Windows lets any program take it
+/// while there is none). Search's panel can leave none for nearly 2 s after it closes
+/// (2026-12-17), which kept the overlay's keys with the hook for that long.
+const NONE_WAIT: Duration = Duration::from_millis(50);
 
 /// What the dismissal knows on one of its ticks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +37,8 @@ pub(super) struct DismissView {
     pub(super) since_escape: Option<Duration>,
     pub(super) escapes: u32,
     pub(super) focus_tries: u32,
+    /// Since the surface was first seen gone (no longer the foreground window).
+    pub(super) since_gone: Option<Duration>,
     /// One of the overlay's windows is the foreground window.
     pub(super) ours: bool,
     /// The foreground window is a shell surface.
@@ -58,7 +65,7 @@ pub(super) enum DismissStep {
 }
 
 /// The dismissal's decision on one tick. Once the surface has gone (another window in
-/// front) the overlay takes the foreground.
+/// front, or none for a little while) the overlay takes the foreground.
 pub(super) fn dismiss_step(v: DismissView) -> DismissStep {
     if v.ours {
         return DismissStep::Done;
@@ -67,7 +74,11 @@ pub(super) fn dismiss_step(v: DismissView) -> DismissStep {
         return DismissStep::GiveUp;
     }
     if v.none {
-        return DismissStep::Wait;
+        return if v.since_gone.is_some_and(|d| d >= NONE_WAIT) {
+            DismissStep::TakeForeground
+        } else {
+            DismissStep::Wait
+        };
     }
     if !v.shell {
         return DismissStep::TakeForeground;

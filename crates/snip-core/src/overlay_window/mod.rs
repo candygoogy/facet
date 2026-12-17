@@ -8362,6 +8362,7 @@ impl State {
             since_escape: d.last_escape.map(|t| now.saturating_duration_since(t)),
             escapes: d.escapes,
             focus_tries: d.focus_tries,
+            since_gone: d.gone.map(|t| now.saturating_duration_since(t)),
             ours,
             shell,
             none: foreground == 0,

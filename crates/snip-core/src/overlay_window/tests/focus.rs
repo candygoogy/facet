@@ -166,6 +166,7 @@ fn an_overlay_opened_under_start_dismisses_it_then_takes_the_foreground() {
         since_escape: None,
         escapes: 0,
         focus_tries: 0,
+        since_gone: None,
         ours: false,
         shell: true,
         none: false,
@@ -203,9 +204,17 @@ fn an_overlay_opened_under_start_dismisses_it_then_takes_the_foreground() {
     let switching = DismissView {
         shell: false,
         none: true,
+        since_gone: Some(ms(10)),
         ..sent
     };
     assert_eq!(dismiss_step(switching), DismissStep::Wait);
+    // Search can leave no window in front for nearly 2 s after it closes (2026-12-17):
+    // past a short wait the overlay takes the foreground, which Windows allows then.
+    let nothing_in_front = DismissView {
+        since_gone: Some(ms(50)),
+        ..switching
+    };
+    assert_eq!(dismiss_step(nothing_in_front), DismissStep::TakeForeground);
     let gone = DismissView {
         none: false,
         ..switching
