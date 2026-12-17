@@ -108,14 +108,24 @@ pub(super) fn band_cards(grid: &LumaGrid, bounds: Rect, window: Rect, scale: u32
     // A window behind can stand near the foot too: of what each start finds, the card
     // whose foot sits nearest the shell's margin (12 DIP above the box's foot) is it.
     let margin = |c: &Rect| (region.bottom - c.bottom).abs_diff(foot.dip(12));
-    let Some(first) = [
+    // A start that falls inside a card already found would trace that card again (a jump
+    // list spans its whole box): it is skipped. A card right on the margin is the one: the
+    // first of equals wins, so no later start could take its place.
+    let mut found: Vec<Rect> = Vec::with_capacity(3);
+    for x in [
         middle,
         region.left + foot.dip(48),
         region.right - foot.dip(48),
-    ]
-    .into_iter()
-    .filter_map(|x| foot.card(x, None))
-    .min_by_key(margin) else {
+    ] {
+        if found
+            .iter()
+            .any(|c| margin(c) == 0 || (c.left..c.right).contains(&x))
+        {
+            continue;
+        }
+        found.extend(foot.card(x, None));
+    }
+    let Some(first) = found.into_iter().min_by_key(margin) else {
         return Vec::new();
     };
     let mut out = vec![first];
@@ -153,6 +163,17 @@ impl Foot<'_> {
         i32::from(self.pixels[i])
     }
 
+    /// Row `y` of the picture, read by desktop column through [`Foot::px`].
+    fn row(&self, y: i32) -> &[u8] {
+        let stride = self.bounds.width() as usize;
+        let start = (y - self.bounds.top) as usize * stride;
+        &self.pixels[start..start + stride]
+    }
+
+    fn px(&self, row: &[u8], x: i32) -> i32 {
+        i32::from(row[(x - self.bounds.left) as usize])
+    }
+
     fn step(&self, (x0, y0): (i32, i32), (x1, y1): (i32, i32)) -> i32 {
         (self.at(x0, y0) - self.at(x1, y1)).abs()
     }
@@ -180,12 +201,16 @@ impl Foot<'_> {
         // Each side is followed up along its outer column and along the fill's last one: a
         // stroke over a busy desktop can match what lies behind it, where the fill's edge
         // against the stroke still shows.
-        let mut straight = self.side_top(xl, -1, yl).min(self.side_top(xr, 1, yr));
+        // Only the highest walk counts: once one has gone up the whole side, the others
+        // start a little below where it stopped instead of at the foot. They differ from
+        // a walk all the way up only where that one would have broken further down.
+        let mut straight = self.side_top(xl, -1, yl, yl);
+        straight = straight.min(self.side_top(xr, 1, yr, yr.min(straight + self.dip(24))));
         if wl != xl {
-            straight = straight.min(self.side_top(wl, -1, yl));
+            straight = straight.min(self.side_top(wl, -1, yl, yl.min(straight + self.dip(24))));
         }
         if wr != xr {
-            straight = straight.min(self.side_top(wr, 1, yr));
+            straight = straight.min(self.side_top(wr, 1, yr, yr.min(straight + self.dip(24))));
         }
         let (fill_top, mut top) = self.top(xl, xr, straight)?;
         // A stroke laid over what lies behind (Start's, a jump list's border) can match it
@@ -303,13 +328,19 @@ impl Foot<'_> {
         let lowest = (r.top + self.dip(48)).max(r.bottom - self.dip(40));
         for y in (lowest + 1..r.bottom).rev() {
             let (mut votes, mut total) = (0, 0);
+            let (edge, under) = (self.row(y - 1), self.row(y));
+            let (fill, over) = (
+                self.row(y - 1 - inset),
+                self.row(y - 1 - inset - self.dip(1)),
+            );
             for &x in &xs {
-                let step = self.step((x, y - 1), (x, y));
-                let fill = (x, y - 1 - inset);
+                let at = self.px(edge, x);
+                let step = (at - self.px(under, x)).abs();
+                let tone = self.px(fill, x);
                 if step >= 2
-                    && self.step((x, y - 1), (x + 1, y - 1)) <= CARD_DRIFT
-                    && self.step(fill, (x + 1, fill.1)) <= CARD_DRIFT
-                    && self.step(fill, (x, fill.1 - self.dip(1))) <= CARD_DRIFT
+                    && (at - self.px(edge, x + 1)).abs() <= CARD_DRIFT
+                    && (tone - self.px(fill, x + 1)).abs() <= CARD_DRIFT
+                    && (tone - self.px(over, x)).abs() <= CARD_DRIFT
                 {
                     votes += 1;
                     total += step;
@@ -437,10 +468,11 @@ impl Foot<'_> {
     }
 
     /// The highest row of the straight side whose outer column is `x` (outside it,
-    /// `x + d`), walking up from `y` while it steps against what lies outside and the card
-    /// just inside runs on smoothly in its own tone, past stretches of up to 16 DIP where
-    /// any of that fails.
-    fn side_top(&self, x: i32, d: i32, y: i32) -> i32 {
+    /// `x + d`), walking up from row `from` while it steps against what lies outside (as
+    /// much as it does on the rows just above `y`, the side's foot) and the card just
+    /// inside runs on smoothly in its own tone, past stretches of up to 16 DIP where any
+    /// of that fails.
+    fn side_top(&self, x: i32, d: i32, y: i32, from: i32) -> i32 {
         let mut steps: Vec<i32> = (y - self.dip(4)..=y)
             .map(|y| self.step((x, y), (x + d, y)))
             .collect();
@@ -452,18 +484,23 @@ impl Foot<'_> {
         // or a band of another shade (Start's bottom bar) does not move it. Past the top
         // corner the column runs on over what lies behind, which may step and run smoothly
         // too, but stands apart from the fill.
-        let mut fill = self.at(inside, y);
+        let mut fill = self.at(inside, from);
+        // The column just inside, one row down: the walk goes up a row at a time.
+        let mut below = fill;
         // After a break, rows count again only once a few hold in a row: a line of what
         // lies behind can cross the side for a row or two just above the card.
         let run_needed = self.dip(3);
-        let (mut y, mut last, mut gap, mut run) = (y, y, 0, run_needed);
+        let (mut y, mut last, mut gap, mut run) = (from, from, 0, run_needed);
         while y - 1 > self.r.top {
             y -= 1;
-            if self.step((x, y), (x + d, y)) >= need
-                && self.step((inside, y), (inside, y + 1)) <= CARD_DRIFT
-                && (self.at(inside, y) - fill).abs() <= UNLIKE_FILL
+            let row = self.row(y);
+            let tone = self.px(row, inside);
+            let smooth = (tone - below).abs() <= CARD_DRIFT;
+            below = tone;
+            if (self.px(row, x) - self.px(row, x + d)).abs() >= need
+                && smooth
+                && (tone - fill).abs() <= UNLIKE_FILL
             {
-                let tone = self.at(inside, y);
                 if (tone - fill).abs() <= CARD_DRIFT {
                     fill = tone;
                 }
@@ -502,16 +539,22 @@ impl Foot<'_> {
         // A side may read as straight up to the top stroke itself, or a little past the
         // corner over what lies behind.
         for y in (highest..=straight + self.dip(8)).rev() {
+            let (row, under) = (self.row(y), self.row(y + below));
             let smooth = xs
                 .iter()
-                .filter(|&&x| self.step((x, y), (x, y + below)) <= 8)
+                .filter(|&&x| (self.px(row, x) - self.px(under, x)).abs() <= 8)
                 .count();
             if smooth * 5 < xs.len() * 3 {
                 continue;
             }
-            let steps: Vec<i32> = xs.iter().map(|&x| self.step((x, y), (x, y - 1))).collect();
-            let total = steps.iter().sum::<i32>();
-            if steps.iter().filter(|&&s| s >= 2).count() * 4 >= xs.len() * 3 {
+            let over = self.row(y - 1);
+            let (mut total, mut stepped) = (0, 0);
+            for &x in &xs {
+                let step = (self.px(row, x) - self.px(over, x)).abs();
+                total += step;
+                stepped += usize::from(step >= 2);
+            }
+            if stepped * 4 >= xs.len() * 3 {
                 let above = y - self.dip(4);
                 let fill_above = above > self.r.top
                     && xs
