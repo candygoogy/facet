@@ -37,6 +37,9 @@ struct FakeZones {
     requests: Rc<RefCell<Vec<u64>>>,
     /// The windows whose picture was handed over for panes, in order.
     panels: Rc<RefCell<Vec<u64>>>,
+    /// A shell band window's box whose card is still being looked for: found at the poll
+    /// that applies `moves`.
+    card: Option<Rect>,
 }
 
 impl ZoneProvider for FakeZones {
@@ -65,13 +68,15 @@ impl ZoneProvider for FakeZones {
         self.ahead.borrow_mut().push(id);
     }
     fn poll(&mut self) -> bool {
-        if let Some((i, bounds)) = self.moves.take() {
+        let moved = self.moves.take().map(|(i, bounds)| {
             self.windows[i].bounds = bounds;
-        }
-        self.later
+            self.card = None;
+        });
+        let tree = self
+            .later
             .take()
-            .map(|(id, tree)| self.trees.insert(id, tree))
-            .is_some()
+            .map(|(id, tree)| self.trees.insert(id, tree));
+        moved.is_some() || tree.is_some()
     }
     fn get(&self, id: u64) -> Option<&ZoneTree> {
         self.trees.get(&id)
@@ -84,6 +89,9 @@ impl ZoneProvider for FakeZones {
         assert!(above.is_empty());
         self.panels.borrow_mut().push(id);
         self.later = Some((id, app_tree(true)));
+    }
+    fn card_pending_at(&self, p: Point) -> bool {
+        self.card.is_some_and(|b| b.contains(p))
     }
 }
 
@@ -237,6 +245,7 @@ fn app_zones(tree: ZoneTree, later: Option<ZoneTree>) -> FakeZones {
         lists_ahead: Rc::default(),
         requests: Rc::default(),
         panels: Rc::default(),
+        card: None,
     }
 }
 
@@ -1071,6 +1080,7 @@ fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
             lists_ahead: Rc::default(),
             requests: Rc::default(),
             panels: Rc::default(),
+            card: None,
         }));
     }
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -1215,6 +1225,52 @@ fn a_delivery_with_a_cover_moved_in_place_trims_zones_where_it_went() {
     assert_eq!(lit(&overlay), Some(rect(200, 200, 240, 310)));
     overlay.state.borrow_mut().take_zones();
     assert_eq!(lit(&overlay), Some(rect(200, 200, 300, 310)));
+}
+
+/// A shell band window (a jump list over the app) is listed with its whole box, shadow
+/// margin and all, until its card is found in the frozen picture: nothing lights in that
+/// box before then, neither the box nor the window behind it, and the card lights under
+/// the resting pointer as it comes in, with no move.
+#[test]
+fn a_shell_panel_lights_only_as_its_card() {
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.state.borrow_mut().pointer_now = || None;
+    let mut source = app_zones(app_tree(true), None);
+    let jump_list = rect(400, 150, 800, 650);
+    let card = rect(420, 170, 780, 630);
+    source.windows.insert(
+        0,
+        WindowInfo {
+            id: 55,
+            bounds: jump_list,
+            title: String::new(),
+        },
+    );
+    source.card = Some(jump_list);
+    source.moves = Some((0, card));
+    let overlay = zones_shown_with(
+        overlay,
+        layout,
+        false,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Settled,
+        source,
+    );
+    let zone = |o: &Overlay| o.state.borrow().session.as_ref().unwrap().selection.zone();
+    let rest = Instant::now() + Duration::from_secs(1);
+    // In the margin, over the app behind.
+    overlay.state.borrow_mut().on_move(at(410, 400), false);
+    overlay.state.borrow_mut().on_loupe_timer(rest);
+    assert_eq!(zone(&overlay), None, "lit in the margin before the card");
+    overlay.state.borrow_mut().on_move(at(600, 400), false);
+    overlay
+        .state
+        .borrow_mut()
+        .on_loupe_timer(rest + Duration::from_secs(1));
+    assert_eq!(zone(&overlay), None, "lit before the card");
+    overlay.state.borrow_mut().take_zones();
+    assert_eq!(zone(&overlay), Some(card));
 }
 
 /// A delivery for any window leaves the hovered window's cached occlusion in place while
@@ -1417,6 +1473,7 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
             lists_ahead: Rc::default(),
             requests: Rc::default(),
             panels: Rc::default(),
+            card: None,
         }));
     }
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -3497,6 +3554,7 @@ fn breadcrumb_flips_inside_at_top_edge_clamps_right_edge_and_stays_inside_full_m
         lists_ahead: Rc::new(Cell::new(0)),
         requests: Rc::new(RefCell::new(Vec::new())),
         panels: Rc::new(RefCell::new(Vec::new())),
+        card: None,
     };
     let (overlay, layout) = hidden_overlay(screen, false);
     let overlay = zones_shown_with(

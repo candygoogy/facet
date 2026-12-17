@@ -804,6 +804,18 @@ impl ZoneSource {
         self.cards.iter().any(|&(c, _)| c == id)
     }
 
+    /// True while `p` is in the box of a shell band window of this session's list whose card
+    /// is still being looked for ([`ZoneSource::request_cards`]): nothing may light there yet.
+    pub fn card_pending_at(&self, p: Point) -> bool {
+        self.cards_state != State::Done && self.cards.iter().any(|(_, b)| b.contains(p))
+    }
+
+    /// The frozen picture cannot be read back for the cards: the shell band windows keep
+    /// what they were listed with (a panel its box, Start's host out of reach).
+    pub fn give_up_cards(&mut self) {
+        self.cards_state = State::Done;
+    }
+
     /// True once this session's window list holds shell band windows (the Search panel,
     /// Start, a jump list) whose cards were not asked for yet: the overlay then reads its
     /// frozen picture back for [`ZoneSource::request_cards`]. At idle none is shown.
@@ -910,6 +922,8 @@ impl ZoneSource {
             }
             if let Outcome::Cards(mut found) = done.outcome {
                 self.cards_state = State::Done;
+                // Their boxes may light now, as their cards or as they were listed.
+                changed = true;
                 if let Some(list) = &self.windows {
                     // Only a card that fits the window's look stands (two popups of
                     // ShellHost.exe can share a box: [`crate::windows::card_fits`]).
@@ -5250,7 +5264,8 @@ mod tests {
     /// Start's host spans the work area with no UI Automation parts: out of reach until
     /// the cards it shows are found in the frozen picture. Start and its phone panel are
     /// then one zone, each card a zone in it. With no card found it stays out of reach,
-    /// and the window behind is hit as without it.
+    /// and the window behind is hit as without it. Until the cards are looked for, nothing
+    /// may light in its box; once they are, either way, the overlay hit tests again.
     #[test]
     fn a_spanning_band_window_is_its_cards_or_out_of_reach() {
         let screen = rect(0, 0, 1600, 1000);
@@ -5294,6 +5309,7 @@ mod tests {
                 "out of reach before its card"
             );
             assert!(source.needs_cards());
+            assert!(source.card_pending_at(Point { x: 800, y: 700 }));
             let luma = (0..1600 * 1000)
                 .map(|i| {
                     let p = Point {
@@ -5323,7 +5339,9 @@ mod tests {
             tx.send(jobs.try_recv().unwrap()).unwrap();
             drop(tx);
             children_worker(&rx, &done, &source.session);
-            assert_eq!(source.poll(), shown);
+            assert!(source.card_pending_at(Point { x: 800, y: 700 }));
+            assert!(source.poll());
+            assert!(!source.card_pending_at(Point { x: 800, y: 700 }));
             assert_eq!(hit(&source, 800, 700), Some(want));
             assert_eq!(hit(&source, 100, 100), Some(7));
             assert!(!source.needs_panels(5));

@@ -181,6 +181,13 @@ pub(crate) trait ZoneProvider {
     }
     /// Hands the frozen picture over: the shell band windows are narrowed to their cards.
     fn request_cards(&mut self, _bounds: Rect, _grid: &Arc<LumaGrid>) {}
+    /// True while `p` is in a shell band window whose card is still being looked for.
+    fn card_pending_at(&self, _p: Point) -> bool {
+        false
+    }
+    /// The frozen picture cannot be read back: the shell band windows keep what they were
+    /// listed with.
+    fn give_up_cards(&mut self) {}
     /// Core is idle: what the last session gathered may go.
     fn trim_idle(&mut self) {}
 }
@@ -230,6 +237,12 @@ impl ZoneProvider for ZoneSource {
     }
     fn request_cards(&mut self, bounds: Rect, grid: &Arc<LumaGrid>) {
         ZoneSource::request_cards(self, bounds, grid);
+    }
+    fn card_pending_at(&self, p: Point) -> bool {
+        ZoneSource::card_pending_at(self, p)
+    }
+    fn give_up_cards(&mut self) {
+        ZoneSource::give_up_cards(self);
     }
     fn trim_idle(&mut self) {
         ZoneSource::trim_idle(self);
@@ -1263,7 +1276,13 @@ impl State {
             }
             MagneticPixels::Reading(_) => poll_later(first.hwnd),
             // The look goes on without the cards: panels keep their boxes.
-            MagneticPixels::Failed => s.card_picture = None,
+            MagneticPixels::Failed => {
+                s.card_picture = None;
+                if listed && let Some(src) = &mut self.zone_source {
+                    src.give_up_cards();
+                    self.refresh_zone();
+                }
+            }
             MagneticPixels::Idle => {}
         }
     }
@@ -1676,6 +1695,21 @@ impl State {
             return None;
         }
         let src = self.zone_source.as_mut()?;
+        // A shell band window is listed with its box, or out of reach for Start's host over
+        // the whole work area, until its card is found in the frozen picture: in that box
+        // nothing lights before then, neither the box (a jump list's holds its shadow
+        // margin) nor a window behind it.
+        if src.card_pending_at(p) {
+            s.zones.window = None;
+            s.zones.level.reset();
+            s.zones.wheel_part = 0;
+            s.zones.chain.clear();
+            // Reads the picture back for the cards, should nothing have asked yet.
+            if src.needs_cards() {
+                self.poll_cards();
+            }
+            return None;
+        }
         let own = &self.windows;
         let parts = self.rectangle_zones == RectangleZones::Parts;
         if s.selection.windows().is_empty() && src.windows().is_none() {
