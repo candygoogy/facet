@@ -177,7 +177,16 @@ impl Foot<'_> {
         if xl > left || xr < right || xl <= r.left + 1 || xr >= r.right - 2 {
             return None;
         }
-        let straight = self.side_top(xl, -1, yl).min(self.side_top(xr, 1, yr));
+        // Each side is followed up along its outer column and along the fill's last one: a
+        // stroke over a busy desktop can match what lies behind it, where the fill's edge
+        // against the stroke still shows.
+        let mut straight = self.side_top(xl, -1, yl).min(self.side_top(xr, 1, yr));
+        if wl != xl {
+            straight = straight.min(self.side_top(wl, -1, yl));
+        }
+        if wr != xr {
+            straight = straight.min(self.side_top(wr, 1, yr));
+        }
         let (fill_top, mut top) = self.top(xl, xr, straight)?;
         // A stroke laid over what lies behind (Start's, a jump list's border) can match it
         // on one side while another shows it: each side that shows none takes the widest.
@@ -331,17 +340,22 @@ impl Foot<'_> {
         Some((inner, outer))
     }
 
-    /// The last column of the straight bottom edge (row `bottom - 1`, running on smoothly,
-    /// over row `bottom`) from `x` towards `d`, past stretches of up to 8 DIP where what
-    /// lies below matches.
+    /// The last column of the straight bottom edge (row `bottom - 1`, running on smoothly
+    /// in the card's own tone, over row `bottom`) from `x` towards `d`, past stretches of
+    /// up to 8 DIP where what lies below matches.
     fn bottom_end(&self, bottom: i32, x: i32, d: i32) -> i32 {
         let need = (self.step((x, bottom - 1), (x, bottom)) / 3).max(2);
+        // The fill as last seen on the edge: past the corner the row runs on over what lies
+        // behind, which may step against the row below and run smoothly too.
+        let mut fill = self.at(x, bottom - 1);
         let (mut x, mut last, mut gap) = (x, x, 0);
         while x + d > self.r.left + 1 && x + d < self.r.right - 1 {
             x += d;
             if self.step((x, bottom - 1), (x, bottom)) >= need
                 && self.step((x, bottom - 1), (x - d, bottom - 1)) <= CARD_DRIFT
+                && (self.at(x, bottom - 1) - fill).abs() <= 2 * CARD_DRIFT
             {
+                fill = self.at(x, bottom - 1);
                 (last, gap) = (x, 0);
             } else {
                 gap += 1;
@@ -367,8 +381,8 @@ impl Foot<'_> {
 
     /// Follows a bottom corner up from the end `x` of the straight bottom edge, row by row
     /// from just inside the outline of the row below, until the outline stays put for 8
-    /// DIP: the straight side. Gives the side's outer column (past a stroke, read on the 8
-    /// DIP of rows above), that row, and the column the walk ended on (inside any stroke).
+    /// DIP: the straight side. Gives the side's outer column (past a stroke, read on the 8 DIP of rows above), that row, and
+    /// the column the walk ended on (inside any stroke).
     fn corner(&self, bottom: i32, x: i32, d: i32) -> Option<(i32, i32, i32)> {
         let r = self.r;
         let still = self.dip(8) as usize;
@@ -433,19 +447,33 @@ impl Foot<'_> {
         steps.sort_unstable();
         let need = (steps[steps.len() / 2] / 3).max(2);
         let inside = (x - d * self.dip(3)).clamp(self.r.left, self.r.right - 1);
-        // The card's fill just inside, as last seen on the side: past the top corner the
-        // column runs on over what lies behind, which may step and run smoothly too.
+        // The card's fill just inside, as the side has shown it: it follows only a slow
+        // drift (a row within the fill's own drift of it), so a thin line across the card
+        // or a band of another shade (Start's bottom bar) does not move it. Past the top
+        // corner the column runs on over what lies behind, which may step and run smoothly
+        // too, but stands apart from the fill.
         let mut fill = self.at(inside, y);
-        let (mut y, mut last, mut gap) = (y, y, 0);
+        // After a break, rows count again only once a few hold in a row: a line of what
+        // lies behind can cross the side for a row or two just above the card.
+        let run_needed = self.dip(3);
+        let (mut y, mut last, mut gap, mut run) = (y, y, 0, run_needed);
         while y - 1 > self.r.top {
             y -= 1;
             if self.step((x, y), (x + d, y)) >= need
                 && self.step((inside, y), (inside, y + 1)) <= CARD_DRIFT
-                && (self.at(inside, y) - fill).abs() <= 2 * CARD_DRIFT
+                && (self.at(inside, y) - fill).abs() <= UNLIKE_FILL
             {
-                fill = self.at(inside, y);
-                (last, gap) = (y, 0);
+                let tone = self.at(inside, y);
+                if (tone - fill).abs() <= CARD_DRIFT {
+                    fill = tone;
+                }
+                run += 1;
+                gap = 0;
+                if run >= run_needed {
+                    last = y;
+                }
             } else {
+                run = 0;
                 gap += 1;
                 if gap > self.dip(16) {
                     break;
@@ -456,20 +484,24 @@ impl Foot<'_> {
     }
 
     /// The card's top, within 28 DIP above `straight`, where its sides stop being straight
-    /// (or just below it):
-    /// of the rows where most columns across the middle of the card step up out of a
-    /// smooth card (not a line or a focus ring inside it), the one that steps the most,
-    /// then past a stroke. Gives the fill's first row and the top past the stroke.
+    /// (or up to 8 DIP below it): of the rows where most columns across the middle of the
+    /// card step up out of a smooth card, the one that steps the most, then past a stroke.
+    /// A line inside the card (a separator, a focus ring) steps that way too, but has the
+    /// card's fill again just above it: it is taken only when no edge is found. Gives the
+    /// fill's first row and the top past the stroke.
     fn top(&self, xl: i32, xr: i32, straight: i32) -> Option<(i32, i32)> {
         let margin = (xr - xl) * 15 / 100;
         let xs: Vec<i32> = (0..=12)
             .map(|k| xl + margin + (xr - xl - 2 * margin) * k / 12)
             .collect();
         let below = self.dip(4);
-        let mut best: Option<(i32, i32)> = None;
+        // Of edges, and of lines inside the card (a separator, a focus ring: the card's
+        // fill again a little above them), the strongest; an edge wins over any line.
+        let (mut edge, mut line) = (None::<(i32, i32)>, None::<(i32, i32)>);
         let highest = (self.r.top + 1).max(straight - self.dip(28));
-        // A side may read as straight up to the top stroke itself.
-        for y in (highest..=straight + below).rev() {
+        // A side may read as straight up to the top stroke itself, or a little past the
+        // corner over what lies behind.
+        for y in (highest..=straight + self.dip(8)).rev() {
             let smooth = xs
                 .iter()
                 .filter(|&&x| self.step((x, y), (x, y + below)) <= 8)
@@ -479,13 +511,22 @@ impl Foot<'_> {
             }
             let steps: Vec<i32> = xs.iter().map(|&x| self.step((x, y), (x, y - 1))).collect();
             let total = steps.iter().sum::<i32>();
-            if steps.iter().filter(|&&s| s >= 2).count() * 4 >= xs.len() * 3
-                && best.is_none_or(|(_, t)| total > t)
-            {
-                best = Some((y, total));
+            if steps.iter().filter(|&&s| s >= 2).count() * 4 >= xs.len() * 3 {
+                let above = y - self.dip(4);
+                let fill_above = above > self.r.top
+                    && xs
+                        .iter()
+                        .filter(|&&x| self.step((x, above), (x, y + 1)) <= CARD_DRIFT)
+                        .count()
+                        * 4
+                        >= xs.len() * 3;
+                let best = if fill_above { &mut line } else { &mut edge };
+                if best.is_none_or(|(_, t)| total > t) {
+                    *best = Some((y, total));
+                }
             }
         }
-        let (inner, _) = best?;
+        let (inner, _) = edge.or(line)?;
         let mut top = inner;
         for k in 1..=self.dip(3) {
             let y = inner - k;
@@ -511,26 +552,34 @@ impl Foot<'_> {
     fn neighbour(&self, card: Rect, d: i32) -> Option<Rect> {
         let row = card.bottom - self.dip(14);
         let edge = if d > 0 { card.right } else { card.left - 1 };
+        let mut tries = 3;
         for g in 1..self.dip(16) {
             let x = edge + d * g;
             if x <= self.r.left + 1 || x >= self.r.right - 1 {
                 return None;
             }
+            // A step in the gap may be what lies behind, not the next card's edge: the
+            // search goes on past one that leads to no card, a few times.
             if self.step((x + d, row), (x, row)) >= STROKE_STEP {
+                if tries == 0 {
+                    return None;
+                }
+                tries -= 1;
                 let start = x + d;
-                let found = self.card(
+                let Some(found) = self.card(
                     start + d * self.dip(24),
                     Some((start, start + d * self.dip(80))),
-                )?;
+                ) else {
+                    continue;
+                };
                 let apart = if d > 0 {
                     found.left - card.right
                 } else {
                     card.left - found.right
                 };
-                return (found.bottom.abs_diff(card.bottom) <= 2
-                    && apart > 0
-                    && apart < self.dip(16))
-                .then_some(found);
+                if found.bottom.abs_diff(card.bottom) <= 2 && apart > 0 && apart < self.dip(16) {
+                    return Some(found);
+                }
             }
         }
         None
@@ -1319,6 +1368,85 @@ mod tests {
                 225
             } else {
                 245
+            }
+        });
+        assert_eq!(band_cards(&grid, screen, window, 150), vec![card]);
+    }
+
+    /// Start over black (its stroke shows lighter than black): its bottom bar is a little
+    /// darker than the rest and a 2 px line darker still runs along its top. The sides'
+    /// walk up passes both: the card is the whole of Start, not its bottom bar.
+    #[test]
+    fn start_s_bottom_bar_and_its_line_do_not_end_the_sides() {
+        let screen = rect(0, 0, 1600, 1000);
+        let window = rect(0, 0, 1600, 960);
+        let card = rect(400, 300, 1200, 942);
+        let bar = card.bottom - 100;
+        let grid = image(screen, |x, y| {
+            if !rounded(card, 30, x, y) {
+                0
+            } else if !rounded(
+                rect(card.left + 2, card.top + 2, card.right - 2, card.bottom - 2),
+                28,
+                x,
+                y,
+            ) {
+                47
+            } else if (bar..bar + 2).contains(&y) {
+                203
+            } else if y >= bar {
+                217
+            } else {
+                227
+            }
+        });
+        assert_eq!(band_cards(&grid, screen, window, 150), vec![card]);
+    }
+
+    /// A dark jump list opened from the keyboard: a bright focus ring round its first row
+    /// sits just under the card's top, whose edge against what lies behind is faint. The
+    /// top is the card's edge, not the ring's.
+    #[test]
+    fn a_focus_ring_just_under_a_faint_top_does_not_take_its_place() {
+        let screen = rect(0, 0, 800, 700);
+        let window = rect(100, 100, 577, 600);
+        let card = rect(119, 119, 559, 581);
+        let ring = rect(card.left + 6, card.top + 8, card.right - 6, card.top + 70);
+        let grid = image(screen, |x, y| {
+            let p = Point { x, y };
+            if !rounded(card, 12, x, y) {
+                if y < card.top { 56 } else { 0 }
+            } else if ring.contains(p)
+                && !rect(ring.left + 4, ring.top + 4, ring.right - 4, ring.bottom - 4).contains(p)
+            {
+                if rect(ring.left + 2, ring.top + 2, ring.right - 2, ring.bottom - 2).contains(p) {
+                    15
+                } else {
+                    255
+                }
+            } else {
+                48
+            }
+        });
+        assert_eq!(band_cards(&grid, screen, window, 150), vec![card]);
+    }
+
+    /// A line of what lies behind (a row of dark text) crosses the jump list's side a
+    /// little above its top, in nearly the card's shade and ending right at the side's
+    /// column, as on a busy desktop: the side's walk up does not take those three rows
+    /// for more of the card, and the card does not grow up to the line.
+    #[test]
+    fn a_line_behind_just_above_the_card_is_not_more_of_its_side() {
+        let screen = rect(0, 0, 800, 700);
+        let window = rect(100, 100, 577, 600);
+        let card = rect(119, 140, 559, 581);
+        let grid = image(screen, |x, y| {
+            if rounded(card, 8, x, y) {
+                50
+            } else if (card.top - 14..card.top - 11).contains(&y) {
+                if x < card.right { 52 } else { 183 }
+            } else {
+                169
             }
         });
         assert_eq!(band_cards(&grid, screen, window, 150), vec![card]);
