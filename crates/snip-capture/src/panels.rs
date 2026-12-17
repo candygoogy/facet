@@ -381,8 +381,8 @@ impl Foot<'_> {
 
     /// Follows a bottom corner up from the end `x` of the straight bottom edge, row by row
     /// from just inside the outline of the row below, until the outline stays put for 8
-    /// DIP: the straight side. Gives the side's outer column (past a stroke, read on the 8 DIP of rows above), that row, and
-    /// the column the walk ended on (inside any stroke).
+    /// DIP: the straight side. Gives the side's outer column (past a stroke, read on the 8
+    /// DIP of rows above), that row, and the column the walk ended on (inside any stroke).
     fn corner(&self, bottom: i32, x: i32, d: i32) -> Option<(i32, i32, i32)> {
         let r = self.r;
         let still = self.dip(8) as usize;
