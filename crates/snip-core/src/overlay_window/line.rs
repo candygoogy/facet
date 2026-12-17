@@ -32,6 +32,41 @@ pub(super) struct HighlightLine {
     /// The look of what it shows is unknown (a theme's change, a new picture): painted
     /// again at the next frame, where it is.
     repaint: bool,
+    /// The closing in the layer's scale was last set for: when the line came in and the
+    /// rectangle (window pixels) it closes in on; `None`: no scale.
+    closing: Option<(Instant, Rect)>,
+}
+
+/// Whether the layer's scale is set again for a line that needs `want` (when it came in and
+/// the rectangle it closes in on, [`HighlightLine::closing`]; `None`: no scale) where `set`
+/// is what the scale was last set for and `shown` whether a line shows.
+///
+/// The scale's curves and its centre are one rectangle's (a thin strip closes in at twice
+/// its height about its own middle), so the rectangle counts as well as the moment: two
+/// lines can come in at one moment, as frames of one turn set the marks off at the same
+/// one ([`super::paint::marks_times`]) and a frame between them may not get to hide the
+/// first.
+fn sets_scale(shown: bool, set: Option<(Instant, Rect)>, want: Option<(Instant, Rect)>) -> bool {
+    !shown || set != want
+}
+
+/// How far outside the rectangle it lies round the zone line's pixels can reach, in pixels
+/// at `scale_percent`: its template's reach, and where it starts closing in from.
+fn line_reach(scale_percent: u32) -> i32 {
+    line_template(scale_percent).out + appear_out_px(scale_percent).ceil() as i32 + 1
+}
+
+/// What the highlight's layer may show of a line round `local` (window pixels): nothing
+/// further out than the line's reach, so a line cannot show as more than its zone
+/// whatever the layer's scale does ([`snip_render::Layers::guard_highlight`]).
+pub(super) fn line_guard(local: Rect, scale_percent: u32) -> Rect {
+    let reach = line_reach(scale_percent);
+    Rect {
+        left: local.left - reach,
+        top: local.top - reach,
+        right: local.right + reach,
+        bottom: local.bottom + reach,
+    }
 }
 
 /// How a window's line looks: the bar's scale, the dim and the theme.
@@ -55,6 +90,7 @@ impl HighlightLine {
             pieces: None,
             shown: None,
             repaint: false,
+            closing: None,
         }
     }
 
@@ -167,10 +203,15 @@ impl Window {
         }
         pieces.paint(renderer, &self.stack, look.scale, look.dim, look.dark)?;
         pieces.place(local)?;
+        self.stack
+            .guard_highlight(Some(line_guard(local, look.scale)))?;
         let shown = from.is_some();
-        if !shown || from.map(|f| f.entrance) != Some(v.entrance) {
-            match v.entrance {
-                Some(came_in) => {
+        let closing = v.entrance.map(|came_in| (came_in, local));
+        if sets_scale(shown, self.line.closing, closing) {
+            // Unknown until it is set: a failure sets it again at the next frame.
+            self.line.closing = None;
+            match closing {
+                Some((came_in, _)) => {
                     let (scale_x, scale_y) = appear_curves(local, appear_out_px(look.scale));
                     self.stack.scale_highlight(Some(&HighlightEntrance {
                         centre: (
@@ -184,6 +225,7 @@ impl Window {
                 }
                 None => self.stack.scale_highlight(None)?,
             }
+            self.line.closing = closing;
         }
         if !shown || from.map(|f| f.opacity) != Some(v.opacity) {
             let elapsed = now.saturating_duration_since(v.opacity.since);
@@ -232,6 +274,7 @@ impl Window {
     pub(super) fn line_hidden(&mut self) -> Result<(), WinError> {
         self.line.shown = None;
         self.line.repaint = false;
+        self.line.closing = None;
         self.stack.hide_highlight()?;
         self.stack.scale_highlight(None)?;
         if let Some(p) = &mut self.line.pieces {
@@ -246,5 +289,44 @@ impl Window {
             p.release()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// Start's card on a 4K screen at 150 % and the strip of the window behind that shows
+    /// under it, above the taskbar: a line that closes in on the strip is scaled to twice
+    /// its height about the strip's middle. Round the card, that scale would draw its sides
+    /// up past the top of the screen, so the scale is set again for the card, and set off
+    /// when the line no longer closes in.
+    #[test]
+    fn a_line_closing_in_on_the_strip_under_a_shell_card_closes_in_again_on_the_card() {
+        let came_in = Instant::now();
+        let strip = rect(0, 2070, 3840, 2088);
+        let card = rect(1083, 771, 2334, 2070);
+        assert!(sets_scale(
+            true,
+            Some((came_in, strip)),
+            Some((came_in, card))
+        ));
+        assert!(!sets_scale(
+            true,
+            Some((came_in, card)),
+            Some((came_in, card))
+        ));
+        assert!(sets_scale(true, Some((came_in, strip)), None));
+        assert!(!sets_scale(true, None, None));
+        assert!(sets_scale(false, None, None));
     }
 }

@@ -722,7 +722,7 @@ impl Renderer {
             };
             let (root, underlay, dim_group, marks) = (visual()?, visual()?, visual()?, visual()?);
             let underlay_effect = effect()?;
-            let highlight = visual()?;
+            let (highlight_guard, highlight) = (visual()?, visual()?);
             let highlight_effect = effect()?;
             let highlight_scale = device
                 .CreateScaleTransform()
@@ -807,9 +807,15 @@ impl Renderer {
             let _ = highlight
                 .cast::<IDCompositionVisual2>()
                 .and_then(|v| v.SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY));
+            // Its scale is on it only while it closes in ([`Layers::scale_highlight`]), and it
+            // lies under a guard whose clip the scale never moves
+            // ([`Layers::guard_highlight`]): empty until a line is placed.
             highlight
                 .SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)
-                .and_then(|()| highlight.SetTransform(&highlight_scale))
+                .and_then(|()| highlight_guard.SetClip2(&D2D_RECT_F::default()))
+                .and_then(|()| {
+                    highlight_guard.AddVisual(&highlight, false, None::<&IDCompositionVisual>)
+                })
                 .map_err(win("render: highlight setup"))?;
             set_opacity(&highlight, &highlight_effect, 0.0)
                 .map_err(win("render: highlight setup"))?;
@@ -866,7 +872,9 @@ impl Renderer {
                 .and_then(|()| marks.SetContent(&marks_swap))
                 .and_then(|()| root.AddVisual(&underlay, false, None::<&IDCompositionVisual>))
                 .and_then(|()| root.AddVisual(&dim_group, false, None::<&IDCompositionVisual>))
-                .and_then(|()| root.AddVisual(&highlight, false, None::<&IDCompositionVisual>))
+                .and_then(|()| {
+                    root.AddVisual(&highlight_guard, false, None::<&IDCompositionVisual>)
+                })
                 .and_then(|()| root.AddVisual(&selection, false, None::<&IDCompositionVisual>))
                 .and_then(|()| root.AddVisual(&marks, false, None::<&IDCompositionVisual>))
                 .and_then(|()| root.AddVisual(&hint, false, None::<&IDCompositionVisual>))
@@ -902,9 +910,12 @@ impl Renderer {
                 dim_effect,
                 marks_effect,
                 multiply,
+                highlight_guard,
+                highlight_guarded: Cell::new(Some(Rect::default())),
                 highlight,
                 highlight_effect,
                 highlight_scale,
+                highlight_closing: Cell::new(false),
                 highlight_scale_x_anim,
                 highlight_scale_y_anim,
                 highlight_opacity_anim,
@@ -1716,8 +1727,16 @@ pub struct Layers {
     /// ([`Layers::scale_highlight`], [`Layers::fade_highlight`]). The animations are made once
     /// and refilled via `Reset()` so zone appearances allocate no COM objects.
     highlight: IDCompositionVisual,
+    /// The highlight's parent: its clip bounds what the highlight's layer can show, whatever
+    /// that layer's scale is ([`Layers::guard_highlight`]).
+    highlight_guard: IDCompositionVisual,
+    /// The guard's clip as last set (window pixels); `None`: no clip.
+    highlight_guarded: Cell<Option<Rect>>,
     highlight_effect: IDCompositionEffectGroup,
+    /// The scale the highlight's layer closes in with: the layer's transform only while it
+    /// does (`highlight_closing`), so a line that flies or rests cannot be scaled by it.
     highlight_scale: IDCompositionScaleTransform,
+    highlight_closing: Cell<bool>,
     highlight_scale_x_anim: IDCompositionAnimation,
     highlight_scale_y_anim: IDCompositionAnimation,
     highlight_opacity_anim: IDCompositionAnimation,
@@ -2236,6 +2255,12 @@ impl Layers {
 
     /// The highlight's layer is scaled about a centre from the next commit as `entrance`
     /// closes it in, which the compositor runs by itself; at its own size with `None`.
+    ///
+    /// The scale is the layer's transform only while it closes in. With `None` the layer
+    /// gets a plain transform that scales nothing, and the scale itself is put back to 1:
+    /// what the scale's animations do after that cannot reach the line (a line stretched
+    /// to twice its height about another zone's centre was seen, 2026-12-17, with the
+    /// scale only set back to 1 while its animation ran).
     pub fn scale_highlight(&self, entrance: Option<&HighlightEntrance>) -> Result<(), WinError> {
         let set = || -> windows::core::Result<()> {
             // SAFETY: plain calls on live objects of one device; the animations are copied
@@ -2243,6 +2268,12 @@ impl Layers {
             unsafe {
                 match entrance {
                     None => {
+                        // The type `windows` takes is reached through a struct that holds
+                        // one (it does not re-export `windows_numerics`).
+                        let mut still = D2D1_BRUSH_PROPERTIES::default().transform;
+                        still.M11 = 1.0;
+                        still.M22 = 1.0;
+                        self.highlight.SetTransform2(&still)?;
                         self.highlight_scale.SetScaleX2(1.0)?;
                         self.highlight_scale.SetScaleY2(1.0)
                     }
@@ -2254,12 +2285,51 @@ impl Layers {
                         self.highlight_scale.SetCenterY2(e.centre.1)?;
                         self.highlight_scale
                             .SetScaleX(&self.highlight_scale_x_anim)?;
-                        self.highlight_scale.SetScaleY(&self.highlight_scale_y_anim)
+                        self.highlight_scale
+                            .SetScaleY(&self.highlight_scale_y_anim)?;
+                        self.highlight.SetTransform(&self.highlight_scale)
                     }
                 }
             }
         };
-        set().map_err(win("render: Layers::scale_highlight"))
+        set().map_err(win("render: Layers::scale_highlight"))?;
+        self.highlight_closing.set(entrance.is_some());
+        Ok(())
+    }
+
+    /// Whether the highlight's layer has its closing-in scale on it now
+    /// ([`Layers::scale_highlight`]).
+    pub fn highlight_closing(&self) -> bool {
+        self.highlight_closing.get()
+    }
+
+    /// Nothing of the highlight's layer shows outside `rect` (window pixels) from the next
+    /// commit, whatever its scale does: the clip is its parent's, which no scale moves.
+    /// `None` lifts it. As it already is costs nothing.
+    pub fn guard_highlight(&self, rect: Option<Rect>) -> Result<(), WinError> {
+        if self.highlight_guarded.get() == rect {
+            return Ok(());
+        }
+        // SAFETY: plain calls on a live visual of this device.
+        unsafe {
+            match rect {
+                Some(r) => self.highlight_guard.SetClip2(&D2D_RECT_F {
+                    left: r.left as f32,
+                    top: r.top as f32,
+                    right: r.right as f32,
+                    bottom: r.bottom as f32,
+                }),
+                None => self.highlight_guard.SetClip(None::<&IDCompositionClip>),
+            }
+        }
+        .map_err(win("render: Layers::guard_highlight"))?;
+        self.highlight_guarded.set(rect);
+        Ok(())
+    }
+
+    /// The guard's clip as [`Layers::guard_highlight`] last set it.
+    pub fn highlight_guard(&self) -> Option<Rect> {
+        self.highlight_guarded.get()
     }
 
     /// The highlight's opacity follows `curve`, begun `elapsed` before the compositor's

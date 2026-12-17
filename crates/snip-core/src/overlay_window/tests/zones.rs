@@ -307,6 +307,29 @@ fn lit(overlay: &Overlay) -> Option<Rect> {
     state.session.as_ref().unwrap().selection.hover_rect()
 }
 
+/// Nothing of the zone line shows further from the zone it lies round than the line's own
+/// reach, whatever its layer's scale does: the layer is clipped there by a parent no scale
+/// moves, and the scale is on the layer only while a line closes in. (A line stretched to
+/// twice its height, its sides running up to the top of the screen from a card that was
+/// lit as it should be, 2026-12-17.)
+#[test]
+fn the_zone_line_shows_nothing_beyond_its_reach_round_the_lit_zone() {
+    let mut overlay = overlay_with_zones(false, RectangleZones::Parts);
+    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
+    assert_eq!(lit(&overlay), Some(button()));
+    let placed = |o: &Overlay| o.state.borrow().windows[0].line.placed();
+    assert!(run_until(&mut overlay, Duration::from_millis(300), |o| {
+        placed(o) == Some(button())
+    }));
+    let state = overlay.state.borrow();
+    let w = &state.windows[0];
+    assert_eq!(
+        w.stack.highlight_guard(),
+        Some(super::super::line::line_guard(button(), 100))
+    );
+    assert!(!w.stack.highlight_closing(), "scaled while it rests");
+}
+
 #[test]
 fn zone_hover_lights_the_smallest_zone_under_the_pointer() {
     let overlay = overlay_with_zones(false, RectangleZones::Parts);
