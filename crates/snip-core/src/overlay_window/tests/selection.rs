@@ -523,6 +523,74 @@ fn magnetic_edges_ctrl_mid_drag_immediately_unsnaps_and_resnaps() {
     );
 }
 
+/// Recheck bypasses speed sampling while retaining the real guide hysteresis.
+#[test]
+fn magnetic_replay_matches_both_axes_through_anchor_crossing() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.set_magnetic_edges(true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay.show(frozen, vec![], Mode::Rectangle, true).unwrap();
+    settle_frames(&mut overlay);
+    let mut state = overlay.state.borrow_mut();
+    let mut replay = |both| {
+        let mut frames = Vec::new();
+        let mut samples = 0;
+        for start in [
+            None,
+            Some(at(400, 200)),
+            Some(at(400, 400)),
+            Some(at(300, 300)),
+            Some(at(500, 300)),
+            Some(at(300, 200)),
+            Some(at(300, 400)),
+            Some(at(500, 200)),
+            Some(at(500, 400)),
+        ] {
+            let s = state.session.as_mut().unwrap();
+            s.selection = Selection::new(Mode::Rectangle, layout.clone(), vec![], 6);
+            s.magnetic = MagneticState {
+                search_both: both,
+                window_rects: vec![rect(300, 200, 500, 400)],
+                ..Default::default()
+            };
+            let _ = s.selection.on_pointer(Pointer::Down(at(300, 200)));
+            if let Some(p) = start {
+                let _ = s.selection.on_pointer(Pointer::Up(at(499, 399)));
+                let _ = s.selection.on_pointer(Pointer::Down(p));
+                assert!(s.selection.adjusting().is_some_and(|h| h != Handle::Body));
+            }
+            for raw in [
+                at(302, 202),
+                at(305, 205),
+                at(497, 397),
+                at(491, 393),
+                at(469, 373),
+                at(301, 201),
+                at(275, 175),
+                at(520, 420),
+                at(502, 401),
+                at(494, 390),
+            ] {
+                let (p, changed) = state.magnetic_snap_point(raw, SnapTrigger::Recheck);
+                let s = state.session.as_mut().unwrap();
+                let _ = s.selection.on_pointer(Pointer::Move(p));
+                frames.push((p, changed, s.magnetic.guides));
+            }
+            let (p, changed) = state.magnetic_snap_point(at(497, 397), SnapTrigger::Release);
+            let s = state.session.as_ref().unwrap();
+            assert!(s.magnetic.guides.is_none());
+            frames.push((p, changed, s.magnetic.guides));
+            samples += s.magnetic.samples.get();
+        }
+        (frames, samples)
+    };
+    let (reference, all) = replay(true);
+    let (actual, used) = replay(false);
+    assert_eq!(actual, reference);
+    assert!(actual.iter().any(|frame| frame.2.is_some()));
+    assert!(used * 100 < all * 99, "{used} vs {all}");
+}
+
 #[test]
 fn magnetic_edges_never_snaps_valid_drag_below_min_drag_px() {
     let bounds = rect(0, 0, 1280, 720);

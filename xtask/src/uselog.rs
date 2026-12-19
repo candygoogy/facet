@@ -1,6 +1,6 @@
 //! `cargo xtask uselog [--since <YYYY-MM-DD>] [--log <file or folder>]`: reads the logs the
 //! installed Facet writes while the user really uses it (`%LOCALAPPDATA%\Facet\logs`, the
-//! `facet.<date>.log` and `video-helper.<date>.log` files) and prints the real-use tables of
+//! Core and helper run files, including their legacy daily files) and prints the real-use tables of
 //! the 2026-12-11 audit: the open's steps by time since the previous capture, which step
 //! the foreground switch landed in, how long Win+Shift was held before the letter, the
 //! Windows notification's wait, the toast's hold-timer warnings and the clip window's open.
@@ -98,7 +98,7 @@ fn read_logs(path: &Path, since: Option<&str>) -> Result<(Vec<String>, Vec<Strin
     } else {
         vec![path.to_path_buf()]
     };
-    files.sort();
+    files.sort_by(|a, b| snip_win::run_log::compare_files(a, b));
     let (mut core, mut helper) = (Vec::new(), Vec::new());
     for f in files {
         let name = f
@@ -117,9 +117,9 @@ fn read_logs(path: &Path, since: Option<&str>) -> Result<(Vec<String>, Vec<Strin
         {
             continue;
         }
-        let into = if name.starts_with("video-helper") {
+        let into = if snip_win::run_log::Role::Helper.matches(&name) {
             &mut helper
-        } else if name.starts_with("facet") || name.starts_with("snip") {
+        } else if snip_win::run_log::Role::Core.matches(&name) {
             &mut core
         } else {
             continue;
@@ -146,8 +146,8 @@ fn is_date(s: &str) -> bool {
 /// after it adds.
 #[derive(Default)]
 struct Open {
-    /// Seconds (from an arbitrary origin) at which the key came, from the capture line.
-    trigger_s: f64,
+    /// Time since the previous trigger, including deferred and incomplete opens.
+    gap_s: Option<f64>,
     focused: bool,
     shown_ms: f64,
     steps: [Option<f64>; STEPS.len()],
@@ -174,15 +174,30 @@ const TAKE_FG: usize = 2;
 pub fn report(core: &[String], helper: &[String], since: Option<&str>) -> String {
     let keep = |l: &&str| since.is_none_or(|s| l.get(..10).is_some_and(|d| d >= s));
     let mut opens: Vec<Open> = Vec::new();
-    let (mut prefix_made, mut prefix_at): (Vec<f64>, Option<f64>) = (Vec::new(), None);
+    let mut prefix_made = Vec::new();
+    let mut prefix_at: Option<f64>;
     let mut first_day: Option<String> = None;
     let mut last_day = String::new();
     let (mut waited, mut after_clip, mut busy_first) = (Vec::new(), Vec::new(), 0usize);
     let (mut toast_gaps, mut toast_frames, mut hold_warnings) = (Vec::new(), Vec::new(), 0usize);
+    let (mut deferred, mut missing) = (0, 0);
     for text in core {
+        prefix_at = None;
+        let mut hidden = None;
+        let mut previous_trigger = None;
         // A pending step line, with its capture's span (`capture{id=3}`).
         let mut steps: Option<(String, [Option<f64>; STEPS.len()], Option<Activated>)> = None;
-        for line in text.lines().filter(keep) {
+        for line in text.lines() {
+            if line == "[... earlier log entries omitted ...]" {
+                previous_trigger = None;
+                steps = None;
+                prefix_at = None;
+                hidden = None;
+                continue;
+            }
+            if !keep(&line) {
+                continue;
+            }
             let Some(t) = seconds(line) else { continue };
             if let Some(day) = line.get(..10) {
                 first_day.get_or_insert_with(|| day.to_owned());
@@ -198,23 +213,40 @@ pub fn report(core: &[String], helper: &[String], since: Option<&str>) -> String
                     STEPS.map(|(k, _)| number(line, k)),
                     activation_path(line),
                 ));
-            } else if line.contains("capture: overlay shown") {
-                let Some(shown_ms) = number(line, "shown_ms") else {
+            } else if line.contains("overlay: keeping windows hidden") {
+                hidden = Some(span(line));
+            } else if line.contains("capture: overlay shown")
+                || line.contains("capture: overlay prepared")
+            {
+                let id = span(line);
+                let was_hidden = hidden.take().is_some_and(|s| s == id);
+                let shown_ms = number(line, "shown_ms").filter(|ms| ms.is_finite() && *ms >= 0.0);
+                let trigger = shown_ms.map(|ms| t - ms / 1000.0);
+                let gap_s = trigger
+                    .zip(previous_trigger)
+                    .map(|(now, before)| now - before);
+                previous_trigger = trigger;
+                let prefix = prefix_at.take();
+                let paired = steps.take().filter(|(s, _, _)| *s == id);
+                if was_hidden
+                    || word(line, "deferred") == Some("true")
+                    || line.contains("capture: overlay prepared")
+                {
+                    deferred += 1;
+                    continue;
+                }
+                let (Some(shown_ms), Some(trigger_s), Some((_, steps, path))) =
+                    (shown_ms, trigger, paired)
+                else {
+                    missing += 1;
                     continue;
                 };
-                let trigger_s = t - shown_ms / 1000.0;
                 let warm = number(line, "warm_sessions").is_some_and(|n| n > 0.0);
-                let prefix_lead_ms = prefix_at
+                let prefix_lead_ms = prefix
                     .map(|p| (trigger_s - p) * 1000.0)
                     .filter(|&lead| warm && lead > 0.0 && lead <= PREFIX_LIFE_MS);
-                // A trigger takes or drops the sessions: the next one needs a new prefix.
-                prefix_at = None;
-                let paired = steps.take().filter(|(s, _, _)| *s == span(line));
-                let Some((_, steps, path)) = paired else {
-                    continue;
-                };
                 opens.push(Open {
-                    trigger_s,
+                    gap_s,
                     focused: line.contains("activation=Focused"),
                     shown_ms,
                     steps,
@@ -241,9 +273,14 @@ pub fn report(core: &[String], helper: &[String], since: Option<&str>) -> String
     let _ = writeln!(
         out,
         "uselog: {} opens from {} to {} (real use, Normal priority; one PC)",
-        opens.len(),
+        opens.len() + deferred + missing,
         first_day.as_deref().unwrap_or("-"),
         if last_day.is_empty() { "-" } else { &last_day },
+    );
+    let _ = writeln!(
+        out,
+        "normal={} deferred={deferred} missing_steps={missing}",
+        opens.len()
     );
     let shown: Vec<f64> = opens.iter().map(|o| o.shown_ms).collect();
     let _ = writeln!(
@@ -266,11 +303,6 @@ pub fn report(core: &[String], helper: &[String], since: Option<&str>) -> String
         let _ = write!(header, " {name:>18}");
     }
     let _ = writeln!(out, "{header}");
-    let gaps: Vec<Option<f64>> = opens
-        .iter()
-        .enumerate()
-        .map(|(i, o)| i.checked_sub(1).map(|p| o.trigger_s - opens[p].trigger_s))
-        .collect();
     let buckets: [(&str, f64, f64); 5] = [
         ("<15s", 0.0, 15.0),
         ("15s-2m", 15.0, 120.0),
@@ -281,9 +313,7 @@ pub fn report(core: &[String], helper: &[String], since: Option<&str>) -> String
     for (name, lo, hi) in buckets {
         let rows: Vec<&Open> = opens
             .iter()
-            .zip(&gaps)
-            .filter(|(_, g)| name == "all" || g.is_some_and(|g| g >= lo && g < hi))
-            .map(|(o, _)| o)
+            .filter(|o| name == "all" || o.gap_s.is_some_and(|g| g >= lo && g < hi))
             .collect();
         let mut row = format!("{name:<10} {:>4}", rows.len());
         for i in 0..STEPS.len() {
@@ -426,12 +456,20 @@ fn word<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 
 /// The line's time stamp (`2026-12-10T12:22:06.259018Z`) in seconds from an arbitrary origin.
 fn seconds(line: &str) -> Option<f64> {
-    let b = line.get(..26)?;
+    if let Some(utc) = word(line, "utc_ms").and_then(|ms| ms.parse::<u64>().ok()) {
+        return Some(utc as f64 / 1000.0);
+    }
+    let end = match line.as_bytes().get(10)? {
+        b'T' => 26,
+        b' ' => 23,
+        _ => return None,
+    };
+    let b = line.get(..end)?;
     let n = |r: std::ops::Range<usize>| b.get(r)?.parse::<i64>().ok();
     let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
     let (hh, mm) = (n(11..13)?, n(14..16)?);
-    let ss: f64 = b.get(17..26)?.parse().ok()?;
-    if b.as_bytes().get(10) != Some(&b'T') {
+    let ss: f64 = b.get(17..end)?.parse().ok()?;
+    if !ss.is_finite() || !(0.0..61.0).contains(&ss) {
         return None;
     }
     // Days from a fixed origin (the civil-from-days algorithm run backwards).
@@ -477,6 +515,39 @@ fn triple(v: &[f64]) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn trim_breaks_the_gap_even_with_a_date_filter() {
+        let mut log = String::new();
+        for (i, time) in ["09:00:00", "12:00:00", "12:00:02"].iter().enumerate() {
+            if i == 1 {
+                log.push_str("[... earlier log entries omitted ...]\n");
+            }
+            let head = format!("2026-12-19 {time}.000 [1.000] INFO capture{{id={i}}}:");
+            let _ = writeln!(log, "{head} overlay: shown, step by step total_ms=3");
+            let _ = writeln!(log, "{head} capture: overlay shown shown_ms=4");
+        }
+        let r = report(&[log], &[], Some("2026-12-19"));
+        for (bucket, n) in [("all", "3"), ("<15s", "1"), (">10m", "0")] {
+            assert!(
+                r.lines()
+                    .any(|l| l.split_whitespace().take(2).eq([bucket, n])),
+                "{r}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_run_includes_deferred_and_unpaired_opens() {
+        let log = "2026-12-19 10:00:00.123 [0.010] INFO capture{id=1}: capture: overlay prepared deferred=true shown_ms=6
+2026-12-19 10:00:01.123 [1.010] INFO capture{id=2}: capture: overlay shown shown_ms=10
+2026-12-19 10:00:02.123 [2.010] INFO capture{id=3}: overlay: shown, step by step total_ms=3
+2026-12-19 10:00:02.124 [2.011] INFO capture{id=3}: capture: overlay shown shown_ms=4";
+        let r = report(&[log.into()], &[], None);
+        assert!(r.starts_with("uselog: 3 opens"), "{r}");
+        assert!(r.contains("normal=1 deferred=1 missing_steps=1"), "{r}");
+        assert!(r.contains("shown_ms): p50=4.00"), "{r}");
+    }
+
     const CORE: &str = "\
 2026-12-09T23:00:00.000000Z  INFO capture{id=1}: overlay: shown, step by step setup_ms=9.0 show_windows_ms=9.0 take_foreground_ms=9.0 paint_ms=9.0 present_ms=9.0 total_ms=99.0 activation=Focused
 2026-12-09T23:00:00.000100Z  INFO capture{id=1}: capture: overlay shown hook_ms=0.03 shown_ms=99.0 warm_sessions=0 activation=Focused
@@ -496,6 +567,30 @@ mod tests {
 2026-12-10T13:09:00.110000Z  INFO clip: first frame, playable ms=253 since_stop_ms=370
 2026-12-10T13:09:00.400000Z  INFO clip: open traced frames=78 longest_gap_ms=189.5 playable=true
 ";
+
+    #[test]
+    fn across_midnight_and_restarts_the_two_roles_stay_separate() -> std::io::Result<()> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/tmp")
+            .join(format!("uselog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        for (name, text) in [
+            ("facet-2026-12-09_23-00-00-10.log", "later"),
+            ("facet-2026-12-09_23-00-00-9.log", CORE),
+            ("facet-helper-2026-12-10_00-00-01.log", HELPER),
+            ("video-helper.2026-12-10.log", "legacy"),
+            ("panic.log", "not a run"),
+            ("facet-extra.log", "unrelated"),
+        ] {
+            std::fs::write(dir.join(name), text)?;
+        }
+        let (core, helper) = read_logs(&dir, Some("2026-12-10")).map_err(std::io::Error::other)?;
+        assert_eq!(core, [CORE, "later"]);
+        assert_eq!(helper, ["legacy", HELPER]);
+        assert!(report(&core, &helper, Some("2026-12-10")).starts_with("uselog: 2 opens"));
+        std::fs::remove_dir_all(dir)
+    }
 
     #[test]
     fn report_splits_real_log_lines() {

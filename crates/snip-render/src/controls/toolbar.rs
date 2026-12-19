@@ -19,7 +19,7 @@ pub enum ToolbarKind {
     Editor,
 }
 
-/// Which text tools a markup toolbar shows.
+/// Which text recognition tools a markup toolbar shows. Add text is always present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextTools {
     /// None: text is turned off in the settings (`[text] enabled = false`).
@@ -50,9 +50,9 @@ const RECORD_LABELLED_DIP: f32 = 96.0;
 
 /// The markup toolbar of `kind`, its top-left at 0, 0.
 ///
-/// Overlay: Select, Pen, Highlighter, Eraser, Shapes, Blur | text tools | Undo, Redo |
+/// Overlay: Select, Pen, Highlighter, Eraser, Shapes, Add text, Blur | OCR | Undo, Redo |
 /// Pin, Copy, Save as, Discard [| Record]. Editor: Undo, Redo | Select, Pen, Highlighter,
-/// Eraser, Shapes, Blur | text tools | Crop | Colour picker | Zoom | Save as, Copy, More.
+/// Eraser, Shapes, Add text, Blur | OCR | Crop | Colour picker | Zoom | Save as, Copy, More.
 /// The active tool is checked; Undo and Redo are disabled when there is nothing to undo or
 /// redo. Pen and highlighter carry their ink colour ([`Bar::ink`]). The text tools group
 /// follows `text_tools`: none, Scan text, or Scan text checked with Copy all text, Copy
@@ -116,7 +116,7 @@ pub fn markup_toolbar_with_pin(
             RedactOptions,
         ],
     };
-    let drawing = vec![Select, Pen, Highlighter, Eraser, Shapes, Blur];
+    let drawing = drawing_tools();
     let groups: Vec<Vec<ControlId>> = match kind {
         ToolbarKind::Overlay => {
             let finish = if pin {
@@ -156,12 +156,17 @@ pub fn markup_toolbar_with_pin(
     bar
 }
 
+fn drawing_tools() -> Vec<ControlId> {
+    use ControlId::*;
+    vec![Select, Pen, Highlighter, Eraser, Shapes, AddText, Blur]
+}
+
 /// The editor's toolbar in crop mode: every tool disabled, Apply and Cancel at the end.
 pub fn crop_toolbar(scale_percent: u32) -> Bar {
     use ControlId::*;
     let groups = vec![
         vec![Undo, Redo],
-        vec![Select, Pen, Highlighter, Eraser, Shapes, Blur],
+        drawing_tools(),
         vec![Crop],
         vec![ColorPick],
         vec![Zoom],
@@ -189,6 +194,7 @@ fn is_active(id: ControlId, tool: Tool) -> bool {
             | (ControlId::Highlighter, Tool::Highlighter)
             | (ControlId::Eraser, Tool::Eraser)
             | (ControlId::Shapes, Tool::Shape(_))
+            | (ControlId::AddText, Tool::Text)
             | (ControlId::Blur, Tool::Blur)
             | (ControlId::Crop, Tool::Crop)
             | (ControlId::ColorPick, Tool::ColorPicker)
@@ -267,6 +273,7 @@ mod tests {
                 Highlighter,
                 Eraser,
                 Shapes,
+                AddText,
                 Blur,
                 ScanText,
                 Undo,
@@ -319,6 +326,7 @@ mod tests {
                 Highlighter,
                 Eraser,
                 Shapes,
+                AddText,
                 Blur,
                 ScanText,
                 Undo,

@@ -82,6 +82,11 @@ fn start_in_window_mode_records_the_window_not_its_rectangle() {
         .unwrap();
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().on_move(at(300, 300), false);
+    {
+        let state = overlay.state.borrow();
+        let log = &state.session.as_ref().unwrap().zone_log;
+        assert!(log.hit.is_some() && log.lit.is_some() && log.eligible.is_some());
+    }
     overlay.state.borrow_mut().on_down(at(300, 300));
     overlay.state.borrow_mut().on_up(at(300, 300));
     settle_frames(&mut overlay);

@@ -10,13 +10,14 @@ pub mod save;
 
 pub use clipboard::{
     ClipError, ClipPng, DibBlock, PictureReceiver, PictureSender, PlaceSteps, copy_dib_then,
-    copy_files, copy_image, copy_image_then, copy_text, flush_clipboard, last_place_steps,
-    paste_image, picture_channel, read_files, read_image, read_text, start_clipboard_thread,
+    copy_dib_timed, copy_files, copy_image, copy_image_then, copy_image_timed, copy_text,
+    flush_clipboard, paste_image, picture_channel, read_files, read_image, read_text,
+    start_clipboard_thread,
 };
 pub use drag::{drag_out, drag_thumbnail};
 pub use encode::{encode_jpg, encode_png};
 pub use names::{Kind, LocalTime, file_name, unique_path};
 pub use save::{
-    SaveOutcome, auto_save, encode_for_file, format_of, save_as_dialog, save_as_dialog_in,
-    save_encoded, save_gif_dialog, save_video_dialog,
+    SaveOutcome, SaveStage, auto_save, encode_for_file, format_of, save_as_dialog,
+    save_as_dialog_in, save_encoded, save_gif_dialog, save_video_dialog,
 };

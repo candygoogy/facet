@@ -45,6 +45,7 @@ fn overlay_toolbar_order() {
             Highlighter,
             Eraser,
             Shapes,
+            AddText,
             Blur,
             Undo,
             Redo,
@@ -71,6 +72,7 @@ fn editor_toolbar_order() {
             Highlighter,
             Eraser,
             Shapes,
+            AddText,
             Blur,
             Crop,
             ColorPick,
@@ -83,8 +85,49 @@ fn editor_toolbar_order() {
 }
 
 #[test]
+fn text_button_fits_both_bars_with_and_without_ocr() {
+    use ControlId::*;
+    use snip_render::{command_row, command_row_min_width};
+
+    for scale in [100, 125, 150, 175, 200, 250, 300] {
+        for kind in [ToolbarKind::Overlay, ToolbarKind::Editor] {
+            for ocr in [TextTools::Hidden, TextTools::Off, TextTools::On] {
+                let bar = markup_toolbar(
+                    kind,
+                    scale,
+                    Tool::Text,
+                    &default_style(),
+                    true,
+                    true,
+                    ocr,
+                    RecordAction::Available,
+                );
+                let bar = match kind {
+                    ToolbarKind::Editor => command_row(&bar, command_row_min_width(&bar)),
+                    ToolbarKind::Overlay => bar,
+                };
+                assert!(bar.controls.iter().all(|c| inside(c.rect, bar.rect)));
+                assert!(
+                    bar.controls
+                        .windows(2)
+                        .all(|w| w[0].rect.right < w[1].rect.left)
+                );
+                let button = anchor_of(&bar, AddText);
+                assert_eq!(bar.hit(crate::common::centre(button)), Some(AddText));
+                assert_eq!(button.width(), anchor_of(&bar, Pen).width());
+                assert_eq!(
+                    button.left - anchor_of(&bar, Shapes).right,
+                    anchor_of(&bar, Blur).left - button.right
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn crop_toolbar_disables_the_tools() {
     let bar = crop_toolbar(100);
+    assert_eq!(state(&bar, ControlId::AddText), ControlState::Disabled);
     for c in &bar.controls {
         match c.id {
             ControlId::CropApply | ControlId::CropCancel => {
@@ -114,6 +157,7 @@ fn the_active_tool_is_checked_and_inks_show_their_colour() {
         for (tool, checked, other) in [
             (Tool::Select, C::Select, C::Pen),
             (Tool::Pen, C::Pen, C::Select),
+            (Tool::Text, C::AddText, C::Shapes),
             (Tool::Blur, C::Blur, C::Shapes),
             (Tool::Shape(ShapeKind::Arrow), C::Shapes, C::Pen),
         ] {
@@ -430,6 +474,7 @@ fn tooltip_texts_match_the_reference() {
     assert_eq!(text(&bar, ControlId::Redo), "Redo (Ctrl + Y)");
     assert_eq!(text(&bar, ControlId::Copy), "Copy (Ctrl + C)");
     assert_eq!(text(&bar, ControlId::Shapes), "Shapes");
+    assert_eq!(text(&bar, ControlId::AddText), "Add text");
     assert_eq!(text(&bar, ControlId::Blur), "Blur (Ctrl + U)");
     assert_eq!(text(&bar, ControlId::Select), "Select (Ctrl + W)");
 }
@@ -437,7 +482,7 @@ fn tooltip_texts_match_the_reference() {
 /// Both bars with Select chosen, on a mid-grey.
 fn select_button_picture(dark: bool) -> snip_geometry::Bitmap {
     let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 640, h: 120 };
+    let size = Size { w: 720, h: 120 };
     let mut t = r.offscreen(size).unwrap();
     let accent = [0xd4, 0x78, 0x00, 0xff];
     let over = toolbar(ToolbarKind::Overlay, Tool::Select, true, false).translate(8, 8);
@@ -540,7 +585,7 @@ fn toolbar_and_flyout_pictures() {
 /// The overlay toolbar with Blur active and its flyout open, on a mid-grey.
 fn blur_flyout_picture(dark: bool, look: BlurToolLook) -> snip_geometry::Bitmap {
     let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 420, h: 260 };
+    let size = Size { w: 600, h: 260 };
     let mut t = r.offscreen(size).unwrap();
     let accent = [0xd4, 0x78, 0x00, 0xff];
     let mut style = default_style();
@@ -795,7 +840,7 @@ fn a_flyout_slides_in_from_the_toolbars_side() {
 /// The pen flyout half way into its opening, on a mid-grey.
 fn opening_picture(dark: bool) -> snip_geometry::Bitmap {
     let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 420, h: 380 };
+    let size = Size { w: 600, h: 380 };
     let mut t = r.offscreen(size).unwrap();
     let accent = [0xd4, 0x78, 0x00, 0xff];
     let style = default_style();
@@ -928,7 +973,7 @@ fn focused_toolbar_picture(dark: bool, focus: Option<ControlId>) -> snip_geometr
 /// [`focused_toolbar_picture`] with the accent `accent`.
 fn toolbar_picture(dark: bool, accent: [u8; 4], focus: Option<ControlId>) -> snip_geometry::Bitmap {
     let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 1200, h: 112 };
+    let size = Size { w: 1280, h: 128 };
     let mut t = r.offscreen(size).unwrap();
     let bar = markup_toolbar(
         ToolbarKind::Overlay,

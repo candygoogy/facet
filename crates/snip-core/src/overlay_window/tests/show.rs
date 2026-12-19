@@ -3,6 +3,25 @@
 use super::*;
 use snip_render::MarksSet;
 
+#[track_caller]
+fn show_grey_rectangle(
+    overlay: &mut Overlay,
+    layout: &Layout,
+    quick_markup: bool,
+    activation: Activation,
+) {
+    let frozen = grey_frozen(overlay, layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            quick_markup,
+            activation,
+        )
+        .unwrap();
+}
+
 /// Review A: the warm-up only makes a show's queries: no window is shown, placed or
 /// cloaked (a warm show broke other programs' pop-ups), and a capture shows as usual
 /// afterwards.
@@ -84,6 +103,27 @@ fn a_show_records_its_steps() {
         + p.tail_ms;
     assert!(p.fade_ms <= p.layers_ms + 1e-6, "{s:?}");
     assert!(paint_parts <= s.paint_ms + 1e-6, "{s:?}");
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+/// The "shown" pointer log (two more pointer reads) is not written between the first
+/// frame and the first input: the posted bars message writes it.
+#[test]
+fn the_shown_pointer_log_waits_for_the_bars_message() {
+    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    assert!(overlay.show_steps().is_some());
+    assert!(overlay.state.borrow().shown_pointer.is_some());
+    let hwnd = overlay.state.borrow().windows[0].hwnd;
+    // SAFETY: our own hidden window, on this thread.
+    unsafe { SendMessageW(hwnd, WM_OVERLAY_PREPARE_BARS, None, None) };
+    assert!(overlay.state.borrow().shown_pointer.is_none());
+    assert!(overlay.state.borrow().shown_pointer_ms.is_some());
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
 }
@@ -1149,16 +1189,7 @@ fn alt_tab_during_pending_promotion_timeout_never_captures_or_records() {
     CLIP_FREED.set(0);
     REQS.with(|q| q.borrow_mut().clear());
     overlay.set_full_screen_game(Some(Some(bounds)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     overlay.state.borrow_mut().promote_to_focused();
     assert!(overlay.state.borrow().foreground_pending.is_some());
     overlay
@@ -1193,16 +1224,7 @@ fn alt_tab_during_pending_promotion_timeout_never_captures_or_records() {
     overlay.set_video(true, true);
     FG.set(GAME);
     overlay.set_full_screen_game(Some(Some(bounds)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     overlay.state.borrow_mut().promote_to_focused();
     overlay
         .state
@@ -1234,16 +1256,7 @@ fn alt_tab_during_pending_promotion_timeout_never_captures_or_records() {
     FG.set(GAME);
     CLIP_FREED.set(0);
     overlay.set_full_screen_game(Some(Some(bounds)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     let target = overlay.state.borrow().windows[0].hwnd.0 as isize;
     overlay.state.borrow_mut().promote_to_focused();
     overlay
@@ -1283,16 +1296,7 @@ fn alt_tab_during_pending_promotion_timeout_never_captures_or_records() {
     FG.set(GAME);
     CLIP_FREED.set(0);
     overlay.set_full_screen_game(Some(Some(bounds)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     overlay.state.borrow_mut().promote_to_focused();
     overlay
         .state
@@ -1377,16 +1381,7 @@ fn alt_tab_during_game_acquisition_and_trap_before_watch_never_follow_foreign_ap
     FG.set(GAME);
     REQS.with(|q| q.borrow_mut().clear());
     overlay.set_full_screen_game(Some(Some(bounds)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     FG.set(OTHER);
     let t0 = Instant::now();
     let center = Point { x: 640, y: 360 };
@@ -1614,16 +1609,7 @@ fn begin_shell_entrance_rechecks_foreground_ownership_before_releasing_clip() {
     }
     FG.set(OTHER);
     CLIP_FREED.set(0);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Focused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Focused);
     {
         let mut state = overlay.state.borrow_mut();
         let s = state.session.as_mut().unwrap();
@@ -1650,16 +1636,7 @@ fn immediate_cooldown_persists_across_clean_signal_and_blocks_early_move() {
     let (mut overlay, layout) = hidden_overlay(bounds, false);
     overlay.state.borrow_mut().foreground = || GAME;
     overlay.set_full_screen_game(Some(Some(bounds)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     settle_frames(&mut overlay);
 
     let waitable = overlay.state.borrow().windows[0]
@@ -1828,16 +1805,7 @@ fn unfocused_watch_revalidates_full_screen_when_game_goes_windowed_on_same_hwnd(
         state.full_screen_check = || IS_FS.get().then_some(GAME);
     }
     overlay.set_full_screen_game(Some(Some(bounds)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     settle_frames(&mut overlay);
     assert_eq!(
         overlay
@@ -1912,16 +1880,7 @@ fn shell_dismissal_finishes_immediately_when_start_closes_back_to_game() {
         state.full_screen_check = || (FG.get() == GAME).then_some(GAME);
     }
     FG.set(SHELL_HWND);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     let target = overlay.state.borrow().windows[0].hwnd;
     {
         let mut state = overlay.state.borrow_mut();
@@ -2288,16 +2247,7 @@ fn wait_past_vblank_skips_spin_only_on_unfocused_game_output() {
     let (mut overlay, layout) = hidden_overlay_on(layout, false);
     overlay.state.borrow_mut().foreground = || GAME;
     overlay.set_full_screen_game(Some(Some(mon_game)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().on_down(at(100, 100));
     overlay.state.borrow_mut().on_move(at(900, 260), true);
@@ -2405,16 +2355,7 @@ fn watch_cancels_on_foreign_app_during_pending_promotion_before_timeout_and_null
     REQS.with(|q| q.borrow_mut().clear());
     overlay.set_full_screen_game(Some(Some(bounds)));
     overlay.set_full_screen_open_check(Some((GAME, true)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     overlay.state.borrow_mut().promote_to_focused();
     assert_eq!(REQS.with(|q| q.borrow().len()), 1);
     {
@@ -2452,16 +2393,7 @@ fn watch_cancels_on_foreign_app_during_pending_promotion_before_timeout_and_null
         if is_video {
             overlay.set_video(true, true);
         }
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                false,
-                Activation::Unfocused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
         // Transient null foreground when cursor trap fires and helper enqueue fails.
         FG.set(0);
         overlay.state.borrow_mut().promote_to_focused();
@@ -2520,16 +2452,7 @@ fn stale_cancelled_reply_never_undoes_newer_promotion_and_close_retains_target_u
 
     overlay.set_full_screen_game(Some(Some(bounds)));
     overlay.set_full_screen_open_check(Some((GAME, true)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Focused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Focused);
     let show_req = REQS.with(|q| q.borrow_mut().pop()).expect("show queued");
 
     // Show gen 1 downgrades to Unfocused over GAME (moving gen 1 to cancelled_foreground).
@@ -2645,16 +2568,7 @@ fn esc_accepted_after_promotion_and_owned_show_timeout_releases_clip_and_null_fg
     REQS.with(|q| q.borrow_mut().clear());
     overlay.set_full_screen_game(Some(Some(bounds)));
     overlay.set_full_screen_open_check(Some((GAME, true)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     overlay.state.borrow_mut().promote_to_focused();
     let req = REQS.with(|q| q.borrow_mut().pop()).unwrap();
     FG.set(hwnd);
@@ -2687,16 +2601,7 @@ fn esc_accepted_after_promotion_and_owned_show_timeout_releases_clip_and_null_fg
     REQS.with(|q| q.borrow_mut().clear());
     overlay.set_full_screen_game(Some(Some(bounds)));
     overlay.set_full_screen_open_check(Some((GAME, true)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Focused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Focused);
     let req = REQS.with(|q| q.borrow_mut().pop()).unwrap();
     assert_eq!(CLIP_FREED.get(), 0);
     FG.set(hwnd);
@@ -2740,16 +2645,7 @@ fn esc_accepted_after_promotion_and_owned_show_timeout_releases_clip_and_null_fg
     REQS.with(|q| q.borrow_mut().clear());
     overlay.set_full_screen_game(Some(Some(bounds)));
     overlay.set_full_screen_open_check(Some((GAME, true)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Focused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Focused);
     let req = REQS.with(|q| q.borrow_mut().pop()).unwrap();
     assert!(overlay.wants_hook_escape());
     FG.set(0);
@@ -2804,16 +2700,7 @@ fn shell_dismissal_back_to_game_adopts_game_restore_policy_for_promote_and_close
     HELPER_RESTORES.with(|q| q.borrow_mut().clear());
     HELPER_TAKES.with(|q| q.borrow_mut().clear());
 
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     let target = overlay.state.borrow().windows[0].hwnd;
     {
         let mut state = overlay.state.borrow_mut();
@@ -2871,16 +2758,7 @@ fn cooldown_timer_stays_in_frame_waits_and_paints_after_release_into_quick_marku
     let (mut overlay, layout) = hidden_overlay(bounds, false);
     overlay.state.borrow_mut().foreground = || GAME;
     overlay.set_full_screen_game(Some(Some(bounds)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            true,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, true, Activation::Unfocused);
     settle_frames(&mut overlay);
 
     let waitable = overlay.state.borrow().windows[0]
@@ -2994,16 +2872,7 @@ fn timer_redraws_never_trigger_immediate_present() {
         state.foreground = || GAME;
         state.ctrl_now = || CTRL_DOWN.get();
     }
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     settle_frames(&mut overlay);
 
     let freq = crate::vblank_guard::qpc_freq();
@@ -3233,16 +3102,7 @@ fn hook_enter_ctrl_c_clicks_and_commits_after_alt_tab_cancel_without_result() {
         overlay.set_full_screen_open_check(Some((GAME, true)));
         overlay.set_full_screen_game(Some(Some(bounds)));
         overlay.set_full_screen_app(Some(Some(bounds)));
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                true,
-                Activation::Unfocused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, true, Activation::Unfocused);
         settle_frames(&mut overlay);
         // Drag a valid selection while the game is still in front.
         overlay.state.borrow_mut().on_down(at(100, 100));
@@ -3519,16 +3379,7 @@ fn unknown_zero_full_screen_open_never_binds_or_adopts_foreign_app() {
     QUEUED.set(0);
     overlay.set_full_screen_open_check(Some((0, true)));
     overlay.set_full_screen_game(Some(None));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().expect("overlay open");
@@ -3630,16 +3481,7 @@ fn hide_after_confirmed_foreign_switch_never_restores_on_null_foreground() {
         SYNC_RESTORES.set(0);
         overlay.set_full_screen_open_check(Some((GAME, true)));
         overlay.set_full_screen_game(Some(Some(bounds)));
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                false,
-                Activation::Focused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, false, Activation::Focused);
         let generation = overlay
             .state
             .borrow()
@@ -3797,16 +3639,7 @@ fn failed_confirmation_race_keeps_hook_esc_and_clip_locked() {
         QUEUED.with(|q| q.borrow_mut().clear());
         overlay.set_full_screen_open_check(Some((GAME, true)));
         overlay.set_full_screen_game(Some(Some(bounds)));
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                false,
-                Activation::Unfocused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
         overlay.state.borrow_mut().promote_to_focused();
         let req = QUEUED
             .with(|q| q.borrow_mut().pop())
@@ -3858,16 +3691,7 @@ fn failed_confirmation_race_keeps_hook_esc_and_clip_locked() {
         QUEUED.with(|q| q.borrow_mut().clear());
         overlay.set_full_screen_open_check(Some((GAME, true)));
         overlay.set_full_screen_game(Some(Some(bounds)));
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                false,
-                Activation::Focused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, false, Activation::Focused);
         let req = QUEUED.with(|q| q.borrow_mut().pop()).expect("show queued");
 
         FG_SCRIPT.with(|q| *q.borrow_mut() = VecDeque::from([overlay_hwnd, 0]));
@@ -3915,16 +3739,7 @@ fn failed_confirmation_race_keeps_hook_esc_and_clip_locked() {
         CLIPS_FREED.set(0);
         overlay.set_full_screen_open_check(Some((GAME, true)));
         overlay.set_full_screen_game(Some(Some(bounds)));
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                false,
-                Activation::Focused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, false, Activation::Focused);
         assert_eq!(CLIPS_FREED.get(), 0);
         assert_eq!(overlay.is_open(), expect_open, "race_fg={race_fg}");
         if expect_open {
@@ -3983,16 +3798,7 @@ fn desktop_show_and_helper_reply_make_no_extra_foreground_reads() {
     QUEUED.with(|q| q.borrow_mut().clear());
 
     overlay.set_full_screen_open_check(Some((DESKTOP_APP, false)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            true,
-            Activation::Focused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
     assert_eq!(
         FS_CALLS.get(),
         0,
@@ -4092,16 +3898,7 @@ fn every_game_decision_point_invokes_the_unified_foreground_guard() {
         overlay.set_full_screen_game(Some(Some(bounds)));
         overlay.set_full_screen_app(Some(Some(bounds)));
         let before_show = overlay.state.borrow().bound_guard_checks.get();
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                true,
-                Activation::Unfocused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, true, Activation::Unfocused);
         // 1. State::show (pre-show + post-show) must invoke the guard.
         assert!(
             overlay.state.borrow().bound_guard_checks.get() >= before_show + 2,
@@ -4917,16 +4714,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                     LAST_FG_READ.set(DESKTOP_APP);
                     OWNS_COUNT.set(0);
                     FS_CHECK_COUNT.set(0);
-                    let frozen = grey_frozen(&mut overlay, &layout);
-                    overlay
-                        .show_with(
-                            frozen,
-                            Vec::new(),
-                            Mode::Rectangle,
-                            true,
-                            Activation::Focused,
-                        )
-                        .unwrap();
+                    show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
                     prop_assert_eq!(
                         OWNS_COUNT.get(),
                         0,
@@ -5021,16 +4809,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                     LAST_FG_READ.set(target_app);
                     FS_OVERRIDE.set(Some(None));
                     FS_CHECK_COUNT.set(0);
-                    let frozen = grey_frozen(&mut overlay, &layout);
-                    overlay
-                        .show_with(
-                            frozen,
-                            Vec::new(),
-                            Mode::Rectangle,
-                            true,
-                            Activation::Focused,
-                        )
-                        .unwrap();
+                    show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
                     prop_assert_eq!(
                         FS_CHECK_COUNT.get(),
                         0,
@@ -5132,16 +4911,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                     overlay.set_full_screen_app(Some(Some(bounds)));
                     FG.set(GAME);
                     LAST_FG_READ.set(GAME);
-                    let frozen = grey_frozen(&mut overlay, &layout);
-                    overlay
-                        .show_with(
-                            frozen,
-                            Vec::new(),
-                            Mode::Rectangle,
-                            true,
-                            Activation::Focused,
-                        )
-                        .unwrap();
+                    show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
                     if clean_final_refusal {
                         overlay
                             .state
@@ -5277,16 +5047,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                     overlay.set_full_screen_app(Some(Some(bounds)));
                     FG.set(GAME);
                     LAST_FG_READ.set(GAME);
-                    let frozen = grey_frozen(&mut overlay, &layout);
-                    overlay
-                        .show_with(
-                            frozen,
-                            Vec::new(),
-                            Mode::Rectangle,
-                            true,
-                            Activation::Focused,
-                        )
-                        .unwrap();
+                    show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
                     let unready_slot = {
                         let mut st = overlay.state.borrow_mut();
                         let sid = st.session.as_ref().unwrap().session_id;
@@ -6707,16 +6468,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                             overlay.set_full_screen_game(None);
                             overlay.set_full_screen_app(None);
                             FG.set(SHELL_HWND);
-                            let frozen = grey_frozen(&mut overlay, &layout);
-                            overlay
-                                .show_with(
-                                    frozen,
-                                    Vec::new(),
-                                    Mode::Rectangle,
-                                    false,
-                                    Activation::Unfocused,
-                                )
-                                .unwrap();
+                            show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
                             let target = overlay.state.borrow().windows[0].hwnd;
                             {
                                 let mut st = overlay.state.borrow_mut();
@@ -6832,16 +6584,7 @@ fn p7_timeout_never_bypasses_worker_foreign_reply_for_copy_or_record() {
         overlay.set_full_screen_open_check(Some((GAME, true)));
         overlay.set_full_screen_game(Some(Some(bounds)));
         overlay.set_full_screen_app(Some(Some(bounds)));
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                true,
-                Activation::Unfocused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, true, Activation::Unfocused);
         // Select a region while GAME is cleanly in front, then trigger promotion.
         overlay.state.borrow_mut().on_down(at(100, 100));
         overlay.state.borrow_mut().on_move(at(300, 240), true);
@@ -6912,16 +6655,7 @@ fn p7_timeout_never_bypasses_worker_foreign_reply_for_copy_or_record() {
     FG.set(GAME);
     overlay.set_full_screen_open_check(Some((GAME, true)));
     overlay.set_full_screen_game(Some(Some(bounds)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     overlay.state.borrow_mut().promote_to_focused();
     assert!(overlay.state.borrow().has_unresolved_foreground_job());
     overlay.on_hook_key(snip_win::OverlayKey {
@@ -7054,16 +6788,7 @@ fn p7_hide_late_foreign_and_restore_worker_foreign_never_reclaim_focus() {
         RESTORES.with(|q| q.borrow_mut().clear());
         overlay.set_full_screen_open_check(Some((GAME, true)));
         overlay.set_full_screen_game(Some(Some(bounds)));
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                false,
-                Activation::Focused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, false, Activation::Focused);
         let fg_gen = overlay
             .state
             .borrow()
@@ -7190,16 +6915,7 @@ fn p7_shell_dismissal_full_screen_verdict_binds_exact_checked_hwnd() {
     }
     FG.set(SHELL_HWND);
     HELPER_TAKES.with(|q| q.borrow_mut().clear());
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     let target = overlay.state.borrow().windows[0].hwnd;
     {
         let mut state = overlay.state.borrow_mut();
@@ -7267,16 +6983,7 @@ fn p7_refusal_requires_clean_final_worker_reply_with_live_ui_revalidation() {
         FG.set(GAME);
         overlay.set_full_screen_open_check(Some((GAME, true)));
         overlay.set_full_screen_game(Some(Some(bounds)));
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                false,
-                Activation::Unfocused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
         (overlay, overlay_hwnd)
     };
 
@@ -7409,16 +7116,7 @@ fn p8_helper_reply_consumed_on_dispatch_and_storage_reused() {
     REQS.with(|q| q.borrow_mut().clear());
     FG.set(DESKTOP);
     overlay.set_full_screen_open_check(Some((DESKTOP, false)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            true,
-            Activation::Focused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
     let req1 = REQS
         .with(|q| q.borrow_mut().pop())
         .expect("desktop show req1");
@@ -7566,16 +7264,7 @@ fn p8_watch_repair_focus_cancels_on_mid_tick_foreign_switch() {
             SET_FOCUS_CALLS.set(SET_FOCUS_CALLS.get() + 1);
         };
     }
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            true,
-            Activation::Focused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
     let generation = overlay
         .state
         .borrow()
@@ -7719,16 +7408,7 @@ fn p8_cancelled_game_worker_blocks_commits_until_published_or_grace_expires() {
                 true
             };
         }
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                true,
-                Activation::Focused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
         let req = REQS.with(|q| q.borrow_mut().pop()).expect("game req");
         {
             let mut st = overlay.state.borrow_mut();
@@ -8147,16 +7827,7 @@ fn p9_desktop_20f6f5e_never_blocks_commits_never_sticks_on_timeout_never_loses_p
                 true
             };
         }
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                true,
-                Activation::Focused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
         settle_frames(&mut overlay);
         overlay
     };
@@ -8391,16 +8062,7 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
     fg.store(GAME, Ordering::SeqCst);
     overlay.set_full_screen_open_check(Some((GAME, true)));
     overlay.set_full_screen_game(Some(Some(bounds)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            true,
-            Activation::Focused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
     let (stalled_gen, stalled_reply) = {
         let st = overlay.state.borrow();
         let p = st.foreground_pending.as_ref().unwrap();
@@ -8428,16 +8090,7 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
     fg.store(DESKTOP, Ordering::SeqCst);
     overlay.set_full_screen_open_check(Some((DESKTOP, false)));
     overlay.set_full_screen_game(None);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            true,
-            Activation::Focused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
     settle_frames(&mut overlay);
     let (desk_gen, desk_set) = posted_rx
         .recv_timeout(Duration::from_millis(500))
@@ -8468,16 +8121,7 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
     fg.store(GAME, Ordering::SeqCst);
     overlay.set_full_screen_open_check(Some((GAME, true)));
     overlay.set_full_screen_game(Some(Some(bounds)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            true,
-            Activation::Focused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
     settle_frames(&mut overlay);
     let (game3_gen, game3_set) = posted_rx
         .recv_timeout(Duration::from_millis(500))
@@ -8924,16 +8568,7 @@ fn p9_game_slot_publication_race_never_authorizes_commit_or_input() {
             st.full_screen_check = || (FG.get() == GAME).then_some(GAME);
             st.take_foreground_on_helper = |_| true;
         }
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                true,
-                Activation::Focused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
         settle_frames(&mut overlay);
         // Downgrade Show (gen 1) into cancelled_foreground (unready), then queue & cancel a
         // second game job (gen 2) whose reply is already ready & clean [GAME].
@@ -9016,16 +8651,7 @@ fn p9_pointer_down_never_eagerly_dispatches_final_promote_refusal() {
             st.full_screen_check = || (FG.get() == GAME).then_some(GAME);
             st.take_foreground_on_helper = |_| true;
         }
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                false,
-                Activation::Unfocused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
         settle_frames(&mut overlay);
         {
             let mut st = overlay.state.borrow_mut();
@@ -9329,16 +8955,7 @@ fn p10_desktop_never_focused_downgrade_rechecks_fullscreen_and_binds_game() {
             };
             st.take_foreground_on_helper = |_| true;
         }
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                true,
-                Activation::Focused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
         settle_frames(&mut overlay);
         assert_eq!(FS_CALLS.get(), 0, "stable desktop open makes 0 fs checks");
         assert!(
@@ -9434,16 +9051,7 @@ fn p10_desktop_never_focused_downgrade_rechecks_fullscreen_and_binds_game() {
             };
             st.take_foreground_on_helper = |_| true;
         }
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                true,
-                Activation::Focused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
         {
             let mut st = overlay.state.borrow_mut();
             st.foreground_pending.as_mut().unwrap().since = Instant::now() - Duration::from_secs(2);
@@ -9487,16 +9095,7 @@ fn p10_desktop_never_focused_downgrade_rechecks_fullscreen_and_binds_game() {
             };
             st.take_foreground_on_helper = |_| true;
         }
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                true,
-                Activation::Focused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
         {
             let mut st = overlay.state.borrow_mut();
             let p = st.foreground_pending.clone().unwrap();
@@ -9594,16 +9193,7 @@ fn p10_unverified_game_hint_declines_acquisition_and_never_uses_desktop_worker()
                 overlay.set_full_screen_game(Some(None));
             }
         }
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                true,
-                Activation::Focused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
         assert_eq!(
             HELPER_CALLS.get(),
             0,

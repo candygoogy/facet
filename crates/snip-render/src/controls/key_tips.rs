@@ -49,6 +49,7 @@ pub fn access_keys(id: ControlId) -> Option<&'static str> {
         ControlId::Highlighter => Some("H"),
         ControlId::Eraser => Some("ER"),
         ControlId::Shapes => Some("P"),
+        ControlId::AddText => Some("TA"),
         ControlId::CopyAllText => Some("TC"),
         ControlId::QuickRedact => Some("TQ"),
         ControlId::RedactOptions => Some("TY"),
@@ -255,6 +256,7 @@ mod tests {
             }
         }
         assert_eq!(tips.find("T"), KeyMatch::Starts);
+        assert_eq!(tips.find("TA"), KeyMatch::Acts(ControlId::AddText));
         assert_eq!(
             tips.find("TE"),
             KeyMatch::Acts(ControlId::ToolTextExtractor)

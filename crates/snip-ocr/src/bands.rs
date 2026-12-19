@@ -2,7 +2,7 @@
 //! words put back together in reading order.
 
 use snip_geometry::{Rect, RectF, Size};
-use snip_text::{Line, Recognised, Word};
+use snip_text::{Line, Recognised};
 
 use crate::tiles::{Tile, to_picture};
 
@@ -94,7 +94,8 @@ pub(crate) fn merge_bands(parts: Vec<(Tile, Recognised)>) -> Recognised {
         _ => None,
     };
     let mut order = Order::default();
-    let mut above: Vec<Word> = Vec::new();
+    let mut above = Vec::new();
+    let mut bottom = f32::NEG_INFINITY;
     for (k, (tile, found)) in parts.into_iter().enumerate() {
         let from = k
             .checked_sub(1)
@@ -117,19 +118,25 @@ pub(crate) fn merge_bands(parts: Vec<(Tile, Recognised)>) -> Recognised {
                 words: line
                     .words
                     .into_iter()
-                    .filter(|w| !above.iter().any(|a| same_place(&a.rect, &w.rect)))
+                    .filter(|w| {
+                        w.rect.top >= bottom || !above.iter().any(|a| same_place(a, &w.rect))
+                    })
                     .collect(),
             })
             .filter(|l| !l.words.is_empty())
             .collect();
         // The next band may keep again only what lies in its overlap with this one.
-        let next_top = sources.get(k + 1).map_or(f32::MAX, |n| n.top as f32);
-        above = lines
-            .iter()
-            .flat_map(|l| &l.words)
-            .filter(|w| w.rect.bottom > next_top)
-            .cloned()
-            .collect();
+        // Use the actual word bottoms, since a tall word can extend past the tile.
+        if let Some(next) = sources.get(k + 1) {
+            above.clear();
+            bottom = f32::NEG_INFINITY;
+            for w in lines.iter().flat_map(|l| &l.words) {
+                if w.rect.bottom > next.top as f32 {
+                    above.push(w.rect);
+                    bottom = bottom.max(w.rect.bottom);
+                }
+            }
+        }
         order.add_band(k, runs(lines));
     }
     Recognised {
@@ -265,6 +272,7 @@ fn same_place(a: &RectF, b: &RectF) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snip_text::Word;
 
     /// A line of one word, 80 × 20, its top-left at `left`, `top` in its band's pixels.
     fn line(text: &str, left: f32, top: f32) -> Line {
@@ -392,6 +400,33 @@ mod tests {
         Line {
             words: vec![word("drift", 300.0, top), word("past", 370.0, top + 10.0)],
         }
+    }
+
+    #[test]
+    fn border_comparisons_follow_word_bounds_and_reset_at_each_band() {
+        let bands = plan_bands(Size { w: 1000, h: 1372 }, 3, 64);
+        assert_eq!(rows(&bands), [(0, 500), (436, 936), (872, 1372)]);
+        let mut tall = line("tall", 10.0, 390.0);
+        tall.words[0].rect.bottom = 540.0;
+        let parts = vec![
+            (bands[0], found(vec![tall, line("short", 100.0, 450.0)])),
+            (
+                bands[1],
+                found(vec![
+                    line("duplicate", 10.0, 74.0),
+                    line("touching", 10.0, 104.0),
+                    line("next", 10.0, 458.0),
+                ]),
+            ),
+            (
+                bands[2],
+                found(vec![line("duplicate", 10.0, 22.0), line("end", 10.0, 50.0)]),
+            ),
+        ];
+        assert_eq!(
+            texts(&merge_bands(parts)),
+            ["tall", "short", "touching", "next", "end"]
+        );
     }
 
     #[test]

@@ -69,6 +69,21 @@ pub struct Shape {
     pub angle: f32,
 }
 
+/// An editable text annotation in picture pixels.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TextBox {
+    /// The layout rectangle, also used to select and move the text.
+    pub rect: RectF,
+    /// The annotation, including line breaks.
+    pub text: String,
+    /// Font size in picture pixels.
+    pub size: f32,
+    /// Text colour.
+    pub color: Color,
+    /// UTF-8 byte offset of the caret during editing. Always absent in a document.
+    pub caret: Option<usize>,
+}
+
 /// A solid black box over sensitive text (Quick redact).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Redaction {
@@ -140,6 +155,8 @@ pub enum Object {
     Stroke(Stroke),
     /// A shape.
     Shape(Shape),
+    /// An editable text annotation.
+    Text(TextBox),
     /// A black box.
     Redaction(Redaction),
     /// A blurred or pixelated rectangle.

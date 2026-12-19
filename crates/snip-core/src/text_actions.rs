@@ -12,7 +12,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use snip_draw::{Document, Object, ObjectId, Redaction};
 use snip_geometry::{Bitmap, Point, PointF, Rect, RectF};
@@ -136,8 +136,8 @@ impl fmt::Debug for TextSink {
 /// Queues a job on the recognition thread; `snip_ocr::submit`, which tests replace.
 pub(crate) type Submit = fn(Job, Box<dyn FnOnce(Done) + Send>) -> bool;
 
-/// Queues a job on the recognition thread with an explicit opacity hint (`snip_ocr::submit_opaque`).
-type SubmitOpaque = fn(Job, bool, Box<dyn FnOnce(Done) + Send>) -> bool;
+/// Queues a job with its opacity hint and per-scan lifetime.
+type SubmitOpaque = fn(Job, bool, Weak<()>, Box<dyn FnOnce(Done) + Send>) -> bool;
 
 /// One window's text recognition: starts scans, keeps the result of the one running, and
 /// drops the others.
@@ -148,19 +148,28 @@ pub struct TextActions {
     state: TextState,
     /// The token of the last scan started: each scan takes the next one.
     last_token: u64,
+    started: Option<std::time::Instant>,
     /// The last scan started read QR codes too ([`Job::qr`]); the Text extractor's do not.
     reads_qr: bool,
+    /// Dropped on cancellation, replacement or window close. Temporarily taking
+    /// the scan state leaves a queued recognition valid.
+    interest: Option<Arc<()>>,
     submit: Submit,
     submit_opaque: Option<SubmitOpaque>,
+}
+
+impl Drop for TextActions {
+    fn drop(&mut self) {
+        self.end_attempt("cancelled");
+    }
 }
 
 impl TextActions {
     /// No scan yet. With `enabled` false (`[text] enabled = false`), none ever starts.
     pub fn new(enabled: bool) -> TextActions {
-        TextActions {
-            submit_opaque: Some(snip_ocr::submit_opaque),
-            ..TextActions::with_submit(enabled, snip_ocr::submit)
-        }
+        let mut actions = TextActions::with_submit(enabled, snip_ocr::submit);
+        actions.submit_opaque = Some(Job::submit_while_wanted);
+        actions
     }
 
     /// As [`TextActions::new`], queueing jobs with `submit`.
@@ -169,7 +178,9 @@ impl TextActions {
             enabled,
             state: TextState::Off,
             last_token: 0,
+            started: None,
             reads_qr: true,
+            interest: None,
             submit,
             submit_opaque: None,
         }
@@ -238,7 +249,13 @@ impl TextActions {
         if !self.enabled {
             return None;
         }
-        self.last_token += 1;
+        self.end_attempt("superseded");
+        // Worker diagnostics and completions use the same content-free token
+        // across every editor and the overlay. Interest remains per owner.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.last_token = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.started = Some(std::time::Instant::now());
         self.reads_qr = qr;
         let token = self.last_token;
         let sink = sink.clone();
@@ -249,11 +266,13 @@ impl TextActions {
             qr,
         };
         let deliver = Box::new(move |done| (sink.0)(done));
+        let interest = Arc::new(());
         let sent = match self.submit_opaque {
-            Some(submit) => submit(job, opaque, deliver),
+            Some(submit) => submit(job, opaque, Arc::downgrade(&interest), deliver),
             None => (self.submit)(job, deliver),
         };
         if sent {
+            self.interest = Some(interest);
             self.state = TextState::Running { token };
             Some(token)
         } else {
@@ -261,7 +280,7 @@ impl TextActions {
                 "text: the recognition thread could not start",
                 E_FAIL.0,
             ));
-            tracing::warn!("{e}");
+            self.end_attempt("submit_failed");
             self.state = TextState::Failed {
                 message: snip_ocr::error_message(&e),
                 qr: Vec::new(),
@@ -276,25 +295,45 @@ impl TextActions {
         if self.state != (TextState::Running { token: done.token }) {
             return;
         }
+        let outcome = match &done.text {
+            Ok(words) if !words.is_empty() => "words",
+            Ok(_) if !done.qr.is_empty() => "qr_only",
+            Ok(_) => "empty",
+            Err(OcrError::NoLanguage) => "no_language",
+            Err(_) => "failed",
+        };
+        self.end_attempt(outcome);
         self.state = match done.text {
             Ok(text) => TextState::Ready {
                 lines: Arc::new(WordLines::of(&text)),
                 text: Arc::new(text),
                 qr: done.qr,
             },
-            Err(e) => {
-                tracing::warn!("text: {e}");
-                TextState::Failed {
-                    message: snip_ocr::error_message(&e),
-                    qr: done.qr,
-                }
-            }
+            Err(e) => TextState::Failed {
+                message: snip_ocr::error_message(&e),
+                qr: done.qr,
+            },
         };
+    }
+
+    fn end_attempt(&mut self, result: &'static str) {
+        self.interest = None;
+        if let Some(start) = self.started.take() {
+            let ms = start.elapsed().as_millis() as u64;
+            let token = self.last_token;
+            let qr = self.reads_qr;
+            if matches!(result, "submit_failed" | "failed" | "no_language") {
+                tracing::warn!(token, qr, result, ms, "scan attempt");
+            } else {
+                tracing::info!(token, qr, result, ms, "scan attempt");
+            }
+        }
     }
 
     /// Drops the scan under way, if any, and its result when it comes; back to
     /// [`TextState::Off`].
     pub fn cancel(&mut self) {
+        self.end_attempt("cancelled");
         self.state = TextState::Off;
     }
 
@@ -307,6 +346,14 @@ impl TextActions {
     /// Puts back a finished scan's state that [`TextActions::take`] took (Ctrl+Z after a
     /// start-over).
     pub(crate) fn restore(&mut self, state: TextState) {
+        if let TextState::Running { token } = &state {
+            // A cancelled or superseded job can no longer deliver a result.
+            if *token != self.last_token || self.interest.is_none() {
+                return;
+            }
+        } else {
+            self.end_attempt("superseded");
+        }
         self.state = state;
     }
 
@@ -426,9 +473,11 @@ fn covered(doc: &Document, r: RectF) -> bool {
     })
 }
 
-/// The ids of `doc`'s redactions that `keep` picks.
+/// Remove from the end of the drawing first, so boxes in the same batch
+/// never shift each other during removal, undo or redo.
 fn redactions_where(doc: &Document, keep: impl Fn(&RectF) -> bool) -> Vec<ObjectId> {
     doc.objects()
+        .rev()
         .filter_map(|(id, o)| match o {
             Object::Redaction(r) if keep(&r.rect) => Some(id),
             _ => None,
@@ -597,6 +646,41 @@ mod tests {
 
     fn done(token: u64, text: Result<Recognised, OcrError>, qr: Vec<QrHit>) -> Done {
         Done { token, text, qr }
+    }
+
+    #[test]
+    fn dropping_the_scan_owner_ends_only_pending_work() {
+        let lines = crate::logging::events(|| {
+            let mut t = actions();
+            let first = t.start(picture(), &sink()).unwrap();
+            t.finish(done(first, Ok(Recognised::default()), vec![]));
+            drop(t);
+            let mut t = actions();
+            t.start(picture(), &sink()).unwrap();
+        });
+        assert_eq!(lines.matches("scan attempt").count(), 2);
+        assert_eq!(lines.matches("cancelled").count(), 1);
+    }
+
+    #[test]
+    fn scan_events_have_one_terminal_outcome_per_token_and_no_content() {
+        let lines = crate::logging::events(|| {
+            let mut t = actions();
+            let first = t.start(picture(), &sink()).unwrap();
+            let second = t.start(picture(), &sink()).unwrap();
+            t.finish(done(first, Ok(words(&["private-sentinel"])), Vec::new()));
+            t.finish(done(second, Ok(Recognised::default()), Vec::new()));
+            let third = t.start(picture(), &sink()).unwrap();
+            t.cancel();
+            t.finish(done(third, Ok(words(&["private-sentinel"])), Vec::new()));
+            let fourth = t.start(picture(), &sink()).unwrap();
+            t.finish(done(fourth, Ok(words(&["private-sentinel"])), Vec::new()));
+        });
+        assert_eq!(lines.matches("scan attempt").count(), 4, "{lines}");
+        for outcome in ["superseded", "empty", "cancelled", "words"] {
+            assert_eq!(lines.matches(outcome).count(), 1, "{lines}");
+        }
+        assert!(!lines.contains("private-sentinel"));
     }
 
     #[test]
@@ -876,12 +960,17 @@ mod tests {
         let mut d = doc();
         let line = d.add(Object::Shape(snip_draw::Shape::default()));
         t.quick_redact(&mut d, AT_ZERO, RedactOptions::default());
+        let before: Vec<_> = d.objects().map(|(id, _)| id).collect();
+        // A run at the front of the drawing should pop off without shifting any objects.
+        let removal = redactions_where(&d, |_| true);
+        assert!(removal.iter().eq(before[1..].iter().rev()));
         assert_eq!(remove_all_redactions(&mut d), ALL_REDACTIONS_REMOVED);
         assert_eq!(redactions(&d), vec![]);
         // Other drawing stays.
         assert!(d.get(line).is_some());
         assert_eq!(d.objects().count(), 1);
         assert!(d.undo());
+        assert!(d.objects().map(|(id, _)| id).eq(before));
         assert_eq!(redactions(&d).len(), 3);
         // With none, it says there is nothing, and adds no step.
         assert!(d.redo());
@@ -920,21 +1009,55 @@ mod tests {
     }
 
     #[test]
+    fn queued_scans_belong_to_one_window_and_survive_take_and_restore() {
+        let (mut a, mut b) = (actions(), actions());
+        let first = a.start(picture(), &sink()).unwrap();
+        let second = b.start(picture(), &sink()).unwrap();
+        assert_ne!(first, second);
+        let pending = |t: &TextActions| Arc::downgrade(t.interest.as_ref().unwrap());
+        let (old, other) = (pending(&a), pending(&b));
+        let events = crate::logging::events(|| {
+            let hidden = b.take();
+            a.start_opaque(picture(), &sink()).unwrap();
+            assert!(old.upgrade().is_none());
+            let next = pending(&a);
+            a.cancel();
+            assert!(next.upgrade().is_none());
+            b.restore(hidden);
+            assert!(other.upgrade().is_some());
+            b.finish(done(second, Ok(words(&["restored"])), vec![]));
+        });
+        let owner = format!("token={second} ");
+        let mut lines = events.lines().filter(|line| line.contains(&owner));
+        assert!(
+            lines.next().is_some_and(|line| line.contains("words")),
+            "{events}"
+        );
+        assert!(lines.next().is_none(), "{events}");
+        assert_eq!(b.copy_all(&[]).as_deref(), Some("restored"));
+        assert!(other.upgrade().is_none());
+    }
+
+    #[test]
     fn opaque_submit_forwards_opacity_hint_only_on_opaque_paths() {
         use std::cell::RefCell;
 
         thread_local! {
             static FLAGS: RefCell<Vec<(bool, bool)>> = const { RefCell::new(Vec::new()) };
         }
-        fn record(job: Job, opaque: bool, _done: Box<dyn FnOnce(Done) + Send>) -> bool {
+        fn record(
+            job: Job,
+            opaque: bool,
+            interest: Weak<()>,
+            _done: Box<dyn FnOnce(Done) + Send>,
+        ) -> bool {
+            assert!(interest.upgrade().is_some());
             FLAGS.with(|f| f.borrow_mut().push((job.qr, opaque)));
             true
         }
 
-        let mut t = TextActions {
-            submit_opaque: Some(record),
-            ..TextActions::with_submit(true, fake_submit)
-        };
+        let mut t = TextActions::with_submit(true, fake_submit);
+        t.submit_opaque = Some(record);
         assert!(t.start(picture(), &sink()).is_some());
         assert!(t.start_text_only(picture(), &sink()).is_some());
         assert!(t.start_opaque(picture(), &sink()).is_some());

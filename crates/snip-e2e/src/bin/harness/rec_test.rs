@@ -239,10 +239,7 @@ fn countdown_run(ctx: &Ctx, pid: u32, n: u32) -> Result<Vec<String>, String> {
     if !record::end_test_helper(pid) {
         return Err("the last run's helper could not be ended".to_owned());
     }
-    let (gone_before, slow_before) = (
-        ctx.helper_log.count(COUNTDOWN_GONE),
-        ctx.helper_log.count(COUNTDOWN_SLOW),
-    );
+    let before = ctx.helper_log.mark();
     let pattern = record::start_video_pattern(ctx, &[])?;
     let zone = Zone::FullScreen;
     let asked = Asked {
@@ -252,7 +249,7 @@ fn countdown_run(ctx: &Ctx, pid: u32, n: u32) -> Result<Vec<String>, String> {
     };
     record::settings(ctx, zone, asked)?;
     record::record(ctx, pid, zone, COUNTDOWN_RUN_LENGTH, pattern)?;
-    let gone = ctx.helper_log.lines_after(COUNTDOWN_GONE, gone_before);
+    let gone = ctx.helper_log.lines_after(COUNTDOWN_GONE, &before);
     let mut out = vec![match gone.first() {
         Some(line) => {
             let field = |key| field_u64(line, key).map_or("?".to_owned(), |v| v.to_string());
@@ -265,7 +262,7 @@ fn countdown_run(ctx: &Ctx, pid: u32, n: u32) -> Result<Vec<String>, String> {
         }
         None => format!("countdown run {n}: no \"countdown: gone\" line"),
     }];
-    for line in ctx.helper_log.lines_after(COUNTDOWN_SLOW, slow_before) {
+    for line in ctx.helper_log.lines_after(COUNTDOWN_SLOW, &before) {
         let at = line.find("countdown: slow turn").unwrap_or(0);
         out.push(format!("  {}", &line[at..]));
     }

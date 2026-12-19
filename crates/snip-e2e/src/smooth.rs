@@ -1030,7 +1030,7 @@ pub fn activation(line: &str) -> Option<&str> {
 
 /// What a `capture: overlay shown` line says; `None` for any other line.
 pub fn overlay_shown(line: &str) -> Option<OverlayShown> {
-    if !line.contains("capture: overlay shown") {
+    if !line.contains("capture: overlay shown") && !line.contains("capture: overlay prepared") {
         return None;
     }
     Some(OverlayShown {
@@ -1245,6 +1245,9 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// The time stamp that starts a line of snip's log (`2026-11-22T10:15:30.123456Z ...`, UTC,
 /// as `tracing-subscriber` writes it), in seconds since 1970; `None` for other lines.
 pub fn log_time(line: &str) -> Option<f64> {
+    if line.as_bytes().get(10) == Some(&b' ') {
+        return Some(log_field(line, "utc_ms")?.parse::<u64>().ok()? as f64 / 1000.0);
+    }
     let stamp = line.split_whitespace().next()?;
     let stamp = stamp.strip_suffix('Z')?;
     let (date, time) = stamp.split_once('T')?;
@@ -3262,6 +3265,10 @@ mod tests {
 
     #[test]
     fn log_time_stamps() {
+        assert_eq!(
+            log_time("2026-12-19 10:00:00.123 [1.000] utc_ms=1234 INFO event"),
+            Some(1.234)
+        );
         let t = log_time("2026-11-22T10:15:30.250000Z  INFO overlay animation frames=82");
         let want = 1_795_342_530.25;
         assert!(t.is_some_and(|t| (t - want).abs() < 1e-6), "{t:?}");

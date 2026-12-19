@@ -82,14 +82,37 @@ pub fn settings_path() -> Option<PathBuf> {
 /// The settings as Core has them; the defaults when the file is missing or unreadable.
 pub fn settings() -> snip_settings::Settings {
     let text = settings_path().and_then(|p| std::fs::read_to_string(p).ok());
-    match text.map(|t| snip_settings::parse(&t)) {
+    settings_or_default(text.as_deref())
+}
+
+fn settings_or_default(text: Option<&str>) -> snip_settings::Settings {
+    match text.map(snip_settings::parse) {
         Some(Ok(s)) => s,
         Some(Err(e)) => {
-            warn!("settings unreadable ({e}); the defaults are used");
+            let kind = match e {
+                snip_settings::SettingsError::Syntax { .. } => "syntax",
+                snip_settings::SettingsError::Invalid { .. } => "invalid",
+            };
+            warn!(kind, "settings unreadable, using defaults");
             snip_settings::Settings::default()
         }
         None => snip_settings::Settings::default(),
     }
+}
+
+#[test]
+fn rejected_settings_do_not_echo_the_value() {
+    let events = snip_win::run_log::events(|| {
+        settings_or_default(Some(
+            "[screenshots]\nselection_magnifier = 'private-sentinel'",
+        ));
+        settings_or_default(Some("[private-sentinel"));
+    });
+    assert!(
+        events.contains("syntax") && events.contains("invalid"),
+        "{events}"
+    );
+    assert!(!events.contains("private-sentinel"));
 }
 
 /// The helper's single instance: `snip-video`, a test copy's its own.

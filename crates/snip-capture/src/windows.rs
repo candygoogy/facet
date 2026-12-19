@@ -1,5 +1,7 @@
 //! The windows on screen, for Window mode.
 
+use std::borrow::Cow;
+
 use crate::LumaGrid;
 use snip_geometry::{Rect, WindowInfo};
 use snip_win::ShellSurface;
@@ -36,6 +38,8 @@ struct CollectRectsState {
 /// whose bounds also hold a clear margin (the taskbar's overflow of hidden icons and other
 /// Windows 11 XAML flyouts) is narrowed to what it shows, as its UI Automation parts give it
 /// ([`Hug::run`]); only such windows cost that look.
+///
+/// Titles are not read: [`title_of`] reads the one a caller shows.
 pub fn window_snapshot() -> Vec<WindowInfo> {
     let (mut windows, hug) = window_snapshot_quick();
     if let Some(hug) = hug {
@@ -52,7 +56,16 @@ pub fn window_snapshot() -> Vec<WindowInfo> {
 /// A shell band window (the Search panel, Start, a jump list: [`shell_band_windows`]) is
 /// narrowed instead to the card it shows in the frozen picture ([`Hug::cards`]); until
 /// then it keeps its box, but for one spanning its monitor ([`listed_bounds`]).
+///
+/// No title is read (each one a `GetWindowTextW` and a `String` before the first frame):
+/// [`title_of`] reads the one the breadcrumb or Narrator asks for.
 pub fn window_snapshot_quick() -> (Vec<WindowInfo>, Option<Hug>) {
+    let (list, hug, _) = window_snapshot_status();
+    (list, hug)
+}
+
+/// Keep partial enumeration results usable while reporting a failed enumeration.
+pub(crate) fn window_snapshot_status() -> (Vec<WindowInfo>, Option<Hug>, bool) {
     let mut state = CollectState {
         virtual_screen: virtual_screen_bounds(),
         windows: Vec::with_capacity(32),
@@ -60,7 +73,7 @@ pub fn window_snapshot_quick() -> (Vec<WindowInfo>, Option<Hug>) {
     };
     // SAFETY: the callback only accesses `state`, which outlives the call. A failed
     // enumeration leaves what was collected so far.
-    let _ = unsafe { EnumWindows(Some(collect), LPARAM((&raw mut state) as isize)) };
+    let ok = unsafe { EnumWindows(Some(collect), LPARAM((&raw mut state) as isize)) }.is_ok();
     let CollectState {
         virtual_screen,
         mut windows,
@@ -93,17 +106,16 @@ pub fn window_snapshot_quick() -> (Vec<WindowInfo>, Option<Hug>) {
             let id = h.0 as usize as u64;
             // UI Automation has nothing on these: the picture narrows them.
             cards.push((id, bounds));
-            WindowInfo {
+            listed_window(
                 id,
-                bounds: listed_bounds(bounds, snip_win::monitor_bounds_of(bounds)),
-                title: title(h),
-            }
+                listed_bounds(bounds, snip_win::monitor_bounds_of(bounds)),
+            )
         })
         .collect::<Vec<_>>();
     put_in_front(&mut windows, band, |a, b| a.id == b.id);
     let asked = clear_margin;
     let hug = (!asked.is_empty() || !cards.is_empty()).then_some(Hug { asked, cards });
-    (windows, hug)
+    (windows, hug, ok)
 }
 
 /// The frameless popups of a [`window_snapshot_quick`] that may show less than their bounds
@@ -111,8 +123,8 @@ pub fn window_snapshot_quick() -> (Vec<WindowInfo>, Option<Hug>) {
 /// id with its box, for [`Hug::cards`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hug {
-    asked: Vec<(u64, Rect)>,
-    cards: Vec<(u64, Rect)>,
+    pub(crate) asked: Vec<(u64, Rect)>,
+    pub(crate) cards: Vec<(u64, Rect)>,
 }
 
 /// What [`Hug::run`] found: the windows narrowed to what they show, by id.
@@ -132,7 +144,7 @@ impl Hug {
             scope
                 .spawn(move || {
                     snip_win::with_mta(|| match crate::uia::Client::new() {
-                        Ok(client) => self.narrowed(&client),
+                        Ok(client) => self.narrowed(&client, || true),
                         Err(_) => Hugged::default(),
                     })
                 })
@@ -145,7 +157,12 @@ impl Hug {
     /// `client` from one call to the next: made here the first time a window needs a
     /// look (and again after a failure), so the look starts without a new thread and a
     /// new client each time.
-    pub(crate) fn run_on(mut self, client: &mut Option<crate::uia::Client>) -> Hugged {
+    pub(crate) fn run_on(
+        mut self,
+        client: &mut Option<crate::uia::Client>,
+        current: impl Fn() -> bool,
+        reads: &std::sync::Arc<crate::zone_progress::Reads>,
+    ) -> Hugged {
         if !self.keep_others() {
             return Hugged::default();
         }
@@ -153,8 +170,16 @@ impl Hug {
             *client = crate::uia::Client::new().ok();
         }
         match client {
-            Some(client) => self.narrowed(client),
-            None => Hugged::default(),
+            Some(client) => {
+                client.reads = Some(reads.clone());
+                self.narrowed(client, current)
+            }
+            None => {
+                reads
+                    .no_client
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                Hugged::default()
+            }
         }
     }
 
@@ -197,8 +222,11 @@ impl Hug {
         !self.asked.is_empty()
     }
 
-    fn narrowed(mut self, client: &crate::uia::Client) -> Hugged {
+    fn narrowed(mut self, client: &crate::uia::Client, current: impl Fn() -> bool) -> Hugged {
         self.asked.retain_mut(|(id, bounds)| {
+            if !current() {
+                return false;
+            }
             let h = HWND(*id as usize as *mut core::ffi::c_void);
             let Some(shown) = client
                 .part_rects(h)
@@ -226,13 +254,20 @@ impl Hugged {
     /// Takes the cards `found` in the picture ([`Hug::cards`]) over UI Automation's look
     /// for the same windows, where they fit it ([`card_fits`]).
     pub fn take_cards(&mut self, found: Hugged) {
+        self.apply_cards(found);
+    }
+
+    pub(crate) fn apply_cards(&mut self, found: Hugged) -> usize {
+        let mut accepted = 0;
         for (id, card) in found.0 {
             let look = self.0.iter().find(|(l, _)| *l == id).map(|&(_, r)| r);
             if card_fits(card, look) {
                 self.0.retain(|(l, _)| *l != id);
                 self.0.push((id, card));
+                accepted += 1;
             }
         }
+        accepted
     }
 }
 
@@ -452,6 +487,14 @@ fn rect_on_virtual_screen(rect: Rect, virtual_screen: Option<Rect>) -> bool {
     !rect.is_empty() && virtual_screen.is_none_or(|vs| rect.intersect(&vs).is_some())
 }
 
+fn listed_window(id: u64, bounds: Rect) -> WindowInfo {
+    WindowInfo {
+        id,
+        bounds,
+        title: String::new(),
+    }
+}
+
 unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
     if !shown(h) {
         return BOOL(1);
@@ -464,11 +507,7 @@ unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
         if may_be_clear_margin(h, raw, bounds) {
             state.clear_margin.push((id, bounds));
         }
-        state.windows.push(WindowInfo {
-            id,
-            bounds,
-            title: title(h),
-        });
+        state.windows.push(listed_window(id, bounds));
     }
     BOOL(1)
 }
@@ -614,7 +653,25 @@ pub(crate) fn frame_bounds(h: HWND, fallback: Rect) -> Rect {
     }
 }
 
+/// The title of listed window `w`: the one the list carries, else (the snapshots here list
+/// none) read now from the window its id names, empty once it is gone. A window renamed
+/// since the snapshot gives its newer title.
+pub fn title_of(w: &WindowInfo) -> Cow<'_, str> {
+    if w.title.is_empty() {
+        Cow::Owned(title(HWND(w.id as usize as *mut core::ffi::c_void)))
+    } else {
+        Cow::Borrowed(&w.title)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TITLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn title(h: HWND) -> String {
+    #[cfg(test)]
+    TITLE_READS.set(TITLE_READS.get() + 1);
     let mut buf = [0u16; 256];
     // SAFETY: the stack buffer is valid for its slice length, which the call is given.
     // Reading directly into a 256-code-unit stack buffer avoids a second Win32 call
@@ -646,6 +703,43 @@ fn title(h: HWND) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The snapshot reads no title before the first frame; [`title_of`] reads the one asked
+    /// for, from the window itself (nothing here prints a title).
+    #[test]
+    fn the_snapshot_reads_no_title_and_title_of_reads_one() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        TITLE_READS.set(0);
+        // SAFETY: a hidden window of a system class on this thread, destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("facet-title-test"),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let listed = listed_window(hwnd.0 as usize as u64, rect(0, 0, 10, 10));
+        assert_eq!(TITLE_READS.get(), 0);
+        assert_eq!(title_of(&listed), "facet-title-test");
+        assert_eq!(TITLE_READS.get(), 1);
+        let carried = WindowInfo {
+            title: "given".into(),
+            ..listed
+        };
+        assert!(matches!(title_of(&carried), Cow::Borrowed("given")));
+        // SAFETY: our own window, made above.
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
         Rect {

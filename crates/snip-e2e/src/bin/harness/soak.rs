@@ -380,7 +380,7 @@ fn record_step(ctx: &Ctx, pid: u32) -> Result<(), String> {
     let pattern = record::start_video_pattern(ctx, &["--size", "1280x720"])?;
     let zone = record::Zone::Rect(record::video_window(ctx)?);
     record::settings(ctx, zone, asked())?;
-    let saved_before = ctx.log.count(record::CLIP_SAVED);
+    let saved_before = ctx.log.mark();
     let recording = record::guard(ctx, pid, pattern);
     let result = record_round(ctx, pid, zone, &recording, saved_before);
     let finished = recording.finish().map(drop);
@@ -395,13 +395,13 @@ fn record_round(
     pid: u32,
     zone: record::Zone,
     recording: &record::Guard,
-    saved_before: usize,
+    saved_before: super::wait::Mark,
 ) -> Result<(), String> {
     record::begin(ctx, pid, zone, recording)?;
     record::hold(ctx, Duration::from_secs(RECORD_SECONDS))?;
     record::stop(recording)?;
     ctx.log
-        .wait_for_more(record::CLIP_SAVED, saved_before, record::SAVE_LIMIT)
+        .wait_for_more(record::CLIP_SAVED, &saved_before, record::SAVE_LIMIT)
         .map_err(|e| format!("Core heard of no saved clip: {e}"))?;
     let left = sys::wait_for(HELPER_LEAVES, || {
         sys::find_child_process(pid, VIDEO_EXE).is_none()

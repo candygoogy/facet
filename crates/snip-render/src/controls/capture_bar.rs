@@ -62,6 +62,7 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::EraseAll => ("Erase all mark-ups", '\u{ED62}'),
         // The font has no Shapes icon: the painter draws one (a square and a circle).
         ControlId::Shapes => ("Shapes", '\u{0}'),
+        ControlId::AddText => ("Add text", 'T'),
         ControlId::ShapeRectangle => ("Square", '\u{E739}'),
         ControlId::ShapeOval => ("Oval", '\u{EA3A}'),
         // Drawn by the painter: E738 turned 45°.

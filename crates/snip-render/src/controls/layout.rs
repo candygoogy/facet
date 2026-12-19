@@ -238,14 +238,14 @@ fn laying_out_a_bar_allocates_only_the_final_control_list() {
         track: false,
     };
     let groups = vec![
-        group(&[Select, Pen, Highlighter, Eraser, Shapes, Blur]),
+        group(&[Select, Pen, Highlighter, Eraser, Shapes, AddText, Blur]),
         group(&[]),
         group(&[Undo, Redo]),
         group(&[Pin, Copy, Save, Discard]),
     ];
     let made = crate::allocations::during(|| {
         let (_, controls) = row(groups, 150, 500, 20);
-        assert_eq!(controls.len(), 12);
+        assert_eq!(controls.len(), 13);
     });
     assert_eq!(made, 1);
 }

@@ -182,7 +182,7 @@ What Facet keeps on your PC:
 |---|---|
 | `%APPDATA%\Facet\settings.toml` | Your settings |
 | `%LOCALAPPDATA%\Facet\journal.toml` | The old value of each Windows setting Facet changed, so it can be put back |
-| `%LOCALAPPDATA%\Facet\logs` | Daily log files, seven kept, and a crash log. They can contain file paths. Window titles, recognised text and clipboard contents are not logged |
+| `%LOCALAPPDATA%\Facet\logs` | Diagnostic logs for the last five app runs and five video helper runs, plus crash records. Review logs before sharing them |
 | `%LOCALAPPDATA%\Facet\notifications` | The picture a Windows notification shows, deleted when Facet exits |
 | `%LOCALAPPDATA%\Facet\Recordings (temporary)` | Recordings made with automatic save off, which the clipboard holds as files. Each is deleted after a day |
 | `%LOCALAPPDATA%\Facet\gif` | The last three GIFs you copied from a clip window, because the clipboard holds them as files |

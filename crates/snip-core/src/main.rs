@@ -625,16 +625,14 @@ impl Folders {
 
 /// Logs what [`Folders::settle`] did, once the log is open.
 fn log_moves(moves: &[(PathBuf, FolderMove)]) {
-    for (old, outcome) in moves {
+    for (_, outcome) in moves {
         match outcome {
             FolderMove::Nothing => {}
-            FolderMove::Moved => info!(folder = %old.display(), "moved to Facet's folder"),
-            FolderMove::UseOld(why) => warn!(
-                folder = %old.display(),
-                "cannot move it to Facet's folder ({why}); used this run, tried again next start"
-            ),
+            FolderMove::Moved => info!("moved to Facet's folder"),
+            FolderMove::UseOld(_) => {
+                warn!("cannot move it to Facet's folder; used this run, tried again next start")
+            }
             FolderMove::Conflict => error!(
-                folder = %old.display(),
                 "both this folder and Facet's exist: nothing merged, Facet's is used; \
                  the old one is left for a person to look at"
             ),

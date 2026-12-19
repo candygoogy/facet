@@ -123,7 +123,10 @@ pub fn export_gif(
         // tried once more on a new one; a cancel or a disk error is not.
         let done = match write(kept) {
             Err(e) if reused && !matches!(e, MediaError::Cancelled | MediaError::Disk(_)) => {
-                tracing::warn!("GIF: export failed on the kept device ({e}); on a new one");
+                tracing::warn!(
+                    kind = e.category(),
+                    "GIF: export failed on the kept device, retrying"
+                );
                 write(KeptDevice::new()?)?
             }
             r => r?,
@@ -169,7 +172,10 @@ fn estimate(
     let reused = kept.reused;
     match encode(src, range, opts, ESTIMATE_EVERY, sink(), &progress, kept) {
         Err(e) if reused && !matches!(e, MediaError::Cancelled) => {
-            tracing::warn!("GIF: estimate failed on the kept device ({e}); on a new one");
+            tracing::warn!(
+                kind = e.category(),
+                "GIF: estimate failed on the kept device, retrying"
+            );
             let fresh = KeptDevice::new()?;
             encode(src, range, opts, ESTIMATE_EVERY, sink(), &progress, fresh)
         }

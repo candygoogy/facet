@@ -147,6 +147,12 @@ const PREFETCH_MIN_PX: u32 = 40;
 /// Where the overlay gets its zones: [`ZoneSource`], or a stand-in in tests. Every call is
 /// made on the overlay's thread and never waits for another process.
 pub(crate) trait ZoneProvider {
+    fn report(&self, _trigger: Instant, _now: Instant) -> Option<snip_capture::ZoneReport> {
+        None
+    }
+    fn popup_pending_at(&self, _p: Point) -> bool {
+        false
+    }
     /// An overlay session starts; `wake` tells the overlay something new came in.
     fn begin_session(&mut self, wake: Wake);
     /// The session ends: everything of it goes.
@@ -193,6 +199,12 @@ pub(crate) trait ZoneProvider {
 }
 
 impl ZoneProvider for ZoneSource {
+    fn report(&self, trigger: Instant, now: Instant) -> Option<snip_capture::ZoneReport> {
+        Some(ZoneSource::report(self, trigger, now))
+    }
+    fn popup_pending_at(&self, p: Point) -> bool {
+        ZoneSource::popup_pending_at(self, p)
+    }
     fn begin_session(&mut self, wake: Wake) {
         ZoneSource::begin_session(self, wake);
     }
@@ -315,6 +327,11 @@ pub(super) struct ZoneHover {
     /// The occluded, collapsed chain under the pointer at the last hit test, largest first;
     /// kept so a hover frame allocates nothing.
     chain: Vec<Zone>,
+    /// The monitor-clipped chain before subtracting covers. Popup updates
+    /// reclip the selected source even if the provider now prefers a sibling.
+    uncovered: Vec<Zone>,
+    /// End of the pointer walk when a gap was bridged.
+    uncovered_at: Point,
     /// Bounds of the windows above `occluders_for` in Z order that overlap it, reused.
     occluders: Vec<Rect>,
     /// Which `(window_index, window_id, window_bounds)` `occluders` was collected for.
@@ -350,9 +367,8 @@ pub(super) struct ZoneHover {
     wheel_part: i32,
     /// The window under the pointer at the last hit test.
     window: Option<u64>,
-    /// The window whose zones are magnetic edges' targets, and how many zones of its tree
-    /// they were taken from (a tree only grows within a session).
-    snap_from: Option<(u64, usize)>,
+    /// The window and tree revision that supplied the magnetic targets.
+    snap_from: Option<(u64, u64)>,
     /// Where the pointer rests with no button held, and since when.
     rest: Option<(Point, Instant)>,
     /// The hint about the wheel showed in this capture ([`ZONES_HINT`]).
@@ -399,6 +415,19 @@ const OCCLUDERS_ROOM: usize = 64;
 const OCCLUDE_CACHE_ROOM: usize = 128;
 
 impl ZoneHover {
+    pub(super) fn new_targets<'a>(
+        &mut self,
+        id: u64,
+        tree: &'a ZoneTree,
+    ) -> Option<impl Iterator<Item = Rect> + 'a> {
+        let key = (id, tree.revision());
+        if self.snap_from == Some(key) {
+            return None;
+        }
+        self.snap_from = Some(key);
+        Some(tree.zones().skip(1).map(|z| z.rect))
+    }
+
     /// A session's hover, the pointer at `at` as the overlay opens.
     pub(super) fn opened(at: Option<Point>) -> ZoneHover {
         ZoneHover {
@@ -985,20 +1014,25 @@ impl State {
             return;
         }
         let test_mode = self.test_mode;
+        let failed = s.zone_log.wake_failed.clone();
         let wake: Wake = Arc::new(move || {
             if test_mode {
                 return;
             }
             // SAFETY: posting to a window of this process is allowed from any thread; to a
             // window destroyed since, the call fails harmlessly.
-            let _ = unsafe {
+            if unsafe {
                 PostMessageW(
                     Some(HWND(hwnd as *mut core::ffi::c_void)),
                     WM_OVERLAY_ZONES,
                     WPARAM(0),
                     LPARAM(0),
                 )
-            };
+            }
+            .is_err()
+            {
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         });
         src.begin_session(wake);
         s.zones.began = true;
@@ -1007,8 +1041,8 @@ impl State {
         if s.selection.windows().is_empty() {
             src.request_windows();
         }
-        self.prefetch_zones();
         self.zones_came(Instant::now());
+        self.prefetch_zones();
         self.poll_cards();
     }
 
@@ -1036,6 +1070,10 @@ impl State {
             s.zones.dark = 0;
         } else {
             s.zones.muted = !s.zones.muted;
+            if s.zones.muted {
+                s.zone_log.blocked = Some("mute");
+                s.zone_log.stop_dark(now);
+            }
         }
         s.zones.cool();
         if !s.zones.muted
@@ -1104,10 +1142,12 @@ impl State {
 
     /// The session ends: the provider drops what it gathered.
     pub(super) fn end_zones(&mut self, s: &mut Session) {
-        if s.zones.began
-            && let Some(src) = &mut self.zone_source
-        {
-            src.end_session();
+        if let Some(src) = &mut self.zone_source {
+            if s.zones.began {
+                src.end_session();
+            } else {
+                src.drop_ahead();
+            }
         }
         s.zones.began = false;
         s.zones.invalidate_occlude_cache();
@@ -1126,8 +1166,8 @@ impl State {
             if let Some(s) = &mut self.session {
                 s.zones.delivered();
             }
-            self.prefetch_zones();
             self.zones_came(now);
+            self.prefetch_zones();
             self.zones_to_snap();
         }
         self.poll_panels();
@@ -1139,12 +1179,13 @@ impl State {
     /// hover is tested again as when the window list comes in.
     pub(super) fn zones_windows_narrowed(&mut self) {
         let Some(s) = &mut self.session else { return };
-        s.zones.invalidate_occlude_cache();
+        s.zones.delivered();
         self.zones_came(Instant::now());
     }
 
     /// Once a session, as soon as the window list is in, with parts: the windows the pointer
-    /// may go to next are asked for ahead ([`ZoneProvider::prefetch`]), front to back, at
+    /// may go to next are asked for ahead ([`ZoneProvider::prefetch`]), pointer first,
+    /// then front to back, at
     /// most [`PREFETCH_MOST`], none smaller than [`PREFETCH_MIN_PX`] or wholly under one
     /// window above it, so their parts are there when it arrives. The workers take them only
     /// while no hover waits, and drop them at the session's end. Nothing allocates.
@@ -1195,6 +1236,20 @@ impl State {
                 ahead[n] = (w.id, b);
                 n += 1;
             }
+        }
+        // Preserve z-order for the coverage checks above. Even if no hover was
+        // sent yet, reserve the first slot for the exposed window at the pointer.
+        if let Some(p) = s.last_pointer
+            && let Some(w) = list.iter().find(|w| w.bounds.contains(p) && counts(w))
+            && w.bounds.width() >= PREFETCH_MIN_PX
+            && w.bounds.height() >= PREFETCH_MIN_PX
+        {
+            let index = ahead[..n]
+                .iter()
+                .position(|&(id, _)| id == w.id)
+                .unwrap_or(PREFETCH_MOST - 1);
+            ahead.copy_within(..index, 1);
+            ahead[0] = (w.id, w.bounds);
         }
         s.zones.prefetched = true;
         for &(id, bounds) in &ahead[..n] {
@@ -1277,6 +1332,9 @@ impl State {
             MagneticPixels::Reading(_) => poll_later(first.hwnd),
             // The look goes on without the cards: panels keep their boxes.
             MagneticPixels::Failed => {
+                if let Some(window) = &s.zone_log.window {
+                    window.failed_readback();
+                }
                 s.card_picture = None;
                 if listed && let Some(src) = &mut self.zone_source {
                     src.give_up_cards();
@@ -1290,15 +1348,122 @@ impl State {
     /// Zones came in at `now`, the provider's or the window list: with
     /// [`ZonesLight::Settled`], nothing changes under a lit zone (its chain stays too; the
     /// next move picks with what came in), but for the window level lit while its parts were
-    /// on their way ([`State::late_parts`]); only a pointer that has settled gets its first
+    /// on their way ([`State::late_parts`]) or a refined popup margin ([`State::reclip_zone`]).
+    /// Only a pointer that has settled gets its first
     /// light by them. With [`ZonesLight::Always`], the hover is tested again.
     fn zones_came(&mut self, now: Instant) {
         let lit = self.session.as_ref().and_then(|s| s.selection.zone());
-        if self.zones_light == ZonesLight::Settled && lit.is_some() {
-            self.late_parts(lit, now);
-            return;
+        if let Some(lit) = lit {
+            if self.reclip_zone(lit, now) {
+                return;
+            }
+            if self.zones_light == ZonesLight::Settled {
+                self.late_parts(Some(lit), now);
+                return;
+            }
         }
         self.refresh_zone();
+    }
+
+    /// Popup refinement may expose more of an already lit control. Ordinary
+    /// parts delivery must leave the level under a stationary pointer alone.
+    fn reclip_zone(&mut self, lit: Rect, now: Instant) -> bool {
+        let (Some(s), Some(src)) = (&self.session, &self.zone_source) else {
+            return false;
+        };
+        let (Some((index, id, bounds)), Some(p)) = (s.zones.recheck, s.last_pointer) else {
+            return false;
+        };
+        let held = s.zones.level.holds(lit);
+        if (!held && self.zones_light == ZonesLight::Always)
+            || s.zones.occluders.is_empty()
+            || s.press.is_some()
+            || s.zones.ctrl_at.is_some()
+            || !self.zones_on(s)
+        {
+            return false;
+        }
+        let list = if s.selection.windows().is_empty() {
+            src.windows().unwrap_or(&[])
+        } else {
+            s.selection.windows()
+        };
+        if list
+            .get(index)
+            .is_none_or(|w| w.id != id || w.bounds != bounds)
+        {
+            return false;
+        }
+        let above = list[..index]
+            .iter()
+            .filter(|w| {
+                w.bounds.intersect(&bounds).is_some()
+                    && !self
+                        .windows
+                        .iter()
+                        .any(|o| o.hwnd.0 as usize as u64 == w.id)
+                    && !src.is_desktop(w.id)
+            })
+            .map(|w| w.bounds);
+        if above.eq(s.zones.occluders.iter().copied()) {
+            return false;
+        }
+        let Some(index) = s.zones.chain.iter().position(|z| z.rect == lit) else {
+            return false;
+        };
+        let depth = s.zones.chain[index].depth;
+        let Some(old) = s.zones.uncovered.iter().find(|z| z.depth == depth).copied() else {
+            return false;
+        };
+        let at = if old.rect.contains(p) {
+            p
+        } else {
+            s.zones.uncovered_at
+        };
+        let late = s.zones.late.filter(|(window, since)| {
+            *window == lit && now.saturating_duration_since(*since) <= LATE_PARTS
+        });
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        let picked = if late.is_some() && (s.zones.pace.shown() || s.zones.pace.tick(now)) {
+            // Only a bare window may take a new default while at rest.
+            self.zone_at(p)
+        } else {
+            // The new provider tree can have an entirely different path at
+            // this point. Only the covers of the selected source may change.
+            if self.zone_hit(p).is_none_or(|(_, hit, _)| hit != id) {
+                self.refresh_zone();
+                return true;
+            }
+            let Some(s) = &mut self.session else {
+                return false;
+            };
+            let next = s
+                .zones
+                .occlude_zone(id, old.rect, old.kind == ZoneKind::Window, at);
+            if let Some(rect) = next {
+                s.zones.chain[index].rect = rect;
+                if held {
+                    s.zones.level.wheel_from(&s.zones.chain, rect, 0);
+                }
+            }
+            // The resting chain is frozen. A new move or wheel step must
+            // still see all the levels that arrived with this delivery.
+            s.zones.delivered();
+            next
+        };
+        if self.light_zone(picked, p, now) {
+            // Moving a margin must neither start nor extend the late-parts wait.
+            if let Some(s) = &mut self.session
+                && s.zones.window == Some(id)
+                && let Some((window, _)) = s.zones.late
+            {
+                s.zones.late = late.map(|(_, since)| (window, since));
+            }
+            self.redraw_timer();
+        }
+        true
     }
 
     /// Zones came in at `now` with `lit` lit: when that is the window level lit with no parts
@@ -1370,6 +1535,7 @@ impl State {
                     s.zones.opened_at = None;
                 }
                 s.zones.cool();
+                s.zone_log.blocked = Some(if s.zones.muted { "mute" } else { "inactive" });
             }
             return self.light_zone(None, p, now);
         }
@@ -1433,7 +1599,14 @@ impl State {
         if s.zones.rest.is_none_or(|(at, _)| at != p) {
             s.zones.rest = Some((p, now));
         }
+        let eligible = (!settled || s.zones.following() || s.zones.pace.shown())
+            && !matches!(
+                s.zone_log.blocked,
+                Some("ctrl" | "controls" | "mute" | "inactive" | "game")
+            );
         let changed = s.selection.set_zone(zone);
+        s.zone_log
+            .observe(now, eligible, s.selection.zone().is_some());
         s.zones.lit_is(s.selection.zone(), settled);
         if changed && settled {
             let parts = self.rectangle_zones == RectangleZones::Parts;
@@ -1672,8 +1845,8 @@ impl State {
                     .filter(|w| w.id == id)
                     .or_else(|| list.iter().find(|w| w.id == id))
             })
-            .map_or("", |w| w.title.as_str());
-        let (text, crumb) = breadcrumb(&s.zones.chain, at, title, size);
+            .map_or(std::borrow::Cow::Borrowed(""), snip_capture::title_of);
+        let (text, crumb) = breadcrumb(&s.zones.chain, at, &title, size);
         self.show_crumb(text, crumb, rect, CRUMB_SHOWS)
     }
 
@@ -1685,10 +1858,20 @@ impl State {
     /// same window does neither.
     fn zone_hit(&mut self, p: Point) -> Option<(usize, u64, Rect)> {
         let s = self.session.as_ref()?;
-        let shows =
-            self.zones_on(s) && !s.bar.menu_open() && !over_controls(s, p) && !self.ctrl_by_hand(s);
+        let blocked = if s.zones.muted {
+            Some("mute")
+        } else if !self.zones_on(s) {
+            Some("inactive")
+        } else if s.bar.menu_open() || over_controls(s, p) {
+            Some("controls")
+        } else if self.ctrl_by_hand(s) {
+            Some("ctrl")
+        } else {
+            None
+        };
         let s = self.session.as_mut()?;
-        if !shows {
+        s.zone_log.blocked = blocked;
+        if blocked.is_some() {
             s.zones.level.reset();
             s.zones.wheel_part = 0;
             s.zones.chain.clear();
@@ -1700,6 +1883,11 @@ impl State {
         // nothing lights before then, neither the box (a jump list's holds its shadow
         // margin) nor a window behind it.
         if src.card_pending_at(p) {
+            s.zone_log.blocked = Some(if src.popup_pending_at(p) {
+                "popup_pending"
+            } else {
+                "card_pending"
+            });
             s.zones.window = None;
             s.zones.level.reset();
             s.zones.wheel_part = 0;
@@ -1747,6 +1935,13 @@ impl State {
             });
         s.zones.window = hit.map(|(_, id, _)| id);
         let Some((win_idx, id, bounds)) = hit else {
+            s.zone_log.blocked = Some(if list.is_empty() && src.windows().is_none() {
+                "list_pending"
+            } else if list.is_empty() {
+                "empty_list"
+            } else {
+                "no_hit"
+            });
             s.zones.level.reset();
             s.zones.wheel_part = 0;
             s.zones.chain.clear();
@@ -1785,7 +1980,11 @@ impl State {
         }
         // Over the game nothing lights until Space. Its occluders stay collected, so the next
         // move over it takes the fast path above.
+        s.zone_log
+            .hit
+            .get_or_insert_with(|| self.move_at.unwrap_or_else(Instant::now));
         if id == s.zones.dark {
+            s.zone_log.blocked = Some("game");
             s.zones.level.reset();
             s.zones.wheel_part = 0;
             s.zones.chain.clear();
@@ -1853,6 +2052,8 @@ impl State {
         // Unclipped levels already meet the worker's size floor. Trim in
         // place, checking bridged levels at the nearest pixel inside them.
         if !s.zones.occluders.is_empty() {
+            s.zones.uncovered.clone_from(&s.zones.chain);
+            s.zones.uncovered_at = near;
             let mut kept = 0;
             for i in 0..s.zones.chain.len() {
                 let zone = s.zones.chain[i];
@@ -1911,6 +2112,7 @@ impl State {
         // A click takes a zone or a drag starts: either way the hover starts cold after.
         s.zones.cool();
         s.zones.unseen = None;
+        s.zone_log.stop_dark(Instant::now());
         s.zones.slop = slop;
         s.selection.set_zone_slop(slop);
         let lit = s.selection.zone().is_some();
@@ -1987,8 +2189,7 @@ impl State {
         };
         // Nor what the notch lit first.
         s.zones.late = None;
-        // The wheel picks its level outright: nothing is held back after it.
-        let held_step_up = s.zones.step_up.take().is_some();
+        let held_step_up = s.zones.step_up.is_some();
         let lit = s.selection.zone();
         // A delivery invalidates the hit test but leaves the resting light alone.
         // Rebuild on an explicit step so even a late part is reachable right away.
@@ -2012,14 +2213,15 @@ impl State {
                             .wheel_from(&s.zones.chain, parent.rect, notches - 1)
                     })
                 } else {
-                    // Scrolling down while a smaller child is held must not grow to
-                    // the parent under the pointer.
+                    // The held child cannot step down here. Keep its original
+                    // deadline so an up notch or the timer can still pick the parent.
                     return true;
                 }
             }
             Some(r) => s.zones.level.wheel_from(&s.zones.chain, r, notches),
             None => None,
         };
+        s.zones.step_up = None;
         changed |= s.selection.set_zone(picked.map(|z| z.rect));
         // `show_crumbs` calls `show_crumb` -> `redraw`, painting both the new zone and
         // its breadcrumb in one frame instead of presenting an intermediate frame with the
@@ -2043,11 +2245,8 @@ impl State {
             return;
         };
         let Some(tree) = src.get(id) else { return };
-        if s.zones.snap_from == Some((id, tree.len())) {
-            return;
+        if let Some(targets) = s.zones.new_targets(id, tree) {
+            s.magnetic.set_zone_rects(targets);
         }
-        s.zones.snap_from = Some((id, tree.len()));
-        s.magnetic
-            .set_zone_rects(tree.zones().skip(1).map(|z| z.rect));
     }
 }

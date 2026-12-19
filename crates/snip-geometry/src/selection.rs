@@ -22,7 +22,8 @@ pub struct WindowInfo {
     pub id: u64,
     /// Its visible bounds, without the shadow.
     pub bounds: Rect,
-    /// Its title.
+    /// Its title, or empty when the list was made without titles (the system's snapshots
+    /// are: `snip_capture::title_of` reads one when asked).
     pub title: String,
 }
 

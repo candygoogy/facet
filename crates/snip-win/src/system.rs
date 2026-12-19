@@ -2698,7 +2698,6 @@ fn run_win32_helper_job(job: ForegroundHelperJob) {
             let ok = run_restore_foreground_job(&req, &mut restore_ops);
             if !ok && req.token.is_live() {
                 tracing::warn!(
-                    target = req.target,
                     take_generation = req.take_generation,
                     "foreground helper: restore did not hand back foreground"
                 );

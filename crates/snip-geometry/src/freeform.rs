@@ -1,5 +1,7 @@
 //! Freeform selection: a shape drawn with the pointer.
 
+use std::sync::Arc;
+
 use crate::{Bitmap, MIN_DRAG_PX, Point, Rect};
 
 /// A freeform shape while it is being drawn.
@@ -59,7 +61,7 @@ impl FreeformPath {
             return None;
         }
         Some(ClosedPath {
-            points: self.points,
+            points: Arc::new(self.points),
             bounds,
         })
     }
@@ -71,7 +73,8 @@ impl FreeformPath {
 /// its centre is inside that polygon, by the even-odd rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosedPath {
-    points: Vec<Point>,
+    // Immutable after release, shared by the selection, its outcome and capture readback.
+    points: Arc<Vec<Point>>,
     bounds: Rect,
 }
 
@@ -98,7 +101,7 @@ impl ClosedPath {
         let line = f64::from(p.y) + 0.5;
         let mut inside = false;
         let mut a = last;
-        for &b in &self.points {
+        for &b in self.points.iter() {
             // `a.y` and `b.y` are integers, so `a.y < p.y + 0.5` iff `a.y <= p.y`.
             if (a.y <= p.y) != (b.y <= p.y) {
                 if a.x > p.x && b.x > p.x {
@@ -174,7 +177,7 @@ impl ClosedPath {
         // just for the rows from the upper end's to the one above the lower end's.
         let mut edges: Vec<(i32, i32, Point, Point)> = Vec::with_capacity(self.points.len());
         let mut a = last;
-        for &p in &self.points {
+        for &p in self.points.iter() {
             if a.y != p.y {
                 edges.push((a.y.min(p.y), a.y.max(p.y), a, p));
             }
@@ -270,6 +273,15 @@ mod tests {
             f.push(pt);
         }
         f.close()
+    }
+
+    #[test]
+    fn closed_path_clones_share_the_outline_after_release() {
+        let original = path(&[p(-5, 0), p(10, 0), p(0, 10)]).unwrap();
+        let readback = original.clone();
+        assert!(std::ptr::eq(original.points(), readback.points()));
+        drop(original);
+        assert!(readback.contains(p(0, 1)));
     }
 
     #[test]

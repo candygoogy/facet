@@ -195,7 +195,7 @@ fn watched_line(
     ctx: &Ctx,
     log: &wait::Log,
     parts: &[&str],
-    before: usize,
+    before: &wait::Mark,
     limit: Duration,
 ) -> Result<String, String> {
     let mut last = None;
@@ -345,18 +345,20 @@ pub(super) fn start(ctx: &Ctx, pid: u32, zone: Zone, _recording: &Guard) -> Resu
     let p = ctx.primary().bounds;
     // Full screen mode selects the monitor under the pointer as the overlay opens.
     sys::move_to(p.left + 100, p.top + 100);
-    let (shown_before, sent_before) = (ctx.log.count(OVERLAY_SHOWN), ctx.log.count(JOB_SENT));
+    let shown_before = ctx.log.mark();
     ctx.ready_to_trigger()?;
     sys::press_win_shift_r()
         .then_some(())
         .ok_or("the key press was refused")?;
     if ctx.unfocused {
-        let job = watched_line(ctx, &ctx.log, JOB_SENT, sent_before, wait::LIMIT)
+        let job = watched_line(ctx, &ctx.log, JOB_SENT, &shown_before, wait::LIMIT)
             .map_err(|e| format!("no instant recording job: {e}"))?;
         if !job.contains("quiet_game=true") || !job.contains("countdown=false") {
             return Err(format!("expected a quiet job without countdown: {job}"));
         }
-        if sys::any_visible(pid, super::OVERLAY) || ctx.log.count(OVERLAY_SHOWN) != shown_before {
+        if sys::any_visible(pid, super::OVERLAY)
+            || ctx.log.newer_than(OVERLAY_SHOWN, &shown_before).is_some()
+        {
             return Err("the Record overlay appeared during a quiet start".to_owned());
         }
         sys::move_to((p.left + p.right) / 2, p.bottom - 40);
@@ -366,7 +368,7 @@ pub(super) fn start(ctx: &Ctx, pid: u32, zone: Zone, _recording: &Guard) -> Resu
         .map_err(|e| format!("the Record overlay did not appear: {e}"))?;
     let shown = ctx
         .log
-        .wait_for_more(OVERLAY_SHOWN, shown_before, wait::LIMIT)
+        .wait_for_more(OVERLAY_SHOWN, &shown_before, wait::LIMIT)
         .map_err(|e| format!("the Record overlay shows but did not paint: {e}"))?;
     let opened = snip_e2e::smooth::activation(&shown).unwrap_or("?");
     if opened != ctx.activation() {
@@ -387,15 +389,15 @@ pub(super) fn start(ctx: &Ctx, pid: u32, zone: Zone, _recording: &Guard) -> Resu
         !sys::any_visible(pid, super::OVERLAY)
     })
     .map_err(|e| format!("the overlay did not close on Enter (it opened {opened}): {e}"))?;
-    watched_line(ctx, &ctx.log, JOB_SENT, sent_before, wait::LIMIT)
+    watched_line(ctx, &ctx.log, JOB_SENT, &shown_before, wait::LIMIT)
         .map_err(|e| format!("no job went to the helper: {e}"))?;
     sys::move_to((rect.left + rect.right) / 2, rect.bottom - 40);
     Ok(rect)
 }
 
-/// Waits until the helper records (its countdown over): more than `before` lines.
-fn wait_recording(ctx: &Ctx, before: usize) -> Result<(), String> {
-    watched_line(ctx, &ctx.helper_log, RECORDING, before, START_LIMIT)
+/// Waits until the helper records (its countdown over): a fresh line after the mark.
+fn wait_recording(ctx: &Ctx, before: wait::Mark) -> Result<(), String> {
+    watched_line(ctx, &ctx.helper_log, RECORDING, &before, START_LIMIT)
         .map(drop)
         .map_err(|e| format!("the recording did not begin: {e}"))
 }
@@ -403,7 +405,7 @@ fn wait_recording(ctx: &Ctx, before: usize) -> Result<(), String> {
 /// [`start`], then [`wait_recording`]: returns once frames are being recorded. `recording`
 /// ends a recording that went wrong.
 pub(super) fn begin(ctx: &Ctx, pid: u32, zone: Zone, recording: &Guard) -> Result<Rect, String> {
-    let begun = ctx.helper_log.count(RECORDING);
+    let begun = ctx.helper_log.mark();
     let rect = start(ctx, pid, zone, recording)?;
     wait_recording(ctx, begun)?;
     Ok(rect)
@@ -459,8 +461,7 @@ pub(super) fn record(
     length: Duration,
     pattern: Proc,
 ) -> Result<Made, String> {
-    let (saved_before, helper_saved_before) =
-        (ctx.log.count(CLIP_SAVED), ctx.helper_log.count(SAVED));
+    let (saved_before, helper_saved_before) = (ctx.log.mark(), ctx.helper_log.mark());
     let recording = guard(ctx, pid, pattern);
     begin(ctx, pid, zone, &recording)?;
     hold(ctx, length)?;
@@ -469,7 +470,7 @@ pub(super) fn record(
         return Err("the full-screen pattern lost the foreground before Stop".to_owned());
     }
     stop(&recording)?;
-    let saved = watched_line(ctx, &ctx.log, CLIP_SAVED, saved_before, SAVE_LIMIT)
+    let saved = watched_line(ctx, &ctx.log, CLIP_SAVED, &saved_before, SAVE_LIMIT)
         .map_err(|e| format!("Core heard of no saved clip: {e}"))?;
     if ctx.unfocused && !saved.contains("stopped=User") {
         return Err(format!(
@@ -480,7 +481,7 @@ pub(super) fn record(
         ctx,
         &ctx.helper_log,
         SAVED,
-        helper_saved_before,
+        &helper_saved_before,
         wait::LIMIT,
     )
     .unwrap_or_default();
@@ -515,13 +516,13 @@ pub(super) fn one_clip(folder: &Path) -> Result<PathBuf, String> {
 /// Ends the helper the test copy of Core started, as a crash would, and waits for Core to
 /// log it; then checks that Core is alive and its card says so.
 fn end_helper(ctx: &Ctx, pid: u32) -> Result<(), String> {
-    let before = ctx.log.count(HELPER_CRASHED);
+    let before = ctx.log.mark();
     let helper = sys::find_child_process(pid, HELPER_EXE)
         .ok_or("no facet-video.exe started by the test copy of Facet")?;
     if !sys::end_process_and_wait(helper, 1, END_LIMIT) {
         return Err("facet-video.exe could not be ended".to_owned());
     }
-    watched_line(ctx, &ctx.log, HELPER_CRASHED, before, wait::LIMIT)
+    watched_line(ctx, &ctx.log, HELPER_CRASHED, &before, wait::LIMIT)
         .map_err(|e| format!("Core did not notice the helper's end: {e}"))?;
     if !sys::process_running(pid) {
         return Err("Facet ended with its helper".to_owned());
@@ -721,13 +722,13 @@ fn countdown_case(
         system_sound: false,
     };
     settings(ctx, zone, asked)?;
-    let (counting, discarded) = (ctx.helper_log.count(COUNTDOWN), ctx.log.count(DISCARDED));
+    let (counting, discarded) = (ctx.helper_log.mark(), ctx.log.mark());
     let recording = guard(ctx, pid, pattern);
     start(ctx, pid, zone, &recording)?;
-    watched_line(ctx, &ctx.helper_log, COUNTDOWN, counting, START_LIMIT)
+    watched_line(ctx, &ctx.helper_log, COUNTDOWN, &counting, START_LIMIT)
         .map_err(|e| format!("no countdown: {e}"))?;
     cancel(&recording)?;
-    watched_line(ctx, &ctx.log, DISCARDED, discarded, wait::LIMIT)
+    watched_line(ctx, &ctx.log, DISCARDED, &discarded, wait::LIMIT)
         .map_err(|e| format!("Core heard of nothing thrown away: {e}"))?;
     drop(recording.finish()?);
     let left: Vec<String> = super::list_files(&recordings(ctx))

@@ -180,6 +180,23 @@ thread_local! {
 /// tooltip). Each text is laid out once per thread and kept while it is used. `None` when
 /// DirectWrite cannot measure it.
 pub(crate) fn measure_width(s: &str, style: &TextStyle) -> Option<f32> {
+    with_measuring(|cache| {
+        let (width, _) = cache.text_metrics(s, style, (f32::MAX, f32::MAX), true, false)?;
+        Ok(width)
+    })
+}
+
+/// As [`Painter::text_advance`], including trailing spaces, without keeping the user's
+/// text or its layout in either of the UI caches.
+pub(crate) fn annotation_advance(s: &str, style: &TextStyle) -> Option<f32> {
+    with_measuring(|cache| {
+        let layout = cache.annotation_layout(s, style, f32::MAX)?;
+        let (_, advance) = SharedFormats::metrics(&layout)?;
+        Ok(advance)
+    })
+}
+
+fn with_measuring(f: impl FnOnce(&mut SharedFormats) -> Result<f32, WinError>) -> Option<f32> {
     MEASURING.with_borrow_mut(|cache| {
         if cache.is_none() {
             // SAFETY: factory creation with no options; nothing is borrowed.
@@ -191,11 +208,7 @@ pub(crate) fn measure_width(s: &str, style: &TextStyle) -> Option<f32> {
             .ok()?;
             *cache = Some(SharedFormats::new(dwrite));
         }
-        let (width, _) = cache
-            .as_mut()?
-            .text_metrics(s, style, (f32::MAX, f32::MAX), true, false)
-            .ok()?;
-        Some(width)
+        f(cache.as_mut()?).ok()
     })
 }
 
@@ -236,6 +249,8 @@ pub(crate) struct SharedFormats {
     /// Cached check for [`ICON_FONT`] availability, avoiding repeated `GetSystemFontCollection`.
     icon_font_installed: Option<bool>,
     formats: Vec<(TextStyle, IDWriteTextFormat)>,
+    /// Only the last annotation style. Picture font sizes may vary independently of DPI.
+    annotation: Option<(TextStyle, IDWriteTextFormat)>,
     /// Formats for [`Painter::text_lines`], which wrap and trim with an ellipsis.
     fitted: Vec<((TextStyle, Fit), IDWriteTextFormat)>,
     /// Stroke styles for [`Painter::polyline_dashed`].
@@ -259,6 +274,7 @@ impl SharedFormats {
             dwrite,
             icon_font_installed: None,
             formats: Vec::new(),
+            annotation: None,
             fitted: Vec::new(),
             dashed: Vec::new(),
             layouts: Vec::new(),
@@ -364,12 +380,88 @@ impl SharedFormats {
         if let Some(m) = entry.metrics {
             return Ok(m);
         }
-        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
-        // SAFETY: `metrics` is a live local the call fills in.
-        unsafe { entry.layout.GetMetrics(&mut metrics) }.map_err(win("render: text metrics"))?;
-        let pair = (metrics.width, metrics.widthIncludingTrailingWhitespace);
+        let pair = Self::metrics(&entry.layout)?;
         entry.metrics = Some(pair);
         Ok(pair)
+    }
+
+    fn metrics(layout: &IDWriteTextLayout) -> Result<(f32, f32), WinError> {
+        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+        // SAFETY: `metrics` is a live local the call fills in.
+        unsafe { layout.GetMetrics(&mut metrics) }.map_err(win("render: text metrics"))?;
+        Ok((metrics.width, metrics.widthIncludingTrailingWhitespace))
+    }
+
+    fn annotation_layout(
+        &mut self,
+        s: &str,
+        style: &TextStyle,
+        height: f32,
+    ) -> Result<IDWriteTextLayout, WinError> {
+        let format = match &self.annotation {
+            Some((last, format)) if last == style => format.clone(),
+            _ => {
+                let format = self.create(style)?;
+                self.annotation = Some((*style, format.clone()));
+                format
+            }
+        };
+        self.make_layout(s, &format, f32::MAX, height, false)
+    }
+
+    fn make_layout(
+        &mut self,
+        s: &str,
+        format: &IDWriteTextFormat,
+        max_w: f32,
+        max_h: f32,
+        tabular: bool,
+    ) -> Result<IDWriteTextLayout, WinError> {
+        let mut stack_wide = [0u16; 128];
+        let heap_wide: Vec<u16>;
+        let wide: &[u16] = if s.len() <= stack_wide.len() {
+            let mut n = 0;
+            for u in s.encode_utf16() {
+                stack_wide[n] = u;
+                n += 1;
+            }
+            &stack_wide[..n]
+        } else {
+            heap_wide = s.encode_utf16().collect();
+            &heap_wide
+        };
+        // SAFETY: `wide` and `format` outlive the call that reads them.
+        let layout = unsafe { self.dwrite.CreateTextLayout(wide, format, max_w, max_h) }
+            .map_err(win("render: CreateTextLayout"))?;
+        if tabular {
+            let typography = match &self.tabular_typography {
+                Some(t) => t.clone(),
+                None => {
+                    let feature = DWRITE_FONT_FEATURE {
+                        nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                        parameter: 1,
+                    };
+                    // SAFETY: `dwrite` is a live factory; the feature is a plain value.
+                    let t = unsafe {
+                        self.dwrite.CreateTypography().and_then(|t| {
+                            t.AddFontFeature(feature)?;
+                            Ok(t)
+                        })
+                    }
+                    .map_err(win("render: tabular figures"))?;
+                    self.tabular_typography = Some(t.clone());
+                    t
+                }
+            };
+            let range = DWRITE_TEXT_RANGE {
+                startPosition: 0,
+                length: wide.len() as u32,
+            };
+            // SAFETY: `typography` lives until `SetTypography` retains its own reference.
+            unsafe { layout.SetTypography(&typography, range) }
+                .map_err(win("render: tabular figures"))?;
+        }
+        Ok(layout)
     }
 
     fn layout_index(
@@ -404,50 +496,7 @@ impl SharedFormats {
             None => self.get(style)?,
             Some((lines, height)) => self.get_fitted(style, lines, f32::from_bits(height))?,
         };
-        let mut stack_wide = [0u16; 128];
-        let heap_wide: Vec<u16>;
-        let wide: &[u16] = if s.len() <= stack_wide.len() {
-            let mut n = 0;
-            for u in s.encode_utf16() {
-                stack_wide[n] = u;
-                n += 1;
-            }
-            &stack_wide[..n]
-        } else {
-            heap_wide = s.encode_utf16().collect();
-            &heap_wide
-        };
-        // SAFETY: `wide` and `format` outlive the call that reads them.
-        let layout = unsafe { self.dwrite.CreateTextLayout(wide, &format, max_w, max_h) }
-            .map_err(win("render: CreateTextLayout"))?;
-        if tabular {
-            let typography = match &self.tabular_typography {
-                Some(t) => t.clone(),
-                None => {
-                    let feature = DWRITE_FONT_FEATURE {
-                        nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-                        parameter: 1,
-                    };
-                    // SAFETY: `dwrite` is a live factory; the feature is a plain value.
-                    let t = unsafe {
-                        self.dwrite.CreateTypography().and_then(|t| {
-                            t.AddFontFeature(feature)?;
-                            Ok(t)
-                        })
-                    }
-                    .map_err(win("render: tabular figures"))?;
-                    self.tabular_typography = Some(t.clone());
-                    t
-                }
-            };
-            let range = DWRITE_TEXT_RANGE {
-                startPosition: 0,
-                length: wide.len() as u32,
-            };
-            // SAFETY: `typography` lives until `SetTypography` retains its own reference.
-            unsafe { layout.SetTypography(&typography, range) }
-                .map_err(win("render: tabular figures"))?;
-        }
+        let layout = self.make_layout(s, &format, max_w, max_h, tabular)?;
         let list = if passing {
             &mut self.passing
         } else {
@@ -2177,17 +2226,47 @@ impl<'a> Painter<'a> {
         let Some(layout) = self.layout_of(s, style, fit, size, (passing, tabular)) else {
             return;
         };
+        self.paint_layout(&layout, r.left, r.top, bgra);
+    }
+
+    /// One unwrapped line in picture pixels. Shape it once for all five passes and drop
+    /// the layout immediately, even when the text changes on every keystroke.
+    pub(crate) fn annotation_line(
+        &mut self,
+        s: &str,
+        r: RectF,
+        style: &TextStyle,
+        ink: [u8; 4],
+        outline: [u8; 4],
+    ) {
+        if s.is_empty() || !self.visible(r.grow(style.size)) {
+            return;
+        }
+        let made = self
+            .target
+            .res
+            .formats
+            .shared
+            .borrow_mut()
+            .annotation_layout(s, style, r.bottom - r.top);
+        let layout = match made {
+            Ok(layout) => layout,
+            Err(e) => return self.fail(e),
+        };
+        let d = (style.size / 24.0).clamp(0.75, 2.0);
+        for (x, y) in [(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d)] {
+            self.paint_layout(&layout, r.left + x, r.top + y, outline);
+        }
+        self.paint_layout(&layout, r.left, r.top, ink);
+    }
+
+    fn paint_layout(&mut self, layout: &IDWriteTextLayout, x: f32, y: f32, bgra: [u8; 4]) {
         self.set_color(bgra);
         let res = &self.target.res;
-        // SAFETY: `layout` outlives the call; drawing between BeginDraw and EndDraw. As
-        // `DrawText` does: the layout's box at `r`'s top-left.
+        // SAFETY: `layout` outlives the call; drawing between BeginDraw and EndDraw.
         unsafe {
-            res.ctx.DrawTextLayout(
-                vec2!(r.left, r.top),
-                &layout,
-                &res.brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            )
+            res.ctx
+                .DrawTextLayout(vec2!(x, y), layout, &res.brush, D2D1_DRAW_TEXT_OPTIONS_NONE)
         };
     }
 

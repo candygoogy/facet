@@ -4893,8 +4893,6 @@ dependencies = [
  "snip-text",
  "snip-win",
  "tracing",
- "tracing-appender",
- "tracing-subscriber",
  "windows 0.62.2",
  "windows-core 0.62.2",
 ]
@@ -4976,6 +4974,7 @@ dependencies = [
  "snip-text",
  "snip-win",
  "thiserror 2.0.21",
+ "tracing",
  "windows 0.62.2",
 ]
 
@@ -4990,6 +4989,7 @@ dependencies = [
  "snip-settings",
  "snip-win",
  "thiserror 2.0.21",
+ "tracing",
  "windows 0.62.2",
 ]
 
@@ -5063,7 +5063,6 @@ dependencies = [
  "snip-video",
  "snip-win",
  "tracing",
- "tracing-appender",
  "tracing-subscriber",
  "windows 0.62.2",
 ]
@@ -5080,6 +5079,8 @@ dependencies = [
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
  "windows 0.62.2",
  "windows-core 0.62.2",
 ]

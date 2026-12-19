@@ -834,12 +834,10 @@ fn path_and_start(pid: u32) -> (Option<String>, Option<String>) {
     (path, started)
 }
 
-/// True for a file name the app's log writer makes (`facet.<date>.log`; `snip.` before the
+/// True for a Core run file or an older daily file (`facet.<date>.log`; `snip.` before the
 /// rename to Facet).
 pub fn is_core_log(name: &str) -> bool {
-    ["facet", "snip"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    snip_win::run_log::Role::Core.matches(name)
 }
 
 /// The id of a running process whose program file is `exe` (such as `SnippingTool.exe`).

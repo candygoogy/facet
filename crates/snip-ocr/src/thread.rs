@@ -2,8 +2,8 @@
 //! work, started again by the next.
 
 use std::borrow::Cow;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 use snip_geometry::{Bitmap, Rect};
 use snip_text::Recognised;
@@ -32,6 +32,23 @@ pub struct Job {
 }
 
 impl Job {
+    /// Like [`submit_opaque`], but skip this job if its owner drops the last
+    /// strong reference to `interest` before recognition starts.
+    pub fn submit_while_wanted(
+        self,
+        opaque: bool,
+        interest: Weak<()>,
+        done: Box<dyn FnOnce(Done) + Send>,
+    ) -> bool {
+        Work {
+            job: self,
+            opaque,
+            interest: Some(interest),
+            done,
+        }
+        .queue()
+    }
+
     /// The pixels read: the crop of the picture, every fully transparent pixel white
     /// (outside a freeform shape, between monitors). Borrows the picture when it is read
     /// whole and has no such pixel; `None` when the crop does not lie inside the picture.
@@ -234,8 +251,29 @@ pub struct Done {
     pub qr: Vec<QrHit>,
 }
 
-/// A job, whether the source bitmap is known opaque, and what to do with its result.
-type Work = (Job, bool, Box<dyn FnOnce(Done) + Send>);
+struct Work {
+    job: Job,
+    opaque: bool,
+    interest: Option<Weak<()>>,
+    done: Box<dyn FnOnce(Done) + Send>,
+}
+
+impl Work {
+    fn queue(self) -> bool {
+        WORKER
+            .send(0, self, |work| work.run(crate::recognise::recognise_shared))
+            .is_ok()
+    }
+
+    fn run(self, recognise: impl FnOnce(&Arc<Bitmap>) -> Result<Recognised, OcrError>) {
+        // Check once at dequeue, before cropping, whitening or starting QR.
+        // An already running scan still delivers its result with its token.
+        if self.interest.is_some_and(|owner| owner.upgrade().is_none()) {
+            return;
+        }
+        (self.done)(work_shared(self.job, self.opaque, recognise));
+    }
+}
 
 /// Queues `job` on the recognition thread, starting the thread when it is not running. `done` is
 /// called there with the result, so it must not touch a window: it should post the result
@@ -246,11 +284,13 @@ pub fn submit(job: Job, done: Box<dyn FnOnce(Done) + Send>) -> bool {
 
 /// Like [`submit`], skipping the full-bitmap transparency scan when `opaque` is true.
 pub fn submit_opaque(job: Job, opaque: bool, done: Box<dyn FnOnce(Done) + Send>) -> bool {
-    WORKER
-        .send(0, (job, opaque, done), |(job, opaque, done)| {
-            done(work_shared(job, opaque, crate::recognise::recognise_shared))
-        })
-        .is_ok()
+    Work {
+        job,
+        opaque,
+        interest: None,
+        done,
+    }
+    .queue()
 }
 
 /// How many recognitions and QR reads have run in this process.
@@ -303,7 +343,10 @@ fn work_shared(
             .flatten();
         let text = recognise(&shared);
         let qr = match qr_thread {
-            Some(t) => t.join().unwrap_or_default(),
+            Some(t) => t.join().unwrap_or_else(|_| {
+                tracing::warn!(token = job.token, "scan: QR worker failed");
+                Vec::new()
+            }),
             // No second thread: read here, after the words, rather than not at all.
             None if job.qr => read_qr(picture),
             None => Vec::new(),
@@ -353,6 +396,65 @@ mod tests {
             },
             bgra,
         }
+    }
+
+    #[test]
+    fn cancelled_queue_entry_skips_recognition_and_qr() {
+        use std::sync::mpsc;
+
+        let (queue, jobs) = mpsc::channel::<Work>();
+        let (entered, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let (send, results) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut calls = Vec::new();
+            for work in jobs {
+                work.run(|picture| {
+                    let id = picture.bgra[0];
+                    calls.push(id);
+                    if id == b'A' {
+                        entered.send(()).unwrap();
+                        gate.recv().unwrap();
+                    }
+                    Ok(Recognised::default())
+                });
+            }
+            calls
+        });
+        let enqueue = |id| {
+            let owner = Arc::new(());
+            let mut picture = code_picture("queued");
+            picture.bgra[0] = id;
+            let send = send.clone();
+            queue
+                .send(Work {
+                    job: Job {
+                        token: 1,
+                        picture: Arc::new(picture),
+                        crop: None,
+                        qr: true,
+                    },
+                    opaque: true,
+                    interest: Some(Arc::downgrade(&owner)),
+                    done: Box::new(move |done| send.send((id, done.qr.len())).unwrap()),
+                })
+                .unwrap();
+            owner
+        };
+        let a = enqueue(b'A');
+        started
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(a); // Already running, so A still finishes.
+        drop(enqueue(b'B'));
+        let _c = enqueue(b'C'); // Same token, different owner.
+        drop(queue);
+        release.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), b"AC");
+        assert_eq!(
+            results.try_iter().collect::<Vec<_>>(),
+            [(b'A', 1), (b'C', 1)]
+        );
     }
 
     #[test]

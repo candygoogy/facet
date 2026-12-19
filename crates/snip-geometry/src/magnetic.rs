@@ -94,6 +94,20 @@ pub fn snap_corner(
     )
 }
 
+/// Which axes [`snap_edges_on`] looks for an edge on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapAxes {
+    /// Look for a vertical edge (a column) for `moving.x`.
+    pub x: bool,
+    /// Look for a horizontal edge (a row) for `moving.y`.
+    pub y: bool,
+}
+
+impl SnapAxes {
+    /// Both axes.
+    pub const BOTH: Self = Self { x: true, y: true };
+}
+
 /// Snaps the moving edge coordinates (`moving.x`, `moving.y`) of a rectangular selection anchored
 /// at `anchor` independently on X and Y within `reach_px` (clamped to at least 1 px), using the
 /// explicit orthogonal spans `x_span` (vertical span `[top, bottom]` for snapping vertical X
@@ -130,6 +144,37 @@ pub fn snap_edges(
     window_rects: &[Rect],
     sample_luma: impl Fn(i32, i32) -> Option<u8>,
 ) -> SnapResult {
+    snap_edges_on(
+        SnapAxes::BOTH,
+        anchor,
+        moving,
+        x_span,
+        y_span,
+        reach_px,
+        sample_len_px,
+        window_rects,
+        sample_luma,
+    )
+}
+
+/// [`snap_edges`] on the axes `axes` names only: an axis left out is not searched (no window
+/// edge visited, no brightness sampled) and stays `None`. The other axis snaps exactly as
+/// [`snap_edges`] snaps it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure geometry snap entry point with explicit orthogonal edge spans"
+)]
+pub fn snap_edges_on(
+    axes: SnapAxes,
+    anchor: Point,
+    moving: Point,
+    x_span: (i32, i32),
+    y_span: (i32, i32),
+    reach_px: i32,
+    sample_len_px: i32,
+    window_rects: &[Rect],
+    sample_luma: impl Fn(i32, i32) -> Option<u8>,
+) -> SnapResult {
     let reach = reach_px.max(1);
     let sample_len = sample_len_px.max(1);
     let x_span = (x_span.0.min(x_span.1), x_span.0.max(x_span.1));
@@ -138,33 +183,40 @@ pub fn snap_edges(
     let outward_x = moving.x.saturating_sub(anchor.x).signum();
     let outward_y = moving.y.saturating_sub(anchor.y).signum();
 
-    let x = snap_window_x(anchor.x, moving.x, x_span, reach, window_rects).or_else(|| {
-        snap_luma_axis(
-            moving.x,
-            moving.y,
-            anchor.y,
-            x_span,
-            outward_x,
-            reach,
-            sample_len,
-            &sample_luma,
-        )
+    let x = axes.x.then(|| {
+        snap_window_x(anchor.x, moving.x, x_span, reach, window_rects).or_else(|| {
+            snap_luma_axis(
+                moving.x,
+                moving.y,
+                anchor.y,
+                x_span,
+                outward_x,
+                reach,
+                sample_len,
+                &sample_luma,
+            )
+        })
     });
 
-    let y = snap_window_y(anchor.y, moving.y, y_span, reach, window_rects).or_else(|| {
-        snap_luma_axis(
-            moving.y,
-            moving.x,
-            anchor.x,
-            y_span,
-            outward_y,
-            reach,
-            sample_len,
-            |c, along| sample_luma(along, c),
-        )
+    let y = axes.y.then(|| {
+        snap_window_y(anchor.y, moving.y, y_span, reach, window_rects).or_else(|| {
+            snap_luma_axis(
+                moving.y,
+                moving.x,
+                anchor.x,
+                y_span,
+                outward_y,
+                reach,
+                sample_len,
+                |c, along| sample_luma(along, c),
+            )
+        })
     });
 
-    SnapResult { x, y }
+    SnapResult {
+        x: x.flatten(),
+        y: y.flatten(),
+    }
 }
 
 /// Result of [`snap_start_point`]: snapped coordinates plus the detected interior direction
@@ -1571,5 +1623,152 @@ mod tests {
             make_luma(16),
         );
         assert_eq!(fail.x, None);
+    }
+
+    /// The overlay's drag geometry for resize handle `handle` of `original`, grabbed at
+    /// `start` and now at `raw`: anchor, moving point, spans, and which axes move.
+    fn handle_drag(
+        handle: crate::Handle,
+        original: Rect,
+        start: Point,
+        raw: Point,
+    ) -> (Point, Point, (i32, i32), (i32, i32), bool, bool) {
+        use crate::Handle;
+        let (dx, dy) = (raw.x - start.x, raw.y - start.y);
+        let moves_w = matches!(handle, Handle::W | Handle::NW | Handle::SW);
+        let moves_e = matches!(handle, Handle::E | Handle::NE | Handle::SE);
+        let moves_n = matches!(handle, Handle::N | Handle::NW | Handle::NE);
+        let moves_s = matches!(handle, Handle::S | Handle::SW | Handle::SE);
+        let (orig_r, orig_b) = (original.right - 1, original.bottom - 1);
+        let mx = if moves_w {
+            original.left + dx
+        } else if moves_e {
+            orig_r + dx
+        } else {
+            raw.x.clamp(original.left, orig_r)
+        };
+        let my = if moves_n {
+            original.top + dy
+        } else if moves_s {
+            orig_b + dy
+        } else {
+            raw.y.clamp(original.top, orig_b)
+        };
+        let ax = if moves_w { orig_r } else { original.left };
+        let ay = if moves_n { orig_b } else { original.top };
+        let x_span = if moves_n || moves_s {
+            (ay.min(my), ay.max(my))
+        } else {
+            (original.top, orig_b)
+        };
+        let y_span = if moves_w || moves_e {
+            (ax.min(mx), ax.max(mx))
+        } else {
+            (original.left, orig_r)
+        };
+        (
+            pt(ax, ay),
+            pt(mx, my),
+            x_span,
+            y_span,
+            moves_w || moves_e,
+            moves_n || moves_s,
+        )
+    }
+
+    /// Replays every resize handle across window borders, card edges and hairlines, with
+    /// and without a ready picture and with each axis held by a guide or free: searching
+    /// only the axes the overlay keeps gives exactly the edges [`snap_edges`] gives on them,
+    /// with fewer brightness samples.
+    #[test]
+    fn snapping_only_the_wanted_axes_matches_both_with_fewer_samples() {
+        use crate::Handle;
+        use std::cell::Cell;
+        let windows = [rect(90, 70, 410, 330), rect(300, 200, 700, 520)];
+        let card = rect(150, 120, 380, 300);
+        let scene = |x: i32, y: i32| -> Option<u8> {
+            if !(0..800).contains(&x) || !(0..600).contains(&y) {
+                return None;
+            }
+            let hairline = y == 400 || x == 520;
+            Some(if card.contains(pt(x, y)) {
+                40
+            } else if hairline {
+                240
+            } else {
+                255
+            })
+        };
+        let original = rect(200, 160, 460, 380);
+        let handles = [
+            Handle::N,
+            Handle::S,
+            Handle::E,
+            Handle::W,
+            Handle::NE,
+            Handle::NW,
+            Handle::SE,
+            Handle::SW,
+        ];
+        let (mut both_samples, mut wanted_samples) = (0usize, 0usize);
+        let mut moves = 0usize;
+        for ready in [true, false] {
+            let samples = Cell::new(0usize);
+            let luma = |x: i32, y: i32| {
+                samples.set(samples.get() + 1);
+                if ready { scene(x, y) } else { None }
+            };
+            for handle in handles {
+                let start = pt(
+                    match handle {
+                        Handle::W | Handle::NW | Handle::SW => original.left,
+                        Handle::E | Handle::NE | Handle::SE => original.right - 1,
+                        _ => (original.left + original.right) / 2,
+                    },
+                    match handle {
+                        Handle::N | Handle::NW | Handle::NE => original.top,
+                        Handle::S | Handle::SW | Handle::SE => original.bottom - 1,
+                        _ => (original.top + original.bottom) / 2,
+                    },
+                );
+                for step in -110..=110 {
+                    let raw = pt(start.x + step, start.y + step * 3 / 4);
+                    let (anchor, moving, x_span, y_span, moves_x, moves_y) =
+                        handle_drag(handle, original, start, raw);
+                    for (held_x, held_y) in [(false, false), (true, false), (false, true)] {
+                        let axes = SnapAxes {
+                            x: moves_x && !held_x,
+                            y: moves_y && !held_y,
+                        };
+                        if !moves_x && !moves_y || (held_x && !moves_x) || (held_y && !moves_y) {
+                            continue;
+                        }
+                        moves += 1;
+                        samples.set(0);
+                        let both =
+                            snap_edges(anchor, moving, x_span, y_span, 6, 28, &windows, luma);
+                        both_samples += samples.get();
+                        samples.set(0);
+                        let wanted = snap_edges_on(
+                            axes, anchor, moving, x_span, y_span, 6, 28, &windows, luma,
+                        );
+                        wanted_samples += samples.get();
+                        let expected = SnapResult {
+                            x: both.x.filter(|_| axes.x),
+                            y: both.y.filter(|_| axes.y),
+                        };
+                        assert_eq!(wanted, expected, "{handle:?} {raw:?} {axes:?} {ready}");
+                        if axes == SnapAxes::BOTH {
+                            assert_eq!(wanted, both);
+                        }
+                        if !axes.x && !axes.y {
+                            assert_eq!(samples.get(), 0, "{handle:?}: nothing to search");
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("{moves} moves: {both_samples} samples on both axes, {wanted_samples} wanted");
+        assert!(wanted_samples < both_samples);
     }
 }

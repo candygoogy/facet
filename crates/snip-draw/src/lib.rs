@@ -18,7 +18,8 @@ pub use document::Document;
 pub use hit::{bounds, covered_reach, distance_to_segment, hit_test};
 pub use object::{
     BLUR_DEFAULT_STRENGTH, BLUR_STRENGTHS, Blur, BlurLook, Color, INK_CHUNK, Object, ObjectId,
-    Redaction, Shape, ShapeKind, Stroke, blur_feather, blur_reach, blur_sigma, pixel_block,
+    Redaction, Shape, ShapeKind, Stroke, TextBox, blur_feather, blur_reach, blur_sigma,
+    pixel_block,
 };
 pub use palette::{HIGHLIGHTER_ALPHA, NamedColor, PALETTE, TRANSPARENT, default_style};
 pub use rotate::{

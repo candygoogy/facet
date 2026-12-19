@@ -28,18 +28,39 @@ use crate::encode::{encode_jpg, encode_png};
 /// JPEG quality of saved files.
 const JPG_QUALITY: u8 = 90;
 
+/// Which operation failed, without the file name or the encoder input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveStage {
+    /// The saving worker was unavailable.
+    Queue,
+    /// An earlier picture could not be recovered.
+    Decode,
+    /// No bytes came back from the encoder.
+    Encode,
+    /// The destination is invalid or could not be created.
+    Folder,
+    /// Could not write the temporary file.
+    Write,
+    /// Could not replace the destination.
+    Replace,
+}
+
 /// What became of a save.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveOutcome {
     /// The file was written here.
     Saved(PathBuf),
     /// Nothing was written. The preview offers "Save elsewhere" and says `kind` in
-    /// Snipping Tool's words; `reason` is for the log.
+    /// Snipping Tool's words. Keep the detailed reason out of logs.
     NeedsOtherFolder {
         /// What went wrong, in words.
         reason: String,
         /// Why, as the card tells it.
         kind: SaveFailure,
+        /// Operation that failed.
+        stage: SaveStage,
+        /// System error code when available.
+        code: Option<i32>,
     },
 }
 
@@ -70,7 +91,7 @@ pub fn encode_for_file(b: &Bitmap, format: ImageFormat) -> Vec<u8> {
 pub fn save_encoded(bytes: &[u8], folder: &Path, name: &str, format: ImageFormat) -> SaveOutcome {
     match save(bytes, folder, name, format) {
         Ok(path) => SaveOutcome::Saved(path),
-        Err((kind, reason)) => SaveOutcome::NeedsOtherFolder { reason, kind },
+        Err(outcome) => outcome,
     }
 }
 
@@ -79,24 +100,38 @@ fn save(
     folder: &Path,
     name: &str,
     format: ImageFormat,
-) -> Result<PathBuf, (SaveFailure, String)> {
+) -> Result<PathBuf, SaveOutcome> {
     std::fs::create_dir_all(folder).map_err(|e| {
         let reason = format!("cannot create the folder {}: {e}", folder.display());
-        (SaveFailure::of(&e), reason)
+        SaveOutcome::NeedsOtherFolder {
+            kind: SaveFailure::of(&e),
+            reason,
+            stage: SaveStage::Folder,
+            code: e.raw_os_error(),
+        }
     })?;
     if bytes.is_empty() {
-        return Err((
-            SaveFailure::Other,
-            format!("the picture could not be encoded as {format:?}"),
-        ));
+        return Err(SaveOutcome::NeedsOtherFolder {
+            kind: SaveFailure::Other,
+            stage: SaveStage::Encode,
+            code: None,
+            reason: format!("the picture could not be encoded as {format:?}"),
+        });
     }
     let target = folder.join(name);
     let temp = temporary_path(folder, name);
-    let written = write_new(&temp, bytes).and_then(|()| std::fs::rename(&temp, &target));
-    if let Err(e) = written {
+    let written = write_new(&temp, bytes)
+        .map_err(|e| (SaveStage::Write, e))
+        .and_then(|()| std::fs::rename(&temp, &target).map_err(|e| (SaveStage::Replace, e)));
+    if let Err((stage, e)) = written {
         let _ = std::fs::remove_file(&temp);
         let reason = format!("cannot write {}: {e}", target.display());
-        return Err((SaveFailure::of(&e), reason));
+        return Err(SaveOutcome::NeedsOtherFolder {
+            kind: SaveFailure::of(&e),
+            reason,
+            stage,
+            code: e.raw_os_error(),
+        });
     }
     Ok(target)
 }
@@ -141,7 +176,9 @@ pub fn save_as_dialog_in(
     suggested: &str,
     folder: Option<&Path>,
 ) -> Option<(PathBuf, ImageFormat)> {
-    let _com = Com::init(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
+    let _com = Com::init(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+        .inspect_err(|e| dialog_error("init", e))
+        .ok()?;
     let folder_name = folder.map(wide_path);
     let png_name = wide("PNG file");
     let png_spec = wide("*.png");
@@ -164,12 +201,25 @@ pub fn save_as_dialog_in(
     // outlives the dialog; `owner` is a window handle given by the caller, and a stale one
     // only makes `Show` fail.
     unsafe {
-        let dialog: IFileSaveDialog =
-            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        dialog.SetFileTypes(&types).ok()?;
-        dialog.SetFileTypeIndex(1).ok()?;
-        dialog.SetDefaultExtension(PCWSTR(png_ext.as_ptr())).ok()?;
-        dialog.SetFileName(PCWSTR(file_name.as_ptr())).ok()?;
+        let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)
+            .inspect_err(|e| dialog_error("create", e))
+            .ok()?;
+        dialog
+            .SetFileTypes(&types)
+            .inspect_err(|e| dialog_error("configure", e))
+            .ok()?;
+        dialog
+            .SetFileTypeIndex(1)
+            .inspect_err(|e| dialog_error("configure", e))
+            .ok()?;
+        dialog
+            .SetDefaultExtension(PCWSTR(png_ext.as_ptr()))
+            .inspect_err(|e| dialog_error("configure", e))
+            .ok()?;
+        dialog
+            .SetFileName(PCWSTR(file_name.as_ptr()))
+            .inspect_err(|e| dialog_error("configure", e))
+            .ok()?;
         // A folder that is gone or cannot be parsed only loses the suggestion.
         if let Some(name) = &folder_name
             && let Ok(item) =
@@ -177,17 +227,37 @@ pub fn save_as_dialog_in(
         {
             let _ = dialog.SetFolder(&item);
         }
-        let options = dialog.GetOptions().ok()?;
+        let options = dialog
+            .GetOptions()
+            .inspect_err(|e| dialog_error("configure", e))
+            .ok()?;
         dialog
             .SetOptions(options | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM)
+            .inspect_err(|e| dialog_error("configure", e))
             .ok()?;
         // Cancelling gives an error too.
-        dialog.Show(parent).ok()?;
-        let item = dialog.GetResult().ok()?;
-        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        if let Err(e) = dialog.Show(parent) {
+            if cancelled(e.code()) {
+                tracing::info!("save dialog cancelled");
+            } else {
+                dialog_error("show", &e);
+            }
+            return None;
+        }
+        let item = dialog
+            .GetResult()
+            .inspect_err(|e| dialog_error("result", e))
+            .ok()?;
+        let raw = item
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .inspect_err(|e| dialog_error("path", e))
+            .ok()?;
         let path = raw.to_string();
         CoTaskMemFree(Some(raw.0.cast_const().cast()));
-        let path = PathBuf::from(path.ok()?);
+        let path = PathBuf::from(
+            path.inspect_err(|_| tracing::warn!(stage = "name", "save dialog failed"))
+                .ok()?,
+        );
         let by_type = match dialog.GetFileTypeIndex() {
             Ok(2) => ImageFormat::Jpg,
             _ => ImageFormat::Png,
@@ -195,6 +265,14 @@ pub fn save_as_dialog_in(
         let format = format_of(&path).unwrap_or(by_type);
         Some((path, format))
     }
+}
+
+fn cancelled(code: windows::core::HRESULT) -> bool {
+    code == windows::Win32::Foundation::ERROR_CANCELLED.to_hresult()
+}
+
+fn dialog_error(stage: &'static str, error: &windows::core::Error) {
+    tracing::warn!(stage, code = error.code().0, "save dialog failed");
 }
 
 /// The Save as dialog for a video: one file type, "MP4 video" (`*.mp4`), opened in `folder`.
@@ -299,6 +377,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn only_a_cancelled_dialog_is_an_expected_exit() {
+        use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, ERROR_CANCELLED};
+        assert!(cancelled(ERROR_CANCELLED.to_hresult()));
+        assert!(!cancelled(E_FAIL));
+        assert!(!cancelled(E_ACCESSDENIED));
     }
 
     #[test]

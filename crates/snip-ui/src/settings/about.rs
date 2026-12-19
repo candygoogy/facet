@@ -40,7 +40,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let logs_text: SharedString = m
         .logs_note
         .clone()
-        .unwrap_or_else(|| "Diagnostic logs from the last 7 days".into());
+        .unwrap_or_else(|| "Recent diagnostic logs".into());
     let licences_text: SharedString = m
         .licences_note
         .clone()

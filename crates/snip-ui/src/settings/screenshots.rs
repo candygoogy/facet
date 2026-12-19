@@ -509,7 +509,10 @@ fn open_folder(model: &Entity<Model>, path: &Path, cx: &mut App) {
                 cx.update(|cx| cx.open_with_system(&path));
             }
             Err(e) => {
-                tracing::warn!("settings: cannot make {}: {e}", path.display());
+                tracing::warn!(
+                    code = e.raw_os_error(),
+                    "settings: cannot create screenshots folder"
+                );
                 let message = match Cause::of(&e) {
                     Cause::NoAccess => "Facet can\u{2019}t create it there. Choose another folder.",
                     Cause::DiskFull => DISK_FULL,

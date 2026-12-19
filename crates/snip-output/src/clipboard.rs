@@ -95,6 +95,14 @@ pub fn copy_image_then(
     b: Arc<Bitmap>,
     done: impl FnOnce(Result<(), ClipError>) + Send + 'static,
 ) -> ClipPng {
+    copy_image_timed(b, move |result, _| done(result))
+}
+
+/// Like [`copy_image_then`], delivering this request's measurements alongside its result.
+pub fn copy_image_timed(
+    b: Arc<Bitmap>,
+    done: impl FnOnce(Result<(), ClipError>, PlaceSteps) + Send + 'static,
+) -> ClipPng {
     let png = ClipPng::default();
     hand_over(
         Content::Image(Dib::Of(b), png.clone()),
@@ -111,6 +119,15 @@ pub fn copy_dib_then(
     block: DibBlock,
     picture: PictureReceiver,
     done: impl FnOnce(Result<(), ClipError>) + Send + 'static,
+) -> ClipPng {
+    copy_dib_timed(block, picture, move |result, _| done(result))
+}
+
+/// Like [`copy_dib_then`], delivering this request's measurements alongside its result.
+pub fn copy_dib_timed(
+    block: DibBlock,
+    picture: PictureReceiver,
+    done: impl FnOnce(Result<(), ClipError>, PlaceSteps) + Send + 'static,
 ) -> ClipPng {
     let png = ClipPng::default();
     hand_over(
@@ -143,7 +160,7 @@ impl ClipPng {
     }
 }
 
-/// How the latest copy went on the owner thread, step by step ([`last_place_steps`]), for
+/// How this copy went on the owner thread, delivered with its result for
 /// Core's `capture: on the clipboard` line. `*_ms` are milliseconds.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PlaceSteps {
@@ -167,25 +184,8 @@ pub struct PlaceSteps {
     pub close_ms: f64,
     /// Handing the PNG to its encoder (with the encoder thread's start on its first use).
     pub png_ms: f64,
-}
-
-/// The steps of the latest copy, written by the owner thread before it answers.
-static LAST_STEPS: Mutex<PlaceSteps> = Mutex::new(PlaceSteps {
-    started_owner: false,
-    wait_ms: 0.0,
-    open_ms: 0.0,
-    open_retries: 0,
-    empty_ms: 0.0,
-    other_owner: false,
-    set_ms: 0.0,
-    close_ms: 0.0,
-    png_ms: 0.0,
-});
-
-/// How the latest copy went, step by step. Read it once the copy has answered: the owner
-/// thread writes it just before.
-pub fn last_place_steps() -> PlaceSteps {
-    *lock(&LAST_STEPS)
+    /// Whether DIBV5 was placed even when registering delayed PNG then failed.
+    pub dib_placed: bool,
 }
 
 /// Starts the owner thread (with its window) and the PNG encoder's thread now, at an idle
@@ -266,27 +266,88 @@ pub fn read_image() -> Option<Bitmap> {
 /// or holds no picture this reads. It may wait for another program to render a delayed
 /// format, and decodes the whole picture: call it off the UI thread.
 pub fn paste_image() -> Option<Bitmap> {
-    let open = open_clipboard(None).ok()?;
-    picture_of(
-        || open.bytes(png_format()),
-        || open.bytes(u32::from(CF_DIBV5.0)),
-        || open.bytes(u32::from(CF_DIB.0)),
+    paste_result().ok().map(|(b, _)| b)
+}
+
+/// The last useful reason no supported format yielded an image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteFailure {
+    /// Opening the clipboard exhausted its retries.
+    Busy,
+    /// None of the picture formats was offered.
+    Empty,
+    /// Windows could not return a listed format.
+    Read,
+    /// The offered data did not decode.
+    Invalid,
+}
+
+/// Read lazily, preserving the original PNG, DIBV5 and DIB preference.
+pub fn paste_result() -> Result<(Bitmap, &'static str), PasteFailure> {
+    let open = open_clipboard(None).map_err(|e| match e {
+        ClipError::Busy => PasteFailure::Busy,
+        ClipError::Win(_) => PasteFailure::Read,
+    })?;
+    let read = |format| {
+        if let Some(bytes) = open.bytes(format) {
+            return Ok(Some(bytes));
+        }
+        // SAFETY: only query the format we just failed to obtain. No rendering.
+        if unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(format) }
+            .is_ok()
+        {
+            Err(PasteFailure::Read)
+        } else {
+            Ok(None)
+        }
+    };
+    read_picture(
+        || read(png_format()),
+        || read(u32::from(CF_DIBV5.0)),
+        || read(u32::from(CF_DIB.0)),
     )
 }
 
-/// The picture of the first of the clipboard's forms, asked for in this order, that holds
-/// one: `png`, then `dibv5`, then `dib` (only asked for when needed, since asking renders a
-/// delayed format).
+fn read_picture<B: AsRef<[u8]>>(
+    png: impl FnOnce() -> Result<Option<B>, PasteFailure>,
+    dibv5: impl FnOnce() -> Result<Option<B>, PasteFailure>,
+    dib: impl FnOnce() -> Result<Option<B>, PasteFailure>,
+) -> Result<(Bitmap, &'static str), PasteFailure> {
+    let mut why = PasteFailure::Empty;
+    let mut decode = |data: Result<Option<B>, PasteFailure>, format: &'static str| {
+        let bytes = match data {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return None,
+            Err(e) => {
+                why = e;
+                return None;
+            }
+        };
+        let picture = if format == "png" {
+            decode_png(bytes.as_ref())
+        } else {
+            decode_dib(bytes.as_ref())
+        };
+        why = PasteFailure::Invalid;
+        picture
+            .filter(|b| b.size.w > 0 && b.size.h > 0)
+            .map(|b| (b, format))
+    };
+    decode(png(), "png")
+        .or_else(|| decode(dibv5(), "dibv5"))
+        .or_else(|| decode(dib(), "dib"))
+        .ok_or(why)
+}
+
+#[cfg(test)]
 fn picture_of<B: AsRef<[u8]>>(
     png: impl FnOnce() -> Option<B>,
     dibv5: impl FnOnce() -> Option<B>,
     dib: impl FnOnce() -> Option<B>,
 ) -> Option<Bitmap> {
-    png()
-        .and_then(|b| decode_png(b.as_ref()))
-        .or_else(|| dibv5().and_then(|b| decode_dib(b.as_ref())))
-        .or_else(|| dib().and_then(|b| decode_dib(b.as_ref())))
-        .filter(|b| b.size.w > 0 && b.size.h > 0)
+    read_picture(|| Ok(png()), || Ok(dibv5()), || Ok(dib()))
+        .ok()
+        .map(|(b, _)| b)
 }
 
 /// The Unicode text on the clipboard, up to its terminating zero, for tests. `None` if the
@@ -508,16 +569,20 @@ impl PngSource {
 }
 
 /// What a copy's result is handed to.
-type Answer = Box<dyn FnOnce(Result<(), ClipError>) + Send>;
+type Answer = Box<dyn FnOnce(Result<(), ClipError>, PlaceSteps) + Send>;
 
 /// Where a copy's result goes. Answers exactly once: a reply dropped unanswered (the owner
 /// thread ended first) answers that the thread did not answer.
 struct Reply(Option<Answer>);
 
 impl Reply {
-    fn give(mut self, result: Result<(), ClipError>) {
+    fn give(self, result: Result<(), ClipError>) {
+        self.measured(result, PlaceSteps::default());
+    }
+
+    fn measured(mut self, result: Result<(), ClipError>, steps: PlaceSteps) {
         if let Some(f) = self.0.take() {
-            f(result);
+            f(result, steps);
         }
     }
 }
@@ -525,11 +590,10 @@ impl Reply {
 impl Drop for Reply {
     fn drop(&mut self) {
         if let Some(f) = self.0.take() {
-            f(Err(WinError::new(
-                "clipboard: owner thread did not answer",
-                E_FAIL.0,
-            )
-            .into()));
+            f(
+                Err(WinError::new("clipboard: owner thread did not answer", E_FAIL.0).into()),
+                PlaceSteps::default(),
+            );
         }
     }
 }
@@ -737,7 +801,7 @@ fn send(content: Content) -> Result<(), ClipError> {
     let (answer, answered) = mpsc::channel();
     hand_over(
         content,
-        Reply(Some(Box::new(move |result| {
+        Reply(Some(Box::new(move |result, _| {
             let _ = answer.send(result);
         }))),
     );
@@ -819,8 +883,7 @@ fn owner_thread(ready: &Sender<Result<isize, WinError>>, inbox: &Receiver<Reques
                     ..PlaceSteps::default()
                 };
                 let result = place(hwnd, request.content, &mut steps);
-                *lock(&LAST_STEPS) = steps;
-                request.answer.give(result);
+                request.answer.measured(result, steps);
             }
             continue;
         }
@@ -895,7 +958,7 @@ unsafe extern "system" fn owner_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             if u32::try_from(wp.0).ok() == Some(png_format())
                 && let Some(pending) = PENDING.take()
             {
-                place_png(pending);
+                place_png(pending, "request");
             }
             LRESULT(0)
         }
@@ -924,13 +987,33 @@ unsafe extern "system" fn owner_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 }
 
 /// Places a delayed PNG; the clipboard is open (by the asker, or by [`render_all`]).
-fn place_png(pending: PendingPng) {
+fn place_png(pending: PendingPng, trigger: &'static str) {
+    let start = Instant::now();
     let bytes = pending.bytes();
+    let wait_ms = ms_since(start);
     if bytes.is_empty() {
+        tracing::warn!(trigger, wait_ms, stage = "bytes", "png delivery failed");
         return;
     }
-    if let Ok(memory) = global_with(bytes.len(), |out| out.copy_from_slice(&bytes)) {
-        let _ = put(png_format(), memory);
+    match global_with(bytes.len(), |out| out.copy_from_slice(&bytes)) {
+        Err(e) => tracing::warn!(
+            trigger,
+            wait_ms,
+            stage = "allocate",
+            code = e.code,
+            "png delivery failed"
+        ),
+        Ok(memory) => {
+            if let Err(e) = put(png_format(), memory) {
+                tracing::warn!(
+                    trigger,
+                    wait_ms,
+                    stage = "put",
+                    code = e.code,
+                    "png delivery failed"
+                );
+            }
+        }
     }
 }
 
@@ -941,11 +1024,12 @@ fn render_all(hwnd: HWND) {
         return;
     };
     let Ok(_open) = open_clipboard(Some(hwnd)) else {
+        tracing::warn!(trigger = "shutdown", stage = "open", "png delivery failed");
         return;
     };
     // SAFETY: the clipboard is open on this thread.
     if unsafe { GetClipboardOwner() }.ok() == Some(hwnd) {
-        place_png(pending);
+        place_png(pending, "shutdown");
     }
 }
 
@@ -963,8 +1047,12 @@ fn place(hwnd: HWND, content: Content, steps: &mut PlaceSteps) -> Result<(), Cli
             };
             let memory = block.into_global();
             let t = Instant::now();
-            let open = open_clipboard(Some(hwnd))?;
+            let open = open_clipboard(Some(hwnd));
             steps.open_ms = ms_since(t);
+            if open.is_err() {
+                steps.open_retries = RETRY_GAPS.len() as u32;
+            }
+            let open = open?;
             steps.open_retries = open.retries;
             let t = Instant::now();
             // SAFETY: the clipboard is open on this thread.
@@ -975,6 +1063,7 @@ fn place(hwnd: HWND, content: Content, steps: &mut PlaceSteps) -> Result<(), Cli
             steps.empty_ms = ms_since(t);
             let t = Instant::now();
             put(u32::from(CF_DIBV5.0), memory)?;
+            steps.dib_placed = true;
             put_delayed(png_format())?;
             steps.set_ms = ms_since(t);
             // Release the clipboard before spawning the background PNG encoder so pasting
@@ -1039,16 +1128,25 @@ impl Drop for Opened {
     }
 }
 
+fn open_failure(code: windows::core::HRESULT) -> ClipError {
+    use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_BUSY};
+    if code == E_ACCESSDENIED || code == ERROR_BUSY.to_hresult() {
+        ClipError::Busy
+    } else {
+        ClipError::Win(WinError::new("OpenClipboard", code.0))
+    }
+}
+
 /// Opens the clipboard for `owner`, retrying a busy one after each of [`RETRY_GAPS`].
 fn open_clipboard(owner: Option<HWND>) -> Result<Opened, ClipError> {
     let mut retries = 0;
     loop {
         // SAFETY: `owner` is our own window or none.
-        if unsafe { OpenClipboard(owner) }.is_ok() {
+        let Err(error) = (unsafe { OpenClipboard(owner) }) else {
             return Ok(Opened { retries });
-        }
+        };
         let Some(gap) = RETRY_GAPS.get(retries as usize) else {
-            return Err(ClipError::Busy);
+            return Err(open_failure(error.code()));
         };
         std::thread::sleep(*gap);
         retries += 1;
@@ -2020,7 +2118,7 @@ mod tests {
 
     fn counting() -> (Reply, Receiver<Result<(), ClipError>>) {
         let (tx, rx) = mpsc::channel();
-        let reply = Reply(Some(Box::new(move |r| {
+        let reply = Reply(Some(Box::new(move |r, _| {
             let _ = tx.send(r);
         })));
         (reply, rx)
@@ -2201,6 +2299,49 @@ mod tests {
         let newer = PendingPng::start(PngSource::Ready(Arc::clone(&b)), ClipPng::default());
         drop(older);
         assert!(!newer.bytes().is_empty());
+    }
+
+    #[test]
+    fn paste_failures_distinguish_empty_read_and_invalid() {
+        assert!(matches!(
+            open_failure(windows::Win32::Foundation::E_ACCESSDENIED),
+            ClipError::Busy
+        ));
+        assert!(
+            matches!(open_failure(E_INVALIDARG), ClipError::Win(e) if e.code == E_INVALIDARG.0)
+        );
+        let absent = || Ok(None::<Vec<u8>>);
+        assert_eq!(
+            read_picture(absent, absent, absent).err(),
+            Some(PasteFailure::Empty)
+        );
+        assert_eq!(
+            read_picture(|| Err(PasteFailure::Read), absent, absent).err(),
+            Some(PasteFailure::Read)
+        );
+        assert_eq!(
+            read_picture(absent, absent, || Ok(Some(vec![0]))).err(),
+            Some(PasteFailure::Invalid)
+        );
+    }
+
+    #[test]
+    fn replies_keep_their_own_steps() {
+        let (tx, rx) = mpsc::channel();
+        for n in [1, 3] {
+            let tx = tx.clone();
+            let reply = Reply(Some(Box::new(move |_, steps| {
+                let _ = tx.send(steps.open_retries);
+            })));
+            reply.measured(
+                Ok(()),
+                PlaceSteps {
+                    open_retries: n,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [1, 3]);
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub fn bounds(o: &Object) -> RectF {
                 line
             }
         }
+        Object::Text(t) => upright(t.rect),
         Object::Redaction(r) => r.rect,
         // A blur paints its feather band too, outside its box.
         Object::Blur(b) => upright(b.rect).grow(feather(b)),
@@ -119,6 +120,7 @@ fn hits(entry: &Stamped, p: PointF, tolerance: f32) -> bool {
             shape_hit(s, rotate_about(p, s.centre(), -s.angle), tolerance)
         }
         Object::Shape(s) => shape_hit(s, p, tolerance),
+        Object::Text(t) => inside(upright(t.rect).grow(tolerance), p),
         Object::Redaction(r) => inside(upright(r.rect), p),
         Object::Blur(b) => inside(upright(b.rect).grow(tolerance), p),
     }

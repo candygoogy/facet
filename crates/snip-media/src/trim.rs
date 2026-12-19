@@ -144,7 +144,7 @@ pub fn trim_by(
     if let Err(e) = &result {
         let _ = std::fs::remove_file(&temp);
         if !matches!(e, MediaError::Cancelled) {
-            tracing::warn!("trim of {} failed: {e}", src.display());
+            tracing::warn!(cause = e.category(), "trim failed");
         }
     }
     if let Some(old) = given_up {

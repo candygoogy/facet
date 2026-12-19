@@ -9,13 +9,14 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use snip_geometry::{RawPart, Rect, Zone, clip_parts_to_ancestors};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{E_ACCESSDENIED, HWND};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     AutomationElementMode_None, CUIAutomation8, IUIAutomation, IUIAutomation2,
     IUIAutomationCacheRequest, IUIAutomationElement, TreeScope_Subtree,
-    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_GroupControlTypeId,
-    UIA_IsOffscreenPropertyId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
+    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_E_ELEMENTNOTAVAILABLE,
+    UIA_E_TIMEOUT, UIA_GroupControlTypeId, UIA_IsOffscreenPropertyId, UIA_ToolBarControlTypeId,
+    UIA_ToolTipControlTypeId,
 };
 use windows::core::Interface;
 
@@ -23,8 +24,18 @@ use windows::core::Interface;
 /// child-window zones.
 pub const DEADLINE: Duration = Duration::from_millis(150);
 
-/// At most this many elements are read from one snapshot.
+/// At most this many raw parts are kept from one snapshot.
 pub const MAX_ELEMENTS: i32 = 4000;
+
+// Allow skipped siblings without letting a mostly offscreen list run unbounded.
+const MAX_VISITS: usize = 2 * MAX_ELEMENTS as usize;
+const CLOCK_BATCH: usize = 64;
+
+pub(crate) struct Snapshot<T> {
+    pub parts: Vec<T>,
+    /// A budget stopped the walk. A short prefix is no evidence of a cold provider.
+    pub truncated: bool,
+}
 
 /// The smallest part offered, in pixels on each side.
 pub const MIN_PART_PX: u32 = snip_geometry::MIN_ZONE_SIDE_PX;
@@ -34,6 +45,13 @@ pub(crate) enum View {
     Controls,
     Groups,
     Browser(Rect),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadError {
+    Inaccessible,
+    Unavailable,
+    TimedOut,
 }
 
 /// Cached UI Automation timeout value (in ms) confirmed applied to both
@@ -64,6 +82,7 @@ impl TimeoutCache {
 /// A UI Automation client, made once on a thread in COM's multithreaded apartment and used
 /// only there.
 pub(crate) struct Client {
+    pub(crate) reads: Option<std::sync::Arc<crate::zone_progress::Reads>>,
     uia: IUIAutomation,
     uia2: Option<IUIAutomation2>,
     timeout_ms: TimeoutCache,
@@ -139,6 +158,7 @@ impl Client {
             let extra = uia.CreateOrCondition(&group, &toolbar)?;
             group_cache.SetTreeFilter(&uia.CreateOrCondition(&view, &extra)?)?;
             Ok(Client {
+                reads: None,
                 uia,
                 uia2,
                 timeout_ms,
@@ -163,8 +183,7 @@ impl Client {
     /// The parts of top-level window `hwnd` clipped to every UIA ancestor's rect and to
     /// `clip` (the window's visible frame clipped to the screen), on screen and passing
     /// [`snip_geometry::zone_large_enough`], in pre-order (a later sibling is on top of an
-    /// earlier one it overlaps). `None` when the application does not answer, or not before
-    /// `deadline`.
+    /// earlier one it overlaps). A timeout can be retried on demand.
     pub(crate) fn snapshot(
         &self,
         hwnd: HWND,
@@ -173,7 +192,7 @@ impl Client {
         scale: u32,
         view: View,
         deadline: Instant,
-    ) -> Option<Vec<Zone>> {
+    ) -> Result<Snapshot<Zone>, ReadError> {
         let include_groups = !matches!(view, View::Controls);
         let cache = if include_groups {
             &self.group_cache
@@ -185,24 +204,26 @@ impl Client {
             _ => None,
         };
         let mut raw = self.raw_parts_until(hwnd, cache, page, deadline)?;
-        correct_host_bounds(&mut raw, clip, children, scale);
-        let mut parts = clip_parts_to_ancestors(clip, &raw);
+        correct_host_bounds(&mut raw.parts, clip, children, scale);
+        let mut parts = clip_parts_to_ancestors(clip, &raw.parts);
         if include_groups {
             filter_web_groups(&mut parts, scale);
         }
-        Some(parts)
+        Ok(Snapshot {
+            parts,
+            truncated: raw.truncated,
+        })
     }
 
     /// The bounding rectangles of window `hwnd`'s parts as the application gives them (on
     /// screen, tooltips left out; the window's own element is not among them), unclipped,
-    /// for [`crate::windows`] to find what a window with a clear margin shows. `None` as
-    /// for [`Client::snapshot`].
+    /// for [`crate::windows`] to find what a window with a clear margin shows.
+    /// Don't narrow a window to an incomplete prefix.
     pub(crate) fn part_rects(&self, hwnd: HWND) -> Option<impl Iterator<Item = Rect>> {
-        Some(
-            self.raw_parts_until(hwnd, &self.cache, None, Instant::now() + DEADLINE)?
-                .into_iter()
-                .map(|p| p.rect),
-        )
+        let raw = self
+            .raw_parts_until(hwnd, &self.cache, None, Instant::now() + DEADLINE)
+            .ok()?;
+        (!raw.truncated).then(|| raw.parts.into_iter().map(|p| p.rect))
     }
 
     /// The parts of `hwnd` in pre-order with their parents, unclipped, bounded by `deadline`.
@@ -212,35 +233,104 @@ impl Client {
         cache: &IUIAutomationCacheRequest,
         page: Option<Rect>,
         deadline: Instant,
-    ) -> Option<Vec<RawPart>> {
-        let ms = remaining_timeout_ms(Instant::now(), deadline)?;
-        self.set_timeout_ms(ms);
-        // SAFETY: plain COM call on the thread that made the client; the handle is only
-        // passed on, and a closed window makes the call fail.
-        let root = unsafe { self.uia.ElementFromHandleBuildCache(hwnd, cache) }.ok()?;
-        if Instant::now() > deadline {
-            return None;
+    ) -> Result<Snapshot<RawPart>, ReadError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let start = Instant::now();
+        let stats = self.reads.as_deref();
+        if let Some(r) = stats {
+            r.started.fetch_add(1, Relaxed);
         }
-        Some(walk(&root, page, push_cached_children, cached_part))
+        let result = (|| {
+            let Some(ms) = remaining_timeout_ms(start, deadline) else {
+                if let Some(r) = stats {
+                    r.expired.fetch_add(1, Relaxed);
+                }
+                return Err(ReadError::TimedOut);
+            };
+            self.set_timeout_ms(ms);
+            if let Some(r) = stats {
+                r.configured
+                    .store(self.timeout_ms.0.get() == Some(ms), Relaxed);
+            }
+            // SAFETY: plain COM call on the thread that made the client; the handle is only
+            // passed on, and a closed window makes the call fail.
+            let root =
+                unsafe { self.uia.ElementFromHandleBuildCache(hwnd, cache) }.map_err(|e| {
+                    let code = e.code();
+                    if let Some(r) = stats {
+                        let _ = r.hr.compare_exchange(0, code.0, Relaxed, Relaxed);
+                        if code.0 as u32 == UIA_E_TIMEOUT {
+                            r.timeout.fetch_add(1, Relaxed);
+                        } else {
+                            r.failed.fetch_add(1, Relaxed);
+                        }
+                    }
+                    if code == E_ACCESSDENIED || code.0 as u32 == UIA_E_ELEMENTNOTAVAILABLE {
+                        ReadError::Inaccessible
+                    } else if code.0 as u32 == UIA_E_TIMEOUT || Instant::now() >= deadline {
+                        ReadError::TimedOut
+                    } else {
+                        ReadError::Unavailable
+                    }
+                })?;
+            walk(&root, page, cached_children, cached_part, || {
+                Instant::now() >= deadline
+            })
+        })();
+        if let Some(r) = stats {
+            let end = Instant::now();
+            if start < deadline && end >= deadline {
+                r.late.fetch_add(1, Relaxed);
+            }
+            if let Ok(snapshot) = &result {
+                if snapshot.truncated {
+                    r.capped.fetch_add(1, Relaxed);
+                }
+                r.empty.store(snapshot.parts.is_empty(), Relaxed);
+            }
+            r.max_ms
+                .fetch_max(end.duration_since(start).as_millis() as u64, Relaxed);
+            r.finished.fetch_add(1, Relaxed);
+        }
+        result
     }
 }
 
 /// The parts under `root`'s cached subtree in pre-order with their parents, at most
 /// [`MAX_ELEMENTS`]; offscreen parts and tooltips are left out with their subtrees.
-fn walk<T>(
+fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
     root: &T,
     page: Option<Rect>,
-    children: impl Fn(&T, Option<usize>, &mut Vec<(T, Option<usize>)>),
+    children: impl Fn(&T) -> Option<I>,
     read: impl Fn(&T) -> Option<(u16, Rect)>,
-) -> Vec<RawPart> {
-    let max_elements = usize::try_from(MAX_ELEMENTS).unwrap_or(0);
+    mut expired: impl FnMut() -> bool,
+) -> Result<Snapshot<RawPart>, ReadError> {
+    if expired() {
+        return Err(ReadError::TimedOut);
+    }
     let mut raw = Vec::new();
     let mut stack = Vec::new();
-    children(root, None, &mut stack);
-    while let Some((elem, parent)) = stack.pop() {
-        if raw.len() >= max_elements {
+    if let Some(cursor) = children(root) {
+        stack.push((cursor, None));
+    }
+    let mut visits = 0usize;
+    while let Some((cursor, parent)) = stack.last_mut() {
+        if cursor.len() == 0 {
+            stack.pop();
+            continue;
+        }
+        if raw.len() >= MAX_ELEMENTS as usize || visits >= MAX_VISITS {
             break;
         }
+        if visits != 0 && visits.is_multiple_of(CLOCK_BATCH) && expired() {
+            return Err(ReadError::TimedOut);
+        }
+        visits += 1;
+        // Failed GetElement calls and rejected elements both spend a visit.
+        let Some(elem) = cursor.next().flatten() else {
+            continue;
+        };
+        let parent = *parent;
         let Some((control, rect)) = read(&elem) else {
             continue;
         };
@@ -258,11 +348,17 @@ fn walk<T>(
         let inside_page = page.is_some_and(|p| {
             (parent.is_some() || control != 50_033) && rect.intersect(&p) == Some(rect)
         });
-        if raw.len() < max_elements && !inside_page {
-            children(&elem, Some(idx), &mut stack);
+        if !inside_page && let Some(cursor) = children(&elem) {
+            stack.push((cursor, Some(idx)));
         }
     }
-    raw
+    if expired() {
+        return Err(ReadError::TimedOut);
+    }
+    Ok(Snapshot {
+        parts: raw,
+        truncated: !stack.is_empty(),
+    })
 }
 
 fn cached_part(elem: &IUIAutomationElement) -> Option<(u16, Rect)> {
@@ -341,27 +437,18 @@ pub(crate) fn correct_host_bounds(raw: &mut [RawPart], frame: Rect, children: &[
     }
 }
 
-/// Pushes `elem`'s cached children onto `stack` in reverse order so popping visits them in
-/// UIA tree order (pre-order DFS, later siblings last).
-fn push_cached_children(
+/// One array per active depth. Fetch each sibling only when DFS reaches it.
+fn cached_children(
     elem: &IUIAutomationElement,
-    parent: Option<usize>,
-    stack: &mut Vec<(IUIAutomationElement, Option<usize>)>,
-) {
+) -> Option<impl ExactSizeIterator<Item = Option<IUIAutomationElement>> + use<>> {
     // SAFETY: reads cached children from the in-process snapshot on the same MTA thread.
-    let Ok(children) = (unsafe { elem.GetCachedChildren() }) else {
-        return;
-    };
+    let children = unsafe { elem.GetCachedChildren() }.ok()?;
     // SAFETY: a cached read of the array the call above returned, on the same thread.
-    let Ok(len) = (unsafe { children.Length() }) else {
-        return;
-    };
-    for i in (0..len).rev() {
+    let len = unsafe { children.Length() }.ok()?;
+    Some((0..len).map(move |i| {
         // SAFETY: `i` is in `0..len`.
-        if let Ok(child) = unsafe { children.GetElement(i) } {
-            stack.push((child, parent));
-        }
-    }
+        unsafe { children.GetElement(i) }.ok()
+    }))
 }
 
 #[cfg(test)]
@@ -569,6 +656,73 @@ mod tests {
     }
 
     #[test]
+    fn wide_walk_bounds_fetches_even_when_most_siblings_are_offscreen() {
+        for visible in [true, false] {
+            let fetched = Cell::new(0);
+            let children = |&id: &i32| {
+                (id == 0).then(|| {
+                    (1..20_001).map(|i| {
+                        fetched.set(fetched.get() + 1);
+                        Some(i)
+                    })
+                })
+            };
+            let read = |&i: &i32| (visible || i % 100 == 0).then_some((i as u16, Rect::default()));
+            let snapshot = walk(&0, None, children, read, || false).unwrap();
+            assert!(
+                snapshot
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .all(|(i, part)| usize::from(part.control)
+                        == (i + 1) * if visible { 1 } else { 100 })
+            );
+            assert!(snapshot.truncated);
+            assert_eq!(snapshot.parts.len(), if visible { 4000 } else { 80 });
+            assert_eq!(fetched.get(), if visible { 4000 } else { 8000 });
+            fetched.set(0);
+            let mut checks = 0;
+            let late = walk(&0, None, children, read, || {
+                checks += 1;
+                checks == 2
+            });
+            assert!(matches!(late, Err(ReadError::TimedOut)));
+            assert_eq!(fetched.get(), CLOCK_BATCH);
+        }
+    }
+
+    #[test]
+    fn exact_cap_is_complete_but_failed_fetches_still_spend_visits() {
+        for (len, failed) in [(MAX_ELEMENTS, false), (100_000, true)] {
+            let count = Cell::new(0);
+            let result = walk(
+                &0,
+                None,
+                |&id| {
+                    (id == 0).then(|| {
+                        (1..len + 1).map(|id| {
+                            count.set(count.get() + 1);
+                            (!failed).then_some(id)
+                        })
+                    })
+                },
+                |_| Some((1, Rect::default())),
+                || false,
+            )
+            .unwrap();
+            assert_eq!(result.truncated, failed);
+            assert_eq!(
+                count.get(),
+                if failed {
+                    MAX_VISITS
+                } else {
+                    MAX_ELEMENTS as usize
+                }
+            );
+        }
+    }
+
+    #[test]
     fn a_delivered_page_cannot_exhaust_the_browser_walk_before_the_tabs() {
         // As in Edge, the tab strip follows the page in tree order. A pane
         // at the root may still have its bounds corrected, and a wrapper
@@ -584,12 +738,15 @@ mod tests {
             bottom: 40,
             ..page
         };
-        let children = |&id: &i32, parent, stack: &mut Vec<_>| match id {
-            0 => stack.push((1, parent)),
-            1 => stack.extend([(3, parent), (2, parent)]),
-            2 => stack.extend((5..5 + MAX_ELEMENTS).map(|i| (i, parent))),
-            3 => stack.push((4, parent)),
-            _ => {}
+        let children = |&id: &i32| {
+            let ids = match id {
+                0 => 1..2,
+                1 => 2..4,
+                2 => 5..5 + MAX_ELEMENTS,
+                3 => 4..5,
+                _ => return None,
+            };
+            Some(ids.map(Some))
         };
         let read = |&id: &i32| {
             Some(match id {
@@ -600,10 +757,12 @@ mod tests {
                 _ => (50_026, page),
             })
         };
-        let full = walk(&0, None, children, read);
+        let full = walk(&0, None, children, read, || false).unwrap().parts;
         assert_eq!(full.len(), MAX_ELEMENTS as usize);
         assert_eq!(full.last().unwrap().control, 50_026);
-        let browser = walk(&0, Some(page), children, read);
+        let browser = walk(&0, Some(page), children, read, || false).unwrap();
+        assert!(!browser.truncated);
+        let browser = browser.parts;
         assert_eq!(browser.len(), 4);
         assert_eq!(browser[3].rect, strip);
         assert_eq!(browser[3].parent, Some(2));

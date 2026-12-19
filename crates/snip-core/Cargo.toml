@@ -41,8 +41,6 @@ snip-win = { path = "../snip-win" }
 # expansion refers to `::windows_core`.
 windows-core.workspace = true
 tracing.workspace = true
-tracing-appender.workspace = true
-tracing-subscriber.workspace = true
 
 [dependencies.windows]
 workspace = true

@@ -48,7 +48,7 @@ fn control_rect(bar: &Bar, id: ControlId) -> Rect {
 #[test]
 fn text_tools_hidden_off_and_on() {
     use ControlId::*;
-    let drawing = [Select, Pen, Highlighter, Eraser, Shapes, Blur];
+    let drawing = [Select, Pen, Highlighter, Eraser, Shapes, AddText, Blur];
 
     let hidden = toolbar(ToolbarKind::Overlay, TextTools::Hidden);
     assert_eq!(
@@ -490,13 +490,13 @@ fn a_qr_chip_s_copy_confirms_a_copy_with_the_check() {
 /// right.
 fn redact_flyout_picture() -> snip_geometry::Bitmap {
     let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 1424, h: 300 };
+    let size = Size { w: 1568, h: 300 };
     let mut t = r.offscreen(size).unwrap();
     let style = default_style();
     let mut p = t.begin().unwrap();
     p.clear([0x80, 0x80, 0x80, 0xff]);
-    for (dark, x) in [(true, 8), (false, 720)] {
-        let bounds = rect(x - 8, 0, x + 704, size.h as i32);
+    for (dark, x) in [(true, 8), (false, 792)] {
+        let bounds = rect(x - 8, 0, x + 776, size.h as i32);
         let bar = markup_toolbar(
             ToolbarKind::Overlay,
             100,

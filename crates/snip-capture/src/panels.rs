@@ -129,8 +129,12 @@ pub(super) fn band_cards(grid: &LumaGrid, bounds: Rect, window: Rect, scale: u32
         return Vec::new();
     };
     let mut out = vec![first];
-    out.extend(foot.neighbour(first, 1));
-    out.extend(foot.neighbour(first, -1));
+    for d in [1, -1] {
+        if let Some(mut other) = foot.neighbour(first, d) {
+            foot.check_tops(&mut out[0], &mut other);
+            out.push(other);
+        }
+    }
     out
 }
 
@@ -207,8 +211,8 @@ impl Foot<'_> {
         // A walk can climb on over what lies behind, though (light text on a dark window,
         // in nearly the card's shade and ending on its side, steps against the outside row
         // after row): only a walk that the card's own fill backs on both sides counts, and
-        // the highest of those is where the sides end. The fill is each side's as its foot
-        // shows it, which is surely the card.
+        // even that can happen over a page close to the fill's shade. Keep the other
+        // endpoints too, so one side cannot move the whole search above the card.
         // Once such a walk has gone up the whole side, the others start a little below
         // where it stopped instead of at the foot. They differ from a walk all the way up
         // only where that one would have broken further down. Never below a walk the fill
@@ -216,7 +220,9 @@ impl Foot<'_> {
         // there the card came out as tall as the text behind it ran (2026-12-17).
         let foot = yl.max(yr);
         let sides = self.fill_sides((xl, yl), (xr, yr));
-        let mut straight = i32::MAX;
+        // Keep the two highest. One can follow a letter, but the two outer
+        // walks together still beat two inner walks stopped on a hovered row.
+        let (mut straight, mut second) = (i32::MAX, i32::MAX);
         for (x, d, y, skip) in [
             (xl, -1, yl, false),
             (xr, 1, yr, false),
@@ -224,9 +230,15 @@ impl Foot<'_> {
             (wr, 1, yr, wr == xr),
         ] {
             if !skip {
-                let walk = self.side_top(x, d, y, y.min(straight.saturating_add(self.dip(24))));
-                if walk < straight && self.backs(&sides, walk, 0, foot) {
-                    straight = walk;
+                let from = y.min(straight.saturating_add(self.dip(24)));
+                let mut walk = self.side_top(x, d, y, from);
+                // A shortcut that found no side may already have started above the card.
+                if walk == from && from < y {
+                    walk = self.side_top(x, d, y, y);
+                }
+                if walk < second && self.backs(&sides, walk, 0, foot) {
+                    second = straight.max(walk);
+                    straight = straight.min(walk);
                 }
             }
         }
@@ -235,9 +247,10 @@ impl Foot<'_> {
         if straight == i32::MAX {
             return None;
         }
+        let agreed = if second == i32::MAX { straight } else { second };
         let backed = |y: i32| self.backs(&sides, y, self.dip(4), foot);
         let fills = |y: i32| sides.iter().all(|&(x, fill)| self.like(x, y, fill));
-        let (fill_top, mut top) = self.top(xl, xr, straight, &backed, &fills)?;
+        let (fill_top, mut top) = self.top(xl, xr, [straight, agreed], &backed, &fills)?;
         // A card stands clear of its box's top as of its sides.
         if top <= r.top + 1 {
             return None;
@@ -580,40 +593,47 @@ impl Foot<'_> {
         })
     }
 
-    /// The card's top, within 28 DIP above `straight`, where its sides stop being straight
-    /// (or up to 8 DIP below it): of the rows where most columns across the middle of the
-    /// card step up out of a smooth card, the one that steps the most, then past a stroke.
-    /// A line inside the card (a separator, a focus ring) steps that way too, but has the
-    /// card's fill again just above it: it is taken only when no edge is found. Rows the
-    /// card's fill backs on both sides (`backed`) win over any other: a line of text
-    /// behind, just above the card, can step more than the card's own top.
-    ///
-    /// No row is the top that lies more than 12 DIP above where the card's fill ends on
-    /// both sides going up from `straight` (`fills`: a row holds it on both; rounded
-    /// corners end it that far under the top at most, and a card never reaches above its
-    /// own fill). Where no row shows an edge (text behind along the whole top), the top is
-    /// 2 DIP above that end, as the corners of the shell's cards put it. Where the fill
-    /// does not end (a dark card over a dark window), it bounds nothing, and with no edge
-    /// there is no telling. Gives the fill's first row and the top past the stroke.
-    fn top(
-        &self,
-        xl: i32,
-        xr: i32,
-        straight: i32,
-        backed: &dyn Fn(i32) -> bool,
-        fills: &dyn Fn(i32) -> bool,
-    ) -> Option<(i32, i32)> {
+    fn top_columns(xl: i32, xr: i32) -> [i32; 13] {
         let margin = (xr - xl) * 15 / 100;
-        let xs: Vec<i32> = (0..=12)
-            .map(|k| xl + margin + (xr - xl - 2 * margin) * k / 12)
-            .collect();
-        let below = self.dip(4);
-        // Of edges, and of lines inside the card (a separator, a focus ring: the card's
-        // fill again a little above them), the strongest; an edge wins over any line.
-        let (mut edge, mut line) = (None::<(i32, i32)>, None::<(i32, i32)>);
-        let (mut held_edge, mut held_line) = (None::<(i32, i32)>, None::<(i32, i32)>);
+        std::array::from_fn(|k| xl + margin + (xr - xl - 2 * margin) * k as i32 / 12)
+    }
+
+    /// A step out of a smooth card, and whether it continues either side of the
+    /// sampled columns. Text can hit the columns themselves with much stronger
+    /// contrast than the border, but rarely across all three pixels of each sample.
+    fn top_step(&self, xs: &[i32], y: i32) -> Option<(bool, i32)> {
+        let (row, under) = (self.row(y), self.row(y + self.dip(4)));
+        let smooth = xs
+            .iter()
+            .filter(|&&x| (self.px(row, x) - self.px(under, x)).abs() <= 8)
+            .count();
+        if smooth * 5 < xs.len() * 3 {
+            return None;
+        }
+        let over = self.row(y - 1);
+        let step = |x| (self.px(row, x) - self.px(over, x)).abs();
+        let (mut total, mut stepped) = (0, 0);
+        for &x in xs {
+            let contrast = step(x);
+            total += contrast;
+            stepped += usize::from(contrast >= 2);
+        }
+        if stepped * 4 < xs.len() * 3 {
+            return None;
+        }
+        let offset = self.dip(3);
+        let held = xs
+            .iter()
+            .filter(|&&x| step(x - offset) >= 2 && step(x) >= 2 && step(x + offset) >= 2)
+            .count();
+        Some((held * 4 >= xs.len() * 3, total))
+    }
+
+    /// Search up to 28 DIP above a side endpoint, but no more than 12 DIP above
+    /// where the card's fill ends (rounded corners). With no visible edge, infer
+    /// a top 2 DIP above that end. A page matching the fill gives no such bound.
+    fn top_limit(&self, straight: i32, fills: &dyn Fn(i32) -> bool) -> (i32, Option<i32>) {
         let highest = (self.r.top + 1).max(straight - self.dip(28));
-        // Where the fill ends going up both sides, past a few rows that do not hold it.
         let (mut ends, mut gap) = (straight, 0);
         for y in (highest..straight).rev() {
             if fills(y) {
@@ -625,31 +645,41 @@ impl Foot<'_> {
                 }
             }
         }
-        let fill_ends = ends > highest;
-        let highest = if fill_ends {
-            highest.max(ends - self.dip(12))
+        if ends > highest {
+            let limit = highest.max(ends - self.dip(12));
+            (limit, Some((ends - self.dip(2)).max(limit)))
         } else {
-            highest
-        };
-        // A side may read as straight up to the top stroke itself, or a little past the
-        // corner over what lies behind.
-        for y in (highest..=straight + self.dip(8)).rev() {
-            let (row, under) = (self.row(y), self.row(y + below));
-            let smooth = xs
-                .iter()
-                .filter(|&&x| (self.px(row, x) - self.px(under, x)).abs() <= 8)
-                .count();
-            if smooth * 5 < xs.len() * 3 {
+            (highest, None)
+        }
+    }
+
+    /// Search around the highest backed walk and, if it strayed, the next
+    /// as well. A measured border in either search beats both inferred tops.
+    /// Gives the fill's first row and the top past the stroke.
+    fn top(
+        &self,
+        xl: i32,
+        xr: i32,
+        [straight, agreed]: [i32; 2],
+        backed: &dyn Fn(i32) -> bool,
+        fills: &dyn Fn(i32) -> bool,
+    ) -> Option<(i32, i32)> {
+        let xs = Self::top_columns(xl, xr);
+        let mut best = None;
+        let mut fallback = None;
+        let mut last = self.r.top;
+        for anchor in [straight, agreed] {
+            let end = (anchor + self.dip(8)).min(self.r.bottom - 1 - self.dip(4));
+            if end <= last {
                 continue;
             }
-            let over = self.row(y - 1);
-            let (mut total, mut stepped) = (0, 0);
-            for &x in &xs {
-                let step = (self.px(row, x) - self.px(over, x)).abs();
-                total += step;
-                stepped += usize::from(step >= 2);
-            }
-            if stepped * 4 >= xs.len() * 3 {
+            let (limit, inferred) = self.top_limit(anchor, fills);
+            fallback = inferred.or(fallback);
+            for y in limit.max(last + 1)..=end {
+                let Some((continuous, total)) = self.top_step(&xs, y) else {
+                    continue;
+                };
+                // A separator or focus ring has the fill again just above it.
                 let above = y - self.dip(4);
                 let fill_above = above > self.r.top
                     && xs
@@ -658,26 +688,15 @@ impl Foot<'_> {
                         .count()
                         * 4
                         >= xs.len() * 3;
-                let keep = |best: &mut Option<(i32, i32)>| {
-                    if best.is_none_or(|(_, t)| total > t) {
-                        *best = Some((y, total));
-                    }
-                };
-                keep(if fill_above { &mut line } else { &mut edge });
-                if backed(y) {
-                    keep(if fill_above {
-                        &mut held_line
-                    } else {
-                        &mut held_edge
-                    });
-                }
+                // Among otherwise equal borders, prefer one near the corners
+                // to a stronger rule across the page behind them.
+                let near = y >= agreed - self.dip(12);
+                let rank = (backed(y), !fill_above, continuous, near, total);
+                best = best.max(Some((rank, y)));
             }
+            last = end;
         }
-        let inner = match held_edge.or(held_line).or(edge).or(line) {
-            Some((inner, _)) => inner,
-            None if fill_ends => (ends - self.dip(2)).max(highest),
-            None => return None,
-        };
+        let inner = best.map(|(_, y)| y).or(fallback)?;
         let mut top = inner;
         for k in 1..=self.dip(3) {
             let y = inner - k;
@@ -696,6 +715,30 @@ impl Foot<'_> {
             }
         }
         Some((inner, top))
+    }
+
+    /// Both sides of a card can follow text. Before joining the pair, check
+    /// for a border across each card at its own top, including any stroke.
+    /// A neighbour can guide a missing top only where that border continues.
+    fn check_tops(&self, a: &mut Rect, b: &mut Rect) {
+        if a.top == b.top {
+            return;
+        }
+        let border = |card: Rect, top: i32| {
+            if card.bottom - top < self.dip(32) {
+                return false;
+            }
+            let xs = Self::top_columns(card.left, card.right - 1);
+            (top..=top + self.dip(3)).any(|y| {
+                self.top_step(&xs, y)
+                    .is_some_and(|(continuous, _)| continuous)
+            })
+        };
+        match (border(*a, a.top), border(*b, b.top)) {
+            (true, false) if border(*b, a.top) => b.top = a.top,
+            (false, true) if border(*a, b.top) => a.top = b.top,
+            _ => {}
+        }
     }
 
     /// A card standing on the same foot as `card` beside it, towards `d`, across a gap of
@@ -1563,23 +1606,34 @@ mod tests {
         let window = rect(100, 100, 577, 600);
         let card = rect(119, 119, 559, 581);
         let ring = rect(card.left + 6, card.top + 8, card.right - 6, card.top + 70);
-        let grid = image(screen, |x, y| {
-            let p = Point { x, y };
-            if !rounded(card, 12, x, y) {
-                if y < card.top { 56 } else { 0 }
-            } else if ring.contains(p)
-                && !rect(ring.left + 4, ring.top + 4, ring.right - 4, ring.bottom - 4).contains(p)
-            {
-                if rect(ring.left + 2, ring.top + 2, ring.right - 2, ring.bottom - 2).contains(p) {
-                    15
+        for interrupted in [false, true] {
+            let grid = image(screen, |x, y| {
+                let p = Point { x, y };
+                if !rounded(card, 12, x, y) {
+                    if y >= card.top {
+                        0
+                    } else if interrupted && [189, 214, 240, 266].contains(&x) {
+                        48
+                    } else {
+                        56
+                    }
+                } else if ring.contains(p)
+                    && !rect(ring.left + 4, ring.top + 4, ring.right - 4, ring.bottom - 4)
+                        .contains(p)
+                {
+                    if rect(ring.left + 2, ring.top + 2, ring.right - 2, ring.bottom - 2)
+                        .contains(p)
+                    {
+                        15
+                    } else {
+                        255
+                    }
                 } else {
-                    255
+                    48
                 }
-            } else {
-                48
-            }
-        });
-        assert_eq!(band_cards(&grid, screen, window, 150), vec![card]);
+            });
+            assert_eq!(band_cards(&grid, screen, window, 150), vec![card]);
+        }
     }
 
     /// A line of what lies behind (a row of dark text) crosses the jump list's side a
@@ -1678,6 +1732,156 @@ mod tests {
             behind(x, y).unwrap_or(if y < 110 { 22 } else { 30 })
         });
         (grid, screen, work, [main, phone])
+    }
+
+    // Start and the 417 px phone panel on the 4K work area. The bright page shows
+    // through the gap. A dark part of the post tints the middle of Start's acrylic.
+    // Blend the edges of the 12 px corners: the side walk sees them before the
+    // very first completely straight row.
+    fn headline_scene(phone_top: i32) -> (LumaGrid, Rect, Rect, [Rect; 2]) {
+        let bounds = rect(0, 0, 3840, 2160);
+        let work = rect(0, 0, 3840, 2088);
+        let main = rect(1083, 771, 2334, 2070);
+        let phone = rect(2340, phone_top, 2757, 2070);
+        let grid = image(bounds, |x, y| {
+            if y >= work.bottom {
+                return 238;
+            }
+            let post = (1630..2030).contains(&x);
+            for c in [main, phone] {
+                if c.contains(Point { x, y }) {
+                    let dist = |p: i32, lo: i32, hi: i32| {
+                        let p = p as f32 + 0.5;
+                        p - p.clamp((lo + 12) as f32, (hi - 12) as f32)
+                    };
+                    let dx = dist(x, c.left, c.right);
+                    let dy = dist(y, c.top, c.bottom);
+                    let radius = (dx * dx + dy * dy).sqrt();
+                    let fill = if post { 226.0 } else { 241.0 };
+                    let stroke = 192.0;
+                    return (255.0 - (255.0 - stroke) * (12.5 - radius).clamp(0.0, 1.0)
+                        + (fill - stroke) * (10.5 - radius).clamp(0.0, 1.0))
+                        as u8;
+                }
+            }
+            if post && y < main.top { 60 } else { 255 }
+        });
+        (grid, bounds, work, [main, phone])
+    }
+
+    fn ink(grid: &mut LumaGrid, r: Rect, tone: u8) {
+        for y in r.top..r.bottom {
+            let start = y as usize * grid.size.w as usize + r.left as usize;
+            grid.luma[start..start + r.width() as usize].fill(tone);
+        }
+    }
+
+    // Only the strokes near the gap from two lines of text are needed. Neither
+    // line reaches even one of the 13 columns sampled for either card's top.
+    #[test]
+    fn gap_text_cannot_raise_the_phone_panel() {
+        let (mut grid, bounds, work, [main, phone]) = headline_scene(771);
+        let trace = |g: &LumaGrid| band_cards(g, bounds, work, 150);
+        assert_eq!(trace(&grid), [main, phone]);
+
+        // Upper line crosses the fill check at x=2345. The lower stem is one
+        // pixel to the right of the phone's side in the control.
+        ink(&mut grid, rect(2344, 722, 2347, 732), 28);
+        ink(&mut grid, rect(2341, 750, 2344, 756), 28);
+        assert_eq!(trace(&grid), [main, phone]);
+        ink(&mut grid, rect(2341, 750, 2344, 756), 255);
+        ink(&mut grid, rect(2340, 750, 2343, 756), 28);
+
+        let cards = trace(&grid);
+        // The side walks must also recover the border without a neighbour.
+        let alone = Rect {
+            left: main.right,
+            ..work
+        };
+        assert_eq!(band_cards(&grid, bounds, alone, 150), [phone]);
+        // Without a stroke there is just one walk on each side.
+        ink(&mut grid, phone, 241);
+        assert_eq!(band_cards(&grid, bounds, alone, 150), [phone]);
+        assert_eq!(
+            crate::windows::cards_union(&cards),
+            Some(main.union(&phone))
+        );
+        assert_eq!(cards, [main, phone]);
+    }
+
+    #[test]
+    fn gap_text_cannot_raise_start() {
+        let (mut grid, bounds, work, [main, phone]) = headline_scene(771);
+        // The inner walk at x=2331 checks x=2326 for smoothness. The outer
+        // side's fill check is at x=2328, under the upper letter's stem.
+        ink(&mut grid, rect(2328, 722, 2332, 738), 28);
+        ink(&mut grid, rect(2332, 722, 2335, 732), 28);
+        assert_eq!(band_cards(&grid, bounds, work, 150), [main, phone]);
+        ink(&mut grid, rect(2329, 752, 2332, 764), 28);
+        let cards = band_cards(&grid, bounds, work, 150);
+        let alone = Rect {
+            right: phone.left,
+            ..work
+        };
+        assert_eq!(band_cards(&grid, bounds, alone, 150), [main]);
+        assert_eq!(
+            crate::windows::cards_union(&cards),
+            Some(main.union(&phone))
+        );
+        assert_eq!(cards, [main, phone]);
+    }
+
+    #[test]
+    fn gap_text_baseline_cannot_outvote_the_phone_border() {
+        let (mut grid, bounds, work, [main, phone]) = headline_scene(771);
+        // An independent way to win with no side climb. A broken baseline at
+        // the search limit steps in ten sampled columns, away from both sides.
+        let mut baseline = |shift| {
+            ink(&mut grid, rect(2400, 728, 2675, 737), 255);
+            for (x, width) in [
+                (2402, 7),
+                (2426, 8),
+                (2474, 4),
+                (2496, 10),
+                (2522, 3),
+                (2548, 9),
+                (2566, 8),
+                (2590, 7),
+                (2644, 3),
+                (2664, 7),
+            ] {
+                ink(&mut grid, rect(x, 729 + shift, x + width, 737 + shift), 28);
+            }
+            band_cards(&grid, bounds, work, 150)
+        };
+        assert_eq!(baseline(-1), [main, phone]);
+        let cards = baseline(0);
+        assert_eq!(
+            crate::windows::cards_union(&cards),
+            Some(main.union(&phone))
+        );
+        assert_eq!(cards, [main, phone]);
+        // Even a solid rule has less support from the corners than the real edge.
+        ink(&mut grid, rect(2390, 729, 2700, 737), 28);
+        assert_eq!(band_cards(&grid, bounds, work, 150), [main, phone]);
+    }
+
+    #[test]
+    fn gap_text_on_both_phone_edges_leaves_start_as_a_guide() {
+        let (mut grid, bounds, work, cards) = headline_scene(771);
+        ink(&mut grid, rect(2344, 722, 2347, 732), 28);
+        for x in [2340, 2342, 2754, 2756] {
+            ink(&mut grid, rect(x, 750, x + 1, 756), 28);
+        }
+        assert_eq!(band_cards(&grid, bounds, work, 150), cards);
+    }
+
+    #[test]
+    fn adjacent_cards_keep_their_own_borders_at_different_heights() {
+        for top in [729, 813] {
+            let (grid, bounds, work, cards) = headline_scene(top);
+            assert_eq!(band_cards(&grid, bounds, work, 150), cards);
+        }
     }
 
     /// Lines of light text behind, in nearly Start's shade, run up from just above Start to

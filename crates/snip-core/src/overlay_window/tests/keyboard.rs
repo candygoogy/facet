@@ -72,6 +72,40 @@ fn enter_starts_keyboard_selection_and_the_arrows_then_move_it_not_the_pointer()
     }
 }
 
+#[test]
+fn annotation_quick_markup_copies_the_active_draft_without_a_caret() {
+    let (mut overlay, _) = overlay_with_the_pen();
+    let button = toolbar_button(&overlay, ControlId::AddText);
+    {
+        let mut state = overlay.state.borrow_mut();
+        let hwnd = state.windows[0].hwnd;
+        for p in [button, at(740, 550)] {
+            state.on_down(p);
+            state.on_up(p);
+        }
+        // Regular letter keys cannot start capture commands while typing.
+        for unit in "Quick markup".encode_utf16() {
+            assert!(state.on_key(unit, NO_MODS));
+            assert_eq!(
+                state.handle_message(hwnd, WM_CHAR, WPARAM(usize::from(unit)), LPARAM(1)),
+                Some(LRESULT(0))
+            );
+        }
+        assert!(state.on_key(0xbb, CTRL));
+        assert!(state.on_key(u16::from(b'C'), CTRL));
+    }
+    let Some((OverlayResult::Copy(_, Some(doc)), _)) = overlay.take_result() else {
+        panic!("missing drawing")
+    };
+    let Object::Text(label) = doc.objects().next().unwrap().1 else {
+        panic!("no text")
+    };
+    assert_eq!(label.text, "Quick markup");
+    assert_eq!(label.caret, None);
+    assert!(label.size > 28.0);
+    assert!(label.rect.right <= 801.0 && label.rect.bottom <= 601.0);
+}
+
 /// The first point of the overlay's last drawn shape.
 fn shape_corner(overlay: &Overlay) -> (f32, f32) {
     let state = overlay.state.borrow();

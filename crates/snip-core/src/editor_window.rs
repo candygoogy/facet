@@ -88,12 +88,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MINMAXINFO, PostMessageW, SHOW_WINDOW_CMD, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE,
     SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WA_INACTIVE, WM_ACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
-    WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
-    WS_OVERLAPPEDWINDOW,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WS_EX_APPWINDOW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -694,6 +694,9 @@ struct State {
     last: Option<Shown>,
     /// Window pixels to paint at the next frame; `whole` paints everything.
     parts: Vec<Rect>,
+    /// `parts` merged for the frame being painted ([`merge_into`]), kept so a frame
+    /// allocates no list of its own.
+    merged: Vec<Rect>,
     whole: bool,
     /// A frame waits for the display.
     deferred: bool,
@@ -1043,8 +1046,6 @@ impl Editor {
             ) {
                 EditorForegroundDecision::Skip => {
                     info!(
-                        ?fs_before,
-                        after_fg,
                         "editor: foreground switched away from full-screen game during show; skipping takeover"
                     );
                 }
@@ -1202,6 +1203,7 @@ impl Editor {
             tracking_leave: false,
             last: None,
             parts: Vec::new(),
+            merged: Vec::new(),
             whole: true,
             deferred: false,
             pacer: VrrPacer::new(),
@@ -1311,7 +1313,7 @@ impl Editor {
     pub fn is_modified(&self) -> bool {
         self.state
             .try_borrow()
-            .is_ok_and(|s| s.markup.doc.is_modified())
+            .is_ok_and(|s| s.markup.doc.is_modified() || s.markup.label_modified())
     }
 
     /// Brings the window forward and asks to close it, as its close button does: with
@@ -1342,8 +1344,6 @@ impl Editor {
                 EditorForegroundDecision::AlreadyInFront { .. } => {}
                 EditorForegroundDecision::Skip => {
                     info!(
-                        ?fs_before,
-                        after_fg,
                         "editor: foreground switched away from full-screen game during ask_close; skipping takeover"
                     );
                 }
@@ -2330,6 +2330,10 @@ impl State {
             }
             // Polled above.
             WM_TIMER if wp.0 == COPY_TIMER => Some(LRESULT(0)),
+            WM_CHAR if self.markup.editing_label() => {
+                self.markup.label_char(wp.0 as u16);
+                Some(LRESULT(0))
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = (wp.0 & 0xffff) as u16;
                 let ctrl = key_down(VK_CONTROL.0);
@@ -2344,7 +2348,17 @@ impl State {
                 // The colour picker's bar first, as on the overlay (Alt+Down comes as a
                 // system key).
                 // Then the keyboard focus's keys (the command row, the flyout, the arrows).
-                if (!ctrl && self.picker_key(vk, shift, msg == WM_SYSKEYDOWN))
+                if let Some(effect) = self.markup.label_key(
+                    vk,
+                    ctrl,
+                    shift,
+                    mods.alt
+                        || (ctrl
+                            && key_down(windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU.0)),
+                ) {
+                    self.auto.note(effect);
+                    Some(LRESULT(0))
+                } else if (!ctrl && self.picker_key(vk, shift, msg == WM_SYSKEYDOWN))
                     || self.focus_key(vk, mods, repeat)
                 {
                     self.hide_tooltip();
@@ -2492,6 +2506,7 @@ impl State {
         if self.pressing {
             return;
         }
+        self.auto.note(self.markup.finish_label(true));
         // The colour picker's bar, as on the overlay: a press anywhere else while its menu is
         // open only closes the menu; one on the bar acts on release.
         if let Some(k) = &mut self.picker
@@ -2917,6 +2932,7 @@ impl State {
     }
 
     fn key(&mut self, k: EditorKey) {
+        self.auto.note(self.markup.finish_label(true));
         let cropping = self.crop.is_some();
         match k {
             EditorKey::Escape => {
@@ -3029,6 +3045,7 @@ impl State {
     }
 
     fn click_toolbar(&mut self, id: ControlId) {
+        self.auto.note(self.markup.finish_label(true));
         match id {
             ControlId::Crop => self.start_crop(),
             ControlId::CropApply => self.end_crop(true),
@@ -4009,7 +4026,7 @@ impl State {
         }
         let text = format.text(self.picked);
         if (self.copy_text)(&text) {
-            info!(text, "editor: colour value copied");
+            info!("editor: colour value copied");
             self.confirm_copy(self.picker_format.value_id());
         }
     }
@@ -4464,7 +4481,7 @@ impl State {
         };
         match snip_output::auto_save(&b, folder, &name.to_string_lossy(), format) {
             SaveOutcome::Saved(saved) => {
-                info!(path = %saved.display(), "editor: saved");
+                info!("editor: saved");
                 self.show_toast(ToastKind::Done, "File saved".into());
                 self.markup.doc.mark_saved();
                 self.file = Some(saved);
@@ -4473,8 +4490,8 @@ impl State {
                 let _ = unsafe { SetWindowTextW(self.hwnd, &title) };
                 true
             }
-            SaveOutcome::NeedsOtherFolder { reason, .. } => {
-                warn!("editor: not saved: {reason}");
+            SaveOutcome::NeedsOtherFolder { kind, .. } => {
+                warn!(?kind, "editor: not saved");
                 self.save_failed();
                 false
             }
@@ -4497,6 +4514,7 @@ impl State {
         if self.asking() {
             return;
         }
+        self.auto.note(self.markup.finish_label(true));
         if self.markup.doc.is_modified() {
             self.end_press();
             if self.can_ask_in_window() {
@@ -4599,8 +4617,7 @@ impl State {
             })
         {
             info!(
-                observed = ?reply.observed,
-                expected = p.expected_foreground,
+                observations = reply.observed.len(),
                 attempts = p.attempts,
                 "editor: foreground worker observed foreign switch; aborting takeover"
             );
@@ -4776,10 +4793,10 @@ impl State {
     }
 
     fn min_size(&self, lp: LPARAM) {
-        let bar = self.markup.shown_toolbar();
-        let row = bar.map_or(0, command_row_min_width);
+        let bar = self.markup.natural_toolbar(self.scale);
+        let row = command_row_min_width(&bar);
         // Low enough for every flyout to open under its button inside the window.
-        let flyouts = bar.map_or(0, command_row_min_height);
+        let flyouts = command_row_min_height(&bar);
         let client = Rect {
             left: 0,
             top: 0,
@@ -4821,7 +4838,10 @@ impl State {
             IDC_SIZEALL
         } else if let Some(d) = self.crop_drag {
             cursor_of(d.handle)
-        } else if self.crop.is_none() && !self.markup.scan_text_on() {
+        } else if self.crop.is_none()
+            && !self.markup.scan_text_on()
+            && self.markup.tools.tool() != Tool::Text
+        {
             IDC_ARROW
         } else if self.markup.scan_text_on() && self.crop.is_none() && self.markup.selecting_text()
         {
@@ -4842,16 +4862,18 @@ impl State {
             {
                 cursor_of(h)
             } else if pos.is_some()
-                && self.markup.scan_text_on()
                 && self.crop.is_none()
                 && !self.over_controls(here)
                 && self.chip_at(here).is_none()
                 && self.on_picture(here)
-                && self
-                    .scan
-                    .shared
-                    .word_under(&self.text, self.picture_at(here))
-                    .is_some()
+                && if self.markup.scan_text_on() {
+                    self.scan
+                        .shared
+                        .word_under(&self.text, self.picture_at(here))
+                        .is_some()
+                } else {
+                    self.markup.tools.tool() == Tool::Text
+                }
             {
                 IDC_IBEAM
             } else {
@@ -5751,7 +5773,14 @@ impl State {
         let Some(mut target) = self.target.take() else {
             return Ok(());
         };
-        let parts = (!self.whole && target.can_present_parts()).then(|| merge(&self.parts));
+        // Taken out while the frame paints (`self` is borrowed mutably meanwhile), put back
+        // after.
+        let mut merged = std::mem::take(&mut self.merged);
+        let by_parts = !self.whole && target.can_present_parts();
+        if by_parts {
+            merge_into(&self.parts, &mut merged);
+        }
+        let parts = by_parts.then_some(merged.as_slice());
         // Parts all off the window present nothing (a last frame asked for with none): keep any
         // real signal that was taken for this turn.
         let size = target.size();
@@ -5809,15 +5838,15 @@ impl State {
         } else {
             self.zoom_glide = None;
         }
-        let painted = self.paint_into(&mut target, parts.as_deref());
+        let painted = self.paint_into(&mut target, parts);
         (self.zoom, self.pan) = landed;
         #[cfg(test)]
         {
-            self.presented = parts.clone();
+            self.presented = parts.map(<[Rect]>::to_vec);
         }
         let paint_done_qpc = tracing.then(vblank_guard::qpc_now);
         let sync_interval = u32::from(!immediate);
-        let presented = painted.and_then(|()| match (&parts, immediate) {
+        let presented = painted.and_then(|()| match (parts, immediate) {
             (Some(p), true) => target.present_parts_immediate(p),
             (Some(p), false) => target.present_parts(p),
             (None, true) => target.present_immediate(),
@@ -5841,7 +5870,7 @@ impl State {
             && !skipped_present
         {
             let present_done_qpc = vblank_guard::qpc_now();
-            let dirty_px = match &parts {
+            let dirty_px = match parts {
                 Some(p) => p
                     .iter()
                     .filter_map(|r| r.intersect(&bounds))
@@ -5891,6 +5920,7 @@ impl State {
             );
         }
         self.target = Some(target);
+        self.merged = merged;
         self.parts.clear();
         self.whole = false;
         // A flyout still opening: its area again at the display's next frame.
@@ -6696,9 +6726,10 @@ fn crop_bands(a: Rect, b: Rect, reach: i32) -> [Rect; 4] {
     [across(top), across(bottom), down(left), down(right)]
 }
 
-/// `parts` with overlapping ones joined, at most eight (more are one bounding box).
-fn merge(parts: &[Rect]) -> Vec<Rect> {
-    let mut out: Vec<Rect> = Vec::new();
+/// `parts` with overlapping ones joined, at most eight (more are one bounding box), into
+/// `out` (cleared first, its room kept).
+fn merge_into(parts: &[Rect], out: &mut Vec<Rect>) {
+    out.clear();
     for r in parts.iter().filter(|r| !r.is_empty()) {
         let mut r = *r;
         while let Some(i) = out.iter().position(|o| o.intersect(&r).is_some()) {
@@ -6708,9 +6739,9 @@ fn merge(parts: &[Rect]) -> Vec<Rect> {
     }
     if out.len() > 8 {
         let all = out.iter().skip(1).fold(out[0], |a, b| a.union(b));
-        return vec![all];
+        out.clear();
+        out.push(all);
     }
-    out
 }
 
 #[cfg(test)]
@@ -6759,7 +6790,8 @@ mod tests {
             rect(5, 5, 20, 20),
             rect(100, 100, 110, 110),
         ];
-        let mut m = merge(&parts);
+        let mut m = Vec::new();
+        merge_into(&parts, &mut m);
         m.sort_by_key(|r| r.left);
         assert_eq!(m, [rect(0, 0, 20, 20), rect(100, 100, 110, 110)]);
     }
@@ -6767,7 +6799,38 @@ mod tests {
     #[test]
     fn many_parts_become_one() {
         let parts: Vec<Rect> = (0..12).map(|i| rect(i * 20, 0, i * 20 + 10, 10)).collect();
-        assert_eq!(merge(&parts), [rect(0, 0, 230, 10)]);
+        let mut m = vec![rect(1, 1, 2, 2)];
+        merge_into(&parts, &mut m);
+        assert_eq!(m, [rect(0, 0, 230, 10)]);
+    }
+
+    /// A frame painted by parts merges them into the window's own list: after the first,
+    /// a stroke's frames allocate no list.
+    #[test]
+    fn frames_by_parts_reuse_the_merged_list() {
+        let e = editor_with_text(Arc::new(Bitmap::new(Size { w: 200, h: 100 })));
+        let mut s = e.state.borrow_mut();
+        s.paint_now().unwrap();
+        let frame = |s: &mut State, parts: &[Rect]| {
+            s.parts.extend_from_slice(parts);
+            s.presented = None;
+            s.paint_now().unwrap();
+            (s.merged.as_ptr(), s.merged.capacity())
+        };
+        let first = frame(&mut s, &[rect(0, 0, 10, 10), rect(5, 5, 20, 20)]);
+        assert_eq!(s.presented.as_deref(), Some(&[rect(0, 0, 20, 20)][..]));
+        for k in 1..=5 {
+            let at = 20 * k;
+            let again = frame(
+                &mut s,
+                &[rect(at, 0, at + 10, 10), rect(at + 5, 5, at + 20, 20)],
+            );
+            assert_eq!(again, first, "frame {k} made a new list");
+            assert_eq!(
+                s.presented.as_deref(),
+                Some(&[rect(at, 0, at + 20, 20)][..])
+            );
+        }
     }
 
     #[test]
@@ -8047,6 +8110,53 @@ mod tests {
     fn press_key(e: &Editor, vk: u16) {
         hold_keys_for_tests(&[]);
         send(e, WM_KEYDOWN, usize::from(vk), Point { x: 0, y: 0 });
+    }
+
+    #[test]
+    fn annotation_editor_accepts_unicode_reopens_and_undoes_one_edit_at_a_time() {
+        let e = editor_with_text(Arc::new(Bitmap::new(Size { w: 500, h: 300 })));
+        let point = over(&e, 80.0, 100.0);
+        let type_text = |text: &str| {
+            for unit in text.encode_utf16() {
+                send(&e, WM_CHAR, usize::from(unit), Point { x: 1, y: 0 });
+            }
+        };
+        let text = || match e.document().objects().next().unwrap().1 {
+            snip_draw::Object::Text(t) => {
+                assert_eq!(t.caret, None);
+                t.text.clone()
+            }
+            _ => panic!("expected a text annotation"),
+        };
+        click(&e, ControlId::AddText);
+        click_at(&e, point);
+        type_text("Caff\u{e8} \u{1f642}!");
+        press_key(&e, 0x25);
+        press_key(&e, 0x08);
+        type_text("\u{1f30d}");
+        press_key(&e, 0x23); // End, past the exclamation mark.
+        press_with(&e, VK_RETURN, &[VK_SHIFT], false, false);
+        type_text("OK");
+        assert_eq!(e.drawing(), (0, true));
+        assert!(e.is_modified());
+        press_key(&e, VK_RETURN.0);
+        let original = "Caff\u{e8} \u{1f30d}!\nOK";
+        assert_eq!(text(), original);
+        let inside = over(&e, 90.0, 110.0);
+        click_at(&e, inside);
+        type_text(" discarded");
+        press_key(&e, VK_ESCAPE.0);
+        assert_eq!(text(), original);
+        click_at(&e, inside);
+        type_text("!");
+        click(&e, ControlId::Select);
+        assert_eq!(text(), format!("{original}!"));
+        key(&e, EditorKey::Undo);
+        assert_eq!(text(), original);
+        key(&e, EditorKey::Undo);
+        assert_eq!(e.drawing(), (0, false));
+        key(&e, EditorKey::Redo);
+        assert_eq!(text(), original);
     }
 
     #[test]
@@ -9698,6 +9808,22 @@ mod tests {
     ///    pending acquisition request.
     #[test]
     fn editor_skips_foreign_switch_during_show_and_ignores_stale_generation_reply() {
+        let events = crate::logging::events(check_foreign_switch_and_stale_reply);
+        for action in ["show", "ask_close"] {
+            let message = format!("during {action}; skipping takeover");
+            let fields = events
+                .lines()
+                .find_map(|line| line.split_once(&message))
+                .expect("foreign switch logged")
+                .1;
+            assert!(
+                !fields.contains("21845") && !fields.contains("26214"),
+                "{fields}"
+            );
+        }
+    }
+
+    fn check_foreign_switch_and_stale_reply() {
         use std::cell::Cell;
         const GAME: isize = 0x5555;
         const FOREIGN: isize = 0x6666;
@@ -10203,6 +10329,23 @@ mod tests {
         );
     }
 
+    #[track_caller]
+    fn seed_vrr(s: &mut State, now: Instant, freq: i64, hz: f64) {
+        let stretched = (freq as f64 / hz).round() as u64;
+        assert!(s.pacer.observe_stretch(
+            now,
+            None,
+            Some(compositor_stats::DetailedCounts {
+                frame: 10,
+                presents: 10,
+                refreshes: 10,
+                vblank_duration: stretched,
+                presented_time: 1_000_000,
+            }),
+            freq,
+        ));
+    }
+
     /// Under confirmed VRR, continuous animations (such as zoom glide) must pace on the swap
     /// chain's `frame_waitable` with `sync_interval = 1` rather than spinning a cooldown timer
     /// at 240 Hz with `sync_interval = 0` (which drops >55% of frames when DWM is capped by an
@@ -10224,19 +10367,7 @@ mod tests {
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 12));
             s.paint_now().unwrap();
             s.show = true;
-            let stretched = (freq as f64 / 60.0).round() as u64;
-            assert!(s.pacer.observe_stretch(
-                Instant::now(),
-                None,
-                Some(compositor_stats::DetailedCounts {
-                    frame: 10,
-                    presents: 10,
-                    refreshes: 10,
-                    vblank_duration: stretched,
-                    presented_time: 1_000_000,
-                }),
-                freq,
-            ));
+            seed_vrr(&mut s, Instant::now(), freq, 60.0);
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
         // Trigger zoom glide (Ctrl+=): the next frame is a continuous animation tick.
@@ -10316,20 +10447,8 @@ mod tests {
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 32));
             s.paint_now().unwrap();
             s.show = true;
-            let stretched = (freq as f64 / 60.0).round() as u64;
             let now = s.pacer_clock.unwrap();
-            assert!(s.pacer.observe_stretch(
-                now,
-                None,
-                Some(compositor_stats::DetailedCounts {
-                    frame: 10,
-                    presents: 10,
-                    refreshes: 10,
-                    vblank_duration: stretched,
-                    presented_time: 1_000_000,
-                }),
-                freq,
-            ));
+            seed_vrr(&mut s, now, freq, 60.0);
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
         let clock = || e.state.borrow().pacer_clock.unwrap();
@@ -10438,20 +10557,8 @@ mod tests {
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 33));
             s.paint_now().unwrap();
             s.show = true;
-            let stretched = (freq as f64 / 5.0).round() as u64;
             let now = s.pacer_clock.unwrap();
-            assert!(s.pacer.observe_stretch(
-                now,
-                None,
-                Some(compositor_stats::DetailedCounts {
-                    frame: 10,
-                    presents: 10,
-                    refreshes: 10,
-                    vblank_duration: stretched,
-                    presented_time: 1_000_000,
-                }),
-                freq,
-            ));
+            seed_vrr(&mut s, now, freq, 5.0);
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
 
@@ -10591,20 +10698,8 @@ mod tests {
             s.pacer_clock = Some(Instant::now());
             s.paint_now().unwrap();
             s.show = true;
-            let stretched = (freq as f64 / 60.0).round() as u64;
             let now = s.pacer_clock.unwrap();
-            assert!(s.pacer.observe_stretch(
-                now,
-                None,
-                Some(compositor_stats::DetailedCounts {
-                    frame: 10,
-                    presents: 10,
-                    refreshes: 10,
-                    vblank_duration: stretched,
-                    presented_time: 1_000_000,
-                }),
-                freq,
-            ));
+            seed_vrr(&mut s, now, freq, 60.0);
         }
 
         let clock = || e.state.borrow().pacer_clock.unwrap();
@@ -10728,20 +10823,8 @@ mod tests {
             s.pacer_clock = Some(Instant::now());
             s.paint_now().unwrap();
             s.show = true;
-            let stretched = (freq as f64 / 60.0).round() as u64;
             let now = s.pacer_clock.unwrap();
-            assert!(s.pacer.observe_stretch(
-                now,
-                None,
-                Some(compositor_stats::DetailedCounts {
-                    frame: 10,
-                    presents: 10,
-                    refreshes: 10,
-                    vblank_duration: stretched,
-                    presented_time: 1_000_000,
-                }),
-                freq,
-            ));
+            seed_vrr(&mut s, now, freq, 60.0);
             // Queue deterministic compositor snapshots:
             // 1. Seed snapshot at t=0.
             // 2. After 250 ms: still 88 Hz VRR (22 refreshes) -> must stay VRR.
@@ -10843,20 +10926,8 @@ mod tests {
             s.pacer_clock = Some(Instant::now());
             s.paint_now().unwrap();
             s.show = true;
-            let stretched = (freq as f64 / 5.0).round() as u64;
             let now = s.pacer_clock.unwrap();
-            assert!(s.pacer.observe_stretch(
-                now,
-                None,
-                Some(compositor_stats::DetailedCounts {
-                    frame: 10,
-                    presents: 10,
-                    refreshes: 10,
-                    vblank_duration: stretched,
-                    presented_time: 1_000_000,
-                }),
-                freq,
-            ));
+            seed_vrr(&mut s, now, freq, 5.0);
         }
 
         let clock = || e.state.borrow().pacer_clock.unwrap();

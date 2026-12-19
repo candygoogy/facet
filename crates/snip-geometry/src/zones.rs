@@ -364,6 +364,8 @@ struct Node {
 /// hover scans one contiguous run per level.
 #[derive(Debug, Clone)]
 pub struct ZoneTree {
+    revision: u64,
+    children: usize,
     /// `nodes[0]` is the window.
     nodes: Vec<Node>,
     /// The node of each zone in the order zones were placed, for [`ZoneTree::zones`].
@@ -408,7 +410,20 @@ fn deepest(
     parent
 }
 
+// Trees are immutable. Clones keep the same revision, independently built
+// replacements get a distinct one even if the allocator reuses their storage.
+fn next_revision() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl ZoneTree {
+    /// Identity of this immutable tree for consumers caching derived geometry.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// [`ZoneTree::at_scale`] at 100 %.
     pub fn new(window: Rect, inner: impl IntoIterator<Item = Zone>) -> ZoneTree {
         ZoneTree::at_scale(window, inner, ZoneScale::new(100))
@@ -417,6 +432,8 @@ impl ZoneTree {
     /// The window alone.
     fn bare(window: Zone, bridge_px: u32) -> ZoneTree {
         ZoneTree {
+            revision: next_revision(),
+            children: 0,
             nodes: vec![Node {
                 zone: window,
                 first: 1,
@@ -575,6 +592,7 @@ impl ZoneTree {
         first[0] = 0;
         // Lay the nodes out level by level: each node's children follow one another. Until
         // a node's children are laid out, its `first` holds its placed zone.
+        let mut children = 0;
         let mut nodes = Vec::with_capacity(n);
         let mut placed = vec![0u32; n];
         nodes.push(Node {
@@ -587,6 +605,7 @@ impl ZoneTree {
             let id = nodes[k].first as usize;
             let start = nodes.len() as u32;
             for &c in &kids[first[id] as usize..first[id + 1] as usize] {
+                children += usize::from(zones[c as usize].kind == ZoneKind::Child);
                 placed[c as usize] = nodes.len() as u32;
                 nodes.push(Node {
                     zone: zones[c as usize],
@@ -599,10 +618,17 @@ impl ZoneTree {
             k += 1;
         }
         ZoneTree {
+            revision: next_revision(),
+            children,
             nodes,
             placed,
             bridge_px,
         }
+    }
+
+    /// Native child windows remaining after placement and filtering.
+    pub fn child_count(&self) -> usize {
+        self.children
     }
 
     /// The window's zone.
@@ -693,6 +719,11 @@ pub struct ZoneLevel {
 }
 
 impl ZoneLevel {
+    /// Whether a wheel step is keeping this level above or below the default.
+    pub fn holds(&self, rect: Rect) -> bool {
+        self.held == Some(rect)
+    }
+
     /// Makes `chain` (largest first, as [`ZoneTree::chain`] gives it, after occlusion
     /// trimming) into levels in place, in one pass with no allocation: levels below the
     /// window under the floor ([`ZoneScale::large_enough`]) go, and a level that is one with

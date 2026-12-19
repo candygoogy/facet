@@ -885,7 +885,10 @@ impl Recorder {
     ) -> Vec<Ending> {
         // An OpenClip that did not reach a helper (one ending as it was asked).
         if clip && !matches!(reply, Ok(VideoReply::Ok | VideoReply::State { .. })) {
-            warn!(?reply, "clip: the helper did not open it");
+            warn!(
+                transport_error = reply.is_err(),
+                "clip: the helper did not open it"
+            );
             return vec![Ending::Toast {
                 problem: true,
                 text: CANNOT_OPEN,
@@ -905,8 +908,8 @@ impl Recorder {
                     Vec::new()
                 }
             }
-            Ok(VideoReply::Refused { reason }) => {
-                warn!(reason, start, "record: the helper refused a request");
+            Ok(VideoReply::Refused { .. }) => {
+                warn!(start, "record: the helper refused a request");
                 self.start_failed(child, start)
             }
             Err(e) => {

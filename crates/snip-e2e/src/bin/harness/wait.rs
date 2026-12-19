@@ -56,16 +56,33 @@ pub(super) fn clipboard_change(before: u32, limit: Duration) -> Result<(), Strin
     })
 }
 
-/// The app's log (`<data>\logs\facet.<date>.log`, `snip.` before the rename), or the
-/// recording helper's (`<data>\logs\video-helper.<date>.log`), read again at each look.
+/// All run files and legacy daily logs for one process, read again at each look.
 pub(super) struct Log {
     dir: PathBuf,
     /// The recording helper's files instead of Core's.
     helper: bool,
 }
 
-/// The start of the recording helper's log file names.
-const HELPER_LOG: &str = "video-helper";
+/// Position just after each file's last complete line. A new helper can retire
+/// an older file, and a trim can remove lines in the middle of an active run.
+pub(super) struct Mark(std::collections::BTreeMap<PathBuf, (usize, String)>);
+
+impl Mark {
+    fn after<'a>(&self, file: &Path, text: &'a str) -> &'a str {
+        let Some((end, last)) = self.0.get(file) else {
+            return text;
+        };
+        if text.get(..*end).is_some_and(|s| s.ends_with(last)) {
+            return &text[*end..];
+        }
+        // The last line has moved. If even that line was trimmed, the tail
+        // is all new. Never replay the preserved startup records.
+        let tail = text
+            .split_once("[... earlier log entries omitted ...]\n")
+            .map_or(text, |(_, tail)| tail);
+        tail.split_once(last).map_or(tail, |(_, new)| new)
+    }
+}
 
 impl Log {
     pub(super) fn new(data: &Path) -> Log {
@@ -86,7 +103,7 @@ impl Log {
     /// Whether `name` is one of this log's files.
     fn holds(&self, name: &str) -> bool {
         let ours = if self.helper {
-            name.starts_with(HELPER_LOG)
+            snip_win::run_log::Role::Helper.matches(name)
         } else {
             sys::is_core_log(name)
         };
@@ -95,7 +112,7 @@ impl Log {
 
     /// Every log file's whole lines, oldest first: a line still being written is left for
     /// the next look.
-    pub(super) fn text(&self) -> String {
+    fn each(&self, mut visit: impl FnMut(PathBuf, &str)) {
         let mut files: Vec<PathBuf> = super::list_files(&self.dir)
             .into_iter()
             .filter(|p| {
@@ -104,51 +121,57 @@ impl Log {
                     .is_some_and(|n| self.holds(&n))
             })
             .collect();
-        files.sort();
-        let mut text = String::new();
+        files.sort_by(|a, b| snip_win::run_log::compare_files(a, b));
         for f in files {
             if let Ok(bytes) = std::fs::read(&f) {
                 let whole = bytes
                     .iter()
                     .rposition(|&b| b == b'\n')
                     .map_or(&[][..], |end| &bytes[..=end]);
-                text.push_str(&String::from_utf8_lossy(whole));
+                visit(f, &String::from_utf8_lossy(whole));
             }
         }
-        text
     }
 
-    /// How many lines hold every one of `parts` so far: take it before the step whose
-    /// line [`Log::wait_for_more`] then waits for.
-    pub(super) fn count(&self, parts: &[&str]) -> usize {
-        snip_e2e::count_lines(&self.text(), parts)
+    pub(super) fn text(&self) -> String {
+        let mut all = String::new();
+        self.each(|_, text| all.push_str(text));
+        all
     }
 
-    /// The newest line holding every one of `parts` once more than `before` do, at one look.
-    pub(super) fn newer_than(&self, parts: &[&str], before: usize) -> Option<String> {
-        let text = self.text();
-        (snip_e2e::count_lines(&text, parts) > before).then(|| {
-            snip_e2e::last_line(&text, parts)
-                .unwrap_or_default()
-                .to_owned()
-        })
+    pub(super) fn mark(&self) -> Mark {
+        let mut files = std::collections::BTreeMap::new();
+        self.each(|file, text| {
+            if let Some(last) = text.split_inclusive('\n').next_back() {
+                files.insert(file, (text.len(), last.to_owned()));
+            }
+        });
+        Mark(files)
     }
 
-    /// The lines holding every one of `parts` after the first `before` of them, oldest first.
-    pub(super) fn lines_after(&self, parts: &[&str], before: usize) -> Vec<String> {
-        self.text()
-            .lines()
-            .filter(|l| parts.iter().all(|p| l.contains(p)))
-            .skip(before)
-            .map(str::to_owned)
-            .collect()
+    pub(super) fn newer_than(&self, parts: &[&str], before: &Mark) -> Option<String> {
+        self.lines_after(parts, before).pop()
     }
 
-    /// Waits until more than `before` lines hold every one of `parts`; the newest of them.
+    pub(super) fn lines_after(&self, parts: &[&str], before: &Mark) -> Vec<String> {
+        let mut lines = Vec::new();
+        self.each(|file, text| {
+            lines.extend(
+                before
+                    .after(&file, text)
+                    .lines()
+                    .filter(|l| parts.iter().all(|p| l.contains(p)))
+                    .map(str::to_owned),
+            );
+        });
+        lines
+    }
+
+    /// Waits for a matching line written after the mark.
     pub(super) fn wait_for_more(
         &self,
         parts: &[&str],
-        before: usize,
+        before: &Mark,
         limit: Duration,
     ) -> Result<String, String> {
         let mut last = None;
@@ -158,13 +181,8 @@ impl Log {
             "Facet's"
         };
         until(limit, &format!("{whose} log line {parts:?}"), || {
-            let text = self.text();
-            if snip_e2e::count_lines(&text, parts) > before {
-                last = snip_e2e::last_line(&text, parts).map(str::to_owned);
-                true
-            } else {
-                false
-            }
+            last = self.newer_than(parts, before);
+            last.is_some()
         })?;
         Ok(last.unwrap_or_default())
     }
@@ -201,4 +219,29 @@ pub(super) fn button_seen(down: bool) -> Result<(), String> {
         "the release seen by Windows"
     };
     until(LIMIT, what, || sys::left_button_held() == down)
+}
+
+#[test]
+fn log_wait_survives_retirement_and_trim() -> std::io::Result<()> {
+    use std::fs;
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp")
+        .join(format!("log-wait-{}", std::process::id()));
+    let log = Log::helper(&dir);
+    fs::create_dir_all(&log.dir)?;
+    let older = log.dir.join("facet-helper-2026-12-19_10-00-00.log");
+    let active = log.dir.join("facet-helper-2026-12-19_10-01-00.log");
+    let parts = &["saved"];
+    fs::write(&older, "saved old\n")?;
+    fs::write(&active, "setup\nsaved middle\nsaved last\npartial")?;
+    let before = log.mark();
+    fs::remove_file(older)?;
+    fs::write(
+        &active,
+        "setup\n[... earlier log entries omitted ...]\nsaved last\nsaved new\nsaved unfinished",
+    )?;
+    let found = log.lines_after(parts, &before);
+    fs::remove_dir_all(dir)?;
+    assert_eq!(found, ["saved new"]);
+    Ok(())
 }

@@ -1224,30 +1224,231 @@ fn a_cover_narrowed_by_the_hug_trims_zones_by_what_it_shows() {
 /// list to the hit test) trims the zones where it went.
 #[test]
 fn a_delivery_with_a_cover_moved_in_place_trims_zones_where_it_went() {
+    for light in [ZonesLight::Settled, ZonesLight::Always] {
+        for wheel in [false, true] {
+            check_cover_refinement(light, wheel, None, false);
+        }
+    }
+}
+
+#[test]
+fn a_delivery_with_a_cover_and_late_parts_respects_the_original_deadline() {
+    for move_again in [false, true] {
+        for delay in [120, 300] {
+            check_cover_refinement(ZonesLight::Settled, false, Some(delay), move_again);
+        }
+    }
+}
+
+/// The widest visible area at the pointer can switch from the left of the
+/// popup to the strip above it. Neither strip contains the other.
+#[test]
+fn a_delivery_with_a_cover_changing_the_winning_strip_keeps_the_level() {
+    let p = at(220, 205);
+    let top = rect(100, 100, 900, 210);
+    for (light, wheel, delay, expected) in [
+        (ZonesLight::Settled, true, 120, top),
+        (ZonesLight::Always, true, 120, top),
+        (ZonesLight::Settled, false, 300, top),
+        (ZonesLight::Settled, false, 120, rect(200, 200, 270, 310)),
+    ] {
+        let initial = if wheel {
+            app_tree(true)
+        } else {
+            ZoneTree::new(window(), [])
+        };
+        let (overlay, lit_at) = covered_app(
+            light,
+            initial,
+            app_tree(true),
+            rect(240, 180, 400, 600),
+            rect(270, 210, 370, 570),
+            p,
+        );
+        if wheel {
+            assert!(overlay.state.borrow_mut().zone_wheel(120));
+        }
+        assert_eq!(lit(&overlay), Some(rect(100, 100, 240, 600)));
+        overlay
+            .state
+            .borrow_mut()
+            .take_zones_at(lit_at + Duration::from_millis(delay));
+        assert_eq!(
+            lit(&overlay),
+            Some(expected),
+            "{light:?}, wheel {wheel}, delay {delay}"
+        );
+        check_zone_click(&overlay, p, expected);
+    }
+}
+
+/// The parts provider can add a UIA control to the same native pane while
+/// the popup margin changes. Its clipped bounds and type both change.
+#[test]
+fn a_delivery_with_a_cover_keeps_a_native_pane_after_uia_merges_it() {
+    let p = at(220, 230);
+    let native = |rect| Zone {
+        rect,
+        kind: ZoneKind::Child,
+        control: 0,
+        depth: 0,
+        raw_depth: 0,
+    };
+    for (light, wheel, moved, uia) in [
+        (ZonesLight::Settled, false, false, pane()),
+        (ZonesLight::Settled, false, true, pane()),
+        (ZonesLight::Settled, true, true, pane()),
+        (ZonesLight::Always, true, false, pane()),
+        // The extra pixel stays hidden. The tree merges the two sources.
+        (ZonesLight::Settled, false, true, rect(150, 150, 501, 500)),
+        (ZonesLight::Settled, true, true, rect(150, 150, 501, 500)),
+        (ZonesLight::Always, true, false, rect(150, 150, 501, 500)),
+        // Two separate levels in the tree. Only the first pair collapses
+        // after clipping. Neither should displace the native pane.
+        (ZonesLight::Settled, true, false, rect(150, 150, 520, 500)),
+        (ZonesLight::Settled, true, false, rect(130, 130, 520, 520)),
+        // A shifted sibling wins the new walk. Neither cover touches the pane.
+        (ZonesLight::Settled, false, false, rect(151, 150, 501, 500)),
+        (ZonesLight::Settled, true, false, rect(151, 150, 501, 500)),
+    ] {
+        let offset = if uia.left == 151 { 250 } else { 0 };
+        let children = [native(pane()), native(button())];
+        let children = &children[..if wheel { 2 } else { 1 }];
+        let controls = [
+            Zone {
+                kind: ZoneKind::Part,
+                control: 50_033,
+                ..native(uia)
+            },
+            Zone {
+                kind: ZoneKind::Part,
+                control: 50_006,
+                ..native(button())
+            },
+        ];
+        let (overlay, lit_at) = covered_app(
+            light,
+            ZoneTree::new(window(), children.iter().copied()),
+            ZoneTree::new(window(), children.iter().copied().chain(controls)),
+            rect(300 + offset, 100, 540 + offset, 600),
+            rect(330 + offset, 130, 510 + offset, 570),
+            p,
+        );
+        if wheel {
+            assert!(overlay.state.borrow_mut().zone_wheel(120));
+        }
+        assert_eq!(
+            lit(&overlay),
+            Some(rect(150, 150, (300 + offset).min(500), 500))
+        );
+        overlay
+            .state
+            .borrow_mut()
+            .take_zones_at(lit_at + Duration::from_millis(120));
+        let expanded = rect(150, 150, (330 + offset).min(500), 500);
+        assert_eq!(
+            lit(&overlay),
+            Some(expanded),
+            "{light:?}, wheel {wheel}, {uia:?}"
+        );
+        let at_click = if moved { at(221, 230) } else { p };
+        if moved {
+            overlay.state.borrow_mut().on_move(at_click, false);
+        }
+        let expected = if moved && !wheel { button() } else { expanded };
+        assert_eq!(lit(&overlay), Some(expected));
+        check_zone_click(&overlay, at_click, expected);
+    }
+}
+
+fn check_cover_refinement(light: ZonesLight, wheel: bool, late_ms: Option<u64>, move_again: bool) {
+    let initial = if late_ms.is_some() {
+        ZoneTree::new(window(), [])
+    } else {
+        app_tree(true)
+    };
+    let p = at(220, 230);
+    let (overlay, lit_at) = covered_app(
+        light,
+        initial,
+        app_tree(true),
+        rect(240, 100, 400, 600),
+        rect(300, 100, 400, 600),
+        p,
+    );
+    let before = if late_ms.is_some() {
+        rect(100, 100, 240, 600)
+    } else {
+        rect(200, 200, 240, 310)
+    };
+    assert_eq!(lit(&overlay), Some(before));
+    if wheel {
+        assert!(overlay.state.borrow_mut().zone_wheel(120));
+    }
+    overlay
+        .state
+        .borrow_mut()
+        .take_zones_at(lit_at + Duration::from_millis(late_ms.unwrap_or(120)));
+    let button = rect(200, 200, 300, 310);
+    let expected = if wheel || late_ms.is_some_and(|ms| Duration::from_millis(ms) > LATE_PARTS) {
+        rect(100, 100, 300, 600)
+    } else {
+        button
+    };
+    assert_eq!(
+        lit(&overlay),
+        Some(expected),
+        "{light:?}, wheel {wheel}, late {late_ms:?}"
+    );
+    let (p, expected) = if move_again {
+        let next = at(221, 230);
+        overlay.state.borrow_mut().on_move(next, false);
+        assert_eq!(lit(&overlay), Some(button));
+        (next, button)
+    } else {
+        (p, expected)
+    };
+    check_zone_click(&overlay, p, expected);
+}
+
+fn covered_app(
+    light: ZonesLight,
+    initial: ZoneTree,
+    later: ZoneTree,
+    cover: Rect,
+    refined: Rect,
+    p: Point,
+) -> (Overlay, Instant) {
     let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
-    let mut source = app_zones(app_tree(true), Some(app_tree(true)));
+    let mut source = app_zones(initial, Some(later));
     source.windows.insert(
         0,
         WindowInfo {
             id: 99,
-            bounds: rect(240, 100, 400, 600),
+            bounds: cover,
             title: String::new(),
         },
     );
-    source.moves = Some((0, rect(300, 100, 400, 600)));
+    source.moves = Some((0, refined));
     let overlay = zones_shown_with(
         overlay,
         layout,
-        false,
+        true,
         RectangleZones::Parts,
         false,
-        ZonesLight::Always,
+        light,
         source,
     );
-    overlay.state.borrow_mut().on_move(at(220, 230), false);
-    assert_eq!(lit(&overlay), Some(rect(200, 200, 240, 310)));
-    overlay.state.borrow_mut().take_zones();
-    assert_eq!(lit(&overlay), Some(rect(200, 200, 300, 310)));
+    overlay.state.borrow_mut().on_move(p, false);
+    let lit_at = Instant::now() + Duration::from_secs(1);
+    overlay.state.borrow_mut().on_loupe_timer(lit_at);
+    (overlay, lit_at)
+}
+
+fn check_zone_click(overlay: &Overlay, p: Point, expected: Rect) {
+    overlay.state.borrow_mut().on_down(p);
+    overlay.state.borrow_mut().on_up(p);
+    assert_eq!(selection_and_strip(overlay).0, Some(Region::Rect(expected)));
 }
 
 /// A shell band window (a jump list over the app) is listed with its whole box, shadow
@@ -1934,6 +2135,38 @@ fn zone_follow_still_ends_on_space_and_at_a_press() {
 }
 
 #[test]
+fn hover_and_pointer_prefetch_precede_other_windows() {
+    let (overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    overlay.state.borrow_mut().pointer_now = || Some(ON_BUTTON);
+    let mut source = app_zones(app_tree(true), None);
+    // Keep a single ordered record of requests and prefetches.
+    let jobs = Rc::clone(&source.requests);
+    source.ahead = Rc::clone(&jobs);
+    for i in 0..7 {
+        let x = 920 + 50 * i;
+        source.windows.insert(
+            i as usize,
+            WindowInfo {
+                id: 80 + i as u64,
+                bounds: rect(x, 100, x + 45, 600),
+                title: String::new(),
+            },
+        );
+    }
+    let _overlay = zones_shown_with(
+        overlay,
+        layout,
+        false,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Settled,
+        source,
+    );
+    // The real source coalesces the second 77 with the pending hover.
+    assert_eq!(*jobs.borrow(), [77, 77, 80, 81, 82, 83, 84, 85, 86]);
+}
+
+#[test]
 fn zone_parts_are_asked_for_ahead_once_front_to_back_for_windows_worth_it() {
     let window = |id: u64, bounds: Rect| WindowInfo {
         id,
@@ -2563,12 +2796,34 @@ fn zone_wheel_during_a_step_up_hold_steps_to_the_parent_and_never_grows_on_scrol
     let overlay2 = two_parts_lit(t0);
     let _ = glide(&overlay2, t0, 160, at(290, 230), 40, 2);
     assert_eq!(lit(&overlay2), Some(left_part()));
+    let due = overlay2.state.borrow().zones_hold_due().unwrap();
     assert!(overlay2.state.borrow_mut().zone_wheel(-120));
     assert_eq!(
         lit(&overlay2),
         Some(left_part()),
         "scrolling down during a step-up hold must not grow to the parent"
     );
+    assert_eq!(overlay2.state.borrow().zones_hold_due(), Some(due));
+    assert!(overlay2.state.borrow_mut().zone_wheel(120));
+    assert_eq!(lit(&overlay2), Some(wide_pane()));
+    assert_eq!(overlay2.state.borrow().zones_hold_due(), None);
+
+    for downs in [1, 2] {
+        let overlay = two_parts_lit(t0);
+        let _ = glide(&overlay, t0, 160, at(290, 230), 40, 2);
+        let due = overlay.state.borrow().zones_hold_due().unwrap();
+        for _ in 0..downs {
+            assert!(overlay.state.borrow_mut().zone_wheel(-120));
+            assert_eq!(lit(&overlay), Some(left_part()));
+            assert_eq!(overlay.state.borrow().zones_hold_due(), Some(due));
+        }
+        overlay
+            .state
+            .borrow_mut()
+            .on_loupe_timer(due + Duration::from_millis(1));
+        assert_eq!(lit(&overlay), Some(wide_pane()));
+        assert_eq!(overlay.state.borrow().zones_hold_due(), None);
+    }
 }
 
 #[test]
@@ -2708,6 +2963,27 @@ fn space_unmute_after_moving_while_muted_lights_where_the_pointer_rested() {
         Some(button()),
         "unmuting with Space after resting on a target must light it at once"
     );
+}
+
+#[test]
+fn magnetic_replacement_with_equal_count_rebuilds_once() {
+    let first = app_tree(false);
+    let moved = rect(160, 150, 500, 500);
+    let second = ZoneTree::new(
+        window(),
+        [Zone {
+            rect: moved,
+            ..first.zones().nth(1).unwrap()
+        }],
+    );
+    let mut hover = ZoneHover::default();
+    for (tree, edge) in [(&first, pane()), (&second, moved)] {
+        assert_eq!(
+            hover.new_targets(77, tree).unwrap().collect::<Vec<_>>(),
+            [edge]
+        );
+        assert!(hover.new_targets(77, tree).is_none());
+    }
 }
 
 #[test]

@@ -33,6 +33,8 @@ impl Overlay {
         let (Some(s), Some(hwnd)) = (state.session.as_mut(), hwnd) else {
             return;
         };
+        let progress = s.zone_log.window.clone().unwrap_or_default();
+        let failed = s.zone_log.wake_failed.clone();
         let (tx, rx) = mpsc::channel();
         let cards = hug.wants_picture().then(|| hug.clone());
         let wants = cards.is_some();
@@ -40,14 +42,14 @@ impl Overlay {
         let spawned = std::thread::Builder::new()
             .name("snip-hug".into())
             .spawn(move || {
-                let mut narrowed = hug.run();
+                let mut narrowed = progress.narrow(hug);
                 // No picture (a failed read, the session over): panels keep their boxes.
                 if let Some(cards) = cards
                     && let Ok(grid) = picture_rx.recv()
                 {
                     // A card found in the picture stands over UI Automation's look (the
                     // Search panel of ShellHost.exe has both) where it fits it.
-                    narrowed.take_cards(cards.cards(&grid, bounds));
+                    progress.cards(&mut narrowed, cards.cards(&grid, bounds));
                 }
                 let _ = tx.send(narrowed);
                 if test_mode {
@@ -55,14 +57,18 @@ impl Overlay {
                 }
                 // SAFETY: posting to a window of this process is allowed from any thread; to
                 // a window destroyed since, the call fails harmlessly.
-                let _ = unsafe {
+                if unsafe {
                     PostMessageW(
                         Some(HWND(hwnd as *mut core::ffi::c_void)),
                         WM_OVERLAY_HUGGED,
                         WPARAM(0),
                         LPARAM(0),
                     )
-                };
+                }
+                .is_err()
+                {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             });
         match spawned {
             Ok(_) => {
@@ -94,6 +100,9 @@ impl State {
             "overlay: popups narrowed to what they show"
         );
         let hover_changed = s.selection.narrow_windows(&narrowed);
+        if hover_changed {
+            s.note_window_hover();
+        }
         self.zones_windows_narrowed();
         if hover_changed {
             self.apply(Outcome::Redraw);

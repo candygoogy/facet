@@ -142,7 +142,7 @@ fn disk_free_bytes(folder: &Path) -> u64 {
     } {
         Ok(()) => free,
         Err(e) => {
-            tracing::warn!("free space of {} unknown: {e}", folder.display());
+            tracing::warn!(code = e.code().0, "free space unknown");
             u64::MAX
         }
     }
@@ -1586,7 +1586,10 @@ fn remux_if_room(
         Ok(()) => Remux::Done,
         Err(MediaError::Cancelled) => Remux::Cancelled,
         Err(e) => {
-            tracing::warn!("remux failed, the fragmented clip is kept: {e}");
+            tracing::warn!(
+                cause = e.category(),
+                "remux failed, the fragmented clip is kept"
+            );
             Remux::Failed
         }
     }
@@ -1601,7 +1604,7 @@ fn remove_clip(path: &Path) {
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
     }
-    tracing::warn!("{} could not be removed", path.display());
+    tracing::warn!("recording file could not be removed");
 }
 
 /// Removes the clip and any thumbnail (waiting for its writer thread first) when a recording

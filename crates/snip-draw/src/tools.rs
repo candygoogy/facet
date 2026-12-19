@@ -7,6 +7,7 @@ use crate::document::Document;
 use crate::hit::{bounds, covered_reach, hit_test, ink_area, upright};
 use crate::object::{
     Blur, BlurLook, Color, INK_CHUNK, Object, ObjectId, Redaction, Shape, ShapeKind, Stroke,
+    TextBox,
 };
 use crate::rotate::{ROTATION_HANDLE_REACH_DIP, rotate_about, rotated_by_drag, rotation_handle};
 
@@ -17,12 +18,14 @@ pub enum Tool {
     Pen,
     /// Highlighter.
     Highlighter,
-    /// Removes the stroke or shape under the pointer.
+    /// Removes the object under the pointer.
     Eraser,
     /// Draws the shape; a press on an existing shape selects it instead.
     Shape(ShapeKind),
-    /// No drawing tool: a press on a shape or a blur selects it, moves and resizes it.
+    /// Selects and moves objects other than ink. Shapes and blurs can also be resized.
     Select,
+    /// Text placement and editing are handled by the owner.
+    Text,
     /// Draws a blurred or pixelated rectangle; a press on an existing one selects it
     /// instead, as the Shapes tool does with shapes.
     Blur,
@@ -144,11 +147,11 @@ pub struct Mods {
     pub shift: bool,
 }
 
-/// A key's change to the selected shape or blur (Snipping Tool\'s "Shape keyboard: move,
+/// A key's change to the selection (Snipping Tool's "Shape keyboard: move,
 /// rotate, resize"), in picture pixels and degrees.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum KeyEdit {
-    /// The arrows: the whole shape, blur or black box moves.
+    /// The arrows move the whole object.
     Move {
         /// Rightwards.
         dx: f32,
@@ -210,14 +213,14 @@ pub struct ToolState {
     key_run: Option<ObjectId>,
 }
 
-/// What the held button is doing.
+/// A pointer gesture or text edit in progress.
 #[derive(Debug, Clone)]
 enum Active {
     /// Ink being drawn; `object` is always a stroke.
     Ink { object: Object, start: PointF },
     /// A new shape or blur being dragged out from `anchor`.
     NewShape { object: Object, anchor: PointF },
-    /// A document shape or blur being moved or resized; `object` is its new version.
+    /// A document object being moved or resized; `object` is its new version.
     /// `reach` is every area marked changed since the press.
     Edit {
         id: ObjectId,
@@ -225,6 +228,13 @@ enum Active {
         grab: PointF,
         handle: Grab,
         object: Object,
+        reach: RectF,
+    },
+    /// Text being typed. A new annotation has no document id yet.
+    Text {
+        id: Option<ObjectId>,
+        object: Object,
+        /// Includes blur layers above the original and the current draft.
         reach: RectF,
     },
     /// The eraser held down.
@@ -240,7 +250,7 @@ enum Boxes {
     Shape(ShapeKind),
     /// Blurs; draws one, or a black box ([`BlurToolLook::BlackBox`]).
     Blur,
-    /// Shapes and blurs; draws nothing.
+    /// All movable objects. Draws nothing.
     Any,
 }
 
@@ -250,25 +260,25 @@ impl Boxes {
             (self, o),
             (Boxes::Shape(_) | Boxes::Any, Object::Shape(_))
                 | (Boxes::Blur | Boxes::Any, Object::Blur(_))
-                | (Boxes::Any, Object::Redaction(_))
+                | (Boxes::Any, Object::Redaction(_) | Object::Text(_))
         )
     }
 }
 
 /// What kind of object is selected: the Shapes tool keeps a shape selected, the Blur tool
-/// a blur, only Select a redaction.
+/// a blur, only Select a redaction or text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Picked {
     Shape,
     Blur,
-    Redaction,
+    SelectOnly,
 }
 
 impl Picked {
     fn of(o: &Object) -> Picked {
         match o {
             Object::Blur(_) => Picked::Blur,
-            Object::Redaction(_) => Picked::Redaction,
+            Object::Redaction(_) | Object::Text(_) => Picked::SelectOnly,
             _ => Picked::Shape,
         }
     }
@@ -317,7 +327,7 @@ impl ToolState {
     }
 
     /// Whether a press at `p` takes hold of something with the active tool: a handle of
-    /// the selected shape or blur, or a shape or blur the tool moves (Select: any).
+    /// the selection, or an object the tool moves.
     /// Drawing tools take hold of nothing.
     pub fn grabs(&self, doc: &Document, p: PointF) -> bool {
         self.boxes()
@@ -347,7 +357,7 @@ impl ToolState {
         self.tool
     }
 
-    /// Switches tool, cancelling anything in progress. A shape or blur stays selected only
+    /// Switches tool, cancelling anything in progress. An object stays selected only
     /// for a tool that can move it.
     pub fn set_tool(&mut self, t: Tool) -> Effect {
         self.tool = t;
@@ -391,33 +401,72 @@ impl ToolState {
                 Tool::Blur => self.shapes(doc, input, mods, Boxes::Blur),
                 Tool::Select => self.shapes(doc, input, mods, Boxes::Any),
                 Tool::Eraser => self.erase(doc, input),
-                Tool::Crop | Tool::ColorPicker => Effect::None,
+                Tool::Crop | Tool::ColorPicker | Tool::Text => Effect::None,
             },
         };
         self.tidy(doc);
         effect
     }
 
+    /// Shows a text draft in place of `id`, or as a new annotation if `id` is absent.
+    /// Repaint through covering blurs whenever a label changes underneath.
+    pub fn preview_text(&mut self, doc: &Document, id: Option<ObjectId>, text: TextBox) {
+        let object = Object::Text(text);
+        let area = bounds(&object);
+        let area = id.map_or(area, |id| covered_reach(doc, id, area));
+        if let Some(Active::Text {
+            id: current,
+            object: draft,
+            reach,
+        }) = &mut self.active
+            && *current == id
+        {
+            *draft = object;
+            let changed = reach.union(&area);
+            *reach = changed;
+            self.mark(changed);
+        } else {
+            self.cancel_all();
+            self.key_run = None;
+            self.selected = None;
+            self.active = Some(Active::Text {
+                id,
+                object,
+                reach: area,
+            });
+            self.mark(area);
+        }
+    }
+
+    /// Removes the text draft without touching the document or any pointer gesture.
+    pub fn end_text_preview(&mut self) {
+        if matches!(self.active, Some(Active::Text { .. })) {
+            self.cancel();
+        }
+    }
+
     /// What is being drawn or moved, painted on top; not yet in the document.
     pub fn in_progress(&self) -> Option<&Object> {
         match &self.active {
             Some(Active::Ink { object, .. })
+            | Some(Active::Text { object, .. })
             | Some(Active::NewShape { object, .. })
             | Some(Active::Edit { object, .. }) => Some(object),
             _ => None,
         }
     }
 
-    /// The document object being moved or resized, which painting skips while
+    /// The document object being edited, which painting skips while
     /// [`ToolState::in_progress`] shows its new version.
     pub fn hidden(&self) -> Option<ObjectId> {
         match &self.active {
             Some(Active::Edit { id, .. }) => Some(*id),
+            Some(Active::Text { id, .. }) => *id,
             _ => None,
         }
     }
 
-    /// The selected shape or blur, which shows its frame and handles.
+    /// The selected object, which shows a frame and any applicable handles.
     pub fn selected(&self) -> Option<ObjectId> {
         self.selected
     }
@@ -466,10 +515,10 @@ impl ToolState {
         effect
     }
 
-    /// Changes the selected shape, blur or black box by a key ([`KeyEdit`]), as one undo
+    /// Changes the selected object by a key ([`KeyEdit`]), as one undo
     /// step; `repeat` (Windows' repeat of a key held down) adds to the step the last key
     /// made on it instead. Nothing happens without a selection, while the button is held,
-    /// or when the edit does not apply (a blur never turns, a black box only moves).
+    /// or when the edit does not apply (text and black boxes only move).
     pub fn key_edit(&mut self, doc: &mut Document, edit: KeyEdit, repeat: bool) -> Effect {
         if self.active.is_some() {
             return Effect::None;
@@ -477,13 +526,13 @@ impl ToolState {
         let Some(id) = self.selected else {
             return Effect::None;
         };
-        let Some(old) = doc.get(id).cloned() else {
+        let Some(old) = doc.get(id) else {
             return Effect::None;
         };
-        let Some(new) = key_edited(&old, edit).filter(|n| *n != old) else {
+        let Some(new) = key_edited(old, edit).filter(|n| n != old) else {
             return Effect::None;
         };
-        let (was, is) = (bounds(&old), bounds(&new));
+        let (was, is) = (bounds(old), bounds(&new));
         let both = was.union(&is);
         // What is behind a blur shows through it.
         let area = covered_reach(doc, id, both);
@@ -506,7 +555,7 @@ impl ToolState {
         Effect::Changed
     }
 
-    /// Drops what the held button was doing; the rest of its drag is ignored.
+    /// Drops the current edit. For a held button, ignore the rest of its drag.
     fn cancel(&mut self) -> Effect {
         match self.active.take() {
             None => Effect::None,
@@ -520,7 +569,9 @@ impl ToolState {
             }
             Some(other) => {
                 self.mark_active(&other);
-                self.active = Some(Active::Ignored);
+                if !matches!(other, Active::Text { .. }) {
+                    self.active = Some(Active::Ignored);
+                }
                 Effect::Redraw
             }
         }
@@ -656,6 +707,15 @@ impl ToolState {
                     bottom: p.y,
                 });
             }
+            // Only the layout rectangle moves. Reuse the draft's string throughout the drag.
+            Some(Active::Edit {
+                original: Object::Text(original),
+                grab,
+                object: Object::Text(text),
+                ..
+            }) => {
+                text.rect = shifted(original.rect, p.x - grab.x, p.y - grab.y);
+            }
             Some(Active::Edit {
                 original,
                 grab,
@@ -692,7 +752,7 @@ impl ToolState {
                 self.selected_kind = Picked::of(&object);
                 let id = doc.add(object);
                 // A black box is left unselected: only Select moves a redaction.
-                self.selected = (self.selected_kind != Picked::Redaction).then_some(id);
+                self.selected = (self.selected_kind != Picked::SelectOnly).then_some(id);
                 Effect::Changed
             }
             Some(Active::Edit {
@@ -714,14 +774,14 @@ impl ToolState {
     fn shape_down(&mut self, doc: &Document, p: PointF, boxes: Boxes) -> Effect {
         if let Some((id, object, handle)) = self.grab(doc, p, boxes) {
             self.selected = Some(id);
-            self.selected_kind = Picked::of(&object);
+            self.selected_kind = Picked::of(object);
             self.active = Some(Active::Edit {
                 id,
                 original: object.clone(),
                 grab: p,
                 handle,
-                reach: bounds(&object),
-                object,
+                reach: bounds(object),
+                object: object.clone(),
             });
             return Effect::Redraw;
         }
@@ -774,7 +834,12 @@ impl ToolState {
 
     /// What a press at `p` takes hold of: a handle of the selected shape or blur first,
     /// then the front-most object under the pointer, if `boxes` takes it.
-    fn grab(&self, doc: &Document, p: PointF, boxes: Boxes) -> Option<(ObjectId, Object, Grab)> {
+    fn grab<'a>(
+        &self,
+        doc: &'a Document,
+        p: PointF,
+        boxes: Boxes,
+    ) -> Option<(ObjectId, &'a Object, Grab)> {
         if let Some(id) = self.selected
             && let Some(o) = doc.get(id).filter(|o| boxes.takes(o))
         {
@@ -783,7 +848,7 @@ impl ToolState {
                 let (handle, _) = rotation_handle(s, self.px_per_dip);
                 let reach = HIT_TOLERANCE + ROTATION_HANDLE_REACH_DIP * self.px_per_dip;
                 if distance(handle, p) <= reach {
-                    return Some((id, o.clone(), Grab::Rotate));
+                    return Some((id, o, Grab::Rotate));
                 }
             }
             // Corners lie where the turn puts them (blurs never turn).
@@ -829,14 +894,14 @@ impl ToolState {
                     rotate_about(c, centre, angle)
                 };
                 if distance(c, p) <= reach {
-                    return Some((id, o.clone(), Grab::Corner { x_from_a, y_from_a }));
+                    return Some((id, o, Grab::Corner { x_from_a, y_from_a }));
                 }
             }
         }
         let id = hit_test(doc, p, HIT_TOLERANCE)?;
         doc.get(id)
             .filter(|o| boxes.takes(o))
-            .map(|o| (id, o.clone(), Grab::Body))
+            .map(|o| (id, o, Grab::Body))
     }
 
     fn erase(&mut self, doc: &mut Document, input: Input) -> Effect {
@@ -868,7 +933,7 @@ impl ToolState {
         Effect::Changed
     }
 
-    /// Forgets a selection whose shape is no longer in the document.
+    /// Forgets a selection whose object is no longer in the document.
     fn tidy(&mut self, doc: &Document) {
         if self.selected.is_some_and(|id| doc.get(id).is_none()) {
             self.selected = None;
@@ -881,7 +946,7 @@ impl ToolState {
             Active::Ink { object, .. } | Active::NewShape { object, .. } => {
                 self.mark(bounds(object));
             }
-            Active::Edit { reach, .. } => self.mark(*reach),
+            Active::Text { reach, .. } | Active::Edit { reach, .. } => self.mark(*reach),
             Active::Erasing | Active::Ignored => {}
         }
     }
@@ -953,25 +1018,23 @@ fn moved(original: &Object, grab: PointF, handle: Grab, p: PointF, shift: bool) 
         }
         // A redaction has no handles: it only moves.
         (Object::Redaction(r), _) => Object::Redaction(Redaction {
-            rect: RectF {
-                left: r.rect.left + dx,
-                top: r.rect.top + dy,
-                right: r.rect.right + dx,
-                bottom: r.rect.bottom + dy,
-            },
+            rect: shifted(r.rect, dx, dy),
         }),
         (other, _) => other.clone(),
     }
 }
 
-/// `o` changed by `edit`, `None` where it does not apply.
-fn key_edited(o: &Object, edit: KeyEdit) -> Option<Object> {
-    let shift = |r: RectF, dx: f32, dy: f32| RectF {
+fn shifted(r: RectF, dx: f32, dy: f32) -> RectF {
+    RectF {
         left: r.left + dx,
         top: r.top + dy,
         right: r.right + dx,
         bottom: r.bottom + dy,
-    };
+    }
+}
+
+/// `o` changed by `edit`, `None` where it does not apply.
+fn key_edited(o: &Object, edit: KeyEdit) -> Option<Object> {
     let edited = match (o, edit) {
         (Object::Shape(s), KeyEdit::Move { dx, dy }) => {
             let (a, b) = move_corners(s.a, s.b, Grab::Body, dx, dy);
@@ -984,7 +1047,7 @@ fn key_edited(o: &Object, edit: KeyEdit) -> Option<Object> {
             Object::Shape(resized_by_keys(s, dw, dh)?)
         }
         (Object::Blur(bl), KeyEdit::Move { dx, dy }) => Object::Blur(Blur {
-            rect: shift(bl.rect, dx, dy),
+            rect: shifted(bl.rect, dx, dy),
             ..*bl
         }),
         (Object::Blur(bl), KeyEdit::Resize { dw, dh }) => {
@@ -999,7 +1062,11 @@ fn key_edited(o: &Object, edit: KeyEdit) -> Option<Object> {
             })
         }
         (Object::Redaction(r), KeyEdit::Move { dx, dy }) => Object::Redaction(Redaction {
-            rect: shift(r.rect, dx, dy),
+            rect: shifted(r.rect, dx, dy),
+        }),
+        (Object::Text(t), KeyEdit::Move { dx, dy }) => Object::Text(TextBox {
+            rect: shifted(t.rect, dx, dy),
+            ..t.clone()
         }),
         _ => return None,
     };
@@ -1584,6 +1651,137 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    fn annotation() -> TextBox {
+        TextBox {
+            rect: r(10.0, 10.0, 50.0, 30.0),
+            text: "café".into(),
+            size: 16.0,
+            color: default_style().pen.0,
+            caret: None,
+        }
+    }
+
+    #[test]
+    fn text_preview_replaces_only_the_painted_version() {
+        let (mut t, mut d) = setup(Tool::Text);
+        let at = p(20.0, 20.0);
+        for input in [Input::Down(at), Input::Move(at), Input::Up(at)] {
+            assert_eq!(t.on_input(&mut d, input, NO), Effect::None);
+        }
+        let mut draft = annotation();
+        draft.caret = Some(draft.text.len());
+        t.preview_text(&d, None, draft.clone());
+        assert_eq!(t.hidden(), None);
+        assert_eq!(t.in_progress(), Some(&Object::Text(draft.clone())));
+        assert_eq!(t.changed_area(), Some(draft.rect));
+        t.end_text_preview();
+        assert_eq!(t.in_progress(), None);
+        assert_eq!(t.changed_area(), Some(draft.rect));
+        assert!(!d.can_undo());
+
+        let id = d.add(Object::Text(draft.clone()));
+        let original = Object::Text(annotation());
+        assert_eq!(d.get(id), Some(&original));
+        d.mark_saved();
+        t.preview_text(&d, Some(id), draft.clone());
+        assert_eq!(t.changed_area(), Some(draft.rect));
+        draft.text = "é".into();
+        draft.caret = Some(2);
+        draft.rect.right = 25.0;
+        t.preview_text(&d, Some(id), draft.clone());
+        assert_eq!(t.changed_area(), Some(bounds(&original)));
+        assert_eq!(t.hidden(), Some(id));
+        assert_eq!(t.in_progress(), Some(&Object::Text(draft.clone())));
+        assert_eq!(d.get(id), Some(&original));
+        t.end_text_preview();
+        assert_eq!(t.hidden(), None);
+        assert_eq!(t.in_progress(), None);
+        assert_eq!(t.changed_area(), Some(bounds(&original)));
+        assert!(!d.is_modified());
+
+        assert!(d.replace(id, Object::Text(draft.clone())));
+        assert!(d.undo());
+        assert_eq!(d.get(id), Some(&original));
+        assert!(d.redo());
+        draft.caret = None;
+        assert_eq!(d.get(id), Some(&Object::Text(draft)));
+    }
+
+    #[test]
+    fn select_moves_text_from_its_corner_and_by_key_without_resizing_or_turning() {
+        let (mut t, mut d) = setup(Tool::Text);
+        let original = Object::Text(annotation());
+        let id = d.add(original.clone());
+        let corner = p(10.0, 10.0);
+        assert_eq!(hit_test(&d, p(6.0, 15.0), HIT_TOLERANCE), Some(id));
+        assert_eq!(hit_test(&d, p(5.0, 15.0), HIT_TOLERANCE), None);
+        assert!(!t.grabs(&d, corner));
+        t.preview_text(&d, Some(id), annotation());
+        assert_eq!(t.set_tool(Tool::Select), Effect::Redraw);
+        assert!(t.grabs(&d, corner));
+        t.on_input(&mut d, Input::Down(corner), NO);
+        t.on_input(&mut d, Input::Up(corner), NO);
+        assert_eq!(t.selected(), Some(id));
+        assert!(!t.on_handle(&d, corner));
+        t.on_input(&mut d, Input::Down(corner), NO);
+        t.on_input(&mut d, Input::Move(p(11.0, 9.0)), NO);
+        assert_eq!(t.hidden(), Some(id));
+        assert_eq!(t.in_progress().map(bounds), Some(r(11.0, 9.0, 51.0, 29.0)));
+        assert_eq!(d.get(id), Some(&original));
+        assert_eq!(
+            t.on_input(&mut d, Input::Up(p(30.0, 5.0)), NO),
+            Effect::Changed
+        );
+        let moved = Object::Text(TextBox {
+            rect: r(30.0, 5.0, 70.0, 25.0),
+            ..annotation()
+        });
+        assert_eq!(d.get(id), Some(&moved));
+        for edit in [
+            KeyEdit::Rotate { degrees: 45.0 },
+            KeyEdit::Resize { dw: 2.0, dh: 2.0 },
+        ] {
+            assert_eq!(t.key_edit(&mut d, edit, false), Effect::None);
+        }
+        let right = KeyEdit::Move { dx: 1.0, dy: 0.0 };
+        assert_eq!(t.key_edit(&mut d, right, false), Effect::Changed);
+        assert_eq!(t.key_edit(&mut d, right, true), Effect::Changed);
+        assert_eq!(d.get(id).map(bounds), Some(r(32.0, 5.0, 72.0, 25.0)));
+        t.undo(&mut d);
+        assert_eq!(d.get(id), Some(&moved));
+        t.undo(&mut d);
+        assert_eq!(d.get(id), Some(&original));
+        t.redo(&mut d);
+        assert_eq!(d.get(id), Some(&moved));
+        t.set_tool(Tool::Shape(ShapeKind::Rectangle));
+        assert_eq!(t.selected(), None);
+    }
+
+    #[test]
+    fn erase_and_delete_restore_text_in_place_on_undo() {
+        let (mut t, mut d) = setup(Tool::Eraser);
+        let at = p(30.0, 20.0);
+        let back = d.add(Object::Redaction(Redaction {
+            rect: annotation().rect,
+        }));
+        let id = d.add(Object::Text(annotation()));
+        assert_eq!(t.on_input(&mut d, Input::Down(at), NO), Effect::Changed);
+        t.on_input(&mut d, Input::Up(at), NO);
+        assert_eq!(hit_test(&d, at, 0.0), Some(back));
+        t.undo(&mut d);
+        assert_eq!(hit_test(&d, at, 0.0), Some(id));
+        t.set_tool(Tool::Select);
+        t.on_input(&mut d, Input::Down(at), NO);
+        t.on_input(&mut d, Input::Up(at), NO);
+        assert_eq!(t.selected(), Some(id));
+        assert!(d.remove(id));
+        t.undo(&mut d);
+        assert_eq!(d.get(id), Some(&Object::Text(annotation())));
+        t.redo(&mut d);
+        assert_eq!(t.selected(), None);
+        assert_eq!(hit_test(&d, at, 0.0), Some(back));
     }
 
     #[test]

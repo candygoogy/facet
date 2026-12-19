@@ -23,7 +23,11 @@ pub(crate) struct Stamped {
 /// The next stamp, process-wide.
 static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
 
-fn stamp(o: Object) -> Stamped {
+fn stamp(mut o: Object) -> Stamped {
+    // A draft's caret belongs to the preview, never to the drawing or its history.
+    if let Object::Text(text) = &mut o {
+        text.caret = None;
+    }
     Stamped {
         object: o,
         stamp: NEXT_STAMP.fetch_add(1, Ordering::Relaxed),

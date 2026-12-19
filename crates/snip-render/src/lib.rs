@@ -120,8 +120,8 @@ pub use controls::{
     TrayResponse, paint_tray_menu, place_tray_menu, tray_menu,
 };
 pub use draw::{
-    Backing, PaintList, ViewTransform, paint_document, paint_document_list, paint_list,
-    paint_selection_frame,
+    Backing, PaintList, ViewTransform, annotation_width, paint_document, paint_document_list,
+    paint_list, paint_selection_frame,
 };
 pub use drr::{ClockBoost, disable_vblank_virtualization};
 pub use easing::{

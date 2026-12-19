@@ -15,6 +15,7 @@ use std::cell::Cell;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -226,9 +227,11 @@ pub fn install_crash_handlers(on_crash: impl Fn(&str) + Send + Sync + 'static) {
         if caught {
             return;
         }
-        // The panic has allocated already (its payload, the hooks' records).
-        let reason = format!("panic: {info}");
-        crash(&reason, PANIC_EXIT_CODE);
+        let mut buf = [0u8; REASON_BYTES];
+        let mut out = Cursor::new(&mut buf[..]);
+        let _ = write!(out, "panic");
+        write_stack(&mut out);
+        crash(written(&out), PANIC_EXIT_CODE);
     }));
     // SAFETY: `exception_filter` has the signature of a top-level exception filter and lives
     // as long as the program. The previous filter is replaced on purpose.
@@ -253,7 +256,7 @@ pub fn install_crash_records(on_crash: impl Fn(&str) + Send + Sync + 'static) {
         }
         let mut buf = [0u8; REASON_BYTES];
         let mut out = Cursor::new(&mut buf[..]);
-        let _ = write!(out, "panic: {info}");
+        let _ = write!(out, "panic");
         write_stack(&mut out);
         record_once(written(&out));
     }));
@@ -283,7 +286,7 @@ fn written<'a>(out: &'a Cursor<&mut [u8]>) -> &'a str {
 
 /// Writes where `address` is: the file name of the module holding it and the offset in it
 /// (`facet-ui.exe+0x858eb2`, which the build's .pdb turns into a function and a line), or
-/// the bare address outside every module. Opens and allocates nothing.
+/// a fixed label outside every module. Opens and allocates nothing.
 fn write_place(out: &mut Cursor<&mut [u8]>, address: usize) {
     let mut module = HMODULE::default();
     // SAFETY: with FROM_ADDRESS the name is an address inside the module, never read as a
@@ -297,7 +300,7 @@ fn write_place(out: &mut Cursor<&mut [u8]>, address: usize) {
     }
     .is_ok();
     if !found {
-        let _ = write!(out, "{address:#x}");
+        let _ = write!(out, "unknown module");
         return;
     }
     let mut path = [0u16; 260];
@@ -392,9 +395,42 @@ unsafe extern "system" fn exception_filter(info: *const EXCEPTION_POINTERS) -> i
     crash(reason, code)
 }
 
-/// The crash records' file in the logs folder, beside the panic records: its name does not
-/// start with `facet`, so the logs' daily clean-up leaves it alone.
+/// Shared by the processes. Rotate at startup with room for a final crash.
+const ROTATE_AT: u64 = 1024 * 1024;
+const MAX_BYTES: u64 = ROTATE_AT * 2;
 const CRASH_FILE: &str = "panic.log";
+
+// Older releases did not bound this file. Keep its newest records, using
+// a same-directory replacement so a failed copy leaves the backup intact.
+fn bound_backup(path: &Path) -> std::io::Result<()> {
+    let mut old = File::open(path)?;
+    if old.metadata()?.len() <= MAX_BYTES {
+        return Ok(());
+    }
+    old.seek(SeekFrom::End(-(ROTATE_AT as i64)))?;
+    let mut tail = Vec::new();
+    old.take(ROTATE_AT).read_to_end(&mut tail)?;
+    let start = tail
+        .windows(5)
+        .position(|w| w == b"\n--- ")
+        .map_or(0, |p| p + 1);
+    let temp = path.with_extension("log.trim");
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let result = (|| {
+        out.write_all(b"[earlier crash records omitted]\n")?;
+        out.write_all(&tail[start..])?;
+        out.sync_all()?;
+        drop(out);
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
+}
 
 /// Crash records, in `panic.log` beside the panic records: the file is opened when the
 /// program starts, and a record is written from a buffer on the stack, so writing one in a crash
@@ -406,40 +442,71 @@ pub struct CrashLog {
 impl CrashLog {
     /// Opens `logs_dir\panic.log` for appending; without it, records are dropped.
     pub fn open(logs_dir: &Path) -> CrashLog {
+        let path = logs_dir.join(CRASH_FILE);
+        if path.metadata().is_ok_and(|m| m.len() >= ROTATE_AT) {
+            // Failure leaves the existing file intact. Never truncate a shared handle.
+            let _ = std::fs::rename(&path, logs_dir.join("panic.previous.log"));
+        }
+        let _ = bound_backup(&logs_dir.join("panic.previous.log"));
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(logs_dir.join(CRASH_FILE))
+            // Core, UI and video can append together. A later helper must
+            // not rotate a live writer into an obsolete, replaceable file.
+            .share_mode(3)
+            .open(path)
             .ok();
         CrashLog { file }
+    }
+
+    /// Record a contained panic without the payload, which can include user data.
+    pub fn caught_panic(&self) {
+        if panic_is_caught() {
+            self.write(b"caught panic\n", MAX_BYTES - 64 * 1024);
+        }
     }
 
     /// Starts a crash record: the local time and the reason.
     pub fn crashed(&self, reason: &str) {
         // SAFETY: plain call.
         let t = unsafe { GetLocalTime() };
-        let mut buf = [0u8; 40];
+        let mut buf = [0u8; REASON_BYTES + 96];
         let mut head = Cursor::new(&mut buf[..]);
         let _ = writeln!(
             head,
             "--- {:04}-{:02}-{:02} {:02}:{:02}:{:02} crash",
             t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
         );
-        let n = usize::try_from(head.position()).unwrap_or(0);
-        self.write(&buf[..n]);
-        self.write(reason.as_bytes());
-        self.write(b"\n");
+        let end = reason.floor_char_boundary(REASON_BYTES);
+        let _ = head.write_all(&reason.as_bytes()[..end]);
+        if end == REASON_BYTES || end < reason.len() {
+            let _ = head.write_all(b" [truncated]");
+        }
+        let _ = head.write_all(b"\n");
+        self.write(written(&head).as_bytes(), MAX_BYTES);
     }
 
     /// Ends the record with what was done about the crash.
     pub fn outcome(&self, text: &str) {
-        self.write(text.as_bytes());
-        self.write(b"\n");
+        let mut buf = [0u8; 512];
+        let mut line = Cursor::new(&mut buf[..]);
+        let _ = writeln!(line, "{}", &text[..text.floor_char_boundary(511)]);
+        self.write(written(&line).as_bytes(), MAX_BYTES);
     }
 
-    fn write(&self, bytes: &[u8]) {
-        if let Some(mut f) = self.file.as_ref() {
-            let _ = f.write_all(bytes);
+    fn write(&self, bytes: &[u8], limit: u64) {
+        if let Some(mut f) = self.file.as_ref()
+            && let Ok(meta) = f.metadata()
+        {
+            let available = limit.saturating_sub(meta.len());
+            if bytes.len() as u64 <= available {
+                let _ = f.write_all(bytes);
+            } else if limit == MAX_BYTES && bytes.starts_with(b"--- ") {
+                let marker = b"[crash record truncated]\n";
+                if marker.len() as u64 <= available {
+                    let _ = f.write_all(marker);
+                }
+            }
         }
     }
 }
@@ -581,7 +648,7 @@ mod tests {
     }
 
     /// A crash's place reads as the module's file name and the offset in it, which the
-    /// build's .pdb resolves; an address outside every module stays bare. The stack names
+    /// build's .pdb resolves; an unmapped address stays private. The stack names
     /// this test program among its frames.
     #[test]
     fn a_crash_names_the_module_and_offset_of_its_places() {
@@ -609,7 +676,7 @@ mod tests {
             place(address),
             format!("{name}+{:#x}", address - base.0 as usize)
         );
-        assert_eq!(place(0x10), "0x10");
+        assert_eq!(place(0x10), "unknown module");
         let mut buf = [0u8; REASON_BYTES];
         let mut out = Cursor::new(&mut buf[..]);
         write_stack(&mut out);

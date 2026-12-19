@@ -172,7 +172,7 @@ pub enum ControlId {
     Discard,
     /// Pins the selection to the screen (the strip, first in the finishing group).
     Pin,
-    /// The Select tool ("Select (Ctrl + W)"): takes hold of shapes and blurs, draws nothing.
+    /// The Select tool ("Select (Ctrl + W)"): moves shapes, text and blurs.
     Select,
     /// The pen tool; again while active, its flyout.
     Pen,
@@ -184,6 +184,8 @@ pub enum ControlId {
     EraseAll,
     /// The shapes tool; again while active, its flyout.
     Shapes,
+    /// Adds a text annotation independently of Scan text.
+    AddText,
     /// The rectangle in the shapes flyout ("Square" in Snipping Tool).
     ShapeRectangle,
     /// The oval in the shapes flyout.
@@ -434,7 +436,7 @@ pub struct Control {
     pub state: ControlState,
     /// The tooltip of a button, or the label of a menu item, as Snipping Tool has it.
     pub tooltip: &'static str,
-    /// Its glyph in [`ICON_FONT`](crate::ICON_FONT).
+    /// Its glyph in [`ICON_FONT`](crate::ICON_FONT), or the UI font for Add text.
     pub icon: char,
     /// A copy button that confirms a copy in place: it shows the check instead of Copy's
     /// glyph, its tooltip "Copied" ([`CopiedCheck::mark`]).

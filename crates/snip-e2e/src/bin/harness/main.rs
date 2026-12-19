@@ -531,13 +531,13 @@ impl Ctx {
             return Err("cannot write settings before verifying the Facet test copy".to_owned());
         }
         let changed = *self.settings.borrow() != text;
-        let before = self.log.count(SETTINGS_APPLIED);
+        let before = self.log.mark();
         let path = self.data.join("settings.toml");
         std::fs::write(&path, &text).map_err(|e| format!("write {}: {e}", path.display()))?;
         *self.settings.borrow_mut() = text;
         if changed {
             self.log
-                .wait_for_more(SETTINGS_APPLIED, before, wait::LIMIT)
+                .wait_for_more(SETTINGS_APPLIED, &before, wait::LIMIT)
                 .map_err(|e| format!("Facet did not take the new settings in: {e}"))?;
         }
         Ok(())
@@ -1223,7 +1223,7 @@ fn trigger_at(ctx: &Ctx, pid: u32, expect_visible: bool, at: (i32, i32)) -> Resu
     if !sys::move_to(at.0, at.1) {
         return Err("could not position the pointer before capture".to_owned());
     }
-    let shown_before = ctx.log.count(OVERLAY_SHOWN);
+    let shown_before = ctx.log.mark();
     ctx.ready_to_trigger()?;
     sys::press_win_shift_s(&ctx.clock).ok_or("the key press was refused")?;
     if expect_visible {
@@ -1232,7 +1232,7 @@ fn trigger_at(ctx: &Ctx, pid: u32, expect_visible: bool, at: (i32, i32)) -> Resu
         }
         let line = ctx
             .log
-            .wait_for_more(OVERLAY_SHOWN, shown_before, wait::LIMIT)
+            .wait_for_more(OVERLAY_SHOWN, &shown_before, wait::LIMIT)
             .map_err(|e| format!("the overlay shows but did not paint: {e}"))?;
         let opened = snip_e2e::smooth::activation(&line).unwrap_or("?");
         if opened != ctx.activation() {
@@ -1367,9 +1367,9 @@ const CLEAN_PICTURE: &[&str] = &["overlay clean picture"];
 fn run_pointer_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
     ctx.write_settings("rectangle", false)?;
     wait_idle(pid);
-    let cleans_before = ctx.log.count(CLEAN_PICTURE);
+    let cleans_before = ctx.log.mark();
     let freeze = &["overlay freeze monitor=", "pointer_drawn_here=true"];
-    let freezes_before = ctx.log.count(freeze);
+    let freezes_before = ctx.log.mark();
     let p = ctx.primary().bounds;
     let cursor = (p.left + 100, p.top + 100);
     trigger_at(ctx, pid, true, cursor)?;
@@ -1394,8 +1394,12 @@ fn run_pointer_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
         ));
     }
     if ctx.unfocused {
-        let line = ctx.log.wait_for_more(freeze, freezes_before, wait::LIMIT)?;
-        if !line.contains("clean_pending=false") || ctx.log.count(CLEAN_PICTURE) != cleans_before {
+        let line = ctx
+            .log
+            .wait_for_more(freeze, &freezes_before, wait::LIMIT)?;
+        if !line.contains("clean_pending=false")
+            || ctx.log.newer_than(CLEAN_PICTURE, &cleans_before).is_some()
+        {
             return Err(format!("unexpected pointer cleanup over a game: {line}"));
         }
         match log_word(&line, "pointer_in_picture") {
@@ -1425,7 +1429,7 @@ fn run_pointer_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
     }
     let line = ctx
         .log
-        .wait_for_more(CLEAN_PICTURE, cleans_before, wait::LIMIT)
+        .wait_for_more(CLEAN_PICTURE, &cleans_before, wait::LIMIT)
         .map_err(|e| format!("no pointer-free picture: Windows drew the pointer apart ({e})"))?;
     let part = pointer_part(&line)
         .ok_or_else(|| format!("not the pointer-only path: {}", fit_of(&line)))?;
@@ -2026,17 +2030,16 @@ fn hover_card(pid: u32) -> Result<isize, String> {
 
 /// Clicks "Mark up" (`on_button`) or the picture (a click outside its
 /// buttons opens the editor too) of card `h` ([`hover_card`]), once its entrance has ended:
-/// it rises into place, logging [`CARD_AT_REST`] (`cards_before` such lines were there
-/// before the capture). Returns when the click was released.
+/// it rises into place, logging [`CARD_AT_REST`] after the pre-capture mark. Returns when the click was released.
 fn click_card(
     ctx: &Ctx,
     h: isize,
     on_button: bool,
-    cards_before: usize,
+    cards_before: wait::Mark,
 ) -> Result<Instant, String> {
     if snip_win::animations_enabled() {
         ctx.log
-            .wait_for_more(CARD_AT_REST, cards_before, wait::LIMIT)
+            .wait_for_more(CARD_AT_REST, &cards_before, wait::LIMIT)
             .map_err(|e| format!("the corner card's entrance did not end: {e}"))?;
     }
     let r = rect_of(sys::window_rect(h).ok_or("the card has no rectangle")?);
@@ -2245,7 +2248,7 @@ fn draw_and_save_in_editor(ctx: &Ctx, h: isize) -> Result<(), String> {
 fn run_card_editor_case(ctx: &Ctx, pid: u32, auto_save: bool) -> Result<(), String> {
     ctx.write_settings_with("rectangle", false, auto_save, false)?;
     wait_idle(pid);
-    let cards = ctx.log.count(CARD_AT_REST);
+    let cards = ctx.log.mark();
     let bounds = select_rectangle(ctx, pid)?;
     let released = Instant::now();
     let name = if auto_save {
@@ -2289,9 +2292,9 @@ fn run_card_editor_case(ctx: &Ctx, pid: u32, auto_save: bool) -> Result<(), Stri
     let Some(path) = name else {
         return close_editor(pid, h);
     };
-    let saves = ctx.log.count(EDITOR_SAVED);
+    let saves = ctx.log.mark();
     draw_and_save_in_editor(ctx, h)?;
-    if let Err(e) = ctx.log.wait_for_more(EDITOR_SAVED, saves, wait::LIMIT) {
+    if let Err(e) = ctx.log.wait_for_more(EDITOR_SAVED, &saves, wait::LIMIT) {
         clean_screenshots(&ctx.shots);
         let _ = close_editor(pid, h);
         return Err(format!("More -> Save wrote nothing: {e}"));
@@ -2328,7 +2331,7 @@ fn run_print_screen_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
     sys::empty_clipboard();
     let p = ctx.primary().bounds;
     sys::move_to(p.left + 100, p.top + 100);
-    let cards = ctx.log.count(CARD_AT_REST);
+    let cards = ctx.log.mark();
     ctx.ready_to_trigger()?;
     if !sys::press_print_screen() {
         return Err("the key press was refused".to_owned());
@@ -2542,9 +2545,7 @@ fn bench_runs(args: &Args, ctx: Ctx, snip: Option<Proc>) -> Result<(String, bool
         std::thread::sleep(Duration::from_millis(50));
         dda.drain();
         ctx.ready_to_trigger()?;
-        let steps_before = ctx.log.count(OVERLAY_SHOWN);
-        let captures_before = ctx.log.count(CAPTURE_SHOWN);
-        let freezes_before = ctx.log.count(FREEZE_TIMING);
+        let steps_before = ctx.log.mark();
         let mut granted = true;
         // `--trigger uri`: the launch, reaped once the run is over.
         let mut launched = None;
@@ -2620,7 +2621,7 @@ fn bench_runs(args: &Args, ctx: Ctx, snip: Option<Proc>) -> Result<(String, bool
             .as_ref()
             .and_then(|_| {
                 ctx.log
-                    .wait_for_more(OVERLAY_SHOWN, steps_before, Duration::from_secs(1))
+                    .wait_for_more(OVERLAY_SHOWN, &steps_before, Duration::from_secs(1))
                     .ok()
             })
             .map(|l| {
@@ -2638,12 +2639,12 @@ fn bench_runs(args: &Args, ctx: Ctx, snip: Option<Proc>) -> Result<(String, bool
         // came from the prefix (`warm_sessions`) or the cold-open warm-up (`cold_*`).
         let captured = snip.as_ref().and_then(|_| {
             ctx.log
-                .wait_for_more(CAPTURE_SHOWN, captures_before, Duration::from_secs(1))
+                .wait_for_more(CAPTURE_SHOWN, &steps_before, Duration::from_secs(1))
                 .ok()
         });
         let freeze = snip
             .as_ref()
-            .and_then(|_| ctx.log.newer_than(FREEZE_TIMING, freezes_before));
+            .and_then(|_| ctx.log.newer_than(FREEZE_TIMING, &steps_before));
         let field = |l: &Option<String>, k: &str| l.as_deref().and_then(|l| log_number(l, k));
         let core_shown = field(&captured, "shown_ms");
         shown_ms.extend(core_shown);
@@ -2748,7 +2749,7 @@ fn bench_runs(args: &Args, ctx: Ctx, snip: Option<Proc>) -> Result<(String, bool
 
 /// The line Core logs once the overlay is up, with `shown_ms` and where its Duplication
 /// sessions came from (`warm_sessions`, `cold_sessions`, `cold_warm_ms`).
-const CAPTURE_SHOWN: &[&str] = &["capture: overlay shown"];
+const CAPTURE_SHOWN: &[&str] = &["capture: overlay ", "shown_ms="];
 
 /// The line Core logs for each monitor's freeze (`warm`, `first_frame_ms`).
 const FREEZE_TIMING: &[&str] = &["overlay freeze timing"];
@@ -2849,7 +2850,7 @@ fn full_screen_runs(args: &Args, ctx: &Ctx, pid: u32) -> Result<(String, bool), 
         clean_screenshots(&ctx.shots);
         sys::empty_clipboard();
         let seq0 = sys::clipboard_sequence();
-        let delivered = ctx.log.count(AFTER_CONFIRM);
+        let delivered = ctx.log.mark();
         sys::move_to(p.left + 100, p.top + 100);
         std::thread::sleep(Duration::from_millis(50));
         ctx.ready_to_trigger()?;
@@ -2882,7 +2883,7 @@ fn full_screen_runs(args: &Args, ctx: &Ctx, pid: u32) -> Result<(String, bool), 
         let s = saved.map(|t| ctx.clock.ms(t0, t));
         let line = ctx
             .log
-            .wait_for_more(AFTER_CONFIRM, delivered, Duration::from_secs(3))
+            .wait_for_more(AFTER_CONFIRM, &delivered, Duration::from_secs(3))
             .ok();
         let r = line.as_deref().and_then(|l| log_number(l, "read_ms"));
         let k = line.as_deref().and_then(|l| log_number(l, "copy_ms"));

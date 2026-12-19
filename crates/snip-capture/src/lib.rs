@@ -21,7 +21,9 @@ mod read;
 mod uia;
 mod warm;
 mod windows;
+mod zone_progress;
 mod zones;
+pub use zone_progress::{WindowProgress, ZoneReport};
 
 pub use clean::forget_monitors;
 pub use freeze::{
@@ -36,7 +38,9 @@ pub use read::{
 };
 pub use uia::{DEADLINE as PARTS_DEADLINE, MAX_ELEMENTS as MAX_PARTS, MIN_PART_PX};
 pub use warm::WarmDuplication;
-pub use windows::{Hug, Hugged, window_rects_snapshot, window_snapshot, window_snapshot_quick};
+pub use windows::{
+    Hug, Hugged, title_of, window_rects_snapshot, window_snapshot, window_snapshot_quick,
+};
 pub use zones::{MIN_CHILD_PX, Wake, ZoneSource, child_zones};
 
 /// Why a capture failed.

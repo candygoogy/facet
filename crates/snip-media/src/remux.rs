@@ -232,8 +232,8 @@ pub(crate) fn copy_unless(
     if let Err(e) = &result {
         let _ = std::fs::remove_file(&temp);
         tracing::warn!(
-            "remux of {} failed, the fragmented file stays: {e}",
-            fragmented.display()
+            cause = e.category(),
+            "remux failed, the fragmented file stays"
         );
     }
     result

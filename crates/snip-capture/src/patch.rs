@@ -203,12 +203,18 @@ pub(crate) fn outside_agrees(
     footprints: &[Rect],
 ) -> bool {
     let (w, h) = (outer.width() as usize, outer.height() as usize);
-    // Summed-area tables of the pixels compared and of those moved, a row and a column of
-    // zeros first, so any square's counts take four lookups.
+    // Keep both counts together: one summed-area table with a zero row and column.
+    #[derive(Clone, Copy, Default)]
+    struct Counts {
+        seen: u32,
+        moved: u32,
+    }
     let stride = w + 1;
-    let mut seen = vec![0u32; stride * (h + 1)];
-    let mut moved = vec![0u32; stride * (h + 1)];
+    let mut table = vec![Counts::default(); stride * (h + 1)];
     for row in 0..h {
+        let (before, after) = table.split_at_mut((row + 1) * stride);
+        let above = &before[row * stride + 1..];
+        let here = &mut after[1..stride];
         let (mut seen_row, mut moved_row) = (0u32, 0u32);
         for col in 0..w {
             let at = Point {
@@ -224,19 +230,27 @@ pub(crate) fn outside_agrees(
                     moved_row += 1;
                 }
             }
-            let (above, here) = (row * stride + col + 1, (row + 1) * stride + col + 1);
-            seen[here] = seen[above] + seen_row;
-            moved[here] = moved[above] + moved_row;
+            here[col] = Counts {
+                seen: above[col].seen + seen_row,
+                moved: above[col].moved + moved_row,
+            };
         }
     }
-    let count = |t: &[u32], (x0, y0): (usize, usize), (x1, y1): (usize, usize)| {
-        t[y1 * stride + x1] + t[y0 * stride + x0] - t[y0 * stride + x1] - t[y1 * stride + x0]
-    };
+    // Only after validating all the rows: no block can have more moved
+    // pixels than the entire area.
+    if table[h * stride + w].moved < MIN_MOVED {
+        return true;
+    }
     for y0 in 0..=h.saturating_sub(BLOCK) {
+        let y1 = (y0 + BLOCK).min(h);
+        let top = &table[y0 * stride..][..stride];
+        let bottom = &table[y1 * stride..][..stride];
         for x0 in 0..=w.saturating_sub(BLOCK) {
-            let (from, to) = ((x0, y0), ((x0 + BLOCK).min(w), (y0 + BLOCK).min(h)));
-            let m = count(&moved, from, to);
-            if m >= MIN_MOVED && m * 2 > count(&seen, from, to) {
+            let x1 = (x0 + BLOCK).min(w);
+            let m = bottom[x1].moved + top[x0].moved - top[x1].moved - bottom[x0].moved;
+            if m >= MIN_MOVED
+                && m * 2 > bottom[x1].seen + top[x0].seen - top[x1].seen - bottom[x0].seen
+            {
                 return false;
             }
         }
@@ -449,5 +463,107 @@ mod tests {
                 bottom: 141
             }
         );
+    }
+
+    /// Count directly in each block, independently of the prefix sums.
+    #[test]
+    fn random_patches_match_direct_block_counts() {
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = |limit: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % limit
+        };
+        let mut verdicts = [0; 2];
+        for case in 0..512 {
+            let (w, h) = (1 + next(17), 1 + next(17));
+            let outer = Rect {
+                left: -2,
+                top: -3,
+                right: w as i32 - 2,
+                bottom: h as i32 - 3,
+            };
+            let footprints = [(); 2].map(|_| {
+                let left = next(w + 4) as i32 - 4;
+                let top = next(h + 4) as i32 - 5;
+                Rect {
+                    left,
+                    top,
+                    right: left + next(9) as i32,
+                    bottom: top + next(9) as i32,
+                }
+            });
+            let (a, b) = (w * 4 + next(9), w * 4 + next(9));
+            let frozen = vec![0; h * a];
+            let mut clean = vec![0; h * b];
+            let chance = next(101);
+            for row in clean.chunks_exact_mut(b) {
+                for pixel in row[..4 * w].as_chunks_mut::<4>().0 {
+                    pixel[next(4)] = TOLERANCE + u8::from(next(100) < chance);
+                }
+            }
+            let mut agrees = true;
+            for y in 0..=h.saturating_sub(BLOCK) {
+                for x in 0..=w.saturating_sub(BLOCK) {
+                    let (mut seen, mut moved) = (0, 0);
+                    for row in y..h.min(y + BLOCK) {
+                        for col in x..w.min(x + BLOCK) {
+                            let at = Point {
+                                x: outer.left + col as i32,
+                                y: outer.top + row as i32,
+                            };
+                            if !footprints.iter().any(|r| r.contains(at)) {
+                                seen += 1;
+                                let i = row * b + col * 4;
+                                moved += u32::from(clean[i..i + 3].iter().any(|&v| v > TOLERANCE));
+                            }
+                        }
+                    }
+                    agrees &= moved < MIN_MOVED || moved * 2 <= seen;
+                }
+            }
+            verdicts[usize::from(agrees)] += 1;
+            assert_eq!(
+                outside_agrees((&frozen, a), (&clean, b), outer, &footprints),
+                agrees,
+                "case {case}"
+            );
+        }
+        assert!(verdicts.iter().all(|n| *n > 0));
+    }
+
+    #[test]
+    fn twenty_moved_pixels_must_also_be_a_majority() {
+        let outer = Rect {
+            left: 0,
+            top: 0,
+            right: 5,
+            bottom: 8,
+        };
+        let last = Rect {
+            left: 4,
+            top: 7,
+            ..outer
+        };
+        let frozen = [0; 160];
+        let mut clean = frozen;
+        for i in 0..19 {
+            clean[i * 4] = TOLERANCE + 1;
+        }
+        let check = |data: &[u8], footprints: &[Rect], expected| {
+            assert_eq!(
+                outside_agrees((&frozen, 20), (data, 20), outer, footprints),
+                expected
+            );
+        };
+        // Even a strict majority (19 of 37) is below the rejection threshold.
+        check(&clean, &[Rect { left: 2, ..last }], true);
+        check(&clean[..154], &[last], false);
+        clean[19 * 4] = TOLERANCE + 1;
+        check(&clean, &[last], false);
+        check(&clean, &[], true);
+        clean[20 * 4] = TOLERANCE + 1;
+        check(&clean, &[], false);
     }
 }

@@ -34,8 +34,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use snip_capture::{
-    CaptureError, FreezeTiming, Frozen, Picture, Readback, WarmDuplication, start_read,
-    window_snapshot_quick,
+    CaptureError, FreezeTiming, Frozen, Picture, Readback, WarmDuplication, WindowProgress,
+    start_read,
 };
 use snip_draw::Document;
 use snip_geometry::{Bitmap, Layout, Mode, Point, Rect, Region};
@@ -447,17 +447,17 @@ impl Options {
                 Ok(())
             }),
             notifier: no_notifier(),
-            video: Box::new(|args| {
-                info!(?args, "facet-video: not started in this run");
+            video: Box::new(|_| {
+                info!("facet-video: not started in this run");
                 Err(WinError::new(
                     "facet-video: none in this run",
                     windows::Win32::Foundation::E_FAIL.0,
                 ))
             }),
             core_pipe: String::new(),
-            reveal: Box::new(|path| info!(?path, "explorer: not opened in this run")),
-            copy_file: Box::new(|path| {
-                info!(?path, "clipboard: not used in this run");
+            reveal: Box::new(|_| info!("explorer: not opened in this run")),
+            copy_file: Box::new(|_| {
+                info!("clipboard: not used in this run");
                 Ok(())
             }),
             display_hold: Box::new(|on| info!(on, "display: not held in this run")),
@@ -519,6 +519,7 @@ enum Event {
     Copied {
         capture: u64,
         result: Result<(), snip_output::ClipError>,
+        steps: snip_output::PlaceSteps,
         at: Instant,
     },
     /// A click on a Windows notification, with the arguments of the part clicked; from a
@@ -642,7 +643,10 @@ impl SettingsReloader {
                         return Some((write_gen, settings));
                     }
                     Err(e) => {
-                        warn!("settings: {e}; the last good settings stay");
+                        warn!(
+                            problem = settings_problem(&e),
+                            "settings: the last good settings stay"
+                        );
                         return None;
                     }
                 },
@@ -1062,9 +1066,17 @@ struct SaveJob {
 }
 
 enum SavePicture {
+    /// An older notification may still be compressing or need a PNG decoded.
+    Notification(crate::notify::Picture, ImageFormat),
     Encode(Arc<Bitmap>, ImageFormat),
     /// Save as PNG from a pin. Core made these bytes with the file encoder.
     PinPng(Arc<Vec<u8>>),
+}
+
+impl SavePicture {
+    fn notification(kept: &Kept, format: ImageFormat) -> Self {
+        Self::Notification(kept.picture(), format)
+    }
 }
 
 /// The worker thread that encodes and saves, one picture after the other.
@@ -1075,17 +1087,23 @@ struct SaveWorker {
 
 impl SaveWorker {
     fn start(mailbox: Mailbox) -> Option<SaveWorker> {
+        Self::start_with(move |event| mailbox.send(event))
+    }
+
+    fn start_with(post: impl Fn(Event) + Send + 'static) -> Option<SaveWorker> {
         let (tx, rx) = mpsc::channel::<SaveJob>();
         let thread = std::thread::Builder::new()
             .name("snip-save".into())
             .spawn(move || {
                 for job in rx {
+                    let started = Instant::now();
                     let outcome = save(&job, |pin, png, thumb| {
-                        mailbox.send(Event::Call(Box::new(move |app: &mut App| {
+                        post(Event::Call(Box::new(move |app: &mut App| {
                             app.pin_png_made(pin, png, thumb);
                         })));
                     });
-                    mailbox.send(Event::Saved {
+                    log_save(&job, &outcome, started);
+                    post(Event::Saved {
                         capture: job.capture,
                         outcome,
                     });
@@ -1109,10 +1127,63 @@ impl Drop for SaveWorker {
     }
 }
 
+fn log_save(job: &SaveJob, outcome: &SaveOutcome, started: Instant) {
+    let capture = job.capture;
+    let mode = if matches!(job.target, SaveTarget::Auto { .. }) {
+        "auto"
+    } else {
+        "dialog"
+    };
+    let format = match job.picture {
+        SavePicture::Notification(_, f) | SavePicture::Encode(_, f) => f,
+        SavePicture::PinPng(_) => ImageFormat::Png,
+    };
+    let ms = ms_since(started);
+    match outcome {
+        SaveOutcome::Saved(_) => info!(
+            capture,
+            mode,
+            ?format,
+            ms,
+            ok = true,
+            "save worker finished"
+        ),
+        SaveOutcome::NeedsOtherFolder {
+            kind, stage, code, ..
+        } => {
+            warn!(
+                capture,
+                mode,
+                ?format,
+                ms,
+                ok = false,
+                ?kind,
+                ?stage,
+                code,
+                "save worker finished"
+            );
+        }
+    }
+}
+
 /// A pinned capture shares its PNG with the pin before writing the file. A later
 /// Save as PNG from the pin already has those bytes.
 fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap)) -> SaveOutcome {
     let (bytes, format) = match &job.picture {
+        SavePicture::Notification(source, format) => {
+            let Some(bitmap) = source.get() else {
+                return SaveOutcome::NeedsOtherFolder {
+                    reason: "the notification picture no longer decodes".to_owned(),
+                    stage: snip_output::SaveStage::Decode,
+                    code: None,
+                    kind: SaveFailure::Other,
+                };
+            };
+            (
+                Arc::new(snip_output::encode_for_file(&bitmap, *format)),
+                *format,
+            )
+        }
         SavePicture::Encode(bitmap, format) => {
             let bytes = Arc::new(snip_output::encode_for_file(bitmap, *format));
             if let Some(pin) = job.pin {
@@ -1129,6 +1200,8 @@ fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap)) -> Save
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
         return SaveOutcome::NeedsOtherFolder {
             reason: format!("{} is not a file path", path.display()),
+            stage: snip_output::SaveStage::Folder,
+            code: None,
             kind: SaveFailure::Other,
         };
     };
@@ -1472,6 +1545,17 @@ fn region_bounds(region: &Region) -> Rect {
         Region::Rect(r) => *r,
         Region::Path(p) => p.bounds(),
     }
+}
+
+/// Process-local correlation token for capture and delivery counters.
+pub(crate) fn run_token() -> u64 {
+    static RUN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RUN.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64
+    })
 }
 
 /// How a capture starts.
@@ -1917,7 +2001,6 @@ fn hidden_from_capture(area: Rect) -> Option<PreviewNote> {
     let found = snip_win::hidden_window_over(area)?;
     let black = found.hides == snip_win::Hides::Black;
     warn!(
-        window = found.name.as_str(),
         pid = found.pid,
         black,
         ms = ms_since(started),
@@ -2053,6 +2136,7 @@ pub struct App {
     /// makes the last capture's notice older than the latest ([`CLIP_IDS`]).
     next_clip: u64,
     captures_started: u64,
+    last_ignored_trigger: Option<Instant>,
     delay_pending: bool,
     settings_retries: u8,
     trigger_at: Option<Instant>,
@@ -2335,6 +2419,7 @@ impl App {
             next_capture: 1,
             next_clip: CLIP_IDS,
             captures_started: 0,
+            last_ignored_trigger: None,
             delay_pending: false,
             settings_retries: 0,
             trigger_at: None,
@@ -2437,6 +2522,8 @@ impl App {
             Some(now.checked_sub(created)? as f64 / 1000.0)
         });
         info!(
+            run = run_token(),
+            version = env!("CARGO_PKG_VERSION"),
             keys = app.use_keys,
             windows = app.overlay.is_some(),
             first_run_done = app.first_run_done,
@@ -2451,6 +2538,17 @@ impl App {
             "Core started"
         );
         Ok(app)
+    }
+
+    fn ignored_trigger(&mut self, action: Trigger, reason: &'static str) {
+        let now = Instant::now();
+        if self
+            .last_ignored_trigger
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+        {
+            self.last_ignored_trigger = Some(now);
+            info!(?action, reason, "trigger ignored");
+        }
     }
 
     /// Starts a capture for `t`. Ignored while the overlay is open, while a delayed capture
@@ -2477,6 +2575,7 @@ impl App {
                 self.recorder.send(snip_ipc::VideoRequest::Stop);
             }
             Trigger::Record if self.paused || !self.settings.recording_offered() => {
+                self.ignored_trigger(t, if self.paused { "paused" } else { "disabled" });
                 self.drop_warm(DropReason::Unused);
             }
             Trigger::Record => self.capture(Start::Record(None)),
@@ -2486,10 +2585,12 @@ impl App {
             | Trigger::ColorPicker
                 if self.paused =>
             {
+                self.ignored_trigger(t, "paused");
                 self.drop_warm(DropReason::Unused);
             }
             // Not bound then; a hook installed before the settings changed may still fire.
             Trigger::TextExtractor if !self.settings.text.enabled => {
+                self.ignored_trigger(t, "disabled");
                 self.drop_warm(DropReason::Unused);
             }
             Trigger::Screenshot => self.capture(Start::Overlay(None)),
@@ -2930,7 +3031,7 @@ impl App {
             info!(?request.kind, "link: the keyboard hook already took this press");
             return;
         }
-        info!(?request, "link: a key the keyboard hook could not see");
+        info!(?request.kind, "link: a key the keyboard hook could not see");
         match request.kind {
             ClipKind::Screenshot if request.mode.is_none() && request.delay_seconds == 0 => {
                 self.on_trigger(Trigger::Screenshot);
@@ -3876,9 +3977,9 @@ impl App {
     }
 
     /// The screenshots folder the editor window `hwnd` asked for could not be opened
-    /// (`why`): logged, and the window says so if it is still open.
-    fn editor_folder_failed(&self, hwnd: isize, why: &str) {
-        warn!("editor: cannot open the screenshots folder: {why}");
+    /// (the detailed reason can contain a path). Tell the editor if still open.
+    fn editor_folder_failed(&self, hwnd: isize, _why: &str) {
+        warn!("editor: cannot open the screenshots folder");
         if let Some(editor) = self.editors.iter().find(|e| e.hwnd() == hwnd) {
             editor.folder_failed();
         }
@@ -4079,7 +4180,8 @@ impl App {
                 capture,
                 result,
                 at,
-            } => self.on_copied(capture, result, at),
+                steps,
+            } => self.on_copied(capture, result, at, steps),
         }
     }
 
@@ -4452,7 +4554,7 @@ impl App {
                     let (title, line) = (w.title, w.line);
                     let note = PreviewNote::ClipMessage(w);
                     if !preview_wanted(&note, &self.settings.screenshots) {
-                        info!(title, "record: message not shown (preview_errors off)");
+                        info!("record: message not shown (preview_errors off)");
                         continue;
                     }
                     let id = self.next_clip;
@@ -4683,6 +4785,21 @@ impl App {
         let warm = self.take_warm();
         let warm_check = self.warm_fs_check.take();
         if self.busy() {
+            let action = match start {
+                Start::Overlay(_) => Trigger::Screenshot,
+                Start::FullScreenNow => Trigger::FullScreenNow,
+                Start::Record(_) => Trigger::Record,
+                Start::TextExtractor => Trigger::TextExtractor,
+                Start::ColorPicker => Trigger::ColorPicker,
+            };
+            self.ignored_trigger(
+                action,
+                if self.delay_pending {
+                    "delayed"
+                } else {
+                    "busy"
+                },
+            );
             return;
         }
         self.captures_started += 1;
@@ -4753,18 +4870,14 @@ impl App {
                 .is_some_and(|o| o.owns_app_window(game_hwnd));
             if live_fg != game_hwnd || game_is_ours {
                 info!(
-                    game_hwnd,
-                    live_fg,
+                    foreground_changed = live_fg != game_hwnd,
                     game_is_ours,
                     "capture: game no longer owns foreground at quiet-recording commit; cancelling"
                 );
                 return;
             }
             self.toast = None;
-            info!(
-                ?monitor,
-                game_hwnd, "capture: full-screen game in front; starting quiet recording at once"
-            );
+            info!("capture: full-screen game in front; starting quiet recording at once");
             let options = RecordOptions {
                 from_start_bar: false,
                 bar_reveal_delay_ms: 0,
@@ -4854,8 +4967,6 @@ impl App {
             let after_fg = overlay.current_foreground();
             if after_fg != 0 && after_fg != game_hwnd && !overlay.owns_app_window(after_fg) {
                 info!(
-                    game_hwnd,
-                    after_fg,
                     "capture: foreground switched to a foreign app during freeze; cancelling before show"
                 );
                 overlay.drop_zone_windows_ahead();
@@ -4909,7 +5020,11 @@ impl App {
                 Region::Rect(region),
                 None,
                 false,
-                frozen.into(),
+                CaptureSource {
+                    frozen,
+                    read: None,
+                    attempt: Some(capture_id),
+                },
                 true,
                 false,
             );
@@ -4992,6 +5107,11 @@ impl App {
                 "capture: the toast and the card leave over the overlay"
             );
         }
+        let trigger = self.trigger_at.unwrap_or_else(Instant::now);
+        let window_progress = (mode == Mode::Window
+            && !matches!(start, Start::TextExtractor | Start::ColorPicker))
+        .then(WindowProgress::default);
+        overlay.zone_attempt(capture_id, trigger, window_progress.clone());
         let shown = if start == Start::TextExtractor {
             let options = ExtractorOptions {
                 auto_copy: t.extractor_auto_copy,
@@ -5000,10 +5120,10 @@ impl App {
             overlay.show_extractor_checked(frozen, options, activation)
         } else if start == Start::ColorPicker {
             overlay.show_picker_checked(frozen, activation)
-        } else if mode == Mode::Window {
+        } else if let Some(progress) = window_progress {
             // Frameless popups show with their own bounds; what they show is looked at off
             // the open's path, and narrows them when it comes.
-            let (windows, hug) = window_snapshot_quick();
+            let (windows, hug) = progress.list();
             let shown = overlay.show_with_checked(frozen, windows, mode, quick_markup, activation);
             if shown.is_ok()
                 && let Some(hug) = hug
@@ -5022,6 +5142,7 @@ impl App {
             overlay.drop_zone_windows_ahead();
             return;
         }
+        let deferred = overlay.note_deferred(self.trigger_at);
         self.sync_key_routing();
         if let (Some(t), Some(frozen_ms)) = (self.trigger_at, frozen_ms) {
             info!(
@@ -5042,7 +5163,9 @@ impl App {
                 clean_pending,
                 text_extractor = start == Start::TextExtractor,
                 color_picker = start == Start::ColorPicker,
-                "capture: overlay shown"
+                deferred,
+                "capture: overlay {}",
+                if deferred { "prepared" } else { "shown" }
             );
         }
         for (index, note) in notes.iter().enumerate() {
@@ -5140,7 +5263,7 @@ impl App {
                 self.deliver(region, drawing, true, source, true, skip_hidden_scan);
             }
             OverlayResult::Pin(region, drawing) => {
-                self.pin_capture(region, drawing, source.frozen, skip_hidden_scan);
+                self.pin_capture(region, drawing, source, skip_hidden_scan);
             }
             OverlayResult::ColorCopied { colour, at } => {
                 self.copy_colour(colour, at);
@@ -5364,7 +5487,7 @@ impl App {
         let text = colour.value();
         match snip_output::clipboard::copy_text(&text) {
             Ok(()) => {
-                info!(text, "colour picker: the value is on the clipboard");
+                info!("colour picker: the value is on the clipboard");
                 if toast_wanted(false, &self.settings.screenshots) {
                     self.waiting.toast = Some((at, ToastSays::ColourCopied(colour)));
                 }
@@ -5410,7 +5533,11 @@ impl App {
         region: Region,
         drawing: Option<Document>,
         save_as: bool,
-        CaptureSource { mut frozen, read }: CaptureSource,
+        CaptureSource {
+            mut frozen,
+            read,
+            attempt,
+        }: CaptureSource,
         corner_card: bool,
         skip_hidden_scan: bool,
     ) {
@@ -5508,6 +5635,14 @@ impl App {
         }
         let id = self.next_capture;
         self.next_capture += 1;
+        info!(
+            run = run_token(),
+            attempt,
+            capture = id,
+            save_as,
+            pinned = pin.is_some(),
+            "capture delivery"
+        );
         self.stage = Stage::Reading(id);
         self.waiting.timing = Some(Delivery {
             capture: id,
@@ -5587,11 +5722,9 @@ impl App {
                     .and_then(|r| r.clip)
                     .is_some_and(|f| f.handed.is_some());
                 if handed {
-                    // The clipboard has the whole picture already (its block was written
-                    // before the read back failed), so the capture counts as copied: the
-                    // clipboard's answer plays the sound whether it came before or comes
-                    // after. With no picture there is no PNG, save, toast or card.
-                    error!("capture: on the clipboard without a PNG; not saved, no toast or card");
+                    // Hand-off does not imply placement. Only the owner's reply
+                    // can report success, even if it arrives after this failure.
+                    error!("capture: no PNG or save after readback failure");
                 }
                 self.stage = self.stage.read_failed(handed);
                 self.waiting.timing = None;
@@ -5619,8 +5752,9 @@ impl App {
         let id = r.id;
         let (picture, later) = snip_output::picture_channel();
         let mb = self.mailbox.clone();
-        let png = snip_output::copy_dib_then(block, later, move |result| {
+        let png = snip_output::copy_dib_timed(block, later, move |result, steps| {
             mb.send(Event::Copied {
+                steps,
                 capture: id,
                 result,
                 at: Instant::now(),
@@ -5722,7 +5856,12 @@ impl App {
             r.corner_card,
         ));
         self.show_preview();
-        self.on_copied(id, Err(snip_output::ClipError::Win(error)), Instant::now());
+        self.on_copied(
+            id,
+            Err(snip_output::ClipError::Win(error)),
+            Instant::now(),
+            Default::default(),
+        );
         self.forget_finished_capture();
     }
 
@@ -5767,8 +5906,9 @@ impl App {
             }
             None => {
                 let mb = self.mailbox.clone();
-                snip_output::copy_image_then(Arc::clone(&bitmap), move |result| {
+                snip_output::copy_image_timed(Arc::clone(&bitmap), move |result, steps| {
                     mb.send(Event::Copied {
+                        steps,
                         capture: id,
                         result,
                         at: Instant::now(),
@@ -5827,7 +5967,7 @@ impl App {
                 self.queue_save(id, SaveTarget::Auto { folder, name }, format);
             }
             FilePlan::Cannot(reason) => {
-                warn!("capture: not saved: {reason}");
+                warn!("capture: not saved, no destination");
                 if let Some(last) = &mut self.last {
                     last.save_failed = Some((SaveFailure::FolderMissing, reason));
                 }
@@ -5853,21 +5993,22 @@ impl App {
 
     /// The clipboard's thread placed the picture of `capture` at `at`, or could not: the
     /// sound plays, and the toast and the card may show.
-    fn on_copied(&mut self, capture: u64, result: Result<(), snip_output::ClipError>, at: Instant) {
+    fn on_copied(
+        &mut self,
+        capture: u64,
+        result: Result<(), snip_output::ClipError>,
+        at: Instant,
+        steps: snip_output::PlaceSteps,
+    ) {
         let copy_failed = result.is_err();
-        let Some(stage) = self.stage.answer(capture, !copy_failed) else {
-            if let Err(e) = result {
-                warn!("an earlier capture was not copied: {e}");
+        let answer = self.stage.answer(capture, !copy_failed);
+        let stale = answer.is_none();
+        if let Some(stage) = answer {
+            self.stage = stage;
+            // Return the foreground before formatting diagnostics.
+            if let Some(o) = &mut self.overlay {
+                o.hand_back_now();
             }
-            return;
-        };
-        self.stage = stage;
-        // On the clipboard (or not, for good): the fade gives the foreground back now.
-        if let Some(o) = &mut self.overlay {
-            o.hand_back_now();
-        }
-        if let Err(e) = &result {
-            warn!("capture: not copied: {e}");
         }
         let size = self
             .last
@@ -5884,7 +6025,7 @@ impl App {
             .waiting
             .timing
             .as_mut()
-            .filter(|d| d.capture == capture);
+            .filter(|d| !stale && d.capture == capture);
         // From the confirmation to the bitmap placed, on the clipboard's thread.
         let on_clipboard_ms = timing
             .as_ref()
@@ -5892,23 +6033,44 @@ impl App {
         if let Some(d) = timing {
             d.copy_ms = on_clipboard_ms.zip(d.read_ms).map(|(all, read)| all - read);
         }
-        // The clipboard thread's steps, written just before it answered.
-        let steps = snip_output::last_place_steps();
-        info!(
-            ms = on_clipboard_ms,
-            w = size.map(|s| s.w),
-            h = size.map(|s| s.h),
-            wait_ms = steps.wait_ms,
-            started_owner = steps.started_owner,
-            open_ms = steps.open_ms,
-            open_retries = steps.open_retries,
-            empty_ms = steps.empty_ms,
-            other_owner = steps.other_owner,
-            set_ms = steps.set_ms,
-            close_ms = steps.close_ms,
-            png_ms = steps.png_ms,
-            "capture: on the clipboard"
-        );
+        if let Err(e) = result {
+            let (stage, code) = match e {
+                snip_output::ClipError::Busy => ("open", None),
+                snip_output::ClipError::Win(error) => (error.context, Some(error.code)),
+            };
+            warn!(
+                capture,
+                stale,
+                stage,
+                code,
+                ms = on_clipboard_ms,
+                open_retries = steps.open_retries,
+                dib_placed = steps.dib_placed,
+                "capture: not copied"
+            );
+        } else {
+            info!(
+                capture,
+                stale,
+                ms = on_clipboard_ms,
+                w = size.map(|s| s.w),
+                h = size.map(|s| s.h),
+                wait_ms = steps.wait_ms,
+                dib_placed = steps.dib_placed,
+                started_owner = steps.started_owner,
+                open_ms = steps.open_ms,
+                open_retries = steps.open_retries,
+                empty_ms = steps.empty_ms,
+                other_owner = steps.other_owner,
+                set_ms = steps.set_ms,
+                close_ms = steps.close_ms,
+                png_ms = steps.png_ms,
+                "capture: on the clipboard"
+            );
+        }
+        if stale {
+            return;
+        }
         if sound_wanted(copy_failed, &self.settings.screenshots) {
             crate::sound::play_capture_sound();
         }
@@ -5941,24 +6103,22 @@ impl App {
 
     /// Saves `capture` (the last one, or one kept for its notification) to `target`.
     fn queue_save(&mut self, capture: u64, target: SaveTarget, format: ImageFormat) {
-        let bitmap = match self.last.as_ref().filter(|l| l.id == capture) {
-            Some(last) => Arc::clone(&last.bitmap),
-            None => match self
-                .kept
-                .get_mut(capture)
-                .and_then(Kept::picture)
-                .and_then(crate::notify::Picture::get)
-            {
-                Some(picture) => picture,
-                None => return,
-            },
+        let picture = match self.last.as_ref().filter(|l| l.id == capture) {
+            Some(last) => SavePicture::Encode(Arc::clone(&last.bitmap), format),
+            None => {
+                let Some(kept) = self.kept.get(capture) else {
+                    warn!(capture, stage = "source", "capture: not saved");
+                    return;
+                };
+                SavePicture::notification(kept, format)
+            }
         };
         if self.saver.is_none() {
             self.saver = SaveWorker::start(self.mailbox.clone());
         }
         let job = SaveJob {
             capture,
-            picture: SavePicture::Encode(bitmap, format),
+            picture,
             target,
             pin: None,
         };
@@ -5970,10 +6130,11 @@ impl App {
         match self.last.as_mut().filter(|l| l.id == capture) {
             Some(last) if sent => last.saving = true,
             Some(last) => {
+                warn!(capture, stage = "queue", "capture: not saved");
                 let reason = "the saving thread cannot start".to_owned();
                 last.save_failed = Some((SaveFailure::Other, reason));
             }
-            None if !sent => warn!("capture: not saved: the saving thread cannot start"),
+            None if !sent => warn!(capture, stage = "queue", "capture: not saved"),
             None => {}
         }
     }
@@ -5987,12 +6148,6 @@ impl App {
             kept.saved = Some(path.clone());
         }
         let Some(last) = self.last.as_mut().filter(|l| l.id == capture) else {
-            match outcome {
-                SaveOutcome::NeedsOtherFolder { reason, .. } => {
-                    warn!("an earlier capture was not saved: {reason}");
-                }
-                SaveOutcome::Saved(_) => info!("an earlier capture: saved"),
-            }
             return;
         };
         last.saving = false;
@@ -6007,8 +6162,7 @@ impl App {
                     e.file_saved(path.clone());
                 }
             }
-            SaveOutcome::NeedsOtherFolder { reason, kind } => {
-                warn!(?kind, "capture: not saved: {reason}");
+            SaveOutcome::NeedsOtherFolder { reason, kind, .. } => {
                 last.save_failed = Some((kind, reason));
                 // The preview shows again with "Save elsewhere".
                 self.show_preview();
@@ -6187,14 +6341,7 @@ impl App {
     /// came after it) opens nothing; that is logged.
     fn on_notification(&mut self, args: &str) {
         let Some((session, capture, click)) = parse_launch(args) else {
-            if args.is_empty() {
-                info!("notification: activated without arguments");
-            } else {
-                warn!(
-                    args,
-                    "notification: a click with arguments Facet does not know"
-                );
-            }
+            log_rejected_notification(args);
             return;
         };
         let earlier_run = session != self.session;
@@ -6230,19 +6377,16 @@ impl App {
         }
         match action {
             PreviewAction::Open => {
-                let Some(kept) = self.kept.get_mut(capture) else {
+                let Some(kept) = self.kept.get(capture) else {
                     return;
                 };
-                let Some(picture) = kept.picture() else {
-                    return;
-                };
+                let picture = kept.picture();
                 let file = kept.saved.clone();
                 match picture {
                     crate::notify::Picture::Whole(picture) => {
                         self.open_notified_editor(picture, file);
                     }
-                    // Only its PNG is kept: decoded off this thread, the editor opens when
-                    // it is.
+                    // Wait for compression and decode off this thread.
                     crate::notify::Picture::Decode(decode) => {
                         let mb = self.mailbox.clone();
                         let spawned = std::thread::Builder::new()
@@ -6323,7 +6467,6 @@ impl App {
         self.window_copy_hidden = snip_win::foreground_hides();
         if let Some(h) = &self.window_copy_hidden {
             warn!(
-                window = h.name.as_str(),
                 pid = h.pid,
                 black = h.hides == snip_win::Hides::Black,
                 "alt+prtscn: the active window hides itself from screenshots"
@@ -6506,16 +6649,31 @@ impl App {
             .name("snip-pin-paste".into())
             .spawn(move || {
                 let started = Instant::now();
-                let picture = snip_output::paste_image();
-                if let Some(b) = &picture {
-                    info!(
-                        w = b.size.w,
-                        h = b.size.h,
-                        ms = ms_since(started),
-                        "pin: clipboard picture read"
-                    );
-                }
-                let picture = picture.map(fit_bitmap_side);
+                use snip_output::clipboard::{PasteFailure, paste_result};
+                let picture = match paste_result() {
+                    Ok((b, format)) => {
+                        info!(
+                            format,
+                            w = b.size.w,
+                            h = b.size.h,
+                            ms = ms_since(started),
+                            "pin: clipboard picture read"
+                        );
+                        Some(fit_bitmap_side(b))
+                    }
+                    Err(PasteFailure::Empty) => {
+                        info!(ms = ms_since(started), "pin: no picture on the clipboard");
+                        None
+                    }
+                    Err(result) => {
+                        warn!(
+                            ?result,
+                            ms = ms_since(started),
+                            "pin: clipboard read failed"
+                        );
+                        None
+                    }
+                };
                 mb.send(Event::Call(Box::new(move |app: &mut App| {
                     app.on_clipboard_picture(picture);
                 })));
@@ -6532,6 +6690,7 @@ impl App {
     /// thread for its menu. No picture there: the toast says so, on that monitor.
     fn on_clipboard_picture(&mut self, picture: Option<Bitmap>) {
         if !self.settings.screenshots.pins {
+            info!("pin: disabled before paste completed");
             return;
         }
         let pointer = snip_win::cursor_state()
@@ -6553,7 +6712,6 @@ impl App {
                 100,
             ));
         let Some(bitmap) = picture else {
-            info!("pin: no picture on the clipboard");
             self.show_toast(
                 monitor,
                 ToastSays::Say(
@@ -6599,10 +6757,11 @@ impl App {
         &mut self,
         region: Region,
         drawing: Option<Document>,
-        mut frozen: Frozen,
+        mut source: CaptureSource,
         skip_hidden_scan: bool,
     ) {
         let started = Instant::now();
+        let frozen = &mut source.frozen;
         // The pointer's shape before and after, for the log: a change while the pin's windows
         // show is the suspected cause of a pin's rare 9.4 ms more (so the closing overlay
         // lets clicks through only after the pin is made, [`Overlay::hand_back_now`]).
@@ -6653,14 +6812,7 @@ impl App {
                 let pointer_changed = snip_win::cursor_state().map(|c| c.handle) != pointer;
                 info!(pin = pin.0, ms, pointer_changed, "capture: pinned");
                 self.pin_delivery = Some(pin);
-                self.deliver(
-                    region,
-                    drawing,
-                    false,
-                    frozen.into(),
-                    false,
-                    skip_hidden_scan,
-                );
+                self.deliver(region, drawing, false, source, false, skip_hidden_scan);
                 self.pin_delivery = None;
             }
             Err(e) => error!("capture: cannot pin the selection: {e}"),
@@ -6708,7 +6860,7 @@ impl App {
                     warn!("capture: pinned, not saved: the saving thread cannot start");
                 }
             }
-            FilePlan::Cannot(reason) => warn!("capture: pinned, not saved: {reason}"),
+            FilePlan::Cannot(_) => warn!("capture: pinned, not saved, no destination"),
             FilePlan::Nothing | FilePlan::AskWhere => {}
         }
         // As Copy's toast, once the picture is back: never during the overlay's fade.
@@ -6923,7 +7075,7 @@ impl App {
     fn pin_request(&mut self, id: PinId, request: PinRequest) {
         let (Some(png), Some(area)) = (self.pins.png(id), self.pins.rect(id)) else {
             if self.pins.wait_for_png(id, request) {
-                info!(pin = id.0, ?request, "pin: waits for its picture");
+                info!(pin = id.0, "pin: waits for its picture");
             }
             return;
         };
@@ -7095,6 +7247,8 @@ impl App {
                 capture,
                 SaveOutcome::NeedsOtherFolder {
                     reason: "the saving thread cannot start".to_owned(),
+                    stage: snip_output::SaveStage::Queue,
+                    code: None,
                     kind: SaveFailure::Other,
                 },
             );
@@ -7111,8 +7265,10 @@ impl App {
             .map(|i| self.pin_saves.swap_remove(i).1);
         match outcome {
             SaveOutcome::Saved(_) => info!("pin: saved"),
-            SaveOutcome::NeedsOtherFolder { reason, .. } => {
-                warn!("pin: not saved: {reason}");
+            SaveOutcome::NeedsOtherFolder { stage, .. } => {
+                if stage == snip_output::SaveStage::Queue {
+                    warn!(capture, ?stage, "pin: not saved");
+                }
                 if let Some(area) = area {
                     self.show_toast(
                         area,
@@ -7338,7 +7494,10 @@ impl App {
             Ok(new) => {
                 self.apply(new);
             }
-            Err(e) => warn!("settings: {e}; the last good settings stay"),
+            Err(e) => warn!(
+                problem = settings_problem(&e),
+                "settings: the last good settings stay"
+            ),
         }
     }
 
@@ -7947,6 +8106,13 @@ impl Drop for App {
     }
 }
 
+fn settings_problem(error: &snip_settings::SettingsError) -> &'static str {
+    match error {
+        snip_settings::SettingsError::Syntax { .. } => "syntax",
+        snip_settings::SettingsError::Invalid { .. } => "invalid",
+    }
+}
+
 /// Logs how each monitor of an instant capture (no overlay) was frozen, as the overlay's
 /// `overlay freeze` lines do: the method, what Desktop Duplication said about the pointer,
 /// and whether its picture was left for another method's because it held the pointer; and
@@ -7961,7 +8127,6 @@ fn log_freeze_notes(frozen: &Frozen) {
             method = ?note.method,
             dda_pointer_updated = pointer.map(|p| p.updated),
             dda_pointer_separate = pointer.map(|p| p.separate),
-            dda_pointer_at = ?pointer.map(|p| (p.x, p.y)),
             pointer_drawn_here = pointer.map(|p| p.drawn_here),
             pointer_in_picture = note.pointer_in_picture(),
             pointer_avoided = note.pointer_avoided(),
@@ -8038,8 +8203,8 @@ fn settings_at_start(path: &Path, ran_before: bool) -> (Settings, bool) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
             warn!(
-                "settings: cannot read {}: {e}; using the defaults",
-                path.display()
+                code = e.raw_os_error(),
+                "settings: cannot read file; using the defaults"
             );
             return (with_first_run_done(Settings::default()), true);
         }
@@ -8048,7 +8213,10 @@ fn settings_at_start(path: &Path, ran_before: bool) -> (Settings, bool) {
         None => Some(Settings::default()),
         Some(Ok(s)) => Some(s),
         Some(Err(e)) => {
-            warn!("settings: {e}; using the defaults");
+            warn!(
+                problem = settings_problem(&e),
+                "settings: using the defaults"
+            );
             None
         }
     };
@@ -8324,6 +8492,11 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         WM_WTSSESSION_CHANGE | WM_POWERBROADCAST | WM_DISPLAYCHANGE => {
+            if msg == WM_POWERBROADCAST
+                && wp.0 == windows::Win32::UI::WindowsAndMessaging::PBT_APMRESUMEAUTOMATIC as usize
+            {
+                info!("system resumed from sleep");
+            }
             // Often sent rather than posted, so the loop does not see them: the event goes
             // through the channel, whose wake-up message is posted.
             if msg == WM_DISPLAYCHANGE {
@@ -8485,6 +8658,14 @@ fn pin_key(vk: u16, ctrl: bool, shift: bool) -> Option<PinAction> {
     })
 }
 
+fn log_rejected_notification(args: &str) {
+    if args.is_empty() {
+        info!("notification: activated without arguments");
+    } else {
+        warn!("notification: a click with arguments Facet does not know");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8601,6 +8782,11 @@ mod tests {
             scale_percent: 100,
             hdr: false,
         }
+    }
+
+    fn single_monitor_layout() -> (Rect, Layout) {
+        let display = monitor(1, 0, 640, 360);
+        (display.bounds, Layout::new(vec![display]).unwrap())
     }
 
     fn two_monitors() -> Layout {
@@ -9006,19 +9192,7 @@ mod tests {
             static OVERLAY_FS_CALLS: Cell<usize> = const { Cell::new(0) };
             static VIDEO_LAUNCH_CALLS: Cell<usize> = const { Cell::new(0) };
         }
-        let bounds = Rect {
-            left: 0,
-            top: 0,
-            right: 640,
-            bottom: 360,
-        };
-        let layout = Layout::new(vec![snip_geometry::Monitor {
-            id: snip_geometry::MonitorId(1),
-            bounds,
-            scale_percent: 100,
-            hdr: false,
-        }])
-        .unwrap();
+        let (bounds, layout) = single_monitor_layout();
         let dir = scratch_dir("game-mode-off");
         let path = dir.join("settings.toml");
         std::fs::write(
@@ -9705,6 +9879,14 @@ mod tests {
     }
 
     #[test]
+    fn rejected_notification_omits_the_arguments() {
+        let raw = "private-sentinel";
+        assert!(parse_launch(raw).is_none());
+        let events = crate::logging::events(|| log_rejected_notification(raw));
+        assert!(events.contains("notification: a click") && !events.contains(raw));
+    }
+
+    #[test]
     fn an_earlier_captures_answer_or_picture_changes_nothing() {
         // Capture 8 was confirmed while capture 7's copy was still with the clipboard.
         assert_eq!(Stage::Reading(8).answer(7, true), None);
@@ -10193,7 +10375,35 @@ mod tests {
             name: name.clone(),
         };
         app.queue_save(id, target, ImageFormat::Png);
-        app.on_copied(id, Err(snip_output::ClipError::Busy), Instant::now());
+        let lines = crate::logging::events(|| {
+            app.on_copied(
+                id,
+                Err(snip_output::ClipError::Busy),
+                Instant::now(),
+                Default::default(),
+            );
+        });
+        assert!(
+            lines.contains("capture: not copied") && lines.contains("stage=\"open\""),
+            "{lines}"
+        );
+        assert!(!lines.contains("capture: on the clipboard"));
+        let stale = crate::logging::events(|| {
+            app.on_copied(id + 1, Ok(()), Instant::now(), Default::default());
+            app.on_copied(
+                id + 2,
+                Err(snip_output::ClipError::Busy),
+                Instant::now(),
+                Default::default(),
+            );
+            app.editor_folder_failed(0, "private-destination");
+        });
+        assert_eq!(stale.matches("stale=true").count(), 2);
+        assert!(
+            stale.contains("capture: not copied") && stale.contains("capture: on the clipboard")
+        );
+        assert!(!stale.contains("private-destination"));
+        assert_eq!(app.stage, Stage::Answered(id, false));
         let last = app.last.as_ref().expect("the capture stays for its card");
         assert!(last.copy_failed && last.saving, "the save goes on");
         assert!(matches!(last.note(), PreviewNote::CopyFailed));
@@ -10398,6 +10608,119 @@ mod tests {
         assert!(!app.quit && app.unsaved_round.is_none(), "cancelled");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notification_save_and_open_leave_core_free_while_encoding() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-recover-{}", std::process::id()));
+        let original = Arc::new(filled(23, 17, [17, 81, 200, 255]));
+        let (release, gate) = mpsc::channel();
+        let mut kept = Kept::new(1, Arc::clone(&original), None, true);
+        kept.let_go_with(move |source| {
+            gate.recv().unwrap();
+            snip_output::encode::encode_png_fast(source, || false)
+        });
+        let (post, events) = mpsc::channel();
+        let worker = SaveWorker::start_with(move |event| post.send(event).unwrap()).unwrap();
+        let paths = [
+            (dir.join("first.png"), ImageFormat::Png),
+            (dir.join("again.jpg"), ImageFormat::Jpg),
+        ];
+        // A windowless Core turn, with the same save worker and a channel in
+        // place of posting a wake to the hidden window.
+        let (ping, inbox) = mpsc::channel();
+        let (reply, pong) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let jobs = worker.jobs.as_ref().unwrap();
+            let targets = &paths;
+            let core = scope.spawn(move || {
+                for (path, format) in targets {
+                    let picture = SavePicture::notification(&kept, *format);
+                    jobs.send(SaveJob {
+                        capture: kept.id,
+                        picture,
+                        target: SaveTarget::Exact(path.clone()),
+                        pin: None,
+                    })
+                    .unwrap();
+                }
+                let source = kept.picture();
+                let open = std::thread::spawn(move || source.get().unwrap());
+                drop(kept); // Eviction must not invalidate any of the three clicks.
+                reply.send(inbox.recv().unwrap()).unwrap();
+                open.join().unwrap()
+            });
+            ping.send(42).unwrap();
+            let answered = pong.recv_timeout(Duration::from_secs(5));
+            release.send(()).unwrap();
+            assert!(*core.join().unwrap() == *original);
+            assert_eq!(answered, Ok(42));
+        });
+        drop(worker);
+        for (path, format) in paths {
+            let Event::Saved {
+                capture: 1,
+                outcome,
+            } = events.try_recv().unwrap()
+            else {
+                panic!("missing save")
+            };
+            assert_eq!(outcome, SaveOutcome::Saved(path.clone()));
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                snip_output::encode_for_file(&original, format)
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_notification_picture_reports_failure_without_overwriting() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("existing.png");
+        std::fs::write(&target, b"keep").unwrap();
+        let mut kept = KeptCaptures::default();
+        kept.keep(Kept::new(
+            1,
+            Arc::new(filled(3, 5, [255; 4])),
+            Some(dir.join("missing.png")),
+            true,
+        ));
+        kept.trim_idle();
+        let job = SaveJob {
+            capture: 1,
+            picture: SavePicture::notification(kept.get(1).unwrap(), ImageFormat::Png),
+            target: SaveTarget::Exact(target.clone()),
+            pin: None,
+        };
+        let check = |job: &SaveJob, stage| {
+            let start = Instant::now();
+            let out = save(job, |_, _, _| unreachable!());
+            assert!(
+                matches!(&out, SaveOutcome::NeedsOtherFolder { stage: actual, .. } if *actual == stage)
+            );
+            let lines = crate::logging::events(|| log_save(job, &out, start));
+            assert_eq!(lines.matches("save worker finished").count(), 1);
+            assert!(lines.contains(&format!("stage={stage:?}")) && lines.contains("format=Png"));
+            assert!(!lines.contains("existing.png") && !lines.contains("missing.png"));
+        };
+        use snip_output::SaveStage;
+        check(&job, SaveStage::Decode);
+        let mut job = job;
+        job.picture = SavePicture::PinPng(Arc::new(Vec::new()));
+        check(&job, SaveStage::Encode);
+        job.picture = SavePicture::PinPng(Arc::new(vec![1]));
+        let sub = dir.join("cannot-replace-directory");
+        std::fs::create_dir_all(&sub).unwrap();
+        job.target = SaveTarget::Exact(sub);
+        check(&job, SaveStage::Replace);
+        assert_eq!(std::fs::read(target).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Two captures named for the same second (taken within it, or the
@@ -10622,19 +10945,7 @@ preview_seconds = {preview}
         let quick_markup = app.settings.screenshots.quick_markup;
         let overlay = app.overlay.as_mut().unwrap();
         overlay.hide_for_tests();
-        let bounds = Rect {
-            left: 0,
-            top: 0,
-            right: 640,
-            bottom: 360,
-        };
-        let layout = Layout::new(vec![snip_geometry::Monitor {
-            id: snip_geometry::MonitorId(1),
-            bounds,
-            scale_percent: 100,
-            hdr: false,
-        }])
-        .unwrap();
+        let (bounds, layout) = single_monitor_layout();
         let mut grey = Bitmap::new(bounds.size());
         grey.bgra.fill(0x80);
         let device = overlay.device().unwrap();
@@ -10711,19 +11022,7 @@ enabled = false
         };
         let mut app = App::start_with(path, dir.join("data"), options).unwrap();
         app.overlay.as_mut().unwrap().hide_for_tests();
-        let bounds = Rect {
-            left: 0,
-            top: 0,
-            right: 640,
-            bottom: 360,
-        };
-        let layout = Layout::new(vec![snip_geometry::Monitor {
-            id: snip_geometry::MonitorId(1),
-            bounds,
-            scale_percent: 100,
-            hdr: false,
-        }])
-        .unwrap();
+        let (bounds, layout) = single_monitor_layout();
         // A Record trigger's capture (Win+Shift+R, the tray, `facet.exe record`), offered
         // the switch as `App::capture` does; the switch it shows, then Esc.
         let switch = |app: &mut App| {
@@ -10892,19 +11191,7 @@ enabled = false
         app.ignore_system_closes = true;
         let overlay = app.overlay.as_mut().unwrap();
         overlay.hide_for_tests();
-        let bounds = Rect {
-            left: 0,
-            top: 0,
-            right: 640,
-            bottom: 360,
-        };
-        let layout = Layout::new(vec![snip_geometry::Monitor {
-            id: snip_geometry::MonitorId(1),
-            bounds,
-            scale_percent: 100,
-            hdr: false,
-        }])
-        .unwrap();
+        let (bounds, layout) = single_monitor_layout();
         let mut grey = Bitmap::new(bounds.size());
         grey.bgra.fill(0x80);
         let device = overlay.device().unwrap();
@@ -10994,19 +11281,7 @@ enabled = false
         app.ignore_system_closes = true;
         let probe = std::rc::Rc::new(FakeRouting::default());
         app.routing_probe = Some(std::rc::Rc::clone(&probe));
-        let bounds = Rect {
-            left: 0,
-            top: 0,
-            right: 640,
-            bottom: 360,
-        };
-        let layout = Layout::new(vec![snip_geometry::Monitor {
-            id: snip_geometry::MonitorId(1),
-            bounds,
-            scale_percent: 100,
-            hdr: false,
-        }])
-        .unwrap();
+        let (bounds, layout) = single_monitor_layout();
         let make_frozen = |overlay: &mut Overlay| {
             let mut grey = Bitmap::new(bounds.size());
             grey.bgra.fill(0x80);
@@ -11712,19 +11987,7 @@ enabled = false
             true
         }
 
-        let bounds = Rect {
-            left: 0,
-            top: 0,
-            right: 640,
-            bottom: 360,
-        };
-        let layout = Layout::new(vec![snip_geometry::Monitor {
-            id: snip_geometry::MonitorId(1),
-            bounds,
-            scale_percent: 100,
-            hdr: false,
-        }])
-        .unwrap();
+        let (bounds, layout) = single_monitor_layout();
         let dir = scratch_dir("alt-tab-freeze");
         let path = dir.join("settings.toml");
         std::fs::write(

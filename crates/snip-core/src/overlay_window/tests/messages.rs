@@ -216,6 +216,15 @@ fn shown_in(mode: Mode) -> Overlay {
     overlay
 }
 
+#[test]
+fn unfocused_input_logs_no_location_or_handle() {
+    let events = crate::logging::events(|| {
+        log_unfocused_button(HWND(7654321usize as *mut _), WM_LBUTTONDOWN);
+    });
+    assert!(events.contains("button=") && events.contains("captured="));
+    assert!(!events.contains("7654321") && !events.contains(" x=") && !events.contains(" y="));
+}
+
 /// What the scan at the open finds: a game that hides itself from screenshots.
 fn a_game_hides_itself(overlay: &mut Overlay) {
     overlay
@@ -236,7 +245,8 @@ fn a_game_hides_itself(overlay: &mut Overlay) {
 fn a_window_hiding_itself_is_named_under_the_capture_bar_and_takes_no_clicks() {
     let mut overlay = shown_in(Mode::Window);
     assert_eq!(notice(&overlay).unwrap().message.text, NO_WINDOWS_TEXT);
-    a_game_hides_itself(&mut overlay);
+    let lines = crate::logging::events(|| a_game_hides_itself(&mut overlay));
+    assert!(lines.contains("hides itself") && !lines.contains("Battlefield"));
     let n = notice(&overlay).expect("the notice shows");
     let bar = overlay.state.borrow().session.as_ref().unwrap().bar.rect;
     assert_eq!(n.message.kind, ToastKind::Problem);

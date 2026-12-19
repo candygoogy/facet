@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_MOUSEMOVE, WM_QUIT,
 };
 
-use super::{Args, CARD_AT_REST, Ctx, OVERLAY, OVERLAY_SHOWN, Proc, overlay_toolbar, record, wait};
+use super::{Args, Ctx, OVERLAY, OVERLAY_SHOWN, Proc, overlay_toolbar, record, wait};
 
 /// The clip window's class (`facet-video.exe`).
 const CLIP_CLASS: &str = "FacetClipWindow";
@@ -389,14 +389,14 @@ impl Demo<'_> {
     fn trigger(&self, press: impl FnOnce() -> bool) -> Result<(), String> {
         self.check()?;
         self.ctx.ready_to_trigger()?;
-        let before = self.ctx.log.count(OVERLAY_SHOWN);
+        let before = self.ctx.log.mark();
         if !press() {
             return Err("the key press was refused".to_owned());
         }
         wait::overlay(self.pid, Duration::from_secs(3))?;
         self.ctx
             .log
-            .wait_for_more(OVERLAY_SHOWN, before, wait::LIMIT)
+            .wait_for_more(OVERLAY_SHOWN, &before, wait::LIMIT)
             .map(drop)
             .map_err(|e| format!("the overlay did not paint: {e}"))
     }
@@ -643,7 +643,7 @@ fn record_take(d: &mut Demo, film: bool) -> Result<(), String> {
         right: crop.right + d.px(80.0),
         bottom: crop.bottom + d.px(80.0),
     };
-    let saved_before = d.ctx.log.count(record::CLIP_SAVED);
+    let saved_before = d.ctx.log.mark();
     let pattern = d.pattern.take().ok_or("the backdrop is gone")?;
     // From the key on, a recording may run: the guard throws it away on any way out.
     let recording = record::guard(d.ctx, d.pid, pattern);
@@ -676,7 +676,11 @@ fn record_take(d: &mut Demo, film: bool) -> Result<(), String> {
         d.pause(800)?;
         d.click(stop)?;
         super::wait::until(super::record::SAVE_LIMIT, "the clip saved", || {
-            STOPPED.load(Ordering::SeqCst) || d.ctx.log.count(record::CLIP_SAVED) > saved_before
+            STOPPED.load(Ordering::SeqCst)
+                || d.ctx
+                    .log
+                    .newer_than(record::CLIP_SAVED, &saved_before)
+                    .is_some()
         })?;
         d.check()?;
         let mut clip = None;
@@ -791,7 +795,7 @@ fn clip(d: &mut Demo) -> Result<(), String> {
 /// arrows and a highlight (the still), then a crop.
 fn editor(d: &mut Demo) -> Result<(), String> {
     let n = d.l.notes;
-    let cards = d.ctx.log.count(CARD_AT_REST);
+    let cards = d.ctx.log.mark();
     d.glide((n.left + d.px(100.0), n.top + d.px(100.0)))?;
     d.trigger(|| sys::press_win_shift_s(&d.ctx.clock).is_some())?;
     d.draw(

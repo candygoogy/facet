@@ -183,7 +183,9 @@ fn an_alt_tap_shows_the_toolbar_s_key_tips_and_a_letter_picks_its_tool() {
     alt_tap(&overlay);
     assert_eq!(
         tips(&overlay),
-        Some(vec!["A", "Q", "M", "X", "B", "H", "ER", "P", "I", "C"])
+        Some(vec![
+            "A", "Q", "M", "X", "B", "H", "ER", "P", "TA", "I", "C"
+        ])
     );
     assert!(key(&overlay, u16::from(b'H'), NO_MODS));
     assert_eq!(tool_of(&overlay), Tool::Highlighter);
@@ -193,6 +195,11 @@ fn an_alt_tap_shows_the_toolbar_s_key_tips_and_a_letter_picks_its_tool() {
     assert_eq!(tips(&overlay), Some(vec!["ER"]));
     assert!(key(&overlay, u16::from(b'R'), NO_MODS));
     assert_eq!(tool_of(&overlay), Tool::Eraser);
+    assert_eq!(tips(&overlay), None);
+    alt_tap(&overlay);
+    assert!(key(&overlay, u16::from(b'T'), NO_MODS));
+    assert!(key(&overlay, u16::from(b'A'), NO_MODS));
+    assert_eq!(tool_of(&overlay), Tool::Text);
     assert_eq!(tips(&overlay), None);
 }
 
@@ -218,7 +225,7 @@ fn with_pins_off_there_is_no_pin_button_nor_ctrl_t() {
     alt_tap(&overlay);
     assert_eq!(
         tips(&overlay),
-        Some(vec!["A", "Q", "M", "X", "B", "H", "ER", "P", "C"])
+        Some(vec!["A", "Q", "M", "X", "B", "H", "ER", "P", "TA", "C"])
     );
     key(&overlay, VK_ESCAPE.0, NO_MODS);
     key(&overlay, u16::from(b'T'), CTRL);

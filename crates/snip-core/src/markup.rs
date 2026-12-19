@@ -5,7 +5,9 @@
 //! The drawing's canvas is the whole virtual desktop and its points are virtual-desktop
 //! pixels, so a drawing stays where it is on the screen when the selection is moved or
 //! resized; it shows only inside the selection, and the copy cuts it to the selection.
-//! Pure: no Windows calls; the overlay paints what this holds.
+//! The overlay and editor paint the same drawing.
+
+mod annotation;
 
 use std::time::Instant;
 
@@ -195,6 +197,12 @@ pub struct Markup {
     pub doc: Document,
     /// The tools.
     pub tools: ToolState,
+    draft: Option<annotation::Draft>,
+    label_clip: Rect,
+    labels_enabled: bool,
+    /// Available width and preferred scale for Quick Markup, including
+    /// after a change of tool or the extra Scan text actions appearing.
+    toolbar_monitor: Option<(Rect, u32)>,
     /// The toolbar, once a selection is made.
     pub(crate) toolbar: Option<Strip>,
     /// The toolbar's open flyout.
@@ -344,6 +352,10 @@ impl Markup {
         Markup {
             doc: Document::new(canvas.size()),
             tools: ToolState::new(style),
+            draft: None,
+            label_clip: canvas,
+            labels_enabled: true,
+            toolbar_monitor: None,
             toolbar: None,
             flyout: None,
             canvas,
@@ -458,10 +470,27 @@ impl Markup {
         self.text_tools == TextTools::On
     }
 
+    /// Only a focused window can receive translated characters. Never let
+    /// typing in an unfocused overlay reach a full-screen app by surprise.
+    pub(crate) fn enable_labels(&mut self, enabled: bool) {
+        if self.labels_enabled == enabled {
+            return;
+        }
+        self.labels_enabled = enabled;
+        if !enabled && self.tools.tool() == Tool::Text {
+            self.finish_label(true);
+            self.choose_tool(Tool::Select);
+        }
+        self.refresh_toolbar();
+    }
+
     /// Turns Scan text mode on or off, when the text tools show; the toolbar follows.
     pub(crate) fn set_scan_text(&mut self, on: bool) {
         if self.text_tools == TextTools::Hidden {
             return;
+        }
+        if on {
+            self.finish_label(true);
         }
         let tools = if on { TextTools::On } else { TextTools::Off };
         if tools != self.text_tools {
@@ -505,6 +534,7 @@ impl Markup {
     /// editor bar, or the crop bar while the crop tool is on, spread across the width.
     pub(crate) fn set_row(&mut self, scale: u32, width: i32) {
         self.row_width = Some(width);
+        self.toolbar_monitor = None;
         let old = self.toolbar.take();
         let mut bar = self.toolbar_bar(scale);
         if let Some(old) = &old {
@@ -522,7 +552,7 @@ impl Markup {
     pub fn drawing_tool(&self) -> bool {
         matches!(
             self.tools.tool(),
-            Tool::Pen | Tool::Highlighter | Tool::Eraser | Tool::Shape(_) | Tool::Blur
+            Tool::Pen | Tool::Highlighter | Tool::Eraser | Tool::Shape(_) | Tool::Blur | Tool::Text
         )
     }
 
@@ -602,6 +632,7 @@ impl Markup {
     /// Takes the drawing when confirming a capture. The exit fade uses the marks already
     /// on screen, so it needs no second copy of the strokes or their undo history.
     pub(crate) fn take_drawing(&mut self) -> Option<Document> {
+        self.finish_label(true);
         self.has_drawing().then(|| {
             let empty = Document::new(self.doc.canvas());
             std::mem::replace(&mut self.doc, empty)
@@ -680,6 +711,13 @@ impl Markup {
         mods: Mods,
     ) -> Route {
         let at = centre(p);
+        if kind == PointerKind::Down && self.tools.tool() == Tool::Text {
+            self.label_clip = match sel.region() {
+                Some(Region::Rect(r)) => *r,
+                Some(Region::Path(path)) => path.bounds(),
+                None => self.canvas,
+            };
+        }
         // Inside the selection a drawing tool draws, and the Select tool takes hold of a
         // shape or blur (elsewhere the inside drags the selection, as with no tool);
         // outside it, only a handle of the selected shape (its rotation handle can stand
@@ -712,6 +750,9 @@ impl Markup {
         kind: PointerKind,
         mods: Mods,
     ) -> Route {
+        if kind == PointerKind::Down && self.tools.tool() == Tool::Text {
+            self.label_clip = self.doc.crop().unwrap_or(self.canvas);
+        }
         // In Scan text mode a press on the picture selects words instead.
         if kind == PointerKind::Down && on_picture && self.scan_text_on() {
             return self.route(p, at, Press::Text, kind, mods);
@@ -831,6 +872,10 @@ impl Markup {
             };
         }
         match press {
+            Press::Tool if self.tools.tool() == Tool::Text => {
+                self.held = Some(Held::Swallowed);
+                Route::ToTool(self.begin_label(at, self.label_clip))
+            }
             Press::Tool => {
                 self.held = Some(Held::Tool);
                 self.held_at = at;
@@ -860,6 +905,9 @@ impl Markup {
     /// stroke, shape or blur ends where the drag last went, as its release would end it
     /// (one undo step), so the output holds it. The rest of the press does nothing.
     pub(crate) fn finish_drag(&mut self) -> Effect {
+        if self.editing_label() {
+            return self.finish_label(true);
+        }
         match self.held {
             Some(Held::Tool) => {
                 self.held = Some(Held::Swallowed);
@@ -873,7 +921,11 @@ impl Markup {
     /// doing is dropped as [`Input::Cancel`] drops it, and the rest of the press does
     /// nothing.
     pub(crate) fn capture_lost(&mut self) -> Effect {
-        let effect = self.input(Input::Cancel, Mods::default());
+        let effect = if self.editing_label() {
+            Effect::None
+        } else {
+            self.input(Input::Cancel, Mods::default())
+        };
         self.held = None;
         effect
     }
@@ -881,6 +933,7 @@ impl Markup {
     /// Removes every object as one undo step ("Erase all", and the overlay's right-click
     /// that starts over), dropping what the tool was doing.
     pub(crate) fn clear_drawing(&mut self) -> Effect {
+        self.finish_label(false);
         let before = self.frame_area();
         let erased = self.doc.clear();
         let _ = self.tools.set_tool(self.tools.tool());
@@ -930,6 +983,7 @@ impl Markup {
         let mut fresh = Markup::new(self.canvas, *self.tools.style());
         let _ = fresh.tools.set_tool(tool);
         fresh.shape = self.shape;
+        fresh.labels_enabled = self.labels_enabled;
         fresh.row_width = self.row_width;
         fresh.memory = self.memory.clone();
         // Its words go with the selection: Scan text mode ends.
@@ -1000,6 +1054,9 @@ impl Markup {
     /// Drops what the tool is doing (Esc, the right button): the stroke or shape under way
     /// goes, the document stays as it was.
     pub(crate) fn cancel(&mut self) -> Effect {
+        if self.editing_label() {
+            return self.finish_label(false);
+        }
         if self.held == Some(Held::Tool) {
             self.held = Some(Held::Swallowed);
         }
@@ -1009,6 +1066,9 @@ impl Markup {
     /// Undo (Ctrl+Z, the Undo button): cancels a stroke under way, or else undoes the last
     /// step.
     pub(crate) fn undo(&mut self) -> Effect {
+        if self.editing_label() {
+            return self.finish_label(false);
+        }
         self.history(ToolState::undo)
     }
 
@@ -1068,7 +1128,9 @@ impl Markup {
             x: bounds.right - 1,
             y: bounds.bottom - 1,
         };
-        let scale = layout.nearest(corner).scale_percent;
+        let monitor = layout.nearest(corner);
+        let scale = monitor.scale_percent;
+        self.toolbar_monitor = Some((monitor.bounds, scale));
         self.tools.set_handle_scale(scale as f32 / 100.0);
         let old = self.toolbar.take();
         let (mut bar, inside) = self.toolbar_at(layout, bounds);
@@ -1118,7 +1180,7 @@ impl Markup {
                 .then_some((area, dip_to_px(TOOLBAR_GAP_DIP, scale)));
             return (bar, inside);
         }
-        let bar = self.toolbar_bar(m.scale_percent);
+        let bar = self.fitting_toolbar(m.scale_percent);
         let gap = dip_to_px(TOOLBAR_GAP_DIP, m.scale_percent);
         let at = place_toolbar(bounds, bar.rect.size(), m.bounds, gap);
         let bar = bar.translate(at.x, at.y);
@@ -1235,12 +1297,14 @@ impl Markup {
         !done
     }
 
-    fn toolbar_bar(&self, scale: u32) -> Bar {
+    /// Measure before fitting to the current client. During a DPI change
+    /// that client still has the old monitor's dimensions.
+    pub(crate) fn natural_toolbar(&self, scale: u32) -> Bar {
         let kind = match self.row_width {
             Some(_) => ToolbarKind::Editor,
             None => ToolbarKind::Overlay,
         };
-        let bar = if kind == ToolbarKind::Editor && self.tools.tool() == Tool::Crop {
+        if kind == ToolbarKind::Editor && self.tools.tool() == Tool::Crop {
             crop_toolbar(scale)
         } else {
             let mut bar = markup_toolbar_with_pin(
@@ -1254,6 +1318,11 @@ impl Markup {
                 self.record_action,
                 self.pins,
             );
+            if !self.labels_enabled
+                && let Some(c) = bar.controls.iter_mut().find(|c| c.id == ControlId::AddText)
+            {
+                c.state = ControlState::Disabled;
+            }
             // In Scan text mode it is the chosen one, no drawing tool; while it scans, it
             // looks pressed.
             if self.scan_text_on() {
@@ -1267,11 +1336,31 @@ impl Markup {
                 }
             }
             bar
-        };
+        }
+    }
+
+    fn toolbar_bar(&self, scale: u32) -> Bar {
+        let bar = self.natural_toolbar(scale);
         match self.row_width {
             Some(width) => command_row(&bar, width),
             None => bar,
         }
+    }
+
+    /// On a narrow display keep every action reachable. Controls are
+    /// rounded to whole pixels separately, so check the scaled result.
+    fn fitting_toolbar(&self, scale: u32) -> Bar {
+        let Some((monitor, preferred)) = self.toolbar_monitor else {
+            return self.toolbar_bar(scale);
+        };
+        let mut scale = preferred;
+        let mut bar = self.toolbar_bar(scale);
+        while bar.rect.width() > monitor.width() && scale > 1 {
+            let ratio = u64::from(scale) * u64::from(monitor.width()) / u64::from(bar.rect.width());
+            scale = (ratio as u32).clamp(1, scale - 1);
+            bar = self.toolbar_bar(scale);
+        }
+        bar
     }
 
     /// Makes the toolbar's buttons show the tools as they are now (the active tool, the
@@ -1282,7 +1371,7 @@ impl Markup {
             return;
         }
         let Some(strip) = &self.toolbar else { return };
-        let fresh = self.toolbar_bar(strip.bar.scale_percent);
+        let fresh = self.fitting_toolbar(strip.bar.scale_percent);
         let fresh = match (self.row_width, strip.inside) {
             (Some(_), _) => fresh,
             // Inside the selection it stays centred on it at its new width.
@@ -1290,7 +1379,17 @@ impl Markup {
                 let at = place_toolbar(strip.placed_for, fresh.rect.size(), monitor, gap);
                 fresh.translate(at.x, at.y)
             }
-            (None, None) => fresh.translate(strip.bar.rect.left, strip.bar.rect.top),
+            (None, None) => {
+                let left = self.toolbar_monitor.map_or(strip.bar.rect.left, |(m, _)| {
+                    strip
+                        .bar
+                        .rect
+                        .left
+                        .min(m.right.saturating_sub(fresh.rect.width() as i32))
+                        .max(m.left)
+                });
+                fresh.translate(left, strip.bar.rect.top)
+            }
         };
         let bar = keep_looks(fresh, &strip.bar);
         if let Some(strip) = &mut self.toolbar {
@@ -1328,12 +1427,14 @@ impl Markup {
     /// any other button closes the flyout. Returns what the drawing did; `None` for a
     /// button markup does not handle (Copy, Save as, Discard), which the overlay acts on.
     pub(crate) fn click_toolbar(&mut self, id: ControlId, layout: &Layout) -> Option<Effect> {
+        self.finish_label(true);
         let tool = match id {
             ControlId::Select => Tool::Select,
             ControlId::Pen => Tool::Pen,
             ControlId::Highlighter => Tool::Highlighter,
             ControlId::Eraser => Tool::Eraser,
             ControlId::Shapes => Tool::Shape(self.shape),
+            ControlId::AddText if self.labels_enabled => Tool::Text,
             ControlId::Blur => Tool::Blur,
             ControlId::Undo => {
                 self.close_flyout();
@@ -1376,7 +1477,7 @@ impl Markup {
         if leaves_text {
             self.text_tools = TextTools::Off;
         }
-        if active && leaves_text {
+        if active && (leaves_text || tool == Tool::Text) {
             self.close_flyout();
         } else if active {
             if self
@@ -1859,6 +1960,32 @@ mod tests {
     }
 
     const NO: Mods = Mods { shift: false };
+
+    #[test]
+    fn annotation_without_scan_text_rejects_empty_edits_and_unfocused_typing() {
+        let sel = selected(at(100, 100), at(1200, 700));
+        let mut m = markup_for(&sel);
+        assert!(
+            m.shown_toolbar()
+                .unwrap()
+                .controls
+                .iter()
+                .all(|c| c.id != ControlId::ScanText)
+        );
+        click(&mut m, &sel, ControlId::AddText);
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            m.route_pointer(&sel, at(350, 350), kind, NO);
+        }
+        assert!(m.editing_label());
+        for unit in [0xdc00, 0xd800, 13, 0x20] {
+            m.label_char(unit);
+        }
+        assert!(m.take_drawing().is_none());
+        assert!(!m.doc.can_undo());
+        m.enable_labels(false);
+        assert_eq!(state_of(&m, ControlId::AddText), ControlState::Disabled);
+        assert_ne!(m.tools.tool(), Tool::Text);
+    }
 
     #[test]
     fn handle_wins_over_tool() {
@@ -2474,6 +2601,65 @@ mod tests {
         m.undo();
         assert!(!m.has_drawing());
         assert_eq!(m.take_dirty(), Some(MONITOR));
+    }
+
+    #[test]
+    fn annotation_editor_scan_expansion_keeps_each_button_reachable() {
+        for width in [740, 848, 888] {
+            let mut m = Markup::for_editor(MONITOR, default_style(), 100, width);
+            m.set_text_tools(TextTools::Off);
+            for scan in [false, true, false] {
+                m.set_scan_text(scan);
+                let row = m.shown_toolbar().unwrap();
+                for c in &row.controls {
+                    if c.state != ControlState::Disabled {
+                        assert_eq!(row.hit(button(&m, c.id)), Some(c.id), "{width} {scan}");
+                    }
+                }
+                assert!(
+                    row.controls
+                        .windows(2)
+                        .all(|pair| pair[0].rect.right <= pair[1].rect.left)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn annotation_actions_fit_a_narrow_monitor_even_after_scan_expands() {
+        let bounds = Rect {
+            left: -1280,
+            top: 0,
+            right: 0,
+            bottom: 960,
+        };
+        let layout = Layout::new(vec![Monitor {
+            id: MonitorId(1),
+            bounds,
+            scale_percent: 200,
+            hdr: false,
+        }])
+        .unwrap();
+        let mut m = Markup::new(bounds, default_style());
+        m.set_text_tools(TextTools::Off);
+        m.set_record_action(RecordAction::Available);
+        m.place_toolbar(
+            &layout,
+            Rect {
+                left: -540,
+                top: 230,
+                right: -5,
+                bottom: 500,
+            },
+        );
+        for scan in [false, true, false] {
+            m.set_scan_text(scan);
+            let b = m.shown_toolbar().unwrap();
+            assert!(b.rect.left >= bounds.left && b.rect.right <= bounds.right);
+            for c in &b.controls {
+                assert!(bounds.contains(button(&m, c.id)));
+            }
+        }
     }
 
     #[test]

@@ -1547,6 +1547,9 @@ impl State {
                 s.last_marks_at = Some((at, frame_turns));
             }
             if let Some(h) = highlight_now {
+                if h.is_some() {
+                    s.zone_log.submitted.get_or_insert_with(Instant::now);
+                }
                 s.highlight_shown = Some(h);
             }
         }

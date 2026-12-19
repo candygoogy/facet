@@ -90,6 +90,10 @@ const CPU_QUEUE: u64 = 8;
 /// Read-back buffers the software encoder's frames reuse: those in the encoder, the frame
 /// waiting for its duration and the one being filled.
 const CPU_BUFFERS: usize = CPU_QUEUE as usize + 2;
+/// Sound samples [`VideoWriter::write_audio`] keeps for reuse. The writer lets each go
+/// before the next block: 10 s of 40 ms blocks took 1 (hardware) or 2 (software) samples,
+/// 2026-12-18.
+const AUDIO_SAMPLES: usize = 4;
 /// Longest block of silence `finish` writes at once.
 const SILENCE_BLOCK: usize = AUDIO_RATE as usize;
 
@@ -322,18 +326,14 @@ const WARM_FPS: u8 = 60;
 /// recording to take if its size and rate match ([`take_warm`]): its writer then exists
 /// already (writer creation 685 -> 0.6 ms on a size match, 2026-12-11). Otherwise it is made at 1920 x 1080, up to its streams'
 /// types, and let go at once. With `keep`, nothing is made once a recording has made its
-/// writer.
+/// writer. A recording that comes while the kept writer is still being made for its size
+/// and rate waits for it ([`WARM_WAIT`]) rather than make a second one beside it.
 pub(crate) fn warm_writer(
     device: &GraphicsDevice,
     keep: Option<(Size, u8)>,
 ) -> Result<bool, MediaError> {
     let runtime = MfRuntime::start()?;
     if let Some((size, fps)) = keep {
-        if matches!(*warm_slot(), WarmSlot::Closed) {
-            // A recording is making its writer already: warming now would only slow it.
-            tracing::info!("encoder: no warm-up, a recording's writer is made already");
-            return Ok(false);
-        }
         return keep_warm_writer(device, even(size), fps, runtime);
     }
     // SAFETY: a stream on a block it allocates and frees itself when released.
@@ -358,10 +358,7 @@ struct Warm {
     writer: IMFSinkWriter,
     video: u32,
     audio: u32,
-    size: Size,
-    fps: u8,
-    /// The device its writer took GPU samples from (its raw pointer).
-    device: usize,
+    key: WarmKey,
     stream: Deferred,
     // Last: Media Foundation shuts down after the writer is released.
     _mf: MfRuntime,
@@ -371,20 +368,136 @@ struct Warm {
 // as the thread that takes it is (`MfRuntime`); it is moved, never shared.
 unsafe impl Send for Warm {}
 
-/// The process's writer made ahead: none yet, one waiting, or none any more (a recording
-/// has made its writer, so one made ahead after that is let go).
-enum WarmSlot {
+/// What a writer made ahead is for: its size and rate, and the device it takes GPU samples
+/// from (its raw pointer).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct WarmKey {
+    size: Size,
+    fps: u8,
+    device: usize,
+}
+
+impl WarmKey {
+    fn new(size: Size, fps: u8, device: &GraphicsDevice) -> WarmKey {
+        WarmKey {
+            size,
+            fps,
+            device: device.device().as_raw() as usize,
+        }
+    }
+}
+
+/// How long a recording waits for a writer still being made for its key, counted from the
+/// start of the warm-up making it. An uncontended hardware warm-up takes 274-344 ms (real
+/// use, 2026-12-12 to 12-15); one that runs out lets the recording make its own, as before.
+const WARM_WAIT: std::time::Duration = std::time::Duration::from_millis(600);
+
+/// The process's writer made ahead: none yet, one being made (for `key`, since `started`),
+/// one waiting, or none any more (a recording has made its writer, so one made ahead after
+/// that is let go).
+enum WarmSlot<T> {
     Open,
-    Ready(Warm),
+    Making {
+        key: WarmKey,
+        started: std::time::Instant,
+    },
+    Ready(T),
     Closed,
 }
 
-static WARM: std::sync::Mutex<WarmSlot> = std::sync::Mutex::new(WarmSlot::Open);
-
-fn warm_slot() -> std::sync::MutexGuard<'static, WarmSlot> {
-    WARM.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+/// The slot of a writer made ahead ([`WarmSlot`]), shared by the warm-up and the recording.
+struct WarmCell<T> {
+    slot: std::sync::Mutex<WarmSlot<T>>,
+    /// Signalled when a writer being made is done (made or not).
+    made: std::sync::Condvar,
+    /// Recordings that have waited for a writer being made (for tests).
+    #[cfg(test)]
+    waited: std::sync::atomic::AtomicUsize,
 }
+
+impl<T> WarmCell<T> {
+    const fn new() -> WarmCell<T> {
+        WarmCell {
+            slot: std::sync::Mutex::new(WarmSlot::Open),
+            made: std::sync::Condvar::new(),
+            #[cfg(test)]
+            waited: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, WarmSlot<T>> {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A warm-up for `key` begins (at `started`): `false` when no writer it makes would be
+    /// kept (a recording has made its writer already, or one is kept).
+    fn begin(&self, key: WarmKey, started: std::time::Instant) -> bool {
+        let mut slot = self.lock();
+        if !matches!(*slot, WarmSlot::Open) {
+            return false;
+        }
+        *slot = WarmSlot::Making { key, started };
+        true
+    }
+
+    /// The warm-up's writer (`None`: it made none): kept for the recording if the slot still
+    /// waits for one, otherwise handed back to be let go.
+    fn finish(&self, made: Option<T>) -> Option<T> {
+        let mut slot = self.lock();
+        if !matches!(*slot, WarmSlot::Making { .. }) {
+            return made;
+        }
+        // None made: open again, as before the warm-up.
+        *slot = made.map_or(WarmSlot::Open, WarmSlot::Ready);
+        drop(slot);
+        self.made.notify_all();
+        None
+    }
+
+    /// The writer kept, if any, and the slot closed: no writer made ahead is kept after this.
+    /// One still being made for `key` is waited for, until `wait` after its warm-up began.
+    fn take(&self, key: WarmKey, wait: std::time::Duration) -> Option<T> {
+        let mut slot = self.lock();
+        if let WarmSlot::Making {
+            key: making,
+            started,
+        } = *slot
+            && making == key
+        {
+            let until = started + wait;
+            while matches!(*slot, WarmSlot::Making { .. }) {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                #[cfg(test)]
+                self.waited
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                slot = self
+                    .made
+                    .wait_timeout(slot, left)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+        }
+        match std::mem::replace(&mut *slot, WarmSlot::Closed) {
+            WarmSlot::Ready(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// [`WarmCell::take`] without waiting.
+    fn close(&self) -> Option<T> {
+        match std::mem::replace(&mut *self.lock(), WarmSlot::Closed) {
+            WarmSlot::Ready(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+static WARM: WarmCell<Warm> = WarmCell::new();
 
 /// [`warm_writer`]'s kept writer: made, begun and left in [`WARM`] if `size` is large
 /// enough for hardware encoders ([`uses_hardware_encoder`]), it loaded the hardware encoder
@@ -401,32 +514,23 @@ fn keep_warm_writer(
     if !uses_hardware_encoder(size) {
         return Ok(false);
     }
-    let (stream, handle) = Deferred::new();
-    // SAFETY: wraps a live stream; the byte stream holds its own reference.
-    let bytes =
-        unsafe { MFCreateMFByteStreamOnStream(&stream) }.map_err(mf("warm writer's stream"))?;
-    let (w, video, audio) =
-        sink_writer_into(Output::Stream(&bytes), size, fps, Some(device.manager()))?;
-    let hardware = loaded_hardware_encoder(&w, video);
-    if !hardware {
+    let key = WarmKey::new(size, fps, device);
+    if !WARM.begin(key, std::time::Instant::now()) {
+        // A recording is making its writer already: warming now would only slow it.
+        tracing::info!("encoder: no warm-up, a recording's writer is made already");
         return Ok(false);
     }
-    // SAFETY: plain call on a live writer.
-    unsafe { w.BeginWriting() }.map_err(mf("BeginWriting"))?;
-    let warm = Warm {
-        writer: w,
-        video,
-        audio,
-        size,
-        fps,
-        device: device.device().as_raw() as usize,
-        stream: handle,
-        _mf: runtime,
+    // Whatever happens, the slot hears the outcome, so a recording waiting for it goes on.
+    let (warm, outcome) = match make_warm_writer(device, key, runtime) {
+        Ok(Some(w)) => (Some(w), Ok(true)),
+        Ok(None) => (None, Ok(false)),
+        Err(e) => (None, Err(e)),
     };
-    let held = warm.stream.held();
-    let mut slot = warm_slot();
-    if matches!(*slot, WarmSlot::Open) {
-        *slot = WarmSlot::Ready(warm);
+    let held = warm.as_ref().map(|w| w.stream.held());
+    // A writer handed back (a recording made its own meanwhile) goes here, on this thread.
+    if WARM.finish(warm).is_none()
+        && let Some(held) = held
+    {
         tracing::info!(
             w = size.w,
             h = size.h,
@@ -435,29 +539,68 @@ fn keep_warm_writer(
             "encoder: kept for the recording"
         );
     }
-    Ok(true)
+    outcome
+}
+
+/// The writer [`keep_warm_writer`] keeps, begun over a [`Deferred`] stream; `None` if it did
+/// not load the hardware encoder.
+fn make_warm_writer(
+    device: &GraphicsDevice,
+    key: WarmKey,
+    runtime: MfRuntime,
+) -> Result<Option<Warm>, MediaError> {
+    let (stream, handle) = Deferred::new();
+    // SAFETY: wraps a live stream; the byte stream holds its own reference.
+    let bytes =
+        unsafe { MFCreateMFByteStreamOnStream(&stream) }.map_err(mf("warm writer's stream"))?;
+    let (w, video, audio) = sink_writer_into(
+        Output::Stream(&bytes),
+        key.size,
+        key.fps,
+        Some(device.manager()),
+    )?;
+    if !loaded_hardware_encoder(&w, video) {
+        return Ok(None);
+    }
+    // SAFETY: plain call on a live writer.
+    unsafe { w.BeginWriting() }.map_err(mf("BeginWriting"))?;
+    Ok(Some(Warm {
+        writer: w,
+        video,
+        audio,
+        key,
+        stream: handle,
+        _mf: runtime,
+    }))
 }
 
 /// The writer made ahead ([`keep_warm_writer`]) if it is for `size` and `fps` on `device`,
 /// its stream now writing the file at `path`; `None` otherwise (any writer made ahead goes).
-/// Either way no writer made ahead is kept after this.
+/// One still being made for the same key is waited for ([`WARM_WAIT`]). Either way no
+/// writer made ahead is kept after this.
 fn take_warm(
     path: &Path,
     size: Size,
     fps: u8,
     device: &GraphicsDevice,
 ) -> Option<(IMFSinkWriter, u32, u32)> {
-    let taken = std::mem::replace(&mut *warm_slot(), WarmSlot::Closed);
-    let WarmSlot::Ready(warm) = taken else {
-        return None;
-    };
-    let fits =
-        warm.size == size && warm.fps == fps && warm.device == device.device().as_raw() as usize;
-    if !fits {
+    let key = WarmKey::new(size, fps, device);
+    let asked = std::time::Instant::now();
+    let taken = WARM.take(key, WARM_WAIT);
+    let waited = asked.elapsed();
+    if waited >= std::time::Duration::from_millis(1) {
         tracing::info!(
-            kept_w = warm.size.w,
-            kept_h = warm.size.h,
-            kept_fps = warm.fps,
+            waited_ms = waited.as_millis() as u64,
+            took = taken.is_some(),
+            "encoder: waited for the one being made"
+        );
+    }
+    let warm = taken?;
+    if warm.key != key {
+        tracing::info!(
+            kept_w = warm.key.size.w,
+            kept_h = warm.key.size.h,
+            kept_fps = warm.key.fps,
             w = size.w,
             h = size.h,
             fps,
@@ -476,7 +619,7 @@ fn take_warm(
 
 /// Lets any kept writer go and closes the slot so a late warm-up does not keep one.
 fn discard_warm() {
-    if let WarmSlot::Ready(warm) = std::mem::replace(&mut *warm_slot(), WarmSlot::Closed) {
+    if let Some(warm) = WARM.close() {
         let_go(warm);
     }
 }
@@ -903,17 +1046,70 @@ fn reusable_buffer(
     Ok(b)
 }
 
+/// A sound sample with one memory buffer of at least `len` bytes, and whether it is new:
+/// one from `pool` that nothing else holds any more (the writer let it go), its attributes
+/// cleared; or a new one, its buffer rounded up to a power of two so blocks a little longer
+/// fit it too. A new one takes the place in `pool` of a free one too small, or joins it
+/// while it has fewer than [`AUDIO_SAMPLES`].
+fn reusable_audio_sample(
+    pool: &mut Vec<IMFSample>,
+    len: u32,
+) -> windows::core::Result<(IMFSample, IMFMediaBuffer, bool)> {
+    let mut small = None;
+    for (i, s) in pool.iter().enumerate() {
+        if !references_left(s, 1) {
+            continue;
+        }
+        // SAFETY: plain calls on a live sample that only `pool` holds, and on its buffer.
+        unsafe {
+            let b = s.GetBufferByIndex(0)?;
+            // Held by the sample and `b` only.
+            if !references_left(&b, 2) {
+                continue;
+            }
+            if b.GetMaxLength()? >= len {
+                s.DeleteAllItems()?;
+                return Ok((s.clone(), b, false));
+            }
+        }
+        small.get_or_insert(i);
+    }
+    let cap = len.checked_next_power_of_two().unwrap_or(len);
+    // SAFETY: plain Media Foundation allocations; the sample holds its own reference.
+    let (s, b) = unsafe {
+        let b = MFCreateMemoryBuffer(cap)?;
+        let s = MFCreateSample()?;
+        s.AddBuffer(&b)?;
+        (s, b)
+    };
+    match small {
+        Some(i) => pool[i] = s.clone(),
+        None if pool.len() < AUDIO_SAMPLES => pool.push(s.clone()),
+        None => {}
+    }
+    Ok((s, b, true))
+}
+
 /// Whether `buf` has no reference but this one: no sample, and so neither the sink writer
 /// nor the encoder, holds it. COM reference counts are atomic, and with only this reference
 /// nobody else can take a new one.
 fn sole_reference(buf: &IMFMediaBuffer) -> bool {
-    // SAFETY: `buf` is a live COM interface; `AddRef` followed at once by `Release` leaves
-    // the count unchanged and returns what remains.
+    references_left(buf, 1)
+}
+
+/// Whether `obj` has exactly `n` references (see [`sole_reference`]).
+fn references_left(obj: &impl Interface, n: u32) -> bool {
+    let raw = obj.as_raw();
+    // SAFETY: `obj` is a live COM interface, and every COM interface's table begins with
+    // IUnknown's; `AddRef` followed at once by `Release` leaves the count unchanged and
+    // returns what remains.
     unsafe {
-        let raw = buf.as_raw();
-        let vtbl = &buf.vtable().base__;
+        let Some(unknown) = windows::core::IUnknown::from_raw_borrowed(&raw) else {
+            return false;
+        };
+        let vtbl = unknown.vtable();
         (vtbl.AddRef)(raw);
-        (vtbl.Release)(raw) == 1
+        (vtbl.Release)(raw) == n
     }
 }
 
@@ -952,6 +1148,8 @@ pub struct VideoWriter {
     /// (its staging index, media time and slot), and the staging texture the next one takes.
     cpu_queued: Option<(usize, Ticks, i64)>,
     cpu_next: usize,
+    /// Sound samples, reused once the writer lets them go ([`reusable_audio_sample`]).
+    audio_samples: Vec<IMFSample>,
     /// The writer is the one made ahead ([`warm_writer`] with `keep`).
     reused: bool,
     // Last: Media Foundation shuts down after every object above is released.
@@ -1016,6 +1214,7 @@ impl VideoWriter {
             cpu_buffers: Vec::new(),
             cpu_queued: None,
             cpu_next: 0,
+            audio_samples: Vec::new(),
             reused: false,
             _mf: mf,
         };
@@ -1171,10 +1370,11 @@ impl VideoWriter {
         let bytes = frames * AUDIO_CHANNELS as usize * 2;
         let len =
             u32::try_from(bytes).map_err(|_| MediaError::Audio("sound block too long".into()))?;
-        // SAFETY: the buffer is locked for `bytes` bytes while the slice is written, then
-        // unlocked; the sample owns the buffer afterwards.
-        let sample = unsafe {
-            let buf = MFCreateMemoryBuffer(len).map_err(mf("MFCreateMemoryBuffer"))?;
+        let (sample, buf, _) =
+            reusable_audio_sample(&mut self.audio_samples, len).map_err(mf("sound sample"))?;
+        // SAFETY: the buffer holds at least `len` bytes and is locked for `bytes` of them
+        // while the slice is written, then unlocked.
+        unsafe {
             let mut p = std::ptr::null_mut();
             buf.Lock(&mut p, None, None).map_err(mf("Lock"))?;
             if p.is_null() {
@@ -1185,10 +1385,7 @@ impl VideoWriter {
             write_pcm(samples, out);
             buf.Unlock().map_err(mf("Unlock"))?;
             buf.SetCurrentLength(len).map_err(mf("SetCurrentLength"))?;
-            let s = MFCreateSample().map_err(mf("MFCreateSample"))?;
-            s.AddBuffer(&buf).map_err(mf("AddBuffer"))?;
-            s
-        };
+        }
         let duration = frames as i64 * TICKS_PER_SECOND / i64::from(AUDIO_RATE);
         // SAFETY: plain calls on a live sample and writer.
         unsafe {
@@ -1447,6 +1644,118 @@ impl VideoWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    const KEY: WarmKey = WarmKey {
+        size: Size { w: 3840, h: 2160 },
+        fps: 60,
+        device: 1,
+    };
+    /// Long enough never to run out in a test: whether a recording waits does not depend on
+    /// how fast the test runs.
+    const NO_LIMIT: Duration = Duration::from_secs(3600);
+
+    /// Writers stand for numbers here: the warm-up's is 1, a recording's own is 2.
+    fn record(cell: &WarmCell<u32>, key: WarmKey, wait: Duration, made: &AtomicU32) -> u32 {
+        cell.take(key, wait).unwrap_or_else(|| {
+            made.fetch_add(1, Ordering::SeqCst);
+            2
+        })
+    }
+
+    /// Runs a recording on a thread of its own while a warm-up for `KEY` is being made, then
+    /// ends the warm-up with `outcome` once the recording waits for it (or went on without
+    /// it). The writer the recording uses, how many writers were made in all, and what the
+    /// slot handed back to be let go.
+    fn record_during_warm_up(key: WarmKey, outcome: Option<u32>) -> (u32, u32, Option<u32>) {
+        let cell = Arc::new(WarmCell::<u32>::new());
+        let made = Arc::new(AtomicU32::new(0));
+        assert!(cell.begin(KEY, Instant::now()));
+        let recording = {
+            let (cell, made) = (Arc::clone(&cell), Arc::clone(&made));
+            std::thread::spawn(move || record(&cell, key, NO_LIMIT, &made))
+        };
+        while cell.waited.load(Ordering::SeqCst) == 0 && !recording.is_finished() {
+            std::thread::yield_now();
+        }
+        if outcome.is_some() {
+            made.fetch_add(1, Ordering::SeqCst);
+        }
+        let late = cell.finish(outcome);
+        let used = recording.join().unwrap();
+        (used, made.load(Ordering::SeqCst), late)
+    }
+
+    /// Sound blocks of a few sizes, the writer holding on to the last two: three samples
+    /// serve them all.
+    #[test]
+    fn sound_blocks_reuse_the_samples_the_writer_let_go() {
+        let _mf = MfRuntime::start().unwrap();
+        let mut pool = Vec::new();
+        let mut held = std::collections::VecDeque::new();
+        let mut made = 0;
+        for n in 0..100 {
+            let len = 7680 + (n % 3) * 4;
+            let (sample, buf, new) = reusable_audio_sample(&mut pool, len).unwrap();
+            // SAFETY: plain call on a live buffer.
+            assert!(unsafe { buf.GetMaxLength() }.unwrap() >= len);
+            made += u32::from(new);
+            drop(buf);
+            held.push_back(sample);
+            if held.len() > 2 {
+                held.pop_front();
+            }
+        }
+        assert_eq!(made, 3, "samples made for 100 blocks");
+
+        // A sink may release its sample but retain the underlying buffer.
+        held.clear();
+        pool.clear();
+        let (_, retained, _) = reusable_audio_sample(&mut pool, 7680).unwrap();
+        let (second, other, made) = reusable_audio_sample(&mut pool, 7680).unwrap();
+        assert!(made);
+        assert_ne!(retained.as_raw(), other.as_raw());
+        drop(retained);
+        let (reused, _, made) = reusable_audio_sample(&mut pool, 7680).unwrap();
+        assert!(!made);
+        drop(reused);
+        let (_, larger, made) = reusable_audio_sample(&mut pool, 8193).unwrap();
+        assert!(made);
+        assert_eq!(pool.len(), 2);
+        // SAFETY: a live buffer owned here.
+        assert!(unsafe { larger.GetMaxLength() }.unwrap() >= 8193);
+        drop(second);
+    }
+
+    #[test]
+    fn a_recording_takes_the_writer_still_being_made_for_its_key() {
+        let (used, made, late) = record_during_warm_up(KEY, Some(1));
+        assert_eq!(made, 1, "writers made");
+        assert_eq!(used, 1, "the recording uses the warm-up's writer");
+        assert_eq!(late, None);
+    }
+
+    #[test]
+    fn a_recording_makes_its_own_writer_when_the_one_being_made_cannot_serve() {
+        // Another size: the recording does not wait, the late writer is let go.
+        let other = WarmKey { fps: 30, ..KEY };
+        assert_eq!(record_during_warm_up(other, Some(1)), (2, 2, Some(1)));
+        // The warm-up made none (failed, or no hardware encoder).
+        assert_eq!(record_during_warm_up(KEY, None), (2, 1, None));
+        // The wait ran out: counted from the warm-up's start, so a late recording waits no
+        // more.
+        let cell = WarmCell::<u32>::new();
+        let made = AtomicU32::new(0);
+        let long_ago = Instant::now().checked_sub(WARM_WAIT * 2).unwrap();
+        assert!(cell.begin(KEY, long_ago));
+        assert_eq!(record(&cell, KEY, WARM_WAIT, &made), 2);
+        assert_eq!(cell.waited.load(Ordering::SeqCst), 0);
+        assert_eq!(cell.finish(Some(1)), Some(1));
+        // Closed for good: no later warm-up begins.
+        assert!(!cell.begin(KEY, Instant::now()));
+    }
 
     #[test]
     fn pcm_matches_ties_even_at_every_half_step_and_its_neighbours() {

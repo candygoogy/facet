@@ -75,6 +75,20 @@ pub(crate) enum GifEnd {
     Failed,
 }
 
+fn log_gif_end(t0: Instant, copying: bool, end: &GifEnd) {
+    info!(
+        ms = t0.elapsed().as_millis() as u64,
+        copying,
+        outcome = match end {
+            GifEnd::Done(_) => "exported",
+            GifEnd::Copied(_) => "copied",
+            GifEnd::Cancelled => "cancelled",
+            GifEnd::Failed => "failed",
+        },
+        "clip: GIF ended"
+    );
+}
+
 /// The window's GIF panel and its motion.
 pub(super) struct GifUi {
     /// The panel (while it asks, opens, shows or closes).
@@ -260,7 +274,7 @@ fn write_gif(
         Ok(()) => GifEnd::Done(to.to_path_buf()),
         Err(MediaError::Cancelled) => GifEnd::Cancelled,
         Err(e) => {
-            warn!("clip: cannot make the GIF: {e}");
+            warn!(kind = e.category(), "clip: cannot make the GIF");
             GifEnd::Failed
         }
     }
@@ -570,7 +584,7 @@ impl State {
                     "clip: GIF size estimated"
                 ),
                 Err(MediaError::Cancelled) => {}
-                Err(e) => warn!("clip: cannot estimate the GIF's size: {e}"),
+                Err(e) => warn!(kind = e.category(), "clip: cannot estimate the GIF's size"),
             }
             Done::GifEstimated(job.id, r.ok())
         });
@@ -682,12 +696,7 @@ impl State {
                 } else {
                     export_to_chosen(&src, range, opts, &seams, owner, &cancel, &told)
                 };
-                info!(
-                    ms = t0.elapsed().as_millis() as u64,
-                    copying,
-                    ?end,
-                    "clip: GIF ended"
-                );
+                log_gif_end(t0, copying, &end);
                 report_gif(end, &cancel, |e| tx.send(Done::GifEnded(id, e)).is_ok());
                 drop(worker);
                 wake();
@@ -1165,7 +1174,7 @@ fn copy_gif(
         return GifEnd::Failed;
     };
     if let Err(e) = std::fs::create_dir_all(&folder) {
-        warn!("clip: cannot make {}: {e}", folder.display());
+        warn!(code = e.raw_os_error(), "clip: cannot create GIF folder");
         return GifEnd::Failed;
     }
     let mut to = copy_path(&folder, src);
@@ -1242,6 +1251,17 @@ pub(super) fn report_gif(end: GifEnd, cancel: &AtomicBool, send: impl FnOnce(Gif
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gif_log_omits_export_and_copy_paths() {
+        let path = PathBuf::from("private-sentinel.gif");
+        let events = snip_win::run_log::events(|| {
+            log_gif_end(Instant::now(), false, &GifEnd::Done(path.clone()));
+            log_gif_end(Instant::now(), true, &GifEnd::Copied(path));
+        });
+        assert!(!events.contains("private-sentinel"));
+        assert!(events.contains("exported") && events.contains("copied"));
+    }
 
     /// Continue on the too-long dialog: the panel opens at once under the leaving dialog,
     /// as a flyout replaced by another does, rather than after its 167 ms fade.

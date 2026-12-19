@@ -212,16 +212,27 @@ pub fn command_row(bar: &Bar, width: i32) -> Bar {
     let [left, centre, right] = split(bar);
     let (lw, cw, rw) = (width_of(&left), width_of(&centre), width_of(&right));
     let left_at = edge;
-    let right_at = width - edge - rw;
+    // Scan text can add actions without a window resize. Lay out the
+    // clusters at their minimum width first, then fit their hit rectangles
+    // and painted controls together to the actual client width.
+    let minimum = 2 * edge + lw + cw + rw + 2 * m.divider_room();
+    let layout_width = width.max(minimum);
+    let right_at = layout_width - edge - rw;
     let lowest = left_at + lw + m.divider_room();
     let highest = right_at - m.divider_room() - cw;
-    let centre_at = ((width - cw) / 2).min(highest).max(lowest);
+    let centre_at = ((layout_width - cw) / 2).min(highest).max(lowest);
     let height = dip_to_px(COMMAND_ROW_DIP, scale);
     let mut controls = Vec::with_capacity(bar.controls.len());
     for (part, at) in [(left, left_at), (centre, centre_at), (right, right_at)] {
         let (from, _) = extent(&part);
         for mut c in part {
             c.rect = c.rect.translate(at - from, -bar.rect.top);
+            if width < minimum {
+                let fit =
+                    |x: i32| (i64::from(x) * i64::from(width.max(0)) / i64::from(minimum)) as i32;
+                c.rect.left = fit(c.rect.left);
+                c.rect.right = fit(c.rect.right);
+            }
             controls.push(c);
         }
     }

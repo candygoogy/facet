@@ -303,6 +303,7 @@ fn role_of(c: &Control, group: Group, dropdown: bool) -> (Role, Option<bool>) {
         | ControlId::Highlighter
         | ControlId::Eraser
         | ControlId::Shapes
+        | ControlId::AddText
         | ControlId::Blur
         | ControlId::ScanText
         | ControlId::CopyOnClick
@@ -328,6 +329,7 @@ fn access_key_text(keys: &str) -> Option<&'static str> {
         "Q" => Some("Alt, Q"),
         "R" => Some("Alt, R"),
         "S" => Some("Alt, S"),
+        "TA" => Some("Alt, T, A"),
         "TC" => Some("Alt, T, C"),
         "TE" => Some("Alt, T, E"),
         "TQ" => Some("Alt, T, Q"),
@@ -430,7 +432,7 @@ pub(crate) fn tree(inputs: &Inputs<'_>) -> Tree {
             uid: key.uid(),
             parent: None,
             // `WindowPlaceHolderAutomationName`.
-            name: Cow::Owned(format!("{} button", w.title)),
+            name: Cow::Owned(format!("{} button", snip_capture::title_of(w))),
             help: None,
             accelerator: None,
             access_key: None,
@@ -1533,6 +1535,7 @@ mod tests {
                 "Highlighter",
                 "Eraser",
                 "Shapes",
+                "Add text",
                 "Blur",
                 "Undo",
                 "Redo",
@@ -1547,6 +1550,12 @@ mod tests {
         assert_eq!((pen.role, pen.checked), (Role::Toggle, Some(true)));
         assert_eq!(pen.access_key, Some("Alt, B"));
         assert_eq!(get(&t, "Eraser").access_key, Some("Alt, E, R"));
+        let add_text = get(&t, "Add text");
+        assert_eq!(
+            (add_text.role, add_text.checked),
+            (Role::Toggle, Some(false))
+        );
+        assert_eq!(add_text.access_key, Some("Alt, T, A"));
         assert_eq!(get(&t, "Highlighter").checked, Some(false));
         let undo = get(&t, "Undo");
         assert_eq!((undo.enabled, undo.accelerator), (false, Some("Ctrl + Z")));
