@@ -225,4 +225,18 @@ fn with_pins_off_there_is_no_pin_button_nor_ctrl_t() {
     key(&overlay, VK_ESCAPE.0, NO_MODS);
     key(&overlay, u16::from(b'T'), CTRL);
     assert!(overlay.is_open() && overlay.take_result().is_none());
+    let button = toolbar_button(&overlay, ControlId::AddText);
+    let mut state = overlay.state.borrow_mut();
+    for p in [button, at(500, 400)] {
+        state.on_down(p);
+        state.on_up(p);
+    }
+    let hwnd = state.windows[0].hwnd;
+    state.handle_message(hwnd, WM_CHAR, WPARAM(65), LPARAM(1));
+    state.on_key(u16::from(b'T'), CTRL);
+    assert!(state.session.as_ref().unwrap().markup.editing_label());
+    state.handle_message(hwnd, WM_CHAR, WPARAM(66), LPARAM(1));
+    assert!(state.on_key(VK_ESCAPE.0, NO_MODS));
+    let markup = &state.session.as_ref().unwrap().markup;
+    assert!(!markup.editing_label() && !markup.doc.can_undo());
 }

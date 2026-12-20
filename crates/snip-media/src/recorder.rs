@@ -762,6 +762,9 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
     let timeout_ms = u32::try_from(frame_ticks / 10_000).unwrap_or(16).max(1);
     // Armed: keep the newest frame, the screen as it is at the start.
     let mut held: Option<F::Frame> = primed.held;
+    // One read can straddle Start and Pause. Keep its predecessor until the
+    // first post-start picture is checked, before the texture ring can wrap.
+    let mut previous = None;
     let mut sound_done: Option<bool> = None;
     // The target closed or its display went during the countdown. The source says so again
     // on every call at once, so it is no longer polled; the recording stops at the start.
@@ -788,7 +791,7 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
         }
         if gone.is_none() {
             match feed.next(timeout_ms) {
-                Some(Event::Frame(f)) => held = Some(f),
+                Some(Event::Frame(f)) => previous = held.replace(f),
                 Some(Event::Closed) => gone = Some(StopReason::TargetClosed),
                 Some(Event::DisplayLost) => gone = Some(StopReason::DisplayLost),
                 Some(Event::Other) | None => {}
@@ -796,16 +799,14 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
         }
     };
 
-    // Frame 0, written at once: the newest frame at or after the start among those already
-    // waiting, else the newest from before it (the screen as it is: the pool was kept
-    // drained, so no change since is missing). Frames still waiting from before it are
-    // older and go.
-    if gone.is_none() {
+    // Stop at the first post-start picture, including one already returned
+    // by the armed read. Its predecessor still shows the screen at Start.
+    if gone.is_none() && held.as_ref().is_none_or(|f| F::capture_time(f) < start) {
         for _ in 0..START_DRAIN {
             match feed.next(0) {
                 Some(Event::Frame(f)) => {
                     let newer = F::capture_time(&f) >= start;
-                    held = Some(f);
+                    previous = held.replace(f);
                     if newer {
                         break;
                     }
@@ -867,7 +868,30 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
         Ok(())
     };
 
-    // Frame 0 now; with no frame yet at all, the first one to come is frame 0.
+    // As in the recording loop, apply commands that arrived during the read
+    // before submitting pixels. A minimised repeat must not reuse a rejected frame.
+    if let Some(t) = held.as_ref().map(F::capture_time)
+        && t >= start
+    {
+        if take_messages(
+            ctx,
+            &mut st,
+            out,
+            &mut stop,
+            &mut stop_write_err,
+            &mut sound_done,
+            &on_error,
+        ) {
+            return Ok(Ended::Discarded);
+        }
+        if stop.is_some_and(|(at, _)| t >= at) || st.media_time(t).is_none() {
+            feed.forget_last();
+            held = previous.take().filter(|f| F::capture_time(f) < start);
+        }
+    }
+    drop(previous);
+
+    // With no safe picture yet, the first eligible one to come is frame 0.
     let mut opened = false;
     // Where the last frame from before the start that came after frame 0 went in.
     let mut late_media: Ticks = 0;
@@ -2318,6 +2342,8 @@ mod tests {
         DisplayLost,
         /// A frame, with a message sent while the source waited for it.
         FrameWith(Ticks, ToFrames),
+        /// Both messages arrive during the same armed read.
+        StartPaused(Ticks, ToFrames, Ticks),
         /// The preceding paused snapshot was taken less than 500 ms ago.
         AfterPausedSnapshot(Ticks),
         /// A timeout while minimised repeats the source's last pixels, if any.
@@ -2351,6 +2377,12 @@ mod tests {
                 Some(Step::FrameWith(t, m)) => {
                     self.can_repeat = true;
                     let _ = self.tx.send(m);
+                    Some(Event::Frame(t))
+                }
+                Some(Step::StartPaused(t, start, pause)) => {
+                    self.can_repeat = true;
+                    self.tx.send(start).unwrap();
+                    self.tx.send(ToFrames::Pause(pause)).unwrap();
                     Some(Event::Frame(t))
                 }
                 Some(Step::Nothing) => None,
@@ -2756,6 +2788,45 @@ mod tests {
                 "resume at {offset} ms"
             );
             assert!(out.frames.iter().all(|&(at, _)| at < pause || at >= resume));
+        }
+    }
+
+    #[test]
+    fn pause_during_start_keeps_only_the_safe_picture_at_zero() {
+        for (armed, have_safe) in [(false, true), (true, true), (false, false), (true, false)] {
+            let r = rig(u64::MAX);
+            let s = audio::now() - 5 * S;
+            let safe = if have_safe {
+                s - 10 * MS
+            } else {
+                s + 2 * S + MS
+            };
+            let pause = s + 20 * MS;
+            let mut steps = Vec::new();
+            if have_safe {
+                steps.push(Step::Frame(safe));
+            }
+            if armed {
+                let Step::Send(start) = r.start(s) else {
+                    unreachable!()
+                };
+                steps.push(Step::StartPaused(pause + 5 * MS, start, pause));
+            } else {
+                steps.push(r.start(s));
+                steps.push(Step::FrameWith(pause + 5 * MS, ToFrames::Pause(pause)));
+            }
+            steps.push(Step::Send(ToFrames::Resume(s + S)));
+            steps.push(Step::Minimised(s + 2 * S));
+            if !have_safe {
+                steps.push(Step::Frame(safe));
+            }
+            steps.extend([
+                Step::Send(ToFrames::Pause(s + 3 * S)),
+                Step::Send(ToFrames::Stop(s + 4 * S)),
+            ]);
+            let (out, done) = r.kept(steps);
+            assert_eq!(out.frames, [(safe, 0)], "armed={armed}");
+            assert_eq!(done.duration, 2 * S + 20 * MS);
         }
     }
 

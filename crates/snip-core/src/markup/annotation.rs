@@ -1,6 +1,8 @@
 //! A draft stays outside the document, including its cursor and range selection.
 //! Committing a draft creates a single undo step.
-use super::{ControlId, Effect, FlyoutKind, Markup, Object, Point, PointF, Rect, RectF, flyout};
+use super::{
+    ControlId, Effect, FlyoutKind, Held, Markup, Object, Point, PointF, Rect, RectF, flyout,
+};
 pub(super) use selection::Click;
 use selection::SelectionUnit;
 use snip_draw::{LetterStyle, ObjectId, PALETTE, TextBox};
@@ -374,10 +376,14 @@ impl Markup {
     pub(crate) fn keeps_label(&self, p: Point, at: PointF) -> bool {
         self.caption_menu_open()
             || self.on_format_bar(p)
-            || matches!(
-                self.shown_toolbar().and_then(|b| b.hit(p)),
-                Some(ControlId::AddText | ControlId::Undo | ControlId::Redo)
-            )
+            // Disabled history buttons still belong to the draft. Finishing
+            // it here could enable a document command under the same press.
+            || self.shown_toolbar().is_some_and(|bar| {
+                bar.controls.iter().any(|c| {
+                    matches!(c.id, ControlId::AddText | ControlId::Undo | ControlId::Redo)
+                        && c.rect.contains(p)
+                })
+            })
             || !self.over_controls(p)
                 && self
                     .draft
@@ -791,6 +797,10 @@ impl Markup {
         }
     }
 
+    pub(crate) fn take_caption_copy(&mut self) -> bool {
+        std::mem::take(&mut self.caption_copied)
+    }
+
     pub(crate) fn label_key(
         &mut self,
         vk: u16,
@@ -799,6 +809,11 @@ impl Markup {
         alt: bool,
     ) -> Option<Effect> {
         self.clear_font_preview();
+        // AltGr comes through as Ctrl+Alt. A field accepts translated input
+        // even before there is a caption, so never forward it as a shortcut.
+        if ctrl && alt && self.format_field() {
+            return Some(Effect::None);
+        }
         if self.format_field() && !alt {
             if !ctrl {
                 return Some(self.field_key(vk));
@@ -858,7 +873,11 @@ impl Markup {
                 // Ctrl+C keeps copying the picture unless text is selected.
                 0x43 | 0x58 if !d.range().is_empty() => {
                     let text = d.label.text[d.range()].replace('\n', "\r\n");
-                    if crate::win_input::copy_text_now("annotation", &text) && vk == 0x58 {
+                    if !(self.copy_caption)(&text) {
+                        return Some(Effect::None);
+                    }
+                    self.caption_copied = true;
+                    if vk == 0x58 {
                         d.checkpoint(Edit::Single, self.format.style);
                         d.insert("", self.format.style);
                         return Some(self.show_label(true));
@@ -930,6 +949,14 @@ impl Markup {
         let Some(draft) = self.draft.take() else {
             return Effect::None;
         };
+        // A press belongs to the history it started on. If a key ends this
+        // draft before mouse-up, the release must not edit the document.
+        if matches!(
+            self.held,
+            Some(Held::Toolbar(ControlId::Undo | ControlId::Redo))
+        ) {
+            self.held = Some(Held::Swallowed);
+        }
         self.tools.end_text_preview();
         self.refresh_toolbar();
         self.absorb(Effect::Redraw, None);

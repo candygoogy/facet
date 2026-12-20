@@ -73,13 +73,42 @@ fn enter_starts_keyboard_selection_and_the_arrows_then_move_it_not_the_pointer()
 fn annotation_quick_markup_copies_the_active_draft_without_a_caret() {
     let (mut overlay, _) = overlay_with_the_pen();
     let button = toolbar_button(&overlay, ControlId::AddText);
+    let undo = toolbar_button(&overlay, ControlId::Undo);
+    let redo = toolbar_button(&overlay, ControlId::Redo);
     {
         let mut state = overlay.state.borrow_mut();
         let hwnd = state.windows[0].hwnd;
-        for p in [button, at(740, 550)] {
+        let doc = &mut state.session.as_mut().unwrap().markup.doc;
+        doc.add(Object::Redaction(snip_draw::Redaction {
+            rect: snip_geometry::RectF {
+                left: 620.,
+                top: 420.,
+                right: 650.,
+                bottom: 450.,
+            },
+        }));
+        doc.undo();
+        for p in [button, at(740, 550), redo, undo] {
             state.on_down(p);
             state.on_up(p);
+            if p == redo || p == undo {
+                let markup = &state.session.as_ref().unwrap().markup;
+                assert!(markup.editing_label() && markup.doc.can_redo());
+                assert_eq!(markup.doc.objects().count(), 0);
+            }
         }
+        // A held draft redo must not become a document redo on Escape.
+        state.handle_message(hwnd, WM_CHAR, WPARAM(65), LPARAM(1));
+        state.on_down(undo);
+        state.on_up(undo);
+        state.on_down(redo);
+        assert!(state.on_key(VK_ESCAPE.0, NO_MODS));
+        state.on_up(redo);
+        let markup = &state.session.as_ref().unwrap().markup;
+        assert!(!markup.editing_label() && markup.doc.can_redo());
+        assert_eq!(markup.doc.objects().count(), 0);
+        state.on_down(at(740, 550));
+        state.on_up(at(740, 550));
         // Regular letter keys cannot start capture commands while typing.
         for unit in "Quick markup".encode_utf16() {
             assert!(state.on_key(unit, NO_MODS));
@@ -88,6 +117,14 @@ fn annotation_quick_markup_copies_the_active_draft_without_a_caret() {
                 Some(LRESULT(0))
             );
         }
+        // Alt+0169 composes a single character when Alt is released.
+        for digit in [0, 1, 6, 9] {
+            state.on_key(0x60 + digit, ALT);
+        }
+        assert_eq!(
+            state.handle_message(hwnd, WM_CHAR, WPARAM(0xa9), LPARAM(1)),
+            Some(LRESULT(0))
+        );
         assert!(state.on_key(0xbb, CTRL));
         assert!(state.on_key(u16::from(b'C'), CTRL));
     }
@@ -97,7 +134,7 @@ fn annotation_quick_markup_copies_the_active_draft_without_a_caret() {
     let Object::Text(label) = doc.objects().next().unwrap().1 else {
         panic!("no text")
     };
-    assert_eq!(label.text, "Quick markup");
+    assert_eq!(label.text, "Quick markup©");
     assert_eq!(label.caret, None);
     assert!(label.style.size > 28);
     assert!(label.rect.right <= 801.0 && label.rect.bottom <= 601.0);

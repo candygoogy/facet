@@ -2341,6 +2341,10 @@ impl State {
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = (wp.0 & 0xffff) as u16;
                 let ctrl = key_down(VK_CONTROL.0);
+                // Ignore disabled pinning before a shortcut can finish a caption.
+                if ctrl && vk == u16::from(b'T') && !self.pins {
+                    return Some(LRESULT(0));
+                }
                 let shift = key_down(VK_SHIFT.0);
                 // The key's flags: Alt held (the context code), and a key held down.
                 let mods = ArrowMods {
@@ -2431,6 +2435,10 @@ impl State {
 
     /// After each message: the automatic copy, then the frame.
     fn after_message(&mut self) {
+        if self.markup.take_caption_copy() {
+            self.cancel_pending_picture();
+            self.auto.copied_by_hand();
+        }
         self.sync_handle_scale();
         let pressed = self.markup.pressed() || self.crop_drag.is_some();
         let before = self.auto;
@@ -4192,6 +4200,15 @@ impl State {
         }
     }
 
+    // A newer manual copy supersedes both the hold timer and GPU readback.
+    // Leave an already submitted copy in flight until its answer arrives.
+    fn cancel_pending_picture(&mut self) {
+        let held = self.cancel_held_copy();
+        if self.drop_copy_back() || held {
+            self.auto.not_copied();
+        }
+    }
+
     /// Copies the flattened picture: by hand (Ctrl+C, Copy; the toast follows) or by
     /// itself after an edit.
     fn copy(&mut self, by_hand: bool) {
@@ -4199,12 +4216,7 @@ impl State {
             // The picture goes out: its words go. The automatic copy of
             // an edit leaves them.
             self.drop_scan();
-            // This copy has the newest picture: an automatic one still on the graphics
-            // card, or held, never follows it.
-            let held = self.cancel_held_copy();
-            if self.drop_copy_back() || held {
-                self.auto.not_copied();
-            }
+            self.cancel_pending_picture();
         }
         // The frame first: the edit shows before the copy takes the thread.
         self.schedule();
@@ -8267,6 +8279,103 @@ mod tests {
     fn press_key(e: &Editor, vk: u16) {
         hold_keys_for_tests(&[]);
         send(e, WM_KEYDOWN, usize::from(vk), Point { x: 0, y: 0 });
+    }
+
+    #[test]
+    fn annotation_pin_shortcut_respects_the_current_setting() {
+        let e = held_auto_copying();
+        click(&e, ControlId::AddText);
+        let p = over(&e, 120.0, 100.0);
+        let pin = || press_with(&e, VIRTUAL_KEY(0x54), &[VK_CONTROL], false, false);
+        for enabled in [false, true] {
+            click_at(&e, p);
+            send(&e, WM_CHAR, 65, Point { x: 1, y: 0 });
+            e.set_pins(enabled);
+            pin();
+            if enabled {
+                assert!(matches!(e.take_requests().as_slice(), [EditorRequest::Pin]));
+                let s = e.state.borrow();
+                assert!(!s.markup.editing_label());
+                assert!(
+                    matches!(s.markup.doc.objects().next(), Some((_, snip_draw::Object::Text(t))) if t.text == "A")
+                );
+            } else {
+                assert!(e.take_requests().is_empty());
+                assert!(e.state.borrow().markup.editing_label());
+                send(&e, WM_CHAR, 66, Point { x: 1, y: 0 });
+                press_key(&e, VK_ESCAPE.0);
+                let s = e.state.borrow();
+                assert!(!s.markup.editing_label() && !s.markup.doc.can_undo());
+                assert!(!s.copy_due && s.copy_back.is_none() && pictures().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn annotation_cancel_during_undo_press_keeps_the_redaction() {
+        let e = held_auto_copying();
+        let mask = redaction(20.0);
+        e.state
+            .borrow_mut()
+            .markup
+            .doc
+            .add(snip_draw::Object::Redaction(snip_draw::Redaction {
+                rect: mask,
+            }));
+        click(&e, ControlId::AddText);
+        click_at(&e, over(&e, 120.0, 100.0));
+        send(&e, WM_CHAR, 65, Point { x: 1, y: 0 });
+        let undo = centre(e.control_rect(ControlId::Undo).unwrap());
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, undo);
+        press_key(&e, VK_ESCAPE.0);
+        send(&e, WM_LBUTTONUP, 0, undo);
+        assert_eq!(redactions(&e), [mask]);
+        let s = e.state.borrow();
+        assert!(!s.markup.editing_label());
+        assert!(s.markup.doc.can_undo() && !s.markup.doc.can_redo());
+        assert!(!s.copy_due && s.copy_back.is_none() && pictures().is_empty());
+    }
+
+    #[test]
+    fn annotation_copy_supersedes_older_picture_work_only_on_success() {
+        for readback in [false, true] {
+            let e = held_auto_copying();
+            let point = over(&e, 120.0, 100.0);
+            {
+                let mut s = e.state.borrow_mut();
+                s.markup.copy_caption = |_| false;
+                redact_step(&mut s, redaction(20.0));
+            }
+            click(&e, ControlId::AddText);
+            click_at(&e, point);
+            click(&e, ControlId::Undo);
+            assert_eq!(redactions(&e), [redaction(20.0)]);
+            assert!(e.state.borrow().markup.editing_label());
+            send(&e, WM_CHAR, 65, Point { x: 1, y: 0 });
+            click(&e, ControlId::Redo);
+            assert!(e.state.borrow().markup.editing_label());
+            let ctrl = |key| press_with(&e, VIRTUAL_KEY(key), &[VK_CONTROL], false, false);
+            ctrl(0x41);
+            ctrl(0x43);
+            {
+                let mut s = e.state.borrow_mut();
+                assert!(s.copy_due, "failed copy must retain the held picture");
+                if readback {
+                    s.fire_held_copy(true);
+                    assert!(s.copy_back.is_some());
+                }
+                s.markup.copy_caption = record_copy;
+                s.auto.note(Effect::Changed);
+            }
+            ctrl(if readback { 0x58 } else { 0x43 });
+            assert_eq!(copied(), ["A"]);
+            let mut s = e.state.borrow_mut();
+            s.fire_held_copy(true);
+            s.poll_copy();
+            assert!(!s.copy_due && s.copy_back.is_none() && pictures().is_empty());
+            redact_step(&mut s, redaction(70.0));
+            assert!(s.copy_due, "the next change must still copy");
+        }
     }
 
     #[test]

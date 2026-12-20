@@ -256,6 +256,8 @@ pub struct Markup {
     caption_fade: Option<Box<annotation::FrameFade>>,
     text_click: Option<annotation::Click>,
     menu_space: bool,
+    pub(crate) copy_caption: fn(&str) -> bool,
+    caption_copied: bool,
     /// The caption strip stays painted behind its menu. Only the top
     /// flyout receives input until the menu is dismissed.
     pinned_format: Option<Box<Flyout>>,
@@ -421,6 +423,8 @@ impl Markup {
             caption_fade: None,
             text_click: None,
             menu_space: false,
+            copy_caption: |text| crate::win_input::copy_text_now("annotation", text),
+            caption_copied: false,
             pinned_format: None,
             format: Default::default(),
             format_bounds: None,
@@ -2363,6 +2367,38 @@ mod tests {
             m.route_pointer(&sel, last, k, Mods { shift: true });
         }
         assert_eq!(range(&m), t.text);
+    }
+
+    #[test]
+    fn annotation_altgr_characters_do_not_trigger_control_shortcuts() {
+        use snip_render::{FormatAction, FormatMenu};
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        flyout_click(
+            &mut m,
+            &sel,
+            ControlId::Format(FormatAction::Open(FormatMenu::Font)),
+        );
+        assert!(m.format_field() && !m.editing_label());
+        for key in b"SCZ" {
+            assert!(matches!(
+                m.label_key(u16::from(*key), true, false, true),
+                Some(Effect::None)
+            ));
+        }
+        m.label_key(0x1b, false, false, false);
+        let point = at(140, 180);
+        drag(&mut m, &sel, point, point);
+        m.label_char(u16::from(b'!'));
+        // Windows reports Ctrl+Alt for AltGr. Replay the key and translated
+        // character separately, as on a Polish keyboard, without switching layouts.
+        for (key, ch) in [(b'A', 'ą'), (b'S', 'ś'), (b'Z', 'ż'), (b'X', 'ź')] {
+            assert!(matches!(
+                m.label_key(u16::from(key), true, false, true),
+                Some(Effect::None)
+            ));
+            m.label_char(ch as u16);
+        }
+        assert_eq!(draft(&m).text, "!ąśżź");
     }
 
     #[test]

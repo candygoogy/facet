@@ -50,3 +50,7 @@ Check that the draft holds the installer, `SHA256SUMS.txt` and `SHA256SUMS.txt.m
 ```
 gh release edit vX.Y.Z --draft=false
 ```
+
+Check the [Site workflow](https://github.com/candygoogy/facet/actions/workflows/site.yml) on `main` and confirm the [website](https://facet.candygoogy.dev/) links to the new installer. Run Site manually on `main` to retry. The charts keep the tested version until the README measurements change.
+
+The `site-production` environment allows only the `main` branch. Its `CLOUDFLARE_ACCOUNT_ID` variable and `CLOUDFLARE_API_TOKEN` secret target the existing `facet-site` Worker. Use Individual Workers Editor for that Worker only.

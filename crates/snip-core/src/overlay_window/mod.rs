@@ -9234,7 +9234,7 @@ impl State {
                     && !self
                         .session
                         .as_ref()
-                        .is_some_and(|s| s.markup.editing_label())
+                        .is_some_and(|s| s.markup.editing_label() || s.markup.format_field())
                 {
                     self.on_alt_down(repeat);
                 }
@@ -11068,6 +11068,10 @@ impl State {
         {
             return false;
         }
+        // A disabled shortcut must leave the caption and its local history intact.
+        if mods.ctrl && vk == u16::from(b'T') && !self.pins {
+            return false;
+        }
         if let Some(s) = &mut self.session
             && s.markup.caption_menu_key(vk)
         {
@@ -11088,6 +11092,11 @@ impl State {
         if let Some(s) = &mut self.session
             && (s.markup.editing_label() || s.markup.format_field())
         {
+            // Let Windows compose Alt+numpad codes. The character arrives
+            // as WM_CHAR on Alt release, after the last digit.
+            if mods.alt && !mods.ctrl && (0x60..=0x69).contains(&vk) {
+                return false;
+            }
             // The context-menu key or Shift+F10.
             if !mods.ctrl
                 && (vk == 0x5D || (vk == 0x79 && mods.shift))

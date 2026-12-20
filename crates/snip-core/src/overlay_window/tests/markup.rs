@@ -520,17 +520,27 @@ fn pin_button_and_ctrl_t_pin_the_selection() {
         settle_frames(&mut overlay);
         assert!(overlay.take_result().is_none());
         if by_key {
-            assert!(overlay.state.borrow_mut().on_key(u16::from(b'T'), CTRL));
+            click_button(&mut overlay, ControlId::AddText);
+            let mut state = overlay.state.borrow_mut();
+            let hwnd = state.windows[0].hwnd;
+            state.on_down(at(350, 300));
+            state.on_up(at(350, 300));
+            state.handle_message(hwnd, WM_CHAR, WPARAM(65), LPARAM(1));
+            assert!(state.session.as_ref().unwrap().markup.editing_label());
+            assert!(state.on_key(u16::from(b'T'), CTRL));
         } else {
             click_button(&mut overlay, ControlId::Pin);
         }
-        assert!(
-            matches!(
-                overlay.take_result(),
-                Some((OverlayResult::Pin(Region::Rect(r), _), _)) if r == rect(200, 200, 601, 401)
-            ),
-            "by key: {by_key}"
-        );
+        let Some((OverlayResult::Pin(Region::Rect(r), drawing), _)) = overlay.take_result() else {
+            panic!("missing pin, by key: {by_key}")
+        };
+        assert_eq!(r, rect(200, 200, 601, 401));
+        if by_key {
+            let drawing = drawing.unwrap();
+            assert!(
+                matches!(drawing.objects().next(), Some((_, snip_draw::Object::Text(t))) if t.text == "A" && t.caret.is_none())
+            );
+        }
     }
 }
 

@@ -1,12 +1,14 @@
 # Facet
 
+[Website](https://facet.candygoogy.dev/) · [Demos](https://facet.candygoogy.dev/#features) · [How we tested](https://facet.candygoogy.dev/how-we-tested)
+
 A free, open-source replacement for Windows 11's Snipping Tool, written in Rust. Take screenshots and screen recordings with the keys you already use. Draw on the selection, add a caption or copy the text you see. It stays loaded in the background with its capture windows already made, so a key press only has to show them.
 
 <p align="center">
   <img src="docs/images/hero.gif" width="800" alt="Win+Shift+S over a desktop with a document window: the screen dims, a rectangle is dragged over the document, a red arrow is drawn on its chart with Quick markup, and Enter copies it, with a 'Screenshot copied to clipboard' notice.">
 </p>
 
-**Status:** version 0.4.3, by one person. Download the installer from [Releases](https://github.com/candygoogy/facet/releases) or [build it from source](#build-from-source). Windows 11 22H2 or later, x64 only. MIT or Apache-2.0.
+**Status:** version 0.5.0, by one person. Download the installer from [Releases](https://github.com/candygoogy/facet/releases) or [build it from source](#build-from-source). Windows 11 22H2 or later, x64 only. MIT or Apache-2.0.
 
 ## Why Facet
 
@@ -121,9 +123,9 @@ Capture a rectangle, a window, a whole screen or a freeform shape. In Rectangle 
 
 With Quick markup on, you can draw, highlight or erase on the selection before copying it. Add a rectangle, oval, line or arrow, then move, resize or rotate it. Hide sensitive details with blur, pixelation or a black box. Undo and redo cover every step. With Quick markup off, the capture is taken when you release the mouse.
 
-**Add text** is available in this build of Facet. The published 0.4.3 installer predates it.
+#### Add text
 
-In Quick markup or the editor, choose the **T** after Shapes (or press **Alt**, **T**, **A** in sequence), click the picture and type. **Shift+Enter** starts a new line. Hold **Ctrl** and press **+** or **-** to change the size. Press **Enter** to finish or **Esc** to cancel the edit.
+In Quick markup or the editor, choose the **T** after Shapes, click the picture and type. In Quick markup you can also press **Alt**, **T**, **A** in sequence to choose the tool. **Shift+Enter** starts a new line. Hold **Ctrl** and press **+** or **-** to change the size. Press **Enter** to finish or **Esc** to cancel the edit.
 
 Drag across a word to change its font, size, colour or highlight. Click the size field, type a number and press **Enter** for an exact size. **Ctrl+B**, **Ctrl+I** and **Ctrl+U** toggle bold, italic and underline. The automatic contrasting outline starts on.
 
@@ -241,7 +243,7 @@ The installer is built with `installer\build.ps1` and [Inno Setup](https://jrsof
 
 ## Website
 
-The [website](site/) reads the comparison table above so its charts stay tied to the version we tested. The [site workflow](.github/workflows/site.yml) gets the download link and file size from the latest stable GitHub release.
+The [website](https://facet.candygoogy.dev/) takes its charts from the comparison table above and its download link and file size from the latest stable GitHub release. The [Site workflow](.github/workflows/site.yml) tests the [source](site/) on pull requests. After a site or README change on `main`, or a stable release publication or edit, it publishes the tested files to Cloudflare.
 
 To preview the site locally with Node.js 26, run `node site/build.cjs` from the repository root and open `site/dist/index.html`. To test both pages, run `npm ci`, `npx playwright install chromium firefox webkit` and `npm test` from `site/`.
 
