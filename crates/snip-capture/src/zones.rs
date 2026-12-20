@@ -315,11 +315,37 @@ impl Job {
     }
 }
 
+// Keep the worker's decision with the snapshot, including across late
+// replies. Windows already eligible for picture detection keep the same
+// placement and label merging as before.
+#[derive(Clone, Default)]
+struct PanelNative {
+    zones: Arc<[Zone]>,
+    original: Option<Arc<ZoneTree>>,
+}
+
+impl PanelNative {
+    fn from_tree(tree: &ZoneTree) -> Option<Self> {
+        let original = if sparse_interior(tree, true) {
+            None
+        } else {
+            edge_controls(tree.window().rect, tree.zones().skip(1))?;
+            // Keep the worker's immutable tree only for the new fallback.
+            // A flat list cannot encode every native parent and stacking rule.
+            Some(Arc::new(tree.clone()))
+        };
+        Some(Self {
+            zones: tree.zones().skip(1).collect(),
+            original,
+        })
+    }
+}
+
 struct PanelJob {
     grid: Arc<LumaGrid>,
     bounds: Rect,
     above: Vec<Rect>,
-    native: Arc<[Zone]>,
+    native: PanelNative,
     /// For [`Stage::Cards`]: the shell band windows, each by id with its box.
     cards: Vec<(u64, Rect)>,
 }
@@ -336,7 +362,7 @@ impl PanelJob {
     fn detect(&self, window: Rect, placement: impl Into<Placement>) -> Outcome {
         let placement = placement.into();
         let scale = placement.scale;
-        let client = panel_client(window, self.native.iter().copied());
+        let client = panel_client(window, self.native.zones.iter().copied());
         let panes = crate::panels::panels(&self.grid, self.bounds, client, scale, &self.above);
         if panes.is_empty() {
             return Outcome::Nothing;
@@ -354,35 +380,51 @@ impl PanelJob {
 /// placement, but does not require the grid or a second detection pass.
 struct PanelLayout {
     panes: Vec<Zone>,
-    native: Arc<[Zone]>,
+    native: PanelNative,
     placement: Placement,
 }
 
 impl PanelLayout {
-    fn recompose(mut self: Box<Self>, window: Rect) -> Outcome {
-        let client = panel_client(window, self.native.iter().copied());
-        self.panes.retain_mut(|pane| {
-            let Some(rect) = pane.rect.intersect(&client) else {
-                return false;
-            };
-            pane.rect = rect;
-            true
-        });
-        self.place(window)
-    }
-
     fn place(self: Box<Self>, window: Rect) -> Outcome {
+        // Keep the original cuts for late replies. Discard button interiors
+        // from the snap targets as well as deferring to native hits on hover.
+        let client = panel_client(window, self.native.zones.iter().copied());
+        let panes: Vec<_> = self
+            .panes
+            .iter()
+            .filter_map(|&pane| {
+                let rect = pane.rect.intersect(&client)?;
+                if self.native.original.is_some()
+                    && self.native.zones.iter().any(|z| {
+                        !z.wheel_only()
+                            && z.rect.intersect(&client) != Some(client)
+                            && z.rect.intersect(&rect) == Some(rect)
+                    })
+                {
+                    return None;
+                }
+                Some(Zone { rect, ..pane })
+            })
+            .collect();
         // Placement can merge levels, change depths or retain a native
         // control over a matching cut. Count only surviving picture zones,
         // giving a native pane with the very same bounds precedence.
         let key = |z: &Zone| (z.rect, z.control);
-        let mut inferred: HashSet<_> = self.panes.iter().map(key).collect();
-        for z in self.native.iter() {
+        let mut inferred: HashSet<_> = panes.iter().map(key).collect();
+        for z in self.native.zones.iter() {
             inferred.remove(&key(z));
         }
-        let zones = self.panes.iter().chain(self.native.iter()).copied();
+        let zones = panes.iter().chain(self.native.zones.iter()).copied();
         let tree = self.placement.tree(window, zones);
-        let count = tree.zones().filter(|z| inferred.contains(&key(z))).count();
+        let surviving = |z: &Zone| inferred.contains(&key(z));
+        let (tree, count) = if let Some(native) = &self.native.original {
+            let cuts: Vec<_> = tree.zones().filter(surviving).map(|z| z.rect).collect();
+            let count = cuts.len();
+            (tree.with_native_hits(native.clone(), client, cuts), count)
+        } else {
+            let count = tree.zones().filter(surviving).count();
+            (tree, count)
+        };
         Outcome::Panels(tree, count, self)
     }
 }
@@ -399,13 +441,19 @@ enum Outcome {
     Tree(ZoneTree),
     /// Usable embedded controls while a failed host awaits demand.
     Partial(ZoneTree),
+    /// A demand read has already scheduled the follow-up. A prefetch
+    /// yielding just before this reply must not release the picture pass.
+    Retrying(ZoneTree),
     /// Combined tree and the number of pixel-inferred zones that survived placement.
     Panels(ZoneTree, usize, Box<PanelLayout>),
     /// A page and the area where the browser's own controls are still far away.
     Page(ZoneTree, Rect),
     /// The window moved or was replaced during the read.
     Stale,
-    /// No new parts. Keep native and picture fallbacks during any idle retry.
+    /// A retry follows either a missing read or a successful root-only
+    /// snapshot. Only the latter can replace earlier child bounds.
+    AwaitingClient(Option<ZoneTree>),
+    /// No new parts. Keep the existing native and picture fallbacks.
     Nothing,
     /// Another hover took the idle slot. Keep the first result and allow
     /// one demand read when the pointer comes back.
@@ -422,12 +470,16 @@ struct Done {
     stage: Stage,
     outcome: Outcome,
     /// Native input for the picture fallback and whether it includes real controls.
-    panel_native: Option<(Arc<[Zone]>, bool)>,
+    panel_native: Option<(PanelNative, bool)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     NotAsked,
+    AwaitingClient,
+    /// The parts snapshot superseded earlier children. Keep their toolbar
+    /// available until the pending retry has a chance to supply the client.
+    ReplacingChildren,
     Waiting,
     Done,
 }
@@ -447,8 +499,8 @@ struct Entry {
     /// Present while `tree` holds the result of [`Stage::Panels`].
     inferred_panels: Option<usize>,
     layout: Option<Box<PanelLayout>>,
-    /// Prepared on the worker only if the interior lacks useful parts.
-    panel_native: Option<Arc<[Zone]>>,
+    /// Prepared on the worker for sparse or edge-only controls.
+    panel_native: Option<PanelNative>,
 }
 
 fn fills_client(w: Rect, r: Rect) -> bool {
@@ -574,6 +626,54 @@ fn real_part(area: Rect, zone: &Zone) -> bool {
 /// buttons before it exposes the first page control. Worker threads only.
 fn sparse(tree: &ZoneTree) -> bool {
     sparse_interior(tree, false)
+}
+
+// A toolbar or sidebar can be the only native part of a drawn workspace.
+// Require separate targets spanning at least a third of one edge, all
+// inside its outer quarter. This never triggers another provider read.
+fn edge_controls(window: Rect, zones: impl Iterator<Item = Zone>) -> Option<Rect> {
+    let vertical = |r: Rect| {
+        r.right
+            .abs_diff(window.left)
+            .min(r.left.abs_diff(window.right))
+            <= window.width() / 4
+    };
+    let horizontal = |r: Rect| {
+        r.bottom
+            .abs_diff(window.top)
+            .min(r.top.abs_diff(window.bottom))
+            <= window.height() / 4
+    };
+    let mut bounds: Option<Rect> = None;
+    // Keep the common x and y intervals independently. An empty interval
+    // means two targets are separate, even with a wrapper around both.
+    let mut common = window;
+    for z in zones {
+        let r = z.rect;
+        if z.wheel_only()
+            || fills_client(window, r)
+            || page_surface(window, &z)
+            || r.bottom.abs_diff(window.top) <= window.height() / 8
+            || r.top.abs_diff(window.bottom) <= window.height() / 8
+        {
+            continue;
+        }
+        let span = bounds.map_or(r, |b| b.union(&r));
+        if !vertical(span) && !horizontal(span) {
+            return None;
+        }
+        common.left = common.left.max(r.left);
+        common.top = common.top.max(r.top);
+        common.right = common.right.min(r.right);
+        common.bottom = common.bottom.min(r.bottom);
+        bounds = Some(span);
+    }
+    bounds.filter(|&b| {
+        (vertical(b) && common.bottom <= common.top && b.height() >= window.height().div_ceil(3))
+            || (horizontal(b)
+                && common.right <= common.left
+                && b.width() >= window.width().div_ceil(3))
+    })
 }
 
 // Wheel-only controls still prove that a provider answered. Ignore them
@@ -929,6 +1029,14 @@ impl ZoneSource {
         let Some(native) = entry.panel_input() else {
             return;
         };
+        // A settled child can stay lit when the pointer leaves and comes
+        // back during a blocked read. The panel request may be the first
+        // demand since that retry yielded to the other window.
+        if entry.retry_on_hover && native.original.is_some() {
+            let window = entry.window;
+            self.request(id, window, true);
+            return;
+        }
         let job = Job {
             frame: None,
             reads: Arc::default(),
@@ -943,7 +1051,7 @@ impl ZoneSource {
                 grid: Arc::clone(grid),
                 bounds,
                 above: above.to_vec(),
-                native: Arc::clone(native),
+                native: native.clone(),
                 cards: Vec::new(),
             }),
             ahead: false,
@@ -1076,7 +1184,7 @@ impl ZoneSource {
                 grid: Arc::clone(grid),
                 bounds,
                 above: Vec::new(),
-                native: Arc::from([]),
+                native: PanelNative::default(),
                 cards: self.cards.clone(),
             }),
             ahead: false,
@@ -1232,10 +1340,23 @@ impl ZoneSource {
             }
             // The pointer can reach a prefetched WebView during its last
             // renderer read. The demand job is then already in flight.
-            let host_pending = matches!(done.outcome, Outcome::Partial(_))
-                && entry.parts == State::Waiting
-                && !entry.parts_ahead;
+            let host_pending = matches!(done.outcome, Outcome::Retrying(_))
+                || (matches!(done.outcome, Outcome::Partial(_))
+                    && entry.parts == State::Waiting
+                    && !entry.parts_ahead);
             if matches!(done.stage, Stage::Parts | Stage::Browser) {
+                // An empty successful first snapshot supersedes older children
+                // even if its follow-up yields no tree. A missing read never does.
+                if entry.parts == State::ReplacingChildren
+                    && matches!(
+                        done.outcome,
+                        Outcome::Nothing | Outcome::Stale | Outcome::RetryOnHover
+                    )
+                {
+                    entry.tree = ZoneTree::new(entry.window, []);
+                    entry.panel_native = Some(PanelNative::default());
+                    changed = true;
+                }
                 if !matches!(done.outcome, Outcome::Later) {
                     entry.retry_on_hover =
                         !host_pending && matches!(done.outcome, Outcome::Partial(_));
@@ -1272,7 +1393,10 @@ impl ZoneSource {
                 (Stage::Windows | Stage::Cards, _) => continue,
                 (
                     Stage::Parts | Stage::Browser,
-                    Outcome::Tree(tree) | Outcome::Partial(tree) | Outcome::Page(tree, _),
+                    Outcome::Tree(tree)
+                    | Outcome::Partial(tree)
+                    | Outcome::Retrying(tree)
+                    | Outcome::Page(tree, _),
                 ) => {
                     // A prefetched page already contains the native children.
                     if entry.page.is_some() && entry.children == State::NotAsked {
@@ -1289,9 +1413,14 @@ impl ZoneSource {
                     if let Some((native, controls)) = &done.panel_native
                         && (entry.inferred_panels.is_some() || entry.panels == State::Waiting)
                     {
-                        // A bare document adds no usable controls. Keep the existing
-                        // cuts. Otherwise re-place them when both results are here.
-                        if *controls {
+                        // Only two sparse replies can ignore a bare document.
+                        // A late document can itself be a target inside a child,
+                        // or turn a mixed window into a sparse page below a toolbar.
+                        let was_mixed = entry
+                            .panel_native
+                            .as_ref()
+                            .is_some_and(|prev| prev.original.is_some());
+                        if *controls || was_mixed || native.original.is_some() {
                             entry.panel_native = Some(native.clone());
                             recompose = entry.layout.take();
                             if entry.inferred_panels.is_none() {
@@ -1307,6 +1436,27 @@ impl ZoneSource {
                         changed = true;
                     }
                 }
+                (Stage::Parts | Stage::Browser, Outcome::AwaitingClient(root)) => {
+                    entry.parts = State::AwaitingClient;
+                    if let Some(tree) = root
+                        && entry.inferred_panels.is_none()
+                        && entry.panels == State::NotAsked
+                    {
+                        if entry
+                            .panel_native
+                            .as_ref()
+                            .is_some_and(|n| n.original.is_some())
+                        {
+                            entry.parts = State::ReplacingChildren;
+                        } else {
+                            entry.tree = tree;
+                            entry.panel_native = Some(PanelNative::default());
+                            changed = true;
+                        }
+                    }
+                    entry.parts_ahead = false;
+                    changed |= entry.panel_input().is_some();
+                }
                 (
                     Stage::Parts | Stage::Browser,
                     Outcome::Nothing
@@ -1317,7 +1467,9 @@ impl ZoneSource {
                 ) => {
                     entry.parts = State::Done;
                     entry.parts_ahead = false;
-                    changed |= done.stage == Stage::Browser && entry.panel_input().is_some();
+                    changed |= entry.panel_input().is_some_and(|native| {
+                        done.stage == Stage::Browser || native.original.is_some()
+                    });
                 }
                 (Stage::Parts | Stage::Browser, Outcome::RetryOnHover) => {
                     // A page timeout can yield before publishing a first tree.
@@ -1331,7 +1483,10 @@ impl ZoneSource {
                     // A queued hover can lose to a newer one after its prefetch
                     // already delivered. The worker won't take those parts again.
                     if done.stage == Stage::Parts
-                        && (entry.parts == State::Done || entry.page.is_some())
+                        && (matches!(
+                            entry.parts,
+                            State::Done | State::AwaitingClient | State::ReplacingChildren
+                        ) || entry.page.is_some())
                     {
                         continue;
                     }
@@ -1344,7 +1499,7 @@ impl ZoneSource {
                     if let Outcome::Panels(tree, count, layout) = outcome
                         && let Some(native) = &entry.panel_native
                     {
-                        if Arc::ptr_eq(native, &layout.native) {
+                        if Arc::ptr_eq(&native.zones, &layout.native.zones) {
                             entry.tree = tree;
                             entry.inferred_panels = Some(count);
                             entry.layout = Some(layout);
@@ -1420,17 +1575,19 @@ impl ZoneSource {
 
     /// True while a worker still owes window `id` something.
     pub fn pending(&self, id: u64) -> bool {
-        self.cache
-            .get(&id)
-            .is_some_and(|e| [e.children, e.parts, e.panels].contains(&State::Waiting))
+        self.cache.get(&id).is_some_and(|e| {
+            matches!(e.parts, State::AwaitingClient | State::ReplacingChildren)
+                || [e.children, e.parts, e.panels].contains(&State::Waiting)
+        })
     }
 }
 
 impl Entry {
-    fn panel_input(&self) -> Option<&Arc<[Zone]>> {
+    fn panel_input(&self) -> Option<&PanelNative> {
         let native = self.panel_native.as_ref()?;
         (self.children == State::Done
             && (self.parts == State::Done
+                || (self.parts == State::AwaitingClient && native.original.is_none())
                 || (self.page.is_some() && self.parts == State::NotAsked))
             && self.panels == State::NotAsked
             && self.window.width() >= 200
@@ -1507,13 +1664,14 @@ fn hwnd_of(id: u64) -> HWND {
 /// for a newer one must be asked again if the pointer is still on its window).
 fn finish(done: &Sender<Done>, job: &Job, stage: Stage, outcome: Outcome) -> bool {
     let panel_native = match &outcome {
-        Outcome::Tree(tree) | Outcome::Partial(tree) | Outcome::Page(tree, _)
-            if stage != Stage::Panels && sparse_interior(tree, true) =>
+        Outcome::Tree(tree)
+        | Outcome::Partial(tree)
+        | Outcome::Retrying(tree)
+        | Outcome::Page(tree, _)
+            if stage != Stage::Panels =>
         {
-            Some((
-                tree.zones().skip(1).collect(),
-                stage != Stage::Children && has_real_parts(tree),
-            ))
+            PanelNative::from_tree(tree)
+                .map(|native| (native, stage != Stage::Children && has_real_parts(tree)))
         }
         _ => None,
     };
@@ -1641,7 +1799,7 @@ fn children_worker(jobs: &Receiver<Job>, done: &Sender<Done>, session: &AtomicU6
             continue;
         }
         if let Some(layout) = job.recompose.take() {
-            let outcome = layout.recompose(job.window);
+            let outcome = layout.place(job.window);
             if !finish(done, &job, Stage::Panels, outcome) {
                 return;
             }
@@ -2813,7 +2971,12 @@ fn parts_worker_with<E: PartsEnv>(
                 hosts.insert((job.id, job.window), saved);
                 read_retries.insert(job.id);
                 taken.1.remove(&(job.id, job.window));
-                if !finish(done, &job, Stage::Parts, Outcome::Partial(tree)) {
+                let outcome = if job.ahead {
+                    Outcome::Partial(tree)
+                } else {
+                    Outcome::Retrying(tree)
+                };
+                if !finish(done, &job, Stage::Parts, outcome) {
                     return;
                 }
                 if !job.ahead {
@@ -2866,6 +3029,18 @@ fn parts_worker_with<E: PartsEnv>(
         if retry_read && retry {
             read_retries.insert(job.id);
         }
+        // A successful host may still be waiting for an embedded page.
+        // Publish its buttons now, but don't commit the picture scan to
+        // full-window bounds before the scheduled retry has settled.
+        let mixed_retry = retry
+            && !job.ahead
+            && tree.as_ref().is_some_and(|tree| {
+                !sparse_interior(tree, true)
+                    && edge_controls(job.window, tree.zones().skip(1)).is_some()
+            });
+        // A root-only reply may still be followed by toolbar children.
+        // Leave the decision to the cache that sees both workers.
+        let awaiting_client = tree.as_ref().is_none_or(|tree| tree.len() == 1);
         let tree_missing = tree.is_none();
         let first_sparse = retry && !job.ahead && !is_chromium && tree.as_ref().is_none_or(sparse);
         let first_had_real_parts = tree.as_ref().is_some_and(has_real_parts);
@@ -2876,16 +3051,19 @@ fn parts_worker_with<E: PartsEnv>(
             Outcome::Later
         } else {
             match tree {
-                Some(tree) if retry && hosts.contains_key(&(job.id, job.window)) => {
-                    Outcome::Partial(tree)
+                Some(tree)
+                    if mixed_retry || (retry && hosts.contains_key(&(job.id, job.window))) =>
+                {
+                    Outcome::Retrying(tree)
                 }
+                root if retry && awaiting_client => Outcome::AwaitingClient(root),
                 Some(tree) => Outcome::Tree(tree),
                 None => Outcome::Nothing,
             }
         };
-        // A timed-out page has no result to publish. Keep native children
-        // usable, but let the host supply the document bounds before the
-        // single pixel pass chooses its sample rows.
+        // A timed-out browser page needs its document bounds even for
+        // sparse layouts. Other missing trees can release sparse
+        // fallbacks according to the actual children in the cache.
         let waiting_for_host = page_timeout && retry && !job.ahead;
         if !waiting_for_host && !finish(done, &job, Stage::Parts, outcome) {
             return;
@@ -2911,6 +3089,13 @@ fn parts_worker_with<E: PartsEnv>(
         };
         if job.session != session.load(Ordering::Relaxed) {
             continue;
+        }
+        if !idle
+            && (awaiting_client || mixed_retry)
+            && !retry_read
+            && !finish(done, &job, Stage::Parts, Outcome::Nothing)
+        {
+            return;
         }
         if !idle && retry_read {
             taken.1.remove(&(job.id, job.window));
@@ -2965,12 +3150,22 @@ fn parts_worker_with<E: PartsEnv>(
                         || (first_sparse && !sparse(&tree))
                         || (!first_had_real_parts && has_real_parts(&tree))
                 };
-                if improved
-                    && job.session == session.load(Ordering::Relaxed)
-                    && !finish(done, &job, Stage::Parts, Outcome::Tree(tree))
-                {
-                    return;
+                if improved {
+                    if job.session == session.load(Ordering::Relaxed)
+                        && !finish(done, &job, Stage::Parts, Outcome::Tree(tree))
+                    {
+                        return;
+                    }
+                    continue;
                 }
+            }
+            // No improvement or no second tree. Release the first
+            // hierarchy for the picture fallback without another read.
+            if (awaiting_client || mixed_retry)
+                && job.session == session.load(Ordering::Relaxed)
+                && !finish(done, &job, Stage::Parts, Outcome::Nothing)
+            {
+                return;
             }
         }
     }
@@ -3406,6 +3601,7 @@ mod tests {
     struct FakePartsEnv<F> {
         frame: Option<WindowFrame>,
         chromium: Option<u64>,
+        native_children: Vec<Zone>,
         failure: ReadError,
         capped: Option<u64>,
         /// None once the client is ready, otherwise the number of failed starts left.
@@ -3422,6 +3618,7 @@ mod tests {
             Self {
                 frame: None,
                 chromium: None,
+                native_children: Vec::new(),
                 failure: ReadError::Unavailable,
                 capped: None,
                 client_failures: None,
@@ -3491,6 +3688,7 @@ mod tests {
                     raw_depth: 0,
                     control: 0,
                 })
+                .chain(self.native_children.iter().copied())
                 .collect();
             (children, list)
         }
@@ -3622,21 +3820,53 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mixed_dpi_placement_matches_each_monitor_for_wheel_gaps_and_nesting() {
-        use snip_geometry::{Layout, Monitor, MonitorId, ZoneLevel};
+    fn mixed_dpi_placement(scale: u32) -> Placement {
+        use snip_geometry::{Layout, Monitor, MonitorId};
         let screen = |id, left, right, scale_percent| Monitor {
             id: MonitorId(id),
-            bounds: rect(left, 0, right, 800),
+            bounds: rect(left, 0, right, 900),
             scale_percent,
             hdr: false,
         };
-        let placement = Placement {
-            scale: 150,
+        Placement {
+            scale,
             layout: Some(
-                Layout::new(vec![screen(0, -800, 0, 100), screen(1, 0, 1200, 150)]).unwrap(),
+                Layout::new(vec![screen(0, -1200, 0, 100), screen(1, 0, 1200, 150)]).unwrap(),
             ),
-        };
+        }
+    }
+
+    #[test]
+    fn mixed_dpi_card_keeps_the_button_bounds_on_the_higher_scale_screen() {
+        let w = rect(-940, 0, 260, 900);
+        let p = Point { x: 130, y: 220 };
+        let screen = rect(0, 0, 1200, 900);
+        for (x, edge) in [(18, 10), (8, -40)] {
+            let placement = mixed_dpi_placement(100);
+            let button = part(50_000, rect(x, 108, 242, 332), 1);
+            let controls = [button, part(50_000, rect(30, 500, 210, 600), 1)];
+            let native = placement.tree(w, controls);
+            assert_eq!(native.chain(p).last().unwrap().rect, button.rect);
+            let mut layout = picture_layout(&native, &[rect(edge, 100, 250, 340)]);
+            layout.placement = placement;
+            let Outcome::Panels(tree, _, _) = layout.place(w) else {
+                unreachable!()
+            };
+            let mut chain = tree.chain(p);
+            for z in chain.iter_mut().skip(1) {
+                z.rect = z.rect.intersect(&screen).unwrap();
+            }
+            let hit = snip_geometry::ZoneLevel::default()
+                .build(&mut chain, ZoneScale::new(150))
+                .unwrap();
+            assert_eq!(hit.rect, button.rect);
+        }
+    }
+
+    #[test]
+    fn mixed_dpi_placement_matches_each_monitor_for_wheel_gaps_and_nesting() {
+        use snip_geometry::ZoneLevel;
+        let placement = mixed_dpi_placement(150);
         let w = rect(-400, 0, 1000, 800);
         let mut parts = Vec::new();
         for x in [-350, 50] {
@@ -3888,6 +4118,272 @@ mod tests {
                 })
                 .collect(),
         })
+    }
+
+    #[test]
+    fn empty_webview_retry_keeps_the_full_picture_after_children_change() {
+        let w = rect(0, 0, 800, 600);
+        let card = rect(300, 50, 700, 300);
+        let point = Point { x: 500, y: 180 };
+        let grid = Arc::new(LumaGrid {
+            size: w.size(),
+            luma: (0..800 * 600)
+                .map(|i| {
+                    if card.contains(Point {
+                        x: i % 800,
+                        y: i / 800,
+                    }) {
+                        80
+                    } else {
+                        40
+                    }
+                })
+                .collect(),
+        });
+        let button = child_zone(rect(60, 80, 220, 140));
+        let client = child_zone(rect(0, 75, 800, 600));
+        for previous in [
+            vec![button],
+            vec![client],
+            vec![client, button, child_zone(rect(420, 80, 580, 140))],
+        ] {
+            let (mut source, children, done, rx) = source_with_parts();
+            source.begin_session(Arc::new(|| {}));
+            let session = source.session.clone();
+            source.request_at(1, w, point);
+            let native = children.try_recv().unwrap();
+            finish(
+                &done,
+                &native,
+                Stage::Children,
+                Outcome::Tree(ZoneTree::new(w, previous)),
+            );
+            let mut reads = 0;
+            let mut env = FakePartsEnv {
+                renderers: HashMap::from([(1, vec![(hwnd_of(2), w)])]),
+                ..FakePartsEnv::new(|_: &mut Instant, hwnd: HWND, _, _| {
+                    if hwnd.0 as usize == 1 {
+                        reads += 1;
+                        if reads == 2 {
+                            source.poll();
+                            source.request_panels(1, w, &grid, &[]);
+                            source.parts = channel().0;
+                        }
+                    }
+                    Some(vec![])
+                })
+            };
+            parts_worker_with(&mut env, &rx, &done, &session);
+            assert_eq!(reads, 2);
+            source.poll();
+            source.request_panels(1, w, &grid, &[]);
+            let job = children.try_recv().expect("full picture scan");
+            finish(
+                &done,
+                &job,
+                Stage::Panels,
+                job.picture.as_ref().unwrap().detect(w, 100),
+            );
+            source.poll();
+            let tree = source.get(1).unwrap();
+            assert_eq!(default_hit(tree, point.x, point.y), card);
+            assert!(tree.snap_targets().any(|r| r == card));
+            assert!(!source.pending(1));
+            assert!(children.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn native_toolbar_waits_for_the_document_before_sampling_short_dividers() {
+        let w = rect(0, 0, 800, 600);
+        let p = Point { x: 750, y: 350 };
+        let toolbar = [
+            child_zone(rect(60, 80, 220, 140)),
+            child_zone(rect(420, 80, 580, 140)),
+        ];
+        let doc = part(50_030, rect(0, 150, 800, 600), 1);
+        let card = rect(300, 240, 700, 480);
+        let pane = rect(250, 150, 800, 600);
+        let grid = Arc::new(LumaGrid {
+            size: w.size(),
+            luma: (0..800 * 600)
+                .map(|i| {
+                    let p = Point {
+                        x: i % 800,
+                        y: i / 800,
+                    };
+                    if card.contains(p) {
+                        80
+                    } else if p.x < 250 && p.y >= 200 {
+                        24
+                    } else {
+                        40
+                    }
+                })
+                .collect(),
+        });
+        for (embedded, prefetch, hidden) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            for (native_first, success, interrupt) in [
+                (false, true, false),
+                (true, true, false),
+                (false, false, false),
+                (true, false, false),
+                (true, false, true),
+                (true, true, true),
+            ] {
+                let returned = success && interrupt;
+                if returned && embedded {
+                    continue;
+                }
+                let (mut source, children, done, rx) = source_with_parts();
+                source.begin_session(Arc::new(|| {}));
+                let session = source.session.clone();
+                if prefetch {
+                    source.prefetch(1, w);
+                } else {
+                    source.request_at(1, w, p);
+                }
+                let deliver = || {
+                    let native = children.try_recv().unwrap();
+                    let tree = if embedded && !prefetch && !hidden {
+                        ZoneTree::new(w, [child_zone(w)])
+                    } else {
+                        ZoneTree::new(w, toolbar)
+                    };
+                    finish(&done, &native, Stage::Children, Outcome::Tree(tree))
+                };
+                if native_first && !prefetch {
+                    deliver();
+                }
+                source.prefetch(4, w);
+                let mut reads = 0;
+                let mut env = FakePartsEnv {
+                    renderers: if embedded {
+                        HashMap::from([(1, vec![(hwnd_of(2), w)])])
+                    } else {
+                        HashMap::new()
+                    },
+                    native_children: if hidden && !embedded {
+                        vec![toolbar[0]]
+                    } else if embedded && !prefetch {
+                        vec![]
+                    } else {
+                        toolbar
+                            .into_iter()
+                            .chain([child_zone(rect(400, 300, 402, 302))])
+                            .collect()
+                    },
+                    failure: ReadError::TimedOut,
+                    ..FakePartsEnv::new(|_: &mut Instant, hwnd: HWND, _, _| match hwnd.0 as usize {
+                        1 if embedded => {
+                            reads += 1;
+                            if reads == 2 + usize::from(prefetch) {
+                                source.poll();
+                                if hidden && !native_first {
+                                    deliver();
+                                    source.poll();
+                                }
+                                assert_eq!(
+                                    default_hit(source.get(1).unwrap(), 100, 100),
+                                    toolbar[0].rect
+                                );
+                                assert!(!source.needs_panels(1), "waiting for the renderer");
+                            }
+                            if prefetch || hidden {
+                                Some(vec![])
+                            } else {
+                                Some(toolbar.iter().map(|z| part(50_000, z.rect, 1)).collect())
+                            }
+                        }
+                        1 | 2 => {
+                            if !embedded {
+                                reads += 1;
+                            }
+                            if prefetch && reads == 1 {
+                                source.request_at(1, w, Point { x: 100, y: 100 });
+                                if native_first {
+                                    deliver();
+                                }
+                                return Some(vec![]);
+                            }
+                            if reads == 1 + usize::from(prefetch) {
+                                if interrupt {
+                                    source.request_at(3, w, p);
+                                    if returned {
+                                        assert_eq!(children.try_recv().unwrap().id, 3);
+                                        source.request_at(1, w, Point { x: 100, y: 100 });
+                                    }
+                                }
+                                return embedded.then(Vec::new);
+                            }
+                            source.poll();
+                            if !embedded && hidden && !native_first {
+                                deliver();
+                                source.poll();
+                            }
+                            assert!(!source.needs_panels(1), "waiting for the retry");
+                            if success {
+                                Some(vec![doc])
+                            } else {
+                                embedded.then(Vec::new)
+                            }
+                        }
+                        3 => {
+                            if returned {
+                                source.poll();
+                                source.request_panels(1, w, &grid, &[]);
+                                assert!(
+                                    children.try_recv().is_err(),
+                                    "deferred host still owes the client bounds"
+                                );
+                            }
+                            Some(vec![])
+                        }
+                        4 => {
+                            source.parts = channel().0;
+                            Some(vec![])
+                        }
+                        _ => unreachable!(),
+                    })
+                };
+                parts_worker_with(&mut env, &rx, &done, &session);
+                if !native_first && !hidden {
+                    deliver();
+                }
+                source.poll();
+                assert_eq!(
+                    reads,
+                    usize::from(prefetch) + if interrupt && !returned { 1 } else { 2 }
+                );
+                if interrupt && !returned {
+                    assert!(source.needs_panels(1));
+                    continue;
+                }
+                source.request_panels(1, w, &grid, &[]);
+                let job = children.try_recv().unwrap();
+                finish(
+                    &done,
+                    &job,
+                    Stage::Panels,
+                    job.picture.as_ref().unwrap().detect(w, 100),
+                );
+                source.poll();
+                let tree = source.get(1).unwrap();
+                if success {
+                    assert_eq!(default_hit(tree, p.x, p.y), pane);
+                    assert!(tree.snap_targets().any(|r| r == pane));
+                }
+                assert_eq!(default_hit(tree, 500, 350), card);
+                assert!(!source.pending(1));
+                assert!(children.try_recv().is_err());
+            }
+        }
     }
 
     #[test]
@@ -4185,7 +4681,9 @@ mod tests {
                 let trees: Vec<_> = results
                     .try_iter()
                     .filter_map(|d| match d.outcome {
-                        Outcome::Tree(tree) | Outcome::Partial(tree) => Some(tree),
+                        Outcome::Tree(tree) | Outcome::Partial(tree) | Outcome::Retrying(tree) => {
+                            Some(tree)
+                        }
                         _ => None,
                     })
                     .collect();
@@ -4867,7 +5365,7 @@ mod tests {
 
             let prefetch_out = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
-            // 2. Hover: both fail initially (Outcome::Nothing), then idle-gap retry recovers.
+            // 2. Both reads fail on hover, then the idle-gap retry recovers.
             tx.send(test_parts_job(app_id, window, false)).unwrap();
             let hover_initial = done_rx.recv_timeout(Duration::from_secs(1)).ok();
             let hover_retry = done_rx.recv_timeout(Duration::from_secs(1)).ok();
@@ -4883,7 +5381,10 @@ mod tests {
             "all-failed prefetch with eligible embedded renderer must defer, not finalize"
         );
         let hover_initial = hover_initial.expect("initial hover outcome");
-        assert!(matches!(hover_initial.outcome, Outcome::Nothing));
+        assert!(matches!(
+            hover_initial.outcome,
+            Outcome::AwaitingClient(None)
+        ));
         let hover_retry = hover_retry.expect("retry tree after all-failed initial hover");
         let Outcome::Tree(retry_tree) = hover_retry.outcome else {
             panic!("expected retry tree");
@@ -4896,6 +5397,109 @@ mod tests {
             Some(webview_card)
         );
         assert_eq!(rend_calls, 3);
+    }
+
+    fn panel_retry(
+        w: Rect,
+        grid: &Arc<LumaGrid>,
+        before: ZoneTree,
+        after: ZoneTree,
+        panels_first: bool,
+        check: impl FnOnce(&mut ZoneSource),
+    ) {
+        let (mut source, children, done, jobs) = source_with_parts();
+        source.begin_session(Arc::new(|| {}));
+        source.request_at(1, w, Point { x: 400, y: 220 });
+        let host = jobs.try_recv().unwrap();
+        let native = children.try_recv().unwrap();
+        finish(&done, &native, Stage::Children, Outcome::Tree(before));
+        finish(&done, &host, Stage::Parts, Outcome::Nothing);
+        source.poll();
+        source.request_panels(1, w, grid, &[]);
+        let scan = children.try_recv().unwrap();
+        let panels = || {
+            finish(
+                &done,
+                &scan,
+                Stage::Panels,
+                scan.picture.as_ref().unwrap().detect(w, 100),
+            )
+        };
+        if panels_first {
+            panels();
+            source.poll();
+        }
+        finish(&done, &host, Stage::Parts, Outcome::Tree(after));
+        source.poll();
+        if !panels_first {
+            panels();
+            source.poll();
+        }
+        let mut job = children
+            .try_recv()
+            .expect("late controls must re-place the cuts");
+        assert!(job.picture.is_none(), "must not scan the pixels twice");
+        let combined = job.recompose.take().unwrap().place(w);
+        finish(&done, &job, Stage::Panels, combined);
+        source.poll();
+        check(&mut source);
+        assert!(!source.pending(1));
+        assert!(jobs.try_recv().is_err());
+        assert!(children.try_recv().is_err());
+    }
+
+    #[test]
+    fn mixed_picture_keeps_late_documents_inside_and_below_children_in_either_order() {
+        let w = rect(0, 0, 800, 600);
+        let card = rect(300, 240, 700, 480);
+        let grid = Arc::new(LumaGrid {
+            size: w.size(),
+            luma: (0..800 * 600)
+                .map(|p| {
+                    if card.contains(Point {
+                        x: p % 800,
+                        y: p / 800,
+                    }) {
+                        80
+                    } else {
+                        40
+                    }
+                })
+                .collect(),
+        });
+        for (children, document, y, parent) in [
+            (
+                [rect(20, 100, 180, 260), rect(20, 340, 180, 420)],
+                rect(30, 110, 170, 250),
+                180,
+                rect(20, 100, 180, 260),
+            ),
+            (
+                [rect(60, 80, 220, 140), rect(420, 80, 580, 140)],
+                rect(0, 150, 800, 600),
+                350,
+                w,
+            ),
+        ] {
+            let children = children.map(child_zone);
+            let doc = part(50_030, document, 2);
+            for panels_first in [true, false] {
+                let before = ZoneTree::new(w, children);
+                let after = ZoneTree::new(w, [children[0], children[1], doc]);
+                panel_retry(w, &grid, before, after, panels_first, |source| {
+                    let tree = source.get(1).unwrap();
+                    assert_eq!(default_hit(tree, 500, 300), card);
+                    assert!(tree.snap_targets().any(|r| r == document));
+                    let mut chain = tree.chain(Point { x: 80, y });
+                    let mut level = snip_geometry::ZoneLevel::default();
+                    assert_eq!(
+                        level.build(&mut chain, ZoneScale::new(100)).unwrap().rect,
+                        document
+                    );
+                    assert_eq!(level.wheel(&chain, 1).unwrap().rect, parent);
+                });
+            }
+        }
     }
 
     #[test]
@@ -4932,69 +5536,27 @@ mod tests {
                 ..top
             });
             for panels_first in [true, false] {
-                let (mut source, children, done, jobs) = source_with_parts();
-                source.begin_session(Arc::new(|| {}));
-                source.request_at(1, w, Point { x: 400, y: 220 });
-                let host = jobs.try_recv().unwrap();
-                let native = children.try_recv().unwrap();
-                finish(
-                    &done,
-                    &native,
-                    Stage::Children,
-                    Outcome::Tree(ZoneTree::new(w, [child])),
-                );
-                finish(&done, &host, Stage::Parts, Outcome::Nothing);
-                source.poll();
-                source.request_panels(1, w, &grid, &[]);
-                let scan = children.try_recv().unwrap();
-                let panels = || {
-                    finish(
-                        &done,
-                        &scan,
-                        Stage::Panels,
-                        scan.picture.as_ref().unwrap().detect(w, 100),
-                    )
-                };
-                if panels_first {
-                    panels();
-                    source.poll();
-                }
-                finish(
-                    &done,
-                    &host,
-                    Stage::Parts,
-                    Outcome::Tree(ZoneTree::new(w, [child, top].into_iter().chain(document))),
-                );
-                source.poll();
-                if !panels_first {
-                    panels();
-                    source.poll();
-                }
-                let mut job = children.try_recv().unwrap();
-                assert!(job.picture.is_none(), "must not scan the pixels twice");
-                let combined = job.recompose.take().unwrap().recompose(w);
-                finish(&done, &job, Stage::Panels, combined);
-                source.poll();
-                let toolbar = Point { x: 150, y: 50 };
-                source.request_at(1, w, toolbar);
-                let tree = source.get(1).unwrap();
-                assert_eq!(
-                    tree.chain(toolbar).last().unwrap().rect,
-                    top.rect,
-                    "panels first = {panels_first}"
-                );
-                assert_eq!(
-                    tree.chain(Point { x: 100, y: 300 }).last().unwrap().rect,
-                    rect(client.left, client.top, 250, client.bottom)
-                );
-                assert_eq!(
-                    tree.chain(Point { x: 400, y: 220 }).last().unwrap().rect,
-                    rect(250, client.top, client.right, client.bottom)
-                );
-                assert_eq!(source.cache[&1].inferred_panels, Some(2));
-                assert!(!source.pending(1));
-                assert!(jobs.try_recv().is_err());
-                assert!(children.try_recv().is_err());
+                let before = ZoneTree::new(w, [child]);
+                let after = ZoneTree::new(w, [child, top].into_iter().chain(document));
+                panel_retry(w, &grid, before, after, panels_first, |source| {
+                    let toolbar = Point { x: 150, y: 50 };
+                    source.request_at(1, w, toolbar);
+                    let tree = source.get(1).unwrap();
+                    assert_eq!(
+                        tree.chain(toolbar).last().unwrap().rect,
+                        top.rect,
+                        "panels first = {panels_first}"
+                    );
+                    assert_eq!(
+                        tree.chain(Point { x: 100, y: 300 }).last().unwrap().rect,
+                        rect(client.left, client.top, 250, client.bottom)
+                    );
+                    assert_eq!(
+                        tree.chain(Point { x: 400, y: 220 }).last().unwrap().rect,
+                        rect(250, client.top, client.right, client.bottom)
+                    );
+                    assert_eq!(source.cache[&1].inferred_panels, Some(2));
+                });
             }
         }
     }
@@ -6279,7 +6841,10 @@ mod tests {
             }),
             bounds: w,
             above: vec![],
-            native: Arc::from(native.as_slice()),
+            native: PanelNative {
+                zones: Arc::from(native.as_slice()),
+                original: None,
+            },
             cards: Vec::new(),
         };
         let Outcome::Panels(tree, _, _) = job.detect(w, 100) else {
@@ -6317,7 +6882,7 @@ mod tests {
             Stage::Panels,
             Box::new(PanelLayout {
                 panes: vec![inferred],
-                native: Arc::from([]),
+                native: PanelNative::default(),
                 placement: 100.into(),
             })
             .place(bounds),
@@ -6339,7 +6904,10 @@ mod tests {
             }),
             bounds: window,
             above: vec![],
-            native: Arc::from([child_zone(surface)]),
+            native: PanelNative {
+                zones: Arc::from([child_zone(surface)]),
+                original: None,
+            },
             cards: Vec::new(),
         };
         let Outcome::Panels(tree, _, _) = job.detect(window, 100) else {
@@ -6386,7 +6954,7 @@ mod tests {
                 let mut entry = Entry::new(bounds);
                 entry.children = State::Done;
                 entry.parts = State::Done;
-                entry.panel_native = Some(Arc::from([]));
+                entry.panel_native = Some(PanelNative::default());
                 source.cache.insert(id, entry);
             }
             assert!(source.needs_panels(1), "in front of popup");
@@ -6419,6 +6987,291 @@ mod tests {
             );
             assert!(!source.needs_panels(3));
         }
+    }
+
+    #[test]
+    fn sidebar_buttons_and_drawn_workspace_cards_are_selectable_together() {
+        let w = rect(0, 0, 800, 600);
+        let card = rect(300, 150, 700, 450);
+        let button = part(50_000, rect(20, 100, 160, 180), 1);
+        let next = child_zone(rect(20, 320, 160, 400));
+        let tree = ZoneTree::new(w, [button, next]);
+        assert!(!sparse(&tree), "no provider retry");
+        let (tx, rx) = channel();
+        finish(
+            &tx,
+            &test_parts_job(42, w, false),
+            Stage::Parts,
+            Outcome::Tree(tree),
+        );
+        let (native, _) = rx.recv().unwrap().panel_native.expect("drawn workspace");
+        let grid = Arc::new(LumaGrid {
+            size: w.size(),
+            luma: (0..800 * 600)
+                .map(|p| {
+                    let at = Point {
+                        x: p % 800,
+                        y: p / 800,
+                    };
+                    if card.contains(at) || button.rect.contains(at) {
+                        80
+                    } else if at.x < 190 {
+                        24
+                    } else {
+                        40
+                    }
+                })
+                .collect(),
+        });
+        let job = PanelJob {
+            bounds: w,
+            grid,
+            native,
+            above: vec![],
+            cards: vec![],
+        };
+        let Outcome::Panels(tree, _, _) = job.detect(w, 100) else {
+            panic!("no panes")
+        };
+        let mut chain = tree.chain(Point { x: 500, y: 200 });
+        let mut level = snip_geometry::ZoneLevel::default();
+        assert_eq!(
+            level.build(&mut chain, ZoneScale::new(100)).unwrap().rect,
+            card
+        );
+        assert_eq!(level.wheel(&chain, 1).unwrap().rect, rect(190, 0, 800, 600));
+        assert_eq!(level.wheel(&chain, -1).unwrap().rect, card);
+        let path = tree.chain(Point { x: 80, y: 140 });
+        assert_eq!(path.last().unwrap().control, button.control);
+        assert_eq!(path.last().unwrap().rect, button.rect);
+    }
+
+    fn picture_layout(tree: &ZoneTree, panes: &[Rect]) -> Box<PanelLayout> {
+        Box::new(PanelLayout {
+            panes: panes.iter().map(|&r| part(50_033, r, 1)).collect(),
+            native: PanelNative::from_tree(tree).unwrap(),
+            placement: 100.into(),
+        })
+    }
+
+    fn picture_tree(tree: &ZoneTree, panes: &[Rect]) -> ZoneTree {
+        let Outcome::Panels(result, _, _) = picture_layout(tree, panes).place(tree.window().rect)
+        else {
+            unreachable!()
+        };
+        result
+    }
+
+    fn default_hit(tree: &ZoneTree, x: i32, y: i32) -> Rect {
+        let mut chain = tree.chain(Point { x, y });
+        snip_geometry::ZoneLevel::default()
+            .build(&mut chain, ZoneScale::new(100))
+            .unwrap()
+            .rect
+    }
+
+    #[test]
+    fn inferred_cards_respect_each_native_control_and_keep_the_gaps() {
+        let w = rect(0, 0, 800, 600);
+        let button = part(50_000, rect(20, 10, 160, 70), 1);
+        let fill = rect(24, 14, 156, 66);
+        let card = rect(20, 190, 160, 340);
+        let rail = [
+            part(50_000, rect(20, 100, 160, 160), 1),
+            part(50_000, rect(20, 420, 160, 480), 1),
+        ];
+        let native = ZoneTree::new(w, [button, rail[0], rail[1]]);
+        let layout = picture_layout(&native, &[fill, card]);
+        let Outcome::Panels(tree, _, mut layout) = layout.place(w) else {
+            unreachable!()
+        };
+        assert_eq!(default_hit(&tree, 80, 40), button.rect);
+        assert_eq!(default_hit(&tree, 80, 250), card);
+        layout.native = PanelNative::from_tree(&ZoneTree::new(w, rail)).unwrap();
+        let Outcome::Panels(tree, _, _) = layout.place(w) else {
+            unreachable!()
+        };
+        assert_eq!(
+            default_hit(&tree, 80, 40),
+            fill,
+            "original cuts survive placement"
+        );
+    }
+
+    #[test]
+    fn picture_pass_preserves_overlapping_native_siblings() {
+        let w = rect(0, 0, 800, 600);
+        let front = child_zone(rect(40, 120, 180, 220));
+        let tree = ZoneTree::new(
+            w,
+            [
+                child_zone(rect(20, 100, 140, 180)),
+                front,
+                child_zone(rect(20, 320, 160, 400)),
+            ],
+        );
+        assert_eq!(default_hit(&tree, 80, 150), front.rect);
+        let placed = picture_tree(&tree, &[rect(300, 150, 700, 450)]);
+        assert_eq!(default_hit(&placed, 80, 150), front.rect);
+    }
+
+    #[test]
+    fn mixed_snap_starts_at_the_lit_button_and_keeps_drawn_card_edges() {
+        let w = rect(0, 0, 800, 600);
+        let button = rect(20, 100, 180, 260);
+        let card = rect(300, 150, 700, 450);
+        let native = ZoneTree::new(
+            w,
+            [
+                part(50_000, button, 1),
+                part(50_000, rect(20, 340, 180, 420), 1),
+            ],
+        );
+        let tree = picture_tree(&native, &[rect(15, 95, 185, 265), card]);
+        let targets: Vec<_> = tree.snap_targets().collect();
+        assert_eq!(targets, [button, rect(20, 340, 180, 420), card]);
+        for r in [button, card] {
+            let press = Point { x: r.left, y: 180 };
+            assert_eq!(default_hit(&tree, press.x, press.y), r);
+            let start = snip_geometry::snap_start_point(press, 6, 28, &targets, |_, _| None);
+            assert_eq!(start.x, Some(r.left));
+        }
+    }
+
+    #[test]
+    fn picture_pass_preserves_a_web_menu_over_a_deeper_sidebar() {
+        let w = rect(279, 227, 2625, 1397);
+        let menu = rect(291, 873, 699, 1334);
+        let row = rect(300, 1282, 690, 1325);
+        let check = rect(300, 1236, 690, 1279);
+        let scale = ZoneScale::new(150);
+        let native = ZoneTree::at_scale(
+            w,
+            [
+                part(50_026, rect(279, 227, 711, 1397), 2),
+                part(50_026, rect(279, 294, 710, 1330), 3),
+                part(50_026, rect(291, 606, 695, 1330), 4),
+                part(50_008, rect(291, 1122, 695, 1330), 5),
+                part(50_026, menu, 2),
+                part(50_009, menu, 3),
+                part(50_026, menu, 4),
+                part(50_011, row, 5),
+                part(50_002, check, 5),
+                part(50_000, rect(300, 400, 480, 480), 2),
+            ],
+            scale,
+        );
+        let card = rect(1100, 500, 1600, 850);
+        let mut layout = picture_layout(&native, &[card]);
+        layout.placement = 150.into();
+        let Outcome::Panels(tree, _, _) = layout.place(w) else {
+            unreachable!()
+        };
+        assert_eq!(default_hit(&tree, 1300, 700), card);
+        for t in [&native, &tree] {
+            let mut chain = t.chain(Point { x: 495, y: 1303 });
+            let mut level = snip_geometry::ZoneLevel::default();
+            assert_eq!(level.build(&mut chain, scale).unwrap().rect, row);
+            assert_eq!(level.wheel(&chain, 1).unwrap().rect, menu);
+            assert_eq!(
+                t.chain(Point { x: 495, y: 1257 }).last().unwrap().rect,
+                check
+            );
+        }
+    }
+
+    #[test]
+    fn divider_keeps_native_hits_even_when_a_label_crosses_the_cut() {
+        let w = rect(0, 0, 800, 600);
+        let button = part(50_000, rect(20, 100, 160, 180), 1);
+        let tree = ZoneTree::new(
+            w,
+            [
+                part(50_020, rect(100, 110, 230, 160), 1),
+                button,
+                part(50_000, rect(20, 320, 160, 400), 1),
+            ],
+        );
+        assert_eq!(default_hit(&tree, 120, 130), button.rect);
+        let placed = picture_tree(&tree, &[rect(0, 0, 190, 600), rect(190, 0, 800, 600)]);
+        assert_eq!(default_hit(&placed, 120, 130), button.rect);
+    }
+
+    #[test]
+    fn a_divider_one_pixel_inside_the_buttons_keeps_both_panes() {
+        let w = rect(0, 0, 800, 600);
+        let left = rect(0, 0, 159, 600);
+        let right = rect(159, 0, 800, 600);
+        for height in [32, 60] {
+            let button = part(50_000, rect(20, 100, 160, 100 + height), 1);
+            let native = ZoneTree::new(
+                w,
+                [button, part(50_000, rect(20, 420, 160, 420 + height), 1)],
+            );
+            let tree = picture_tree(&native, &[left, right]);
+            assert_eq!(default_hit(&tree, 80, 110), button.rect);
+            assert_eq!(default_hit(&tree, 80, 300), left);
+            assert_eq!(default_hit(&tree, 500, 300), right);
+        }
+    }
+
+    #[test]
+    fn buttons_and_labels_keep_the_existing_picture_targets() {
+        let w = rect(0, 0, 800, 600);
+        let card = rect(300, 150, 700, 450);
+        let left = rect(0, 0, 190, 600);
+        let right = rect(190, 0, 800, 600);
+        for height in [32, 60] {
+            let controls = [
+                part(50_000, rect(20, 100, 160, 100 + height), 1),
+                part(50_000, rect(20, 420, 160, 420 + height), 1),
+            ];
+            let with_labels = |labels: &[Rect]| {
+                ZoneTree::new(
+                    w,
+                    controls
+                        .into_iter()
+                        .chain(labels.iter().map(|&r| part(50_020, r, 1))),
+                )
+            };
+            let native = with_labels(&[
+                rect(100, 250, 300, 280),
+                rect(220, 100, 340, 132),
+                rect(220, 420, 340, 452),
+            ]);
+            let tree = picture_tree(&native, &[left, right]);
+            assert_eq!(default_hit(&tree, 80, 350), left);
+            assert_eq!(default_hit(&tree, 500, 350), right);
+            for label in [card, rect(302, 152, 698, 448)] {
+                let tree = picture_tree(&with_labels(&[label]), &[card]);
+                assert_eq!(default_hit(&tree, 500, 300), card);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_stack_on_one_side_opens_an_extra_picture_pass() {
+        let w = rect(-800, -100, 0, 500);
+        let a = child_zone(rect(-160, 0, -20, 60));
+        let b = child_zone(rect(-160, 190, -20, 250));
+        let rail = child_zone(rect(-180, -100, 0, 500));
+        for y in [-50, 390] {
+            let row = [
+                child_zone(rect(-600, y, -440, y + 60)),
+                child_zone(rect(-300, y, -180, y + 60)),
+            ];
+            assert_eq!(
+                edge_controls(w, row.into_iter()),
+                Some(rect(-600, y, -180, y + 60))
+            );
+        }
+        let middle = part(50_004, rect(-410, 140, -270, 200), 2);
+        assert_eq!(edge_controls(w, [rail, b, a].into_iter()), Some(rail.rect));
+        assert!(edge_controls(w, [a, b, middle].into_iter()).is_none());
+        assert!(edge_controls(w, [a, rail].into_iter()).is_none());
+        assert!(
+            edge_controls(w, [a, child_zone(rect(-780, 190, -650, 250))].into_iter()).is_none()
+        );
     }
 
     #[test]

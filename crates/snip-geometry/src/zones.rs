@@ -384,6 +384,14 @@ pub struct ZoneTree {
     /// Only a mixed-DPI window has alternate placements. The primary
     /// tree retains every candidate at the lowest intersecting scale.
     alternate: Vec<(Vec<Rect>, ZoneTree)>,
+    native: Option<Box<NativeHits>>,
+}
+
+#[derive(Debug, Clone)]
+struct NativeHits {
+    tree: std::sync::Arc<ZoneTree>,
+    client: Rect,
+    picture_targets: Vec<Rect>,
 }
 
 /// For [`ZoneTree::at_scale`]: the deepest placed zone holding `r` whose input order is at
@@ -487,6 +495,7 @@ impl ZoneTree {
             placed: vec![0],
             bridge_px,
             alternate: Vec::new(),
+            native: None,
         }
     }
 
@@ -670,6 +679,7 @@ impl ZoneTree {
             placed,
             bridge_px,
             alternate: Vec::new(),
+            native: None,
         }
     }
 
@@ -694,6 +704,39 @@ impl ZoneTree {
         self.placed.iter().map(|&k| self.nodes[k as usize].zone)
     }
 
+    /// Prefer the original native chain over the picture fallback. Rebuilding
+    /// from placed rectangles cannot recover merged wrappers or the placement
+    /// chosen by a different monitor. The client itself and labels still let
+    /// the picture supply targets in the otherwise empty workspace.
+    pub fn with_native_hits(
+        mut self,
+        tree: std::sync::Arc<ZoneTree>,
+        client: Rect,
+        picture_targets: Vec<Rect>,
+    ) -> Self {
+        self.native = Some(Box::new(NativeHits {
+            tree,
+            client,
+            picture_targets,
+        }));
+        self.revision = next_revision();
+        self
+    }
+
+    /// The original control edges first, then the surviving picture cuts.
+    /// Placement can merge a control into its surround, but a drag should
+    /// start at the edge of the control the pointer actually lights.
+    pub fn snap_targets(&self) -> impl Iterator<Item = Rect> + '_ {
+        let (tree, extra) = match &self.native {
+            Some(native) => (native.tree.as_ref(), native.picture_targets.as_slice()),
+            None => (self, &[][..]),
+        };
+        tree.zones()
+            .skip(1)
+            .map(|z| z.rect)
+            .chain(extra.iter().copied())
+    }
+
     /// Always false: the window is always there.
     pub fn is_empty(&self) -> bool {
         false
@@ -710,6 +753,16 @@ impl ZoneTree {
     /// Returns the point the walk ended at: `p`, or the pixel of the last child it stepped
     /// into from outside. Every zone of `out` holds `p` or that point.
     pub fn chain_into(&self, p: Point, out: &mut Vec<Zone>) -> Point {
+        if let Some(native) = &self.native {
+            let at = native.tree.chain_into(p, out);
+            if out
+                .iter()
+                .skip(1)
+                .any(|z| !z.wheel_only() && !holds(&z.rect, &native.client))
+            {
+                return at;
+            }
+        }
         for (bounds, tree) in &self.alternate {
             if bounds.iter().any(|r| r.contains(p)) {
                 return tree.chain_into(p, out);

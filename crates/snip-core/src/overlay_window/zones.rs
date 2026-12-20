@@ -469,7 +469,7 @@ impl ZoneHover {
             return None;
         }
         self.snap_from = Some(key);
-        Some(tree.zones().skip(1).map(|z| z.rect))
+        Some(tree.snap_targets())
     }
 
     /// A session's hover, the pointer at `at` as the overlay opens.
