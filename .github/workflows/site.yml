@@ -15,11 +15,30 @@ permissions:
 
 concurrency:
   group: site-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
+  # A release targets a tag, even when someone edits an old release. Build from
+  # main so only that branch can reach the production environment.
+  refresh:
+    if: >-
+      github.repository == 'candygoogy/facet' && github.event_name == 'release' &&
+      !github.event.release.prerelease && !github.event.release.draft
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Refresh the website from main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run site.yml --repo "$GITHUB_REPOSITORY" --ref main
+
+  test:
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    outputs:
+      artifact: ${{ steps.site.outputs.artifact-id }}
     timeout-minutes: 15
     defaults:
       run:
@@ -27,8 +46,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # A release edit can refer to an old tag. Always rebuild today's site.
-          ref: ${{ github.event_name == 'release' && github.event.repository.default_branch || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -46,9 +63,53 @@ jobs:
       - run: npx playwright install --with-deps chromium firefox webkit
       - run: npm test
       - name: Save the tested static files
+        id: site
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: facet-site
           path: site/dist/
           if-no-files-found: error
+          compression-level: 0
+
+  deploy:
+    needs: test
+    if: >-
+      github.repository == 'candygoogy/facet' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    environment: site-production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.test.outputs.artifact }}
+          path: site/dist
+      - name: Check that the tested site still matches main
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --no-tags --depth=1 origin refs/heads/main
+          if git diff --quiet HEAD FETCH_HEAD -- site README.md .github/workflows/site.yml; then
+            gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$RUNNER_TEMP/latest.json"
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          elif [[ $? == 1 ]]; then
+            echo "::notice::A newer site revision supersedes this build."
+          else
+            exit 1
+          fi
+      - name: Publish the tested site to facet.candygoogy.dev
+        if: steps.head.outputs.current == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          FACET_RELEASE_FILE: ${{ runner.temp }}/latest.json
+        run: node site/deploy.mjs --publish
