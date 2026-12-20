@@ -11,6 +11,7 @@ You need Windows 11, [rustup](https://rustup.rs) and the MSVC build tools. `rust
 | Command | Does |
 |---|---|
 | `cargo build --release` | Builds `facet.exe`, `facet-ui.exe` and `facet-video.exe` into `target\release` |
+| `cargo xtask quick` | Runs formatting, both Clippy checks, tests, licences, boundaries and local-path checks during development. Leaves both release builds for the full check |
 | `cargo xtask check` | Formatter check, clippy (also on the shipped build), the tests, the licence check, the boundary check, the local-path check, and two build checks: the tools' build carries the `test-hooks` marker, and the shipped build carries neither the marker nor any `SNIP_` name. Must pass before every commit |
 | `cargo xtask boundaries` | Verifies pure crates (`snip-geometry`, `snip-draw`, `snip-text`) have no Windows dependencies and no crate pulls network client crates |
 | `cargo xtask paths` | Scans git-tracked text files for local developer workspace paths |
@@ -22,7 +23,11 @@ You need Windows 11, [rustup](https://rustup.rs) and the MSVC build tools. `rust
 | `cargo xtask demo [--only <take,...>] [--out <folder>]` | Films the README's GIFs and stills over a demo backdrop of its own (about ten minutes; any real input stops it). `--help` lists the takes |
 | `installer\build.ps1` | Builds the setup program into `target\installer` (needs Inno Setup 6) |
 
-Every pull request runs the same checks on GitHub Actions (`.github/workflows/ci.yml`), each as its own job, and builds the installer. GitHub's runners have no GPU, so the few tests that need a video engine or real-hardware timing are left out there (`.config/nextest.toml`); `cargo xtask check` on your PC runs them. Dependencies are checked against the RustSec advisory database weekly (`deny.toml`).
+Run `cargo xtask check` before every commit. During development, `cargo xtask quick` avoids linking both release variants after each edit. Dev and test builds keep file and line numbers for workspace crates. Set `CARGO_PROFILE_DEV_DEBUG=true` when you need full workspace debug information.
+
+Add integration tests as modules under the crate's `tests/all/` where possible so they share a single link. Keep feature-gated and process-sensitive suites separate. When moving a test, check the exact names in `.config/nextest.toml`, including the isolation rule.
+
+GitHub Actions always scans for local paths. Changes limited to `site/`, `README.md`, `RELEASING.md` and the Site workflow skip desktop jobs. All other changes and manual CI runs check formatting, lint both feature sets, check licences and boundaries, run nextest and smoke-test the installer. GPU-dependent cases excluded by the CI profile run locally. Dependencies are checked against the RustSec advisory database weekly and on changes to `Cargo.lock` or `deny.toml`.
 
 The picker and pin scenarios use a focused test copy of Facet. Quit the installed copy first. Both scenarios skip the idle hour unless you pass `--idle-minutes`. Neither requests a clipboard copy or saves a screenshot. The pin can look identical to the pattern underneath, so its timing is an upper bound. The harness checks which window is on top at the centre of the selection before and after two composition passes. The picker needs an unrotated primary display and aborts if the duplication session changes. Use `--out` to keep separate reports, then compare two runs of the same scenario with `bench-diff`. For comparable numbers, start the command yourself on an idle PC.
 

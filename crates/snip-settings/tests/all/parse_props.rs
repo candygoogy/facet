@@ -1,9 +1,8 @@
 //! Property tests for reading the settings file (a broken file never panics).
 
 use proptest::prelude::*;
-mod common;
 
-use common::{settings, shortcut};
+use crate::common::{settings, shortcut};
 use snip_settings::{Shortcut, parse, set_value, to_toml};
 
 proptest! {

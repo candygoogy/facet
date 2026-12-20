@@ -89,7 +89,7 @@ snip-win = { path = "../snip-win", features = ["test-support"] }
 [dev-dependencies.windows]
 workspace = true
 # Threading, ToolHelp and Wdk: `tests/crash.rs` finds the facet.exe processes it started and
-# reads their command lines. Shell and FileSystem: `tests/icon.rs` counts the icons in
+# reads their command lines. Shell and FileSystem: `tests/all/icon.rs` counts the icons in
 # facet.exe and reads its version resource.
 features = [
     "Wdk_System_Threading",

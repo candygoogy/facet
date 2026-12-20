@@ -1,5 +1,8 @@
 //! Headless UI fixtures shared by the Home, Settings and main-window tests.
 
+// Test helpers outside `#[test]` functions unwrap too.
+#![allow(clippy::unwrap_used)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};

@@ -30,6 +30,9 @@ fn pattern_exe() -> std::path::PathBuf {
 #[test]
 #[ignore = "desktop: plays the test tone through the speakers; run with --ignored when the user is away"]
 fn system_sound_hears_the_pattern_tone() {
+    let _one = crate::DESKTOP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut pattern = Command::new(pattern_exe())
         .args(["--video", "--seconds", "5"])
         .spawn()

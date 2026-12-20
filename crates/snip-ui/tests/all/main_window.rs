@@ -17,8 +17,7 @@ use snip_ui::settings::{BACK_SELECTOR, nav_selector, page_selector, setting_sele
 use snip_ui::widgets::drill::{self, Drill, Pose};
 use snip_ui::{Open, Page, home};
 
-mod common;
-use common::{Quiet, draw};
+use crate::common::{self, Quiet, draw};
 
 /// A fake Core: answers `Status` (not paused) and everything else with `Ok`.
 fn fake_core() -> (Server, String) {

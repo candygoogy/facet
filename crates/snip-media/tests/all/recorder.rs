@@ -8,8 +8,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::PoisonError;
 use std::sync::mpsc;
-use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,8 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, PostMessageW, WM_CL
 const S: Ticks = TICKS_PER_SECOND;
 const FRAME: Ticks = TICKS_PER_SECOND / 60;
 
-/// One desktop test at a time.
-static DESKTOP: Mutex<()> = Mutex::new(());
+use crate::DESKTOP;
 
 /// A started `pattern.exe`, ended on drop.
 struct Pattern(Child);

@@ -15,7 +15,7 @@ use snip_win::{Launch, single_instance};
 
 const ROLE: &str = "SNIP_WIN_INSTANCE_TEST_ROLE";
 const NAME: &str = "SNIP_WIN_INSTANCE_TEST_NAME";
-const HELPER: &str = "instance_helper_process";
+const HELPER: &str = "instance::instance_helper_process";
 
 /// Does nothing in a normal test run. Started as a child with `ROLE` set, it plays the first
 /// or the second launch.

@@ -20,8 +20,7 @@ use snip_ui::client::{CoreLink, SettingsStore};
 use snip_ui::home::{self, Hide, Home};
 use snip_ui::widgets::tooltip;
 
-mod common;
-use common::{Quiet, draw};
+use crate::common::{self, Quiet, draw};
 
 /// A fake Core: answers `Status` (paused as the test says, at first not) and everything
 /// else with `Ok`, and keeps every request but `Status`.

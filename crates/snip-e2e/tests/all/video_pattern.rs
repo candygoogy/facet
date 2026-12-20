@@ -23,7 +23,7 @@ fn frame_painter_draws_the_counter() {
 /// **Ruling:** the on-screen pattern cannot place its tone
 /// within the 5 ms first asked for (it measured 0 to 43 ms off, with the pattern evenly paced).
 /// The product's A/V alignment is judged by the deterministic synthetic-clip tests instead
-/// (`snip-media/tests/encoder.rs`, `assert_clean_two_seconds`: within 25 ms; they measure
+/// (`snip-media/tests/all/encoder.rs`, `assert_clean_two_seconds`: within 25 ms; they measure
 /// +10 ms, the known AAC offset). This test's tone
 /// check is informational: it prints every tone-minus-stripe offset and fails only past 50 ms,
 /// which means the pattern itself is broken. The pacing check stays strict: an unevenly paced

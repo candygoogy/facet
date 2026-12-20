@@ -24,8 +24,7 @@ use snip_ui::settings::{
 use snip_ui::widgets::card::{SUMMARY_TILE_ACTIVE_SELECTOR, SUMMARY_TILE_MUTED_SELECTOR};
 use snip_ui::widgets::shortcut_recorder::RecorderEvent;
 
-mod common;
-use common::{Quiet, draw};
+use crate::common::{self, Quiet, draw};
 
 /// A fake Core: answers `Status` (not paused, with the "always" state and failed shortcuts
 /// it was given) and everything else with `Ok`, and keeps every request but `Status`.

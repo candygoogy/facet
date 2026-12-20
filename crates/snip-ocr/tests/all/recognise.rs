@@ -240,8 +240,8 @@ fn median_p95(mut v: Vec<f64>) -> (f64, f64) {
 /// (`work` in `thread.rs`), from the submit to the result. The picture is drawn by the
 /// software renderer, so the app's readback of a capture from the graphics card is not in
 /// these times. Valid only in a release build at Normal priority on a quiet PC:
-/// `cargo test -p snip-ocr --release --test recognise -- --ignored
-/// recognition_time_4k_dense_text --nocapture`. Every result line starts `ocr-timing:`.
+/// `cargo test -p snip-ocr --release --test all -- --ignored
+/// recognise::recognition_time_4k_dense_text --nocapture`. Every result line starts `ocr-timing:`.
 #[test]
 #[ignore = "a timing: run in the away session, release build, Normal priority"]
 fn recognition_time_4k_dense_text() {
@@ -352,8 +352,8 @@ fn memory_mb() -> (f64, f64) {
 /// recognition thread and its helpers have ended after 30 s without work and dropped their
 /// engines. The scan is a 4K picture of dense text with QR, through [`submit`], as the app
 /// runs it. Run alone, in a process of its own:
-/// `cargo test -p snip-ocr --release --test recognise -- --ignored --exact
-/// memory_returns_after_idle --nocapture`.
+/// `cargo test -p snip-ocr --release --test all -- --ignored --exact
+/// recognise::memory_returns_after_idle --nocapture`.
 #[test]
 #[ignore = "a measurement: takes 35 s, run by hand, alone"]
 fn memory_returns_after_idle() {
@@ -479,7 +479,7 @@ mod bands {
 
     /// The memory after 4K scans on one engine, then after scans on four, all on this
     /// thread and the band helpers. Run alone, so no other test's engines count:
-    /// `--exact bands::band_memory`.
+    /// `--exact recognise::bands::band_memory`.
     #[test]
     #[ignore = "a measurement: run by hand, alone"]
     fn band_memory() {

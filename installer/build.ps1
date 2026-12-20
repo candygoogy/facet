@@ -24,6 +24,10 @@
 .PARAMETER SkipCheck
     Leaves out `cargo xtask check`, for a build whose checks already ran (CI runs them as
     jobs of their own).
+.PARAMETER CiStage
+    For the CI test artifact only. CoreVideo and UI stage one group each. Package
+    checks and packages those two downloads from this run. CI writes to
+    target\ci-installer, separate from local releases. Omit for local releases.
 .PARAMETER CargoLock
     The build-lock script. Defaults to $env:SNIP_CARGO_LOCK. Skipped when it is empty, the
     file is missing or Git for Windows' bash is missing.
@@ -38,19 +42,28 @@ param(
         else { Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe' }),
 
     [string]$CargoLock = $env:SNIP_CARGO_LOCK,
-    [switch]$SkipCheck
+    [switch]$SkipCheck,
+    [ValidateSet('CoreVideo', 'UI', 'Package')]
+    [string]$CiStage
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+if ($CiStage -and -not $SkipCheck) {
+    throw 'CI stages require -SkipCheck and separate workspace checks.'
+}
+$compileOnly = $CiStage -in @('CoreVideo', 'UI')
 
 $root = Split-Path -Parent $PSScriptRoot
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME }
     else { Join-Path $env:USERPROFILE '.cargo' }
+# Use the same path spelling as xtask's Windows remap, including in Git Bash.
+$cargoHome = $cargoHome.Replace('/', '\')
 $target = Join-Path $root 'target'
 $releaseDir = Join-Path $target 'crt-static'
 $exeDir = Join-Path $releaseDir 'release'
-$outDir = Join-Path $target 'installer'
+$outDir = if ($CiStage) { Join-Path $target 'ci-installer' }
+    else { Join-Path $target 'installer' }
 $filesDir = Join-Path $outDir 'files'
 $script = Join-Path $PSScriptRoot 'snip.iss'
 
@@ -103,33 +116,7 @@ $programs = @(
 # How they are built: GPUI's windows helper on its own (see the release build below).
 $invocations = @(@('snip-core', 'snip-video'), @('snip-ui'))
 
-Push-Location -LiteralPath $root
-$oldRustFlags = $env:RUSTFLAGS
-$oldEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
-try {
-    if (-not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
-        throw "Inno Setup's compiler is not at $Iscc"
-    }
-
-    $metadata = (& cargo metadata --no-deps --format-version 1 --locked) -join "`n"
-    if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
-    $version = (ConvertFrom-Json $metadata).packages |
-        Where-Object { $_.name -eq 'snip-core' } |
-        Select-Object -First 1 -ExpandProperty version
-    # The installer's version info takes numbers only.
-    if ($version -notmatch '^\d+\.\d+\.\d+$') {
-        throw "snip-core's version '$version' is not x.y.z"
-    }
-    Write-Host "Facet $version"
-
-    if ($SkipCheck) {
-        Write-Host '== cargo xtask check: skipped (-SkipCheck)'
-    }
-    else {
-        Write-Host '== cargo xtask check'
-        Invoke-Cargo -Heavy -Arguments @('xtask', 'check')
-    }
-
+function Build-Programs {
     Write-Host '== release build (C runtime linked in, reproducible, split PDBs)'
     # Remap local source and crate-cache paths, enable deterministic PE timestamps (/Brepro)
     # and strip the absolute PDB path from the RSDS record (/PDBALTPATH:%_PDB%). Line-table
@@ -164,6 +151,44 @@ try {
     }
     $env:RUSTFLAGS = $oldRustFlags
     $env:CARGO_ENCODED_RUSTFLAGS = $oldEncodedRustFlags
+}
+
+Push-Location -LiteralPath $root
+$oldRustFlags = $env:RUSTFLAGS
+$oldEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
+try {
+    if (-not $compileOnly -and -not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
+        throw "Inno Setup's compiler is not at $Iscc"
+    }
+
+    $metadata = (& cargo metadata --no-deps --format-version 1 --locked) -join "`n"
+    if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
+    $version = (ConvertFrom-Json $metadata).packages |
+        Where-Object { $_.name -eq 'snip-core' } |
+        Select-Object -First 1 -ExpandProperty version
+    # The installer's version info takes numbers only.
+    if ($version -notmatch '^\d+\.\d+\.\d+$') {
+        throw "snip-core's version '$version' is not x.y.z"
+    }
+    Write-Host "Facet $version"
+
+    if ($SkipCheck) {
+        Write-Host '== cargo xtask check: skipped (-SkipCheck)'
+    }
+    else {
+        Write-Host '== cargo xtask check'
+        Invoke-Cargo -Heavy -Arguments @('xtask', 'check')
+    }
+
+    if ($compileOnly) {
+        $index = if ($CiStage -eq 'CoreVideo') { 0 } else { 1 }
+        $invocations = ,$invocations[$index]
+        $programs = @($programs | Where-Object { $_.Crate -in $invocations[0] })
+    }
+
+    if ($CiStage -ne 'Package') {
+        Build-Programs
+    }
 
     Write-Host '== files'
     if (Test-Path -LiteralPath $filesDir) {
@@ -171,7 +196,17 @@ try {
     }
     New-Item -ItemType Directory -Path $filesDir -Force | Out-Null
     foreach ($p in $programs) {
-        Copy-Item -LiteralPath (Join-Path $exeDir $p.Exe) -Destination $filesDir
+        $source = $exeDir
+        if ($CiStage -eq 'Package') {
+            $groupName = if ($p.Crate -in $invocations[0]) { 'CoreVideo' } else { 'UI' }
+            $source = Join-Path $env:RUNNER_TEMP "programs\$groupName"
+        }
+        Copy-Item -LiteralPath (Join-Path $source $p.Exe) -Destination $filesDir
+    }
+    if ($compileOnly) { return }
+    if ($CiStage -eq 'Package') {
+        # Scan the exact files ISCC will read, without rebuilding on the packaging runner.
+        Invoke-Cargo -Heavy -Arguments @('xtask', 'check-payload')
     }
 
     # The licence list the About page opens: every crate compiled into the programs, as

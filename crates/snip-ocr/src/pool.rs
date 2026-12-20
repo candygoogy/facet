@@ -4,7 +4,7 @@
 //! it. Nothing is kept while nothing is being read: after a 4K scan the process held 75 MB
 //! of private memory, and 7.7 MB once these threads had ended; the first scan took 250 ms
 //! and the one after the release 290 ms, both making the threads and engines (warm: about
-//! 250 ms; `memory_returns_after_idle` in `tests/recognise.rs`, 2026-11-26, provisional).
+//! 250 ms; `memory_returns_after_idle` in `tests/all/recognise.rs`, 2026-11-26, provisional).
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, Once, PoisonError};

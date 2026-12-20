@@ -1,7 +1,7 @@
 //! Frame times of the main window for scripted interactions, headless (perf analysis
 //! 2026-12-10, U3 and U6). Ignored by default; run it in a release build:
 //!
-//! `cargo nextest run -p snip-ui --release --test frames --run-ignored only --no-capture`
+//! `cargo nextest run -p snip-ui --release --test all --run-ignored only --no-capture frames::`
 //!
 //! GPUI's test platform with Windows' own text system (DirectWrite shapes every line, as in
 //! the program), the executor's clock stepped one 240 Hz refresh per frame. A frame is drawn

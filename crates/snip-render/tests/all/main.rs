@@ -1,11 +1,12 @@
 //! snip-render's integration tests, one module per subject, in one test binary so a
-//! renderer change links it once. Reference pictures stay in `tests/pictures/`. `draw.rs`
-//! stays a binary of its own: its timing test must not share the processor with these.
+//! renderer change links it once. Reference pictures stay in `tests/pictures/`.
+//! `contrast.rs` stays a binary of its own: it sets the process-wide contrast theme.
 
 mod clip_controls;
 mod color_picker;
 mod common;
 mod controls;
+mod draw;
 mod editor_controls;
 mod flatten;
 mod lens;

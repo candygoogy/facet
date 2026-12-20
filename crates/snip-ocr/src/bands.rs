@@ -7,7 +7,7 @@ use snip_text::{Line, Recognised};
 use crate::tiles::{Tile, to_picture};
 
 /// The fewest pixels a picture has before it is cut into bands. Measured on dense text
-/// (`bands::band_threshold` in `tests/recognise.rs`, 2026-11-26, provisional): 1280×720
+/// (`bands::band_threshold` in `tests/all/recognise.rs`, 2026-11-26, provisional): 1280×720
 /// took 76 ms whole and 49 ms in 2 bands, 1600×900 127 ms and 55 ms in 4; below this the
 /// gain is a few milliseconds and not worth the borders.
 const BAND_PIXELS: u64 = 600_000;

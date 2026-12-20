@@ -17,7 +17,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 const ROLE: &str = "SNIP_WIN_KEYS_TEST_ROLE";
-const HELPER: &str = "keys_helper_process";
+const HELPER: &str = "keys::keys_helper_process";
 /// Held by the helper process in `taken_hotkey_is_listed`.
 const TAKEN: &str = "Ctrl+Alt+Shift+F9";
 /// Free, so only `TAKEN` may be listed.

@@ -9,6 +9,8 @@
 //! at the first failure. The tests run under cargo-nextest
 //! (one process per test, in parallel) when it is installed, else under `cargo test`; doc
 //! tests are skipped either way, as the workspace has none.
+//! `cargo xtask quick` runs through the local-path check for the edit loop.
+//! The two release builds still run in `check` before every commit.
 //!
 //! `cargo xtask boundaries` checks crate dependency boundaries (`boundaries.rs`),
 //! `cargo xtask paths` scans tracked files for local workspace paths (`paths.rs`),
@@ -44,7 +46,7 @@ use std::time::Instant;
 
 use xtask::{bench_diff, boundaries, licences, paths, regsnap, shipped, uselog};
 
-const USAGE: &str = "usage: cargo xtask check | licences | boundaries | paths | shipped | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--only zones] [--dir <folder>] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] [--grant-foreground] [--scenario picker|pin] [--region full]
+const USAGE: &str = "usage: cargo xtask check | quick | licences | boundaries | paths | shipped | check-payload | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--only zones] [--dir <folder>] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] [--grant-foreground] [--scenario picker|pin] [--region full]
                      [--out <file>] [--dir <folder>] | uselog [--since <date>] [--log <path>] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--split] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--countdown-runs N] [--out <file>] [--dir <folder>] [--help] 
                      | soak --active|--passive --hours N [--interval-minutes M] 
                      [--with-recording] [--with-ui] [--with-editor] [--out <file>] [--help] 
@@ -58,7 +60,10 @@ fn main() -> ExitCode {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["check"] => match check() {
+        ["quick"] => report(check(true).map(|()| {
+            println!("xtask: quick checks passed. Run cargo xtask check before committing.");
+        })),
+        ["check"] => match check(false) {
             Ok(()) => {
                 println!("xtask: all checks passed");
                 ExitCode::SUCCESS
@@ -78,6 +83,9 @@ fn main() -> ExitCode {
         })),
         ["paths"] => report(workspace_root().and_then(|root| check_paths(&root))),
         ["shipped"] => report(workspace_root().and_then(|root| check_shipped(&cargo(), &root))),
+        ["check-payload"] => report(
+            workspace_root().and_then(|root| scan_shipped(&root.join("target/ci-installer/files"))),
+        ),
         ["bench-diff", rest @ ..] => report(bench_diff::run(&to_strings(rest))),
         ["e2e", rest @ ..] => report(workspace_root().and_then(|root| {
             e2e::e2e(
@@ -198,15 +206,19 @@ const NEXTEST: &[&str] = &[
 /// The tests under `cargo test` when nextest is missing: every target but the doc tests.
 const CARGO_TEST: &[&str] = &["test", "--workspace", "--lib", "--bins", "--tests"];
 
-fn check() -> Result<(), String> {
+fn check(quick: bool) -> Result<(), String> {
     let root = workspace_root()?;
     let cargo = cargo();
     let all = Instant::now();
     // Licences and boundaries both inspect the same `cargo metadata` output; fetch and parse
     // it once on first need rather than spawning cargo and building the JSON DOM twice.
     let mut metadata_cache: Option<serde_json::Value> = None;
-    for (number, (name, step)) in STEPS.iter().enumerate() {
-        let label = format!("step {}/{} ({name})", number + 1, STEPS.len());
+    let steps = STEPS
+        .iter()
+        .filter(|(_, step)| !quick || !matches!(step, Step::Hooks | Step::Shipped));
+    let total = steps.clone().count();
+    for (number, (name, step)) in steps.enumerate() {
+        let label = format!("step {}/{total} ({name})", number + 1);
         println!("xtask: {label}");
         let started = Instant::now();
         let result = match step {
@@ -230,7 +242,8 @@ fn check() -> Result<(), String> {
             started.elapsed().as_secs_f64()
         );
     }
-    println!("xtask: check took {:.1} s", all.elapsed().as_secs_f64());
+    let command = if quick { "quick" } else { "check" };
+    println!("xtask: {command} took {:.1} s", all.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -379,6 +392,12 @@ fn check_hooks(cargo: &OsString, root: &Path) -> Result<(), String> {
 /// ([`shipped::snip_names`]).
 fn check_shipped(cargo: &OsString, root: &Path) -> Result<(), String> {
     let dir = e2e::build_shipped(cargo, root, false)?;
+    scan_shipped(&dir)
+}
+
+/// CI downloads the two independent builds. Apply the same guard to the
+/// staged payload that a local release applies to its freshly built binaries.
+fn scan_shipped(dir: &Path) -> Result<(), String> {
     let mut found = 0;
     for program in shipped::PROGRAMS {
         let path = dir.join(program);

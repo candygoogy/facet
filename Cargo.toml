@@ -90,6 +90,13 @@ opt-level = "z"
 [profile.release.package.rayon-core]
 opt-level = "z"
 
+# Keep workspace file and line numbers in test failures without linking full
+# debug symbols for every dependency into each test executable.
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
+
 # The PNG encoder optimised in debug builds too: a debug snip's PNG of a whole 4K screen
 # otherwise takes 2.7 s instead of 0.4 s (0.05 s in a release build), the clipboard held
 # open meanwhile by whichever program asked for it first. Since 2026-11-26 `cargo xtask e2e`

@@ -9,7 +9,7 @@ default-filter = '''
 not (
     test(/^demo::gif::tests::/)
     | test(=renderer::with_device_recovers_with_video_support)
-    | test(=light_mode_record_bar_keeps_blend_alpha_alongside_media_converter_and_encoder)
+    | test(=record_bar_blend::light_mode_record_bar_keeps_blend_alpha_alongside_media_converter_and_encoder)
 )
 '''
 
@@ -17,9 +17,12 @@ not (
 [profile.ci.junit]
 path = "junit.xml"
 
-# Checks the Z order of a hidden overlay window against another topmost window. Other test
-# processes raising their own topmost windows at the same moment can reorder the band under
-# it, so it runs with no other test beside it.
+# These tests check the Z order of hidden topmost windows. Raising another
+# window between SetWindowPos and GetWindow can change their neighbours.
 [[profile.default.overrides]]
-filter = 'test(=the_prefix_raises_the_hidden_windows_and_puts_them_back)'
+filter = '''
+    test(=overlay::the_prefix_raises_the_hidden_windows_and_puts_them_back)
+    | test(=pin::a_pins_chrome_stays_above_the_overlay_until_it_goes)
+    | test(=pin::a_new_pins_chrome_is_directly_above_it)
+'''
 threads-required = 'num-test-threads'

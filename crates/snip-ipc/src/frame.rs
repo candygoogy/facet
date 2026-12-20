@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn the_helper_refuses_core_s_messages() {
-        // `video_messages_round_trip` in tests/video.rs checks the reverse direction.
+        // `video_messages_round_trip` in tests/all/video.rs checks the reverse direction.
         assert_eq!(
             VideoProtocol::decode_request(br#"{"type":"Status"}"#),
             Err(IpcError::UnknownMessage)

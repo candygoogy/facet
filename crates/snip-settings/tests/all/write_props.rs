@@ -1,8 +1,6 @@
 //! Properties of the settings writer's text edits (settings text is outside input).
 
-mod common;
-
-use common::settings;
+use crate::common::settings;
 use proptest::prelude::*;
 use snip_settings::{Edit, edits_between, parse, remove_value, set_value, to_toml};
 

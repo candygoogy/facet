@@ -39,7 +39,7 @@ tracing.workspace = true
 embed-resource.workspace = true
 
 [dev-dependencies]
-# GPUI's headless test platform (`TestAppContext`): `tests/home.rs` puts no window on the
+# GPUI's headless test platform (`TestAppContext`): `tests/all/home.rs` puts no window on the
 # screen. Test builds only; the program is built without it.
 gpui = { package = "gpui-pre", version = "=0.3.15", features = ["test-support"] }
 proptest.workspace = true
@@ -48,7 +48,7 @@ snip-ui = { path = ".", features = ["test-hooks"] }
 
 [dev-dependencies.windows]
 workspace = true
-# `tests/start.rs` finds the helper's windows and closes them.
+# `tests/all/start.rs` finds the helper's windows and closes them.
 features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",

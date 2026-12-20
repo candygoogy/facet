@@ -311,7 +311,7 @@ mod tests {
 
     #[test]
     fn a_self_crossing_star_leaves_its_middle_out() {
-        // The even-odd rule; `tests/freeform_props.rs` checks the mask against `contains`.
+        // The even-odd rule; `tests/all/freeform_props.rs` checks the mask against `contains`.
         let star = path(&[p(50, 0), p(79, 90), p(2, 35), p(98, 35), p(21, 90)]).unwrap();
         assert!(!star.contains(p(50, 50)), "even-odd: the centre is outside");
         assert!(star.contains(p(50, 15)), "a point of the star is inside");

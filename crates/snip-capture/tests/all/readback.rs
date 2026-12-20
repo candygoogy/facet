@@ -4,7 +4,6 @@
 //! Built when `test-support` is on, as `cargo test --workspace` has it (snip-core's tests
 //! turn it on).
 
-#![cfg(feature = "test-support")]
 // The helpers below are test code too, outside `#[test]` functions.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
