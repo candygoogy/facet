@@ -1,0 +1,3 @@
+# Preserve the generated geometry and the bundled renderer byte for byte.
+public/media/hardware.js -text -diff linguist-generated=true
+public/media/three.js -text -diff linguist-vendored=true

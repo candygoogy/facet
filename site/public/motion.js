@@ -1,0 +1,537 @@
+// The studio is in millimetres, with Z up. The caps and Topre sliders
+// move independently of the fixed switch housings on the keyboard.
+(() => {
+  const view = document.querySelector('.visual');
+  const canvas = view.querySelector('canvas');
+  const still = view.querySelector('img');
+  const story = document.querySelector('.story');
+  const captions = [...story.querySelectorAll('article')];
+  const steps = [...story.querySelectorAll('.steps a')];
+  const next = story.querySelector('.next');
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  // Timings are distance along the scroll path. Give the panel a still
+  // interval on the display and the clipboard a settled frame before exit.
+  const pullExtra = .25;
+  const zoomStart = .923, zoomEnd = 1.28;
+  const liftStart = 1.335, liftEnd = 1.602;
+  const duration = 1.68;
+  const stops = [0, .29, .41, .905, 1.305, 1.625];
+  const boundaries = [0, .177, .349, .678, 1.055, 1.46];
+  story.style.setProperty('--duration',duration);
+  const clamp = x => Math.max(0, Math.min(1, x));
+  function ease(t, a, b) {
+    const x = clamp((t - a) / (b - a));
+    return x * x * (3 - 2 * x);
+  }
+
+  // Flatten the peak speed while retaining a soft start and stop.
+  function cameraEase(t, start, end) {
+    const u = ease(t, start, end);
+    return u + .24*u*(1-u)*(1-2*u);
+  }
+
+  async function unpack([layout, encoded], T) {
+    let bytes;
+    if (Uint8Array.fromBase64) bytes = Uint8Array.fromBase64(encoded);
+    else {
+      const raw = atob(encoded);
+      bytes = new Uint8Array(raw.length);
+      for (let i=0;i<raw.length;i++) bytes[i]=raw.charCodeAt(i);
+    }
+    // Let the browser decompress the mesh while the screen textures decode.
+    let buffer;
+    if (window.DecompressionStream) {
+      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+      buffer = await new Response(stream).arrayBuffer();
+    } else buffer = T.gunzipSync(bytes).buffer;
+    let offset = 0;
+    function take(Type, n) {
+      const data = new Type(buffer, offset, n);
+      offset += data.byteLength;
+      return data;
+    }
+    const parts = {};
+    for (const [name, [count, size, min, span, center]] of Object.entries(layout)) {
+      const geometry = new T.BufferGeometry();
+      const p = take(Uint16Array, 3 * count);
+      const positions = new Float32Array(p.length);
+      for (let i = 0; i < p.length; i++) positions[i] = min[i%3] + span[i%3] * p[i] / 65535;
+      geometry.setAttribute('position', new T.BufferAttribute(positions, 3));
+      geometry.setAttribute('normal', new T.BufferAttribute(take(Int8Array, count*3), 3, true));
+      const surface = take(Uint8Array, count*5);
+      const attributes = new T.InterleavedBuffer(surface, 5);
+      geometry.setAttribute('finish', new T.InterleavedBufferAttribute(attributes, 4, 0, true));
+      geometry.setAttribute('occlusion', new T.InterleavedBufferAttribute(attributes, 1, 4, true));
+      geometry.setIndex(new T.BufferAttribute(take(count > 65535 ? Uint32Array : Uint16Array, size), 1));
+      parts[name] = {geometry, center};
+    }
+    return parts;
+  }
+
+  const shellVertex = `
+    attribute vec4 finish;
+    attribute float occlusion;
+    varying vec3 localPoint;
+    varying vec4 surface;
+    varying vec3 normalW, positionW;
+    varying float shade;
+    void main() {
+      localPoint = position;
+      positionW = (modelMatrix * vec4(position,1.)).xyz;
+      normalW = mat3(modelMatrix) * normal;
+      shade = occlusion;
+      surface = finish;
+      gl_Position = projectionMatrix * viewMatrix * vec4(positionW,1.);
+    }`;
+  // A broad softbox on the left, a narrow rim behind the hardware and a
+  // separate reflection on machined edges. Inputs and output use sRGB.
+  const shellFragment = `
+    varying vec3 localPoint;
+    varying vec3 normalW, positionW;
+    varying vec4 surface;
+    varying float shade;
+    uniform float reveal, seated, keycap, cable, keyboard, mechanism;
+    uniform vec3 caps[3];
+
+    // Project the cap footprint away from the softbox. As the cap descends
+    // the penumbra contracts and the contact shadow deepens.
+    float capShadow(vec3 cap, float halfWidth) {
+      float h = cap.z + 4. - positionW.z;
+      vec2 offset = positionW.xy - cap.xy - vec2(.32, -.18)*h;
+      vec2 q = abs(offset) - vec2(halfWidth-1.6, 7.);
+      float edge = length(max(q,0.)) + min(max(q.x,q.y),0.) - 1.5;
+      float blur = .9 + .55*max(h,0.);
+      float cover = 1.-smoothstep(-blur,blur,edge);
+      return cover*smoothstep(-1.,3.,h)/(1.+.0017*h*h);
+    }
+    uniform vec3 paper;
+    void main() {
+      vec3 n=normalize(normalW), eye=normalize(cameraPosition-positionW);
+      vec3 reflected=reflect(-eye,n);
+      float metal=surface.a;
+      float key=max(0., dot(n, normalize(vec3(-.72,.35,1.))));
+      float fill=max(0., dot(n, normalize(vec3(.8,-.4,.36))));
+      float soft=.666+.165*n.z+.187*key+.135*fill;
+      float gloss=pow(max(0., dot(reflected,normalize(vec3(-.37,.52,.9)))),6.);
+      float strip=exp(-pow(abs(reflected.x+.32)*4.7,2.))*smoothstep(-.1,.7,reflected.z);
+      float rim=pow(1.-clamp(dot(n,eye),0.,1.),4.);
+      float ao=mix(shade,1.,keycap*(1.-seated)*.94);
+      vec3 rgb=surface.rgb*soft*ao*(1.-metal*.12);
+      rgb+=ao*(gloss*(.048+metal*.245) + strip*(.016+metal*.19) + rim*(.066+.145*metal));
+      if (keyboard > .5) {
+        if (keycap < .5) {
+          float shadow = capShadow(caps[0],11.5) + capShadow(caps[1],21.) + capShadow(caps[2],9.);
+          rgb *= 1.-min(.46,shadow*.34);
+        }
+        // A narrow reflection along the polished sleeve, a broad one on PBT.
+        float edgeLight = pow(max(0.,dot(reflected,normalize(vec3(-.72,.24,.63)))),20.);
+        float edgeStrip = exp(-abs(reflected.x+.73)*18.) * smoothstep(.08,.72,reflected.z);
+        rgb += ao * (edgeLight*.042 + mechanism*(edgeLight*.105 + edgeStrip*.13));
+        if (mechanism < .5) {
+          // Grain is fixed to the moulded plastic and fades at desk scale.
+          vec3 pos = localPoint*3.8;
+          float detail = 1.-smoothstep(.65,1.9,length(fwidth(pos)));
+          vec3 cell = fract(floor(pos)*vec3(.1031,.1030,.0973));
+          cell += dot(cell,cell.yxz+33.33);
+          float grain = fract((cell.x+cell.y)*cell.z)-.5;
+          rgb += grain*.036*detail*smoothstep(.35,.68,surface.g);
+        }
+      }
+      float grain=fract(52.982*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))))-.5;
+      rgb+=grain*.007;
+      float visibility=reveal*(1.-cable*smoothstep(220.,320.,positionW.y));
+      gl_FragColor=vec4(mix(paper,rgb,visibility),1.);
+    }`;
+
+  const planeVertex = `
+    varying vec2 coord;
+    void main(){
+      coord=uv;
+      gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);
+    }`;
+  const oledFragment = `
+    varying vec2 coord;
+    uniform sampler2D desktop, selection;
+    uniform float freeze, travel, choose, reveal, cut, lift;
+    uniform vec3 paper;
+
+    // The desktop and the selection are two real frames. Each supplies
+    // clean pixels beneath the other frame's pointer.
+    vec3 screenAt(vec2 px) {
+      vec2 uv = px / vec2(1360.,764.);
+      vec3 base = texture2D(desktop,uv).rgb;
+      vec3 picked = texture2D(selection,uv).rgb;
+      if(abs(px.x-368.)<12. && abs(px.y-409.)<13.) picked=base;
+      if(abs(px.x-439.)<12. && abs(px.y-362.)<13.) base=picked;
+      if(cut>.5) return base;
+
+      // Freeze the entire desktop, then illuminate the region under the pointer.
+      vec2 delta = abs(px-vec2(432.5,371.5))-vec2(356.,120.);
+      float panel = 1.-smoothstep(-2.,1.,max(delta.x,delta.y));
+      // Keep the live visitor graph on the very same frame as the desktop.
+      if (px.y<235. && px.x>829.) picked=base*.442;
+      vec3 shade = mix(picked,base*.442,panel);
+      vec3 rgb = mix(base, mix(shade,picked,choose*(1.-smoothstep(0.,.16,lift))), freeze);
+      vec2 pointer = mix(vec2(882.,239.),vec2(368.,409.),travel);
+      pointer.y += 52.*sin(3.141593*travel);
+      vec2 d = abs(px-pointer);
+      float crosshair = max(min(d.x,d.y)-1.65,max(d.x,d.y)-11.);
+      float aa = max(.5,fwidth(px.x)*.5);
+      float alpha = freeze*(1.-smoothstep(.0,.08,lift));
+      rgb = mix(rgb,vec3(1.),alpha*(1.-smoothstep(1.-aa,1.+aa,crosshair)));
+      return mix(rgb,vec3(.055),alpha*(1.-smoothstep(-aa,aa,crosshair)));
+    }
+    void main() {
+      if(cut<.5) {
+        gl_FragColor=vec4(mix(paper,screenAt(coord*vec2(1360.,764.)),reveal),1.);
+        return;
+      }
+      // This plane starts flush with the selected pixels. Allow space
+      // around its edges for the soft shadow as it clears the glass.
+      vec2 size=vec2(698.,227.);
+      vec2 p=(coord-.5)*(size+vec2(132.));
+      vec2 q=abs(p)-size*.5;
+      float r=11.*lift;
+      float dist=length(max(q+r,0.))+min(max(q.x,q.y)+r,0.)-r;
+      float aa=max(.55,.55*fwidth(p.x));
+      float coverage=1.-smoothstep(-aa,aa,dist);
+      vec2 b=abs(p+vec2(-1.,12.)*lift)-size*.5+22.;
+      float penumbra=7.+21.*lift;
+      float shadow=.16*(1.-smoothstep(-penumbra,penumbra*1.95,length(max(b,0.))+min(max(b.x,b.y),0.)-22.));
+      vec3 card=screenAt(vec2(432.,371.5)+clamp(p,-size*.5,size*.5));
+      card=mix(card,vec3(1.),smoothstep(-3.,-1.,dist)*.75*lift);
+      gl_FragColor=vec4(mix(vec3(.045,.065,.10),card,coverage),max(coverage,shadow*smoothstep(0.,.35,lift)));
+    }`;
+
+  async function createScene(gl) {
+    const T = window.FacetThree;
+    const image = async src => {
+      const img = new Image();
+      img.src = src;
+      await img.decode();
+      const tex = new T.Texture(img);
+      tex.needsUpdate = true;
+      return tex;
+    };
+    const [parts, desktop, selection] = await Promise.all([
+      unpack(window.facetHardware, T), ...window.facetScreens.map(image)
+    ]);
+    const renderer = new T.WebGLRenderer({canvas, context:gl});
+    renderer.setClearColor(0, 0);
+    const scene = new T.Scene();
+    const camera = new T.PerspectiveCamera(26, 1, 3, 5000);
+    camera.up.set(0,0,1);
+    const paper = new T.Vector3();
+    const value = value => ({value});
+    const meshes = {};
+    const keys = ['win','shift','s'];
+    const caps = keys.map(()=>new T.Vector3());
+    // Switch travel follows the normal of the inclined plate in Blender.
+    const tilt = .056;
+    const axisY = Math.sin(tilt), axisZ = Math.cos(tilt);
+    for (const [name, {geometry}] of Object.entries(parts)) {
+      const mechanism = name==='housings' || name.endsWith('Slider');
+      const material = new T.ShaderMaterial({
+        vertexShader:shellVertex, fragmentShader:shellFragment, side:T.DoubleSide,
+        uniforms:{paper:value(paper), reveal:value(1), seated:value(0),
+          caps:value(caps), mechanism:value(+mechanism),
+          keyboard:value(+(mechanism || name==='board' || keys.includes(name))),
+          keycap:value(+keys.includes(name)), cable:value(+(name==='lead'))}
+      });
+      const mesh = new T.Mesh(geometry,material);
+      scene.add(mesh);
+      meshes[name]=mesh;
+    }
+    const quad = new T.PlaneGeometry(1,1);
+    function plane(fragmentShader, uniforms, transparent=false) {
+      const mat = new T.ShaderMaterial({vertexShader:planeVertex, fragmentShader, uniforms,
+        transparent, depthWrite:!transparent});
+      const mesh = new T.Mesh(quad,mat);
+      scene.add(mesh);
+      return mesh;
+    }
+    const screenUniforms = {desktop:value(desktop),selection:value(selection),freeze:value(0),travel:value(0),choose:value(0),lift:value(0),paper:value(paper)};
+    const display = plane(oledFragment,{...screenUniforms, reveal:value(0),cut:value(0)});
+    display.position.set(0,10.43,329.45);
+    display.rotation.x=Math.PI/2-.033;
+    display.scale.set(592.4,332.76,1);
+    const crop = plane(oledFragment,{...screenUniforms,reveal:value(1),cut:value(1)},true);
+    const shadowFragment = `
+      varying vec2 coord;
+      uniform vec2 extent;
+      uniform float blur, radius, strength;
+      void main(){
+        vec2 p=abs((coord-.5)*(extent+blur*6.))-extent*.5+radius;
+        float d=length(max(p,0.))+min(max(p.x,p.y),0.)-radius;
+        float alpha=1.-smoothstep(-blur,blur*2.7,d);
+        gl_FragColor=vec4(.08,.095,.13,alpha*strength);
+      }`;
+    function shadow(w,h,r,b,x,y,z) {
+      const m = plane(shadowFragment,{extent:value(new T.Vector2(w,h)),blur:value(b),radius:value(r),strength:value(0)},true);
+      m.scale.set(w+b*6,h+b*6,1);
+      m.position.set(x,y,z);
+      return m;
+    }
+    const contact=[
+      [shadow(364,135,6,6,-49,-213,0),.24,'board'],[shadow(360,126,12,22,-43,-219,-.1),.115,'board'],
+      [shadow(74,114,35,7,277,-206,0),.23,'mouse'],[shadow(77,116,34,17,283,-210,-.1),.125,'mouse'],
+      [shadow(247,217,46,16,2,75,-.1),.16,'monitor'],[shadow(292,237,56,30,9,83,-.2),.08,'monitor']
+    ];
+    const under = [21,40,17].map(w=>shadow(w,14,4,5,0,0,0));
+    const start=[[-39,-4.5,4.65],[-.5,0,7.2],[36.4,4,10.8]];
+    const attitudes=[[-.012,-.038,-.045],[-.027,.023,.012],[.046,-.093,.092]];
+    const reveal=(mesh,a)=>{
+      mesh.visible=a>.001;
+      mesh.material.uniforms.reveal.value=a;
+    };
+    function resize(){
+      const w=view.clientWidth,h=view.clientHeight;
+      if(!w||!h)return;
+      renderer.setPixelRatio(Math.min(2,devicePixelRatio,Math.sqrt(1850000/(w*h))));
+      renderer.setSize(w,h,false);
+      camera.aspect=w/h;
+      camera.updateProjectionMatrix();
+    }
+    function draw(t) {
+      const a=ease(t,0,.29), dock=ease(t,.103,.293), rise=ease(t,.061,.274);
+      const board=ease(t,.09,.235);
+      const pull=cameraEase(t,.421,.632+pullExtra);
+      const desk=ease(pull,.19,.86);
+      const approach=cameraEase(t,zoomStart,zoomEnd);
+      const lift=cameraEase(t,liftStart,liftEnd);
+      const disappear=1-ease(lift,.08,.91);
+      const foreground=1-ease(approach,.23,.8);
+      const dark=document.documentElement.dataset.theme==='dark';
+      if(dark)paper.set(.071,.078,.09);
+      else paper.set(.9255,.9333,.9412);
+      const base=-178, center=-244;
+      const boardZ=-69*(1-rise);
+      const boardOpacity=board*foreground;
+      meshes.board.position.z=meshes.housings.position.z=boardZ;
+      reveal(meshes.board,boardOpacity);
+      reveal(meshes.housings,boardOpacity);
+      for(let j=0;j<3;j++){
+        const key=keys[j],mesh=meshes[key],dest=parts[key].center;
+        // Win clears the front of the wide Shift cap before crossing it.
+        // Line the stems up before the last vertical part of the drop.
+        const seat=ease(t,.112+.009*j,.232+.013*j);
+        const row=j===0 ? ease(t,.012,.126) : seat;
+        const fall=ease(t,.149+.01*j,.27+.012*j);
+        const depth=3.78*(ease(t,.326+.022*j,.369+.021*j)-ease(t,.451+.006*j,.51+.006*j));
+        const slider=meshes[key+'Slider'];
+        const travelY=axisY*depth, travelZ=-axisZ*depth;
+        slider.position.set(0,travelY,boardZ+travelZ);
+        reveal(slider,boardOpacity);
+        const [x,y,z]=start[j],[rx,ry,rz]=attitudes[j];
+        const high=1-fall;
+        mesh.position.set(dest[0]*seat+(base+x)*(1-seat),
+          dest[1]*row+(center+y)*(1-row)+travelY,
+          dest[2]+high*(z+40)+Math.sin(seat*Math.PI)*(5+j*1.7)+travelZ);
+        mesh.rotation.set(rx*(1-seat),
+          (ry+(1-j)*.16*Math.sin(seat*Math.PI))*(1-seat),rz*(1-seat)+(j-1)*.14*Math.sin(Math.PI*seat));
+        caps[j].copy(mesh.position);
+        mesh.material.uniforms.seated.value=fall;
+        reveal(mesh,foreground);
+        under[j].position.set(mesh.position.x+1.6,mesh.position.y-.5,mesh.position.z-z-2);
+        under[j].material.uniforms.strength.value=(1-board)*.21;
+        under[j].visible=board<1;
+      }
+      reveal(meshes.mouse,desk*foreground);
+      reveal(meshes.lead,desk*foreground);
+      reveal(meshes.monitor,desk*disappear);
+      for(const [m,opacity,name] of contact) {
+        const amount=meshes[name].material.uniforms.reveal.value;
+        m.visible=amount>.001;
+        m.material.uniforms.strength.value=amount*opacity;
+        if(name==='board')m.position.z=meshes.board.position.z-.08;
+      }
+      reveal(display,desk*disappear);
+      screenUniforms.freeze.value=ease(t,.836,.932);
+      screenUniforms.travel.value=ease(t,.956,1.195);
+      screenUniforms.choose.value=ease(t,1.039,1.134);
+      screenUniforms.lift.value=lift;
+
+      // Match the source rectangle in the tilted screen's local coordinates.
+      const unit=592.4/1360;
+      const panelZ=329.45-10.5*unit*Math.cos(.033);
+      crop.visible=lift>0;
+      crop.position.set(-248*unit*(1-lift),10.02-122*lift,panelZ+(348-panelZ)*lift);
+      crop.rotation.x=display.rotation.x;
+      const pitchScale=unit*(1+.72*lift);
+      crop.scale.set(830*pitchScale,359*pitchScale,1);
+
+      // Interpolate framing logarithmically to keep the retreat from the keys even.
+      const press=ease(t,.27,.428)*(1-pull);
+      const yaw=-.335-.125*a+.174*pull+.286*approach+.056*press;
+      const pitch=.69+.235*a-.523*pull-.369*approach-.108*press;
+      const pan=pull*(.57+.43*pull);
+      const cx=base-6*a+184*pan, cy=center-3*a+197*pan+60.8*approach-5*Math.sin(Math.PI*a);
+      const cz=74-48*dock+185*pull+118.45*approach-46*Math.sin(Math.PI*pull);
+      // The transparent opening still uses this exact 124:72 camera gate.
+      const width=(124+25*a+9*Math.sin(a*Math.PI))*Math.pow(945/149,pull)*Math.pow(698/945,approach)*(1+.12*lift);
+      const height=(72+26*a)*Math.pow(679/98,pull)*Math.pow(413/679,approach)*(1+.12*lift);
+      const span=Math.max(height,width/camera.aspect)*(1-.078*press);
+      // Preserve the still's perspective as well as its size, even if the
+      // canvas is narrower than the render. Blend into the existing dolly.
+      const framing=88+(span-88)*a;
+      camera.zoom=framing/span;
+      const radius=framing/(2*Math.tan(13*Math.PI/180));
+      camera.near=radius*.11;
+      camera.far=radius+1800;
+      camera.updateProjectionMatrix();
+      camera.position.set(cx+radius*Math.sin(yaw)*Math.cos(pitch),
+        cy-radius*Math.cos(yaw)*Math.cos(pitch),cz+radius*Math.sin(pitch));
+      camera.lookAt(cx,cy,cz);
+      renderer.render(scene,camera);
+    }
+    resize();
+    // Include the transparent selection plane before the first scroll.
+    // It uses a different shader program from the opaque monitor.
+    await renderer.compileAsync(scene, camera);
+    return {draw,resize};
+  }
+
+  const stage = story.querySelector('.stage');
+  const posters = ['shortcut','desk-board','desk-board','desk-wide','zones','zones'];
+  const fills = [];
+  let scene, pending = false, frame, lastTime, active = -1;
+  let start, end, distance, target = 0, progress = 0, velocity = 0;
+  let offscreen = false;
+
+  function caption(t) {
+    const index = boundaries.findLastIndex(p => p <= t);
+    if (active !== index) {
+      captions.forEach((el,i) => {
+        el.inert = i !== index;
+        el.hidden = false;
+      });
+      steps.forEach((el,i) => {
+        if (index === i) el.setAttribute('aria-current','step');
+        else el.removeAttribute('aria-current');
+      });
+      next.href = steps[index+1]?.hash || '#features';
+      next.querySelector('span').textContent = ['Scroll to explore','Press the keys','See the setup','Select the chart','Copy the chart','Explore features'][index];
+      if (!scene) {
+        if (still.dataset.pose !== posters[index]) still.src = 'media/' + posters[index] + '.webp';
+        still.dataset.pose = posters[index];
+        view.classList.toggle('still-scene', index !== 0);
+      }
+      view.classList.toggle('still-chart', !scene && index === 5);
+      active = index;
+    }
+    view.classList.toggle('copied', t >= liftEnd);
+    for(const [i,link] of steps.entries()){
+      const fill = i===0 ? 1 : clamp((t-stops[i-1])/(stops[i]-stops[i-1]));
+      if (fills[i] === fill) continue;
+      fills[i] = fill;
+      link.style.setProperty('--fill',fill);
+    }
+  }
+
+  function tick(now) {
+    frame = 0;
+    // Exact critically damped spring, in seconds, so fast reversals preserve velocity.
+    const dt = Math.min(.09,Math.max(0,(now-lastTime)/1000));
+    lastTime = now;
+    const elapsed = progress*duration;
+    const pull = ease(elapsed,.41,.5)*(1-ease(elapsed,.8,stops[3]));
+    const zoom = ease(elapsed,zoomStart,zoomStart+.07)*(1-ease(elapsed,zoomEnd-.07,zoomEnd));
+    const copy = ease(elapsed,liftStart,liftStart+.05)*(1-ease(elapsed,liftEnd-.05,liftEnd));
+    const damping = 19-5*(pull+zoom+copy);
+    const error = progress-target, v = velocity+damping*error;
+    const decay = Math.exp(-damping*dt);
+    progress = target+(error+v*dt)*decay;
+    velocity = (velocity-v*damping*dt)*decay;
+    if (Math.abs(progress-target)<.00003 && Math.abs(velocity)<.001) {
+      progress = target;
+      velocity = 0;
+    }
+    const t = clamp(progress)*duration;
+    caption(t);
+    if (offscreen) return;
+    if (scene) {
+      scene.draw(t);
+      if (!view.classList.contains('ready')) view.classList.add('ready');
+    }
+    if (progress!==target || velocity) frame=requestAnimationFrame(tick);
+  }
+  function schedule() {
+    if (!frame) {
+      lastTime = performance.now();
+      frame = requestAnimationFrame(tick);
+    }
+  }
+  function scroll() {
+    const value = reduced.matches ? 0 : clamp((scrollY-start)/distance);
+    const past = scrollY >= end;
+    if(value===target && past===offscreen) return;
+    target=value;
+    offscreen=past;
+    if (past) {
+      progress=target;
+      velocity=0;
+    }
+    schedule();
+  }
+  function measure() {
+    const offset=Math.max(0,-parseFloat(getComputedStyle(stage).top)||0);
+    start=story.getBoundingClientRect().top+scrollY+offset;
+    end=start-offset+story.offsetHeight;
+    distance=Math.max(1,story.offsetHeight-stage.offsetHeight);
+    for(const [i,mark] of [...story.querySelectorAll('.mark')].entries())
+      mark.style.top=(offset+distance*stops[i+1]/duration)+'px';
+    scroll();
+    progress=target;
+    velocity=0;
+    scene?.resize();
+    schedule();
+  }
+  function script(name) {
+    return new Promise((resolve, reject) => {
+      const element = document.createElement('script');
+      element.src = 'media/' + name + '.js';
+      element.onload = resolve;
+      element.onerror = reject;
+      document.head.append(element);
+    });
+  }
+  async function load() {
+    if (scene || pending || reduced.matches) return;
+    pending=true;
+    try {
+      const gl=canvas.getContext('webgl2',{alpha:true,antialias:true,powerPreference:'high-performance'});
+      if (!gl) return;
+      await Promise.all([
+        window.FacetThree || script('three'),
+        window.facetHardware || script('hardware')
+      ]);
+      if (gl.isContextLost() || reduced.matches) return;
+      scene=await createScene(gl);
+      active=-1;
+      measure();
+    } catch (error) {
+      console.warn('Using the stills for the shortcut sequence.',error);
+    } finally { pending=false; }
+  }
+  canvas.addEventListener('webglcontextlost',event=>{
+    event.preventDefault();
+    scene=null;
+    active=-1;
+    view.classList.remove('ready');
+    schedule();
+  });
+  canvas.addEventListener('webglcontextrestored', load);
+  addEventListener('scroll',scroll,{passive:true});
+  addEventListener('resize',measure);
+  new ResizeObserver(measure).observe(story);
+  new MutationObserver(schedule).observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
+  reduced.addEventListener('change',()=>{ measure(); load(); });
+  measure();
+  // Defer the model when a direct link opens well below the story.
+  const warmup = new IntersectionObserver(entries => {
+    if (!entries.at(-1).isIntersecting) return;
+    warmup.disconnect();
+    requestAnimationFrame(load);
+  }, {rootMargin:'480px'});
+  warmup.observe(story);
+})();

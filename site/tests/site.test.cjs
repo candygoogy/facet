@@ -1,0 +1,205 @@
+const assert = require('node:assert/strict');
+const { readFileSync, statSync } = require('node:fs');
+const { join } = require('node:path');
+const { test } = require('node:test');
+const { pathToFileURL } = require('node:url');
+const { chromium, firefox, webkit } = require('playwright');
+
+const {render, releaseData, benchmarkData} = require('../build.cjs');
+const readme = readFileSync(join(__dirname, '..', '..', 'README.md'), 'utf8');
+const comparison = benchmarkData(readme);
+const root = join(__dirname, '..', 'dist');
+const file = name => pathToFileURL(join(root, name)).href;
+const read = name => readFileSync(join(root, name), 'utf8');
+const origin = 'https://facet.candygoogy.dev/';
+const pages = new Map([['index.html', origin], ['how-we-tested.html', origin + 'how-we-tested']]);
+
+function release(version) {
+  return {
+    tag_name: 'v' + version, draft: false, prerelease: false,
+    assets: [{name:'facet-setup-' + version + '.exe', state:'uploaded', size:7864320}]
+  };
+}
+
+test('changing the release updates the download without relabeling historical results', () => {
+  for (const version of ['0.1.9','1.10.100','23.45.67']) {
+    const pages = render(readme, release(version));
+    const home = pages['index.html'];
+    const url = 'https://github.com/candygoogy/facet/releases/download/v' + version + '/facet-setup-' + version + '.exe';
+    assert.equal(home.split(url).length - 1, 3);
+    assert.ok(home.includes('v' + version + ' · 7.50 MiB'));
+    assert.ok(home.includes('/releases/tag/v' + version + '"'));
+    assert.ok(home.includes('"softwareVersion": "' + version + '"'));
+    assert.ok(pages['how-we-tested.html'].includes('/tree/v' + comparison.tested + '"'));
+  }
+});
+
+test('drafts, missing assets and malformed benchmarks fail the build', () => {
+  const valid = release('1.0.0');
+  for (const change of [{draft:true},{prerelease:true},{assets:[]},{tag_name:'v1.0.1'},{tag_name:'nightly'}]) {
+    assert.throws(() => releaseData(readme, {...valid,...change}));
+  }
+  for (const change of [{size:0},{size:-1},{size:1.5},{state:'new'}]) {
+    const assets = [{...valid.assets[0], ...change}];
+    assert.throws(() => releaseData(readme, {...valid, assets}));
+  }
+  assert.throws(() => benchmarkData(readme.replace('→ capture screen visible', '→ unknown')));
+  assert.throws(() => benchmarkData(readme.replace('→ image on clipboard', '→ unknown')));
+  assert.throws(() => benchmarkData(readme.replace('4K, 240 Hz, idle PC', '4K, 144 Hz, idle PC')));
+});
+
+test('new measurements reach both pages and the chart scale still fits', () => {
+  for (const ms of [0.1,8,33.2,400,1170]) {
+    const updated = readme.replace(/(→ capture screen visible\*\* \(warm, [0-9]+ presses\) \| \*\*)[\d.]+ ms/, (_, prefix) => prefix + ms + ' ms');
+    const result = render(updated, release('1.2.3'));
+    assert.ok(result['index.html'].includes('<strong>' + ms + ' ms</strong> with Facet'));
+    assert.ok(result['how-we-tested.html'].includes('Warm</span></th><td>' + ms + ' ms</td>'));
+    const [opening] = JSON.parse(benchmarkData(updated).timings);
+    assert.equal(opening.values[0][0], ms);
+    assert.ok(opening.limit >= ms);
+  }
+});
+
+test('both pages are discoverable and their local links resolve', () => {
+  assert.ok(read('robots.txt').includes('Sitemap: ' + origin + 'sitemap.xml'));
+  const urls = Array.from(read('sitemap.xml').matchAll(/<loc>(.*?)<\/loc>/g), m => m[1]);
+  assert.deepEqual(urls, [...pages.values()]);
+  for (const [name, canonical] of pages) {
+    const html = read(name);
+    assert.ok(html.includes('rel="canonical" href="' + canonical + '"'));
+    const ids = Array.from(html.matchAll(/\bid="([^"]+)"/g), m => m[1]);
+    assert.equal(ids.length, new Set(ids).size);
+    for (const [, ref] of html.matchAll(/(?:src|href|poster)="([^"]+)"/g)) {
+      if (ref.startsWith('https://')) continue;
+      const [path, id] = ref.split('#');
+      if (path) assert.ok(statSync(join(root, path)).isFile(), path);
+      if (id) assert.ok(read(path || name).includes('id="' + id + '"'), ref);
+    }
+    const meta = JSON.parse(html.match(/<script type="application\/ld\+json">([^<]+)<\/script>/)[1]);
+    assert.equal(meta.url, canonical);
+    assert.equal(new URL(meta.image).origin, new URL(origin).origin);
+    assert.ok(statSync(join(root, new URL(meta.image).pathname)).size > 0);
+    for (const tag of ['og:image', 'twitter:image']) {
+      assert.ok(html.includes('="' + tag + '" content="' + meta.image + '"'));
+    }
+    if (name === 'index.html') {
+      assert.equal(meta['@type'], 'SoftwareApplication');
+      assert.ok(html.includes('href="' + meta.downloadUrl + '"'));
+      assert.ok(meta.downloadUrl.includes('/v' + meta.softwareVersion + '/'));
+    }
+  }
+});
+
+test('the first view stays light and every demo has both video formats', () => {
+  const size = path => statSync(join(root, path)).size;
+  const initial = ['index.html','common.js','site.js','motion.js','style.css',
+    'media/manrope.woff2','media/facet.png','media/shortcut.webp','media/zones.webp'];
+  assert.ok(initial.reduce((n, path) => n + size(path), 0) < 400 * 1024);
+  const demos = Array.from(read('index.html').matchAll(/data-demo="(\w+)"/g), m => m[1]);
+  assert.equal(demos.length, 5);
+  for (const name of demos) {
+    for (const ext of ['webp','mp4','webm']) {
+      const bytes = size('media/' + name + '.' + ext);
+      assert.ok(bytes > 0 && bytes < 2 * 1024 * 1024, name + '.' + ext);
+    }
+  }
+});
+
+for (const engine of [chromium, firefox, webkit]) {
+  test(engine.name() + ' navigation, story, demos and comparison', async t => {
+    // On Windows the headless shell uses software WebGL. Use the actual GPU there.
+    const browser = await engine.launch({headless: engine !== chromium || process.platform !== 'win32'});
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: {width:440,height:956}, hasTouch:true });
+    page.setDefaultTimeout(20000);
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    const jump = id => page.evaluate(id => {
+      document.getElementById(id).scrollIntoView({behavior:'instant'});
+    }, id);
+    const atStep = async id => {
+      await jump(id);
+      await page.waitForFunction(id => document.querySelector('[aria-current=step]').hash === '#' + id, id);
+    };
+
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
+    await atStep('press');
+    const space = await page.evaluate(() => {
+      const box = selector => document.querySelector(selector).getBoundingClientRect();
+      const text = box('.stage article:not([inert])');
+      return [text.top - box('header').bottom, box('.visual').top - text.bottom];
+    });
+    for (const gap of space) assert.ok(gap > 10 && gap < 120, 'phone gap ' + gap);
+    await atStep('copied');
+    await page.waitForSelector('.visual.copied');
+
+    const menu = page.locator('#menu');
+    const nav = page.locator('nav');
+    await menu.tap();
+    await nav.waitFor({state:'visible'});
+    assert.equal(await menu.getAttribute('aria-expanded'), 'true');
+    const download = page.locator('.menu-download');
+    assert.ok((await download.boundingBox()).height >= 44);
+    await page.touchscreen.tap(200, 820);
+    await nav.waitFor({state:'hidden'});
+    await menu.press('Enter');
+    assert.ok(await page.evaluate(() => document.activeElement === document.querySelector('nav a')));
+    await page.keyboard.press('Escape');
+    assert.ok(await menu.evaluate(el => document.activeElement === el));
+    await menu.tap();
+    await page.locator('nav a[href="#features"]').tap();
+    await nav.waitFor({state:'hidden'});
+    await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
+
+    for (const [width, height] of [[320,568],[844,390],[390,844],[730,1820],[1440,900]]) {
+      await page.setViewportSize({width,height});
+      await jump('features');
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await page.evaluate(() => {
+        for (const button of document.querySelectorAll('[data-demo]')) button.click();
+      });
+      await page.waitForFunction(() => {
+        const video = document.querySelector('video');
+        return !video.paused && video.currentTime > 0 && !document.querySelector('.frame');
+      });
+      assert.equal(await page.locator('video').getAttribute('aria-describedby'), 'record-info');
+    }
+
+    await page.locator('.movie').click();
+    await page.locator('[data-demo=pin]').click();
+    await page.locator('.frame').waitFor({state:'detached'});
+    assert.ok(await page.locator('video').evaluate(video => video.paused));
+    await jump('speed');
+    await page.locator('.settings label').click();
+    await page.locator('.metric button:last-child').click();
+    const idle = [comparison.copyIdleFacet,comparison.copyIdleSnip].map(ms => ms + ' ms');
+    assert.deepEqual(await page.locator('.reading strong').allTextContents(), idle);
+    await jump('faq');
+    await page.locator('summary').first().click();
+    await page.locator('summary').nth(1).click();
+    assert.equal(await page.locator('details[open]').count(), 1);
+    await page.locator('.resources a:first-child').click();
+    await page.waitForSelector('.method table');
+    assert.equal(await page.locator('tbody tr').count(), 4);
+    await page.setViewportSize({width:320,height:568});
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await menu.tap();
+    await download.tap();
+    await page.waitForURL(/index\.html#get$/);
+    assert.deepEqual(errors, []);
+  });
+}
+
+test('reduced motion skips the 3D bundle and autoplay', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ reducedMotion:'reduce' });
+  const requests = [];
+  page.on('request', request => requests.push(request.url()));
+  await page.goto(file('index.html'));
+  await page.locator('nav a[href="#features"]').click();
+  await page.locator('video').waitFor();
+  assert.ok(await page.locator('video').evaluate(el => el.paused));
+  assert.deepEqual(requests.filter(u => /\/(hardware|three)\.js$/.test(u)), []);
+});

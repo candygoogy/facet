@@ -239,6 +239,12 @@ cargo xtask check
 
 The installer is built with `installer\build.ps1` and [Inno Setup](https://jrsoftware.org/isinfo.php) 6. [CONTRIBUTING.md](CONTRIBUTING.md) has the code rules, a map of the crates, and the tests and benchmarks that take over the screen. Bug reports are welcome under [Issues](https://github.com/candygoogy/facet/issues).
 
+## Website
+
+The [website](site/) reads the comparison table above so its charts stay tied to the version we tested. The [site workflow](.github/workflows/site.yml) gets the download link and file size from the latest stable GitHub release.
+
+To preview the site locally with Node.js 26, run `node site/build.cjs` from the repository root and open `site/dist/index.html`. To test both pages, run `npm ci`, `npx playwright install chromium firefox webkit` and `npm test` from `site/`.
+
 ## Licence
 
 Licensed under either of
