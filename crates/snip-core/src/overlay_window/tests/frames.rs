@@ -2146,13 +2146,7 @@ fn trim_idle_releases_selection_line_and_underlay_surfaces_and_rewarms_cleanly()
 fn late_pointer_free_picture_commits_atomically_with_line_and_bands() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, false);
-    let mut frozen = grey_frozen(&mut overlay, &layout);
-    frozen
-        .clean_later(0, Some(white(&layout)), Duration::from_millis(80))
-        .unwrap();
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     end_fades(&mut overlay);
 
     overlay.state.borrow_mut().on_down(at(100, 120));
@@ -2163,8 +2157,9 @@ fn late_pointer_free_picture_commits_atomically_with_line_and_bands() {
         Some(rect(100, 120, 501, 421))
     );
 
-    // Clear recorded commits, simulate a queued move before the replacement picture arrives,
-    // wait for the replacement to become ready, and invoke `take_clean()`.
+    // The first turn pumps messages and could consume an early replacement.
+    // Start the worker only once the second move is queued.
+    let (tx, ready) = std::sync::mpsc::channel();
     {
         let mut state = overlay.state.borrow_mut();
         let w = &mut state.windows[0];
@@ -2172,21 +2167,22 @@ fn late_pointer_free_picture_commits_atomically_with_line_and_bands() {
         w.signal_taken = false;
         w.vblank.forget_rate();
         state.on_move(at(700, 520), true);
+        let frozen = state.session.as_mut().unwrap().frozen.as_mut().unwrap();
+        frozen
+            .clean_later(0, Some(white(&layout)), Duration::ZERO)
+            .unwrap();
+        frozen.notify_clean(move || {
+            let _ = tx.send(());
+        });
     }
     let paints_before = overlay.state.borrow().windows[0].picture_paints;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        overlay.state.borrow_mut().take_clean();
-        if overlay.state.borrow().windows[0].picture_paints > paints_before
-            || Instant::now() >= deadline
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    ready
+        .recv_timeout(Duration::from_secs(2))
+        .expect("replacement picture did not arrive before deadline");
+    overlay.state.borrow_mut().take_clean();
     assert!(
         overlay.state.borrow().windows[0].picture_paints > paints_before,
-        "replacement picture did not arrive before deadline"
+        "the ready picture must repaint the overlay"
     );
 
     let commits = overlay.state.borrow().windows[0].stack.commits();
