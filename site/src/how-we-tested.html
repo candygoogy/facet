@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Facet vs. Snipping Tool · How we tested capture speed</title>
+  <meta name="description" content="Compare screenshot and clipboard times for Facet and Snipping Tool on Windows 11. See the hardware, timing method and results for warm and idle runs.">
+  <link rel="canonical" href="https://facet.candygoogy.dev/how-we-tested">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Facet">
+  <meta property="og:title" content="Facet vs. Snipping Tool · How we tested capture speed">
+  <meta property="og:description" content="Compare screenshot and clipboard times for Facet and Snipping Tool on Windows 11. See the hardware, timing method and results for warm and idle runs.">
+  <meta property="og:url" content="https://facet.candygoogy.dev/how-we-tested">
+  <meta property="og:image" content="https://facet.candygoogy.dev/og-testing.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="How we tested Facet and Snipping Tool with the Windows, Shift and S keys.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Facet vs. Snipping Tool · How we tested capture speed">
+  <meta name="twitter:description" content="Compare screenshot and clipboard times for Facet and Snipping Tool on Windows 11. See the hardware, timing method and results for warm and idle runs.">
+  <meta name="twitter:image" content="https://facet.candygoogy.dev/og-testing.jpg">
+  <meta name="twitter:image:alt" content="How we tested Facet and Snipping Tool with the Windows, Shift and S keys.">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Facet vs. Snipping Tool · How we tested capture speed",
+    "description": "Compare screenshot and clipboard times for Facet and Snipping Tool on Windows 11. See the hardware, timing method and results for warm and idle runs.",
+    "url": "https://facet.candygoogy.dev/how-we-tested",
+    "image": "https://facet.candygoogy.dev/og-testing.jpg",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "Facet",
+      "url": "https://facet.candygoogy.dev/",
+      "softwareVersion": "{{tested}}",
+      "operatingSystem": "Windows 11"
+    }
+  }
+  </script>
+  <link rel="apple-touch-icon" href="media/facet.png">
+  <link rel="icon" href="media/facet.ico">
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let choice;
+      try { choice = localStorage.getItem('facet-theme'); } catch {}
+      const auto = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      root.dataset.choice = ['light','dark'].includes(choice) ? choice : 'system';
+      root.dataset.theme = root.dataset.choice === 'system' ? auto : choice;
+    })();
+  </script>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="common.js"></script>
+</head>
+<body class="testing">
+<svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="system" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 1 1 0 17Z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="win" viewBox="0 0 20 20"><path stroke="none" fill="currentColor" d="M1 1h8.4v8.4H1zM10.6 1H19v8.4h-8.4zM1 10.6h8.4V19H1zM10.6 10.6H19V19h-8.4z"/></symbol>
+  <symbol id="out" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+  <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v18m-7-7 7 7 7-7"/></symbol>
+  <symbol id="moon" viewBox="0 0 24 24"><path d="M20.7 14a9 9 0 0 1-10.8-11A9.1 9.1 0 1 0 20.7 14Z"/></symbol>
+  <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5m13 13L20 20M4 20l1.5-1.5m13-13L20 4"/></symbol>
+</svg>
+<a class="skip" href="#results-title">Skip to results</a>
+<header>
+  <button class="dismiss" type="button" aria-label="Dismiss navigation" tabindex="-1"></button>
+  <div class="wrap bar">
+    <a class="brand" href="index.html" aria-label="Facet home"><img width="32" height="32" src="media/facet.png" alt="">Facet</a>
+    <nav id="nav" aria-label="Main">
+      <a href="index.html#capture">How it works</a>
+      <a href="index.html#features">Features</a>
+      <a href="index.html#speed">Speed</a>
+      <a href="index.html#faq">FAQ</a>
+      <a class="menu-download btn" href="index.html#get"><svg aria-hidden="true"><use href="#win"/></svg>Download for Windows</a>
+    </nav>
+    <div class="actions">
+      <button id="theme" class="disc" aria-label="Theme">
+        <svg aria-hidden="true"><use href="#system"/></svg>
+        <span class="hint" aria-hidden="true"></span>
+      </button>
+      <a class="compact btn" href="index.html#get"><svg aria-hidden="true"><use href="#win"/></svg>Download</a>
+      <button id="menu" class="disc" aria-expanded="false" aria-controls="nav" aria-label="Open navigation"><span></span></button>
+    </div>
+  </div>
+</header>
+<main id="top" class="method wrap">
+  <a class="source" href="index.html#speed"><svg><use href="#down"/></svg>Back to the comparison</a>
+  <h1>How we tested.</h1>
+  <p class="lead">We compared Facet and Snipping Tool on the same Windows 11 PC. We timed how quickly each app opened its capture screen and how soon the image was ready to paste.</p>
+  <section aria-labelledby="results-title">
+    <h2 id="results-title">Results</h2>
+    <p>These are the median times for Facet {{tested}} and Windows Snipping Tool {{snipping}} on one PC. Lower times are faster.{{comparisonNote}}</p>
+    <table>
+      <caption>Time in milliseconds</caption>
+      <thead><tr><th scope="col">Measurement</th><th scope="col">Facet</th><th scope="col">Snipping Tool</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Capture <span>Warm</span></th><td>{{warmFacet}} ms</td><td>{{warmSnip}} ms</td></tr>
+        <tr><th scope="row">Capture <span>After 15 s idle</span></th><td>{{idleFacet}} ms</td><td>{{idleSnip}} ms</td></tr>
+        <tr><th scope="row">Clipboard <span>Warm</span></th><td>{{copyFacet}} ms</td><td>{{copySnip}} ms</td></tr>
+        <tr><th scope="row">Clipboard <span>After 15 s idle</span></th><td>{{copyIdleFacet}} ms</td><td>{{copyIdleSnip}} ms</td></tr>
+      </tbody>
+    </table>
+    <p>We also looked at the slower captures. Across warm runs, 95% of capture screens appeared within {{p95Facet}} ms in Facet and {{p95Snip}} ms in Snipping Tool. After a 15-second pause, those figures were {{p95IdleFacet}} ms and {{p95IdleSnip}} ms.</p>
+  </section>
+  <section aria-labelledby="timers-title">
+    <h2 id="timers-title">What the timers include</h2>
+    <h3>Opening the capture screen</h3>
+    <p>The test sends <kbd>Win + Shift + S</kbd> through the Windows SendInput API. It stops the first timer when Windows Desktop Duplication returns the first frame showing a dimmed screen. This measures when the frame becomes available to Windows. The monitor’s own response time is outside the measurement.</p>
+    <h3>Copying the selection</h3>
+    <p>The test drags a rectangle and starts a second timer when it confirms the selection. It stops when the image reaches the clipboard. The time spent drawing the rectangle and pasting into another app is excluded.</p>
+  </section>
+  <section aria-labelledby="setup-title">
+    <h2 id="setup-title">Test setup</h2>
+    <dl>
+      <div><dt>Operating system</dt><dd>Windows 11, build {{windowsBuild}}</dd></div>
+      <div><dt>Processor</dt><dd>{{cpu}}</dd></div>
+      <div><dt>Graphics</dt><dd>{{gpu}}</dd></div>
+      <div><dt>Display</dt><dd>One 4K monitor at 240 Hz</dd></div>
+    </dl>
+    <p>Both apps ran at normal priority with all cores available. The PC was otherwise idle. Facet used its defaults. Snipping Tool used Rectangle mode with Quick markup off and automatic copying on.</p>
+    <h3>Warm and idle runs</h3>
+    <p>Warm runs repeated the shortcut in succession. Idle runs left 15 seconds between presses. We pooled {{warmRuns}} warm runs and {{idleRuns}} idle runs for Facet. Snipping Tool completed {{snipWarmRuns}} warm and {{snipIdleRuns}} idle runs. Both tools captured on every press.</p>
+    <p>Hardware, display settings and background activity can all affect these times. To inspect the test, look for <code>cargo xtask bench</code> in the <a href="https://github.com/candygoogy/facet/tree/v{{tested}}">source for the tested release</a>.</p>
+  </section>
+  <a class="source" href="index.html#speed"><svg><use href="#down"/></svg>Back to the comparison</a>
+</main>
+<footer>
+  <div class="wrap">
+    <a class="brand" href="index.html"><img width="32" height="32" src="media/facet.png" alt="">Facet</a>
+    <div class="resources">
+      <a href="index.html">Overview</a>
+      <a href="https://github.com/candygoogy/facet">GitHub <svg><use href="#out"/></svg></a>
+      <a href="https://github.com/candygoogy/facet/issues">Report an issue <svg><use href="#out"/></svg></a>
+    </div>
+    <a class="back" href="#top" aria-label="Back to top" title="Back to top"><svg><use href="#down"/></svg></a>
+  </div>
+</footer>
+</body>
+</html>
