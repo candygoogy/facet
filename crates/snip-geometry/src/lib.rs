@@ -17,8 +17,9 @@ pub use bitmap::Bitmap;
 pub use freeform::{ClosedPath, FreeformPath};
 pub use layout::{Layout, LayoutError, Monitor, MonitorId};
 pub use magnetic::{
-    NUDGE_RELEASE_DIP, SAMPLE_LEN_DIP, SLOW_SPEED_DIP_PER_S, SNAP_REACH_DIP, SnapGate, SnapResult,
-    StartSnapResult, luma_bgra, snap_corner, snap_edges, snap_start_point,
+    NUDGE_RELEASE_DIP, SAMPLE_LEN_DIP, SLOW_SPEED_DIP_PER_S, SNAP_REACH_DIP, SnapAxes, SnapGate,
+    SnapResult, StartSnapResult, luma_bgra, snap_corner, snap_edges, snap_edges_on,
+    snap_start_point,
 };
 pub use pin::{
     PIN_DETENT_UNITS, PIN_GRAB_DIP, PIN_MAX_ZOOM, PIN_MIN_OPACITY, PIN_MIN_SIDE_DIP,
@@ -36,3 +37,21 @@ pub use zones::{
     OccludeScratch, RawPart, Zone, ZoneKind, ZoneLevel, ZoneScale, ZoneTree,
     clip_parts_to_ancestors, occlude_rect_at, occlude_rects, zone_large_enough,
 };
+
+#[cfg(test)]
+mod fixtures {
+    use super::{Point, Rect};
+
+    pub(super) fn point(x: i32, y: i32) -> Point {
+        Point { x, y }
+    }
+
+    pub(super) fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+}

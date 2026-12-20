@@ -590,19 +590,37 @@ pub(crate) fn tooltip_below(c: &Control, scale: u32, bounds: Rect) -> Option<Too
     if text.is_empty() {
         return None;
     }
-    let (w, h) = sized(text, scale);
+    Some(control_tip(
+        Cow::Borrowed(text),
+        c.rect,
+        true,
+        scale,
+        bounds,
+    ))
+}
+
+/// Prefer the side away from the adjacent toolbar and flip if it won't fit.
+pub(super) fn control_tip(
+    text: Cow<'static, str>,
+    rect: Rect,
+    prefer_below: bool,
+    scale: u32,
+    bounds: Rect,
+) -> Tooltip {
+    let (w, h) = sized(&text, scale);
     let gap = dip_to_px(BELOW_DIP, scale);
-    let x = (c.rect.left + c.rect.right) / 2 - w / 2;
-    let below = c.rect.bottom + gap;
-    let y = if below + h <= bounds.bottom {
+    let x = (rect.left + rect.right) / 2 - w / 2;
+    let below = rect.bottom + gap;
+    let above = rect.top - gap - h;
+    let y = if below + h <= bounds.bottom && (prefer_below || above < bounds.top) {
         below
     } else {
-        c.rect.top - gap - h
+        above
     };
     let x = x.clamp(bounds.left, (bounds.right - w).max(bounds.left));
     let y = y.clamp(bounds.top, (bounds.bottom - h).max(bounds.top));
-    Some(Tooltip {
-        text: Cow::Borrowed(text),
+    Tooltip {
+        text,
         rect: Rect {
             left: x,
             top: y,
@@ -610,7 +628,7 @@ pub(crate) fn tooltip_below(c: &Control, scale: u32, bounds: Rect) -> Option<Too
             bottom: y + h,
         },
         crumb: None,
-    })
+    }
 }
 
 /// A tooltip saying `text`, sized as a button's ([`tooltip_for`]), centred across at `x`,
@@ -713,16 +731,37 @@ mod tests {
     use crate::controls::paint::contrast_theme;
     use crate::renderer::Backend;
 
+    const PANEL_TEXT: &str = "Window \u{203a} Panel \u{203a} Image 350 \u{d7} 350";
+    const BUTTON_TEXT: &str = "Edge \u{203a} Panel \u{203a} Button 320 \u{d7} 48";
+
+    fn sample_crumb(text: &str, picked: &str, size: &str) -> Crumb {
+        let start = text.find(picked).unwrap() as u16;
+        Crumb {
+            picked: (start, start + picked.len() as u16),
+            size_from: text.rfind(size).unwrap() as u16,
+        }
+    }
+
+    fn panel_crumb() -> Crumb {
+        sample_crumb(PANEL_TEXT, "Panel", "350 \u{d7}")
+    }
+
+    fn shadow_bounds(rect: Rect, scale: u32) -> Rect {
+        let reach = hint_shadow_reach_px(scale);
+        Rect {
+            left: rect.left - reach,
+            top: rect.top - reach,
+            right: rect.right + reach,
+            bottom: rect.bottom + reach,
+        }
+    }
+
     /// The breadcrumb's four runs: the trail around the picked level, the picked level,
     /// and the size, the space before the size left to the hairline's gap.
     #[test]
     fn a_breadcrumb_splits_into_trail_picked_trail_and_size() {
-        let text = "Window \u{203a} Panel \u{203a} Image 350 \u{d7} 350";
-        let picked_from = text.find("Panel").unwrap();
-        let crumb = Crumb {
-            picked: (picked_from as u16, (picked_from + "Panel".len()) as u16),
-            size_from: text.find("350").unwrap() as u16,
-        };
+        let text = PANEL_TEXT;
+        let crumb = panel_crumb();
         assert_eq!(
             runs(text, crumb),
             [
@@ -754,42 +793,34 @@ mod tests {
             bottom: 120,
         };
         let accent = [0xd4, 0x78, 0x00, 0xff];
-        let mk = |text: &'static str, pick: &str, sz: &str| {
-            let p = text.find(pick).unwrap() as u16;
-            let s = text.rfind(sz).unwrap() as u16;
-            Crumb {
-                picked: (p, p + pick.len() as u16),
-                size_from: s,
-            }
-        };
-        let t_mid = "Window \u{203a} Panel \u{203a} Image 350 \u{d7} 350";
+        let mid = Some(panel_crumb());
         let t_start = "Microsoft Edge \u{203a} Page \u{203a} Section 1920 \u{d7} 1080";
         let t_long = "Google Chrome \u{203a} \u{2026} \u{203a} Section \u{203a} List \u{203a} Item \u{203a} \u{2026} \u{203a} Image 800 \u{d7} 500";
         let t_end = "Window \u{203a} Panel \u{203a} Image 120 \u{d7} 110";
         let cases = [
-            (
-                t_mid,
-                Some(mk(t_mid, "Panel", "350 \u{d7}")),
-                100,
-                true,
-                false,
-            ),
+            (PANEL_TEXT, mid, 100, true, false),
             (
                 t_start,
-                Some(mk(t_start, "Microsoft Edge", "1920")),
+                Some(sample_crumb(t_start, "Microsoft Edge", "1920")),
                 125,
                 false,
                 false,
             ),
-            (t_long, Some(mk(t_long, "List", "800")), 150, true, false),
-            (t_end, Some(mk(t_end, "Image", "120")), 100, false, false),
             (
-                t_mid,
-                Some(mk(t_mid, "Panel", "350 \u{d7}")),
-                125,
+                t_long,
+                Some(sample_crumb(t_long, "List", "800")),
+                150,
                 true,
-                true,
+                false,
             ),
+            (
+                t_end,
+                Some(sample_crumb(t_end, "Image", "120")),
+                100,
+                false,
+                false,
+            ),
+            (PANEL_TEXT, mid, 125, true, true),
             (
                 "Scroll to pick a larger or smaller part",
                 None,
@@ -800,7 +831,7 @@ mod tests {
             ("Copied", None, 125, false, false),
         ];
         let contrast_th = contrast_theme(NIGHT_SKY);
-        let mut target = r.offscreen(Size { w: 640, h: 120 }).unwrap();
+        let mut target = r.offscreen(bounds.size()).unwrap();
         for (i, &(text, crumb, scale, dark, is_contrast)) in cases.iter().enumerate() {
             let w = match crumb {
                 Some(c) => hint_runs_width(&r, text, c, scale).unwrap(),
@@ -967,23 +998,21 @@ mod tests {
         assert!(steady_w > 0.0);
         assert_eq!(r.cached_layout_counts(), (1, 0));
 
-        let text = "Window \u{203a} Panel \u{203a} Image 350 \u{d7} 350";
-        let p = text.find("Panel").unwrap() as u16;
-        let crumb = Crumb {
-            picked: (p, p + "Panel".len() as u16),
-            size_from: text.find("350").unwrap() as u16,
-        };
+        let text = PANEL_TEXT;
+        let crumb = panel_crumb();
         let w = hint_runs_width(&r, text, crumb, 100).unwrap();
         assert_eq!(
             r.cached_layout_counts(),
             (1, 4),
             "4 runs (including tabular size) cached in passing, steady layouts untouched"
         );
-        let measured_ptrs: Vec<usize> = r
-            .passing_layout_ptrs()
-            .into_iter()
-            .map(|l| l.as_raw() as usize)
-            .collect();
+        let layout_ptrs = || {
+            r.passing_layout_ptrs()
+                .into_iter()
+                .map(|l| l.as_raw() as usize)
+                .collect::<Vec<_>>()
+        };
+        let measured_ptrs = layout_ptrs();
 
         let bounds = Rect {
             left: 0,
@@ -1012,13 +1041,9 @@ mod tests {
             (1, 4),
             "painting creates no extra layouts"
         );
-        let painted_ptrs: Vec<usize> = r
-            .passing_layout_ptrs()
-            .into_iter()
-            .map(|l| l.as_raw() as usize)
-            .collect();
         assert_eq!(
-            painted_ptrs, measured_ptrs,
+            layout_ptrs(),
+            measured_ptrs,
             "paint reused the exact 4 layouts created during measurement"
         );
     }
@@ -1137,13 +1162,8 @@ mod tests {
         let mut t_full = r.offscreen(canvas).unwrap();
         let mut t_clipped = r.offscreen(canvas).unwrap();
         let accent = [0xd4, 0x78, 0x00, 0xff];
-        let text = "Edge \u{203a} Panel \u{203a} Button 320 \u{d7} 48";
-        let pick = text.find("Button").unwrap() as u16;
-        let size_from = text.rfind("320").unwrap() as u16;
-        let crumb = Crumb {
-            picked: (pick, pick + "Button".len() as u16),
-            size_from,
-        };
+        let text = BUTTON_TEXT;
+        let crumb = sample_crumb(text, "Button", "320");
         let bounds = Rect {
             left: 0,
             top: 0,
@@ -1161,13 +1181,7 @@ mod tests {
                 scale,
             );
             tip.crumb = Some(crumb);
-            let reach = hint_shadow_reach_px(scale);
-            let clip_rect = RectF::from(Rect {
-                left: tip.rect.left - reach,
-                top: tip.rect.top - reach,
-                right: tip.rect.right + reach,
-                bottom: tip.rect.bottom + reach,
-            });
+            let clip_rect = RectF::from(shadow_bounds(tip.rect, scale));
             let backdrop = Backdrop::new(0.0);
             for opacity in [1.0f32, 0.5] {
                 let mut p = t_full.begin().unwrap();
@@ -1192,13 +1206,25 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "test-support")]
+    fn hole_polygon(rect: Rect) -> [snip_geometry::PointF; 4] {
+        let RectF {
+            left,
+            top,
+            right,
+            bottom,
+        } = rect.into();
+        [(left, top), (right, top), (right, bottom), (left, bottom)]
+            .map(|(x, y)| snip_geometry::PointF { x, y })
+    }
+
     /// Breadcrumb acrylic strip caching must match exact panel-rect acrylic across scales,
     /// themes, hole positions, and right-edge flips, while building only one backdrop across
     /// wheel steps and never evicting the capture bar.
     #[test]
     #[cfg(feature = "test-support")]
     fn crumb_acrylic_strip_matches_exact_rect_and_reuses_across_steps() {
-        use snip_geometry::{Bitmap, PointF};
+        use snip_geometry::Bitmap;
 
         use crate::backdrop::dim_for_theme;
 
@@ -1224,20 +1250,11 @@ mod tests {
             bottom: h_img as i32,
         };
         let accent = [0xd4, 0x78, 0x00, 0xff];
-        let mut t_strip = r.offscreen(Size { w: w_img, h: h_img }).unwrap();
-        let mut t_exact = r.offscreen(Size { w: w_img, h: h_img }).unwrap();
+        let mut t_strip = r.offscreen(bounds.size()).unwrap();
+        let mut t_exact = r.offscreen(bounds.size()).unwrap();
 
-        let mk = |text: &'static str, pick: &str, sz: &str| {
-            let p = text.find(pick).unwrap() as u16;
-            let s = text.rfind(sz).unwrap() as u16;
-            (
-                text,
-                Crumb {
-                    picked: (p, p + pick.len() as u16),
-                    size_from: s,
-                },
-            )
-        };
+        let mk =
+            |text: &'static str, pick: &str, size: &str| (text, sample_crumb(text, pick, size));
         let steps = [
             mk("Edge \u{203a} Button 92 \u{d7} 32", "Button", "92"),
             mk(
@@ -1251,28 +1268,6 @@ mod tests {
                 "1280",
             ),
         ];
-        let poly = |h: Rect| {
-            let f = RectF::from(h);
-            [
-                PointF {
-                    x: f.left,
-                    y: f.top,
-                },
-                PointF {
-                    x: f.right,
-                    y: f.top,
-                },
-                PointF {
-                    x: f.right,
-                    y: f.bottom,
-                },
-                PointF {
-                    x: f.left,
-                    y: f.bottom,
-                },
-            ]
-        };
-
         for scale in [100u32, 125, 150] {
             for dark in [true, false] {
                 let dim = dim_for_theme(dark);
@@ -1287,8 +1282,8 @@ mod tests {
                     };
                     let bar_theme = theme(dark);
                     let bar_sigma = bar_theme.acrylic.blur_dip * scale as f32 / 100.0;
-                    {
-                        let mut p = t_strip.begin().unwrap();
+                    let draw_bar = |target: &mut crate::Target| {
+                        let mut p = target.begin().unwrap();
                         let u = Under {
                             image: &img,
                             origin: Point { x: 0, y: 0 },
@@ -1305,42 +1300,39 @@ mod tests {
                             bar_sigma,
                         ));
                         p.finish().unwrap();
-                    }
+                    };
+                    draw_bar(&mut t_strip);
                     assert_eq!(b_strip.made(), 1);
 
                     let holes = [
                         // Outside hole (dimmed only)
-                        poly(Rect {
+                        hole_polygon(Rect {
                             left: 10,
                             top: 10,
                             right: 80,
                             bottom: 80,
                         }),
                         // Straddling hole (both plain and dimmed)
-                        poly(Rect {
+                        hole_polygon(Rect {
                             left: ptr.x - 100,
                             top: ptr.y,
                             right: ptr.x + 120,
                             bottom: ptr.y + 42,
                         }),
                         // Wholly inside hole (plain only)
-                        poly(Rect {
-                            left: 0,
-                            top: 0,
-                            right: w_img as i32,
-                            bottom: h_img as i32,
-                        }),
+                        hole_polygon(bounds),
                     ];
 
-                    for (i, &(text, crumb)) in steps.iter().enumerate() {
+                    let draw_strip = |target: &mut crate::Target, i: usize, clear: bool| {
+                        let (text, crumb) = steps[i];
                         let w = hint_runs_width(&r, text, crumb, scale).unwrap();
                         let mut tip = hint_beside(Cow::Borrowed(text), w, ptr, bounds, scale);
                         tip.crumb = Some(crumb);
-
-                        // Strip-cached render (with crumb set).
-                        let mut p = t_strip.begin().unwrap();
-                        p.clear([0, 0, 0, 0]);
-                        let u_strip = Under {
+                        let mut p = target.begin().unwrap();
+                        if clear {
+                            p.clear([0; 4]);
+                        }
+                        let under = Under {
                             image: &img,
                             origin: Point { x: 0, y: 0 },
                             backdrop: &b_strip,
@@ -1355,9 +1347,14 @@ mod tests {
                             scale,
                             1.0,
                             &b_strip,
-                            Some(&u_strip),
+                            Some(&under),
                         );
                         p.finish().unwrap();
+                        tip
+                    };
+
+                    for (i, hole) in holes.iter().enumerate() {
+                        let tip = draw_strip(&mut t_strip, i, true);
                         let actual = t_strip.read_back().unwrap();
 
                         // Exact-rect reference render (using `p.acrylic` with `area = tip.rect` directly).
@@ -1369,11 +1366,10 @@ mod tests {
                             origin: Point { x: 0, y: 0 },
                             backdrop: &b_exact,
                             dim,
-                            hole: &holes[i],
+                            hole,
                         };
                         // Pre-populate exact `tip.rect` surface so `p.acrylic` uses exact rect,
                         // then paint via a fresh `Backdrop` with `crumb_backdrop_area` bypassed:
-                        let exact_sigma = bar_theme.acrylic.blur_dip * scale as f32 / 100.0;
                         let exact_radius = dip_to_px(HINT_RADIUS_DIP, scale) as f32;
                         assert!(p.acrylic(
                             &u_exact,
@@ -1381,7 +1377,7 @@ mod tests {
                             exact_radius,
                             tip.rect,
                             &bar_theme.acrylic,
-                            exact_sigma,
+                            bar_sigma,
                         ));
                         p.clear([0, 0, 0, 0]);
                         // Because `b_exact` already holds exact `tip.rect`, containment hit reuses it!
@@ -1427,29 +1423,7 @@ mod tests {
                     let after_up = b_strip.made();
                     // Wheeling back down steps 1 -> 0 must build 0 new backdrops.
                     for i in [1usize, 0] {
-                        let (text, crumb) = steps[i];
-                        let w = hint_runs_width(&r, text, crumb, scale).unwrap();
-                        let mut tip = hint_beside(Cow::Borrowed(text), w, ptr, bounds, scale);
-                        tip.crumb = Some(crumb);
-                        let mut p = t_strip.begin().unwrap();
-                        let u_strip = Under {
-                            image: &img,
-                            origin: Point { x: 0, y: 0 },
-                            backdrop: &b_strip,
-                            dim,
-                            hole: &holes[i],
-                        };
-                        paint_hint_with(
-                            &mut p,
-                            &tip,
-                            dark,
-                            accent,
-                            scale,
-                            1.0,
-                            &b_strip,
-                            Some(&u_strip),
-                        );
-                        p.finish().unwrap();
+                        draw_strip(&mut t_strip, i, false);
                     }
                     assert_eq!(
                         b_strip.made(),
@@ -1457,25 +1431,7 @@ mod tests {
                         "wheeling back down must hit cache"
                     );
                     // Re-painting the capture bar must still hit its cached surface (never evicted).
-                    {
-                        let mut p = t_strip.begin().unwrap();
-                        let u = Under {
-                            image: &img,
-                            origin: Point { x: 0, y: 0 },
-                            backdrop: &b_strip,
-                            dim,
-                            hole: &[],
-                        };
-                        assert!(p.acrylic(
-                            &u,
-                            RectF::from(bar_rect),
-                            8.0,
-                            bar_rect,
-                            &bar_theme.acrylic,
-                            bar_sigma,
-                        ));
-                        p.finish().unwrap();
-                    }
+                    draw_bar(&mut t_strip);
                     assert_eq!(
                         b_strip.made(),
                         after_up,
@@ -1584,7 +1540,7 @@ mod tests {
     #[test]
     #[cfg(feature = "test-support")]
     fn hint_layer_transform_and_multiply_opacity_match_full_canvas_paint() {
-        use snip_geometry::{Bitmap, PointF};
+        use snip_geometry::Bitmap;
 
         use crate::backdrop::dim_for_theme;
 
@@ -1595,10 +1551,7 @@ mod tests {
             right: 1920 + 720,
             bottom: -200 + 260,
         };
-        let mon_size = Size {
-            w: monitor.width(),
-            h: monitor.height(),
-        };
+        let mon_size = monitor.size();
         let mut bmp = Bitmap::new(mon_size);
         for y in 0..mon_size.h {
             for x in 0..mon_size.w {
@@ -1611,38 +1564,15 @@ mod tests {
         }
         let img = r.image(&bmp).unwrap();
         let accent = [0xd4, 0x78, 0x00, 0xff];
-        let text = "Edge \u{203a} Panel \u{203a} Button 320 \u{d7} 48";
-        let pick = text.find("Button").unwrap() as u16;
-        let size_from = text.rfind("320").unwrap() as u16;
-        let crumb = Crumb {
-            picked: (pick, pick + "Button".len() as u16),
-            size_from,
-        };
+        let text = BUTTON_TEXT;
+        let crumb = sample_crumb(text, "Button", "320");
         let hole_rect = Rect {
             left: monitor.left + 120,
             top: monitor.top + 60,
             right: monitor.left + 320,
             bottom: monitor.top + 180,
         };
-        let hf = RectF::from(hole_rect);
-        let hole = [
-            PointF {
-                x: hf.left,
-                y: hf.top,
-            },
-            PointF {
-                x: hf.right,
-                y: hf.top,
-            },
-            PointF {
-                x: hf.right,
-                y: hf.bottom,
-            },
-            PointF {
-                x: hf.left,
-                y: hf.bottom,
-            },
-        ];
+        let hole = hole_polygon(hole_rect);
 
         for dark in [true, false] {
             let dim = dim_for_theme(dark);
@@ -1659,80 +1589,45 @@ mod tests {
                     scale,
                 );
                 tip.crumb = Some(crumb);
-                let reach = hint_shadow_reach_px(scale);
-                let area = Rect {
-                    left: tip.rect.left - reach,
-                    top: tip.rect.top - reach,
-                    right: tip.rect.right + reach,
-                    bottom: tip.rect.bottom + reach,
-                }
-                .intersect(&monitor)
-                .unwrap();
+                let area = shadow_bounds(tip.rect, scale).intersect(&monitor).unwrap();
                 let local = area.translate(-monitor.left, -monitor.top);
 
                 let backdrop_full = Backdrop::new(dim);
                 let backdrop_layer = Backdrop::new(dim);
                 let mut t_full = r.offscreen(mon_size).unwrap();
-                let mut t_layer = r
-                    .offscreen(Size {
-                        w: local.width(),
-                        h: local.height(),
-                    })
-                    .unwrap();
+                let mut t_layer = r.offscreen(local.size()).unwrap();
 
-                let mut p = t_full.begin().unwrap();
-                p.clear([0, 0, 0, 0]);
-                p.translate(-monitor.left as f32, -monitor.top as f32, |p| {
-                    let under = Under {
-                        image: &img,
-                        origin: Point {
-                            x: monitor.left,
-                            y: monitor.top,
-                        },
-                        backdrop: &backdrop_full,
-                        dim,
-                        hole: &hole,
+                let paint =
+                    |target: &mut crate::Target, canvas: Rect, backdrop: &Backdrop, opacity| {
+                        let mut p = target.begin().unwrap();
+                        p.clear([0; 4]);
+                        p.translate(-canvas.left as f32, -canvas.top as f32, |p| {
+                            let under = Under {
+                                image: &img,
+                                origin: Point {
+                                    x: monitor.left,
+                                    y: monitor.top,
+                                },
+                                backdrop,
+                                dim,
+                                hole: &hole,
+                            };
+                            paint_hint_with(
+                                p,
+                                &tip,
+                                dark,
+                                accent,
+                                scale,
+                                opacity,
+                                backdrop,
+                                Some(&under),
+                            );
+                        });
+                        p.finish().unwrap();
+                        target.read_back().unwrap()
                     };
-                    paint_hint_with(
-                        p,
-                        &tip,
-                        dark,
-                        accent,
-                        scale,
-                        1.0,
-                        &backdrop_full,
-                        Some(&under),
-                    );
-                });
-                p.finish().unwrap();
-                let full_opaque = t_full.read_back().unwrap();
-
-                let mut p = t_layer.begin().unwrap();
-                p.clear([0, 0, 0, 0]);
-                p.translate(-area.left as f32, -area.top as f32, |p| {
-                    let under = Under {
-                        image: &img,
-                        origin: Point {
-                            x: monitor.left,
-                            y: monitor.top,
-                        },
-                        backdrop: &backdrop_layer,
-                        dim,
-                        hole: &hole,
-                    };
-                    paint_hint_with(
-                        p,
-                        &tip,
-                        dark,
-                        accent,
-                        scale,
-                        1.0,
-                        &backdrop_layer,
-                        Some(&under),
-                    );
-                });
-                p.finish().unwrap();
-                let layer_opaque = t_layer.read_back().unwrap();
+                let full_opaque = paint(&mut t_full, monitor, &backdrop_full, 1.0);
+                let layer_opaque = paint(&mut t_layer, area, &backdrop_layer, 1.0);
 
                 // Every pixel outside `local` on the full monitor canvas must be transparent,
                 // and every pixel inside `local` must match `HintLayer` bit-for-bit (0 LSB).
@@ -1764,32 +1659,7 @@ mod tests {
 
                 // Compare premultiplied `opacity = 0.5` scaling (DirectComposition
                 // `DCOMPOSITION_OPACITY_MODE_MULTIPLY`) against D2D `PushLayer(0.5)`.
-                let mut p = t_full.begin().unwrap();
-                p.clear([0, 0, 0, 0]);
-                p.translate(-monitor.left as f32, -monitor.top as f32, |p| {
-                    let under = Under {
-                        image: &img,
-                        origin: Point {
-                            x: monitor.left,
-                            y: monitor.top,
-                        },
-                        backdrop: &backdrop_full,
-                        dim,
-                        hole: &hole,
-                    };
-                    paint_hint_with(
-                        p,
-                        &tip,
-                        dark,
-                        accent,
-                        scale,
-                        0.5,
-                        &backdrop_full,
-                        Some(&under),
-                    );
-                });
-                p.finish().unwrap();
-                let full_half = t_full.read_back().unwrap();
+                let full_half = paint(&mut t_full, monitor, &backdrop_full, 0.5);
 
                 let mut max_diff = 0u8;
                 for ly in 0..local.height() {

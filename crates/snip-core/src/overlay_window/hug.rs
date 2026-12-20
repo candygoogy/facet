@@ -10,7 +10,7 @@
 use std::sync::{Arc, mpsc};
 
 use snip_capture::{Hug, Hugged, LumaGrid};
-use snip_geometry::Outcome;
+use snip_geometry::{Outcome, Zone, ZoneKind, ZoneScale, ZoneTree};
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -20,6 +20,20 @@ use super::{Overlay, State};
 /// Posted to the first window by the look's thread once it has its answer
 /// ([`State::take_hug`]).
 pub(super) const WM_OVERLAY_HUGGED: u32 = WM_APP + 0x49;
+
+pub(super) struct PopupLook {
+    pub narrowed: Hugged,
+    pub trees: Vec<(u64, ZoneTree)>,
+}
+
+impl From<Hugged> for PopupLook {
+    fn from(narrowed: Hugged) -> Self {
+        Self {
+            narrowed,
+            trees: Vec::new(),
+        }
+    }
+}
 
 impl Overlay {
     /// Starts the look `hug` for the session just shown, on a thread of its own; the
@@ -33,6 +47,8 @@ impl Overlay {
         let (Some(s), Some(hwnd)) = (state.session.as_mut(), hwnd) else {
             return;
         };
+        let progress = s.zone_log.window.clone().unwrap_or_default();
+        let failed = s.zone_log.wake_failed.clone();
         let (tx, rx) = mpsc::channel();
         let cards = hug.wants_picture().then(|| hug.clone());
         let wants = cards.is_some();
@@ -40,34 +56,56 @@ impl Overlay {
         let spawned = std::thread::Builder::new()
             .name("snip-hug".into())
             .spawn(move || {
-                let mut narrowed = hug.run();
+                let mut look = PopupLook::from(progress.narrow(hug));
                 // No picture (a failed read, the session over): panels keep their boxes.
                 if let Some(cards) = cards
                     && let Ok(grid) = picture_rx.recv()
                 {
                     // A card found in the picture stands over UI Automation's look (the
                     // Search panel of ShellHost.exe has both) where it fits it.
-                    narrowed.take_cards(cards.cards(&grid, bounds));
+                    for (id, parts) in
+                        progress.read_cards(&mut look.narrowed, &cards, &grid, bounds)
+                    {
+                        let Some(&(_, window)) = look.narrowed.0.iter().find(|(w, _)| *w == id)
+                        else {
+                            continue;
+                        };
+                        let scale = ZoneScale::new(snip_win::scale_percent_of(window));
+                        let zones = parts.into_iter().map(|rect| Zone {
+                            rect,
+                            kind: ZoneKind::Part,
+                            depth: 1,
+                            raw_depth: 0,
+                            control: 0,
+                        });
+                        look.trees
+                            .push((id, ZoneTree::at_scale(window, zones, scale)));
+                    }
                 }
-                let _ = tx.send(narrowed);
+                let _ = tx.send(look);
                 if test_mode {
                     return;
                 }
                 // SAFETY: posting to a window of this process is allowed from any thread; to
                 // a window destroyed since, the call fails harmlessly.
-                let _ = unsafe {
+                if unsafe {
                     PostMessageW(
                         Some(HWND(hwnd as *mut core::ffi::c_void)),
                         WM_OVERLAY_HUGGED,
                         WPARAM(0),
                         LPARAM(0),
                     )
-                };
+                }
+                .is_err()
+                {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             });
         match spawned {
             Ok(_) => {
                 s.hug = Some(rx);
                 if wants {
+                    s.zone_wake(hwnd, test_mode);
                     s.card_picture = Some(picture_tx);
                     // Read back from a timer, off the open's path.
                     super::zones::poll_later(HWND(hwnd as *mut core::ffi::c_void));
@@ -85,15 +123,23 @@ impl State {
     /// ended is dropped with its channel.
     pub(super) fn take_hug(&mut self) {
         let Some(s) = &mut self.session else { return };
-        let Some(Hugged(narrowed)) = s.hug.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+        let Some(PopupLook {
+            narrowed: Hugged(narrowed),
+            trees,
+        }) = s.hug.as_ref().and_then(|rx| rx.try_recv().ok())
+        else {
             return;
         };
         s.hug = None;
+        s.card_trees = trees;
         debug!(
             narrowed = narrowed.len(),
             "overlay: popups narrowed to what they show"
         );
         let hover_changed = s.selection.narrow_windows(&narrowed);
+        if hover_changed {
+            s.note_window_hover();
+        }
         self.zones_windows_narrowed();
         if hover_changed {
             self.apply(Outcome::Redraw);

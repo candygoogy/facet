@@ -53,6 +53,26 @@ pub enum MediaError {
     NoMediaFeatures,
 }
 
+impl MediaError {
+    /// A fixed category for diagnostics. Error details may include file names.
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::Unsupported(_) => "unsupported",
+            Self::TargetGone => "target_gone",
+            Self::TooSmall => "too_small",
+            Self::DisplayLost => "display_lost",
+            Self::Device(_) => "device",
+            Self::Encoder(_) => "encoder",
+            Self::Audio(_) => "audio",
+            Self::DiskFull => "disk_full",
+            Self::Disk(_) => "disk",
+            Self::TooShort => "too_short",
+            Self::Cancelled => "cancelled",
+            Self::NoMediaFeatures => "no_media_features",
+        }
+    }
+}
+
 impl fmt::Display for MediaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

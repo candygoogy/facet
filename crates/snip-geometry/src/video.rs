@@ -70,15 +70,7 @@ pub fn recording_zone(zone: Rect, monitors: &[Rect]) -> Option<(usize, Rect)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
-        Rect {
-            left,
-            top,
-            right,
-            bottom,
-        }
-    }
+    use crate::fixtures::rect as r;
 
     #[test]
     fn odd_sides_round_down() {

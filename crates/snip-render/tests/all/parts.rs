@@ -6,6 +6,7 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::panic, reason = "a test fails by panicking")]
 
+use crate::common::{paint_offscreen, rect};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -18,14 +19,14 @@ use snip_render::{
     Backdrop, Backend, Bar, Blend, Changed, Chip, ChipsView, ColorFormat, ControlId, ControlState,
     DrawingView, ExtractorView, Flyout, FlyoutKind, Highlights, LensView, LensZoom, LinePiece,
     MarkupView, Motion, OverlayView, Renderer, START_OVER_HINT, SelectionAnimations,
-    SelectionMotion, TextView, Tooltip, WordLines, capture_bar, changed_parts, color_picker_bar,
-    flyout, footprint, handles_template_for, hint_beside, lens, line_pieces, line_template,
-    paint_dash_strip, paint_highlight, paint_marks, paint_marks_parts, paint_overlay,
-    paint_selection_base, paint_selection_handles, paint_selection_snap, paint_underlay,
-    paint_underlay_parts, qr_chip, selection_base_template_for, selection_dash_pieces,
-    selection_dash_spec, selection_handle_pieces, selection_line_of, selection_snap_pieces,
-    selection_snap_template, selection_strip, tooltip_for, underlay_changed_parts,
-    underlay_footprint,
+    SelectionHandlePieces, SelectionLineView, SelectionMotion, TextView, Tooltip, WordLines,
+    capture_bar, changed_parts, color_picker_bar, flyout, footprint, handles_template_for,
+    hint_beside, lens, line_pieces, line_template, paint_dash_strip, paint_highlight, paint_marks,
+    paint_marks_parts, paint_overlay, paint_selection_base, paint_selection_handles,
+    paint_selection_snap, paint_underlay, paint_underlay_parts, qr_chip,
+    selection_base_template_for, selection_dash_pieces, selection_dash_spec,
+    selection_handle_pieces, selection_line_of, selection_snap_pieces, selection_snap_template,
+    selection_strip, tooltip_for, underlay_changed_parts, underlay_footprint,
 };
 use snip_text::{Line, Recognised, Word, WordIndex};
 
@@ -78,6 +79,7 @@ struct Frame {
     revision: u64,
     dirty: Option<Rect>,
     flyout: Option<Flyout>,
+    pinned_format: Option<Flyout>,
     /// The flyout's rows blending and its knobs sliding.
     flyout_blends: Vec<Blend>,
     knobs: Vec<(ControlId, f32)>,
@@ -126,6 +128,7 @@ impl Frame {
             revision: 0,
             dirty: None,
             flyout: None,
+            pinned_format: None,
             flyout_blends: Vec::new(),
             knobs: Vec::new(),
             flash: None,
@@ -218,6 +221,7 @@ impl Frame {
             exiting: self.exiting,
             markup: MarkupView {
                 drawing: Some(DrawingView {
+                    caption_frame: None,
                     doc: &self.doc,
                     in_progress: None,
                     hidden: None,
@@ -227,6 +231,7 @@ impl Frame {
                     dirty: self.dirty.as_ref().map(std::slice::from_ref),
                 }),
                 flyout: self.flyout.as_ref(),
+                pinned_format: self.pinned_format.as_ref(),
                 toast: None,
                 scan_glow: None,
                 notice: None,
@@ -259,7 +264,11 @@ impl Frame {
 
 fn pen(points: &[(f32, f32)]) -> Object {
     Object::Stroke(Stroke {
-        points: points.iter().map(|&(x, y)| PointF { x, y }).collect(),
+        points: points
+            .iter()
+            .map(|&(x, y)| PointF { x, y })
+            .collect::<Vec<_>>()
+            .into(),
         color: Color {
             r: 0xe8,
             g: 0x11,
@@ -271,23 +280,29 @@ fn pen(points: &[(f32, f32)]) -> Object {
     })
 }
 
+fn selected_rectangle(from: Point, to: Point) -> Frame {
+    Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
+        Pointer::Down(from),
+        Pointer::Move(to),
+        Pointer::Up(to),
+    ])
+}
+
 fn selected_with_a_drawing() -> Frame {
-    Frame::new(Mode::Rectangle, Vec::new())
-        .pointer(&[
-            Pointer::Down(at(200, 200)),
-            Pointer::Move(at(800, 600)),
-            Pointer::Up(at(800, 600)),
-        ])
-        .draw(pen(&[(250.5, 250.5), (500.5, 400.5), (700.5, 300.5)]))
+    selected_rectangle(at(200, 200), at(800, 600)).draw(pen(&[
+        (250.5, 250.5),
+        (500.5, 400.5),
+        (700.5, 300.5),
+    ]))
 }
 
 #[test]
 fn a_stroke_added_repaints_only_its_area() {
+    let scene = Scene::new();
     let before = selected_with_a_drawing();
     let after = before.clone().draw(pen(&[(300.5, 500.5), (340.5, 520.5)]));
     // Drawing edits live on `Layers::underlay` and never dirty `marks`.
-    assert_eq!(check(&before, &after), Changed::Parts(Vec::new()));
-    let changed = check_underlay(&before, &after);
+    let changed = scene.underlay_only(&before, &after);
     assert!(
         covered(&changed) > 0 && covered(&changed) < 80 * 50,
         "{changed:?}"
@@ -296,30 +311,31 @@ fn a_stroke_added_repaints_only_its_area() {
 
 #[test]
 fn a_drawing_stays_put_when_the_selection_shrinks_and_moves() {
+    let scene = Scene::new();
     let before = selected_with_a_drawing();
     let mut after = before.clone();
     after.dirty = None;
     after.selection.on_pointer(Pointer::Down(at(800, 600)));
     after.selection.on_pointer(Pointer::Move(at(520, 420)));
     after.selection.on_pointer(Pointer::Up(at(520, 420)));
-    check(&before, &after);
-    check_underlay(&before, &after);
+    scene.marks(&before, &after);
+    scene.repaint(&before, &after, Layer::Underlay);
     let mut moved = after.clone();
     moved.selection.on_pointer(Pointer::Down(at(400, 300)));
     moved.selection.on_pointer(Pointer::Move(at(700, 330)));
     moved.selection.on_pointer(Pointer::Up(at(700, 330)));
-    check(&after, &moved);
-    check_underlay(&after, &moved);
+    scene.marks(&after, &moved);
+    scene.repaint(&after, &moved, Layer::Underlay);
 }
 
 #[test]
 fn the_drawing_going_away_repaints_its_clip() {
+    let scene = Scene::new();
     let before = selected_with_a_drawing();
     let mut after = before.clone();
     after.doc.undo();
     after.revision += 1;
-    assert_eq!(check(&before, &after), Changed::Parts(Vec::new()));
-    let changed = check_underlay(&before, &after);
+    let changed = scene.underlay_only(&before, &after);
     assert!(covered(&changed) > 0, "{changed:?}");
 }
 
@@ -327,12 +343,7 @@ fn the_drawing_going_away_repaints_its_clip() {
 fn a_flyout_opening_repaints_only_around_it() {
     let before = selected_with_a_drawing();
     let mut after = before.clone();
-    let anchor = Rect {
-        left: 600,
-        top: 610,
-        right: 650,
-        bottom: 660,
-    };
+    let anchor = rect(600, 610, 650, 660);
     after.flyout = Some(flyout(
         FlyoutKind::Pen,
         anchor,
@@ -348,14 +359,104 @@ fn a_flyout_opening_repaints_only_around_it() {
 }
 
 #[test]
+fn annotation_menu_keeps_both_rows_visible_and_animates_only_the_menu() {
+    use snip_render::{
+        Appearing, FLYOUT, FormatBar, RecordAction, TextTools, ToolbarKind, markup_toolbar,
+        same_flyout,
+    };
+    let scene = Scene::new();
+    let mut before = selected_with_a_drawing();
+    let style = default_style();
+    let bar = markup_toolbar(
+        ToolbarKind::Overlay,
+        125,
+        snip_draw::Tool::Text,
+        &style,
+        true,
+        true,
+        TextTools::Off,
+        RecordAction::Hidden,
+    )
+    .translate(220, 640);
+    let strip = flyout(
+        FlyoutKind::Caption(FormatBar::default()),
+        bar.rect,
+        MONITOR,
+        125,
+        &style,
+    );
+    let rows = [bar.rect, strip.rect, before.bar.rect];
+    before.strip = Some(bar);
+    before.flyout = Some(strip.clone());
+    let p = at(600, 405);
+    let mut menu = flyout(
+        FlyoutKind::CaptionMenu {
+            frame: false,
+            selection: true,
+            undo: true,
+            redo: false,
+            rotated: false,
+            forward: false,
+            backward: false,
+        },
+        rect(p.x, p.y, p.x + 1, p.y + 1),
+        MONITOR,
+        125,
+        &style,
+    );
+    assert!(rows.iter().any(|r| r.intersect(&menu.rect).is_some()));
+    menu.avoid_controls(p, MONITOR, &rows);
+    assert!(rows.iter().all(|r| r.intersect(&menu.rect).is_none()));
+    assert_eq!(menu.rect.intersect(&MONITOR), Some(menu.rect));
+    let item = &menu.controls[0];
+    assert_eq!(menu.hit(at(item.rect.left, item.rect.top)), Some(item.id));
+    let mut open = before.clone();
+    open.pinned_format = open.flyout.replace(menu.clone());
+    scene.marks(&before, &open);
+    scene.marks(&open, &before);
+    for dark in [false, true] {
+        let backdrop = Backdrop::new(0.6);
+        let render = |f: &Frame| {
+            scene.overlay(&OverlayView {
+                dark,
+                ..f.view(&backdrop, &Motion::SETTLED)
+            })
+        };
+        let plain = render(&before);
+        let shown = render(&open);
+        for row in rows {
+            for y in row.top..row.bottom {
+                let start = 4 * (y as usize * W as usize + row.left as usize);
+                let end = start + 4 * row.width() as usize;
+                assert!(
+                    plain.bgra[start..end] == shown.bgra[start..end],
+                    "row changed at {y}"
+                );
+            }
+        }
+        assert!(plain.bgra != shown.bgra);
+    }
+    let now = Instant::now();
+    for enabled in [false, true] {
+        let mut motion = Appearing::new(FLYOUT, enabled, same_flyout);
+        motion.show_at_once(&strip);
+        motion.update_flyout(Some(&menu), now);
+        assert!(motion.ghost(now).is_none());
+        assert_eq!(motion.live(now).is_some(), enabled);
+        let later = now + std::time::Duration::from_secs(1);
+        motion.update_flyout(Some(&strip), later);
+        assert!(motion.live(later).is_none());
+        assert_eq!(
+            motion.ghost(later).map(|(f, _)| f.kind),
+            enabled.then_some(menu.kind)
+        );
+    }
+}
+
+#[test]
 fn a_flyout_row_blending_and_its_knob_sliding_repaint_by_parts() {
     let mut before = selected_with_a_drawing();
-    let anchor = Rect {
-        left: 600,
-        top: 610,
-        right: 650,
-        bottom: 660,
-    };
+    let anchor = rect(600, 610, 650, 660);
     let kind = FlyoutKind::Redact {
         emails: true,
         phones: false,
@@ -380,11 +481,12 @@ fn a_flyout_row_blending_and_its_knob_sliding_repaint_by_parts() {
 
 #[test]
 fn the_border_flash_repaints_only_along_the_edge() {
+    let scene = Scene::new();
     let before = selected_with_a_drawing();
     let mut after = before.clone();
     after.dirty = None;
     after.flash = Some(0.6);
-    let changed = check(&before, &after);
+    let changed = scene.marks(&before, &after);
     // Bands just outside the 600 x 400 selection's edges, as deep as the glow reaches
     // (45 DIPs, 57 px at 125 %), not its inside.
     assert!(
@@ -393,11 +495,12 @@ fn the_border_flash_repaints_only_along_the_edge() {
     );
     let mut gone = after.clone();
     gone.flash = None;
-    check(&after, &gone);
+    scene.marks(&after, &gone);
 }
 
 #[test]
 fn the_start_over_hint_repaints_only_around_itself() {
+    let scene = Scene::new();
     let before = selected_with_a_drawing();
     let mut after = before.clone();
     after.dirty = None;
@@ -408,12 +511,12 @@ fn the_start_over_hint_repaints_only_around_itself() {
         MONITOR,
         100,
     ));
-    let changed = check(&before, &after);
+    let changed = scene.marks(&before, &after);
     assert!(covered(&changed) < 400 * 150, "{changed:?}");
     // Each step of its fade repaints only it too.
     let mut fading = after.clone();
     fading.hint_fade = Some(0.5);
-    let changed = check(&after, &fading);
+    let changed = scene.marks(&after, &fading);
     assert!(covered(&changed) < 400 * 150, "{changed:?}");
 }
 
@@ -434,6 +537,7 @@ fn picker_with_live(ink: [u8; 4]) -> Frame {
 
 #[test]
 fn the_picker_bars_live_colour_repaints_only_its_value() {
+    let scene = Scene::new();
     let none = picker_with_live([0; 4]);
     let red = picker_with_live([0x30, 0x3b, 0xff, 0xff]);
     let blue = picker_with_live([0xff, 0x80, 0x10, 0xff]);
@@ -452,7 +556,7 @@ fn the_picker_bars_live_colour_repaints_only_its_value() {
         bottom: value.bottom + 5,
     };
     for (before, after) in [(&none, &red), (&red, &blue)] {
-        let changed = check(before, after);
+        let changed = scene.marks(before, after);
         assert!(covered(&changed) > 0, "{changed:?}");
         for r in parts(&changed) {
             assert!(r.intersect(&room) == Some(*r), "{r:?} outside {room:?}");
@@ -476,18 +580,19 @@ fn lens_at(f: &Frame, at: Point) -> LensView {
 
 #[test]
 fn the_lens_repaints_only_where_it_was_and_where_it_is() {
+    let scene = Scene::new();
     let before = selected_with_a_drawing();
     let mut shown = before.clone();
     shown.dirty = None;
     shown.lens = Some(lens_at(&shown, at(800, 600)));
     let side = 160 + 2 * 32;
-    let changed = check(&before, &shown);
+    let changed = scene.marks(&before, &shown);
     assert!(covered(&changed) < 2 * side * side, "{changed:?}");
     // It follows the corner, and the size label fades aside: only those repaint.
     let mut moved = shown.clone();
     moved.lens = Some(lens_at(&moved, at(805, 603)));
     moved.label_fade = Some(0.5);
-    let changed = check(&shown, &moved);
+    let changed = scene.marks(&shown, &moved);
     assert!(covered(&changed) < 3 * side * side, "{changed:?}");
 }
 
@@ -539,10 +644,10 @@ fn select_lines(mut f: Frame, first: usize, last: usize) -> Frame {
 
 #[test]
 fn a_selection_grown_by_a_line_repaints_only_that_line() {
+    let scene = Scene::new();
     let before = select_lines(with_words(), 1, 2);
     let after = select_lines(before.clone(), 1, 3);
-    assert_eq!(check(&before, &after), Changed::Parts(Vec::new()));
-    let changed = check_underlay(&before, &after);
+    let changed = scene.underlay_only(&before, &after);
     // Line 3 (the fourth) lies at y 310.25..328.25 and x 210.5..560.5 on the screen: only
     // it is repainted, with a few pixels round it.
     let band = Rect {
@@ -563,22 +668,20 @@ fn a_selection_grown_by_a_line_repaints_only_that_line() {
         WordIndex { line: 4, word: 2 },
     ));
     one.text_revision += 1;
-    assert_eq!(check(&after, &one), Changed::Parts(Vec::new()));
-    check_underlay(&after, &one);
+    scene.underlay_only(&after, &one);
     let mut none = one.clone();
     none.selected = None;
     none.text_revision += 1;
-    assert_eq!(check(&one, &none), Changed::Parts(Vec::new()));
-    check_underlay(&one, &none);
+    scene.underlay_only(&one, &none);
 }
 
 #[test]
 fn new_words_repaint_where_they_show() {
+    let scene = Scene::new();
     let before = select_lines(with_words(), 1, 2);
     let mut after = with_words();
     after.text_revision = before.text_revision + 1;
-    assert_eq!(check(&before, &after), Changed::Parts(Vec::new()));
-    let changed = check_underlay(&before, &after);
+    let changed = scene.underlay_only(&before, &after);
     assert!(covered(&changed) > 0, "{changed:?}");
 }
 
@@ -589,6 +692,7 @@ fn new_words_repaint_where_they_show() {
 /// [`TIP`]: snip_render::TIP
 #[test]
 fn highlights_fading_in_and_out_repaint_only_round_their_words() {
+    let scene = Scene::new();
     let shown = select_lines(with_words(), 1, 1);
     let mut none = shown.clone();
     none.words = None;
@@ -625,8 +729,7 @@ fn highlights_fading_in_and_out_repaint_only_round_their_words() {
         none.clone(),
     ];
     for pair in frames.windows(2) {
-        assert_eq!(check(&pair[0], &pair[1]), Changed::Parts(Vec::new()));
-        let changed = check_underlay(&pair[0], &pair[1]);
+        let changed = scene.underlay_only(&pair[0], &pair[1]);
         assert!(covered(&changed) > 0, "{changed:?}");
         for r in parts(&changed) {
             assert!(r.intersect(&round) == Some(*r), "{r:?} outside {round:?}");
@@ -636,6 +739,7 @@ fn highlights_fading_in_and_out_repaint_only_round_their_words() {
 
 #[test]
 fn hovering_a_word_repaints_only_the_affected_line() {
+    let scene = Scene::new();
     let base = with_words();
     let mut hover_line_0 = base.clone();
     hover_line_0.hovered = Some(WordIndex { line: 0, word: 0 });
@@ -644,17 +748,11 @@ fn hovering_a_word_repaints_only_the_affected_line() {
     hover_line_2.hovered = Some(WordIndex { line: 2, word: 0 });
     hover_line_2.text_revision = 2;
 
-    assert_eq!(check(&base, &hover_line_0), Changed::Parts(Vec::new()));
-    let first = check_underlay(&base, &hover_line_0);
+    let first = scene.underlay_only(&base, &hover_line_0);
     assert_eq!(parts(&first).len(), 1, "{first:?}");
-    assert_eq!(
-        check(&hover_line_0, &hover_line_2),
-        Changed::Parts(Vec::new())
-    );
-    let moved = check_underlay(&hover_line_0, &hover_line_2);
+    let moved = scene.underlay_only(&hover_line_0, &hover_line_2);
     assert_eq!(parts(&moved).len(), 2, "{moved:?}");
-    assert_eq!(check(&hover_line_2, &base), Changed::Parts(Vec::new()));
-    let left = check_underlay(&hover_line_2, &base);
+    let left = scene.underlay_only(&hover_line_2, &base);
     assert_eq!(parts(&left).len(), 1, "{left:?}");
 }
 
@@ -664,6 +762,7 @@ fn hovering_a_word_repaints_only_the_affected_line() {
 /// [`TIP`]: snip_render::TIP
 #[test]
 fn chips_fading_in_and_out_repaint_only_round_them() {
+    let scene = Scene::new();
     let mut none = selected_with_a_drawing();
     none.dirty = None;
     let chip = qr_chip(
@@ -706,7 +805,7 @@ fn chips_fading_in_and_out_repaint_only_round_them() {
         none.clone(),
     ];
     for pair in frames.windows(2) {
-        let changed = check(&pair[0], &pair[1]);
+        let changed = scene.marks(&pair[0], &pair[1]);
         assert!(covered(&changed) > 0, "{changed:?}");
         for r in parts(&changed) {
             assert!(r.intersect(&round) == Some(*r), "{r:?} outside {round:?}");
@@ -718,99 +817,144 @@ fn at(x: i32, y: i32) -> Point {
     Point { x, y }
 }
 
-/// Paints `before` whole, then `after` by the parts [`changed_parts`] finds, and checks the
-/// result against `after` painted whole. Returns what was found.
-fn check(before: &Frame, after: &Frame) -> Changed {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let image = r.image(&pattern()).unwrap();
-    let backdrop = Backdrop::new(0.6);
-    let size = Size { w: W, h: H };
-
-    let before_m = before.motion();
-    let after_m = after.motion();
-    let mut t = r.offscreen(size).unwrap();
-    let mut p = t.begin().unwrap();
-    paint_marks(&mut p, &image, &before.view(&backdrop, &before_m));
-    p.finish().unwrap();
-    let changed = changed_parts(
-        Some(&footprint(&before.view(&backdrop, &before_m))),
-        &footprint(&after.view(&backdrop, &after_m)),
-    );
-    let mut p = t.begin().unwrap();
-    match &changed {
-        Changed::Whole => paint_marks(&mut p, &image, &after.view(&backdrop, &after_m)),
-        Changed::Parts(parts) => {
-            paint_marks_parts(&mut p, &image, &after.view(&backdrop, &after_m), parts);
-        }
+/// Compare the full frame exactly. Locate bad pixels only on a mismatch.
+#[track_caller]
+fn same_pixels(actual: &Bitmap, whole: &Bitmap, context: impl std::fmt::Debug) {
+    assert_eq!(actual.size, MONITOR.size());
+    assert_eq!(whole.size, MONITOR.size());
+    assert_eq!(actual.bgra.len(), (W * H * 4) as usize);
+    assert_eq!(whole.bgra.len(), actual.bgra.len());
+    if actual.bgra == whole.bgra {
+        return;
     }
-    p.finish().unwrap();
-    let partial = t.read_back().unwrap();
-
-    let mut fresh = r.offscreen(size).unwrap();
-    let mut p = fresh.begin().unwrap();
-    paint_marks(&mut p, &image, &after.view(&backdrop, &after_m));
-    p.finish().unwrap();
-    let whole = fresh.read_back().unwrap();
-
-    let wrong = (0..H)
+    let mut wrong = (0..H)
         .flat_map(|y| (0..W).map(move |x| (x, y)))
-        .filter(|&(x, y)| partial.pixel(x, y) != whole.pixel(x, y))
-        .collect::<Vec<_>>();
-    assert!(
-        wrong.is_empty(),
-        "{} pixels differ, first at {:?}; parts {changed:?}",
-        wrong.len(),
-        wrong.first()
-    );
-    changed
+        .filter(|&(x, y)| actual.pixel(x, y) != whole.pixel(x, y));
+    let first = wrong.next().unwrap();
+    let count = 1 + wrong.count();
+    let worst = actual
+        .bgra
+        .iter()
+        .zip(&whole.bgra)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap();
+    panic!("{context:?}: {count} pixels differ, first at {first:?}, largest channel error {worst}");
 }
 
-/// Paints `before`'s underlay layer whole, then `after` by the parts
-/// [`underlay_changed_parts`] finds, and checks pixel-for-pixel equality against `after`
-/// painted whole.
-fn check_underlay(before: &Frame, after: &Frame) -> Changed {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let image = r.image(&pattern()).unwrap();
-    let backdrop = Backdrop::new(0.6);
-    let size = Size { w: W, h: H };
+#[derive(Clone, Copy, Debug)]
+enum Layer {
+    Marks,
+    Underlay,
+}
 
-    let before_m = before.motion();
-    let after_m = after.motion();
-    let mut t = r.offscreen(size).unwrap();
-    let mut p = t.begin().unwrap();
-    paint_underlay(&mut p, &image, &before.view(&backdrop, &before_m));
-    p.finish().unwrap();
-    let changed = underlay_changed_parts(
-        Some(&underlay_footprint(&before.view(&backdrop, &before_m))),
-        &underlay_footprint(&after.view(&backdrop, &after_m)),
-    );
-    let mut p = t.begin().unwrap();
-    match &changed {
-        Changed::Whole => paint_underlay(&mut p, &image, &after.view(&backdrop, &after_m)),
-        Changed::Parts(parts) => {
-            paint_underlay_parts(&mut p, &image, &after.view(&backdrop, &after_m), parts);
-        }
+/// Reuse the software device and frozen picture within a sequence. Each comparison
+/// still gets its own backdrop and two fresh targets.
+struct Scene {
+    image: snip_render::Image,
+    renderer: Renderer,
+}
+
+impl Scene {
+    fn new() -> Self {
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let image = renderer.image(&pattern()).unwrap();
+        Self { image, renderer }
     }
-    p.finish().unwrap();
-    let partial = t.read_back().unwrap();
 
-    let mut fresh = r.offscreen(size).unwrap();
-    let mut p = fresh.begin().unwrap();
-    paint_underlay(&mut p, &image, &after.view(&backdrop, &after_m));
-    p.finish().unwrap();
-    let whole = fresh.read_back().unwrap();
+    fn frame(
+        &self,
+        frame: &Frame,
+        backdrop: &Backdrop,
+        paint: fn(&mut snip_render::Painter<'_>, &snip_render::Image, &OverlayView<'_>),
+    ) -> Bitmap {
+        let motion = frame.motion();
+        let view = frame.view(backdrop, &motion);
+        paint_offscreen(&self.renderer, MONITOR.size(), |p| {
+            paint(p, &self.image, &view)
+        })
+    }
 
-    let wrong = (0..H)
-        .flat_map(|y| (0..W).map(move |x| (x, y)))
-        .filter(|&(x, y)| partial.pixel(x, y) != whole.pixel(x, y))
-        .collect::<Vec<_>>();
-    assert!(
-        wrong.is_empty(),
-        "underlay: {} pixels differ, first at {:?}; parts {changed:?}",
-        wrong.len(),
-        wrong.first()
-    );
-    changed
+    fn overlay(&self, view: &OverlayView<'_>) -> Bitmap {
+        paint_offscreen(&self.renderer, MONITOR.size(), |p| {
+            paint_overlay(p, &self.image, view)
+        })
+    }
+
+    /// The dim-only background under a separately composited selection line.
+    fn line_background(&self, view: &OverlayView<'_>) -> Bitmap {
+        self.overlay(&OverlayView {
+            exiting: true,
+            motion: &Motion {
+                bar_away: true,
+                ..Motion::SETTLED
+            },
+            size_label: None,
+            markup: MarkupView::default(),
+            ..*view
+        })
+    }
+
+    #[track_caller]
+    fn marks(&self, before: &Frame, after: &Frame) -> Changed {
+        self.repaint(before, after, Layer::Marks)
+    }
+
+    #[track_caller]
+    fn underlay_only(&self, before: &Frame, after: &Frame) -> Changed {
+        assert_eq!(self.marks(before, after), Changed::Parts(Vec::new()));
+        self.repaint(before, after, Layer::Underlay)
+    }
+
+    /// Update just the changed parts and compare with a complete paint on a separate target.
+    #[track_caller]
+    fn repaint(&self, before: &Frame, after: &Frame, layer: Layer) -> Changed {
+        let backdrop = Backdrop::new(0.6);
+        let before_m = before.motion();
+        let after_m = after.motion();
+        let before = before.view(&backdrop, &before_m);
+        let after = after.view(&backdrop, &after_m);
+        let paint = match layer {
+            Layer::Marks => paint_marks,
+            Layer::Underlay => paint_underlay,
+        };
+
+        let mut t = self.renderer.offscreen(MONITOR.size()).unwrap();
+        let mut p = t.begin().unwrap();
+        paint(&mut p, &self.image, &before);
+        p.finish().unwrap();
+        let changed = match layer {
+            Layer::Marks => changed_parts(Some(&footprint(&before)), &footprint(&after)),
+            Layer::Underlay => underlay_changed_parts(
+                Some(&underlay_footprint(&before)),
+                &underlay_footprint(&after),
+            ),
+        };
+        let mut p = t.begin().unwrap();
+        match (layer, &changed) {
+            (_, Changed::Whole) => paint(&mut p, &self.image, &after),
+            (Layer::Marks, Changed::Parts(parts)) => {
+                paint_marks_parts(&mut p, &self.image, &after, parts)
+            }
+            (Layer::Underlay, Changed::Parts(parts)) => {
+                paint_underlay_parts(&mut p, &self.image, &after, parts)
+            }
+        }
+        p.finish().unwrap();
+        let partial = t.read_back().unwrap();
+
+        let mut fresh = self.renderer.offscreen(MONITOR.size()).unwrap();
+        let mut p = fresh.begin().unwrap();
+        paint(&mut p, &self.image, &after);
+        p.finish().unwrap();
+        same_pixels(&partial, &fresh.read_back().unwrap(), (layer, &changed));
+        changed
+    }
+}
+
+#[track_caller]
+fn check(before: &Frame, after: &Frame) -> Changed {
+    Scene::new().marks(before, after)
 }
 
 fn parts(changed: &Changed) -> &[Rect] {
@@ -829,15 +973,11 @@ fn covered(changed: &Changed) -> u64 {
 
 #[test]
 fn a_qr_codes_outline_repaints_only_around_the_code() {
+    let scene = Scene::new();
     // Hovering a chip outlines its code in the picture.
     let mut before = selected_with_a_drawing();
     before.dirty = None;
-    let code = Rect {
-        left: 300,
-        top: 300,
-        right: 400,
-        bottom: 400,
-    };
+    let code = rect(300, 300, 400, 400);
     before.chips = vec![qr_chip(
         code,
         MONITOR,
@@ -848,9 +988,9 @@ fn a_qr_codes_outline_repaints_only_around_the_code() {
     )];
     let mut after = before.clone();
     after.outline = Some(code);
-    let changed = check(&before, &after);
+    let changed = scene.marks(&before, &after);
     assert!(covered(&changed) < 120 * 120, "{changed:?}");
-    check(&after, &before);
+    scene.marks(&after, &before);
 }
 
 #[test]
@@ -867,11 +1007,7 @@ fn a_rectangle_being_dragged_repaints_only_around_its_edges() {
 
 #[test]
 fn a_selected_rectangle_resized_by_its_corner() {
-    let start = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
-        Pointer::Down(at(200, 300)),
-        Pointer::Move(at(700, 650)),
-        Pointer::Up(at(700, 650)),
-    ]);
+    let start = selected_rectangle(at(200, 300), at(700, 650));
     let before = start.clone();
     let after = start.pointer(&[Pointer::Down(at(700, 650)), Pointer::Move(at(690, 640))]);
     check(&before, &after);
@@ -879,24 +1015,10 @@ fn a_selected_rectangle_resized_by_its_corner() {
 
 #[test]
 fn a_selected_rectangle_moved_far() {
-    let start = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
-        Pointer::Down(at(100, 300)),
-        Pointer::Move(at(300, 450)),
-        Pointer::Up(at(300, 450)),
-    ]);
+    let start = selected_rectangle(at(100, 300), at(300, 450));
     let before = start.clone();
     let after = start.pointer(&[Pointer::Down(at(200, 400)), Pointer::Move(at(900, 500))]);
     check(&before, &after);
-}
-
-/// A selection that covers most of the monitor and reaches up to its top, so the size label
-/// sits inside its top-left corner, under the capture bar.
-fn large_selection() -> Frame {
-    Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
-        Pointer::Down(at(40, 20)),
-        Pointer::Move(at(1240, 780)),
-        Pointer::Up(at(1240, 780)),
-    ])
 }
 
 /// Thin bands along the edges (including the 14-DIP outer cutout lift shadow), the label
@@ -907,41 +1029,26 @@ fn assert_thin(changed: &Changed) {
 }
 
 #[test]
-fn a_large_selection_resized_by_its_corner_repaints_thin_bands() {
-    let before = large_selection();
-    let after = before
-        .clone()
-        .pointer(&[Pointer::Down(at(1240, 780)), Pointer::Move(at(1231, 773))]);
-    assert_thin(&check(&before, &after));
-}
-
-#[test]
-fn a_large_selection_resized_by_its_left_edge() {
-    let before = large_selection();
-    let after = before
-        .clone()
-        .pointer(&[Pointer::Down(at(40, 400)), Pointer::Move(at(52, 400))]);
-    assert_thin(&check(&before, &after));
-}
-
-#[test]
-fn a_large_selection_resized_by_its_top_edge_under_the_bar() {
-    let before = large_selection();
-    let after = before
-        .clone()
-        .pointer(&[Pointer::Down(at(640, 20)), Pointer::Move(at(640, 26))]);
-    assert_thin(&check(&before, &after));
+fn resizing_a_large_selection_by_a_corner_or_edge_repaints_thin_bands() {
+    let scene = Scene::new();
+    // Its label sits inside the top-left corner, under the capture bar.
+    let before = selected_rectangle(at(40, 20), at(1240, 780));
+    let resize = |from, to| {
+        let after = before
+            .clone()
+            .pointer(&[Pointer::Down(from), Pointer::Move(to)]);
+        assert_thin(&scene.marks(&before, &after));
+    };
+    resize(at(1240, 780), at(1231, 773));
+    resize(at(40, 400), at(52, 400));
+    resize(at(640, 20), at(640, 26));
 }
 
 #[test]
 fn a_large_selection_moved_a_little() {
     // The frozen picture stays where it is; only the hole and the marks move, so moving
     // repaints bands too, not the selection's inside.
-    let before = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
-        Pointer::Down(at(40, 20)),
-        Pointer::Move(at(1200, 760)),
-        Pointer::Up(at(1200, 760)),
-    ]);
+    let before = selected_rectangle(at(40, 20), at(1200, 760));
     let after = before
         .clone()
         .pointer(&[Pointer::Down(at(600, 400)), Pointer::Move(at(611, 406))]);
@@ -950,6 +1057,7 @@ fn a_large_selection_moved_a_little() {
 
 #[test]
 fn a_large_selection_moved_in_steps_stays_exact() {
+    let scene = Scene::new();
     // Several frames in a row, each painted over the one before, as on screen.
     let mut frame = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
         Pointer::Down(at(60, 30)),
@@ -961,7 +1069,7 @@ fn a_large_selection_moved_in_steps_stays_exact() {
         let next = frame
             .clone()
             .pointer(&[Pointer::Move(at(600 - i * 9, 400 - i * 5))]);
-        assert_thin(&check(&frame, &next));
+        assert_thin(&scene.marks(&frame, &next));
         frame = next;
     }
 }
@@ -1023,6 +1131,7 @@ fn window_mode_moving_between_windows() {
 
 #[test]
 fn window_mode_from_a_small_window_to_one_over_the_whole_monitor() {
+    let scene = Scene::new();
     // What made the whole 4K monitor repaint before the dim was the compositor's: a
     // highlight going from a small window to a full-screen one, and back.
     let windows = vec![
@@ -1046,7 +1155,7 @@ fn window_mode_from_a_small_window_to_one_over_the_whole_monitor() {
     let small = start.clone().pointer(&[Pointer::Move(at(600, 400))]);
     let whole = start.pointer(&[Pointer::Move(at(100, 700))]);
     for (before, after) in [(&small, &whole), (&whole, &small)] {
-        let changed = check(before, after);
+        let changed = scene.marks(before, after);
         assert!(covered(&changed) < u64::from(W * H) / 4, "{changed:?}");
     }
 }
@@ -1105,28 +1214,13 @@ fn parts_repaint_as_the_whole(frame: &Frame, motion: &Motion, parts: &[Rect]) {
     paint_marks_parts(&mut p, &image, &frame.view(&backdrop, motion), parts);
     p.finish().unwrap();
     let again = t.read_back().unwrap();
-    let wrong = (0..H)
-        .flat_map(|y| (0..W).map(move |x| (x, y)))
-        .filter(|&(x, y)| again.pixel(x, y) != whole.pixel(x, y))
-        .collect::<Vec<_>>();
-    assert!(
-        wrong.is_empty(),
-        "{} pixels differ, first at {:?}",
-        wrong.len(),
-        wrong.first()
-    );
+    same_pixels(&again, &whole, parts);
 }
 
 #[test]
 fn parts_clear_of_a_freeform_outline_repaint_as_the_whole_frame() {
     // A part the outline stays clear of is painted without the shape's polygon: the dim as
     // a rectangle or not at all, by the side it lies on.
-    let rect = |left, top, right, bottom| Rect {
-        left,
-        top,
-        right,
-        bottom,
-    };
     let parts = [
         // Inside the star's top point, on the stroke: lit.
         rect(620, 290, 660, 330),
@@ -1158,20 +1252,20 @@ fn parts_clear_of_a_freeform_outline_repaint_as_the_whole_frame() {
     parts_repaint_as_the_whole(&flashing, &flashing.motion(), &parts);
 }
 
+fn check_freeform_end(mut events: Vec<Pointer>, to: Point) -> Changed {
+    let start = Frame::new(Mode::Freeform, Vec::new());
+    let before = start.clone().pointer(&events);
+    events.push(Pointer::Move(to));
+    check(&before, &start.pointer(&events))
+}
+
 #[test]
 fn a_freeform_shape_being_drawn_repaints_its_new_end() {
-    let start = Frame::new(Mode::Freeform, Vec::new());
     let mut events = vec![Pointer::Down(at(300, 300))];
     for i in 1..40 {
         events.push(Pointer::Move(at(300 + i * 12, 300 + (i * i) % 200)));
     }
-    let before = start.clone().pointer(&events);
-    let after = start.pointer(&{
-        let mut more = events.clone();
-        more.push(Pointer::Move(at(800, 420)));
-        more
-    });
-    let changed = check(&before, &after);
+    let changed = check_freeform_end(events, at(800, 420));
     assert!(covered(&changed) < 200 * 200, "{changed:?}");
 }
 
@@ -1196,14 +1290,7 @@ fn a_long_freeform_shape_repaints_only_its_new_end_exactly() {
         Some(Pointer::Move(p)) => *p,
         _ => unreachable!(),
     };
-    let start = Frame::new(Mode::Freeform, Vec::new());
-    let before = start.clone().pointer(&events);
-    let after = start.pointer(&{
-        let mut more = events.clone();
-        more.push(Pointer::Move(at(last.x - 7, last.y + 9)));
-        more
-    });
-    let changed = check(&before, &after);
+    let changed = check_freeform_end(events, at(last.x - 7, last.y + 9));
     assert!(covered(&changed) < 60 * 60, "{changed:?}");
 }
 
@@ -1211,14 +1298,7 @@ fn a_long_freeform_shape_repaints_only_its_new_end_exactly() {
 fn a_freeform_end_across_the_line_repaints_exactly() {
     // The new end crosses the start of the line: both stretches lie in its part.
     let events = figure_eight(170);
-    let start = Frame::new(Mode::Freeform, Vec::new());
-    let before = start.clone().pointer(&events);
-    let after = start.pointer(&{
-        let mut more = events.clone();
-        more.push(Pointer::Move(at(655, 406)));
-        more
-    });
-    check(&before, &after);
+    check_freeform_end(events, at(655, 406));
 }
 
 #[test]
@@ -1256,19 +1336,7 @@ fn a_freeform_shape_drawn_frame_by_frame_ends_as_painted_whole() {
     paint_marks(&mut p, &image, &frame.view(&backdrop, &m_end));
     p.finish().unwrap();
     let whole = fresh.read_back().unwrap();
-    let (mut wrong, mut worst) = (0usize, 0u8);
-    for y in 0..H {
-        for x in 0..W {
-            let (a, b) = (partial.pixel(x, y).unwrap(), whole.pixel(x, y).unwrap());
-            let d = (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
-            if d > 0 {
-                wrong += 1;
-                worst = worst.max(d);
-            }
-        }
-    }
-    eprintln!("frame by frame: {wrong} pixels differ, by {worst} at most");
-    assert_eq!((wrong, worst), (0, 0));
+    same_pixels(&partial, &whole, "freeform frame by frame");
 }
 
 #[test]
@@ -1302,11 +1370,7 @@ fn opening_the_menu_and_moving_the_focus() {
 
 #[test]
 fn the_strip_appearing_beside_a_selection() {
-    let selected = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
-        Pointer::Down(at(200, 300)),
-        Pointer::Move(at(700, 650)),
-        Pointer::Up(at(700, 650)),
-    ]);
+    let selected = selected_rectangle(at(200, 300), at(700, 650));
     let mut after = selected.clone();
     after.strip = Some(selection_strip(
         &monitor(),
@@ -1323,11 +1387,7 @@ fn the_strip_appearing_beside_a_selection() {
 #[test]
 fn a_tooltip_replaced_by_the_next_buttons_repaints_where_it_was() {
     // A's pixels must not stay on screen beside B's.
-    let mut a = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
-        Pointer::Down(at(200, 300)),
-        Pointer::Move(at(700, 650)),
-        Pointer::Up(at(700, 650)),
-    ]);
+    let mut a = selected_rectangle(at(200, 300), at(700, 650));
     let strip = selection_strip(
         &monitor(),
         Rect {
@@ -1615,6 +1675,7 @@ fn time_a_pointer_move_whole_and_by_parts() {
 
 #[test]
 fn magnetic_snap_guides_and_lock_pulse_paint_identically_by_parts() {
+    let scene = Scene::new();
     use snip_render::SnapGuides;
 
     // 1. Fresh drag (!handles): snapping, pulsing down, and releasing match full repaints.
@@ -1638,7 +1699,7 @@ fn magnetic_snap_guides_and_lock_pulse_paint_identically_by_parts() {
         ..snapped_peak.snap_guides.unwrap()
     });
     for pair in [&dragging, &snapped_peak, &snapped_settled, &dragging].windows(2) {
-        let changed = check(pair[0], pair[1]);
+        let changed = scene.marks(pair[0], pair[1]);
         assert!(covered(&changed) > 0, "{changed:?}");
     }
 
@@ -1646,9 +1707,9 @@ fn magnetic_snap_guides_and_lock_pulse_paint_identically_by_parts() {
     let selected = dragging.pointer(&[Pointer::Up(at(520, 420))]);
     let mut selected_snapped = selected.clone();
     selected_snapped.snap_guides = snapped_settled.snap_guides;
-    let changed = check(&selected, &selected_snapped);
+    let changed = scene.marks(&selected, &selected_snapped);
     assert!(covered(&changed) > 0, "{changed:?}");
-    let back = check(&selected_snapped, &selected);
+    let back = scene.marks(&selected_snapped, &selected);
     assert!(covered(&back) > 0, "{back:?}");
 
     // 3. Pre-drag start-corner snap reticle (no selection yet, corner == anchor).
@@ -1693,26 +1754,72 @@ fn magnetic_snap_guides_and_lock_pulse_paint_identically_by_parts() {
     ]
     .windows(2)
     {
-        let changed = check(pair[0], pair[1]);
+        let changed = scene.marks(pair[0], pair[1]);
         assert!(covered(&changed) > 0, "{changed:?}");
     }
 }
 
+fn morph_selection() -> (Rect, Frame) {
+    let zone = rect(160, 120, 680, 420);
+    let selected = selected_rectangle(at(zone.left, zone.top), at(zone.right - 1, zone.bottom - 1));
+    (zone, selected)
+}
+
+fn check_morph_frames(seq: &[Frame]) {
+    let scene = Scene::new();
+    for pair in seq.windows(2) {
+        let changed = scene.marks(&pair[0], &pair[1]);
+        assert!(covered(&changed) > 0, "{changed:?}");
+    }
+}
+
+fn check_record_morph(
+    zone: Rect,
+    selected: Frame,
+    from: Arc<Bar>,
+    phases: &[(f32, Option<f32>)],
+) -> (Vec<Frame>, Arc<Bar>) {
+    use snip_render::{RecMic, RecordBarState, RecordMorph};
+    let state = RecordBarState {
+        paused: false,
+        elapsed_ms: 0,
+        system_sound: true,
+        mic: RecMic::Off,
+    };
+    let to = Arc::new(snip_render::record_bar_counting(zone, MONITOR, 125, &state));
+
+    let frame_at = |t: f32, marks: Option<f32>| Frame {
+        exiting: true,
+        record_morph: Some(RecordMorph {
+            from: Arc::clone(&from),
+            to: Arc::clone(&to),
+            state,
+            t,
+        }),
+        exiting_marks_fade: marks,
+        ..selected.clone()
+    };
+    let cleared = Frame {
+        exiting: true,
+        record_morph: None,
+        exiting_marks_fade: None,
+        ..selected.clone()
+    };
+
+    let mut seq: Vec<_> = phases
+        .iter()
+        .map(|&(t, marks)| frame_at(t, marks))
+        .collect();
+    seq.push(cleared);
+    check_morph_frames(&seq);
+    (seq, to)
+}
+
 #[test]
 fn record_morph_and_exiting_marks_fade_paint_identically_by_parts() {
-    use snip_render::{RecMic, RecordAction, RecordBarState, RecordMorph, TextTools, ToolbarKind};
+    use snip_render::{RecordAction, TextTools, ToolbarKind};
 
-    let zone = Rect {
-        left: 160,
-        top: 120,
-        right: 680,
-        bottom: 420,
-    };
-    let selected = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
-        Pointer::Down(at(zone.left, zone.top)),
-        Pointer::Move(at(zone.right - 1, zone.bottom - 1)),
-        Pointer::Up(at(zone.right - 1, zone.bottom - 1)),
-    ]);
+    let (zone, selected) = morph_selection();
     let from = snip_render::markup_toolbar(
         ToolbarKind::Overlay,
         125,
@@ -1725,117 +1832,41 @@ fn record_morph_and_exiting_marks_fade_paint_identically_by_parts() {
     );
     let from_pos = snip_render::place_toolbar(zone, from.rect.size(), MONITOR, 10);
     let from = Arc::new(from.translate(from_pos.x, from_pos.y));
-    let state = RecordBarState {
-        paused: false,
-        elapsed_ms: 0,
-        system_sound: true,
-        mic: RecMic::Off,
-    };
-    let to = Arc::new(snip_render::record_bar_counting(zone, MONITOR, 125, &state));
-
-    let frame_at = |t: f32, marks: Option<f32>| Frame {
-        exiting: true,
-        record_morph: Some(RecordMorph {
-            from: Arc::clone(&from),
-            to: Arc::clone(&to),
-            state,
-            t,
-        }),
-        exiting_marks_fade: marks,
-        ..selected.clone()
-    };
-    let cleared = Frame {
-        exiting: true,
-        record_morph: None,
-        exiting_marks_fade: None,
-        ..selected.clone()
-    };
-
-    let seq = [
-        frame_at(0.0, Some(1.0)),
-        frame_at(0.45, Some(0.55)),
-        frame_at(1.0, None),
-        cleared,
-    ];
-    for pair in seq.windows(2) {
-        let changed = check(&pair[0], &pair[1]);
-        assert!(covered(&changed) > 0, "{changed:?}");
-    }
+    check_record_morph(
+        zone,
+        selected,
+        from,
+        &[(0.0, Some(1.0)), (0.45, Some(0.55)), (1.0, None)],
+    );
 }
 
 #[test]
 fn start_bar_record_morph_paints_identically_by_parts_and_keeps_shared_controls_opaque() {
-    use snip_render::{RecMic, RecordBarState, RecordMorph, StartBarState};
+    use snip_render::{RecMic, StartBarState};
 
-    let zone = Rect {
-        left: 160,
-        top: 120,
-        right: 680,
-        bottom: 420,
-    };
-    let selected = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
-        Pointer::Down(at(zone.left, zone.top)),
-        Pointer::Move(at(zone.right - 1, zone.bottom - 1)),
-        Pointer::Up(at(zone.right - 1, zone.bottom - 1)),
-    ]);
+    let (zone, selected) = morph_selection();
     let start_state = StartBarState {
         size: snip_geometry::Size { w: 520, h: 300 },
         system_sound: true,
         mic: RecMic::Off,
     };
     let from = Arc::new(snip_render::start_bar(zone, MONITOR, 125, &start_state));
-    let state = RecordBarState {
-        paused: false,
-        elapsed_ms: 0,
-        system_sound: true,
-        mic: RecMic::Off,
-    };
-    let to = Arc::new(snip_render::record_bar_counting(zone, MONITOR, 125, &state));
-
-    let frame_at = |t: f32, marks: Option<f32>| Frame {
-        exiting: true,
-        record_morph: Some(RecordMorph {
-            from: Arc::clone(&from),
-            to: Arc::clone(&to),
-            state,
-            t,
-        }),
-        exiting_marks_fade: marks,
-        ..selected.clone()
-    };
-    let cleared = Frame {
-        exiting: true,
-        record_morph: None,
-        exiting_marks_fade: None,
-        ..selected.clone()
-    };
-
-    let seq = [
-        frame_at(0.0, Some(1.0)),
-        frame_at(0.38, Some(0.62)),
-        frame_at(0.75, Some(0.25)),
-        frame_at(1.0, None),
-        cleared,
-    ];
-    for pair in seq.windows(2) {
-        let changed = check(&pair[0], &pair[1]);
-        assert!(covered(&changed) > 0, "{changed:?}");
-    }
+    let (seq, to) = check_record_morph(
+        zone,
+        selected,
+        from,
+        &[
+            (0.0, Some(1.0)),
+            (0.38, Some(0.62)),
+            (0.75, Some(0.25)),
+            (1.0, None),
+        ],
+    );
 
     // Verify shared controls (RecSystemSound, RecMicrophone) and the Start/Stop accent fill
     // do not dip in opacity at mid-morph (t = 0.38).
-    let r = Renderer::new(Backend::Software).unwrap();
-    let frozen = r.image(&pattern()).unwrap();
-    let paint = |f: &Frame| {
-        let mut target = r.offscreen(MONITOR.size()).unwrap();
-        let backdrop = Backdrop::new(0.4);
-        let mut p = target.begin().unwrap();
-        let m = f.motion();
-        let view = f.view(&backdrop, &m);
-        paint_marks(&mut p, &frozen, &view);
-        p.finish().unwrap();
-        target.read_back().unwrap()
-    };
+    let scene = Scene::new();
+    let paint = |f: &Frame| scene.frame(f, &Backdrop::new(0.4), paint_marks);
     let pic_start = paint(&seq[0]);
     let pic_mid = paint(&seq[1]);
     let pic_end = paint(&seq[3]);
@@ -1897,17 +1928,7 @@ fn start_bar_record_morph_paints_identically_by_parts_and_keeps_shared_controls_
 fn standing_strip_morph_paints_identically_by_parts() {
     use snip_render::{RecMic, RecordAction, StartBarState, StripMorph, TextTools, ToolbarKind};
 
-    let zone = Rect {
-        left: 160,
-        top: 120,
-        right: 680,
-        bottom: 420,
-    };
-    let selected = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
-        Pointer::Down(at(zone.left, zone.top)),
-        Pointer::Move(at(zone.right - 1, zone.bottom - 1)),
-        Pointer::Up(at(zone.right - 1, zone.bottom - 1)),
-    ]);
+    let (zone, selected) = morph_selection();
     let markup = snip_render::markup_toolbar(
         ToolbarKind::Overlay,
         125,
@@ -1946,21 +1967,14 @@ fn standing_strip_morph_paints_identically_by_parts() {
     };
 
     let seq = [frame_at(0.0), frame_at(0.35), frame_at(0.70), settled];
-    for pair in seq.windows(2) {
-        let changed = check(&pair[0], &pair[1]);
-        assert!(covered(&changed) > 0, "{changed:?}");
-    }
+    check_morph_frames(&seq);
 }
 
 #[test]
 fn snapped_corner_bracket_fades_with_guides_fade() {
     use snip_render::SnapGuides;
 
-    let selected = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
-        Pointer::Down(at(100, 100)),
-        Pointer::Move(at(340, 280)),
-        Pointer::Up(at(340, 280)),
-    ]);
+    let selected = selected_rectangle(at(100, 100), at(340, 280));
     let guides_at = |fade: u8| SnapGuides {
         corner: at(340, 280),
         anchor: at(100, 100),
@@ -1968,9 +1982,7 @@ fn snapped_corner_bracket_fades_with_guides_fade() {
         y: Some(280),
         pulse: 0,
         fade,
-        pos_qpx: None,
-        dir: [0, 0],
-        tether: None,
+        ..SnapGuides::default()
     };
     let mut fade_zero = selected.clone();
     fade_zero.snap_guides = Some(guides_at(0));
@@ -1980,34 +1992,15 @@ fn snapped_corner_bracket_fades_with_guides_fade() {
     fade_full.snap_guides = Some(guides_at(255));
 
     // Partial repaint matches full repaint across fade dissolve-out on a handled selection.
+    let scene = Scene::new();
     for pair in [&fade_full, &fade_half, &fade_zero, &selected].windows(2) {
-        let _ = check(pair[0], pair[1]);
+        scene.marks(pair[0], pair[1]);
     }
     // At fade == 0, the rendered picture must match having no snap guides pixel-for-pixel;
     // the snapped corner bracket itself lives on `SelectionLine` (verified on `paint_overlay`
     // and in `the_selection_line_is_its_pieces_and_never_the_marks`), never on `paint_marks`.
-    let r = Renderer::new(Backend::Software).unwrap();
-    let frozen = r.image(&pattern()).unwrap();
-    let paint_both = |f: &Frame| {
-        let mut target = r.offscreen(MONITOR.size()).unwrap();
-        let backdrop = Backdrop::new(0.4);
-        let mut p = target.begin().unwrap();
-        let m = f.motion();
-        let view = f.view(&backdrop, &m);
-        paint_overlay(&mut p, &frozen, &view);
-        p.finish().unwrap();
-        target.read_back().unwrap()
-    };
-    let paint_m = |f: &Frame| {
-        let mut target = r.offscreen(MONITOR.size()).unwrap();
-        let backdrop = Backdrop::new(0.4);
-        let mut p = target.begin().unwrap();
-        let m = f.motion();
-        let view = f.view(&backdrop, &m);
-        paint_marks(&mut p, &frozen, &view);
-        p.finish().unwrap();
-        target.read_back().unwrap()
-    };
+    let paint_both = |f: &Frame| scene.frame(f, &Backdrop::new(0.4), paint_overlay);
+    let paint_m = |f: &Frame| scene.frame(f, &Backdrop::new(0.4), paint_marks);
     assert_eq!(
         paint_m(&fade_zero).bgra,
         paint_m(&selected).bgra,
@@ -2034,48 +2027,237 @@ fn snapped_corner_bracket_fades_with_guides_fade() {
         "half fade bracket should still carry partial accent"
     );
     // And `selection_line_of` carries `snap: None` at fade == 0 and `Some` at fade > 0.
-    let m0 = fade_zero.motion();
-    let mh = fade_half.motion();
-    let accent = [0xd4, 0x78, 0x00, 0xff];
-    assert!(
+    let snap = |f: &Frame| {
+        let accent = [0xd4, 0x78, 0x00, 0xff];
         selection_line_of(
-            &fade_zero.selection,
-            &m0,
+            &f.selection,
+            &f.motion(),
             None,
-            fade_zero.snap_guides,
+            f.snap_guides,
             accent,
-            false
+            false,
         )
         .unwrap()
         .snap
-        .is_none()
-    );
+    };
+    assert!(snap(&fade_zero).is_none());
+    assert!(snap(&fade_half).is_some());
+}
+
+/// Composite the pieces and check that disjoint groups never cover a pixel twice.
+fn blit(dst: &mut Bitmap, src: &Bitmap, pieces: &[LinePiece], check_disjoint: bool) {
+    let mut seen = if check_disjoint {
+        vec![false; (W * H) as usize]
+    } else {
+        Vec::new()
+    };
+    for piece in pieces {
+        let shown = piece.shown();
+        for y in shown.top.max(0)..shown.bottom.min(H as i32) {
+            let sy = (y - piece.offset.1).div_euclid(piece.scale.1);
+            for x in shown.left.max(0)..shown.right.min(W as i32) {
+                let i = (y as u32 * W + x as u32) as usize;
+                if check_disjoint {
+                    assert!(!seen[i], "pieces overlap at ({x}, {y})");
+                    seen[i] = true;
+                }
+                let sx = (x - piece.offset.0).div_euclid(piece.scale.0);
+                let s = src.pixel(sx as u32, sy as u32).unwrap();
+                if s[3] == 0 {
+                    continue;
+                }
+                let at = i * 4;
+                let keep = 1.0 - f32::from(s[3]) / 255.0;
+                for c in 0..4 {
+                    let v = f32::from(s[c]) + keep * f32::from(dst.bgra[at + c]);
+                    dst.bgra[at + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+}
+
+fn compose_over(dst: &mut Bitmap, src: &Bitmap) {
+    for (d, s) in dst
+        .bgra
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.bgra.as_chunks::<4>().0)
+    {
+        if s[3] == 0 {
+            continue;
+        }
+        let keep = 1.0 - f32::from(s[3]) / 255.0;
+        for c in 0..4 {
+            let v = f32::from(s[c]) + keep * f32::from(d[c]);
+            d[c] = v.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+#[track_caller]
+fn assert_composition(label: &str, composed: &Bitmap, direct: &Bitmap) {
+    let mut worst = 0u8;
+    let mut worst_at = (0u32, 0u32);
+    for y in 0..H {
+        for x in 0..W {
+            let a = composed.pixel(x, y).unwrap();
+            let b = direct.pixel(x, y).unwrap();
+            let d = (0..4).map(|k| a[k].abs_diff(b[k])).max().unwrap_or(0);
+            if d > worst {
+                worst = d;
+                worst_at = (x, y);
+            }
+        }
+    }
     assert!(
-        selection_line_of(
-            &fade_half.selection,
-            &mh,
-            None,
-            fade_half.snap_guides,
-            accent,
-            false
-        )
-        .unwrap()
-        .snap
-        .is_some()
+        worst <= 2,
+        "{label}: SelectionLine pieces differ from paint_overlay by {worst} at {worst_at:?}"
     );
+}
+
+fn blit_base(
+    r: &Renderer,
+    dst: &mut Bitmap,
+    view: &OverlayView<'_>,
+    sel: &SelectionLineView,
+    scale: u32,
+    rect: Rect,
+    check_disjoint: bool,
+) {
+    let base_tpl = selection_base_template_for(scale, sel.thin, rect.size());
+    let side = base_tpl.size as u32;
+    let base = paint_offscreen(r, Size { w: side, h: side }, |p| {
+        p.clear([0, 0, 0, 0]);
+        paint_selection_base(
+            p,
+            base_tpl.window,
+            scale,
+            view.dim,
+            view.dark,
+            sel.thin,
+            sel.shadow,
+            sel.outline_opacity,
+        );
+    });
+    blit(dst, &base, &line_pieces(&base_tpl, rect), check_disjoint);
+}
+
+fn handle_pieces(
+    r: &Renderer,
+    sel: &SelectionLineView,
+    scale: u32,
+    rect: Rect,
+) -> (Bitmap, SelectionHandlePieces) {
+    let htpl = handles_template_for(scale, sel.thin, sel.handle_grow, rect.size());
+    let hbmp = paint_offscreen(r, htpl.size, |p| {
+        p.clear([0, 0, 0, 0]);
+        paint_selection_handles(p, &htpl, sel.handle_opacity);
+    });
+    let hpieces = selection_handle_pieces(&htpl, rect);
+    (hbmp, hpieces)
+}
+
+fn blit_dashes(dst: &mut Bitmap, sel: &SelectionLineView, scale: u32, rect: Rect) {
+    let spec = selection_dash_spec(scale, sel.thin, sel.gap, sel.step, sel.outline_opacity);
+    let horiz = paint_dash_strip(true, &spec, W + spec.period);
+    let vert = paint_dash_strip(false, &spec, H + spec.period);
+    let dp = selection_dash_pieces(&spec, rect, MONITOR.size());
+    blit(dst, &horiz, &[dp[0]], false);
+    blit(dst, &vert, &[dp[1]], false);
+    blit(dst, &horiz, &[dp[2]], false);
+    blit(dst, &vert, &[dp[3]], false);
+}
+
+fn line_layer(
+    r: &Renderer,
+    view: &OverlayView<'_>,
+    sel: &SelectionLineView,
+    scale: u32,
+    rect: Rect,
+    show_handles: bool,
+) -> Bitmap {
+    let mut layer = Bitmap::new(MONITOR.size());
+    blit_base(r, &mut layer, view, sel, scale, rect, true);
+    let handle_data = show_handles.then(|| handle_pieces(r, sel, scale, rect));
+    if let Some((bmp, pieces)) = &handle_data {
+        // The four corners never overlap; on ultra-narrow rects (< pill width) opposite
+        // side pills legitimately overlap, matching `paint_frame`'s sequential pill draws.
+        blit(&mut layer, bmp, &pieces.halo[..4], true);
+        blit(&mut layer, bmp, &pieces.halo[4..], false);
+    }
+    blit_dashes(&mut layer, sel, scale, rect);
+    if let Some((bmp, pieces)) = &handle_data {
+        blit(&mut layer, bmp, &pieces.white[..4], true);
+        blit(&mut layer, bmp, &pieces.white[4..], false);
+    }
+    layer
+}
+
+fn line_selection(layout: Layout, rect: Rect, released: bool) -> Selection {
+    let mut selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 1);
+    let end = at(rect.right - 1, rect.bottom - 1);
+    selection.on_pointer(Pointer::Down(at(rect.left, rect.top)));
+    selection.on_pointer(Pointer::Move(end));
+    if released {
+        selection.on_pointer(Pointer::Up(end));
+    }
+    selection
+}
+
+fn single_monitor_line(scale: u32, rect: Rect, released: bool) -> (Selection, Bar) {
+    let mon = crate::common::monitor(MONITOR, scale);
+    let bar = capture_bar(&mon, Mode::Rectangle, false, false, false, false);
+    let layout = Layout::new(vec![mon]).unwrap();
+    (line_selection(layout, rect, released), bar)
+}
+
+fn line_view<'a>(
+    selection: &'a Selection,
+    bar: &'a Bar,
+    monitor: Rect,
+    motion: &'a Motion,
+    backdrop: &'a Backdrop,
+) -> OverlayView<'a> {
+    OverlayView {
+        selection,
+        bar,
+        strip: None,
+        focus: None,
+        monitor,
+        dim: 0.6,
+        size_label: None,
+        dark: true,
+        accent: [0xd4, 0x78, 0x00, 0xff],
+        motion,
+        backdrop,
+        transparency: true,
+        exiting: false,
+        markup: MarkupView::default(),
+    }
+}
+
+#[track_caller]
+fn line_of(view: &OverlayView<'_>, label: &str) -> SelectionLineView {
+    selection_line_of(
+        view.selection,
+        view.motion,
+        view.markup.extractor.as_ref(),
+        view.markup.snap_guides,
+        view.accent,
+        view.exiting,
+    )
+    .unwrap_or_else(|| panic!("{label} has no selection line"))
 }
 
 #[test]
 fn snapped_resize_draws_no_handles_on_marks() {
     use snip_render::SnapGuides;
 
-    let r = Renderer::new(Backend::Software).unwrap();
-    let frozen = r.image(&pattern()).unwrap();
-    let mut selected = Frame::new(Mode::Rectangle, Vec::new()).pointer(&[
-        Pointer::Down(at(100, 100)),
-        Pointer::Move(at(340, 280)),
-        Pointer::Up(at(340, 280)),
-    ]);
+    let scene = Scene::new();
+    let r = &scene.renderer;
+    let mut selected = selected_rectangle(at(100, 100), at(340, 280));
     selected.label = None;
     selected.snap_guides = Some(SnapGuides {
         corner: at(340, 280),
@@ -2084,18 +2266,10 @@ fn snapped_resize_draws_no_handles_on_marks() {
         y: None,
         pulse: 160,
         fade: 180,
-        pos_qpx: None,
-        dir: [0, 0],
-        tether: None,
+        ..SnapGuides::default()
     });
-    let mut target = r.offscreen(MONITOR.size()).unwrap();
     let backdrop = Backdrop::new(0.4);
-    let mut p = target.begin().unwrap();
-    let m = selected.motion();
-    let view = selected.view(&backdrop, &m);
-    paint_marks(&mut p, &frozen, &view);
-    p.finish().unwrap();
-    let marks = target.read_back().unwrap();
+    let marks = scene.frame(&selected, &backdrop, paint_marks);
     // On a full marks repaint while resizing against a magnetic edge, marks must draw ZERO
     // white brackets, ZERO side pills, ZERO snapped edges, and ZERO snapped corner brackets
     // (only the external feathered snap tails outside the rectangle).
@@ -2119,216 +2293,51 @@ fn snapped_resize_draws_no_handles_on_marks() {
     // bracket above it) + `paint_marks` (external snap tails only) against `paint_overlay`
     // across 100%, 125%, 150% DPI, single/both axes, partial fade, lock pulse, partial
     // handle opacity, and a tiny 9x9 snapped selection.
-    let size = Size { w: W, h: H };
-    let blit = |dst: &mut Bitmap, src: &Bitmap, pieces: &[LinePiece]| {
-        for piece in pieces {
-            let shown = piece.shown();
-            for y in shown.top.max(0)..shown.bottom.min(H as i32) {
-                let sy = (y - piece.offset.1).div_euclid(piece.scale.1);
-                for x in shown.left.max(0)..shown.right.min(W as i32) {
-                    let sx = (x - piece.offset.0).div_euclid(piece.scale.0);
-                    let s = src.pixel(sx as u32, sy as u32).unwrap();
-                    if s[3] == 0 {
-                        continue;
-                    }
-                    let idx = ((y as u32 * W + x as u32) * 4) as usize;
-                    let keep = 1.0 - f32::from(s[3]) / 255.0;
-                    for c in 0..4 {
-                        let v = f32::from(s[c]) + keep * f32::from(dst.bgra[idx + c]);
-                        dst.bgra[idx + c] = v.round().clamp(0.0, 255.0) as u8;
-                    }
-                }
-            }
-        }
-    };
-    let compose_over = |dst: &mut Bitmap, src: &Bitmap| {
-        for (d, s) in dst
-            .bgra
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(src.bgra.as_chunks::<4>().0)
-        {
-            if s[3] == 0 {
-                continue;
-            }
-            let keep = 1.0 - f32::from(s[3]) / 255.0;
-            for c in 0..4 {
-                let v = f32::from(s[c]) + keep * f32::from(d[c]);
-                d[c] = v.round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    };
-    let check_snap = |label: &str,
-                      scale: u32,
-                      rect: Rect,
-                      guides: SnapGuides,
-                      handle_opacity: f32| {
-        let mon = Monitor {
-            id: MonitorId(1),
-            bounds: MONITOR,
-            scale_percent: scale,
-            hdr: false,
+    let check_snap =
+        |label: &str, scale: u32, rect: Rect, guides: SnapGuides, handle_opacity: f32| {
+            let (selection, bar) = single_monitor_line(scale, rect, true);
+            let motion = Motion {
+                bar_away: true,
+                marks: SelectionMotion {
+                    handles: Some((1.0, handle_opacity)),
+                    ..SelectionMotion::SETTLED
+                },
+                ..Motion::SETTLED
+            };
+            let mut view = line_view(&selection, &bar, MONITOR, &motion, &backdrop);
+            view.markup.snap_guides = Some(guides);
+            let sel = line_of(&view, label);
+            assert!(sel.snap.is_some(), "{label}: expected snap view");
+            let direct = scene.overlay(&view);
+            let marks_bmp =
+                paint_offscreen(r, MONITOR.size(), |p| paint_marks(p, &scene.image, &view));
+            let mut composed = scene.line_background(&view);
+
+            // Mirror DirectComposition's exact composition order at opacity 1.0 (`SetEffect(None)`):
+            // base -> handle halo -> dashes -> snap edges -> handle white (one pass) -> snap bracket
+            // -> marks (external snap tails only).
+            blit_base(r, &mut composed, &view, &sel, scale, sel.rect, false);
+            let (hbmp, hpieces) = handle_pieces(r, &sel, scale, sel.rect);
+            blit(&mut composed, &hbmp, &hpieces.halo, false);
+
+            blit_dashes(&mut composed, &sel, scale, sel.rect);
+
+            let stpl = selection_snap_template(scale, &sel).unwrap();
+            let sbmp = paint_offscreen(r, stpl.size, |p| {
+                p.clear([0, 0, 0, 0]);
+                paint_selection_snap(p, &stpl);
+            });
+            let spieces = selection_snap_pieces(&stpl, sel.rect);
+            blit(&mut composed, &sbmp, &spieces.edges, false);
+            blit(&mut composed, &hbmp, &hpieces.white, false);
+            blit(&mut composed, &sbmp, &[spieces.bracket], false);
+            compose_over(&mut composed, &marks_bmp);
+
+            assert_composition(label, &composed, &direct);
         };
-        let layout = Layout::new(vec![mon.clone()]).unwrap();
-        let mut selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 1);
-        selection.on_pointer(Pointer::Down(at(rect.left, rect.top)));
-        selection.on_pointer(Pointer::Move(at(rect.right - 1, rect.bottom - 1)));
-        selection.on_pointer(Pointer::Up(at(rect.right - 1, rect.bottom - 1)));
-        let bar = capture_bar(&mon, Mode::Rectangle, false, false, false, false);
-        let motion = Motion {
-            bar_away: true,
-            marks: SelectionMotion {
-                handles: Some((1.0, handle_opacity)),
-                ..SelectionMotion::SETTLED
-            },
-            ..Motion::SETTLED
-        };
-        let view = OverlayView {
-            selection: &selection,
-            bar: &bar,
-            strip: None,
-            focus: None,
-            monitor: MONITOR,
-            dim: 0.6,
-            size_label: None,
-            dark: true,
-            accent: [0xd4, 0x78, 0x00, 0xff],
-            motion: &motion,
-            backdrop: &backdrop,
-            transparency: true,
-            exiting: false,
-            markup: MarkupView {
-                snap_guides: Some(guides),
-                ..MarkupView::default()
-            },
-        };
-        let sel = selection_line_of(
-            &selection,
-            &motion,
-            None,
-            view.markup.snap_guides,
-            view.accent,
-            false,
-        )
-        .unwrap();
-        assert!(sel.snap.is_some(), "{label}: expected snap view");
-        let mut direct_t = r.offscreen(size).unwrap();
-        let mut direct_p = direct_t.begin().unwrap();
-        paint_overlay(&mut direct_p, &frozen, &view);
-        direct_p.finish().unwrap();
-        let direct = direct_t.read_back().unwrap();
 
-        let mut marks_t = r.offscreen(size).unwrap();
-        let mut marks_p = marks_t.begin().unwrap();
-        paint_marks(&mut marks_p, &frozen, &view);
-        marks_p.finish().unwrap();
-        let marks_bmp = marks_t.read_back().unwrap();
-
-        let no_fade = Motion {
-            bar_away: true,
-            ..Motion::SETTLED
-        };
-        let bg_view = OverlayView {
-            exiting: true,
-            motion: &no_fade,
-            markup: MarkupView::default(),
-            ..view
-        };
-        let mut bg_t = r.offscreen(size).unwrap();
-        let mut bg_p = bg_t.begin().unwrap();
-        paint_overlay(&mut bg_p, &frozen, &bg_view);
-        bg_p.finish().unwrap();
-        let mut composed = bg_t.read_back().unwrap();
-
-        // Mirror DirectComposition's exact composition order at opacity 1.0 (`SetEffect(None)`):
-        // base -> handle halo -> dashes -> snap edges -> handle white (one pass) -> snap bracket
-        // -> marks (external snap tails only).
-        let base_tpl = selection_base_template_for(scale, sel.thin, sel.rect.size());
-        let side = base_tpl.size as u32;
-        let mut bt = r.offscreen(Size { w: side, h: side }).unwrap();
-        let mut bp = bt.begin().unwrap();
-        bp.clear([0, 0, 0, 0]);
-        paint_selection_base(
-            &mut bp,
-            base_tpl.window,
-            scale,
-            view.dim,
-            view.dark,
-            sel.thin,
-            sel.shadow,
-            sel.outline_opacity,
-        );
-        bp.finish().unwrap();
-        blit(
-            &mut composed,
-            &bt.read_back().unwrap(),
-            &line_pieces(&base_tpl, sel.rect),
-        );
-
-        let htpl = handles_template_for(scale, sel.thin, sel.handle_grow, sel.rect.size());
-        let mut ht = r.offscreen(htpl.size).unwrap();
-        let mut hp = ht.begin().unwrap();
-        hp.clear([0, 0, 0, 0]);
-        paint_selection_handles(&mut hp, &htpl, sel.handle_opacity);
-        hp.finish().unwrap();
-        let hbmp = ht.read_back().unwrap();
-        let hpieces = selection_handle_pieces(&htpl, sel.rect);
-        blit(&mut composed, &hbmp, &hpieces.halo);
-
-        let spec = selection_dash_spec(scale, sel.thin, sel.gap, sel.step, sel.outline_opacity);
-        let horiz = paint_dash_strip(true, &spec, W + spec.period);
-        let vert = paint_dash_strip(false, &spec, H + spec.period);
-        let dp = selection_dash_pieces(&spec, sel.rect, size);
-        blit(&mut composed, &horiz, &[dp[0]]);
-        blit(&mut composed, &vert, &[dp[1]]);
-        blit(&mut composed, &horiz, &[dp[2]]);
-        blit(&mut composed, &vert, &[dp[3]]);
-
-        let stpl = selection_snap_template(scale, &sel).unwrap();
-        let mut st = r.offscreen(stpl.size).unwrap();
-        let mut sp = st.begin().unwrap();
-        sp.clear([0, 0, 0, 0]);
-        paint_selection_snap(&mut sp, &stpl);
-        sp.finish().unwrap();
-        let sbmp = st.read_back().unwrap();
-        let spieces = selection_snap_pieces(&stpl, sel.rect);
-        blit(&mut composed, &sbmp, &spieces.edges);
-        blit(&mut composed, &hbmp, &hpieces.white);
-        blit(&mut composed, &sbmp, &[spieces.bracket]);
-        compose_over(&mut composed, &marks_bmp);
-
-        let mut worst = 0u8;
-        let mut worst_at = (0u32, 0u32);
-        for y in 0..H {
-            for x in 0..W {
-                let a = composed.pixel(x, y).unwrap();
-                let b = direct.pixel(x, y).unwrap();
-                let d = (0..4).map(|k| a[k].abs_diff(b[k])).max().unwrap_or(0);
-                if d > worst {
-                    worst = d;
-                    worst_at = (x, y);
-                }
-            }
-        }
-        assert!(
-            worst <= 2,
-            "{label}: snapped SelectionLine + marks differs from paint_overlay by {worst} at {worst_at:?}"
-        );
-    };
-
-    let r_big = Rect {
-        left: 160,
-        top: 140,
-        right: 520,
-        bottom: 420,
-    };
-    let r_tiny = Rect {
-        left: 200,
-        top: 200,
-        right: 209,
-        bottom: 209,
-    };
+    let r_big = rect(160, 140, 520, 420);
+    let r_tiny = rect(200, 200, 209, 209);
     check_snap(
         "snapped X-only SE 100% partial alpha",
         100,
@@ -2340,9 +2349,7 @@ fn snapped_resize_draws_no_handles_on_marks() {
             y: None,
             pulse: 200,
             fade: 180,
-            pos_qpx: None,
-            dir: [0, 0],
-            tether: None,
+            ..SnapGuides::default()
         },
         0.65,
     );
@@ -2357,9 +2364,7 @@ fn snapped_resize_draws_no_handles_on_marks() {
             y: Some(140),
             pulse: 0,
             fade: 255,
-            pos_qpx: None,
-            dir: [0, 0],
-            tether: None,
+            ..SnapGuides::default()
         },
         1.0,
     );
@@ -2374,9 +2379,7 @@ fn snapped_resize_draws_no_handles_on_marks() {
             y: Some(420),
             pulse: 220,
             fade: 255,
-            pos_qpx: None,
-            dir: [0, 0],
-            tether: None,
+            ..SnapGuides::default()
         },
         1.0,
     );
@@ -2391,9 +2394,7 @@ fn snapped_resize_draws_no_handles_on_marks() {
             y: Some(140),
             pulse: 90,
             fade: 128,
-            pos_qpx: None,
-            dir: [0, 0],
-            tether: None,
+            ..SnapGuides::default()
         },
         0.8,
     );
@@ -2408,9 +2409,7 @@ fn snapped_resize_draws_no_handles_on_marks() {
             y: Some(209),
             pulse: 150,
             fade: 255,
-            pos_qpx: None,
-            dir: [0, 0],
-            tether: None,
+            ..SnapGuides::default()
         },
         1.0,
     );
@@ -2422,29 +2421,16 @@ fn snapped_resize_draws_no_handles_on_marks() {
 /// the window, at any size, with no piece over another.
 #[test]
 fn the_zone_line_is_its_template_s_pieces_and_never_the_marks() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let image = r.image(&pattern()).unwrap();
+    let scene = Scene::new();
+    let r = &scene.renderer;
     let backdrop = Backdrop::new(0.6);
-    let size = Size { w: W, h: H };
-    let window = Rect {
-        left: 200,
-        top: 150,
-        right: 900,
-        bottom: 600,
-    };
+    let window = rect(200, 150, 900, 600);
     let info = || WindowInfo {
         id: 1,
         bounds: window,
         title: "window".to_owned(),
     };
-    let marks = |frame: &Frame| {
-        let m = frame.motion();
-        let mut t = r.offscreen(size).unwrap();
-        let mut p = t.begin().unwrap();
-        paint_marks(&mut p, &image, &frame.view(&backdrop, &m));
-        p.finish().unwrap();
-        t.read_back().unwrap()
-    };
+    let marks = |frame: &Frame| scene.frame(frame, &backdrop, paint_marks);
     let lit = Frame::new(Mode::Window, vec![info()]).pointer(&[Pointer::Move(at(500, 400))]);
     let unlit = Frame::new(Mode::Window, vec![info()]).pointer(&[Pointer::Move(at(1100, 700))]);
     assert_eq!(lit.selection.hover_rect(), Some(window));
@@ -2458,23 +2444,12 @@ fn the_zone_line_is_its_template_s_pieces_and_never_the_marks() {
     let scale = monitor().scale_percent;
     let t = line_template(scale);
     let side = t.size as u32;
-    let mut target = r.offscreen(Size { w: side, h: side }).unwrap();
-    let mut p = target.begin().unwrap();
-    paint_highlight(&mut p, t.window, scale, 0.6, true);
-    p.finish().unwrap();
-    let template = target.read_back().unwrap();
-    let small = Rect {
-        left: 40,
-        top: 700,
-        right: 52,
-        bottom: 740,
-    };
+    let highlight =
+        |size, bounds| paint_offscreen(r, size, |p| paint_highlight(p, bounds, scale, 0.6, true));
+    let template = highlight(Size { w: side, h: side }, t.window);
+    let small = rect(40, 700, 52, 740);
     for window in [window, small] {
-        let mut direct = r.offscreen(size).unwrap();
-        let mut p = direct.begin().unwrap();
-        paint_highlight(&mut p, window, scale, 0.6, true);
-        p.finish().unwrap();
-        let direct = direct.read_back().unwrap();
+        let direct = highlight(MONITOR.size(), window);
         let mut composed = vec![[0u8; 4]; (W * H) as usize];
         let mut covered = vec![false; (W * H) as usize];
         for piece in line_pieces(&t, window) {
@@ -2521,19 +2496,12 @@ fn the_zone_line_is_its_template_s_pieces_and_never_the_marks() {
 /// off-monitor clipping at 100% and 150% DPI.
 #[test]
 fn the_selection_line_is_its_pieces_and_never_the_marks() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let image = r.image(&pattern()).unwrap();
+    let scene = Scene::new();
+    let r = &scene.renderer;
     let backdrop = Backdrop::new(0.6);
-    let size = Size { w: W, h: H };
-    let marks = |frame: &Frame| {
-        let m = frame.motion();
-        let mut t = r.offscreen(size).unwrap();
-        let mut p = t.begin().unwrap();
-        paint_marks(&mut p, &image, &frame.view(&backdrop, &m));
-        p.finish().unwrap();
-        t.read_back().unwrap()
-    };
+    let marks = |frame: &Frame| scene.frame(frame, &backdrop, paint_marks);
     let none = Frame::new(Mode::Rectangle, Vec::new());
+    let without_selection = marks(&none);
     // Dragging below the capture bar (so bar acrylic does not overlap the hole), with no
     // size label: the marks layer must match having no selection at all.
     let mut dragging = none
@@ -2541,7 +2509,7 @@ fn the_selection_line_is_its_pieces_and_never_the_marks() {
         .pointer(&[Pointer::Down(at(200, 300)), Pointer::Move(at(700, 650))]);
     dragging.label = None;
     assert!(
-        marks(&dragging).bgra == marks(&none).bgra,
+        marks(&dragging).bgra == without_selection.bgra,
         "the marks layer drew a dragging rectangle's outline or shadow"
     );
     // Released (standing selection with handles), still below the bar and without a label:
@@ -2549,1006 +2517,262 @@ fn the_selection_line_is_its_pieces_and_never_the_marks() {
     let mut selected = dragging.clone().pointer(&[Pointer::Up(at(700, 650))]);
     selected.label = None;
     assert!(
-        marks(&selected).bgra == marks(&none).bgra,
+        marks(&selected).bgra == without_selection.bgra,
         "the marks layer drew a selected rectangle's outline, shadow or handles"
     );
 
-    // Helper: source-over blit of pieces onto a monitor-sized premultiplied bitmap, checking
-    // that non-overlapping groups never double-cover a pixel.
-    let blit = |dst: &mut Bitmap, src: &Bitmap, pieces: &[LinePiece], check_disjoint: bool| {
-        let mut seen = if check_disjoint {
-            vec![false; (W * H) as usize]
-        } else {
-            Vec::new()
-        };
-        for piece in pieces {
-            let shown = piece.shown();
-            for y in shown.top.max(0)..shown.bottom.min(H as i32) {
-                let sy = (y - piece.offset.1).div_euclid(piece.scale.1);
-                for x in shown.left.max(0)..shown.right.min(W as i32) {
-                    let i = (y as u32 * W + x as u32) as usize;
-                    if check_disjoint {
-                        assert!(!seen[i], "pieces overlap at ({x}, {y})");
-                        seen[i] = true;
-                    }
-                    let sx = (x - piece.offset.0).div_euclid(piece.scale.0);
-                    let s = src.pixel(sx as u32, sy as u32).unwrap();
-                    if s[3] == 0 {
-                        continue;
-                    }
-                    let at = i * 4;
-                    let keep = 1.0 - f32::from(s[3]) / 255.0;
-                    for c in 0..4 {
-                        let v = f32::from(s[c]) + keep * f32::from(dst.bgra[at + c]);
-                        dst.bgra[at + c] = v.round().clamp(0.0, 255.0) as u8;
-                    }
-                }
-            }
-        }
+    struct Pose {
+        released: bool,
+        thin: bool,
+        gap: f32,
+        step: f32,
+        handles: (f32, f32),
+        exiting_fade: Option<f32>,
+    }
+    const STANDING: Pose = Pose {
+        released: true,
+        thin: false,
+        gap: 1.0,
+        step: 0.0,
+        handles: (1.0, 1.0),
+        exiting_fade: None,
+    };
+    const DRAGGING: Pose = Pose {
+        released: false,
+        handles: (0.0, 0.0),
+        ..STANDING
     };
 
-    // Compare `paint_overlay` on a uniform scene (picture + dim + SelectionLine + marks) with
-    // `paint_overlay` directly across scales, sizes, parity, thin mode, and morph phases.
-    let check_case = |label: &str,
-                      scale: u32,
-                      rect: Rect,
-                      handles: bool,
-                      thin: bool,
-                      gap: f32,
-                      step: f32,
-                      handle_grow: f32,
-                      handle_opacity: f32,
-                      exiting_fade: Option<f32>| {
-        let mon = Monitor {
-            id: MonitorId(1),
-            bounds: MONITOR,
-            scale_percent: scale,
-            hdr: false,
-        };
-        let layout = Layout::new(vec![mon.clone()]).unwrap();
-        let mut selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 1);
-        selection.on_pointer(Pointer::Down(at(rect.left, rect.top)));
-        selection.on_pointer(Pointer::Move(at(rect.right - 1, rect.bottom - 1)));
-        if handles {
-            selection.on_pointer(Pointer::Up(at(rect.right - 1, rect.bottom - 1)));
-        }
-        let bar = capture_bar(&mon, Mode::Rectangle, false, false, false, false);
+    let check_case = |label: &str, scale: u32, rect: Rect, pose: Pose| {
+        let (selection, bar) = single_monitor_line(scale, rect, pose.released);
         let motion = Motion {
             bar_away: true,
             marks: SelectionMotion {
-                gap: Some(gap),
-                step: Some(step),
-                handles: Some((handle_grow, handle_opacity)),
+                gap: Some(pose.gap),
+                step: Some(pose.step),
+                handles: Some(pose.handles),
                 ..SelectionMotion::SETTLED
             },
-            exiting_marks_fade: exiting_fade,
+            exiting_marks_fade: pose.exiting_fade,
             ..Motion::SETTLED
         };
-        let extractor = thin.then_some(ExtractorView {
+        let mut view = line_view(&selection, &bar, MONITOR, &motion, &backdrop);
+        view.exiting = pose.exiting_fade.is_some();
+        view.markup.extractor = pose.thin.then_some(ExtractorView {
             glow: None,
             marks: true,
             lines: None,
         });
-        let view = OverlayView {
-            selection: &selection,
-            bar: &bar,
-            strip: None,
-            focus: None,
-            monitor: MONITOR,
-            dim: 0.6,
-            size_label: None,
-            dark: true,
-            accent: [0xd4, 0x78, 0x00, 0xff],
-            motion: &motion,
-            backdrop: &backdrop,
-            transparency: true,
-            exiting: exiting_fade.is_some(),
-            markup: MarkupView {
-                extractor,
-                ..MarkupView::default()
-            },
-        };
-        let sel = selection_line_of(
-            &selection,
-            &motion,
-            view.markup.extractor.as_ref(),
-            view.markup.snap_guides,
-            view.accent,
-            view.exiting,
-        )
-        .expect("selection_line_of returned None");
-        let mut layer = Bitmap::new(size);
-        let base_tpl = selection_base_template_for(scale, sel.thin, sel.rect.size());
-        let side = base_tpl.size as u32;
-        let mut bt = r.offscreen(Size { w: side, h: side }).unwrap();
-        let mut bp = bt.begin().unwrap();
-        bp.clear([0, 0, 0, 0]);
-        paint_selection_base(
-            &mut bp,
-            base_tpl.window,
+        let sel = line_of(&view, label);
+        let layer = line_layer(
+            r,
+            &view,
+            &sel,
             scale,
-            view.dim,
-            view.dark,
-            sel.thin,
-            sel.shadow,
-            sel.outline_opacity,
+            sel.rect,
+            sel.handles && sel.handle_opacity > 0.0,
         );
-        bp.finish().unwrap();
-        let base_bmp = bt.read_back().unwrap();
-        blit(
-            &mut layer,
-            &base_bmp,
-            &line_pieces(&base_tpl, sel.rect),
-            true,
-        );
-
-        let handle_data = (sel.handles && sel.handle_opacity > 0.0).then(|| {
-            let tpl = handles_template_for(scale, sel.thin, sel.handle_grow, sel.rect.size());
-            let mut ht = r.offscreen(tpl.size).unwrap();
-            let mut hp = ht.begin().unwrap();
-            hp.clear([0, 0, 0, 0]);
-            paint_selection_handles(&mut hp, &tpl, sel.handle_opacity);
-            hp.finish().unwrap();
-            let bmp = ht.read_back().unwrap();
-            let pieces = selection_handle_pieces(&tpl, sel.rect);
-            (bmp, pieces)
-        });
-        if let Some((bmp, pieces)) = &handle_data {
-            // The four corners never overlap; on ultra-narrow rects (< pill width) opposite
-            // side pills legitimately overlap, matching `paint_frame`'s sequential pill draws.
-            blit(&mut layer, bmp, &pieces.halo[..4], true);
-            blit(&mut layer, bmp, &pieces.halo[4..], false);
-        }
-        let spec = selection_dash_spec(scale, sel.thin, sel.gap, sel.step, sel.outline_opacity);
-        let horiz = paint_dash_strip(true, &spec, W + spec.period);
-        let vert = paint_dash_strip(false, &spec, H + spec.period);
-        let dp = selection_dash_pieces(&spec, sel.rect, size);
-        blit(&mut layer, &horiz, &[dp[0]], false);
-        blit(&mut layer, &vert, &[dp[1]], false);
-        blit(&mut layer, &horiz, &[dp[2]], false);
-        blit(&mut layer, &vert, &[dp[3]], false);
-        if let Some((bmp, pieces)) = &handle_data {
-            blit(&mut layer, bmp, &pieces.white[..4], true);
-            blit(&mut layer, bmp, &pieces.white[4..], false);
-        }
 
         // Paint `direct` first, then compose `layer` over the dim-only baseline (an `exiting`
         // frame with no fade) and compare pixel-for-pixel.
-        let mut direct_t = r.offscreen(size).unwrap();
-        let mut direct_p = direct_t.begin().unwrap();
-        paint_overlay(&mut direct_p, &image, &view);
-        direct_p.finish().unwrap();
-        let direct = direct_t.read_back().unwrap();
-
-        let no_fade = Motion {
-            bar_away: true,
-            ..Motion::SETTLED
-        };
-        let base_view = OverlayView {
-            exiting: true,
-            motion: &no_fade,
-            markup: MarkupView::default(),
-            ..view
-        };
-        let mut bg_t = r.offscreen(size).unwrap();
-        let mut bg_p = bg_t.begin().unwrap();
-        paint_overlay(&mut bg_p, &image, &base_view);
-        bg_p.finish().unwrap();
-        let mut composed = bg_t.read_back().unwrap();
-        for (dst, src) in composed
-            .bgra
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(layer.bgra.as_chunks::<4>().0)
-        {
-            if src[3] == 0 {
-                continue;
-            }
-            let keep = 1.0 - f32::from(src[3]) / 255.0;
-            for c in 0..4 {
-                let v = f32::from(src[c]) + keep * f32::from(dst[c]);
-                dst[c] = v.round().clamp(0.0, 255.0) as u8;
-            }
-        }
-
-        let mut worst = 0u8;
-        let mut worst_at = (0u32, 0u32);
-        for y in 0..H {
-            for x in 0..W {
-                let a = composed.pixel(x, y).unwrap();
-                let b = direct.pixel(x, y).unwrap();
-                let d = (0..4).map(|k| a[k].abs_diff(b[k])).max().unwrap_or(0);
-                if d > worst {
-                    worst = d;
-                    worst_at = (x, y);
-                }
-            }
-        }
-        assert!(
-            worst <= 2,
-            "{label}: SelectionLine pieces differ from paint_overlay by {worst} at {worst_at:?}"
-        );
+        let direct = scene.overlay(&view);
+        let mut composed = scene.line_background(&view);
+        compose_over(&mut composed, &layer);
+        assert_composition(label, &composed, &direct);
     };
 
-    let r_even = Rect {
-        left: 200,
-        top: 200,
-        right: 640,
-        bottom: 520,
-    };
-    let r_odd = Rect {
-        left: 201,
-        top: 201,
-        right: 642,
-        bottom: 522,
-    };
-    let r_tiny_sq = Rect {
-        left: 300,
-        top: 300,
-        right: 316,
-        bottom: 316,
-    };
-    let r_small_sq = Rect {
-        left: 300,
-        top: 300,
-        right: 340,
-        bottom: 340,
-    };
-    let r_narrow = Rect {
-        left: 300,
-        top: 200,
-        right: 340,
-        bottom: 440,
-    };
-    let r_short = Rect {
-        left: 200,
-        top: 300,
-        right: 440,
-        bottom: 340,
-    };
-    let r_clip = Rect {
-        left: -40,
-        top: -30,
-        right: 320,
-        bottom: 260,
-    };
+    let r_even = rect(200, 200, 640, 520);
+    let r_odd = rect(201, 201, 642, 522);
+    let r_tiny_sq = rect(300, 300, 316, 316);
+    let r_small_sq = rect(300, 300, 340, 340);
+    let r_narrow = rect(300, 200, 340, 440);
+    let r_short = rect(200, 300, 440, 340);
+    let r_clip = rect(-40, -30, 320, 260);
 
-    check_case(
-        "drag 100%",
-        100,
-        r_even,
-        false,
-        false,
-        1.0,
-        0.0,
-        0.0,
-        0.0,
-        None,
-    );
-    check_case(
-        "drag 150%",
-        150,
-        r_odd,
-        false,
-        false,
-        1.0,
-        0.0,
-        0.0,
-        0.0,
-        None,
-    );
-    check_case(
-        "standing even 100%",
-        100,
-        r_even,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "standing odd 100%",
-        100,
-        r_odd,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "standing even 150%",
-        150,
-        r_even,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "standing odd 150%",
-        150,
-        r_odd,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "tiny 16x16",
-        100,
-        r_tiny_sq,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "small 40x40",
-        100,
-        r_small_sq,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "narrow 40x240",
-        100,
-        r_narrow,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "short 240x40",
-        100,
-        r_short,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
+    check_case("drag 100%", 100, r_even, DRAGGING);
+    check_case("drag 150%", 150, r_odd, DRAGGING);
+    check_case("standing even 100%", 100, r_even, STANDING);
+    check_case("standing odd 100%", 100, r_odd, STANDING);
+    check_case("standing even 150%", 150, r_even, STANDING);
+    check_case("standing odd 150%", 150, r_odd, STANDING);
+    check_case("tiny 16x16", 100, r_tiny_sq, STANDING);
+    check_case("small 40x40", 100, r_small_sq, STANDING);
+    check_case("narrow 40x240", 100, r_narrow, STANDING);
+    check_case("short 240x40", 100, r_short, STANDING);
     check_case(
         "extractor thin 150%",
         150,
         r_even,
-        true,
-        true,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
+        Pose {
+            thin: true,
+            ..STANDING
+        },
     );
     check_case(
         "zone morph solid",
         150,
         r_even,
-        true,
-        false,
-        0.0,
-        0.0,
-        0.4,
-        0.6,
-        None,
+        Pose {
+            gap: 0.0,
+            handles: (0.4, 0.6),
+            ..STANDING
+        },
     );
     check_case(
         "zone morph mid",
         150,
         r_even,
-        true,
-        false,
-        0.5,
-        0.35,
-        0.65,
-        0.8,
-        None,
+        Pose {
+            gap: 0.5,
+            step: 0.35,
+            handles: (0.65, 0.8),
+            ..STANDING
+        },
     );
     check_case(
         "exiting marks fade",
         125,
         r_even,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        Some(0.55),
+        Pose {
+            exiting_fade: Some(0.55),
+            ..STANDING
+        },
     );
-    check_case(
-        "clipped off-monitor",
-        100,
-        r_clip,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
+    check_case("clipped off-monitor", 100, r_clip, STANDING);
 
     // Finding 5: tiny standing and dragging selections across 100%, 125%, 150%, 200% DPI,
     // monitor edges, thin (Text extractor), and exit fades.
-    let r_9x9 = Rect {
-        left: 200,
-        top: 200,
-        right: 209,
-        bottom: 209,
-    };
-    let r_6x6 = Rect {
-        left: 200,
-        top: 200,
-        right: 206,
-        bottom: 206,
-    };
-    let r_4x4 = Rect {
-        left: 200,
-        top: 200,
-        right: 204,
-        bottom: 204,
-    };
-    let r_5x5 = Rect {
-        left: 200,
-        top: 200,
-        right: 205,
-        bottom: 205,
-    };
-    let r_12x12 = Rect {
-        left: 200,
-        top: 200,
-        right: 212,
-        bottom: 212,
-    };
-    let r_16x16 = Rect {
-        left: 200,
-        top: 200,
-        right: 216,
-        bottom: 216,
-    };
-    let r_9x240 = Rect {
-        left: 200,
-        top: 150,
-        right: 209,
-        bottom: 390,
-    };
-    let r_240x9 = Rect {
-        left: 150,
-        top: 200,
-        right: 390,
-        bottom: 209,
-    };
-    let r_9x30 = Rect {
-        left: 200,
-        top: 200,
-        right: 209,
-        bottom: 230,
-    };
-    let r_30x9 = Rect {
-        left: 200,
-        top: 200,
-        right: 230,
-        bottom: 209,
-    };
-    let r_edge_tl = Rect {
-        left: 0,
-        top: 0,
-        right: 120,
-        bottom: 90,
-    };
-    let r_edge_br = Rect {
-        left: W as i32 - 120,
-        top: H as i32 - 90,
-        right: W as i32,
-        bottom: H as i32,
-    };
-    let r_full_mon = MONITOR;
+    let r_9x9 = rect(200, 200, 209, 209);
+    let r_6x6 = rect(200, 200, 206, 206);
+    let r_4x4 = rect(200, 200, 204, 204);
+    let r_5x5 = rect(200, 200, 205, 205);
+    let r_12x12 = rect(200, 200, 212, 212);
+    let r_16x16 = rect(200, 200, 216, 216);
+    let r_9x240 = rect(200, 150, 209, 390);
+    let r_240x9 = rect(150, 200, 390, 209);
+    let r_9x30 = rect(200, 200, 209, 230);
+    let r_30x9 = rect(200, 200, 230, 209);
+    let r_edge_tl = rect(0, 0, 120, 90);
+    let r_edge_br = rect(W as i32 - 120, H as i32 - 90, W as i32, H as i32);
 
-    check_case(
-        "tiny 9x9 standing 150%",
-        150,
-        r_9x9,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "tiny 9x9 standing 125%",
-        125,
-        r_9x9,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "tiny 9x9 standing 200%",
-        200,
-        r_9x9,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "tiny 6x6 standing 150%",
-        150,
-        r_6x6,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "tiny 4x4 standing 150%",
-        150,
-        r_4x4,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "tiny 5x5 standing 100%",
-        100,
-        r_5x5,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "tiny 12x12 standing 150%",
-        150,
-        r_12x12,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "tiny 16x16 standing 150%",
-        150,
-        r_16x16,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "tiny narrow 9x240 standing 150%",
-        150,
-        r_9x240,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "tiny short 240x9 standing 150%",
-        150,
-        r_240x9,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
+    check_case("tiny 9x9 standing 150%", 150, r_9x9, STANDING);
+    check_case("tiny 9x9 standing 125%", 125, r_9x9, STANDING);
+    check_case("tiny 9x9 standing 200%", 200, r_9x9, STANDING);
+    check_case("tiny 6x6 standing 150%", 150, r_6x6, STANDING);
+    check_case("tiny 4x4 standing 150%", 150, r_4x4, STANDING);
+    check_case("tiny 5x5 standing 100%", 100, r_5x5, STANDING);
+    check_case("tiny 12x12 standing 150%", 150, r_12x12, STANDING);
+    check_case("tiny 16x16 standing 150%", 150, r_16x16, STANDING);
+    check_case("tiny narrow 9x240 standing 150%", 150, r_9x240, STANDING);
+    check_case("tiny short 240x9 standing 150%", 150, r_240x9, STANDING);
     check_case(
         "tiny bridge narrow 9x30 standing 150%",
         150,
         r_9x30,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
+        STANDING,
     );
     check_case(
         "tiny bridge short 30x9 standing 150%",
         150,
         r_30x9,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
+        STANDING,
     );
-    check_case(
-        "tiny 9x9 dragging 150%",
-        150,
-        r_9x9,
-        false,
-        false,
-        1.0,
-        0.0,
-        0.0,
-        0.0,
-        None,
-    );
-    check_case(
-        "tiny 6x6 dragging 150%",
-        150,
-        r_6x6,
-        false,
-        false,
-        1.0,
-        0.0,
-        0.0,
-        0.0,
-        None,
-    );
+    check_case("tiny 9x9 dragging 150%", 150, r_9x9, DRAGGING);
+    check_case("tiny 6x6 dragging 150%", 150, r_6x6, DRAGGING);
     check_case(
         "tiny 9x9 thin 150%",
         150,
         r_9x9,
-        true,
-        true,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
+        Pose {
+            thin: true,
+            ..STANDING
+        },
     );
     check_case(
         "tiny 9x9 thin dragging 125%",
         125,
         r_9x9,
-        false,
-        true,
-        1.0,
-        0.0,
-        0.0,
-        0.0,
-        None,
+        Pose {
+            thin: true,
+            ..DRAGGING
+        },
     );
     check_case(
         "tiny 9x9 exit fade 150%",
         150,
         r_9x9,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        Some(0.55),
+        Pose {
+            exiting_fade: Some(0.55),
+            ..STANDING
+        },
     );
     check_case(
         "dragging exit fade 150%",
         150,
         r_even,
-        false,
-        false,
-        1.0,
-        0.0,
-        0.0,
-        0.0,
-        Some(0.45),
+        Pose {
+            exiting_fade: Some(0.45),
+            ..DRAGGING
+        },
     );
-    check_case(
-        "monitor edge top-left 150%",
-        150,
-        r_edge_tl,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "monitor edge bottom-right 125%",
-        125,
-        r_edge_br,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
-    check_case(
-        "monitor full bounds 150%",
-        150,
-        r_full_mon,
-        true,
-        false,
-        1.0,
-        0.0,
-        1.0,
-        1.0,
-        None,
-    );
+    check_case("monitor edge top-left 150%", 150, r_edge_tl, STANDING);
+    check_case("monitor edge bottom-right 125%", 125, r_edge_br, STANDING);
+    check_case("monitor full bounds 150%", 150, MONITOR, STANDING);
 
     // Monitor crossing: selection spanning two side-by-side monitors (including a monitor with
     // non-zero virtual-desktop origin), verified pixel-for-pixel on both windows.
+    let left = rect(-(W as i32), 0, 0, H as i32);
+    let right = rect(W as i32, 0, (2 * W) as i32, H as i32);
     for &(label, mon_bounds, scale) in &[
-        (
-            "monitor crossing left 150%",
-            Rect {
-                left: 0,
-                top: 0,
-                right: W as i32,
-                bottom: H as i32,
-            },
-            150u32,
-        ),
-        (
-            "monitor crossing right 150%",
-            Rect {
-                left: W as i32,
-                top: 0,
-                right: (2 * W) as i32,
-                bottom: H as i32,
-            },
-            150u32,
-        ),
-        (
-            "monitor crossing negative-origin 125%",
-            Rect {
-                left: -(W as i32),
-                top: 0,
-                right: 0,
-                bottom: H as i32,
-            },
-            125u32,
-        ),
+        ("monitor crossing left 150%", MONITOR, 150u32),
+        ("monitor crossing right 150%", right, 150u32),
+        ("monitor crossing negative-origin 125%", left, 125u32),
     ] {
-        let left_mon = Monitor {
-            id: MonitorId(1),
-            bounds: Rect {
-                left: -(W as i32),
-                top: 0,
-                right: 0,
-                bottom: H as i32,
-            },
-            scale_percent: scale,
-            hdr: false,
-        };
+        let left_mon = crate::common::monitor(left, scale);
         let mid_mon = Monitor {
             id: MonitorId(2),
-            bounds: MONITOR,
-            scale_percent: scale,
-            hdr: false,
+            ..crate::common::monitor(MONITOR, scale)
         };
         let right_mon = Monitor {
             id: MonitorId(3),
-            bounds: Rect {
-                left: W as i32,
-                top: 0,
-                right: (2 * W) as i32,
-                bottom: H as i32,
-            },
-            scale_percent: scale,
-            hdr: false,
+            ..crate::common::monitor(right, scale)
         };
-        let layout = Layout::new(vec![left_mon, mid_mon.clone(), right_mon]).unwrap();
-        let mut selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 1);
-        let cross = if mon_bounds.left < 0 {
-            Rect {
-                left: -220,
-                top: 140,
-                right: 260,
-                bottom: 420,
-            }
-        } else {
-            Rect {
-                left: W as i32 - 220,
-                top: 140,
-                right: W as i32 + 260,
-                bottom: 420,
-            }
-        };
-        selection.on_pointer(Pointer::Down(at(cross.left, cross.top)));
-        selection.on_pointer(Pointer::Move(at(cross.right - 1, cross.bottom - 1)));
-        selection.on_pointer(Pointer::Up(at(cross.right - 1, cross.bottom - 1)));
         let bar = capture_bar(&mid_mon, Mode::Rectangle, false, false, false, false);
+        let layout = Layout::new(vec![left_mon, mid_mon, right_mon]).unwrap();
+        let cross = if mon_bounds.left < 0 {
+            rect(-220, 140, 260, 420)
+        } else {
+            rect(W as i32 - 220, 140, W as i32 + 260, 420)
+        };
+        let selection = line_selection(layout, cross, true);
         let motion = Motion {
             bar_away: true,
             ..Motion::SETTLED
         };
-        let view = OverlayView {
-            selection: &selection,
-            bar: &bar,
-            strip: None,
-            focus: None,
-            monitor: mon_bounds,
-            dim: 0.6,
-            size_label: None,
-            dark: true,
-            accent: [0xd4, 0x78, 0x00, 0xff],
-            motion: &motion,
-            backdrop: &backdrop,
-            transparency: true,
-            exiting: false,
-            markup: MarkupView::default(),
-        };
-        let sel = selection_line_of(&selection, &motion, None, None, view.accent, false).unwrap();
+        let view = line_view(&selection, &bar, mon_bounds, &motion, &backdrop);
+        let sel = line_of(&view, label);
         let local_rect = sel.rect.translate(-mon_bounds.left, -mon_bounds.top);
-        let mut layer = Bitmap::new(size);
-        let base_tpl = selection_base_template_for(scale, sel.thin, local_rect.size());
-        let side = base_tpl.size as u32;
-        let mut bt = r.offscreen(Size { w: side, h: side }).unwrap();
-        let mut bp = bt.begin().unwrap();
-        bp.clear([0, 0, 0, 0]);
-        paint_selection_base(
-            &mut bp,
-            base_tpl.window,
-            scale,
-            view.dim,
-            view.dark,
-            sel.thin,
-            sel.shadow,
-            sel.outline_opacity,
-        );
-        bp.finish().unwrap();
-        let base_bmp = bt.read_back().unwrap();
-        blit(
-            &mut layer,
-            &base_bmp,
-            &line_pieces(&base_tpl, local_rect),
-            true,
-        );
-        let htpl = handles_template_for(scale, sel.thin, sel.handle_grow, local_rect.size());
-        let mut ht = r.offscreen(htpl.size).unwrap();
-        let mut hp = ht.begin().unwrap();
-        hp.clear([0, 0, 0, 0]);
-        paint_selection_handles(&mut hp, &htpl, sel.handle_opacity);
-        hp.finish().unwrap();
-        let hbmp = ht.read_back().unwrap();
-        let hpieces = selection_handle_pieces(&htpl, local_rect);
-        blit(&mut layer, &hbmp, &hpieces.halo[..4], true);
-        blit(&mut layer, &hbmp, &hpieces.halo[4..], false);
-        let spec = selection_dash_spec(scale, sel.thin, sel.gap, sel.step, sel.outline_opacity);
-        let horiz = paint_dash_strip(true, &spec, W + spec.period);
-        let vert = paint_dash_strip(false, &spec, H + spec.period);
-        let dp = selection_dash_pieces(&spec, local_rect, size);
-        blit(&mut layer, &horiz, &[dp[0]], false);
-        blit(&mut layer, &vert, &[dp[1]], false);
-        blit(&mut layer, &horiz, &[dp[2]], false);
-        blit(&mut layer, &vert, &[dp[3]], false);
-        blit(&mut layer, &hbmp, &hpieces.white[..4], true);
-        blit(&mut layer, &hbmp, &hpieces.white[4..], false);
+        let layer = line_layer(r, &view, &sel, scale, local_rect, true);
 
-        let mut direct_t = r.offscreen(size).unwrap();
-        let mut direct_p = direct_t.begin().unwrap();
-        direct_p.translate(-mon_bounds.left as f32, -mon_bounds.top as f32, |p| {
-            paint_overlay(p, &image, &view);
-        });
-        direct_p.finish().unwrap();
-        let direct = direct_t.read_back().unwrap();
-
-        let base_view = OverlayView {
+        let translated = |view: &OverlayView<'_>| {
+            paint_offscreen(r, MONITOR.size(), |p| {
+                p.translate(-mon_bounds.left as f32, -mon_bounds.top as f32, |p| {
+                    paint_overlay(p, &scene.image, view);
+                });
+            })
+        };
+        let direct = translated(&view);
+        let mut composed = translated(&OverlayView {
             exiting: true,
             ..view
-        };
-        let mut bg_t = r.offscreen(size).unwrap();
-        let mut bg_p = bg_t.begin().unwrap();
-        bg_p.translate(-mon_bounds.left as f32, -mon_bounds.top as f32, |p| {
-            paint_overlay(p, &image, &base_view);
         });
-        bg_p.finish().unwrap();
-        let mut composed = bg_t.read_back().unwrap();
-        for (dst, src) in composed
-            .bgra
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(layer.bgra.as_chunks::<4>().0)
-        {
-            if src[3] == 0 {
-                continue;
-            }
-            let keep = 1.0 - f32::from(src[3]) / 255.0;
-            for c in 0..4 {
-                let v = f32::from(src[c]) + keep * f32::from(dst[c]);
-                dst[c] = v.round().clamp(0.0, 255.0) as u8;
-            }
-        }
-        let mut worst = 0u8;
-        let mut worst_at = (0u32, 0u32);
-        for y in 0..H {
-            for x in 0..W {
-                let a = composed.pixel(x, y).unwrap();
-                let b = direct.pixel(x, y).unwrap();
-                let d = (0..4).map(|k| a[k].abs_diff(b[k])).max().unwrap_or(0);
-                if d > worst {
-                    worst = d;
-                    worst_at = (x, y);
-                }
-            }
-        }
-        assert!(
-            worst <= 2,
-            "{label}: SelectionLine pieces differ from paint_overlay by {worst} at {worst_at:?}"
-        );
+        compose_over(&mut composed, &layer);
+        assert_composition(label, &composed, &direct);
     }
 }
 
-/// Round 5 Finding 1 (High): in `selection_on_marks` fallback with animations on, muting a
-/// settled zone (Space) must fade the outgoing hole back to dim and repaint the full hole
-/// when the fade ends so the muted zone never stays bright.
-#[test]
-fn fallback_muted_zone_fades_out_and_repaints_its_hole_at_end() {
-    use std::time::Duration;
-
-    let zone_a = Rect {
-        left: 160,
-        top: 180,
-        right: 480,
-        bottom: 420,
-    };
-    let zone_b = Rect {
-        left: 640,
-        top: 180,
-        right: 960,
-        bottom: 420,
-    };
-    let windows = vec![
+fn zone_windows(zone_a: Rect, zone_b: Rect) -> Vec<WindowInfo> {
+    vec![
         WindowInfo {
             id: 1,
             bounds: zone_a,
@@ -3559,7 +2783,19 @@ fn fallback_muted_zone_fades_out_and_repaints_its_hole_at_end() {
             bounds: zone_b,
             title: "zone_b".to_owned(),
         },
-    ];
+    ]
+}
+
+/// Round 5 Finding 1 (High): in `selection_on_marks` fallback with animations on, muting a
+/// settled zone (Space) must fade the outgoing hole back to dim and repaint the full hole
+/// when the fade ends so the muted zone never stays bright.
+#[test]
+fn fallback_muted_zone_fades_out_and_repaints_its_hole_at_end() {
+    use std::time::Duration;
+
+    let zone_a = rect(160, 180, 480, 420);
+    let zone_b = rect(640, 180, 960, 420);
+    let windows = zone_windows(zone_a, zone_b);
     let t0 = Instant::now();
     let mut anim = SelectionAnimations::new(true);
     let mut settled =
@@ -3677,30 +2913,9 @@ fn fallback_muted_zone_fades_out_and_repaints_its_hole_at_end() {
 fn fallback_zone_flight_moves_painted_hole_with_live_light_not_bars_light() {
     use std::time::Duration;
 
-    let zone_a = Rect {
-        left: 120,
-        top: 180,
-        right: 420,
-        bottom: 420,
-    };
-    let zone_b = Rect {
-        left: 720,
-        top: 180,
-        right: 1020,
-        bottom: 420,
-    };
-    let windows = vec![
-        WindowInfo {
-            id: 1,
-            bounds: zone_a,
-            title: "zone_a".to_owned(),
-        },
-        WindowInfo {
-            id: 2,
-            bounds: zone_b,
-            title: "zone_b".to_owned(),
-        },
-    ];
+    let zone_a = rect(120, 180, 420, 420);
+    let zone_b = rect(720, 180, 1020, 420);
+    let windows = zone_windows(zone_a, zone_b);
     let t0 = Instant::now();
     let mut anim = SelectionAnimations::new(true);
     let mut settled_a =
@@ -3733,20 +2948,13 @@ fn fallback_zone_flight_moves_painted_hole_with_live_light_not_bars_light() {
 
     // Fallback path: incremental paint moves the bright hole to `live`, dimming `zone_a \ live`
     // and brightening `live \ zone_a`.
-    let changed = check(&settled_a, &flying);
+    let scene = Scene::new();
+    let changed = scene.marks(&settled_a, &flying);
     assert!(
         !matches!(&changed, Changed::Parts(p) if p.is_empty()),
         "fallback flight must dirty the moving hole"
     );
-    let r = Renderer::new(Backend::Software).unwrap();
-    let image = r.image(&pattern()).unwrap();
-    let backdrop = Backdrop::new(0.6);
-    let m = flying.motion();
-    let mut t = r.offscreen(Size { w: W, h: H }).unwrap();
-    let mut p = t.begin().unwrap();
-    paint_marks(&mut p, &image, &flying.view(&backdrop, &m));
-    p.finish().unwrap();
-    let bmp = t.read_back().unwrap();
+    let bmp = scene.frame(&flying, &Backdrop::new(0.6), paint_marks);
     let old_only = ((zone_a.left + 4) as u32, 300);
     let new_only = ((live.right - 4) as u32, 300);
     assert!(
@@ -3763,7 +2971,7 @@ fn fallback_zone_flight_moves_painted_hole_with_live_light_not_bars_light() {
     let mut landed = flying.clone();
     landed.marks = anim.motion(t_settled + Duration::from_secs(1));
     assert!(landed.marks.light.is_none());
-    check(&flying, &landed);
+    scene.marks(&flying, &landed);
 
     // Normal compositor path (`selection_on_marks == false`) keeps holding `bars_light` steady.
     let mut normal_a = settled_a.clone();
@@ -3771,7 +2979,7 @@ fn fallback_zone_flight_moves_painted_hole_with_live_light_not_bars_light() {
     normal_a.selection_on_marks = false;
     normal_flying.selection_on_marks = false;
     assert_eq!(
-        check(&normal_a, &normal_flying),
+        scene.marks(&normal_a, &normal_flying),
         Changed::Parts(Vec::new()),
         "normal compositor path must keep bars_light steady during zone flight"
     );
@@ -3782,6 +2990,7 @@ fn fallback_zone_flight_moves_painted_hole_with_live_light_not_bars_light() {
 /// the footprint must dirty the border ring and paint all corner brackets and side handles.
 #[test]
 fn fallback_drag_release_at_same_pixel_repaints_border_ring_for_handles() {
+    let scene = Scene::new();
     let mut dragging = Frame::new(Mode::Rectangle, Vec::new())
         .pointer(&[Pointer::Down(at(100, 140)), Pointer::Move(at(900, 620))]);
     dragging.selection_on_marks = true;
@@ -3802,7 +3011,7 @@ fn fallback_drag_release_at_same_pixel_repaints_border_ring_for_handles() {
 
     // `check` paints `dragging`, computes `changed_parts`, repaints only those parts into the
     // same surface, and asserts pixel-for-pixel equality with fresh `paint_marks(&released)`.
-    let changed = check(&dragging, &released);
+    let changed = scene.marks(&dragging, &released);
     assert!(
         !matches!(&changed, Changed::Parts(p) if p.is_empty()),
         "releasing a drag in fallback mode must dirty the selection ring for handles"
@@ -3815,7 +3024,7 @@ fn fallback_drag_release_at_same_pixel_repaints_border_ring_for_handles() {
     normal_drag.selection_on_marks = false;
     normal_release.selection_on_marks = false;
     assert_eq!(
-        check(&normal_drag, &normal_release),
+        scene.marks(&normal_drag, &normal_release),
         Changed::Parts(Vec::new()),
         "normal compositor path must not dirty marks when releasing at the same pixel"
     );

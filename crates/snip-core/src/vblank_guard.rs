@@ -256,20 +256,12 @@ pub(crate) fn spin_until(until: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::sample;
 
     /// 10 MHz, as Windows' counter runs on most PCs.
     const FREQ: i64 = 10_000_000;
     /// A 240 Hz refresh in ticks.
     const PERIOD: i64 = 41_667;
-
-    fn sample(present: u32, refresh: u32, qpc: i64) -> Option<SwapSample> {
-        Some(SwapSample {
-            present_count: present,
-            present_refresh_count: refresh,
-            sync_refresh_count: refresh,
-            sync_qpc: qpc,
-        })
-    }
 
     /// A clock that saw refreshes 100 and 102 at 240 Hz, the last at `t`.
     fn measured(t: i64) -> VblankClock {

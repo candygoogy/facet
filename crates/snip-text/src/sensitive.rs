@@ -335,19 +335,17 @@ mod tests {
 
     #[test]
     fn finds_international_and_local_phones() {
-        for text in [
-            "+39 090 555 0142",
-            "(090) 555-0142",
-            "3475550142",
-            "Call 090.555.0142 now",
-        ] {
+        let phone = |text: &str| {
             let found = find_sensitive(&split(text), BOTH);
             assert_eq!(found.len(), 1, "{text}: {found:?}");
             assert_eq!(found[0].kind, Sensitive::Phone, "{text}");
+            found[0].rect
+        };
+        let rect = phone("+39 090 555 0142");
+        assert_eq!((rect.left, rect.right), (0.0, 46.0), "all four words");
+        for text in ["(090) 555-0142", "3475550142", "Call 090.555.0142 now"] {
+            phone(text);
         }
-        let found = find_sensitive(&split("+39 090 555 0142"), BOTH);
-        assert_eq!(found[0].rect.left, 0.0);
-        assert_eq!(found[0].rect.right, 46.0, "all four words");
     }
 
     #[test]
@@ -368,12 +366,11 @@ mod tests {
     #[test]
     fn kinds_filter_applies() {
         let r = split("anna@example.com or 3475550142");
-        let emails = find_sensitive(&r, &[Sensitive::Email]);
-        assert_eq!(emails.len(), 1);
-        assert_eq!(emails[0].kind, Sensitive::Email);
-        let phones = find_sensitive(&r, &[Sensitive::Phone]);
-        assert_eq!(phones.len(), 1);
-        assert_eq!(phones[0].kind, Sensitive::Phone);
+        for kind in [Sensitive::Email, Sensitive::Phone] {
+            let found = find_sensitive(&r, &[kind]);
+            assert_eq!(found.len(), 1, "{kind:?}");
+            assert_eq!(found[0].kind, kind);
+        }
         assert_eq!(find_sensitive(&r, BOTH).len(), 2);
         assert_eq!(find_sensitive(&r, &[]), vec![]);
     }
@@ -405,17 +402,15 @@ mod tests {
     fn cjk_rtl_and_unicode_around_sensitive_text() {
         // CJK and Arabic words next to emails and phones separated by spaces still match,
         // while directly attached letters block phone numbers as expected.
-        let r = split("連絡先 anna@example.com 電話 +81 3 5555 0142");
-        let found = find_sensitive(&r, BOTH);
-        assert_eq!(found.len(), 2, "{found:?}");
-        assert_eq!(found[0].kind, Sensitive::Email);
-        assert_eq!(found[1].kind, Sensitive::Phone);
-
-        let rtl = split("البريد user@example.org الهاتف +971 50 555 0142");
-        let found = find_sensitive(&rtl, BOTH);
-        assert_eq!(found.len(), 2, "{found:?}");
-        assert_eq!(found[0].kind, Sensitive::Email);
-        assert_eq!(found[1].kind, Sensitive::Phone);
+        for text in [
+            "連絡先 anna@example.com 電話 +81 3 5555 0142",
+            "البريد user@example.org الهاتف +971 50 555 0142",
+        ] {
+            let found = find_sensitive(&split(text), BOTH);
+            assert_eq!(found.len(), 2, "{text}: {found:?}");
+            assert_eq!(found[0].kind, Sensitive::Email, "{text}");
+            assert_eq!(found[1].kind, Sensitive::Phone, "{text}");
+        }
 
         // Attached non-ASCII letter blocks a phone match.
         assert!(find_sensitive(&split("電話090-5555-0142"), BOTH).is_empty());

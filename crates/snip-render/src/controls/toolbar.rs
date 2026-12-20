@@ -19,7 +19,7 @@ pub enum ToolbarKind {
     Editor,
 }
 
-/// Which text tools a markup toolbar shows.
+/// Which text recognition tools a markup toolbar shows. Add text is always present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextTools {
     /// None: text is turned off in the settings (`[text] enabled = false`).
@@ -50,9 +50,9 @@ const RECORD_LABELLED_DIP: f32 = 96.0;
 
 /// The markup toolbar of `kind`, its top-left at 0, 0.
 ///
-/// Overlay: Select, Pen, Highlighter, Eraser, Shapes, Blur | text tools | Undo, Redo |
+/// Overlay: Select, Pen, Highlighter, Eraser, Shapes, Add text, Blur | OCR | Undo, Redo |
 /// Pin, Copy, Save as, Discard [| Record]. Editor: Undo, Redo | Select, Pen, Highlighter,
-/// Eraser, Shapes, Blur | text tools | Crop | Colour picker | Zoom | Save as, Copy, More.
+/// Eraser, Shapes, Add text, Blur | OCR | Crop | Colour picker | Zoom | Save as, Copy, More.
 /// The active tool is checked; Undo and Redo are disabled when there is nothing to undo or
 /// redo. Pen and highlighter carry their ink colour ([`Bar::ink`]). The text tools group
 /// follows `text_tools`: none, Scan text, or Scan text checked with Copy all text, Copy
@@ -116,7 +116,7 @@ pub fn markup_toolbar_with_pin(
             RedactOptions,
         ],
     };
-    let drawing = vec![Select, Pen, Highlighter, Eraser, Shapes, Blur];
+    let drawing = drawing_tools();
     let groups: Vec<Vec<ControlId>> = match kind {
         ToolbarKind::Overlay => {
             let finish = if pin {
@@ -156,12 +156,17 @@ pub fn markup_toolbar_with_pin(
     bar
 }
 
+fn drawing_tools() -> Vec<ControlId> {
+    use ControlId::*;
+    vec![Select, Pen, Highlighter, Eraser, Shapes, AddText, Blur]
+}
+
 /// The editor's toolbar in crop mode: every tool disabled, Apply and Cancel at the end.
 pub fn crop_toolbar(scale_percent: u32) -> Bar {
     use ControlId::*;
     let groups = vec![
         vec![Undo, Redo],
-        vec![Select, Pen, Highlighter, Eraser, Shapes, Blur],
+        drawing_tools(),
         vec![Crop],
         vec![ColorPick],
         vec![Zoom],
@@ -189,6 +194,7 @@ fn is_active(id: ControlId, tool: Tool) -> bool {
             | (ControlId::Highlighter, Tool::Highlighter)
             | (ControlId::Eraser, Tool::Eraser)
             | (ControlId::Shapes, Tool::Shape(_))
+            | (ControlId::AddText, Tool::Text)
             | (ControlId::Blur, Tool::Blur)
             | (ControlId::Crop, Tool::Crop)
             | (ControlId::ColorPick, Tool::ColorPicker)
@@ -249,45 +255,47 @@ mod tests {
     #[test]
     fn overlay_markup_toolbar_includes_record_button_when_available() {
         use ControlId::*;
-        let bar = markup_toolbar(
-            ToolbarKind::Overlay,
-            100,
-            Tool::Select,
-            &default_style(),
-            false,
-            false,
-            TextTools::Off,
-            RecordAction::Available,
+        let toolbar = |kind, record| {
+            markup_toolbar(
+                kind,
+                100,
+                Tool::Select,
+                &default_style(),
+                false,
+                false,
+                TextTools::Off,
+                record,
+            )
+        };
+        let order = [
+            Select,
+            Pen,
+            Highlighter,
+            Eraser,
+            Shapes,
+            AddText,
+            Blur,
+            ScanText,
+            Undo,
+            Redo,
+            Pin,
+            Copy,
+            Save,
+            Discard,
+            RecordSelection,
+        ];
+        let hidden = toolbar(ToolbarKind::Overlay, RecordAction::Hidden);
+        assert_eq!(ids(&hidden), order[..order.len() - 1], "record hidden");
+        let editor = toolbar(ToolbarKind::Editor, RecordAction::Available);
+        assert!(
+            !editor.controls.iter().any(|c| c.id == RecordSelection),
+            "record in the editor"
         );
-        assert_eq!(
-            ids(&bar),
-            [
-                Select,
-                Pen,
-                Highlighter,
-                Eraser,
-                Shapes,
-                Blur,
-                ScanText,
-                Undo,
-                Redo,
-                Pin,
-                Copy,
-                Save,
-                Discard,
-                RecordSelection,
-            ]
-        );
-        let discard = bar
-            .controls
-            .iter()
-            .find(|c| c.id == Discard)
-            .expect("discard button");
-        let btn = bar
-            .controls
-            .iter()
-            .find(|c| c.id == RecordSelection)
-            .expect("record button");
+
+        let bar = toolbar(ToolbarKind::Overlay, RecordAction::Available);
+        assert_eq!(ids(&bar), order, "record available");
+        let discard = &bar.controls[order.len() - 2];
+        let btn = &bar.controls[order.len() - 1];
         assert_eq!(btn.tooltip, "Start recording");
         assert_eq!(btn.icon, '\u{E7C8}');
         assert_eq!(btn.state, ControlState::Normal);
@@ -295,52 +303,6 @@ mod tests {
         assert!(btn.rect.left - discard.rect.right > 4);
         assert_eq!(access_keys(RecordSelection), Some("V"));
         assert_ne!(access_keys(RecordSelection), access_keys(Redo));
-    }
-
-    #[test]
-    fn overlay_markup_toolbar_omits_record_button_when_hidden() {
-        use ControlId::*;
-        let overlay = markup_toolbar(
-            ToolbarKind::Overlay,
-            100,
-            Tool::Select,
-            &default_style(),
-            false,
-            false,
-            TextTools::Off,
-            RecordAction::Hidden,
-        );
-        assert!(!ids(&overlay).contains(&RecordSelection));
-        assert_eq!(
-            ids(&overlay),
-            [
-                Select,
-                Pen,
-                Highlighter,
-                Eraser,
-                Shapes,
-                Blur,
-                ScanText,
-                Undo,
-                Redo,
-                Pin,
-                Copy,
-                Save,
-                Discard,
-            ]
-        );
-        // Editor toolbar never includes RecordSelection even if Available is passed.
-        let editor = markup_toolbar(
-            ToolbarKind::Editor,
-            100,
-            Tool::Select,
-            &default_style(),
-            false,
-            false,
-            TextTools::Off,
-            RecordAction::Available,
-        );
-        assert!(!ids(&editor).contains(&RecordSelection));
     }
 
     #[test]
@@ -360,9 +322,9 @@ mod tests {
             )
         };
         let (with, without) = (bar(true), bar(false));
-        assert!(!ids(&without).contains(&Pin));
-        let last = |b: &crate::controls::Bar| ids(b)[ids(b).len() - 3..].to_vec();
-        assert_eq!(last(&without), [Copy, Save, Discard]);
+        let order = ids(&without);
+        assert!(!order.contains(&Pin));
+        assert_eq!(&order[order.len() - 3..], [Copy, Save, Discard]);
         // Copy takes Pin's place, and the bar is one button shorter.
         let at =
             |b: &crate::controls::Bar, id| b.controls.iter().find(|c| c.id == id).unwrap().rect;

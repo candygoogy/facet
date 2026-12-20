@@ -329,16 +329,8 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::{CrumbGlide, glide_crumb};
+    use crate::fixtures::rect;
     use snip_geometry::Rect;
-
-    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
-        Rect {
-            left,
-            top,
-            right,
-            bottom,
-        }
-    }
 
     /// The line `k` tenths of the way from `a` to `b`.
     fn between(a: Rect, b: Rect, k: i32) -> Rect {
@@ -351,12 +343,7 @@ mod tests {
         )
     }
 
-    const MONITOR: Rect = Rect {
-        left: 0,
-        top: 0,
-        right: 1280,
-        bottom: 720,
-    };
+    const MONITOR: Rect = rect(0, 0, 1280, 720);
 
     #[test]
     fn a_flip_from_above_to_inside_spreads_over_the_flight() {

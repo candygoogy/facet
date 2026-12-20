@@ -16,11 +16,15 @@ You need Windows 11, [rustup](https://rustup.rs) and the MSVC build tools. `rust
 | `cargo xtask paths` | Scans git-tracked text files for local developer workspace paths |
 | `cargo xtask e2e [--dir <folder>]` | Builds `facet.exe`, the test pattern and the harness, then presses the keys and checks the captures |
 | `cargo xtask bench [--runs N] [--idle-minutes M] [--gap-seconds N] [--tool snip\|snipping-tool] [--out <file>]` | Key press to overlay, frozen screen, clipboard and save times, idle memory and processor use |
+| `cargo xtask bench --scenario picker --runs 30` | Win+Shift+C to the first changed frame at the centre of the colour picker bar |
+| `cargo xtask bench --scenario pin --runs 30` | Ctrl+T on a 400 by 300 selection to a pin at the same bounds, including two Windows composition passes |
 | `cargo xtask bench-diff <base> <new> [--fail-pct <N>]` | Prints median/p95 latency and idle memory/CPU deltas between two `bench` reports; exits non-zero only if `--fail-pct` is exceeded |
 | `cargo xtask demo [--only <take,...>] [--out <folder>]` | Films the README's GIFs and stills over a demo backdrop of its own (about ten minutes; any real input stops it). `--help` lists the takes |
 | `installer\build.ps1` | Builds the setup program into `target\installer` (needs Inno Setup 6) |
 
 Every pull request runs the same checks on GitHub Actions (`.github/workflows/ci.yml`), each as its own job, and builds the installer. GitHub's runners have no GPU, so the few tests that need a video engine or real-hardware timing are left out there (`.config/nextest.toml`); `cargo xtask check` on your PC runs them. Dependencies are checked against the RustSec advisory database weekly (`deny.toml`).
+
+The picker and pin scenarios use a focused test copy of Facet. Quit the installed copy first. Both scenarios skip the idle hour unless you pass `--idle-minutes`. Neither requests a clipboard copy or saves a screenshot. The pin can look identical to the pattern underneath, so its timing is an upper bound. The harness checks which window is on top at the centre of the selection before and after two composition passes. The picker needs an unrotated primary display and aborts if the duplication session changes. Use `--out` to keep separate reports, then compare two runs of the same scenario with `bench-diff`. For comparable numbers, start the command yourself on an idle PC.
 
 `e2e`, `bench` and the desktop tests take over the screen, keyboard and clipboard, so run them only when you are not using the PC. They capture only while a full-screen test pattern covers every monitor, and they delete their captures. The desktop tests are marked `#[ignore = "desktop: ..."]`:
 

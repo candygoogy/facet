@@ -70,10 +70,7 @@ fn an_exit_that_runs_to_its_end_clears_the_marks_before_the_windows_hide() {
             .last_present_count()
     };
     for early in [false, true] {
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show(frozen, Vec::new(), Mode::Rectangle, true)
-            .unwrap();
+        show_grey(&mut overlay, &layout, Mode::Rectangle, true);
         settle_frames(&mut overlay);
         overlay.state.borrow_mut().finish_cancelled();
         assert!(overlay.is_fading());
@@ -94,10 +91,7 @@ fn an_exit_that_runs_to_its_end_clears_the_marks_before_the_windows_hide() {
 #[test]
 fn the_entrance_paints_its_frames_before_the_messages_unless_input_waits() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     assert!(matches!(stage(&overlay), Some(Stage::Entering { .. })));
     // Nothing moves: no frame to put first.
     assert!(!overlay.entrance_paints_first());
@@ -118,10 +112,7 @@ fn the_entrance_paints_its_frames_before_the_messages_unless_input_waits() {
 #[test]
 fn the_entrance_counts_its_gaps_and_watches_the_thread_only_meanwhile() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     assert!(crate::turn_watch::on());
     let counted = |o: &Overlay| {
         let state = o.state.borrow();

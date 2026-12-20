@@ -53,9 +53,7 @@ fn picker_overlay(grey: bool, animations: bool) -> Overlay {
         .show(frozen, Vec::new(), Mode::Rectangle, true)
         .unwrap();
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
     settle_frames(&mut overlay);
     let more = bar_point(&overlay, ControlId::MoreTools);
     click_at(&mut overlay, more);

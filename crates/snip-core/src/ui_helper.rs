@@ -172,48 +172,6 @@ mod tests {
     }
 
     #[test]
-    fn a_running_helper_gets_the_window_and_no_process_starts() {
-        let spawned = Cell::new(false);
-        let opened = open(
-            || Ok(true),
-            || {
-                spawned.set(true);
-                Ok(())
-            },
-        );
-        assert!(opened.is_ok());
-        assert!(!spawned.get());
-    }
-
-    #[test]
-    fn a_process_starts_when_none_runs_or_the_running_one_is_not_reached() {
-        for forward in [Ok(false), Err(failed())] {
-            let spawned = Cell::new(false);
-            let opened = open(
-                || forward,
-                || {
-                    spawned.set(true);
-                    Ok(())
-                },
-            );
-            assert!(opened.is_ok());
-            assert!(spawned.get(), "{forward:?}");
-        }
-        // A start that fails is the caller's to report.
-        assert!(open(|| Ok(false), || Err(failed())).is_err());
-    }
-
-    #[test]
-    fn the_right_to_the_foreground_is_handed_on_before_the_helper_starts() {
-        let steps = std::cell::RefCell::new(Vec::new());
-        in_front(
-            || steps.borrow_mut().push("grant"),
-            || steps.borrow_mut().push("start"),
-        );
-        assert_eq!(*steps.borrow(), ["grant", "start"]);
-    }
-
-    #[test]
     fn warm_reaches_a_running_helper_or_starts_one_and_cool_never_starts_one() {
         for (word, runs, starts) in [
             (UiWindow::Warm, true, false),

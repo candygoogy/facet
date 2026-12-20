@@ -81,14 +81,13 @@ fn settled(old: &Path, new: &Path) -> PathBuf {
     let outcome = legacy::migrate_folder(old, new);
     match &outcome {
         FolderMove::Nothing => {}
-        FolderMove::Moved => info!(folder = %old.display(), "moved to Facet's folder"),
-        FolderMove::UseOld(why) => {
-            warn!(folder = %old.display(), "cannot move it to Facet's folder ({why})");
+        FolderMove::Moved => info!("moved to Facet's folder"),
+        FolderMove::UseOld(_) => {
+            warn!("cannot move it to Facet's folder");
         }
-        FolderMove::Conflict => warn!(
-            folder = %old.display(),
-            "both this folder and Facet's exist: nothing merged, Facet's is used"
-        ),
+        FolderMove::Conflict => {
+            warn!("both this folder and Facet's exist: nothing merged, Facet's is used")
+        }
     }
     outcome.folder(old, new).to_path_buf()
 }
@@ -184,7 +183,7 @@ impl CoreClient {
             return false;
         };
         if let Err(e) = snip_win::relaunch(&exe, &[]) {
-            warn!("core: cannot start {}: {e}", exe.display());
+            warn!("core: cannot start: {e}");
             return false;
         }
         info!("core: started");

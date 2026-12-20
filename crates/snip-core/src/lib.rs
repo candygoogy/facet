@@ -63,3 +63,27 @@ pub use ui_helper::{helper_path, start_ui};
 pub use video_helper::{
     VIDEO_HELPER, VideoChild, VideoLauncher, send_to_helper, start_video_helper, video_helper_path,
 };
+
+#[cfg(test)]
+mod fixtures {
+    use snip_geometry::Rect;
+    use snip_render::SwapSample;
+
+    pub(super) const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    pub(super) fn sample(present: u32, refresh: u32, qpc: i64) -> Option<SwapSample> {
+        Some(SwapSample {
+            present_count: present,
+            present_refresh_count: refresh,
+            sync_refresh_count: refresh,
+            sync_qpc: qpc,
+        })
+    }
+}

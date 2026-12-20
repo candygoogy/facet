@@ -169,6 +169,28 @@ fn markup_toolbar_and_flyouts_follow_the_contrast_theme() {
     });
     assert_eq!(on(&ACCENT, &shown), 0, "no accent in a contrast theme");
     assert_picture("contrast-markup-night-sky", &shown);
+
+    // Normal caption grips are white on any picture. Contrast themes must
+    // use Window for the grips and WindowText for the frame instead.
+    let caption = snip_draw::TextBox {
+        rect: rect(30, 50, 130, 94).into(),
+        handle_scale: 1.,
+        ..Default::default()
+    };
+    for palette in [NIGHT_SKY, DESERT] {
+        let frame = picture(palette, Size { w: 160, h: 120 }, SCREEN, |_, p| {
+            snip_render::paint_caption_frame(
+                p,
+                &caption,
+                snip_render::ViewTransform::IDENTITY,
+                ACCENT,
+                false,
+                1.,
+            );
+        });
+        assert_eq!(frame.pixel(22, 42), Some(palette.window));
+        assert_eq!(frame.pixel(50, 42), Some(palette.text));
+    }
 }
 
 #[test]

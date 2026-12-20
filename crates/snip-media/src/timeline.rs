@@ -257,22 +257,15 @@ mod tests {
     }
 
     #[test]
-    fn paused_time_is_left_out() {
-        let mut c = PauseClock::start(0);
-        c.pause(2 * S);
-        assert!(c.is_paused());
-        assert_eq!(c.media_time(3 * S), None);
-        c.resume(5 * S);
-        assert_eq!(c.media_time(6 * S), Some(3 * S));
-    }
-
-    #[test]
     fn double_pause_and_double_resume_are_harmless() {
         let mut c = PauseClock::start(0);
         c.resume(S);
         c.pause(2 * S);
+        assert!(c.is_paused());
+        assert_eq!(c.media_time(3 * S), None);
         c.pause(3 * S);
         c.resume(5 * S);
+        assert_eq!(c.media_time(6 * S), Some(3 * S));
         c.resume(6 * S);
         assert_eq!(c.media_time(6 * S), Some(3 * S));
     }

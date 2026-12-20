@@ -176,6 +176,7 @@ pub fn start_video_helper(args: &[&str]) -> Result<VideoChild, WinError> {
         .ok_or(WinError::new("facet-video: not beside facet.exe", E_FAIL.0))?;
     let child = std::process::Command::new(exe)
         .args(args)
+        .env(snip_win::run_log::PARENT, snip_win::run_log::parent())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -203,12 +203,18 @@ pub(crate) fn outside_agrees(
     footprints: &[Rect],
 ) -> bool {
     let (w, h) = (outer.width() as usize, outer.height() as usize);
-    // Summed-area tables of the pixels compared and of those moved, a row and a column of
-    // zeros first, so any square's counts take four lookups.
+    // Keep both counts together: one summed-area table with a zero row and column.
+    #[derive(Clone, Copy, Default)]
+    struct Counts {
+        seen: u32,
+        moved: u32,
+    }
     let stride = w + 1;
-    let mut seen = vec![0u32; stride * (h + 1)];
-    let mut moved = vec![0u32; stride * (h + 1)];
+    let mut table = vec![Counts::default(); stride * (h + 1)];
     for row in 0..h {
+        let (before, after) = table.split_at_mut((row + 1) * stride);
+        let above = &before[row * stride + 1..];
+        let here = &mut after[1..stride];
         let (mut seen_row, mut moved_row) = (0u32, 0u32);
         for col in 0..w {
             let at = Point {
@@ -224,19 +230,27 @@ pub(crate) fn outside_agrees(
                     moved_row += 1;
                 }
             }
-            let (above, here) = (row * stride + col + 1, (row + 1) * stride + col + 1);
-            seen[here] = seen[above] + seen_row;
-            moved[here] = moved[above] + moved_row;
+            here[col] = Counts {
+                seen: above[col].seen + seen_row,
+                moved: above[col].moved + moved_row,
+            };
         }
     }
-    let count = |t: &[u32], (x0, y0): (usize, usize), (x1, y1): (usize, usize)| {
-        t[y1 * stride + x1] + t[y0 * stride + x0] - t[y0 * stride + x1] - t[y1 * stride + x0]
-    };
+    // Only after validating all the rows: no block can have more moved
+    // pixels than the entire area.
+    if table[h * stride + w].moved < MIN_MOVED {
+        return true;
+    }
     for y0 in 0..=h.saturating_sub(BLOCK) {
+        let y1 = (y0 + BLOCK).min(h);
+        let top = &table[y0 * stride..][..stride];
+        let bottom = &table[y1 * stride..][..stride];
         for x0 in 0..=w.saturating_sub(BLOCK) {
-            let (from, to) = ((x0, y0), ((x0 + BLOCK).min(w), (y0 + BLOCK).min(h)));
-            let m = count(&moved, from, to);
-            if m >= MIN_MOVED && m * 2 > count(&seen, from, to) {
+            let x1 = (x0 + BLOCK).min(w);
+            let m = bottom[x1].moved + top[x0].moved - top[x1].moved - bottom[x0].moved;
+            if m >= MIN_MOVED
+                && m * 2 > bottom[x1].seen + top[x0].seen - top[x1].seen - bottom[x0].seen
+            {
                 return false;
             }
         }
@@ -267,13 +281,9 @@ pub(crate) fn box_of(r: Rect, w: u32, h: u32) -> Option<D3D11_BOX> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::rect;
 
-    const MONITOR: Rect = Rect {
-        left: 0,
-        top: 0,
-        right: 3840,
-        bottom: 2160,
-    };
+    const MONITOR: Rect = rect(0, 0, 3840, 2160);
 
     fn pointer(x: i32, y: i32) -> PointerAt {
         PointerAt {
@@ -287,15 +297,7 @@ mod tests {
     fn the_reach_goes_the_size_and_a_shadow_every_way_from_the_hotspot() {
         // 48 px pointer: 48 + 12 + 4 = 64 each way, the hotspot's own pixel included.
         let r = pointer_reach(Point { x: 1000, y: 500 }, MONITOR, 48).unwrap();
-        assert_eq!(
-            r,
-            Rect {
-                left: 936,
-                top: 436,
-                right: 1065,
-                bottom: 565
-            }
-        );
+        assert_eq!(r, rect(936, 436, 1065, 565));
         // An arrow's tip at the hotspot draws right and down from it, a cross's around it:
         // a 48 px shape either way lies inside.
         assert!(r.contains(Point { x: 1047, y: 547 }));
@@ -305,22 +307,9 @@ mod tests {
     #[test]
     fn the_reach_is_clipped_to_the_monitor_and_given_in_its_own_pixels() {
         // A monitor left of the primary one, the pointer at its top-left corner.
-        let left = Rect {
-            left: -1920,
-            top: 0,
-            right: 0,
-            bottom: 1080,
-        };
+        let left = rect(-1920, 0, 0, 1080);
         let r = pointer_reach(Point { x: -1920, y: 0 }, left, 32).unwrap();
-        assert_eq!(
-            r,
-            Rect {
-                left: 0,
-                top: 0,
-                right: 45,
-                bottom: 45
-            }
-        );
+        assert_eq!(r, rect(0, 0, 45, 45));
         // Off the monitor altogether: nothing to take.
         assert_eq!(pointer_reach(Point { x: 100, y: 100 }, left, 32), None);
     }
@@ -358,17 +347,7 @@ mod tests {
 
     #[test]
     fn copy_boxes_stay_inside_the_texture() {
-        let b = box_of(
-            Rect {
-                left: -5,
-                top: 10,
-                right: 50,
-                bottom: 3000,
-            },
-            3840,
-            2160,
-        )
-        .unwrap();
+        let b = box_of(rect(-5, 10, 50, 3000), 3840, 2160).unwrap();
         assert_eq!((b.left, b.top, b.right, b.bottom), (0, 10, 50, 2160));
         assert!(box_of(Rect::default(), 3840, 2160).is_none());
     }
@@ -379,18 +358,8 @@ mod tests {
     /// caret beside the footprint does (cases found in review).
     #[test]
     fn the_pictures_agree_through_slight_motion_and_a_caret_but_not_a_missing_window() {
-        let outer = Rect {
-            left: 0,
-            top: 0,
-            right: 95,
-            bottom: 95,
-        };
-        let footprint = Rect {
-            left: 11,
-            top: 11,
-            right: 84,
-            bottom: 84,
-        };
+        let outer = rect(0, 0, 95, 95);
+        let footprint = rect(11, 11, 84, 84);
         let frozen = vec![100u8; 95 * 95 * 4];
         let with = |moved: &dyn Fn(i32, i32) -> bool| {
             let mut clean = frozen.clone();
@@ -404,50 +373,122 @@ mod tests {
         assert!(with(&|_, _| false));
         assert!(with(&inside(footprint)));
         // A 6 x 6 window gone across four 8-pixel blocks.
-        assert!(!with(&inside(Rect {
-            left: 5,
-            top: 5,
-            right: 11,
-            bottom: 11
-        })));
+        assert!(!with(&inside(rect(5, 5, 11, 11))));
         // A 2-pixel caret right beside the footprint.
-        assert!(with(&inside(Rect {
-            left: 8,
-            top: 16,
-            right: 10,
-            bottom: 32
-        })));
+        assert!(with(&inside(rect(8, 16, 10, 32))));
     }
 
     /// With the shape's hotspot known, the footprint follows the shape: an arrow whose
     /// hotspot is its top-left corner leaves the area above and left of it compared.
     #[test]
     fn the_footprint_follows_the_hotspot_when_it_is_known() {
-        let p = PointerAt {
-            handle: 1,
-            at: Point { x: 100, y: 100 },
-            duplication: None,
-        };
+        let p = pointer(100, 100);
         let [arrow, _] = pointer_footprints(&p, MONITOR, 32, Some((0.0, 0.0)));
         // 32 / 8 + 4 = 8 of margin.
-        assert_eq!(
-            arrow,
-            Rect {
-                left: 92,
-                top: 92,
-                right: 141,
-                bottom: 141
-            }
-        );
+        assert_eq!(arrow, rect(92, 92, 141, 141));
         let [unknown, _] = pointer_footprints(&p, MONITOR, 32, None);
-        assert_eq!(
-            unknown,
-            Rect {
-                left: 60,
-                top: 60,
-                right: 141,
-                bottom: 141
+        assert_eq!(unknown, rect(60, 60, 141, 141));
+    }
+
+    /// Count directly in each block, independently of the prefix sums.
+    #[test]
+    fn random_patches_match_direct_block_counts() {
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = |limit: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % limit
+        };
+        let mut verdicts = [0; 2];
+        for case in 0..512 {
+            let (w, h) = (1 + next(17), 1 + next(17));
+            let outer = Rect {
+                left: -2,
+                top: -3,
+                right: w as i32 - 2,
+                bottom: h as i32 - 3,
+            };
+            let footprints = [(); 2].map(|_| {
+                let left = next(w + 4) as i32 - 4;
+                let top = next(h + 4) as i32 - 5;
+                Rect {
+                    left,
+                    top,
+                    right: left + next(9) as i32,
+                    bottom: top + next(9) as i32,
+                }
+            });
+            let (a, b) = (w * 4 + next(9), w * 4 + next(9));
+            let frozen = vec![0; h * a];
+            let mut clean = vec![0; h * b];
+            let chance = next(101);
+            for row in clean.chunks_exact_mut(b) {
+                for pixel in row[..4 * w].as_chunks_mut::<4>().0 {
+                    pixel[next(4)] = TOLERANCE + u8::from(next(100) < chance);
+                }
             }
-        );
+            let mut agrees = true;
+            for y in 0..=h.saturating_sub(BLOCK) {
+                for x in 0..=w.saturating_sub(BLOCK) {
+                    let (mut seen, mut moved) = (0, 0);
+                    for row in y..h.min(y + BLOCK) {
+                        for col in x..w.min(x + BLOCK) {
+                            let at = Point {
+                                x: outer.left + col as i32,
+                                y: outer.top + row as i32,
+                            };
+                            if !footprints.iter().any(|r| r.contains(at)) {
+                                seen += 1;
+                                let i = row * b + col * 4;
+                                moved += u32::from(clean[i..i + 3].iter().any(|&v| v > TOLERANCE));
+                            }
+                        }
+                    }
+                    agrees &= moved < MIN_MOVED || moved * 2 <= seen;
+                }
+            }
+            verdicts[usize::from(agrees)] += 1;
+            assert_eq!(
+                outside_agrees((&frozen, a), (&clean, b), outer, &footprints),
+                agrees,
+                "case {case}"
+            );
+        }
+        assert!(verdicts.iter().all(|n| *n > 0));
+    }
+
+    #[test]
+    fn twenty_moved_pixels_must_also_be_a_majority() {
+        let outer = Rect {
+            left: 0,
+            top: 0,
+            right: 5,
+            bottom: 8,
+        };
+        let last = Rect {
+            left: 4,
+            top: 7,
+            ..outer
+        };
+        let frozen = [0; 160];
+        let mut clean = frozen;
+        for i in 0..19 {
+            clean[i * 4] = TOLERANCE + 1;
+        }
+        let check = |data: &[u8], footprints: &[Rect], expected| {
+            assert_eq!(
+                outside_agrees((&frozen, 20), (data, 20), outer, footprints),
+                expected
+            );
+        };
+        // Even a strict majority (19 of 37) is below the rejection threshold.
+        check(&clean, &[Rect { left: 2, ..last }], true);
+        check(&clean[..154], &[last], false);
+        clean[19 * 4] = TOLERANCE + 1;
+        check(&clean, &[last], false);
+        check(&clean, &[], true);
+        clean[20 * 4] = TOLERANCE + 1;
+        check(&clean, &[], false);
     }
 }

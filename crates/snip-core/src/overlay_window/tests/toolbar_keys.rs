@@ -18,14 +18,9 @@ fn toolbar_overlay() -> Overlay {
 fn toolbar_overlay_pins(pins: bool) -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_pins(pins);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
     settle_frames(&mut overlay);
     overlay
 }
@@ -183,7 +178,9 @@ fn an_alt_tap_shows_the_toolbar_s_key_tips_and_a_letter_picks_its_tool() {
     alt_tap(&overlay);
     assert_eq!(
         tips(&overlay),
-        Some(vec!["A", "Q", "M", "X", "B", "H", "ER", "P", "I", "C"])
+        Some(vec![
+            "A", "Q", "M", "X", "B", "H", "ER", "P", "TA", "I", "C"
+        ])
     );
     assert!(key(&overlay, u16::from(b'H'), NO_MODS));
     assert_eq!(tool_of(&overlay), Tool::Highlighter);
@@ -193,6 +190,11 @@ fn an_alt_tap_shows_the_toolbar_s_key_tips_and_a_letter_picks_its_tool() {
     assert_eq!(tips(&overlay), Some(vec!["ER"]));
     assert!(key(&overlay, u16::from(b'R'), NO_MODS));
     assert_eq!(tool_of(&overlay), Tool::Eraser);
+    assert_eq!(tips(&overlay), None);
+    alt_tap(&overlay);
+    assert!(key(&overlay, u16::from(b'T'), NO_MODS));
+    assert!(key(&overlay, u16::from(b'A'), NO_MODS));
+    assert_eq!(tool_of(&overlay), Tool::Text);
     assert_eq!(tips(&overlay), None);
 }
 
@@ -218,9 +220,23 @@ fn with_pins_off_there_is_no_pin_button_nor_ctrl_t() {
     alt_tap(&overlay);
     assert_eq!(
         tips(&overlay),
-        Some(vec!["A", "Q", "M", "X", "B", "H", "ER", "P", "C"])
+        Some(vec!["A", "Q", "M", "X", "B", "H", "ER", "P", "TA", "C"])
     );
     key(&overlay, VK_ESCAPE.0, NO_MODS);
     key(&overlay, u16::from(b'T'), CTRL);
     assert!(overlay.is_open() && overlay.take_result().is_none());
+    let button = toolbar_button(&overlay, ControlId::AddText);
+    let mut state = overlay.state.borrow_mut();
+    for p in [button, at(500, 400)] {
+        state.on_down(p);
+        state.on_up(p);
+    }
+    let hwnd = state.windows[0].hwnd;
+    state.handle_message(hwnd, WM_CHAR, WPARAM(65), LPARAM(1));
+    state.on_key(u16::from(b'T'), CTRL);
+    assert!(state.session.as_ref().unwrap().markup.editing_label());
+    state.handle_message(hwnd, WM_CHAR, WPARAM(66), LPARAM(1));
+    assert!(state.on_key(VK_ESCAPE.0, NO_MODS));
+    let markup = &state.session.as_ref().unwrap().markup;
+    assert!(!markup.editing_label() && !markup.doc.can_undo());
 }

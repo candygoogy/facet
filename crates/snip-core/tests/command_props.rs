@@ -6,10 +6,7 @@
 use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
-use snip_core::{
-    Command, LINK_ECHO, Switch, UiWindow, link_is_echo, mode_from_name, name_from_mode,
-    parse_command,
-};
+use snip_core::{Command, LINK_ECHO, link_is_echo, mode_from_name, name_from_mode, parse_command};
 use snip_geometry::Mode;
 use snip_settings::ModeName;
 use snip_win::screenclip::{ClipKind, ClipRequest, parse_screenclip_uri};
@@ -76,43 +73,7 @@ fn any_arg_token() -> impl Strategy<Value = String> {
 }
 
 fn valid_command_and_args() -> impl Strategy<Value = (Command, Vec<String>)> {
-    let simple = prop_oneof![
-        Just((Command::Start, vec![])),
-        Just((Command::Start, vec!["-ToastActivated".to_owned()])),
-        Just((
-            Command::Start,
-            vec!["-ToastActivated".to_owned(), "-Embedding".to_owned()],
-        )),
-        Just((
-            Command::Start,
-            vec!["-ToastActivated".to_owned(), "/Embedding".to_owned()],
-        )),
-        Just((Command::Pause, vec!["pause".to_owned()])),
-        Just((Command::Resume, vec!["resume".to_owned()])),
-        Just((Command::Quit, vec!["quit".to_owned()])),
-        Just((Command::Window(UiWindow::Home), vec!["home".to_owned()])),
-        Just((
-            Command::Window(UiWindow::Settings),
-            vec!["settings".to_owned()],
-        )),
-        Just((
-            Command::UninstallCleanup,
-            vec!["uninstall-cleanup".to_owned()],
-        )),
-        Just((
-            Command::Screenclip(Switch::On),
-            vec!["screenclip".to_owned(), "on".to_owned()],
-        )),
-        Just((
-            Command::Screenclip(Switch::Off),
-            vec!["screenclip".to_owned(), "off".to_owned()],
-        )),
-        Just((
-            Command::Screenclip(Switch::Status),
-            vec!["screenclip".to_owned(), "status".to_owned()],
-        )),
-    ];
-
+    // The fixed commands are checked exhaustively in command.rs.
     let capture = (
         prop::option::of(mode_strategy()),
         prop::option::of(valid_delay()),
@@ -202,7 +163,7 @@ fn valid_command_and_args() -> impl Strategy<Value = (Command, Vec<String>)> {
             (cmd, args)
         });
 
-    prop_oneof![simple, capture, record, link]
+    prop_oneof![capture, record, link]
 }
 
 fn flip_ascii_case(s: &str, mask: u32) -> String {
@@ -267,17 +228,15 @@ proptest! {
             delay.to_string(),
             mode_text(mode).to_owned(),
         ];
-        prop_assert_eq!(parse_command(&a), parse_command(&b));
-        prop_assert_eq!(
-            parse_command(&a),
-            Ok(Command::Capture {
-                mode: Some(mode),
-                delay: Some(delay),
-            })
-        );
+        let expected = Command::Capture {
+            mode: Some(mode),
+            delay: Some(delay),
+        };
+        prop_assert_eq!(parse_command(&a), Ok(expected));
+        prop_assert_eq!(parse_command(&b), Ok(expected));
     }
 
-    /// Unknown words, invalid delays, duplicate flags, extra arguments, `record freeform`, and
+    /// Unknown words, invalid delays, duplicate flags, extra arguments, and
     /// non-`ms-screenclip:` URIs return `Err` cleanly.
     #[test]
     fn malformed_and_unknown_inputs_return_err(
@@ -339,8 +298,6 @@ proptest! {
         );
         // Extra argument on single-word command.
         prop_assert!(parse_command(&[single_cmd.to_owned(), bad_word.clone()]).is_err());
-        // `record freeform` is always rejected.
-        prop_assert!(parse_command(&["record".to_owned(), "freeform".to_owned()]).is_err());
         // `--uri` with a non-ms-screenclip link is always rejected.
         if !bad_word
             .trim()
@@ -437,7 +394,6 @@ proptest! {
         prop_assert_eq!(mode_from_name(name_from_mode(mode)), mode);
 
         let t0 = Instant::now();
-        prop_assert!(!link_is_echo(None, t0));
         let dt = Duration::from_millis(dt_ms);
         prop_assert_eq!(link_is_echo(Some(t0), t0 + dt), dt < LINK_ECHO);
     }

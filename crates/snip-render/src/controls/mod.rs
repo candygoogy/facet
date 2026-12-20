@@ -67,8 +67,8 @@ pub use extractor::{
 pub use extractor::{SCAN_GLOW_DELAY, glow_reach_px, paint_extractor_glow, scan_glow};
 pub(crate) use flyout::paint_flyout_in;
 pub use flyout::{
-    Behind, Flyout, FlyoutKind, ZOOM_SLIDER_END, flyout, flyout_offset, paint_flyout,
-    paint_flyout_with,
+    Behind, Flyout, FlyoutKind, FormatAction, FormatBar, FormatMenu, ZOOM_SLIDER_END, flyout,
+    flyout_offset, paint_flyout, paint_flyout_with,
 };
 pub use game_hud::{
     GAME_HUD_BADGE_DIP, GAME_HUD_INSET_DIP, GAME_HUD_LIVE_OPACITY, GAME_HUD_PILL_HEIGHT_DIP,
@@ -97,7 +97,7 @@ pub use marks_motion::{
     SelectionAnimations, SelectionMotion, Spring, ZoneLineView, appear_curves, appear_out_px,
     marks_leave,
 };
-pub use menu::{BarResponse, Menu, MenuKey, TextMenuItem, text_menu};
+pub use menu::{BarResponse, CaptionCommand, Menu, MenuKey, TextMenuItem, text_menu};
 pub use motion::{
     Appear, Appearing, BAR, BLEND, BarAnimations, Blend, CLOSE, COMMAND_MENU_OPEN, Category,
     Entrance, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, HintOpacity, LENS, LOUPE, MARKS_EXIT_MS, MENU,
@@ -172,7 +172,7 @@ pub enum ControlId {
     Discard,
     /// Pins the selection to the screen (the strip, first in the finishing group).
     Pin,
-    /// The Select tool ("Select (Ctrl + W)"): takes hold of shapes and blurs, draws nothing.
+    /// The Select tool ("Select (Ctrl + W)"): moves shapes, text and blurs.
     Select,
     /// The pen tool; again while active, its flyout.
     Pen,
@@ -184,6 +184,10 @@ pub enum ControlId {
     EraseAll,
     /// The shapes tool; again while active, its flyout.
     Shapes,
+    /// Adds a text annotation independently of Scan text.
+    AddText,
+    /// A text formatting command.
+    Format(FormatAction),
     /// The rectangle in the shapes flyout ("Square" in Snipping Tool).
     ShapeRectangle,
     /// The oval in the shapes flyout.
@@ -303,6 +307,8 @@ pub enum ControlId {
     QrCopy(u8),
     /// An item of the text menu, the right-click menu over recognised text.
     TextMenu(TextMenuItem),
+    /// An editable caption's text or frame command.
+    CaptionCommand(CaptionCommand),
     /// "Start recording" on the standing overlay markup toolbar (combined capture mode).
     RecordSelection,
     /// "Start" on the Start bar under a recording zone: starts the recording.
@@ -434,7 +440,7 @@ pub struct Control {
     pub state: ControlState,
     /// The tooltip of a button, or the label of a menu item, as Snipping Tool has it.
     pub tooltip: &'static str,
-    /// Its glyph in [`ICON_FONT`](crate::ICON_FONT).
+    /// Its glyph in [`ICON_FONT`](crate::ICON_FONT), or the UI font for Add text.
     pub icon: char,
     /// A copy button that confirms a copy in place: it shows the check instead of Copy's
     /// glyph, its tooltip "Copied" ([`CopiedCheck::mark`]).

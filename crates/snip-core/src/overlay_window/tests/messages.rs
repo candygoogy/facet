@@ -41,18 +41,17 @@ fn a_tool_flyout_opening_takes_the_toast_s_place_at_once() {
     click_button(&mut overlay, ControlId::Pen);
     assert!(menu_of(&overlay).is_some(), "the pen's flyout opened");
     turn(&mut overlay);
-    assert_eq!(toast_dismissed(&overlay), Some(true));
-    // Without "Animation effects" it is gone at once.
+    // With animations off, the toast disappears immediately. The message
+    // pump may have already dispatched the timer that clears its state.
     assert!(!toast_showing(&overlay));
+    overlay.state.borrow_mut().on_extract_timer();
+    assert_eq!(toast_dismissed(&overlay), None);
 }
 
 #[test]
 fn the_mode_menu_opening_fades_the_toast_out_over_167_ms() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
     end_fades(&mut overlay);
     show_a_toast(&mut overlay, ToastOn::Bar);
@@ -92,10 +91,7 @@ fn the_mode_menu_opening_fades_the_toast_out_over_167_ms() {
 /// effects" as `animations`.
 fn no_windows(animations: bool) -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), animations);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Window, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Window, false);
     settle_frames(&mut overlay);
     overlay
 }
@@ -210,10 +206,18 @@ fn the_notice_comes_in_and_leaves_as_the_toast_does() {
 /// A hidden overlay in `mode` (no windows to pick), shown, without "Animation effects".
 fn shown_in(mode: Mode) -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay.show(frozen, Vec::new(), mode, false).unwrap();
+    show_grey(&mut overlay, &layout, mode, false);
     settle_frames(&mut overlay);
     overlay
+}
+
+#[test]
+fn unfocused_input_logs_no_location_or_handle() {
+    let events = crate::logging::events(|| {
+        log_unfocused_button(HWND(7654321usize as *mut _), WM_LBUTTONDOWN);
+    });
+    assert!(events.contains("button=") && events.contains("captured="));
+    assert!(!events.contains("7654321") && !events.contains(" x=") && !events.contains(" y="));
 }
 
 /// What the scan at the open finds: a game that hides itself from screenshots.
@@ -236,7 +240,8 @@ fn a_game_hides_itself(overlay: &mut Overlay) {
 fn a_window_hiding_itself_is_named_under_the_capture_bar_and_takes_no_clicks() {
     let mut overlay = shown_in(Mode::Window);
     assert_eq!(notice(&overlay).unwrap().message.text, NO_WINDOWS_TEXT);
-    a_game_hides_itself(&mut overlay);
+    let lines = crate::logging::events(|| a_game_hides_itself(&mut overlay));
+    assert!(lines.contains("hides itself") && !lines.contains("Battlefield"));
     let n = notice(&overlay).expect("the notice shows");
     let bar = overlay.state.borrow().session.as_ref().unwrap().bar.rect;
     assert_eq!(n.message.kind, ToastKind::Problem);

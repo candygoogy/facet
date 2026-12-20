@@ -251,6 +251,7 @@ pub fn add_part(parts: &mut Vec<Rect>, r: Rect, cap: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::rect;
 
     #[test]
     fn from_points_normalises() {
@@ -261,42 +262,9 @@ mod tests {
 
     #[test]
     fn clamp_moves_then_shrinks() {
-        let b = Rect {
-            left: 0,
-            top: 0,
-            right: 100,
-            bottom: 100,
-        };
-        assert_eq!(
-            Rect {
-                left: 90,
-                top: 90,
-                right: 120,
-                bottom: 120
-            }
-            .clamp_to(&b),
-            Rect {
-                left: 70,
-                top: 70,
-                right: 100,
-                bottom: 100
-            }
-        );
-        assert_eq!(
-            Rect {
-                left: -50,
-                top: 0,
-                right: 150,
-                bottom: 10
-            }
-            .clamp_to(&b),
-            Rect {
-                left: 0,
-                top: 0,
-                right: 100,
-                bottom: 10
-            }
-        );
+        let b = rect(0, 0, 100, 100);
+        assert_eq!(rect(90, 90, 120, 120).clamp_to(&b), rect(70, 70, 100, 100));
+        assert_eq!(rect(-50, 0, 150, 10).clamp_to(&b), rect(0, 0, 100, 10));
     }
 
     fn rf(left: f32, top: f32, right: f32, bottom: f32) -> RectF {

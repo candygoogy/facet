@@ -76,11 +76,54 @@ const AT: Rect = Rect {
 };
 
 const GAME: isize = 0x100;
-
 const OURS: isize = 0x300;
 
 /// Another of snip's windows: a flyout, the toast, the corner card, an editor.
 const SNIP: isize = 0x400;
+
+/// The helper can attach the threads but Windows refuses the foreground switch.
+struct RefusingForeground {
+    reads: std::collections::VecDeque<isize>,
+    fallback: isize,
+}
+
+impl RefusingForeground {
+    fn game() -> Self {
+        Self {
+            reads: Default::default(),
+            fallback: GAME,
+        }
+    }
+
+    fn switch_during_backoff(other: isize) -> Self {
+        Self {
+            reads: [GAME; 3].into(),
+            fallback: other,
+        }
+    }
+}
+
+impl snip_win::TestForegroundOps for RefusingForeground {
+    fn get_foreground(&mut self) -> isize {
+        self.reads.pop_front().unwrap_or(self.fallback)
+    }
+    fn is_window_visible(&mut self, _hwnd: isize) -> bool {
+        true
+    }
+    fn window_thread(&mut self, _hwnd: isize) -> u32 {
+        200
+    }
+    fn current_thread(&self) -> u32 {
+        100
+    }
+    fn attach_thread_input(&mut self, _from: u32, _to: u32, _attach: bool) -> bool {
+        true
+    }
+    fn set_foreground(&mut self, _hwnd: isize) -> bool {
+        false
+    }
+    fn sleep(&mut self, _d: Duration) {}
+}
 
 /// `watch_step` with `foreground` in front (`OURS` is one of the overlay's windows,
 /// `SNIP` another of snip's), and a full-screen check that answers `full_screen` and
@@ -400,6 +443,33 @@ fn grey_frozen(overlay: &mut Overlay, layout: &Layout) -> Frozen {
     Frozen::from_pictures(&device, layout, &pictures).unwrap()
 }
 
+#[track_caller]
+fn show_grey(overlay: &mut Overlay, layout: &Layout, mode: Mode, quick_markup: bool) {
+    let frozen = grey_frozen(overlay, layout);
+    overlay
+        .show(frozen, Vec::new(), mode, quick_markup)
+        .unwrap();
+}
+
+#[track_caller]
+fn show_grey_rectangle(
+    overlay: &mut Overlay,
+    layout: &Layout,
+    quick_markup: bool,
+    activation: Activation,
+) {
+    let frozen = grey_frozen(overlay, layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            quick_markup,
+            activation,
+        )
+        .unwrap();
+}
+
 fn paints(overlay: &Overlay) -> u64 {
     overlay.state.borrow().paints
 }
@@ -506,46 +576,12 @@ fn selection_and_strip(overlay: &Overlay) -> (Option<Region>, Option<Rect>, bool
 fn overlay_with_the_pen() -> (Overlay, Layout) {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
     settle_frames(&mut overlay);
-    let pen = {
-        let state = overlay.state.borrow();
-        let bar = state
-            .session
-            .as_ref()
-            .unwrap()
-            .markup
-            .shown_toolbar()
-            .unwrap();
-        let r = bar
-            .controls
-            .iter()
-            .find(|c| c.id == ControlId::Pen)
-            .unwrap()
-            .rect;
-        at((r.left + r.right) / 2, (r.top + r.bottom) / 2)
-    };
-    overlay.state.borrow_mut().on_down(pen);
-    overlay.state.borrow_mut().on_up(pen);
-    assert_eq!(
-        overlay
-            .state
-            .borrow()
-            .session
-            .as_ref()
-            .unwrap()
-            .markup
-            .tools
-            .tool(),
-        snip_draw::Tool::Pen
-    );
+    click_button(&mut overlay, ControlId::Pen);
+    assert_eq!(tool_of(&overlay), snip_draw::Tool::Pen);
     settle_frames(&mut overlay);
     (overlay, layout)
 }
@@ -601,6 +637,23 @@ fn key(overlay: &Overlay, vk: u16, mods: Mods) -> bool {
     used
 }
 
+fn hooked_key(vk: u16, mods: Mods) -> snip_win::OverlayKey {
+    snip_win::OverlayKey {
+        vk,
+        ctrl: mods.ctrl,
+        ctrl_used: false,
+        shift: mods.shift,
+        alt: mods.alt,
+    }
+}
+
+/// A press, one move and a release, without a frame between them.
+fn pointer_drag(overlay: &Overlay, from: Point, to: Point) {
+    overlay.state.borrow_mut().on_down(from);
+    overlay.state.borrow_mut().on_move(to, true);
+    overlay.state.borrow_mut().on_up(to);
+}
+
 /// The letters of the key tips shown.
 fn tips(overlay: &Overlay) -> Option<Vec<&'static str>> {
     let state = overlay.state.borrow();
@@ -613,9 +666,7 @@ fn tips(overlay: &Overlay) -> Option<Vec<&'static str>> {
 
 /// A pen line from 300,300 to 500,300 inside [`overlay_with_the_pen`]'s selection.
 fn draw_a_line(overlay: &mut Overlay) {
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_move(at(500, 300), true);
-    overlay.state.borrow_mut().on_up(at(500, 300));
+    pointer_drag(overlay, at(300, 300), at(500, 300));
     settle_frames(overlay);
     assert_eq!(objects(overlay), 1);
 }
@@ -763,8 +814,7 @@ fn overlay_with_text_animated(mode: Mode, shape: &[Point], animations: bool) -> 
         state.text = TextActions::with_submit(true, keep_job);
         state.text_sink = Some(TextSink::new(|_| {}));
     }
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay.show(frozen, Vec::new(), mode, true).unwrap();
+    show_grey(&mut overlay, &layout, mode, true);
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().on_down(shape[0]);
     for p in &shape[1..] {

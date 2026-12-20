@@ -16,10 +16,7 @@ fn mode_transitions_are_mutually_exclusive_and_reject_cross_mode_entry() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_video(true, false);
     overlay.set_text(true, TextSink::new(|_| {}));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
 
     {
@@ -132,10 +129,7 @@ fn unified_overlay_flags_survive_picker_and_extractor_round_trips() {
     overlay.set_unified_overlay(true);
     overlay.set_video(true, false);
     overlay.set_text(true, TextSink::new(|_| {}));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     settle_frames(&mut overlay);
 
     let assert_unified_snip = |o: &Overlay| {

@@ -1069,6 +1069,24 @@ pub fn same_flyout(a: &Flyout, b: &Flyout) -> bool {
     std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind)
 }
 
+impl Appearing<Flyout> {
+    /// The caption strip stays in place under its context menu. Animate
+    /// just the menu on the way in and out, even on a quick reversal.
+    pub fn update_flyout(&mut self, current: Option<&Flyout>, now: Instant) {
+        use super::FlyoutKind::{Caption, CaptionMenu};
+        let swap = (self.shown.as_ref().map(|f| f.kind), current.map(|f| f.kind));
+        self.update(current, now);
+        match swap {
+            (Some(Caption(_)), Some(CaptionMenu { .. })) => self.ghost = None,
+            (Some(CaptionMenu { .. }), Some(Caption(_))) => {
+                self.live = Presence::new(self.live.category, self.live.enabled);
+                self.live.shown = true;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Two strips beside the selection are one that changed unless one is the Start bar and the
 /// other is not: Quick markup's toolbar and the Start bar take each other's place as two
 /// bars, the old one leaving while the new one enters ([`BAR`]).
@@ -1397,7 +1415,7 @@ impl BarAnimations {
     /// The flyout open at `now`, if any: one that appears opens, one that goes fades out,
     /// one replaced by another kind fades out while the new one opens.
     pub fn set_flyout(&mut self, flyout: Option<&Flyout>, now: Instant) {
-        self.flyout.update(flyout, now);
+        self.flyout.update_flyout(flyout, now);
     }
 
     /// The Quick markup or Start toolbar shown at `now`, if any: it eases in each time it
@@ -1767,18 +1785,16 @@ mod tests {
     use super::*;
 
     fn bar() -> Bar {
-        let m = Monitor {
-            id: MonitorId(1),
-            bounds: Rect {
-                left: 0,
-                top: 0,
-                right: 800,
-                bottom: 600,
-            },
-            scale_percent: 100,
-            hdr: false,
-        };
-        capture_bar(&m, Mode::Rectangle, false, false, false, false)
+        capture_bar(&monitor(), Mode::Rectangle, false, false, false, false)
+    }
+
+    fn picker_bar() -> Bar {
+        color_picker_bar(
+            &monitor(),
+            [1, 2, 3, 0xff],
+            super::super::ColorFormat::Hex,
+            true,
+        )
     }
 
     /// Animations that have shown `bar` since a second before `now`: its entrance is over.
@@ -1789,13 +1805,21 @@ mod tests {
     }
 
     fn a_flyout() -> Flyout {
-        let bounds = Rect {
-            left: 0,
-            top: 0,
-            right: 800,
-            bottom: 600,
+        text_menu(false, Point { x: 100, y: 100 }, monitor().bounds, 100)
+    }
+
+    #[track_caller]
+    fn check_visits(a: &mut BarAnimations, b: &Bar, at: Instant) {
+        let visits = std::cell::Cell::new(0);
+        let current = || {
+            b.controls
+                .iter()
+                .map(|c| (c.id, shown_state(b, c)))
+                .chain(b.menu.items.iter().map(|i| (i.id, item_state(b, i))))
+                .inspect(|_| visits.set(visits.get() + 1))
         };
-        text_menu(false, Point { x: 100, y: 100 }, bounds, 100)
+        a.update_looks(current, at);
+        assert_eq!(visits.get(), b.controls.len() + b.menu.items.len());
     }
 
     #[test]
@@ -1806,33 +1830,15 @@ mod tests {
         b.controls[0].state = ControlState::Hovered;
         a.update(&b, None, now);
         let next = now + Duration::from_millis(10);
-        let visits = std::cell::Cell::new(0);
-        let current = || {
-            b.controls
-                .iter()
-                .map(|c| (c.id, shown_state(&b, c)))
-                .chain(b.menu.items.iter().map(|i| (i.id, item_state(&b, i))))
-                .inspect(|_| visits.set(visits.get() + 1))
-        };
-        a.update_looks(current, next);
+        check_visits(&mut a, &b, next);
         assert!(a.motion(next).blend(b.controls[0].id).is_some());
-        assert_eq!(visits.get(), b.controls.len() + b.menu.items.len());
 
         // A control that leaves and comes back in the middle keeps the fast path.
         let gone = b.controls.remove(1);
         a.update(&b, None, next);
         b.controls.insert(1, gone);
         a.update(&b, None, next);
-        visits.set(0);
-        let current = || {
-            b.controls
-                .iter()
-                .map(|c| (c.id, shown_state(&b, c)))
-                .chain(b.menu.items.iter().map(|i| (i.id, item_state(&b, i))))
-                .inspect(|_| visits.set(visits.get() + 1))
-        };
-        a.update_looks(current, next + Duration::from_millis(10));
-        assert_eq!(visits.get(), b.controls.len() + b.menu.items.len());
+        check_visits(&mut a, &b, next + Duration::from_millis(10));
     }
 
     #[test]
@@ -2140,22 +2146,7 @@ mod tests {
         let now = Instant::now();
         let capture = bar();
         let mut a = settled(&capture, now);
-        let picker = color_picker_bar(
-            &Monitor {
-                id: MonitorId(1),
-                bounds: Rect {
-                    left: 0,
-                    top: 0,
-                    right: 800,
-                    bottom: 600,
-                },
-                scale_percent: 100,
-                hdr: false,
-            },
-            [1, 2, 3, 0xff],
-            super::super::ColorFormat::Hex,
-            true,
-        );
+        let picker = picker_bar();
         a.update(&picker, None, now);
         let m = a.motion(now);
         assert_eq!(
@@ -2652,21 +2643,18 @@ mod tests {
         assert_eq!(off.motion(now), Motion::SETTLED);
     }
 
+    #[track_caller]
+    fn check_running(a: &BarAnimations, now: Instant) {
+        for ms in (0..300).step_by(7) {
+            let t = now + Duration::from_millis(ms);
+            assert_eq!(a.running(t), a.motion(t) != Motion::SETTLED, "{ms} ms");
+        }
+    }
+
     #[test]
     fn a_copy_button_s_check_cross_fades_with_the_bar_s_motion() {
         let now = Instant::now();
-        let m = Monitor {
-            id: MonitorId(1),
-            bounds: Rect {
-                left: 0,
-                top: 0,
-                right: 800,
-                bottom: 600,
-            },
-            scale_percent: 100,
-            hdr: false,
-        };
-        let mut bar = color_picker_bar(&m, [1, 2, 3, 0xff], super::super::ColorFormat::Hex, true);
+        let mut bar = picker_bar();
         let mut a = settled(&bar, now);
         for c in &mut bar.controls {
             c.copied = c.id == ControlId::HexValue;
@@ -2677,10 +2665,7 @@ mod tests {
             fades.iter().map(|f| f.id).collect::<Vec<_>>(),
             [ControlId::HexValue]
         );
-        for ms in (0..300).step_by(7) {
-            let t = now + Duration::from_millis(ms);
-            assert_eq!(a.running(t), a.motion(t) != Motion::SETTLED, "{ms} ms");
-        }
+        check_running(&a, now);
         assert!(!a.running(now + Duration::from_millis(250)));
     }
 
@@ -2744,10 +2729,7 @@ mod tests {
         bar.menu.open = true;
         bar.controls[0].state = ControlState::Hovered;
         a.update(&bar, None, now);
-        for ms in (0..300).step_by(7) {
-            let t = now + Duration::from_millis(ms);
-            assert_eq!(a.running(t), a.motion(t) != Motion::SETTLED, "{ms} ms");
-        }
+        check_running(&a, now);
     }
 
     fn highlights() -> Highlights {
@@ -2787,12 +2769,7 @@ mod tests {
                 right: 200,
                 bottom: 200,
             },
-            Rect {
-                left: 0,
-                top: 0,
-                right: 800,
-                bottom: 600,
-            },
+            monitor().bounds,
             100,
             "https://example.com".to_owned(),
             snip_text::QrKind::Link,

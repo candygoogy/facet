@@ -3,12 +3,12 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::rect;
+use crate::common::{paint_offscreen, rect};
 use snip_geometry::{Bitmap, Size};
 use snip_render::{
-    Backend, ColorFormat, Renderer, Surface, ToastColour, ToastKind, ToastMessage, ToastSays,
-    ToastView, assert_picture, paint_toast, paint_toast_surface, toast_layout, toast_message_width,
-    toast_rect, toast_text, toast_text_width,
+    Backend, ColorFormat, Painter, Renderer, Surface, ToastColour, ToastKind, ToastLayout,
+    ToastMessage, ToastSays, ToastView, assert_picture, paint_toast, paint_toast_surface,
+    toast_layout, toast_message_width, toast_rect, toast_text, toast_text_width,
 };
 
 #[test]
@@ -20,7 +20,6 @@ fn toast_sits_top_centre_of_the_work_area() {
     // toast goes under the work area's top, centred on that monitor.
     let r = toast_rect(rect(-2560, 72, 0, 1440), 150, 288.0);
     assert_eq!(r, rect(-1466, 96, -1094, 156));
-    assert_eq!((r.left + r.right) / 2, -1280);
 }
 
 #[test]
@@ -39,68 +38,53 @@ fn toast_width_follows_its_text() {
 /// Room around the toast in the pictures, so its corners show.
 const MARGIN: i32 = 16;
 
-/// The toast at 100 % over a plain desktop, saying `text`, with the acrylic layers it
-/// paints over Windows' backdrop (the backdrop itself is Windows' and cannot be painted
-/// here).
-fn toast_picture(dark: bool, text: &str) -> Bitmap {
-    toast_message_picture(
-        dark,
-        ToastMessage {
-            kind: ToastKind::Done,
-            text,
-        },
-    )
-}
-
-/// [`toast_picture`] saying `message`, with its icon.
-fn toast_message_picture(dark: bool, message: ToastMessage<'_>) -> Bitmap {
-    toast_painted(dark, message, Surface::System, &paint_toast).0
-}
-
-/// The toast saying `message` over a plain desktop, painted by `paint` on `surface`, and
-/// its layout.
-fn toast_painted(
-    dark: bool,
-    message: ToastMessage<'_>,
-    surface: Surface,
-    paint: &dyn Fn(&mut snip_render::Painter<'_>, &ToastView<'_>),
-) -> (Bitmap, snip_render::ToastLayout) {
-    let scale = 100;
-    let r = Renderer::new(Backend::Software).unwrap();
-    let placed = toast_rect(
-        rect(0, 0, 600, 400),
-        scale,
-        toast_message_width(&r, &message, scale).unwrap(),
-    );
+/// A 100% toast with room around all four corners.
+fn layout_for(width: f32) -> ToastLayout {
+    let placed = toast_rect(rect(0, 0, 600, 400), 100, width);
     let toast = rect(
         MARGIN,
         MARGIN,
         MARGIN + placed.right - placed.left,
         MARGIN + placed.bottom - placed.top,
     );
-    let layout = toast_layout(toast, scale);
+    toast_layout(toast, 100)
+}
+
+fn toast_painted(
+    r: &Renderer,
+    view: &ToastView<'_>,
+    paint: impl FnOnce(&mut Painter<'_>, &ToastView<'_>),
+) -> Bitmap {
+    let toast = view.layout.toast;
     let size = Size {
         w: (toast.right + MARGIN) as u32,
         h: (toast.bottom + MARGIN) as u32,
     };
-    let mut t = r.offscreen(size).unwrap();
-    let mut p = t.begin().unwrap();
-    p.clear(if dark {
-        [0x20, 0x20, 0x20, 0xff]
-    } else {
-        [0xe8, 0xe4, 0xe0, 0xff]
-    });
-    paint(
-        &mut p,
-        &ToastView {
+    paint_offscreen(r, size, |p| {
+        p.clear(if view.dark {
+            [0x20, 0x20, 0x20, 0xff]
+        } else {
+            [0xe8, 0xe4, 0xe0, 0xff]
+        });
+        paint(p, view);
+    })
+}
+
+/// The acrylic layers over a plain desktop. Windows paints the backdrop itself.
+fn pictures(r: &Renderer, name: &str, message: ToastMessage<'_>) {
+    let layout = layout_for(toast_message_width(r, &message, 100).unwrap());
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        let view = ToastView {
             layout: &layout,
             message,
             dark,
-            surface,
-        },
-    );
-    p.finish().unwrap();
-    (t.read_back().unwrap(), layout)
+            surface: Surface::System,
+        };
+        assert_picture(
+            &format!("toast-{name}-{theme}"),
+            &toast_painted(r, &view, paint_toast),
+        );
+    }
 }
 
 /// A newer toast taking the window over paints the surface alone under its cross-fade:
@@ -112,10 +96,12 @@ fn the_surface_alone_is_the_full_toast_without_icon_and_text() {
         kind: ToastKind::Done,
         text: toast_text(false),
     };
-    let without_insides = |p: &mut snip_render::Painter<'_>, view: &ToastView<'_>| {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let layout = layout_for(toast_message_width(&r, &message, 100).unwrap());
+    let without_insides = |p: &mut Painter<'_>, view: &ToastView<'_>| {
         let l = view.layout;
         let away = (l.toast.bottom - l.toast.top) * 4;
-        let moved = snip_render::ToastLayout {
+        let moved = ToastLayout {
             icon: l.icon.translate(0, away),
             text: l.text.translate(0, away),
             ..l.clone()
@@ -132,9 +118,15 @@ fn the_surface_alone_is_the_full_toast_without_icon_and_text() {
     };
     for dark in [true, false] {
         for surface in [Surface::System, Surface::Solid] {
-            let (full, layout) = toast_painted(dark, message, surface, &paint_toast);
-            let (bare, _) = toast_painted(dark, message, surface, &paint_toast_surface);
-            let (reference, _) = toast_painted(dark, message, surface, &without_insides);
+            let view = ToastView {
+                layout: &layout,
+                message,
+                dark,
+                surface,
+            };
+            let full = toast_painted(&r, &view, paint_toast);
+            let bare = toast_painted(&r, &view, paint_toast_surface);
+            let reference = toast_painted(&r, &view, without_insides);
             assert!(bare == reference, "{dark} {surface:?}");
             let insides = |x: i32, y: i32| {
                 [layout.icon, layout.text]
@@ -159,14 +151,15 @@ fn the_surface_alone_is_the_full_toast_without_icon_and_text() {
 
 #[test]
 fn toast_pictures() {
-    for (theme, dark) in [("dark", true), ("light", false)] {
-        assert_picture(
-            &format!("toast-copied-{theme}"),
-            &toast_picture(dark, toast_text(false)),
-        );
-        assert_picture(
-            &format!("toast-saved-{theme}"),
-            &toast_picture(dark, toast_text(true)),
+    let r = Renderer::new(Backend::Software).unwrap();
+    for (name, saved) in [("copied", false), ("saved", true)] {
+        pictures(
+            &r,
+            name,
+            ToastMessage {
+                kind: ToastKind::Done,
+                text: toast_text(saved),
+            },
         );
     }
 }
@@ -183,12 +176,8 @@ fn toast_says_a_line() {
         kind: says.kind(),
         text: says.text(),
     };
-    for (theme, dark) in [("dark", true), ("light", false)] {
-        assert_picture(
-            &format!("toast-say-problem-{theme}"),
-            &toast_message_picture(dark, message),
-        );
-    }
+    let r = Renderer::new(Backend::Software).unwrap();
+    pictures(&r, "say-problem", message);
 }
 
 /// "Colour copied": the one toast, the colour's swatch in the icon's slot (16 DIP, its
@@ -212,12 +201,19 @@ fn a_colour_toast_shows_its_swatch_and_value() {
         let value = toast_text_width(&r, &colour.value(), 100).unwrap();
         let wide = toast_message_width(&r, &message, 100).unwrap();
         assert_eq!(wide, plain + 8.0 + value, "{colour:?}");
+        let layout = layout_for(wide);
+        let icon = layout.icon;
+        assert_eq!(icon.right - icon.left, 16, "{colour:?}");
+        let (cx, cy) = ((icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2);
         for dark in [true, false] {
-            let (picture, layout) = toast_painted(dark, message, Surface::Solid, &paint_toast);
+            let view = ToastView {
+                layout: &layout,
+                message,
+                dark,
+                surface: Surface::Solid,
+            };
+            let picture = toast_painted(&r, &view, paint_toast);
             let px = |x: i32, y: i32| picture.pixel(x as u32, y as u32).unwrap();
-            let icon = layout.icon;
-            assert_eq!(icon.right - icon.left, 16);
-            let (cx, cy) = ((icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2);
             assert_eq!(px(cx, cy), color, "{colour:?} {dark}: the swatch's middle");
             // Its edge: light on dark, dark on light (over a swatch of its own tone it
             // cannot show, nor does it need to).

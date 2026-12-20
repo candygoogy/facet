@@ -56,10 +56,7 @@ fn overlay_for_focus(activation: Activation, had_focus: bool) -> Overlay {
         state.owns_window = |w| w == OURS || w == SNIP;
         state.full_screen_check = || None;
     }
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(frozen, Vec::new(), Mode::Rectangle, true, activation)
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, true, activation);
     settle_frames(&mut overlay);
     {
         let mut state = overlay.state.borrow_mut();
@@ -277,13 +274,7 @@ fn a_focus_loss_during_the_shell_handover_takes_the_foreground_back_instead_of_c
 #[test]
 fn esc_says_whether_it_came_from_the_hook_or_the_window() {
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-    let esc = snip_win::OverlayKey {
-        vk: VK_ESCAPE.0,
-        ctrl: false,
-        ctrl_used: false,
-        shift: false,
-        alt: false,
-    };
+    let esc = hooked_key(VK_ESCAPE.0, NO_MODS);
     let mut overlay = overlay_for_focus(Activation::Unfocused, false);
     overlay.on_hook_key(esc);
     assert!(!overlay.is_open());
@@ -302,63 +293,76 @@ fn esc_says_whether_it_came_from_the_hook_or_the_window() {
     settle_frames(&mut overlay);
 }
 
+fn trap_armed(overlay: &Overlay) -> bool {
+    overlay
+        .state
+        .borrow()
+        .session
+        .as_ref()
+        .unwrap()
+        .cursor_trap
+        .is_some()
+}
+
+fn activation_log(overlay: &mut Overlay) -> Rc<RefCell<Vec<Activation>>> {
+    let changes = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&changes);
+    overlay.set_on_activation_change(move |a| log.borrow_mut().push(a));
+    changes
+}
+
+fn trigger_raw_motion(overlay: &Overlay, center: Point, t0: Instant) {
+    for i in 0..5 {
+        overlay.state.borrow_mut().on_cursor_trap_raw_delta(
+            10,
+            0,
+            center,
+            t0 + Duration::from_millis(i * 20),
+        );
+    }
+}
+
+thread_local! {
+    static PROMOTE_FG: Cell<isize> = const { Cell::new(0) };
+    static PROMOTE_REQ: RefCell<Option<snip_win::ForegroundRequest>> = const { RefCell::new(None) };
+}
+
+fn queue_promotions(overlay: &Overlay) {
+    PROMOTE_FG.set(GAME);
+    PROMOTE_REQ.with(|r| *r.borrow_mut() = None);
+    let mut state = overlay.state.borrow_mut();
+    state.foreground = || PROMOTE_FG.get();
+    state.take_foreground_on_helper = |req| {
+        PROMOTE_REQ.with(|r| *r.borrow_mut() = Some(req));
+        true
+    };
+}
+
+fn finish_promotion(overlay: &Overlay) {
+    let req = PROMOTE_REQ
+        .with(|r| r.borrow_mut().take())
+        .expect("promotion must be queued on helper");
+    PROMOTE_FG.set(req.hwnd);
+    overlay
+        .state
+        .borrow_mut()
+        .on_foreground_done(req.wparam, true);
+}
+
 /// An unfocused overlay promotes itself to focused through the helper thread when
 /// `promote_to_focused` runs (or when the cursor-trap detector fires), clearing the trap so
 /// it never triggers again.
 #[test]
 fn cursor_trap_promotes_unfocused_overlay_to_focused_and_stops_firing() {
-    thread_local! {
-        static PROMOTE_FG: Cell<isize> = const { Cell::new(0) };
-        static PROMOTE_REQ: RefCell<Option<snip_win::ForegroundRequest>> = const { RefCell::new(None) };
-    }
-    fn setup_helper(overlay: &Overlay) {
-        PROMOTE_FG.set(GAME);
-        PROMOTE_REQ.with(|r| *r.borrow_mut() = None);
-        let mut state = overlay.state.borrow_mut();
-        state.foreground = || PROMOTE_FG.get();
-        state.take_foreground_on_helper = |req| {
-            PROMOTE_REQ.with(|r| *r.borrow_mut() = Some(req));
-            true
-        };
-    }
-    fn complete_helper(overlay: &Overlay) {
-        let req = PROMOTE_REQ
-            .with(|r| r.borrow_mut().take())
-            .expect("promotion must be queued on helper");
-        PROMOTE_FG.set(req.hwnd);
-        overlay
-            .state
-            .borrow_mut()
-            .on_foreground_done(req.wparam, true);
-    }
-
     // Direct promotion: Unfocused -> Focused, cursor_trap cleared.
     let mut overlay = overlay_for_focus(Activation::Unfocused, false);
-    setup_helper(&overlay);
+    queue_promotions(&overlay);
     assert_eq!(overlay.activation(), Some(Activation::Unfocused));
-    assert!(
-        overlay
-            .state
-            .borrow()
-            .session
-            .as_ref()
-            .unwrap()
-            .cursor_trap
-            .is_some()
-    );
+    assert!(trap_armed(&overlay));
     overlay.state.borrow_mut().promote_to_focused();
-    complete_helper(&overlay);
+    finish_promotion(&overlay);
     assert_eq!(overlay.activation(), Some(Activation::Focused));
-    assert!(
-        overlay
-            .state
-            .borrow()
-            .session
-            .as_ref()
-            .unwrap()
-            .cursor_trap
-            .is_none()
-    );
+    assert!(!trap_armed(&overlay));
     // Calling promote_to_focused again once already focused is a no-op.
     overlay.state.borrow_mut().promote_to_focused();
     assert!(PROMOTE_REQ.with(|r| r.borrow().is_none()));
@@ -368,29 +372,13 @@ fn cursor_trap_promotes_unfocused_overlay_to_focused_and_stops_firing() {
 
     // Triggered via pinned raw deltas on an unfocused overlay: promotes cleanly and stops.
     let mut overlay = overlay_for_focus(Activation::Unfocused, false);
-    setup_helper(&overlay);
+    queue_promotions(&overlay);
     let t0 = Instant::now();
     let center = Point { x: 640, y: 360 };
-    for i in 0..5 {
-        overlay.state.borrow_mut().on_cursor_trap_raw_delta(
-            10,
-            0,
-            center,
-            t0 + Duration::from_millis(i * 20),
-        );
-    }
-    complete_helper(&overlay);
+    trigger_raw_motion(&overlay, center, t0);
+    finish_promotion(&overlay);
     assert_eq!(overlay.activation(), Some(Activation::Focused));
-    assert!(
-        overlay
-            .state
-            .borrow()
-            .session
-            .as_ref()
-            .unwrap()
-            .cursor_trap
-            .is_none()
-    );
+    assert!(!trap_armed(&overlay));
     // Subsequent trap-like moves and raw deltas do nothing now that it is focused.
     for i in 0..5 {
         overlay.state.borrow_mut().on_cursor_trap_raw_delta(
@@ -407,7 +395,7 @@ fn cursor_trap_promotes_unfocused_overlay_to_focused_and_stops_firing() {
 
     // Triggered via rapid snap-back moves in `on_move`: promotes cleanly and clears the trap.
     let mut overlay = overlay_for_focus(Activation::Unfocused, false);
-    setup_helper(&overlay);
+    queue_promotions(&overlay);
     for p in [
         Point { x: 640, y: 360 },
         Point { x: 665, y: 360 },
@@ -419,33 +407,15 @@ fn cursor_trap_promotes_unfocused_overlay_to_focused_and_stops_firing() {
     ] {
         overlay.state.borrow_mut().on_move(p, false);
     }
-    complete_helper(&overlay);
+    finish_promotion(&overlay);
     assert_eq!(overlay.activation(), Some(Activation::Focused));
-    assert!(
-        overlay
-            .state
-            .borrow()
-            .session
-            .as_ref()
-            .unwrap()
-            .cursor_trap
-            .is_none()
-    );
+    assert!(!trap_armed(&overlay));
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
 
     // Focused overlays never allocate a cursor-trap detector.
     let mut overlay = overlay_for_focus(Activation::Focused, true);
-    assert!(
-        overlay
-            .state
-            .borrow()
-            .session
-            .as_ref()
-            .unwrap()
-            .cursor_trap
-            .is_none()
-    );
+    assert!(!trap_armed(&overlay));
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
 }
@@ -453,9 +423,7 @@ fn cursor_trap_promotes_unfocused_overlay_to_focused_and_stops_firing() {
 #[test]
 fn promote_to_focused_notifies_key_routing_sync() {
     let mut overlay = overlay_for_focus(Activation::Unfocused, false);
-    let changes: Rc<RefCell<Vec<Activation>>> = Rc::new(RefCell::new(Vec::new()));
-    let log = Rc::clone(&changes);
-    overlay.set_on_activation_change(move |a| log.borrow_mut().push(a));
+    let changes = activation_log(&mut overlay);
 
     // Unfocused -> Focused via cursor-trap breakout must notify Core immediately once
     // foreground ownership is confirmed.
@@ -483,29 +451,6 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
 
     let monitor_bounds = rect(0, 0, 1280, 720);
 
-    struct GameRefusesOps;
-    impl snip_win::TestForegroundOps for GameRefusesOps {
-        fn get_foreground(&mut self) -> isize {
-            GAME
-        }
-        fn is_window_visible(&mut self, _hwnd: isize) -> bool {
-            true
-        }
-        fn window_thread(&mut self, _hwnd: isize) -> u32 {
-            200
-        }
-        fn current_thread(&self) -> u32 {
-            100
-        }
-        fn attach_thread_input(&mut self, _from: u32, _to: u32, _attach: bool) -> bool {
-            true
-        }
-        fn set_foreground(&mut self, _hwnd: isize) -> bool {
-            false
-        }
-        fn sleep(&mut self, _d: Duration) {}
-    }
-
     thread_local! {
         static REFUSE_REQS: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
     }
@@ -514,7 +459,7 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
         let mut attempts = 0;
         while let Some(req) = REFUSE_REQS.with(|q| q.borrow_mut().pop()) {
             attempts += 1;
-            let mut ops = GameRefusesOps;
+            let mut ops = RefusingForeground::game();
             let (set, post, _) = snip_win::run_foreground_helper_for_test(&req, &mut ops);
             assert!(!set && post);
             overlay
@@ -547,9 +492,7 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
     //    back to instant full-monitor capture instead of soft-locking.
     REFUSE_REQS.with(|q| q.borrow_mut().clear());
     let mut overlay = overlay_for_focus(Activation::Unfocused, false);
-    let changes: Rc<RefCell<Vec<Activation>>> = Rc::new(RefCell::new(Vec::new()));
-    let log = Rc::clone(&changes);
-    overlay.set_on_activation_change(move |a| log.borrow_mut().push(a));
+    let changes = activation_log(&mut overlay);
     {
         let mut state = overlay.state.borrow_mut();
         state.foreground = || GAME;
@@ -589,20 +532,9 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
         };
     }
     overlay.set_video(true, true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     settle_frames(&mut overlay);
-    let video_changes: Rc<RefCell<Vec<Activation>>> = Rc::new(RefCell::new(Vec::new()));
-    let vlog = Rc::clone(&video_changes);
-    overlay.set_on_activation_change(move |a| vlog.borrow_mut().push(a));
+    let video_changes = activation_log(&mut overlay);
 
     drive_refusals(&mut overlay);
     assert!(!overlay.is_open());
@@ -649,23 +581,8 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
     drive_refusals(&mut overlay);
     assert!(overlay.is_open());
     assert_eq!(overlay.activation(), Some(Activation::Unfocused));
-    assert!(
-        overlay
-            .state
-            .borrow()
-            .session
-            .as_ref()
-            .unwrap()
-            .cursor_trap
-            .is_some()
-    );
-    overlay.on_hook_key(snip_win::OverlayKey {
-        vk: VK_ESCAPE.0,
-        ctrl: false,
-        ctrl_used: false,
-        shift: false,
-        alt: false,
-    });
+    assert!(trap_armed(&overlay));
+    overlay.on_hook_key(hooked_key(VK_ESCAPE.0, NO_MODS));
     assert!(!overlay.is_open());
     settle_frames(&mut overlay);
 }
@@ -673,70 +590,21 @@ fn promote_to_focused_when_foreground_refused_falls_back_cleanly() {
 #[test]
 fn watch_step_fallback_to_unfocused_arms_cursor_trap_and_syncs_routing() {
     let mut overlay = overlay_for_focus(Activation::Focused, true);
-    let changes: Rc<RefCell<Vec<Activation>>> = Rc::new(RefCell::new(Vec::new()));
-    let log = Rc::clone(&changes);
-    overlay.set_on_activation_change(move |a| log.borrow_mut().push(a));
-    assert!(
-        overlay
-            .state
-            .borrow()
-            .session
-            .as_ref()
-            .unwrap()
-            .cursor_trap
-            .is_none()
-    );
+    let changes = activation_log(&mut overlay);
+    assert!(!trap_armed(&overlay));
 
     // Full-screen game reclaims focus -> KeysFromHook downgrades to Unfocused, arms
     // CursorTrap, and notifies Core to turn key routing on.
     overlay.state.borrow_mut().full_screen_check = || Some(GAME);
     overlay.state.borrow_mut().focus_moved(GAME, true);
     assert_eq!(overlay.activation(), Some(Activation::Unfocused));
-    assert!(
-        overlay
-            .state
-            .borrow()
-            .session
-            .as_ref()
-            .unwrap()
-            .cursor_trap
-            .is_some()
-    );
+    assert!(trap_armed(&overlay));
     assert_eq!(*changes.borrow(), vec![Activation::Unfocused]);
 
     // The newly armed cursor trap breaks back out to Focused via the helper and notifies Core.
-    thread_local! {
-        static WATCH_FG: Cell<isize> = const { Cell::new(0) };
-        static WATCH_REQ: RefCell<Option<snip_win::ForegroundRequest>> = const { RefCell::new(None) };
-    }
-    WATCH_FG.set(GAME);
-    WATCH_REQ.with(|r| *r.borrow_mut() = None);
-    {
-        let mut state = overlay.state.borrow_mut();
-        state.foreground = || WATCH_FG.get();
-        state.take_foreground_on_helper = |req| {
-            WATCH_REQ.with(|r| *r.borrow_mut() = Some(req));
-            true
-        };
-    }
-    let t0 = Instant::now();
-    let center = Point { x: 640, y: 360 };
-    for i in 0..5 {
-        overlay.state.borrow_mut().on_cursor_trap_raw_delta(
-            10,
-            0,
-            center,
-            t0 + Duration::from_millis(i * 20),
-        );
-    }
-    let req = WATCH_REQ
-        .with(|r| r.borrow_mut().take())
-        .expect("cursor-trap promotion queued on helper");
-    WATCH_FG.set(req.hwnd);
-    overlay
-        .state
-        .borrow_mut()
-        .on_foreground_done(req.wparam, true);
+    queue_promotions(&overlay);
+    trigger_raw_motion(&overlay, at(640, 360), Instant::now());
+    finish_promotion(&overlay);
     assert_eq!(overlay.activation(), Some(Activation::Focused));
     assert_eq!(
         *changes.borrow(),
@@ -769,16 +637,7 @@ fn opening_focused_releases_cursor_clip_while_unfocused_does_not() {
     }
 
     CLIPS_FREED.set(0);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Unfocused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     settle_frames(&mut overlay);
     assert_eq!(
         CLIPS_FREED.get(),
@@ -789,16 +648,7 @@ fn opening_focused_releases_cursor_clip_while_unfocused_does_not() {
     settle_frames(&mut overlay);
 
     CLIPS_FREED.set(0);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Focused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Focused);
     settle_frames(&mut overlay);
     assert_eq!(
         CLIPS_FREED.get(),
@@ -1001,16 +851,7 @@ fn shown_over_captures_previous_foreground_before_taking_focus_and_restores_on_h
     FG.set(GAME);
     RESTORED.set(0);
     CLIPS_FREED.set(0);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Focused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Focused);
     settle_frames(&mut overlay);
     let overlay_hwnd = overlay.state.borrow().windows[0].hwnd;
     assert_eq!(FG.get(), overlay_hwnd.0 as isize);
@@ -1023,9 +864,7 @@ fn shown_over_captures_previous_foreground_before_taking_focus_and_restores_on_h
 
     // Entering recording handoff exit immediately sets WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
     // and restores foreground to GAME at 0 ms.
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
     settle_frames(&mut overlay);
     let start = toolbar_button(&overlay, ControlId::RecStart);
     click_at(&mut overlay, start);
@@ -1049,16 +888,7 @@ fn shown_over_captures_previous_foreground_before_taking_focus_and_restores_on_h
     overlay.state.borrow_mut().take_foreground = take_fg_fail;
     FG.set(GAME);
     CLIPS_FREED.set(0);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Focused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Focused);
     // SAFETY: `overlay_hwnd` is a live overlay window owned by this test.
     let style_after = unsafe { GetWindowLongPtrW(overlay_hwnd, GWL_EXSTYLE) };
     assert_eq!(style_after & WS_EX_TRANSPARENT.0 as isize, 0);
@@ -1084,18 +914,13 @@ fn a_confirmed_pin_lets_clicks_through_only_once_the_pin_is_shown() {
     };
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
     overlay.set_unified_overlay(true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     settle_frames(&mut overlay);
     let hwnd = overlay.state.borrow().windows[0].hwnd;
     // SAFETY: a live overlay window owned by this test.
     let style_of = || unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
     let both = (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) as isize;
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(600, 400), true);
-    overlay.state.borrow_mut().on_up(at(600, 400));
+    pointer_drag(&overlay, at(200, 200), at(600, 400));
     settle_frames(&mut overlay);
     assert!(overlay.state.borrow_mut().on_key(u16::from(b'T'), CTRL));
     assert!(matches!(
@@ -1169,24 +994,13 @@ fn screenshot_confirm_hands_the_foreground_back_while_fading() {
         FG.set(GAME);
         RESTORED.set(0);
         HANDED.set(None);
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                false,
-                Activation::Focused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, false, Activation::Focused);
         settle_frames(&mut overlay);
         let overlay_hwnd = overlay.state.borrow().windows[0].hwnd;
         let bounds = rect(0, 0, 1280, 720);
         RESIZED.take();
 
-        overlay.state.borrow_mut().on_down(at(100, 100));
-        overlay.state.borrow_mut().on_move(at(500, 400), true);
-        overlay.state.borrow_mut().on_up(at(500, 400));
+        pointer_drag(&overlay, at(100, 100), at(500, 400));
         assert!(matches!(
             overlay.take_result(),
             Some((OverlayResult::Copy(..), _))
@@ -1299,16 +1113,7 @@ fn esc_cancel_with_fade_sets_click_through_noactivate_and_restores_foreground() 
 
     FG.set(GAME);
     RESTORED.set(0);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            false,
-            Activation::Focused,
-        )
-        .unwrap();
+    show_grey_rectangle(&mut overlay, &layout, false, Activation::Focused);
     settle_frames(&mut overlay);
     let overlay_hwnd = overlay.state.borrow().windows[0].hwnd;
 
@@ -1373,10 +1178,7 @@ fn an_open_that_ends_at_once_gives_the_focus_back_to_the_program_it_opened_over(
         }
         FG.set(GAME);
         RESTORED.set(0);
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show(frozen, Vec::new(), Mode::FullScreen, false)
-            .unwrap();
+        show_grey(&mut overlay, &layout, Mode::FullScreen, false);
         settle_frames(&mut overlay);
         let result = overlay.take_result().map(|(r, _)| r);
         if record {

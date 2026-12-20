@@ -279,6 +279,13 @@ impl State {
         if self.pressing || self.crop.is_some() || self.markup.holds_tool() {
             return;
         }
+        if self
+            .markup
+            .caption_menu_by_key(self.view(), &self.layout, None)
+        {
+            self.focus_flyout(None);
+            return;
+        }
         let canvas = self.canvas();
         let at = match self.markup.selected_object() {
             Some(o) => {

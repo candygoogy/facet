@@ -22,6 +22,8 @@ pub(crate) enum Step {
     },
     /// The object at `index` was swapped; `other` is the version not in the document.
     Replace { index: usize, other: Stamped },
+    /// Adjacent layers changed places. Swap the ID lookup mode along with them.
+    Reorder { back: usize, ordered: bool },
     /// "Erase all": `held` holds the objects while they are out (the document then has none).
     Clear { held: Vec<(ObjectId, Stamped)> },
     /// The crop changed; `other` is the one not in force.

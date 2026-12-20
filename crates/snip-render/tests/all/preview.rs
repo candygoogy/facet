@@ -3,11 +3,12 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::rect;
+use crate::common::{default_accent, paint_offscreen, rect};
 use snip_geometry::{Bitmap, Rect, Size};
 use snip_render::{
-    Backend, PreviewAction, PreviewNote, PreviewView, Renderer, Surface, assert_picture, cover,
-    fit_clip_lines, paint_preview, preview_layout, preview_rect, preview_text_fits, thumbnail,
+    Backend, Image, PreviewAction, PreviewNote, PreviewView, Renderer, Surface, assert_picture,
+    cover, fit_clip_lines, paint_preview, preview_layout, preview_rect, preview_text_fits,
+    thumbnail,
 };
 use snip_win::SaveFailure;
 
@@ -58,19 +59,17 @@ fn pattern() -> Bitmap {
 /// Room around the card in the pictures, so its corners show.
 const MARGIN: i32 = 16;
 
-/// The card at 100 % over a plain desktop, on its solid surface (the system backdrop is
-/// Windows' and cannot be painted here). `hover` is what the pointer is over.
-fn card_picture(
-    note: &PreviewNote,
+/// The same card in both themes. Only the paint changes at 100 %.
+fn card_pictures(
+    r: &Renderer,
+    image: &Image,
+    name: &str,
+    mut note: PreviewNote,
     auto_save: bool,
     hover: Option<PreviewAction>,
-    dark: bool,
-) -> Bitmap {
+) {
     let scale = 100;
-    let r = Renderer::new(Backend::Software).unwrap();
-    // A recording's lines measured, as the card's window does.
-    let mut note = note.clone();
-    fit_clip_lines(&r, &mut note, scale).unwrap();
+    fit_clip_lines(r, &mut note, scale).unwrap();
     let note = &note;
     let work = rect(0, 0, 360 + 12 + MARGIN, 400);
     let placed = preview_rect(work, scale, note);
@@ -81,55 +80,40 @@ fn card_picture(
         MARGIN + placed.bottom - placed.top,
     );
     let layout = preview_layout(card, scale, note);
-    let src = match note {
-        // What protected content gives: an all-black picture.
-        PreviewNote::MaybeProtected => {
-            let mut b = Bitmap::new(Size { w: 960, h: 540 });
-            b.bgra
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .for_each(|p| p[3] = 0xff);
-            b
-        }
-        _ => pattern(),
-    };
     // A recording's message has no picture.
-    let thumb =
-        (layout.media.width() > 0).then(|| r.image(&cover(&src, layout.media.size())).unwrap());
+    let thumb = (layout.media.width() > 0).then(|| {
+        assert_eq!(image.size(), layout.media.size(), "{name}");
+        image
+    });
     let size = Size {
         w: (card.right + MARGIN) as u32,
         h: (card.bottom + MARGIN) as u32,
     };
-    let mut t = r.offscreen(size).unwrap();
-    let mut p = t.begin().unwrap();
-    p.clear(if dark {
-        [0x20, 0x20, 0x20, 0xff]
-    } else {
-        [0xe8, 0xe4, 0xe0, 0xff]
-    });
-    paint_preview(
-        &mut p,
-        &PreviewView {
-            layout: &layout,
-            note,
-            auto_save,
-            thumb: thumb.as_ref(),
-            dark,
-            // Windows' default blue, as AccentFillColorDefault in each theme.
-            accent: if dark {
-                [0xff, 0xc2, 0x4c, 0xff]
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        let picture = paint_offscreen(r, size, |p| {
+            p.clear(if dark {
+                [0x20, 0x20, 0x20, 0xff]
             } else {
-                [0xb8, 0x5f, 0x00, 0xff]
-            },
-            surface: Surface::System,
-            hover,
-            pressed: None,
-            blends: &[],
-        },
-    );
-    p.finish().unwrap();
-    t.read_back().unwrap()
+                [0xe8, 0xe4, 0xe0, 0xff]
+            });
+            paint_preview(
+                p,
+                &PreviewView {
+                    layout: &layout,
+                    note,
+                    auto_save,
+                    thumb,
+                    dark,
+                    accent: default_accent(dark),
+                    surface: Surface::System,
+                    hover,
+                    pressed: None,
+                    blends: &[],
+                },
+            );
+        });
+        assert_picture(&format!("preview-{name}-{theme}"), &picture);
+    }
 }
 
 /// Each of the four failed-save texts fits the card's room at 100,
@@ -226,12 +210,25 @@ fn preview_pictures() {
             None,
         ),
     ];
-    for (name, note, auto_save, hover) in &cards {
-        for (theme, dark) in [("dark", true), ("light", false)] {
-            assert_picture(
-                &format!("preview-{name}-{theme}"),
-                &card_picture(note, *auto_save, *hover, dark),
-            );
-        }
+    let r = Renderer::new(Backend::Software).unwrap();
+    let screen = pattern();
+    // What protected content gives: an all-black picture.
+    let mut black = Bitmap::new(screen.size);
+    for px in black.bgra.as_chunks_mut::<4>().0 {
+        px[3] = 0xff;
+    }
+    // Every card with a picture has the same media area at this scale.
+    let room = preview_layout(rect(0, 0, 360, 316), 100, &PreviewNote::None)
+        .media
+        .size();
+    let screen = r.image(&cover(&screen, room)).unwrap();
+    let black = r.image(&cover(&black, room)).unwrap();
+    for (name, note, auto_save, hover) in cards {
+        let src = if note == PreviewNote::MaybeProtected {
+            &black
+        } else {
+            &screen
+        };
+        card_pictures(&r, src, name, note, auto_save, hover);
     }
 }

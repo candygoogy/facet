@@ -88,12 +88,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MINMAXINFO, PostMessageW, SHOW_WINDOW_CMD, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE,
     SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WA_INACTIVE, WM_ACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
-    WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP,
-    WS_OVERLAPPEDWINDOW,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WS_EX_APPWINDOW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -104,7 +104,7 @@ use crate::editor::{
     window_size, window_title, zoom_at_slider, zoom_slider_position,
 };
 use crate::frame_trace::{EditorTrace, EditorTraceKind, EditorTraceRow, EditorTrigger};
-use crate::markup::{InkTrail, Markup, PointerKind, Route, text_tools_for};
+use crate::markup::{InkTrail, Markup, PointerKind, Route, TipTarget, text_tools_for};
 use crate::picker::{BarKey, bar_again, bar_key, copy_format, show_colour};
 use crate::scan_state::{self, AfterScan, QuickRedact, ScanState, remove_redactions_at};
 use crate::text_actions::{
@@ -517,6 +517,7 @@ struct Shown {
     bar: Option<Print>,
     /// With a hash of its kind and place: a flyout of another kind, or one moved, opens.
     flyout: Option<(Print, u64)>,
+    pinned_format: Option<Print>,
     tooltip: Option<Print>,
     /// The zoom chip.
     zoom_chip: Option<Print>,
@@ -680,7 +681,7 @@ struct State {
     /// the chip and its hold alone.
     zoom_chip_key: Option<(u32, Rect, u32)>,
     /// The button the pointer rests on, waiting for the tooltip's time.
-    resting: Option<ControlId>,
+    resting: Option<TipTarget>,
     /// The toolbar (or chip) a tooltip showed on, while the pointer stays over it: another
     /// button's there shows at once, without the hover time, as WinUI's do.
     tip_warm: Option<Rect>,
@@ -694,6 +695,9 @@ struct State {
     last: Option<Shown>,
     /// Window pixels to paint at the next frame; `whole` paints everything.
     parts: Vec<Rect>,
+    /// `parts` merged for the frame being painted ([`merge_into`]), kept so a frame
+    /// allocates no list of its own.
+    merged: Vec<Rect>,
     whole: bool,
     /// A frame waits for the display.
     deferred: bool,
@@ -829,6 +833,8 @@ struct State {
     /// What the window shows under the open flyout (and round it, by the blur's reach),
     /// for its acrylic: made when it opens and again when that changes.
     flyout_scene: Option<FlyoutScene>,
+    // Keep two small acrylic samples when the menu is far from the strip.
+    pinned_scene: Option<FlyoutScene>,
     /// The toast's acrylic: its blurred backdrop and its shadow, kept apart from the
     /// flyouts' (a flyout opening while the toast fades out reads another picture).
     toast_backdrop: snip_render::Backdrop,
@@ -1043,8 +1049,6 @@ impl Editor {
             ) {
                 EditorForegroundDecision::Skip => {
                     info!(
-                        ?fs_before,
-                        after_fg,
                         "editor: foreground switched away from full-screen game during show; skipping takeover"
                     );
                 }
@@ -1202,6 +1206,7 @@ impl Editor {
             tracking_leave: false,
             last: None,
             parts: Vec::new(),
+            merged: Vec::new(),
             whole: true,
             deferred: false,
             pacer: VrrPacer::new(),
@@ -1279,6 +1284,7 @@ impl Editor {
             acrylic: options.acrylic.unwrap_or_else(snip_win::acrylic_allowed),
             acrylic_fixed: options.acrylic.is_some(),
             flyout_scene: None,
+            pinned_scene: None,
             toast_backdrop: snip_render::Backdrop::new(0.0),
             toast_scene: None,
             #[cfg(test)]
@@ -1311,7 +1317,7 @@ impl Editor {
     pub fn is_modified(&self) -> bool {
         self.state
             .try_borrow()
-            .is_ok_and(|s| s.markup.doc.is_modified())
+            .is_ok_and(|s| s.markup.doc.is_modified() || s.markup.label_modified())
     }
 
     /// Brings the window forward and asks to close it, as its close button does: with
@@ -1342,8 +1348,6 @@ impl Editor {
                 EditorForegroundDecision::AlreadyInFront { .. } => {}
                 EditorForegroundDecision::Skip => {
                     info!(
-                        ?fs_before,
-                        after_fg,
                         "editor: foreground switched away from full-screen game during ask_close; skipping takeover"
                     );
                 }
@@ -2330,9 +2334,17 @@ impl State {
             }
             // Polled above.
             WM_TIMER if wp.0 == COPY_TIMER => Some(LRESULT(0)),
+            WM_CHAR if self.markup.editing_label() || self.markup.format_field() => {
+                self.markup.label_char(wp.0 as u16);
+                Some(LRESULT(0))
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = (wp.0 & 0xffff) as u16;
                 let ctrl = key_down(VK_CONTROL.0);
+                // Ignore disabled pinning before a shortcut can finish a caption.
+                if ctrl && vk == u16::from(b'T') && !self.pins {
+                    return Some(LRESULT(0));
+                }
                 let shift = key_down(VK_SHIFT.0);
                 // The key's flags: Alt held (the context code), and a key held down.
                 let mods = ArrowMods {
@@ -2344,7 +2356,33 @@ impl State {
                 // The colour picker's bar first, as on the overlay (Alt+Down comes as a
                 // system key).
                 // Then the keyboard focus's keys (the command row, the flyout, the arrows).
-                if (!ctrl && self.picker_key(vk, shift, msg == WM_SYSKEYDOWN))
+                let menu = self.markup.caption_menu_key(vk);
+                if menu && ctrl {
+                    self.markup.dismiss_caption_menu();
+                    self.flyout_focus = None;
+                }
+                if menu && !ctrl {
+                    if vk == VK_ESCAPE.0 {
+                        self.markup.dismiss_caption_menu();
+                        self.flyout_focus = None;
+                    } else {
+                        self.focus_key(vk, mods, repeat);
+                    }
+                    Some(LRESULT(0))
+                } else if vk == 0x79 && shift && !ctrl && self.markup.editing_label() {
+                    self.context_menu_by_key();
+                    Some(LRESULT(0))
+                } else if let Some(effect) = self.markup.label_key(
+                    vk,
+                    ctrl,
+                    shift,
+                    mods.alt
+                        || (ctrl
+                            && key_down(windows::Win32::UI::Input::KeyboardAndMouse::VK_MENU.0)),
+                ) {
+                    self.auto.note(effect);
+                    Some(LRESULT(0))
+                } else if (!ctrl && self.picker_key(vk, shift, msg == WM_SYSKEYDOWN))
                     || self.focus_key(vk, mods, repeat)
                 {
                     self.hide_tooltip();
@@ -2392,11 +2430,15 @@ impl State {
     /// and the monitor's scale make.
     fn sync_handle_scale(&mut self) {
         let per_dip = self.scale as f32 / 100.0 / self.zoom.factor.max(f32::EPSILON);
-        self.markup.tools.set_handle_scale(per_dip);
+        self.markup.update_handle_scale(per_dip);
     }
 
     /// After each message: the automatic copy, then the frame.
     fn after_message(&mut self) {
+        if self.markup.take_caption_copy() {
+            self.cancel_pending_picture();
+            self.auto.copied_by_hand();
+        }
         self.sync_handle_scale();
         let pressed = self.markup.pressed() || self.crop_drag.is_some();
         let before = self.auto;
@@ -2492,6 +2534,9 @@ impl State {
         if self.pressing {
             return;
         }
+        if !self.markup.keeps_label(p, self.picture_at(p)) {
+            self.auto.note(self.markup.finish_label(true));
+        }
         // The colour picker's bar, as on the overlay: a press anywhere else while its menu is
         // open only closes the menu; one on the bar acts on release.
         if let Some(k) = &mut self.picker
@@ -2519,7 +2564,10 @@ impl State {
             return;
         }
         // A QR chip, under the controls: its buttons act on release.
-        if !on_controls && let Some((_, button)) = self.chip_at(p) {
+        if !on_controls
+            && !self.markup.caption_menu_open()
+            && let Some((_, button)) = self.chip_at(p)
+        {
             self.markup.close_flyout();
             self.scan.chip_press = button;
             if let Some(id) = button {
@@ -2556,6 +2604,9 @@ impl State {
         }
         let at = self.picture_at(p);
         let on_picture = self.on_picture(p);
+        if on_picture && !mods.shift {
+            self.markup.check_text_click(p, at, &self.layout);
+        }
         let route = self
             .markup
             .route_canvas(p, at, on_picture, PointerKind::Down, mods);
@@ -2675,10 +2726,16 @@ impl State {
         self.scan.shared.hover(&self.text, word_at);
         let on = self
             .markup
-            .shown_toolbar()
-            .and_then(|b| b.hit(p))
-            .or(on_picker)
-            .or(self.scan.shared.chip_hover);
+            .control_tip_at(p)
+            .or_else(|| on_picker.map(TipTarget::Bar))
+            .or_else(|| self.scan.shared.chip_hover.map(TipTarget::Chip))
+            .or_else(|| {
+                if self.markup.editing_label() && !self.over_controls(p) {
+                    self.markup.grip_tip_at(p, self.picture_at(p))
+                } else {
+                    None
+                }
+            });
         if self.tip_warm.is_some_and(|r| !r.contains(p)) {
             self.tip_warm = None;
         }
@@ -2688,7 +2745,7 @@ impl State {
             self.hide_tooltip();
             self.tip_warm = warm;
             self.resting = on;
-            if on == Some(ControlId::ColorPick) {
+            if on == Some(TipTarget::Markup(ControlId::ColorPick)) {
                 self.prepare_picker();
             }
             if on.is_some() && warm.is_some() {
@@ -2842,6 +2899,20 @@ impl State {
             self.auto.note(e);
             return;
         }
+        if !self.pressing
+            && self.crop.is_none()
+            && (self.markup.editing_label() || self.on_picture(p))
+            && let Some(e) = self.markup.caption_context(
+                p,
+                self.picture_at(p),
+                self.markup.doc.crop().unwrap_or(self.full()),
+                &self.layout,
+                None,
+            )
+        {
+            self.auto.note(e);
+            return;
+        }
         if self.pressing || self.crop.is_some() || !self.on_picture(p) {
             return;
         }
@@ -2863,6 +2934,14 @@ impl State {
     /// zoom still gliding stops where it shows, and the wheel starts from there.
     fn wheel(&mut self, horizontal: bool, wp: WPARAM, lp: LPARAM, now: Instant) {
         self.note_trace_input();
+        let delta = i32::from(((wp.0 >> 16) & 0xffff) as u16 as i16);
+        if !horizontal && self.markup.format_wheel(delta) {
+            self.hide_tooltip();
+            return;
+        }
+        if matches!(self.resting, Some(TipTarget::Grip(..))) {
+            self.hide_tooltip();
+        }
         self.wheeled = true;
         if self.zoom_glide.is_some() {
             (self.zoom, self.pan) = self.shown_view_at(now);
@@ -2877,7 +2956,6 @@ impl State {
             // SAFETY: our window and timer; a new SetTimer restarts it.
             unsafe { SetTimer(Some(self.hwnd), WHEEL_TIMER, ms, None) };
         }
-        let delta = i32::from(((wp.0 >> 16) & 0xffff) as u16 as i16);
         let keys = wp.0 & 0xffff;
         // The wheel's position is in screen coordinates.
         let at = client_point(lp);
@@ -2917,6 +2995,7 @@ impl State {
     }
 
     fn key(&mut self, k: EditorKey) {
+        self.auto.note(self.markup.finish_label(true));
         let cropping = self.crop.is_some();
         match k {
             EditorKey::Escape => {
@@ -3029,6 +3108,9 @@ impl State {
     }
 
     fn click_toolbar(&mut self, id: ControlId) {
+        if !matches!(id, ControlId::AddText | ControlId::Undo | ControlId::Redo) {
+            self.auto.note(self.markup.finish_label(true));
+        }
         match id {
             ControlId::Crop => self.start_crop(),
             ControlId::CropApply => self.end_crop(true),
@@ -4009,7 +4091,7 @@ impl State {
         }
         let text = format.text(self.picked);
         if (self.copy_text)(&text) {
-            info!(text, "editor: colour value copied");
+            info!("editor: colour value copied");
             self.confirm_copy(self.picker_format.value_id());
         }
     }
@@ -4118,6 +4200,15 @@ impl State {
         }
     }
 
+    // A newer manual copy supersedes both the hold timer and GPU readback.
+    // Leave an already submitted copy in flight until its answer arrives.
+    fn cancel_pending_picture(&mut self) {
+        let held = self.cancel_held_copy();
+        if self.drop_copy_back() || held {
+            self.auto.not_copied();
+        }
+    }
+
     /// Copies the flattened picture: by hand (Ctrl+C, Copy; the toast follows) or by
     /// itself after an edit.
     fn copy(&mut self, by_hand: bool) {
@@ -4125,12 +4216,7 @@ impl State {
             // The picture goes out: its words go. The automatic copy of
             // an edit leaves them.
             self.drop_scan();
-            // This copy has the newest picture: an automatic one still on the graphics
-            // card, or held, never follows it.
-            let held = self.cancel_held_copy();
-            if self.drop_copy_back() || held {
-                self.auto.not_copied();
-            }
+            self.cancel_pending_picture();
         }
         // The frame first: the edit shows before the copy takes the thread.
         self.schedule();
@@ -4464,7 +4550,7 @@ impl State {
         };
         match snip_output::auto_save(&b, folder, &name.to_string_lossy(), format) {
             SaveOutcome::Saved(saved) => {
-                info!(path = %saved.display(), "editor: saved");
+                info!("editor: saved");
                 self.show_toast(ToastKind::Done, "File saved".into());
                 self.markup.doc.mark_saved();
                 self.file = Some(saved);
@@ -4473,8 +4559,8 @@ impl State {
                 let _ = unsafe { SetWindowTextW(self.hwnd, &title) };
                 true
             }
-            SaveOutcome::NeedsOtherFolder { reason, .. } => {
-                warn!("editor: not saved: {reason}");
+            SaveOutcome::NeedsOtherFolder { kind, .. } => {
+                warn!(?kind, "editor: not saved");
                 self.save_failed();
                 false
             }
@@ -4497,6 +4583,7 @@ impl State {
         if self.asking() {
             return;
         }
+        self.auto.note(self.markup.finish_label(true));
         if self.markup.doc.is_modified() {
             self.end_press();
             if self.can_ask_in_window() {
@@ -4599,8 +4686,7 @@ impl State {
             })
         {
             info!(
-                observed = ?reply.observed,
-                expected = p.expected_foreground,
+                observations = reply.observed.len(),
                 attempts = p.attempts,
                 "editor: foreground worker observed foreign switch; aborting takeover"
             );
@@ -4728,9 +4814,17 @@ impl State {
         if let Ok(l) = single_layout(self.client, self.scale) {
             self.layout = l;
         }
+        let formatting = self.markup.pinned_format().is_some()
+            || matches!(
+                self.markup.flyout.as_ref().map(|f| f.kind),
+                Some(FlyoutKind::Caption(_))
+            );
         self.markup.close_flyout();
         self.hide_tooltip();
         self.markup.set_row(self.scale, self.client.w as i32);
+        if formatting {
+            self.markup.open_format_bar(&self.layout);
+        }
         self.picker_bar_again();
         self.place_question();
     }
@@ -4776,10 +4870,10 @@ impl State {
     }
 
     fn min_size(&self, lp: LPARAM) {
-        let bar = self.markup.shown_toolbar();
-        let row = bar.map_or(0, command_row_min_width);
+        let bar = self.markup.natural_toolbar(self.scale);
+        let row = command_row_min_width(&bar);
         // Low enough for every flyout to open under its button inside the window.
-        let flyouts = bar.map_or(0, command_row_min_height);
+        let flyouts = command_row_min_height(&bar);
         let client = Rect {
             left: 0,
             top: 0,
@@ -4817,11 +4911,20 @@ impl State {
     }
 
     fn set_cursor(&self) {
-        let shape = if self.pan_drag.is_some() {
+        use crate::markup::LabelCursor;
+        let shape = if let Some(cursor) = self.markup.held_label_cursor() {
+            match cursor {
+                LabelCursor::Text => IDC_IBEAM,
+                LabelCursor::Handle(h) => cursor_of(h),
+            }
+        } else if self.pan_drag.is_some() {
             IDC_SIZEALL
         } else if let Some(d) = self.crop_drag {
             cursor_of(d.handle)
-        } else if self.crop.is_none() && !self.markup.scan_text_on() {
+        } else if self.crop.is_none()
+            && !self.markup.scan_text_on()
+            && self.markup.tools.tool() != Tool::Text
+        {
             IDC_ARROW
         } else if self.markup.scan_text_on() && self.crop.is_none() && self.markup.selecting_text()
         {
@@ -4842,16 +4945,24 @@ impl State {
             {
                 cursor_of(h)
             } else if pos.is_some()
-                && self.markup.scan_text_on()
+                && self.markup.editing_label()
+                && !self.over_controls(here)
+                && let Some(h) = self.markup.label_handle(self.picture_at(here))
+            {
+                cursor_of(h)
+            } else if pos.is_some()
                 && self.crop.is_none()
                 && !self.over_controls(here)
                 && self.chip_at(here).is_none()
                 && self.on_picture(here)
-                && self
-                    .scan
-                    .shared
-                    .word_under(&self.text, self.picture_at(here))
-                    .is_some()
+                && if self.markup.scan_text_on() {
+                    self.scan
+                        .shared
+                        .word_under(&self.text, self.picture_at(here))
+                        .is_some()
+                } else {
+                    self.markup.tools.tool() == Tool::Text
+                }
             {
                 IDC_IBEAM
             } else {
@@ -5173,7 +5284,7 @@ impl State {
     fn show_tooltip(&mut self) {
         // SAFETY: our window and timer.
         let _ = unsafe { KillTimer(Some(self.hwnd), TOOLTIP_TIMER) };
-        let Some(id) = self.resting else {
+        let Some(target) = self.resting else {
             return;
         };
         let bounds = Rect {
@@ -5182,23 +5293,18 @@ impl State {
             right: self.client.w as i32,
             bottom: self.client.h as i32,
         };
-        let shown = match id {
+        let shown = match target {
             // A QR chip's Copy says what it copies.
-            ControlId::QrCopy(_) => self
+            TipTarget::Chip(id) => self
                 .shown_chips()
                 .iter()
                 .find(|c| c.copy.id == id)
                 .and_then(|c| chip_tooltip(c, id, bounds).map(|t| (t, c.rect))),
-            _ => {
-                let picker = self
-                    .picker
-                    .as_ref()
-                    .map(|k| &k.bar)
-                    .filter(|b| b.controls.iter().any(|c| c.id == id));
-                picker
-                    .or(self.markup.shown_toolbar())
-                    .and_then(|bar| tooltip_for(bar, id, bounds).map(|t| (t, bar.rect)))
-            }
+            TipTarget::Bar(id) => self
+                .picker
+                .as_ref()
+                .and_then(|k| tooltip_for(&k.bar, id, bounds).map(|t| (t, k.bar.rect))),
+            _ => self.markup.markup_tip(target, self.scale, bounds),
         };
         let (tooltip, area) = shown.unzip();
         self.tooltip = tooltip;
@@ -5224,6 +5330,7 @@ impl State {
                 .markup
                 .shown_toolbar()
                 .map(|b| print_of(&(b, self.row_focus), b.rect)),
+            pinned_format: self.markup.pinned_format().map(|f| print_of(f, f.rect)),
             flyout: self.markup.flyout.as_ref().map(|f| {
                 // Which flyout and where: one that only shows something else (a new pick,
                 // a switch turned, another shape) has not opened again.
@@ -5511,6 +5618,9 @@ impl State {
     /// Computes what changed since [`State::last`] and appends the touched window rectangles
     /// to [`State::parts`].
     fn collect_changes(&mut self) {
+        if self.markup.place_caption_controls(self.view(), None) {
+            self.hide_tooltip();
+        }
         self.place_chips();
         self.sync_picker();
         self.mark_copied();
@@ -5526,6 +5636,18 @@ impl State {
             (Some(_), _) => true,
             (None, _) => false,
         };
+        if let Some(strip) = &now.pinned_format {
+            if self.pinned_scene.is_none() && opened {
+                self.pinned_scene = self.flyout_scene.take();
+            }
+            let area = self.acrylic.then(|| self.sample_area(strip.rect)).flatten();
+            if area.map(|r| self.scene_key(r)) != self.pinned_scene.as_ref().map(|s| s.key) {
+                self.pinned_scene = area.and_then(|r| self.flyout_sample(r));
+                self.parts.push(grow(strip.rect, reach));
+            }
+        } else {
+            self.pinned_scene = None;
+        }
         if now.flyout.is_none() {
             if !self.flyout_motion.running(Instant::now()) {
                 self.flyout_scene = None;
@@ -5543,11 +5665,19 @@ impl State {
             }
         }
         self.flyout_motion
-            .update(self.markup.flyout.as_ref(), Instant::now());
+            .update_flyout(self.markup.flyout.as_ref(), Instant::now());
         if let Some(last) = self.last.take() {
             if now.bar != last.bar {
                 for b in [&now.bar, &last.bar].into_iter().flatten() {
                     self.parts.push(b.rect);
+                }
+            }
+            if now.pinned_format != last.pinned_format {
+                for f in [now.pinned_format, last.pinned_format]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.parts.push(grow(f.rect, reach));
                 }
             }
             if now.flyout != last.flyout {
@@ -5707,6 +5837,7 @@ impl State {
                 if self.picker.is_none() && self.picker_leaving.is_none() {
                     self.picker_scene = None;
                 }
+                self.pinned_scene = None;
                 self.make_flyout_scene();
                 self.make_toast_scene();
                 self.make_picker_scene();
@@ -5751,7 +5882,18 @@ impl State {
         let Some(mut target) = self.target.take() else {
             return Ok(());
         };
-        let parts = (!self.whole && target.can_present_parts()).then(|| merge(&self.parts));
+        // Taken out while the frame paints (`self` is borrowed mutably meanwhile), put back
+        // after.
+        let caption_tick = self.markup.step_caption(Instant::now(), self.animations);
+        if let Some((area, _)) = caption_tick {
+            self.parts.push(self.view().to_target(RectF::from(area)));
+        }
+        let mut merged = std::mem::take(&mut self.merged);
+        let by_parts = !self.whole && target.can_present_parts();
+        if by_parts {
+            merge_into(&self.parts, &mut merged);
+        }
+        let parts = by_parts.then_some(merged.as_slice());
         // Parts all off the window present nothing (a last frame asked for with none): keep any
         // real signal that was taken for this turn.
         let size = target.size();
@@ -5809,15 +5951,15 @@ impl State {
         } else {
             self.zoom_glide = None;
         }
-        let painted = self.paint_into(&mut target, parts.as_deref());
+        let painted = self.paint_into(&mut target, parts);
         (self.zoom, self.pan) = landed;
         #[cfg(test)]
         {
-            self.presented = parts.clone();
+            self.presented = parts.map(<[Rect]>::to_vec);
         }
         let paint_done_qpc = tracing.then(vblank_guard::qpc_now);
         let sync_interval = u32::from(!immediate);
-        let presented = painted.and_then(|()| match (&parts, immediate) {
+        let presented = painted.and_then(|()| match (parts, immediate) {
             (Some(p), true) => target.present_parts_immediate(p),
             (Some(p), false) => target.present_parts(p),
             (None, true) => target.present_immediate(),
@@ -5841,7 +5983,7 @@ impl State {
             && !skipped_present
         {
             let present_done_qpc = vblank_guard::qpc_now();
-            let dirty_px = match &parts {
+            let dirty_px = match parts {
                 Some(p) => p
                     .iter()
                     .filter_map(|r| r.intersect(&bounds))
@@ -5891,8 +6033,13 @@ impl State {
             );
         }
         self.target = Some(target);
+        self.merged = merged;
         self.parts.clear();
         self.whole = false;
+        if let Some((area, true)) = caption_tick {
+            self.parts.push(self.view().to_target(RectF::from(area)));
+            self.deferred = true;
+        }
         // A flyout still opening: its area again at the display's next frame.
         if let (Some(f), Some(_)) = (&self.markup.flyout, self.flyout_reveal()) {
             let r = grow(f.rect, self.px(SHADOW_REACH_DIP));
@@ -6071,14 +6218,17 @@ impl State {
     /// The area under the open flyout its acrylic reads: the flyout grown by the blur's
     /// reach (three standard deviations), inside the window.
     fn scene_area(&self) -> Option<Rect> {
-        let f = self.markup.flyout.as_ref()?;
+        self.sample_area(self.markup.flyout.as_ref()?.rect)
+    }
+
+    fn sample_area(&self, rect: Rect) -> Option<Rect> {
         let client = Rect {
             left: 0,
             top: 0,
             right: self.client.w as i32,
             bottom: self.client.h as i32,
         };
-        grow(f.rect, self.px(ACRYLIC_REACH_DIP)).intersect(&client)
+        grow(rect, self.px(ACRYLIC_REACH_DIP)).intersect(&client)
     }
 
     /// What decides the picture under the open flyout: where it is, the view, the drawing,
@@ -6128,18 +6278,23 @@ impl State {
         let Some(area) = self.scene_area() else {
             return;
         };
+        self.flyout_scene = self.flyout_sample(area);
+    }
+
+    fn flyout_sample(&self, area: Rect) -> Option<FlyoutScene> {
         match self.scene_under(area) {
-            Ok(target) => {
-                self.flyout_scene = Some(FlyoutScene {
-                    target,
-                    origin: Point {
-                        x: area.left,
-                        y: area.top,
-                    },
-                    key: self.scene_key(area),
-                });
+            Ok(target) => Some(FlyoutScene {
+                target,
+                origin: Point {
+                    x: area.left,
+                    y: area.top,
+                },
+                key: self.scene_key(area),
+            }),
+            Err(e) => {
+                warn!("editor: cannot paint under the flyout: {e}");
+                None
             }
-            Err(e) => warn!("editor: cannot paint under the flyout: {e}"),
         }
     }
 
@@ -6447,7 +6602,29 @@ impl State {
                             &owned_list
                         }
                     };
-                    paint_document_list(p, Some(&backing), list, view, cull);
+                    let frame = self.markup.caption_frame();
+                    paint_document_list(
+                        p,
+                        Some(&backing),
+                        list,
+                        view,
+                        cull,
+                        self.accent,
+                        self.dark,
+                        frame.map_or(1., |(_, a)| a),
+                    );
+                    if let Some((geometry, opacity)) = frame
+                        && !self.markup.editing_label()
+                    {
+                        snip_render::paint_caption_frame(
+                            p,
+                            geometry,
+                            view,
+                            self.accent,
+                            self.dark,
+                            opacity,
+                        );
+                    }
                 });
             }
         };
@@ -6524,6 +6701,28 @@ impl State {
     /// The open flyout, the magnifier and the tooltip, over everything, culled against `area`.
     fn paint_over_canvas(&self, p: &mut Painter<'_>, area: Rect) {
         let reach = dip_to_px(SHADOW_REACH_DIP, self.scale);
+        if let Some(strip) = self.markup.pinned_format()
+            && area.intersect(&grow(strip.rect, reach)).is_some()
+        {
+            let scene = self
+                .pinned_scene
+                .as_ref()
+                .map(|s| (s.target.as_image(), s.origin));
+            let behind = scene.as_ref().map(|(image, origin)| Behind {
+                image,
+                origin: *origin,
+            });
+            paint_flyout_with(
+                p,
+                strip,
+                self.dark,
+                self.accent,
+                None,
+                &Motion::SETTLED,
+                &self.backdrop,
+                behind,
+            );
+        }
         // A flyout that closed fades out and slides back, over its acrylic while no other
         // flyout has taken it.
         if let Some((g, t)) = self.flyout_motion.ghost(Instant::now())
@@ -6696,9 +6895,10 @@ fn crop_bands(a: Rect, b: Rect, reach: i32) -> [Rect; 4] {
     [across(top), across(bottom), down(left), down(right)]
 }
 
-/// `parts` with overlapping ones joined, at most eight (more are one bounding box).
-fn merge(parts: &[Rect]) -> Vec<Rect> {
-    let mut out: Vec<Rect> = Vec::new();
+/// `parts` with overlapping ones joined, at most eight (more are one bounding box), into
+/// `out` (cleared first, its room kept).
+fn merge_into(parts: &[Rect], out: &mut Vec<Rect>) {
+    out.clear();
     for r in parts.iter().filter(|r| !r.is_empty()) {
         let mut r = *r;
         while let Some(i) = out.iter().position(|o| o.intersect(&r).is_some()) {
@@ -6708,9 +6908,9 @@ fn merge(parts: &[Rect]) -> Vec<Rect> {
     }
     if out.len() > 8 {
         let all = out.iter().skip(1).fold(out[0], |a, b| a.union(b));
-        return vec![all];
+        out.clear();
+        out.push(all);
     }
-    out
 }
 
 #[cfg(test)]
@@ -6759,7 +6959,8 @@ mod tests {
             rect(5, 5, 20, 20),
             rect(100, 100, 110, 110),
         ];
-        let mut m = merge(&parts);
+        let mut m = Vec::new();
+        merge_into(&parts, &mut m);
         m.sort_by_key(|r| r.left);
         assert_eq!(m, [rect(0, 0, 20, 20), rect(100, 100, 110, 110)]);
     }
@@ -6767,7 +6968,38 @@ mod tests {
     #[test]
     fn many_parts_become_one() {
         let parts: Vec<Rect> = (0..12).map(|i| rect(i * 20, 0, i * 20 + 10, 10)).collect();
-        assert_eq!(merge(&parts), [rect(0, 0, 230, 10)]);
+        let mut m = vec![rect(1, 1, 2, 2)];
+        merge_into(&parts, &mut m);
+        assert_eq!(m, [rect(0, 0, 230, 10)]);
+    }
+
+    /// A frame painted by parts merges them into the window's own list: after the first,
+    /// a stroke's frames allocate no list.
+    #[test]
+    fn frames_by_parts_reuse_the_merged_list() {
+        let e = editor_with_text(Arc::new(Bitmap::new(Size { w: 200, h: 100 })));
+        let mut s = e.state.borrow_mut();
+        s.paint_now().unwrap();
+        let frame = |s: &mut State, parts: &[Rect]| {
+            s.parts.extend_from_slice(parts);
+            s.presented = None;
+            s.paint_now().unwrap();
+            (s.merged.as_ptr(), s.merged.capacity())
+        };
+        let first = frame(&mut s, &[rect(0, 0, 10, 10), rect(5, 5, 20, 20)]);
+        assert_eq!(s.presented.as_deref(), Some(&[rect(0, 0, 20, 20)][..]));
+        for k in 1..=5 {
+            let at = 20 * k;
+            let again = frame(
+                &mut s,
+                &[rect(at, 0, at + 10, 10), rect(at + 5, 5, at + 20, 20)],
+            );
+            assert_eq!(again, first, "frame {k} made a new list");
+            assert_eq!(
+                s.presented.as_deref(),
+                Some(&[rect(at, 0, at + 20, 20)][..])
+            );
+        }
     }
 
     #[test]
@@ -8047,6 +8279,157 @@ mod tests {
     fn press_key(e: &Editor, vk: u16) {
         hold_keys_for_tests(&[]);
         send(e, WM_KEYDOWN, usize::from(vk), Point { x: 0, y: 0 });
+    }
+
+    #[test]
+    fn annotation_pin_shortcut_respects_the_current_setting() {
+        let e = held_auto_copying();
+        click(&e, ControlId::AddText);
+        let p = over(&e, 120.0, 100.0);
+        let pin = || press_with(&e, VIRTUAL_KEY(0x54), &[VK_CONTROL], false, false);
+        for enabled in [false, true] {
+            click_at(&e, p);
+            send(&e, WM_CHAR, 65, Point { x: 1, y: 0 });
+            e.set_pins(enabled);
+            pin();
+            if enabled {
+                assert!(matches!(e.take_requests().as_slice(), [EditorRequest::Pin]));
+                let s = e.state.borrow();
+                assert!(!s.markup.editing_label());
+                assert!(
+                    matches!(s.markup.doc.objects().next(), Some((_, snip_draw::Object::Text(t))) if t.text == "A")
+                );
+            } else {
+                assert!(e.take_requests().is_empty());
+                assert!(e.state.borrow().markup.editing_label());
+                send(&e, WM_CHAR, 66, Point { x: 1, y: 0 });
+                press_key(&e, VK_ESCAPE.0);
+                let s = e.state.borrow();
+                assert!(!s.markup.editing_label() && !s.markup.doc.can_undo());
+                assert!(!s.copy_due && s.copy_back.is_none() && pictures().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn annotation_cancel_during_undo_press_keeps_the_redaction() {
+        let e = held_auto_copying();
+        let mask = redaction(20.0);
+        e.state
+            .borrow_mut()
+            .markup
+            .doc
+            .add(snip_draw::Object::Redaction(snip_draw::Redaction {
+                rect: mask,
+            }));
+        click(&e, ControlId::AddText);
+        click_at(&e, over(&e, 120.0, 100.0));
+        send(&e, WM_CHAR, 65, Point { x: 1, y: 0 });
+        let undo = centre(e.control_rect(ControlId::Undo).unwrap());
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, undo);
+        press_key(&e, VK_ESCAPE.0);
+        send(&e, WM_LBUTTONUP, 0, undo);
+        assert_eq!(redactions(&e), [mask]);
+        let s = e.state.borrow();
+        assert!(!s.markup.editing_label());
+        assert!(s.markup.doc.can_undo() && !s.markup.doc.can_redo());
+        assert!(!s.copy_due && s.copy_back.is_none() && pictures().is_empty());
+    }
+
+    #[test]
+    fn annotation_copy_supersedes_older_picture_work_only_on_success() {
+        for readback in [false, true] {
+            let e = held_auto_copying();
+            let point = over(&e, 120.0, 100.0);
+            {
+                let mut s = e.state.borrow_mut();
+                s.markup.copy_caption = |_| false;
+                redact_step(&mut s, redaction(20.0));
+            }
+            click(&e, ControlId::AddText);
+            click_at(&e, point);
+            click(&e, ControlId::Undo);
+            assert_eq!(redactions(&e), [redaction(20.0)]);
+            assert!(e.state.borrow().markup.editing_label());
+            send(&e, WM_CHAR, 65, Point { x: 1, y: 0 });
+            click(&e, ControlId::Redo);
+            assert!(e.state.borrow().markup.editing_label());
+            let ctrl = |key| press_with(&e, VIRTUAL_KEY(key), &[VK_CONTROL], false, false);
+            ctrl(0x41);
+            ctrl(0x43);
+            {
+                let mut s = e.state.borrow_mut();
+                assert!(s.copy_due, "failed copy must retain the held picture");
+                if readback {
+                    s.fire_held_copy(true);
+                    assert!(s.copy_back.is_some());
+                }
+                s.markup.copy_caption = record_copy;
+                s.auto.note(Effect::Changed);
+            }
+            ctrl(if readback { 0x58 } else { 0x43 });
+            assert_eq!(copied(), ["A"]);
+            let mut s = e.state.borrow_mut();
+            s.fire_held_copy(true);
+            s.poll_copy();
+            assert!(!s.copy_due && s.copy_back.is_none() && pictures().is_empty());
+            redact_step(&mut s, redaction(70.0));
+            assert!(s.copy_due, "the next change must still copy");
+        }
+    }
+
+    #[test]
+    fn annotation_editor_accepts_unicode_reopens_and_undoes_one_edit_at_a_time() {
+        let e = editor_with_text(Arc::new(Bitmap::new(Size { w: 500, h: 300 })));
+        let point = over(&e, 80.0, 100.0);
+        let type_text = |text: &str| {
+            for unit in text.encode_utf16() {
+                send(&e, WM_CHAR, usize::from(unit), Point { x: 1, y: 0 });
+            }
+        };
+        let text = || match e.document().objects().next().unwrap().1 {
+            snip_draw::Object::Text(t) => {
+                assert_eq!(t.caret, None);
+                t.text.clone()
+            }
+            _ => panic!("expected a text annotation"),
+        };
+        click(&e, ControlId::AddText);
+        click_at(&e, point);
+        type_text("Caff\u{e8} \u{1f642}!");
+        press_key(&e, 0x25);
+        press_key(&e, 0x08);
+        type_text("\u{1f30d}");
+        press_key(&e, 0x23); // End, past the exclamation mark.
+        press_with(&e, VK_RETURN, &[VK_SHIFT], false, false);
+        type_text("OK");
+        assert_eq!(e.drawing(), (0, true));
+        assert!(e.is_modified());
+        press_key(&e, VK_RETURN.0);
+        let original = "Caff\u{e8} \u{1f30d}!\nOK";
+        assert_eq!(text(), original);
+        let inside = over(&e, 90.0, 110.0);
+        click_at(&e, inside);
+        type_text(" discarded");
+        press_key(&e, VK_ESCAPE.0);
+        assert_eq!(text(), original);
+        click_at(&e, inside);
+        press_with(
+            &e,
+            windows::Win32::UI::Input::KeyboardAndMouse::VK_END,
+            &[VK_CONTROL],
+            false,
+            false,
+        );
+        type_text("!");
+        click(&e, ControlId::Select);
+        assert_eq!(text(), format!("{original}!"));
+        key(&e, EditorKey::Undo);
+        assert_eq!(text(), original);
+        key(&e, EditorKey::Undo);
+        assert_eq!(e.drawing(), (0, false));
+        key(&e, EditorKey::Redo);
+        assert_eq!(text(), original);
     }
 
     #[test]
@@ -9698,6 +10081,22 @@ mod tests {
     ///    pending acquisition request.
     #[test]
     fn editor_skips_foreign_switch_during_show_and_ignores_stale_generation_reply() {
+        let events = crate::logging::events(check_foreign_switch_and_stale_reply);
+        for action in ["show", "ask_close"] {
+            let message = format!("during {action}; skipping takeover");
+            let fields = events
+                .lines()
+                .find_map(|line| line.split_once(&message))
+                .expect("foreign switch logged")
+                .1;
+            assert!(
+                !fields.contains("21845") && !fields.contains("26214"),
+                "{fields}"
+            );
+        }
+    }
+
+    fn check_foreign_switch_and_stale_reply() {
         use std::cell::Cell;
         const GAME: isize = 0x5555;
         const FOREIGN: isize = 0x6666;
@@ -10019,16 +10418,61 @@ mod tests {
         ed.state.borrow_mut().close_now();
     }
 
+    fn trace_dir(tag: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn flushed_trace(e: &Editor, file: &Path) -> String {
+        if let Some(trace) = e.state.borrow_mut().trace.as_mut() {
+            trace.flush();
+        }
+        std::fs::read_to_string(file).unwrap()
+    }
+
+    fn trace_rows(text: &str) -> impl Iterator<Item = Vec<&str>> {
+        text.lines()
+            .filter(|l| !l.starts_with('#') && !l.starts_with("window,"))
+            .map(|l| l.split(',').collect())
+    }
+
+    fn markup_intervals(text: &str) -> Vec<&str> {
+        trace_rows(text)
+            .filter(|r| r.get(2).copied() == Some("markup"))
+            .filter_map(|r| r.get(11).copied())
+            .collect()
+    }
+
+    // Advance the pacer's clock by hand so the timing is independent of test speed.
+    fn pacer_now(e: &Editor) -> Instant {
+        e.state.borrow().pacer_clock.unwrap()
+    }
+
+    fn advance_pacer(e: &Editor, ms: u64) {
+        let mut s = e.state.borrow_mut();
+        s.pacer_clock = s.pacer_clock.map(|t| t + Duration::from_millis(ms));
+    }
+
+    fn paced_frame(e: &Editor, signal: HANDLE) {
+        e.on_frame_timed(Some(signal), pacer_now(e), None);
+    }
+
+    fn paint_if_waiting(e: &Editor) {
+        if let Some(h) = e.frame_waits() {
+            paced_frame(e, h);
+        }
+    }
+
     /// The editor's per-window presentation trace records painted frames (markup strokes,
     /// pan, and wheel) with input counts and timestamps, flushes on release/close, and stays
     /// off by default.
     #[test]
     fn editor_presentation_trace_records_frames_and_flushes() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-editor-trace-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trace_dir("snip-core-editor-trace");
         let file = dir.join("editor-trace.csv");
 
         let e = plain_editor(None, false);
@@ -10070,11 +10514,7 @@ mod tests {
     /// pending waits.
     #[test]
     fn editor_vrr_pacing_uses_rate_limited_immediate_presents_without_idle_wakeups() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-editor-vrr-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trace_dir("snip-core-editor-vrr");
         let file = dir.join("editor-vrr.csv");
 
         let e = animated_editor_with_text(false);
@@ -10084,8 +10524,6 @@ mod tests {
         let waitable = {
             let mut s = e.state.borrow_mut();
             s.pacer.set_nominal_for_test(Some(p240));
-            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
-            // on how fast the machine runs it.
             s.pacer_clock = Some(Instant::now());
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 11));
             s.paint_now().unwrap();
@@ -10111,15 +10549,9 @@ mod tests {
             ));
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
-        let clock = || e.state.borrow().pacer_clock.unwrap();
-        let advance = |by: Duration| {
-            let mut s = e.state.borrow_mut();
-            s.pacer_clock = s.pacer_clock.map(|t| t + by);
-        };
-        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
         click(&e, ControlId::Pen);
         if e.frame_waits().is_some() {
-            frame(waitable);
+            paced_frame(&e, waitable);
         }
         assert!(
             !e.state.borrow().pacer.is_vrr_active(),
@@ -10133,15 +10565,15 @@ mod tests {
         let f_pt = over(&e, 190.0, 75.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, a);
         if e.frame_waits().is_some() {
-            frame(waitable);
+            paced_frame(&e, waitable);
         }
         // Two consecutive stretched waits (> 1.35 * 4.167 ms) confirm VRR via the 60 Hz samples.
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, b);
-        advance(Duration::from_millis(8));
-        frame(waitable);
+        advance_pacer(&e, 8);
+        paced_frame(&e, waitable);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, c);
-        advance(Duration::from_millis(8));
-        frame(waitable);
+        advance_pacer(&e, 8);
+        paced_frame(&e, waitable);
         assert!(e.state.borrow().pacer.is_vrr_active(), "VRR confirmed");
 
         // Move immediately inside the 7.3 ms VRR drag interval coalesces onto the lazy
@@ -10161,16 +10593,14 @@ mod tests {
         assert!(e.frame_waits().is_none(), "cooldown cleared after paint");
 
         // Move past the 7.3 ms gap presents immediately with sync_interval = 0.
-        advance(Duration::from_millis(9));
+        advance_pacer(&e, 9);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, f_pt);
         assert!(
             e.frame_waits().is_none(),
             "move past VRR drag interval presented immediately"
         );
         send(&e, WM_LBUTTONUP, 0, f_pt);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
         assert!(e.frame_waits().is_none(), "no idle waits once stroke ends");
 
         // WM_DISPLAYCHANGE clears VRR mode cleanly.
@@ -10181,11 +10611,7 @@ mod tests {
         );
 
         let text = std::fs::read_to_string(&file).unwrap();
-        let rows: Vec<Vec<&str>> = text
-            .lines()
-            .filter(|l| !l.starts_with('#') && !l.starts_with("window,"))
-            .map(|l| l.split(',').collect())
-            .collect();
+        let rows: Vec<_> = trace_rows(&text).collect();
         let input_sync0 = rows
             .iter()
             .any(|r| r.get(3).copied() == Some("input") && r.get(11).copied() == Some("0"));
@@ -10203,17 +10629,30 @@ mod tests {
         );
     }
 
+    #[track_caller]
+    fn seed_vrr(s: &mut State, now: Instant, freq: i64, hz: f64) {
+        let stretched = (freq as f64 / hz).round() as u64;
+        assert!(s.pacer.observe_stretch(
+            now,
+            None,
+            Some(compositor_stats::DetailedCounts {
+                frame: 10,
+                presents: 10,
+                refreshes: 10,
+                vblank_duration: stretched,
+                presented_time: 1_000_000,
+            }),
+            freq,
+        ));
+    }
+
     /// Under confirmed VRR, continuous animations (such as zoom glide) must pace on the swap
     /// chain's `frame_waitable` with `sync_interval = 1` rather than spinning a cooldown timer
     /// at 240 Hz with `sync_interval = 0` (which drops >55% of frames when DWM is capped by an
     /// unoccluded VRR game), while holding `anim_boost` until settled.
     #[test]
     fn editor_vrr_animations_stay_waitable_and_never_spin_sync0() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-ed-vrr-anim-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trace_dir("snip-ed-vrr-anim");
         let file = dir.join("trace.csv");
         let e = animated_editor_with_text(true);
         let freq = vblank_guard::qpc_freq();
@@ -10224,19 +10663,7 @@ mod tests {
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 12));
             s.paint_now().unwrap();
             s.show = true;
-            let stretched = (freq as f64 / 60.0).round() as u64;
-            assert!(s.pacer.observe_stretch(
-                Instant::now(),
-                None,
-                Some(compositor_stats::DetailedCounts {
-                    frame: 10,
-                    presents: 10,
-                    refreshes: 10,
-                    vblank_duration: stretched,
-                    presented_time: 1_000_000,
-                }),
-                freq,
-            ));
+            seed_vrr(&mut s, Instant::now(), freq, 60.0);
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
         // Trigger zoom glide (Ctrl+=): the next frame is a continuous animation tick.
@@ -10269,18 +10696,9 @@ mod tests {
             e.state.borrow().anim_boost.is_none(),
             "anim_boost must drop once the VRR animation settles"
         );
-        {
-            let mut s = e.state.borrow_mut();
-            if let Some(t) = s.trace.as_mut() {
-                t.flush();
-            }
-        }
-        let text = std::fs::read_to_string(&file).unwrap();
+        let text = flushed_trace(&e, &file);
         let _ = std::fs::remove_dir_all(&dir);
-        let anim_syncs: Vec<&str> = text
-            .lines()
-            .filter(|l| !l.starts_with('#') && !l.starts_with("window,"))
-            .map(|l| l.split(',').collect::<Vec<_>>())
+        let anim_syncs: Vec<&str> = trace_rows(&text)
             .filter(|r| r.get(3).copied() != Some("input") && r.get(3).copied() != Some("direct"))
             .filter_map(|r| r.get(11).copied())
             .collect();
@@ -10298,11 +10716,7 @@ mod tests {
     /// timer immediately so animations return cleanly to `frame_waitable`.
     #[test]
     fn editor_vrr_fast_drag_never_interleaves_sync1_or_leaks_waitable_credits() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-ed-vrr-no-interleave-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trace_dir("snip-ed-vrr-no-interleave");
         let file = dir.join("trace.csv");
         let e = animated_editor_with_text(false);
         let freq = vblank_guard::qpc_freq();
@@ -10310,51 +10724,27 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
-            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
-            // on how fast the machine runs it.
             s.pacer_clock = Some(Instant::now());
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 32));
             s.paint_now().unwrap();
             s.show = true;
-            let stretched = (freq as f64 / 60.0).round() as u64;
             let now = s.pacer_clock.unwrap();
-            assert!(s.pacer.observe_stretch(
-                now,
-                None,
-                Some(compositor_stats::DetailedCounts {
-                    frame: 10,
-                    presents: 10,
-                    refreshes: 10,
-                    vblank_duration: stretched,
-                    presented_time: 1_000_000,
-                }),
-                freq,
-            ));
+            seed_vrr(&mut s, now, freq, 60.0);
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
-        let clock = || e.state.borrow().pacer_clock.unwrap();
-        let advance = |by: Duration| {
-            let mut s = e.state.borrow_mut();
-            s.pacer_clock = s.pacer_clock.map(|t| t + by);
-        };
-        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
 
         click(&e, ControlId::Pen);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         let p0 = over(&e, 40.0, 40.0);
         let p1 = over(&e, 70.0, 50.0);
         let p2 = over(&e, 100.0, 60.0);
         let p3 = over(&e, 130.0, 70.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         // First move after a >8 ms gap presents immediately with sync_interval = 0.
-        advance(Duration::from_millis(9));
+        advance_pacer(&e, 9);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
         assert!(
             e.frame_waits().is_none(),
@@ -10388,24 +10778,12 @@ mod tests {
                 h, waitable,
                 "post-drag animation must wait on frame_waitable, not the drag cooldown timer"
             );
-            frame(h);
+            paced_frame(&e, h);
         }
 
-        {
-            let mut s = e.state.borrow_mut();
-            if let Some(t) = s.trace.as_mut() {
-                t.flush();
-            }
-        }
-        let text = std::fs::read_to_string(&file).unwrap();
+        let text = flushed_trace(&e, &file);
         let _ = std::fs::remove_dir_all(&dir);
-        let markup_syncs: Vec<&str> = text
-            .lines()
-            .filter(|l| !l.starts_with('#') && !l.starts_with("window,"))
-            .map(|l| l.split(',').collect::<Vec<_>>())
-            .filter(|r| r.get(2).copied() == Some("markup"))
-            .filter_map(|r| r.get(11).copied())
-            .collect();
+        let markup_syncs = markup_intervals(&text);
         assert!(
             markup_syncs.len() >= 2 && markup_syncs.iter().all(|&s| s == "0"),
             "confirmed-VRR markup drag frames must never interleave sync_interval=1; got {markup_syncs:?}"
@@ -10418,11 +10796,7 @@ mod tests {
     /// deadline passes, a timeout fallback must still present with `sync_interval = 0`.
     #[test]
     fn editor_vrr_armed_cooldown_ignores_foreign_wakes_and_early_timeouts() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-ed-vrr-foreign-wake-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trace_dir("snip-ed-vrr-foreign-wake");
         let file = dir.join("trace.csv");
         let e = animated_editor_with_text(false);
         let freq = vblank_guard::qpc_freq();
@@ -10432,51 +10806,26 @@ mod tests {
             // `frame_waitable` well before the cooldown deadline expires.
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_millis(80)));
-            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
-            // on how fast the machine runs it.
             s.pacer_clock = Some(Instant::now());
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 33));
             s.paint_now().unwrap();
             s.show = true;
-            let stretched = (freq as f64 / 5.0).round() as u64;
             let now = s.pacer_clock.unwrap();
-            assert!(s.pacer.observe_stretch(
-                now,
-                None,
-                Some(compositor_stats::DetailedCounts {
-                    frame: 10,
-                    presents: 10,
-                    refreshes: 10,
-                    vblank_duration: stretched,
-                    presented_time: 1_000_000,
-                }),
-                freq,
-            ));
+            seed_vrr(&mut s, now, freq, 5.0);
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
 
-        let clock = || e.state.borrow().pacer_clock.unwrap();
-        let advance = |by: Duration| {
-            let mut s = e.state.borrow_mut();
-            s.pacer_clock = s.pacer_clock.map(|t| t + by);
-        };
-        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
-
         click(&e, ControlId::Pen);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         let p0 = over(&e, 40.0, 40.0);
         let p1 = over(&e, 75.0, 50.0);
         let p2 = over(&e, 115.0, 62.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         // Wait past 80 ms so Move 1 presents immediately with sync_interval = 0.
-        advance(Duration::from_millis(90));
+        advance_pacer(&e, 90);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
         assert!(
             e.frame_waits().is_none(),
@@ -10494,7 +10843,7 @@ mod tests {
         }
         // Real time for the credit to land; the pacer's clock moves on by the same.
         std::thread::sleep(Duration::from_millis(25));
-        advance(Duration::from_millis(25));
+        advance_pacer(&e, 25);
 
         // Rapid move inside the 80 ms cooldown interval arms the drag cooldown timer.
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
@@ -10510,7 +10859,7 @@ mod tests {
         let foreign = HANDLE(0x1234 as *mut std::ffi::c_void);
         assert_ne!(foreign, cd_h);
         assert_ne!(foreign, waitable);
-        e.on_frame_timed(Some(foreign), clock(), None);
+        e.on_frame_timed(Some(foreign), pacer_now(&e), None);
         assert_eq!(
             e.frame_waits(),
             Some(cd_h),
@@ -10524,7 +10873,7 @@ mod tests {
 
         // 2. Early timeout (`None`, e.g. 1 ms OCR poll limit) before the cooldown deadline
         //    must also leave cooldown armed without painting early or consuming credits.
-        e.on_frame_timed(None, clock(), None);
+        e.on_frame_timed(None, pacer_now(&e), None);
         assert_eq!(
             e.frame_waits(),
             Some(cd_h),
@@ -10538,8 +10887,8 @@ mod tests {
 
         // 3. Once the cooldown deadline has elapsed, a timeout fallback must fire the frame
         //    with sync_interval = 0 and drain the swap chain's ready credit.
-        advance(Duration::from_millis(70));
-        e.on_frame_timed(None, clock(), None);
+        advance_pacer(&e, 70);
+        e.on_frame_timed(None, pacer_now(&e), None);
         assert!(
             e.frame_waits().is_none(),
             "past-deadline timeout fallback must paint and disarm cooldown"
@@ -10551,24 +10900,10 @@ mod tests {
         );
 
         send(&e, WM_LBUTTONUP, 0, p2);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
-        {
-            let mut s = e.state.borrow_mut();
-            if let Some(t) = s.trace.as_mut() {
-                t.flush();
-            }
-        }
-        let text = std::fs::read_to_string(&file).unwrap();
+        paint_if_waiting(&e);
+        let text = flushed_trace(&e, &file);
         let _ = std::fs::remove_dir_all(&dir);
-        let markup_syncs: Vec<&str> = text
-            .lines()
-            .filter(|l| !l.starts_with('#') && !l.starts_with("window,"))
-            .map(|l| l.split(',').collect::<Vec<_>>())
-            .filter(|r| r.get(2).copied() == Some("markup"))
-            .filter_map(|r| r.get(11).copied())
-            .collect();
+        let markup_syncs = markup_intervals(&text);
         assert!(
             markup_syncs.len() >= 2 && markup_syncs.iter().all(|&s| s == "0"),
             "foreign wake and timeout fallback must never interleave sync_interval=1; got {markup_syncs:?}"
@@ -10586,49 +10921,24 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
-            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
-            // on how fast the machine runs it.
             s.pacer_clock = Some(Instant::now());
             s.paint_now().unwrap();
             s.show = true;
-            let stretched = (freq as f64 / 60.0).round() as u64;
             let now = s.pacer_clock.unwrap();
-            assert!(s.pacer.observe_stretch(
-                now,
-                None,
-                Some(compositor_stats::DetailedCounts {
-                    frame: 10,
-                    presents: 10,
-                    refreshes: 10,
-                    vblank_duration: stretched,
-                    presented_time: 1_000_000,
-                }),
-                freq,
-            ));
+            seed_vrr(&mut s, now, freq, 60.0);
         }
-
-        let clock = || e.state.borrow().pacer_clock.unwrap();
-        let advance = |by: Duration| {
-            let mut s = e.state.borrow_mut();
-            s.pacer_clock = s.pacer_clock.map(|t| t + by);
-        };
-        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
 
         click(&e, ControlId::Pen);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         let p0 = over(&e, 40.0, 40.0);
         let p1 = over(&e, 90.0, 55.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         // Present one VRR frame and let it fully retire, then drain all waitable credits so
         // zero credits remain on the swap chain.
-        advance(Duration::from_millis(10));
+        advance_pacer(&e, 10);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
         let (taken_empty, cd_h) = {
             let mut s = e.state.borrow_mut();
@@ -10674,7 +10984,7 @@ mod tests {
         // and fire an unchanged cooldown tick -> the drain takes >= 1 real credit, so
         // `frame_in_hand` MUST preserve that real credit.
         let p2 = over(&e, 140.0, 70.0);
-        advance(Duration::from_millis(10));
+        advance_pacer(&e, 10);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
         let (taken_ready, cd_h2) = {
             let mut s = e.state.borrow_mut();
@@ -10723,25 +11033,11 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
-            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
-            // on how fast the machine runs it.
             s.pacer_clock = Some(Instant::now());
             s.paint_now().unwrap();
             s.show = true;
-            let stretched = (freq as f64 / 60.0).round() as u64;
             let now = s.pacer_clock.unwrap();
-            assert!(s.pacer.observe_stretch(
-                now,
-                None,
-                Some(compositor_stats::DetailedCounts {
-                    frame: 10,
-                    presents: 10,
-                    refreshes: 10,
-                    vblank_duration: stretched,
-                    presented_time: 1_000_000,
-                }),
-                freq,
-            ));
+            seed_vrr(&mut s, now, freq, 60.0);
             // Queue deterministic compositor snapshots:
             // 1. Seed snapshot at t=0.
             // 2. After 250 ms: still 88 Hz VRR (22 refreshes) -> must stay VRR.
@@ -10764,30 +11060,19 @@ mod tests {
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
 
-        let clock = || e.state.borrow().pacer_clock.unwrap();
-        let advance = |by: Duration| {
-            let mut s = e.state.borrow_mut();
-            s.pacer_clock = s.pacer_clock.map(|t| t + by);
-        };
-        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
-
         click(&e, ControlId::Pen);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
         let p0 = over(&e, 30.0, 40.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         // Continuously drag for up to 1.1 s with 10 ms gaps (never triggering the 150 ms idle
         // recheck and sending no WM_DISPLAYCHANGE). Early moves stay on the VRR cooldown timer;
         // once sustained 240 Hz samples arrive, VRR must clear mid-drag and return to waitable.
-        let started = clock();
+        let started = pacer_now(&e);
         let mut step = 0i32;
         let mut lifted_at = None;
-        while clock().saturating_duration_since(started) < Duration::from_millis(1_100) {
+        while pacer_now(&e).saturating_duration_since(started) < Duration::from_millis(1_100) {
             step += 1;
             let x = 40.0 + ((step * 3) % 160) as f32;
             let y = 45.0 + ((step * 2) % 40) as f32;
@@ -10798,8 +11083,8 @@ mod tests {
                         h, waitable,
                         "once VRR lifts mid-drag, drag must immediately return to frame_waitable"
                     );
-                    lifted_at = Some(clock().saturating_duration_since(started));
-                    frame(h);
+                    lifted_at = Some(pacer_now(&e).saturating_duration_since(started));
+                    paced_frame(&e, h);
                     break;
                 }
                 assert_ne!(h, waitable, "while VRR is still active, stay on cooldown");
@@ -10808,11 +11093,11 @@ mod tests {
                     .borrow()
                     .pacer
                     .cooldown_deadline()
-                    .unwrap_or_else(clock);
+                    .unwrap_or_else(|| pacer_now(&e));
                 e.state.borrow_mut().pacer_clock = Some(due);
                 e.on_frame_timed(Some(h), due, None);
             }
-            advance(Duration::from_millis(10));
+            advance_pacer(&e, 10);
         }
         send(&e, WM_LBUTTONUP, 0, p0);
         assert!(
@@ -10838,38 +11123,15 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_millis(40)));
-            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
-            // on how fast the machine runs it.
             s.pacer_clock = Some(Instant::now());
             s.paint_now().unwrap();
             s.show = true;
-            let stretched = (freq as f64 / 5.0).round() as u64;
             let now = s.pacer_clock.unwrap();
-            assert!(s.pacer.observe_stretch(
-                now,
-                None,
-                Some(compositor_stats::DetailedCounts {
-                    frame: 10,
-                    presents: 10,
-                    refreshes: 10,
-                    vblank_duration: stretched,
-                    presented_time: 1_000_000,
-                }),
-                freq,
-            ));
+            seed_vrr(&mut s, now, freq, 5.0);
         }
-
-        let clock = || e.state.borrow().pacer_clock.unwrap();
-        let advance = |by: Duration| {
-            let mut s = e.state.borrow_mut();
-            s.pacer_clock = s.pacer_clock.map(|t| t + by);
-        };
-        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
 
         click(&e, ControlId::Pen);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         let p0 = over(&e, 30.0, 40.0);
         let p1 = over(&e, 60.0, 48.0);
@@ -10878,12 +11140,10 @@ mod tests {
         let p4 = over(&e, 150.0, 72.0);
         let p5 = over(&e, 180.0, 80.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         // Present p1 immediately, then arm cooldown timer H on rapid move p2.
-        advance(Duration::from_millis(45));
+        advance_pacer(&e, 45);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
         assert!(e.frame_waits().is_none());
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
@@ -10898,8 +11158,8 @@ mod tests {
         // Case A: timer H expires and wakes the loop at `woke`. Before `on_frame_timed` runs,
         // queued moves p3 (due -> presents immediately) and p4 (rearms H -> new deadline d2)
         // are drained.
-        advance(Duration::from_millis(45));
-        let woke = clock();
+        advance_pacer(&e, 45);
+        let woke = pacer_now(&e);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p3);
         assert!(e.frame_waits().is_none(), "due move p3 presented directly");
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p4);
@@ -10945,8 +11205,8 @@ mod tests {
 
         // Case B: overlapping fade during drag rearms H inside `paint_now_with` when queued move
         // p5 presents immediately after `woke2`.
-        advance(Duration::from_millis(45));
-        let woke2 = clock();
+        advance_pacer(&e, 45);
+        let woke2 = pacer_now(&e);
         {
             let mut s = e.state.borrow_mut();
             s.animations = true;

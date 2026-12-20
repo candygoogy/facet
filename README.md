@@ -2,13 +2,13 @@
 
 [Website](https://facet.candygoogy.dev/) · [Demos](https://facet.candygoogy.dev/#features) · [How we tested](https://facet.candygoogy.dev/how-we-tested)
 
-A free, open-source replacement for Windows 11's Snipping Tool, written in Rust. It takes screenshots and screen recordings with the keys you already use, with quick markup and text recognition on the selection. It stays loaded in the background with its capture windows already made, so a key press only has to show them.
+A free, open-source replacement for Windows 11's Snipping Tool, written in Rust. Take screenshots and screen recordings with the keys you already use. Draw on the selection, add a caption or copy the text you see. It stays loaded in the background with its capture windows already made, so a key press only has to show them.
 
 <p align="center">
   <img src="docs/images/hero.gif" width="800" alt="Win+Shift+S over a desktop with a document window: the screen dims, a rectangle is dragged over the document, a red arrow is drawn on its chart with Quick markup, and Enter copies it, with a 'Screenshot copied to clipboard' notice.">
 </p>
 
-**Status:** version 0.4.3, by one person. Download the installer from [Releases](https://github.com/candygoogy/facet/releases) or [build it from source](#build-from-source). Windows 11 22H2 or later, x64 only. MIT or Apache-2.0.
+**Status:** version 0.5.0, by one person. Download the installer from [Releases](https://github.com/candygoogy/facet/releases) or [build it from source](#build-from-source). Windows 11 22H2 or later, x64 only. MIT or Apache-2.0.
 
 ## Why Facet
 
@@ -83,11 +83,11 @@ To remove it, use Windows' Installed apps. The uninstaller puts back every Windo
 | Win+Shift+S | Opens the capture screen: the frozen screen with a bar at the top, where you choose what to capture |
 | PrtScn | The same. A setting makes it take the whole screen at once instead |
 | Win+Shift+R | Opens the capture screen ready to record. Pressed during a recording, it stops it |
-| Win+Shift+T | Text extractor: drag over some text, then pick the words to copy or copy them all (see [Text](#text)) |
+| Win+Shift+T | Text extractor: drag over some text, then pick the words to copy or copy them all (see [Text recognition](#text-recognition)) |
 | Win+Shift+C | Colour picker: click a pixel to copy its colour as HEX or RGB and close; Shift+click copies and keeps picking |
 | Alt+PrtScn | Windows copies the active window, as it always did; Facet adds a short message to confirm it |
 
-On the capture screen, Enter or Ctrl+C copies the selection (or the lit part), Ctrl+S saves it under a name you choose, Ctrl+T pins it to the screen, and Esc closes. The arrow keys move the pointer one pixel at a time, and Alt shows a letter beside each button so you can work without the mouse.
+On the capture screen, outside text editing, Enter or Ctrl+C copies the selection (or the lit part), Ctrl+S saves it under a name you choose, Ctrl+T pins it to the screen, and Esc closes. The arrow keys move the pointer one pixel at a time, and Alt shows a letter beside each button so you can work without the mouse.
 
 Each key has its own switch in Settings, under Shortcuts, where you can also add a shortcut of your own for screenshots and one for recordings. "Pause shortcuts" turns Facet's keys off until you resume them, even across a restart.
 
@@ -121,14 +121,26 @@ Capture a rectangle, a window, a whole screen or a freeform shape. In Rectangle 
 
 ### Quick markup
 
-With Quick markup on, a toolbar appears on the selection, before anything is copied: pen, highlighter, eraser, shapes (rectangle, oval, line and arrow, which you can move, resize and rotate afterwards), and blur, pixelate or a black box to hide what should stay private. Undo and redo cover every step. With Quick markup off, the capture is taken when you release the mouse.
+With Quick markup on, you can draw, highlight or erase on the selection before copying it. Add a rectangle, oval, line or arrow, then move, resize or rotate it. Hide sensitive details with blur, pixelation or a black box. Undo and redo cover every step. With Quick markup off, the capture is taken when you release the mouse.
+
+#### Add text
+
+In Quick markup or the editor, choose the **T** after Shapes, click the picture and type. In Quick markup you can also press **Alt**, **T**, **A** in sequence to choose the tool. **Shift+Enter** starts a new line. Hold **Ctrl** and press **+** or **-** to change the size. Press **Enter** to finish or **Esc** to cancel the edit.
+
+Drag across a word to change its font, size, colour or highlight. Click the size field, type a number and press **Enter** for an exact size. **Ctrl+B**, **Ctrl+I** and **Ctrl+U** toggle bold, italic and underline. The automatic contrasting outline starts on.
+
+Drag anywhere along an edge to resize the text box, or drag a corner to change width and height together. Hold **Shift** while dragging a corner to scale the text. Use the dotted handle above the box to move it and the circular arrow to rotate it. Hold **Shift** to rotate in 15-degree steps. To edit a caption again, double-click it with **Select** or click it with **Add text**.
+
+Right-click inside the text to edit selected words or clear formatting. Right-click the frame to duplicate the box, change its layer, reset rotation or delete it. **Esc** closes the menu first. During editing, **Ctrl+Z** and **Ctrl+Y** undo and redo changes inside the text box. Once you finish, the whole edit is one undo step.
+
+With text selected, **Ctrl+C** copies the selected words. Otherwise it copies the picture. Copies, saved images and pins include the caption without the caret or editing frame.
 
 Clicking the notification opens the capture in an editor window, which adds crop, zoom and a colour picker that copies a pixel's colour as HEX or RGB.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/markup-toolbar-dark.png">
-    <img src="docs/images/markup-toolbar-light.png" width="600" alt="The Quick markup toolbar: select, pen, highlighter, eraser, shapes, blur, text, undo, redo, pin, copy, save and discard. The pen is chosen.">
+    <img src="docs/images/markup-toolbar-light.png" width="640" alt="Quick markup with the pen selected. Add text is between Shapes and Blur. Scan text is next, followed by Undo, Redo, Pin, Copy, Save and Discard.">
   </picture>
 </p>
 
@@ -140,7 +152,7 @@ Clicking the notification opens the capture in an editor window, which adds crop
 
 The Pin button on the Quick markup toolbar, or Ctrl+T, keeps a capture on top of your other windows, right where you selected it. Drag it anywhere, Ctrl+scroll to zoom (up to the size of its screen), Shift+scroll to make it see-through, and right-click for copy, save, open in the editor or close. Double-click or Esc closes it. Pins are captured like any other window, and they go when Facet quits. The editor's "…" menu and Ctrl+T pin from there too.
 
-### Text
+### Text recognition
 
 Text recognition uses the recogniser built into Windows, in the languages installed there. On a capture you can select words and copy them, cover every email address or every phone number with a switch, and open or copy what a QR code holds. The Text extractor needs no capture (open it with Win+Shift+T or the Text extractor button on the capture bar): drag a rectangle over some text and the words in it stay highlighted, as in Snipping Tool. Drag over the ones you want and press Ctrl+C, or use "Copy all text", with or without the line breaks. Turn on "Automatically copy text" on its bar and the rectangle's text goes straight to the clipboard instead. Facet remembers the switch.
 
@@ -184,7 +196,7 @@ What Facet keeps on your PC:
 |---|---|
 | `%APPDATA%\Facet\settings.toml` | Your settings |
 | `%LOCALAPPDATA%\Facet\journal.toml` | The old value of each Windows setting Facet changed, so it can be put back |
-| `%LOCALAPPDATA%\Facet\logs` | Daily log files, seven kept, and a crash log. They can contain file paths. Window titles, recognised text and clipboard contents are not logged |
+| `%LOCALAPPDATA%\Facet\logs` | Diagnostic logs for the last five app runs and five video helper runs, plus crash records. Review logs before sharing them |
 | `%LOCALAPPDATA%\Facet\notifications` | The picture a Windows notification shows, deleted when Facet exits |
 | `%LOCALAPPDATA%\Facet\Recordings (temporary)` | Recordings made with automatic save off, which the clipboard holds as files. Each is deleted after a day |
 | `%LOCALAPPDATA%\Facet\gif` | The last three GIFs you copied from a clip window, because the clipboard holds them as files |

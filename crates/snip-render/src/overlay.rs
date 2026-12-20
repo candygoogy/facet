@@ -79,6 +79,8 @@ pub struct MarkupView<'a> {
     pub drawing: Option<DrawingView<'a>>,
     /// The toolbar's open flyout, painted over everything but the tooltip.
     pub flyout: Option<&'a Flyout>,
+    /// Stationary caption controls beneath the active context menu.
+    pub pinned_format: Option<&'a Flyout>,
     /// The tooltip shown, on top.
     pub tooltip: Option<&'a Tooltip>,
     /// The access keys' tips under the capture bar's buttons while Alt shows them
@@ -243,6 +245,8 @@ pub struct TextView<'a> {
 pub struct DrawingView<'a> {
     /// The objects.
     pub doc: &'a Document,
+    /// Transient caption frame geometry and opacity. Contains no text.
+    pub caption_frame: Option<(&'a snip_draw::TextBox, f32)>,
     /// What is being drawn or moved, on top ([`snip_draw::ToolState::in_progress`]).
     pub in_progress: Option<&'a Object>,
     /// The object being moved, left out ([`snip_draw::ToolState::hidden`]).
@@ -2580,7 +2584,7 @@ fn paint_underlay_in(
                 image: frozen_part,
                 origin: at,
             };
-            paint_drawing(p, d, list, &backing, area, view.accent);
+            paint_drawing(p, d, list, &backing, area, view.accent, view.dark);
         }
     });
 }
@@ -2720,7 +2724,7 @@ fn paint_overlay_in(
             origin: at,
         };
         p.clip(RectF::from(area), |p| {
-            paint_drawing(p, d, list, &backing, area, view.accent);
+            paint_drawing(p, d, list, &backing, area, view.accent, view.dark);
         });
     }
     let alpha = dim_alpha(view.dim);
@@ -3306,6 +3310,23 @@ fn paint_overlay_in(
             }
         }
     }
+    if let Some(strip) = view.markup.pinned_format
+        && touches(grow_px(
+            strip.rect,
+            dip_to_px(BAR_REACH_DIP, strip.scale_percent),
+        ))
+    {
+        paint_flyout_in(
+            p,
+            strip,
+            view.dark,
+            accent,
+            None,
+            &Motion::SETTLED,
+            view.backdrop,
+            under,
+        );
+    }
     // A flyout that closed fades out and slides back, under the one open.
     if let Some((f, a)) = &m.flyout_ghost
         && touches(grow_px(f.rect, dip_to_px(BAR_REACH_DIP, f.scale_percent)))
@@ -3544,6 +3565,7 @@ fn paint_drawing(
     backing: &Backing<'_>,
     area: Rect,
     accent: [u8; 4],
+    dark: bool,
 ) {
     paint_document_list(
         p,
@@ -3551,7 +3573,15 @@ fn paint_drawing(
         list,
         ViewTransform::IDENTITY,
         Some(RectF::from(area)),
+        accent,
+        dark,
+        d.caption_frame.map_or(1., |(_, opacity)| opacity),
     );
+    if let Some((frame, opacity)) = d.caption_frame
+        && !matches!(d.in_progress, Some(snip_draw::Object::Text(_)))
+    {
+        crate::paint_caption_frame(p, frame, ViewTransform::IDENTITY, accent, dark, opacity);
+    }
     if let Some(o) = d.selected {
         paint_selection_frame(p, o, ViewTransform::IDENTITY, accent, d.handle_scale);
     }
@@ -4317,6 +4347,7 @@ const BAR_SLOT_ACRYLIC: [bool; BAR_AREAS] = [
     true,  // 12: bar morph (when bar_away)
     true,  // 13: record morph
     true,  // 14: toolbar morph (when strip absent)
+    true,  // 15: pinned caption controls
 ];
 
 /// The bars as painted, tracked per panel slot so a hover, tooltip, or flyout knob tick
@@ -4373,6 +4404,7 @@ fn bar_acrylic_areas(view: &OverlayView<'_>, shape: &Shape<'_>) -> [Option<Rect>
             None,
             None,
             slot_record_morph,
+            None,
             None,
         ];
     }
@@ -4438,6 +4470,7 @@ fn bar_acrylic_areas(view: &OverlayView<'_>, shape: &Shape<'_>) -> [Option<Rect>
         slot_bar_morph,
         slot_record_morph,
         slot_toolbar_morph,
+        view.markup.pinned_format.map(|f| f.rect),
     ]
 }
 
@@ -4527,6 +4560,7 @@ fn bar_areas(view: &OverlayView<'_>) -> [Option<Rect>; BAR_AREAS] {
             .as_ref()
             .filter(|_| view.strip.is_none())
             .map(|morph| grow_px(morph.from.rect, reach)),
+        view.markup.pinned_format.map(flyout),
     ]
 }
 
@@ -4542,7 +4576,7 @@ fn picker_rect(monitor: &Monitor) -> Rect {
 }
 
 /// How many areas [`bar_areas`] tells.
-const BAR_AREAS: usize = 15;
+const BAR_AREAS: usize = 16;
 
 /// Where a QR chip paints, shadow included.
 fn chip_area(c: &Chip) -> Rect {
@@ -4666,6 +4700,7 @@ fn bar_slots(
             None,
             None,
             slot_record_morph,
+            None,
             None,
         ];
     }
@@ -4839,6 +4874,11 @@ fn bar_slots(
         slot_bar_morph,
         slot_record_morph,
         slot_toolbar_morph,
+        view.markup.pinned_format.map(|f| {
+            let mut h = DefaultHasher::new();
+            f.hash(&mut h);
+            (h.finish(), flyout_area(f))
+        }),
     ]
 }
 
@@ -4979,7 +5019,9 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
         .filter(|d| {
             marks_owns_markup
                 && !view.exiting
-                && (d.doc.objects().next().is_some() || d.in_progress.is_some())
+                && (d.doc.objects().next().is_some()
+                    || d.in_progress.is_some()
+                    || d.caption_frame.is_some())
         })
         .and_then(|d| {
             Some(DrawingPrint {
@@ -5461,10 +5503,9 @@ pub fn underlay_footprint(view: &OverlayView<'_>) -> UnderlayFootprint {
         .then(|| drawing_clip(&Shape::of(view.selection)))
         .flatten();
     let drawing = clip.and_then(|clip| {
-        let d = view
-            .markup
-            .drawing
-            .filter(|d| d.doc.objects().next().is_some() || d.in_progress.is_some())?;
+        let d = view.markup.drawing.filter(|d| {
+            d.doc.objects().next().is_some() || d.in_progress.is_some() || d.caption_frame.is_some()
+        })?;
         Some(DrawingPrint {
             revision: d.revision,
             clip,
@@ -5662,7 +5703,12 @@ pub(crate) fn drawing_content_bounds(d: &DrawingView<'_>) -> Option<Rect> {
     if d.selected.is_some() {
         return None;
     }
-    let mut bounds: Option<Rect> = None;
+    // A draft includes its grips even with animation disabled. During
+    // fade-out only the empty frame survives the caption commit.
+    let mut bounds = match d.in_progress {
+        Some(snip_draw::Object::Text(t)) => Some(outer(t.edit_bounds())),
+        _ => d.caption_frame.map(|(frame, _)| outer(frame.edit_bounds())),
+    };
     let mut add = |o: &snip_draw::Object| {
         let r = outer(snip_draw::bounds(o));
         bounds = Some(bounds.map_or(r, |a| a.union(&r)));

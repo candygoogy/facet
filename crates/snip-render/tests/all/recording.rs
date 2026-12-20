@@ -5,13 +5,13 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::{changed_only_in, ids, inside, monitor, rect};
+use crate::common::{changed_only_in, ids, inside, monitor, paint_offscreen, rect};
 use snip_geometry::design::motion::FAST_MS;
 use snip_geometry::{Bitmap, Mode, Point, Rect, Size};
 use snip_render::{
     BORDER_DIP, Backdrop, Backend, BarAnimations, COUNTDOWN_DISC_DIP, COUNTDOWN_SECONDS, ControlId,
-    ControlState, DotOpacity, Handover, Motion, RecMic, RecordBarState, RecordBarView, Renderer,
-    StartBarState, Surface, assert_picture, border_rect, capture_bar, countdown_frame,
+    ControlState, DotOpacity, Handover, Motion, Painter, RecMic, RecordBarState, RecordBarView,
+    Renderer, StartBarState, Surface, assert_picture, border_rect, capture_bar, countdown_frame,
     countdown_zero, decelerate, format_elapsed, glide_slot_px, mic_cell, paint_bar, paint_bar_with,
     paint_border, paint_countdown, paint_mic_cell, paint_record_bar, paint_time_slot, record_bar,
     record_bar_with_slot, record_dot, record_slot_px, slot_fit_key, slot_glide_share, start_bar,
@@ -383,42 +383,66 @@ fn border_grows_the_zone_and_the_countdown_runs_three_seconds() {
 
 // ---------- pictures ----------
 
-fn canvas(size: Size, dark: bool, paint: impl FnOnce(&mut snip_render::Painter<'_>)) -> Bitmap {
+const DARK_DESKTOP: [u8; 4] = [0x2b, 0x24, 0x1f, 0xff];
+
+fn canvas(r: &Renderer, size: Size, dark: bool, paint: impl FnOnce(&mut Painter<'_>)) -> Bitmap {
+    paint_offscreen(r, size, |p| {
+        p.clear(if dark {
+            DARK_DESKTOP
+        } else {
+            [0xe8, 0xe2, 0xdc, 0xff]
+        });
+        paint(p);
+    })
+}
+
+fn pictures(name: &str, size: Size, paint: impl Fn(&mut Painter<'_>, bool)) {
     let r = Renderer::new(Backend::Software).unwrap();
-    let mut t = r.offscreen(size).unwrap();
-    let mut p = t.begin().unwrap();
-    // A plain desktop, light or dark.
-    p.clear(if dark {
-        [0x2b, 0x24, 0x1f, 0xff]
-    } else {
-        [0xe8, 0xe2, 0xdc, 0xff]
-    });
-    paint(&mut p);
-    p.finish().unwrap();
-    t.read_back().unwrap()
+    for (theme, dark) in [("dark", true), ("light", false)] {
+        let picture = canvas(&r, size, dark, |p| paint(p, dark));
+        assert_picture(&format!("{name}-{theme}"), &picture);
+    }
+}
+
+fn record_view<'a>(
+    bar: &'a snip_render::Bar,
+    state: &'a RecordBarState,
+    motion: &'a Motion,
+    dark: bool,
+    since_ms: u64,
+) -> RecordBarView<'a> {
+    RecordBarView {
+        bar,
+        state,
+        since_ms,
+        changed: false,
+        word_from: 0.0,
+        dark,
+        accent: ACCENT,
+        surface: Surface::Solid,
+        focus: None,
+        motion,
+        animate: true,
+        handover: None,
+        mic_level: 0.0,
+        dot_layer: false,
+    }
 }
 
 /// The record bar's states at 100 %, one per row: recording (system sound on, microphone
 /// off: the defaults); paused, showing the time; paused, showing "Paused"; microphone on;
 /// microphone unavailable. Pause is hovered on the paused rows.
-fn record_bar_sheet(dark: bool) -> Bitmap {
+#[test]
+fn record_bar_pictures() {
     let row_h = 64;
+    let paused = RecordBarState {
+        elapsed_ms: 84_000,
+        ..state(true, RecMic::Off)
+    };
     let rows: [(RecordBarState, u64); 5] = [
         (state(false, RecMic::Off), 1_600),
-        (
-            RecordBarState {
-                elapsed_ms: 84_000,
-                ..state(true, RecMic::Off)
-            },
-            1_500,
-        ),
-        (
-            RecordBarState {
-                elapsed_ms: 84_000,
-                ..state(true, RecMic::Off)
-            },
-            500,
-        ),
+        (paused, 1_500),
+        (paused, 500),
         (
             RecordBarState {
                 elapsed_ms: 723_000,
@@ -438,7 +462,7 @@ fn record_bar_sheet(dark: bool) -> Bitmap {
         w: 440,
         h: row_h as u32 * rows.len() as u32,
     };
-    canvas(size, dark, |p| {
+    pictures("record-bar", size, |p, dark| {
         for (i, (s, phase)) in rows.iter().enumerate() {
             let top = i as i32 * row_h;
             // A zone just above each row: the bar goes 8 DIPs under it.
@@ -451,25 +475,9 @@ fn record_bar_sheet(dark: bool) -> Bitmap {
                     }
                 }
             }
-            let view = RecordBarView {
-                bar: &bar,
-                state: s,
-                since_ms: *phase,
-                changed: false,
-                word_from: 0.0,
-                dark,
-                accent: ACCENT,
-                surface: Surface::Solid,
-                focus: None,
-                motion: &Motion::SETTLED,
-                animate: true,
-                handover: None,
-                mic_level: 0.0,
-                dot_layer: false,
-            };
-            paint_record_bar(p, &view);
+            paint_record_bar(p, &record_view(&bar, s, &Motion::SETTLED, dark, *phase));
         }
-    })
+    });
 }
 
 /// The record bar taking over from the Start bar at 100 %, one per row: the Start bar
@@ -478,7 +486,7 @@ fn record_bar_sheet(dark: bool) -> Bitmap {
 /// under the first window, which fades out on top on decelerate, 20 ms and 60 ms in and
 /// over at 167 ms; all during the countdown (Pause greyed on both). The right edge never
 /// moves.
-fn handover_sheet(dark: bool) -> Bitmap {
+fn handover_sheet(r: &Renderer, dark: bool) -> Bitmap {
     let row_h = 64;
     let moments = [None, Some(0), Some(20), Some(60), Some(FAST_MS)];
     let s = RecordBarState {
@@ -489,14 +497,16 @@ fn handover_sheet(dark: bool) -> Bitmap {
         w: 440,
         h: row_h as u32 * moments.len() as u32,
     };
-    canvas(size, dark, |p| {
+    let settled = Motion::SETTLED;
+    let start_state = start_state(true, false);
+    let from = start_slot_px(start_state.size, 100);
+    let to = record_slot_px(s.elapsed_ms, s.paused, 100);
+    canvas(r, size, dark, |p| {
         for (i, ms) in moments.iter().enumerate() {
             let top = i as i32 * row_h;
             let zone = rect(20, top - 400, 420, top);
             let area = rect(0, top - 400, 440, top + row_h);
-            let start = start_bar(zone, area, 100, &start_state(true, false));
-            let from = start_slot_px(start_state(true, false).size, 100);
-            let to = record_slot_px(s.elapsed_ms, s.paused, 100);
+            let start = start_bar(zone, area, 100, &start_state);
             // As the helper has it while the recording counts down: Pause greyed.
             let counting = |mut bar: snip_render::Bar| {
                 for c in &mut bar.controls {
@@ -508,22 +518,11 @@ fn handover_sheet(dark: bool) -> Bitmap {
             };
             let first = counting(record_bar_with_slot(zone, area, 100, &s, from));
             let second = counting(record_bar_with_slot(zone, area, 100, &s, to));
-            let paint = |p: &mut snip_render::Painter<'_>, bar, handover| {
+            let paint = |p: &mut Painter<'_>, bar, handover| {
                 let view = RecordBarView {
-                    bar,
-                    state: &s,
-                    since_ms: 0,
-                    changed: false,
-                    word_from: 0.0,
-                    dark,
-                    accent: ACCENT,
-                    surface: Surface::Solid,
-                    focus: None,
-                    motion: &Motion::SETTLED,
                     animate: false,
                     handover,
-                    mic_level: 0.0,
-                    dot_layer: false,
+                    ..record_view(bar, &s, &settled, dark, 0)
                 };
                 paint_record_bar(p, &view);
             };
@@ -548,133 +547,103 @@ fn handover_sheet(dark: bool) -> Bitmap {
 /// with nothing changing on screen. Then the Start bar fades out over the record bar.
 #[test]
 fn the_record_bar_starts_as_the_start_bar_and_cross_fades() {
-    let sheet = handover_sheet(true);
-    let row = |i: u32| -> Vec<u8> {
-        let stride = sheet.size.w as usize * 4;
-        let from = (i * 64) as usize * stride;
-        sheet.bgra[from..from + 64 * stride].to_vec()
+    let r = Renderer::new(Backend::Software).unwrap();
+    let sheet = handover_sheet(&r, true);
+    let row = |i: usize| {
+        let bytes = 64 * sheet.size.w as usize * 4;
+        &sheet.bgra[i * bytes..(i + 1) * bytes]
     };
     assert!(
         row(0) == row(1),
         "the change's first frame is the Start bar"
     );
-    assert!(row(1) != row(2) && row(2) != row(3) && row(3) != row(4));
+    for i in 1..4 {
+        assert!(row(i) != row(i + 1), "no change after row {i}");
+    }
     assert_picture("record-bar-handover-dark", &sheet);
-    assert_picture("record-bar-handover-light", &handover_sheet(false));
+    assert_picture("record-bar-handover-light", &handover_sheet(&r, false));
 }
 
 /// The record bar recording with the microphone on, at 100 % and 150 %, one per row: the
 /// microphone's mark at rest (silence), at a mid level and at full level, widening from
 /// its middle as the system sound's mark sits beside it.
-fn mic_level_sheet(dark: bool) -> Bitmap {
+#[test]
+fn record_bar_mic_level_pictures() {
+    let settled = Motion::SETTLED;
     let levels = [0.0, 0.5, 1.0];
     let s = RecordBarState {
         elapsed_ms: 723_000,
         ..state(false, RecMic::On)
     };
-    let mut rows = Vec::new();
-    for scale in [100, 150] {
-        for level in levels {
-            rows.push((scale, level));
-        }
-    }
     let row_h = |scale: i32| 64 * scale / 100;
-    let h: i32 = rows.iter().map(|(scale, _)| row_h(*scale)).sum();
-    canvas(
-        Size {
-            w: 660,
-            h: h as u32,
-        },
-        dark,
-        |p| {
-            let mut top = 0;
-            for (scale, level) in rows {
+    let size = Size {
+        w: 660,
+        h: (row_h(100) + row_h(150)) as u32 * levels.len() as u32,
+    };
+    pictures("record-bar-mic-level", size, |p, dark| {
+        let mut top = 0;
+        for scale in [100, 150] {
+            for mic_level in levels {
                 let zone = rect(20, top - 400, 640, top);
                 let area = rect(0, top - 400, 660, top + row_h(scale));
                 let bar = record_bar(zone, area, scale as u32, &s);
                 let view = RecordBarView {
-                    bar: &bar,
-                    state: &s,
-                    since_ms: 400,
-                    changed: false,
-                    word_from: 0.0,
-                    dark,
-                    accent: ACCENT,
-                    surface: Surface::Solid,
-                    focus: None,
-                    motion: &Motion::SETTLED,
-                    animate: true,
-                    handover: None,
-                    mic_level: level,
-                    dot_layer: false,
+                    mic_level,
+                    ..record_view(&bar, &s, &settled, dark, 400)
                 };
                 paint_record_bar(p, &view);
                 top += row_h(scale);
             }
-        },
-    )
-}
-
-#[test]
-fn record_bar_mic_level_pictures() {
-    assert_picture("record-bar-mic-level-dark", &mic_level_sheet(true));
-    assert_picture("record-bar-mic-level-light", &mic_level_sheet(false));
-}
-
-#[test]
-fn record_bar_pictures() {
-    assert_picture("record-bar-dark", &record_bar_sheet(true));
-    assert_picture("record-bar-light", &record_bar_sheet(false));
+        }
+    });
 }
 
 /// The countdown at 100 % at a few moments, one per cell: "3" early, "2" with its arc half
 /// gone, "1" late in its second, the "1" leaving with the hint just before 0, and the dot
 /// at 0. With `animate` false (Windows' "Animation effects" off): "3", "2" and "1" each
 /// mid-second, the arcs going out whole.
-fn countdown_sheet(dark: bool, animate: bool) -> Bitmap {
-    let cell = 200;
-    let frames: Vec<_> = if animate {
-        let held = countdown_frame(3_000, true);
-        vec![
-            countdown_frame(400, true),
-            countdown_frame(1_500, true),
-            countdown_frame(2_600, true),
-            countdown_frame(2_960, true),
-            countdown_zero(&held, 83, true).unwrap(),
-        ]
-    } else {
-        [500, 1_500, 2_500]
-            .map(|ms| countdown_frame(ms, false))
-            .to_vec()
-    };
-    let size = Size {
-        w: cell * frames.len() as u32,
-        h: cell,
-    };
-    canvas(size, dark, |p| {
-        let backdrop = Backdrop::new(0.0);
-        for (i, frame) in frames.iter().enumerate() {
-            let centre = Point {
-                x: (cell as i32) * i as i32 + cell as i32 / 2,
-                y: 90,
-            };
-            paint_countdown(p, centre, 100, frame, dark, ACCENT, &backdrop);
-        }
-    })
-}
-
 #[test]
 fn countdown_pictures() {
-    assert_picture("countdown-dark", &countdown_sheet(true, true));
-    assert_picture("countdown-light", &countdown_sheet(false, true));
-    assert_picture("countdown-still-dark", &countdown_sheet(true, false));
+    let r = Renderer::new(Backend::Software).unwrap();
+    let cell = 200;
+    let held = countdown_frame(3_000, true);
+    let animated = [
+        countdown_frame(400, true),
+        countdown_frame(1_500, true),
+        countdown_frame(2_600, true),
+        countdown_frame(2_960, true),
+        countdown_zero(&held, 83, true).unwrap(),
+    ];
+    let still = [500, 1_500, 2_500].map(|ms| countdown_frame(ms, false));
+    for (name, dark, frames) in [
+        ("countdown-dark", true, animated.as_slice()),
+        ("countdown-light", false, animated.as_slice()),
+        ("countdown-still-dark", true, still.as_slice()),
+    ] {
+        let size = Size {
+            w: cell * frames.len() as u32,
+            h: cell,
+        };
+        let picture = canvas(&r, size, dark, |p| {
+            let backdrop = Backdrop::new(0.0);
+            for (i, frame) in frames.iter().enumerate() {
+                let centre = Point {
+                    x: (cell as i32) * i as i32 + cell as i32 / 2,
+                    y: 90,
+                };
+                paint_countdown(p, centre, 100, frame, dark, ACCENT, &backdrop);
+            }
+        });
+        assert_picture(name, &picture);
+    }
 }
 
 /// The border at 100 % around two zones over white and over an accent-coloured patch:
 /// recording (full accent) and paused (half).
 #[test]
 fn border_picture() {
-    let picture = canvas(Size { w: 320, h: 140 }, true, |p| {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let picture = canvas(&r, Size { w: 320, h: 140 }, true, |p| {
         let white = snip_geometry::RectF::from(rect(0, 0, 160, 140));
         p.fill_rect(white, [0xff, 0xff, 0xff, 0xff]);
         let patch = snip_geometry::RectF::from(rect(100, 40, 220, 100));
@@ -689,7 +658,8 @@ fn border_picture() {
 
 /// The capture bar on its video side at the top of a small monitor, a zone chosen, and the
 /// Start bar under it with Start hovered.
-fn video_side_picture(dark: bool) -> Bitmap {
+#[test]
+fn capture_bar_video_pictures() {
     let m = monitor(rect(0, 0, 480, 300), 100);
     let bar = capture_bar(&m, Mode::Rectangle, false, true, true, false);
     let selection = rect(140, 90, 440, 220);
@@ -703,27 +673,21 @@ fn video_side_picture(dark: bool) -> Bitmap {
             c.state = ControlState::Hovered;
         }
     }
-    canvas(Size { w: 480, h: 300 }, dark, |p| {
-        let r: Rect = selection;
+    pictures("capture-bar-video", m.bounds.size(), |p, dark| {
         p.stroke_rect(
-            snip_geometry::RectF::from(r).grow(-0.5),
+            snip_geometry::RectF::from(selection).grow(-0.5),
             1.0,
             [0xff, 0xff, 0xff, 0xff],
         );
         paint_bar(p, &bar, dark, ACCENT, None);
         paint_bar(p, &start, dark, ACCENT, None);
-    })
-}
-
-#[test]
-fn capture_bar_video_pictures() {
-    assert_picture("capture-bar-video-dark", &video_side_picture(true));
-    assert_picture("capture-bar-video-light", &video_side_picture(false));
+    });
 }
 
 /// The capture bar 40 ms into its change from Photo to Video: the panel closing up, Close
 /// gliding left, Quick markup and More tools half faded out, the pill on its way to Video.
-fn morph_picture(dark: bool) -> Bitmap {
+#[test]
+fn capture_bar_morph_pictures() {
     let m = monitor(rect(0, 0, 480, 100), 100);
     let photo = capture_bar(&m, Mode::Rectangle, false, true, false, false);
     let video = capture_bar(&m, Mode::Rectangle, false, true, true, false);
@@ -734,16 +698,10 @@ fn morph_picture(dark: bool) -> Bitmap {
     a.update(&video, None, now);
     let motion = a.motion(now + std::time::Duration::from_millis(40));
     assert!(motion.bar_morph.is_some());
-    let backdrop = Backdrop::new(0.0);
-    canvas(Size { w: 480, h: 100 }, dark, |p| {
+    pictures("capture-bar-morph", m.bounds.size(), |p, dark| {
+        let backdrop = Backdrop::new(0.0);
         paint_bar_with(p, &video, dark, ACCENT, None, &motion, &backdrop, None);
-    })
-}
-
-#[test]
-fn capture_bar_morph_pictures() {
-    assert_picture("capture-bar-morph-dark", &morph_picture(true));
-    assert_picture("capture-bar-morph-light", &morph_picture(false));
+    });
 }
 
 /// The time slot repainted alone changes only its own rectangle, and leaves the bar as a
@@ -756,62 +714,48 @@ fn time_slot_paint_touches_only_the_slot() {
         ..s7
     };
     let bar = record_bar(rect(20, -400, 420, 0), rect(0, -400, 440, 64), 100, &s7);
-    fn slot_view<'a>(
-        bar: &'a snip_render::Bar,
-        s: &'a RecordBarState,
-        motion: &'a Motion,
-        since_ms: u64,
-    ) -> RecordBarView<'a> {
-        RecordBarView {
-            bar,
-            state: s,
-            since_ms,
-            changed: false,
-            word_from: 0.0,
-            dark: true,
-            accent: ACCENT,
-            surface: Surface::Solid,
-            focus: None,
-            motion,
-            animate: true,
-            handover: None,
-            mic_level: 0.0,
-            dot_layer: false,
-        }
-    }
     let settled = Motion::SETTLED;
-    let view = |s, since_ms| slot_view(&bar, s, &settled, since_ms);
+    let view = |s, since_ms| record_view(&bar, s, &settled, true, since_ms);
     let (s7, s8) = (&s7, &s8);
     let size = Size { w: 440, h: 64 };
     let r = Renderer::new(Backend::Software).unwrap();
-    let paint = |t: &mut snip_render::Target, f: &dyn Fn(&mut snip_render::Painter<'_>)| {
-        let mut p = t.begin().unwrap();
-        f(&mut p);
+    let check = |label: &str,
+                 area: Rect,
+                 before: &RecordBarView<'_>,
+                 after: &RecordBarView<'_>,
+                 paint_part: fn(&mut Painter<'_>, &RecordBarView<'_>)| {
+        let mut target = r.offscreen(size).unwrap();
+        let mut p = target.begin().unwrap();
+        p.clear(DARK_DESKTOP);
+        paint_record_bar(&mut p, before);
         p.finish().unwrap();
-        t.read_back().unwrap()
+        let initial = target.read_back().unwrap();
+        let mut p = target.begin().unwrap();
+        paint_part(&mut p, after);
+        p.finish().unwrap();
+        let partial = target.read_back().unwrap();
+        assert!(
+            changed_only_in(&initial, &partial, area) > 0,
+            "{label} did not change"
+        );
+        let whole = canvas(&r, size, true, |p| paint_record_bar(p, after));
+        assert!(
+            whole == partial,
+            "the {label} alone paints as the whole bar does"
+        );
     };
-    let backdrop = [0x2b, 0x24, 0x1f, 0xff];
-    let mut t = r.offscreen(size).unwrap();
-    let before = paint(&mut t, &|p| {
-        p.clear(backdrop);
-        paint_record_bar(p, &view(s7, 400));
-    });
-    let after = paint(&mut t, &|p| paint_time_slot(p, &view(s8, 1_200)));
     let slot = bar
         .controls
         .iter()
         .find(|c| c.id == ControlId::RecTime)
         .unwrap()
         .rect;
-    assert!(changed_only_in(&before, &after, slot) > 0);
-    let mut whole = r.offscreen(size).unwrap();
-    let whole = paint(&mut whole, &|p| {
-        p.clear(backdrop);
-        paint_record_bar(p, &view(s8, 1_200));
-    });
-    assert!(
-        whole == after,
-        "the slot alone paints as the whole bar does"
+    check(
+        "slot",
+        slot,
+        &view(s7, 400),
+        &view(s8, 1_200),
+        paint_time_slot,
     );
 
     // The microphone's cell alone: its level line moves, nothing else does.
@@ -819,14 +763,8 @@ fn time_slot_paint_touches_only_the_slot() {
     let mic_bar = record_bar(rect(20, -400, 420, 0), rect(0, -400, 440, 64), 100, &on);
     let level = |mic_level| RecordBarView {
         mic_level,
-        ..slot_view(&mic_bar, &on, &settled, 400)
+        ..record_view(&mic_bar, &on, &settled, true, 400)
     };
-    let mut t = r.offscreen(size).unwrap();
-    let before = paint(&mut t, &|p| {
-        p.clear(backdrop);
-        paint_record_bar(p, &level(0.2));
-    });
-    let after = paint(&mut t, &|p| paint_mic_cell(p, &level(0.7)));
     let cell = mic_cell(&mic_bar).unwrap();
     let cell = rect(
         cell.left as i32,
@@ -834,16 +772,7 @@ fn time_slot_paint_touches_only_the_slot() {
         cell.right as i32,
         cell.bottom as i32,
     );
-    assert!(changed_only_in(&before, &after, cell) > 0);
-    let mut whole = r.offscreen(size).unwrap();
-    let whole = paint(&mut whole, &|p| {
-        p.clear(backdrop);
-        paint_record_bar(p, &level(0.7));
-    });
-    assert!(
-        whole == after,
-        "the microphone alone paints as the whole bar does"
-    );
+    check("microphone", cell, &level(0.2), &level(0.7), paint_mic_cell);
 
     // Recording: the pulse's rate; without animations, the next second.
     assert_eq!(time_slot_repaint_ms(&view(s7, 400)), 33);
@@ -870,15 +799,13 @@ fn time_slot_paint_touches_only_the_slot() {
     // Paused: the next turn of "Paused", or the display's next frame (0) while they
     // cross-fade.
     let paused = state(true, RecMic::Off);
+    let word = record_view(&bar, &paused, &settled, true, 500);
+    assert_eq!(time_slot_repaint_ms(&word), 500);
     assert_eq!(
-        time_slot_repaint_ms(&slot_view(&bar, &paused, &settled, 500)),
-        500
-    );
-    assert_eq!(
-        time_slot_repaint_ms(&slot_view(&bar, &paused, &settled, 1_050)),
+        time_slot_repaint_ms(&record_view(&bar, &paused, &settled, true, 1_050)),
         0
     );
-    assert!(record_dot(&slot_view(&bar, &paused, &settled, 500), from).is_none());
+    assert!(record_dot(&word, from).is_none());
 }
 
 /// On a resume, "Paused" fades out with the change from where it stood: the slot starts as
@@ -889,40 +816,15 @@ fn resume_fades_the_paused_word_out() {
     let going = state(false, RecMic::Off);
     let bar = record_bar(rect(20, -400, 420, 0), rect(0, -400, 440, 64), 100, &going);
     let settled = Motion::SETTLED;
-    let view = |s, since_ms, changed, word_from| RecordBarView {
-        bar: &bar,
-        state: s,
-        since_ms,
-        changed,
-        word_from,
-        dark: true,
-        accent: ACCENT,
-        surface: Surface::Solid,
-        focus: None,
-        motion: &settled,
-        animate: false,
-        handover: None,
-        mic_level: 0.0,
-        dot_layer: false,
-    };
     let r = Renderer::new(Backend::Software).unwrap();
-    let slot = |v: &RecordBarView<'_>| {
-        let mut t = r.offscreen(Size { w: 440, h: 64 }).unwrap();
-        let mut p = t.begin().unwrap();
-        p.clear([0x2b, 0x24, 0x1f, 0xff]);
-        paint_time_slot(&mut p, v);
-        p.finish().unwrap();
-        t.read_back().unwrap()
-    };
-    // Animated so the change runs; the dot's pulse is held still by the views below.
+    let slot =
+        |v: &RecordBarView<'_>| canvas(&r, Size { w: 440, h: 64 }, true, |p| paint_time_slot(p, v));
     let resumed = |since_ms, word_from| RecordBarView {
-        animate: true,
-        ..view(&going, since_ms, true, word_from)
+        changed: true,
+        word_from,
+        ..record_view(&bar, &going, &settled, true, since_ms)
     };
-    let word_shown = RecordBarView {
-        animate: true,
-        ..view(&paused, 500, false, 0.0)
-    };
+    let word_shown = record_view(&bar, &paused, &settled, true, 500);
     assert!(
         slot(&resumed(0, 1.0)) == slot(&word_shown),
         "the resume starts from the word"

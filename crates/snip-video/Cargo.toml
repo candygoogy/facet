@@ -30,8 +30,6 @@ snip-settings = { path = "../snip-settings" }
 snip-win = { path = "../snip-win" }
 tracing.workspace = true
 # The helper's own log file beside Core's (`<data>\logs\video-helper.<date>.log`), as Core's.
-tracing-appender.workspace = true
-tracing-subscriber.workspace = true
 
 [dependencies.windows]
 workspace = true
@@ -56,6 +54,8 @@ features = [
 ]
 
 [dev-dependencies]
+snip-win = { path = "../snip-win", features = ["test-support"] }
+tracing-subscriber.workspace = true
 # `Renderer::simulate_device_lost` for the clip window's recovery test.
 snip-render = { path = "../snip-render", features = ["test-support"] }
 # This crate's own tests, and the facet-video.exe they start, with the test hooks on.

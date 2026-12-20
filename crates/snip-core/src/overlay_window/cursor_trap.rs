@@ -244,11 +244,15 @@ mod tests {
         Point { x, y }
     }
 
+    fn timed_trap() -> (CursorTrap, impl Fn(u64) -> Instant) {
+        let trap = CursorTrap::new();
+        let start = Instant::now();
+        (trap, move |ms| start + Duration::from_millis(ms))
+    }
+
     #[test]
     fn rapid_snap_back_to_center_triggers_breakout() {
-        let mut trap = CursorTrap::new();
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
+        let (mut trap, ms) = timed_trap();
 
         // Anchor at screen center, 3 rapid away-and-back snaps within 150 ms.
         assert!(!trap.on_move(pt(960, 540), ms(0)));
@@ -280,9 +284,7 @@ mod tests {
 
     #[test]
     fn raw_motion_with_pinned_cursor_triggers_breakout() {
-        let mut trap = CursorTrap::new();
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
+        let (mut trap, ms) = timed_trap();
 
         // 5 raw deltas of (10, 0) within 100 ms while cursor stays at (960, 540).
         let mut triggered = false;
@@ -305,9 +307,7 @@ mod tests {
 
     #[test]
     fn normal_drag_never_triggers() {
-        let mut trap = CursorTrap::new();
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
+        let (mut trap, ms) = timed_trap();
 
         // Monotonic drag across 400 px: both move and raw delta stay quiet.
         for step in 0..=40 {
@@ -335,9 +335,7 @@ mod tests {
 
     #[test]
     fn slow_wiggle_and_micro_jitter_never_triggers() {
-        let mut trap = CursorTrap::new();
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
+        let (mut trap, ms) = timed_trap();
 
         // Micro-jitter within ±2 px around one pixel at high frequency.
         let jitter = [
@@ -393,56 +391,43 @@ mod tests {
 
     #[test]
     fn snap_return_ring_keeps_newest_timestamps_across_window_rollover() {
-        let mut trap = CursorTrap::new();
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
+        let (mut trap, ms) = timed_trap();
 
         // 3 returns at 40, 80, 140 ms (3rd triggers), followed by a 4th at 220 ms without
         // reset, then a 5th at 360 ms: 140, 220, 360 are within 300 ms so it still triggers.
         assert!(!trap.on_move(pt(960, 540), ms(0)));
-        assert!(!trap.on_move(pt(985, 540), ms(20)));
-        assert!(!trap.on_move(pt(960, 540), ms(40)));
-        assert!(!trap.on_move(pt(985, 540), ms(60)));
-        assert!(!trap.on_move(pt(960, 540), ms(80)));
-        assert!(!trap.on_move(pt(985, 540), ms(110)));
-        assert!(trap.on_move(pt(960, 540), ms(140)));
-        assert!(!trap.on_move(pt(985, 540), ms(180)));
-        assert!(trap.on_move(pt(960, 540), ms(220)));
-        assert!(!trap.on_move(pt(985, 540), ms(290)));
-        assert!(trap.on_move(pt(960, 540), ms(360)));
+        for (away, back, expected) in [
+            (20, 40, false),
+            (60, 80, false),
+            (110, 140, true),
+            (180, 220, true),
+            (290, 360, true),
+        ] {
+            assert!(!trap.on_move(pt(985, 540), ms(away)), "away at {away} ms");
+            assert_eq!(
+                trap.on_move(pt(960, 540), ms(back)),
+                expected,
+                "return at {back} ms"
+            );
+        }
     }
 
     #[test]
     fn only_the_returns_to_the_anchor_are_snap_backs() {
-        let mut trap = CursorTrap::new();
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
-        let mut marks = Vec::new();
-        for (p, t) in [
-            (pt(960, 540), 0),
-            (pt(985, 540), 8),
-            (pt(960, 540), 16),
-            (pt(990, 545), 24),
-            (pt(961, 539), 32),
-            (pt(982, 540), 40),
-            (pt(960, 540), 48),
+        let (mut trap, ms) = timed_trap();
+        // Only a return is a snap-back, including the return that triggers breakout.
+        for (p, t, expected) in [
+            (pt(960, 540), 0, (false, false)),
+            (pt(985, 540), 8, (false, false)),
+            (pt(960, 540), 16, (true, false)),
+            (pt(990, 545), 24, (false, false)),
+            (pt(961, 539), 32, (true, false)),
+            (pt(982, 540), 40, (false, false)),
+            (pt(960, 540), 48, (true, true)),
         ] {
             let broke = trap.on_move(p, ms(t));
-            marks.push((trap.snapped_back(), broke));
+            assert_eq!((trap.snapped_back(), broke), expected, "{p:?} at {t} ms");
         }
-        assert_eq!(
-            marks,
-            [
-                (false, false),
-                (false, false),
-                (true, false),
-                (false, false),
-                (true, false),
-                (false, false),
-                (true, true),
-            ],
-            "the hand's excursions are no snap-backs; the breakout's return is one"
-        );
         // A plain drag has none.
         trap.reset();
         for step in 0..20 {

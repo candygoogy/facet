@@ -31,9 +31,7 @@ fn ctrl_c_with_words_selected_copies_their_text_and_the_overlay_stays() {
     assert_eq!(copied_on_click(), vec!["Hello".to_owned()]);
     assert_eq!(toast_says(&overlay), Some(as_toast("Text copied")));
     // A drag from "Hello" to "world" selects both.
-    overlay.state.borrow_mut().on_down(at(215, 220));
-    overlay.state.borrow_mut().on_move(at(290, 222), true);
-    overlay.state.borrow_mut().on_up(at(290, 222));
+    pointer_drag(&overlay, at(215, 220), at(290, 222));
     assert!(overlay.state.borrow_mut().on_key(u16::from(b'C'), CTRL));
     assert_eq!(copied_on_click(), vec!["Hello world".to_owned()]);
     // Ctrl+A selects them all; Copy selected text does as Ctrl+C.
@@ -82,26 +80,24 @@ fn once_a_drawing_tool_is_picked_ctrl_c_copies_the_capture_despite_selected_word
 /// one is copied on this thread as it is taken: nothing to wake for.
 #[test]
 fn a_large_scan_s_copy_wakes_the_loop_once_it_is_done() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     // 1.8 MB of pixels, and 0.24 MB: the copy thread takes those of 1 MiB and more.
     for (corner, size, wakes) in [
         (at(1000, 600), Size { w: 901, h: 501 }, true),
         (at(400, 300), Size { w: 301, h: 201 }, false),
     ] {
         let mut overlay = overlay_with_text(Mode::Rectangle, &[at(100, 100), corner]);
-        let woken = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&woken);
-        overlay.state.borrow_mut().scan_wake =
-            Some(Arc::new(move || flag.store(true, Ordering::Release)));
+        let (wake, ready) = std::sync::mpsc::channel();
+        overlay.state.borrow_mut().scan_wake = Some(Arc::new(move || {
+            let _ = wake.send(());
+        }));
         let job = scan(&mut overlay);
         assert_eq!(job.picture.size, size);
-        // The copy thread wakes right after it leaves the picture to be taken.
-        let end = Instant::now() + Duration::from_secs(2);
-        while wakes && !woken.load(Ordering::Acquire) {
-            assert!(Instant::now() < end, "the copy never woke the loop");
-            std::thread::yield_now();
+        if wakes {
+            ready
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the copy never woke the loop");
         }
-        assert_eq!(woken.load(Ordering::Acquire), wakes, "{size:?}");
+        assert!(ready.try_recv().is_err(), "unexpected wake for {size:?}");
         settle_frames(&mut overlay);
     }
 }
@@ -119,9 +115,7 @@ fn a_resize_of_the_selection_cancels_a_running_scan_and_its_late_result_is_dropp
         Some(ControlState::Pressed)
     );
     // The bottom-right corner drags the selection bigger.
-    overlay.state.borrow_mut().on_down(at(800, 600));
-    overlay.state.borrow_mut().on_move(at(900, 650), true);
-    overlay.state.borrow_mut().on_up(at(900, 650));
+    pointer_drag(&overlay, at(800, 600), at(900, 650));
     assert_eq!(text_state(&overlay), crate::text_actions::TextState::Off);
     // Scan text mode ends with the words it was for.
     assert!(!scan_text_on(&overlay));
@@ -146,23 +140,50 @@ fn a_resize_of_the_selection_cancels_a_running_scan_and_its_late_result_is_dropp
 
 #[test]
 fn a_freeform_scan_reads_white_outside_the_shape_and_drops_words_outside_it() {
+    fn recognise(job: snip_ocr::Job, deliver: Box<dyn FnOnce(snip_ocr::Done) + Send>) -> bool {
+        let token = job.token;
+        // The overlay hands off the original mask. Only the worker sees white paper.
+        assert_eq!(job.picture.pixel(0, 0).unwrap()[3], 0);
+        assert_eq!(job.part().unwrap().pixel(0, 0), Some([0xff; 4]));
+        TEXT_JOBS.with(|jobs| jobs.borrow_mut().push(job));
+        // At y=240.5 the edge is at x=110.04, between centres 109.5 and 110.5.
+        let words = words_at(&[
+            ("inside", 150.0, 150.0),
+            ("outside", -20.0, 270.0),
+            ("out", -15.1, 140.0),
+            ("in", -15.0, 140.0),
+        ]);
+        deliver(snip_ocr::Done {
+            token,
+            text: Ok(words),
+            qr: Vec::new(),
+        });
+        true
+    }
+
     let shape = [at(100, 100), at(400, 90), at(450, 350), at(120, 380)];
     let mut overlay = overlay_with_text(Mode::Freeform, &shape);
+    let (send, received) = std::sync::mpsc::channel();
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.text = TextActions::with_submit(true, recognise);
+        state.text_sink = Some(TextSink::new(move |done| send.send(done).unwrap()));
+    }
     let job = scan(&mut overlay);
-    // The shape's bounds, from 100,90: outside the shape white, inside the picture.
+    // The shape's bounds, from 100,90.
     let bounds = {
         let state = overlay.state.borrow();
         region_bounds(state.session.as_ref().unwrap().selection.region().unwrap())
     };
     assert_eq!((bounds.left, bounds.top), (100, 90));
     assert_eq!(job.picture.size, bounds.size());
-    assert_eq!(job.picture.pixel(0, 0), Some([0xff; 4]));
     assert_eq!(job.picture.pixel(150, 150), Some([0x80, 0x80, 0x80, 0xff]));
-    // "inside" centres at 275,250; "outside" at 105,370, left of the shape's edge.
-    let words = words_at(&[("inside", 150.0, 150.0), ("outside", -20.0, 270.0)]);
-    answer(&mut overlay, &job, words);
+    // The result sent back to Core already excludes both outside centres.
+    let done = received.try_recv().unwrap();
+    assert_eq!(done.text.as_ref().unwrap().lines[0].words.len(), 2);
+    overlay.text_done(done);
     let all = overlay.state.borrow().text.copy_all(&[]);
-    assert_eq!(all.as_deref(), Some("inside"));
+    assert_eq!(all.as_deref(), Some("inside in"));
     settle_frames(&mut overlay);
 }
 
@@ -334,9 +355,7 @@ fn after_a_scan_with_words_a_press_outside_is_held_back_and_the_words_stay() {
     overlay.state.borrow_mut().hide_hint();
     let region = drawing_state(&overlay).0;
     // A drag that would have started a new selection.
-    overlay.state.borrow_mut().on_down(at(1000, 650));
-    overlay.state.borrow_mut().on_move(at(1200, 700), true);
-    overlay.state.borrow_mut().on_up(at(1200, 700));
+    pointer_drag(&overlay, at(1000, 650), at(1200, 700));
     assert!(flashing(&overlay));
     assert_eq!(
         hint_text(&overlay).as_deref(),

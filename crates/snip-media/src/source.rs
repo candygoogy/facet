@@ -61,8 +61,8 @@ const POOL_BUFFERS: i32 = 2;
 const VIEWS_KEPT: usize = 4;
 /// The longest wait between two checks of the target (closed, minimised, monitor gone).
 const CHECK_EVERY: Duration = Duration::from_millis(50);
-/// While recording is paused, keep `latest` fresh at most this often so paused GPU
-/// copy/HDR-shader bandwidth drops ~97% without losing a static screen change on Resume.
+/// Limit GPU copies during Pause. Resume interrupts the throttle and the
+/// recorder checks each delivered timestamp before using its picture.
 const PAUSED_KEEP_EVERY: Duration = Duration::from_millis(500);
 /// Lower bound for `GraphicsCaptureSession::SetMinUpdateInterval` (1 ms in 100 ns ticks):
 /// values below ~1 ms can make DWM fall back to default throttling on Windows 11 24H2+.
@@ -714,6 +714,11 @@ impl Source {
         self.next_inner(timeout_ms, false, min_capture_time)
     }
 
+    /// A paused texture cannot be retimestamped as a minimised repeat.
+    pub(crate) fn forget_last(&mut self) {
+        self.last = None;
+    }
+
     /// Like [`Source::next`] while recording is paused: drains the WGC pool and tracks
     /// window/monitor changes while skipping GPU copy and HDR shader passes on almost all
     /// frames (keeping at most 1 snapshot per [`PAUSED_KEEP_EVERY`]).
@@ -748,6 +753,9 @@ impl Source {
                     && self
                         .last_paused_copy
                         .is_some_and(|t| t.elapsed() < PAUSED_KEEP_EVERY)
+                    // Resume may have arrived while waiting or draining. Pass
+                    // this frame to the recorder, which checks its timestamp.
+                    && !self.interrupt.load(Ordering::SeqCst)
                 {
                     let _ = frame.Close();
                     if let Ok(c) = content
@@ -773,6 +781,7 @@ impl Source {
                 }
                 let made = self.take(&frame, content, time);
                 let _ = frame.Close();
+                publish_read(&made, &mut self.next_slot, &mut self.last);
                 match made {
                     Ok(Some(f)) => {
                         if paused {
@@ -961,7 +970,6 @@ impl Source {
         let white =
             (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT).then(|| scrgb_white(self.colours));
         let (out, rtv) = self.ring[self.next_slot].clone();
-        self.next_slot = (self.next_slot + 1) % self.ring.len();
         if p.dst != full {
             // SAFETY: a live view of a frame texture on this device.
             unsafe {
@@ -1001,13 +1009,11 @@ impl Source {
                 c.draw(&srv, (desc.Width, desc.Height), p.src, &rtv, p.dst, white);
             }
         }
-        let made = SourceFrame {
+        Ok(Some(SourceFrame {
             texture: out,
             capture_time: time,
             content_size: p.dst.size(),
-        };
-        self.last = Some(made.clone());
-        Ok(Some(made))
+        }))
     }
 
     /// A shader view of one of the pool's textures, made once per texture.
@@ -1077,9 +1083,54 @@ fn window_video(w: i32, h: i32) -> Result<Size, MediaError> {
     }
 }
 
+/// A copy can succeed but the subsequent pool resize can fail. Only a
+/// delivered frame may be repeated on a minimised timeout. Retry failures
+/// in the same scratch slot so they cannot overwrite the recorder's last
+/// delivered picture, which Stop can still use.
+fn publish_read<T: Clone>(
+    read: &Result<Option<T>, MediaError>,
+    next_slot: &mut usize,
+    last: &mut Option<T>,
+) {
+    match read {
+        Ok(Some(frame)) => {
+            *next_slot = (*next_slot + 1) % RING;
+            *last = Some(frame.clone());
+        }
+        Ok(None) => {}
+        Err(_) => *last = None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_resize_never_repeats_paused_pixels_or_overwrites_the_stop_frame() {
+        let mut ring = [0; RING];
+        let mut next = 0;
+        let mut repeat = None;
+        let eligible = next;
+        ring[eligible] = b'A';
+        publish_read(&Ok(Some(eligible)), &mut next, &mut repeat);
+        assert_eq!(repeat, Some(eligible));
+
+        for _ in 0..=RING {
+            // The texture was written, then follow failed. No picture reaches
+            // the recorder for its pause check, even after a full ring of losses.
+            ring[next] = b'B';
+            let failed = Err(MediaError::Device(snip_win::WinError::new("Recreate", -1)));
+            publish_read(&failed, &mut next, &mut repeat);
+            assert_eq!(repeat, None);
+            assert_eq!(ring[eligible], b'A');
+        }
+
+        ring[next] = b'C';
+        publish_read(&Ok(Some(next)), &mut next, &mut repeat);
+        publish_read(&Ok(None), &mut next, &mut repeat);
+        assert_eq!(repeat.map(|slot| ring[slot]), Some(b'C'));
+    }
 
     /// A window that shrank below what the encoders take after it was picked is refused
     /// as too small, not handed to them to fail (found in review).
@@ -1107,37 +1158,28 @@ mod tests {
     }
 
     #[test]
-    fn same_size_content_is_copied() {
-        let p = place(sz(800, 600), sz(800, 600)).unwrap();
-        assert_eq!((p.src, p.dst), (r(0, 0, 800, 600), r(0, 0, 800, 600)));
-        // An odd side loses its last pixel.
-        let p = place(sz(801, 601), sz(800, 600)).unwrap();
-        assert_eq!((p.src, p.dst), (r(0, 0, 800, 600), r(0, 0, 800, 600)));
-        assert!(!p.scaled());
-    }
-
-    #[test]
-    fn smaller_content_stays_pixel_for_pixel_centred() {
-        let p = place(sz(400, 300), sz(800, 600)).unwrap();
-        assert_eq!((p.src, p.dst), (r(0, 0, 400, 300), r(200, 150, 600, 450)));
-        assert!(!p.scaled());
-        // Narrower but one pixel taller: no scaling, the extra row left out.
-        let p = place(sz(300, 601), sz(800, 600)).unwrap();
-        assert_eq!((p.src, p.dst), (r(0, 0, 300, 600), r(250, 0, 550, 600)));
-    }
-
-    #[test]
-    fn larger_content_is_scaled_down_to_fit() {
-        // Wider: bars above and below.
-        let p = place(sz(1600, 600), sz(800, 600)).unwrap();
-        assert_eq!((p.src, p.dst), (r(0, 0, 1600, 600), r(0, 150, 800, 450)));
-        // Taller: bars left and right.
-        let p = place(sz(300, 1200), sz(800, 600)).unwrap();
-        assert_eq!((p.src, p.dst), (r(0, 0, 300, 1200), r(325, 0, 475, 600)));
-        // Twice the size, same shape: fills the frame.
-        let p = place(sz(1600, 1200), sz(800, 600)).unwrap();
-        assert_eq!(p.dst, r(0, 0, 800, 600));
-        assert!(p.scaled());
+    fn content_is_centred_and_only_scaled_down_to_fit() {
+        let frame = sz(800, 600);
+        let full = r(0, 0, 800, 600);
+        let check = |content, src, dst, scaled| {
+            let p = place(content, frame).unwrap_or_else(|| panic!("no placement for {content:?}"));
+            assert_eq!((p.src, p.dst), (src, dst), "{content:?}");
+            assert_eq!(p.scaled(), scaled, "{content:?}");
+        };
+        // At native size or smaller, drop an extra odd row or column and copy pixel for pixel.
+        check(frame, full, full, false);
+        check(sz(801, 601), full, full, false);
+        check(
+            sz(400, 300),
+            r(0, 0, 400, 300),
+            r(200, 150, 600, 450),
+            false,
+        );
+        check(sz(300, 601), r(0, 0, 300, 600), r(250, 0, 550, 600), false);
+        // Larger inputs leave bars above and below, left and right, or fill the frame.
+        check(sz(1600, 600), r(0, 0, 1600, 600), r(0, 150, 800, 450), true);
+        check(sz(300, 1200), r(0, 0, 300, 1200), r(325, 0, 475, 600), true);
+        check(sz(1600, 1200), r(0, 0, 1600, 1200), full, true);
     }
 
     #[test]
@@ -1223,18 +1265,14 @@ mod tests {
     }
 
     #[test]
-    fn minimise_and_restore_are_reported_once_each() {
+    fn a_minimised_window_reports_each_transition_once_and_can_close() {
         let mut w = Watch::new(true);
         assert_eq!(w.update(seen(true, true)), Some(Notice::Minimised));
         assert_eq!(w.update(seen(true, true)), None);
         assert!(w.minimised());
         assert_eq!(w.update(seen(true, false)), Some(Notice::Restored));
         assert_eq!(w.update(seen(true, false)), None);
-    }
 
-    #[test]
-    fn a_closed_minimised_window_is_closed() {
-        let mut w = Watch::new(true);
         assert_eq!(w.update(seen(true, true)), Some(Notice::Minimised));
         assert_eq!(w.update(seen(false, false)), Some(Notice::Closed));
     }

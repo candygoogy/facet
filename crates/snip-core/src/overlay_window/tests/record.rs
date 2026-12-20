@@ -24,9 +24,7 @@ fn the_record_side_shows_start_and_closes_with_the_zone() {
         assert_eq!(video.map(|c| c.state), Some(ControlState::Checked));
     }
     // Too small: 11 x 401 stays open with the note.
-    overlay.state.borrow_mut().on_down(at(100, 100));
-    overlay.state.borrow_mut().on_move(at(110, 500), true);
-    overlay.state.borrow_mut().on_up(at(110, 500));
+    pointer_drag(&overlay, at(100, 100), at(110, 500));
     settle_frames(&mut overlay);
     assert!(overlay.take_result().is_none());
     let start = toolbar_button(&overlay, ControlId::RecStart);
@@ -37,9 +35,7 @@ fn the_record_side_shows_start_and_closes_with_the_zone() {
         Some("Select a bigger area")
     );
     // A zone big enough.
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
     settle_frames(&mut overlay);
     let (region, strip, _) = selection_and_strip(&overlay);
     assert_eq!(region, Some(Region::Rect(rect(200, 200, 801, 601))));
@@ -64,29 +60,16 @@ fn the_record_side_shows_start_and_closes_with_the_zone() {
     assert_eq!(overlay.last_choices(), None);
 }
 
-/// On the Record side in Window mode, the window clicked is what Start records (its
-/// handle, so the recording and Facet's border and bar follow it as it moves), not a
-/// fixed zone where it was.
-#[test]
-fn start_in_window_mode_records_the_window_not_its_rectangle() {
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    let window = WindowInfo {
+fn pattern_window(bounds: Rect) -> WindowInfo {
+    WindowInfo {
         id: 0x5_0a2c,
-        bounds: rect(100, 80, 700, 500),
+        bounds,
         title: "pattern".to_owned(),
-    };
-    overlay.set_video(true, true);
-    overlay
-        .show(frozen, vec![window.clone()], Mode::Window, false)
-        .unwrap();
-    settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_move(at(300, 300), false);
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_up(at(300, 300));
-    settle_frames(&mut overlay);
-    let start = toolbar_button(&overlay, ControlId::RecStart);
-    click_at(&mut overlay, start);
+    }
+}
+
+#[track_caller]
+fn assert_window_recorded(overlay: &mut Overlay, window: &WindowInfo) {
     match overlay.take_result() {
         Some((OverlayResult::Record(selection), _)) => assert_eq!(
             selection,
@@ -95,8 +78,35 @@ fn start_in_window_mode_records_the_window_not_its_rectangle() {
                 bounds: window.bounds,
             }
         ),
-        other => panic!("Start records the window, not {other:?}"),
+        other => panic!("expected to record window {window:?}, got {other:?}"),
     }
+}
+
+/// On the Record side in Window mode, the window clicked is what Start records (its
+/// handle, so the recording and Facet's border and bar follow it as it moves), not a
+/// fixed zone where it was.
+#[test]
+fn start_in_window_mode_records_the_window_not_its_rectangle() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let window = pattern_window(rect(100, 80, 700, 500));
+    overlay.set_video(true, true);
+    overlay
+        .show(frozen, vec![window.clone()], Mode::Window, false)
+        .unwrap();
+    settle_frames(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(300, 300), false);
+    {
+        let state = overlay.state.borrow();
+        let log = &state.session.as_ref().unwrap().zone_log;
+        assert!(log.hit.is_some() && log.lit.is_some() && log.eligible.is_some());
+    }
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    overlay.state.borrow_mut().on_up(at(300, 300));
+    settle_frames(&mut overlay);
+    let start = toolbar_button(&overlay, ControlId::RecStart);
+    click_at(&mut overlay, start);
+    assert_window_recorded(&mut overlay, &window);
 }
 
 /// A window partly off the screen is recorded whole, so its own size decides whether it can
@@ -105,19 +115,13 @@ fn start_in_window_mode_records_the_window_not_its_rectangle() {
 fn a_window_partly_off_the_screen_is_judged_by_its_whole_size() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     let frozen = grey_frozen(&mut overlay, &layout);
-    let window = WindowInfo {
-        id: 0x5_0a2c,
-        bounds: rect(-500, 80, 100, 500),
-        title: "pattern".to_owned(),
-    };
+    let window = pattern_window(rect(-500, 80, 100, 500));
     overlay.set_video(true, true);
     overlay
         .show(frozen, vec![window.clone()], Mode::Window, false)
         .unwrap();
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_move(at(50, 300), false);
-    overlay.state.borrow_mut().on_down(at(50, 300));
-    overlay.state.borrow_mut().on_up(at(50, 300));
+    click_at(&mut overlay, at(50, 300));
     settle_frames(&mut overlay);
     // The Start bar shows the size recorded, the whole window's.
     let shown = {
@@ -138,16 +142,7 @@ fn a_window_partly_off_the_screen_is_judged_by_its_whole_size() {
     assert_eq!(shown, Some(snip_geometry::Size { w: 600, h: 420 }));
     let start = toolbar_button(&overlay, ControlId::RecStart);
     click_at(&mut overlay, start);
-    match overlay.take_result() {
-        Some((OverlayResult::Record(selection), _)) => assert_eq!(
-            selection,
-            crate::record_flow::RecordSelection::Window {
-                hwnd: window.id,
-                bounds: window.bounds,
-            }
-        ),
-        other => panic!("Start records the whole window, not {other:?}"),
-    }
+    assert_window_recorded(&mut overlay, &window);
 }
 
 /// Win+Shift+R in combined mode, Window mode: a click on a window too small to record says
@@ -172,30 +167,17 @@ fn instant_record_picks_a_window_after_one_too_small() {
         .show(frozen, vec![small, big.clone()], Mode::Window, false)
         .unwrap();
     settle_frames(&mut overlay);
-    let click = |overlay: &mut Overlay, p: Point| {
-        overlay.state.borrow_mut().on_move(p, false);
-        overlay.state.borrow_mut().on_down(p);
-        overlay.state.borrow_mut().on_up(p);
-        settle_frames(overlay);
-    };
-    click(&mut overlay, at(70, 70));
+    click_at(&mut overlay, at(70, 70));
+    settle_frames(&mut overlay);
     assert!(overlay.is_open());
     assert!(overlay.take_result().is_none());
     assert_eq!(
         toast_says(&overlay).as_deref(),
         Some("Select a bigger area")
     );
-    click(&mut overlay, at(600, 400));
-    match overlay.take_result() {
-        Some((OverlayResult::Record(selection), _)) => assert_eq!(
-            selection,
-            crate::record_flow::RecordSelection::Window {
-                hwnd: big.id,
-                bounds: big.bounds,
-            }
-        ),
-        other => panic!("the second click records the big window, not {other:?}"),
-    }
+    click_at(&mut overlay, at(600, 400));
+    settle_frames(&mut overlay);
+    assert_window_recorded(&mut overlay, &big);
 }
 
 /// A picked window's rectangle changed by a handle is a zone again: Start records the
@@ -204,24 +186,16 @@ fn instant_record_picks_a_window_after_one_too_small() {
 fn a_picked_window_resized_by_a_handle_records_the_zone() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     let frozen = grey_frozen(&mut overlay, &layout);
-    let window = WindowInfo {
-        id: 0x5_0a2c,
-        bounds: rect(100, 80, 700, 500),
-        title: "pattern".to_owned(),
-    };
+    let window = pattern_window(rect(100, 80, 700, 500));
     overlay.set_video(true, true);
     overlay
         .show(frozen, vec![window], Mode::Window, false)
         .unwrap();
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_move(at(300, 300), false);
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_up(at(300, 300));
+    click_at(&mut overlay, at(300, 300));
     settle_frames(&mut overlay);
     // The bottom-right handle, pulled in.
-    overlay.state.borrow_mut().on_down(at(699, 499));
-    overlay.state.borrow_mut().on_move(at(600, 400), true);
-    overlay.state.borrow_mut().on_up(at(600, 400));
+    pointer_drag(&overlay, at(699, 499), at(600, 400));
     settle_frames(&mut overlay);
     let (region, _, _) = selection_and_strip(&overlay);
     assert_ne!(region, Some(Region::Rect(rect(100, 80, 700, 500))));
@@ -252,9 +226,7 @@ fn start_leaves_the_capture_exclusion_alone() {
             .show(frozen, Vec::new(), Mode::Rectangle, false)
             .unwrap();
         settle_frames(&mut overlay);
-        overlay.state.borrow_mut().on_down(at(200, 200));
-        overlay.state.borrow_mut().on_move(at(800, 600), true);
-        overlay.state.borrow_mut().on_up(at(800, 600));
+        pointer_drag(&overlay, at(200, 200), at(800, 600));
         settle_frames(&mut overlay);
         let start = toolbar_button(&overlay, ControlId::RecStart);
         click_at(&mut overlay, start);
@@ -288,9 +260,7 @@ fn the_start_bar_s_sound_switches_turn_over_for_the_job() {
         .show(frozen, Vec::new(), Mode::Rectangle, false)
         .unwrap();
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
     settle_frames(&mut overlay);
     let switch = |overlay: &Overlay, id| {
         let state = overlay.state.borrow();
@@ -328,15 +298,10 @@ fn unified_overlay_record_button_starts_recording_selected_zone() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_video(true, false);
     overlay.set_unified_overlay(true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     settle_frames(&mut overlay);
     assert!(!overlay.on_record_side());
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
     settle_frames(&mut overlay);
     let record_btn = toolbar_button(&overlay, ControlId::RecordSelection);
     click_at(&mut overlay, record_btn);
@@ -352,35 +317,20 @@ fn unified_overlay_record_button_starts_recording_selected_zone() {
     }
 
     // Window mode: keyboard activation of RecordSelection records the picked window.
-    let window = WindowInfo {
-        id: 0x5_0a2c,
-        bounds: rect(100, 80, 700, 500),
-        title: "pattern".to_owned(),
-    };
+    let window = pattern_window(rect(100, 80, 700, 500));
     let frozen = grey_frozen(&mut overlay, &layout);
     overlay
         .show(frozen, vec![window.clone()], Mode::Window, false)
         .unwrap();
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_move(at(300, 300), false);
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_up(at(300, 300));
+    click_at(&mut overlay, at(300, 300));
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().session.as_mut().unwrap().focus = Some(ControlId::RecordSelection);
     assert!(overlay.state.borrow_mut().on_key(
         windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0,
         NO_MODS
     ));
-    match overlay.take_result() {
-        Some((OverlayResult::Record(selection), _)) => assert_eq!(
-            selection,
-            crate::record_flow::RecordSelection::Window {
-                hwnd: window.id,
-                bounds: window.bounds,
-            }
-        ),
-        other => panic!("Enter on focused RecordSelection records the window, not {other:?}"),
-    }
+    assert_window_recorded(&mut overlay, &window);
 }
 
 #[test]
@@ -403,10 +353,7 @@ fn unified_overlay_hides_record_for_freeform_and_when_recording_disabled() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_video(true, false);
     overlay.set_unified_overlay(true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Freeform, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Freeform, false);
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().on_down(at(200, 200));
     overlay.state.borrow_mut().on_move(at(400, 200), true);
@@ -422,14 +369,9 @@ fn unified_overlay_hides_record_for_freeform_and_when_recording_disabled() {
 
     // Rectangle mode with unified_overlay on but recording disabled: keeps standing selection, hides record.
     overlay.set_video(false, false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
     settle_frames(&mut overlay);
     assert!(overlay.is_open());
     assert!(!has_record(&overlay));
@@ -441,15 +383,10 @@ fn unified_overlay_tiny_selection_record_shows_select_bigger_toast() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_video(true, false);
     overlay.set_unified_overlay(true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     settle_frames(&mut overlay);
     // 11 x 401 pixels: below the minimum recording size.
-    overlay.state.borrow_mut().on_down(at(100, 100));
-    overlay.state.borrow_mut().on_move(at(110, 500), true);
-    overlay.state.borrow_mut().on_up(at(110, 500));
+    pointer_drag(&overlay, at(100, 100), at(110, 500));
     settle_frames(&mut overlay);
     assert!(overlay.is_open());
     let record_btn = toolbar_button(&overlay, ControlId::RecordSelection);
@@ -467,10 +404,7 @@ fn unified_overlay_hides_photo_video_switch_and_blocks_switching() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_video(true, false);
     overlay.set_unified_overlay(true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     settle_frames(&mut overlay);
     {
         let state = overlay.state.borrow();
@@ -491,10 +425,7 @@ fn unified_overlay_hides_photo_video_switch_and_blocks_switching() {
     // Explicit Win+Shift+R in combined mode opens instant-record: shows the red-dot Record
     // badge (no Photo/Video switch), and releasing a drag immediately starts recording.
     overlay.set_video(true, true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     settle_frames(&mut overlay);
     assert!(overlay.on_record_side());
     {
@@ -513,9 +444,7 @@ fn unified_overlay_hides_photo_video_switch_and_blocks_switching() {
         );
     }
     // Too-small drag in instant-record mode shows the toast and stays open for another drag.
-    overlay.state.borrow_mut().on_down(at(100, 100));
-    overlay.state.borrow_mut().on_move(at(108, 200), true);
-    overlay.state.borrow_mut().on_up(at(108, 200));
+    pointer_drag(&overlay, at(100, 100), at(108, 200));
     settle_frames(&mut overlay);
     assert!(overlay.is_open());
     assert!(overlay.take_result().is_none());
@@ -524,9 +453,7 @@ fn unified_overlay_hides_photo_video_switch_and_blocks_switching() {
         Some("Select a bigger area")
     );
     // Valid drag starts recording immediately on release (no Start bar click needed).
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(700, 500), true);
-    overlay.state.borrow_mut().on_up(at(700, 500));
+    pointer_drag(&overlay, at(200, 200), at(700, 500));
     assert!(matches!(
         overlay.take_result(),
         Some((OverlayResult::Record(_), _))
@@ -535,29 +462,28 @@ fn unified_overlay_hides_photo_video_switch_and_blocks_switching() {
     assert_eq!(overlay.take_record_bar_reveal_delay_ms(), 0);
 }
 
-#[test]
-fn combined_mode_prewarms_on_selection_and_uses_animated_handoff() {
+fn combined_selection_with_countdown() -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_video(true, false);
     overlay.set_unified_overlay(true);
     overlay.set_record_countdown(true);
     overlay.state.borrow_mut().animations_override = Some(true);
 
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     settle_frames(&mut overlay);
     // Before selecting a region, helper is not pre-warmed yet.
     assert!(!overlay.can_record_selection());
 
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
     settle_frames(&mut overlay);
     // Once a rectangle selection stands in combined mode, helper pre-warm is signalled.
     assert!(overlay.can_record_selection());
+    overlay
+}
 
+#[test]
+fn combined_mode_prewarms_on_selection_and_uses_animated_handoff() {
+    let mut overlay = combined_selection_with_countdown();
     let record_btn = toolbar_button(&overlay, ControlId::RecordSelection);
     click_at(&mut overlay, record_btn);
     assert!(matches!(
@@ -585,23 +511,7 @@ fn combined_mode_prewarms_on_selection_and_uses_animated_handoff() {
 
 #[test]
 fn cancel_record_hold_ends_morph_immediately_without_waiting_min_hold() {
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
-    overlay.set_video(true, false);
-    overlay.set_unified_overlay(true);
-    overlay.set_record_countdown(true);
-    overlay.state.borrow_mut().animations_override = Some(true);
-
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
-    settle_frames(&mut overlay);
-
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
-    settle_frames(&mut overlay);
-
+    let mut overlay = combined_selection_with_countdown();
     let record_btn = toolbar_button(&overlay, ControlId::RecordSelection);
     click_at(&mut overlay, record_btn);
     {
@@ -630,16 +540,11 @@ fn standard_mode_start_bar_uses_record_morph_and_reveal_delay() {
     overlay.set_record_countdown(true);
     overlay.state.borrow_mut().animations_override = Some(true);
 
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     settle_frames(&mut overlay);
     assert!(overlay.on_record_side());
 
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
     settle_frames(&mut overlay);
 
     let start_btn = toolbar_button(&overlay, ControlId::RecStart);
@@ -688,14 +593,9 @@ fn standard_mode_start_bar_uses_record_morph_and_reveal_delay() {
 
     // With animations off, Start hides immediately with reveal delay 0 and leaves WDA alone.
     overlay.state.borrow_mut().animations_override = Some(false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
     settle_frames(&mut overlay);
     let start_btn = toolbar_button(&overlay, ControlId::RecStart);
     click_at(&mut overlay, start_btn);
@@ -731,9 +631,7 @@ fn standard_mode_window_record_bar_target_matches_unclipped_bounds() {
         .show(frozen, vec![window], Mode::Window, false)
         .unwrap();
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_move(at(300, 300), false);
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_up(at(300, 300));
+    click_at(&mut overlay, at(300, 300));
     settle_frames(&mut overlay);
 
     let start_btn = toolbar_button(&overlay, ControlId::RecStart);
@@ -780,23 +678,16 @@ fn switch_video_preserves_hover_cancels_scan_hides_and_restores_ink_and_clears_o
     overlay.state.borrow_mut().animations_override = Some(true);
 
     // 1. Quick markup ON: standing selection with drawn ink + Scan text active.
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
 
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(700, 500), true);
-    overlay.state.borrow_mut().on_up(at(700, 500));
+    pointer_drag(&overlay, at(200, 200), at(700, 500));
     settle_frames(&mut overlay);
 
     // Draw a shape (stays selected) and record its corner + a handle point.
     let shapes = toolbar_button(&overlay, ControlId::Shapes);
     click_at(&mut overlay, shapes);
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_move(at(500, 400), true);
-    overlay.state.borrow_mut().on_up(at(500, 400));
+    pointer_drag(&overlay, at(300, 300), at(500, 400));
     settle_frames(&mut overlay);
     assert_eq!(objects(&overlay), 1);
     let shape_origin = {
@@ -956,9 +847,7 @@ fn switch_video_preserves_hover_cancels_scan_hides_and_restores_ink_and_clears_o
     // Also verify Pen tool active on Photo -> Video keeps Move cursor and ignores Ctrl+Z.
     let pen = toolbar_button(&overlay, ControlId::Pen);
     click_at(&mut overlay, pen);
-    overlay.state.borrow_mut().on_down(at(320, 320));
-    overlay.state.borrow_mut().on_move(at(420, 360), true);
-    overlay.state.borrow_mut().on_up(at(420, 360));
+    pointer_drag(&overlay, at(320, 320), at(420, 360));
     settle_frames(&mut overlay);
     assert_eq!(objects(&overlay), 2);
     overlay.state.borrow_mut().switch_video(true);
@@ -984,14 +873,9 @@ fn switch_video_preserves_hover_cancels_scan_hides_and_restores_ink_and_clears_o
 
     // 2. Quick markup OFF, Rectangle mode: Video -> Photo clears orphan standing selection.
     overlay.set_video(true, true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(700, 500), true);
-    overlay.state.borrow_mut().on_up(at(700, 500));
+    pointer_drag(&overlay, at(200, 200), at(700, 500));
     settle_frames(&mut overlay);
     assert!(selection_and_strip(&overlay).0.is_some());
 
@@ -1006,20 +890,14 @@ fn switch_video_preserves_hover_cancels_scan_hides_and_restores_ink_and_clears_o
     settle_frames(&mut overlay);
 
     // 3. Quick markup OFF, Window mode: Video -> Photo clears orphan Window selection.
-    let window = WindowInfo {
-        id: 0x5_0a2c,
-        bounds: rect(100, 80, 700, 500),
-        title: "pattern".to_owned(),
-    };
+    let window = pattern_window(rect(100, 80, 700, 500));
     overlay.set_video(true, true);
     let frozen = grey_frozen(&mut overlay, &layout);
     overlay
         .show(frozen, vec![window], Mode::Window, false)
         .unwrap();
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_move(at(300, 300), false);
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_up(at(300, 300));
+    click_at(&mut overlay, at(300, 300));
     settle_frames(&mut overlay);
     assert!(selection_and_strip(&overlay).0.is_some());
 
@@ -1045,10 +923,7 @@ fn unified_overlay_win_shift_r_with_fullscreen_mode_skips_showing_overlay() {
     overlay.set_full_screen_open_check(Some((GAME, true)));
     overlay.set_full_screen_app(Some(Some(bounds)));
 
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::FullScreen, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::FullScreen, false);
 
     // Never leaves a half-initialized session or triggers mid-show teardown.
     assert!(!overlay.is_open());

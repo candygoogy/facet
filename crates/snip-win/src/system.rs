@@ -2698,7 +2698,6 @@ fn run_win32_helper_job(job: ForegroundHelperJob) {
             let ok = run_restore_foreground_job(&req, &mut restore_ops);
             if !ok && req.token.is_live() {
                 tracing::warn!(
-                    target = req.target,
                     take_generation = req.take_generation,
                     "foreground helper: restore did not hand back foreground"
                 );
@@ -3092,7 +3091,7 @@ mod tests {
     }
 
     #[test]
-    fn recordings_folder_default_is_videos_screen_recordings() {
+    fn recording_paths_use_videos_by_default_and_create_named_folders_only_on_save() {
         let videos = videos_folder().unwrap();
         assert_eq!(
             recordings_path_in(&videos, "").unwrap(),
@@ -3103,23 +3102,13 @@ mod tests {
             .join("../../target/tmp/snip-win-recordings");
         let _ = std::fs::remove_dir_all(&parent);
         let named = parent.join("clips");
-        let got = recordings_folder(named.to_str().unwrap()).unwrap();
-        assert_eq!(got, named);
+        let setting = named.to_str().unwrap();
+        assert_eq!(recordings_path(setting).unwrap(), named);
+        assert!(!parent.exists(), "showing the path must not create it");
+        assert_eq!(recordings_folder(setting).unwrap(), named);
         assert!(named.is_dir());
-        assert!(recordings_folder("clips").is_err());
-    }
-
-    /// Showing where recordings go (the settings page) never makes the folder; only a save
-    /// does.
-    #[test]
-    fn resolving_the_recordings_folder_does_not_create_it() {
-        let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp/snip-win-recordings-resolve");
-        let _ = std::fs::remove_dir_all(&parent);
-        let named = parent.join("clips");
-        assert_eq!(recordings_path(named.to_str().unwrap()).unwrap(), named);
-        assert!(!parent.exists(), "nothing is made on the disk");
         assert!(recordings_path("clips").is_err());
+        assert!(recordings_folder("clips").is_err());
     }
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
@@ -3285,15 +3274,6 @@ mod tests {
         };
         assert!(!windowed.is_full_screen_game());
 
-        assert!(is_non_game_exe(
-            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-        ));
-        assert!(is_non_game_exe(
-            r"C:\Program Files\Google\Chrome\Application\CHROME.EXE"
-        ));
-        assert!(is_non_game_exe(
-            r"C:\Users\u\AppData\Local\Programs\Zed\Zed.exe"
-        ));
         assert!(!is_non_game_exe(
             r"D:\Riot Games\VALORANT\live\ShooterGame\Binaries\Win64\VALORANT-Win64-Shipping.exe"
         ));
@@ -3303,6 +3283,9 @@ mod tests {
         // Full-screen video, calls, documents and script windows are not games either
         // (backlog 2026-12-10: game mode hid the saved-clip card over one of these).
         for app in [
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Google\Chrome\Application\CHROME.EXE",
+            r"C:\Users\u\AppData\Local\Programs\Zed\Zed.exe",
             r"C:\Program Files\VideoLAN\VLC\vlc.exe",
             r"C:\Program Files\mpv\mpv.exe",
             r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\ms-teams.exe",
@@ -3320,28 +3303,15 @@ mod tests {
     }
 
     #[test]
-    fn clip_traps_pointer_detects_center_pin() {
+    fn only_a_small_nonempty_clip_traps_the_pointer() {
         let monitor = rect(0, 0, 3840, 2160);
-        let pin = rect(1920, 1080, 1921, 1081);
-        assert!(clip_traps_pointer(pin, monitor));
-    }
-
-    #[test]
-    fn clip_traps_pointer_detects_small_fps_box() {
-        let monitor = rect(0, 0, 1920, 1080);
-        let box_rect = rect(928, 508, 992, 572);
-        assert!(clip_traps_pointer(box_rect, monitor));
-    }
-
-    #[test]
-    fn clip_traps_pointer_ignores_full_monitor_clip() {
-        let monitor = rect(2560, 0, 6400, 2160);
-        assert!(!clip_traps_pointer(monitor, monitor));
-    }
-
-    #[test]
-    fn clip_traps_pointer_ignores_virtual_desktop_and_empty() {
-        let monitor = rect(0, 0, 3840, 2160);
+        assert!(clip_traps_pointer(rect(1920, 1080, 1921, 1081), monitor));
+        assert!(clip_traps_pointer(
+            rect(928, 508, 992, 572),
+            rect(0, 0, 1920, 1080)
+        ));
+        let secondary = rect(2560, 0, 6400, 2160);
+        assert!(!clip_traps_pointer(secondary, secondary));
         assert!(!clip_traps_pointer(rect(0, 0, 7680, 2160), monitor));
         assert!(!clip_traps_pointer(rect(0, 0, 0, 0), monitor));
         assert!(!clip_traps_pointer(rect(100, 100, 50, 50), monitor));
@@ -3444,6 +3414,29 @@ mod tests {
         assert_eq!(fast, full);
     }
 
+    const OVERLAY: isize = 0x1001;
+    const GAME: isize = 0x2002;
+    const OTHER: isize = 0x3003;
+
+    fn foreground_request(token: ForegroundToken, wparam: usize) -> ForegroundRequest {
+        ForegroundRequest {
+            hwnd: OVERLAY,
+            msg: 0x8000,
+            wparam,
+            expected_foreground: GAME,
+            token,
+            reply: ForegroundReplySlot::new(),
+            restore_revoke: None,
+            over_game: true,
+        }
+    }
+
+    #[derive(PartialEq, Eq)]
+    enum ForegroundStep {
+        Attach,
+        Backoff(usize),
+    }
+
     struct MockForegroundOps<F> {
         foreground: isize,
         visible: bool,
@@ -3452,25 +3445,25 @@ mod tests {
         detach_calls: usize,
         set_calls: usize,
         sleeps: usize,
-        on_sleep: F,
+        on_step: F,
     }
 
-    impl<F: FnMut(&mut isize, &mut bool, usize)> MockForegroundOps<F> {
-        fn new(foreground: isize, visible: bool, set_results: Vec<bool>, on_sleep: F) -> Self {
+    impl<F: FnMut(&mut isize, &mut bool, ForegroundStep)> MockForegroundOps<F> {
+        fn new(foreground: isize, set_results: Vec<bool>, on_step: F) -> Self {
             Self {
                 foreground,
-                visible,
+                visible: true,
                 set_results,
                 attach_calls: 0,
                 detach_calls: 0,
                 set_calls: 0,
                 sleeps: 0,
-                on_sleep,
+                on_step,
             }
         }
     }
 
-    impl<F: FnMut(&mut isize, &mut bool, usize)> ForegroundOps for MockForegroundOps<F> {
+    impl<F: FnMut(&mut isize, &mut bool, ForegroundStep)> ForegroundOps for MockForegroundOps<F> {
         fn get_foreground(&mut self) -> isize {
             self.foreground
         }
@@ -3490,6 +3483,11 @@ mod tests {
         fn attach_thread_input(&mut self, _from: u32, _to: u32, attach: bool) -> bool {
             if attach {
                 self.attach_calls += 1;
+                (self.on_step)(
+                    &mut self.foreground,
+                    &mut self.visible,
+                    ForegroundStep::Attach,
+                );
             } else {
                 self.detach_calls += 1;
             }
@@ -3511,27 +3509,20 @@ mod tests {
 
         fn sleep(&mut self, _d: std::time::Duration) {
             self.sleeps += 1;
-            (self.on_sleep)(&mut self.foreground, &mut self.visible, self.sleeps);
+            (self.on_step)(
+                &mut self.foreground,
+                &mut self.visible,
+                ForegroundStep::Backoff(self.sleeps),
+            );
         }
     }
 
     #[test]
     fn foreground_helper_cancellation_during_backoff_never_switches_foreground() {
-        const OVERLAY: isize = 0x1001;
-        const GAME: isize = 0x2002;
         let gate = ForegroundGate::new();
-        let req = ForegroundRequest {
-            hwnd: OVERLAY,
-            msg: 0x8000,
-            wparam: 1,
-            expected_foreground: GAME,
-            token: gate.next_token(),
-            reply: ForegroundReplySlot::new(),
-            restore_revoke: None,
-            over_game: true,
-        };
-        let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |_, _, n| {
-            if n == 1 {
+        let req = foreground_request(gate.next_token(), 1);
+        let mut ops = MockForegroundOps::new(GAME, vec![false, true], |_, _, step| {
+            if step == ForegroundStep::Backoff(1) {
                 gate.cancel();
             }
         });
@@ -3550,44 +3541,35 @@ mod tests {
         assert!(!outcome.post);
     }
 
-    #[test]
-    fn foreground_helper_aborts_if_foreground_changes_or_target_hides_during_backoff() {
-        const OVERLAY: isize = 0x1001;
-        const GAME: isize = 0x2002;
-        const OTHER: isize = 0x3003;
-
-        // 1. User Alt+Tabs to OTHER during backoff: retry must not steal focus from OTHER.
-        let gate = ForegroundGate::new();
+    /// A foreign foreground observed at either step must survive in the reply and prevent restore.
+    #[track_caller]
+    fn switch_to_other(gate: &ForegroundGate, wparam: usize, when: ForegroundStep) {
         let revoke = RestoreRevoke::new();
         let req = ForegroundRequest {
-            hwnd: OVERLAY,
-            msg: 0x8000,
-            wparam: 1,
-            expected_foreground: GAME,
-            token: gate.next_token(),
-            reply: ForegroundReplySlot::new(),
             restore_revoke: Some(revoke.clone()),
-            over_game: true,
+            ..foreground_request(gate.next_token(), wparam)
         };
-        let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |fg, _, n| {
-            if n == 1 {
+        let (results, attempts) = match when {
+            ForegroundStep::Attach => (vec![true], 0),
+            ForegroundStep::Backoff(_) => (vec![false, true], 1),
+        };
+        let mut ops = MockForegroundOps::new(GAME, results, |fg, _, step| {
+            if step == when {
                 *fg = OTHER;
             }
         });
         let outcome = run_foreground_helper_job(&req, &mut ops);
         assert_eq!(ops.attach_calls, 1);
-        assert_eq!(ops.set_calls, 1);
+        assert_eq!(ops.detach_calls, 1);
+        assert_eq!(ops.set_calls, attempts, "must never switch back from OTHER");
         assert_eq!(ops.foreground, OTHER);
         assert!(!outcome.set);
         assert!(outcome.post);
         assert!(
             revoke.is_revoked(),
-            "foreign observation during backoff must permanently revoke session restore"
+            "the switch must revoke session restore"
         );
-        assert_eq!(
-            outcome.observed_foreground, OTHER,
-            "worker must preserve foreign HWND seen during backoff"
-        );
+        assert_eq!(outcome.observed_foreground, OTHER);
         assert_eq!(
             req.reply.load(),
             Some(ForegroundReply {
@@ -3595,22 +3577,19 @@ mod tests {
                 observed: [GAME, OTHER].into(),
                 observed_foreground: OTHER,
             }),
-            "reply slot must expose every observed HWND including the foreign switch"
+            "the reply must include both observed windows"
         );
+    }
 
-        // 2. Target becomes hidden during backoff: retry must not attach or switch.
-        let req = ForegroundRequest {
-            hwnd: OVERLAY,
-            msg: 0x8000,
-            wparam: 2,
-            expected_foreground: GAME,
-            token: gate.next_token(),
-            reply: ForegroundReplySlot::new(),
-            restore_revoke: None,
-            over_game: true,
-        };
-        let mut ops = MockForegroundOps::new(GAME, true, vec![false, true], |_, vis, n| {
-            if n == 1 {
+    #[test]
+    fn foreground_helper_aborts_if_foreground_changes_or_target_hides_during_backoff() {
+        let gate = ForegroundGate::new();
+        switch_to_other(&gate, 1, ForegroundStep::Backoff(1));
+
+        // Target becomes hidden during backoff: retry must not attach or switch.
+        let req = foreground_request(gate.next_token(), 2);
+        let mut ops = MockForegroundOps::new(GAME, vec![false, true], |_, vis, step| {
+            if step == ForegroundStep::Backoff(1) {
                 *vis = false;
             }
         });
@@ -3620,20 +3599,11 @@ mod tests {
         assert_eq!(ops.foreground, GAME);
         assert!(!outcome.set);
 
-        // 3. Queued job already cancelled before attempt 0: zero attaches, zero switches.
+        // Queued job already cancelled before attempt 0: zero attaches, zero switches.
         let token = gate.next_token();
         gate.cancel();
-        let req = ForegroundRequest {
-            hwnd: OVERLAY,
-            msg: 0x8000,
-            wparam: 3,
-            expected_foreground: GAME,
-            token,
-            reply: ForegroundReplySlot::new(),
-            restore_revoke: None,
-            over_game: true,
-        };
-        let mut ops = MockForegroundOps::new(GAME, true, vec![true], |_, _, _| {});
+        let req = foreground_request(token, 3);
+        let mut ops = MockForegroundOps::new(GAME, vec![true], |_, _, _| {});
         let outcome = run_foreground_helper_job(&req, &mut ops);
         assert_eq!(ops.attach_calls, 0);
         assert_eq!(ops.set_calls, 0);
@@ -3643,77 +3613,14 @@ mod tests {
 
     #[test]
     fn foreground_helper_rechecks_after_attach_and_always_detaches() {
-        const OVERLAY: isize = 0x1001;
-        const GAME: isize = 0x2002;
-        const OTHER: isize = 0x3003;
-
-        struct AttachMutationOps<F: FnMut(&mut isize, &mut bool)> {
-            foreground: isize,
-            visible: bool,
-            attach_calls: usize,
-            detach_calls: usize,
-            set_calls: usize,
-            on_attach: F,
-        }
-
-        impl<F: FnMut(&mut isize, &mut bool)> ForegroundOps for AttachMutationOps<F> {
-            fn get_foreground(&mut self) -> isize {
-                self.foreground
-            }
-
-            fn is_window_visible(&mut self, _hwnd: isize) -> bool {
-                self.visible
-            }
-
-            fn window_thread(&mut self, hwnd: isize) -> u32 {
-                if hwnd == 0 { 0 } else { 42 }
-            }
-
-            fn current_thread(&self) -> u32 {
-                99
-            }
-
-            fn attach_thread_input(&mut self, _from: u32, _to: u32, attach: bool) -> bool {
-                if attach {
-                    self.attach_calls += 1;
-                    (self.on_attach)(&mut self.foreground, &mut self.visible);
-                } else {
-                    self.detach_calls += 1;
-                }
-                true
-            }
-
-            fn set_foreground(&mut self, hwnd: isize) -> bool {
-                self.set_calls += 1;
-                self.foreground = hwnd;
-                true
-            }
-
-            fn sleep(&mut self, _d: std::time::Duration) {}
-        }
-
-        // 1. Token cancelled while AttachThreadInput is in flight: never switch, always detach.
+        // Token cancelled while AttachThreadInput is in flight: never switch, always detach.
         let gate = ForegroundGate::new();
-        let req = ForegroundRequest {
-            hwnd: OVERLAY,
-            msg: 0x8000,
-            wparam: 1,
-            expected_foreground: GAME,
-            token: gate.next_token(),
-            reply: ForegroundReplySlot::new(),
-            restore_revoke: None,
-            over_game: true,
-        };
-        let mut ops = AttachMutationOps {
-            foreground: GAME,
-            visible: true,
-            attach_calls: 0,
-            detach_calls: 0,
-            set_calls: 0,
-            on_attach: |_, _| {
+        let req = foreground_request(gate.next_token(), 1);
+        let mut ops = MockForegroundOps::new(GAME, vec![true], |_, _, step| {
+            if step == ForegroundStep::Attach {
                 gate.cancel();
-            },
-        };
+            }
+        });
         let outcome = run_foreground_helper_job(&req, &mut ops);
         assert_eq!(ops.attach_calls, 1);
         assert_eq!(ops.detach_calls, 1, "must always detach after abort");
@@ -3725,75 +3632,16 @@ mod tests {
         assert!(!outcome.set);
         assert!(!outcome.post);
 
-        // 2. Foreground changes to OTHER inside AttachThreadInput: never steal from OTHER, always detach.
-        let gate = ForegroundGate::new();
-        let revoke = RestoreRevoke::new();
-        let req = ForegroundRequest {
-            hwnd: OVERLAY,
-            msg: 0x8000,
-            wparam: 2,
-            expected_foreground: GAME,
-            token: gate.next_token(),
-            reply: ForegroundReplySlot::new(),
-            restore_revoke: Some(revoke.clone()),
-            over_game: true,
-        };
-        let mut ops = AttachMutationOps {
-            foreground: GAME,
-            visible: true,
-            attach_calls: 0,
-            detach_calls: 0,
-            set_calls: 0,
-            on_attach: |fg, _| {
-                *fg = OTHER;
-            },
-        };
-        let outcome = run_foreground_helper_job(&req, &mut ops);
-        assert_eq!(ops.attach_calls, 1);
-        assert_eq!(ops.detach_calls, 1);
-        assert_eq!(
-            ops.set_calls, 0,
-            "foreign foreground change during attach must abort before SetForegroundWindow"
-        );
-        assert_eq!(ops.foreground, OTHER);
-        assert!(!outcome.set);
-        assert!(outcome.post);
-        assert!(revoke.is_revoked());
-        assert_eq!(
-            outcome.observed_foreground, OTHER,
-            "worker must preserve foreign HWND seen during attach"
-        );
-        assert_eq!(
-            req.reply.load(),
-            Some(ForegroundReply {
-                set: false,
-                observed: [GAME, OTHER].into(),
-                observed_foreground: OTHER,
-            })
-        );
+        switch_to_other(&ForegroundGate::new(), 2, ForegroundStep::Attach);
 
-        // 3. Target hides inside AttachThreadInput: never switch, always detach.
+        // Target hides inside AttachThreadInput: never switch, always detach.
         let gate = ForegroundGate::new();
-        let req = ForegroundRequest {
-            hwnd: OVERLAY,
-            msg: 0x8000,
-            wparam: 3,
-            expected_foreground: GAME,
-            token: gate.next_token(),
-            reply: ForegroundReplySlot::new(),
-            restore_revoke: None,
-            over_game: true,
-        };
-        let mut ops = AttachMutationOps {
-            foreground: GAME,
-            visible: true,
-            attach_calls: 0,
-            detach_calls: 0,
-            set_calls: 0,
-            on_attach: |_, vis| {
+        let req = foreground_request(gate.next_token(), 3);
+        let mut ops = MockForegroundOps::new(GAME, vec![true], |_, vis, step| {
+            if step == ForegroundStep::Attach {
                 *vis = false;
-            },
-        };
+            }
+        });
         let outcome = run_foreground_helper_job(&req, &mut ops);
         assert_eq!(ops.attach_calls, 1);
         assert_eq!(ops.detach_calls, 1);
@@ -3808,13 +3656,8 @@ mod tests {
     fn restore_foreground_helper_respects_cancellation_and_ownership() {
         use std::time::{Duration, Instant};
 
-        const OVERLAY: isize = 0x1001;
-        const GAME: isize = 0x2002;
-        const OTHER: isize = 0x3003;
-
         struct MockRestoreOps {
             foreground: isize,
-            restorable: bool,
             set_calls: usize,
             now: Instant,
         }
@@ -3825,7 +3668,7 @@ mod tests {
             }
 
             fn is_window_restorable(&mut self, _hwnd: isize) -> bool {
-                self.restorable
+                true
             }
 
             fn set_foreground(&mut self, hwnd: isize) -> bool {
@@ -3840,33 +3683,29 @@ mod tests {
         }
 
         let t0 = Instant::now();
-        let make_req = |target: isize,
-                        allow_none_until: Option<Instant>,
-                        token: ForegroundToken,
-                        restore_revoke: RestoreRevoke| {
-            RestoreForegroundRequest {
-                target,
-                expected_ours: vec![OVERLAY],
-                allow_none_until,
-                take_generation: 1,
-                notify_hwnd: 0,
-                msg: 0,
-                wparam: 0,
-                token,
-                reply: RestoreReplySlot::new(),
-                restore_revoke,
-            }
+        let deadline = Some(t0 + Duration::from_millis(80));
+        let restore_ops = |foreground| MockRestoreOps {
+            foreground,
+            set_calls: 0,
+            now: t0,
+        };
+        let make_req = |allow_none_until, token, restore_revoke| RestoreForegroundRequest {
+            target: GAME,
+            expected_ours: vec![OVERLAY],
+            allow_none_until,
+            take_generation: 1,
+            notify_hwnd: 0,
+            msg: 0,
+            wparam: 0,
+            token,
+            reply: RestoreReplySlot::new(),
+            restore_revoke,
         };
 
         // 1. Live token while our overlay still holds foreground -> restores GAME.
         let gate = ForegroundGate::new();
-        let req = make_req(GAME, None, gate.next_token(), RestoreRevoke::new());
-        let mut ops = MockRestoreOps {
-            foreground: OVERLAY,
-            restorable: true,
-            set_calls: 0,
-            now: t0,
-        };
+        let req = make_req(None, gate.next_token(), RestoreRevoke::new());
+        let mut ops = restore_ops(OVERLAY);
         assert!(run_restore_foreground_job(&req, &mut ops));
         assert_eq!(ops.set_calls, 1);
         assert_eq!(ops.foreground, GAME);
@@ -3881,18 +3720,8 @@ mod tests {
         // 2. Cancelled token (new acquisition or success) -> never steals focus back to GAME.
         let token = gate.next_token();
         gate.cancel();
-        let req = make_req(
-            GAME,
-            Some(t0 + Duration::from_millis(80)),
-            token,
-            RestoreRevoke::new(),
-        );
-        let mut ops = MockRestoreOps {
-            foreground: OVERLAY,
-            restorable: true,
-            set_calls: 0,
-            now: t0,
-        };
+        let req = make_req(deadline, token, RestoreRevoke::new());
+        let mut ops = restore_ops(OVERLAY);
         assert!(!run_restore_foreground_job(&req, &mut ops));
         assert_eq!(ops.set_calls, 0);
 
@@ -3900,18 +3729,8 @@ mod tests {
         //    OTHER in `reply.observed`, and permanently revokes `restore_revoke` so even a
         //    subsequent live null-allowance restore for the same session cannot fire.
         let session_revoke = RestoreRevoke::new();
-        let req = make_req(
-            GAME,
-            Some(t0 + Duration::from_millis(80)),
-            gate.next_token(),
-            session_revoke.clone(),
-        );
-        let mut ops = MockRestoreOps {
-            foreground: OTHER,
-            restorable: true,
-            set_calls: 0,
-            now: t0,
-        };
+        let req = make_req(deadline, gate.next_token(), session_revoke.clone());
+        let mut ops = restore_ops(OTHER);
         assert!(!run_restore_foreground_job(&req, &mut ops));
         assert_eq!(ops.set_calls, 0);
         assert_eq!(ops.foreground, OTHER);
@@ -3923,12 +3742,7 @@ mod tests {
             })
         );
         assert!(session_revoke.is_revoked());
-        let follow_up_null = make_req(
-            GAME,
-            Some(t0 + Duration::from_millis(80)),
-            gate.next_token(),
-            session_revoke,
-        );
+        let follow_up_null = make_req(deadline, gate.next_token(), session_revoke);
         ops.foreground = 0;
         ops.now = t0 + Duration::from_millis(20);
         assert!(
@@ -3939,22 +3753,12 @@ mod tests {
 
         // 4. Null foreground (0) is allowed ONLY within the bounded `allow_none_until` window:
         //    disallowed when None, disallowed once expired, allowed before expiry.
-        let req_disallow = make_req(GAME, None, gate.next_token(), RestoreRevoke::new());
-        let mut ops = MockRestoreOps {
-            foreground: 0,
-            restorable: true,
-            set_calls: 0,
-            now: t0,
-        };
+        let req_disallow = make_req(None, gate.next_token(), RestoreRevoke::new());
+        let mut ops = restore_ops(0);
         assert!(!run_restore_foreground_job(&req_disallow, &mut ops));
         assert_eq!(ops.set_calls, 0);
 
-        let req_expired = make_req(
-            GAME,
-            Some(t0 + Duration::from_millis(80)),
-            gate.next_token(),
-            RestoreRevoke::new(),
-        );
+        let req_expired = make_req(deadline, gate.next_token(), RestoreRevoke::new());
         ops.now = t0 + Duration::from_millis(81);
         assert!(
             !run_restore_foreground_job(&req_expired, &mut ops),
@@ -3962,12 +3766,7 @@ mod tests {
         );
         assert_eq!(ops.set_calls, 0);
 
-        let req_within = make_req(
-            GAME,
-            Some(t0 + Duration::from_millis(80)),
-            gate.next_token(),
-            RestoreRevoke::new(),
-        );
+        let req_within = make_req(deadline, gate.next_token(), RestoreRevoke::new());
         ops.now = t0 + Duration::from_millis(40);
         assert!(run_restore_foreground_job(&req_within, &mut ops));
         assert_eq!(ops.set_calls, 1);
@@ -4059,7 +3858,6 @@ mod tests {
 
     #[test]
     fn desktop_foreground_helper_is_single_shot_without_backoff_or_reply_lock() {
-        const OVERLAY: isize = 0x1001;
         const DESKTOP_A: isize = 0x2002;
         const DESKTOP_B: isize = 0x3003;
 
@@ -4067,16 +3865,11 @@ mod tests {
         //    expected_foreground abort, retries, sleeps, or reply-slot writes.
         let gate = ForegroundGate::new();
         let req = ForegroundRequest {
-            hwnd: OVERLAY,
-            msg: 0x8000,
-            wparam: 1,
             expected_foreground: DESKTOP_A,
-            token: gate.next_token(),
-            reply: ForegroundReplySlot::new(),
-            restore_revoke: None,
             over_game: false,
+            ..foreground_request(gate.next_token(), 1)
         };
-        let mut ops = MockForegroundOps::new(DESKTOP_B, true, vec![true], |_, _, _| {});
+        let mut ops = MockForegroundOps::new(DESKTOP_B, vec![true], |_, _, _| {});
         let outcome = run_foreground_helper_job(&req, &mut ops);
         assert!(outcome.set);
         assert!(outcome.post);
@@ -4093,16 +3886,11 @@ mod tests {
         let cancelled = gate.next_token();
         gate.cancel();
         let req_cancelled = ForegroundRequest {
-            hwnd: OVERLAY,
-            msg: 0x8000,
-            wparam: 2,
             expected_foreground: DESKTOP_A,
-            token: cancelled,
-            reply: ForegroundReplySlot::new(),
-            restore_revoke: None,
             over_game: false,
+            ..foreground_request(cancelled, 2)
         };
-        let mut ops = MockForegroundOps::new(DESKTOP_B, true, vec![true], |_, _, _| {});
+        let mut ops = MockForegroundOps::new(DESKTOP_B, vec![true], |_, _, _| {});
         let outcome = run_foreground_helper_job(&req_cancelled, &mut ops);
         assert!(!outcome.set);
         assert!(!outcome.post);
@@ -4113,9 +3901,6 @@ mod tests {
     fn foreground_helper_pool_moves_new_jobs_off_stalled_worker_and_reclaims_on_unblock() {
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
-
-        const OVERLAY: isize = 0x1001;
-        const GAME: isize = 0x2002;
 
         struct StallableTakeOps {
             stall_gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
@@ -4206,14 +3991,8 @@ mod tests {
         // 1. Job 1 (game) stalls inside AttachThreadInput on worker epoch 1.
         let gate1 = ForegroundGate::new();
         let req1 = ForegroundRequest {
-            hwnd: OVERLAY,
             msg: 0x8001,
-            wparam: 1,
-            expected_foreground: GAME,
-            token: gate1.next_token(),
-            reply: ForegroundReplySlot::new(),
-            restore_revoke: None,
-            over_game: true,
+            ..foreground_request(gate1.next_token(), 1)
         };
         assert!(helper.enqueue_take(req1));
         entered_rx
@@ -4227,14 +4006,9 @@ mod tests {
         gate1.cancel();
         let gate2 = ForegroundGate::new();
         let req2 = ForegroundRequest {
-            hwnd: OVERLAY,
             msg: 0x8001,
-            wparam: 2,
-            expected_foreground: GAME,
-            token: gate2.next_token(),
-            reply: ForegroundReplySlot::new(),
-            restore_revoke: None,
             over_game: false,
+            ..foreground_request(gate2.next_token(), 2)
         };
         assert!(helper.enqueue_take(req2));
         let post2 = posted_rx
@@ -4248,14 +4022,8 @@ mod tests {
         fg.store(GAME, Ordering::SeqCst);
         let gate3 = ForegroundGate::new();
         let req3 = ForegroundRequest {
-            hwnd: OVERLAY,
             msg: 0x8001,
-            wparam: 3,
-            expected_foreground: GAME,
-            token: gate3.next_token(),
-            reply: ForegroundReplySlot::new(),
-            restore_revoke: None,
-            over_game: true,
+            ..foreground_request(gate3.next_token(), 3)
         };
         assert!(helper.enqueue_take(req3));
         let post3 = posted_rx
@@ -4297,14 +4065,8 @@ mod tests {
         fg.store(GAME, Ordering::SeqCst);
         let live_gate = ForegroundGate::new();
         assert!(helper2.enqueue_take(ForegroundRequest {
-            hwnd: OVERLAY,
             msg: 0x8002,
-            wparam: 10,
-            expected_foreground: GAME,
-            token: live_gate.next_token(),
-            reply: ForegroundReplySlot::new(),
-            restore_revoke: None,
-            over_game: true,
+            ..foreground_request(live_gate.next_token(), 10)
         }));
         entered2_rx
             .recv_timeout(Duration::from_secs(2))
@@ -4313,14 +4075,9 @@ mod tests {
         // Live job 10 hung past 25 ms -> desktop job 11 moves to epoch 2!
         let next_gate = ForegroundGate::new();
         assert!(helper2.enqueue_take(ForegroundRequest {
-            hwnd: OVERLAY,
             msg: 0x8002,
-            wparam: 11,
-            expected_foreground: GAME,
-            token: next_gate.next_token(),
-            reply: ForegroundReplySlot::new(),
-            restore_revoke: None,
             over_game: false,
+            ..foreground_request(next_gate.next_token(), 11)
         }));
         assert_eq!(
             posted2_rx.recv_timeout(Duration::from_secs(2)).unwrap(),

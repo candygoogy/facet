@@ -885,7 +885,10 @@ impl Recorder {
     ) -> Vec<Ending> {
         // An OpenClip that did not reach a helper (one ending as it was asked).
         if clip && !matches!(reply, Ok(VideoReply::Ok | VideoReply::State { .. })) {
-            warn!(?reply, "clip: the helper did not open it");
+            warn!(
+                transport_error = reply.is_err(),
+                "clip: the helper did not open it"
+            );
             return vec![Ending::Toast {
                 problem: true,
                 text: CANNOT_OPEN,
@@ -905,8 +908,8 @@ impl Recorder {
                     Vec::new()
                 }
             }
-            Ok(VideoReply::Refused { reason }) => {
-                warn!(reason, start, "record: the helper refused a request");
+            Ok(VideoReply::Refused { .. }) => {
+                warn!(start, "record: the helper refused a request");
                 self.start_failed(child, start)
             }
             Err(e) => {
@@ -1257,11 +1260,7 @@ mod tests {
     /// old and keeps a newer one, and a folder inside it with what is in that.
     #[test]
     fn the_temporary_folder_loses_only_files_over_a_day_old() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap();
-        let dir = root.join("target").join("tmp").join("record-sweep");
+        let dir = record_path("sweep");
         let _ = std::fs::remove_dir_all(&dir);
         let inner = dir.join("inner");
         assert!(std::fs::create_dir_all(&inner).is_ok());
@@ -1286,6 +1285,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Recording jobs require a path without parent components.
+    fn record_path(tag: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join("target")
+            .join("tmp")
+            .join(format!("record-{tag}"))
+    }
+
     fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
         Rect {
             left,
@@ -1295,29 +1305,23 @@ mod tests {
         }
     }
 
+    fn zone(zone: Rect) -> RecordSelection {
+        RecordSelection::Zone {
+            zone,
+            monitors: vec![r(0, 0, 1920, 1080)],
+        }
+    }
+
     #[test]
     fn a_zone_on_no_monitor_or_too_small_is_refused() {
-        let monitors = vec![r(0, 0, 1920, 1080)];
-        let off = RecordSelection::Zone {
-            zone: r(2000, 0, 2400, 400),
-            monitors: monitors.clone(),
-        };
+        let off = zone(r(2000, 0, 2400, 400));
         assert_eq!(target_for(&off), Err(RecordRefusal::ZoneTooSmall));
         // 49 wide is 48 once even; 47 high rounds down to 46, below the minimum height.
-        let thin = RecordSelection::Zone {
-            zone: r(0, 0, 49, 47),
-            monitors: monitors.clone(),
-        };
+        let thin = zone(r(0, 0, 49, 47));
         assert_eq!(target_for(&thin), Err(RecordRefusal::ZoneTooSmall));
-        let narrow = RecordSelection::Zone {
-            zone: r(0, 0, 47, 49),
-            monitors: monitors.clone(),
-        };
+        let narrow = zone(r(0, 0, 47, 49));
         assert_eq!(target_for(&narrow), Err(RecordRefusal::ZoneTooSmall));
-        let min_ok = RecordSelection::Zone {
-            zone: r(0, 0, 49, 49),
-            monitors,
-        };
+        let min_ok = zone(r(0, 0, 49, 49));
         assert!(target_for(&min_ok).is_ok());
     }
 
@@ -1325,12 +1329,7 @@ mod tests {
     /// `Finished` does not set the recording going again.
     #[test]
     fn an_answer_handled_after_a_newer_report_is_not_applied() {
-        let mut r = Recorder::new(
-            Box::new(|_| Err(snip_win::WinError::new("none", 1))),
-            "pipe".into(),
-            Vec::new(),
-            Arc::new(|_| {}),
-        );
+        let mut r = quiet_recorder();
         r.phase = Phase::Live(RecState::Recording {
             elapsed_ms: 2000,
             mic: MicState::Off,
@@ -1355,12 +1354,7 @@ mod tests {
     /// and is idle, not stuck "starting" behind the adoption that the answer brings.
     #[test]
     fn a_start_refused_by_a_helper_being_adopted_ends_the_recording() {
-        let mut r = Recorder::new(
-            Box::new(|_| Err(snip_win::WinError::new("none", 1))),
-            "pipe".into(),
-            Vec::new(),
-            Arc::new(|_| {}),
-        );
+        let mut r = quiet_recorder();
         r.serial = 1;
         r.phase = Phase::Starting;
         assert!(r.on_exit(1, u32::from(HELPER_FORWARDED_EXIT)).is_empty());
@@ -1389,12 +1383,7 @@ mod tests {
             title: NO_MEDIA_TITLE,
             line: NO_MEDIA,
         }];
-        let mut r = Recorder::new(
-            Box::new(|_| Err(snip_win::WinError::new("none", 1))),
-            "pipe".into(),
-            Vec::new(),
-            Arc::new(|_| {}),
-        );
+        let mut r = quiet_recorder();
         r.serial = 1;
         r.phase = Phase::Starting;
         assert_eq!(r.on_exit(1, DLL_NOT_FOUND_EXIT), no_media);
@@ -1466,27 +1455,11 @@ mod tests {
     #[test]
     fn a_clip_opened_for_review_with_auto_save_off_is_not_auto_copied() {
         let mut a = Ahead::new("review-no-copy");
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap();
-        let dir = root
-            .join("target")
-            .join("tmp")
-            .join("record-review-no-copy");
+        let dir = record_path("review-no-copy");
         let _ = std::fs::remove_dir_all(&dir);
         let mut settings = Settings::default();
         settings.recording.auto_save = false;
-        let selection = RecordSelection::Zone {
-            zone: r(0, 0, 400, 300),
-            monitors: vec![r(0, 0, 1920, 1080)],
-        };
-        let data = dir.join("data");
-        assert_eq!(
-            a.recorder
-                .start(&settings, &data, "s", selection, RecordOptions::default()),
-            Ok(())
-        );
+        a.start_zone(&settings, &dir.join("data"));
         let VideoRequest::Start { job } = a.next_request() else {
             panic!("no job sent");
         };
@@ -1572,6 +1545,16 @@ mod tests {
             }
         }
 
+        #[track_caller]
+        fn start_zone(&mut self, settings: &Settings, data: &Path) {
+            let selection = zone(r(0, 0, 400, 300));
+            assert_eq!(
+                self.recorder
+                    .start(settings, data, "s", selection, RecordOptions::default()),
+                Ok(())
+            );
+        }
+
         fn starts(&self) -> u32 {
             *self.starts.lock().unwrap()
         }
@@ -1624,25 +1607,11 @@ mod tests {
         a.no_launch();
         assert_eq!(a.starts(), 1);
 
-        // The repository's own folder, with no `..` in it: the job's paths are checked.
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap();
-        let dir = root.join("target").join("tmp").join("record-ahead");
+        let dir = record_path("ahead");
         let _ = std::fs::remove_dir_all(&dir);
         let mut settings = Settings::default();
         settings.recording.folder = dir.join("videos").to_string_lossy().into_owned();
-        let selection = RecordSelection::Zone {
-            zone: r(0, 0, 400, 300),
-            monitors: vec![r(0, 0, 1920, 1080)],
-        };
-        let data = dir.join("data");
-        assert_eq!(
-            a.recorder
-                .start(&settings, &data, "s", selection, RecordOptions::default()),
-            Ok(())
-        );
+        a.start_zone(&settings, &dir.join("data"));
         assert!(matches!(a.next_request(), VideoRequest::Start { .. }));
         assert_eq!(a.starts(), 1);
         // Closing the overlay after Start leaves the recording's helper alone.
@@ -1663,15 +1632,7 @@ mod tests {
             .join("target/tmp/record-ahead-wake");
         let mut settings = Settings::default();
         settings.recording.folder = data.join("videos").to_string_lossy().into_owned();
-        let selection = RecordSelection::Zone {
-            zone: r(0, 0, 400, 300),
-            monitors: vec![r(0, 0, 1920, 1080)],
-        };
-        assert_eq!(
-            a.recorder
-                .start(&settings, &data, "s", selection, RecordOptions::default()),
-            Ok(())
-        );
+        a.start_zone(&settings, &data);
         a.take_launch();
         assert_eq!(a.starts(), 1);
         assert!(a.recorder.ahead.is_none());
@@ -1722,24 +1683,11 @@ mod tests {
     #[test]
     fn a_helper_ending_before_the_job_is_reported_gets_the_job_resent_once() {
         let mut a = Ahead::new("resend");
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap();
-        let dir = root.join("target").join("tmp").join("record-resend");
+        let dir = record_path("resend");
         let _ = std::fs::remove_dir_all(&dir);
         let mut settings = Settings::default();
         settings.recording.folder = dir.join("videos").to_string_lossy().into_owned();
-        let selection = RecordSelection::Zone {
-            zone: r(0, 0, 400, 300),
-            monitors: vec![r(0, 0, 1920, 1080)],
-        };
-        let data = dir.join("data");
-        assert_eq!(
-            a.recorder
-                .start(&settings, &data, "s", selection, RecordOptions::default()),
-            Ok(())
-        );
+        a.start_zone(&settings, &dir.join("data"));
         let VideoRequest::Start { job: first } = a.next_request() else {
             panic!("no job sent");
         };
@@ -1806,19 +1754,12 @@ mod tests {
     #[test]
     fn quiet_game_auto_save_off_emits_copy_and_quiet_saved_then_clears() {
         let mut a = Ahead::new("quiet-copy");
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap();
-        let dir = root.join("target").join("tmp").join("record-quiet-copy");
+        let dir = record_path("quiet-copy");
         let _ = std::fs::remove_dir_all(&dir);
         let mut settings = Settings::default();
         settings.recording.auto_save = false;
         settings.recording.game_always_save = false;
-        let selection = RecordSelection::Zone {
-            zone: r(0, 0, 1920, 1080),
-            monitors: vec![r(0, 0, 1920, 1080)],
-        };
+        let selection = zone(r(0, 0, 1920, 1080));
         let data = dir.join("data");
         let opts = RecordOptions {
             from_start_bar: false,
@@ -1863,10 +1804,7 @@ mod tests {
         let rec_dir = dir.join("saved");
         settings.recording.folder = rec_dir.to_string_lossy().into_owned();
         settings.recording.game_always_save = true;
-        let selection2 = RecordSelection::Zone {
-            zone: r(0, 0, 1920, 1080),
-            monitors: vec![r(0, 0, 1920, 1080)],
-        };
+        let selection2 = zone(r(0, 0, 1920, 1080));
         assert_eq!(
             a.recorder.start(&settings, &data, "s", selection2, opts),
             Ok(())

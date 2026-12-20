@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Size};
@@ -271,57 +270,51 @@ pub(crate) fn picture_path(data_dir: &Path, session: &str, capture: u64) -> Path
         .join(format!("{session}-{capture}.png"))
 }
 
-/// How a kept capture holds its picture. Only the newest holds it whole (the last capture
-/// holds the same one anyway); an older one holds a PNG of it, decoded again for a click
-/// (a whole 4K screen is 33 MB, its PNG a few).
-enum Held {
-    /// The picture itself.
-    Whole(Arc<Bitmap>),
-    /// Being made into a PNG on a thread of its own, which lets the picture go once done;
-    /// the picture comes back if no PNG could be made.
-    Encoding(JoinHandle<Result<Vec<u8>, Arc<Bitmap>>>),
-    /// A PNG of the picture.
-    Png(Arc<Vec<u8>>),
-    /// The PNG file the picture was saved to: no second PNG is made.
-    File(PathBuf),
-    /// Only while it changes form, or when no form decodes any more.
-    Lost,
-}
-
-/// A kept capture's picture, as [`Kept::picture`] gives it.
+/// An owned source for one click. It stays valid even after eviction.
+#[derive(Clone)]
 pub(crate) enum Picture {
     /// The picture itself.
     Whole(Arc<Bitmap>),
-    /// Only its PNG is kept: decoded on any thread.
+    /// A worker can wait for compression and recover the original or decode its PNG.
     Decode(Decode),
 }
 
 impl Picture {
     /// The picture, decoded on this thread if need be.
-    pub(crate) fn get(self) -> Option<Arc<Bitmap>> {
+    pub(crate) fn get(&self) -> Option<Arc<Bitmap>> {
         match self {
-            Picture::Whole(p) => Some(p),
+            Picture::Whole(p) => Some(Arc::clone(p)),
             Picture::Decode(d) => d.run(),
         }
     }
 }
 
-/// A kept capture's PNG, to decode on any thread ([`Decode::run`]).
+/// A kept capture to recover off Core ([`Decode::run`]).
+#[derive(Clone)]
 pub(crate) struct Decode {
     capture: u64,
     from: Source,
 }
 
+#[derive(Clone)]
 enum Source {
+    /// The encoder publishes either its PNG or the original picture on failure.
+    Encoding(Arc<OnceLock<EncodedPicture>>),
     Png(Arc<Vec<u8>>),
     File(PathBuf),
 }
 
+type EncodedPicture = Result<Vec<u8>, Arc<Bitmap>>;
+
 impl Decode {
     /// The picture decoded. `None` (logged) when it no longer decodes (its saved file was
     /// deleted or changed into something else).
-    pub(crate) fn run(self) -> Option<Arc<Bitmap>> {
+    pub(crate) fn run(&self) -> Option<Arc<Bitmap>> {
         let decoded = match &self.from {
+            Source::Encoding(result) => match result.wait() {
+                Ok(png) => snip_output::encode::decode_png(png),
+                Err(whole) => return Some(Arc::clone(whole)),
+            },
             Source::Png(png) => snip_output::encode::decode_png(png),
             Source::File(path) => std::fs::read(path)
                 .ok()
@@ -340,7 +333,7 @@ impl Decode {
 /// A capture a click on its notification can still open.
 pub(crate) struct Kept {
     pub(crate) id: u64,
-    picture: Held,
+    picture: Picture,
     /// The file it was saved to, once it was.
     pub(crate) saved: Option<PathBuf>,
     /// The corner card may show for it (not a game's instant capture): the card stands in
@@ -360,7 +353,7 @@ impl Kept {
     ) -> Kept {
         Kept {
             id,
-            picture: Held::Whole(picture),
+            picture: Picture::Whole(picture),
             saved,
             corner_card,
             clip_png: ClipPng::default(),
@@ -374,34 +367,9 @@ impl Kept {
         self
     }
 
-    /// The picture, whole, or its PNG to decode again ([`Decode::run`], off Core's thread)
-    /// when only that is kept (waiting for the PNG if it is still being made). `None` when
-    /// none is left.
-    pub(crate) fn picture(&mut self) -> Option<Picture> {
-        self.picture = match std::mem::replace(&mut self.picture, Held::Lost) {
-            Held::Encoding(thread) => match thread.join() {
-                Ok(Ok(png)) => Held::Png(Arc::new(png)),
-                Ok(Err(whole)) => Held::Whole(whole),
-                Err(_) => Held::Lost,
-            },
-            other => other,
-        };
-        let from = match &self.picture {
-            Held::Whole(p) => return Some(Picture::Whole(Arc::clone(p))),
-            Held::Png(png) => Source::Png(Arc::clone(png)),
-            Held::File(path) => Source::File(path.clone()),
-            Held::Encoding(_) | Held::Lost => {
-                warn!(
-                    capture = self.id,
-                    "notification: its picture no longer decodes"
-                );
-                return None;
-            }
-        };
-        Some(Picture::Decode(Decode {
-            capture: self.id,
-            from,
-        }))
+    /// Only workers wait for an in-progress encode, including on repeated clicks.
+    pub(crate) fn picture(&self) -> Picture {
+        self.picture.clone()
     }
 
     /// Lets the whole picture go now that a newer capture is kept: the saved PNG file
@@ -409,8 +377,21 @@ impl Kept {
     /// runs once the newer capture's notification is handed over). Kept whole if neither
     /// can be had.
     fn let_go(&mut self) {
-        let Held::Whole(whole) = &self.picture else {
+        self.let_go_with(|source| snip_output::encode::encode_png_fast(source, || false));
+    }
+
+    pub(crate) fn let_go_with(
+        &mut self,
+        encode: impl FnOnce(&Bitmap) -> Option<Vec<u8>> + Send + 'static,
+    ) {
+        let Picture::Whole(whole) = &self.picture else {
             return;
+        };
+        let decode = |from| {
+            Picture::Decode(Decode {
+                capture: self.id,
+                from,
+            })
         };
         let clip_png = std::mem::take(&mut self.clip_png);
         if let Some(file) = self
@@ -418,43 +399,42 @@ impl Kept {
             .as_ref()
             .filter(|f| snip_output::format_of(f) == Some(snip_settings::ImageFormat::Png))
         {
-            self.picture = Held::File(file.clone());
+            self.picture = decode(Source::File(file.clone()));
             return;
         }
         // The clipboard's PNG is the same encode: no second one.
         if let Some(png) = clip_png.get() {
-            self.picture = Held::Png(png);
+            self.picture = decode(Source::Png(png));
             return;
         }
         let source = Arc::clone(whole);
+        let result = Arc::new(OnceLock::new());
+        let publish = Arc::clone(&result);
         let spawned = std::thread::Builder::new()
             .name("snip-kept-png".into())
             .spawn(move || {
                 // A panic in the encoder keeps the picture whole; `catch_panic` tells Core's
                 // crash handler that it is handled.
-                let png = snip_win::catch_panic(AssertUnwindSafe(|| {
-                    snip_output::encode::encode_png_fast(&source, || false)
-                }));
-                match png {
-                    Ok(Some(png)) => Ok(png),
-                    _ => Err(source),
-                }
+                let png = snip_win::catch_panic(AssertUnwindSafe(|| encode(&source)));
+                // Drop the raw pixels before waking any waiting readers.
+                let encoded = png.ok().flatten().ok_or(source);
+                let _ = publish.set(encoded);
             });
-        if let Ok(thread) = spawned {
-            self.picture = Held::Encoding(thread);
+        if spawned.is_ok() {
+            self.picture = decode(Source::Encoding(result));
         }
     }
 
     /// Whether it still holds its whole picture (tests).
     #[cfg(test)]
     fn holds_whole(&self) -> bool {
-        matches!(self.picture, Held::Whole(_))
+        matches!(self.picture, Picture::Whole(_))
     }
 
     /// Whether it holds exactly the PNG `png` (tests).
     #[cfg(test)]
     fn holds_png(&self, png: &Arc<Vec<u8>>) -> bool {
-        matches!(&self.picture, Held::Png(p) if Arc::ptr_eq(p, png))
+        matches!(&self.picture, Picture::Decode(Decode { from: Source::Png(p), .. }) if Arc::ptr_eq(p, png))
     }
 }
 
@@ -1687,17 +1667,27 @@ mod tests {
         kept.keep(Kept::new(3, picture(9), None, true));
         assert!(!kept.get(2).unwrap().holds_whole());
 
-        let opened = kept.get_mut(1).unwrap().picture().unwrap().get().unwrap();
+        let opened = kept.get(1).unwrap().picture().get().unwrap();
         assert!(*opened == *unsaved);
         // The PNG is made: nothing but this test holds the whole picture any more.
         assert_eq!(Arc::strong_count(&unsaved), 1);
-        let opened = kept.get_mut(2).unwrap().picture().unwrap().get().unwrap();
+        let opened = kept.get(2).unwrap().picture().get().unwrap();
         assert!(*opened == *saved);
         assert_eq!(Arc::strong_count(&saved), 1);
         // A second click opens it again.
-        let again = kept.get_mut(1).unwrap().picture().unwrap().get().unwrap();
+        let again = kept.get(1).unwrap().picture().get().unwrap();
         assert!(*again == *unsaved);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_compression_keeps_the_original_for_every_click() {
+        let original = Arc::new(Bitmap::new(Size { w: 4, h: 2 }));
+        let mut kept = Kept::new(1, Arc::clone(&original), None, true);
+        kept.let_go_with(|_| None);
+        for _ in 0..2 {
+            assert!(Arc::ptr_eq(&original, &kept.picture().get().unwrap()));
+        }
     }
 
     /// C3 (b): an older capture with no saved PNG takes the clipboard's PNG of its picture
@@ -1725,7 +1715,7 @@ mod tests {
             1,
             "the whole picture is let go"
         );
-        assert!(*older.picture().unwrap().get().unwrap() == *picture);
+        assert!(*older.picture().get().unwrap() == *picture);
     }
 
     #[test]

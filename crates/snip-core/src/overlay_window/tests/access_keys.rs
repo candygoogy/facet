@@ -136,10 +136,7 @@ fn alt_te_access_key_opens_text_extractor_without_shadowing_scan_text_keys() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
     overlay.set_text(true, TextSink::new(|_| {}));
     overlay.set_video(true, false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     end_fades(&mut overlay);
     settle_frames(&mut overlay);
 

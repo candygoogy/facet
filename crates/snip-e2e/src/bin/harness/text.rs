@@ -106,7 +106,7 @@ fn text_case(ctx: &Ctx, pid: u32, t: &TextPatch, case: TextCase) -> Result<(), S
         (bounds.right - 1, bounds.bottom - 1),
     ))?;
     let m = ctx.primary().clone();
-    let before = ctx.log.count(SCAN_DONE);
+    let before = ctx.log.mark();
     click_tool(&m, bounds, TextTools::Off, ControlId::ScanText)?;
     if case == TextCase::QuickRedact {
         // Scan text mode shows Quick redact; clicked while the scan runs, it covers what
@@ -273,10 +273,10 @@ fn click_tool(
 
 /// Waits for one more [`SCAN_DONE`] line than the `before` there were; the number of QR
 /// chips it says were shown.
-fn wait_for_scan(ctx: &Ctx, before: usize) -> Result<usize, String> {
+fn wait_for_scan(ctx: &Ctx, before: wait::Mark) -> Result<usize, String> {
     let last = ctx
         .log
-        .wait_for_more(SCAN_DONE, before, SCAN_LIMIT)
+        .wait_for_more(SCAN_DONE, &before, SCAN_LIMIT)
         .map_err(|_| {
             format!(
                 "no {:?} in Facet's log within {} s: does text recognition work on this PC \

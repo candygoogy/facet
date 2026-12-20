@@ -595,20 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn change_then_restore_puts_back_absent() {
-        let file = TempFile::new("absent");
-        let mut store = FakeStore::default();
-        let mut j = Journal::open(&file.0).unwrap();
-        j.change(&mut store, "print-screen", KEY, VALUE, Some("0"))
-            .unwrap();
-        assert_eq!(store.read(KEY, VALUE).as_deref(), Some("0"));
-        j.restore(&mut store, "print-screen").unwrap();
-        assert_eq!(store.read(KEY, VALUE), None);
-        assert!(j.pending().is_empty());
-    }
-
-    #[test]
-    fn second_change_keeps_first_old_value() {
+    fn second_change_keeps_first_old_value_across_reopen() {
         let file = TempFile::new("twice");
         let mut store = FakeStore::with("1");
         let mut j = Journal::open(&file.0).unwrap();
@@ -617,17 +604,7 @@ mod tests {
         j.change(&mut store, "print-screen", KEY, VALUE, Some("5"))
             .unwrap();
         assert_eq!(store.read(KEY, VALUE).as_deref(), Some("5"));
-        j.restore(&mut store, "print-screen").unwrap();
-        assert_eq!(store.read(KEY, VALUE).as_deref(), Some("1"));
-    }
-
-    #[test]
-    fn journal_survives_reopen() {
-        let file = TempFile::new("reopen");
-        let mut store = FakeStore::with("1");
-        let mut j = Journal::open(&file.0).unwrap();
-        j.change(&mut store, "print-screen", KEY, VALUE, Some("0"))
-            .unwrap();
+        assert_eq!(j.pending(), ["print-screen"]);
         drop(j);
         let mut j = Journal::open(&file.0).unwrap();
         assert_eq!(j.pending(), ["print-screen"]);

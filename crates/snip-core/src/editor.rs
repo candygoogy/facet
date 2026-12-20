@@ -497,18 +497,10 @@ impl AutoCopy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::rect;
 
     fn size(w: u32, h: u32) -> Size {
         Size { w, h }
-    }
-
-    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
-        Rect {
-            left,
-            top,
-            right,
-            bottom,
-        }
     }
 
     fn pt(x: f32, y: f32) -> PointF {
@@ -659,107 +651,65 @@ mod tests {
     #[test]
     fn a_large_picture_keeps_the_canvas_covered() {
         let area = rect(0, 48, 1000, 748);
-        // Within reach: unchanged.
-        assert_eq!(
-            clamp_pan(pt(-300.0, -100.0), (2000.0, 1500.0), area),
-            pt(-300.0, -100.0)
-        );
-        // Too far right or down: its left and top edges come back to the canvas's.
-        assert_eq!(
-            clamp_pan(pt(50.0, 90.0), (2000.0, 1500.0), area),
-            pt(0.0, 48.0)
-        );
-        // Too far left or up: its right and bottom edges come back to the canvas's.
-        assert_eq!(
-            clamp_pan(pt(-5000.0, -5000.0), (2000.0, 1500.0), area),
-            pt(-1000.0, -752.0)
-        );
-        // One axis larger, the other smaller.
-        assert_eq!(
-            clamp_pan(pt(-5000.0, 0.0), (2000.0, 100.0), area),
-            pt(-1000.0, 348.0)
-        );
+        for (pan, picture, expected) in [
+            (pt(-300.0, -100.0), (2000.0, 1500.0), pt(-300.0, -100.0)),
+            (pt(50.0, 90.0), (2000.0, 1500.0), pt(0.0, 48.0)),
+            (pt(-5000.0, -5000.0), (2000.0, 1500.0), pt(-1000.0, -752.0)),
+            // One axis larger, the other smaller.
+            (pt(-5000.0, 0.0), (2000.0, 100.0), pt(-1000.0, 348.0)),
+        ] {
+            assert_eq!(
+                clamp_pan(pan, picture, area),
+                expected,
+                "{pan:?} on {picture:?}"
+            );
+        }
     }
 
     #[test]
     fn crop_handles_are_found_at_corners_sides_and_inside() {
         let crop = rect(100, 100, 300, 200);
-        assert_eq!(
-            crop_handle_at(crop, Point { x: 101, y: 102 }, 8),
-            Some(Handle::NW)
-        );
-        assert_eq!(
-            crop_handle_at(crop, Point { x: 299, y: 199 }, 8),
-            Some(Handle::SE)
-        );
-        assert_eq!(
-            crop_handle_at(crop, Point { x: 305, y: 95 }, 8),
-            Some(Handle::NE)
-        );
-        assert_eq!(
-            crop_handle_at(crop, Point { x: 92, y: 199 }, 8),
-            Some(Handle::SW)
-        );
-        assert_eq!(
-            crop_handle_at(crop, Point { x: 200, y: 96 }, 8),
-            Some(Handle::N)
-        );
-        assert_eq!(
-            crop_handle_at(crop, Point { x: 200, y: 203 }, 8),
-            Some(Handle::S)
-        );
-        assert_eq!(
-            crop_handle_at(crop, Point { x: 95, y: 150 }, 8),
-            Some(Handle::W)
-        );
-        assert_eq!(
-            crop_handle_at(crop, Point { x: 306, y: 150 }, 8),
-            Some(Handle::E)
-        );
-        assert_eq!(
-            crop_handle_at(crop, Point { x: 200, y: 150 }, 8),
-            Some(Handle::Body)
-        );
-        assert_eq!(crop_handle_at(crop, Point { x: 200, y: 250 }, 8), None);
-        assert_eq!(crop_handle_at(crop, Point { x: 50, y: 50 }, 8), None);
+        for (x, y, expected) in [
+            (101, 102, Some(Handle::NW)),
+            (299, 199, Some(Handle::SE)),
+            (305, 95, Some(Handle::NE)),
+            (92, 199, Some(Handle::SW)),
+            (200, 96, Some(Handle::N)),
+            (200, 203, Some(Handle::S)),
+            (95, 150, Some(Handle::W)),
+            (306, 150, Some(Handle::E)),
+            (200, 150, Some(Handle::Body)),
+            (200, 250, None),
+            (50, 50, None),
+        ] {
+            assert_eq!(
+                crop_handle_at(crop, Point { x, y }, 8),
+                expected,
+                "at ({x}, {y})"
+            );
+        }
     }
 
     #[test]
     fn crop_drags_stay_inside_the_picture_and_above_the_minimum() {
         let bounds = rect(0, 0, 400, 300);
         let r = rect(100, 100, 200, 200);
-        // The inside moves it, stopping at the picture's edges.
-        assert_eq!(
-            drag_crop(r, Handle::Body, 30, -20, bounds),
-            rect(130, 80, 230, 180)
-        );
-        assert_eq!(
-            drag_crop(r, Handle::Body, 900, -900, bounds),
-            rect(300, 0, 400, 100)
-        );
-        // A corner moves its two edges, within the picture.
-        assert_eq!(
-            drag_crop(r, Handle::NW, -500, 20, bounds),
-            rect(0, 120, 200, 200)
-        );
-        assert_eq!(
-            drag_crop(r, Handle::SE, 50, 500, bounds),
-            rect(100, 100, 250, 300)
-        );
-        // Never smaller than the minimum, also when dragged past the other edge.
-        assert_eq!(
-            drag_crop(r, Handle::E, -300, 0, bounds),
-            rect(100, 100, 100 + MIN_CROP_PX, 200)
-        );
-        assert_eq!(
-            drag_crop(r, Handle::N, 0, 300, bounds),
-            rect(100, 200 - MIN_CROP_PX, 200, 200)
-        );
-        // A side moves only its own edge.
-        assert_eq!(
-            drag_crop(r, Handle::W, -40, 99, bounds),
-            rect(60, 100, 200, 200)
-        );
+        for (handle, dx, dy, expected) in [
+            (Handle::Body, 30, -20, rect(130, 80, 230, 180)),
+            (Handle::Body, 900, -900, rect(300, 0, 400, 100)),
+            (Handle::NW, -500, 20, rect(0, 120, 200, 200)),
+            (Handle::SE, 50, 500, rect(100, 100, 250, 300)),
+            // Stop at the minimum even when dragged past the other edge.
+            (Handle::E, -300, 0, rect(100, 100, 100 + MIN_CROP_PX, 200)),
+            (Handle::N, 0, 300, rect(100, 200 - MIN_CROP_PX, 200, 200)),
+            (Handle::W, -40, 99, rect(60, 100, 200, 200)),
+        ] {
+            assert_eq!(
+                drag_crop(r, handle, dx, dy, bounds),
+                expected,
+                "{handle:?} by ({dx}, {dy})"
+            );
+        }
     }
 
     #[test]

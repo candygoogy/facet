@@ -1888,6 +1888,65 @@ mod tests {
     use super::*;
     use snip_render::record_bar;
 
+    const ZONE: Rect = Rect {
+        left: 100,
+        top: 100,
+        right: 1380,
+        bottom: 820,
+    };
+    const AREA: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+    const DARK: Look = Look {
+        dark: true,
+        accent: [215, 120, 0, 255],
+        animate: true,
+    };
+    const LIGHT: Look = Look {
+        dark: false,
+        ..DARK
+    };
+    const REDUCED_MOTION: Look = Look {
+        animate: false,
+        ..DARK
+    };
+
+    fn software_renderer() -> Renderer {
+        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
+            panic!("no software renderer");
+        };
+        renderer
+    }
+
+    fn bar_state(elapsed_ms: u64, mic: RecMic) -> RecordBarState {
+        RecordBarState {
+            paused: false,
+            elapsed_ms,
+            system_sound: true,
+            mic,
+        }
+    }
+
+    fn initial_state() -> RecordBarState {
+        bar_state(0, rec_mic(MicState::Off))
+    }
+
+    fn hidden_bar(
+        renderer: &Renderer,
+        zone: Rect,
+        state: RecordBarState,
+        look: Look,
+    ) -> ControlBar {
+        let Ok(mut bar) = ControlBar::new(renderer, zone, AREA, 100, state, look) else {
+            panic!("no record bar");
+        };
+        bar.show_window = |_, _| {};
+        bar
+    }
+
     #[test]
     fn the_window_title_is_the_record_bars_name() {
         // SAFETY: a static, NUL-terminated wide string.
@@ -1897,31 +1956,14 @@ mod tests {
 
     #[test]
     fn the_greyed_microphone_has_a_tooltip_target_and_the_time_none() {
-        let zone = Rect {
-            left: 100,
-            top: 100,
-            right: 1380,
-            bottom: 820,
-        };
-        let area = Rect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        };
-        let state = RecordBarState {
-            paused: false,
-            elapsed_ms: 0,
-            system_sound: true,
-            mic: rec_mic(MicState::Blocked),
-        };
-        let bar = record_bar(zone, area, 100, &state);
+        let state = bar_state(0, rec_mic(MicState::Blocked));
+        let bar = record_bar(ZONE, AREA, 100, &state);
         let mic = bar
             .controls
             .iter()
             .find(|c| c.id == ControlId::RecMicrophone)
             .map(|c| c.rect)
-            .unwrap_or(zone);
+            .unwrap_or(ZONE);
         let centre = Point {
             x: (mic.left + mic.right) / 2,
             y: (mic.top + mic.bottom) / 2,
@@ -1929,7 +1971,7 @@ mod tests {
         // `Bar::hit` skips it, the tooltip's own test does not.
         assert_eq!(bar.hit(centre), None);
         assert_eq!(tip_target(&bar, centre), Some(ControlId::RecMicrophone));
-        let tip = tooltip_for(&bar, ControlId::RecMicrophone, area).map(|t| t.text);
+        let tip = tooltip_for(&bar, ControlId::RecMicrophone, AREA).map(|t| t.text);
         assert_eq!(tip.as_deref(), Some(MIC_BLOCKED));
         let time = bar.controls[0].rect;
         let in_time = Point {
@@ -1938,7 +1980,7 @@ mod tests {
         };
         assert_eq!(tip_target(&bar, in_time), None);
         // Under the zone: it comes from above.
-        assert!(from_above(bar.rect, zone));
+        assert!(from_above(bar.rect, ZONE));
     }
 
     #[test]
@@ -1969,37 +2011,8 @@ mod tests {
     /// window stays hidden.
     #[test]
     fn the_frame_that_shows_the_bar_asks_for_a_whole_paint_after_it() {
-        use snip_render::Backend;
-        let Ok(renderer) = Renderer::new(Backend::Software) else {
-            panic!("no software renderer");
-        };
-        let zone = Rect {
-            left: 100,
-            top: 100,
-            right: 1380,
-            bottom: 820,
-        };
-        let area = Rect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        };
-        let state = RecordBarState {
-            paused: false,
-            elapsed_ms: 0,
-            system_sound: true,
-            mic: rec_mic(MicState::Off),
-        };
-        let look = Look {
-            dark: true,
-            accent: [215, 120, 0, 255],
-            animate: false,
-        };
-        let Ok(mut bar) = ControlBar::new(&renderer, zone, area, 100, state, look) else {
-            panic!("no record bar");
-        };
-        bar.show_window = |_, _| {};
+        let renderer = software_renderer();
+        let mut bar = hidden_bar(&renderer, ZONE, initial_state(), REDUCED_MOTION);
         let t0 = Instant::now();
         bar.show(t0);
         assert!(bar.frame(&renderer, t0, 0, 0.0).is_ok());
@@ -2022,37 +2035,9 @@ mod tests {
     /// waits for its next change. Nothing shows.
     #[test]
     fn the_time_slot_cross_fades_on_every_display_frame() {
-        use snip_render::Backend;
-        let Ok(renderer) = Renderer::new(Backend::Software) else {
-            panic!("no software renderer");
-        };
-        let zone = Rect {
-            left: 100,
-            top: 100,
-            right: 1380,
-            bottom: 820,
-        };
-        let area = Rect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        };
-        let state = RecordBarState {
-            paused: false,
-            elapsed_ms: 5_000,
-            system_sound: true,
-            mic: rec_mic(MicState::Off),
-        };
-        let look = Look {
-            dark: true,
-            accent: [215, 120, 0, 255],
-            animate: true,
-        };
-        let Ok(mut bar) = ControlBar::new(&renderer, zone, area, 100, state, look) else {
-            panic!("no record bar");
-        };
-        bar.show_window = |_, _| {};
+        let renderer = software_renderer();
+        let state = bar_state(5_000, rec_mic(MicState::Off));
+        let mut bar = hidden_bar(&renderer, ZONE, state, DARK);
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         bar.show(t0);
@@ -2081,37 +2066,9 @@ mod tests {
     /// Pause usable. Nothing shows.
     #[test]
     fn it_takes_over_from_the_start_bar_in_place() {
-        use snip_render::Backend;
-        let Ok(renderer) = Renderer::new(Backend::Software) else {
-            panic!("no software renderer");
-        };
-        let zone = Rect {
-            left: 100,
-            top: 100,
-            right: 1380,
-            bottom: 820,
-        };
-        let area = Rect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        };
-        let state = RecordBarState {
-            paused: false,
-            elapsed_ms: 0,
-            system_sound: true,
-            mic: RecMic::Off,
-        };
-        let look = Look {
-            dark: true,
-            accent: [215, 120, 0, 255],
-            animate: true,
-        };
-        let Ok(mut bar) = ControlBar::new(&renderer, zone, area, 100, state, look) else {
-            panic!("no record bar");
-        };
-        bar.show_window = |_, _| {};
+        let renderer = software_renderer();
+        let state = bar_state(0, RecMic::Off);
+        let mut bar = hidden_bar(&renderer, ZONE, state, DARK);
         let start = StartBarState {
             size: snip_geometry::Size { w: 1280, h: 720 },
             system_sound: true,
@@ -2120,7 +2077,7 @@ mod tests {
         let t0 = Instant::now();
         bar.take_over(start, t0);
         assert!(bar.entered());
-        let placed = start_bar(zone, area, 100, &start).rect;
+        let placed = start_bar(ZONE, AREA, 100, &start).rect;
         assert_eq!((bar.origin.x, bar.origin.y), (placed.left, placed.top));
         let pause = |b: &ControlBar| {
             b.bar
@@ -2146,11 +2103,11 @@ mod tests {
         // pointer through, fades out on top and hides. No window changes size.
         let on_screen = |b: &ControlBar| b.bar.rect.translate(b.origin.x, b.origin.y);
         let cell = |b: &Bar, id| b.controls.iter().find(|c| c.id == id).map(|c| c.rect);
-        let start_bar = start_bar(zone, area, 100, &start);
+        let start_bar = start_bar(ZONE, AREA, 100, &start);
         let start_cell = cell(&start_bar, ControlId::RecStart);
         assert_eq!(on_screen(&bar), placed);
         assert_eq!((bar.wins.len(), bar.swap.front()), (1, 0));
-        let fitted = record_bar(zone, area, 100, &state).rect;
+        let fitted = record_bar(ZONE, AREA, 100, &state).rect;
         let t = t0 + Duration::from_millis(8);
         assert!(bar.needs_frame(t));
         let old = swap_through(&mut bar, &renderer, t, 0);
@@ -2283,25 +2240,8 @@ mod tests {
         const SPACE: u16 = 0x20;
         const LEFT: u16 = 0x25;
         const RIGHT: u16 = 0x27;
-        let zone = Rect {
-            left: 100,
-            top: 100,
-            right: 1380,
-            bottom: 820,
-        };
-        let area = Rect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        };
-        let state = RecordBarState {
-            paused: false,
-            elapsed_ms: 0,
-            system_sound: true,
-            mic: rec_mic(MicState::Blocked),
-        };
-        let placed = record_bar(zone, area, 100, &state);
+        let state = bar_state(0, rec_mic(MicState::Blocked));
+        let placed = record_bar(ZONE, AREA, 100, &state);
         let bar = placed.translate(-placed.rect.left, -placed.rect.top);
 
         let k = |vk, shift, ctrl, repeat| key_of(vk, shift, ctrl, repeat);
@@ -2372,12 +2312,7 @@ mod tests {
     /// its state; with no focus, the toolbar itself.
     #[test]
     fn narrator_names_follow_each_button_and_its_state() {
-        let mut state = RecordBarState {
-            paused: false,
-            elapsed_ms: 0,
-            system_sound: true,
-            mic: RecMic::On,
-        };
+        let mut state = bar_state(0, RecMic::On);
         let name = |s: &RecordBarState, id| described(s, Some(id)).name;
         assert_eq!(name(&state, ControlId::RecPause), "Pause recording");
         assert_eq!(name(&state, ControlId::RecStop), "Stop recording");
@@ -2427,24 +2362,13 @@ mod tests {
     /// nothing.
     #[test]
     fn state_changes_are_said_in_the_sheets_words() {
-        let was = RecordBarState {
-            paused: false,
-            elapsed_ms: 1_000,
-            system_sound: true,
-            mic: RecMic::Off,
-        };
+        let was = bar_state(1_000, RecMic::Off);
         let said = |now: RecordBarState| state_speech(&was, &now);
-        assert_eq!(
-            said(RecordBarState {
-                paused: true,
-                ..was
-            }),
-            ["Recording paused"]
-        );
         let paused = RecordBarState {
             paused: true,
             ..was
         };
+        assert_eq!(said(paused), ["Recording paused"]);
         assert_eq!(state_speech(&paused, &was), ["Recording resumed"]);
         assert_eq!(
             said(RecordBarState {
@@ -2502,37 +2426,8 @@ mod tests {
 
     #[test]
     fn enter_counting_after_prewarms_invisibly_then_cross_fades_in_place() {
-        use snip_render::Backend;
-        let Ok(renderer) = Renderer::new(Backend::Software) else {
-            panic!("no software renderer");
-        };
-        let zone = Rect {
-            left: 100,
-            top: 100,
-            right: 1380,
-            bottom: 820,
-        };
-        let area = Rect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        };
-        let state = RecordBarState {
-            paused: false,
-            elapsed_ms: 0,
-            system_sound: true,
-            mic: rec_mic(MicState::Off),
-        };
-        let look = Look {
-            dark: false,
-            accent: [215, 120, 0, 255],
-            animate: true,
-        };
-        let Ok(mut bar) = ControlBar::new(&renderer, zone, area, 100, state, look) else {
-            panic!("no record bar");
-        };
-        bar.show_window = |_, _| {};
+        let renderer = software_renderer();
+        let mut bar = hidden_bar(&renderer, ZONE, initial_state(), LIGHT);
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
 
@@ -2575,40 +2470,8 @@ mod tests {
 
     #[test]
     fn morph_reveal_handles_away_restore_leave_and_early_show() {
-        use snip_render::Backend;
-        let Ok(renderer) = Renderer::new(Backend::Software) else {
-            panic!("no software renderer");
-        };
-        let zone = Rect {
-            left: 100,
-            top: 100,
-            right: 1380,
-            bottom: 820,
-        };
-        let area = Rect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        };
-        let state = RecordBarState {
-            paused: false,
-            elapsed_ms: 0,
-            system_sound: true,
-            mic: rec_mic(MicState::Off),
-        };
-        let look = Look {
-            dark: false,
-            accent: [215, 120, 0, 255],
-            animate: true,
-        };
-        let make = || {
-            let Ok(mut bar) = ControlBar::new(&renderer, zone, area, 100, state, look) else {
-                panic!("no record bar");
-            };
-            bar.show_window = |_, _| {};
-            bar
-        };
+        let renderer = software_renderer();
+        let make = || hidden_bar(&renderer, ZONE, initial_state(), LIGHT);
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
 
@@ -2659,40 +2522,14 @@ mod tests {
 
     #[test]
     fn zero_delay_and_reduced_motion_prime_invisibly_with_single_host() {
-        use snip_render::Backend;
-        let Ok(renderer) = Renderer::new(Backend::Software) else {
-            panic!("no software renderer");
-        };
-        let zone = Rect {
-            left: 100,
-            top: 100,
-            right: 1380,
-            bottom: 820,
-        };
-        let area = Rect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        };
-        let state = RecordBarState {
-            paused: false,
-            elapsed_ms: 0,
-            system_sound: true,
-            mic: rec_mic(MicState::Off),
-        };
+        let renderer = software_renderer();
+        let state = initial_state();
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
 
         // 1. Reduced motion (animate = false): even a delayed reveal primes for 1 frame at
         //    alpha 0, then flips straight to alpha 255 on frame 2 with a single Host window.
-        let look_off = Look {
-            dark: true,
-            accent: [215, 120, 0, 255],
-            animate: false,
-        };
-        let mut bar = ControlBar::new(&renderer, zone, area, 100, state, look_off).unwrap();
-        bar.show_window = |_, _| {};
+        let mut bar = hidden_bar(&renderer, ZONE, state, REDUCED_MOTION);
         bar.enter_counting_after(Duration::from_millis(195), t0);
         assert!(bar.frame(&renderer, t0, 0, 0.0).is_ok());
         assert!(bar.shown);
@@ -2711,13 +2548,7 @@ mod tests {
 
         // 2. Countdown off (show_primed) with animations on: primes at alpha 0 on frame 1,
         //    then cross-fades in place (zero vertical slide) with a single Host window.
-        let look_on = Look {
-            dark: true,
-            accent: [215, 120, 0, 255],
-            animate: true,
-        };
-        let mut bar = ControlBar::new(&renderer, zone, area, 100, state, look_on).unwrap();
-        bar.show_window = |_, _| {};
+        let mut bar = hidden_bar(&renderer, ZONE, state, DARK);
         bar.show_primed(t0);
         assert!(!bar.counting);
         assert!(bar.frame(&renderer, t0, 0, 0.0).is_ok());
@@ -2737,37 +2568,14 @@ mod tests {
 
     #[test]
     fn morph_reveal_follow_and_slot_ticks_keep_full_bar_painted() {
-        use snip_render::Backend;
-        let Ok(renderer) = Renderer::new(Backend::Software) else {
-            panic!("no software renderer");
-        };
+        let renderer = software_renderer();
         let mut zone = Rect {
             left: 200,
             top: 150,
             right: 860,
             bottom: 638,
         };
-        let area = Rect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        };
-        let state = RecordBarState {
-            paused: false,
-            elapsed_ms: 0,
-            system_sound: true,
-            mic: rec_mic(MicState::Off),
-        };
-        let look = Look {
-            dark: true,
-            accent: [215, 120, 0, 255],
-            animate: true,
-        };
-        let Ok(mut bar) = ControlBar::new(&renderer, zone, area, 100, state, look) else {
-            panic!("no record bar");
-        };
-        bar.show_window = |_, _| {};
+        let mut bar = hidden_bar(&renderer, zone, initial_state(), DARK);
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
 
@@ -2804,7 +2612,7 @@ mod tests {
             zone.right = 860 + (step as i32) * 42;
             zone.bottom = 638 + (step as i32) * 26;
             let t = at(3_100 + u64::from(step) * 16);
-            bar.follow(zone, area, 100, t);
+            bar.follow(zone, AREA, 100, t);
             assert!(
                 bar.frame(&renderer, t, 100 + u64::from(step) * 16, 0.0)
                     .is_ok()
@@ -2880,37 +2688,9 @@ mod tests {
     /// Nothing shows: the window stays hidden.
     #[test]
     fn a_running_recording_repaints_the_bar_only_when_the_clock_ticks() {
-        use snip_render::{Backend, DotOpacity};
-        let Ok(renderer) = Renderer::new(Backend::Software) else {
-            panic!("no software renderer");
-        };
-        let zone = Rect {
-            left: 100,
-            top: 100,
-            right: 1380,
-            bottom: 820,
-        };
-        let area = Rect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        };
-        let state = RecordBarState {
-            paused: false,
-            elapsed_ms: 0,
-            system_sound: true,
-            mic: rec_mic(MicState::Off),
-        };
-        let look = Look {
-            dark: true,
-            accent: [215, 120, 0, 255],
-            animate: true,
-        };
-        let Ok(mut bar) = ControlBar::new(&renderer, zone, area, 100, state, look) else {
-            panic!("no record bar");
-        };
-        bar.show_window = |_, _| {};
+        use snip_render::DotOpacity;
+        let renderer = software_renderer();
+        let mut bar = hidden_bar(&renderer, ZONE, initial_state(), DARK);
         let t0 = Instant::now();
         bar.show(t0);
         // The entrance, then three seconds of a still recording, looked at every 4 ms.
@@ -2948,37 +2728,8 @@ mod tests {
     /// that repaint it settles. Nothing shows: both windows keep a no-op show hook.
     #[test]
     fn the_frame_that_shows_a_tooltip_asks_for_a_paint_after_it() {
-        use snip_render::Backend;
-        let Ok(renderer) = Renderer::new(Backend::Software) else {
-            panic!("no software renderer");
-        };
-        let zone = Rect {
-            left: 100,
-            top: 100,
-            right: 1380,
-            bottom: 820,
-        };
-        let area = Rect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        };
-        let state = RecordBarState {
-            paused: false,
-            elapsed_ms: 0,
-            system_sound: true,
-            mic: rec_mic(MicState::Off),
-        };
-        let look = Look {
-            dark: true,
-            accent: [215, 120, 0, 255],
-            animate: false,
-        };
-        let Ok(mut bar) = ControlBar::new(&renderer, zone, area, 100, state, look) else {
-            panic!("no record bar");
-        };
-        bar.show_window = |_, _| {};
+        let renderer = software_renderer();
+        let mut bar = hidden_bar(&renderer, ZONE, initial_state(), REDUCED_MOTION);
         let t0 = Instant::now();
         bar.show(t0);
         // Show and settle the bar itself first.

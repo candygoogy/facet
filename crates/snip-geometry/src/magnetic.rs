@@ -94,6 +94,20 @@ pub fn snap_corner(
     )
 }
 
+/// Which axes [`snap_edges_on`] looks for an edge on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapAxes {
+    /// Look for a vertical edge (a column) for `moving.x`.
+    pub x: bool,
+    /// Look for a horizontal edge (a row) for `moving.y`.
+    pub y: bool,
+}
+
+impl SnapAxes {
+    /// Both axes.
+    pub const BOTH: Self = Self { x: true, y: true };
+}
+
 /// Snaps the moving edge coordinates (`moving.x`, `moving.y`) of a rectangular selection anchored
 /// at `anchor` independently on X and Y within `reach_px` (clamped to at least 1 px), using the
 /// explicit orthogonal spans `x_span` (vertical span `[top, bottom]` for snapping vertical X
@@ -130,6 +144,37 @@ pub fn snap_edges(
     window_rects: &[Rect],
     sample_luma: impl Fn(i32, i32) -> Option<u8>,
 ) -> SnapResult {
+    snap_edges_on(
+        SnapAxes::BOTH,
+        anchor,
+        moving,
+        x_span,
+        y_span,
+        reach_px,
+        sample_len_px,
+        window_rects,
+        sample_luma,
+    )
+}
+
+/// [`snap_edges`] on the axes `axes` names only: an axis left out is not searched (no window
+/// edge visited, no brightness sampled) and stays `None`. The other axis snaps exactly as
+/// [`snap_edges`] snaps it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure geometry snap entry point with explicit orthogonal edge spans"
+)]
+pub fn snap_edges_on(
+    axes: SnapAxes,
+    anchor: Point,
+    moving: Point,
+    x_span: (i32, i32),
+    y_span: (i32, i32),
+    reach_px: i32,
+    sample_len_px: i32,
+    window_rects: &[Rect],
+    sample_luma: impl Fn(i32, i32) -> Option<u8>,
+) -> SnapResult {
     let reach = reach_px.max(1);
     let sample_len = sample_len_px.max(1);
     let x_span = (x_span.0.min(x_span.1), x_span.0.max(x_span.1));
@@ -138,33 +183,40 @@ pub fn snap_edges(
     let outward_x = moving.x.saturating_sub(anchor.x).signum();
     let outward_y = moving.y.saturating_sub(anchor.y).signum();
 
-    let x = snap_window_x(anchor.x, moving.x, x_span, reach, window_rects).or_else(|| {
-        snap_luma_axis(
-            moving.x,
-            moving.y,
-            anchor.y,
-            x_span,
-            outward_x,
-            reach,
-            sample_len,
-            &sample_luma,
-        )
+    let x = axes.x.then(|| {
+        snap_window_x(anchor.x, moving.x, x_span, reach, window_rects).or_else(|| {
+            snap_luma_axis(
+                moving.x,
+                moving.y,
+                anchor.y,
+                x_span,
+                outward_x,
+                reach,
+                sample_len,
+                &sample_luma,
+            )
+        })
     });
 
-    let y = snap_window_y(anchor.y, moving.y, y_span, reach, window_rects).or_else(|| {
-        snap_luma_axis(
-            moving.y,
-            moving.x,
-            anchor.x,
-            y_span,
-            outward_y,
-            reach,
-            sample_len,
-            |c, along| sample_luma(along, c),
-        )
+    let y = axes.y.then(|| {
+        snap_window_y(anchor.y, moving.y, y_span, reach, window_rects).or_else(|| {
+            snap_luma_axis(
+                moving.y,
+                moving.x,
+                anchor.x,
+                y_span,
+                outward_y,
+                reach,
+                sample_len,
+                |c, along| sample_luma(along, c),
+            )
+        })
     });
 
-    SnapResult { x, y }
+    SnapResult {
+        x: x.flatten(),
+        y: y.flatten(),
+    }
 }
 
 /// Result of [`snap_start_point`]: snapped coordinates plus the detected interior direction
@@ -1054,17 +1106,22 @@ fn dist_dip(a: Point, b: Point, scale_percent: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::{point as pt, rect};
 
-    fn pt(x: i32, y: i32) -> Point {
-        Point { x, y }
+    fn image(
+        width: i32,
+        height: i32,
+        luma: impl Fn(i32, i32) -> u8 + Copy,
+    ) -> impl Fn(i32, i32) -> Option<u8> + Copy {
+        move |x, y| ((0..width).contains(&x) && (0..height).contains(&y)).then(|| luma(x, y))
     }
 
-    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
-        Rect {
-            left,
-            top,
-            right,
-            bottom,
+    fn corner(x: i32, y: i32, dir_x: i8, dir_y: i8) -> StartSnapResult {
+        StartSnapResult {
+            x: Some(x),
+            y: Some(y),
+            dir_x,
+            dir_y,
         }
     }
 
@@ -1100,20 +1157,17 @@ mod tests {
     fn snaps_to_high_contrast_box_edge_choosing_outer_step() {
         // A box spanning inclusive pixels x = 100..=300, y = 100..=250 with a 1-px dark border
         // (luma 20) around a bright interior (luma 200) on a white background (luma 240).
-        let luma = |x: i32, y: i32| -> Option<u8> {
-            if !(0..600).contains(&x) || !(0..600).contains(&y) {
-                return None;
-            }
+        let luma = image(600, 600, |x, y| {
             let on_border = ((x == 100 || x == 300) && (100..=250).contains(&y))
                 || ((y == 100 || y == 250) && (100..=300).contains(&x));
             if on_border {
-                Some(20)
+                20
             } else if (101..=299).contains(&x) && (101..=249).contains(&y) {
-                Some(200)
+                200
             } else {
-                Some(240)
+                240
             }
-        };
+        });
 
         // Dragging down-right from (100, 100) to (297, 247): closer to inner step (299, 249),
         // but outer step (300, 250) must win so the 1-px border stays INSIDE the capture.
@@ -1141,13 +1195,10 @@ mod tests {
     #[test]
     fn ignores_short_text_like_speckles() {
         // Sparse 6-px glyphs every 20 px on a light background: far under 60% of a 28-px strip.
-        let luma = |x: i32, y: i32| -> Option<u8> {
-            if !(0..600).contains(&x) || !(0..600).contains(&y) {
-                return None;
-            }
+        let luma = image(600, 600, |x, y| {
             let glyph = (x == 200 && (y % 20) < 6) || (y == 200 && (x % 20) < 6);
-            Some(if glyph { 20 } else { 240 })
-        };
+            if glyph { 20 } else { 240 }
+        });
 
         let res = snap_corner(pt(100, 100), pt(198, 198), 6, 28, &[], luma);
         assert_eq!(res, SnapResult { x: None, y: None });
@@ -1161,12 +1212,7 @@ mod tests {
         assert_eq!(res_win, SnapResult { x: None, y: None });
 
         // High-contrast vertical border at x = 300, pointer at x = 290 (10 px away > reach 6).
-        let luma = |x: i32, y: i32| -> Option<u8> {
-            if !(0..600).contains(&x) || !(0..600).contains(&y) {
-                return None;
-            }
-            Some(if x <= 300 && y <= 300 { 30 } else { 240 })
-        };
+        let luma = image(600, 600, |x, y| if x <= 300 && y <= 300 { 30 } else { 240 });
         let res_img = snap_corner(pt(100, 100), pt(290, 290), 6, 28, &[], luma);
         assert_eq!(res_img, SnapResult { x: None, y: None });
     }
@@ -1213,12 +1259,7 @@ mod tests {
     fn ignores_alternating_high_contrast_texture_noise() {
         // Every adjacent pixel pair has a 200-luma step, but its sign alternates row by row
         // (checkerboard / texture noise) rather than forming a real UI border.
-        let checkerboard = |x: i32, y: i32| -> Option<u8> {
-            if !(0..600).contains(&x) || !(0..600).contains(&y) {
-                return None;
-            }
-            Some(if (x + y) & 1 == 0 { 20 } else { 220 })
-        };
+        let checkerboard = image(600, 600, |x, y| if (x + y) & 1 == 0 { 20 } else { 220 });
         let res = snap_corner(pt(100, 100), pt(300, 300), 6, 28, &[], checkerboard);
         assert_eq!(res, SnapResult { x: None, y: None });
     }
@@ -1227,12 +1268,13 @@ mod tests {
     fn snaps_to_subtle_horizontal_hairline_dividers_on_white() {
         // Subtle 1-px light-grey dividers (`#EFF3F4` -> luma 242) on pure white (`#FFFFFF` -> 255),
         // matching X/Twitter post separators at y = 100 and y = 400.
-        let luma = |x: i32, y: i32| -> Option<u8> {
-            if !(0..800).contains(&x) || !(0..600).contains(&y) {
-                return None;
-            }
-            Some(if y == 100 || y == 400 { 242 } else { 255 })
-        };
+        let luma = image(
+            800,
+            600,
+            |_, y| {
+                if y == 100 || y == 400 { 242 } else { 255 }
+            },
+        );
 
         // Dragging downward near bottom hairline (y = 397 -> snaps to 400).
         let down = snap_corner(pt(50, 100), pt(550, 397), 6, 28, &[], luma);
@@ -1246,16 +1288,11 @@ mod tests {
     #[test]
     fn snaps_to_antialiased_high_dpi_subtle_hairline() {
         // 150% DPI anti-aliased CSS hairline: 255 -> 243 (y=300) -> 249 (y=301) -> 255.
-        let luma = |x: i32, y: i32| -> Option<u8> {
-            if !(0..800).contains(&x) || !(0..600).contains(&y) {
-                return None;
-            }
-            Some(match y {
-                300 => 243,
-                301 => 249,
-                _ => 255,
-            })
-        };
+        let luma = image(800, 600, |_, y| match y {
+            300 => 243,
+            301 => 249,
+            _ => 255,
+        });
         let res = snap_corner(pt(50, 100), pt(550, 297), 6, 28, &[], luma);
         assert!(matches!(res.y, Some(300 | 301)), "got {:?}", res.y);
     }
@@ -1264,14 +1301,11 @@ mod tests {
     fn snaps_to_rounded_card_top_and_bottom_edges() {
         // Dark photo card spanning x = 100..=500, y = 120..=360 with 20-px rounded corners
         // (empty white in the 20x20 corner squares, so a local corner-only strip misses it).
-        let luma = |x: i32, y: i32| -> Option<u8> {
-            if !(0..800).contains(&x) || !(0..600).contains(&y) {
-                return None;
-            }
+        let luma = image(800, 600, |x, y| {
             let in_box = (100..=500).contains(&x) && (120..=360).contains(&y);
             let in_corner = !(120..=480).contains(&x) && !(140..=340).contains(&y);
-            Some(if in_box && !in_corner { 45 } else { 255 })
-        };
+            if in_box && !in_corner { 45 } else { 255 }
+        });
         // Dragging down-right near bottom-right corner (500, 360) -> snaps cleanly on BOTH X and Y.
         let br = snap_corner(pt(100, 120), pt(497, 357), 6, 28, &[], luma);
         assert_eq!(
@@ -1292,16 +1326,16 @@ mod tests {
         );
     }
 
+    fn ramp(x: i32, y: i32) -> Option<u8> {
+        if !(0..800).contains(&x) || !(0..600).contains(&y) {
+            return None;
+        }
+        Some((255 - (y.clamp(100, 128) - 100) * 9) as u8)
+    }
+
     #[test]
     fn rejects_smooth_luminance_gradient() {
         // Smooth vertical ramp stepping by 9 luma per row: never a crisp UI border.
-        let ramp = |x: i32, y: i32| -> Option<u8> {
-            if !(0..800).contains(&x) || !(0..600).contains(&y) {
-                return None;
-            }
-            let v = (255 - (y.clamp(100, 128) - 100) * 9).clamp(0, 255) as u8;
-            Some(v)
-        };
         let res = snap_corner(pt(50, 50), pt(550, 114), 6, 28, &[], ramp);
         assert_eq!(res.y, None);
     }
@@ -1310,13 +1344,10 @@ mod tests {
     fn snap_edges_uses_full_span_for_side_handle_resize() {
         // Horizontal hairline at y = 200 across x = 100..=500, interrupted by a 40-px icon gap
         // right where the user grabbed the top handle (x = 280..=320).
-        let luma = |x: i32, y: i32| -> Option<u8> {
-            if !(0..800).contains(&x) || !(0..600).contains(&y) {
-                return None;
-            }
+        let luma = image(800, 600, |x, y| {
             let on_line = y == 200 && (100..=500).contains(&x) && !(280..=320).contains(&x);
-            Some(if on_line { 242 } else { 255 })
-        };
+            if on_line { 242 } else { 255 }
+        });
         let res = snap_edges(
             pt(100, 400),
             pt(300, 203),
@@ -1333,47 +1364,28 @@ mod tests {
     #[test]
     fn start_point_snaps_all_four_sharp_card_corners_to_interior_pixels() {
         let card = rect(100, 120, 600, 400);
-        let luma = |x: i32, y: i32| -> Option<u8> {
-            if !(0..800).contains(&x) || !(0..600).contains(&y) {
-                return None;
-            }
-            Some(if card.contains(pt(x, y)) { 40 } else { 255 })
-        };
+        let luma = image(
+            800,
+            600,
+            |x, y| {
+                if card.contains(pt(x, y)) { 40 } else { 255 }
+            },
+        );
         assert_eq!(
             snap_start_point(pt(103, 123), 6, 28, &[], luma),
-            StartSnapResult {
-                x: Some(100),
-                y: Some(120),
-                dir_x: 1,
-                dir_y: 1,
-            }
+            corner(100, 120, 1, 1)
         );
         assert_eq!(
             snap_start_point(pt(596, 123), 6, 28, &[], luma),
-            StartSnapResult {
-                x: Some(599),
-                y: Some(120),
-                dir_x: -1,
-                dir_y: 1,
-            }
+            corner(599, 120, -1, 1)
         );
         assert_eq!(
             snap_start_point(pt(103, 396), 6, 28, &[], luma),
-            StartSnapResult {
-                x: Some(100),
-                y: Some(399),
-                dir_x: 1,
-                dir_y: -1,
-            }
+            corner(100, 399, 1, -1)
         );
         assert_eq!(
             snap_start_point(pt(596, 396), 6, 28, &[], luma),
-            StartSnapResult {
-                x: Some(599),
-                y: Some(399),
-                dir_x: -1,
-                dir_y: -1,
-            }
+            corner(599, 399, -1, -1)
         );
     }
 
@@ -1381,48 +1393,23 @@ mod tests {
     fn start_point_snaps_rounded_card_corners_and_ignores_outer_whitespace() {
         // Card [100, 120, 600, 400) with 16-px rounded corners (the exact corners are white).
         let r = 16i32;
-        let luma = |x: i32, y: i32| -> Option<u8> {
-            if !(0..800).contains(&x) || !(0..600).contains(&y) {
-                return None;
-            }
+        let luma = image(800, 600, |x, y| {
             if !(100..600).contains(&x) || !(120..400).contains(&y) {
-                return Some(255);
+                return 255;
             }
-            let cx = if x < 100 + r {
-                100 + r
-            } else if x > 599 - r {
-                599 - r
-            } else {
-                x
-            };
-            let cy = if y < 120 + r {
-                120 + r
-            } else if y > 399 - r {
-                399 - r
-            } else {
-                y
-            };
+            let cx = x.clamp(100 + r, 599 - r);
+            let cy = y.clamp(120 + r, 399 - r);
             let dx = x - cx;
             let dy = y - cy;
-            Some(if dx * dx + dy * dy <= r * r { 40 } else { 255 })
-        };
+            if dx * dx + dy * dy <= r * r { 40 } else { 255 }
+        });
         assert_eq!(
             snap_start_point(pt(102, 122), 6, 28, &[], luma),
-            StartSnapResult {
-                x: Some(100),
-                y: Some(120),
-                dir_x: 1,
-                dir_y: 1,
-            }
+            corner(100, 120, 1, 1)
         );
         assert_eq!(
             snap_start_point(pt(597, 397), 6, 28, &[], luma),
-            StartSnapResult {
-                x: Some(599),
-                y: Some(399),
-                dir_x: -1,
-                dir_y: -1,
-            }
+            corner(599, 399, -1, -1)
         );
         // 25 px above the card in empty whitespace: must NOT false-snap onto x = 100.
         assert_eq!(
@@ -1433,24 +1420,14 @@ mod tests {
 
     #[test]
     fn start_point_snaps_subtle_divider_intersection_and_rejects_gradient() {
-        let luma = |x: i32, y: i32| -> Option<u8> {
-            if !(0..800).contains(&x) || !(0..600).contains(&y) {
-                return None;
-            }
+        let luma = image(800, 600, |x, y| {
             let on_div =
                 (x == 60 && (40..=500).contains(&y)) || (y == 120 && (60..=660).contains(&x));
-            Some(if on_div { 242 } else { 255 })
-        };
+            if on_div { 242 } else { 255 }
+        });
         let hit = snap_start_point(pt(63, 123), 6, 28, &[], luma);
         assert_eq!((hit.x, hit.y), (Some(60), Some(120)));
 
-        let ramp = |x: i32, y: i32| -> Option<u8> {
-            if !(0..800).contains(&x) || !(0..600).contains(&y) {
-                return None;
-            }
-            let v = (255 - (y.clamp(100, 128) - 100) * 9).clamp(0, 255) as u8;
-            Some(v)
-        };
         assert_eq!(
             snap_start_point(pt(200, 114), 6, 28, &[], ramp),
             StartSnapResult::default()
@@ -1461,12 +1438,13 @@ mod tests {
     fn snap_edges_tie_breaking_and_strong_over_subtle_priority() {
         // Two symmetric strong edges at x = 197 and x = 203 around moving x = 200 (dist 3 each):
         // outward > 0 (anchor at 100) picks 203; outward < 0 (anchor at 300) picks 197.
-        let luma_sym = |x: i32, y: i32| -> Option<u8> {
-            if !(0..600).contains(&x) || !(0..600).contains(&y) {
-                return None;
-            }
-            Some(if (198..=203).contains(&x) { 30 } else { 240 })
-        };
+        let luma_sym = image(
+            600,
+            600,
+            |x, _| {
+                if (198..=203).contains(&x) { 30 } else { 240 }
+            },
+        );
         let right = snap_edges(
             pt(100, 100),
             pt(200, 200),
@@ -1492,18 +1470,15 @@ mod tests {
 
         // Subtle hairline right at y = 300 (dist 0) vs strong edge at y = 304 (dist 4 <= reach 6):
         // strong Tier 1 edge must still beat closer subtle Tier 2 hairline.
-        let luma_tiers = |x: i32, y: i32| -> Option<u8> {
-            if !(0..800).contains(&x) || !(0..600).contains(&y) {
-                return None;
-            }
-            Some(if y >= 305 {
+        let luma_tiers = image(800, 600, |_, y| {
+            if y >= 305 {
                 40
             } else if y == 300 {
                 242
             } else {
                 255
-            })
-        };
+            }
+        });
         let res = snap_corner(pt(50, 100), pt(550, 300), 6, 28, &[], luma_tiers);
         assert_eq!(res.y, Some(304));
         let start_res = snap_start_point(pt(300, 300), 6, 28, &[], luma_tiers);
@@ -1571,5 +1546,150 @@ mod tests {
             make_luma(16),
         );
         assert_eq!(fail.x, None);
+    }
+
+    /// The overlay's drag geometry for resize handle `handle` of `original`, grabbed at
+    /// `start` and now at `raw`: anchor, moving point, spans, and which axes move.
+    fn handle_drag(
+        handle: crate::Handle,
+        original: Rect,
+        start: Point,
+        raw: Point,
+    ) -> (Point, Point, (i32, i32), (i32, i32), bool, bool) {
+        use crate::Handle;
+        let (dx, dy) = (raw.x - start.x, raw.y - start.y);
+        let moves_w = matches!(handle, Handle::W | Handle::NW | Handle::SW);
+        let moves_e = matches!(handle, Handle::E | Handle::NE | Handle::SE);
+        let moves_n = matches!(handle, Handle::N | Handle::NW | Handle::NE);
+        let moves_s = matches!(handle, Handle::S | Handle::SW | Handle::SE);
+        let (orig_r, orig_b) = (original.right - 1, original.bottom - 1);
+        let mx = if moves_w {
+            original.left + dx
+        } else if moves_e {
+            orig_r + dx
+        } else {
+            raw.x.clamp(original.left, orig_r)
+        };
+        let my = if moves_n {
+            original.top + dy
+        } else if moves_s {
+            orig_b + dy
+        } else {
+            raw.y.clamp(original.top, orig_b)
+        };
+        let ax = if moves_w { orig_r } else { original.left };
+        let ay = if moves_n { orig_b } else { original.top };
+        let x_span = if moves_n || moves_s {
+            (ay.min(my), ay.max(my))
+        } else {
+            (original.top, orig_b)
+        };
+        let y_span = if moves_w || moves_e {
+            (ax.min(mx), ax.max(mx))
+        } else {
+            (original.left, orig_r)
+        };
+        (
+            pt(ax, ay),
+            pt(mx, my),
+            x_span,
+            y_span,
+            moves_w || moves_e,
+            moves_n || moves_s,
+        )
+    }
+
+    /// Replays every resize handle across window borders, card edges and hairlines, with
+    /// and without a ready picture and with each axis held by a guide or free: searching
+    /// only the axes the overlay keeps gives exactly the edges [`snap_edges`] gives on them,
+    /// with fewer brightness samples.
+    #[test]
+    fn snapping_only_the_wanted_axes_matches_both_with_fewer_samples() {
+        use crate::Handle;
+        use std::cell::Cell;
+        let windows = [rect(90, 70, 410, 330), rect(300, 200, 700, 520)];
+        let card = rect(150, 120, 380, 300);
+        let scene = |x: i32, y: i32| -> Option<u8> {
+            if !(0..800).contains(&x) || !(0..600).contains(&y) {
+                return None;
+            }
+            let hairline = y == 400 || x == 520;
+            Some(if card.contains(pt(x, y)) {
+                40
+            } else if hairline {
+                240
+            } else {
+                255
+            })
+        };
+        let original = rect(200, 160, 460, 380);
+        let handles = [
+            Handle::N,
+            Handle::S,
+            Handle::E,
+            Handle::W,
+            Handle::NE,
+            Handle::NW,
+            Handle::SE,
+            Handle::SW,
+        ];
+        let (mut both_samples, mut wanted_samples) = (0usize, 0usize);
+        let mut moves = 0usize;
+        for ready in [true, false] {
+            let samples = Cell::new(0usize);
+            let luma = |x: i32, y: i32| {
+                samples.set(samples.get() + 1);
+                if ready { scene(x, y) } else { None }
+            };
+            for handle in handles {
+                let start = pt(
+                    match handle {
+                        Handle::W | Handle::NW | Handle::SW => original.left,
+                        Handle::E | Handle::NE | Handle::SE => original.right - 1,
+                        _ => (original.left + original.right) / 2,
+                    },
+                    match handle {
+                        Handle::N | Handle::NW | Handle::NE => original.top,
+                        Handle::S | Handle::SW | Handle::SE => original.bottom - 1,
+                        _ => (original.top + original.bottom) / 2,
+                    },
+                );
+                for step in -110..=110 {
+                    let raw = pt(start.x + step, start.y + step * 3 / 4);
+                    let (anchor, moving, x_span, y_span, moves_x, moves_y) =
+                        handle_drag(handle, original, start, raw);
+                    // Guides change the requested axes, never the reference drag.
+                    samples.set(0);
+                    let both = snap_edges(anchor, moving, x_span, y_span, 6, 28, &windows, luma);
+                    let reference_samples = samples.get();
+                    for (held_x, held_y) in [(false, false), (true, false), (false, true)] {
+                        let axes = SnapAxes {
+                            x: moves_x && !held_x,
+                            y: moves_y && !held_y,
+                        };
+                        if !moves_x && !moves_y || (held_x && !moves_x) || (held_y && !moves_y) {
+                            continue;
+                        }
+                        moves += 1;
+                        both_samples += reference_samples;
+                        samples.set(0);
+                        let wanted = snap_edges_on(
+                            axes, anchor, moving, x_span, y_span, 6, 28, &windows, luma,
+                        );
+                        wanted_samples += samples.get();
+                        let expected = SnapResult {
+                            x: both.x.filter(|_| axes.x),
+                            y: both.y.filter(|_| axes.y),
+                        };
+                        assert_eq!(wanted, expected, "{handle:?} {raw:?} {axes:?} {ready}");
+                        if !axes.x && !axes.y {
+                            assert_eq!(samples.get(), 0, "{handle:?}: nothing to search");
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("{moves} moves: {both_samples} samples on both axes, {wanted_samples} wanted");
+        assert!(wanted_samples < both_samples);
     }
 }

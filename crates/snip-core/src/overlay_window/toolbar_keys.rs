@@ -292,7 +292,7 @@ impl State {
     /// After a key acted: a flyout that opened (none was, or one of another kind, `before`)
     /// has its first enabled item focused; one that stayed keeps its focus while that item
     /// is still there. With none open, the focus is back on the toolbar's button.
-    fn focus_flyout(&mut self, before: Option<Discriminant<FlyoutKind>>) {
+    pub(super) fn focus_flyout(&mut self, before: Option<Discriminant<FlyoutKind>>) {
         let Some(s) = &mut self.session else { return };
         let Some(f) = &s.markup.flyout else {
             s.flyout_focus = None;

@@ -5,10 +5,7 @@ use super::*;
 #[test]
 fn the_dim_fades_in_and_out_without_frames_of_ours() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     // The picture and the marks once each: a picture surface before the windows would
     // show (it keeps it), the rest once they do.
     let shown = 2;
@@ -159,10 +156,7 @@ fn with_the_demo_switch_the_overlay_stays_capturable_and_waits_for_the_picture()
 #[test]
 fn a_still_drag_queues_one_read_for_its_exact_bounds_only() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     let mut state = overlay.state.borrow_mut();
     state.on_down(at(30, 100));
     state.on_move(at(130, 140), true);
@@ -189,10 +183,7 @@ fn a_still_drag_queues_one_read_for_its_exact_bounds_only() {
 #[test]
 fn a_plain_copy_is_already_reading_the_final_selection_when_the_fade_starts() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     overlay.state.borrow_mut().on_down(at(30, 100));
     overlay.state.borrow_mut().on_move(at(130, 140), true);
     {
@@ -286,10 +277,7 @@ fn a_window_left_out_for_the_pointer_free_picture_is_retired_not_set_back() {
     assert!(!overlay.take_retired(), "noted once");
     assert_eq!(affinity(old), WDA_EXCLUDEFROMCAPTURE.0, "never set back");
     // A capture before the windows are made again opens on them as they are.
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     assert!(overlay.is_open());
     assert_eq!(overlay.state.borrow().windows[0].hwnd, old);
     overlay.state.borrow_mut().close();
@@ -304,10 +292,7 @@ fn a_window_left_out_for_the_pointer_free_picture_is_retired_not_set_back() {
     assert_ne!(new, old);
     assert_eq!(affinity(new), WDA_NONE.0);
     assert!(!overlay.retired());
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     assert!(overlay.is_open());
     assert_eq!(overlay.state.borrow().windows[0].hwnd, new);
     assert!(!overlay.state.borrow().capture_excluded);
@@ -319,10 +304,7 @@ fn a_window_left_out_for_the_pointer_free_picture_is_retired_not_set_back() {
 #[test]
 fn a_drag_presents_on_its_frames_only_with_the_pointer_where_it_is_then() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().on_down(at(100, 100));
     turn(&mut overlay);
@@ -364,10 +346,7 @@ fn a_drag_presents_on_its_frames_only_with_the_pointer_where_it_is_then() {
 #[test]
 fn during_a_drag_a_move_leaves_a_waiting_frame_signal_for_the_frame() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().on_down(at(100, 100));
     turn(&mut overlay);
@@ -404,10 +383,7 @@ fn during_a_drag_a_move_leaves_a_waiting_frame_signal_for_the_frame() {
 #[test]
 fn after_a_pause_in_a_drag_a_move_presents_at_once() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().on_down(at(100, 100));
     overlay.state.borrow_mut().on_move(at(300, 200), true);
@@ -458,10 +434,7 @@ fn variable_refresh(overlay: &Overlay) {
 #[test]
 fn on_a_variable_refresh_display_a_drag_s_move_presents_once_the_swap_chain_can_take_it() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().on_down(at(100, 100));
     turn(&mut overlay);
@@ -548,13 +521,16 @@ fn a_click_without_movement_in_window_mode_delivers_at_once() {
     }
 }
 
-#[test]
-fn the_light_flies_with_the_line_and_a_click_mid_flight_takes_the_window_under_the_pointer() {
-    let bounds = rect(0, 0, 1280, 720);
-    let (mut overlay, layout) = hidden_overlay(bounds, true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    let (left, right) = (rect(0, 0, 640, 720), rect(640, 0, 1280, 720));
-    let side_by_side = vec![
+fn side_by_side() -> Vec<WindowInfo> {
+    left_and_right(rect(0, 0, 640, 720), rect(640, 0, 1280, 720))
+}
+
+fn below_the_bar() -> Vec<WindowInfo> {
+    left_and_right(rect(40, 400, 600, 700), rect(680, 400, 1240, 700))
+}
+
+fn left_and_right(left: Rect, right: Rect) -> Vec<WindowInfo> {
+    vec![
         WindowInfo {
             id: 1,
             bounds: left,
@@ -565,9 +541,17 @@ fn the_light_flies_with_the_line_and_a_click_mid_flight_takes_the_window_under_t
             bounds: right,
             title: "right".to_owned(),
         },
-    ];
+    ]
+}
+
+#[test]
+fn the_light_flies_with_the_line_and_a_click_mid_flight_takes_the_window_under_the_pointer() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = grey_frozen(&mut overlay, &layout);
+    let left = rect(0, 0, 640, 720);
     overlay
-        .show(frozen, side_by_side, Mode::Window, false)
+        .show(frozen, side_by_side(), Mode::Window, false)
         .unwrap();
     settle_frames(&mut overlay);
     POINTER.with(|p| p.set(Some(at(100, 100))));
@@ -621,20 +605,8 @@ fn a_highlight_change_is_counted_with_what_it_repainted() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, false);
     let frozen = grey_frozen(&mut overlay, &layout);
-    let side_by_side = vec![
-        WindowInfo {
-            id: 1,
-            bounds: rect(0, 0, 640, 720),
-            title: "left".to_owned(),
-        },
-        WindowInfo {
-            id: 2,
-            bounds: rect(640, 0, 1280, 720),
-            title: "right".to_owned(),
-        },
-    ];
     overlay
-        .show(frozen, side_by_side, Mode::Window, false)
+        .show(frozen, side_by_side(), Mode::Window, false)
         .unwrap();
     settle_frames(&mut overlay);
     for p in [at(100, 100), at(900, 100), at(100, 100)] {
@@ -685,20 +657,8 @@ fn window_mode_follows_the_pointer_on_the_compositor_clock_while_it_moves() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, false);
     let frozen = grey_frozen(&mut overlay, &layout);
-    let side_by_side = vec![
-        WindowInfo {
-            id: 1,
-            bounds: rect(0, 0, 640, 720),
-            title: "left".to_owned(),
-        },
-        WindowInfo {
-            id: 2,
-            bounds: rect(640, 0, 1280, 720),
-            title: "right".to_owned(),
-        },
-    ];
     overlay
-        .show(frozen, side_by_side, Mode::Window, false)
+        .show(frozen, side_by_side(), Mode::Window, false)
         .unwrap();
     settle_frames(&mut overlay);
     POINTER.with(|p| p.set(Some(at(100, 100))));
@@ -752,22 +712,10 @@ fn window_mode_follows_the_pointer_on_the_compositor_clock_while_it_moves() {
 fn the_entrance_follows_the_pointer_from_the_show() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
     let frozen = grey_frozen(&mut overlay, &layout);
-    let side_by_side = vec![
-        WindowInfo {
-            id: 1,
-            bounds: rect(0, 0, 640, 720),
-            title: "left".to_owned(),
-        },
-        WindowInfo {
-            id: 2,
-            bounds: rect(640, 0, 1280, 720),
-            title: "right".to_owned(),
-        },
-    ];
     POINTER.with(|p| p.set(Some(at(100, 100))));
     overlay.state.borrow_mut().pointer_now = test_pointer;
     overlay
-        .show(frozen, side_by_side, Mode::Window, false)
+        .show(frozen, side_by_side(), Mode::Window, false)
         .unwrap();
     assert!(matches!(stage(&overlay), Some(Stage::Entering { .. })));
     assert_eq!(hovered(&overlay), Some(1));
@@ -787,10 +735,7 @@ fn the_entrance_follows_the_pointer_from_the_show() {
 fn a_held_drag_gets_a_frame_per_signal_with_the_pointer_read_then() {
     // Under load the move messages come late, the frames don't.
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
     POINTER.with(|p| p.set(Some(at(400, 300))));
     overlay.state.borrow_mut().pointer_now = test_pointer;
@@ -863,8 +808,7 @@ fn full_screen_with_quick_markup_copies_on_enter_at_once() {
     assert_eq!(copied(&mut overlay), Some(Region::Rect(bounds)));
 }
 
-#[test]
-fn hover_latches_only_while_highlight_target_matches_shown() {
+fn hovering_left_window() -> Overlay {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, true);
     let frozen = grey_frozen(&mut overlay, &layout);
@@ -885,6 +829,12 @@ fn hover_latches_only_while_highlight_target_matches_shown() {
     overlay.state.borrow_mut().pointer_now = test_pointer;
     overlay.state.borrow_mut().on_move(at(100, 100), false);
     overlay.state.borrow_mut().paint().unwrap();
+    overlay
+}
+
+#[test]
+fn hover_latches_only_while_highlight_target_matches_shown() {
+    let mut overlay = hovering_left_window();
     overlay.state.borrow_mut().hover_watch = Some(leaving_watch());
     // Not while the dim rises: frames then go at their signal.
     assert!(!overlay.state.borrow().hover_latches());
@@ -939,26 +889,7 @@ fn hover_latches_only_while_highlight_target_matches_shown() {
 #[test]
 fn hover_latch_holds_only_frames_the_pointer_may_change_the_target_before() {
     use crate::pointer_watch::PointerWatch;
-    let bounds = rect(0, 0, 1280, 720);
-    let (mut overlay, layout) = hidden_overlay(bounds, true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    let windows = vec![
-        WindowInfo {
-            id: 1,
-            bounds: rect(0, 0, 480, 720),
-            title: "left".to_owned(),
-        },
-        WindowInfo {
-            id: 2,
-            bounds: rect(480, 0, 960, 720),
-            title: "middle".to_owned(),
-        },
-    ];
-    overlay.show(frozen, windows, Mode::Window, true).unwrap();
-    POINTER.with(|p| p.set(Some(at(100, 100))));
-    overlay.state.borrow_mut().pointer_now = test_pointer;
-    overlay.state.borrow_mut().on_move(at(100, 100), false);
-    overlay.state.borrow_mut().paint().unwrap();
+    let mut overlay = hovering_left_window();
     end_fades(&mut overlay);
     let mut state = overlay.state.borrow_mut();
     let shown = state.session.as_ref().unwrap().highlight_shown;
@@ -1027,20 +958,8 @@ fn highlight_change_releases_armed_hover_latch_and_paints_immediately() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, true);
     let frozen = grey_frozen(&mut overlay, &layout);
-    let side_by_side = vec![
-        WindowInfo {
-            id: 1,
-            bounds: rect(0, 0, 640, 720),
-            title: "left".to_owned(),
-        },
-        WindowInfo {
-            id: 2,
-            bounds: rect(640, 0, 1280, 720),
-            title: "right".to_owned(),
-        },
-    ];
     overlay
-        .show(frozen, side_by_side, Mode::Window, true)
+        .show(frozen, side_by_side(), Mode::Window, true)
         .unwrap();
     POINTER.with(|p| p.set(Some(at(100, 100))));
     overlay.state.borrow_mut().pointer_now = test_pointer;
@@ -1205,20 +1124,8 @@ fn a_crossing_that_changes_no_marks_moves_the_line_without_their_signal() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, false);
     let frozen = grey_frozen(&mut overlay, &layout);
-    let below_the_bar = vec![
-        WindowInfo {
-            id: 1,
-            bounds: rect(40, 400, 600, 700),
-            title: "left".to_owned(),
-        },
-        WindowInfo {
-            id: 2,
-            bounds: rect(680, 400, 1240, 700),
-            title: "right".to_owned(),
-        },
-    ];
     overlay
-        .show(frozen, below_the_bar, Mode::Window, false)
+        .show(frozen, below_the_bar(), Mode::Window, false)
         .unwrap();
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().on_move(at(300, 550), false);
@@ -1258,20 +1165,8 @@ fn a_flight_under_a_bar_repaints_its_acrylic_once_when_it_lands() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, true);
     let frozen = grey_frozen(&mut overlay, &layout);
-    let side_by_side = vec![
-        WindowInfo {
-            id: 1,
-            bounds: rect(0, 0, 640, 720),
-            title: "left".to_owned(),
-        },
-        WindowInfo {
-            id: 2,
-            bounds: rect(640, 0, 1280, 720),
-            title: "right".to_owned(),
-        },
-    ];
     overlay
-        .show(frozen, side_by_side, Mode::Window, false)
+        .show(frozen, side_by_side(), Mode::Window, false)
         .unwrap();
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().on_move(at(100, 400), false);
@@ -1306,20 +1201,8 @@ fn zone_line_flight_waits_on_compositor_clock_not_marks_swap_chain() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, true);
     let frozen = grey_frozen(&mut overlay, &layout);
-    let below_the_bar = vec![
-        WindowInfo {
-            id: 1,
-            bounds: rect(40, 400, 600, 700),
-            title: "left".to_owned(),
-        },
-        WindowInfo {
-            id: 2,
-            bounds: rect(680, 400, 1240, 700),
-            title: "right".to_owned(),
-        },
-    ];
     overlay
-        .show(frozen, below_the_bar, Mode::Window, false)
+        .show(frozen, below_the_bar(), Mode::Window, false)
         .unwrap();
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().on_move(at(300, 550), false);
@@ -1404,20 +1287,8 @@ fn dcomp_only_zone_flight_does_not_hover_latch_on_compositor_clock() {
         state.compositor_clock = |_| controlled_compositor_clock();
     }
     let frozen = grey_frozen(&mut overlay, &layout);
-    let below_the_bar = vec![
-        WindowInfo {
-            id: 1,
-            bounds: rect(40, 400, 600, 700),
-            title: "left".to_owned(),
-        },
-        WindowInfo {
-            id: 2,
-            bounds: rect(680, 400, 1240, 700),
-            title: "right".to_owned(),
-        },
-    ];
     overlay
-        .show(frozen, below_the_bar, Mode::Window, true)
+        .show(frozen, below_the_bar(), Mode::Window, true)
         .unwrap();
     settle_frames(&mut overlay);
     end_fades(&mut overlay);
@@ -1462,18 +1333,6 @@ fn late_hover_pointer_check_recommits_only_on_crossing() {
     let bounds = rect(0, 0, 1280, 720);
     let left = rect(40, 400, 600, 700);
     let right = rect(680, 400, 1240, 700);
-    let below_the_bar = vec![
-        WindowInfo {
-            id: 1,
-            bounds: left,
-            title: "left".to_owned(),
-        },
-        WindowInfo {
-            id: 2,
-            bounds: right,
-            title: "right".to_owned(),
-        },
-    ];
     let clock = compositor_clock_signal();
 
     for unfocused in [false, true] {
@@ -1485,7 +1344,12 @@ fn late_hover_pointer_check_recommits_only_on_crossing() {
         }
         let frozen = grey_frozen(&mut overlay, &layout);
         overlay
-            .show(frozen, below_the_bar.clone(), Mode::Window, !unfocused)
+            .show(
+                frozen,
+                left_and_right(left, right),
+                Mode::Window,
+                !unfocused,
+            )
             .unwrap();
         settle_frames(&mut overlay);
         end_fades(&mut overlay);
@@ -1707,10 +1571,7 @@ fn assert_commits_lockstep(overlay: &Overlay, bounds: Rect, context: &str) {
 fn a_rectangle_drag_updates_selection_line_and_dim_bands_in_one_commit() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     end_fades(&mut overlay);
     // Warm-up pre-creates and paints the selection line's templates off the open path.
     assert!(overlay.state.borrow().windows[0].selection_line.prepared());
@@ -1851,10 +1712,7 @@ fn a_rectangle_drag_updates_selection_line_and_dim_bands_in_one_commit() {
 fn instant_copy_release_freezes_dim_bands_and_selection_line_together() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     end_fades(&mut overlay);
     overlay.state.borrow().windows[0].stack.clear_commits();
 
@@ -1906,10 +1764,7 @@ fn instant_copy_release_freezes_dim_bands_and_selection_line_together() {
 fn cancel_exit_after_unpresented_move_never_splits_bands_and_line() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     end_fades(&mut overlay);
     overlay.state.borrow().windows[0].stack.clear_commits();
 
@@ -1944,10 +1799,7 @@ fn early_drag_while_veiled_never_splits_dim_bands_and_selection_line() {
     let (mut overlay, layout) = hidden_overlay(bounds, true);
     // Simulate GPU busy on frame 1 so `w.veiled` stays true for the first turns.
     overlay.state.borrow_mut().frame_drawn = |_| false;
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     assert!(
         overlay.state.borrow().windows[0].veiled,
         "window must remain veiled while frame_drawn returns false"
@@ -1980,10 +1832,7 @@ fn early_drag_while_veiled_never_splits_dim_bands_and_selection_line() {
 fn selection_line_failure_falls_back_to_marks_without_leaving_a_bare_dim_hole() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     end_fades(&mut overlay);
     overlay.state.borrow().windows[0].stack.clear_commits();
 
@@ -2051,10 +1900,7 @@ fn selection_line_failure_falls_back_to_marks_without_leaving_a_bare_dim_hole() 
             .fallback_marks,
         "closing the overlay must reset marks fallback for the next capture"
     );
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     end_fades(&mut overlay);
     overlay.state.borrow().windows[0].stack.clear_commits();
     overlay.state.borrow_mut().on_down(at(100, 120));
@@ -2084,13 +1930,9 @@ fn selection_line_failure_falls_back_to_marks_without_leaving_a_bare_dim_hole() 
     rec.set_unified_overlay(true);
     rec.set_record_countdown(true);
     rec.state.borrow_mut().animations_override = Some(true);
-    let frozen = grey_frozen(&mut rec, &rec_layout);
-    rec.show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut rec, &rec_layout, Mode::Rectangle, false);
     settle_frames(&mut rec);
-    rec.state.borrow_mut().on_down(at(200, 200));
-    rec.state.borrow_mut().on_move(at(800, 600), true);
-    rec.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&rec, at(200, 200), at(800, 600));
     settle_frames(&mut rec);
     rec.state.borrow().windows[0].stack.clear_commits();
     rec.state.borrow_mut().windows[0]
@@ -2200,10 +2042,7 @@ fn text_extractor_warms_thin_selection_line_so_first_drag_paints_zero_surfaces()
     end_fades(&mut overlay);
 
     // Also test switching into Text extractor from normal Rectangle mode via the capture bar.
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     settle_frames(&mut overlay);
     assert!(
         overlay.state.borrow().windows[0]
@@ -2283,10 +2122,7 @@ fn trim_idle_releases_selection_line_and_underlay_surfaces_and_rewarms_cleanly()
     }
 
     // Next capture re-warms and commits atomically with zero errors.
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
     let bounds = rect(0, 0, 1280, 720);
     overlay.state.borrow().windows[0].stack.clear_commits();
@@ -2397,10 +2233,7 @@ fn selection_line_failure_while_marks_busy_keeps_last_visual_state_until_fallbac
     ])
     .unwrap();
     let (mut overlay, layout) = hidden_overlay_on(layout, false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
 
     // Drag across both monitors to (1800, 600) and present so both outputs have a complete frame.

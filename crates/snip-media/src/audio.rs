@@ -1396,6 +1396,15 @@ mod tests {
         (Box::new(s), script)
     }
 
+    fn working_sources(system: bool, mic: bool) -> (AudioCapture, Arc<Script>) {
+        let (e, script) = stub(Mic::Works);
+        (AudioCapture::open_with(e, system, mic), script)
+    }
+
+    fn send_mic(script: &Script, packet: Packet) {
+        script.mic_feed.lock().unwrap().push_back(packet);
+    }
+
     /// Reads up to `t` with the clock at `t`.
     fn read_at(a: &mut AudioCapture, script: &Script, t: Ticks) -> Vec<f32> {
         script.clock.store(t, Ordering::SeqCst);
@@ -1417,17 +1426,12 @@ mod tests {
     #[test]
     fn mix_sums_and_clamps() {
         assert_eq!(mix(&[0.5, 0.9], &[0.25, 0.9]), vec![0.75, 1.0]);
-    }
-
-    #[test]
-    fn mix_keeps_the_longer_length() {
-        assert_eq!(mix(&[0.1], &[0.1, 0.2, 0.3]).len(), 3);
+        assert_eq!(mix(&[0.1], &[0.1, 0.2, 0.3]), [0.2, 0.2, 0.3]);
     }
 
     #[test]
     fn read_returns_exact_sample_count_even_with_no_sources() {
-        let (e, script) = stub(Mic::Works);
-        let mut a = AudioCapture::open_with(e, false, false);
+        let (mut a, script) = working_sources(false, false);
         let s = read_at(&mut a, &script, TICKS_PER_SECOND);
         assert_eq!(s.len(), 96_000);
         assert!(s.iter().all(|&v| v == 0.0));
@@ -1453,8 +1457,7 @@ mod tests {
 
     #[test]
     fn device_change_keeps_the_sample_count() {
-        let (e, script) = stub(Mic::Works);
-        let mut a = AudioCapture::open_with(e, true, false);
+        let (mut a, script) = working_sources(true, false);
         let first = read_at(&mut a, &script, TICKS_PER_SECOND / 3).len();
         script.changed.store(true, Ordering::SeqCst);
         let second = read_at(&mut a, &script, 2 * TICKS_PER_SECOND).len();
@@ -1465,8 +1468,7 @@ mod tests {
 
     #[test]
     fn device_change_that_comes_back_is_not_lost_sound() {
-        let (e, script) = stub(Mic::Works);
-        let mut a = AudioCapture::open_with(e, true, false);
+        let (mut a, script) = working_sources(true, false);
         // Windows drops the device before naming the new default: the first re-open fails.
         *script.system_failures.lock().unwrap() = 1;
         script.changed.store(true, Ordering::SeqCst);
@@ -1482,8 +1484,7 @@ mod tests {
 
     #[test]
     fn device_change_that_never_comes_back_is_lost_sound() {
-        let (e, script) = stub(Mic::Works);
-        let mut a = AudioCapture::open_with(e, true, false);
+        let (mut a, script) = working_sources(true, false);
         *script.system_failures.lock().unwrap() = u32::MAX;
         script.changed.store(true, Ordering::SeqCst);
         read_at(&mut a, &script, TICKS_PER_SECOND);
@@ -1531,8 +1532,7 @@ mod tests {
         for n0 in [0usize, 2, 6, 10] {
             for n1 in [0usize, 2, 6, 10] {
                 for want_frames in [0i64, 2, 4, 8] {
-                    let (e, script) = stub(Mic::Works);
-                    let mut a = AudioCapture::open_with(e, true, true);
+                    let (mut a, script) = working_sources(true, true);
                     let p0: Vec<f32> = (0..n0).map(|i| vals[i % vals.len()]).collect();
                     let p1: Vec<f32> = (0..n1).map(|i| vals[(i * 3 + 1) % vals.len()]).collect();
                     if !p0.is_empty() {
@@ -1600,8 +1600,7 @@ mod tests {
 
     #[test]
     fn packets_land_by_their_time() {
-        let (e, script) = stub(Mic::Works);
-        let mut a = AudioCapture::open_with(e, true, false);
+        let (mut a, script) = working_sources(true, false);
         {
             let mut feed = script.feed.lock().unwrap();
             feed.push_back(packet(0, 480, 0.1));
@@ -1618,16 +1617,16 @@ mod tests {
         let s = read_at(&mut a, &script, at(3120));
         assert_eq!(s.len(), 3120 * 2);
         let frame = |s: &[f32], f: usize| s[f * 2];
-        assert_eq!(frame(&s, 0), 0.1);
-        assert_eq!(frame(&s, 479), 0.1);
-        assert_eq!(frame(&s, 480), 0.2);
-        assert_eq!(frame(&s, 959), 0.2);
-        assert_eq!(frame(&s, 960), 0.0);
-        assert_eq!(frame(&s, 2159), 0.0);
-        assert_eq!(frame(&s, 2160), 0.3);
-        assert_eq!(frame(&s, 2639), 0.3);
-        assert_eq!(frame(&s, 2640), 0.4);
-        assert_eq!(frame(&s, 3119), 0.4);
+        for (first, last, value) in [
+            (0, 479, 0.1),
+            (480, 959, 0.2),
+            (960, 2159, 0.0),
+            (2160, 2639, 0.3),
+            (2640, 3119, 0.4),
+        ] {
+            assert_eq!(frame(&s, first), value, "frame {first}");
+            assert_eq!(frame(&s, last), value, "frame {last}");
+        }
         {
             let mut feed = script.feed.lock().unwrap();
             // Wholly late: skipped.
@@ -1651,9 +1650,9 @@ mod tests {
     /// microphone's: system sound never moves it; off, it is 0.
     #[test]
     fn the_microphone_lane_shares_its_peak() {
-        let (e, script) = stub(Mic::Works);
+        let (a, script) = working_sources(true, true);
         let level = MicLevel::default();
-        let mut a = AudioCapture::open_with(e, true, true).with_mic_level(level.clone());
+        let mut a = a.with_mic_level(level.clone());
         script.feed.lock().unwrap().push_back(packet(0, 480, 0.9));
         {
             let mut mic = script.mic_feed.lock().unwrap();
@@ -1667,18 +1666,10 @@ mod tests {
         // A pass without packets keeps it; a silent packet brings it to 0.
         read_at(&mut a, &script, at(1440));
         assert_eq!(level.peak(), 0.5);
-        script
-            .mic_feed
-            .lock()
-            .unwrap()
-            .push_back(packet(1440, 480, 0.0));
+        send_mic(&script, packet(1440, 480, 0.0));
         read_at(&mut a, &script, at(1920));
         assert_eq!(level.peak(), 0.0);
-        script
-            .mic_feed
-            .lock()
-            .unwrap()
-            .push_back(packet(1920, 480, 0.3));
+        send_mic(&script, packet(1920, 480, 0.3));
         read_at(&mut a, &script, at(2400));
         assert_eq!(level.peak(), 0.3);
         a.set_enabled(true, false);
@@ -1687,8 +1678,7 @@ mod tests {
 
     #[test]
     fn read_never_reaches_far_past_the_clock() {
-        let (e, script) = stub(Mic::Works);
-        let mut a = AudioCapture::open_with(e, false, false);
+        let (mut a, script) = working_sources(false, false);
         script.clock.store(TICKS_PER_SECOND, Ordering::SeqCst);
         let s = a.read(Ticks::MAX);
         assert_eq!(s.len(), (2 * RATE * 2) as usize);
@@ -1696,23 +1686,14 @@ mod tests {
 
     #[test]
     fn the_sound_is_in_once_it_reaches_the_stop_time_or_its_source_is_quiet() {
-        let (e, script) = stub(Mic::Works);
-        let mut a = AudioCapture::open_with(e, false, true);
+        let (mut a, script) = working_sources(false, true);
         let quiet = TICKS_PER_SECOND / 20;
         // The microphone's packets reach frame 4800 (100 ms); the stop is at 110 ms.
-        script
-            .mic_feed
-            .lock()
-            .unwrap()
-            .push_back(packet(0, 4800, 0.1));
+        send_mic(&script, packet(0, 4800, 0.1));
         script.clock.store(at(4800), Ordering::SeqCst);
         assert!(a.caught_up(at(4800), quiet), "reached exactly");
         assert!(!a.caught_up(at(5280), quiet), "10 ms still to come");
-        script
-            .mic_feed
-            .lock()
-            .unwrap()
-            .push_back(packet(4800, 480, 0.1));
+        send_mic(&script, packet(4800, 480, 0.1));
         script.clock.store(at(5280), Ordering::SeqCst);
         assert!(a.caught_up(at(5280), quiet), "the last packet came");
         // Nothing more comes: idle once `quiet` has passed since the last packet.
@@ -1727,8 +1708,7 @@ mod tests {
 
     #[test]
     fn a_hurried_source_is_quiet_only_once_it_handed_over_what_it_held() {
-        let (e, script) = stub(Mic::Works);
-        let mut a = AudioCapture::open_with(e, true, false);
+        let (mut a, script) = working_sources(true, false);
         let quiet = TICKS_PER_SECOND / 20;
         script.clock.store(at(48_000), Ordering::SeqCst);
         a.hurry();
@@ -1748,16 +1728,12 @@ mod tests {
 
     #[test]
     fn discard_until_advances_timeline_and_updates_mic_level_without_mixing() {
-        let (e, script) = stub(Mic::Works);
+        let (a, script) = working_sources(true, true);
         let level = MicLevel::default();
-        let mut a = AudioCapture::open_with(e, true, true).with_mic_level(level.clone());
+        let mut a = a.with_mic_level(level.clone());
         script.feed.lock().unwrap().push_back(packet(0, 480, 0.25));
         script.feed.lock().unwrap().push_back(packet(480, 480, 0.5));
-        script
-            .mic_feed
-            .lock()
-            .unwrap()
-            .push_back(packet(0, 480, -0.75));
+        send_mic(&script, packet(0, 480, -0.75));
         script.clock.store(at(480), Ordering::SeqCst);
         a.discard_until(at(480));
         assert_eq!(level.peak(), 0.75);
@@ -1769,27 +1745,21 @@ mod tests {
 
     #[test]
     fn read_into_reuses_caller_scratch_buffer_without_reallocating() {
-        let (e, script) = stub(Mic::Works);
-        let mut a = AudioCapture::open_with(e, true, false);
+        let (mut a, script) = working_sources(true, false);
         script.feed.lock().unwrap().push_back(packet(0, 480, 0.25));
         script.feed.lock().unwrap().push_back(packet(480, 480, 0.5));
         let mut scratch = Vec::with_capacity(480 * 2);
         let initial_ptr = scratch.as_ptr();
         let initial_cap = scratch.capacity();
 
-        script.clock.store(at(480), Ordering::SeqCst);
-        a.read_into(at(480), &mut scratch);
-        assert_eq!(scratch.len(), 480 * 2);
-        assert!(scratch.iter().all(|&v| v == 0.25));
-        assert_eq!(scratch.as_ptr(), initial_ptr);
-        assert_eq!(scratch.capacity(), initial_cap);
-
-        script.clock.store(at(960), Ordering::SeqCst);
-        a.read_into(at(960), &mut scratch);
-        assert_eq!(scratch.len(), 480 * 2);
-        assert!(scratch.iter().all(|&v| v == 0.5));
-        assert_eq!(scratch.as_ptr(), initial_ptr);
-        assert_eq!(scratch.capacity(), initial_cap);
+        for (end, value) in [(480, 0.25), (960, 0.5)] {
+            script.clock.store(at(end), Ordering::SeqCst);
+            a.read_into(at(end), &mut scratch);
+            assert_eq!(scratch.len(), 480 * 2, "through frame {end}");
+            assert!(scratch.iter().all(|&v| v == value), "through frame {end}");
+            assert_eq!(scratch.as_ptr(), initial_ptr, "through frame {end}");
+            assert_eq!(scratch.capacity(), initial_cap, "through frame {end}");
+        }
         assert_eq!(script.recycled.load(Ordering::Relaxed), 2);
     }
 }

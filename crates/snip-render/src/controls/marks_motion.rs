@@ -601,7 +601,10 @@ fn drawn_edges(spring: [f32; 4], before: Option<[f32; 4]>, to: [f32; 4]) -> [f32
     let mut out = spring;
     for i in 0..4 {
         let (x, b, t) = (spring[i], before[i], to[i]);
-        if x == t {
+        // A short edge can land by pixel stepping ahead of the spring.
+        // Keep it there while longer edges finish, even on a short refresh.
+        if x == t || b == t {
+            out[i] = t;
             continue;
         }
         let dir = (t - x).signum();
@@ -1599,6 +1602,37 @@ mod tests {
                 a.zone_line(moved + Duration::from_secs(1)).map(|z| z.rect),
                 Some(to)
             );
+        }
+    }
+
+    #[test]
+    fn short_edges_stay_landed_while_the_other_edges_travel() {
+        let start = Instant::now();
+        let moved = start + Duration::from_secs(1);
+        // The last cadence averages 240 Hz with an unevenly timed frame.
+        for intervals in [[4167; 4], [2778; 4], [2083; 4], [4167, 2000, 3000, 7500]] {
+            for dx in 1..=16 {
+                let mut a = SelectionAnimations::new(true);
+                let to = Rect {
+                    left: LEFT.left + dx,
+                    right: LEFT.right + 800,
+                    ..LEFT
+                };
+                a.show(Truth::Hover(LEFT), 150, start);
+                a.show(Truth::Hover(to), 150, moved);
+                let mut last = LEFT.left;
+                let mut at = moved;
+                for frame in 0..120 {
+                    let x = a.zone_line(at).unwrap().rect.left;
+                    assert!(
+                        (last..=to.left).contains(&x),
+                        "{intervals:?}, {dx}px, frame {frame}: {last} -> {x}"
+                    );
+                    last = x;
+                    at += Duration::from_micros(intervals[frame % 4]);
+                }
+                assert_eq!(last, to.left);
+            }
         }
     }
 

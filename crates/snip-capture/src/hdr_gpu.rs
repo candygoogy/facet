@@ -592,12 +592,53 @@ mod tests {
         sign | ((half_exp as u16) << 10) | ((frac >> 13) as u16)
     }
 
+    fn gradient(gpu: &Gpu<'_>, w: u32, h: u32, blue: f32) -> ID3D11Texture2D {
+        let half: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let v = i as f32 / 16.0;
+                [v, v * 0.5, blue, 1.0]
+            })
+            .flat_map(|c| f32_to_half_bits(c).to_le_bytes())
+            .collect();
+        gpu.texture(
+            w,
+            h,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            Use::Shown,
+            Some(&half),
+        )
+        .unwrap()
+    }
+
+    fn read_bgra(gpu: &Gpu<'_>, texture: &ID3D11Texture2D, w: u32, h: u32) -> Vec<u8> {
+        let area = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: w,
+            bottom: h,
+            back: 1,
+        };
+        gpu.stage(texture, &area, DXGI_FORMAT_B8G8R8A8_UNORM)
+            .unwrap()
+            .unwrap()
+            .map_rows(true, |data, pitch| {
+                let mut out = Vec::with_capacity((w * h * 4) as usize);
+                for y in 0..h as usize {
+                    out.extend_from_slice(&data[y * pitch..y * pitch + (w * 4) as usize]);
+                }
+                out
+            })
+            .unwrap()
+            .unwrap()
+    }
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     /// The picture matches the CPU conversion, read through a shader view of the frame and
     /// through the copy made for a frame without shader binding. The conversion is only sent;
     /// the read-back's map waits for it with no deadline, so a loaded machine where the card
     /// takes longer than `GPU_WAIT` slows the test down instead of failing it.
-    static SERIAL: Mutex<()> = Mutex::new(());
-
     #[test]
     fn gpu_hdr_to_sdr_matches_cpu_within_one_lsb() {
         let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
@@ -679,28 +720,7 @@ mod tests {
         ] {
             let out = convert_hdr_to_sdr(&gpu, src, w, h, nits, false, &mut None)
                 .expect("hardware HDR-to-SDR conversion should succeed");
-            let area = D3D11_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: w,
-                bottom: h,
-                back: 1,
-            };
-            let staged = gpu
-                .stage(&out, &area, DXGI_FORMAT_B8G8R8A8_UNORM)
-                .unwrap()
-                .unwrap();
-            let got = staged
-                .map_rows(true, |data, pitch| {
-                    let mut out = Vec::with_capacity((w * h * 4) as usize);
-                    for y in 0..h as usize {
-                        out.extend_from_slice(&data[y * pitch..y * pitch + (w * 4) as usize]);
-                    }
-                    out
-                })
-                .unwrap()
-                .unwrap();
+            let got = read_bgra(&gpu, &out, w, h);
 
             let table = HalfToSrgb8::new(nits);
             let mut expected = vec![0u8; (w * h * 4) as usize];
@@ -709,6 +729,7 @@ mod tests {
                 let d = &mut expected[y * (w * 4) as usize..(y + 1) * (w * 4) as usize];
                 table.convert_row(s, d);
             }
+            assert_eq!(got.len(), expected.len());
             for (i, (&g, &e)) in got.iter().zip(&expected).enumerate() {
                 let diff = g.abs_diff(e);
                 assert!(
@@ -842,22 +863,7 @@ mod tests {
             ..owner
         };
         let (w, h) = (16u32, 4u32);
-        let half: Vec<u8> = (0..w * h)
-            .flat_map(|i| {
-                let v = i as f32 / 16.0;
-                [v, v * 0.5, 2.0, 1.0]
-            })
-            .flat_map(|c| f32_to_half_bits(c).to_le_bytes())
-            .collect();
-        let src = owner
-            .texture(
-                w,
-                h,
-                DXGI_FORMAT_R16G16B16A16_FLOAT,
-                Use::Shown,
-                Some(&half),
-            )
-            .unwrap();
+        let src = gradient(&owner, w, h, 2.0);
 
         let shot =
             crate::freeze::keep_half_float(&worker, &src, w, h, 200.0, false, &mut None).unwrap();
@@ -872,28 +878,10 @@ mod tests {
         let finished = crate::freeze::finish_shot(&owner, shot).unwrap();
         let direct =
             crate::freeze::keep_half_float(&owner, &src, w, h, 200.0, false, &mut None).unwrap();
-        let area = D3D11_BOX {
-            left: 0,
-            top: 0,
-            front: 0,
-            right: w,
-            bottom: h,
-            back: 1,
-        };
-        let read = |t: &ID3D11Texture2D| {
-            owner
-                .stage(t, &area, DXGI_FORMAT_B8G8R8A8_UNORM)
-                .unwrap()
-                .unwrap()
-                .map_rows(true, |data, pitch| {
-                    (0..h as usize)
-                        .flat_map(|y| data[y * pitch..y * pitch + (w * 4) as usize].to_vec())
-                        .collect::<Vec<u8>>()
-                })
-                .unwrap()
-                .unwrap()
-        };
-        assert_eq!(read(finished.texture()), read(direct.texture()));
+        assert_eq!(
+            read_bgra(&owner, finished.texture(), w, h),
+            read_bgra(&owner, direct.texture(), w, h)
+        );
     }
 
     #[test]
@@ -908,22 +896,7 @@ mod tests {
             owns_context: true,
         };
         let (w, h) = (16u32, 4u32);
-        let half: Vec<u8> = (0..w * h)
-            .flat_map(|i| {
-                let v = i as f32 / 16.0;
-                [v, v * 0.5, 1.5, 1.0]
-            })
-            .flat_map(|c| f32_to_half_bits(c).to_le_bytes())
-            .collect();
-        let src = gpu
-            .texture(
-                w,
-                h,
-                DXGI_FORMAT_R16G16B16A16_FLOAT,
-                Use::Shown,
-                Some(&half),
-            )
-            .unwrap();
+        let src = gradient(&gpu, w, h, 1.5);
         let fresh = convert_hdr_to_sdr(&gpu, &src, w, h, 200.0, false, &mut None).unwrap();
 
         // Matching warm render-target texture is taken and reused in-place.
@@ -962,30 +935,10 @@ mod tests {
         assert_ne!(fallback_sz.as_raw(), wrong_sz_raw);
 
         // Reused texture holds identical pixels to fresh conversion.
-        let area = D3D11_BOX {
-            left: 0,
-            top: 0,
-            front: 0,
-            right: w,
-            bottom: h,
-            back: 1,
-        };
-        let read = |t: &ID3D11Texture2D| {
-            gpu.stage(t, &area, DXGI_FORMAT_B8G8R8A8_UNORM)
-                .unwrap()
-                .unwrap()
-                .map_rows(true, |data, pitch| {
-                    (0..h as usize)
-                        .flat_map(|y| data[y * pitch..y * pitch + (w * 4) as usize].to_vec())
-                        .collect::<Vec<u8>>()
-                })
-                .unwrap()
-                .unwrap()
-        };
-        let want = read(&fresh);
-        assert_eq!(read(&reused), want);
-        assert_eq!(read(&fallback), want);
-        assert_eq!(read(&fallback_sz), want);
+        let want = read_bgra(&gpu, &fresh, w, h);
+        assert_eq!(read_bgra(&gpu, &reused, w, h), want);
+        assert_eq!(read_bgra(&gpu, &fallback, w, h), want);
+        assert_eq!(read_bgra(&gpu, &fallback_sz, w, h), want);
     }
 
     /// The warm-up makes the converter on the device it is given (replacing one on another

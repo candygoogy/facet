@@ -19,9 +19,7 @@ fn with_quick_markup_off_a_capture_carries_no_drawing() {
             .unwrap()
             .quick_markup()
     );
-    overlay.state.borrow_mut().on_down(at(900, 100));
-    overlay.state.borrow_mut().on_move(at(1100, 300), true);
-    overlay.state.borrow_mut().on_up(at(1100, 300));
+    pointer_drag(&overlay, at(900, 100), at(1100, 300));
     let result = overlay.take_result().map(|(r, _)| r);
     assert!(
         matches!(&result, Some(OverlayResult::Copy(_, None))),
@@ -35,14 +33,9 @@ fn the_toolbar_eases_in_and_takes_clicks_from_its_first_frame() {
     // It fades and slides in when the selection is made, and
     // a click on it works while it does.
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
     let entering = {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
@@ -63,9 +56,7 @@ fn the_toolbar_eases_in_and_takes_clicks_from_its_first_frame() {
 #[test]
 fn ctrl_u_blurs_and_the_blur_goes_out_with_the_capture() {
     let (mut overlay, _layout) = overlay_with_the_pen();
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_move(at(500, 300), true);
-    overlay.state.borrow_mut().on_up(at(500, 300));
+    pointer_drag(&overlay, at(300, 300), at(500, 300));
     settle_frames(&mut overlay);
     assert!(overlay.state.borrow_mut().on_key(u16::from(b'U'), CTRL));
     let tool = overlay
@@ -110,9 +101,7 @@ fn ctrl_w_selects_and_a_turned_rectangle_goes_out_turned() {
     let shapes = toolbar_button(&overlay, ControlId::Shapes);
     overlay.state.borrow_mut().on_down(shapes);
     overlay.state.borrow_mut().on_up(shapes);
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_move(at(500, 400), true);
-    overlay.state.borrow_mut().on_up(at(500, 400));
+    pointer_drag(&overlay, at(300, 300), at(500, 400));
     settle_frames(&mut overlay);
     assert_eq!(objects(&overlay), 1);
     // Ctrl+W: the Select tool, its button checked.
@@ -242,7 +231,7 @@ fn stroke_points(overlay: &Overlay) -> Vec<snip_geometry::PointF> {
         .in_progress()
         .or_else(|| m.doc.objects().last().map(|(_, o)| o));
     match o {
-        Some(snip_draw::Object::Stroke(s)) => s.points.clone(),
+        Some(snip_draw::Object::Stroke(s)) => s.points.to_vec(),
         other => panic!("{other:?}"),
     }
 }
@@ -340,10 +329,7 @@ fn the_style_last_used_is_kept_for_the_next_capture() {
         .set_style(style);
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     {
         let state = overlay.state.borrow();
         let markup = &state.session.as_ref().unwrap().markup;
@@ -362,16 +348,11 @@ fn the_tool_last_chosen_starts_the_next_capture_and_the_next_editor() {
     let memory = overlay.state.borrow().tools.clone();
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     assert_eq!(tool_of(&overlay), snip_draw::Tool::Pen);
     // With nothing drawn yet, a press makes the selection and a drag inside it draws, as
     // after choosing the pen by hand (no selection lock, no right-click arming yet).
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
     settle_frames(&mut overlay);
     {
         let state = overlay.state.borrow();
@@ -379,9 +360,7 @@ fn the_tool_last_chosen_starts_the_next_capture_and_the_next_editor() {
         let pen = bar.and_then(|b| b.controls.iter().find(|c| c.id == ControlId::Pen));
         assert_eq!(pen.map(|c| c.state), Some(ControlState::Checked));
     }
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_move(at(400, 350), true);
-    overlay.state.borrow_mut().on_up(at(400, 350));
+    pointer_drag(&overlay, at(300, 300), at(400, 350));
     settle_frames(&mut overlay);
     assert_eq!(objects(&overlay), 1);
     overlay.cancel(CloseReason::DisplayChanged);
@@ -408,14 +387,9 @@ fn unified_overlay_keeps_selection_open_even_with_quick_markup_off() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_video(true, false);
     overlay.set_unified_overlay(true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
     settle_frames(&mut overlay);
     assert!(overlay.is_open());
     assert!(overlay.take_result().is_none());
@@ -425,9 +399,7 @@ fn unified_overlay_keeps_selection_open_even_with_quick_markup_off() {
     let _ = toolbar_button(&overlay, ControlId::RecordSelection);
     // Drawing works and goes out on Copy even though quick_markup is false.
     click_button(&mut overlay, ControlId::Pen);
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_move(at(500, 300), true);
-    overlay.state.borrow_mut().on_up(at(500, 300));
+    pointer_drag(&overlay, at(300, 300), at(500, 300));
     settle_frames(&mut overlay);
     click_button(&mut overlay, ControlId::Copy);
     assert!(matches!(
@@ -459,10 +431,7 @@ fn unified_overlay_keeps_selection_open_even_with_quick_markup_off() {
     settle_frames(&mut overlay);
 
     // Full-screen mode: clicking a monitor stays open with toolbar and Start recording.
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::FullScreen, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::FullScreen, false);
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().on_down(at(300, 300));
     overlay.state.borrow_mut().on_up(at(300, 300));
@@ -479,14 +448,9 @@ fn unified_overlay_keeps_selection_open_even_with_quick_markup_off() {
 
     // With unified_overlay off (default), Quick mark-up off still copies immediately on release.
     overlay.set_unified_overlay(false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
     assert!(matches!(
         overlay.take_result(),
         Some((OverlayResult::Copy(Region::Rect(r), None), _)) if r == rect(200, 200, 801, 601)
@@ -504,14 +468,9 @@ fn unified_overlay_allows_scan_text_then_copy_or_record_without_switching_modes(
         }
         overlay.set_video(true, false);
         overlay.set_unified_overlay(true);
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show(frozen, Vec::new(), Mode::Rectangle, false)
-            .unwrap();
+        show_grey(&mut overlay, &layout, Mode::Rectangle, false);
         settle_frames(&mut overlay);
-        overlay.state.borrow_mut().on_down(at(200, 200));
-        overlay.state.borrow_mut().on_move(at(800, 600), true);
-        overlay.state.borrow_mut().on_up(at(800, 600));
+        pointer_drag(&overlay, at(200, 200), at(800, 600));
         settle_frames(&mut overlay);
         take_jobs();
         let job = scan(&mut overlay);
@@ -555,28 +514,33 @@ fn pin_button_and_ctrl_t_pin_the_selection() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_unified_overlay(true);
     for by_key in [false, true] {
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show(frozen, Vec::new(), Mode::Rectangle, false)
-            .unwrap();
+        show_grey(&mut overlay, &layout, Mode::Rectangle, false);
         settle_frames(&mut overlay);
-        overlay.state.borrow_mut().on_down(at(200, 200));
-        overlay.state.borrow_mut().on_move(at(600, 400), true);
-        overlay.state.borrow_mut().on_up(at(600, 400));
+        pointer_drag(&overlay, at(200, 200), at(600, 400));
         settle_frames(&mut overlay);
         assert!(overlay.take_result().is_none());
         if by_key {
-            assert!(overlay.state.borrow_mut().on_key(u16::from(b'T'), CTRL));
+            click_button(&mut overlay, ControlId::AddText);
+            let mut state = overlay.state.borrow_mut();
+            let hwnd = state.windows[0].hwnd;
+            state.on_down(at(350, 300));
+            state.on_up(at(350, 300));
+            state.handle_message(hwnd, WM_CHAR, WPARAM(65), LPARAM(1));
+            assert!(state.session.as_ref().unwrap().markup.editing_label());
+            assert!(state.on_key(u16::from(b'T'), CTRL));
         } else {
             click_button(&mut overlay, ControlId::Pin);
         }
-        assert!(
-            matches!(
-                overlay.take_result(),
-                Some((OverlayResult::Pin(Region::Rect(r), _), _)) if r == rect(200, 200, 601, 401)
-            ),
-            "by key: {by_key}"
-        );
+        let Some((OverlayResult::Pin(Region::Rect(r), drawing), _)) = overlay.take_result() else {
+            panic!("missing pin, by key: {by_key}")
+        };
+        assert_eq!(r, rect(200, 200, 601, 401));
+        if by_key {
+            let drawing = drawing.unwrap();
+            assert!(
+                matches!(drawing.objects().next(), Some((_, snip_draw::Object::Text(t))) if t.text == "A" && t.caret.is_none())
+            );
+        }
     }
 }
 
@@ -773,19 +737,14 @@ fn idle_second_monitor_does_not_defeat_pen_coalescing() {
     ])
     .unwrap();
     let (mut overlay, layout) = hidden_overlay_on(layout, false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
     for w in &mut overlay.state.borrow_mut().windows {
         w.vblank.set_rate(Some(60.0), 10_000_000);
     }
 
     // Select on monitor 0 and choose Pen.
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
     settle_frames(&mut overlay);
     let pen = toolbar_button(&overlay, ControlId::Pen);
     overlay.state.borrow_mut().on_down(pen);

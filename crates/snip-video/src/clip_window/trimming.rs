@@ -295,7 +295,7 @@ pub(super) fn report_trim(
         Ok(p) => TrimEnd::Saved(p),
         Err(MediaError::Cancelled) => TrimEnd::Cancelled,
         Err(e) => {
-            warn!("clip: cannot trim: {e}");
+            warn!(cause = e.category(), "clip: cannot trim");
             TrimEnd::Failed
         }
     };
@@ -358,7 +358,10 @@ pub(super) struct RemoveOnDrop(pub(super) PathBuf);
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
         if let Err(e) = std::fs::remove_file(&self.0) {
-            warn!("clip: cannot remove {}: {e}", self.0.display());
+            warn!(
+                code = e.raw_os_error(),
+                "clip: cannot remove temporary file"
+            );
         }
     }
 }
@@ -582,7 +585,7 @@ impl State {
     /// The trimmed copy opens in this window: its title and its clip, trim mode off. The
     /// frame shown stays until the copy's first.
     pub(super) fn open_trimmed(&mut self, path: PathBuf, now: Instant) {
-        info!(path = %path.display(), "clip: the trimmed copy opens");
+        info!("clip: the trimmed copy opens");
         self.end_drags(now);
         self.leave_trim(now);
         self.thumbs.clear();
@@ -712,7 +715,7 @@ impl State {
                         cancelled.load(Ordering::Acquire) || closing.load(Ordering::Acquire)
                     })
                 })
-                .map_err(|e| e.to_string());
+                .map_err(|e| e.category());
             info!(
                 ms = t0.elapsed().as_millis() as u64,
                 ok = r.is_ok(),
@@ -728,7 +731,7 @@ impl State {
 
     pub(super) fn strip_loaded(
         &mut self,
-        r: Result<Vec<Bitmap>, String>,
+        r: Result<Vec<Bitmap>, &'static str>,
         generation: u64,
         path: &Path,
     ) {
@@ -758,7 +761,7 @@ impl State {
                 self.request_strip();
             }
             Ok(_) => {}
-            Err(e) if ours => warn!("clip: no frames for the trim strip: {e}"),
+            Err(kind) if ours => warn!(kind, "clip: no frames for the trim strip"),
             Err(_) => {}
         }
     }

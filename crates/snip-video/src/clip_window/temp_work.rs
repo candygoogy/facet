@@ -192,11 +192,7 @@ pub(crate) fn errors_notify(settings_text: Option<&str>) -> bool {
 pub(crate) fn say_not_saved(to: &Path) {
     let text = crate::link::settings_path().and_then(|p| std::fs::read_to_string(p).ok());
     if !errors_notify(text.as_deref()) {
-        warn!(
-            "clip: {} ({}); preview_errors is off, so no notification",
-            super::SAVE_FAILED,
-            to.display()
-        );
+        warn!("clip: save failed, error notifications disabled");
         return;
     }
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -219,18 +215,14 @@ pub(crate) fn say_not_saved(to: &Path) {
             });
             match Toasts::start().and_then(|t| t.show(&xml, &tag)) {
                 Ok(()) => info!("clip: told by a notification that a Save as failed"),
-                Err(e) => warn!(
-                    "clip: {} ({message}); no notification could say so: {e}",
-                    super::SAVE_FAILED
-                ),
+                Err(_) => warn!("clip: save failed, notification unavailable"),
             }
             NOTICES.fetch_sub(1, Ordering::SeqCst);
         });
     if let Err(e) = spawned {
         warn!(
-            "clip: {} ({}); no thread to say so: {e}",
-            super::SAVE_FAILED,
-            to.display()
+            code = e.raw_os_error(),
+            "clip: save failed, no notification thread"
         );
         NOTICES.fetch_sub(1, Ordering::SeqCst);
     }
@@ -259,7 +251,7 @@ pub(crate) fn copy_through_temp(
     let temp = to.with_file_name(format!("~{name}.{}-{n}.facet-tmp", std::process::id()));
     let done = write_blocks(src, &temp, cut, progressed).and_then(|()| std::fs::rename(&temp, to));
     if let Err(e) = &done {
-        warn!("clip: cannot save as {}: {e}", to.display());
+        warn!(code = e.raw_os_error(), "clip: cannot save copy");
         let _ = std::fs::remove_file(&temp);
     }
     done.is_ok()

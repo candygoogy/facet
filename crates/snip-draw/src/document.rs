@@ -23,7 +23,15 @@ pub(crate) struct Stamped {
 /// The next stamp, process-wide.
 static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
 
-fn stamp(o: Object) -> Stamped {
+fn stamp(mut o: Object) -> Stamped {
+    // A draft's caret belongs to the preview, never to the drawing or its history.
+    if let Object::Text(text) = &mut o {
+        text.caret = None;
+        text.caret_trailing = false;
+        text.feedback = Default::default();
+        text.selection = None;
+        text.handle_scale = 0.;
+    }
     Stamped {
         object: o,
         stamp: NEXT_STAMP.fetch_add(1, Ordering::Relaxed),
@@ -37,6 +45,8 @@ pub struct Document {
     canvas: Size,
     /// Back to front.
     objects: Vec<(ObjectId, Stamped)>,
+    /// Creation order allows binary search until the first layer move.
+    ordered_by_id: bool,
     crop: Option<Rect>,
     next_id: u64,
     history: History,
@@ -48,6 +58,7 @@ impl Document {
         Document {
             canvas,
             objects: Vec::new(),
+            ordered_by_id: true,
             crop: None,
             next_id: 1,
             history: History::new(),
@@ -62,6 +73,12 @@ impl Document {
     /// The objects, back to front.
     pub fn objects(&self) -> impl DoubleEndedIterator<Item = (ObjectId, &Object)> {
         self.objects.iter().map(|(id, s)| (*id, &s.object))
+    }
+
+    /// Paint order can differ from creation order after a layer move.
+    pub(crate) fn above(&self, id: ObjectId) -> impl Iterator<Item = &Object> {
+        let start = self.index_of(id).map_or(self.objects.len(), |i| i + 1);
+        self.objects[start..].iter().map(|(_, s)| &s.object)
     }
 
     pub(crate) fn for_hit_test(&self) -> impl DoubleEndedIterator<Item = (ObjectId, &Stamped)> {
@@ -150,6 +167,36 @@ impl Document {
             self.history.push(Step::Group(steps));
         }
         removed
+    }
+
+    /// Index of the rear member of the pair that would swap.
+    fn swap_index(&self, id: ObjectId, forward: bool) -> Option<usize> {
+        let i = self.index_of(id)?;
+        if forward {
+            (i + 1 < self.objects.len()).then_some(i)
+        } else {
+            i.checked_sub(1)
+        }
+    }
+
+    /// Whether this layer has a neighbour in the requested direction.
+    pub fn can_reorder(&self, id: ObjectId, forward: bool) -> bool {
+        self.swap_index(id, forward).is_some()
+    }
+
+    /// Bring one layer forward or send it backward without changing either
+    /// object's ID, contents or paint stamp. One undo step on success.
+    pub fn reorder(&mut self, id: ObjectId, forward: bool) -> bool {
+        let Some(back) = self.swap_index(id, forward) else {
+            return false;
+        };
+        let mut step = Step::Reorder {
+            back,
+            ordered: false,
+        };
+        self.toggle(&mut step);
+        self.history.push(step);
+        true
     }
 
     /// Puts `o` in the object's place (move, resize, restyle). One undo step if it was there.
@@ -247,8 +294,11 @@ impl Document {
     }
 
     fn index_of(&self, id: ObjectId) -> Option<usize> {
-        // Ids grow back to front, so the list is sorted by id.
-        self.objects.binary_search_by_key(&id, |(i, _)| *i).ok()
+        if self.ordered_by_id {
+            self.objects.binary_search_by_key(&id, |(i, _)| *i).ok()
+        } else {
+            self.objects.iter().position(|(i, _)| *i == id)
+        }
     }
 
     /// Swaps what the step holds with what the document holds: undo and redo alike.
@@ -260,6 +310,10 @@ impl Document {
             },
             Step::Replace { index, other } => {
                 std::mem::swap(&mut self.objects[*index].1, other);
+            }
+            Step::Reorder { back, ordered } => {
+                self.objects.swap(*back, *back + 1);
+                std::mem::swap(&mut self.ordered_by_id, ordered);
             }
             Step::Clear { held } => std::mem::swap(&mut self.objects, held),
             Step::Crop { other } => std::mem::swap(&mut self.crop, other),
@@ -285,7 +339,7 @@ mod tests {
 
     fn dot(x: f32, width: f32) -> Object {
         Object::Stroke(Stroke {
-            points: vec![PointF { x, y: 1.0 }, PointF { x, y: 1.0 }],
+            points: vec![PointF { x, y: 1.0 }, PointF { x, y: 1.0 }].into(),
             color: Color {
                 r: 255,
                 g: 0,
@@ -341,20 +395,13 @@ mod tests {
     #[test]
     fn new_change_discards_redo() {
         let mut d = doc();
-        d.add(dot(1.0, 4.0));
+        let first = d.add(dot(1.0, 4.0));
         assert!(d.undo());
         assert!(d.can_redo());
-        d.add(dot(2.0, 4.0));
+        // Even adding an identical dot starts a new branch with a fresh id.
+        let second = d.add(dot(1.0, 4.0));
+        assert_ne!(first, second);
         assert!(!d.can_redo());
-    }
-
-    #[test]
-    fn ids_are_never_reused() {
-        let mut d = doc();
-        let a = d.add(dot(1.0, 4.0));
-        d.undo();
-        let b = d.add(dot(1.0, 4.0));
-        assert_ne!(a, b);
     }
 
     #[test]
@@ -388,6 +435,46 @@ mod tests {
         assert!(d.undo());
         assert_eq!(d.get(a), Some(&dot(1.0, 5.0)));
         assert!(!d.replace_again(ObjectId(999), dot(1.0, 1.0)));
+    }
+
+    #[test]
+    fn reorder_preserves_ids_and_stamps_through_grouped_edits_and_undo() {
+        let mut d = doc();
+        let a = d.add(dot(1., 1.));
+        let b = d.add(dot(2., 1.));
+        let c = d.add(dot(3., 1.));
+        let layers = |d: &Document| {
+            d.stamped()
+                .map(|(id, stamp, _)| (id, stamp))
+                .collect::<Vec<_>>()
+        };
+        let original = layers(&d);
+        d.mark_saved();
+        assert!(!d.can_reorder(a, false));
+        assert!(!d.reorder(c, true));
+        assert!(!d.reorder(ObjectId(999), false));
+        assert!(!d.is_modified());
+
+        assert!(d.can_reorder(b, true));
+        assert!(d.reorder(b, true));
+        assert_eq!(layers(&d), [original[0], original[2], original[1]]);
+        assert!(d.reorder(c, false));
+        assert_eq!(layers(&d), [original[2], original[0], original[1]]);
+        assert!(d.replace(c, dot(4., 1.)));
+        assert_eq!(d.get(c), Some(&dot(4., 1.)));
+        assert_eq!(d.remove_many(&[a, c]), 2);
+        assert_eq!(layers(&d), [original[1]]);
+        for _ in 0..4 {
+            assert!(d.undo());
+        }
+        assert_eq!(layers(&d), original);
+        assert!(d.ordered_by_id);
+        assert!(!d.is_modified());
+        assert!(!d.reorder(a, false));
+        for _ in 0..4 {
+            assert!(d.redo());
+        }
+        assert_eq!(layers(&d), [original[1]]);
     }
 
     #[test]

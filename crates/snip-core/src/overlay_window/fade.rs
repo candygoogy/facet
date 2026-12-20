@@ -116,12 +116,13 @@ impl State {
                 s.animations,
                 self.record_fades,
             );
-        let Some(mut session) = self.end_session() else {
+        let Some(mut session) = self.end_session(Some(&OverlayResult::Cancelled)) else {
             return;
         };
         if let Some(frozen) = session.frozen.take() {
             self.commit_cancelled(frozen);
         }
+        log_highlight(&session, self);
         if fade {
             self.start_exit(session, None, None, false, false, None, false, true, true);
         } else {
@@ -156,7 +157,7 @@ impl State {
         s.copy_exit_pending = fade
             && matches!(result, OverlayResult::Copy(Region::Rect(_), None))
             && matches!(&read, Some(Ok(r)) if !r.off_thread());
-        let Some(mut session) = self.end_session() else {
+        let Some(mut session) = self.end_session(Some(&result)) else {
             return;
         };
         if matches!(result, OverlayResult::SaveAs(..)) {
@@ -177,8 +178,17 @@ impl State {
         // shape just as the pin's windows show (suspected cause of a pin's rare 9.4 ms more).
         let click_through_now = !matches!(result, OverlayResult::Pin(..));
         if let Some(frozen) = session.frozen.take() {
-            self.commit_result(result, super::CaptureSource { frozen, read }, token);
+            self.commit_result(
+                result,
+                super::CaptureSource {
+                    frozen,
+                    read,
+                    attempt: Some(session.zone_log.attempt),
+                },
+                token,
+            );
         }
+        log_highlight(&session, self);
         if fade {
             self.start_exit(
                 session,
@@ -200,12 +210,13 @@ impl State {
     /// the overlay's dim never appears in frame 1 when countdown is overridden to off.
     pub(super) fn finish_instant_record(&mut self, result: OverlayResult, token: CommitToken) {
         self.record_bar_reveal_delay_ms = 0;
-        let Some(mut session) = self.end_session() else {
+        let Some(mut session) = self.end_session(Some(&result)) else {
             return;
         };
         if let Some(frozen) = session.frozen.take() {
             self.commit_result(result, frozen.into(), token);
         }
+        log_highlight(&session, self);
         self.hide(session);
     }
 
@@ -223,12 +234,13 @@ impl State {
             self.finish_result(result, token);
             return;
         }
-        let Some(mut session) = self.end_session() else {
+        let Some(mut session) = self.end_session(Some(&result)) else {
             return;
         };
         if let Some(frozen) = session.frozen.take() {
             self.commit_result(result, frozen.into(), token);
         }
+        log_highlight(&session, self);
         self.start_exit(
             session,
             Some(until),
@@ -275,13 +287,14 @@ impl State {
             }
             return;
         }
-        let Some(mut session) = self.end_session() else {
+        let Some(mut session) = self.end_session(Some(&result)) else {
             self.record_bar_reveal_delay_ms = 0;
             return;
         };
         if let Some(frozen) = session.frozen.take() {
             self.commit_result(result, frozen.into(), token);
         }
+        log_highlight(&session, self);
         let now = Instant::now();
         let show_capture_bar = !super::misclick::bar_away(&session);
         let morph = if let Some(from) = session.markup.shown_toolbar()
@@ -384,7 +397,8 @@ impl State {
 
     /// Ends the session, if any, and hides the windows at once, with no result.
     pub(super) fn close(&mut self) {
-        if let Some(session) = self.end_session() {
+        if let Some(session) = self.end_session(None) {
+            log_highlight(&session, self);
             self.hide(session);
         }
         self.end_exit(false);
@@ -392,10 +406,21 @@ impl State {
 
     /// Ends the session, if any: its choices are remembered, the watch stops, input is no
     /// longer handled. The windows still show it.
-    fn end_session(&mut self) -> Option<Session> {
+    fn end_session(&mut self, result: Option<&OverlayResult>) -> Option<Session> {
         let mut session = self.session.take()?;
         self.cancel_foreground_helper(false);
         self.last_hidden_scan_clear = session.hidden_scan_clear;
+        let now = Instant::now();
+        let log = &mut session.zone_log;
+        log.finish(now, result);
+        let trigger = log.trigger.unwrap_or(now);
+        log.list = if let Some(window) = &log.window {
+            Some(window.report(trigger, now))
+        } else {
+            self.zone_source
+                .as_ref()
+                .and_then(|src| src.report(trigger, now))
+        };
         self.end_zones(&mut session);
         // The wheel goes back to the program in front at once, not after the fade.
         session.wheel_sink = None;
@@ -438,12 +463,6 @@ impl State {
         }
         self.pending_game_pointer = None;
         self.markup_style = *session.markup.tools.style();
-        log_highlight(
-            &session.highlight,
-            session.highlight_whole,
-            &session.highlight_timing,
-            session.hover_latched,
-        );
         // Closed before the entrance's fade ended: log what there was.
         if let Some(mut p) = session.pacing.take()
             && matches!(session.stage, Stage::Entering { .. })
@@ -946,6 +965,8 @@ impl State {
                 p.sample_first_sync(|| w.marks.target.swap_sample());
             }
             log_fade("entrance", DIM_TIME, &p, true);
+            // The bars message writes "shown" first; tests prepare the bars without one.
+            self.log_shown_pointer();
             // Whether the pointer took our shape since "shown", also without moving. Not
             // during a press, whose shape stays the one from its start.
             if !pressed {

@@ -1594,7 +1594,7 @@ fn noise(s: &mut State) -> Result<ID2D1BitmapBrush1, WinError> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use snip_geometry::Size;
+    use snip_geometry::{Bitmap, Size};
 
     use super::*;
     use crate::renderer::{Backend, Renderer};
@@ -1635,31 +1635,41 @@ mod tests {
         assert_eq!(backdrop.state.borrow().shadows_made, 1);
     }
 
-    #[test]
-    fn acrylic_builds_plain_and_dimmed_lazily_and_keeps_effects_across_clear() {
-        use snip_geometry::Bitmap;
+    const RECIPE: Recipe = Recipe {
+        blur_dip: 8.0,
+        saturation: 1.0,
+        luminosity: [0x2c, 0x2c, 0x2c, 0xf5],
+        tint: [0x2c, 0x2c, 0x2c, 0x26],
+        noise: 0.02,
+        blend: true,
+    };
 
-        let r = Renderer::new(Backend::Software).unwrap();
+    const SMALL_PANEL: Rect = Rect {
+        left: 8,
+        top: 8,
+        right: 56,
+        bottom: 40,
+    };
+    const PANEL_HOLE: [PointF; 4] = [
+        PointF { x: 12.0, y: 12.0 },
+        PointF { x: 30.0, y: 12.0 },
+        PointF { x: 30.0, y: 30.0 },
+        PointF { x: 12.0, y: 30.0 },
+    ];
+
+    fn small_panel(r: &Renderer) -> (crate::Image, crate::Target) {
         let mut bmp = Bitmap::new(Size { w: 64, h: 64 });
         bmp.bgra.fill(0x80);
-        let img = r.image(&bmp).unwrap();
-        let mut t = r.offscreen(Size { w: 64, h: 64 }).unwrap();
+        (r.image(&bmp).unwrap(), r.offscreen(bmp.size).unwrap())
+    }
+
+    #[test]
+    fn acrylic_builds_plain_and_dimmed_lazily_and_keeps_effects_across_clear() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let (img, mut t) = small_panel(&r);
         let backdrop = Backdrop::new(0.25);
-        let area = Rect {
-            left: 8,
-            top: 8,
-            right: 56,
-            bottom: 40,
-        };
+        let area = SMALL_PANEL;
         let shape = RectF::from(area);
-        let recipe = Recipe {
-            blur_dip: 8.0,
-            saturation: 1.0,
-            luminosity: [0x2c, 0x2c, 0x2c, 0xf5],
-            tint: [0x2c, 0x2c, 0x2c, 0x26],
-            noise: 0.02,
-            blend: true,
-        };
         // Full dim, no hole: only `dimmed` is built on frame 1; `plain` stays unbuilt.
         let mut p = t.begin().unwrap();
         let under_dimmed = Under {
@@ -1669,7 +1679,7 @@ mod tests {
             dim: 0.25,
             hole: &[],
         };
-        assert!(p.acrylic(&under_dimmed, shape, 8.0, area, &recipe, 8.0));
+        assert!(p.acrylic(&under_dimmed, shape, 8.0, area, &RECIPE, 8.0));
         {
             let s = backdrop.state.borrow();
             assert_eq!(s.made, 1);
@@ -1678,17 +1688,11 @@ mod tests {
             assert!(s.effects.is_some());
         }
         // Now paint with a hole overlapping the panel: `plain` builds lazily, `made` stays 1.
-        let hole = [
-            PointF { x: 12.0, y: 12.0 },
-            PointF { x: 30.0, y: 12.0 },
-            PointF { x: 30.0, y: 30.0 },
-            PointF { x: 12.0, y: 30.0 },
-        ];
         let under_hole = Under {
-            hole: &hole,
+            hole: &PANEL_HOLE,
             ..under_dimmed
         };
-        assert!(p.acrylic(&under_hole, shape, 8.0, area, &recipe, 8.0));
+        assert!(p.acrylic(&under_hole, shape, 8.0, area, &RECIPE, 8.0));
         {
             let s = backdrop.state.borrow();
             assert_eq!(s.made, 1);
@@ -1705,8 +1709,6 @@ mod tests {
 
     #[test]
     fn a_panel_all_inside_the_hole_makes_no_dimmed_backdrop() {
-        use snip_geometry::Bitmap;
-
         const SIDE: u32 = 96;
         let r = Renderer::new(Backend::Software).unwrap();
         let mut bmp = Bitmap::new(Size { w: SIDE, h: SIDE });
@@ -1722,14 +1724,6 @@ mod tests {
             bottom: 56,
         };
         let shape = RectF::from(area);
-        let recipe = Recipe {
-            blur_dip: 8.0,
-            saturation: 1.0,
-            luminosity: [0x2c, 0x2c, 0x2c, 0xf5],
-            tint: [0x2c, 0x2c, 0x2c, 0x26],
-            noise: 0.02,
-            blend: true,
-        };
         // The panel over `hole` at full dim, on a new target with a new backdrop: its
         // pixels, and whether the plain and the dimmed backdrops were made.
         let paint = |hole: &[PointF]| {
@@ -1744,7 +1738,7 @@ mod tests {
                 dim: 0.25,
                 hole,
             };
-            assert!(p.acrylic(&under, shape, 8.0, area, &recipe, 8.0));
+            assert!(p.acrylic(&under, shape, 8.0, area, &RECIPE, 8.0));
             p.finish().unwrap();
             let s = backdrop.state.borrow();
             let made = (
@@ -1804,8 +1798,6 @@ mod tests {
 
     #[test]
     fn large_high_sigma_acrylic_downscales_and_keeps_clipped_parity() {
-        use snip_geometry::Bitmap;
-
         let r = Renderer::new(Backend::Software).unwrap();
         let size = Size { w: 540, h: 300 };
         let mut bmp = Bitmap::new(size);
@@ -1838,11 +1830,7 @@ mod tests {
         };
         let recipe = Recipe {
             blur_dip: 30.0,
-            saturation: 1.0,
-            luminosity: [0x2c, 0x2c, 0x2c, 0xf5],
-            tint: [0x2c, 0x2c, 0x2c, 0x26],
-            noise: 0.02,
-            blend: true,
+            ..RECIPE
         };
         let under = Under {
             image: &img,
@@ -1867,20 +1855,13 @@ mod tests {
         // Clipped partial repaint over the same cached downscaled backdrop must match whole.
         let mut parts_t = r.offscreen(size).unwrap();
         let mut p = parts_t.begin().unwrap();
-        for band in [
-            RectF {
-                left: 0.0,
+        for (left, right) in [(0.0, 180.0), (180.0, size.w as f32)] {
+            let band = RectF {
+                left,
                 top: 0.0,
-                right: 180.0,
+                right,
                 bottom: size.h as f32,
-            },
-            RectF {
-                left: 180.0,
-                top: 0.0,
-                right: size.w as f32,
-                bottom: size.h as f32,
-            },
-        ] {
+            };
             p.clip(band, |p| {
                 assert!(p.acrylic(&under, panel, 8.0, area, &recipe, 30.0));
             });
@@ -1892,53 +1873,30 @@ mod tests {
 
     #[test]
     fn set_dim_clears_only_dimmed_brushes_and_dim_matrix_tints_cool_slate() {
-        use snip_geometry::Bitmap;
-
         let plain_m = dim_matrix(1.5, 0.0);
         assert_eq!(&plain_m[16..20], &[0.0, 0.0, 0.0, 1.0]);
         let dim = 0.54;
         let dimmed_m = dim_matrix(1.5, dim);
-        assert!((dimmed_m[16] - f32::from(DIM_RGB[0]) / 255.0 * dim).abs() < 1e-6);
-        assert!((dimmed_m[17] - f32::from(DIM_RGB[1]) / 255.0 * dim).abs() < 1e-6);
-        assert!((dimmed_m[18] - f32::from(DIM_RGB[2]) / 255.0 * dim).abs() < 1e-6);
+        for (i, channel) in DIM_RGB.into_iter().enumerate() {
+            let expected = f32::from(channel) / 255.0 * dim;
+            assert!((dimmed_m[16 + i] - expected).abs() < 1e-6, "channel {i}");
+        }
         assert_eq!(dimmed_m[19], 1.0);
 
         let r = Renderer::new(Backend::Software).unwrap();
-        let mut bmp = Bitmap::new(Size { w: 64, h: 64 });
-        bmp.bgra.fill(0x80);
-        let img = r.image(&bmp).unwrap();
-        let mut t = r.offscreen(Size { w: 64, h: 64 }).unwrap();
+        let (img, mut t) = small_panel(&r);
         let backdrop = Backdrop::new(0.48);
-        let area = Rect {
-            left: 8,
-            top: 8,
-            right: 56,
-            bottom: 40,
-        };
+        let area = SMALL_PANEL;
         let shape = RectF::from(area);
-        let recipe = Recipe {
-            blur_dip: 8.0,
-            saturation: 1.0,
-            luminosity: [0x2c, 0x2c, 0x2c, 0xf5],
-            tint: [0x2c, 0x2c, 0x2c, 0x26],
-            noise: 0.02,
-            blend: true,
-        };
-        let hole = [
-            PointF { x: 12.0, y: 12.0 },
-            PointF { x: 30.0, y: 12.0 },
-            PointF { x: 30.0, y: 30.0 },
-            PointF { x: 12.0, y: 30.0 },
-        ];
         let mut p = t.begin().unwrap();
         let under = Under {
             image: &img,
             origin: Point { x: 0, y: 0 },
             backdrop: &backdrop,
             dim: 0.48,
-            hole: &hole,
+            hole: &PANEL_HOLE,
         };
-        assert!(p.acrylic(&under, shape, 8.0, area, &recipe, 8.0));
+        assert!(p.acrylic(&under, shape, 8.0, area, &RECIPE, 8.0));
         let layers = [ShadowLayer {
             dy: 4.0,
             sigma: 4.0,

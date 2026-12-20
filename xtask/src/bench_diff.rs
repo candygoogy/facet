@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 const USAGE: &str = "usage: cargo xtask bench-diff <base> <new> [--fail-pct <N>]";
 
-/// Latency summary parsed from a `key_to_overlay_ms` or `confirm_to_clipboard_ms` line.
+/// Latency summary parsed from a benchmark metric line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Latency {
     /// Median latency in milliseconds.
@@ -46,6 +46,10 @@ pub struct Report {
     pub key_to_overlay: Option<Latency>,
     /// `confirm_to_clipboard_ms` summary.
     pub confirm_to_clipboard: Option<Latency>,
+    /// Win+Shift+C to the picker bar.
+    pub key_to_picker: Option<Latency>,
+    /// Ctrl+T to a composed pin.
+    pub confirm_to_pin: Option<Latency>,
     /// Idle memory and CPU summary.
     pub idle: Option<Idle>,
 }
@@ -85,12 +89,18 @@ pub fn parse_report(text: &str) -> Result<Report, String> {
             report.key_to_overlay = parse_latency("key_to_overlay_ms", rest)?;
         } else if let Some(rest) = line.strip_prefix("confirm_to_clipboard_ms ") {
             report.confirm_to_clipboard = parse_latency("confirm_to_clipboard_ms", rest)?;
+        } else if let Some(rest) = line.strip_prefix("key_to_picker_ms ") {
+            report.key_to_picker = parse_latency("key_to_picker_ms", rest)?;
+        } else if let Some(rest) = line.strip_prefix("confirm_to_pin_ms ") {
+            report.confirm_to_pin = parse_latency("confirm_to_pin_ms", rest)?;
         } else if let Some(rest) = line.strip_prefix("idle_private_mb ") {
             report.idle = Some(parse_idle(rest)?);
         }
     }
     if report.key_to_overlay.is_none()
         && report.confirm_to_clipboard.is_none()
+        && report.key_to_picker.is_none()
+        && report.confirm_to_pin.is_none()
         && report.idle.is_none()
     {
         return Err("no benchmark metrics found in report".to_owned());
@@ -101,18 +111,42 @@ pub fn parse_report(text: &str) -> Result<Report, String> {
 /// Builds comparison rows for every metric present in both `base` and `new`.
 pub fn compare(base: &Report, new: &Report) -> Vec<Row> {
     let mut rows = Vec::new();
-    if let (Some(b), Some(n)) = (&base.key_to_overlay, &new.key_to_overlay) {
-        rows.push(make_row("key_to_overlay median", "ms", b.median, n.median));
-        rows.push(make_row("key_to_overlay p95", "ms", b.p95, n.p95));
+    // A shared idle sample does not make two different scenarios comparable.
+    if base.key_to_picker.is_some() != new.key_to_picker.is_some()
+        || base.confirm_to_pin.is_some() != new.confirm_to_pin.is_some()
+    {
+        return rows;
     }
-    if let (Some(b), Some(n)) = (&base.confirm_to_clipboard, &new.confirm_to_clipboard) {
-        rows.push(make_row(
+    for (before, after, median, p95) in [
+        (
+            &base.key_to_overlay,
+            &new.key_to_overlay,
+            "key_to_overlay median",
+            "key_to_overlay p95",
+        ),
+        (
+            &base.confirm_to_clipboard,
+            &new.confirm_to_clipboard,
             "confirm_to_clipboard median",
-            "ms",
-            b.median,
-            n.median,
-        ));
-        rows.push(make_row("confirm_to_clipboard p95", "ms", b.p95, n.p95));
+            "confirm_to_clipboard p95",
+        ),
+        (
+            &base.key_to_picker,
+            &new.key_to_picker,
+            "key_to_picker median",
+            "key_to_picker p95",
+        ),
+        (
+            &base.confirm_to_pin,
+            &new.confirm_to_pin,
+            "confirm_to_pin median",
+            "confirm_to_pin p95",
+        ),
+    ] {
+        if let (Some(b), Some(n)) = (before, after) {
+            rows.push(make_row(median, "ms", b.median, n.median));
+            rows.push(make_row(p95, "ms", b.p95, n.p95));
+        }
     }
     if let (Some(b), Some(n)) = (&base.idle, &new.idle) {
         rows.push(make_row("idle_private first", "MB", b.first_mb, n.first_mb));

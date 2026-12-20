@@ -257,25 +257,22 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_is_planned_its_margin_before_the_compositors_frame() {
-        let now = Instant::now();
-        let target = now + us(4000);
-        assert_eq!(
-            plan(now, target, P240, us(1500)),
-            Plan::Latch { at: now + us(2500) }
-        );
-    }
-
-    #[test]
     fn a_frame_is_painted_at_once_when_too_little_time_is_left() {
         let now = Instant::now();
-        // The signal came late: the margin starts before now, or too close to it.
-        assert_eq!(plan(now, now + us(1000), P240, us(1500)), Plan::Now);
-        assert_eq!(plan(now, now + us(1600), P240, us(1500)), Plan::Now);
-        assert!(matches!(
-            plan(now, now + us(1800), P240, us(1500)),
-            Plan::Latch { .. }
-        ));
+        // The 1.5 ms margin can start in the past, too soon to sleep, or far enough
+        // ahead to latch exactly that margin before the compositor's frame.
+        for (target_us, expected) in [
+            (1000, Plan::Now),
+            (1600, Plan::Now),
+            (1800, Plan::Latch { at: now + us(300) }),
+            (4000, Plan::Latch { at: now + us(2500) }),
+        ] {
+            assert_eq!(
+                plan(now, now + us(target_us), P240, us(1500)),
+                expected,
+                "target in {target_us} us"
+            );
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use windows::Win32::System::Performance::QueryPerformanceFrequency;
 
 use super::{Shape, State, cursor_pos, system_cursor};
 use crate::compositor_stats::CompositorSample;
-use crate::frame_pacing::{DragFrames, FadeFrames, FadeGap, HighlightTiming};
+use crate::frame_pacing::{DragFrames, FadeFrames, FadeGap};
 
 impl State {
     /// Logs whether the pointer can be seen: Windows' cursor flags (0 hidden, 1 showing,
@@ -15,8 +15,13 @@ impl State {
     /// when it set none), whether no shape is shown at all, and the monitor (layout index)
     /// the pointer is on, and at "settled" how the bar's window reaches the screen (`present`).
     /// `when` tells the moment: "shown" or "settled" (the entrance animation over).
+    /// `read_ms` is how long the pointer reads took.
     pub(super) fn log_pointer(&self, shape: Option<Shape>, when: &'static str) {
-        let monitor = cursor_pos().and_then(|p| {
+        let reading = std::time::Instant::now();
+        let pos = cursor_pos();
+        let cursor = snip_win::cursor_state();
+        let read_ms = snip_capture::ms(reading.elapsed());
+        let monitor = pos.and_then(|p| {
             self.layout
                 .monitors()
                 .iter()
@@ -31,7 +36,7 @@ impl State {
         } else {
             None
         };
-        match snip_win::cursor_state() {
+        match cursor {
             Some(state) => {
                 let ours =
                     shape.and_then(system_cursor).map(|c| c.0 as isize) == Some(state.handle);
@@ -43,6 +48,7 @@ impl State {
                     blank = state.handle == 0,
                     present = ?present,
                     monitor = ?monitor,
+                    read_ms,
                     "overlay pointer"
                 );
             }
@@ -50,8 +56,18 @@ impl State {
                 when,
                 shape = ?shape_name,
                 monitor = ?monitor,
+                read_ms,
                 "overlay pointer: GetCursorInfo failed"
             ),
+        }
+    }
+
+    /// Writes the "shown" pointer log the show left pending ([`State::shown_pointer`]), once.
+    pub(super) fn log_shown_pointer(&mut self) {
+        if let Some(shape) = self.shown_pointer.take() {
+            let start = std::time::Instant::now();
+            self.log_pointer(shape, "shown");
+            self.shown_pointer_ms = Some(snip_capture::ms(start.elapsed()));
         }
     }
 
@@ -86,22 +102,22 @@ impl State {
 pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FadeFrames, complete: bool) {
     let s = own.summary();
     let r = own.refreshes();
-    let to_ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let to_ms = |d: Duration| (d.as_secs_f64() * 1_000_000.0).round() / 1000.0;
     let fp = own.first_present();
     let g = own.worst_gap();
     let f = own.first_gap();
-    let msgs = |g: Option<FadeGap>| g.map(|g| g.activity.kinds_text()).unwrap_or_default();
+    let msgs = |g: Option<FadeGap>| g.map(|g| tracing::field::display(g.activity.kinds_text()));
     let freq = crate::vblank_guard::qpc_freq();
     info!(
         phase,
-        compositor_ms = length.as_secs_f64() * 1000.0,
+        compositor_ms = to_ms(length),
         frames = s.map_or(0, |s| s.frames),
-        ms = s.map_or(0.0, |s| s.span.as_secs_f64() * 1000.0),
-        longest_gap_ms = s.map_or(0.0, |s| s.longest_gap.as_secs_f64() * 1000.0),
+        ms = s.map_or(0.0, |s| to_ms(s.span)),
+        longest_gap_ms = s.map_or(0.0, |s| to_ms(s.longest_gap)),
         complete,
-        dxgi_refreshes = r.refreshes,
-        dxgi_missed = r.missed,
-        dxgi_worst_gap = r.worst_gap,
+        dxgi_refreshes = (s.is_some() || r.refreshes != 0).then_some(r.refreshes),
+        dxgi_missed = (s.is_some() || r.missed != 0).then_some(r.missed),
+        dxgi_worst_gap = (s.is_some() || r.worst_gap != 0).then_some(r.worst_gap),
         first_present_at_ms = fp.and_then(|p| p.since_show).map(to_ms),
         first_present_busy_ms = fp.map(|p| to_ms(p.busy)),
         first_present_paint_ms = fp.map(|p| to_ms(p.times.paint)),
@@ -117,7 +133,7 @@ pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FadeFrames, 
         first_gap_procs_ms = f.map(|f| to_ms(f.activity.procs)),
         first_gap_drain_ms = f.map(|f| to_ms(f.activity.drain)),
         first_gap_other_ms = f.map(|f| to_ms(f.other())),
-        first_gap_msgs = %msgs(f),
+        first_gap_msgs = msgs(f),
         gap_frame = g.map(|g| g.index),
         gap_at_ms = g.and_then(|g| g.since_show).map(to_ms),
         gap_signal_ms = g.and_then(|g| g.gap.signal_gap).map(to_ms),
@@ -127,7 +143,7 @@ pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FadeFrames, 
         gap_waited_ms = g.map(|g| to_ms(g.activity.waited)),
         gap_procs_ms = g.map(|g| to_ms(g.activity.procs)),
         gap_messages = g.map(|g| g.activity.messages),
-        gap_msgs = %msgs(g),
+        gap_msgs = msgs(g),
         gap_drain_ms = g.map(|g| to_ms(g.activity.drain)),
         gap_other_ms = g.map(|g| to_ms(g.other())),
         gap_paint_ms = g.map(|g| to_ms(g.gap.paint)),
@@ -181,7 +197,7 @@ pub(super) fn log_fade(phase: &'static str, length: Duration, own: &FadeFrames, 
 /// presents; far fewer means the display ran at a variable rate.
 pub(super) fn log_drag(drag: Option<DragFrames>) {
     if let Some(s) = drag.as_ref().and_then(DragFrames::summary) {
-        let to_ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let to_ms = |d: Duration| (d.as_secs_f64() * 1_000_000.0).round() / 1000.0;
         let w = s.worst_gap;
         let r = s.refreshes;
         let mut freq = 0i64;
@@ -189,8 +205,10 @@ pub(super) fn log_drag(drag: Option<DragFrames>) {
         let _ = unsafe { QueryPerformanceFrequency(&mut freq) };
         let (refresh_first, refresh_mean) = r.refresh_ms(freq);
         let active_refresh_mean = r.active_refresh_ms(freq);
+        let detailed = r.missed > 0 || s.pacing.longest_gap >= Duration::from_millis(12);
         let c = drag
             .as_ref()
+            .filter(|_| detailed)
             .and_then(|d| d.compositor_start)
             .map(|start| CompositorSample::now().since(&start, freq));
         info!(
@@ -221,11 +239,11 @@ pub(super) fn log_drag(drag: Option<DragFrames>) {
             worst_gap_prev_present_ms = w.map(|w| to_ms(w.prev_present)),
             worst_gap_still_looks = w.map(|w| w.still_looks),
             worst_gap_since_still_ms = w.and_then(|w| w.since_still).map(to_ms),
-            present_composed = s.modes.composed,
-            present_overlay = s.modes.overlay,
-            present_none = s.modes.none,
-            present_failed = s.modes.failed,
-            present_unknown = s.modes.unknown,
+            present_composed = (s.modes.composed != 0).then_some(s.modes.composed),
+            present_overlay = (s.modes.overlay != 0).then_some(s.modes.overlay),
+            present_none = (s.modes.none != 0).then_some(s.modes.none),
+            present_failed = (s.modes.failed != 0).then_some(s.modes.failed),
+            present_unknown = (s.modes.unknown != 0).then_some(s.modes.unknown),
             present_last = ?s.modes.last,
             vblank_waits = s.vblank_waits,
             vrr_frames = s.vrr_frames,
@@ -249,30 +267,53 @@ pub(super) fn log_drag(drag: Option<DragFrames>) {
 /// message; `delay_us_*` from the handling of the move (the message, or the clock's look)
 /// to the present call. Last, how many frames of the flight between highlights were held
 /// for the late latch (`hover_latched`).
-pub(super) fn log_highlight(
-    frames: &DragFrames,
-    whole: u32,
-    timing: &HighlightTiming,
-    hover_latched: u32,
-) {
-    if let Some(s) = frames.summary() {
-        let t = timing.summary();
-        info!(
-            frames = s.pacing.frames,
-            whole,
-            paint_ms_p50 = s.paint_ms_p50,
-            paint_ms_p95 = s.paint_ms_p95,
-            dirty_px_p95 = s.dirty_px_p95,
-            at_once = t.at_once,
-            deferred = t.deferred,
-            by_clock = t.by_clock,
-            by_message = t.by_message,
-            how = %t.how,
-            delay_us_p50 = t.delay_us_p50,
-            delay_us_p95 = t.delay_us_p95,
-            delay_us_max = t.delay_us_max,
-            hover_latched,
-            "overlay highlight"
-        );
+pub(super) fn log_highlight(session: &super::Session, state: &State) {
+    let log = &session.zone_log;
+    if log.list.as_ref().is_some_and(|report| report.worker_lost) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| tracing::warn!("zones: worker channel disconnected"));
     }
+    let frames = session.highlight.summary();
+    let t = session.highlight_timing.summary();
+    let report = log
+        .list
+        .as_ref()
+        .map(|r| r.to_string())
+        .unwrap_or_else(|| "source=off list=off".into());
+    info!(
+        run=crate::app::run_token(),
+        attempt=log.attempt,
+        mode=?session.selection.mode(),
+        zones=?state.rectangle_zones,
+        light=?state.zones_light,
+        progress=%report,
+        wake_failed=log.wake_failed(),
+        move_ms=log.offset(log.moved),
+        eligible_ms=log.offset(log.eligible),
+        hit_ms=log.offset(log.hit),
+        light_ms=log.offset(log.lit),
+        submitted_ms=log.offset(log.submitted),
+        dark_ms=log.dark_ms(),
+        dark_reason=log.dark_reason(),
+        reason=log.reason(),
+        outcome=log.outcome,
+        frames=frames.as_ref().map_or(0,|s|s.pacing.frames),
+        flight_steps=log.flight_steps,
+        flight_worst_gap_ms=log.flight_gap.map(|d| d.as_secs_f64()*1000.),
+        shown_pointer_ms=state.shown_pointer_ms,
+        whole=session.highlight_whole,
+        paint_ms_p50=frames.as_ref().map(|s|s.paint_ms_p50),
+        paint_ms_p95=frames.as_ref().map(|s|s.paint_ms_p95),
+        dirty_px_p95=frames.as_ref().map(|s|s.dirty_px_p95),
+        at_once=t.at_once,
+        deferred=t.deferred,
+        by_clock=t.by_clock,
+        by_message=t.by_message,
+        how=%t.how,
+        delay_us_p50=t.delay_us_p50,
+        delay_us_p95=t.delay_us_p95,
+        delay_us_max=t.delay_us_max,
+        hover_latched=session.hover_latched,
+        "overlay highlight"
+    );
 }

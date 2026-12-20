@@ -1774,18 +1774,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn card_heights_follow_the_mockup() {
-        assert_eq!(card_height_dip(&PreviewNote::None), 316.0);
-        let failed = PreviewNote::SaveFailed {
+    fn failed_save() -> PreviewNote {
+        PreviewNote::SaveFailed {
             reason: String::new(),
             kind: SaveFailure::Other,
-        };
-        assert_eq!(card_height_dip(&failed), 336.0);
+        }
     }
 
     #[test]
     fn layout_at_100_percent_matches_the_mockup() {
+        assert_eq!(card_height_dip(&PreviewNote::None), 316.0);
         let card = rect(0, 0, 360, 316);
         let l = preview_layout(card, 100, &PreviewNote::None);
         assert_eq!(l.media, rect(8, 8, 352, 200));
@@ -1802,10 +1800,8 @@ mod tests {
 
     #[test]
     fn save_failed_has_two_buttons_side_by_side() {
-        let note = PreviewNote::SaveFailed {
-            reason: String::new(),
-            kind: SaveFailure::Other,
-        };
+        let note = failed_save();
+        assert_eq!(card_height_dip(&note), 336.0);
         let l = preview_layout(rect(0, 0, 360, 336), 100, &note);
         let got: Vec<_> = l
             .buttons
@@ -2037,11 +2033,7 @@ mod tests {
         assert_eq!(at(330, 220), Some("Close"));
         assert_eq!(at(100, 280), Some(MARKUP_AND_SHARE));
         assert_eq!(at(100, 100), None);
-        let failed = PreviewNote::SaveFailed {
-            reason: String::new(),
-            kind: SaveFailure::Other,
-        };
-        let l = preview_layout(rect(0, 0, 360, 336), 100, &failed);
+        let l = preview_layout(rect(0, 0, 360, 336), 100, &failed_save());
         assert_eq!(l.name_at(Point { x: 100, y: 300 }), Some(SAVE_ELSEWHERE));
     }
 
@@ -2071,11 +2063,7 @@ mod tests {
             Some(PreviewAction::Dismissed)
         );
         assert_eq!(l.hit(Point { x: 400, y: 100 }), None);
-        let failed = PreviewNote::SaveFailed {
-            reason: String::new(),
-            kind: SaveFailure::Other,
-        };
-        let l = preview_layout(rect(0, 0, 360, 336), 100, &failed);
+        let l = preview_layout(rect(0, 0, 360, 336), 100, &failed_save());
         let at = |x, y| l.hit(Point { x, y });
         assert_eq!(at(100, 100), Some(PreviewAction::Open));
         assert_eq!(at(100, 300), Some(PreviewAction::SaveElsewhere));
@@ -2085,22 +2073,14 @@ mod tests {
 
     #[test]
     fn cover_cuts_the_long_side_and_fills_the_room() {
+        let room = Size { w: 344, h: 192 };
         let wide = Bitmap::new(Size { w: 1920, h: 540 });
-        assert_eq!(
-            cover(&wide, Size { w: 344, h: 192 }).size,
-            Size { w: 344, h: 192 }
-        );
+        assert_eq!(cover(&wide, room).size, room);
         let tall = Bitmap::new(Size { w: 400, h: 1200 });
-        assert_eq!(
-            cover(&tall, Size { w: 344, h: 192 }).size,
-            Size { w: 344, h: 192 }
-        );
+        assert_eq!(cover(&tall, room).size, room);
         // Smaller than the room: the cut is kept at its own size.
         let small = Bitmap::new(Size { w: 100, h: 100 });
-        assert_eq!(
-            cover(&small, Size { w: 344, h: 192 }).size,
-            Size { w: 100, h: 56 }
-        );
+        assert_eq!(cover(&small, room).size, Size { w: 100, h: 56 });
         assert_eq!(cover(&small, Size { w: 0, h: 0 }).size, Size { w: 0, h: 0 });
     }
 

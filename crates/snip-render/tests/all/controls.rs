@@ -4,9 +4,9 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::{centre, monitor, rect};
+use crate::common::{centre, ids, monitor, paint_offscreen, rect};
 use proptest::prelude::*;
-use snip_geometry::{Bitmap, Mode, Point, Rect, Size};
+use snip_geometry::{Mode, Point, Rect, Size};
 use snip_render::{
     Backend, Bar, BarResponse, Control, ControlId, ControlState, MenuKey, Renderer, assert_picture,
     capture_bar, paint_bar, place_toolbar, selection_strip,
@@ -74,9 +74,11 @@ fn bar_is_centred_and_scaled() {
     assert_eq!(stage_1.menu.rect.left, stage_1.rect.left);
     assert_eq!(stage_1.menu.rect.width(), 200);
     assert_eq!(stage_1.menu.rect.height(), 4 + 4 * 36 + 3 * 2 + 4);
-    let ids: Vec<ControlId> = bar.controls.iter().map(|c| c.id).collect();
     use ControlId::*;
-    assert_eq!(ids, [ModeMenu, Photo, Video, QuickMarkup, MoreTools, Close]);
+    assert_eq!(
+        ids(&bar),
+        [ModeMenu, Photo, Video, QuickMarkup, MoreTools, Close]
+    );
 }
 
 #[test]
@@ -147,9 +149,8 @@ fn states_follow_the_arguments() {
 fn video_controls_absent_when_unavailable() {
     let m = monitor(rect(0, 0, 1920, 1080), 100);
     let bar = capture_bar(&m, Mode::Rectangle, true, false, false, false);
-    let ids: Vec<ControlId> = bar.controls.iter().map(|c| c.id).collect();
     assert_eq!(
-        ids,
+        ids(&bar),
         [
             ControlId::ModeMenu,
             ControlId::QuickMarkup,
@@ -267,27 +268,12 @@ fn keys_open_move_pick_and_close_the_menu() {
 }
 
 #[test]
-fn hover_marks_buttons_and_menu_items() {
-    let mut bar = bar_at(100, Mode::Rectangle, false);
-    bar.hover(Some(centre_of(&bar, ControlId::Video)));
-    assert_eq!(control(&bar, ControlId::Video).state, ControlState::Hovered);
-    // A checked button stays checked.
-    bar.hover(Some(centre_of(&bar, ControlId::Photo)));
-    assert_eq!(control(&bar, ControlId::Photo).state, ControlState::Checked);
-    assert_eq!(control(&bar, ControlId::Video).state, ControlState::Normal);
-    bar.click(centre_of(&bar, ControlId::ModeMenu));
-    bar.hover(Some(centre_of(&bar, ControlId::ModeFreeform)));
-    assert_eq!(bar.menu.highlight, Some(ControlId::ModeFreeform));
-    bar.hover(None);
-    assert_eq!(bar.menu.highlight, None);
-}
-
-#[test]
 fn hover_tells_whether_anything_changed() {
     let mut bar = bar_at(100, Mode::Rectangle, false);
     let video = centre_of(&bar, ControlId::Video);
     let before = bar.clone();
     assert!(bar.hover(Some(video)));
+    assert_eq!(control(&bar, ControlId::Video).state, ControlState::Hovered);
     assert_ne!(bar, before);
     let still = bar.clone();
     assert!(!bar.hover(Some(Point {
@@ -298,9 +284,22 @@ fn hover_tells_whether_anything_changed() {
     // Off the bar, the hover goes; then nothing more changes.
     assert!(bar.hover(None));
     assert!(!bar.hover(None));
+    assert_eq!(bar, before);
+
+    // From Video to Photo, the first loses its hover and the second stays checked.
+    assert!(bar.hover(Some(video)));
+    assert!(bar.hover(Some(centre_of(&bar, ControlId::Photo))));
+    assert_eq!(control(&bar, ControlId::Photo).state, ControlState::Checked);
+    assert_eq!(control(&bar, ControlId::Video).state, ControlState::Normal);
+
     bar.click(centre_of(&bar, ControlId::ModeMenu));
-    assert!(bar.hover(Some(centre_of(&bar, ControlId::ModeWindow))));
-    assert!(!bar.hover(Some(centre_of(&bar, ControlId::ModeWindow))));
+    assert!(bar.hover(Some(centre_of(&bar, ControlId::ModeFreeform))));
+    assert_eq!(bar.menu.highlight, Some(ControlId::ModeFreeform));
+    assert!(bar.hover(None));
+    assert_eq!(bar.menu.highlight, None);
+    let window = centre_of(&bar, ControlId::ModeWindow);
+    assert!(bar.hover(Some(window)));
+    assert!(!bar.hover(Some(window)));
 }
 
 #[test]
@@ -396,22 +395,6 @@ proptest! {
     }
 }
 
-/// Paints `bar` on a dimmed backdrop of `size`.
-fn bar_picture(bar: &Bar, size: Size, dark: bool, focus: Option<ControlId>) -> Bitmap {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let mut t = r.offscreen(size).unwrap();
-    let mut p = t.begin().unwrap();
-    // A frozen screen under the 40 % dim, light or dark.
-    p.clear(if dark {
-        [0x1f, 0x1a, 0x16, 0xff]
-    } else {
-        [0x9a, 0x94, 0x90, 0xff]
-    });
-    paint_bar(&mut p, bar, dark, [0xd4, 0x78, 0x00, 0xff], focus);
-    p.finish().unwrap();
-    t.read_back().unwrap()
-}
-
 /// At 100 %, menu closed, every button state shown: the drop-down hovered, Photo checked,
 /// Video pressed, Quick markup disabled; keyboard focus goes on Close.
 fn closed_bar() -> Bar {
@@ -440,23 +423,25 @@ fn open_menu() -> Bar {
 
 #[test]
 fn capture_bar_pictures() {
+    let r = Renderer::new(Backend::Software).unwrap();
     let closed = closed_bar();
-    let focus = Some(ControlId::Close);
-    let size = Size { w: 400, h: 80 };
-    assert_picture("capture-bar-dark", &bar_picture(&closed, size, true, focus));
-    assert_picture(
-        "capture-bar-light",
-        &bar_picture(&closed, size, false, focus),
-    );
     let open = open_menu();
     assert!(open.menu.rect.bottom <= 228, "{:?}", open.menu.rect);
-    let size = Size { w: 400, h: 240 };
-    assert_picture(
-        "capture-bar-menu-dark",
-        &bar_picture(&open, size, true, None),
-    );
-    assert_picture(
-        "capture-bar-menu-light",
-        &bar_picture(&open, size, false, None),
-    );
+    for (name, bar, h, focus) in [
+        ("capture-bar", &closed, 80, Some(ControlId::Close)),
+        ("capture-bar-menu", &open, 240, None),
+    ] {
+        for (theme, dark) in [("dark", true), ("light", false)] {
+            let picture = paint_offscreen(&r, Size { w: 400, h }, |p| {
+                // A frozen screen under the 40 % dim, light or dark.
+                p.clear(if dark {
+                    [0x1f, 0x1a, 0x16, 0xff]
+                } else {
+                    [0x9a, 0x94, 0x90, 0xff]
+                });
+                paint_bar(p, bar, dark, [0xd4, 0x78, 0x00, 0xff], focus);
+            });
+            assert_picture(&format!("{name}-{theme}"), &picture);
+        }
+    }
 }

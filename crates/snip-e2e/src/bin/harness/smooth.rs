@@ -1384,7 +1384,7 @@ impl Run<'_> {
         open_overlay(ctx, pid, geo)?;
         let (a, b, _) = geo.boxed(geo.margin(), 2400, 1400, 0);
         self.make_box(a, b);
-        let cards = ctx.log.count(super::CARD_AT_REST);
+        let cards = ctx.log.mark();
         sys::press_enter();
         let card = super::hover_card(pid)?;
         let clicked = super::click_card(ctx, card, true, cards)?;
@@ -1578,7 +1578,7 @@ impl Run<'_> {
                 note_box(out, a, b);
                 // A first drag over the pattern, which holds no text anywhere: once its glow
                 // has shown its time, the "no text" card slides in under the bar.
-                let scanned = ctx.log.count(EXTRACTED);
+                let scanned = ctx.log.mark();
                 place(a, 60);
                 let first = (a.0 + geo.px(300.0), a.1 + geo.px(200.0));
                 play(
@@ -1595,7 +1595,7 @@ impl Run<'_> {
                 let released = std::time::Instant::now();
                 let line = ctx
                     .log
-                    .wait_for_more(EXTRACTED, scanned, Duration::from_secs(5))?;
+                    .wait_for_more(EXTRACTED, &scanned, Duration::from_secs(5))?;
                 if !line.contains("words=false") {
                     out.notes
                         .push("the first drag's area held text: no card showed".to_owned());

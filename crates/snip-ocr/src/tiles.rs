@@ -452,9 +452,9 @@ mod tests {
         }
     }
 
-    fn one_line(words: Vec<Word>) -> Recognised {
+    fn lines(rows: impl IntoIterator<Item = Vec<Word>>) -> Recognised {
         Recognised {
-            lines: vec![Line { words }],
+            lines: rows.into_iter().map(|words| Line { words }).collect(),
         }
     }
 
@@ -547,17 +547,17 @@ mod tests {
         let parts = vec![
             (
                 top,
-                one_line(vec![
+                lines([vec![
                     word("Hello", 10.0, 9950.0, 80.0, 9980.0),
                     word("there", 90.0, 9950.0, 150.0, 9980.0),
-                ]),
+                ]]),
             ),
             (
                 bottom,
-                one_line(vec![
+                lines([vec![
                     word("Hello", 10.0, 14.0, 80.0, 44.0),
                     word("Other", 11.0, 15.0, 81.0, 45.0),
-                ]),
+                ]]),
             ),
         ];
         let merged = merge_tiles(parts);
@@ -571,21 +571,22 @@ mod tests {
 
     #[test]
     fn rects_are_mapped_back_to_the_picture() {
-        let t = tile(0, 9936, 1000, 19936, 1.0);
-        let merged = merge_tiles(vec![(t, one_line(vec![word("x", 5.0, 5.0, 15.0, 25.0)]))]);
-        let r = merged.lines[0].words[0].rect;
+        #[track_caller]
+        fn mapped(tile: Tile, word: Word) -> (f32, f32, f32, f32) {
+            let merged = merge_tiles(vec![(tile, lines([vec![word]]))]);
+            let r = merged.lines[0].words[0].rect;
+            (r.left, r.top, r.right, r.bottom)
+        }
+        let offset = tile(0, 9936, 1000, 19936, 1.0);
         assert_eq!(
-            (r.left, r.top, r.right, r.bottom),
+            mapped(offset, word("x", 5.0, 5.0, 15.0, 25.0)),
             (5.0, 9941.0, 15.0, 9961.0)
         );
-    }
-
-    #[test]
-    fn scaled_rects_are_mapped_back() {
-        let t = tile(0, 0, 30, 12, 4.0);
-        let merged = merge_tiles(vec![(t, one_line(vec![word("x", 40.0, 8.0, 80.0, 40.0)]))]);
-        let r = merged.lines[0].words[0].rect;
-        assert_eq!((r.left, r.top, r.right, r.bottom), (10.0, 2.0, 20.0, 10.0));
+        let scaled = tile(0, 0, 30, 12, 4.0);
+        assert_eq!(
+            mapped(scaled, word("x", 40.0, 8.0, 80.0, 40.0)),
+            (10.0, 2.0, 20.0, 10.0)
+        );
     }
 
     fn texts(r: &Recognised) -> Vec<Vec<&str>> {
@@ -604,11 +605,11 @@ mod tests {
         let parts = vec![
             (
                 left,
-                one_line(vec![word("lant", 9950.0, 10.0, 10000.0, 40.0)]),
+                lines([vec![word("lant", 9950.0, 10.0, 10000.0, 40.0)]]),
             ),
             (
                 right,
-                one_line(vec![word("lantern", 14.0, 10.0, 94.0, 40.0)]),
+                lines([vec![word("lantern", 14.0, 10.0, 94.0, 40.0)]]),
             ),
         ];
         let merged = merge_tiles(parts);
@@ -624,28 +625,22 @@ mod tests {
         let parts = vec![
             (
                 left,
-                one_line(vec![
+                lines([vec![
                     word("Seven", 9700.0, 10.0, 9790.0, 40.0),
                     word("blue", 9800.0, 10.0, 9870.0, 40.0),
-                ]),
+                ]]),
             ),
             (
                 right,
-                Recognised {
-                    lines: vec![
-                        // Given right to left, and a little lower: still the same line.
-                        Line {
-                            words: vec![
-                                word("drift", 300.0, 14.0, 380.0, 44.0),
-                                word("lanterns", 100.0, 12.0, 250.0, 42.0),
-                            ],
-                        },
-                        // Another line further down stays apart.
-                        Line {
-                            words: vec![word("past", 100.0, 120.0, 170.0, 150.0)],
-                        },
+                lines([
+                    // Given right to left, and a little lower: still the same line.
+                    vec![
+                        word("drift", 300.0, 14.0, 380.0, 44.0),
+                        word("lanterns", 100.0, 12.0, 250.0, 42.0),
                     ],
-                },
+                    // Another line further down stays apart.
+                    vec![word("past", 100.0, 120.0, 170.0, 150.0)],
+                ]),
             ),
         ];
         let merged = merge_tiles(parts);
@@ -658,15 +653,11 @@ mod tests {
     #[test]
     fn single_tile_drops_empty_lines_and_keeps_identity_rects() {
         let t = tile(0, 0, 100, 50, 1.0);
-        let found = Recognised {
-            lines: vec![
-                Line { words: Vec::new() },
-                Line {
-                    words: vec![word("hello", 5.0, 10.0, 45.0, 25.0)],
-                },
-                Line { words: Vec::new() },
-            ],
-        };
+        let found = lines([
+            Vec::new(),
+            vec![word("hello", 5.0, 10.0, 45.0, 25.0)],
+            Vec::new(),
+        ]);
         let merged = merge_tiles(vec![(t, found)]);
         assert_eq!(texts(&merged), [["hello"]]);
         let r = merged.lines[0].words[0].rect;
@@ -682,61 +673,37 @@ mod tests {
         let parts = vec![
             (
                 tl,
-                Recognised {
-                    lines: vec![
-                        Line {
-                            words: vec![
-                                word("top-left", 10.0, 20.0, 90.0, 50.0),
-                                word("mid", 950.0, 20.0, 990.0, 50.0),
-                            ],
-                        },
-                        Line {
-                            words: vec![word("corner", 950.0, 950.0, 990.0, 980.0)],
-                        },
+                lines([
+                    vec![
+                        word("top-left", 10.0, 20.0, 90.0, 50.0),
+                        word("mid", 950.0, 20.0, 990.0, 50.0),
                     ],
-                },
+                    vec![word("corner", 950.0, 950.0, 990.0, 980.0)],
+                ]),
             ),
             (
                 tr,
-                Recognised {
-                    lines: vec![
-                        Line {
-                            words: vec![
-                                word("mid", 14.0, 20.0, 54.0, 50.0),
-                                word("top-right", 100.0, 20.0, 200.0, 50.0),
-                            ],
-                        },
-                        Line {
-                            words: vec![word("corner", 14.0, 950.0, 54.0, 980.0)],
-                        },
+                lines([
+                    vec![
+                        word("mid", 14.0, 20.0, 54.0, 50.0),
+                        word("top-right", 100.0, 20.0, 200.0, 50.0),
                     ],
-                },
+                    vec![word("corner", 14.0, 950.0, 54.0, 980.0)],
+                ]),
             ),
             (
                 bl,
-                Recognised {
-                    lines: vec![
-                        Line {
-                            words: vec![word("corner", 950.0, 14.0, 990.0, 44.0)],
-                        },
-                        Line {
-                            words: vec![word("bot-left", 10.0, 200.0, 90.0, 230.0)],
-                        },
-                    ],
-                },
+                lines([
+                    vec![word("corner", 950.0, 14.0, 990.0, 44.0)],
+                    vec![word("bot-left", 10.0, 200.0, 90.0, 230.0)],
+                ]),
             ),
             (
                 br,
-                Recognised {
-                    lines: vec![
-                        Line {
-                            words: vec![word("corner", 14.0, 14.0, 54.0, 44.0)],
-                        },
-                        Line {
-                            words: vec![word("bot-right", 100.0, 200.0, 200.0, 230.0)],
-                        },
-                    ],
-                },
+                lines([
+                    vec![word("corner", 14.0, 14.0, 54.0, 44.0)],
+                    vec![word("bot-right", 100.0, 200.0, 200.0, 230.0)],
+                ]),
             ),
         ];
         let merged = merge_tiles(parts);

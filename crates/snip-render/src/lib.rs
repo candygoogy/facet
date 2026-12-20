@@ -60,22 +60,23 @@ pub use controls::toast::{
 pub use controls::{
     Appear, Appearing, BAR, BLEND, Bar, BarAnimations, BarResponse, Behind, Blend, CLOSE,
     COMMAND_MENU_OPEN, COMMAND_ROW_DIP, COPIED_GLYPH, COPIED_IN, COPIED_OUT, COPIED_SHOWS,
-    COPIED_TIP, Category, Cells, Chip, ColorFormat, Control, ControlId, ControlState, CopiedCheck,
-    CopyFade, CopyFades, CropLook, CropMotion, Crumb, Entrance, ExtractorGlow, FLYOUT, FLYOUT_OPEN,
-    FLYOUT_SLIDE_DIP, Flyout, FlyoutKind, GLOW_FADE, GLOW_TURN_DEG_PER_MS, GLOW_WIDEST_DIP,
-    Highlights, HintOpacity, KeyMatch, KeyTip, KeyTips, LENS, LENS_SIDE_DIP, LENS_ZOOM, LOUPE,
-    Lens, LensLook, LensMotion, LensView, LensZoom, LightFade, LineOpacity, MAGNIFIER_CELLS,
-    MAGNIFIER_FLIP, MARKS_EXIT_MS, MARKS_FADE, MARKS_GROW, MENU, MORPH, Magnifier, MagnifierGlide,
-    MagnifierView, MarksGhost, Menu, MenuKey, Morph, Motion, Presence, QUICK_LEAVE,
-    RECORD_MORPH_MS, Readout, RecordAction, RecordMorph, START_OVER_AGAIN_HINT, START_OVER_HINT,
-    SelectionAnimations, SelectionMotion, Slider, Spring, StripMorph, TEXT_LAYER_REACH_PX, TIP,
-    TextMenuItem, TextTools, ToolbarKind, Tooltip, WordLines, WordRange, ZOOM_SLIDER_END,
-    ZoneLineView, access_keys, appear_curves, appear_out_px, bar_appearing, bar_key_tips,
-    capture_bar, cells_around, chip_tooltip, color_picker_bar, color_picker_bar_for, command_row,
-    command_row_dividers, command_row_min_height, command_row_min_width, confirms_copy,
-    conic_colour, crop_marks_reach, crop_toolbar, editor_picker_bar, extractor_bar, extractor_glow,
-    flyout, flyout_offset, flyout_opening, format_hex, format_rgb, glow_colour, hint_at_zone,
-    hint_beside, hint_runs_width, hint_text_width, lens, magnifier, marks_leave, markup_toolbar,
+    COPIED_TIP, CaptionCommand, Category, Cells, Chip, ColorFormat, Control, ControlId,
+    ControlState, CopiedCheck, CopyFade, CopyFades, CropLook, CropMotion, Crumb, Entrance,
+    ExtractorGlow, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, Flyout, FlyoutKind, FormatAction,
+    FormatBar, FormatMenu, GLOW_FADE, GLOW_TURN_DEG_PER_MS, GLOW_WIDEST_DIP, Highlights,
+    HintOpacity, KeyMatch, KeyTip, KeyTips, LENS, LENS_SIDE_DIP, LENS_ZOOM, LOUPE, Lens, LensLook,
+    LensMotion, LensView, LensZoom, LightFade, LineOpacity, MAGNIFIER_CELLS, MAGNIFIER_FLIP,
+    MARKS_EXIT_MS, MARKS_FADE, MARKS_GROW, MENU, MORPH, Magnifier, MagnifierGlide, MagnifierView,
+    MarksGhost, Menu, MenuKey, Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS, Readout,
+    RecordAction, RecordMorph, START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations,
+    SelectionMotion, Slider, Spring, StripMorph, TEXT_LAYER_REACH_PX, TIP, TextMenuItem, TextTools,
+    ToolbarKind, Tooltip, WordLines, WordRange, ZOOM_SLIDER_END, ZoneLineView, access_keys,
+    appear_curves, appear_out_px, bar_appearing, bar_key_tips, capture_bar, cells_around,
+    chip_tooltip, color_picker_bar, color_picker_bar_for, command_row, command_row_dividers,
+    command_row_min_height, command_row_min_width, confirms_copy, conic_colour, crop_marks_reach,
+    crop_toolbar, editor_picker_bar, extractor_bar, extractor_glow, flyout, flyout_offset,
+    flyout_opening, format_hex, format_rgb, glow_colour, hint_at_zone, hint_beside,
+    hint_runs_width, hint_text_width, lens, magnifier, marks_leave, markup_toolbar,
     markup_toolbar_with_pin, menu_keys, paint_bar, paint_bar_with, paint_canvas,
     paint_canvas_faded, paint_chip, paint_chip_with, paint_command_row, paint_crop,
     paint_crop_with, paint_flyout, paint_flyout_with, paint_key_tips, paint_magnifier,
@@ -120,8 +121,8 @@ pub use controls::{
     TrayResponse, paint_tray_menu, place_tray_menu, tray_menu,
 };
 pub use draw::{
-    Backing, PaintList, ViewTransform, paint_document, paint_document_list, paint_list,
-    paint_selection_frame,
+    Backing, PaintList, ViewTransform, annotation_width, paint_caption_frame, paint_document,
+    paint_document_list, paint_list, paint_selection_frame,
 };
 pub use drr::{ClockBoost, disable_vblank_virtualization};
 pub use easing::{
@@ -148,6 +149,9 @@ pub use overlay::{
     size_label_at, underlay_changed_parts, underlay_footprint, warm_marks, warm_up,
 };
 pub use painter::{Backdrop, Dashes, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
+pub use painter::{
+    CaptionCaret, CaptionHit, CaptionMove, caption_fonts, caption_hit, caption_move, caption_size,
+};
 #[cfg(feature = "test-support")]
 pub use picture_test::{assert_picture, write_picture};
 pub use pin_chrome::{

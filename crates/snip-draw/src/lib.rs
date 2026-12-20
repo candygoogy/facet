@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 
 mod arrow;
+mod caption;
+pub use caption::{Alignment, CAPTION_FONTS, LetterStyle};
 mod document;
 mod history;
 mod hit;
@@ -17,8 +19,9 @@ pub use arrow::{arrow_head, constrain, head_half_width, head_length};
 pub use document::Document;
 pub use hit::{bounds, covered_reach, distance_to_segment, hit_test};
 pub use object::{
-    BLUR_DEFAULT_STRENGTH, BLUR_STRENGTHS, Blur, BlurLook, Color, INK_CHUNK, Object, ObjectId,
-    Redaction, Shape, ShapeKind, Stroke, blur_feather, blur_reach, blur_sigma, pixel_block,
+    BLUR_DEFAULT_STRENGTH, BLUR_STRENGTHS, Blur, BlurLook, Color, INK_CHUNK, InkPoints, Object,
+    ObjectId, Redaction, Shape, ShapeKind, Stroke, TextBox, TextFeedback, blur_feather, blur_reach,
+    blur_sigma, ink_hash, pixel_block,
 };
 pub use palette::{HIGHLIGHTER_ALPHA, NamedColor, PALETTE, TRANSPARENT, default_style};
 pub use rotate::{

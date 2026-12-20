@@ -57,11 +57,11 @@ impl ToolMemory {
     }
 
     /// The user chose tool `t`: remembered, the eraser as Select (a fresh capture has
-    /// nothing to erase); the crop and the colour picker are modes, never remembered.
+    /// nothing to erase); text entry, crop and the colour picker are temporary modes.
     pub fn chose(&self, t: Tool) {
         let kept = match t {
             Tool::Eraser => Tool::Select,
-            Tool::Crop | Tool::ColorPicker => return,
+            Tool::Text | Tool::Crop | Tool::ColorPicker => return,
             t => t,
         };
         self.0.last.set(kept);
@@ -84,7 +84,9 @@ impl ToolMemory {
             Tool::Highlighter => ToolName::Highlighter,
             Tool::Shape(_) => ToolName::Shapes,
             Tool::Blur => ToolName::Blur,
-            Tool::Select | Tool::Eraser | Tool::Crop | Tool::ColorPicker => ToolName::Select,
+            Tool::Select | Tool::Eraser | Tool::Text | Tool::Crop | Tool::ColorPicker => {
+                ToolName::Select
+            }
         }
     }
 }

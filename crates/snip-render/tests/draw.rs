@@ -38,7 +38,7 @@ fn p(x: f32, y: f32) -> PointF {
 
 fn stroke(points: Vec<PointF>, color: Color, width: f32, highlighter: bool) -> Object {
     Object::Stroke(Stroke {
-        points,
+        points: points.into(),
         color,
         width,
         highlighter,

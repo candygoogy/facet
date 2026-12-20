@@ -295,15 +295,7 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
-        Rect {
-            left,
-            top,
-            right,
-            bottom,
-        }
-    }
+    use crate::fixtures::rect;
 
     /// Start's card on a 4K screen at 150 % and the strip of the window behind that shows
     /// under it, above the taskbar: a line that closes in on the strip is scaled to twice

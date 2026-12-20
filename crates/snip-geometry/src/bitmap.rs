@@ -85,17 +85,13 @@ impl fmt::Debug for Bitmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::rect;
 
     #[test]
     fn crop_outside_is_none() {
         assert!(
             Bitmap::new(Size { w: 4, h: 4 })
-                .crop(Rect {
-                    left: 2,
-                    top: 2,
-                    right: 5,
-                    bottom: 4
-                })
+                .crop(rect(2, 2, 5, 4))
                 .is_none()
         );
     }
@@ -106,14 +102,7 @@ mod tests {
         for (i, byte) in b.bgra.iter_mut().enumerate() {
             *byte = i as u8;
         }
-        let c = b
-            .crop(Rect {
-                left: 1,
-                top: 1,
-                right: 3,
-                bottom: 3,
-            })
-            .unwrap();
+        let c = b.crop(rect(1, 1, 3, 3)).unwrap();
         assert_eq!(c.size, Size { w: 2, h: 2 });
         assert_eq!(c.pixel(0, 0), b.pixel(1, 1));
         assert_eq!(c.pixel(1, 1), b.pixel(2, 2));

@@ -57,6 +57,7 @@
     reason = "a test program: failing loudly is how it reports"
 )]
 
+mod bench_action;
 mod demo;
 mod rec_test;
 mod record;
@@ -84,7 +85,7 @@ use snip_geometry::{Bitmap, Layout, Rect, dip_to_px};
 const USAGE: &str = "usage: harness e2e|bench|smooth|split|rec-test|soak|demo --snip <exe> --pattern <exe> \
                      --dir <dir> [--out <file>] [--runs N] [--idle-minutes M] \
                      [--tool snip|snipping-tool] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] \
-                     [--grant-foreground] [--trigger keys|uri] [--region full] [--only <name,...>] [--no-recorder] \
+                     [--grant-foreground] [--trigger keys|uri] [--scenario picker|pin] [--region full] [--only <name,...>] [--no-recorder] \
                      [--unfocused] [--seconds N] [--countdown-runs N] [--active|--passive] [--hours N]                      [--interval-minutes M] [--with-recording] [--with-ui] [--with-editor]";
 
 /// A pixel channel may differ this much and still count as unchanged (the benchmark probe).
@@ -159,6 +160,7 @@ struct Args {
     grant_foreground: bool,
     /// `bench`: how each open is asked for ([`Trigger`]).
     trigger: Trigger,
+    scenario: Option<bench_action::Action>,
     /// `bench --region full`: whole-screen captures (PrtScn) instead of a 400 x 300 one.
     full_screen: bool,
     snipping_tool: bool,
@@ -213,6 +215,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         prefix_lead_ms: sys::DEFAULT_PREFIX_LEAD.as_millis() as u32,
         grant_foreground: false,
         trigger: Trigger::Keys,
+        scenario: None,
         full_screen: false,
         snipping_tool: false,
         only: Vec::new(),
@@ -225,6 +228,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
             ..Default::default()
         },
     };
+    let mut explicit_idle = false;
     while let Some(flag) = it.next() {
         if flag == "--no-recorder" {
             args.no_recorder = true;
@@ -286,6 +290,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                     .ok_or("--interval-minutes takes a whole number from 1")?;
             }
             "--idle-minutes" => {
+                explicit_idle = true;
                 args.idle_minutes = value.parse().map_err(|_| "--idle-minutes takes a number")?;
             }
             // `--pause-s` is the same idle before each press, under the name the audit used.
@@ -293,6 +298,13 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                 args.gap_seconds = value
                     .parse()
                     .map_err(|_| format!("{flag} takes a whole number of seconds"))?;
+            }
+            "--scenario" if args.command == "bench" && args.scenario.is_none() => {
+                args.scenario = Some(match value.as_str() {
+                    "picker" => bench_action::Action::Picker,
+                    "pin" => bench_action::Action::Pin,
+                    _ => return Err("--scenario takes picker or pin".to_owned()),
+                });
             }
             "--trigger" => {
                 args.trigger = match value.as_str() {
@@ -333,6 +345,22 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
     }
     if args.pattern.as_os_str().is_empty() || args.dir.as_os_str().is_empty() {
         return Err(USAGE.to_owned());
+    }
+    if args.scenario.is_some() {
+        if args.unfocused
+            || args.full_screen
+            || args.snipping_tool
+            || args.trigger != Trigger::Keys
+            || args.runs == 0
+        {
+            return Err(
+                "--scenario needs at least one focused Facet selection run with keyboard shortcuts"
+                    .to_owned(),
+            );
+        }
+        if !explicit_idle {
+            args.idle_minutes = 0;
+        }
     }
     Ok(args)
 }
@@ -531,13 +559,13 @@ impl Ctx {
             return Err("cannot write settings before verifying the Facet test copy".to_owned());
         }
         let changed = *self.settings.borrow() != text;
-        let before = self.log.count(SETTINGS_APPLIED);
+        let before = self.log.mark();
         let path = self.data.join("settings.toml");
         std::fs::write(&path, &text).map_err(|e| format!("write {}: {e}", path.display()))?;
         *self.settings.borrow_mut() = text;
         if changed {
             self.log
-                .wait_for_more(SETTINGS_APPLIED, before, wait::LIMIT)
+                .wait_for_more(SETTINGS_APPLIED, &before, wait::LIMIT)
                 .map_err(|e| format!("Facet did not take the new settings in: {e}"))?;
         }
         Ok(())
@@ -587,7 +615,7 @@ impl Ctx {
     /// checks the pattern ([`Ctx::pattern_shown`]) and, last, that the focus window is still
     /// in front. The moves are over and the pointer back in place before the key goes: they
     /// never reach the overlay. On any error no key may be pressed.
-    fn ready_to_trigger(&self) -> Result<(), String> {
+    fn ready_to_trigger(&self) -> Result<isize, String> {
         if self.halt.is_set() {
             return Err(self.halt.why());
         }
@@ -604,7 +632,7 @@ impl Ctx {
                 foreground_owner()
             ));
         }
-        Ok(())
+        Ok(focus)
     }
 
     /// Stops the run (the [`Ctx::halt`] with the reason, so no more cases run and no key is
@@ -711,12 +739,15 @@ impl Ctx {
 
     /// The main pattern window, only while it covers the whole virtual desktop.
     fn covering_pattern(&self) -> Option<isize> {
-        let vb = self.virtual_bounds();
         sys::windows_of(self.pattern_pid.get(), "snip-e2e-pattern")
             .into_iter()
             .find(|&h| {
                 sys::is_visible(h)
-                    && sys::window_rect(h) == Some([vb.left, vb.top, vb.right, vb.bottom])
+                    && pattern_matches(
+                        self.virtual_bounds(),
+                        sys::window_rect(h),
+                        snip_win::monitors().ok().map(|m| m.virtual_bounds()),
+                    )
             })
     }
 
@@ -732,6 +763,12 @@ impl Ctx {
             Err("the pattern window does not cover every monitor".to_owned())
         }
     }
+}
+
+// The pattern keeps its startup size even if another monitor comes online.
+fn pattern_matches(initial: Rect, window: Option<[i32; 4]>, live: Option<Rect>) -> bool {
+    live == Some(initial)
+        && window == Some([initial.left, initial.top, initial.right, initial.bottom])
 }
 
 // ---------- Input ----------
@@ -1115,6 +1152,13 @@ fn e2e_cases(ctx: Ctx, snip: Proc, zones_only: bool) -> Result<bool, String> {
             run_markup_case(&ctx, snip.pid(), case),
         );
     }
+    // A game retains keyboard focus. Never send text to it.
+    if !ctx.unfocused {
+        report(
+            "quick markup, editable caption".to_owned(),
+            run_caption_case(&ctx, snip.pid()),
+        );
+    }
     // Blur before Pixelate: the look chosen stays for the rest of the session.
     for look in [snip_draw::BlurLook::Blur, snip_draw::BlurLook::Pixelate] {
         report(
@@ -1223,7 +1267,7 @@ fn trigger_at(ctx: &Ctx, pid: u32, expect_visible: bool, at: (i32, i32)) -> Resu
     if !sys::move_to(at.0, at.1) {
         return Err("could not position the pointer before capture".to_owned());
     }
-    let shown_before = ctx.log.count(OVERLAY_SHOWN);
+    let shown_before = ctx.log.mark();
     ctx.ready_to_trigger()?;
     sys::press_win_shift_s(&ctx.clock).ok_or("the key press was refused")?;
     if expect_visible {
@@ -1232,7 +1276,7 @@ fn trigger_at(ctx: &Ctx, pid: u32, expect_visible: bool, at: (i32, i32)) -> Resu
         }
         let line = ctx
             .log
-            .wait_for_more(OVERLAY_SHOWN, shown_before, wait::LIMIT)
+            .wait_for_more(OVERLAY_SHOWN, &shown_before, wait::LIMIT)
             .map_err(|e| format!("the overlay shows but did not paint: {e}"))?;
         let opened = snip_e2e::smooth::activation(&line).unwrap_or("?");
         if opened != ctx.activation() {
@@ -1367,9 +1411,9 @@ const CLEAN_PICTURE: &[&str] = &["overlay clean picture"];
 fn run_pointer_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
     ctx.write_settings("rectangle", false)?;
     wait_idle(pid);
-    let cleans_before = ctx.log.count(CLEAN_PICTURE);
+    let cleans_before = ctx.log.mark();
     let freeze = &["overlay freeze monitor=", "pointer_drawn_here=true"];
-    let freezes_before = ctx.log.count(freeze);
+    let freezes_before = ctx.log.mark();
     let p = ctx.primary().bounds;
     let cursor = (p.left + 100, p.top + 100);
     trigger_at(ctx, pid, true, cursor)?;
@@ -1394,8 +1438,12 @@ fn run_pointer_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
         ));
     }
     if ctx.unfocused {
-        let line = ctx.log.wait_for_more(freeze, freezes_before, wait::LIMIT)?;
-        if !line.contains("clean_pending=false") || ctx.log.count(CLEAN_PICTURE) != cleans_before {
+        let line = ctx
+            .log
+            .wait_for_more(freeze, &freezes_before, wait::LIMIT)?;
+        if !line.contains("clean_pending=false")
+            || ctx.log.newer_than(CLEAN_PICTURE, &cleans_before).is_some()
+        {
             return Err(format!("unexpected pointer cleanup over a game: {line}"));
         }
         match log_word(&line, "pointer_in_picture") {
@@ -1425,7 +1473,7 @@ fn run_pointer_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
     }
     let line = ctx
         .log
-        .wait_for_more(CLEAN_PICTURE, cleans_before, wait::LIMIT)
+        .wait_for_more(CLEAN_PICTURE, &cleans_before, wait::LIMIT)
         .map_err(|e| format!("no pointer-free picture: Windows drew the pointer apart ({e})"))?;
     let part = pointer_part(&line)
         .ok_or_else(|| format!("not the pointer-only path: {}", fit_of(&line)))?;
@@ -1549,6 +1597,71 @@ fn overlay_toolbar(
 fn pen_ink() -> [u8; 4] {
     let c = snip_draw::default_style().pen.0;
     [c.b, c.g, c.r, 0xff]
+}
+
+/// Type only into the verified overlay or editor. A second click inside
+/// the committed label must reopen it and extend the same line.
+fn add_caption(window: isize, button: (i32, i32), at: (i32, i32)) -> Result<(), String> {
+    click(button.0, button.1)?;
+    for (offset, keys) in [(0, &b"W"[..]), (4, &b"MMMM"[..])] {
+        click(at.0 + offset, at.1 + offset)?;
+        for &key in keys {
+            if sys::foreground_window() != window || !sys::press_key(u16::from(key)) {
+                return Err("caption input lost focus".to_owned());
+            }
+        }
+        if sys::foreground_window() != window || !sys::press_enter() {
+            return Err("caption did not receive Enter".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn check_caption(b: &Bitmap) -> Result<(), String> {
+    // One W alone is too narrow. Require white glyphs across the edited
+    // line, above the pen stroke and away from the image edges.
+    let mut columns = 0;
+    for x in 40..380 {
+        if (20..133).any(
+            |y| matches!(b.pixel(x, y), Some([b, g, r, 255]) if b >= 240 && g >= 240 && r >= 240),
+        ) {
+            columns += 1;
+        }
+    }
+    if columns < 70 {
+        return Err(format!(
+            "expected an edited caption, got {columns} columns of ink"
+        ));
+    }
+    Ok(())
+}
+
+fn run_caption_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
+    ctx.write_settings("rectangle", true)?;
+    wait_idle(pid);
+    let bounds = select_rectangle(ctx, pid)?;
+    let window = sys::foreground_window();
+    if !sys::windows_of(pid, "snip-overlay").contains(&window) {
+        return Err("overlay lost focus before Add text".to_owned());
+    }
+    let button = toolbar_button(ctx.primary(), bounds, snip_render::ControlId::AddText)
+        .ok_or("no Add text button")?;
+    add_caption(window, button, (bounds.left + 60, bounds.top + 40))?;
+    sys::press_ctrl(u16::from(b'C'));
+    if !sys::wait_for(Duration::from_secs(2), || {
+        !sys::any_visible(pid, "snip-overlay")
+    }) {
+        return Err("caption overlay did not close on Copy".to_owned());
+    }
+    let copied = clipboard_picture(CLIPBOARD_LIMIT);
+    let saved = take_saved_file(ctx);
+    let copied = copied?;
+    let saved = saved?;
+    if saved.size != bounds.size() || copied.size != saved.size {
+        return Err("unexpected caption capture size".to_owned());
+    }
+    check_caption(&copied)?;
+    check_caption(&saved)
 }
 
 fn run_markup_case(ctx: &Ctx, pid: u32, case: MarkupCase) -> Result<(), String> {
@@ -2026,17 +2139,16 @@ fn hover_card(pid: u32) -> Result<isize, String> {
 
 /// Clicks "Mark up" (`on_button`) or the picture (a click outside its
 /// buttons opens the editor too) of card `h` ([`hover_card`]), once its entrance has ended:
-/// it rises into place, logging [`CARD_AT_REST`] (`cards_before` such lines were there
-/// before the capture). Returns when the click was released.
+/// it rises into place, logging [`CARD_AT_REST`] after the pre-capture mark. Returns when the click was released.
 fn click_card(
     ctx: &Ctx,
     h: isize,
     on_button: bool,
-    cards_before: usize,
+    cards_before: wait::Mark,
 ) -> Result<Instant, String> {
     if snip_win::animations_enabled() {
         ctx.log
-            .wait_for_more(CARD_AT_REST, cards_before, wait::LIMIT)
+            .wait_for_more(CARD_AT_REST, &cards_before, wait::LIMIT)
             .map_err(|e| format!("the corner card's entrance did not end: {e}"))?;
     }
     let r = rect_of(sys::window_rect(h).ok_or("the card has no rectangle")?);
@@ -2207,6 +2319,8 @@ fn draw_and_save_in_editor(ctx: &Ctx, h: isize) -> Result<(), String> {
     click(px, py)?;
     let (mx, my) = canvas_middle(client, scale);
     drag(&line((mx - 150, my), (mx + 150, my)))?;
+    let text = centre_of(row_button(&row, ControlId::AddText)?);
+    add_caption(h, text, (mx - 140, my - 110))?;
     let more = row_button(&row, ControlId::More)?;
     let (x, y) = centre_of(more);
     click(x, y)?;
@@ -2245,7 +2359,7 @@ fn draw_and_save_in_editor(ctx: &Ctx, h: isize) -> Result<(), String> {
 fn run_card_editor_case(ctx: &Ctx, pid: u32, auto_save: bool) -> Result<(), String> {
     ctx.write_settings_with("rectangle", false, auto_save, false)?;
     wait_idle(pid);
-    let cards = ctx.log.count(CARD_AT_REST);
+    let cards = ctx.log.mark();
     let bounds = select_rectangle(ctx, pid)?;
     let released = Instant::now();
     let name = if auto_save {
@@ -2289,9 +2403,9 @@ fn run_card_editor_case(ctx: &Ctx, pid: u32, auto_save: bool) -> Result<(), Stri
     let Some(path) = name else {
         return close_editor(pid, h);
     };
-    let saves = ctx.log.count(EDITOR_SAVED);
+    let saves = ctx.log.mark();
     draw_and_save_in_editor(ctx, h)?;
-    if let Err(e) = ctx.log.wait_for_more(EDITOR_SAVED, saves, wait::LIMIT) {
+    if let Err(e) = ctx.log.wait_for_more(EDITOR_SAVED, &saves, wait::LIMIT) {
         clean_screenshots(&ctx.shots);
         let _ = close_editor(pid, h);
         return Err(format!("More -> Save wrote nothing: {e}"));
@@ -2314,6 +2428,7 @@ fn run_card_editor_case(ctx: &Ctx, pid: u32, auto_save: bool) -> Result<(), Stri
     if !has_line(&saved, 140..161, 70, 330) {
         return Err("the file saved from the editor has no pen line".to_owned());
     }
+    check_caption(&saved)?;
     if saved.pixel(10, 10) != Some(ctx.expected(bounds.left + 10, bounds.top + 10)) {
         return Err("the file saved from the editor lost the pattern".to_owned());
     }
@@ -2328,7 +2443,7 @@ fn run_print_screen_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
     sys::empty_clipboard();
     let p = ctx.primary().bounds;
     sys::move_to(p.left + 100, p.top + 100);
-    let cards = ctx.log.count(CARD_AT_REST);
+    let cards = ctx.log.mark();
     ctx.ready_to_trigger()?;
     if !sys::press_print_screen() {
         return Err("the key press was refused".to_owned());
@@ -2371,10 +2486,10 @@ fn differs(a: [u8; 4], b: [u8; 4]) -> bool {
     (0..3).any(|i| (i16::from(a[i]) - i16::from(b[i])).abs() > PROBE_TOLERANCE)
 }
 
-/// Runs the benchmark; whatever happens, a panic included, the clipboard is emptied, the
-/// scratch folder emptied but for Facet's logs of the run ([`keep_only_logs`]; all of it
+/// Runs the benchmark. Clipboard benchmarks empty the clipboard even on failure. The
+/// scratch folder is emptied but for Facet's logs of the run ([`keep_only_logs`]; all of it
 /// stays with `SNIP_E2E_KEEP`), and the pattern captures Snipping Tool saved in the
-/// Screenshots folder removed.
+/// Screenshots folder are removed. Picker and pin runs leave both user locations alone.
 fn bench(args: &Args) -> Result<bool, String> {
     validate_bench(args)?;
     let ctx = Ctx::new(args)?;
@@ -2383,14 +2498,20 @@ fn bench(args: &Args) -> Result<bool, String> {
     } else {
         Some(ctx.start_snip(args)?)
     };
-    let real_shots = snip_win::screenshots_folder().ok();
+    let real_shots = args
+        .scenario
+        .is_none()
+        .then(|| snip_win::screenshots_folder().ok())
+        .flatten();
     let shots_before = real_shots.as_deref().map(list_files).unwrap_or_default();
     let mut notes = Vec::new();
     let result = snip_e2e::rec_guard::run_then_clean(
         &mut Vec::new(),
         |_| bench_runs(args, ctx, snip),
         || {
-            sys::empty_clipboard();
+            if args.scenario.is_none() {
+                sys::empty_clipboard();
+            }
             keep_only_logs(&args.dir);
         },
     );
@@ -2472,6 +2593,10 @@ fn bench_runs(args: &Args, ctx: Ctx, snip: Option<Proc>) -> Result<(String, bool
              Run `cargo xtask bench` from your own terminal for numbers that count."
         );
     }
+    if let Some(action) = args.scenario {
+        let snip = snip.ok_or("--scenario needs Facet")?;
+        return bench_action::run(action, args, &ctx, snip, header);
+    }
     let tool = if args.snipping_tool {
         "snipping-tool"
     } else {
@@ -2542,9 +2667,7 @@ fn bench_runs(args: &Args, ctx: Ctx, snip: Option<Proc>) -> Result<(String, bool
         std::thread::sleep(Duration::from_millis(50));
         dda.drain();
         ctx.ready_to_trigger()?;
-        let steps_before = ctx.log.count(OVERLAY_SHOWN);
-        let captures_before = ctx.log.count(CAPTURE_SHOWN);
-        let freezes_before = ctx.log.count(FREEZE_TIMING);
+        let steps_before = ctx.log.mark();
         let mut granted = true;
         // `--trigger uri`: the launch, reaped once the run is over.
         let mut launched = None;
@@ -2620,7 +2743,7 @@ fn bench_runs(args: &Args, ctx: Ctx, snip: Option<Proc>) -> Result<(String, bool
             .as_ref()
             .and_then(|_| {
                 ctx.log
-                    .wait_for_more(OVERLAY_SHOWN, steps_before, Duration::from_secs(1))
+                    .wait_for_more(OVERLAY_SHOWN, &steps_before, Duration::from_secs(1))
                     .ok()
             })
             .map(|l| {
@@ -2638,12 +2761,12 @@ fn bench_runs(args: &Args, ctx: Ctx, snip: Option<Proc>) -> Result<(String, bool
         // came from the prefix (`warm_sessions`) or the cold-open warm-up (`cold_*`).
         let captured = snip.as_ref().and_then(|_| {
             ctx.log
-                .wait_for_more(CAPTURE_SHOWN, captures_before, Duration::from_secs(1))
+                .wait_for_more(CAPTURE_SHOWN, &steps_before, Duration::from_secs(1))
                 .ok()
         });
         let freeze = snip
             .as_ref()
-            .and_then(|_| ctx.log.newer_than(FREEZE_TIMING, freezes_before));
+            .and_then(|_| ctx.log.newer_than(FREEZE_TIMING, &steps_before));
         let field = |l: &Option<String>, k: &str| l.as_deref().and_then(|l| log_number(l, k));
         let core_shown = field(&captured, "shown_ms");
         shown_ms.extend(core_shown);
@@ -2748,7 +2871,7 @@ fn bench_runs(args: &Args, ctx: Ctx, snip: Option<Proc>) -> Result<(String, bool
 
 /// The line Core logs once the overlay is up, with `shown_ms` and where its Duplication
 /// sessions came from (`warm_sessions`, `cold_sessions`, `cold_warm_ms`).
-const CAPTURE_SHOWN: &[&str] = &["capture: overlay shown"];
+const CAPTURE_SHOWN: &[&str] = &["capture: overlay ", "shown_ms="];
 
 /// The line Core logs for each monitor's freeze (`warm`, `first_frame_ms`).
 const FREEZE_TIMING: &[&str] = &["overlay freeze timing"];
@@ -2849,7 +2972,7 @@ fn full_screen_runs(args: &Args, ctx: &Ctx, pid: u32) -> Result<(String, bool), 
         clean_screenshots(&ctx.shots);
         sys::empty_clipboard();
         let seq0 = sys::clipboard_sequence();
-        let delivered = ctx.log.count(AFTER_CONFIRM);
+        let delivered = ctx.log.mark();
         sys::move_to(p.left + 100, p.top + 100);
         std::thread::sleep(Duration::from_millis(50));
         ctx.ready_to_trigger()?;
@@ -2882,7 +3005,7 @@ fn full_screen_runs(args: &Args, ctx: &Ctx, pid: u32) -> Result<(String, bool), 
         let s = saved.map(|t| ctx.clock.ms(t0, t));
         let line = ctx
             .log
-            .wait_for_more(AFTER_CONFIRM, delivered, Duration::from_secs(3))
+            .wait_for_more(AFTER_CONFIRM, &delivered, Duration::from_secs(3))
             .ok();
         let r = line.as_deref().and_then(|l| log_number(l, "read_ms"));
         let k = line.as_deref().and_then(|l| log_number(l, "copy_ms"));
@@ -3057,12 +3180,62 @@ mod tests {
         );
     }
 
+    fn parse(extra: &[&str]) -> Result<Args, String> {
+        let base = ["bench", "--pattern", "p.exe", "--dir", "d"];
+        parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn bench_pattern_must_cover_the_current_desktop_before_the_shortcut() {
+        let desktop = |left, right| Rect {
+            left,
+            top: 0,
+            right,
+            bottom: 1080,
+        };
+        let initial = desktop(0, 1920);
+        let window = Some([0, 0, 1920, 1080]);
+        assert!(pattern_matches(initial, window, Some(initial)));
+        for live in [Some(desktop(0, 3840)), Some(desktop(-1920, 1920)), None] {
+            assert!(!pattern_matches(initial, window, live), "{live:?}");
+        }
+        let partial = Some([0, 0, 960, 1080]);
+        assert!(!pattern_matches(initial, partial, Some(initial)));
+    }
+
+    #[test]
+    fn bench_actions_require_a_focused_facet_key_and_skip_idle_by_default() {
+        use bench_action::Action;
+        let plain = parse(&[]).unwrap();
+        assert_eq!((plain.scenario, plain.idle_minutes), (None, 60));
+        for (name, action) in [("pin", Action::Pin), ("picker", Action::Picker)] {
+            let args = parse(&["--scenario", name]).unwrap();
+            assert_eq!((args.scenario, args.idle_minutes), (Some(action), 0));
+            assert_eq!(
+                parse(&["--idle-minutes", "3", "--scenario", name])
+                    .unwrap()
+                    .idle_minutes,
+                3
+            );
+            for invalid in [
+                &["--unfocused"][..],
+                &["--tool", "snipping-tool"],
+                &["--region", "full"],
+                &["--runs", "0"],
+                &["--trigger", "uri"],
+                &["--scenario", "pin"],
+            ] {
+                assert!(
+                    parse(&[&["--scenario", name], invalid].concat()).is_err(),
+                    "{invalid:?}"
+                );
+            }
+        }
+        assert!(parse(&["--scenario", "copy"]).is_err());
+    }
+
     #[test]
     fn bench_region_full_or_selection_and_log_numbers() {
-        let parse = |extra: &[&str]| {
-            let base = ["bench", "--pattern", "p.exe", "--dir", "d"];
-            parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
-        };
         assert!(!parse(&[]).unwrap().full_screen);
         assert!(parse(&["--region", "full"]).unwrap().full_screen);
         assert!(!parse(&["--region", "selection"]).unwrap().full_screen);
@@ -3076,10 +3249,6 @@ mod tests {
 
     #[test]
     fn bench_takes_a_gap_in_whole_seconds_and_has_none_by_default() {
-        let parse = |extra: &[&str]| {
-            let base = ["bench", "--pattern", "p.exe", "--dir", "d"];
-            parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
-        };
         assert_eq!(parse(&[]).unwrap().gap_seconds, 0);
         assert_eq!(parse(&["--gap-seconds", "15"]).unwrap().gap_seconds, 15);
         assert!(parse(&["--gap-seconds", "-1"]).is_err());
@@ -3089,10 +3258,6 @@ mod tests {
 
     #[test]
     fn bench_keeps_the_5_ms_prefix_unless_told_and_takes_the_real_use_options() {
-        let parse = |extra: &[&str]| {
-            let base = ["bench", "--pattern", "p.exe", "--dir", "d"];
-            parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
-        };
         let plain = parse(&[]).unwrap();
         assert_eq!((plain.prefix_lead_ms, plain.grant_foreground), (5, false));
         let real = parse(&[
@@ -3161,10 +3326,6 @@ mod tests {
 
     #[test]
     fn bench_triggers_with_keys_unless_told_uri() {
-        let parse = |extra: &[&str]| {
-            let base = ["bench", "--pattern", "p.exe", "--dir", "d"];
-            parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
-        };
         assert_eq!(parse(&[]).unwrap().trigger, Trigger::Keys);
         assert_eq!(
             parse(&["--trigger", "keys"]).unwrap().trigger,

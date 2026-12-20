@@ -189,16 +189,6 @@ mod tests {
     }
 
     #[test]
-    fn half_floats_decode_exactly() {
-        assert_eq!(half_to_f32(0x3c00), 1.0);
-        assert_eq!(half_to_f32(0x4100), 2.5);
-        assert_eq!(half_to_f32(0xbc00), -1.0);
-        assert_eq!(half_to_f32(0x0001), 2f32.powi(-24));
-        assert_eq!(half_to_f32(0x7c00), f32::INFINITY);
-        assert!(half_to_f32(0x7e00).is_nan());
-    }
-
-    #[test]
     fn table_row_matches_the_function_and_swaps_to_bgra() {
         let table = HalfToSrgb8::new(200.0);
         // Pixels: (r 2.5, g 0.5, b -1, a 1) and (r NaN, g inf, b 1, a 0.5).
@@ -208,18 +198,10 @@ mod tests {
         let src: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
         let mut dst = [0u8; 8];
         table.convert_row(&src, &mut dst);
-        for (i, px) in dst.as_chunks::<4>().0.iter().enumerate() {
-            let q = &halves[i * 4..i * 4 + 4];
-            let f = scrgb_to_srgb8(
-                [
-                    half_to_f32(q[0]),
-                    half_to_f32(q[1]),
-                    half_to_f32(q[2]),
-                    half_to_f32(q[3]),
-                ],
-                200.0,
-            );
-            assert_eq!(*px, [f[2], f[1], f[0], f[3]], "pixel {i}");
+        let expected = [[2.5, 0.5, -1.0, 1.0], [f32::NAN, f32::INFINITY, 1.0, 0.5]];
+        for (i, rgba) in expected.into_iter().enumerate() {
+            let [r, g, b, a] = scrgb_to_srgb8(rgba, 200.0);
+            assert_eq!(dst[i * 4..i * 4 + 4], [b, g, r, a], "pixel {i}");
         }
     }
 

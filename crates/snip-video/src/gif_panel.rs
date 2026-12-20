@@ -421,12 +421,15 @@ mod tests {
 
     const FHD: Size = Size { w: 1920, h: 1080 };
 
-    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
-        Rect {
-            left,
-            top,
-            right,
-            bottom,
+    fn panel(size: Size) -> GifPanel {
+        GifPanel::open(size, 60, 600, None, GifChoice::default())
+    }
+
+    fn estimate_ids() -> impl FnMut() -> u64 {
+        let mut next = 0;
+        move || {
+            next += 1;
+            next
         }
     }
 
@@ -437,8 +440,15 @@ mod tests {
         }
     }
 
-    fn width_states(bar: &Bar) -> Vec<(u32, ControlState)> {
-        bar.controls
+    fn width_states(view: &GifPanelState, width: u32) -> Vec<(u32, ControlState)> {
+        let anchor = Rect {
+            left: 400,
+            top: 500,
+            right: 480,
+            bottom: 536,
+        };
+        panel_bar(anchor, 100, view, width)
+            .controls
             .iter()
             .filter_map(|c| match c.id {
                 ControlId::GifWidth(w) => Some((w, c.state)),
@@ -451,7 +461,7 @@ mod tests {
     /// 600 px wide greys out 640 and 800 and takes 480.
     #[test]
     fn panel_defaults() {
-        let p = GifPanel::open(FHD, 60, 600, None, GifChoice::default());
+        let p = panel(FHD);
         assert!(!p.asking);
         assert_eq!(p.choice.quality, GifQuality::High);
         assert_eq!(p.choice.width, 640);
@@ -459,41 +469,27 @@ mod tests {
         assert_eq!((v.quality, v.width, v.seconds), (24, 640, 10));
         assert_eq!(v.size, Size { w: 640, h: 360 });
         assert_eq!(v.bytes, None);
-        let bar = panel_bar(rect(400, 500, 480, 536), 100, &v, FHD.w);
-        assert!(
-            width_states(&bar)
-                .iter()
-                .all(|(w, s)| (*s == ControlState::Checked) == (*w == 640)
-                    && *s != ControlState::Disabled),
-            "{:?}",
-            width_states(&bar)
+        use ControlState::{Checked, Disabled, Normal};
+        assert_eq!(
+            width_states(&v, FHD.w),
+            [(480, Normal), (640, Checked), (800, Normal)]
         );
 
         let narrow = Size { w: 700, h: 400 };
-        let p = GifPanel::open(narrow, 60, 600, None, GifChoice::default());
+        let p = panel(narrow);
         assert_eq!(p.choice.width, 640);
-        let bar = panel_bar(rect(400, 500, 480, 536), 100, &p.view(1.0, 1.0), narrow.w);
         assert_eq!(
-            width_states(&bar),
-            [
-                (480, ControlState::Normal),
-                (640, ControlState::Checked),
-                (800, ControlState::Disabled)
-            ]
+            width_states(&p.view(1.0, 1.0), narrow.w),
+            [(480, Normal), (640, Checked), (800, Disabled)]
         );
 
         let small = Size { w: 600, h: 338 };
-        let mut p = GifPanel::open(small, 60, 600, None, GifChoice::default());
+        let mut p = panel(small);
         assert_eq!(p.choice.width, 480);
         assert!(!p.set_width(800));
-        let bar = panel_bar(rect(400, 500, 480, 536), 100, &p.view(1.0, 1.0), small.w);
         assert_eq!(
-            width_states(&bar),
-            [
-                (480, ControlState::Checked),
-                (640, ControlState::Disabled),
-                (800, ControlState::Disabled)
-            ]
+            width_states(&p.view(1.0, 1.0), small.w),
+            [(480, Checked), (640, Disabled), (800, Disabled)]
         );
     }
 
@@ -532,12 +528,8 @@ mod tests {
     /// tried again; another width still estimates.
     #[test]
     fn a_failed_estimate_shows_size_unknown_for_its_width() {
-        let mut next = 0u64;
-        let mut id = || {
-            next += 1;
-            next
-        };
-        let mut p = GifPanel::open(FHD, 60, 600, None, GifChoice::default());
+        let mut id = estimate_ids();
+        let mut p = panel(FHD);
         let job = p.wanted_estimate(&mut id).unwrap();
         assert!(!p.view(1.0, 1.0).size_unknown, "\u{2026} while it runs");
         assert!(p.estimated(job.id, None), "what shows changed");
@@ -553,12 +545,8 @@ mod tests {
     /// newer one. A quality change needs no new estimate (one per width, both qualities).
     #[test]
     fn a_stale_estimate_never_shows() {
-        let mut next = 0u64;
-        let mut id = || {
-            next += 1;
-            next
-        };
-        let mut p = GifPanel::open(FHD, 60, 600, None, GifChoice::default());
+        let mut id = estimate_ids();
+        let mut p = panel(FHD);
         let first = p.wanted_estimate(&mut id).unwrap();
         assert_eq!(first.width, 640);
         // Asked again for the same width: the one running goes on.

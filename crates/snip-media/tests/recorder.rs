@@ -255,7 +255,9 @@ fn a_pause_from_second_two_to_four_is_left_out() {
     let mut rec = armed.start(|r| panic!("stopped by itself: {r:?}"));
     thread::sleep(Duration::from_secs(2));
     rec.pause();
-    thread::sleep(Duration::from_secs(2));
+    let boundary = rec.elapsed();
+    // Resume just after a paused snapshot, well inside the 500 ms throttle.
+    thread::sleep(Duration::from_millis(2110));
     rec.resume();
     thread::sleep(Duration::from_secs(2));
     let summary = rec.stop().unwrap();
@@ -265,6 +267,31 @@ fn a_pause_from_second_two_to_four_is_left_out() {
         near(r.duration, 4 * S, 2 * FRAME),
         "duration {}",
         r.duration
+    );
+    // Duration alone would miss the last pre-pause picture held on screen.
+    let before = r
+        .marks
+        .0
+        .iter()
+        .rev()
+        .find_map(|&(at, n)| (at < boundary).then_some(n).flatten())
+        .unwrap();
+    let (after, counter) = r
+        .marks
+        .0
+        .iter()
+        .find_map(|&(at, n)| {
+            n.filter(|&v| at >= boundary && v > before + 1)
+                .map(|v| (at, v))
+        })
+        .expect("a new pattern counter after resume");
+    println!(
+        "resume gap {} ms, counter {before} to {counter}",
+        (after - boundary) / (S / 1000)
+    );
+    assert!(
+        after - boundary < S / 4,
+        "post-resume picture held too long"
     );
     assert!(r.worst_av_offset_ms.is_some_and(|o| o.abs() <= 40.0));
 }

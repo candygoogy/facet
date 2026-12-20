@@ -3,8 +3,53 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use snip_geometry::{Bitmap, Monitor, MonitorId, Point, PointF, Rect};
-use snip_render::{Bar, ControlId};
+use snip_geometry::{Bitmap, Monitor, MonitorId, Point, PointF, Rect, Size};
+use snip_render::{Bar, ControlId, Painter, Renderer};
+
+/// Paint once on a fresh target. Tests of incremental painting manage their own targets.
+#[track_caller]
+pub fn paint_offscreen(r: &Renderer, size: Size, paint: impl FnOnce(&mut Painter<'_>)) -> Bitmap {
+    let mut target = r.offscreen(size).unwrap();
+    let mut p = target.begin().unwrap();
+    paint(&mut p);
+    p.finish().unwrap();
+    target.read_back().unwrap()
+}
+
+/// The grey background behind a control in the light and dark reference pictures.
+pub fn on_grey(
+    r: &Renderer,
+    size: Size,
+    dark: bool,
+    paint: impl FnOnce(&mut Painter<'_>),
+) -> Bitmap {
+    paint_offscreen(r, size, |p| {
+        p.clear(if dark {
+            [0x40, 0x40, 0x40, 0xff]
+        } else {
+            [0xc0, 0xc0, 0xc0, 0xff]
+        });
+        paint(p);
+    })
+}
+
+/// Accent used by the clip and editor reference pictures. Their light blue uses 0x5c.
+pub fn window_accent(dark: bool) -> [u8; 4] {
+    if dark {
+        [0xff, 0xc2, 0x4c, 0xff]
+    } else {
+        [0xb8, 0x5c, 0x00, 0xff]
+    }
+}
+
+/// The window's Mica, as a flat colour.
+pub fn mica(dark: bool) -> [u8; 4] {
+    if dark {
+        [0x20, 0x20, 0x20, 0xff]
+    } else {
+        [0xf3, 0xf3, 0xf3, 0xff]
+    }
+}
 
 pub fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
     Rect {

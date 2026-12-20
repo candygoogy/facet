@@ -1033,27 +1033,38 @@ pub(crate) mod tests {
         }
     }
 
-    /// The clipboard's PNG filters every row with Paeth (one filter, no per-row search): its
-    /// zlib stream, inflated, starts each row with filter type 4.
-    #[test]
-    fn a_fast_png_filters_every_row_with_paeth() {
+    /// Check a complete PNG stream and return the still-filtered rows and IDAT chunk count.
+    #[track_caller]
+    pub(crate) fn inflate_idat(bytes: &[u8]) -> (Vec<u8>, usize) {
         use std::io::Read;
-        let b = pattern(64, BAND_ROWS as u32 * 2 + 3);
-        let png = encode_png_fast(&b, || false).unwrap();
-        let (mut at, mut idat) = (8, Vec::new());
-        while at + 12 <= png.len() {
-            let n = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
-            if &png[at + 4..at + 8] == b"IDAT" {
-                idat.extend_from_slice(&png[at + 8..at + 8 + n]);
+
+        let mut pos = 8;
+        let mut idat = Vec::new();
+        let mut chunks = 0;
+        while pos < bytes.len() {
+            let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            let end = pos + 8 + len;
+            if &bytes[pos + 4..pos + 8] == b"IDAT" {
+                assert!(len <= CHUNK_BYTES, "IDAT len {len} > {CHUNK_BYTES}");
+                idat.extend_from_slice(&bytes[pos + 8..end]);
+                chunks += 1;
             }
-            at += 12 + n;
+            pos = end + 4;
         }
+        assert_eq!(pos, bytes.len());
+        assert_eq!(&bytes[pos - 8..pos - 4], b"IEND");
+        let mut z = flate2::read::ZlibDecoder::new(&idat[..]);
         let mut raw = Vec::new();
-        flate2::read::ZlibDecoder::new(&idat[..])
-            .read_to_end(&mut raw)
-            .unwrap();
-        let row = 1 + 64 * 4;
-        assert_eq!(raw.len(), row * b.size.h as usize);
+        z.read_to_end(&mut raw).unwrap();
+        assert_eq!(z.total_in(), idat.len() as u64);
+        (raw, chunks)
+    }
+
+    #[track_caller]
+    pub(crate) fn check_paeth(bytes: &[u8], size: Size, channels: usize) {
+        let (raw, _) = inflate_idat(bytes);
+        let row = 1 + size.w as usize * channels;
+        assert_eq!(raw.len(), row * size.h as usize);
         assert!(
             raw.chunks(row).all(|r| r[0] == 4),
             "a row not filtered with Paeth"
@@ -1061,11 +1072,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fast_png_round_trips() {
-        let b = pattern(64, 40);
-        let bytes = encode_png_fast(&b, || false).unwrap();
-        assert_eq!(decode_png(&bytes), decode_png(&encode_png(&b)));
-        assert_eq!(decode_png(&bytes).map(|d| d.size), Some(b.size));
+    fn a_fast_png_filters_every_row_with_paeth() {
+        let b = pattern(64, BAND_ROWS as u32 * 2 + 3);
+        let png = encode_png_fast(&b, || false).unwrap();
+        // Mixed alpha, including a partial final band, must survive either encoder.
+        assert_eq!(decode_png(&png).as_ref(), Some(&b));
+        assert_eq!(decode_png(&encode_png(&b)).as_ref(), Some(&b));
+        check_paeth(&png, b.size, 4);
     }
 
     /// A PNG whose header claims a picture far too large to hold (as one on the clipboard
@@ -1103,25 +1116,22 @@ pub(crate) mod tests {
         b
     }
 
-    #[test]
-    fn an_opaque_picture_is_an_rgb_png() {
-        let b = opaque(64, BAND_ROWS as u32 * 3);
-        for bytes in [encode_png(&b), encode_png_fast(&b, || false).unwrap()] {
-            assert_eq!(colour_of(&bytes), png::ColorType::Rgb);
-            assert_eq!(decode_png(&bytes).as_ref(), Some(&b));
+    #[track_caller]
+    pub(crate) fn check_png(b: &Bitmap, colour: png::ColorType) {
+        for bytes in [encode_png(b), encode_png_fast(b, || false).unwrap()] {
+            assert_eq!(colour_of(&bytes), colour);
+            assert_eq!(decode_png(&bytes).as_ref(), Some(b));
         }
     }
 
     #[test]
     fn one_transparent_pixel_keeps_rgba() {
-        // A non-corner pixel in the last band still forces a restart.
         let mut b = opaque(64, BAND_ROWS as u32 * 3);
+        check_png(&b, png::ColorType::Rgb);
+        // A non-corner pixel in the last band still forces a restart.
         let end = b.bgra.len();
         b.bgra[end - 8..end - 4].fill(0);
-        for bytes in [encode_png(&b), encode_png_fast(&b, || false).unwrap()] {
-            assert_eq!(colour_of(&bytes), png::ColorType::Rgba);
-            assert_eq!(decode_png(&bytes).as_ref(), Some(&b));
-        }
+        check_png(&b, png::ColorType::Rgba);
     }
 
     /// A band with transparency: groups of four pixels that are all opaque, all fully
@@ -1138,30 +1148,30 @@ pub(crate) mod tests {
             [200, 5, 90, 60],
             [1, 2, 3, 254],
         ];
-        // Every way to fill a group of four from the six kinds, then one transparent pixel
-        // (so that no slice of it is wholly opaque) and up to three pixels more.
-        let mut bgra = Vec::new();
+        // A transparent first pixel, all four-pixel groups from the six kinds and 0..=3
+        // trailing pixels. Every shorter case is a prefix of the longest one.
+        let mut pixels = vec![[0u8; 4]];
         for n in 0..6usize.pow(4) {
             for place in 0..4 {
-                bgra.extend_from_slice(&kinds[n / 6usize.pow(place) % 6]);
+                pixels.push(kinds[n / 6usize.pow(place) % 6]);
             }
         }
+        let groups = pixels.len();
+        pixels.extend_from_slice(&kinds[..3]);
+        let expected: Vec<_> = pixels
+            .iter()
+            .map(|&px| {
+                let [b, g, r, a] = unpremultiply(px);
+                [r, g, b, a]
+            })
+            .collect();
+        let mut got = Vec::with_capacity(pixels.len());
         for tail in 0..4 {
-            let mut src = vec![0u8; 4];
-            src.extend_from_slice(&bgra);
-            src.extend(kinds.iter().take(tail).flatten());
-            let expected: Vec<u8> = src
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|&px| {
-                    let [b, g, r, a] = unpremultiply(px);
-                    [r, g, b, a]
-                })
-                .collect();
-            let mut got = vec![0xAA; src.len()];
-            to_rgba(&src, &mut got);
-            assert_eq!(got, expected, "tail {tail}");
+            let len = groups + tail;
+            got.clear();
+            got.resize(len, [0xAA; 4]);
+            to_rgba(pixels[..len].as_flattened(), got.as_flattened_mut());
+            assert_eq!(got, expected[..len], "tail {tail}");
         }
     }
 
@@ -1169,19 +1179,20 @@ pub(crate) mod tests {
     fn transparent_corners_take_one_pass_and_match_direct_rgba_encoding() {
         let w = 17;
         let h = BAND_ROWS * 3 + 1;
+        let mut b = opaque(w as u32, h as u32);
         for i in [0, w - 1, (h - 1) * w, w * h - 1] {
-            let mut b = opaque(w as u32, h as u32);
-            b.bgra[i * 4..i * 4 + 4].fill(0);
+            let corner = std::mem::take(&mut b.bgra.as_chunks_mut::<4>().0[i]);
             let bands = Cell::new(0);
             let fast = encode_png_fast(&b, || {
                 bands.set(bands.get() + 1);
                 false
             })
             .unwrap();
-            assert_eq!(bands.get(), h.div_ceil(BAND_ROWS));
+            assert_eq!(bands.get(), h.div_ceil(BAND_ROWS), "corner {i}");
             let rgba = |fast| encode_png_with(&b, fast, png::ColorType::Rgba, &|| false, None).ok();
-            assert_eq!(Some(fast), rgba(true));
-            assert_eq!(Some(encode_png(&b)), rgba(false));
+            assert_eq!(Some(fast), rgba(true), "corner {i} fast");
+            assert_eq!(Some(encode_png(&b)), rgba(false), "corner {i} default");
+            b.bgra.as_chunks_mut::<4>().0[i] = corner;
         }
     }
 
@@ -1376,18 +1387,15 @@ pub(crate) mod tests {
 
     #[test]
     fn empty_malformed_and_one_by_one_bitmaps_are_handled() {
-        let empty = Bitmap::new(Size { w: 0, h: 0 });
-        assert!(encode_png(&empty).is_empty());
-        assert!(encode_png_fast(&empty, || false).is_none());
-        assert!(encode_jpg(&empty, 90).is_empty());
-
         let bad = Bitmap {
             size: Size { w: 4, h: 4 },
             bgra: vec![0; 12],
         };
-        assert!(encode_png(&bad).is_empty());
-        assert!(encode_png_fast(&bad, || false).is_none());
-        assert!(encode_jpg(&bad, 90).is_empty());
+        for b in [Bitmap::new(Size { w: 0, h: 0 }), bad] {
+            assert!(encode_png(&b).is_empty(), "{:?}", b.size);
+            assert!(encode_png_fast(&b, || false).is_none(), "{:?}", b.size);
+            assert!(encode_jpg(&b, 90).is_empty(), "{:?}", b.size);
+        }
 
         for (px, want_colour) in [
             ([10, 20, 30, 255], png::ColorType::Rgb),
@@ -1398,10 +1406,7 @@ pub(crate) mod tests {
                 size: Size { w: 1, h: 1 },
                 bgra: px.to_vec(),
             };
-            for bytes in [encode_png(&one), encode_png_fast(&one, || false).unwrap()] {
-                assert_eq!(colour_of(&bytes), want_colour);
-                assert_eq!(decode_png(&bytes).as_ref(), Some(&one));
-            }
+            check_png(&one, want_colour);
             let jpg = encode_jpg(&one, 95);
             assert_eq!(jpg.get(..2), Some(&[0xFF, 0xD8][..]));
             let dec = crate::encode::decode_with_wic(&jpg).unwrap();
@@ -1432,10 +1437,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// SIMD pixel converters match their scalar implementations bit-for-bit across all
-    /// alpha regimes (opaque, transparent, mixed, invalid `c > a`) and tail lengths.
-    #[test]
-    fn simd_pixel_converters_match_scalar_across_regimes_and_tails() {
+    /// Short rows for both PNG/JPEG and DIB converters. The four-byte rows have opaque,
+    /// transparent, mixed and invalid pixels. The three-byte rows use every byte as colour.
+    pub(crate) fn conversion_rows(check: impl Fn(&[u8], &[u8])) {
         let mut base = Vec::new();
         for i in 0u32..160 {
             let px = match i % 24 {
@@ -1454,8 +1458,20 @@ pub(crate) mod tests {
             base.extend_from_slice(&px);
         }
 
+        let triples: Vec<u8> = (0usize..160 * 3)
+            .map(|i| (i.wrapping_mul(41) ^ (i >> 2)) as u8)
+            .collect();
         for pixels in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 157, 160] {
-            let bgra = &base[..pixels * 4];
+            check(&base[..pixels * 4], &triples[..pixels * 3]);
+        }
+    }
+
+    /// SIMD pixel converters match their scalar implementations bit-for-bit across all
+    /// alpha regimes (opaque, transparent, mixed, invalid `c > a`) and tail lengths.
+    #[test]
+    fn simd_pixel_converters_match_scalar_across_regimes_and_tails() {
+        conversion_rows(|bgra, rgb| {
+            let pixels = bgra.len() / 4;
 
             // to_rgba
             let mut want_rgba = vec![0xCC; bgra.len()];
@@ -1473,9 +1489,7 @@ pub(crate) mod tests {
 
             // rgb_to_bgra_in_place
             let mut want_rgb = vec![0xAA; pixels * 4];
-            for (i, byte) in want_rgb[..pixels * 3].iter_mut().enumerate() {
-                *byte = (i.wrapping_mul(41) ^ (i >> 2)) as u8;
-            }
+            want_rgb[..rgb.len()].copy_from_slice(rgb);
             let mut got_rgb = want_rgb.clone();
             rgb_to_bgra_in_place_scalar(&mut want_rgb);
             rgb_to_bgra_in_place(&mut got_rgb);
@@ -1487,7 +1501,7 @@ pub(crate) mod tests {
             bgra_to_bgr_over_white_scalar(bgra, &mut want_bgr);
             bgra_to_bgr_over_white(bgra, &mut got_bgr);
             assert_eq!(got_bgr, want_bgr, "bgra_to_bgr_over_white pixels={pixels}");
-        }
+        });
     }
 
     /// Every `(c, a)` pair once (colours above alpha included), with runs of 1 to 40 opaque
@@ -1662,24 +1676,17 @@ pub(crate) mod tests {
             [0, 0, 0, 0],
             [255, 128, 64, 255],
         ];
-        let src: Vec<u8> = block.into_iter().flatten().collect();
-        let mut got_rgba = vec![0xA5; src.len()];
-        to_rgba(&src, &mut got_rgba);
-        let want_rgba: Vec<u8> = block
-            .into_iter()
-            .flat_map(|p| {
-                let [b, g, r, a] = unpremultiply(p);
-                [r, g, b, a]
-            })
-            .collect();
+        let mut got_rgba = [[0xA5; 4]; 8];
+        to_rgba(block.as_flattened(), got_rgba.as_flattened_mut());
+        let want_rgba = block.map(|p| {
+            let [b, g, r, a] = unpremultiply(p);
+            [r, g, b, a]
+        });
         assert_eq!(got_rgba, want_rgba);
 
-        let mut got_premul = src.clone();
-        rgba_to_bgra_in_place(&mut got_premul);
-        let want_premul: Vec<u8> = block
-            .into_iter()
-            .flat_map(|p| premultiply([p[2], p[1], p[0], p[3]]))
-            .collect();
+        let mut got_premul = block;
+        rgba_to_bgra_in_place(got_premul.as_flattened_mut());
+        let want_premul = block.map(|[r, g, b, a]| premultiply([b, g, r, a]));
         assert_eq!(got_premul, want_premul);
     }
 }

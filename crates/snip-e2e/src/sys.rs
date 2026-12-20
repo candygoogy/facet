@@ -190,7 +190,7 @@ pub const DEFAULT_PREFIX_LEAD: Duration = Duration::from_millis(5);
 
 /// Presses Win+Shift and the letter `letter` (upper case, its virtual-key code).
 fn press_win_shift(clock: &Qpc, letter: u8) -> Option<i64> {
-    press_win_shift_with(clock, letter, DEFAULT_PREFIX_LEAD, || ())
+    press_win_shift_with(clock, letter, DEFAULT_PREFIX_LEAD, || true)
 }
 
 /// [`press_win_shift_s`] holding Win+Shift `lead` before the S, and calling `before_letter`
@@ -200,26 +200,47 @@ pub fn press_win_shift_s_with(
     lead: Duration,
     before_letter: impl FnOnce(),
 ) -> Option<i64> {
-    press_win_shift_with(clock, b'S', lead, before_letter)
+    press_win_shift_with(clock, b'S', lead, || {
+        before_letter();
+        true
+    })
 }
 
-fn press_win_shift_with(
+/// Check the trigger condition after the prefix delay. On refusal release
+/// the modifiers without sending the letter.
+pub fn press_win_shift_with(
     clock: &Qpc,
     letter: u8,
     lead: Duration,
-    before_letter: impl FnOnce(),
+    before_letter: impl FnOnce() -> bool,
 ) -> Option<i64> {
     let s = u16::from(letter);
-    if !send(&[key(VK_LWIN.0, false), key(VK_LSHIFT.0, false)]) {
-        return None;
-    }
-    std::thread::sleep(lead);
-    before_letter();
-    let t0 = clock.now();
-    let ok = send(&[key(s, false), key(s, true)]);
-    std::thread::sleep(Duration::from_millis(5));
-    let released = send(&[key(VK_LSHIFT.0, true), key(VK_LWIN.0, true)]);
-    (ok && released).then_some(t0)
+    let held = send(&[key(VK_LWIN.0, false), key(VK_LSHIFT.0, false)]);
+    finish_shortcut(
+        || {
+            if !held {
+                return false;
+            }
+            std::thread::sleep(lead);
+            before_letter()
+        },
+        || {
+            let t0 = clock.now();
+            let ok = send(&[key(s, false), key(s, true)]);
+            std::thread::sleep(Duration::from_millis(5));
+            ok.then_some(t0)
+        },
+        || send(&[key(VK_LSHIFT.0, true), key(VK_LWIN.0, true)]),
+    )
+}
+
+fn finish_shortcut(
+    ready: impl FnOnce() -> bool,
+    letter: impl FnOnce() -> Option<i64>,
+    release: impl FnOnce() -> bool,
+) -> Option<i64> {
+    let at = ready().then(letter).flatten();
+    if release() { at } else { None }
 }
 
 /// Presses and releases one key.
@@ -834,12 +855,10 @@ fn path_and_start(pid: u32) -> (Option<String>, Option<String>) {
     (path, started)
 }
 
-/// True for a file name the app's log writer makes (`facet.<date>.log`; `snip.` before the
+/// True for a Core run file or an older daily file (`facet.<date>.log`; `snip.` before the
 /// rename to Facet).
 pub fn is_core_log(name: &str) -> bool {
-    ["facet", "snip"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    snip_win::run_log::Role::Core.matches(name)
 }
 
 /// The id of a running process whose program file is `exe` (such as `SnippingTool.exe`).
@@ -1240,6 +1259,26 @@ pub fn restore_clipboard(backup: &ClipboardBackup) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bench_refusal_skips_the_letter_but_releases_the_modifiers() {
+        for ready in [false, true] {
+            let mut sent = false;
+            let mut released = false;
+            let at = super::finish_shortcut(
+                || ready,
+                || {
+                    sent = true;
+                    Some(10)
+                },
+                || {
+                    released = true;
+                    true
+                },
+            );
+            assert_eq!((at, sent, released), (ready.then_some(10), ready, true));
+        }
+    }
+
     use super::*;
 
     /// Windows' mapping of a normalised coordinate back to a pixel offset.

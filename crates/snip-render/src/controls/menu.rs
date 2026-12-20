@@ -1,10 +1,41 @@
-//! The mode menu and the bar's input handling, and the text menu. Pure.
+//! The mode menu, the bar's input handling and text context menus.
 
 use snip_draw::default_style;
 use snip_geometry::{Mode, Point, Rect};
 
 use super::flyout::{Flyout, FlyoutKind, flyout};
 use super::{Bar, Control, ControlId, ControlState};
+
+/// Commands for editable captions, distinct from recognised text actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaptionCommand {
+    /// Undo the last caption change.
+    Undo,
+    /// Reapply an undone caption change.
+    Redo,
+    /// Copy the selected characters and remove them on success.
+    Cut,
+    /// Copy the selected characters.
+    Copy,
+    /// Insert clipboard text at the caret or replace the selection.
+    Paste,
+    /// Select all characters in this caption.
+    SelectAll,
+    /// Restore the default formatting for the selection or the full caption.
+    ClearFormatting,
+    /// Return to editing the caption.
+    Edit,
+    /// Make a second copy of this caption.
+    Duplicate,
+    /// Bring the caption forward one layer.
+    Forward,
+    /// Send the caption backward one layer.
+    Backward,
+    /// Restore the caption's original orientation.
+    ResetRotation,
+    /// Remove the caption.
+    Delete,
+}
 
 /// An item of the text menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -298,5 +329,63 @@ impl Bar {
         }
         self.close_menu();
         BarResponse::Activated(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CaptionCommand::*;
+    use super::*;
+
+    #[test]
+    fn annotation_context_menus_keep_disabled_commands_out_of_hit_testing() {
+        let bounds = Rect {
+            left: -480,
+            top: -600,
+            right: 0,
+            bottom: 0,
+        };
+        let anchor = Rect {
+            left: -24,
+            top: -24,
+            right: -23,
+            bottom: -23,
+        };
+        for frame in [false, true] {
+            for active in [false, true] {
+                let kind = FlyoutKind::CaptionMenu {
+                    frame,
+                    selection: active,
+                    undo: active,
+                    redo: !active,
+                    rotated: active,
+                    forward: active,
+                    backward: !active,
+                };
+                let f = flyout(kind, anchor, bounds, 200, &default_style());
+                assert_eq!(f.rect.intersect(&bounds), Some(f.rect));
+                assert_eq!((f.rect.right, f.rect.bottom), (anchor.left, anchor.top));
+                let commands: &[_] = if frame {
+                    &[Edit, Duplicate, Forward, Backward, ResetRotation, Delete]
+                } else {
+                    &[Undo, Redo, Cut, Copy, Paste, SelectAll, ClearFormatting]
+                };
+                assert_eq!(f.controls.len(), commands.len());
+                for (row, &cmd) in f.controls.iter().zip(commands) {
+                    let enabled = match cmd {
+                        Undo | Cut | Copy | Forward | ResetRotation => active,
+                        Redo | Backward => !active,
+                        _ => true,
+                    };
+                    assert_eq!(row.id, ControlId::CaptionCommand(cmd));
+                    let p = Point {
+                        x: row.rect.left,
+                        y: row.rect.top,
+                    };
+                    assert_eq!(f.hit(p), enabled.then_some(row.id));
+                    assert_eq!(row.state == ControlState::Disabled, !enabled);
+                }
+            }
+        }
     }
 }

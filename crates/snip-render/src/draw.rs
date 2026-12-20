@@ -12,12 +12,19 @@
 //! the editor's canvas) and [`crate::flatten`] go through the same code. Only the part of
 //! each blur that shows, and what that part reads, is made.
 
-use snip_draw::{Color, Document, Object, ObjectId, Shape, ShapeKind, arrow_head, rotation_handle};
+use snip_draw::{
+    Color, Document, Object, ObjectId, Shape, ShapeKind, TextBox, TextFeedback, arrow_head,
+    rotation_handle,
+};
 use snip_geometry::{Point, PointF, Rect, RectF};
 use windows::Win32::Graphics::Direct2D::ID2D1Image;
 use windows::core::Interface;
 
-use crate::painter::{Obscured, Painter, input_area, paint_obscured, paint_rect, pixel_rect};
+use crate::controls::paint::{fade, paint_passing_label, theme};
+use crate::painter::{
+    Obscured, Painter, TextAlign, TextStyle, annotation_advance, input_area, paint_obscured,
+    paint_rect, pixel_rect,
+};
 use crate::renderer::{Image, win};
 
 /// The picture under a drawing, which blurs hide: `image`, its top-left pixel at `origin`
@@ -102,7 +109,10 @@ impl ViewTransform {
 
 /// Ordered drawing list built once per frame so multi-dirty-rect passes avoid rebuilding
 /// the object order vector for each dirty rectangle.
-pub struct PaintList<'a>(Vec<Drawn<'a>>);
+pub struct PaintList<'a> {
+    objects: Vec<Drawn<'a>>,
+    editing: Option<(&'a TextBox, usize)>,
+}
 
 /// Builds the back-to-front object list for [`paint_document_list`].
 pub fn paint_list<'a>(
@@ -110,21 +120,41 @@ pub fn paint_list<'a>(
     in_progress: Option<&'a Object>,
     hidden: Option<ObjectId>,
 ) -> PaintList<'a> {
-    PaintList(in_order(doc, in_progress, hidden))
+    let editing = match in_progress {
+        Some(Object::Text(text)) => text.caret.map(|offset| (text, offset)),
+        _ => None,
+    };
+    PaintList {
+        objects: in_order(doc, in_progress, hidden),
+        editing,
+    }
 }
 
 /// Paints a pre-built [`PaintList`], culling objects wholly outside `cull` (in picture
 /// pixels) when `Some`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "drawing view and editor frame appearance"
+)]
 pub fn paint_document_list(
     p: &mut Painter<'_>,
     backing: Option<&Backing<'_>>,
     list: &PaintList<'_>,
     view: ViewTransform,
     cull: Option<RectF>,
+    accent: [u8; 4],
+    dark: bool,
+    opacity: f32,
 ) {
     p.scaled(view.scale, view.offset.x, view.offset.y, |p| {
-        paint_objects(p, backing, &list.0, cull);
+        paint_objects(p, backing, &list.objects, cull);
     });
+    // Keep the draft frame and caret out of both blur inputs and flattened documents.
+    if let Some((text, offset)) = list.editing
+        && cull.is_none_or(|area| touches(text.edit_bounds(), area))
+    {
+        paint_text_edit(p, text, offset, view, accent, dark, opacity);
+    }
 }
 
 /// Paints the document's objects back to front, the one being moved (`hidden`) in its
@@ -140,7 +170,16 @@ pub fn paint_document(
     view: ViewTransform,
 ) {
     let list = paint_list(doc, in_progress, hidden);
-    paint_document_list(p, backing, &list, view, None);
+    paint_document_list(
+        p,
+        backing,
+        &list,
+        view,
+        None,
+        [245, 140, 38, 255],
+        false,
+        1.,
+    );
 }
 
 /// An object to paint, with its stamp in the document ([`Document::stamped`]) when it is
@@ -188,6 +227,8 @@ pub(crate) fn in_order<'a>(
 fn bounds_of(p: &mut Painter<'_>, d: Drawn<'_>) -> RectF {
     match (d.object, d.stamp) {
         (Object::Stroke(s), Some(stamp)) => p.ink_summary(stamp, &s.points, s.width).bounds,
+        // As in the painter, allow for glyph overhangs and the contrasting outline.
+        (Object::Text(t), _) => snip_draw::bounds(d.object).grow(t.em()),
         (o, _) => snip_draw::bounds(o),
     }
 }
@@ -465,7 +506,7 @@ const FRAME_GAP: f32 = 3.0;
 /// handle at each end of a line or arrow; a shape's frame and corners turn with it. A
 /// shape also has its rotation handle ([`snip_draw::rotation_handle`], placed with
 /// `px_per_dip` picture pixels to a DIP, as the tools place it), joined to the frame by a
-/// 1-px line. Other objects have none.
+/// 1-px line. Text can only be moved, so it has a frame without handles.
 pub fn paint_selection_frame(
     p: &mut Painter<'_>,
     o: &Object,
@@ -474,6 +515,12 @@ pub fn paint_selection_frame(
     px_per_dip: f32,
 ) {
     let s = match o {
+        Object::Text(text) => {
+            p.rotated(text.angle, view.point(text.frame().centre()), |p| {
+                p.stroke_rect(view.rect(text.rect).grow(FRAME_GAP), 1.0, accent)
+            });
+            return;
+        }
         Object::Shape(s) => *s,
         Object::Blur(bl) => Shape {
             kind: ShapeKind::Rectangle,
@@ -557,6 +604,338 @@ fn bgra(c: Color) -> [u8; 4] {
     [c.b, c.g, c.r, c.a]
 }
 
+fn annotation_style(size: f32) -> TextStyle {
+    TextStyle {
+        family: "Segoe UI",
+        size,
+        weight: 400,
+        align: TextAlign::Start,
+    }
+}
+
+/// Advance of the widest explicit line of a text annotation, including trailing spaces,
+/// in picture pixels. Fall back to an em per character if DirectWrite is unavailable.
+pub fn annotation_width(text: &str, size: f32) -> f32 {
+    let style = annotation_style(size);
+    text.lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            annotation_advance(line, &style).unwrap_or_else(|| line.chars().count() as f32 * size)
+        })
+        .fold(0.0, f32::max)
+}
+
+fn paint_annotation(p: &mut Painter<'_>, text: &TextBox) {
+    p.rotated(text.angle, text.frame().centre(), |p| p.caption(text));
+}
+
+fn paint_text_edit(
+    p: &mut Painter<'_>,
+    text: &TextBox,
+    offset: usize,
+    view: ViewTransform,
+    accent: [u8; 4],
+    dark: bool,
+    opacity: f32,
+) {
+    let accent = crate::contrast::accent(accent);
+    // Keep selection and insertion feedback immediate, even on the first frame.
+    p.scaled(view.scale, view.offset.x, view.offset.y, |p| {
+        p.rotated(text.angle, text.frame().centre(), |p| {
+            p.caption_edit(text, offset, view.scale, accent)
+        });
+    });
+    draw_caption_frame(p, text, view, accent, dark, opacity, text.feedback);
+}
+
+/// The disappearing frame alone. No glyphs, selection or live drag feedback.
+pub fn paint_caption_frame(
+    p: &mut Painter<'_>,
+    text: &TextBox,
+    view: ViewTransform,
+    accent: [u8; 4],
+    dark: bool,
+    opacity: f32,
+) {
+    draw_caption_frame(p, text, view, accent, dark, opacity, TextFeedback::Idle);
+}
+
+fn draw_caption_frame(
+    p: &mut Painter<'_>,
+    text: &TextBox,
+    view: ViewTransform,
+    accent: [u8; 4],
+    dark: bool,
+    opacity: f32,
+    feedback: TextFeedback,
+) {
+    if opacity <= 0. {
+        return;
+    }
+    let scale = text.handle_scale;
+    let dip = scale * view.scale;
+    let shape = text.edit_frame(scale);
+    let frame = view.rect(RectF {
+        left: shape.a.x,
+        top: shape.a.y,
+        right: shape.b.x,
+        bottom: shape.b.y,
+    });
+    let centre = view.point(shape.centre());
+    let t = theme(dark);
+    let contrast = t.contrast.is_some();
+    let active = matches!(feedback, TextFeedback::Resizing);
+    let ring = if contrast {
+        2. * dip
+    } else {
+        (0.75 * dip).round()
+    }
+    .max(1.);
+    // Centre an upright hairline on a pixel, even at fractional zoom. Keep
+    // rotated frames and all hit geometry in the original coordinates.
+    let frame = if text.angle == 0. && !contrast {
+        let inset = (ring * 0.5).fract();
+        let snap = |x: f32| (x - inset).round() + inset;
+        RectF {
+            left: snap(frame.left),
+            top: snap(frame.top),
+            right: snap(frame.right),
+            bottom: snap(frame.bottom),
+        }
+    } else {
+        frame
+    };
+    // A picture can be either light or dark regardless of the app theme.
+    // Use the same light grips and fine dark keyline over both backgrounds.
+    let (stroke, halo, grip) = if contrast {
+        (t.focus.0, t.focus.1, t.solid)
+    } else {
+        ([0, 0, 0, 145], [255, 255, 255, 210], [255; 4])
+    };
+    let (line, halo) = if active {
+        (
+            accent,
+            fade(
+                crate::text_on_accent(accent),
+                if contrast { 1. } else { 0.55 },
+            ),
+        )
+    } else {
+        (stroke, halo)
+    };
+    let line = fade(line, opacity);
+    let halo_width = if contrast { ring + 1.5 } else { ring + 0.8 };
+    if let TextFeedback::Moving { x, y } = feedback {
+        let bounds = view.rect(text.bounds());
+        let x = x.map(|x| x * view.scale + view.offset.x);
+        let y = y.map(|y| y * view.scale + view.offset.y);
+        paint_alignment(p, bounds, x, y, dip, fade(accent, opacity));
+    }
+    p.rotated(text.angle, centre, |p| {
+        p.stroke_round_rect(frame, 2. * dip, halo_width, fade(halo, opacity));
+        p.stroke_round_rect(frame, 2. * dip, ring, line);
+        if dip > 0. {
+            paint_text_grips(p, frame, centre, dip, line, fade(grip, opacity));
+        }
+    });
+    if dip <= 0. {
+        return;
+    }
+    let rotating = matches!(feedback, TextFeedback::Rotating { .. });
+    let moving = matches!(feedback, TextFeedback::Moving { .. });
+    let radius = 10. * dip;
+    let (grab, turn) = text.edit_handles(scale);
+    let to_screen = |q| view.point(snip_draw::rotate_about(q, shape.centre(), text.angle));
+    let (grab, turn) = (to_screen(grab), to_screen(turn));
+    let at = PointF {
+        x: (grab.x + turn.x) * 0.5,
+        y: (grab.y + turn.y) * 0.5,
+    };
+    let fill = fade(t.solid, opacity);
+    let ink = fade(t.icon, opacity);
+    let edge = fade(if contrast { t.stroke } else { t.divider_strong }, opacity);
+    p.rotated(text.angle, at, |p| {
+        let pill = RectF {
+            left: at.x - 22. * dip,
+            right: at.x + 22. * dip,
+            top: at.y - radius,
+            bottom: at.y + radius,
+        };
+        if !contrast {
+            let shadow = RectF {
+                top: pill.top + dip,
+                bottom: pill.bottom + dip,
+                ..pill
+            };
+            p.fill_round_rect(
+                shadow.grow(0.5 * dip),
+                radius,
+                fade(t.raised_shadow.2, 0.6 * opacity),
+            );
+        }
+        p.fill_round_rect(pill, radius, fill);
+        p.stroke_round_rect(pill, radius, ring, edge);
+        p.line(
+            PointF {
+                x: at.x,
+                y: at.y - 6. * dip,
+            },
+            PointF {
+                x: at.x,
+                y: at.y + 6. * dip,
+            },
+            ring,
+            edge,
+        );
+    });
+    if moving || rotating {
+        let active = if moving { grab } else { turn };
+        p.fill_ellipse(active, radius - dip, radius - dip, fade(accent, opacity));
+    }
+    let active_ink = fade(crate::text_on_accent(accent), opacity);
+    for x in [-2., 2.] {
+        for y in [-4., 0., 4.] {
+            let dot = PointF {
+                x: grab.x + x * dip,
+                y: grab.y + y * dip,
+            };
+            p.fill_ellipse(dot, dip, dip, if moving { active_ink } else { ink });
+        }
+    }
+    let face = RectF {
+        left: turn.x - radius,
+        right: turn.x + radius,
+        top: turn.y - radius,
+        bottom: turn.y + radius,
+    };
+    p.text(
+        "\u{E72C}",
+        face,
+        &TextStyle {
+            family: crate::ICON_FONT,
+            size: 12. * dip,
+            weight: 400,
+            align: TextAlign::Center,
+        },
+        if rotating { active_ink } else { ink },
+    );
+    if let TextFeedback::Rotating { clip } = feedback {
+        // Keep the label upright opposite the pointer. The fixed width and
+        // small passing-label cache keep changing numbers out of the UI cache.
+        let degrees = (text.angle.to_degrees().round() as i32).rem_euclid(360);
+        let point = to_screen(PointF {
+            x: shape.centre().x,
+            y: shape.b.y + 17. * scale,
+        });
+        let clip = view.rect(RectF::from(clip));
+        let (w, h) = (44. * dip, 22. * dip);
+        let left = (point.x - w / 2.).clamp(clip.left, (clip.right - w).max(clip.left));
+        let top = (point.y - h / 2.).clamp(clip.top, (clip.bottom - h).max(clip.top));
+        let r = RectF {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        };
+        paint_passing_label(
+            p,
+            &format!("{degrees}°"),
+            r,
+            dark,
+            (dip * 100.).round() as u32,
+        );
+    }
+}
+
+/// Short continuations of a snapped axis leave the letters unobstructed and
+/// avoid invalidating an entire screen-sized cross on each pointer event.
+fn paint_alignment(
+    p: &mut Painter<'_>,
+    bounds: RectF,
+    x: Option<f32>,
+    y: Option<f32>,
+    dip: f32,
+    accent: [u8; 4],
+) {
+    let halo = fade(
+        crate::text_on_accent(accent),
+        0.7 * f32::from(accent[3]) / 255.,
+    );
+    let mut mark = |a: PointF, b: PointF| {
+        p.line(a, b, dip + 1.5, halo);
+        p.line(a, b, dip, accent);
+    };
+    for sign in [-1., 1.] {
+        if let Some(x) = x {
+            let edge = if sign < 0. { bounds.top } else { bounds.bottom };
+            mark(
+                PointF {
+                    x,
+                    y: edge + sign * 12. * dip,
+                },
+                PointF {
+                    x,
+                    y: edge + sign * 42. * dip,
+                },
+            );
+        }
+        if let Some(y) = y {
+            let edge = if sign < 0. { bounds.left } else { bounds.right };
+            mark(
+                PointF {
+                    x: edge + sign * 12. * dip,
+                    y,
+                },
+                PointF {
+                    x: edge + sign * 42. * dip,
+                    y,
+                },
+            );
+        }
+    }
+}
+
+/// Draw the four edge grips in the frame's local axes. Shorten them on tiny
+/// boxes so there is always a gap between a side and its corner handles.
+fn paint_text_grips(
+    p: &mut Painter<'_>,
+    frame: RectF,
+    centre: PointF,
+    dip: f32,
+    ink: [u8; 4],
+    fill: [u8; 4],
+) {
+    let radius = 2. * dip;
+    let ring = dip.max(1.);
+    let extent = |span: f32| (span * 0.5 - 6. * dip).clamp(radius, 6. * dip);
+    let horizontal = extent(frame.right - frame.left);
+    let vertical = extent(frame.bottom - frame.top);
+    let mut pill = |x: f32, y: f32, rx: f32, ry: f32| {
+        let r = RectF {
+            left: x - rx,
+            top: y - ry,
+            right: x + rx,
+            bottom: y + ry,
+        };
+        p.fill_round_rect(r, radius, fill);
+        p.stroke_round_rect(r, radius, ring, ink);
+    };
+    for x in [frame.left, frame.right] {
+        pill(x, centre.y, radius, vertical);
+    }
+    for y in [frame.top, frame.bottom] {
+        pill(centre.x, y, horizontal, radius);
+    }
+    let r = 3.5 * dip;
+    for x in [frame.left, frame.right] {
+        for y in [frame.top, frame.bottom] {
+            let at = PointF { x, y };
+            p.fill_ellipse(at, r, r, fill);
+            p.stroke_ellipse(at, r, r, ring, ink);
+        }
+    }
+}
+
 /// A rectangle or oval in the box `r`, upright in the painter's coordinates.
 fn upright_box(p: &mut Painter<'_>, s: &Shape, r: RectF, outline: [u8; 4]) {
     if s.kind == ShapeKind::Rectangle {
@@ -579,9 +958,14 @@ fn upright_box(p: &mut Painter<'_>, s: &Shape, r: RectF, outline: [u8; 4]) {
 
 fn paint_in_picture(p: &mut Painter<'_>, d: Drawn<'_>) {
     match d.object {
-        Object::Stroke(s) => {
-            p.ink_stamped(d.stamp, &s.points, s.width, bgra(s.color), s.highlighter)
-        }
+        Object::Stroke(s) => p.ink_stamped(
+            d.stamp,
+            &s.points,
+            s.width,
+            bgra(s.color),
+            s.highlighter,
+            d.stamp.is_none().then_some(&s.points),
+        ),
         Object::Shape(s) => {
             let r = RectF {
                 left: s.a.x.min(s.b.x),
@@ -616,6 +1000,7 @@ fn paint_in_picture(p: &mut Painter<'_>, d: Drawn<'_>) {
                 }
             }
         }
+        Object::Text(text) => paint_annotation(p, text),
         Object::Redaction(r) => p.fill_rect(r.rect, [0, 0, 0, 255]),
         // Painted from what is under it, by `paint_objects`.
         Object::Blur(_) => {}
@@ -703,6 +1088,373 @@ mod tests {
     }
 
     #[test]
+    fn annotation_advance_includes_spaces_and_uses_the_widest_line() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let mut target = r.offscreen(Size { w: 200, h: 100 }).unwrap();
+        let mut p = target.begin().unwrap();
+        let style = annotation_style(24.0);
+        let width = p.text_advance("Ω  ", &style);
+        assert!(width > p.text_advance("Ω", &style));
+        assert_eq!(annotation_width("i\nΩ  \n", style.size), width);
+        assert_eq!(annotation_width("\n", style.size), 0.0);
+        p.finish().unwrap();
+    }
+
+    #[test]
+    fn annotation_preview_matches_flatten_without_retaining_text_or_exporting_draft_marks() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let base = patterned_bitmap(180, 120);
+        let image = r.image(&base).unwrap();
+        let mut target = r.offscreen(base.size).unwrap();
+        let mut doc = Document::new(base.size);
+        let mut text = TextBox {
+            rect: RectF {
+                left: 10.0,
+                top: 10.0,
+                right: 140.0,
+                bottom: 94.0,
+            },
+            text: "é  \n  \nX".into(),
+            style: snip_draw::LetterStyle {
+                size: 20,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let preview = render_doc(
+            &r,
+            &mut target,
+            &image,
+            &doc,
+            Some(&Object::Text(text.clone())),
+            None,
+        );
+        let changed = |top| {
+            (top..top + 28).any(|y| (10..140).any(|x| preview.pixel(x, y) != base.pixel(x, y)))
+        };
+        assert!(changed(10) && !changed(38) && changed(66));
+        text.caret = Some("é  \n  ".len());
+        let caret_x = (text.rect.left + annotation_width("  ", text.em())).floor() as u32;
+        assert!(caret_x > 12);
+        let draft = Object::Text(text);
+        let editing = render_doc(&r, &mut target, &image, &doc, Some(&draft), None);
+        assert_ne!(editing.pixel(caret_x, 52), preview.pixel(caret_x, 52));
+        assert_eq!(editing.pixel(caret_x, 80), preview.pixel(caret_x, 80));
+        assert_ne!(editing.pixel(80, 10), preview.pixel(80, 10));
+        // Commit the draft directly. Neither its frame nor its caret may survive.
+        doc.add(draft);
+        let out = snip_geometry::Region::Rect(Rect {
+            left: 0,
+            top: 0,
+            right: 180,
+            bottom: 120,
+        });
+        let exported = crate::flatten(&r, &base, &doc, Point { x: 0, y: 0 }, &out).unwrap();
+        assert_eq!(exported.bgra, preview.bgra);
+        assert_eq!(r.cached_layout_counts(), (0, 0));
+    }
+
+    #[test]
+    fn annotation_mixed_ink_highlight_and_rotation_survive_export() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let mut base = Bitmap::new(Size { w: 320, h: 180 });
+        for px in base.bgra.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let image = r.image(&base).unwrap();
+        let mut target = r.offscreen(base.size).unwrap();
+        let mut doc = Document::new(base.size);
+        let mut t = TextBox {
+            rect: RectF {
+                left: 36.,
+                top: 50.,
+                right: 272.,
+                bottom: 122.,
+            },
+            text: "HH HH".into(),
+            angle: 0.23,
+            alignment: snip_draw::Alignment::Center,
+            ..Default::default()
+        };
+        t.style.size = 44;
+        t.style.color = Color {
+            r: 255,
+            a: 255,
+            ..Default::default()
+        };
+        t.format(3..5, |s| {
+            s.color = Color {
+                b: 255,
+                a: 255,
+                ..Default::default()
+            };
+            s.highlight = Some(Color {
+                g: 255,
+                a: 255,
+                ..Default::default()
+            });
+            s.family = "Consolas";
+            s.underline = true;
+            s.bold = true;
+            s.italic = true;
+        });
+        let preview = render_doc(
+            &r,
+            &mut target,
+            &image,
+            &doc,
+            Some(&Object::Text(t.clone())),
+            None,
+        );
+        for channel in 0..3 {
+            assert!(
+                preview
+                    .bgra
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|px| px[channel] > 230
+                        && px[(channel + 1) % 3] < 25
+                        && px[(channel + 2) % 3] < 25)
+                    .count()
+                    > 20,
+                "missing channel {channel}"
+            );
+        }
+        t.caret = Some(5);
+        t.selection = Some(3);
+        t.handle_scale = 1.;
+        doc.add(Object::Text(t));
+        let out = snip_geometry::Region::Rect(Rect {
+            left: 0,
+            top: 0,
+            right: 320,
+            bottom: 180,
+        });
+        let flat = crate::flatten(&r, &base, &doc, Point { x: 0, y: 0 }, &out).unwrap();
+        assert_eq!(flat.bgra, preview.bgra);
+    }
+
+    #[test]
+    fn annotation_damage_includes_the_changed_blur_on_edit_and_escape() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let base = patterned_bitmap(300, 260);
+        let image = r.image(&base).unwrap();
+        let mut target = r.offscreen(base.size).unwrap();
+        for look in [BlurLook::Pixelate, BlurLook::Blur] {
+            let mut doc = Document::new(base.size);
+            let mut tools = snip_draw::ToolState::new(snip_draw::default_style());
+            let mut label = TextBox {
+                rect: RectF {
+                    left: 126.,
+                    top: 100.,
+                    right: 192.,
+                    bottom: 140.,
+                },
+                text: " X".into(),
+                style: snip_draw::LetterStyle {
+                    size: 28,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let id = doc.add(Object::Text(label.clone()));
+            doc.add(Object::Blur(Blur {
+                rect: RectF {
+                    left: 100.,
+                    top: 100.,
+                    right: 280.,
+                    bottom: 244.,
+                },
+                look,
+                strength: 10,
+            }));
+            let mut previous = render_doc(&r, &mut target, &image, &doc, None, None);
+            for cancel in [false, true] {
+                if cancel {
+                    tools.end_text_preview();
+                } else {
+                    label.text = "MX".into();
+                    tools.preview_text(&doc, Some(id), label.clone());
+                }
+                let area = tools.changed_area().unwrap().grow(12.);
+                let full = render_doc(
+                    &r,
+                    &mut target,
+                    &image,
+                    &doc,
+                    tools.in_progress(),
+                    tools.hidden(),
+                );
+                assert_ne!(previous.bgra, full.bgra);
+                // Replacing only the reported area must equal a fresh full frame.
+                for (i, (a, b)) in previous
+                    .bgra
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(full.bgra.as_chunks::<4>().0)
+                    .enumerate()
+                {
+                    if a != b {
+                        let (x, y) = ((i % 300) as f32, (i / 300) as f32);
+                        assert!(
+                            x >= area.left && x < area.right && y >= area.top && y < area.bottom,
+                            "{look:?} cancel={cancel} stale ({x},{y}) outside {area:?}"
+                        );
+                    }
+                }
+                previous = full;
+            }
+        }
+    }
+
+    #[test]
+    fn annotation_drag_feedback_is_local_and_never_part_of_the_fading_frame() {
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let mut target = renderer.offscreen(Size { w: 300, h: 280 }).unwrap();
+        let clip = Rect {
+            left: 0,
+            top: 0,
+            right: 300,
+            bottom: 280,
+        };
+        let accent = [245, 140, 38, 255];
+        let mut t = TextBox {
+            rect: RectF {
+                left: 90.,
+                top: 100.,
+                right: 210.,
+                bottom: 180.,
+            },
+            handle_scale: 1.,
+            ..Default::default()
+        };
+        let view = ViewTransform::IDENTITY;
+        let mut render = |text: &TextBox, dark, opacity, closing| {
+            let mut p = target.begin().unwrap();
+            p.clear([0; 4]);
+            if closing {
+                paint_caption_frame(&mut p, text, view, accent, dark, opacity);
+            } else {
+                draw_caption_frame(&mut p, text, view, accent, dark, opacity, text.feedback);
+            }
+            p.finish().unwrap();
+            target.read_back().unwrap()
+        };
+        let light = render(&t, false, 1., false);
+        let dark = render(&t, true, 1., false);
+        assert_ne!(light.pixel(145, 72), dark.pixel(145, 72));
+        // The floating control follows the theme. The frame over the picture
+        // stays the same, with clear space above its top grip.
+        for image in [&light, &dark] {
+            assert_eq!(image.pixel(150, 86), Some([0; 4]));
+            assert_eq!(image.pixel(82, 92), Some([255; 4]));
+        }
+        assert_eq!(light.pixel(110, 92), dark.pixel(110, 92));
+        for (feedback, sample) in [
+            (
+                TextFeedback::Moving {
+                    x: Some(150.),
+                    y: Some(140.),
+                },
+                (60, 140),
+            ),
+            (TextFeedback::Rotating { clip }, (150, 205)),
+            // Sample the stroke, away from the unchanged grip fill.
+            (TextFeedback::Resizing, (110, 92)),
+        ] {
+            t.feedback = feedback;
+            let live = render(&t, false, 1., false);
+            assert_ne!(
+                live.pixel(sample.0, sample.1),
+                light.pixel(sample.0, sample.1),
+                "{feedback:?}"
+            );
+            let damage = view.to_target(t.edit_bounds());
+            for (i, pixel) in live.bgra.as_chunks::<4>().0.iter().enumerate() {
+                if pixel[3] != 0 {
+                    assert!(damage.contains(Point {
+                        x: (i % 300) as i32,
+                        y: (i / 300) as i32
+                    }));
+                }
+            }
+            assert_eq!(render(&t, false, 1., true).bgra, light.bgra);
+        }
+        assert!(render(&t, true, 0., true).bgra.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn annotation_edit_grips_scale_with_display_density_but_not_picture_zoom() {
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let mut target = renderer.offscreen(Size { w: 300, h: 240 }).unwrap();
+        for zoom in [0.5, 1., 2.] {
+            for density in [1., 2.] {
+                let text = TextBox {
+                    rect: RectF {
+                        left: 60. / zoom,
+                        top: 110. / zoom,
+                        right: 220. / zoom,
+                        bottom: 170. / zoom,
+                    },
+                    handle_scale: density / zoom,
+                    ..Default::default()
+                };
+                let view = ViewTransform {
+                    scale: zoom,
+                    offset: PointF::default(),
+                };
+                let mut p = target.begin().unwrap();
+                p.clear([0; 4]);
+                paint_text_edit(&mut p, &text, 0, view, [245, 140, 38, 255], false, 1.);
+                p.finish().unwrap();
+                let image = target.read_back().unwrap();
+                let pad = (8. * density) as u32;
+                let (x, y) = (60 - pad, 110 - pad);
+                // Six pixels out from the corner and four from the side grip
+                // should hit only the larger set of handles.
+                let ink = |x, y| image.pixel(x, y).unwrap()[3] > 100;
+                assert_eq!(ink(x - 6, y), density == 2.);
+                assert_eq!(ink(x - 4, 140), density == 2.);
+                // Sample the ends of the top and bottom grips.
+                for edge in [y, 170 + pad] {
+                    assert!(ink(144, edge + 2), "missing vertical grip at {edge}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn annotation_selection_is_a_move_only_frame_at_the_current_zoom() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let mut target = r.offscreen(Size { w: 200, h: 120 }).unwrap();
+        let view = ViewTransform {
+            scale: 2.0,
+            offset: PointF { x: 10.0, y: 5.0 },
+        };
+        let obj = Object::Text(TextBox {
+            rect: RectF {
+                left: 10.0,
+                top: 10.0,
+                right: 80.0,
+                bottom: 45.0,
+            },
+            ..TextBox::default()
+        });
+        let mut p = target.begin().unwrap();
+        p.clear([0; 4]);
+        paint_selection_frame(&mut p, &obj, view, [255; 4], 1.0);
+        p.finish().unwrap();
+        let frame = target.read_back().unwrap();
+        // Frame runs three screen pixels outside the box. A resize handle would
+        // leave ink at its corner and a rotation handle above the top edge.
+        assert_ne!(frame.pixel(100, 22), Some([0; 4]));
+        assert_eq!(frame.pixel(30, 25), Some([0; 4]));
+        assert!((0..20).all(|y| frame.pixel(100, y) == Some([0; 4])));
+    }
+
+    #[test]
     fn disjoint_blurs_skip_union_scratch_and_keep_first_blur_cached_while_dragging_second() {
         let r = Renderer::new(Backend::Software).unwrap();
         let bg = patterned_bitmap(640, 480);
@@ -750,7 +1502,7 @@ mod tests {
         let mut doc = Document::new(bg.size);
         let _id1 = doc.add(blur_obj(40.0, 40.0, 180.0, 160.0, BlurLook::Pixelate));
         let _stroke_id = doc.add(Object::Stroke(Stroke {
-            points: vec![PointF { x: 100.0, y: 100.0 }, PointF { x: 300.0, y: 220.0 }],
+            points: vec![PointF { x: 100.0, y: 100.0 }, PointF { x: 300.0, y: 220.0 }].into(),
             color: Color {
                 r: 230,
                 g: 40,

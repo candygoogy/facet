@@ -247,6 +247,18 @@ pub enum Launch {
     Clip(PathBuf),
 }
 
+fn log_ready(launch: &Launch, main_started: Instant) {
+    info!(
+        ready_ms = main_started.elapsed().as_millis() as u64,
+        process_ms = process_age_ms(),
+        launch = match launch {
+            Launch::Clip(_) => "clip",
+            Launch::Record => "record",
+        },
+        "facet-video ready"
+    );
+}
+
 /// Reads the command line (without the program's name): the folders Core named
 /// (`--data <folder>`, `--settings <file>`, each at most once, before the command), then the
 /// command.
@@ -341,7 +353,7 @@ impl Asked {
     /// was told was refused must not start a recording later.
     pub fn live(self, now: Instant) -> Option<(VideoRequest, Sender<VideoReply>)> {
         if now > self.deadline {
-            warn!(request = ?self.request, "a request came too late to act on; dropped");
+            warn!("a request came too late to act on; dropped");
             return None;
         }
         Some((self.request, self.reply))
@@ -521,12 +533,7 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
         }
     };
     drop(ui_ready);
-    info!(
-        ready_ms = main_started.elapsed().as_millis() as u64,
-        process_ms = process_age_ms(),
-        ?launch,
-        "facet-video ready"
-    );
+    log_ready(&launch, main_started);
     let clip = match &launch {
         Launch::Clip(path) => Some(path.clone()),
         Launch::Record => None,
@@ -534,7 +541,7 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
     let mut app = App::new(Rc::new(renderer), tx, rx, waker, main_started);
     if let Some(path) = clip {
         let answer = app.open_clip(path);
-        info!(?answer, "clip launch");
+        info!(accepted = matches!(answer, VideoReply::Ok), "clip launch");
     } else {
         // The media device and the encoder warming since the start,
         // during the 3-4 s `ahead` window while Core waits for the user to click Start.
@@ -554,7 +561,8 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
 /// afterwards for the clip player and the trim strip), hands it over at once (the receiver
 /// returned; `None` without a thread), then warms the encoder on the same device
 /// ([`warm_encoder`]) once `ui_ready` says the UI renderer is made (or is dropped; at most
-/// [`PREWARM_UI_WAIT`] later). A prepare that comes meanwhile does not wait for the warm-up.
+/// [`PREWARM_UI_WAIT`] later). A prepare that comes meanwhile waits for the warm-up only if
+/// its writer is for the same size and rate (bounded; otherwise it makes its own).
 fn spawn_prewarm_thread(
     ui_ready: Option<Receiver<()>>,
 ) -> Option<Receiver<Result<Arc<MediaDevice>, MediaError>>> {
@@ -1019,9 +1027,12 @@ impl App {
                     // A second `clip <path>`: as the pipe's OpenClip.
                     Ok(Launch::Clip(path)) => {
                         let answer = self.open_clip(path);
-                        info!(?answer, "another launch: clip");
+                        info!(
+                            accepted = matches!(answer, VideoReply::Ok),
+                            "another launch: clip"
+                        );
                     }
-                    _ => info!(args = ?a, "another launch"),
+                    _ => info!("another launch"),
                 },
             }
         }
@@ -1148,7 +1159,7 @@ impl App {
     fn open_clip(&mut self, path: PathBuf) -> VideoReply {
         let allowed = clip_allowed(&path) && path.is_file();
         if !allowed {
-            warn!(path = %path.display(), "open clip: refused");
+            warn!("open clip: refused");
             return VideoReply::Refused {
                 reason: "The clip is not a recording in the recordings folder".into(),
             };
@@ -1177,7 +1188,7 @@ impl App {
     /// Core is quitting: stop and keep the file, answer once it is closed, then exit.
     fn finish(&mut self, reply: Sender<VideoReply>) {
         // Core quits, or the overlay closed without using a helper started ahead (idle).
-        info!(state = ?self.session.state(), "Core asks the helper to finish");
+        info!(state = %state_name(self.session.state()), "Core asks the helper to finish");
         self.quitting.ask(reply);
         match self.session.state() {
             RecState::Countdown { .. } => {
@@ -1317,7 +1328,10 @@ impl App {
                 );
             } else {
                 let answer = self.open_review(path);
-                info!(?answer, "the clip opens for review");
+                info!(
+                    accepted = matches!(answer, VideoReply::Ok),
+                    "the clip opens for review"
+                );
                 if matches!(answer, VideoReply::Ok) {
                     after = self.session.opened();
                 }
@@ -1343,7 +1357,7 @@ impl App {
             link::report(&after);
         }
         if !quiet {
-            info!(state = ?after, "state");
+            info!(state = %state_name(&after), "state");
         }
         if let Some(next) = follow_up {
             let _ = self.apply(next);
@@ -1627,7 +1641,7 @@ impl App {
                 let _ = self.apply(Cmd::Prepared);
             }
             Fate::Fail(e) => {
-                warn!("the recording could not be prepared: {e}");
+                warn!(cause = e.category(), "the recording could not be prepared");
                 let _ = self.apply(Cmd::Failed(reason_of(&e)));
             }
             // Another job's, or stopped or discarded meanwhile: thrown away, off this thread.
@@ -2261,7 +2275,7 @@ impl App {
         self.ahead = None;
         self.clips.clear();
         self.quitting.answer(false);
-        info!(state = ?self.session.state(), "facet-video ends");
+        info!(state = %state_name(self.session.state()), "facet-video ends");
     }
 }
 
@@ -2305,7 +2319,7 @@ fn cmd_for_stop(result: Result<Summary, MediaError>) -> Cmd {
         }
         Err(MediaError::TooShort) => Cmd::TooShort,
         Err(e) => {
-            warn!("the recording could not be finished: {e}");
+            warn!(cause = e.category(), "the recording could not be finished");
             Cmd::Failed(reason_of(&e))
         }
     }
@@ -2364,6 +2378,21 @@ fn elapsed_of(s: &RecState) -> Option<u64> {
     }
 }
 
+// A terminal state may carry video and thumbnail paths.
+fn state_name(s: &RecState) -> &'static str {
+    match s {
+        RecState::Idle => "Idle",
+        RecState::Countdown { .. } => "Countdown",
+        RecState::Recording { .. } => "Recording",
+        RecState::Paused { .. } => "Paused",
+        RecState::Finishing => "Finishing",
+        RecState::Finished { .. } => "Finished",
+        RecState::TooShort => "TooShort",
+        RecState::Discarded => "Discarded",
+        RecState::Failed { .. } => "Failed",
+    }
+}
+
 /// The microphone of a running state.
 fn mic_of(s: &RecState) -> Option<snip_ipc::MicState> {
     match s {
@@ -2398,6 +2427,19 @@ fn geo_of(job: &RecordJob) -> Option<Geo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ready_event_omits_the_clip_path() {
+        let events = snip_win::run_log::events(|| {
+            log_ready(
+                &Launch::Clip(PathBuf::from("D:/private-sentinel.mp4")),
+                Instant::now(),
+            );
+            log_ready(&Launch::Record, Instant::now());
+        });
+        assert_eq!(events.matches("facet-video ready").count(), 2);
+        assert!(!events.contains("private-sentinel"));
+    }
 
     /// With only still clip windows open the loop sleeps until it is woken or something is
     /// due, never waking once a second for nothing; while something may change without

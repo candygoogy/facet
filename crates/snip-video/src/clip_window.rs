@@ -864,7 +864,10 @@ pub fn load_clip(
                 ms = t0.elapsed().as_millis() as u64,
                 "clip: a fragmented clip remuxed before playing"
             ),
-            Err(e) => warn!("clip: the remux failed ({e}); it plays as it is"),
+            Err(e) => warn!(
+                kind = e.category(),
+                "clip: the remux failed, playing original"
+            ),
         }
     }
     let t0 = Instant::now();
@@ -902,7 +905,7 @@ enum Done {
     Folder(bool),
     /// The trim strip's decoded thumbnails for the clip at the path (decoded off-thread on
     /// an isolated D3D11 device), or why there are none.
-    StripLoaded(Result<Vec<Bitmap>, String>, u64, PathBuf),
+    StripLoaded(Result<Vec<Bitmap>, &'static str>, u64, PathBuf),
     /// Trim job `id` has done this percent.
     TrimProgress(u64, u32),
     /// Trim job `id` has ended.
@@ -1875,8 +1878,8 @@ impl State {
                     self.fit_window_to_video();
                 }
             }
-            Err(e) => {
-                warn!(path = %self.path.display(), "clip: cannot open: {e}");
+            Err(_) => {
+                warn!("clip: cannot open");
                 if self.play_queued {
                     self.play_queued = false;
                     self.play_glyph.set(PLAY_ICON, now, self.animate);
@@ -4225,7 +4228,7 @@ fn copy_clip(from: &Path, to: &Path, cut: &dyn Fn() -> bool, progressed: &dyn Fn
     match std::fs::File::open(from) {
         Ok(mut src) => copy_through_temp(&mut src, to, cut, progressed),
         Err(e) => {
-            warn!("clip: cannot read {} to save it: {e}", from.display());
+            warn!(code = e.raw_os_error(), "clip: cannot read source for save");
             false
         }
     }

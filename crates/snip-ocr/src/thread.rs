@@ -2,8 +2,8 @@
 //! work, started again by the next.
 
 use std::borrow::Cow;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 use snip_geometry::{Bitmap, Rect};
 use snip_text::Recognised;
@@ -32,6 +32,23 @@ pub struct Job {
 }
 
 impl Job {
+    /// Like [`submit_opaque`], but skip this job if its owner drops the last
+    /// strong reference to `interest` before recognition starts.
+    pub fn submit_while_wanted(
+        self,
+        opaque: bool,
+        interest: Weak<()>,
+        done: Box<dyn FnOnce(Done) + Send>,
+    ) -> bool {
+        Work {
+            job: self,
+            opaque,
+            interest: Some(interest),
+            done,
+        }
+        .queue()
+    }
+
     /// The pixels read: the crop of the picture, every fully transparent pixel white
     /// (outside a freeform shape, between monitors). Borrows the picture when it is read
     /// whole and has no such pixel; `None` when the crop does not lie inside the picture.
@@ -234,8 +251,29 @@ pub struct Done {
     pub qr: Vec<QrHit>,
 }
 
-/// A job, whether the source bitmap is known opaque, and what to do with its result.
-type Work = (Job, bool, Box<dyn FnOnce(Done) + Send>);
+struct Work {
+    job: Job,
+    opaque: bool,
+    interest: Option<Weak<()>>,
+    done: Box<dyn FnOnce(Done) + Send>,
+}
+
+impl Work {
+    fn queue(self) -> bool {
+        WORKER
+            .send(0, self, |work| work.run(crate::recognise::recognise_shared))
+            .is_ok()
+    }
+
+    fn run(self, recognise: impl FnOnce(&Arc<Bitmap>) -> Result<Recognised, OcrError>) {
+        // Check once at dequeue, before cropping, whitening or starting QR.
+        // An already running scan still delivers its result with its token.
+        if self.interest.is_some_and(|owner| owner.upgrade().is_none()) {
+            return;
+        }
+        (self.done)(work_shared(self.job, self.opaque, recognise));
+    }
+}
 
 /// Queues `job` on the recognition thread, starting the thread when it is not running. `done` is
 /// called there with the result, so it must not touch a window: it should post the result
@@ -246,11 +284,13 @@ pub fn submit(job: Job, done: Box<dyn FnOnce(Done) + Send>) -> bool {
 
 /// Like [`submit`], skipping the full-bitmap transparency scan when `opaque` is true.
 pub fn submit_opaque(job: Job, opaque: bool, done: Box<dyn FnOnce(Done) + Send>) -> bool {
-    WORKER
-        .send(0, (job, opaque, done), |(job, opaque, done)| {
-            done(work_shared(job, opaque, crate::recognise::recognise_shared))
-        })
-        .is_ok()
+    Work {
+        job,
+        opaque,
+        interest: None,
+        done,
+    }
+    .queue()
 }
 
 /// How many recognitions and QR reads have run in this process.
@@ -272,10 +312,19 @@ static WORKER: Workers<Work> = Workers::new("snip-ocr");
 /// second thread at the same time (a 4K picture costs ~110 ms of QR reading, which would
 /// otherwise add to recognition's time). The codes are read even when the words cannot be.
 fn work_shared(
-    job: Job,
-    opaque: bool,
+    mut job: Job,
+    mut opaque: bool,
     recognise: impl FnOnce(&Arc<Bitmap>) -> Result<Recognised, OcrError>,
 ) -> Done {
+    // The overlay hands off its entire readback. Whiten it once after dequeue, before
+    // sharing with QR. A retained editor image still uses the copy-on-write path below.
+    if !opaque
+        && job.crop.is_none()
+        && let Some(picture) = Arc::get_mut(&mut job.picture)
+    {
+        whiten_transparent(&mut picture.bgra);
+        opaque = true;
+    }
     let Some(part) = job.part_assuming_opaque(opaque) else {
         return Done {
             token: job.token,
@@ -303,7 +352,10 @@ fn work_shared(
             .flatten();
         let text = recognise(&shared);
         let qr = match qr_thread {
-            Some(t) => t.join().unwrap_or_default(),
+            Some(t) => t.join().unwrap_or_else(|_| {
+                tracing::warn!(token = job.token, "scan: QR worker failed");
+                Vec::new()
+            }),
             // No second thread: read here, after the words, rather than not at all.
             None if job.qr => read_qr(picture),
             None => Vec::new(),
@@ -353,6 +405,65 @@ mod tests {
             },
             bgra,
         }
+    }
+
+    #[test]
+    fn cancelled_queue_entry_skips_recognition_and_qr() {
+        use std::sync::mpsc;
+
+        let (queue, jobs) = mpsc::channel::<Work>();
+        let (entered, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let (send, results) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut calls = Vec::new();
+            for work in jobs {
+                work.run(|picture| {
+                    let id = picture.bgra[0];
+                    calls.push(id);
+                    if id == b'A' {
+                        entered.send(()).unwrap();
+                        gate.recv().unwrap();
+                    }
+                    Ok(Recognised::default())
+                });
+            }
+            calls
+        });
+        let enqueue = |id| {
+            let owner = Arc::new(());
+            let mut picture = code_picture("queued");
+            picture.bgra[0] = id;
+            let send = send.clone();
+            queue
+                .send(Work {
+                    job: Job {
+                        token: 1,
+                        picture: Arc::new(picture),
+                        crop: None,
+                        qr: true,
+                    },
+                    opaque: true,
+                    interest: Some(Arc::downgrade(&owner)),
+                    done: Box::new(move |done| send.send((id, done.qr.len())).unwrap()),
+                })
+                .unwrap();
+            owner
+        };
+        let a = enqueue(b'A');
+        started
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(a); // Already running, so A still finishes.
+        drop(enqueue(b'B'));
+        let _c = enqueue(b'C'); // Same token, different owner.
+        drop(queue);
+        release.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), b"AC");
+        assert_eq!(
+            results.try_iter().collect::<Vec<_>>(),
+            [(b'A', 1), (b'C', 1)]
+        );
     }
 
     #[test]
@@ -446,6 +557,40 @@ mod tests {
     }
 
     #[test]
+    fn scan_whitens_unique_pixels_in_place_and_preserves_a_shared_editor_picture() {
+        let mut picture = Bitmap::new(Size { w: 17, h: 3 });
+        for (i, pixel) in picture.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *pixel = match i % 4 {
+                0 => [0; 4],
+                1 => [1, 2, 3, 32],
+                _ => [9, 8, 7, 255],
+            };
+        }
+        let mut expected = picture.clone();
+        whiten_transparent_scalar(&mut expected.bgra);
+        for keep in [false, true] {
+            let source = Arc::new(picture.clone());
+            let bytes = source.bgra.as_ptr();
+            let editor = keep.then(|| Arc::clone(&source));
+            let job = Job {
+                token: 7,
+                picture: source,
+                crop: None,
+                qr: false,
+            };
+            let done = work_shared(job, false, |read| {
+                assert_eq!(read.as_ref(), &expected);
+                assert_eq!(read.bgra.as_ptr() == bytes, !keep);
+                Ok(Recognised::default())
+            });
+            assert!(done.text.is_ok());
+            if let Some(editor) = editor {
+                assert_eq!(editor.as_ref(), &picture);
+            }
+        }
+    }
+
+    #[test]
     fn opaque_fast_path_skips_transparency_scan_and_shares_arc() {
         let mut with_zero_alpha = Bitmap::new(Size { w: 4, h: 4 });
         with_zero_alpha.bgra[0..4].copy_from_slice(&[10, 20, 30, 0]);
@@ -472,40 +617,9 @@ mod tests {
         assert!(same_arc.load(Ordering::Relaxed));
     }
 
-    #[test]
-    fn simd_transparency_scan_and_whiten_match_scalar_for_all_positions_and_tails() {
-        for pixels in [0usize, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 67] {
-            // All opaque -> None
-            let mut opaque = vec![0u8; pixels * 4];
-            for (i, px) in opaque.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                *px = [0, (i * 7) as u8, 0, ((i % 255) + 1) as u8];
-            }
-            assert_eq!(first_transparent_pixel(&opaque), None, "pixels={pixels}");
-            let mut w_got = opaque.clone();
-            whiten_transparent(&mut w_got);
-            assert_eq!(w_got, opaque, "opaque whiten pixels={pixels}");
-
-            // Single transparent pixel at every position (with non-zero colour bytes too).
-            for pos in 0..pixels {
-                let mut buf = opaque.clone();
-                buf[pos * 4..pos * 4 + 4].copy_from_slice(&[10, 20, 30, 0]);
-                assert_eq!(
-                    first_transparent_pixel(&buf),
-                    Some(pos),
-                    "pixels={pixels} pos={pos}"
-                );
-                let mut want = buf.clone();
-                whiten_transparent_scalar(&mut want);
-                let mut got = buf;
-                whiten_transparent(&mut got);
-                assert_eq!(got, want, "whiten pixels={pixels} pos={pos}");
-            }
-        }
-    }
-
     /// Each SIMD level of the transparency scan and of the whitening, called directly (so a
-    /// PC without AVX2 runs code these tests have run too), agrees with the scalar ones for
-    /// one or two clear pixels at every place of rows of every length up to 67.
+    /// PC without AVX2 runs code these tests have run too), must find the first clear pixel
+    /// and whiten exactly the positions made clear, even when colour bytes are nonzero.
     #[test]
     fn every_simd_level_of_the_transparency_scan_and_whitening_matches_scalar() {
         type Scan = fn(&[u8]) -> Option<usize>;
@@ -550,29 +664,37 @@ mod tests {
             let base: Vec<u8> = (0..pixels)
                 .flat_map(|i| [0, (i * 7) as u8, 0, (i % 255 + 1) as u8])
                 .collect();
-            let mut bufs = vec![base.clone()];
-            for p in 0..pixels {
-                for q in [p, p + 3, p + 9] {
-                    let mut b = base.clone();
-                    for at in [p, q] {
-                        if at < pixels {
-                            b[at * 4..at * 4 + 4].copy_from_slice(&[10, 0, 30, 0]);
-                        }
-                    }
-                    bufs.push(b);
+            let check = |clear: &[usize], green: u8| {
+                let mut buf = base.clone();
+                let mut want = base.clone();
+                for &at in clear {
+                    buf[at * 4..at * 4 + 4].copy_from_slice(&[10, green, 30, 0]);
+                    want[at * 4..at * 4 + 4].fill(255);
                 }
-            }
-            for buf in &bufs {
-                let want_at = first_transparent_pixel_scalar(buf);
-                let mut want = buf.clone();
-                whiten_transparent_scalar(&mut want);
                 for (name, scan) in &scans {
-                    assert_eq!(scan(buf), want_at, "scan {name}: {pixels} pixels");
+                    assert_eq!(
+                        scan(&buf),
+                        clear.first().copied(),
+                        "scan {name}: {pixels} pixels, {clear:?}"
+                    );
                 }
                 for (name, whiten) in &whitens {
                     let mut got = buf.clone();
                     whiten(&mut got);
-                    assert_eq!(got, want, "whiten {name}: {pixels} pixels");
+                    assert_eq!(got, want, "whiten {name}: {pixels} pixels, {clear:?}");
+                }
+            };
+            check(&[], 0);
+            for p in 0..pixels {
+                check(&[p], 0);
+                // Also try all nonzero colour bytes at the SIMD boundaries and tails.
+                if matches!(pixels, 1 | 3..=5 | 7..=9 | 15..=17 | 31..=33 | 67) {
+                    check(&[p], 20);
+                }
+                for q in [p + 3, p + 9] {
+                    if q < pixels {
+                        check(&[p, q], 0);
+                    }
                 }
             }
         }

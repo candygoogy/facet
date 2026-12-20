@@ -506,6 +506,7 @@ pub(crate) fn has_flyout(id: ControlId) -> bool {
             | ControlId::Highlighter
             | ControlId::Eraser
             | ControlId::Shapes
+            | ControlId::AddText
             | ControlId::Blur
     )
 }
@@ -1614,6 +1615,14 @@ impl Painting<'_> {
                 &chevron_style,
                 secondary_on(t, shown.icon),
             );
+        } else if c.id == ControlId::AddText {
+            let style = TextStyle {
+                family: UI_FONT,
+                size: self.px(20.0),
+                weight: 600,
+                align: TextAlign::Center,
+            };
+            glyph(p, c.icon, r, &style, shown.icon);
         } else if c.id == ControlId::Shapes {
             // The font has no Shapes icon: a square overlapped by a circle, 16 DIPs.
             let (cx, cy, u) = (

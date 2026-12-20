@@ -135,8 +135,8 @@ fn make_clip(name: &str, size: Size, seconds: u32, pattern: Pattern) -> Scratch 
     make_clip_every(name, size, seconds, pattern, 1)
 }
 
-/// `make_clip`, with only every `step`th frame (and the last) written, as a still screen
-/// leaves frames out.
+/// Only every `step`th picture is available. The final hold must survive
+/// remux and GIF export even if there is no fresh picture at Stop.
 fn make_clip_every(name: &str, size: Size, seconds: u32, pattern: Pattern, step: u64) -> Scratch {
     let clip = Scratch::new(name, "mp4");
     let device = GraphicsDevice::new().unwrap();
@@ -160,7 +160,7 @@ fn make_clip_every(name: &str, size: Size, seconds: u32, pattern: Pattern, step:
     let count = u64::from(seconds) * u64::from(FPS);
     for n in 0..count {
         let t = time_of(n, FPS);
-        if !n.is_multiple_of(step) && n + 1 != count {
+        if !n.is_multiple_of(step) {
             writer.write_audio(&silence, t).unwrap();
             continue;
         }
@@ -194,7 +194,7 @@ fn make_clip_every(name: &str, size: Size, seconds: u32, pattern: Pattern, step:
         // The writer interleaves the tracks: without sound it holds the video back.
         writer.write_audio(&silence, t).unwrap();
     }
-    writer.finish().unwrap();
+    writer.finish_counting_at(time_of(count, FPS)).0.unwrap();
     remux_to_plain(&clip.0, Duration::from_secs(120)).unwrap();
     clip
 }
@@ -346,7 +346,7 @@ fn range_limits_the_frames() {
 #[test]
 #[ignore = "media: decodes and encodes"]
 fn left_out_frames_repeat_the_picture() {
-    // 6 pictures a second (and the last): each shows for 4 GIF frames at 24.
+    // Six pictures a second. Even the last must show for four GIF frames at 24.
     let clip = make_clip_every("still", FULL_HD, 10, Pattern::Stripes, 10);
     let (_out, g) = export(&clip, None, opts(GifQuality::High, 640));
     assert_eq!(g.delays.len(), 240);

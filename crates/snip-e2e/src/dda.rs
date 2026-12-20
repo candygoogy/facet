@@ -9,7 +9,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
+    DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
@@ -23,6 +26,7 @@ pub struct Duplication {
     output: IDXGIOutput1,
     dup: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
+    fixed_probe: bool,
 }
 
 fn err(what: &str) -> impl FnOnce(windows::core::Error) -> String + '_ {
@@ -82,7 +86,21 @@ impl Duplication {
             output,
             dup,
             staging,
+            fixed_probe: false,
         })
+    }
+
+    /// One fixed, upright coordinate system for a series of pixel timings.
+    /// Abort on a display change rather than carrying a stale probe into a new session.
+    pub fn fixed_primary_probe() -> Result<Self, String> {
+        let mut probe = Self::primary()?;
+        // SAFETY: a plain getter on the newly created session.
+        let rotation = unsafe { probe.dup.GetDesc() }.Rotation;
+        if rotation != DXGI_MODE_ROTATION_IDENTITY && rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
+            return Err("picker benchmark needs an unrotated primary display".to_owned());
+        }
+        probe.fixed_probe = true;
+        Ok(probe)
     }
 
     /// Drops the frames waiting now.
@@ -109,7 +127,7 @@ impl Duplication {
         } {
             Ok(()) => {}
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
-            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST && !self.fixed_probe => {
                 // SAFETY: the device belongs to the output's adapter.
                 self.dup = unsafe { self.output.DuplicateOutput(&self.device) }
                     .map_err(err("DuplicateOutput again"))?;

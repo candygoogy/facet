@@ -2,14 +2,10 @@
 
 use super::*;
 
-/// A hidden overlay over a grey 1280 x 720 screen in Rectangle mode, Quick markup
-/// `quick_markup`, Windows' animations on, its entrance over.
-fn bar_overlay(quick_markup: bool) -> Overlay {
+/// Rectangle mode, Quick markup and animations on, the entrance over.
+fn bar_overlay() -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, quick_markup)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     end_fades(&mut overlay);
     settle_frames(&mut overlay);
     overlay
@@ -47,7 +43,7 @@ fn look(overlay: &mut Overlay) -> Look {
 
 #[test]
 fn a_click_never_moves_the_bar() {
-    let mut overlay = bar_overlay(true);
+    let mut overlay = bar_overlay();
     overlay.state.borrow_mut().on_down(at(600, 400));
     overlay.state.borrow_mut().on_move(at(601, 401), true);
     assert!(!away(&overlay), "below the minimum size");
@@ -59,7 +55,7 @@ fn a_click_never_moves_the_bar() {
 
 #[test]
 fn with_quick_markup_on_it_comes_back_on_release_with_the_toolbar() {
-    let mut overlay = bar_overlay(true);
+    let mut overlay = bar_overlay();
     overlay.state.borrow_mut().on_down(at(300, 300));
     overlay.state.borrow_mut().on_move(at(700, 500), true);
     assert!(away(&overlay), "past the minimum size");
@@ -93,10 +89,8 @@ fn with_quick_markup_on_it_comes_back_on_release_with_the_toolbar() {
 #[test]
 fn resizing_or_moving_the_selection_sends_it_away_until_the_release() {
     // Quick markup on: with it off the release copies and the overlay closes.
-    let mut overlay = bar_overlay(true);
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_move(at(700, 500), true);
-    overlay.state.borrow_mut().on_up(at(700, 500));
+    let mut overlay = bar_overlay();
+    pointer_drag(&overlay, at(300, 300), at(700, 500));
     assert!(!away(&overlay));
     assert_eq!(look(&mut overlay), Look::Entering);
     settle_frames(&mut overlay);
@@ -122,10 +116,7 @@ fn resizing_or_moving_the_selection_sends_it_away_until_the_release() {
 #[test]
 fn window_mode_keeps_the_bar() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Window, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Window, true);
     end_fades(&mut overlay);
     overlay.state.borrow_mut().on_down(at(300, 300));
     overlay.state.borrow_mut().on_move(at(700, 500), true);
@@ -134,7 +125,7 @@ fn window_mode_keeps_the_bar() {
 
 #[test]
 fn a_menu_opened_by_keys_closes_when_the_bar_goes_away() {
-    let overlay = bar_overlay(true);
+    let overlay = bar_overlay();
     overlay.state.borrow_mut().on_down(at(300, 300));
     overlay.state.borrow_mut().on_move(at(301, 301), true);
     // Alt+Down on the focused mode button while the press is held, below the minimum size.

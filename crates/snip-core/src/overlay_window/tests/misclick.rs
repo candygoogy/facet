@@ -10,9 +10,7 @@ fn with_a_drawing_a_press_outside_the_selection_changes_nothing_and_says_so() {
     let before = drawing_state(&overlay);
     assert!(!hint_shown(&overlay));
     // A drag that would have started a new selection.
-    overlay.state.borrow_mut().on_down(at(1000, 650));
-    overlay.state.borrow_mut().on_move(at(1200, 700), true);
-    overlay.state.borrow_mut().on_up(at(1200, 700));
+    pointer_drag(&overlay, at(1000, 650), at(1200, 700));
     assert_eq!(drawing_state(&overlay), before);
     assert_eq!(objects(&overlay), 1);
     // It shows: the outline pulses and the hint is beside the pointer.
@@ -67,9 +65,7 @@ fn the_hint_goes_after_2_s_or_at_once_on_a_key() {
 #[test]
 fn without_a_drawing_a_press_outside_starts_a_new_selection_as_before() {
     let (mut overlay, _layout) = overlay_with_the_pen();
-    overlay.state.borrow_mut().on_down(at(900, 100));
-    overlay.state.borrow_mut().on_move(at(1100, 300), true);
-    overlay.state.borrow_mut().on_up(at(1100, 300));
+    pointer_drag(&overlay, at(900, 100), at(1100, 300));
     assert!(!hint_shown(&overlay));
     assert_eq!(
         drawing_state(&overlay).0,
@@ -82,9 +78,7 @@ fn without_a_drawing_a_press_outside_starts_a_new_selection_as_before() {
 fn a_right_click_starts_over_and_ctrl_z_right_after_brings_it_all_back() {
     let (mut overlay, _layout) = overlay_with_the_pen();
     draw_a_line(&mut overlay);
-    overlay.state.borrow_mut().on_down(at(300, 400));
-    overlay.state.borrow_mut().on_move(at(500, 400), true);
-    overlay.state.borrow_mut().on_up(at(500, 400));
+    pointer_drag(&overlay, at(300, 400), at(500, 400));
     settle_frames(&mut overlay);
     let before = drawing_state(&overlay);
     assert_eq!(before.1, 2);
@@ -112,9 +106,7 @@ fn after_a_start_over_and_a_new_selection_ctrl_z_undoes_only_the_new_work() {
     draw_a_line(&mut overlay);
     start_over(&mut overlay, at(100, 650));
     // A new selection, with a line of its own.
-    overlay.state.borrow_mut().on_down(at(250, 250));
-    overlay.state.borrow_mut().on_move(at(700, 550), true);
-    overlay.state.borrow_mut().on_up(at(700, 550));
+    pointer_drag(&overlay, at(250, 250), at(700, 550));
     settle_frames(&mut overlay);
     let new = Some(Region::Rect(rect(250, 250, 701, 551)));
     assert_eq!(drawing_state(&overlay), (new.clone(), 0, false));
@@ -189,9 +181,7 @@ fn with_a_drawing_it_takes_two_right_clicks_to_start_over() {
     overlay.state.borrow_mut().on_right_down(at(1000, 650));
     assert_eq!(drawing_state(&overlay), (None, 0, false));
     // With nothing drawn, one right-click starts over as before.
-    overlay.state.borrow_mut().on_down(at(250, 250));
-    overlay.state.borrow_mut().on_move(at(700, 550), true);
-    overlay.state.borrow_mut().on_up(at(700, 550));
+    pointer_drag(&overlay, at(250, 250), at(700, 550));
     assert!(drawing_state(&overlay).0.is_some());
     overlay.state.borrow_mut().on_right_down(at(100, 650));
     assert_eq!(drawing_state(&overlay).0, None);
@@ -247,10 +237,7 @@ fn the_cross_shows_where_a_press_starts_a_selection() {
     // Windows' cross as Snipping Tool's.
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
     // Nothing selected: the cross everywhere but on the capture bar.
     assert_eq!(shape_at(&overlay, 600, 400), Some(Shape::Cross));
@@ -285,10 +272,7 @@ fn a_real_press_outside_a_drawn_on_4k_selection_presents_the_flash_and_the_hint(
     }])
     .unwrap();
     let (mut overlay, layout) = hidden_overlay_on(layout, true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
     let hwnd = overlay.state.borrow().windows[0].hwnd;
     let send = |msg: u32, wp: usize, p: Point| {
@@ -356,9 +340,7 @@ fn with_a_drawing_a_body_drag_moves_nothing_but_the_corners_still_resize() {
     // Select on empty space inside: the arrow, not the move pointer.
     assert_eq!(shape_at(&overlay, 400, 450), Some(Shape::Arrow));
     let before = drawing_state(&overlay);
-    overlay.state.borrow_mut().on_down(at(400, 450));
-    overlay.state.borrow_mut().on_move(at(500, 500), true);
-    overlay.state.borrow_mut().on_up(at(500, 500));
+    pointer_drag(&overlay, at(400, 450), at(500, 500));
     assert_eq!(drawing_state(&overlay), before);
     assert!(hint_shown(&overlay));
     assert!(flashing(&overlay));

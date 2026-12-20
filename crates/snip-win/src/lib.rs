@@ -67,6 +67,7 @@ mod pixels;
 mod process;
 mod recycle;
 mod restart;
+pub mod run_log;
 mod save_failure;
 pub mod screenclip;
 mod shell_surface;

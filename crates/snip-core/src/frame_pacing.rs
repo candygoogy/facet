@@ -825,6 +825,7 @@ fn nearest_rank<T: Copy>(sorted: &[T], percent: usize) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::sample;
 
     #[test]
     fn a_drag_summary_has_the_paint_and_dirty_percentiles() {
@@ -857,6 +858,14 @@ mod tests {
         }
     }
 
+    #[track_caller]
+    fn worst_gap(d: &DragFrames) -> GapBreakdown {
+        let Some(gap) = d.summary().and_then(|s| s.worst_gap) else {
+            unreachable!("expected a timed gap")
+        };
+        gap
+    }
+
     #[test]
     fn the_longest_gap_keeps_what_made_it_up() {
         let t0 = Instant::now();
@@ -868,10 +877,7 @@ mod tests {
         d.record_timed(us(4300), ms(0), 1, times(Some(us(4200)), 1, 20));
         d.record_timed(us(10_800), ms(0), 1, times(Some(us(8400)), 9, 2200));
         d.record_timed(us(12_700), ms(0), 1, times(Some(us(12_600)), 0, 0));
-        let w = d
-            .summary()
-            .and_then(|s| s.worst_gap)
-            .unwrap_or_else(|| unreachable!());
+        let w = worst_gap(&d);
         assert_eq!(w.gap, Duration::from_micros(6500));
         assert_eq!(w.signal_gap, Some(Duration::from_micros(4200)));
         assert_eq!(w.wait, Some(Duration::from_micros(2400)));
@@ -900,18 +906,12 @@ mod tests {
             d.pointer_still(at(8 + 4 * k));
         }
         d.record_timed(at(308), ms(0), 1, times(Some(at(304)), 0, 0));
-        let w = d
-            .summary()
-            .and_then(|s| s.worst_gap)
-            .unwrap_or_else(|| unreachable!());
+        let w = worst_gap(&d);
         assert_eq!(w.gap, ms(300));
         assert_eq!((w.still_looks, w.since_still), (74, Some(ms(4))));
         // A stall: a longer gap in which nothing looked.
         d.record_timed(at(708), ms(0), 1, times(Some(at(707)), 0, 0));
-        let w = d
-            .summary()
-            .and_then(|s| s.worst_gap)
-            .unwrap_or_else(|| unreachable!());
+        let w = worst_gap(&d);
         assert_eq!(w.gap, ms(400));
         assert_eq!((w.still_looks, w.since_still), (0, None));
     }
@@ -926,10 +926,7 @@ mod tests {
         // An unknown signal leaves the parts that need it unknown.
         d.record_timed(t0 + ms(10), ms(0), 1, times(None, 0, 0));
         d.record_timed(t0 + ms(14), ms(0), 1, times(Some(t0 + ms(13)), 0, 0));
-        let w = d
-            .summary()
-            .and_then(|s| s.worst_gap)
-            .unwrap_or_else(|| unreachable!());
+        let w = worst_gap(&d);
         assert_eq!(w.gap, ms(4));
         assert_eq!((w.signal_gap, w.prev_wait), (None, None));
         assert_eq!(w.wait, Some(ms(1)));
@@ -937,12 +934,7 @@ mod tests {
 
     /// A sample: present `present` shown by refresh `refresh`, 4.2 ms of ticks each.
     fn at(present: u32, refresh: u32) -> Option<SwapSample> {
-        Some(SwapSample {
-            present_count: present,
-            present_refresh_count: refresh,
-            sync_refresh_count: refresh,
-            sync_qpc: i64::from(refresh) * 42_000,
-        })
+        sample(present, refresh, i64::from(refresh) * 42_000)
     }
 
     fn count(samples: &[Option<SwapSample>]) -> RefreshCount {
@@ -1007,35 +999,23 @@ mod tests {
         assert_eq!((c.unavailable, c.resets, c.pauses), (1, 1, 1));
         assert_eq!(c.worst_gap, 1);
         // Time going back is a reset too.
-        let back = SwapSample {
-            sync_qpc: 0,
-            ..at(101, 5001).unwrap_or_else(|| unreachable!())
-        };
-        let c = count(&[at(100, 5000), Some(back)]);
+        let c = count(&[at(100, 5000), sample(101, 5001, 0)]);
         assert_eq!((c.refreshes, c.resets), (0, 1));
         assert_eq!(count(&[]), RefreshCount::default());
     }
 
     #[test]
     fn the_refresh_period_is_measured_from_the_samples() {
-        let tick = |present, refresh, qpc| {
-            Some(SwapSample {
-                present_count: present,
-                present_refresh_count: refresh,
-                sync_refresh_count: refresh,
-                sync_qpc: qpc,
-            })
-        };
         let c = count(&[
             // 4.2 ms, at 10 MHz ticks.
-            tick(100, 5000, 0),
-            tick(101, 5001, 42_000),
+            sample(100, 5000, 0),
+            sample(101, 5001, 42_000),
             // One refresh of 34 ms: the display waited for the frame (variable refresh).
-            tick(102, 5002, 382_000),
+            sample(102, 5002, 382_000),
             // A pause counts too: 10 refreshes of 4.2 ms.
-            tick(103, 5012, 802_000),
+            sample(103, 5012, 802_000),
             // A reset does not.
-            tick(3, 40, 900_000),
+            sample(3, 40, 900_000),
         ]);
         assert_eq!(c.first_period, Some((42_000, 1)));
         assert_eq!((c.period_ticks, c.period_refreshes), (802_000, 12));
@@ -1044,11 +1024,11 @@ mod tests {
         assert!(near(first, 4.2), "{first:?}");
         assert!(near(mean, 802.0 / 12.0 / 10.0), "{mean:?}");
         assert_eq!(
-            count(&[tick(1, 10, 0)]).refresh_ms(10_000_000),
+            count(&[sample(1, 10, 0)]).refresh_ms(10_000_000),
             (None, None)
         );
         // Over two windows: the first window's first stretch, the sums of both.
-        let both = c.and(count(&[tick(1, 10, 0), tick(2, 11, 50_000)]));
+        let both = c.and(count(&[sample(1, 10, 0), sample(2, 11, 50_000)]));
         assert_eq!(both.first_period, Some((42_000, 1)));
         assert_eq!((both.period_ticks, both.period_refreshes), (852_000, 13));
     }
@@ -1139,10 +1119,11 @@ mod tests {
     }
 
     #[test]
-    fn nothing_recorded_has_no_summary_and_one_frame_has_no_gap() {
-        assert_eq!(FramePacing::default().summary(), None);
+    fn longest_gap_and_span() {
+        let t0 = Instant::now();
         let mut p = FramePacing::default();
-        p.record(Instant::now());
+        assert_eq!(p.summary(), None);
+        p.record(t0);
         assert_eq!(
             p.summary(),
             Some(PacingSummary {
@@ -1151,13 +1132,7 @@ mod tests {
                 longest_gap: Duration::ZERO,
             })
         );
-    }
-
-    #[test]
-    fn longest_gap_and_span() {
-        let t0 = Instant::now();
-        let mut p = FramePacing::default();
-        for offset in [0, 4, 8, 21, 25] {
+        for offset in [4, 8, 21, 25] {
             p.record(t0 + ms(offset));
         }
         assert_eq!(
@@ -1206,44 +1181,22 @@ mod tests {
             15_000,
             Some(1),
         );
-        f.observe_first_sync(Some(SwapSample {
-            present_count: 1,
-            present_refresh_count: 100,
-            sync_refresh_count: 100,
-            sync_qpc: 55_000,
-        }));
-        f.record(
-            us(10_000),
-            times(Some(us(9_900)), 0, 0),
-            busy,
-            idle(1_000, 7_400),
-            None,
-            true,
-        );
-        f.record(
-            us(14_200),
-            times(Some(us(14_100)), 0, 0),
-            busy,
-            idle(3_600, 0),
-            None,
-            false,
-        );
-        f.record(
-            us(20_900),
-            times(Some(us(18_300)), 1, 2_500),
-            busy,
-            idle(3_600, 2_500),
-            None,
-            false,
-        );
-        f.record(
-            us(22_500),
-            times(Some(us(22_400)), 0, 0),
-            busy,
-            idle(1_000, 0),
-            None,
-            false,
-        );
+        f.observe_first_sync(sample(1, 100, 55_000));
+        for (frame, signal, messages, handling, activity, highlight) in [
+            (10_000, 9_900, 0, 0, idle(1_000, 7_400), true),
+            (14_200, 14_100, 0, 0, idle(3_600, 0), false),
+            (20_900, 18_300, 1, 2_500, idle(3_600, 2_500), false),
+            (22_500, 22_400, 0, 0, idle(1_000, 0), false),
+        ] {
+            f.record(
+                us(frame),
+                times(Some(us(signal)), messages, handling),
+                busy,
+                activity,
+                None,
+                highlight,
+            );
+        }
         let fp = f.first_present().unwrap();
         assert_eq!(fp.since_show, Some(Duration::from_micros(1_000)));
         assert_eq!(fp.busy, busy);
@@ -1273,21 +1226,13 @@ mod tests {
 
     #[test]
     fn active_refresh_period_excludes_pre_drag_idle_pauses() {
-        let tick = |present, refresh, qpc| {
-            Some(SwapSample {
-                present_count: present,
-                present_refresh_count: refresh,
-                sync_refresh_count: refresh,
-                sync_qpc: qpc,
-            })
-        };
         // Pre-drag idle stretch: 50 refreshes at 16.0 ms (800 ms), then 10 active refreshes
         // at 6.0 ms (60 ms).
         let c = count(&[
-            tick(1, 100, 0),
-            tick(2, 150, 8_000_000),
-            tick(7, 155, 8_300_000),
-            tick(12, 160, 8_600_000),
+            sample(1, 100, 0),
+            sample(2, 150, 8_000_000),
+            sample(7, 155, 8_300_000),
+            sample(12, 160, 8_600_000),
         ]);
         let (_, all_mean) = c.refresh_ms(10_000_000);
         let active_mean = c.active_refresh_ms(10_000_000);
@@ -1322,12 +1267,7 @@ mod tests {
             if calls == 1 {
                 None
             } else {
-                Some(SwapSample {
-                    present_count: 1,
-                    present_refresh_count: 10,
-                    sync_refresh_count: 10,
-                    sync_qpc: 55_000,
-                })
+                sample(1, 10, 55_000)
             }
         });
         assert_eq!(calls, 2);

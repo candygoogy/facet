@@ -11,6 +11,7 @@ license.workspace = true
 test-support = []
 
 [dependencies]
+tracing.workspace = true
 snip-geometry = { path = "../snip-geometry" }
 snip-text = { path = "../snip-text" }
 snip-win = { path = "../snip-win" }
