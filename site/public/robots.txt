@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://facet.candygoogy.dev/sitemap.xml

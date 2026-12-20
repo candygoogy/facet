@@ -1,0 +1,12 @@
+{
+  "name": "facet-site",
+  "private": true,
+  "scripts": {
+    "build": "node build.cjs",
+    "pretest": "npm run build",
+    "test": "node --test tests/site.test.cjs"
+  },
+  "devDependencies": {
+    "playwright": "1.64.1"
+  }
+}
