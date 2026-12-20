@@ -153,6 +153,8 @@ pub(crate) struct Progress {
     pub popup_failed: AtomicBool,
     pub popup: std::sync::Arc<Reads>,
     pub cards: OnceLock<(Instant, usize, usize)>,
+    // Each accepted host may contain more than one visible card.
+    pub card_rects: OnceLock<usize>,
     pub readback_failed: AtomicBool,
 }
 
@@ -221,6 +223,7 @@ impl Progress {
             popup: Some(self.popup.snapshot()),
             cards: cards.map(|c| offset(c.0)),
             cards_ok: cards.map(|c| c.1),
+            card_rects: self.card_rects.get().copied(),
             rejected: cards.map(|c| c.2),
             readback_failed: self.readback_failed.load(Relaxed),
             ..Default::default()
@@ -255,6 +258,8 @@ pub struct ZoneReport {
     pub(crate) popup_failed: bool,
     pub(crate) cards: Option<u128>,
     pub(crate) cards_ok: Option<usize>,
+    pub(crate) card_rects: Option<usize>,
+    pub(crate) hover_band: Option<bool>,
     pub(crate) rejected: Option<usize>,
     pub(crate) readback_failed: bool,
     pub(crate) popup: Option<ReadSummary>,
@@ -297,6 +302,8 @@ impl fmt::Display for ZoneReport {
         field!("bands", self.bands);
         field!("cards_ms", self.cards);
         field!("cards_ok", self.cards_ok);
+        field!("card_rects", self.card_rects);
+        field!("hover_band", self.hover_band);
         field!("cards_rejected", self.rejected);
         write!(
             f,
@@ -393,6 +400,13 @@ impl WindowProgress {
                 && crate::windows::cards_union(cards)
                     .is_some_and(|union| look.0.contains(&(*id, union)))
         });
+        if let Some(&(_, hosts, _)) = self.0.cards.get() {
+            let extra = found
+                .iter()
+                .map(|(_, cards)| cards.len() - 1)
+                .sum::<usize>();
+            let _ = self.0.card_rects.set(hosts + extra);
+        }
         found
     }
 
@@ -434,11 +448,15 @@ mod tests {
         };
         let mut look = crate::Hugged(vec![(2, other)]);
         let pair = vec![start, phone];
-        let kept = WindowProgress::default().accept_cards(
+        let progress = WindowProgress::default();
+        let kept = progress.accept_cards(
             &mut look,
             vec![(1, pair.clone()), (2, pair.clone()), (3, vec![start])],
         );
         assert_eq!(kept, [(1, pair)]);
+        let now = Instant::now();
+        let report = progress.report(now, now);
+        assert_eq!((report.cards_ok, report.card_rects), (Some(2), Some(3)));
         assert!(look.0.contains(&(1, start.union(&phone))));
         assert!(look.0.contains(&(2, other)));
         assert!(look.0.contains(&(3, start)));

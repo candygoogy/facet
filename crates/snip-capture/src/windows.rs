@@ -342,7 +342,10 @@ pub(crate) fn find_cards(
         .iter()
         .filter_map(|&(id, window)| {
             let scale = snip_win::scale_percent_of(window);
-            let found = crate::panels::band_cards(grid, bounds, window, scale);
+            let width = snip_win::monitor_bounds_of(window)
+                .unwrap_or(bounds)
+                .width();
+            let found = crate::panels::band_cards(grid, bounds, window, scale, width);
             (!found.is_empty()).then_some((id, found))
         })
         .collect()

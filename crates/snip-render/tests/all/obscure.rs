@@ -756,6 +756,7 @@ fn underlay(
             exiting: false,
             markup: MarkupView {
                 drawing: Some(DrawingView {
+                    caption_frame: None,
                     doc: d,
                     in_progress: None,
                     hidden: None,

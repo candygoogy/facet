@@ -169,6 +169,29 @@ pub struct Shape {
     pub angle: f32,
 }
 
+/// Transient feedback drawn over the text preview. Guide coordinates are
+/// picture pixels, aligned to the capture even when the box is rotated.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum TextFeedback {
+    /// Editing text or selecting a range.
+    #[default]
+    Idle,
+    /// Carrying the box by the Move handle.
+    Moving {
+        /// Position of a vertical guide, if snapped.
+        x: Option<f32>,
+        /// Position of a horizontal guide, if snapped.
+        y: Option<f32>,
+    },
+    /// Dragging a side or corner.
+    Resizing,
+    /// Turning the box around its centre.
+    Rotating {
+        /// Keep the degree label inside the current picture.
+        clip: snip_geometry::Rect,
+    },
+}
+
 /// An editable text annotation in picture pixels.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TextBox {
@@ -176,12 +199,31 @@ pub struct TextBox {
     pub rect: RectF,
     /// The annotation, including line breaks.
     pub text: String,
-    /// Font size in picture pixels.
-    pub size: f32,
-    /// Text colour.
-    pub color: Color,
+    /// First style and subsequent changes at UTF-8 byte boundaries.
+    pub style: crate::LetterStyle,
+    /// Ordered, distinct changes after byte zero.
+    pub changes: Vec<(usize, crate::LetterStyle)>,
+    /// Horizontal paragraph alignment.
+    pub alignment: crate::Alignment,
+    /// Suppress the automatic contrasting outline.
+    pub plain: bool,
+    /// Clockwise rotation in radians.
+    pub angle: f32,
+    /// Manual wrap width in picture pixels, if dragged.
+    pub wrap: Option<f32>,
+    /// Height requested by the user in picture pixels. Zero fits the text.
+    /// Additional lines can always grow past this minimum.
+    pub min_height: f32,
+    /// Opposite end of a draft selection.
+    pub selection: Option<usize>,
+    /// Picture pixels per DIP while editing.
+    pub handle_scale: f32,
     /// UTF-8 byte offset of the caret during editing. Always absent in a document.
     pub caret: Option<usize>,
+    /// Draw at the previous cluster's trailing edge when one offset spans two rows.
+    pub caret_trailing: bool,
+    /// Present only on the preview, cleared before entering the document.
+    pub feedback: TextFeedback,
 }
 
 /// A solid black box over sensitive text (Quick redact).

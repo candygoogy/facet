@@ -1289,6 +1289,10 @@ impl ZoneSource {
                 }
                 let _ = self
                     .progress
+                    .card_rects
+                    .set(found.iter().map(|(_, cards)| cards.len()).sum());
+                let _ = self
+                    .progress
                     .cards
                     .set((Instant::now(), found.len(), count - found.len()));
                 if let Some(list) = &self.windows
@@ -1547,6 +1551,11 @@ impl ZoneSource {
         let mut report = self.progress.summary(trigger, now);
         if self.wake.is_none() {
             return report;
+        }
+        // The last parts request can belong to the app behind a shell panel.
+        // Keep only the category. Never record the window identity or bounds.
+        if !self.cards.is_empty() {
+            report.hover_band = self.last_hover.map(|id| self.is_band(id));
         }
         if let Some(e) = self.last_hover.and_then(|id| self.cache.get(&id)) {
             let mut hover = e.reads.snapshot();
@@ -7925,6 +7934,56 @@ mod tests {
             drop(source);
             list_thread.join().unwrap();
             reader.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn shell_cards_keep_their_own_targets_above_a_browser_after_delivery() {
+        let work = rect(0, 0, 1800, 980);
+        let start = rect(380, 200, 1120, 968);
+        let phone = rect(1130, 200, 1390, 968);
+        let search = rect(480, 180, 1320, 968);
+        let window = |id, bounds| WindowInfo {
+            id,
+            bounds,
+            title: String::new(),
+        };
+        for cards in [vec![start, phone], vec![search]] {
+            let (mut source, _children, tx, requests) = source_without_workers();
+            source.windows_ahead();
+            let req = requests.recv().unwrap();
+            let list = vec![window(7, Rect::default()), window(8, work)];
+            req.publish(&tx, Outcome::Windows(list, vec![(7, work)], vec![]));
+            source.begin_session(Arc::new(|| {}));
+            let p = Point { x: 700, y: 500 };
+            assert!(source.card_pending_at(p));
+            req.publish(&tx, Outcome::Cards(vec![(7, cards.clone())]));
+            assert!(source.poll());
+            assert!(!source.card_pending_at(p));
+            let bounds = crate::windows::cards_union(&cards).unwrap();
+            assert_eq!(source.windows().unwrap()[0].bounds, bounds);
+            for &target in &cards {
+                let p = Point {
+                    x: target.left + 70,
+                    y: 500,
+                };
+                let hit = source
+                    .windows()
+                    .unwrap()
+                    .iter()
+                    .find(|w| w.bounds.contains(p))
+                    .unwrap();
+                assert_eq!(hit.id, 7);
+                source.request_at(hit.id, hit.bounds, p);
+                let chain = source.get(7).unwrap().chain(p);
+                assert_eq!(chain.last().unwrap().rect, target);
+            }
+            let now = Instant::now();
+            let report = source.report(now, now);
+            assert_eq!(report.card_rects, Some(cards.len()));
+            assert_eq!(report.hover_band, Some(true));
+            source.request_at(8, work, Point { x: 100, y: 50 });
+            assert_eq!(source.report(now, now).hover_band, Some(false));
         }
     }
 

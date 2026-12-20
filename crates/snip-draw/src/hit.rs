@@ -31,7 +31,7 @@ pub fn bounds(o: &Object) -> RectF {
                 line
             }
         }
-        Object::Text(t) => upright(t.rect),
+        Object::Text(t) => t.bounds(),
         Object::Redaction(r) => r.rect,
         // A blur paints its feather band too, outside its box.
         Object::Blur(b) => upright(b.rect).grow(feather(b)),
@@ -59,12 +59,10 @@ fn reads(b: &Blur) -> RectF {
 /// front of those: what to repaint when `area` changed behind them, as a blur's pixels
 /// anywhere in it can depend on what is under it.
 pub fn covered_reach(doc: &Document, id: ObjectId, area: RectF) -> RectF {
-    doc.objects()
-        .filter(|(o, _)| *o > id)
-        .fold(area, |acc, (_, o)| match o {
-            Object::Blur(b) if overlap(acc, reads(b)) => acc.union(&bounds(o)),
-            _ => acc,
-        })
+    doc.above(id).fold(area, |acc, o| match o {
+        Object::Blur(b) if overlap(acc, reads(b)) => acc.union(&bounds(o)),
+        _ => acc,
+    })
 }
 
 fn overlap(a: RectF, b: RectF) -> bool {
@@ -120,7 +118,7 @@ fn hits(entry: &Stamped, p: PointF, tolerance: f32) -> bool {
             shape_hit(s, rotate_about(p, s.centre(), -s.angle), tolerance)
         }
         Object::Shape(s) => shape_hit(s, p, tolerance),
-        Object::Text(t) => inside(upright(t.rect).grow(tolerance), p),
+        Object::Text(t) => inside(upright(t.rect).grow(tolerance), t.local(p)),
         Object::Redaction(r) => inside(upright(r.rect), p),
         Object::Blur(b) => inside(upright(b.rect).grow(tolerance), p),
     }
@@ -225,7 +223,7 @@ thread_local! {
     pub(crate) static POINTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn around(points: impl IntoIterator<Item = PointF>) -> RectF {
+pub(crate) fn around(points: impl IntoIterator<Item = PointF>) -> RectF {
     let it = points.into_iter();
     #[cfg(test)]
     let it = it.inspect(|_| POINTS_READ.with(|n| n.set(n.get() + 1)));
@@ -402,6 +400,16 @@ mod tests {
         let near = rect(80.0, 100.0, 85.0, 140.0);
         let reach = covered_reach(&d, line, near);
         assert_eq!((reach.left, reach.right), (80.0, 207.0));
+        // Sending a new caption behind an older blur reverses creation order.
+        let caption = d.add(Object::Text(crate::TextBox {
+            rect: near,
+            ..Default::default()
+        }));
+        assert_eq!(covered_reach(&d, caption, near), near);
+        assert!(d.reorder(caption, false));
+        assert_eq!(covered_reach(&d, caption, near), reach);
+        assert!(d.undo());
+        assert_eq!(covered_reach(&d, caption, near), near);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! The overlay and editor paint the same drawing.
 
 mod annotation;
+pub(crate) use annotation::LabelCursor;
 
 use std::time::Instant;
 
@@ -30,6 +31,57 @@ use snip_win::{MovePoint, MoveTrail};
 
 use crate::text_actions::RedactOptions;
 use crate::tool_memory::ToolMemory;
+
+/// What a hover timer is waiting for. Grip positions are in window pixels,
+/// even when the editor has zoomed the underlying text box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TipTarget {
+    Bar(ControlId),
+    Chip(ControlId),
+    Markup(ControlId),
+    Format(ControlId),
+    Grip(Point, &'static str),
+}
+
+impl Markup {
+    pub(crate) fn control_tip_at(&self, p: Point) -> Option<TipTarget> {
+        if let Some(f) = &self.flyout
+            && f.rect.contains(p)
+        {
+            return match f.kind {
+                FlyoutKind::Caption(_) => f.hit(p).map(TipTarget::Format),
+                _ => None,
+            };
+        }
+        self.shown_toolbar()?.hit(p).map(TipTarget::Markup)
+    }
+
+    pub(crate) fn markup_tip(
+        &self,
+        target: TipTarget,
+        scale: u32,
+        bounds: Rect,
+    ) -> Option<(snip_render::Tooltip, Rect)> {
+        match target {
+            TipTarget::Markup(id) => {
+                let b = self.shown_toolbar()?;
+                snip_render::tooltip_for(b, id, bounds).map(|t| (t, b.rect))
+            }
+            TipTarget::Format(id) => {
+                let f = self.flyout.as_ref()?;
+                f.format_tooltip(id, bounds).map(|t| (t, f.rect))
+            }
+            TipTarget::Grip(p, text) if self.editing_label() => {
+                let gap = dip_to_px(14., scale);
+                let tip =
+                    snip_render::tooltip_above(text, p.x, (p.y - gap, p.y + gap), scale, bounds);
+                // Unlike a bar, the canvas never swaps tips immediately.
+                Some((tip, Rect::default()))
+            }
+            _ => None,
+        }
+    }
+}
 
 /// What the main button did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +218,7 @@ impl InkTrail {
 enum Held {
     Selection,
     Tool,
+    Label,
     Toolbar(ControlId),
     Flyout(ControlId),
     Text,
@@ -198,6 +251,16 @@ pub struct Markup {
     /// The tools.
     pub tools: ToolState,
     draft: Option<annotation::Draft>,
+    font_preview: Option<u32>,
+    caption_shifted: bool,
+    caption_fade: Option<Box<annotation::FrameFade>>,
+    text_click: Option<annotation::Click>,
+    menu_space: bool,
+    /// The caption strip stays painted behind its menu. Only the top
+    /// flyout receives input until the menu is dismissed.
+    pinned_format: Option<Box<Flyout>>,
+    format: snip_render::FormatBar,
+    format_bounds: Option<Rect>,
     label_clip: Rect,
     labels_enabled: bool,
     /// Available width and preferred scale for Quick Markup, including
@@ -293,7 +356,7 @@ fn outer(r: RectF, by: f32) -> Rect {
 }
 
 /// The centre of pixel `p`, where a press puts ink.
-fn centre(p: Point) -> PointF {
+pub(crate) fn centre(p: Point) -> PointF {
     PointF {
         x: p.x as f32 + 0.5,
         y: p.y as f32 + 0.5,
@@ -353,6 +416,14 @@ impl Markup {
             doc: Document::new(canvas.size()),
             tools: ToolState::new(style),
             draft: None,
+            font_preview: None,
+            caption_shifted: false,
+            caption_fade: None,
+            text_click: None,
+            menu_space: false,
+            pinned_format: None,
+            format: Default::default(),
+            format_bounds: None,
             label_clip: canvas,
             labels_enabled: true,
             toolbar_monitor: None,
@@ -533,6 +604,7 @@ impl Markup {
     /// The editor's command row for a window `width` pixels wide at `scale` percent: the
     /// editor bar, or the crop bar while the crop tool is on, spread across the width.
     pub(crate) fn set_row(&mut self, scale: u32, width: i32) {
+        self.caption_shifted = false;
         self.row_width = Some(width);
         self.toolbar_monitor = None;
         let old = self.toolbar.take();
@@ -573,6 +645,7 @@ impl Markup {
     pub(crate) fn over_controls(&self, p: Point) -> bool {
         self.shown_toolbar().is_some_and(|b| b.rect.contains(p))
             || self.flyout.as_ref().is_some_and(|f| f.rect.contains(p))
+            || self.pinned_format().is_some_and(|f| f.rect.contains(p))
     }
 
     /// Whether the held button is drawing (a stroke, a shape, the eraser).
@@ -587,6 +660,7 @@ impl Markup {
             self.held,
             Some(
                 Held::Tool
+                    | Held::Label
                     | Held::Flyout(
                         ControlId::Thickness | ControlId::BlurStrength | ControlId::ZoomLevel
                     )
@@ -711,7 +785,7 @@ impl Markup {
         mods: Mods,
     ) -> Route {
         let at = centre(p);
-        if kind == PointerKind::Down && self.tools.tool() == Tool::Text {
+        if kind == PointerKind::Down && matches!(self.tools.tool(), Tool::Text | Tool::Select) {
             self.label_clip = match sel.region() {
                 Some(Region::Rect(r)) => *r,
                 Some(Region::Path(path)) => path.bounds(),
@@ -750,7 +824,7 @@ impl Markup {
         kind: PointerKind,
         mods: Mods,
     ) -> Route {
-        if kind == PointerKind::Down && self.tools.tool() == Tool::Text {
+        if kind == PointerKind::Down && matches!(self.tools.tool(), Tool::Text | Tool::Select) {
             self.label_clip = self.doc.crop().unwrap_or(self.canvas);
         }
         // In Scan text mode a press on the picture selects words instead.
@@ -792,6 +866,7 @@ impl Markup {
         match kind {
             PointerKind::Down => self.down(p, at, press, mods),
             PointerKind::Move => match self.held {
+                Some(Held::Label) => Route::ToTool(self.drag_label(at, mods.shift, false)),
                 Some(Held::Tool) => {
                     self.held_at = at;
                     Route::ToTool(self.input(Input::Move(at), mods))
@@ -803,6 +878,7 @@ impl Markup {
                 Some(Held::Swallowed) => Route::Swallowed,
             },
             PointerKind::Up => match self.held.take() {
+                Some(Held::Label) => Route::ToTool(self.drag_label(at, mods.shift, true)),
                 Some(Held::Tool) => Route::ToTool(self.input(Input::Up(at), mods)),
                 Some(Held::Selection) => Route::ToSelection,
                 Some(Held::Text) => Route::ToText,
@@ -835,7 +911,13 @@ impl Markup {
         if let Some(Held::Tool) = self.held {
             return Route::ToTool(Effect::None);
         }
+        self.clear_font_preview();
         self.restyled = false;
+        if self.caption_menu_open() && !self.flyout.as_ref().is_some_and(|f| f.rect.contains(p)) {
+            self.dismiss_caption_menu();
+            self.held = Some(Held::Swallowed);
+            return Route::Swallowed;
+        }
         if let Some(f) = &self.flyout {
             if f.rect.contains(p) {
                 return match f.hit(p) {
@@ -851,7 +933,9 @@ impl Markup {
             }
             // A press elsewhere closes it and does nothing else; on the toolbar it goes on
             // to its button, whose click decides ([`Markup::click_toolbar`]).
-            if !self.shown_toolbar().is_some_and(|b| b.rect.contains(p)) {
+            if !matches!(f.kind, FlyoutKind::Caption(_))
+                && !self.shown_toolbar().is_some_and(|b| b.rect.contains(p))
+            {
                 self.close_flyout();
                 self.held = Some(Held::Swallowed);
                 return Route::Swallowed;
@@ -871,11 +955,13 @@ impl Markup {
                 }
             };
         }
+        if self.tools.tool() == Tool::Text
+            && (matches!(press, Press::Tool) || self.keeps_label(p, at))
+        {
+            self.held = Some(Held::Label);
+            return Route::ToTool(self.begin_label(p, at, self.label_clip, mods.shift));
+        }
         match press {
-            Press::Tool if self.tools.tool() == Tool::Text => {
-                self.held = Some(Held::Swallowed);
-                Route::ToTool(self.begin_label(at, self.label_clip))
-            }
             Press::Tool => {
                 self.held = Some(Held::Tool);
                 self.held_at = at;
@@ -897,6 +983,7 @@ impl Markup {
     pub(crate) fn lost_release(&mut self, p: Point) -> Effect {
         match self.held.take() {
             Some(Held::Tool) => self.input(Input::Up(centre(p)), Mods::default()),
+            Some(Held::Label) => self.end_label_drag(),
             _ => Effect::None,
         }
     }
@@ -922,7 +1009,7 @@ impl Markup {
     /// nothing.
     pub(crate) fn capture_lost(&mut self) -> Effect {
         let effect = if self.editing_label() {
-            Effect::None
+            self.end_label_drag()
         } else {
             self.input(Input::Cancel, Mods::default())
         };
@@ -983,6 +1070,9 @@ impl Markup {
         let mut fresh = Markup::new(self.canvas, *self.tools.style());
         let _ = fresh.tools.set_tool(tool);
         fresh.shape = self.shape;
+        fresh.format = self.format;
+        fresh.format.menu = snip_render::FormatMenu::Closed;
+        fresh.format_bounds = self.format_bounds;
         fresh.labels_enabled = self.labels_enabled;
         fresh.row_width = self.row_width;
         fresh.memory = self.memory.clone();
@@ -1027,7 +1117,9 @@ impl Markup {
     /// Whether `p` is on a handle of the selected shape (its rotation handle can stand
     /// outside the selection). Never true on the Record side, where ink is hidden.
     pub(crate) fn on_shape_handle(&self, p: Point) -> bool {
-        !self.video && self.tools.on_handle(&self.doc, centre(p))
+        !self.video
+            && (self.tools.on_handle(&self.doc, centre(p))
+                || self.label_handle(centre(p)).is_some())
     }
 
     /// Whether a press is under way (the main button is held for markup).
@@ -1067,13 +1159,16 @@ impl Markup {
     /// step.
     pub(crate) fn undo(&mut self) -> Effect {
         if self.editing_label() {
-            return self.finish_label(false);
+            return self.label_history(false);
         }
         self.history(ToolState::undo)
     }
 
     /// Redo (Ctrl+Y, the Redo button).
     pub(crate) fn redo(&mut self) -> Effect {
+        if self.editing_label() {
+            return self.label_history(true);
+        }
         self.history(ToolState::redo)
     }
 
@@ -1130,8 +1225,9 @@ impl Markup {
         };
         let monitor = layout.nearest(corner);
         let scale = monitor.scale_percent;
+        self.caption_shifted = false;
         self.toolbar_monitor = Some((monitor.bounds, scale));
-        self.tools.set_handle_scale(scale as f32 / 100.0);
+        self.update_handle_scale(scale as f32 / 100.0);
         let old = self.toolbar.take();
         let (mut bar, inside) = self.toolbar_at(layout, bounds);
         self.start_glide = None;
@@ -1161,6 +1257,12 @@ impl Markup {
             hidden: false,
             inside,
         });
+        if matches!(
+            self.flyout.as_ref().map(|f| f.kind),
+            Some(FlyoutKind::Caption(_))
+        ) {
+            self.open_format_bar(layout);
+        }
     }
 
     /// The toolbar placed for selection `bounds`, and the monitor and gap it was placed
@@ -1300,6 +1402,7 @@ impl Markup {
     /// Measure before fitting to the current client. During a DPI change
     /// that client still has the old monitor's dimensions.
     pub(crate) fn natural_toolbar(&self, scale: u32) -> Bar {
+        let (undo, redo) = self.history_buttons();
         let kind = match self.row_width {
             Some(_) => ToolbarKind::Editor,
             None => ToolbarKind::Overlay,
@@ -1312,8 +1415,8 @@ impl Markup {
                 scale,
                 self.tools.tool(),
                 self.tools.style(),
-                self.doc.can_undo(),
-                self.doc.can_redo(),
+                undo,
+                redo,
                 self.text_tools,
                 self.record_action,
                 self.pins,
@@ -1375,11 +1478,11 @@ impl Markup {
         let fresh = match (self.row_width, strip.inside) {
             (Some(_), _) => fresh,
             // Inside the selection it stays centred on it at its new width.
-            (None, Some((monitor, gap))) => {
+            (None, Some((monitor, gap))) if !self.caption_shifted => {
                 let at = place_toolbar(strip.placed_for, fresh.rect.size(), monitor, gap);
                 fresh.translate(at.x, at.y)
             }
-            (None, None) => {
+            (None, _) => {
                 let left = self.toolbar_monitor.map_or(strip.bar.rect.left, |(m, _)| {
                     strip
                         .bar
@@ -1401,8 +1504,8 @@ impl Markup {
     /// the flyout's buttons under it look hovered. True when something changed.
     pub(crate) fn hover(&mut self, p: Option<Point>) -> bool {
         let mut changed = self.shown_toolbar_mut().is_some_and(|b| b.hover(p));
+        let hit = p.and_then(|p| self.flyout.as_ref()?.hit(p));
         if let Some(f) = &mut self.flyout {
-            let hit = p.and_then(|p| f.hit(p));
             for c in &mut f.controls {
                 let to = match c.state {
                     ControlState::Normal if hit == Some(c.id) => ControlState::Hovered,
@@ -1413,12 +1516,14 @@ impl Markup {
                 changed = true;
             }
         }
-        changed
+        changed | self.hover_caption_font(hit)
     }
 
     /// Closes the open flyout. True when one was open. (The flyout is no part of the
     /// drawing's revision: the overlay tells its changes by the flyout itself.)
     pub(crate) fn close_flyout(&mut self) -> bool {
+        self.clear_font_preview();
+        self.pinned_format = None;
         self.flyout.take().is_some()
     }
 
@@ -1427,7 +1532,12 @@ impl Markup {
     /// any other button closes the flyout. Returns what the drawing did; `None` for a
     /// button markup does not handle (Copy, Save as, Discard), which the overlay acts on.
     pub(crate) fn click_toolbar(&mut self, id: ControlId, layout: &Layout) -> Option<Effect> {
-        self.finish_label(true);
+        if self.editing_label() && matches!(id, ControlId::Undo | ControlId::Redo) {
+            return Some(self.label_history(id == ControlId::Redo));
+        }
+        if id != ControlId::AddText {
+            self.finish_label(true);
+        }
         let tool = match id {
             ControlId::Select => Tool::Select,
             ControlId::Pen => Tool::Pen,
@@ -1477,7 +1587,7 @@ impl Markup {
         if leaves_text {
             self.text_tools = TextTools::Off;
         }
-        if active && (leaves_text || tool == Tool::Text) {
+        if active && leaves_text {
             self.close_flyout();
         } else if active {
             if self
@@ -1497,6 +1607,9 @@ impl Markup {
             effect = self.absorb(e, before);
         }
         self.refresh_toolbar();
+        if tool == Tool::Text && (!active || leaves_text) {
+            self.open_format_bar(layout);
+        }
         Some(effect)
     }
 
@@ -1530,6 +1643,7 @@ impl Markup {
     /// Opens the flyout of toolbar button `id`.
     fn open_flyout(&mut self, id: ControlId, layout: &Layout) {
         let kind = match id {
+            ControlId::AddText => return self.open_format_bar(layout),
             ControlId::Pen => FlyoutKind::Pen,
             ControlId::Highlighter => FlyoutKind::Highlighter,
             ControlId::Eraser => FlyoutKind::Eraser,
@@ -1563,6 +1677,7 @@ impl Markup {
     /// pointer, a 1-pixel rectangle).
     pub(crate) fn show_flyout(&mut self, kind: FlyoutKind, anchor: Rect, layout: &Layout) {
         let scale = self.shown_toolbar().map_or(100, |b| b.scale_percent);
+        self.clear_font_preview();
         self.flyout = Some(flyout(
             kind,
             anchor,
@@ -1631,6 +1746,9 @@ impl Markup {
 
     /// The button a flyout of `kind` hangs from.
     fn flyout_anchor(&self, kind: FlyoutKind) -> Option<Rect> {
+        if matches!(kind, FlyoutKind::Caption(_)) {
+            return Some(self.shown_toolbar()?.rect);
+        }
         let id = flyout_owner(kind);
         self.shown_toolbar()?
             .controls
@@ -1645,6 +1763,12 @@ impl Markup {
         let Some(kind) = self.flyout.as_ref().map(|f| f.kind) else {
             return Effect::None;
         };
+        if let ControlId::CaptionCommand(cmd) = id {
+            return self.caption_command(cmd);
+        }
+        if matches!(kind, FlyoutKind::Caption(_)) {
+            return self.format_click(id);
+        }
         let mut style = *self.tools.style();
         let mut effect = Effect::None;
         match id {
@@ -1845,6 +1969,7 @@ impl Markup {
 /// The toolbar button a flyout of `kind` belongs to.
 pub(crate) fn flyout_owner(kind: FlyoutKind) -> ControlId {
     match kind {
+        FlyoutKind::Caption(_) => ControlId::AddText,
         FlyoutKind::Pen => ControlId::Pen,
         FlyoutKind::Highlighter => ControlId::Highlighter,
         FlyoutKind::Eraser => ControlId::Eraser,
@@ -1856,7 +1981,9 @@ pub(crate) fn flyout_owner(kind: FlyoutKind) -> ControlId {
         FlyoutKind::Blur => ControlId::Blur,
         FlyoutKind::Redact { .. } => ControlId::RedactOptions,
         // No toolbar button: it opens at the pointer.
-        FlyoutKind::Context { .. } | FlyoutKind::TextMenu { .. } => ControlId::MenuCopy,
+        FlyoutKind::Context { .. }
+        | FlyoutKind::TextMenu { .. }
+        | FlyoutKind::CaptionMenu { .. } => ControlId::MenuCopy,
     }
 }
 
@@ -1999,6 +2126,718 @@ mod tests {
         m.enable_labels(false);
         assert_eq!(state_of(&m, ControlId::AddText), ControlState::Disabled);
         assert_ne!(m.tools.tool(), Tool::Text);
+    }
+
+    #[test]
+    fn annotation_formats_only_the_selected_range_and_commits_one_edit() {
+        use ControlId::Format;
+        use snip_render::{FormatAction::*, FormatMenu};
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        let point = at(140, 180);
+        drag(&mut m, &sel, point, point);
+        for unit in "one two".encode_utf16() {
+            m.label_char(unit);
+        }
+        for _ in 0..3 {
+            m.label_key(0x25, false, true, false);
+        }
+        flyout_click(&mut m, &sel, Format(Open(FormatMenu::Font)));
+        for unit in "sEgOe uI".encode_utf16() {
+            m.label_char(unit);
+        }
+        assert_eq!(
+            snip_render::caption_fonts()[m.format.font_index],
+            "Segoe UI"
+        );
+        assert_eq!(m.format.font_prefix, 8);
+        m.label_key(0x08, false, false, false);
+        assert_eq!(m.format.font_prefix, 7);
+        assert!(m.format_wheel(-120));
+        assert_eq!(m.format.font_prefix, 0);
+        let face = snip_render::caption_fonts()[m.format.font_index].as_str();
+        for id in [
+            Format(Font(m.format.font_index as u32)),
+            Format(Bold),
+            Format(Italic),
+            Format(Underline),
+            Format(Open(FormatMenu::Ink)),
+            ControlId::Swatch(3),
+            Format(Open(FormatMenu::Marker)),
+            ControlId::Swatch(5),
+            Format(Open(FormatMenu::Paragraph)),
+            Format(Align(snip_draw::Alignment::Center)),
+        ] {
+            let at = flyout_control(&m, id);
+            assert!(m.keeps_label(at, centre(at)));
+            flyout_click(&mut m, &sel, id);
+            assert!(m.editing_label() && !m.doc.can_undo());
+        }
+        flyout_click(&mut m, &sel, Format(Open(FormatMenu::Size)));
+        for digit in "41".encode_utf16() {
+            m.label_char(digit);
+        }
+        m.label_key(0x0d, false, false, false);
+        assert!(m.editing_label());
+        assert_eq!(m.finish_label(true), Effect::Changed);
+        {
+            let Object::Text(t) = m.doc.objects().next().unwrap().1 else {
+                panic!()
+            };
+            assert_eq!(t.text, "one two");
+            assert!(!t.plain && !t.style.bold && t.style.highlight.is_none());
+            assert_eq!(t.alignment, snip_draw::Alignment::Center);
+            assert_eq!(t.changes.len(), 1);
+            let s = t.style_at(4);
+            assert!(s.bold && s.italic && s.underline);
+            assert_eq!((s.family, s.size), (face, 41));
+            assert_eq!(s.color, PALETTE[3].color);
+            assert_eq!(s.highlight, Some(PALETTE[5].color));
+            assert!(t.caret.is_none() && t.selection.is_none());
+        }
+        assert!(m.doc.undo());
+        assert!(!m.doc.can_undo());
+    }
+
+    #[test]
+    fn annotation_home_and_end_stay_on_the_clicked_visual_line() {
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        drag(&mut m, &sel, at(175, 195), at(265, 195));
+        for unit in "WWWWWWWW".encode_utf16() {
+            m.label_char(unit);
+        }
+        let t = draft(&m);
+        let hit = |x, y| snip_render::caption_hit(&t, PointF { x, y }).caret;
+        let y = t.rect.top + t.em() * 0.7;
+        let boundary = hit(t.rect.right + 8., y);
+        assert!(boundary > 0 && boundary < t.text.len());
+        let inside = at(t.rect.left as i32 + 3, y as i32);
+        drag(&mut m, &sel, inside, inside);
+        m.label_key(0x23, false, false, false); // End
+        assert_eq!(draft(&m).caret, Some(boundary));
+        m.label_key(0x24, false, true, false); // Shift+Home from the trailing edge
+        let line = draft(&m);
+        assert_eq!((line.selection, line.caret), (Some(boundary), Some(0)));
+        let second = at(inside.x, (y + t.em() * 1.4) as i32);
+        drag(&mut m, &sel, second, second);
+        m.label_key(0x24, false, false, false);
+        assert_eq!(draft(&m).caret, Some(boundary));
+        m.label_key(0x23, true, false, false); // Ctrl+End still addresses the whole box.
+        assert_eq!(draft(&m).caret, Some(t.text.len()));
+    }
+
+    #[test]
+    fn annotation_vertical_navigation_recovers_the_column_after_a_short_row() {
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        let point = at(145, 165);
+        drag(&mut m, &sel, point, point);
+        for unit in "abcd\nx\nabcd".encode_utf16() {
+            if unit == 10 {
+                m.label_key(0x0d, false, true, false);
+            } else {
+                m.label_char(unit);
+            }
+        }
+        m.label_key(0x25, false, false, false); // before the final d
+        m.label_key(0x26, false, true, false);
+        assert_eq!(draft(&m).caret, Some(6)); // end of the short row
+        m.label_key(0x26, false, true, false);
+        let t = draft(&m);
+        assert_eq!((t.selection, t.caret), (Some(10), Some(3)));
+        m.label_key(0x28, false, true, false);
+        m.label_key(0x28, false, true, false);
+        assert_eq!(draft(&m).caret, Some(10));
+    }
+
+    #[test]
+    fn annotation_drag_cursor_stays_with_its_press_and_releases_at_pointer_up() {
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        drag(&mut m, &sel, at(180, 195), at(360, 270));
+        for unit in "one two".encode_utf16() {
+            m.label_char(unit);
+        }
+        let t = draft(&m);
+        let frame = t.edit_frame(t.handle_scale);
+        let text = at(t.rect.left as i32 + 1, 214);
+        let side = at(frame.b.x as i32, frame.centre().y as i32);
+        let border = at(frame.a.x as i32 - 7, frame.a.y as i32 + 15);
+        assert_eq!(m.label_handle(centre(border)), Some(Handle::Body));
+        assert_eq!(m.label_handle(centre(text)), None);
+        m.route_pointer(&sel, text, PointerKind::Down, NO);
+        m.route_pointer(&sel, side, PointerKind::Move, NO);
+        assert_eq!(m.held_label_cursor(), Some(LabelCursor::Text));
+        m.route_pointer(&sel, side, PointerKind::Up, NO);
+        assert_eq!(m.held_label_cursor(), None);
+        assert_eq!(draft(&m).rect, t.rect);
+        m.route_pointer(&sel, side, PointerKind::Down, NO);
+        m.route_pointer(&sel, at(300, 215), PointerKind::Move, NO);
+        assert_eq!(m.held_label_cursor(), Some(LabelCursor::Handle(Handle::E)));
+        m.route_pointer(&sel, side, PointerKind::Up, NO);
+        assert_eq!(m.held_label_cursor(), None);
+    }
+
+    #[test]
+    fn annotation_double_click_selects_the_hit_word_and_drags_in_whole_words() {
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        let point = at(140, 180);
+        drag(&mut m, &sel, point, point);
+        for unit in "one café three".encode_utf16() {
+            m.label_char(unit);
+        }
+        let Object::Text(t) = m.tools.in_progress().unwrap() else {
+            panic!()
+        };
+        // Hit the trailing half of the last letter, where a single click would
+        // put the insertion point immediately before the space.
+        let hit = |byte| {
+            let y = ((t.rect.top + t.rect.bottom) / 2.) as i32;
+            let x = (t.rect.left as i32..t.rect.right as i32)
+                .find(|&x| {
+                    snip_render::caption_hit(
+                        t,
+                        PointF {
+                            x: x as f32,
+                            y: y as f32,
+                        },
+                    )
+                    .caret
+                        == byte
+                })
+                .unwrap();
+            at(x, y)
+        };
+        let (left, word, right) = (hit(1), hit(9), hit(12));
+        let selected = |m: &Markup| {
+            let Object::Text(t) = m.tools.in_progress().unwrap() else {
+                panic!()
+            };
+            let (a, b) = (t.selection.unwrap(), t.caret.unwrap());
+            t.text[a.min(b)..a.max(b)].to_owned()
+        };
+        drag(&mut m, &sel, word, word);
+        assert_eq!(selected(&m), "");
+        m.route_pointer(&sel, word, PointerKind::Down, NO);
+        assert_eq!(selected(&m), "café");
+        // Wobbling over the same word must not rebuild the preview.
+        assert_eq!(
+            m.route_pointer(&sel, at(word.x - 1, word.y), PointerKind::Move, NO),
+            Route::ToTool(Effect::None)
+        );
+        m.route_pointer(&sel, left, PointerKind::Move, NO);
+        assert_eq!(selected(&m), "one café");
+        m.route_pointer(&sel, right, PointerKind::Move, NO);
+        assert_eq!(selected(&m), "café three");
+        m.route_pointer(&sel, word, PointerKind::Up, NO);
+        assert_eq!(selected(&m), "café");
+        m.label_char(u16::from(b'X'));
+        let Object::Text(t) = m.tools.in_progress().unwrap() else {
+            panic!()
+        };
+        assert_eq!(t.text, "one X three");
+    }
+
+    #[test]
+    fn annotation_triple_click_selects_a_wrapped_paragraph_and_shift_click_extends_it() {
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        drag(&mut m, &sel, at(175, 155), at(270, 155));
+        let paragraph = "one two three";
+        for unit in paragraph.encode_utf16() {
+            m.label_char(unit);
+        }
+        m.label_key(0x0d, false, true, false);
+        m.label_char(u16::from(b'X'));
+        let t = draft(&m);
+        let first = at(t.rect.left as i32 + 4, (t.rect.top + t.em() * 0.7) as i32);
+        for _ in 0..3 {
+            drag(&mut m, &sel, first, first);
+        }
+        let range = |m: &Markup| {
+            let t = draft(m);
+            t.text[t.selection.unwrap()..t.caret.unwrap()].to_owned()
+        };
+        assert_eq!(range(&m), paragraph);
+        let last = at(
+            t.rect.right as i32 - 2,
+            (t.rect.bottom - t.em() * 0.7) as i32,
+        );
+        for k in [PointerKind::Down, PointerKind::Up] {
+            m.route_pointer(&sel, last, k, Mods { shift: true });
+        }
+        assert_eq!(range(&m), t.text);
+    }
+
+    #[test]
+    fn annotation_navigation_and_deletion_keep_graphemes_whole() {
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        let point = at(140, 180);
+        drag(&mut m, &sel, point, point);
+        for unit in "e\u{301}👩‍💻!".encode_utf16() {
+            m.label_char(unit);
+        }
+        m.label_key(0x25, false, false, false); // Left past the punctuation.
+        m.label_key(0x25, false, true, false); // Shift+Left selects the joined emoji.
+        let Object::Text(t) = m.tools.in_progress().unwrap() else {
+            panic!()
+        };
+        assert_eq!(&t.text[t.caret.unwrap()..t.selection.unwrap()], "👩‍💻");
+        m.label_key(0x2e, false, false, false); // Delete the selection.
+        m.label_key(0x08, false, false, false); // Backspace removes the accented letter.
+        let Object::Text(t) = m.tools.in_progress().unwrap() else {
+            panic!()
+        };
+        assert_eq!(t.text, "!");
+    }
+
+    #[test]
+    fn annotation_drag_sets_width_and_word_selection_preserves_unicode() {
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        for (start, end) in [(150, 360), (360, 150)] {
+            drag(&mut m, &sel, at(start, 205), at(end, 205));
+            let Object::Text(t) = m.tools.in_progress().unwrap() else {
+                panic!()
+            };
+            assert_eq!(t.wrap, Some(210.));
+            assert!((t.rect.left - 150.).abs() <= 1.);
+            for unit in "one  caf\u{e9}!".encode_utf16() {
+                m.label_char(unit);
+            }
+            // One word to the left of the punctuation, then replace only that word.
+            m.label_key(0x25, true, false, false);
+            m.label_key(0x25, true, true, false);
+            m.label_char(u16::from(b'X'));
+            m.label_key(0x24, true, false, false);
+            m.label_key(0x27, true, true, false);
+            m.label_char(u16::from(b'Y'));
+            let Object::Text(t) = m.tools.in_progress().unwrap() else {
+                panic!()
+            };
+            assert_eq!(t.text, "YX!");
+            m.finish_label(false);
+        }
+    }
+
+    fn draft(m: &Markup) -> snip_draw::TextBox {
+        let Some(Object::Text(t)) = m.tools.in_progress() else {
+            panic!("expected an active text box")
+        };
+        t.clone()
+    }
+
+    #[test]
+    fn annotation_entire_edges_resize_and_corners_reflow_without_scaling() {
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        drag(&mut m, &sel, at(160, 180), at(320, 280));
+        m.label_char(u16::from(b'A'));
+        let t = draft(&m);
+        let f = t.edit_frame(t.handle_scale);
+        for x in [f.a.x, f.b.x] {
+            for y in [f.a.y, f.b.y] {
+                let edge = |x: f32, y: f32| m.label_handle(PointF { x, y });
+                assert_eq!(edge(x, f.a.y + 20.), Some(Handle::E));
+                assert_eq!(edge(f.a.x + 20., y), Some(Handle::N));
+                let dir = if (x == f.a.x) == (y == f.a.y) {
+                    Handle::SE
+                } else {
+                    Handle::NE
+                };
+                assert_eq!(edge(x + 5., y - 5.), Some(dir));
+            }
+        }
+        let start = at(f.b.x as i32 - 4, f.b.y as i32 - 4);
+        drag(&mut m, &sel, start, at(start.x + 37, start.y - 17));
+        let changed = draft(&m);
+        assert_eq!(changed.frame().a, t.frame().a);
+        assert_eq!(changed.rect.right, t.rect.right + 37.);
+        assert_eq!(changed.rect.bottom, t.rect.bottom - 17.);
+        assert_eq!(changed.style, t.style);
+    }
+
+    #[test]
+    fn annotation_move_and_format_tips_use_the_visible_controls() {
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        drag(&mut m, &sel, at(175, 192), at(355, 277));
+        m.label_char(u16::from(b'A'));
+        let t = draft(&m);
+        let grab = t.edit_handles(t.handle_scale).0;
+        let p = at(grab.x as i32, grab.y as i32);
+        let tip = m.grip_tip_at(p, grab).unwrap();
+        assert_eq!(
+            m.markup_tip(tip, 100, MONITOR).unwrap().0.text,
+            "Move text box"
+        );
+        assert!(m.grip_tip_at(p, t.frame().centre()).is_none());
+        drag(&mut m, &sel, p, at(p.x + 18, p.y + 29));
+        let moved = draft(&m);
+        assert_eq!(moved.rect.left, t.rect.left + 18.);
+        assert_eq!(moved.rect.top, t.rect.top + 29.);
+        assert_eq!((moved.wrap, moved.min_height), (t.wrap, t.min_height));
+        let id = ControlId::Format(snip_render::FormatAction::Outline);
+        let over = m.control_tip_at(flyout_control(&m, id)).unwrap();
+        assert_eq!(over, TipTarget::Format(id));
+        let (tip, area) = m.markup_tip(over, 100, MONITOR).unwrap();
+        assert_eq!(tip.text, "Contrasting outline");
+        assert_eq!(area, m.flyout.as_ref().unwrap().rect);
+        m.close_flyout();
+        assert!(m.markup_tip(over, 100, MONITOR).is_none());
+    }
+
+    #[test]
+    fn annotation_context_keeps_selected_text_and_esc_restores_the_strip() {
+        use snip_render::CaptionCommand as Cmd;
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        let point = at(170, 208);
+        drag(&mut m, &sel, point, point);
+        for unit in "one two".encode_utf16() {
+            m.label_char(unit);
+        }
+        m.label_key(0x41, true, false, false);
+        let p = at(189, 224);
+        let clip = region_for_test(&sel);
+        let strip = m.flyout.as_ref().unwrap().rect;
+        let over_format = at(strip.left + 12, strip.top + 10);
+        m.caption_context(p, centre(p), clip, &layout(), None)
+            .unwrap();
+        assert!(!m.flyout.as_ref().unwrap().rect.contains(over_format));
+        assert_eq!(m.pinned_format().unwrap().rect, strip);
+        assert!(
+            m.over_controls(over_format),
+            "formatting strip lost while menu is open"
+        );
+        assert_eq!(draft(&m).selection, Some(0));
+        assert!(m.caption_menu_key(0x20));
+        assert!(m.dismiss_caption_menu());
+        m.label_char(0x20);
+        assert!(m.pinned_format().is_none());
+        assert_eq!(draft(&m).text, "one two");
+        assert!(matches!(
+            m.flyout.as_ref().unwrap().kind,
+            FlyoutKind::Caption(_)
+        ));
+        assert!(m.caption_menu_by_key(snip_render::ViewTransform::IDENTITY, &layout(), None));
+        assert_eq!(draft(&m).selection, Some(0));
+        flyout_click(
+            &mut m,
+            &sel,
+            ControlId::CaptionCommand(Cmd::ClearFormatting),
+        );
+        assert_eq!(draft(&m).text, "one two");
+        m.label_key(0x42, true, false, false);
+        assert!(draft(&m).style.bold);
+        click(&mut m, &sel, ControlId::Undo);
+        assert!(!draft(&m).style.bold);
+        click(&mut m, &sel, ControlId::Redo);
+        assert!(draft(&m).style.bold);
+        assert!(!m.doc.can_undo());
+        let end = at(236, 224);
+        m.label_key(0x27, false, false, false);
+        m.caption_context(end, centre(end), clip, &layout(), None)
+            .unwrap();
+        assert!(m.keeps_label(at(110, 110), centre(at(110, 110))));
+        let before = draft(&m);
+        assert!(matches!(
+            drag(&mut m, &sel, over_format, over_format),
+            Route::Swallowed
+        ));
+        assert_eq!(draft(&m), before);
+        assert!(!m.caption_menu_open());
+        assert_eq!(draft(&m).text, "one two");
+    }
+
+    #[test]
+    fn annotation_lost_drag_clears_guides_and_fade_retains_only_geometry() {
+        use std::time::Duration;
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        drag(&mut m, &sel, at(160, 180), at(320, 280));
+        m.label_char(b'A' as u16);
+        let t = draft(&m);
+        let b = t.edit_frame(t.handle_scale).b;
+        let corner = at(b.x as i32, b.y as i32);
+        m.route_pointer(&sel, corner, PointerKind::Down, NO);
+        m.route_pointer(
+            &sel,
+            at(corner.x + 25, corner.y + 32),
+            PointerKind::Move,
+            NO,
+        );
+        assert_eq!(draft(&m).feedback, snip_draw::TextFeedback::Resizing);
+        m.capture_lost();
+        assert_eq!(draft(&m).feedback, snip_draw::TextFeedback::Idle);
+        m.undo();
+        assert_eq!(draft(&m), t);
+        m.format_click(ControlId::Format(snip_render::FormatAction::Size(
+            t.style.size,
+        )));
+        assert!(m.history_buttons().1);
+        let start = std::time::Instant::now();
+        let end = start + Duration::from_millis(120);
+        assert!(m.step_caption(start, true).unwrap().1);
+        assert!(!m.step_caption(end, true).unwrap().1);
+        assert!(m.step_caption(end, true).is_none());
+        m.finish_label(true);
+        assert!(m.step_caption(end, true).unwrap().1);
+        let (frame, _) = m.caption_frame().unwrap();
+        assert_eq!(frame.rect, t.rect);
+        assert!(frame.text.is_empty() && frame.changes.is_empty());
+        m.step_caption(end, false);
+        assert!(m.caption_frame().is_none());
+    }
+
+    fn region_for_test(sel: &Selection) -> Rect {
+        let Some(Region::Rect(r)) = sel.region() else {
+            panic!()
+        };
+        *r
+    }
+
+    #[test]
+    fn annotation_undo_tracks_words_geometry_and_redo_without_leaving_edit_mode() {
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        let p = at(160, 198);
+        drag(&mut m, &sel, p, p);
+        for unit in "one two".encode_utf16() {
+            m.label_key(
+                (unit as u8).to_ascii_uppercase().into(),
+                false,
+                false,
+                false,
+            );
+            m.label_char(unit);
+        }
+        let t = draft(&m);
+        let b = t.edit_frame(t.handle_scale).b;
+        drag(
+            &mut m,
+            &sel,
+            at(b.x as i32, b.y as i32),
+            at(b.x as i32 + 31, b.y as i32 + 18),
+        );
+        assert_ne!(draft(&m).rect, t.rect);
+        m.label_key(0x5a, true, false, false);
+        assert_eq!(draft(&m), t);
+        m.label_key(0x5a, true, false, false);
+        assert_eq!(draft(&m).text, "one ");
+        m.label_key(0x5a, true, true, false);
+        assert_eq!(draft(&m).text, "one two");
+        m.label_char(b'!' as u16);
+        assert!(!m.history_buttons().1);
+        m.finish_label(true);
+        assert!(m.doc.undo());
+        assert!(m.doc.objects().next().is_none());
+    }
+
+    #[test]
+    fn annotation_select_double_click_and_frame_commands_keep_layers_undoable() {
+        use snip_render::CaptionCommand as Cmd;
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        let p = at(221, 210);
+        drag(&mut m, &sel, p, p);
+        m.label_char(b'A' as u16);
+        m.finish_label(true);
+        click(&mut m, &sel, ControlId::Select);
+        let body = at(234, 227);
+        for _ in 0..2 {
+            m.check_text_click(body, centre(body), &layout());
+            drag(&mut m, &sel, body, body);
+        }
+        let t = draft(&m);
+        let f = t.edit_frame(t.handle_scale);
+        let frame = at(f.b.x as i32, f.b.y as i32);
+        let clip = region_for_test(&sel);
+        m.caption_context(frame, centre(frame), clip, &layout(), None)
+            .unwrap();
+        assert!(m.pinned_format().is_some());
+        flyout_click(&mut m, &sel, ControlId::CaptionCommand(Cmd::Duplicate));
+        let ids = |m: &Markup| m.doc.objects().map(|(id, _)| id).collect::<Vec<_>>();
+        let before = ids(&m);
+        assert_eq!(before.len(), 2);
+        let overlap = at(244, 235);
+        m.caption_context(overlap, centre(overlap), clip, &layout(), None)
+            .unwrap();
+        flyout_click(&mut m, &sel, ControlId::CaptionCommand(Cmd::Backward));
+        assert_eq!(ids(&m), [before[1], before[0]]);
+        m.undo();
+        assert_eq!(ids(&m), before);
+        m.caption_context(overlap, centre(overlap), clip, &layout(), None)
+            .unwrap();
+        flyout_click(&mut m, &sel, ControlId::CaptionCommand(Cmd::Delete));
+        assert_eq!(ids(&m), [before[0]]);
+        m.undo();
+        assert_eq!(ids(&m), before);
+    }
+
+    #[test]
+    fn annotation_vertical_grips_keep_the_opposite_edge_and_leave_the_text_alone() {
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        let start = at(195, 205);
+        drag(&mut m, &sel, start, start);
+        for unit in "Two words".encode_utf16() {
+            m.label_char(unit);
+        }
+        let original = draft(&m);
+        let resize = |m: &mut Markup, bottom: bool, dy: i32| {
+            let t = draft(m);
+            let f = t.edit_frame(t.handle_scale);
+            let handle = at(
+                f.centre().x as i32,
+                if bottom { f.b.y } else { f.a.y } as i32,
+            );
+            assert_eq!(m.label_handle(centre(handle)), Some(Handle::N));
+            drag(m, &sel, handle, at(handle.x, handle.y + dy));
+        };
+        resize(&mut m, true, 40);
+        let grown = draft(&m);
+        assert_eq!(grown.rect.top, original.rect.top);
+        assert_eq!(grown.rect.bottom, original.rect.bottom + 40.);
+        resize(&mut m, false, -25);
+        let tall = draft(&m);
+        assert_eq!(tall.rect.top, original.rect.top - 25.);
+        assert_eq!(tall.rect.bottom, grown.rect.bottom);
+        assert_eq!(tall.rect.left, original.rect.left);
+        assert_eq!(tall.rect.right, original.rect.right);
+        assert_eq!((tall.em(), tall.wrap), (original.em(), original.wrap));
+        assert_eq!(m.finish_label(true), Effect::Changed);
+        drag(&mut m, &sel, start, start);
+        m.label_char(u16::from(b'!'));
+        assert_eq!(draft(&m).rect.bottom, tall.rect.bottom);
+        resize(&mut m, true, 600);
+        let limit = draft(&m);
+        assert!(limit.edit_frame(limit.handle_scale).b.y < 400.);
+        assert_eq!(limit.rect.top, tall.rect.top);
+        resize(&mut m, true, -320);
+        let small = draft(&m);
+        assert_eq!(
+            small.rect.bottom - small.rect.top,
+            original.rect.bottom - original.rect.top
+        );
+    }
+
+    #[test]
+    fn annotation_drawn_upward_grows_along_its_rotated_vertical_axis() {
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        drag(&mut m, &sel, at(340, 285), at(220, 205));
+        m.label_char(u16::from(b'A'));
+        let t = draft(&m);
+        assert_eq!((t.wrap, t.min_height), (Some(120.), 80.));
+        assert_eq!(t.frame().a, centre(at(220, 205)));
+        let c = t.frame().centre();
+        let handle = t.edit_handles(t.handle_scale).1;
+        // Exact picture points exercise the editor path, independent of screen zoom.
+        let stroke = |m: &mut Markup, a: PointF, b: PointF| {
+            for (p, kind) in [
+                (a, PointerKind::Down),
+                (b, PointerKind::Move),
+                (b, PointerKind::Up),
+            ] {
+                m.route_canvas(at(p.x as i32, p.y as i32), p, true, kind, NO);
+            }
+        };
+        stroke(
+            &mut m,
+            handle,
+            PointF {
+                x: c.x + (c.y - handle.y),
+                y: c.y + (handle.x - c.x),
+            },
+        );
+        let rotated = draft(&m);
+        let frame = rotated.edit_frame(rotated.handle_scale);
+        let bottom = PointF {
+            x: c.x - (frame.b.y - c.y),
+            y: c.y,
+        };
+        assert_eq!(m.label_handle(bottom), Some(Handle::E));
+        stroke(
+            &mut m,
+            bottom,
+            PointF {
+                x: bottom.x - 32.,
+                y: bottom.y,
+            },
+        );
+        let grown = draft(&m);
+        assert!((grown.min_height - 112.).abs() < 0.01);
+        assert_eq!(grown.wrap, t.wrap);
+        let fixed = |t: &snip_draw::TextBox| {
+            let frame = t.frame();
+            snip_draw::rotate_about(
+                PointF {
+                    x: frame.centre().x,
+                    y: frame.a.y,
+                },
+                frame.centre(),
+                t.angle,
+            )
+        };
+        let (a, b) = (fixed(&rotated), fixed(&grown));
+        assert!((a.x - b.x).hypot(a.y - b.y) < 0.01);
+        let corners = grown.edit_frame(grown.handle_scale).corners();
+        let p = corners[2];
+        stroke(
+            &mut m,
+            p,
+            PointF {
+                x: p.x - 16.,
+                y: p.y + 24.,
+            },
+        );
+        let wide = draft(&m);
+        let fixed = wide.edit_frame(wide.handle_scale).corners()[0];
+        assert!((fixed.x - corners[0].x).hypot(fixed.y - corners[0].y) < 0.01);
+        assert!((wide.wrap.unwrap() - 144.).abs() < 0.01);
+        assert!((wide.min_height - 128.).abs() < 0.01);
+    }
+
+    #[test]
+    fn annotation_handles_wrap_scale_turn_and_reopen_from_picture_coordinates() {
+        let (sel, mut m) = with_tool(ControlId::AddText);
+        let start = at(150, 205);
+        drag(&mut m, &sel, start, start);
+        for unit in "Two words".encode_utf16() {
+            m.label_char(unit);
+        }
+        let t = draft(&m);
+        let first = at(t.rect.left as i32 + 1, t.frame().centre().y as i32);
+        assert!(
+            m.label_handle(centre(first)).is_none(),
+            "the first letter must be selectable"
+        );
+        let frame = t.edit_frame(t.handle_scale);
+        let side = at(frame.b.x as i32, frame.centre().y as i32);
+        drag(&mut m, &sel, side, at(side.x - 38, side.y));
+        let wrapped = draft(&m);
+        assert!(wrapped.rect.bottom > t.rect.bottom);
+        assert_eq!(wrapped.em(), t.em());
+        let corner = wrapped.edit_frame(wrapped.handle_scale).b;
+        let corner = at(corner.x as i32, corner.y as i32);
+        let end = at(corner.x + 20, corner.y + 20);
+        for (p, k) in [
+            (corner, PointerKind::Down),
+            (end, PointerKind::Move),
+            (end, PointerKind::Up),
+        ] {
+            m.route_pointer(&sel, p, k, Mods { shift: true });
+        }
+        let larger = draft(&m);
+        assert!(larger.em() > t.em());
+        let handle = larger.edit_handles(larger.handle_scale).1;
+        let c = larger.frame().centre();
+        drag(
+            &mut m,
+            &sel,
+            at(handle.x as i32, handle.y as i32),
+            at((c.x + c.y - handle.y) as i32, (c.y + handle.x - c.x) as i32),
+        );
+        let turned = draft(&m);
+        assert!((turned.angle - std::f32::consts::FRAC_PI_2).abs() < 0.03);
+        assert_eq!(m.finish_label(true), Effect::Changed);
+        let at = PointF { x: c.x, y: c.y };
+        m.route_canvas(start, at, true, PointerKind::Down, NO);
+        m.route_canvas(start, at, true, PointerKind::Up, NO);
+        assert_eq!(draft(&m).text, "Two words");
+        m.label_key(0x41, true, false, false);
+        m.label_char(u16::from(b'X'));
+        assert_eq!(draft(&m).text, "X");
+        m.finish_label(false);
+        assert_eq!(m.doc.objects().count(), 1);
     }
 
     #[test]

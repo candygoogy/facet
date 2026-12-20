@@ -1172,6 +1172,7 @@ fn quick_markup_and_text_highlights_sit_under_the_selection_frame() {
         let v = OverlayView {
             markup: MarkupView {
                 drawing: Some(DrawingView {
+                    caption_frame: None,
                     doc: &doc,
                     in_progress: None,
                     hidden: None,

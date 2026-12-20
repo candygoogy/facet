@@ -2736,7 +2736,7 @@ fn timer_redraws_never_trigger_immediate_present() {
         let first_id = state.session.as_ref().unwrap().bar.controls[0].id;
         let s = state.session.as_mut().unwrap();
         s.tip.blocked = false;
-        s.tip.over = Some((TipBar::Capture, first_id));
+        s.tip.over = Some(TipTarget::Bar(first_id));
         s.tip.shown = None;
         state.windows[0].marks.target.immediate_presents()
     };

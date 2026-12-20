@@ -9,7 +9,7 @@ use snip_geometry::{Mode, Monitor, Rect, dip_to_px};
 
 use super::layout::{BUTTON_DIP, Group, MENU_WIDTH_DIP, menu, menu_at, place_toolbar, row};
 use super::magnifier::ColorFormat;
-use super::{Bar, Control, ControlId, ControlState, Menu, TextMenuItem};
+use super::{Bar, CaptionCommand, Control, ControlId, ControlState, Menu, TextMenuItem};
 
 /// Space between the top of the monitor and the bar, in DIPs.
 // TODO(F7 observe): "Bar position, look and animation": the default.
@@ -62,6 +62,7 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::EraseAll => ("Erase all mark-ups", '\u{ED62}'),
         // The font has no Shapes icon: the painter draws one (a square and a circle).
         ControlId::Shapes => ("Shapes", '\u{0}'),
+        ControlId::Format(cmd) => cmd.face(),
         ControlId::AddText => ("Add text", 'T'),
         ControlId::ShapeRectangle => ("Square", '\u{E739}'),
         ControlId::ShapeOval => ("Oval", '\u{EA3A}'),
@@ -128,6 +129,21 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::MenuDelete => ("Delete", '\u{E74D}'),
         ControlId::MenuUndo => ("Undo", '\u{E7A7}'),
         ControlId::MenuRedo => ("Redo", '\u{E7A6}'),
+        ControlId::CaptionCommand(command) => match command {
+            CaptionCommand::Undo => ("Undo", '\u{E7A7}'),
+            CaptionCommand::Redo => ("Redo", '\u{E7A6}'),
+            CaptionCommand::Cut => ("Cut", '\u{E8C6}'),
+            CaptionCommand::Copy => ("Copy", '\u{E8C8}'),
+            CaptionCommand::Paste => ("Paste", '\u{E77F}'),
+            CaptionCommand::SelectAll => ("Select all", '\u{E8B3}'),
+            CaptionCommand::ClearFormatting => ("Clear formatting", '\u{E75C}'),
+            CaptionCommand::Edit => ("Edit text", '\u{E70F}'),
+            CaptionCommand::Duplicate => ("Duplicate", '\u{E8C8}'),
+            CaptionCommand::Forward => ("Bring forward", '\u{E74A}'),
+            CaptionCommand::Backward => ("Send backward", '\u{E74B}'),
+            CaptionCommand::ResetRotation => ("Reset rotation", '\u{E72C}'),
+            CaptionCommand::Delete => ("Delete", '\u{E74D}'),
+        },
         // Text actions. `OcrOverlayButtonTooltip`; TextSelect.
         ControlId::ScanText => ("Scan text", '\u{F683}'),
         // `CopyAllTextButton/ToolTipService/ToolTip`; SelectAll (all of it), beside Copy for the selection.
@@ -214,12 +230,17 @@ fn face(id: ControlId) -> (&'static str, char) {
 /// for an item without a key. Only keys that do the item's work where its menu opens.
 pub fn menu_keys(id: ControlId) -> &'static [&'static str] {
     match id {
-        ControlId::MenuCopy | ControlId::TextMenu(TextMenuItem::CopyText) => &["Ctrl", "C"],
+        ControlId::CaptionCommand(CaptionCommand::Cut) => &["Ctrl", "X"],
+        ControlId::CaptionCommand(CaptionCommand::Paste) => &["Ctrl", "V"],
+        ControlId::MenuCopy
+        | ControlId::CaptionCommand(CaptionCommand::Copy)
+        | ControlId::TextMenu(TextMenuItem::CopyText) => &["Ctrl", "C"],
         ControlId::MenuSaveAs => &["Ctrl", "S"],
-        ControlId::MenuUndo => &["Ctrl", "Z"],
-        ControlId::MenuRedo => &["Ctrl", "Y"],
+        ControlId::MenuUndo | ControlId::CaptionCommand(CaptionCommand::Undo) => &["Ctrl", "Z"],
+        ControlId::MenuRedo | ControlId::CaptionCommand(CaptionCommand::Redo) => &["Ctrl", "Y"],
         ControlId::MorePin => &["Ctrl", "T"],
-        ControlId::TextMenu(TextMenuItem::SelectAll) => &["Ctrl", "A"],
+        ControlId::CaptionCommand(CaptionCommand::SelectAll)
+        | ControlId::TextMenu(TextMenuItem::SelectAll) => &["Ctrl", "A"],
         _ => &[],
     }
 }

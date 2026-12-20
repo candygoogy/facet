@@ -41,9 +41,11 @@ fn a_tool_flyout_opening_takes_the_toast_s_place_at_once() {
     click_button(&mut overlay, ControlId::Pen);
     assert!(menu_of(&overlay).is_some(), "the pen's flyout opened");
     turn(&mut overlay);
-    assert_eq!(toast_dismissed(&overlay), Some(true));
-    // Without "Animation effects" it is gone at once.
+    // With animations off, the toast disappears immediately. The message
+    // pump may have already dispatched the timer that clears its state.
     assert!(!toast_showing(&overlay));
+    overlay.state.borrow_mut().on_extract_timer();
+    assert_eq!(toast_dismissed(&overlay), None);
 }
 
 #[test]

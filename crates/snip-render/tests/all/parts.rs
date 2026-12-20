@@ -79,6 +79,7 @@ struct Frame {
     revision: u64,
     dirty: Option<Rect>,
     flyout: Option<Flyout>,
+    pinned_format: Option<Flyout>,
     /// The flyout's rows blending and its knobs sliding.
     flyout_blends: Vec<Blend>,
     knobs: Vec<(ControlId, f32)>,
@@ -127,6 +128,7 @@ impl Frame {
             revision: 0,
             dirty: None,
             flyout: None,
+            pinned_format: None,
             flyout_blends: Vec::new(),
             knobs: Vec::new(),
             flash: None,
@@ -219,6 +221,7 @@ impl Frame {
             exiting: self.exiting,
             markup: MarkupView {
                 drawing: Some(DrawingView {
+                    caption_frame: None,
                     doc: &self.doc,
                     in_progress: None,
                     hidden: None,
@@ -228,6 +231,7 @@ impl Frame {
                     dirty: self.dirty.as_ref().map(std::slice::from_ref),
                 }),
                 flyout: self.flyout.as_ref(),
+                pinned_format: self.pinned_format.as_ref(),
                 toast: None,
                 scan_glow: None,
                 notice: None,
@@ -352,6 +356,101 @@ fn a_flyout_opening_repaints_only_around_it() {
         covered(&changed) < u64::from(W) * u64::from(H) / 3,
         "{changed:?}"
     );
+}
+
+#[test]
+fn annotation_menu_keeps_both_rows_visible_and_animates_only_the_menu() {
+    use snip_render::{
+        Appearing, FLYOUT, FormatBar, RecordAction, TextTools, ToolbarKind, markup_toolbar,
+        same_flyout,
+    };
+    let scene = Scene::new();
+    let mut before = selected_with_a_drawing();
+    let style = default_style();
+    let bar = markup_toolbar(
+        ToolbarKind::Overlay,
+        125,
+        snip_draw::Tool::Text,
+        &style,
+        true,
+        true,
+        TextTools::Off,
+        RecordAction::Hidden,
+    )
+    .translate(220, 640);
+    let strip = flyout(
+        FlyoutKind::Caption(FormatBar::default()),
+        bar.rect,
+        MONITOR,
+        125,
+        &style,
+    );
+    let rows = [bar.rect, strip.rect, before.bar.rect];
+    before.strip = Some(bar);
+    before.flyout = Some(strip.clone());
+    let p = at(600, 405);
+    let mut menu = flyout(
+        FlyoutKind::CaptionMenu {
+            frame: false,
+            selection: true,
+            undo: true,
+            redo: false,
+            rotated: false,
+            forward: false,
+            backward: false,
+        },
+        rect(p.x, p.y, p.x + 1, p.y + 1),
+        MONITOR,
+        125,
+        &style,
+    );
+    assert!(rows.iter().any(|r| r.intersect(&menu.rect).is_some()));
+    menu.avoid_controls(p, MONITOR, &rows);
+    assert!(rows.iter().all(|r| r.intersect(&menu.rect).is_none()));
+    assert_eq!(menu.rect.intersect(&MONITOR), Some(menu.rect));
+    let item = &menu.controls[0];
+    assert_eq!(menu.hit(at(item.rect.left, item.rect.top)), Some(item.id));
+    let mut open = before.clone();
+    open.pinned_format = open.flyout.replace(menu.clone());
+    scene.marks(&before, &open);
+    scene.marks(&open, &before);
+    for dark in [false, true] {
+        let backdrop = Backdrop::new(0.6);
+        let render = |f: &Frame| {
+            scene.overlay(&OverlayView {
+                dark,
+                ..f.view(&backdrop, &Motion::SETTLED)
+            })
+        };
+        let plain = render(&before);
+        let shown = render(&open);
+        for row in rows {
+            for y in row.top..row.bottom {
+                let start = 4 * (y as usize * W as usize + row.left as usize);
+                let end = start + 4 * row.width() as usize;
+                assert!(
+                    plain.bgra[start..end] == shown.bgra[start..end],
+                    "row changed at {y}"
+                );
+            }
+        }
+        assert!(plain.bgra != shown.bgra);
+    }
+    let now = Instant::now();
+    for enabled in [false, true] {
+        let mut motion = Appearing::new(FLYOUT, enabled, same_flyout);
+        motion.show_at_once(&strip);
+        motion.update_flyout(Some(&menu), now);
+        assert!(motion.ghost(now).is_none());
+        assert_eq!(motion.live(now).is_some(), enabled);
+        let later = now + std::time::Duration::from_secs(1);
+        motion.update_flyout(Some(&strip), later);
+        assert!(motion.live(later).is_none());
+        assert_eq!(
+            motion.ghost(later).map(|(f, _)| f.kind),
+            enabled.then_some(menu.kind)
+        );
+    }
 }
 
 #[test]

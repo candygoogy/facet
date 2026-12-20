@@ -104,7 +104,7 @@ use crate::editor::{
     window_size, window_title, zoom_at_slider, zoom_slider_position,
 };
 use crate::frame_trace::{EditorTrace, EditorTraceKind, EditorTraceRow, EditorTrigger};
-use crate::markup::{InkTrail, Markup, PointerKind, Route, text_tools_for};
+use crate::markup::{InkTrail, Markup, PointerKind, Route, TipTarget, text_tools_for};
 use crate::picker::{BarKey, bar_again, bar_key, copy_format, show_colour};
 use crate::scan_state::{self, AfterScan, QuickRedact, ScanState, remove_redactions_at};
 use crate::text_actions::{
@@ -517,6 +517,7 @@ struct Shown {
     bar: Option<Print>,
     /// With a hash of its kind and place: a flyout of another kind, or one moved, opens.
     flyout: Option<(Print, u64)>,
+    pinned_format: Option<Print>,
     tooltip: Option<Print>,
     /// The zoom chip.
     zoom_chip: Option<Print>,
@@ -680,7 +681,7 @@ struct State {
     /// the chip and its hold alone.
     zoom_chip_key: Option<(u32, Rect, u32)>,
     /// The button the pointer rests on, waiting for the tooltip's time.
-    resting: Option<ControlId>,
+    resting: Option<TipTarget>,
     /// The toolbar (or chip) a tooltip showed on, while the pointer stays over it: another
     /// button's there shows at once, without the hover time, as WinUI's do.
     tip_warm: Option<Rect>,
@@ -832,6 +833,8 @@ struct State {
     /// What the window shows under the open flyout (and round it, by the blur's reach),
     /// for its acrylic: made when it opens and again when that changes.
     flyout_scene: Option<FlyoutScene>,
+    // Keep two small acrylic samples when the menu is far from the strip.
+    pinned_scene: Option<FlyoutScene>,
     /// The toast's acrylic: its blurred backdrop and its shadow, kept apart from the
     /// flyouts' (a flyout opening while the toast fades out reads another picture).
     toast_backdrop: snip_render::Backdrop,
@@ -1281,6 +1284,7 @@ impl Editor {
             acrylic: options.acrylic.unwrap_or_else(snip_win::acrylic_allowed),
             acrylic_fixed: options.acrylic.is_some(),
             flyout_scene: None,
+            pinned_scene: None,
             toast_backdrop: snip_render::Backdrop::new(0.0),
             toast_scene: None,
             #[cfg(test)]
@@ -2330,7 +2334,7 @@ impl State {
             }
             // Polled above.
             WM_TIMER if wp.0 == COPY_TIMER => Some(LRESULT(0)),
-            WM_CHAR if self.markup.editing_label() => {
+            WM_CHAR if self.markup.editing_label() || self.markup.format_field() => {
                 self.markup.label_char(wp.0 as u16);
                 Some(LRESULT(0))
             }
@@ -2348,7 +2352,23 @@ impl State {
                 // The colour picker's bar first, as on the overlay (Alt+Down comes as a
                 // system key).
                 // Then the keyboard focus's keys (the command row, the flyout, the arrows).
-                if let Some(effect) = self.markup.label_key(
+                let menu = self.markup.caption_menu_key(vk);
+                if menu && ctrl {
+                    self.markup.dismiss_caption_menu();
+                    self.flyout_focus = None;
+                }
+                if menu && !ctrl {
+                    if vk == VK_ESCAPE.0 {
+                        self.markup.dismiss_caption_menu();
+                        self.flyout_focus = None;
+                    } else {
+                        self.focus_key(vk, mods, repeat);
+                    }
+                    Some(LRESULT(0))
+                } else if vk == 0x79 && shift && !ctrl && self.markup.editing_label() {
+                    self.context_menu_by_key();
+                    Some(LRESULT(0))
+                } else if let Some(effect) = self.markup.label_key(
                     vk,
                     ctrl,
                     shift,
@@ -2406,7 +2426,7 @@ impl State {
     /// and the monitor's scale make.
     fn sync_handle_scale(&mut self) {
         let per_dip = self.scale as f32 / 100.0 / self.zoom.factor.max(f32::EPSILON);
-        self.markup.tools.set_handle_scale(per_dip);
+        self.markup.update_handle_scale(per_dip);
     }
 
     /// After each message: the automatic copy, then the frame.
@@ -2506,7 +2526,9 @@ impl State {
         if self.pressing {
             return;
         }
-        self.auto.note(self.markup.finish_label(true));
+        if !self.markup.keeps_label(p, self.picture_at(p)) {
+            self.auto.note(self.markup.finish_label(true));
+        }
         // The colour picker's bar, as on the overlay: a press anywhere else while its menu is
         // open only closes the menu; one on the bar acts on release.
         if let Some(k) = &mut self.picker
@@ -2534,7 +2556,10 @@ impl State {
             return;
         }
         // A QR chip, under the controls: its buttons act on release.
-        if !on_controls && let Some((_, button)) = self.chip_at(p) {
+        if !on_controls
+            && !self.markup.caption_menu_open()
+            && let Some((_, button)) = self.chip_at(p)
+        {
             self.markup.close_flyout();
             self.scan.chip_press = button;
             if let Some(id) = button {
@@ -2571,6 +2596,9 @@ impl State {
         }
         let at = self.picture_at(p);
         let on_picture = self.on_picture(p);
+        if on_picture && !mods.shift {
+            self.markup.check_text_click(p, at, &self.layout);
+        }
         let route = self
             .markup
             .route_canvas(p, at, on_picture, PointerKind::Down, mods);
@@ -2690,10 +2718,16 @@ impl State {
         self.scan.shared.hover(&self.text, word_at);
         let on = self
             .markup
-            .shown_toolbar()
-            .and_then(|b| b.hit(p))
-            .or(on_picker)
-            .or(self.scan.shared.chip_hover);
+            .control_tip_at(p)
+            .or_else(|| on_picker.map(TipTarget::Bar))
+            .or_else(|| self.scan.shared.chip_hover.map(TipTarget::Chip))
+            .or_else(|| {
+                if self.markup.editing_label() && !self.over_controls(p) {
+                    self.markup.grip_tip_at(p, self.picture_at(p))
+                } else {
+                    None
+                }
+            });
         if self.tip_warm.is_some_and(|r| !r.contains(p)) {
             self.tip_warm = None;
         }
@@ -2703,7 +2737,7 @@ impl State {
             self.hide_tooltip();
             self.tip_warm = warm;
             self.resting = on;
-            if on == Some(ControlId::ColorPick) {
+            if on == Some(TipTarget::Markup(ControlId::ColorPick)) {
                 self.prepare_picker();
             }
             if on.is_some() && warm.is_some() {
@@ -2857,6 +2891,20 @@ impl State {
             self.auto.note(e);
             return;
         }
+        if !self.pressing
+            && self.crop.is_none()
+            && (self.markup.editing_label() || self.on_picture(p))
+            && let Some(e) = self.markup.caption_context(
+                p,
+                self.picture_at(p),
+                self.markup.doc.crop().unwrap_or(self.full()),
+                &self.layout,
+                None,
+            )
+        {
+            self.auto.note(e);
+            return;
+        }
         if self.pressing || self.crop.is_some() || !self.on_picture(p) {
             return;
         }
@@ -2878,6 +2926,14 @@ impl State {
     /// zoom still gliding stops where it shows, and the wheel starts from there.
     fn wheel(&mut self, horizontal: bool, wp: WPARAM, lp: LPARAM, now: Instant) {
         self.note_trace_input();
+        let delta = i32::from(((wp.0 >> 16) & 0xffff) as u16 as i16);
+        if !horizontal && self.markup.format_wheel(delta) {
+            self.hide_tooltip();
+            return;
+        }
+        if matches!(self.resting, Some(TipTarget::Grip(..))) {
+            self.hide_tooltip();
+        }
         self.wheeled = true;
         if self.zoom_glide.is_some() {
             (self.zoom, self.pan) = self.shown_view_at(now);
@@ -2892,7 +2948,6 @@ impl State {
             // SAFETY: our window and timer; a new SetTimer restarts it.
             unsafe { SetTimer(Some(self.hwnd), WHEEL_TIMER, ms, None) };
         }
-        let delta = i32::from(((wp.0 >> 16) & 0xffff) as u16 as i16);
         let keys = wp.0 & 0xffff;
         // The wheel's position is in screen coordinates.
         let at = client_point(lp);
@@ -3045,7 +3100,9 @@ impl State {
     }
 
     fn click_toolbar(&mut self, id: ControlId) {
-        self.auto.note(self.markup.finish_label(true));
+        if !matches!(id, ControlId::AddText | ControlId::Undo | ControlId::Redo) {
+            self.auto.note(self.markup.finish_label(true));
+        }
         match id {
             ControlId::Crop => self.start_crop(),
             ControlId::CropApply => self.end_crop(true),
@@ -4745,9 +4802,17 @@ impl State {
         if let Ok(l) = single_layout(self.client, self.scale) {
             self.layout = l;
         }
+        let formatting = self.markup.pinned_format().is_some()
+            || matches!(
+                self.markup.flyout.as_ref().map(|f| f.kind),
+                Some(FlyoutKind::Caption(_))
+            );
         self.markup.close_flyout();
         self.hide_tooltip();
         self.markup.set_row(self.scale, self.client.w as i32);
+        if formatting {
+            self.markup.open_format_bar(&self.layout);
+        }
         self.picker_bar_again();
         self.place_question();
     }
@@ -4834,7 +4899,13 @@ impl State {
     }
 
     fn set_cursor(&self) {
-        let shape = if self.pan_drag.is_some() {
+        use crate::markup::LabelCursor;
+        let shape = if let Some(cursor) = self.markup.held_label_cursor() {
+            match cursor {
+                LabelCursor::Text => IDC_IBEAM,
+                LabelCursor::Handle(h) => cursor_of(h),
+            }
+        } else if self.pan_drag.is_some() {
             IDC_SIZEALL
         } else if let Some(d) = self.crop_drag {
             cursor_of(d.handle)
@@ -4859,6 +4930,12 @@ impl State {
                 && !self.over_controls(here)
                 && let Some(on) = self.crop_on_screen()
                 && let Some(h) = crop_handle_at(on, here, self.px(8.0))
+            {
+                cursor_of(h)
+            } else if pos.is_some()
+                && self.markup.editing_label()
+                && !self.over_controls(here)
+                && let Some(h) = self.markup.label_handle(self.picture_at(here))
             {
                 cursor_of(h)
             } else if pos.is_some()
@@ -5195,7 +5272,7 @@ impl State {
     fn show_tooltip(&mut self) {
         // SAFETY: our window and timer.
         let _ = unsafe { KillTimer(Some(self.hwnd), TOOLTIP_TIMER) };
-        let Some(id) = self.resting else {
+        let Some(target) = self.resting else {
             return;
         };
         let bounds = Rect {
@@ -5204,23 +5281,18 @@ impl State {
             right: self.client.w as i32,
             bottom: self.client.h as i32,
         };
-        let shown = match id {
+        let shown = match target {
             // A QR chip's Copy says what it copies.
-            ControlId::QrCopy(_) => self
+            TipTarget::Chip(id) => self
                 .shown_chips()
                 .iter()
                 .find(|c| c.copy.id == id)
                 .and_then(|c| chip_tooltip(c, id, bounds).map(|t| (t, c.rect))),
-            _ => {
-                let picker = self
-                    .picker
-                    .as_ref()
-                    .map(|k| &k.bar)
-                    .filter(|b| b.controls.iter().any(|c| c.id == id));
-                picker
-                    .or(self.markup.shown_toolbar())
-                    .and_then(|bar| tooltip_for(bar, id, bounds).map(|t| (t, bar.rect)))
-            }
+            TipTarget::Bar(id) => self
+                .picker
+                .as_ref()
+                .and_then(|k| tooltip_for(&k.bar, id, bounds).map(|t| (t, k.bar.rect))),
+            _ => self.markup.markup_tip(target, self.scale, bounds),
         };
         let (tooltip, area) = shown.unzip();
         self.tooltip = tooltip;
@@ -5246,6 +5318,7 @@ impl State {
                 .markup
                 .shown_toolbar()
                 .map(|b| print_of(&(b, self.row_focus), b.rect)),
+            pinned_format: self.markup.pinned_format().map(|f| print_of(f, f.rect)),
             flyout: self.markup.flyout.as_ref().map(|f| {
                 // Which flyout and where: one that only shows something else (a new pick,
                 // a switch turned, another shape) has not opened again.
@@ -5533,6 +5606,9 @@ impl State {
     /// Computes what changed since [`State::last`] and appends the touched window rectangles
     /// to [`State::parts`].
     fn collect_changes(&mut self) {
+        if self.markup.place_caption_controls(self.view(), None) {
+            self.hide_tooltip();
+        }
         self.place_chips();
         self.sync_picker();
         self.mark_copied();
@@ -5548,6 +5624,18 @@ impl State {
             (Some(_), _) => true,
             (None, _) => false,
         };
+        if let Some(strip) = &now.pinned_format {
+            if self.pinned_scene.is_none() && opened {
+                self.pinned_scene = self.flyout_scene.take();
+            }
+            let area = self.acrylic.then(|| self.sample_area(strip.rect)).flatten();
+            if area.map(|r| self.scene_key(r)) != self.pinned_scene.as_ref().map(|s| s.key) {
+                self.pinned_scene = area.and_then(|r| self.flyout_sample(r));
+                self.parts.push(grow(strip.rect, reach));
+            }
+        } else {
+            self.pinned_scene = None;
+        }
         if now.flyout.is_none() {
             if !self.flyout_motion.running(Instant::now()) {
                 self.flyout_scene = None;
@@ -5565,11 +5653,19 @@ impl State {
             }
         }
         self.flyout_motion
-            .update(self.markup.flyout.as_ref(), Instant::now());
+            .update_flyout(self.markup.flyout.as_ref(), Instant::now());
         if let Some(last) = self.last.take() {
             if now.bar != last.bar {
                 for b in [&now.bar, &last.bar].into_iter().flatten() {
                     self.parts.push(b.rect);
+                }
+            }
+            if now.pinned_format != last.pinned_format {
+                for f in [now.pinned_format, last.pinned_format]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.parts.push(grow(f.rect, reach));
                 }
             }
             if now.flyout != last.flyout {
@@ -5729,6 +5825,7 @@ impl State {
                 if self.picker.is_none() && self.picker_leaving.is_none() {
                     self.picker_scene = None;
                 }
+                self.pinned_scene = None;
                 self.make_flyout_scene();
                 self.make_toast_scene();
                 self.make_picker_scene();
@@ -5775,6 +5872,10 @@ impl State {
         };
         // Taken out while the frame paints (`self` is borrowed mutably meanwhile), put back
         // after.
+        let caption_tick = self.markup.step_caption(Instant::now(), self.animations);
+        if let Some((area, _)) = caption_tick {
+            self.parts.push(self.view().to_target(RectF::from(area)));
+        }
         let mut merged = std::mem::take(&mut self.merged);
         let by_parts = !self.whole && target.can_present_parts();
         if by_parts {
@@ -5923,6 +6024,10 @@ impl State {
         self.merged = merged;
         self.parts.clear();
         self.whole = false;
+        if let Some((area, true)) = caption_tick {
+            self.parts.push(self.view().to_target(RectF::from(area)));
+            self.deferred = true;
+        }
         // A flyout still opening: its area again at the display's next frame.
         if let (Some(f), Some(_)) = (&self.markup.flyout, self.flyout_reveal()) {
             let r = grow(f.rect, self.px(SHADOW_REACH_DIP));
@@ -6101,14 +6206,17 @@ impl State {
     /// The area under the open flyout its acrylic reads: the flyout grown by the blur's
     /// reach (three standard deviations), inside the window.
     fn scene_area(&self) -> Option<Rect> {
-        let f = self.markup.flyout.as_ref()?;
+        self.sample_area(self.markup.flyout.as_ref()?.rect)
+    }
+
+    fn sample_area(&self, rect: Rect) -> Option<Rect> {
         let client = Rect {
             left: 0,
             top: 0,
             right: self.client.w as i32,
             bottom: self.client.h as i32,
         };
-        grow(f.rect, self.px(ACRYLIC_REACH_DIP)).intersect(&client)
+        grow(rect, self.px(ACRYLIC_REACH_DIP)).intersect(&client)
     }
 
     /// What decides the picture under the open flyout: where it is, the view, the drawing,
@@ -6158,18 +6266,23 @@ impl State {
         let Some(area) = self.scene_area() else {
             return;
         };
+        self.flyout_scene = self.flyout_sample(area);
+    }
+
+    fn flyout_sample(&self, area: Rect) -> Option<FlyoutScene> {
         match self.scene_under(area) {
-            Ok(target) => {
-                self.flyout_scene = Some(FlyoutScene {
-                    target,
-                    origin: Point {
-                        x: area.left,
-                        y: area.top,
-                    },
-                    key: self.scene_key(area),
-                });
+            Ok(target) => Some(FlyoutScene {
+                target,
+                origin: Point {
+                    x: area.left,
+                    y: area.top,
+                },
+                key: self.scene_key(area),
+            }),
+            Err(e) => {
+                warn!("editor: cannot paint under the flyout: {e}");
+                None
             }
-            Err(e) => warn!("editor: cannot paint under the flyout: {e}"),
         }
     }
 
@@ -6477,7 +6590,29 @@ impl State {
                             &owned_list
                         }
                     };
-                    paint_document_list(p, Some(&backing), list, view, cull);
+                    let frame = self.markup.caption_frame();
+                    paint_document_list(
+                        p,
+                        Some(&backing),
+                        list,
+                        view,
+                        cull,
+                        self.accent,
+                        self.dark,
+                        frame.map_or(1., |(_, a)| a),
+                    );
+                    if let Some((geometry, opacity)) = frame
+                        && !self.markup.editing_label()
+                    {
+                        snip_render::paint_caption_frame(
+                            p,
+                            geometry,
+                            view,
+                            self.accent,
+                            self.dark,
+                            opacity,
+                        );
+                    }
                 });
             }
         };
@@ -6554,6 +6689,28 @@ impl State {
     /// The open flyout, the magnifier and the tooltip, over everything, culled against `area`.
     fn paint_over_canvas(&self, p: &mut Painter<'_>, area: Rect) {
         let reach = dip_to_px(SHADOW_REACH_DIP, self.scale);
+        if let Some(strip) = self.markup.pinned_format()
+            && area.intersect(&grow(strip.rect, reach)).is_some()
+        {
+            let scene = self
+                .pinned_scene
+                .as_ref()
+                .map(|s| (s.target.as_image(), s.origin));
+            let behind = scene.as_ref().map(|(image, origin)| Behind {
+                image,
+                origin: *origin,
+            });
+            paint_flyout_with(
+                p,
+                strip,
+                self.dark,
+                self.accent,
+                None,
+                &Motion::SETTLED,
+                &self.backdrop,
+                behind,
+            );
+        }
         // A flyout that closed fades out and slides back, over its acrylic while no other
         // flyout has taken it.
         if let Some((g, t)) = self.flyout_motion.ghost(Instant::now())
@@ -8148,6 +8305,13 @@ mod tests {
         press_key(&e, VK_ESCAPE.0);
         assert_eq!(text(), original);
         click_at(&e, inside);
+        press_with(
+            &e,
+            windows::Win32::UI::Input::KeyboardAndMouse::VK_END,
+            &[VK_CONTROL],
+            false,
+            false,
+        );
         type_text("!");
         click(&e, ControlId::Select);
         assert_eq!(text(), format!("{original}!"));

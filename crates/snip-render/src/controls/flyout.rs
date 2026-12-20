@@ -17,14 +17,19 @@ use super::paint::{
     paint_slider, paint_switch, panel, theme,
 };
 use super::slider::Slider;
-use super::{Control, ControlId, ControlState, TextMenuItem};
+use super::{CaptionCommand, Control, ControlId, ControlState, TextMenuItem};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, Under};
 use crate::renderer::Image;
 use snip_text::REDACT_WARNING;
 
+mod format;
+pub use format::{FormatAction, FormatBar, FormatMenu};
+
 /// Which flyout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FlyoutKind {
+    /// Formatting controls attached to the text tool.
+    Caption(FormatBar),
     /// The pen's colours and thickness.
     Pen,
     /// The highlighter's colours and thickness.
@@ -68,6 +73,23 @@ pub enum FlyoutKind {
         emails: bool,
         /// Quick redact covers phone numbers.
         phones: bool,
+    },
+    /// The right-click menu for an editable caption, anchored at the pointer.
+    CaptionMenu {
+        /// Show commands for the box when true and its text otherwise.
+        frame: bool,
+        /// Some characters in the caption are selected.
+        selection: bool,
+        /// An edit can be undone.
+        undo: bool,
+        /// An edit can be redone.
+        redo: bool,
+        /// The box can be reset to zero rotation.
+        rotated: bool,
+        /// Another layer is in front of this one.
+        forward: bool,
+        /// Another layer is behind this one.
+        backward: bool,
     },
     /// The text menu, the right-click menu over recognised text ([`super::text_menu`]):
     /// Copy text, Select all and Redact text; over a redaction, only Remove redaction. It
@@ -287,6 +309,9 @@ pub fn flyout(
     };
     let mut y = px(PAD);
     match kind {
+        FlyoutKind::Caption(bar) => {
+            f.format_row(bar, bounds.right - bounds.left - 2 * px(EDGE_MARGIN))
+        }
         FlyoutKind::Pen | FlyoutKind::Highlighter => {
             let ((color, width_now), range) = if kind == FlyoutKind::Pen {
                 (style.pen, PEN_RANGE)
@@ -432,6 +457,7 @@ pub fn flyout(
         FlyoutKind::Zoom
         | FlyoutKind::More { .. }
         | FlyoutKind::Context { .. }
+        | FlyoutKind::CaptionMenu { .. }
         | FlyoutKind::TextMenu { .. } => {
             let ids: Vec<(ControlId, bool)> = match kind {
                 FlyoutKind::Zoom => vec![
@@ -462,6 +488,39 @@ pub fn flyout(
                     ids.extend([(ControlId::MenuUndo, undo), (ControlId::MenuRedo, redo)]);
                     ids
                 }
+                FlyoutKind::CaptionMenu {
+                    frame: true,
+                    rotated,
+                    forward,
+                    backward,
+                    ..
+                } => [
+                    (CaptionCommand::Edit, true),
+                    (CaptionCommand::Duplicate, true),
+                    (CaptionCommand::Forward, forward),
+                    (CaptionCommand::Backward, backward),
+                    (CaptionCommand::ResetRotation, rotated),
+                    (CaptionCommand::Delete, true),
+                ]
+                .map(|(command, enabled)| (ControlId::CaptionCommand(command), enabled))
+                .to_vec(),
+                FlyoutKind::CaptionMenu {
+                    frame: false,
+                    selection,
+                    undo,
+                    redo,
+                    ..
+                } => [
+                    (CaptionCommand::Undo, undo),
+                    (CaptionCommand::Redo, redo),
+                    (CaptionCommand::Cut, selection),
+                    (CaptionCommand::Copy, selection),
+                    (CaptionCommand::Paste, true),
+                    (CaptionCommand::SelectAll, true),
+                    (CaptionCommand::ClearFormatting, true),
+                ]
+                .map(|(command, enabled)| (ControlId::CaptionCommand(command), enabled))
+                .to_vec(),
                 FlyoutKind::TextMenu { on_redaction: true } => {
                     vec![(ControlId::TextMenu(TextMenuItem::RemoveRedaction), true)]
                 }
@@ -480,13 +539,16 @@ pub fn flyout(
             // The menus with keys are wider, so each label keeps its room before them.
             let w = px(match kind {
                 FlyoutKind::More { .. } => menu::MORE_WIDTH,
-                FlyoutKind::Context { .. } | FlyoutKind::TextMenu { .. } => menu::CONTEXT_WIDTH,
+                FlyoutKind::Context { .. }
+                | FlyoutKind::CaptionMenu { .. }
+                | FlyoutKind::TextMenu { .. } => menu::CONTEXT_WIDTH,
                 _ => MENU_WIDTH,
             });
             let mut y = px(MENU_PAD);
             if kind == FlyoutKind::Zoom {
                 y = f.zoom_slider(w, px);
             }
+            f.controls.reserve(ids.len());
             for (i, (id, enabled)) in ids.into_iter().enumerate() {
                 if i > 0 {
                     y += px(ITEM_GAP);
@@ -512,7 +574,7 @@ pub fn flyout(
     let size = (f.rect.right - f.rect.left, f.rect.bottom - f.rect.top);
     let at = if matches!(
         kind,
-        FlyoutKind::Context { .. } | FlyoutKind::TextMenu { .. }
+        FlyoutKind::Context { .. } | FlyoutKind::CaptionMenu { .. } | FlyoutKind::TextMenu { .. }
     ) {
         // At the pointer: the anchor is its pixel's top-left corner.
         let corner = Rect {
@@ -532,6 +594,9 @@ pub fn flyout(
         )
     };
     f.below = at.y >= anchor.top;
+    if !f.below && matches!(kind, FlyoutKind::Caption(_)) {
+        f.expand_above();
+    }
     f.translate(at.x, at.y)
 }
 
@@ -718,7 +783,67 @@ impl Flyout {
         top + px(THUMB) + px(CAPTION_GAP + CAPTION + TITLE_GAP)
     }
 
+    /// Prefer the pointer, then the opposite side of it. Near an edge,
+    /// slide just far enough to clear the visible toolbars.
+    pub fn avoid_controls(&mut self, p: Point, bounds: Rect, rows: &[Rect]) {
+        let start = self.rect;
+        if rows.iter().all(|r| r.intersect(&start).is_none()) {
+            return;
+        }
+        let w = start.width() as i32;
+        let h = start.height() as i32;
+        let margin = dip_to_px(EDGE_MARGIN, self.scale_percent);
+        let gap = dip_to_px(super::paint::SHADOW_REACH_DIP, self.scale_percent);
+        let mut best = start;
+        let mut score = (u64::MAX, u32::MAX);
+        let mut consider = |x, y| {
+            let x = keep_inside(x, w, bounds.left, bounds.right, margin);
+            let y = keep_inside(y, h, bounds.top, bounds.bottom, margin);
+            let r = start.translate(x - start.left, y - start.top);
+            let overlap = rows
+                .iter()
+                .filter_map(|row| row.intersect(&r))
+                .map(|part| u64::from(part.width()) * u64::from(part.height()))
+                .sum::<u64>();
+            // Stay near a menu corner so opening it never aims straight
+            // at a command in the middle when an edge would work.
+            let distance = p.x.abs_diff(r.left).min(p.x.abs_diff(r.right))
+                + p.y.abs_diff(r.top).min(p.y.abs_diff(r.bottom));
+            if (overlap, distance) < score {
+                score = (overlap, distance);
+                best = r;
+            }
+        };
+        consider(start.left, start.top);
+        for x in [p.x, p.x - w] {
+            for y in [p.y, p.y - h] {
+                consider(x, y);
+            }
+        }
+        for r in rows.iter().filter(|r| r.intersect(&bounds).is_some()) {
+            let gx = gap.min((r.left - bounds.left - margin - w).max(0));
+            let gy = gap.min((r.top - bounds.top - margin - h).max(0));
+            let right = gap.min((bounds.right - margin - r.right - w).max(0));
+            let bottom = gap.min((bounds.bottom - margin - r.bottom - h).max(0));
+            for x in [p.x, p.x - w] {
+                consider(x, r.top - gy - h);
+                consider(x, r.bottom + bottom);
+            }
+            for y in [p.y, p.y - h] {
+                consider(r.left - gx - w, y);
+                consider(r.right + right, y);
+            }
+        }
+        self.below = best.top >= p.y;
+        self.shift_by(best.left - start.left, best.top - start.top);
+    }
+
     fn translate(mut self, dx: i32, dy: i32) -> Flyout {
+        self.shift_by(dx, dy);
+        self
+    }
+
+    fn shift_by(&mut self, dx: i32, dy: i32) {
         self.rect = self.rect.translate(dx, dy);
         for c in &mut self.controls {
             c.rect = c.rect.translate(dx, dy);
@@ -730,7 +855,6 @@ impl Flyout {
             s.track = s.track.translate(dx, dy);
             s.thumb = s.thumb.translate(dx, dy);
         }
-        self
     }
 }
 
@@ -909,6 +1033,7 @@ impl FlyoutPainting<'_> {
         };
         let first = r.top + self.px(PAD);
         match f.kind {
+            FlyoutKind::Caption(bar) => self.format_row(p, bar),
             FlyoutKind::Pen | FlyoutKind::Highlighter => {
                 p.text("Colours", row(first, TITLE), &strong, t.icon);
                 self.swatches(p);
@@ -966,7 +1091,10 @@ impl FlyoutPainting<'_> {
                     }
                 }
             }
-            FlyoutKind::More { .. } | FlyoutKind::Context { .. } | FlyoutKind::TextMenu { .. } => {
+            FlyoutKind::More { .. }
+            | FlyoutKind::Context { .. }
+            | FlyoutKind::CaptionMenu { .. }
+            | FlyoutKind::TextMenu { .. } => {
                 for c in &f.controls {
                     self.item(p, c);
                 }

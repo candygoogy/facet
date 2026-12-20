@@ -590,19 +590,37 @@ pub(crate) fn tooltip_below(c: &Control, scale: u32, bounds: Rect) -> Option<Too
     if text.is_empty() {
         return None;
     }
-    let (w, h) = sized(text, scale);
+    Some(control_tip(
+        Cow::Borrowed(text),
+        c.rect,
+        true,
+        scale,
+        bounds,
+    ))
+}
+
+/// Prefer the side away from the adjacent toolbar and flip if it won't fit.
+pub(super) fn control_tip(
+    text: Cow<'static, str>,
+    rect: Rect,
+    prefer_below: bool,
+    scale: u32,
+    bounds: Rect,
+) -> Tooltip {
+    let (w, h) = sized(&text, scale);
     let gap = dip_to_px(BELOW_DIP, scale);
-    let x = (c.rect.left + c.rect.right) / 2 - w / 2;
-    let below = c.rect.bottom + gap;
-    let y = if below + h <= bounds.bottom {
+    let x = (rect.left + rect.right) / 2 - w / 2;
+    let below = rect.bottom + gap;
+    let above = rect.top - gap - h;
+    let y = if below + h <= bounds.bottom && (prefer_below || above < bounds.top) {
         below
     } else {
-        c.rect.top - gap - h
+        above
     };
     let x = x.clamp(bounds.left, (bounds.right - w).max(bounds.left));
     let y = y.clamp(bounds.top, (bounds.bottom - h).max(bounds.top));
-    Some(Tooltip {
-        text: Cow::Borrowed(text),
+    Tooltip {
+        text,
         rect: Rect {
             left: x,
             top: y,
@@ -610,7 +628,7 @@ pub(crate) fn tooltip_below(c: &Control, scale: u32, bounds: Rect) -> Option<Too
             bottom: y + h,
         },
         crumb: None,
-    })
+    }
 }
 
 /// A tooltip saying `text`, sized as a button's ([`tooltip_for`]), centred across at `x`,

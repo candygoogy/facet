@@ -506,6 +506,7 @@ pub(crate) fn has_flyout(id: ControlId) -> bool {
             | ControlId::Highlighter
             | ControlId::Eraser
             | ControlId::Shapes
+            | ControlId::AddText
             | ControlId::Blur
     )
 }

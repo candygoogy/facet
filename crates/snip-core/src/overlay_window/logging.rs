@@ -298,6 +298,8 @@ pub(super) fn log_highlight(session: &super::Session, state: &State) {
         reason=log.reason(),
         outcome=log.outcome,
         frames=frames.as_ref().map_or(0,|s|s.pacing.frames),
+        flight_steps=log.flight_steps,
+        flight_worst_gap_ms=log.flight_gap.map(|d| d.as_secs_f64()*1000.),
         shown_pointer_ms=state.shown_pointer_ms,
         whole=session.highlight_whole,
         paint_ms_p50=frames.as_ref().map(|s|s.paint_ms_p50),

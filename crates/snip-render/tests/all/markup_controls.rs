@@ -671,6 +671,7 @@ fn buttons_with_a_flyout_show_a_chevron() {
                         | ControlId::Highlighter
                         | ControlId::Eraser
                         | ControlId::Shapes
+                        | ControlId::AddText
                         | ControlId::Blur
                 );
                 assert_eq!(

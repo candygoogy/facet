@@ -1069,6 +1069,24 @@ pub fn same_flyout(a: &Flyout, b: &Flyout) -> bool {
     std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind)
 }
 
+impl Appearing<Flyout> {
+    /// The caption strip stays in place under its context menu. Animate
+    /// just the menu on the way in and out, even on a quick reversal.
+    pub fn update_flyout(&mut self, current: Option<&Flyout>, now: Instant) {
+        use super::FlyoutKind::{Caption, CaptionMenu};
+        let swap = (self.shown.as_ref().map(|f| f.kind), current.map(|f| f.kind));
+        self.update(current, now);
+        match swap {
+            (Some(Caption(_)), Some(CaptionMenu { .. })) => self.ghost = None,
+            (Some(CaptionMenu { .. }), Some(Caption(_))) => {
+                self.live = Presence::new(self.live.category, self.live.enabled);
+                self.live.shown = true;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Two strips beside the selection are one that changed unless one is the Start bar and the
 /// other is not: Quick markup's toolbar and the Start bar take each other's place as two
 /// bars, the old one leaving while the new one enters ([`BAR`]).
@@ -1397,7 +1415,7 @@ impl BarAnimations {
     /// The flyout open at `now`, if any: one that appears opens, one that goes fades out,
     /// one replaced by another kind fades out while the new one opens.
     pub fn set_flyout(&mut self, flyout: Option<&Flyout>, now: Instant) {
-        self.flyout.update(flyout, now);
+        self.flyout.update_flyout(flyout, now);
     }
 
     /// The Quick markup or Start toolbar shown at `now`, if any: it eases in each time it

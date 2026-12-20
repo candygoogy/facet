@@ -234,7 +234,9 @@ enum Active {
     Text {
         id: Option<ObjectId>,
         object: Object,
-        /// Includes blur layers above the original and the current draft.
+        /// Damage on cancel includes the hidden original. Pointer moves only
+        /// need the previous and current frame, including dependent blurs.
+        original: Option<RectF>,
         reach: RectF,
     },
     /// The eraser held down.
@@ -411,26 +413,30 @@ impl ToolState {
     /// Shows a text draft in place of `id`, or as a new annotation if `id` is absent.
     /// Repaint through covering blurs whenever a label changes underneath.
     pub fn preview_text(&mut self, doc: &Document, id: Option<ObjectId>, text: TextBox) {
+        let area = text.edit_bounds();
         let object = Object::Text(text);
-        let area = bounds(&object);
         let area = id.map_or(area, |id| covered_reach(doc, id, area));
         if let Some(Active::Text {
             id: current,
             object: draft,
             reach,
+            ..
         }) = &mut self.active
             && *current == id
         {
             *draft = object;
-            let changed = reach.union(&area);
-            *reach = changed;
-            self.mark(changed);
+            let previous = std::mem::replace(reach, area);
+            self.mark(previous);
+            if previous != area {
+                self.mark(area);
+            }
         } else {
             self.cancel_all();
             self.key_run = None;
             self.selected = None;
             self.active = Some(Active::Text {
                 id,
+                original: id.map(|_| area),
                 object,
                 reach: area,
             });
@@ -942,7 +948,15 @@ impl ToolState {
             Active::Ink { object, .. } | Active::NewShape { object, .. } => {
                 self.mark(bounds(object));
             }
-            Active::Text { reach, .. } | Active::Edit { reach, .. } => self.mark(*reach),
+            Active::Text {
+                original, reach, ..
+            } => {
+                if let Some(first) = original {
+                    self.mark(*first);
+                }
+                self.mark(*reach);
+            }
+            Active::Edit { reach, .. } => self.mark(*reach),
             Active::Erasing | Active::Ignored => {}
         }
     }
@@ -1690,9 +1704,12 @@ mod tests {
         TextBox {
             rect: r(10.0, 10.0, 50.0, 30.0),
             text: "café".into(),
-            size: 16.0,
-            color: default_style().pen.0,
-            caret: None,
+            style: crate::LetterStyle {
+                size: 16,
+                color: default_style().pen.0,
+                ..Default::default()
+            },
+            ..Default::default()
         }
     }
 
@@ -1708,10 +1725,19 @@ mod tests {
         t.preview_text(&d, None, draft.clone());
         assert_eq!(t.hidden(), None);
         assert_eq!(t.in_progress(), Some(&Object::Text(draft.clone())));
-        assert_eq!(t.changed_area(), Some(draft.rect));
+        assert_eq!(t.changed_area(), Some(draft.rect.grow(16.)));
+        // A trip to the far edge must not keep repainting the entire journey.
+        let mut moved = draft.clone();
+        moved.rect.left += 800.;
+        moved.rect.right += 800.;
+        t.preview_text(&d, None, moved);
+        t.preview_text(&d, None, draft.clone());
+        assert!(t.changed_area().unwrap().right > 800.);
+        t.preview_text(&d, None, draft.clone());
+        assert_eq!(t.changed_area(), Some(draft.rect.grow(16.)));
         t.end_text_preview();
         assert_eq!(t.in_progress(), None);
-        assert_eq!(t.changed_area(), Some(draft.rect));
+        assert_eq!(t.changed_area(), Some(draft.rect.grow(16.)));
         assert!(!d.can_undo());
 
         let id = d.add(Object::Text(draft.clone()));
@@ -1719,19 +1745,19 @@ mod tests {
         assert_eq!(d.get(id), Some(&original));
         d.mark_saved();
         t.preview_text(&d, Some(id), draft.clone());
-        assert_eq!(t.changed_area(), Some(draft.rect));
+        assert_eq!(t.changed_area(), Some(draft.rect.grow(16.)));
         draft.text = "é".into();
         draft.caret = Some(2);
         draft.rect.right = 25.0;
         t.preview_text(&d, Some(id), draft.clone());
-        assert_eq!(t.changed_area(), Some(bounds(&original)));
+        assert_eq!(t.changed_area(), Some(bounds(&original).grow(16.)));
         assert_eq!(t.hidden(), Some(id));
         assert_eq!(t.in_progress(), Some(&Object::Text(draft.clone())));
         assert_eq!(d.get(id), Some(&original));
         t.end_text_preview();
         assert_eq!(t.hidden(), None);
         assert_eq!(t.in_progress(), None);
-        assert_eq!(t.changed_area(), Some(bounds(&original)));
+        assert_eq!(t.changed_area(), Some(bounds(&original).grow(16.)));
         assert!(!d.is_modified());
 
         assert!(d.replace(id, Object::Text(draft.clone())));

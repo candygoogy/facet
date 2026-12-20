@@ -196,7 +196,7 @@ pub(crate) fn annotation_advance(s: &str, style: &TextStyle) -> Option<f32> {
     })
 }
 
-fn with_measuring(f: impl FnOnce(&mut SharedFormats) -> Result<f32, WinError>) -> Option<f32> {
+fn with_measuring<T>(f: impl FnOnce(&mut SharedFormats) -> Result<T, WinError>) -> Option<T> {
     MEASURING.with_borrow_mut(|cache| {
         if cache.is_none() {
             // SAFETY: factory creation with no options; nothing is borrowed.
@@ -2229,37 +2229,6 @@ impl<'a> Painter<'a> {
         self.paint_layout(&layout, r.left, r.top, bgra);
     }
 
-    /// One unwrapped line in picture pixels. Shape it once for all five passes and drop
-    /// the layout immediately, even when the text changes on every keystroke.
-    pub(crate) fn annotation_line(
-        &mut self,
-        s: &str,
-        r: RectF,
-        style: &TextStyle,
-        ink: [u8; 4],
-        outline: [u8; 4],
-    ) {
-        if s.is_empty() || !self.visible(r.grow(style.size)) {
-            return;
-        }
-        let made = self
-            .target
-            .res
-            .formats
-            .shared
-            .borrow_mut()
-            .annotation_layout(s, style, r.bottom - r.top);
-        let layout = match made {
-            Ok(layout) => layout,
-            Err(e) => return self.fail(e),
-        };
-        let d = (style.size / 24.0).clamp(0.75, 2.0);
-        for (x, y) in [(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d)] {
-            self.paint_layout(&layout, r.left + x, r.top + y, outline);
-        }
-        self.paint_layout(&layout, r.left, r.top, ink);
-    }
-
     fn paint_layout(&mut self, layout: &IDWriteTextLayout, x: f32, y: f32, bgra: [u8; 4]) {
         self.set_color(bgra);
         let res = &self.target.res;
@@ -2811,6 +2780,10 @@ impl<'a> Painter<'a> {
 
 // Acrylic panels and soft shadows. Declared after `vec2!`, which it uses.
 mod acrylic;
+mod caption;
+pub use caption::{
+    CaptionCaret, CaptionHit, CaptionMove, caption_fonts, caption_hit, caption_move, caption_size,
+};
 mod glow;
 mod ink;
 mod obscure;

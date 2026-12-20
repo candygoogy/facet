@@ -67,8 +67,8 @@ pub use extractor::{
 pub use extractor::{SCAN_GLOW_DELAY, glow_reach_px, paint_extractor_glow, scan_glow};
 pub(crate) use flyout::paint_flyout_in;
 pub use flyout::{
-    Behind, Flyout, FlyoutKind, ZOOM_SLIDER_END, flyout, flyout_offset, paint_flyout,
-    paint_flyout_with,
+    Behind, Flyout, FlyoutKind, FormatAction, FormatBar, FormatMenu, ZOOM_SLIDER_END, flyout,
+    flyout_offset, paint_flyout, paint_flyout_with,
 };
 pub use game_hud::{
     GAME_HUD_BADGE_DIP, GAME_HUD_INSET_DIP, GAME_HUD_LIVE_OPACITY, GAME_HUD_PILL_HEIGHT_DIP,
@@ -97,7 +97,7 @@ pub use marks_motion::{
     SelectionAnimations, SelectionMotion, Spring, ZoneLineView, appear_curves, appear_out_px,
     marks_leave,
 };
-pub use menu::{BarResponse, Menu, MenuKey, TextMenuItem, text_menu};
+pub use menu::{BarResponse, CaptionCommand, Menu, MenuKey, TextMenuItem, text_menu};
 pub use motion::{
     Appear, Appearing, BAR, BLEND, BarAnimations, Blend, CLOSE, COMMAND_MENU_OPEN, Category,
     Entrance, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, HintOpacity, LENS, LOUPE, MARKS_EXIT_MS, MENU,
@@ -186,6 +186,8 @@ pub enum ControlId {
     Shapes,
     /// Adds a text annotation independently of Scan text.
     AddText,
+    /// A text formatting command.
+    Format(FormatAction),
     /// The rectangle in the shapes flyout ("Square" in Snipping Tool).
     ShapeRectangle,
     /// The oval in the shapes flyout.
@@ -305,6 +307,8 @@ pub enum ControlId {
     QrCopy(u8),
     /// An item of the text menu, the right-click menu over recognised text.
     TextMenu(TextMenuItem),
+    /// An editable caption's text or frame command.
+    CaptionCommand(CaptionCommand),
     /// "Start recording" on the standing overlay markup toolbar (combined capture mode).
     RecordSelection,
     /// "Start" on the Start bar under a recording zone: starts the recording.

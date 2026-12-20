@@ -68,7 +68,9 @@ use windows::core::{PCWSTR, w};
 use crate::frame_pacing::{DragFrames, FadeFrames, HighlightTiming};
 use crate::frame_trace::{self, FrameTrace, GuardLook};
 use crate::late_latch::{self, LatchTimer, Plan};
-use crate::markup::{InkTrail, Markup, PointerKind, Route, StripStep, strip_step, text_tools_for};
+use crate::markup::{
+    InkTrail, Markup, PointerKind, Route, StripStep, TipTarget, strip_step, text_tools_for,
+};
 use crate::picker::Picker;
 use crate::pointer_watch::{Look, PointerWatch};
 use crate::scan_state::ScanState;
@@ -1516,15 +1518,6 @@ enum Press {
     Chip(ControlId),
 }
 
-/// Which bar a tooltip belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TipBar {
-    Capture,
-    Markup,
-    /// A QR chip's.
-    Chip,
-}
-
 /// Scan text on a session's selection. The words themselves are the
 /// overlay's [`TextActions`]', which outlive the session.
 #[derive(Default)]
@@ -1569,7 +1562,7 @@ impl Scan {
 #[derive(Debug, Clone, Default)]
 struct Tip {
     /// The control the pointer rests on, whose tooltip shows after the hover time.
-    over: Option<(TipBar, ControlId)>,
+    over: Option<TipTarget>,
     /// The tooltip shown.
     shown: Option<Tooltip>,
     /// A press or a key hid it: it shows again only once the pointer has left the control.
@@ -9215,7 +9208,7 @@ impl State {
                 if self
                     .session
                     .as_ref()
-                    .is_some_and(|s| s.markup.editing_label()) =>
+                    .is_some_and(|s| s.markup.editing_label() || s.markup.format_field()) =>
             {
                 if let Some(s) = &mut self.session {
                     let effect = s.markup.label_char(wp.0 as u16);
@@ -9300,6 +9293,15 @@ impl State {
                 return false;
             }
         }
+        if self
+            .session
+            .as_mut()
+            .is_some_and(|s| s.markup.format_wheel(delta))
+        {
+            self.hide_tip();
+            self.redraw();
+            return true;
+        }
         if ctrl {
             let cleared = self.clear_zone_for_pointer(Some(true));
             let zoom = self.lens_zoom;
@@ -9364,7 +9366,14 @@ impl State {
 
     /// The pointer's shape at `p` (`None`: unknown), `None` when the overlay is closed.
     fn shape_at(&self, p: Option<Point>) -> Option<Shape> {
+        use crate::markup::LabelCursor;
         let s = self.session.as_ref()?;
+        if let Some(cursor) = s.markup.held_label_cursor() {
+            return Some(match cursor {
+                LabelCursor::Text => Shape::IBeam,
+                LabelCursor::Handle(h) => pointer_shape(false, Some(h), false),
+            });
+        }
         let on_controls = p.is_some_and(|p| over_controls(s, p));
         let handle = if on_controls || s.is_picker() {
             None
@@ -9375,7 +9384,18 @@ impl State {
         // lands (its tip). With something drawn the inside does not move: the arrow too.
         let locked = p.is_some_and(|p| locks_move(s, p));
         let selects_text = s.markup.scan_text_on();
+        if !on_controls
+            && s.markup.editing_label()
+            && let Some(at) = p
+            && let Some(grip) = s.markup.label_handle(PointF {
+                x: at.x as f32 + 0.5,
+                y: at.y as f32 + 0.5,
+            })
+        {
+            return Some(pointer_shape(false, Some(grip), false));
+        }
         if !selects_text
+            && !on_controls
             && !s.is_recording()
             && handle == Some(Handle::Body)
             && s.markup.tools.tool() == snip_draw::Tool::Text
@@ -9884,7 +9904,15 @@ impl State {
         };
         let Some(s) = &mut self.session else { return };
         s.last_pointer = Some(p);
-        if s.markup.editing_label() {
+        if s.markup.editing_label()
+            && !s.markup.keeps_label(
+                p,
+                PointF {
+                    x: p.x as f32 + 0.5,
+                    y: p.y as f32 + 0.5,
+                },
+            )
+        {
             let effect = s.markup.finish_label(true);
             self.drawn(effect, false);
         }
@@ -9897,7 +9925,10 @@ impl State {
             self.redraw();
             return;
         }
-        if over_capture_bar(s, p) {
+        // The text menu owns this press even over the capture bar or a
+        // protected selection. Markup consumes outside presses to dismiss it.
+        let caption_menu = s.markup.caption_menu_open();
+        if !caption_menu && over_capture_bar(s, p) {
             s.press = Some(Press::Controls);
             if let Some(id) = s.bar.hit(p) {
                 press_look(&mut s.bar, id);
@@ -9912,7 +9943,8 @@ impl State {
             return;
         }
         // A QR chip, under the toolbar and its flyout: its buttons act on release.
-        if !s.markup.over_controls(p)
+        if !caption_menu
+            && !s.markup.over_controls(p)
             && let Some((_, button)) = chip_at(s, p)
         {
             s.markup.close_flyout();
@@ -9928,7 +9960,7 @@ impl State {
         }
         // With something drawn, a press that would start a new selection or move this one is
         // held back, and shows it.
-        if holds_back(s, p) || locks_move(s, p) {
+        if !caption_menu && (holds_back(s, p) || locks_move(s, p)) {
             let what = if holds_back(s, p) {
                 "outside"
             } else {
@@ -9938,6 +9970,14 @@ impl State {
             s.markup.close_flyout();
             self.held_back(p, what);
             return;
+        }
+        if !mods.shift
+            && s.selection
+                .region()
+                .is_some_and(|r| region_bounds(r).contains(p))
+        {
+            s.markup
+                .check_text_click(p, crate::markup::centre(p), &self.layout);
         }
         // Quick markup first: its toolbar and flyout, then a drawing tool inside the
         // selection; a handle, the outside and, without a tool, the inside go on to the
@@ -10841,9 +10881,24 @@ impl State {
         self.cancel_zone_shortcut();
         self.hide_key_tips();
         let Some(s) = &mut self.session else { return };
+        if s.press.is_none()
+            && !s.is_picker()
+            && !over_capture_bar(s, p)
+            && let Some(region) = s.selection.region()
+            && let Some(effect) = s.markup.caption_context(
+                p,
+                crate::markup::centre(p),
+                region_bounds(region),
+                &self.layout,
+                Some(s.bar.rect),
+            )
+        {
+            s.flyout_focus = None;
+            self.hide_tip();
+            self.drawn(effect, true);
+            return;
+        }
         if s.markup.editing_label() {
-            let effect = s.markup.finish_label(false);
-            self.drawn(effect, false);
             return;
         }
         // The selection waits unseen while the colour picker is open.
@@ -11014,8 +11069,37 @@ impl State {
             return false;
         }
         if let Some(s) = &mut self.session
-            && s.markup.editing_label()
+            && s.markup.caption_menu_key(vk)
         {
+            if mods.ctrl {
+                s.markup.dismiss_caption_menu();
+                s.flyout_focus = None;
+            } else {
+                if vk == VK_ESCAPE.0 {
+                    s.markup.dismiss_caption_menu();
+                    s.flyout_focus = None;
+                    self.redraw();
+                } else {
+                    self.toolbar_key(vk, mods);
+                }
+                return true;
+            }
+        }
+        if let Some(s) = &mut self.session
+            && (s.markup.editing_label() || s.markup.format_field())
+        {
+            // The context-menu key or Shift+F10.
+            if !mods.ctrl
+                && (vk == 0x5D || (vk == 0x79 && mods.shift))
+                && s.markup.caption_menu_by_key(
+                    snip_render::ViewTransform::IDENTITY,
+                    &self.layout,
+                    Some(s.bar.rect),
+                )
+            {
+                self.focus_flyout(None);
+                return true;
+            }
             if let Some(effect) = s.markup.label_key(
                 vk,
                 mods.ctrl,

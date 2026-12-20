@@ -22,6 +22,10 @@ pub(super) struct ZoneLog {
     pub window: Option<snip_capture::WindowProgress>,
     pub outcome: Option<&'static str>,
     pub blocked: Option<&'static str>,
+    /// Intervals between submitted highlight positions, excluding idle time.
+    pub flight_steps: u32,
+    pub flight_gap: Option<Duration>,
+    last_flight: Option<Instant>,
     dark: Option<(Instant, &'static str)>,
     longest: Option<(Duration, &'static str)>,
 }
@@ -61,6 +65,15 @@ impl super::Session {
 impl ZoneLog {
     pub fn offset(&self, t: Option<Instant>) -> Option<u64> {
         Some(t?.saturating_duration_since(self.trigger?).as_millis() as u64)
+    }
+
+    pub fn flight_sample(&mut self, now: Instant, moving: bool) {
+        if let Some(previous) = self.last_flight {
+            let gap = now.saturating_duration_since(previous);
+            self.flight_gap = Some(self.flight_gap.unwrap_or_default().max(gap));
+            self.flight_steps += 1;
+        }
+        self.last_flight = moving.then_some(now);
     }
 
     pub fn stop_dark(&mut self, now: Instant) {
@@ -135,6 +148,23 @@ impl ZoneLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn highlight_pacing_includes_landing_and_excludes_rest() {
+        let mut log = ZoneLog::default();
+        let start = Instant::now();
+        for (ms, moving) in [
+            (0, true),
+            (4, true),
+            (13, false),
+            (1000, true),
+            (1004, false),
+        ] {
+            log.flight_sample(start + Duration::from_millis(ms), moving);
+        }
+        assert_eq!(log.flight_steps, 3);
+        assert_eq!(log.flight_gap, Some(Duration::from_millis(9)));
+    }
+
     #[test]
     fn zero_lights_and_escape_retain_the_longest_eligible_wait() {
         let t = Instant::now();

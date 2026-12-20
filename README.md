@@ -125,7 +125,13 @@ With Quick markup on, you can draw, highlight or erase on the selection before c
 
 In Quick markup or the editor, choose the **T** after Shapes (or press **Alt**, **T**, **A** in sequence), click the picture and type. **Shift+Enter** starts a new line. Hold **Ctrl** and press **+** or **-** to change the size. Press **Enter** to finish or **Esc** to cancel the edit.
 
-To change the wording, choose **Add text** and click the caption again. Use **Select** to move it. Copies, saved images and pins include the caption without the caret or editing frame.
+Drag across a word to change its font, size, colour or highlight. Click the size field, type a number and press **Enter** for an exact size. **Ctrl+B**, **Ctrl+I** and **Ctrl+U** toggle bold, italic and underline. The automatic contrasting outline starts on.
+
+Drag anywhere along an edge to resize the text box, or drag a corner to change width and height together. Hold **Shift** while dragging a corner to scale the text. Use the dotted handle above the box to move it and the circular arrow to rotate it. Hold **Shift** to rotate in 15-degree steps. To edit a caption again, double-click it with **Select** or click it with **Add text**.
+
+Right-click inside the text to edit selected words or clear formatting. Right-click the frame to duplicate the box, change its layer, reset rotation or delete it. **Esc** closes the menu first. During editing, **Ctrl+Z** and **Ctrl+Y** undo and redo changes inside the text box. Once you finish, the whole edit is one undo step.
+
+With text selected, **Ctrl+C** copies the selected words. Otherwise it copies the picture. Copies, saved images and pins include the caption without the caret or editing frame.
 
 Clicking the notification opens the capture in an editor window, which adds crop, zoom and a colour picker that copies a pixel's colour as HEX or RGB.
 

@@ -99,7 +99,7 @@ fn annotation_quick_markup_copies_the_active_draft_without_a_caret() {
     };
     assert_eq!(label.text, "Quick markup");
     assert_eq!(label.caret, None);
-    assert!(label.size > 28.0);
+    assert!(label.style.size > 28);
     assert!(label.rect.right <= 801.0 && label.rect.bottom <= 601.0);
 }
 

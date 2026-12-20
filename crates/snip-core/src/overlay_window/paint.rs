@@ -119,8 +119,25 @@ impl State {
         let mut entered = Some(Instant::now());
         // The end of the commit that brought the marks ([`super::FirstParts::tail_ms`]).
         let mut tail_from: Option<Instant> = None;
+        if let Some(s) = &mut self.session
+            && s.markup
+                .place_caption_controls(snip_render::ViewTransform::IDENTITY, Some(s.bar.rect))
+        {
+            s.tip.shown = None;
+            s.tip.over = None;
+            s.tip.warm = None;
+        }
         self.prepare_flyout();
         let now = Instant::now();
+        let mut caption_moving = false;
+        if let Some(s) = &mut self.session
+            && let Some((area, running)) = s.markup.step_caption(now, s.animations)
+        {
+            for w in &mut self.windows {
+                snip_geometry::add_part(&mut w.drawing_dirty, area, snip_draw::CHANGED_PARTS);
+            }
+            caption_moving = running;
+        }
         // What the thread did since the last frame of a fade counted, while that is watched.
         let activity = if crate::turn_watch::on() {
             crate::turn_watch::peek()
@@ -308,7 +325,8 @@ impl State {
                 && (motion.marks.ghost.is_some()
                     || motion.marks.label_fade.is_some()
                     || motion.marks.closing.is_some());
-            let marks_animating = bar_moving
+            let marks_animating = caption_moving
+                || bar_moving
                 || lens_moving
                 || looks_moving
                 || marks_needs_swap
@@ -424,6 +442,7 @@ impl State {
             MarkupView {
                 drawing: (!s.mode.is_recording()).then(|| DrawingView {
                     doc: &m.doc,
+                    caption_frame: m.caption_frame(),
                     in_progress: m.tools.in_progress(),
                     hidden: m.tools.hidden(),
                     selected: m.selected_object(),
@@ -432,6 +451,7 @@ impl State {
                     dirty: None,
                 }),
                 flyout: m.flyout.as_ref(),
+                pinned_format: m.pinned_format(),
                 tooltip: s.tip.shown.as_ref(),
                 key_tips: s.access.shown.as_ref(),
                 magnifier: None,
@@ -1543,6 +1563,7 @@ impl State {
             }
         }
         if highlight_painted {
+            s.zone_log.flight_sample(now, motion.marks.light.is_some());
             if let Some(at) = marks_sample_at {
                 s.last_marks_at = Some((at, frame_turns));
             }
@@ -1882,6 +1903,7 @@ fn frame_key_shared(
     }
     markup.chips.hash(&mut h);
     markup.flyout.hash(&mut h);
+    markup.pinned_format.hash(&mut h);
     markup.tooltip.hash(&mut h);
     markup.key_tips.hash(&mut h);
     markup.hint.hash(&mut h);

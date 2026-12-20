@@ -86,7 +86,13 @@ pub(super) fn panels(
 /// same foot across a narrow gap (Start's phone panel) follows the first.
 ///
 /// Empty when no card stands on the foot.
-pub(super) fn band_cards(grid: &LumaGrid, bounds: Rect, window: Rect, scale: u32) -> Vec<Rect> {
+pub(super) fn band_cards(
+    grid: &LumaGrid,
+    bounds: Rect,
+    window: Rect,
+    scale: u32,
+    monitor_width: u32,
+) -> Vec<Rect> {
     let Some(region) = bounds.intersect(&window) else {
         return Vec::new();
     };
@@ -99,6 +105,7 @@ pub(super) fn band_cards(grid: &LumaGrid, bounds: Rect, window: Rect, scale: u32
         pixels: &grid.luma,
         bounds,
         r: region,
+        monitor_width,
         scale: i32::try_from(scale.clamp(100, 500)).unwrap_or(100),
     };
     if region.width() <= foot.dip(80) as u32 || region.height() <= foot.dip(64) as u32 {
@@ -107,25 +114,27 @@ pub(super) fn band_cards(grid: &LumaGrid, bounds: Rect, window: Rect, scale: u32
     let middle = region.left + (region.width() / 2) as i32;
     // A window behind can stand near the foot too: of what each start finds, the card
     // whose foot sits nearest the shell's margin (12 DIP above the box's foot) is it.
-    let margin = |c: &Rect| (region.bottom - c.bottom).abs_diff(foot.dip(12));
-    // A start that falls inside a card already found would trace that card again (a jump
-    // list spans its whole box): it is skipped. A card right on the margin is the one: the
-    // first of equals wins, so no later start could take its place.
-    let mut found: Vec<Rect> = Vec::with_capacity(3);
+    let expected = window.bottom - foot.dip(SHELL_MARGIN);
+    let margin = |c: &Rect| c.bottom.abs_diff(expected);
+    // A background window traced in the middle can extend behind a
+    // left-aligned Start or a right-aligned flyout. Only an exact match
+    // makes the remaining seeds unnecessary.
+    let mut best = None;
     for x in [
         middle,
         region.left + foot.dip(48),
         region.right - foot.dip(48),
     ] {
-        if found
-            .iter()
-            .any(|c| margin(c) == 0 || (c.left..c.right).contains(&x))
+        if let Some(card) = foot.card(x, None, expected)
+            && best.as_ref().is_none_or(|old| margin(&card) < margin(old))
         {
-            continue;
+            best = Some(card);
+            if margin(&card) == 0 {
+                break;
+            }
         }
-        found.extend(foot.card(x, None));
     }
-    let Some(first) = found.into_iter().min_by_key(margin) else {
+    let Some(first) = best else {
         return Vec::new();
     };
     let mut out = vec![first];
@@ -144,9 +153,12 @@ struct Foot<'a> {
     pixels: &'a [u8],
     bounds: Rect,
     r: Rect,
+    monitor_width: u32,
     scale: i32,
 }
 
+/// Typical clear space below a shell card, in DIP.
+const SHELL_MARGIN: i32 = 12;
 /// How much a card's tone may change from one pixel to the next inside it: acrylic is a
 /// blur of what lies behind it, with a little noise.
 const CARD_DRIFT: i32 = 5;
@@ -187,12 +199,48 @@ impl Foot<'_> {
 
     /// The card standing on the foot at column `x`: its bottom found among the columns of
     /// `span` when given (a neighbour), else around `x`.
-    fn card(&self, x: i32, span: Option<(i32, i32)>) -> Option<Rect> {
+    fn card(&self, x: i32, span: Option<(i32, i32)>, expected: i32) -> Option<Rect> {
         let r = self.r;
         if x <= r.left + 1 || x >= r.right - 2 {
             return None;
         }
-        let (inner, outer) = self.bottom(x, span)?;
+        let (xs, mut edges) = self.bottom_edges(x, span);
+        // The strongest edge can belong to a page behind the shell. Try it
+        // first, then up to three alternatives near the expected margin.
+        // Only a complete trace competes, including the stroke at its foot.
+        let &(first, strongest) = edges
+            .iter()
+            .max_by_key(|&&(y, total)| (total, std::cmp::Reverse(y.abs_diff(expected))))?;
+        edges.sort_unstable_by_key(|&(y, total)| {
+            (y != first, y.abs_diff(expected), std::cmp::Reverse(total))
+        });
+        let mut best = None;
+        for (inner, total) in edges.into_iter().take(4) {
+            let outer = self.bottom_stroke(&xs, inner, expected);
+            let Some(card) = self.trace(x, inner, outer) else {
+                continue;
+            };
+            // A work-area host must not turn a nearly full-screen backdrop
+            // into a zone. A real card can fill a narrow Search or jump-list
+            // host. The picture, in turn, can include multiple monitors.
+            if u64::from(card.width()) * 10 >= u64::from(self.monitor_width) * 9
+                && u64::from(card.height()) * 10 >= u64::from(r.height()) * 9
+            {
+                continue;
+            }
+            let rank = (card.bottom.abs_diff(expected), std::cmp::Reverse(total));
+            if best.is_none_or(|(old, _)| rank < old) {
+                best = Some((rank, card));
+            }
+            if rank.0 == 0 && total == strongest {
+                break;
+            }
+        }
+        best.map(|(_, card)| card)
+    }
+
+    fn trace(&self, x: i32, inner: i32, outer: i32) -> Option<Rect> {
+        let r = self.r;
         let left = self.bottom_end(inner, x, -1);
         let right = self.bottom_end(inner, x, 1);
         if right - left < self.dip(48) {
@@ -345,11 +393,9 @@ impl Foot<'_> {
         held * 4 >= xs.len() * 3
     }
 
-    /// The card's bottom near the foot: of the rows within 40 DIP of it where most sampled
-    /// columns step down out of a smooth card, the one that steps the most (a shadow's
-    /// gentle slope below steps too, but less). Gives the edge's inner row and, past a
-    /// stroke, its outer one (both exclusive bottoms).
-    fn bottom(&self, x: i32, span: Option<(i32, i32)>) -> Option<(i32, i32)> {
+    /// Sample columns and the rows within 40 DIP of the foot where most
+    /// samples step out of a smooth fill, with each row's total contrast.
+    fn bottom_edges(&self, x: i32, span: Option<(i32, i32)>) -> (Vec<i32>, Vec<(i32, i32)>) {
         let r = self.r;
         let gap = self.dip(4);
         let xs: Vec<i32> = match span {
@@ -361,12 +407,12 @@ impl Foot<'_> {
             .filter(|&x| x >= r.left + self.dip(16) && x < r.right - self.dip(16))
             .collect();
         if xs.len() < 4 {
-            return None;
+            return (xs, Vec::new());
         }
         // The fill is read just above the edge: a hovered bottom row's highlight ends 4 DIP
         // above it.
         let inset = self.dip(1);
-        let mut best: Option<(i32, i32)> = None;
+        let mut edges = Vec::new();
         let lowest = (r.top + self.dip(48)).max(r.bottom - self.dip(40));
         for y in (lowest + 1..r.bottom).rev() {
             let (mut votes, mut total) = (0, 0);
@@ -388,14 +434,19 @@ impl Foot<'_> {
                     total += step;
                 }
             }
-            if votes * 4 >= xs.len() * 3 && best.is_none_or(|(_, t)| total > t) {
-                best = Some((y, total));
+            if votes * 4 >= xs.len() * 3 {
+                edges.push((y, total));
             }
         }
-        let (inner, _) = best?;
+        (xs, edges)
+    }
+
+    fn bottom_stroke(&self, xs: &[i32], inner: i32, expected: i32) -> i32 {
+        // Once the edge reaches the expected foot, do not extend the
+        // stroke across the gap to a second edge on the page behind it.
         let mut outer = inner;
         for k in 0..self.dip(3) {
-            if inner + k + 1 >= r.bottom {
+            if inner + k + 1 >= self.r.bottom || outer == expected {
                 break;
             }
             let row = inner + k;
@@ -410,7 +461,7 @@ impl Foot<'_> {
                 outer = inner + k + 1;
             }
         }
-        Some((inner, outer))
+        outer
     }
 
     /// The last column of the straight bottom edge (row `bottom - 1`, running on smoothly
@@ -763,6 +814,7 @@ impl Foot<'_> {
                 let Some(found) = self.card(
                     start + d * self.dip(24),
                     Some((start, start + d * self.dip(80))),
+                    card.bottom,
                 ) else {
                     continue;
                 };
@@ -1273,6 +1325,10 @@ mod tests {
     use crate::fixtures::rect;
     use snip_geometry::{Point, ZoneScale, ZoneTree};
 
+    fn band_cards(grid: &LumaGrid, bounds: Rect, window: Rect, scale: u32) -> Vec<Rect> {
+        super::band_cards(grid, bounds, window, scale, bounds.width())
+    }
+
     fn image(bounds: Rect, pixel: impl Fn(i32, i32) -> u8) -> LumaGrid {
         let mut luma = Vec::new();
         for y in bounds.top..bounds.bottom {
@@ -1297,7 +1353,7 @@ mod tests {
         } else if !rounded(inset(c, 1), radius - 1, x, y) {
             Some(stroke)
         } else {
-            Some(fill + ((x * 7 + y * 13) % 2) as u8)
+            Some(fill + (x * 7 + y * 13).rem_euclid(2) as u8)
         }
     }
 
@@ -1413,6 +1469,72 @@ mod tests {
         assert_eq!(band_cards(&grid, screen, window, 150), vec![main, phone]);
     }
 
+    // A dark lightbox inset slightly from a bright page has a stronger
+    // bottom edge than the acrylic panels in front of it.
+    #[test]
+    fn a_lightbox_behind_start_or_search_is_not_a_shell_card() {
+        let screen = rect(0, 0, 1600, 1000);
+        let work = rect(0, 0, 1600, 960);
+        for (scale, pad, rim, top) in [
+            (100, 12, 4, 90),
+            (125, 15, 9, 180),
+            (150, 18, 15, 72),
+            (200, 24, 16, 200),
+        ] {
+            let backdrop = rect(rim, top, 1600 - rim, 960 - rim);
+            let start = rect(300, 300, 900, 960 - pad);
+            let phone = rect(912, 300, 1200, 960 - pad);
+            let search = rect(400, 240, 1200, 960 - pad);
+            for cards in [vec![start, phone], vec![search]] {
+                let mut grid = image(screen, |x, y| {
+                    cards
+                        .iter()
+                        .find_map(|&c| light_card(c, 12, 72, 224, x, y))
+                        .unwrap_or_else(|| if rounded(backdrop, 12, x, y) { 30 } else { 255 })
+                });
+                assert_eq!(band_cards(&grid, screen, work, scale), cards, "{scale}%");
+                if cards == [search] {
+                    let host = inset(search, -pad);
+                    assert_eq!(band_cards(&grid, screen, host, scale), cards);
+                    let clipped = rect(0, 0, 1600, search.bottom + 3);
+                    grid.size = clipped.size();
+                    grid.luma.truncate((clipped.bottom * 1600) as usize);
+                    assert_eq!(band_cards(&grid, clipped, host, scale), cards);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_backdrop_filling_the_left_monitor_is_not_a_card_on_a_wide_desktop() {
+        let desktop = rect(-1200, 0, 1600, 900);
+        let work = rect(-1200, 0, 0, 780);
+        let backdrop = rect(-1194, 60, -6, 774);
+        let search = rect(-970, 130, -230, 762);
+        let background = |x, y| if rounded(backdrop, 12, x, y) { 30 } else { 255 };
+        let grid = image(desktop, background);
+        assert!(super::band_cards(&grid, desktop, work, 150, 1200).is_empty());
+        let grid = image(desktop, |x, y| {
+            light_card(search, 12, 72, 224, x, y).unwrap_or_else(|| background(x, y))
+        });
+        let host = inset(search, -18);
+        assert_eq!(super::band_cards(&grid, desktop, host, 150, 1200), [search]);
+    }
+
+    #[test]
+    fn a_short_margin_keeps_a_card_but_not_a_nearly_full_screen_backdrop() {
+        let screen = rect(0, 0, 1200, 820);
+        let work = rect(0, 0, 1200, 780);
+        let card = rect(240, 160, 960, 774);
+        let backdrop = rect(6, 60, 1194, 774);
+        for (panel, expected) in [(card, vec![card]), (backdrop, vec![])] {
+            let grid = image(screen, |x, y| {
+                light_card(panel, 12, 72, 224, x, y).unwrap_or(30)
+            });
+            assert_eq!(band_cards(&grid, screen, work, 150), expected);
+        }
+    }
+
     /// Start beside a taskbar on the left, with a window behind it in the middle of the
     /// work area whose foot is near the box's foot too: Start's card, a margin above the
     /// foot, is the one, not the window traced at the middle column.
@@ -1421,13 +1543,14 @@ mod tests {
         let screen = rect(0, 0, 1600, 1000);
         let window = rect(0, 0, 1600, 960);
         let start = rect(18, 300, 620, 942);
-        let behind = rect(700, 250, 1500, 930);
-        let grid = image(screen, |x, y| {
-            light_card(start, 18, 170, 232, x, y)
-                .or_else(|| light_card(behind, 18, 170, 210, x, y))
-                .unwrap_or((90 + x / 64 + y / 128) as u8)
-        });
-        assert_eq!(band_cards(&grid, screen, window, 150), vec![start]);
+        for behind in [rect(700, 250, 1500, 930), rect(12, 180, 1588, 948)] {
+            let grid = image(screen, |x, y| {
+                light_card(start, 18, 170, 232, x, y)
+                    .or_else(|| light_card(behind, 18, 170, 210, x, y))
+                    .unwrap_or((90 + x / 64 + y / 128) as u8)
+            });
+            assert_eq!(band_cards(&grid, screen, window, 150), vec![start]);
+        }
     }
 
     /// The hover highlight stands 4 DIP in from the sides. The jump list keeps

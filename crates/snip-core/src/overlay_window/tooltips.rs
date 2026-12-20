@@ -3,38 +3,34 @@
 use std::time::Duration;
 
 use snip_geometry::{Layout, Point, Rect};
-use snip_render::{ControlId, Tooltip, chip_tooltip, tooltip_for};
+use snip_render::{Tooltip, chip_tooltip, tooltip_for};
 
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::misclick::bar_away;
 use super::scan::{centre_of_rect, chip_at, shown_chips};
-use super::{Session, State, TOOLTIP_TIMER, TipBar};
+use super::{Session, State, TOOLTIP_TIMER, TipTarget};
 
 impl State {
-    /// The control under `p` whose tooltip would show: a button of the capture bar (not
-    /// while its menu is open) or of the toolbar.
-    fn tip_target(s: &Session, p: Option<Point>) -> Option<(TipBar, ControlId)> {
+    /// Respect the same stacking order as clicks, including gaps in flyouts.
+    fn tip_target(s: &Session, p: Option<Point>) -> Option<TipTarget> {
         let p = p?;
         if !s.bar.menu_open()
             && !bar_away(s)
             && let Some(id) = s.bar.hit(p)
         {
-            return Some((TipBar::Capture, id));
+            return Some(TipTarget::Bar(id));
         }
-        if s.is_picker() || s.markup.flyout.as_ref().is_some_and(|f| f.rect.contains(p)) {
+        if s.is_picker() {
             return None;
         }
         if s.markup.over_controls(p) {
-            return s
-                .markup
-                .shown_toolbar()
-                .and_then(|b| b.hit(p))
-                .map(|id| (TipBar::Markup, id));
+            return s.markup.control_tip_at(p);
         }
-        chip_at(s, p)
-            .and_then(|(_, b)| b)
-            .map(|id| (TipBar::Chip, id))
+        if let Some((_, button)) = chip_at(s, p) {
+            return button.map(TipTarget::Chip);
+        }
+        s.markup.grip_tip_at(p, crate::markup::centre(p))
     }
 
     /// Follows the pointer, with no button held, for tooltips: on another control the
@@ -59,7 +55,7 @@ impl State {
         s.tip.blocked = false;
         let hid = s.tip.shown.take().is_some();
         let now = match over {
-            Some((which, id)) if s.tip.warm.is_some() => tip_of(s, &self.layout, which, id),
+            Some(target) if s.tip.warm.is_some() => tip_of(s, &self.layout, target),
             _ => None,
         };
         let shows = now.is_some();
@@ -106,10 +102,10 @@ impl State {
         if s.tip.blocked || s.press.is_some() {
             return;
         }
-        let Some((which, id)) = s.tip.over else {
+        let Some(target) = s.tip.over else {
             return;
         };
-        let (tip, area) = tip_of(s, &self.layout, which, id).unzip();
+        let (tip, area) = tip_of(s, &self.layout, target).unzip();
         if area.is_some() {
             s.tip.warm = area;
         }
@@ -139,25 +135,29 @@ impl State {
     }
 }
 
-/// The tooltip of control `id` on `which` bar of session `s`, kept inside its monitor, and
-/// the bar's (or chip's) area, where the next control's tooltip shows at once.
-fn tip_of(s: &Session, layout: &Layout, which: TipBar, id: ControlId) -> Option<(Tooltip, Rect)> {
-    match which {
-        // A QR chip's Copy says what it copies.
-        TipBar::Chip => shown_chips(s)
+/// Keep the tip on the monitor of the hovered control.
+fn tip_of(s: &Session, layout: &Layout, target: TipTarget) -> Option<(Tooltip, Rect)> {
+    match target {
+        TipTarget::Chip(id) => shown_chips(s)
             .iter()
             .find(|c| c.copy.id == id)
             .and_then(|c| {
                 let bounds = layout.nearest(centre_of_rect(c.rect)).bounds;
                 chip_tooltip(c, id, bounds).map(|t| (t, c.rect))
             }),
-        TipBar::Capture | TipBar::Markup => {
-            let bar = match which {
-                TipBar::Capture => Some(&s.bar),
-                _ => s.markup.shown_toolbar(),
-            }?;
-            let bounds = layout.nearest(centre_of_rect(bar.rect)).bounds;
-            tooltip_for(bar, id, bounds).map(|t| (t, bar.rect))
+        TipTarget::Bar(id) => {
+            let bounds = layout.nearest(centre_of_rect(s.bar.rect)).bounds;
+            tooltip_for(&s.bar, id, bounds).map(|t| (t, s.bar.rect))
+        }
+        _ => {
+            let at = match target {
+                TipTarget::Grip(p, _) => p,
+                TipTarget::Format(_) => centre_of_rect(s.markup.flyout.as_ref()?.rect),
+                _ => centre_of_rect(s.markup.shown_toolbar()?.rect),
+            };
+            let monitor = layout.nearest(at);
+            s.markup
+                .markup_tip(target, monitor.scale_percent, monitor.bounds)
         }
     }
 }

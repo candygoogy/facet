@@ -365,7 +365,7 @@ fn picture_of<B: AsRef<[u8]>>(
         .map(|(b, _)| b)
 }
 
-/// The Unicode text on the clipboard, up to its terminating zero, for tests. `None` if the
+/// The Unicode text on the clipboard, up to its terminating zero. `None` if the
 /// clipboard cannot be opened or holds no text.
 pub fn read_text() -> Option<String> {
     let open = open_clipboard(None).ok()?;
