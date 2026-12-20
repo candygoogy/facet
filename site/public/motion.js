@@ -15,7 +15,8 @@
   const zoomStart = .923, zoomEnd = 1.28;
   const liftStart = 1.335, liftEnd = 1.602;
   const duration = 1.68;
-  const stops = [0, .29, .41, .905, 1.305, 1.625];
+  // The next wheel notch after the clipboard should move the page immediately.
+  const stops = [0, .29, .41, .905, 1.305, duration];
   const boundaries = [0, .177, .349, .678, 1.055, 1.46];
   story.style.setProperty('--duration',duration);
   const clamp = x => Math.max(0, Math.min(1, x));
@@ -392,8 +393,10 @@
   }
 
   const stage = story.querySelector('.stage');
+  const header = document.querySelector('header');
   const posters = ['shortcut','desk-board','desk-board','desk-wide','zones','zones'];
   const fills = [];
+  let positions, glide, lastFine = -Infinity;
   let scene, pending = false, frame, lastTime, active = -1;
   let start, end, distance, target = 0, progress = 0, velocity = 0;
   let offscreen = false;
@@ -428,7 +431,54 @@
     }
   }
 
+  function cancelGlide() {
+    glide = null;
+  }
+  function wheel(event) {
+    if (reduced.matches || event.defaultPrevented || !event.cancelable ||
+        event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+        header.classList.contains('open')) return;
+
+    // Keep an entire precision gesture native, including its faster middle.
+    const {deltaMode, deltaX, deltaY, timeStamp} = event;
+    if (deltaX || !deltaY || (deltaMode === 0 &&
+        (Math.abs(deltaY) < 40 || timeStamp - lastFine < 160))) {
+      lastFine = timeStamp;
+      cancelGlide();
+      return;
+    }
+
+    // Count successive notches from the requested stop, even mid-flight.
+    // Allow a pixel for browsers that round anchor positions differently.
+    const y = scrollY;
+    if (y < start - 1 || y > positions.at(-1) + 1) return;
+    const base = glide?.y === y ? glide.to : y;
+    const to = deltaY > 0 ? positions.find(p => p > base + 1)
+                          : positions.findLast(p => p < base - 1);
+    if (to === undefined) {
+      // Excess ticks must not restart a fast roll from an intermediate frame.
+      if (Math.abs(base - y) > 1) event.preventDefault();
+      return;
+    }
+    event.preventDefault();
+    const travel = Math.abs(to - y) * duration / distance;
+    glide = {from:y, y, to, at:performance.now(), ms:Math.min(1050, 170 + 1300 * travel)};
+    schedule();
+  }
+  function advance(now) {
+    // A scrollbar drag, native scroll or navigation always takes precedence.
+    if (scrollY !== glide.y) return cancelGlide();
+    const u = clamp((now - glide.at) / glide.ms);
+    // The camera and spring already ease the motion. Keep the middle steady.
+    const f = .7*u + .3*ease(u,0,1);
+    scrollTo({top:glide.from + (glide.to - glide.from)*f, behavior:'instant'});
+    glide.y = scrollY;
+    if (u === 1) cancelGlide();
+    scroll();
+  }
+
   function tick(now) {
+    if (glide) advance(now);
     frame = 0;
     // Exact critically damped spring, in seconds, so fast reversals preserve velocity.
     const dt = Math.min(.09,Math.max(0,(now-lastTime)/1000));
@@ -453,7 +503,7 @@
       scene.draw(t);
       if (!view.classList.contains('ready')) view.classList.add('ready');
     }
-    if (progress!==target || velocity) frame=requestAnimationFrame(tick);
+    if (glide || progress!==target || velocity) frame=requestAnimationFrame(tick);
   }
   function schedule() {
     if (!frame) {
@@ -478,11 +528,14 @@
     start=story.getBoundingClientRect().top+scrollY+offset;
     end=start-offset+story.offsetHeight;
     distance=Math.max(1,story.offsetHeight-stage.offsetHeight);
+    positions = stops.map(t => start + distance*(t/duration));
     for(const [i,mark] of [...story.querySelectorAll('.mark')].entries())
-      mark.style.top=(offset+distance*stops[i+1]/duration)+'px';
+      mark.style.top=(positions[i+1]-start+offset)+'px';
     scroll();
-    progress=target;
-    velocity=0;
+    if (!glide) {
+      progress=target;
+      velocity=0;
+    }
     scene?.resize();
     schedule();
   }
@@ -521,11 +574,15 @@
     schedule();
   });
   canvas.addEventListener('webglcontextrestored', load);
+  stage.addEventListener('wheel',wheel,{passive:false});
+  header.addEventListener('wheel',wheel,{passive:false});
+  for (const type of ['pointerdown','keydown','click','resize'])
+    addEventListener(type,cancelGlide);
   addEventListener('scroll',scroll,{passive:true});
   addEventListener('resize',measure);
   new ResizeObserver(measure).observe(story);
   new MutationObserver(schedule).observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
-  reduced.addEventListener('change',()=>{ measure(); load(); });
+  reduced.addEventListener('change',()=>{ cancelGlide(); measure(); load(); });
   measure();
   // Defer the model when a direct link opens well below the story.
   const warmup = new IntersectionObserver(entries => {

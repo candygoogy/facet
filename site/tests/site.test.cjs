@@ -106,6 +106,44 @@ test('the first view stays light and every demo has both video formats', () => {
 });
 
 for (const engine of [chromium, firefox, webkit]) {
+  test(engine.name() + ' wheel steps through the intro and releases the page', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:1440,height:900}});
+    // Exercise the same motion controller without a software 3D render on CI.
+    await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+    await page.goto(file('index.html'));
+    await page.mouse.move(700,400);
+    const land = id => page.waitForFunction(id => {
+      const current = document.querySelector('[aria-current=step]');
+      return current?.hash === '#' + id && Math.abs(document.getElementById(id).getBoundingClientRect().top) <= 1;
+    }, id, {timeout:8000});
+    for (const id of ['capture','press','desk','select','copied']) {
+      await page.mouse.wheel(0,120);
+      await land(id);
+    }
+    await page.waitForSelector('.visual.copied');
+    await page.mouse.wheel(0,120);
+    await page.waitForFunction(() => document.querySelector('#features').getBoundingClientRect().top < innerHeight - 1);
+    await page.evaluate(() => document.getElementById('copied').scrollIntoView({behavior:'instant'}));
+    await page.mouse.wheel(0,-120);
+    await land('select');
+
+    const nativeScroll = inputs => page.evaluate(inputs => inputs.map(init =>
+      document.querySelector('.stage').dispatchEvent(
+        new WheelEvent('wheel', {cancelable:true,deltaY:120,...init}))), inputs);
+    // A quick change of direction should undo just the last notch.
+    await nativeScroll([-1,-1,1].map(deltaY => ({deltaMode:1,deltaY})));
+    await land('desk');
+    // A burst can queue the end, but must not hand off halfway there.
+    assert.deepEqual(await nativeScroll([{}, {}, {}, {}]), [false,false,false,false]);
+    await land('copied');
+    await page.mouse.wheel(0,-120);
+    await land('select');
+    const inputs = [{ctrlKey:true}, {shiftKey:true}, {deltaY:3}, {}, {deltaX:90}];
+    assert.deepEqual(await nativeScroll(inputs), inputs.map(() => true));
+  });
+
   test(engine.name() + ' navigation, story, demos and comparison', async t => {
     // On Windows the headless shell uses software WebGL. Use the actual GPU there.
     const browser = await engine.launch({headless: engine !== chromium || process.platform !== 'win32'});
@@ -198,6 +236,8 @@ test('reduced motion skips the 3D bundle and autoplay', async t => {
   const requests = [];
   page.on('request', request => requests.push(request.url()));
   await page.goto(file('index.html'));
+  assert.ok(await page.locator('.stage').evaluate(stage =>
+    stage.dispatchEvent(new WheelEvent('wheel', {deltaY:120,cancelable:true}))));
   await page.locator('nav a[href="#features"]').click();
   await page.locator('video').waitFor();
   assert.ok(await page.locator('video').evaluate(el => el.paused));
