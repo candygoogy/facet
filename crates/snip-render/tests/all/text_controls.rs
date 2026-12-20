@@ -5,7 +5,7 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::{centre, ids, inside, rect};
+use crate::common::{centre, default_accent, ids, inside, paint_offscreen, rect};
 use snip_draw::{Tool, default_style};
 use snip_geometry::{Point, PointF, Rect, RectF, Size};
 use snip_render::{
@@ -17,16 +17,6 @@ use snip_render::{
 use snip_text::{Line, QrKind, Recognised, Word, WordIndex, qr_label};
 
 const ACCENT: [u8; 4] = [0xd4, 0x78, 0x00, 0xff];
-
-/// Windows' default blue as the app passes it: AccentLight2 in the dark theme, AccentDark1
-/// in the light one.
-fn theme_accent(dark: bool) -> [u8; 4] {
-    if dark {
-        [0xff, 0xc2, 0x4c, 0xff]
-    } else {
-        [0xb8, 0x5f, 0x00, 0xff]
-    }
-}
 
 fn toolbar(kind: ToolbarKind, text: TextTools) -> Bar {
     markup_toolbar(
@@ -333,11 +323,19 @@ fn word(text: &str, left: f32, top: f32, w: f32, h: f32) -> Word {
     }
 }
 
-/// Three words on a light picture shown at 150 %, the middle one selected.
-fn text_layer_picture() -> snip_geometry::Bitmap {
+fn picture(name: &str, size: Size, grey: u8, paint: impl FnOnce(&mut snip_render::Painter<'_>)) {
     let r = Renderer::new(Backend::Software).unwrap();
+    let result = paint_offscreen(&r, size, |p| {
+        p.clear([grey, grey, grey, 0xff]);
+        paint(p);
+    });
+    assert_picture(name, &result);
+}
+
+/// Three words on a light picture shown at 150 %, the middle one selected.
+#[test]
+fn text_layer_picture_test() {
     let size = Size { w: 320, h: 120 };
-    let mut t = r.offscreen(size).unwrap();
     let rec = Recognised {
         lines: vec![Line {
             words: vec![
@@ -352,24 +350,16 @@ fn text_layer_picture() -> snip_geometry::Bitmap {
         scale: 1.5,
         offset: PointF { x: 20.0, y: 10.0 },
     };
-    let mut p = t.begin().unwrap();
-    p.clear([0xf0, 0xf0, 0xf0, 0xff]);
-    let lines = WordLines::of(&rec);
-    paint_text_layer(&mut p, &rec, &lines, Some((mid, mid)), view, ACCENT);
-    p.finish().unwrap();
-    t.read_back().unwrap()
-}
-
-#[test]
-fn text_layer_picture_test() {
-    assert_picture("text-layer", &text_layer_picture());
+    picture("text-layer", size, 0xf0, |p| {
+        let lines = WordLines::of(&rec);
+        paint_text_layer(p, &rec, &lines, Some((mid, mid)), view, ACCENT);
+    });
 }
 
 /// A link's chip in the dark theme (Open link hovered) over a light theme's, on a mid-grey.
-fn qr_chip_picture() -> snip_geometry::Bitmap {
-    let r = Renderer::new(Backend::Software).unwrap();
+#[test]
+fn qr_chip_link_picture() {
     let size = Size { w: 480, h: 200 };
-    let mut t = r.offscreen(size).unwrap();
     let bounds = rect(0, 0, size.w as i32, size.h as i32);
     let label = qr_label("https://example.com/menu");
     let dark = qr_chip(
@@ -388,99 +378,79 @@ fn qr_chip_picture() -> snip_geometry::Bitmap {
         QrKind::Link,
         1,
     );
-    let mut p = t.begin().unwrap();
-    p.clear([0x80, 0x80, 0x80, 0xff]);
-    paint_chip(
-        &mut p,
-        &dark,
-        Some(ControlId::QrPrimary(0)),
-        true,
-        theme_accent(true),
-    );
-    paint_chip(&mut p, &light, None, false, theme_accent(false));
-    p.finish().unwrap();
-    t.read_back().unwrap()
-}
-
-#[test]
-fn qr_chip_link_picture() {
-    assert_picture("qr-chip-link", &qr_chip_picture());
+    picture("qr-chip-link", size, 0x80, |p| {
+        paint_chip(
+            p,
+            &dark,
+            Some(ControlId::QrPrimary(0)),
+            true,
+            default_accent(true),
+        );
+        paint_chip(p, &light, None, false, default_accent(false));
+    });
 }
 
 /// An email's chip and a text's (copy-only, Copy hovered), dark on the left and light on
 /// the right, on a mid-grey.
-fn qr_chip_kinds_picture() -> snip_geometry::Bitmap {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 800, h: 200 };
-    let mut t = r.offscreen(size).unwrap();
-    let mut p = t.begin().unwrap();
-    p.clear([0x80, 0x80, 0x80, 0xff]);
-    for (dark, x) in [(true, 0), (false, 400)] {
-        let bounds = rect(x, 0, x + 400, size.h as i32);
-        let mid = x + 200;
-        let email = qr_chip(
-            rect(mid - 40, 4, mid + 40, 44),
-            bounds,
-            100,
-            qr_label("mailto:anna@example.com"),
-            QrKind::Email,
-            0,
-        );
-        let text = qr_chip(
-            rect(mid - 40, 100, mid + 40, 140),
-            bounds,
-            100,
-            qr_label("WIFI:T:WPA;S:Example;P:secret;;"),
-            QrKind::Text,
-            1,
-        );
-        paint_chip(&mut p, &email, None, dark, theme_accent(dark));
-        paint_chip(
-            &mut p,
-            &text,
-            Some(ControlId::QrCopy(1)),
-            dark,
-            theme_accent(dark),
-        );
-    }
-    p.finish().unwrap();
-    t.read_back().unwrap()
-}
-
 #[test]
 fn qr_chip_kinds_picture_test() {
-    assert_picture("qr-chip-kinds", &qr_chip_kinds_picture());
-}
-
-/// A link's chip on a mid-grey in theme `dark`, its copy button showing the check when
-/// `copied`; with the chip.
-fn qr_chip_copied_picture(dark: bool, copied: bool) -> (snip_geometry::Bitmap, snip_render::Chip) {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 480, h: 100 };
-    let bounds = rect(0, 0, size.w as i32, size.h as i32);
-    let label = qr_label("https://example.com/menu");
-    let mut chip = qr_chip(rect(200, 4, 280, 44), bounds, 100, label, QrKind::Link, 0);
-    chip.copy.copied = copied;
-    let mut t = r.offscreen(size).unwrap();
-    let mut p = t.begin().unwrap();
-    p.clear([0x80, 0x80, 0x80, 0xff]);
-    paint_chip(&mut p, &chip, None, dark, theme_accent(dark));
-    p.finish().unwrap();
-    (t.read_back().unwrap(), chip)
+    let size = Size { w: 800, h: 200 };
+    picture("qr-chip-kinds", size, 0x80, |p| {
+        for (dark, x) in [(true, 0), (false, 400)] {
+            let bounds = rect(x, 0, x + 400, size.h as i32);
+            let mid = x + 200;
+            let email = qr_chip(
+                rect(mid - 40, 4, mid + 40, 44),
+                bounds,
+                100,
+                qr_label("mailto:anna@example.com"),
+                QrKind::Email,
+                0,
+            );
+            let text = qr_chip(
+                rect(mid - 40, 100, mid + 40, 140),
+                bounds,
+                100,
+                qr_label("WIFI:T:WPA;S:Example;P:secret;;"),
+                QrKind::Text,
+                1,
+            );
+            paint_chip(p, &email, None, dark, default_accent(dark));
+            paint_chip(
+                p,
+                &text,
+                Some(ControlId::QrCopy(1)),
+                dark,
+                default_accent(dark),
+            );
+        }
+    });
 }
 
 /// A QR chip shows what its Copy copies, so Copy confirms a copy in place as the picker's
 /// bar does: the check on the button, nothing else changing, its tooltip "Copied".
 #[test]
 fn a_qr_chip_s_copy_confirms_a_copy_with_the_check() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let bounds = rect(0, 0, 480, 100);
+    let label = qr_label("https://example.com/menu");
+    let mut chip = qr_chip(rect(200, 4, 280, 44), bounds, 100, label, QrKind::Link, 0);
+    let button = chip.copy.rect;
     for dark in [false, true] {
-        let (plain, chip) = qr_chip_copied_picture(dark, false);
-        let (copied, marked) = qr_chip_copied_picture(dark, true);
-        let button = chip.copy.rect;
+        let paint = |chip: &snip_render::Chip| {
+            paint_offscreen(&r, bounds.size(), |p| {
+                p.clear([0x80, 0x80, 0x80, 0xff]);
+                paint_chip(p, chip, None, dark, default_accent(dark));
+            })
+        };
+        chip.copy.copied = false;
+        let plain = paint(&chip);
+        chip.copy.copied = true;
+        let copied = paint(&chip);
         assert!(crate::common::changed_only_in(&plain, &copied, button) > 10);
         let c = crate::common::glyph_contrast(&copied, button);
         assert!(c >= 3.0, "dark {dark}: contrast {c}");
-        let tip = chip_tooltip(&marked, ControlId::QrCopy(0), rect(0, 0, 480, 100)).unwrap();
+        let tip = chip_tooltip(&chip, ControlId::QrCopy(0), bounds).unwrap();
         assert_eq!(tip.text, snip_render::COPIED_TIP);
     }
 }
@@ -488,51 +458,43 @@ fn a_qr_chip_s_copy_confirms_a_copy_with_the_check() {
 /// The overlay toolbar with Scan text on and the Quick redact options open (email
 /// addresses on, phone numbers off, the phone row hovered), dark on the left, light on the
 /// right.
-fn redact_flyout_picture() -> snip_geometry::Bitmap {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 1568, h: 300 };
-    let mut t = r.offscreen(size).unwrap();
-    let style = default_style();
-    let mut p = t.begin().unwrap();
-    p.clear([0x80, 0x80, 0x80, 0xff]);
-    for (dark, x) in [(true, 8), (false, 792)] {
-        let bounds = rect(x - 8, 0, x + 776, size.h as i32);
-        let bar = markup_toolbar(
-            ToolbarKind::Overlay,
-            100,
-            Tool::Select,
-            &style,
-            true,
-            false,
-            TextTools::On,
-            RecordAction::Hidden,
-        )
-        .translate(x, 8);
-        let mut f = flyout(
-            FlyoutKind::Redact {
-                emails: true,
-                phones: false,
-            },
-            control_rect(&bar, ControlId::RedactOptions),
-            bounds,
-            100,
-            &style,
-        );
-        for c in &mut f.controls {
-            if c.id == ControlId::RedactPhones {
-                c.state = ControlState::Hovered;
-            }
-        }
-        paint_bar(&mut p, &bar, dark, ACCENT, None);
-        paint_flyout(&mut p, &f, dark, ACCENT, None, &Motion::SETTLED);
-    }
-    p.finish().unwrap();
-    t.read_back().unwrap()
-}
-
 #[test]
 fn redact_flyout_picture_test() {
-    assert_picture("redact-flyout", &redact_flyout_picture());
+    let size = Size { w: 1568, h: 300 };
+    let style = default_style();
+    picture("redact-flyout", size, 0x80, |p| {
+        for (dark, x) in [(true, 8), (false, 792)] {
+            let bounds = rect(x - 8, 0, x + 776, size.h as i32);
+            let bar = markup_toolbar(
+                ToolbarKind::Overlay,
+                100,
+                Tool::Select,
+                &style,
+                true,
+                false,
+                TextTools::On,
+                RecordAction::Hidden,
+            )
+            .translate(x, 8);
+            let mut f = flyout(
+                FlyoutKind::Redact {
+                    emails: true,
+                    phones: false,
+                },
+                control_rect(&bar, ControlId::RedactOptions),
+                bounds,
+                100,
+                &style,
+            );
+            for c in &mut f.controls {
+                if c.id == ControlId::RedactPhones {
+                    c.state = ControlState::Hovered;
+                }
+            }
+            paint_bar(p, &bar, dark, ACCENT, None);
+            paint_flyout(p, &f, dark, ACCENT, None, &Motion::SETTLED);
+        }
+    });
 }
 
 #[test]

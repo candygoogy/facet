@@ -4,7 +4,7 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::{monitor, p, rect};
+use crate::common::{monitor, p, paint_offscreen, rect};
 use snip_draw::{
     Blur, BlurLook, Color, Document, Object, Shape, ShapeKind, blur_feather, blur_reach,
     blur_sigma, pixel_block,
@@ -13,7 +13,7 @@ use snip_geometry::{
     Bitmap, Layout, Mode, Point, PointF, Pointer, Rect, RectF, Region, Selection, Size,
 };
 use snip_render::{
-    Backdrop, Backend, Backing, DrawingView, MarkupView, Motion, OverlayView, Renderer,
+    Backdrop, Backend, Backing, DrawingView, MarkupView, Motion, OverlayView, Renderer, Target,
     ViewTransform, assert_picture, capture_bar, flatten, paint_document, paint_underlay,
     paint_underlay_parts,
 };
@@ -159,35 +159,41 @@ fn pixelate_blocks_are_uniform() {
     }
 }
 
+fn pixelation(size: Size, area: Rect, strength: u8) -> Document {
+    doc(size, vec![blur(area.into(), BlurLook::Pixelate, strength)])
+}
+
+/// Blocks start at the rectangle's top left. The last row and column can be short.
+fn blocks(area: Rect, side: u32) -> impl Iterator<Item = (u32, u32, u32, u32)> {
+    let (right, bottom) = (area.right as u32, area.bottom as u32);
+    (area.top as u32..bottom)
+        .step_by(side as usize)
+        .flat_map(move |y| {
+            (area.left as u32..right)
+                .step_by(side as usize)
+                .map(move |x| (x, y, (x + side).min(right), (y + side).min(bottom)))
+        })
+}
+
 #[test]
 fn pixelate_averages_each_block_inside_the_rect() {
-    // Odd and even block sides, with blocks cut by the right and bottom edges: each block
-    // is the mean of its pixels inside the rectangle, aligned to its top left.
+    // Odd and even block sides, with blocks cut by the right and bottom edges.
     let r = Renderer::new(Backend::Software).unwrap();
     let size = Size { w: 140, h: 120 };
     let base = varied(size);
+    let area = rect(13, 7, 113, 90);
     for strength in [1u8, 2] {
-        let n = pixel_block(strength);
-        let (left, top, right, bottom) = (13u32, 7u32, 113u32, 90u32);
-        let d = doc(
-            size,
-            vec![blur(
-                rf(left as f32, top as f32, right as f32, bottom as f32),
-                BlurLook::Pixelate,
-                strength,
-            )],
-        );
-        let f = flat(&r, &base, &d);
-        for y in top..bottom {
-            for x in left..right {
-                let x0 = left + (x - left) / n * n;
-                let y0 = top + (y - top) / n * n;
-                let want = mean(&base, x0, y0, (x0 + n).min(right), (y0 + n).min(bottom));
-                let got = f.pixel(x, y).unwrap();
-                assert!(
-                    close(got, want, 1),
-                    "strength {strength} at {x},{y}: {got:?}, block mean {want:?}"
-                );
+        let f = flat(&r, &base, &pixelation(size, area, strength));
+        for (x0, y0, x1, y1) in blocks(area, pixel_block(strength)) {
+            let want = mean(&base, x0, y0, x1, y1);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let got = f.pixel(x, y).unwrap();
+                    assert!(
+                        close(got, want, 1),
+                        "strength {strength} at {x},{y}: {got:?}, block mean {want:?}"
+                    );
+                }
             }
         }
     }
@@ -505,8 +511,6 @@ fn pixelate_blocks_scale_with_the_view() {
         size,
         vec![blur(rf(0.0, 0.0, 54.0, 54.0), BlurLook::Pixelate, 1)],
     );
-    let mut t = r.offscreen(Size { w: 120, h: 120 }).unwrap();
-    let mut pt = t.begin().unwrap();
     let view = ViewTransform {
         scale: 2.0,
         offset: p(0.0, 0.0),
@@ -515,21 +519,12 @@ fn pixelate_blocks_scale_with_the_view() {
         image: &image,
         origin: Point { x: 0, y: 0 },
     };
-    pt.scaled(2.0, 0.0, 0.0, |pt| {
-        pt.bitmap(
-            &image,
-            Rect {
-                left: 0,
-                top: 0,
-                right: 60,
-                bottom: 60,
-            },
-            rf(0.0, 0.0, 60.0, 60.0),
-        );
+    let shown = paint_offscreen(&r, Size { w: 120, h: 120 }, |pt| {
+        pt.scaled(2.0, 0.0, 0.0, |pt| {
+            pt.bitmap(&image, rect(0, 0, 60, 60), rf(0.0, 0.0, 60.0, 60.0));
+        });
+        paint_document(pt, Some(&backing), &d, None, None, view);
     });
-    paint_document(&mut pt, Some(&backing), &d, None, None, view);
-    pt.finish().unwrap();
-    let shown = t.read_back().unwrap();
     let flat = flat(&r, &base, &d);
     for y in 0..108 {
         for x in 0..108 {
@@ -687,20 +682,6 @@ const MONITOR: Rect = Rect {
     bottom: H as i32,
 };
 
-fn selection(from: Point, to: Point) -> Selection {
-    let m = monitor(MONITOR, 100);
-    let mut s = Selection::new(
-        Mode::Rectangle,
-        Layout::new(vec![m]).unwrap(),
-        Vec::new(),
-        10,
-    );
-    for e in [Pointer::Down(from), Pointer::Move(to), Pointer::Up(to)] {
-        s.on_pointer(e);
-    }
-    s
-}
-
 fn drawing() -> Document {
     doc(
         Size { w: W, h: H },
@@ -731,53 +712,68 @@ fn compose(marks: &Bitmap, picture: &Bitmap) -> Bitmap {
     out
 }
 
-fn view<'a>(
-    sel: &'a Selection,
-    bar: &'a snip_render::Bar,
-    backdrop: &'a Backdrop,
-    d: &'a Document,
-    dirty: Option<&'a Rect>,
-) -> OverlayView<'a> {
-    OverlayView {
-        selection: sel,
-        bar,
-        strip: None,
-        focus: None,
-        monitor: MONITOR,
-        dim: 0.6,
-        size_label: None,
-        dark: true,
-        accent: [0xd4, 0x78, 0x00, 0xff],
-        motion: Motion::settled(),
-        backdrop,
-        transparency: false,
-        exiting: false,
-        markup: MarkupView {
-            drawing: Some(DrawingView {
-                doc: d,
-                in_progress: None,
-                hidden: None,
-                selected: None,
-                handle_scale: 1.0,
-                revision: 1,
-                dirty: dirty.map(std::slice::from_ref),
-            }),
-            flyout: None,
-            toast: None,
-            notice: None,
-            tooltip: None,
-            key_tips: None,
-            magnifier: None,
-            lens: None,
-            label_fade: None,
-            hint: None,
-            text: None,
-            chips: None,
-            extractor: None,
-            scan_glow: None,
-            snap_guides: None,
-            selection_on_marks: false,
-        },
+/// Paint a complete underlay or repaint a dirty part on the target chosen by the test.
+fn underlay(
+    r: &Renderer,
+    picture: &Bitmap,
+    bounds: Rect,
+) -> impl Fn(&mut Target, &Document, Option<Rect>) {
+    let image = r.image(picture).unwrap();
+    let backdrop = Backdrop::new(0.6);
+    let m = monitor(MONITOR, 100);
+    let bar = capture_bar(&m, Mode::Rectangle, true, false, false, false);
+    let mut selection = Selection::new(
+        Mode::Rectangle,
+        Layout::new(vec![m]).unwrap(),
+        Vec::new(),
+        10,
+    );
+    let from = Point {
+        x: bounds.left,
+        y: bounds.top,
+    };
+    let to = Point {
+        x: bounds.right,
+        y: bounds.bottom,
+    };
+    for e in [Pointer::Down(from), Pointer::Move(to), Pointer::Up(to)] {
+        selection.on_pointer(e);
+    }
+    move |target: &mut Target, d: &Document, part: Option<Rect>| {
+        let view = OverlayView {
+            selection: &selection,
+            bar: &bar,
+            strip: None,
+            focus: None,
+            monitor: MONITOR,
+            dim: 0.6,
+            size_label: None,
+            dark: true,
+            accent: [0xd4, 0x78, 0x00, 0xff],
+            motion: Motion::settled(),
+            backdrop: &backdrop,
+            transparency: false,
+            exiting: false,
+            markup: MarkupView {
+                drawing: Some(DrawingView {
+                    doc: d,
+                    in_progress: None,
+                    hidden: None,
+                    selected: None,
+                    handle_scale: 1.0,
+                    revision: 1,
+                    dirty: part.as_ref().map(std::slice::from_ref),
+                }),
+                ..Default::default()
+            },
+        };
+        let mut pt = target.begin().unwrap();
+        if let Some(rect) = part {
+            paint_underlay_parts(&mut pt, &image, &view, &[rect]);
+        } else {
+            paint_underlay(&mut pt, &image, &view);
+        }
+        pt.finish().unwrap();
     }
 }
 
@@ -785,18 +781,12 @@ fn view<'a>(
 fn screen_equals_flatten() {
     let r = Renderer::new(Backend::Software).unwrap();
     let picture = varied(Size { w: W, h: H });
-    let image = r.image(&picture).unwrap();
-    let backdrop = Backdrop::new(0.6);
-    let m = monitor(MONITOR, 100);
-    let bar = capture_bar(&m, Mode::Rectangle, true, false, false, false);
-    let sel = selection(Point { x: 40, y: 60 }, Point { x: 360, y: 260 });
-    let d = drawing();
-    let mut t = r.offscreen(Size { w: W, h: H }).unwrap();
-    let mut pt = t.begin().unwrap();
-    paint_underlay(&mut pt, &image, &view(&sel, &bar, &backdrop, &d, None));
-    pt.finish().unwrap();
-    let screen = compose(&t.read_back().unwrap(), &picture);
     let out = rect(40, 60, 360, 260);
+    let paint = underlay(&r, &picture, out);
+    let d = drawing();
+    let mut t = r.offscreen(picture.size).unwrap();
+    paint(&mut t, &d, None);
+    let screen = compose(&t.read_back().unwrap(), &picture);
     let f = flatten(&r, &picture, &d, Point { x: 0, y: 0 }, &Region::Rect(out)).unwrap();
     let mut compared = 0;
     for y in out.top..out.bottom {
@@ -820,32 +810,17 @@ fn a_part_repainted_over_blurs_matches_the_whole() {
     // frame painted whole.
     let r = Renderer::new(Backend::Software).unwrap();
     let picture = varied(Size { w: W, h: H });
-    let image = r.image(&picture).unwrap();
-    let backdrop = Backdrop::new(0.6);
-    let m = monitor(MONITOR, 100);
-    let bar = capture_bar(&m, Mode::Rectangle, true, false, false, false);
-    let sel = selection(Point { x: 40, y: 60 }, Point { x: 360, y: 260 });
+    let paint = underlay(&r, &picture, rect(40, 60, 360, 260));
     let before = drawing();
     let mut after = before.clone();
     after.add(line(p(150.0, 150.0), p(250.0, 150.0), BLUE, 4.0));
     let part = rect(146, 146, 254, 154);
-    let mut t = r.offscreen(Size { w: W, h: H }).unwrap();
-    let mut pt = t.begin().unwrap();
-    paint_underlay(&mut pt, &image, &view(&sel, &bar, &backdrop, &before, None));
-    pt.finish().unwrap();
-    let mut pt = t.begin().unwrap();
-    paint_underlay_parts(
-        &mut pt,
-        &image,
-        &view(&sel, &bar, &backdrop, &after, Some(&part)),
-        &[part],
-    );
-    pt.finish().unwrap();
+    let mut t = r.offscreen(picture.size).unwrap();
+    paint(&mut t, &before, None);
+    paint(&mut t, &after, Some(part));
     let partial = t.read_back().unwrap();
-    let mut fresh = r.offscreen(Size { w: W, h: H }).unwrap();
-    let mut pt = fresh.begin().unwrap();
-    paint_underlay(&mut pt, &image, &view(&sel, &bar, &backdrop, &after, None));
-    pt.finish().unwrap();
+    let mut fresh = r.offscreen(picture.size).unwrap();
+    paint(&mut fresh, &after, None);
     let whole = fresh.read_back().unwrap();
     for y in 0..H {
         for x in 0..W {
@@ -861,82 +836,47 @@ fn large_pixelate_averages_blocks_and_matches_partial_repaint() {
     // odd, even and maximum block sides with cut right/bottom edges, partial dirty-tile
     // repaints, and `trim()` releasing the intermediate bitmap.
     let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 400, h: 300 };
+    let size = Size { w: W, h: H };
     let base = varied(size);
-    let (left, top, right, bottom) = (23u32, 17u32, 348u32, 262u32);
+    let area = rect(23, 17, 348, 262);
     for strength in [1u8, 2, 10] {
-        let n = pixel_block(strength);
-        let d = doc(
-            size,
-            vec![blur(
-                rf(left as f32, top as f32, right as f32, bottom as f32),
-                BlurLook::Pixelate,
-                strength,
-            )],
-        );
-        let f = flat(&r, &base, &d);
-        for by in (top..bottom).step_by(n as usize) {
-            for bx in (left..right).step_by(n as usize) {
-                let x1 = (bx + n).min(right);
-                let y1 = (by + n).min(bottom);
-                let want = mean(&base, bx, by, x1, y1);
-                let first = f.pixel(bx, by).unwrap();
-                assert!(
-                    close(first, want, 1),
-                    "strength {strength} block {bx},{by}: got {first:?}, mean {want:?}"
-                );
-                for y in [by, y1 - 1] {
-                    for x in [bx, x1 - 1] {
-                        assert_eq!(
-                            f.pixel(x, y),
-                            Some(first),
-                            "strength {strength} uniform block {bx},{by} at {x},{y}"
-                        );
-                    }
+        let f = flat(&r, &base, &pixelation(size, area, strength));
+        for (bx, by, x1, y1) in blocks(area, pixel_block(strength)) {
+            let want = mean(&base, bx, by, x1, y1);
+            let first = f.pixel(bx, by).unwrap();
+            assert!(
+                close(first, want, 1),
+                "strength {strength} block {bx},{by}: got {first:?}, mean {want:?}"
+            );
+            for y in [by, y1 - 1] {
+                for x in [bx, x1 - 1] {
+                    assert_eq!(
+                        f.pixel(x, y),
+                        Some(first),
+                        "strength {strength} uniform block {bx},{by} at {x},{y}"
+                    );
                 }
             }
         }
     }
 
-    // Cached partial repaint over a large pixelate box matches a full paint, and `trim()`
+    // Cached partial repaint over a large pixelate box matches a full paint, and trim
     // releases the 16-bit float intermediate bitmap too.
-    let image = r.image(&base).unwrap();
-    let backdrop = Backdrop::new(0.6);
-    let m = monitor(MONITOR, 100);
-    let bar = capture_bar(&m, Mode::Rectangle, true, false, false, false);
-    let sel = selection(Point { x: 10, y: 10 }, Point { x: 390, y: 290 });
-    let before = doc(
-        size,
-        vec![blur(
-            rf(left as f32, top as f32, right as f32, bottom as f32),
-            BlurLook::Pixelate,
-            4,
-        )],
-    );
+    let paint = underlay(&r, &base, rect(10, 10, 390, 290));
+    let before = pixelation(size, area, 4);
     let mut after = before.clone();
     after.add(line(p(100.0, 120.0), p(280.0, 120.0), BLUE, 4.0));
     let part = rect(96, 116, 284, 124);
     let mut t = r.offscreen(size).unwrap();
-    let mut pt = t.begin().unwrap();
-    paint_underlay(&mut pt, &image, &view(&sel, &bar, &backdrop, &before, None));
-    pt.finish().unwrap();
+    paint(&mut t, &before, None);
     assert!(t.kept().0 > 0);
-    let mut pt = t.begin().unwrap();
-    paint_underlay_parts(
-        &mut pt,
-        &image,
-        &view(&sel, &bar, &backdrop, &after, Some(&part)),
-        &[part],
-    );
-    pt.finish().unwrap();
+    paint(&mut t, &after, Some(part));
     let partial = t.read_back().unwrap();
     t.trim();
     assert_eq!(t.kept(), (0, 0));
 
     let mut fresh = r.offscreen(size).unwrap();
-    let mut pt = fresh.begin().unwrap();
-    paint_underlay(&mut pt, &image, &view(&sel, &bar, &backdrop, &after, None));
-    pt.finish().unwrap();
+    paint(&mut fresh, &after, None);
     let whole = fresh.read_back().unwrap();
     for y in 0..H {
         for x in 0..W {
@@ -954,33 +894,16 @@ fn large_pixelate_tiled_repaint_from_blank_recomputes_and_matches_flatten() {
     let r = Renderer::new(Backend::Software).unwrap();
     let size = Size { w: W, h: H };
     let base = varied(size);
-    let image = r.image(&base).unwrap();
-    let backdrop = Backdrop::new(0.6);
-    let m = monitor(MONITOR, 100);
-    let bar = capture_bar(&m, Mode::Rectangle, true, false, false, false);
-    let sel = selection(Point { x: 10, y: 10 }, Point { x: 390, y: 290 });
+    let paint = underlay(&r, &base, rect(10, 10, 390, 290));
 
     // Record empty underlay so we only compare pixels belonging to the blur itself.
     let mut chrome_target = r.offscreen(size).unwrap();
-    let mut pt = chrome_target.begin().unwrap();
-    paint_underlay(
-        &mut pt,
-        &image,
-        &view(&sel, &bar, &backdrop, &Document::new(size), None),
-    );
-    pt.finish().unwrap();
+    paint(&mut chrome_target, &Document::new(size), None);
     let chrome = chrome_target.read_back().unwrap();
 
     let (x0, y0, bw, bh) = (29i32, 21i32, 325i32, 245i32); // area = 79,625 > 16,384
     for strength in [1u8, 4, 10] {
-        let d = doc(
-            size,
-            vec![blur(
-                rf(x0 as f32, y0 as f32, (x0 + bw) as f32, (y0 + bh) as f32),
-                BlurLook::Pixelate,
-                strength,
-            )],
-        );
+        let d = pixelation(size, rect(x0, y0, x0 + bw, y0 + bh), strength);
         let expected = flat(&r, &base, &d);
 
         // Start from a fresh blank target so nothing is served from a full-frame blur cache.
@@ -998,14 +921,7 @@ fn large_pixelate_tiled_repaint_from_blank_recomputes_and_matches_flatten() {
                     right: (left + 43).min(x0 + bw),
                     bottom: (top + 37).min(y0 + bh),
                 };
-                let mut pt = target.begin().unwrap();
-                paint_underlay_parts(
-                    &mut pt,
-                    &image,
-                    &view(&sel, &bar, &backdrop, &d, Some(&part)),
-                    &[part],
-                );
-                pt.finish().unwrap();
+                paint(&mut target, &d, Some(part));
                 tiles += 1;
             }
         }

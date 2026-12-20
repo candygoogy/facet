@@ -920,40 +920,33 @@ mod tests {
         let panel = rect(3446, 1965, 3719, 2070);
         let icon_a = rect(3458, 1977, 3506, 2025);
         let icon_b = rect(3512, 1977, 3560, 2025);
-        let parts = [island, panel, icon_a, icon_b];
-        assert_eq!(shown_bounds(window, parts), Some(panel));
+        let check = |parts: &[Rect], expected| {
+            assert_eq!(
+                shown_bounds(window, parts.iter().copied()),
+                expected,
+                "parts={parts:?}"
+            );
+        };
+        check(&[island, panel, icon_a, icon_b], Some(panel));
         // Parts only (no panel element): their union, clipped to the window.
         let spill = rect(3700, 2050, 3800, 2100);
-        assert_eq!(
-            shown_bounds(window, [island, icon_a, spill]),
-            Some(rect(3458, 1977, 3737, 2088))
-        );
-    }
+        check(&[island, icon_a, spill], Some(rect(3458, 1977, 3737, 2088)));
 
-    #[test]
-    fn a_flyout_without_smaller_parts_keeps_its_bounds() {
-        let window = rect(3386, 1917, 3737, 2088);
-        assert_eq!(shown_bounds(window, []), None);
-        assert_eq!(shown_bounds(window, [window, rect(0, 0, 4000, 2200)]), None);
-        // Off the window, empty, or too small to be a zone.
-        assert_eq!(
-            shown_bounds(
-                window,
-                [
-                    rect(0, 0, 100, 100),
-                    Rect::default(),
-                    rect(3400, 1930, 3402, 1932)
-                ]
-            ),
-            None
+        // No smaller panel, or only off-window, empty or tiny parts.
+        check(&[], None);
+        check(&[window, rect(0, 0, 4000, 2200)], None);
+        check(
+            &[
+                rect(0, 0, 100, 100),
+                Rect::default(),
+                rect(3400, 1930, 3402, 1932),
+            ],
+            None,
         );
         // Parts that together span the window.
-        assert_eq!(
-            shown_bounds(
-                window,
-                [rect(3386, 1917, 3600, 2088), rect(3600, 1917, 3737, 2088)]
-            ),
-            None
+        check(
+            &[rect(3386, 1917, 3600, 2088), rect(3600, 1917, 3737, 2088)],
+            None,
         );
     }
 }

@@ -4,7 +4,9 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::{default_accent, ids, inside, rect, write_readme_still};
+use crate::common::{
+    default_accent, ids, inside, on_grey, paint_offscreen, rect, write_readme_still,
+};
 use snip_draw::{BlurToolLook, PALETTE, ShapeKind, Tool, default_style};
 use snip_geometry::{Mode, Monitor, MonitorId, Point, Rect, Size};
 use snip_render::{
@@ -429,43 +431,40 @@ fn tooltip_texts_match_the_reference() {
     assert_eq!(text(&bar, ControlId::Select), "Select (Ctrl + W)");
 }
 
-/// Both bars with Select chosen, on a mid-grey.
-fn select_button_picture(dark: bool) -> snip_geometry::Bitmap {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 720, h: 120 };
-    let mut t = r.offscreen(size).unwrap();
-    let accent = [0xd4, 0x78, 0x00, 0xff];
-    let over = toolbar(ToolbarKind::Overlay, Tool::Select, true, false).translate(8, 8);
-    let ed = toolbar(ToolbarKind::Editor, Tool::Select, false, true).translate(8, 64);
-    let mut p = t.begin().unwrap();
-    p.clear(if dark {
-        [0x40, 0x40, 0x40, 0xff]
-    } else {
-        [0xc0, 0xc0, 0xc0, 0xff]
-    });
-    paint_bar(&mut p, &over, dark, accent, None);
-    paint_bar(&mut p, &ed, dark, accent, None);
-    p.finish().unwrap();
-    t.read_back().unwrap()
+const ACCENT: [u8; 4] = [0xd4, 0x78, 0x00, 0xff];
+
+/// Paint both themes on separate targets with the same controls.
+fn pictures(
+    r: &Renderer,
+    name: &str,
+    size: Size,
+    paint: impl Fn(&mut snip_render::Painter<'_>, bool),
+) {
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let picture = on_grey(r, size, dark, |p| paint(p, dark));
+        assert_picture(&format!("{name}-{theme}"), &picture);
+    }
 }
 
 #[test]
 fn select_button_picture_dark_and_light() {
-    assert_picture("select-button-dark", &select_button_picture(true));
-    assert_picture("select-button-light", &select_button_picture(false));
+    let r = Renderer::new(Backend::Software).unwrap();
+    let over = toolbar(ToolbarKind::Overlay, Tool::Select, true, false).translate(8, 8);
+    let ed = toolbar(ToolbarKind::Editor, Tool::Select, false, true).translate(8, 64);
+    pictures(&r, "select-button", Size { w: 720, h: 120 }, |p, dark| {
+        paint_bar(p, &over, dark, ACCENT, None);
+        paint_bar(p, &ed, dark, ACCENT, None);
+    });
 }
 
 /// The overlay toolbar with the pen flyout open, the editor toolbar with the shapes flyout,
-/// and a tooltip, on a mid-grey, in one theme at one scale.
-fn controls_picture(dark: bool, scale: u32) -> snip_geometry::Bitmap {
-    let r = Renderer::new(Backend::Software).unwrap();
+/// and a tooltip, on a mid-grey, in both themes at one scale.
+fn controls_pictures(r: &Renderer, scale: u32) {
     let px = |dip: i32| dip * scale as i32 / 100;
     let size = Size {
         w: px(720) as u32,
         h: px(420) as u32,
     };
-    let mut t = r.offscreen(size).unwrap();
-    let accent = [0xd4, 0x78, 0x00, 0xff];
     let style = default_style();
     let bounds = rect(0, 0, size.w as i32, size.h as i32);
     let over = markup_toolbar(
@@ -505,100 +504,62 @@ fn controls_picture(dark: bool, scale: u32) -> snip_geometry::Bitmap {
         &style,
     );
     let tip = tooltip_for(&ed, ControlId::Undo, bounds).unwrap();
-    let mut p = t.begin().unwrap();
-    p.clear(if dark {
-        [0x40, 0x40, 0x40, 0xff]
-    } else {
-        [0xc0, 0xc0, 0xc0, 0xff]
-    });
-    paint_bar(&mut p, &over, dark, accent, None);
-    paint_bar(&mut p, &ed, dark, accent, Some(ControlId::Redo));
-    paint_flyout(&mut p, &pen, dark, accent, None, &Motion::SETTLED);
-    paint_flyout(&mut p, &shapes, dark, accent, None, &Motion::SETTLED);
-    paint_tooltip(&mut p, &tip, dark, scale, 1.0);
-    p.finish().unwrap();
-    t.read_back().unwrap()
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let picture = on_grey(r, size, dark, |p| {
+            paint_bar(p, &over, dark, ACCENT, None);
+            paint_bar(p, &ed, dark, ACCENT, Some(ControlId::Redo));
+            paint_flyout(p, &pen, dark, ACCENT, None, &Motion::SETTLED);
+            paint_flyout(p, &shapes, dark, ACCENT, None, &Motion::SETTLED);
+            paint_tooltip(p, &tip, dark, scale, 1.0);
+        });
+        assert_picture(&format!("markup-{theme}-{scale}"), &picture);
+    }
 }
 
 #[test]
 fn toolbar_and_flyout_pictures() {
-    for (dark, theme) in [(true, "dark"), (false, "light")] {
-        for scale in [100, 150] {
-            assert_picture(
-                &format!("markup-{theme}-{scale}"),
-                &controls_picture(dark, scale),
-            );
-        }
+    let r = Renderer::new(Backend::Software).unwrap();
+    for scale in [100, 150] {
+        controls_pictures(&r, scale);
     }
 }
 
-/// The overlay toolbar with Blur active and its flyout open, on a mid-grey.
-fn blur_flyout_picture(dark: bool, look: BlurToolLook) -> snip_geometry::Bitmap {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 600, h: 260 };
-    let mut t = r.offscreen(size).unwrap();
-    let accent = [0xd4, 0x78, 0x00, 0xff];
-    let mut style = default_style();
-    style.blur.look = look;
-    let bounds = rect(0, 0, size.w as i32, size.h as i32);
-    let bar = markup_toolbar(
-        ToolbarKind::Overlay,
-        100,
-        Tool::Blur,
-        &style,
-        true,
-        false,
-        TextTools::Hidden,
-        RecordAction::Hidden,
-    )
-    .translate(8, 8);
-    let f = flyout(
-        FlyoutKind::Blur,
-        anchor_of(&bar, ControlId::Blur),
-        bounds,
-        100,
-        &style,
-    );
-    let mut p = t.begin().unwrap();
-    p.clear(if dark {
-        [0x40, 0x40, 0x40, 0xff]
-    } else {
-        [0xc0, 0xc0, 0xc0, 0xff]
-    });
-    paint_bar(&mut p, &bar, dark, accent, None);
-    paint_flyout(&mut p, &f, dark, accent, None, &Motion::SETTLED);
-    p.finish().unwrap();
-    t.read_back().unwrap()
-}
-
+/// The overlay toolbar with Blur active and its flyout open.
 #[test]
 fn blur_flyout_pictures() {
-    assert_picture(
-        "flyout-blur-dark",
-        &blur_flyout_picture(true, BlurToolLook::Blur),
-    );
-    assert_picture(
-        "flyout-blur-light",
-        &blur_flyout_picture(false, BlurToolLook::Blur),
-    );
-    // With Pixelate the slider sets the block size, "Pixel size".
-    assert_picture(
-        "flyout-pixelate-dark",
-        &blur_flyout_picture(true, BlurToolLook::Pixelate),
-    );
-    assert_picture(
-        "flyout-pixelate-light",
-        &blur_flyout_picture(false, BlurToolLook::Pixelate),
-    );
-    // Black box has no strength, so no slider.
-    assert_picture(
-        "flyout-blackbox-dark",
-        &blur_flyout_picture(true, BlurToolLook::BlackBox),
-    );
-    assert_picture(
-        "flyout-blackbox-light",
-        &blur_flyout_picture(false, BlurToolLook::BlackBox),
-    );
+    let r = Renderer::new(Backend::Software).unwrap();
+    let bounds = rect(0, 0, 600, 260);
+    // Pixelate labels its slider "Pixel size". Black box has no strength slider.
+    for (name, look) in [
+        ("flyout-blur", BlurToolLook::Blur),
+        ("flyout-pixelate", BlurToolLook::Pixelate),
+        ("flyout-blackbox", BlurToolLook::BlackBox),
+    ] {
+        let mut style = default_style();
+        style.blur.look = look;
+        let bar = markup_toolbar(
+            ToolbarKind::Overlay,
+            100,
+            Tool::Blur,
+            &style,
+            true,
+            false,
+            TextTools::Hidden,
+            RecordAction::Hidden,
+        )
+        .translate(8, 8);
+        let f = flyout(
+            FlyoutKind::Blur,
+            anchor_of(&bar, ControlId::Blur),
+            bounds,
+            100,
+            &style,
+        );
+        pictures(&r, name, bounds.size(), |p, dark| {
+            paint_bar(p, &bar, dark, ACCENT, None);
+            paint_flyout(p, &f, dark, ACCENT, None, &Motion::SETTLED);
+        });
+    }
 }
 
 #[test]
@@ -678,36 +639,20 @@ fn buttons_with_a_flyout_show_a_chevron() {
     // A small down chevron at the bottom right of every tool
     // button that opens a flyout, on both bars; none on the others.
     let r = Renderer::new(Backend::Software).unwrap();
-    let accent = [0xd4, 0x78, 0x00, 0xff];
-    for kind in [ToolbarKind::Overlay, ToolbarKind::Editor] {
+    for (kind, tool) in [
+        (ToolbarKind::Overlay, Tool::Crop),
+        (ToolbarKind::Editor, Tool::Select),
+    ] {
+        let bar = toolbar(kind, tool, true, true).translate(8, 8);
+        let size = Size {
+            w: (bar.rect.right + 8) as u32,
+            h: (bar.rect.bottom + 8) as u32,
+        };
         for dark in [true, false] {
-            // No tool checked, so no button has a fill.
-            let bar = toolbar(kind, Tool::Crop, true, true).translate(8, 8);
-            let bar = if kind == ToolbarKind::Editor {
-                markup_toolbar(
-                    kind,
-                    100,
-                    Tool::Select,
-                    &default_style(),
-                    true,
-                    true,
-                    TextTools::Hidden,
-                    RecordAction::Hidden,
-                )
-                .translate(8, 8)
-            } else {
-                bar
-            };
-            let size = Size {
-                w: (bar.rect.right + 8) as u32,
-                h: (bar.rect.bottom + 8) as u32,
-            };
-            let mut t = r.offscreen(size).unwrap();
-            let mut p = t.begin().unwrap();
-            p.clear([0x40, 0x40, 0x40, 0xff]);
-            paint_bar(&mut p, &bar, dark, accent, None);
-            p.finish().unwrap();
-            let picture = t.read_back().unwrap();
+            let picture = paint_offscreen(&r, size, |p| {
+                p.clear([0x40, 0x40, 0x40, 0xff]);
+                paint_bar(p, &bar, dark, ACCENT, None);
+            });
             // The panel's own colour at a spot of it no button covers.
             let background = picture
                 .pixel(
@@ -769,42 +714,27 @@ fn a_flyout_slides_in_from_the_toolbars_side() {
     assert!(flyout_offset(&above, 0.5) > 0.0 && flyout_offset(&above, 0.5) < 8.0);
 }
 
-/// The pen flyout half way into its opening, on a mid-grey.
-fn opening_picture(dark: bool) -> snip_geometry::Bitmap {
+/// The pen flyout halfway through its opening.
+#[test]
+fn a_flyout_half_open_is_faded_and_raised() {
     let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 600, h: 380 };
-    let mut t = r.offscreen(size).unwrap();
-    let accent = [0xd4, 0x78, 0x00, 0xff];
-    let style = default_style();
-    let bounds = rect(0, 0, size.w as i32, size.h as i32);
+    let bounds = rect(0, 0, 600, 380);
     let bar = toolbar(ToolbarKind::Overlay, Tool::Pen, false, false).translate(8, 8);
     let f = flyout(
         FlyoutKind::Pen,
         anchor_of(&bar, ControlId::Pen),
         bounds,
         100,
-        &style,
+        &default_style(),
     );
     let half = Motion {
         flyout_reveal: Some(0.5),
         ..Motion::SETTLED
     };
-    let mut p = t.begin().unwrap();
-    p.clear(if dark {
-        [0x40, 0x40, 0x40, 0xff]
-    } else {
-        [0xc0, 0xc0, 0xc0, 0xff]
+    pictures(&r, "flyout-opening", bounds.size(), |p, dark| {
+        paint_bar(p, &bar, dark, ACCENT, None);
+        paint_flyout(p, &f, dark, ACCENT, None, &half);
     });
-    paint_bar(&mut p, &bar, dark, accent, None);
-    paint_flyout(&mut p, &f, dark, accent, None, &half);
-    p.finish().unwrap();
-    t.read_back().unwrap()
-}
-
-#[test]
-fn a_flyout_half_open_is_faded_and_raised() {
-    assert_picture("flyout-opening-dark", &opening_picture(true));
-    assert_picture("flyout-opening-light", &opening_picture(false));
 }
 
 /// A picture of one colour, `[b, g, r, a]`.

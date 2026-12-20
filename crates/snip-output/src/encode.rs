@@ -1148,30 +1148,30 @@ pub(crate) mod tests {
             [200, 5, 90, 60],
             [1, 2, 3, 254],
         ];
-        // Every way to fill a group of four from the six kinds, then one transparent pixel
-        // (so that no slice of it is wholly opaque) and up to three pixels more.
-        let mut bgra = Vec::new();
+        // A transparent first pixel, all four-pixel groups from the six kinds and 0..=3
+        // trailing pixels. Every shorter case is a prefix of the longest one.
+        let mut pixels = vec![[0u8; 4]];
         for n in 0..6usize.pow(4) {
             for place in 0..4 {
-                bgra.extend_from_slice(&kinds[n / 6usize.pow(place) % 6]);
+                pixels.push(kinds[n / 6usize.pow(place) % 6]);
             }
         }
+        let groups = pixels.len();
+        pixels.extend_from_slice(&kinds[..3]);
+        let expected: Vec<_> = pixels
+            .iter()
+            .map(|&px| {
+                let [b, g, r, a] = unpremultiply(px);
+                [r, g, b, a]
+            })
+            .collect();
+        let mut got = Vec::with_capacity(pixels.len());
         for tail in 0..4 {
-            let mut src = vec![0u8; 4];
-            src.extend_from_slice(&bgra);
-            src.extend(kinds.iter().take(tail).flatten());
-            let expected: Vec<u8> = src
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|&px| {
-                    let [b, g, r, a] = unpremultiply(px);
-                    [r, g, b, a]
-                })
-                .collect();
-            let mut got = vec![0xAA; src.len()];
-            to_rgba(&src, &mut got);
-            assert_eq!(got, expected, "tail {tail}");
+            let len = groups + tail;
+            got.clear();
+            got.resize(len, [0xAA; 4]);
+            to_rgba(pixels[..len].as_flattened(), got.as_flattened_mut());
+            assert_eq!(got, expected[..len], "tail {tail}");
         }
     }
 
@@ -1179,19 +1179,20 @@ pub(crate) mod tests {
     fn transparent_corners_take_one_pass_and_match_direct_rgba_encoding() {
         let w = 17;
         let h = BAND_ROWS * 3 + 1;
+        let mut b = opaque(w as u32, h as u32);
         for i in [0, w - 1, (h - 1) * w, w * h - 1] {
-            let mut b = opaque(w as u32, h as u32);
-            b.bgra[i * 4..i * 4 + 4].fill(0);
+            let corner = std::mem::take(&mut b.bgra.as_chunks_mut::<4>().0[i]);
             let bands = Cell::new(0);
             let fast = encode_png_fast(&b, || {
                 bands.set(bands.get() + 1);
                 false
             })
             .unwrap();
-            assert_eq!(bands.get(), h.div_ceil(BAND_ROWS));
+            assert_eq!(bands.get(), h.div_ceil(BAND_ROWS), "corner {i}");
             let rgba = |fast| encode_png_with(&b, fast, png::ColorType::Rgba, &|| false, None).ok();
-            assert_eq!(Some(fast), rgba(true));
-            assert_eq!(Some(encode_png(&b)), rgba(false));
+            assert_eq!(Some(fast), rgba(true), "corner {i} fast");
+            assert_eq!(Some(encode_png(&b)), rgba(false), "corner {i} default");
+            b.bgra.as_chunks_mut::<4>().0[i] = corner;
         }
     }
 
@@ -1386,18 +1387,15 @@ pub(crate) mod tests {
 
     #[test]
     fn empty_malformed_and_one_by_one_bitmaps_are_handled() {
-        let empty = Bitmap::new(Size { w: 0, h: 0 });
-        assert!(encode_png(&empty).is_empty());
-        assert!(encode_png_fast(&empty, || false).is_none());
-        assert!(encode_jpg(&empty, 90).is_empty());
-
         let bad = Bitmap {
             size: Size { w: 4, h: 4 },
             bgra: vec![0; 12],
         };
-        assert!(encode_png(&bad).is_empty());
-        assert!(encode_png_fast(&bad, || false).is_none());
-        assert!(encode_jpg(&bad, 90).is_empty());
+        for b in [Bitmap::new(Size { w: 0, h: 0 }), bad] {
+            assert!(encode_png(&b).is_empty(), "{:?}", b.size);
+            assert!(encode_png_fast(&b, || false).is_none(), "{:?}", b.size);
+            assert!(encode_jpg(&b, 90).is_empty(), "{:?}", b.size);
+        }
 
         for (px, want_colour) in [
             ([10, 20, 30, 255], png::ColorType::Rgb),
@@ -1678,24 +1676,17 @@ pub(crate) mod tests {
             [0, 0, 0, 0],
             [255, 128, 64, 255],
         ];
-        let src: Vec<u8> = block.into_iter().flatten().collect();
-        let mut got_rgba = vec![0xA5; src.len()];
-        to_rgba(&src, &mut got_rgba);
-        let want_rgba: Vec<u8> = block
-            .into_iter()
-            .flat_map(|p| {
-                let [b, g, r, a] = unpremultiply(p);
-                [r, g, b, a]
-            })
-            .collect();
+        let mut got_rgba = [[0xA5; 4]; 8];
+        to_rgba(block.as_flattened(), got_rgba.as_flattened_mut());
+        let want_rgba = block.map(|p| {
+            let [b, g, r, a] = unpremultiply(p);
+            [r, g, b, a]
+        });
         assert_eq!(got_rgba, want_rgba);
 
-        let mut got_premul = src.clone();
-        rgba_to_bgra_in_place(&mut got_premul);
-        let want_premul: Vec<u8> = block
-            .into_iter()
-            .flat_map(|p| premultiply([p[2], p[1], p[0], p[3]]))
-            .collect();
+        let mut got_premul = block;
+        rgba_to_bgra_in_place(got_premul.as_flattened_mut());
+        let want_premul = block.map(|[r, g, b, a]| premultiply([b, g, r, a]));
         assert_eq!(got_premul, want_premul);
     }
 }

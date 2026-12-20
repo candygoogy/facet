@@ -3071,6 +3071,36 @@ mod tests {
         assert!(renderers.is_empty());
     }
 
+    // These synthetic providers return complete parts or fail immediately. Neither
+    // the host nor the embedded renderers consume any of the shared time budget.
+    fn embedded_parts(
+        window: Rect,
+        clip: Rect,
+        scale: u32,
+        mut zones: Vec<Zone>,
+        renderers: &[(HWND, Rect)],
+        mut read: impl FnMut(Option<HWND>, Rect, View) -> Option<Vec<Zone>>,
+    ) -> WindowSnapshot {
+        let start = Instant::now();
+        snapshot_window_parts(
+            WindowKind::Other,
+            window,
+            clip,
+            scale,
+            &mut zones,
+            renderers,
+            start,
+            start + crate::uia::DEADLINE,
+            || false,
+            |target, area, _, view, _| {
+                let parts = read(target, area, view)
+                    .map(complete)
+                    .ok_or(ReadError::Unavailable);
+                (parts, start)
+            },
+        )
+    }
+
     #[test]
     fn embedded_webview_host_snapshots_renderer_when_host_uia_stops_at_wrapper() {
         // Raycast at 150 %: WPF HwndHost -> Static stops top-level UIA before the nested
@@ -3099,33 +3129,25 @@ mod tests {
 
         // 1. Host UIA stopped at Static: embedded renderer must be snapshotted with Controls
         // view so 57 px list rows and 64 px action bar survive and light up as defaults.
-        let t0 = Instant::now();
-        let deadline = t0 + crate::uia::DEADLINE;
         let mut renderer_views = Vec::new();
-        let mut zones = vec![child_zone(window)];
         let WindowSnapshot::Done {
             tree,
             embedded_incomplete,
             useful_renderers,
             ..
-        } = snapshot_window_parts(
-            WindowKind::Other,
+        } = embedded_parts(
             window,
             window,
             150,
-            &mut zones,
+            vec![child_zone(window)],
             &[(renderer, window)],
-            t0,
-            deadline,
-            || false,
-            |target, _, _, view, _| {
-                let res = if target == Some(renderer) {
+            |target, _, view| {
+                if target == Some(renderer) {
                     renderer_views.push(matches!(view, View::Controls));
                     Some(webview_parts.clone())
                 } else {
                     Some(host_only.clone())
-                };
-                (res.map(complete).ok_or(ReadError::Unavailable), t0)
+                }
             },
         )
         else {
@@ -3150,23 +3172,18 @@ mod tests {
 
         // 2. Host UIA already bridged into the Document: skip redundant renderer snapshot.
         let mut renderer_calls = 0usize;
-        let mut zones = Vec::new();
         assert!(matches!(
-            snapshot_window_parts(
-                WindowKind::Other,
+            embedded_parts(
                 window,
                 window,
                 150,
-                &mut zones,
+                Vec::new(),
                 &[(renderer, window)],
-                t0,
-                deadline,
-                || false,
-                |target, _, _, _, _| {
+                |target, _, _| {
                     if target.is_some() {
                         renderer_calls += 1;
                     }
-                    (Ok(complete(webview_parts.clone())), t0)
+                    Some(webview_parts.clone())
                 },
             ),
             WindowSnapshot::Done { .. }
@@ -3174,25 +3191,13 @@ mod tests {
         assert_eq!(renderer_calls, 0);
 
         // 3. Host top-level UIA fails fast while embedded renderer still answers: succeed.
-        let mut zones = Vec::new();
-        let WindowSnapshot::Done { tree: fallback, .. } = snapshot_window_parts(
-            WindowKind::Other,
+        let WindowSnapshot::Done { tree: fallback, .. } = embedded_parts(
             window,
             window,
             150,
-            &mut zones,
+            Vec::new(),
             &[(renderer, window)],
-            t0,
-            deadline,
-            || false,
-            |target, _, _, _, _| {
-                (
-                    (target == Some(renderer))
-                        .then(|| complete(webview_parts.clone()))
-                        .ok_or(ReadError::Unavailable),
-                    t0,
-                )
-            },
+            |target, _, _| (target == Some(renderer)).then(|| webview_parts.clone()),
         ) else {
             panic!("embedded renderer rescues failed host snapshot");
         };
@@ -3202,8 +3207,6 @@ mod tests {
     #[test]
     fn embedded_renderer_cap_counts_only_eligible_attempts() {
         let h = |id: usize| HWND(id as *mut core::ffi::c_void);
-        let t0 = Instant::now();
-        let deadline = t0 + crate::uia::DEADLINE;
         let window = rect(0, 0, 1200, 800);
         let clip = rect(0, 0, 1000, 800);
         let host_doc1 = rect(0, 0, 300, 400);
@@ -3222,19 +3225,9 @@ mod tests {
             (h(5), fifth_area),
         ];
         let mut attempted = Vec::new();
-        let mut zones = Vec::new();
-        let WindowSnapshot::Done { tree, .. } = snapshot_window_parts(
-            WindowKind::Other,
-            window,
-            clip,
-            100,
-            &mut zones,
-            &renderers,
-            t0,
-            deadline,
-            || false,
-            |target, _, _, _, _| {
-                let res = if let Some(t) = target {
+        let WindowSnapshot::Done { tree, .. } =
+            embedded_parts(window, clip, 100, Vec::new(), &renderers, |target, _, _| {
+                if let Some(t) = target {
                     attempted.push(t);
                     Some(vec![
                         part(50_030, fifth_area, 1),
@@ -3242,10 +3235,9 @@ mod tests {
                     ])
                 } else {
                     Some(host_parts.clone())
-                };
-                (res.map(complete).ok_or(ReadError::Unavailable), t0)
-            },
-        ) else {
+                }
+            })
+        else {
             panic!("window snapshot");
         };
         assert_eq!(attempted, [h(5)]);
@@ -3263,26 +3255,20 @@ mod tests {
             (h(15), rect(800, 0, 980, 300)),
         ];
         let mut attempted = Vec::new();
-        let mut zones = Vec::new();
         assert!(matches!(
-            snapshot_window_parts(
-                WindowKind::Other,
+            embedded_parts(
                 window,
                 clip,
                 100,
-                &mut zones,
+                Vec::new(),
                 &eligible,
-                t0,
-                deadline,
-                || false,
-                |target, area, _, _, _| {
-                    let res = if let Some(t) = target {
+                |target, area, _| {
+                    if let Some(t) = target {
                         attempted.push(t);
                         Some(vec![part(50_030, area, 1)])
                     } else {
                         Some(Vec::new())
-                    };
-                    (res.map(complete).ok_or(ReadError::Unavailable), t0)
+                    }
                 },
             ),
             WindowSnapshot::Done { .. }
@@ -3293,8 +3279,6 @@ mod tests {
     #[test]
     fn foreground_embedded_renderer_beats_overlapping_background_renderer() {
         let h = |id: usize| HWND(id as *mut core::ffi::c_void);
-        let t0 = Instant::now();
-        let deadline = t0 + crate::uia::DEADLINE;
         let window = rect(0, 0, 1000, 800);
         let top_host = h(1);
         let top_area = rect(400, 0, 1000, 800);
@@ -3302,28 +3286,32 @@ mod tests {
         let top_rend = h(2);
         let bot_rend = h(3);
 
-        // 1. Partial overlap: EnumChildWindows visits topmost (foreground) first.
-        let mut state = ChildState {
-            top: top_host,
-            window,
-            top_visible: true,
-            allow_hidden_top: true,
-            clips: IdMap::default(),
-            zones: Vec::new(),
-            collect_renderers: true,
-            renderers: Vec::new(),
+        let children = |ordered: [(HWND, Rect); 2]| {
+            let mut state = ChildState {
+                top: top_host,
+                window,
+                top_visible: true,
+                allow_hidden_top: true,
+                clips: IdMap::default(),
+                zones: Vec::new(),
+                collect_renderers: true,
+                renderers: Vec::new(),
+            };
+            for (child, r) in ordered {
+                state.visit(
+                    child,
+                    || top_host,
+                    || true,
+                    || WS_VISIBLE.0,
+                    || Some(r),
+                    || true,
+                );
+            }
+            state.finish()
         };
-        for (child, r) in [(top_rend, top_area), (bot_rend, bot_area)] {
-            state.visit(
-                child,
-                || top_host,
-                || true,
-                || WS_VISIBLE.0,
-                || Some(r),
-                || true,
-            );
-        }
-        let (mut zones, renderers) = state.finish();
+
+        // 1. Partial overlap: EnumChildWindows visits topmost (foreground) first.
+        let (zones, renderers) = children([(top_rend, top_area), (bot_rend, bot_area)]);
 
         let top_btn = rect(500, 100, 700, 180);
         let bot_visible_btn = rect(50, 100, 250, 180);
@@ -3331,35 +3319,28 @@ mod tests {
         let bot_straddling_card = rect(300, 500, 600, 620);
 
         let mut attempted = Vec::new();
-        let WindowSnapshot::Done { tree, .. } = snapshot_window_parts(
-            WindowKind::Other,
+        let WindowSnapshot::Done { tree, .. } = embedded_parts(
             window,
             window,
             100,
-            &mut zones,
+            zones,
             &renderers,
-            t0,
-            deadline,
-            || false,
-            |target, _, _, _, _| {
-                let res = match target {
-                    None => Some(vec![part(50_033, window, 1)]),
-                    Some(t) if t == top_rend => {
-                        attempted.push(t);
-                        Some(vec![part(50_030, top_area, 1), part(50_000, top_btn, 2)])
-                    }
-                    Some(t) if t == bot_rend => {
-                        attempted.push(t);
-                        Some(vec![
-                            part(50_030, bot_area, 1),
-                            part(50_000, bot_visible_btn, 2),
-                            part(50_000, bot_obscured_btn, 2),
-                            part(50_026, bot_straddling_card, 2),
-                        ])
-                    }
-                    _ => None,
-                };
-                (res.map(complete).ok_or(ReadError::Unavailable), t0)
+            |target, _, _| match target {
+                None => Some(vec![part(50_033, window, 1)]),
+                Some(t) if t == top_rend => {
+                    attempted.push(t);
+                    Some(vec![part(50_030, top_area, 1), part(50_000, top_btn, 2)])
+                }
+                Some(t) if t == bot_rend => {
+                    attempted.push(t);
+                    Some(vec![
+                        part(50_030, bot_area, 1),
+                        part(50_000, bot_visible_btn, 2),
+                        part(50_000, bot_obscured_btn, 2),
+                        part(50_026, bot_straddling_card, 2),
+                    ])
+                }
+                _ => None,
             },
         ) else {
             panic!("window snapshot");
@@ -3386,57 +3367,30 @@ mod tests {
         // 2. Full overlap: foreground renderer completely covers background renderer.
         let top_full = h(4);
         let bot_full = h(5);
-        let mut state = ChildState {
-            top: top_host,
-            window,
-            top_visible: true,
-            allow_hidden_top: true,
-            clips: IdMap::default(),
-            zones: Vec::new(),
-            collect_renderers: true,
-            renderers: Vec::new(),
-        };
-        for child in [top_full, bot_full] {
-            state.visit(
-                child,
-                || top_host,
-                || true,
-                || WS_VISIBLE.0,
-                || Some(window),
-                || true,
-            );
-        }
-        let (mut zones, renderers) = state.finish();
+        let (zones, renderers) = children([(top_full, window), (bot_full, window)]);
         let top_only_btn = rect(100, 100, 300, 180);
         let bot_hidden_btn = rect(500, 300, 700, 380);
         let mut attempted = Vec::new();
-        let WindowSnapshot::Done { tree, .. } = snapshot_window_parts(
-            WindowKind::Other,
+        let WindowSnapshot::Done { tree, .. } = embedded_parts(
             window,
             window,
             100,
-            &mut zones,
+            zones,
             &renderers,
-            t0,
-            deadline,
-            || false,
-            |target, _, _, _, _| {
-                let res = match target {
-                    None => Some(Vec::new()),
-                    Some(t) if t == top_full => {
-                        attempted.push(t);
-                        Some(vec![part(50_030, window, 1), part(50_000, top_only_btn, 2)])
-                    }
-                    Some(t) if t == bot_full => {
-                        attempted.push(t);
-                        Some(vec![
-                            part(50_030, window, 1),
-                            part(50_000, bot_hidden_btn, 2),
-                        ])
-                    }
-                    _ => None,
-                };
-                (res.map(complete).ok_or(ReadError::Unavailable), t0)
+            |target, _, _| match target {
+                None => Some(Vec::new()),
+                Some(t) if t == top_full => {
+                    attempted.push(t);
+                    Some(vec![part(50_030, window, 1), part(50_000, top_only_btn, 2)])
+                }
+                Some(t) if t == bot_full => {
+                    attempted.push(t);
+                    Some(vec![
+                        part(50_030, window, 1),
+                        part(50_000, bot_hidden_btn, 2),
+                    ])
+                }
+                _ => None,
             },
         ) else {
             panic!("window snapshot");
@@ -5852,54 +5806,20 @@ mod tests {
     #[test]
     fn single_generic_group_stays_sparse_while_stacked_aligned_group_rows_and_list_items_count() {
         let window = rect(0, 0, 800, 600);
-        let single_group = part(50_026, rect(100, 200, 200, 224), 1);
-
-        // A single 100x24 generic Group in an otherwise empty 800x600 window must remain
-        // sparse so panel inference is not suppressed.
-        let single_tree = ZoneTree::new(window, [single_group]);
+        let row = rect(100, 200, 200, 224);
+        let group = |depth| part(50_026, row, depth);
         assert!(
-            sparse(&single_tree),
+            sparse(&ZoneTree::new(window, [group(1)])),
             "single 100x24 generic Group must not suppress panel inference"
         );
 
-        // Inside a WebView2 Document, a single 100x24 generic Group (or nested duplicates at
-        // the same rect, or only two rows) must stay sparse so the cold retry is not suppressed.
         let doc = part(50_030, window, 1);
-        let single_in_doc = [doc, part(50_026, rect(100, 200, 200, 224), 2)];
-        assert!(
-            matches!(
-                host_document_state(window, &single_in_doc, &[]),
-                HostDocument::Sparse
-            ),
-            "single 100x24 Group inside WebView2 Document must not suppress cold retry"
-        );
-        let nested_dup_groups = [
-            doc,
-            part(50_026, rect(100, 200, 200, 224), 2),
-            part(50_026, rect(100, 200, 200, 224), 3),
-            part(50_026, rect(100, 200, 200, 224), 4),
-        ];
-        assert!(
-            matches!(
-                host_document_state(window, &nested_dup_groups, &[]),
-                HostDocument::Sparse
-            ),
-            "nested duplicate 100x24 Groups must not count as stacked rows"
-        );
         let two_rows = [
             doc,
             part(50_026, rect(12, 120, 788, 156), 2),
             part(50_026, rect(12, 156, 788, 192), 2),
         ];
-        assert!(
-            matches!(
-                host_document_state(window, &two_rows, &[]),
-                HostDocument::Sparse
-            ),
-            "fewer than 3 generic Group rows must remain sparse"
-        );
-        // Widths 100/96/104 at lefts 100/101/102 are each within 4 px of the first row,
-        // but span 8 px across the group (> GROUP_ROW_ALIGN_PX) and must remain sparse.
+        // Widths 100/96/104 are within 4 px of the first row, but span 8 px across the set.
         let wide_spread_rows = [
             doc,
             part(50_026, rect(100, 120, 200, 156), 2),
@@ -5910,13 +5830,22 @@ mod tests {
             sparse(&ZoneTree::new(window, wide_spread_rows)),
             "Group rows whose widths span more than 4 px across the set must stay sparse"
         );
-        assert!(
-            matches!(
-                host_document_state(window, &wide_spread_rows, &[]),
-                HostDocument::Sparse
-            ),
-            "Group rows with an 8 px width spread inside Document must stay sparse"
-        );
+        let cold: [(&str, &[Zone]); 4] = [
+            ("single 100x24 Group", &[doc, group(2)]),
+            ("nested duplicates", &[doc, group(2), group(3), group(4)]),
+            ("only two rows", &two_rows),
+            ("8 px width spread", &wide_spread_rows),
+        ];
+        for (name, parts) in cold {
+            assert!(
+                matches!(
+                    host_document_state(window, parts, &[]),
+                    HostDocument::Sparse
+                ),
+                "{name} inside a WebView2 Document must not suppress cold retry"
+            );
+        }
+
         // Widths 102/100/100 at lefts 100/101/102 span only 2 px across both left and width,
         // even though the leftmost row is wider than the others.
         let tight_spread_rows = [
@@ -5952,7 +5881,7 @@ mod tests {
 
         // Selectable item controls stay non-sparse even as a single row.
         for control in [50_007, 50_011, 50_024, 50_029] {
-            let item = part(control, rect(100, 200, 200, 224), 2);
+            let item = part(control, row, 2);
             assert!(
                 !sparse(&ZoneTree::new(window, [item])),
                 "control {control} row must stay non-sparse"

@@ -1,9 +1,12 @@
 //! `cargo xtask bench [--runs 100] [--idle-minutes 60] [--tool snip|snipping-tool]
-//! [--unfocused] [--gap-seconds N] [--region full] [--out <file>]`: builds the shipped
+//! [--unfocused] [--gap-seconds N] [--scenario picker|pin] [--region full] [--out <file>]`: builds the shipped
 //! programs (`e2e::build`) and measures key press to overlay visible, confirm to clipboard
 //! ready, then idle memory and CPU. `--region full` measures whole-screen captures instead
 //! (PrtScn taking the whole screen at once: to the clipboard, to the saved file, Core's read
 //! and copy, peak private bytes; see the harness).
+//! For focused Facet runs, `--scenario picker` measures Win+Shift+C to the picker bar
+//! and `--scenario pin` measures Ctrl+T to a composed pin. Neither takes a clipboard
+//! sample. Both omit the idle hour unless explicitly requested.
 //! The overlay opens focused, as in real use; `--unfocused` has it open as over a
 //! full-screen program, without the focus (as earlier runs did).
 //! `--gap-seconds N` leaves N idle seconds, with no input, before each key press, so each
@@ -34,13 +37,14 @@ use crate::e2e;
 const USAGE: &str = "usage: cargo xtask bench [--runs N] [--idle-minutes M] \
                      [--tool snip|snipping-tool] [--unfocused] [--gap-seconds N|--pause-s N] \
                      [--prefix-lead-ms N] [--grant-foreground] [--trigger keys|uri] \
-                     [--region full] [--out <file>] [--dir <folder>]";
+                     [--scenario picker|pin] [--region full] [--out <file>] [--dir <folder>]";
 
 /// `cargo xtask bench ...`.
 pub fn bench(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), String> {
     let mut extra: Vec<OsString> = Vec::new();
     let (mut out, mut dir, mut snipping_tool, mut gap) = (None, None, false, 0u32);
     let (mut full, mut lead, mut grant, mut uri) = (false, 5u32, false, false);
+    let mut scenario = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         if flag == "--unfocused" || flag == "--grant-foreground" {
@@ -71,6 +75,10 @@ pub fn bench(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), Strin
                 };
                 extra.extend([flag.into(), value.into()]);
             }
+            "--scenario" if matches!(value.as_str(), "picker" | "pin") && scenario.is_none() => {
+                scenario = Some(value.as_str());
+                extra.extend([flag.into(), value.into()]);
+            }
             "--region" => {
                 full = match value.as_str() {
                     "full" => true,
@@ -92,6 +100,13 @@ pub fn bench(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), Strin
             _ => return Err(USAGE.to_owned()),
         }
     }
+    if scenario.is_some()
+        && (full || uri || snipping_tool || args.iter().any(|a| a == "--unfocused"))
+    {
+        return Err(
+            "--scenario needs focused Facet with a selection and keyboard shortcuts".to_owned(),
+        );
+    }
     let out = out.unwrap_or_else(|| {
         let tool = if snipping_tool { "-snipping-tool" } else { "" };
         // A run with a gap is not written over the plain benchmark's results.
@@ -100,7 +115,12 @@ pub fn bench(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), Strin
         } else {
             String::new()
         };
-        let region = if full { "-full" } else { "" };
+        let region = match scenario {
+            Some("pin") => "-pin",
+            Some("picker") => "-picker",
+            _ if full => "-full",
+            _ => "",
+        };
         // Nor is a run with a longer prefix or the foreground granted.
         let lead = if lead != 5 {
             format!("-lead{lead}ms")

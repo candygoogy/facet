@@ -45,3 +45,19 @@ fn parses_and_diffs_real_bench_format_and_checks_fail_threshold() {
 fn rejects_empty_or_non_bench_input() {
     assert!(parse_report("just some random text\n").is_err());
 }
+
+#[test]
+fn action_timings_compare_only_like_scenarios_even_with_idle_samples() {
+    let report = |key: &str, ms: u32| {
+        parse_report(&format!("{key}_ms median={ms} p95=12 n=3 missed=0\nidle_private_mb first=60 last=60 idle_cpu_ms_total=10 minutes=1")).unwrap()
+    };
+    for key in ["key_to_picker", "confirm_to_pin"] {
+        let before = report(key, 5);
+        let rows = compare(&before, &report(key, 6));
+        assert_eq!(rows[0].metric, format!("{key} median"));
+        assert_eq!(rows[1].metric, format!("{key} p95"));
+        assert_eq!(regressions(&rows, 10.0).len(), 1);
+        assert!(compare(&before, &parse_report(BASE).unwrap()).is_empty());
+    }
+    assert!(compare(&report("key_to_picker", 5), &report("confirm_to_pin", 5)).is_empty());
+}

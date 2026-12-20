@@ -1286,6 +1286,21 @@ mod tests {
         }
     }
 
+    fn inset(r: Rect, by: i32) -> Rect {
+        rect(r.left + by, r.top + by, r.right - by, r.bottom - by)
+    }
+
+    // One-pixel border and a little variation in the acrylic.
+    fn light_card(c: Rect, radius: i32, stroke: u8, fill: u8, x: i32, y: i32) -> Option<u8> {
+        if !rounded(c, radius, x, y) {
+            None
+        } else if !rounded(inset(c, 1), radius - 1, x, y) {
+            Some(stroke)
+        } else {
+            Some(fill + ((x * 7 + y * 13) % 2) as u8)
+        }
+    }
+
     /// A shell card (rounded, with a one-pixel stroke, a faintly noisy acrylic fill and
     /// content) inside a band window's box, over a busy background that for a stretch
     /// matches its stroke; a flat window behind the margin, larger than the card but
@@ -1310,7 +1325,7 @@ mod tests {
                 (hash >> 24) as u8
             }
         };
-        let inner = rect(card.left + 1, card.top + 1, card.right - 1, card.bottom - 1);
+        let inner = inset(card, 1);
         let grid = image(screen, |x, y| {
             if !rounded(card, 18, x, y) {
                 background(x, y)
@@ -1348,9 +1363,7 @@ mod tests {
             if rounded(card, 12, x, y) {
                 if (480..482).contains(&y) && (card.left + 1..card.right - 1).contains(&x) {
                     190
-                } else if ring.contains(Point { x, y })
-                    && !rect(ring.left + 3, ring.top + 3, ring.right - 3, ring.bottom - 3)
-                        .contains(Point { x, y })
+                } else if ring.contains(Point { x, y }) && !inset(ring, 3).contains(Point { x, y })
                 {
                     24
                 } else if (160..400).contains(&x) && y > 230 && y % 48 < 14 {
@@ -1378,36 +1391,16 @@ mod tests {
         let phone = rect(906, 300, 1100, 942);
         let search = rect(318, 862, 882, 930);
         let background = |x: i32, y: i32| (90 + x / 64 + y / 128) as u8;
-        let card = |c: Rect, radius: i32, x: i32, y: i32| {
-            if !rounded(c, radius, x, y) {
-                None
-            } else if !rounded(
-                rect(c.left + 1, c.top + 1, c.right - 1, c.bottom - 1),
-                radius - 1,
-                x,
-                y,
-            ) {
-                Some(180)
-            } else {
-                Some(230 + ((x * 7 + y * 13) % 2) as u8)
-            }
-        };
         let grid = image(screen, |x, y| {
             if search.contains(Point { x, y }) {
-                let inner = rect(
-                    search.left + 2,
-                    search.top + 2,
-                    search.right - 2,
-                    search.bottom - 2,
-                );
-                return if inner.contains(Point { x, y }) {
+                return if inset(search, 2).contains(Point { x, y }) {
                     255
                 } else {
                     200
                 };
             }
-            card(main, 30, x, y)
-                .or_else(|| card(phone, 12, x, y))
+            light_card(main, 30, 180, 230, x, y)
+                .or_else(|| light_card(phone, 12, 180, 230, x, y))
                 .unwrap_or_else(|| {
                     let shade = if (942..954).contains(&y) && (300..1100).contains(&x) {
                         (954 - y) * 2
@@ -1429,59 +1422,63 @@ mod tests {
         let window = rect(0, 0, 1600, 960);
         let start = rect(18, 300, 620, 942);
         let behind = rect(700, 250, 1500, 930);
-        let card = |c: Rect, fill: i32, x: i32, y: i32| {
-            if !rounded(c, 18, x, y) {
-                None
-            } else if !rounded(
-                rect(c.left + 1, c.top + 1, c.right - 1, c.bottom - 1),
-                17,
-                x,
-                y,
-            ) {
-                Some(170)
-            } else {
-                Some((fill + (x * 7 + y * 13) % 2) as u8)
-            }
-        };
         let grid = image(screen, |x, y| {
-            card(start, 232, x, y)
-                .or_else(|| card(behind, 210, x, y))
+            light_card(start, 18, 170, 232, x, y)
+                .or_else(|| light_card(behind, 18, 170, 210, x, y))
                 .unwrap_or((90 + x / 64 + y / 128) as u8)
         });
         assert_eq!(band_cards(&grid, screen, window, 150), vec![start]);
     }
 
-    /// A jump list at 100 % with its bottom row hovered: the highlight stands 4 DIP in from
-    /// the card's sides, where the corner's trace stops, and the stroke is a little further
-    /// out. The card keeps its whole width.
+    /// The hover highlight stands 4 DIP in from the sides. The jump list keeps
+    /// its whole width with a visible stroke at 100 % and over black at 150 %.
     #[test]
     fn a_jump_list_with_its_bottom_row_hovered_keeps_its_width() {
-        let screen = rect(0, 0, 600, 600);
-        let window = rect(100, 100, 460, 500);
-        let card = rect(112, 112, 448, 488);
-        let hover = rect(
-            card.left + 4,
-            card.bottom - 40,
-            card.right - 4,
-            card.bottom - 4,
-        );
-        let grid = image(screen, |x, y| {
-            if !rounded(card, 8, x, y) {
-                (90 + (x * 5 + y * 3) % 7) as u8
-            } else if !rounded(
-                rect(card.left + 1, card.top + 1, card.right - 1, card.bottom - 1),
-                7,
-                x,
-                y,
-            ) {
-                180
-            } else if rounded(hover, 4, x, y) {
-                225
-            } else {
-                245
-            }
-        });
-        assert_eq!(band_cards(&grid, screen, window, 100), vec![card]);
+        for (scale, screen, window, card, pad, row_top_offset) in [
+            (
+                100,
+                rect(0, 0, 600, 600),
+                rect(100, 100, 460, 500),
+                rect(112, 112, 448, 488),
+                4,
+                40,
+            ),
+            (
+                150,
+                rect(0, 0, 800, 700),
+                rect(100, 100, 577, 600),
+                rect(119, 119, 559, 581),
+                6,
+                66,
+            ),
+        ] {
+            let hover = rect(
+                card.left + pad,
+                card.bottom - row_top_offset,
+                card.right - pad,
+                card.bottom - pad,
+            );
+            let grid = image(screen, |x, y| {
+                if !rounded(card, 2 * pad, x, y) {
+                    if scale == 100 {
+                        (90 + (x * 5 + y * 3) % 7) as u8
+                    } else {
+                        0
+                    }
+                } else if scale == 100 && !rounded(inset(card, 1), 7, x, y) {
+                    180
+                } else if rounded(hover, pad, x, y) {
+                    225
+                } else {
+                    245
+                }
+            });
+            assert_eq!(
+                band_cards(&grid, screen, window, scale),
+                vec![card],
+                "{scale}% {card:?}"
+            );
+        }
     }
 
     /// A jump list over a busy desktop where a dark stripe behind runs along its left side
@@ -1519,41 +1516,10 @@ mod tests {
                 } else {
                     120
                 }
-            } else if !rounded(
-                rect(card.left + 2, card.top + 2, card.right - 2, card.bottom - 2),
-                28,
-                x,
-                y,
-            ) {
+            } else if !rounded(inset(card, 2), 28, x, y) {
                 120
             } else {
                 232
-            }
-        });
-        assert_eq!(band_cards(&grid, screen, window, 150), vec![card]);
-    }
-
-    /// A jump list over black, its border unseen, with its bottom row hovered: the
-    /// highlight stands 4 DIP in from the sides, where the corner's trace would stop. The
-    /// card keeps its whole width.
-    #[test]
-    fn a_hovered_bottom_row_over_black_keeps_the_card_s_width() {
-        let screen = rect(0, 0, 800, 700);
-        let window = rect(100, 100, 577, 600);
-        let card = rect(119, 119, 559, 581);
-        let hover = rect(
-            card.left + 6,
-            card.bottom - 66,
-            card.right - 6,
-            card.bottom - 6,
-        );
-        let grid = image(screen, |x, y| {
-            if !rounded(card, 12, x, y) {
-                0
-            } else if rounded(hover, 6, x, y) {
-                225
-            } else {
-                245
             }
         });
         assert_eq!(band_cards(&grid, screen, window, 150), vec![card]);
@@ -1571,12 +1537,7 @@ mod tests {
         let grid = image(screen, |x, y| {
             if !rounded(card, 30, x, y) {
                 0
-            } else if !rounded(
-                rect(card.left + 2, card.top + 2, card.right - 2, card.bottom - 2),
-                28,
-                x,
-                y,
-            ) {
+            } else if !rounded(inset(card, 2), 28, x, y) {
                 47
             } else if (bar..bar + 2).contains(&y) {
                 203
@@ -1609,22 +1570,17 @@ mod tests {
                     } else {
                         56
                     }
-                } else if ring.contains(p)
-                    && !rect(ring.left + 4, ring.top + 4, ring.right - 4, ring.bottom - 4)
-                        .contains(p)
-                {
-                    if rect(ring.left + 2, ring.top + 2, ring.right - 2, ring.bottom - 2)
-                        .contains(p)
-                    {
-                        15
-                    } else {
-                        255
-                    }
+                } else if ring.contains(p) && !inset(ring, 4).contains(p) {
+                    if inset(ring, 2).contains(p) { 15 } else { 255 }
                 } else {
                     48
                 }
             });
-            assert_eq!(band_cards(&grid, screen, window, 150), vec![card]);
+            assert_eq!(
+                band_cards(&grid, screen, window, 150),
+                vec![card],
+                "interrupted={interrupted}"
+            );
         }
     }
 
@@ -1662,12 +1618,7 @@ mod tests {
         let draw_card = |c: Rect, radius: i32, x: i32, y: i32| {
             if !rounded(c, radius, x, y) {
                 None
-            } else if !rounded(
-                rect(c.left + 2, c.top + 2, c.right - 2, c.bottom - 2),
-                radius - 2,
-                x,
-                y,
-            ) {
+            } else if !rounded(inset(c, 2), radius - 2, x, y) {
                 Some(47)
             } else {
                 Some(227)

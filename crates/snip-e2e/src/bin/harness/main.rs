@@ -57,6 +57,7 @@
     reason = "a test program: failing loudly is how it reports"
 )]
 
+mod bench_action;
 mod demo;
 mod rec_test;
 mod record;
@@ -84,7 +85,7 @@ use snip_geometry::{Bitmap, Layout, Rect, dip_to_px};
 const USAGE: &str = "usage: harness e2e|bench|smooth|split|rec-test|soak|demo --snip <exe> --pattern <exe> \
                      --dir <dir> [--out <file>] [--runs N] [--idle-minutes M] \
                      [--tool snip|snipping-tool] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] \
-                     [--grant-foreground] [--trigger keys|uri] [--region full] [--only <name,...>] [--no-recorder] \
+                     [--grant-foreground] [--trigger keys|uri] [--scenario picker|pin] [--region full] [--only <name,...>] [--no-recorder] \
                      [--unfocused] [--seconds N] [--countdown-runs N] [--active|--passive] [--hours N]                      [--interval-minutes M] [--with-recording] [--with-ui] [--with-editor]";
 
 /// A pixel channel may differ this much and still count as unchanged (the benchmark probe).
@@ -159,6 +160,7 @@ struct Args {
     grant_foreground: bool,
     /// `bench`: how each open is asked for ([`Trigger`]).
     trigger: Trigger,
+    scenario: Option<bench_action::Action>,
     /// `bench --region full`: whole-screen captures (PrtScn) instead of a 400 x 300 one.
     full_screen: bool,
     snipping_tool: bool,
@@ -213,6 +215,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         prefix_lead_ms: sys::DEFAULT_PREFIX_LEAD.as_millis() as u32,
         grant_foreground: false,
         trigger: Trigger::Keys,
+        scenario: None,
         full_screen: false,
         snipping_tool: false,
         only: Vec::new(),
@@ -225,6 +228,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
             ..Default::default()
         },
     };
+    let mut explicit_idle = false;
     while let Some(flag) = it.next() {
         if flag == "--no-recorder" {
             args.no_recorder = true;
@@ -286,6 +290,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                     .ok_or("--interval-minutes takes a whole number from 1")?;
             }
             "--idle-minutes" => {
+                explicit_idle = true;
                 args.idle_minutes = value.parse().map_err(|_| "--idle-minutes takes a number")?;
             }
             // `--pause-s` is the same idle before each press, under the name the audit used.
@@ -293,6 +298,13 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                 args.gap_seconds = value
                     .parse()
                     .map_err(|_| format!("{flag} takes a whole number of seconds"))?;
+            }
+            "--scenario" if args.command == "bench" && args.scenario.is_none() => {
+                args.scenario = Some(match value.as_str() {
+                    "picker" => bench_action::Action::Picker,
+                    "pin" => bench_action::Action::Pin,
+                    _ => return Err("--scenario takes picker or pin".to_owned()),
+                });
             }
             "--trigger" => {
                 args.trigger = match value.as_str() {
@@ -333,6 +345,22 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
     }
     if args.pattern.as_os_str().is_empty() || args.dir.as_os_str().is_empty() {
         return Err(USAGE.to_owned());
+    }
+    if args.scenario.is_some() {
+        if args.unfocused
+            || args.full_screen
+            || args.snipping_tool
+            || args.trigger != Trigger::Keys
+            || args.runs == 0
+        {
+            return Err(
+                "--scenario needs at least one focused Facet selection run with keyboard shortcuts"
+                    .to_owned(),
+            );
+        }
+        if !explicit_idle {
+            args.idle_minutes = 0;
+        }
     }
     Ok(args)
 }
@@ -587,7 +615,7 @@ impl Ctx {
     /// checks the pattern ([`Ctx::pattern_shown`]) and, last, that the focus window is still
     /// in front. The moves are over and the pointer back in place before the key goes: they
     /// never reach the overlay. On any error no key may be pressed.
-    fn ready_to_trigger(&self) -> Result<(), String> {
+    fn ready_to_trigger(&self) -> Result<isize, String> {
         if self.halt.is_set() {
             return Err(self.halt.why());
         }
@@ -604,7 +632,7 @@ impl Ctx {
                 foreground_owner()
             ));
         }
-        Ok(())
+        Ok(focus)
     }
 
     /// Stops the run (the [`Ctx::halt`] with the reason, so no more cases run and no key is
@@ -711,12 +739,15 @@ impl Ctx {
 
     /// The main pattern window, only while it covers the whole virtual desktop.
     fn covering_pattern(&self) -> Option<isize> {
-        let vb = self.virtual_bounds();
         sys::windows_of(self.pattern_pid.get(), "snip-e2e-pattern")
             .into_iter()
             .find(|&h| {
                 sys::is_visible(h)
-                    && sys::window_rect(h) == Some([vb.left, vb.top, vb.right, vb.bottom])
+                    && pattern_matches(
+                        self.virtual_bounds(),
+                        sys::window_rect(h),
+                        snip_win::monitors().ok().map(|m| m.virtual_bounds()),
+                    )
             })
     }
 
@@ -732,6 +763,12 @@ impl Ctx {
             Err("the pattern window does not cover every monitor".to_owned())
         }
     }
+}
+
+// The pattern keeps its startup size even if another monitor comes online.
+fn pattern_matches(initial: Rect, window: Option<[i32; 4]>, live: Option<Rect>) -> bool {
+    live == Some(initial)
+        && window == Some([initial.left, initial.top, initial.right, initial.bottom])
 }
 
 // ---------- Input ----------
@@ -2449,10 +2486,10 @@ fn differs(a: [u8; 4], b: [u8; 4]) -> bool {
     (0..3).any(|i| (i16::from(a[i]) - i16::from(b[i])).abs() > PROBE_TOLERANCE)
 }
 
-/// Runs the benchmark; whatever happens, a panic included, the clipboard is emptied, the
-/// scratch folder emptied but for Facet's logs of the run ([`keep_only_logs`]; all of it
+/// Runs the benchmark. Clipboard benchmarks empty the clipboard even on failure. The
+/// scratch folder is emptied but for Facet's logs of the run ([`keep_only_logs`]; all of it
 /// stays with `SNIP_E2E_KEEP`), and the pattern captures Snipping Tool saved in the
-/// Screenshots folder removed.
+/// Screenshots folder are removed. Picker and pin runs leave both user locations alone.
 fn bench(args: &Args) -> Result<bool, String> {
     validate_bench(args)?;
     let ctx = Ctx::new(args)?;
@@ -2461,14 +2498,20 @@ fn bench(args: &Args) -> Result<bool, String> {
     } else {
         Some(ctx.start_snip(args)?)
     };
-    let real_shots = snip_win::screenshots_folder().ok();
+    let real_shots = args
+        .scenario
+        .is_none()
+        .then(|| snip_win::screenshots_folder().ok())
+        .flatten();
     let shots_before = real_shots.as_deref().map(list_files).unwrap_or_default();
     let mut notes = Vec::new();
     let result = snip_e2e::rec_guard::run_then_clean(
         &mut Vec::new(),
         |_| bench_runs(args, ctx, snip),
         || {
-            sys::empty_clipboard();
+            if args.scenario.is_none() {
+                sys::empty_clipboard();
+            }
             keep_only_logs(&args.dir);
         },
     );
@@ -2549,6 +2592,10 @@ fn bench_runs(args: &Args, ctx: Ctx, snip: Option<Proc>) -> Result<(String, bool
             "harness: not at Normal priority on every core; the results are marked provisional. \
              Run `cargo xtask bench` from your own terminal for numbers that count."
         );
+    }
+    if let Some(action) = args.scenario {
+        let snip = snip.ok_or("--scenario needs Facet")?;
+        return bench_action::run(action, args, &ctx, snip, header);
     }
     let tool = if args.snipping_tool {
         "snipping-tool"
@@ -3133,12 +3180,62 @@ mod tests {
         );
     }
 
+    fn parse(extra: &[&str]) -> Result<Args, String> {
+        let base = ["bench", "--pattern", "p.exe", "--dir", "d"];
+        parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn bench_pattern_must_cover_the_current_desktop_before_the_shortcut() {
+        let desktop = |left, right| Rect {
+            left,
+            top: 0,
+            right,
+            bottom: 1080,
+        };
+        let initial = desktop(0, 1920);
+        let window = Some([0, 0, 1920, 1080]);
+        assert!(pattern_matches(initial, window, Some(initial)));
+        for live in [Some(desktop(0, 3840)), Some(desktop(-1920, 1920)), None] {
+            assert!(!pattern_matches(initial, window, live), "{live:?}");
+        }
+        let partial = Some([0, 0, 960, 1080]);
+        assert!(!pattern_matches(initial, partial, Some(initial)));
+    }
+
+    #[test]
+    fn bench_actions_require_a_focused_facet_key_and_skip_idle_by_default() {
+        use bench_action::Action;
+        let plain = parse(&[]).unwrap();
+        assert_eq!((plain.scenario, plain.idle_minutes), (None, 60));
+        for (name, action) in [("pin", Action::Pin), ("picker", Action::Picker)] {
+            let args = parse(&["--scenario", name]).unwrap();
+            assert_eq!((args.scenario, args.idle_minutes), (Some(action), 0));
+            assert_eq!(
+                parse(&["--idle-minutes", "3", "--scenario", name])
+                    .unwrap()
+                    .idle_minutes,
+                3
+            );
+            for invalid in [
+                &["--unfocused"][..],
+                &["--tool", "snipping-tool"],
+                &["--region", "full"],
+                &["--runs", "0"],
+                &["--trigger", "uri"],
+                &["--scenario", "pin"],
+            ] {
+                assert!(
+                    parse(&[&["--scenario", name], invalid].concat()).is_err(),
+                    "{invalid:?}"
+                );
+            }
+        }
+        assert!(parse(&["--scenario", "copy"]).is_err());
+    }
+
     #[test]
     fn bench_region_full_or_selection_and_log_numbers() {
-        let parse = |extra: &[&str]| {
-            let base = ["bench", "--pattern", "p.exe", "--dir", "d"];
-            parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
-        };
         assert!(!parse(&[]).unwrap().full_screen);
         assert!(parse(&["--region", "full"]).unwrap().full_screen);
         assert!(!parse(&["--region", "selection"]).unwrap().full_screen);
@@ -3152,10 +3249,6 @@ mod tests {
 
     #[test]
     fn bench_takes_a_gap_in_whole_seconds_and_has_none_by_default() {
-        let parse = |extra: &[&str]| {
-            let base = ["bench", "--pattern", "p.exe", "--dir", "d"];
-            parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
-        };
         assert_eq!(parse(&[]).unwrap().gap_seconds, 0);
         assert_eq!(parse(&["--gap-seconds", "15"]).unwrap().gap_seconds, 15);
         assert!(parse(&["--gap-seconds", "-1"]).is_err());
@@ -3165,10 +3258,6 @@ mod tests {
 
     #[test]
     fn bench_keeps_the_5_ms_prefix_unless_told_and_takes_the_real_use_options() {
-        let parse = |extra: &[&str]| {
-            let base = ["bench", "--pattern", "p.exe", "--dir", "d"];
-            parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
-        };
         let plain = parse(&[]).unwrap();
         assert_eq!((plain.prefix_lead_ms, plain.grant_foreground), (5, false));
         let real = parse(&[
@@ -3237,10 +3326,6 @@ mod tests {
 
     #[test]
     fn bench_triggers_with_keys_unless_told_uri() {
-        let parse = |extra: &[&str]| {
-            let base = ["bench", "--pattern", "p.exe", "--dir", "d"];
-            parse_args_from(base.iter().chain(extra).map(|s| (*s).to_owned()))
-        };
         assert_eq!(parse(&[]).unwrap().trigger, Trigger::Keys);
         assert_eq!(
             parse(&["--trigger", "keys"]).unwrap().trigger,

@@ -712,43 +712,25 @@ mod tests {
         p.finish().unwrap();
         let picture = t.read_back().unwrap();
 
-        let found = recognise_with(Source::Borrowed(&picture), any_language, 4, None).unwrap();
-        let read: Vec<String> = found
-            .lines
-            .iter()
-            .map(|l| {
-                let words: Vec<&str> = l.words.iter().map(|w| w.text.as_str()).collect();
-                squash(&words.join(" "))
-            })
-            .collect();
-        let wanted: Vec<String> = lines.iter().map(|(_, text)| squash(text)).collect();
-        assert_eq!(read, wanted);
-
-        // Shared Arc<Bitmap> path with parallel worker-side prepare produces identical output,
-        // including when forced into multi-tile mode.
+        let wanted: Vec<_> = lines.iter().map(|(_, text)| squash(text)).collect();
+        let check = |label: &str, source: Source<'_>, bands, max_side| {
+            let found = recognise_with(source, any_language, bands, max_side)
+                .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+            let read: Vec<_> = found
+                .lines
+                .iter()
+                .map(|line| {
+                    let words: String = line.words.iter().map(|word| word.text.as_str()).collect();
+                    squash(&words)
+                })
+                .collect();
+            assert_eq!(read, wanted, "{label}");
+        };
+        check("borrowed bands", Source::Borrowed(&picture), 4, None);
+        // Shared bitmaps prepare on parallel workers, including in forced multi-tile mode.
         let shared = Arc::new(picture);
-        let shared_bands = recognise_with(Source::Shared(&shared), any_language, 4, None).unwrap();
-        let shared_read: Vec<String> = shared_bands
-            .lines
-            .iter()
-            .map(|l| {
-                let words: Vec<&str> = l.words.iter().map(|w| w.text.as_str()).collect();
-                squash(&words.join(" "))
-            })
-            .collect();
-        assert_eq!(shared_read, wanted);
-
-        let multi_tile =
-            recognise_with(Source::Shared(&shared), any_language, 1, Some(900)).unwrap();
-        let tiled_read: Vec<String> = multi_tile
-            .lines
-            .iter()
-            .map(|l| {
-                let words: Vec<&str> = l.words.iter().map(|w| w.text.as_str()).collect();
-                squash(&words.join(" "))
-            })
-            .collect();
-        assert_eq!(tiled_read, wanted);
+        check("shared bands", Source::Shared(&shared), 4, None);
+        check("shared tiles", Source::Shared(&shared), 1, Some(900));
     }
 
     #[test]

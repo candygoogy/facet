@@ -2444,25 +2444,6 @@ mod tests {
         assert!(has_desktop_image(&image));
     }
 
-    #[test]
-    fn the_pointer_is_in_the_picture_only_when_drawn_here_and_not_apart() {
-        let p = |updated, separate, drawn_here| DuplicationPointer {
-            updated,
-            separate,
-            x: 10,
-            y: 20,
-            drawn_here,
-        };
-        assert!(p(true, false, true).in_picture());
-        // The graphics card shows it apart: the image has no pointer.
-        assert!(!p(true, true, true).in_picture());
-        // No pointer here (hidden, or on another monitor): nothing drawn into this image.
-        assert!(!p(true, false, false).in_picture());
-        assert!(!p(false, false, false).in_picture());
-        // No pointer information in the session: it cannot be ruled out.
-        assert!(p(false, false, true).in_picture());
-    }
-
     fn frame(mouse_time: i64, visible: bool, x: i32) -> DXGI_OUTDUPL_FRAME_INFO {
         let mut info = DXGI_OUTDUPL_FRAME_INFO {
             LastMouseUpdateTime: mouse_time,
@@ -2477,10 +2458,7 @@ mod tests {
     fn the_pointer_state_carries_over_frames_without_pointer_information() {
         let mut p = DuplicationPointer {
             updated: false,
-            separate: false,
-            x: 0,
-            y: 0,
-            drawn_here: true,
+            ..dda(false)
         };
         // A pointer-only frame says the card shows it apart; the desktop frame after it has
         // no pointer information (no change), which must not undo that.
@@ -2495,9 +2473,27 @@ mod tests {
 
     #[test]
     fn a_picture_holds_the_pointer_as_its_method_tells() {
-        // Desktop Duplication: its frames decide (a software pointer is in the image).
-        assert!(holds_pointer(Some(&dda(false)), false, true));
-        assert!(!holds_pointer(Some(&dda(true)), false, true));
+        // Duplication uses the session's last pointer state, including when no update arrived.
+        let pointer = |updated, separate, drawn_here| DuplicationPointer {
+            updated,
+            separate,
+            x: 10,
+            y: 20,
+            drawn_here,
+        };
+        for (p, expected) in [
+            (dda(false), true),
+            (dda(true), false),
+            (pointer(true, false, true), true),
+            (pointer(true, true, true), false),
+            (pointer(true, false, false), false),
+            (pointer(false, false, false), false),
+            (pointer(false, false, true), true),
+        ] {
+            assert_eq!(p.in_picture(), expected, "duplication state {p:?}");
+            let held = holds_pointer(Some(&p), false, true);
+            assert_eq!(held, expected, "picture {p:?}");
+        }
         // Graphics Capture that could not leave the pointer out, with the pointer here.
         assert!(holds_pointer(None, true, true));
         assert!(!holds_pointer(None, true, false));

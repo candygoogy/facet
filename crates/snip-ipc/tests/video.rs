@@ -71,6 +71,7 @@ fn fps_24_is_refused() {
 
 #[test]
 fn path_outside_the_recordings_folder_is_refused() {
+    let mut j = job();
     for bad in [
         r"C:\Windows\x.mp4",
         r"Screen Recordings\x.mp4",
@@ -80,10 +81,7 @@ fn path_outside_the_recordings_folder_is_refused() {
         r"D:\Videos\Screen Recordings",
         r"D:\Videos\Screen Recordings2\x.mp4",
     ] {
-        let j = RecordJob {
-            out_path: PathBuf::from(bad),
-            ..job()
-        };
+        j.out_path = PathBuf::from(bad);
         assert_eq!(check(&j), Err(JobError::BadPath), "{bad}");
     }
     let j = RecordJob {
@@ -105,10 +103,8 @@ fn a_temporary_clip_is_one_of_the_temporary_folder() {
     let data = Path::new(DATA);
     let temp = snip_ipc::temporary_recordings_folder(data);
     assert_eq!(temp, Path::new(r"D:\Data\Facet\Recordings (temporary)"));
-    assert!(snip_ipc::is_temporary_clip(
-        &temp.join("Screen Recording 1.mp4"),
-        data
-    ));
+    let out_path = temp.join("Screen Recording 1.mp4");
+    assert!(snip_ipc::is_temporary_clip(&out_path, data));
     for not in [
         r"D:\Data\Facet\Screen Recording 1.mp4",
         r"D:\Data\Facet\Recordings (temporary)\..\x.mp4",
@@ -118,35 +114,24 @@ fn a_temporary_clip_is_one_of_the_temporary_folder() {
         assert!(!snip_ipc::is_temporary_clip(Path::new(not), data), "{not}");
     }
     // A job into it passes when it is the folder named for the clip.
-    let j = RecordJob {
-        out_path: temp.join("Screen Recording 1.mp4"),
-        ..job()
-    };
+    let j = RecordJob { out_path, ..job() };
     assert_eq!(validate(&j, &temp, data), Ok(()));
 }
 
 #[test]
 fn zone_outside_its_monitor_is_refused() {
-    let out = RecordJob {
-        target: Target::Zone {
+    let mut j = job();
+    for bounds in [rect(1800, 100, 2400, 500), rect(0, 0, 15, 400)] {
+        j.target = Target::Zone {
             monitor: rect(0, 0, 1920, 1080),
-            rect: rect(1800, 100, 2400, 500),
-        },
-        ..job()
-    };
-    assert_eq!(check(&out), Err(JobError::ZoneTooSmall));
-    let tiny = RecordJob {
-        target: Target::Zone {
-            monitor: rect(0, 0, 1920, 1080),
-            rect: rect(0, 0, 15, 400),
-        },
-        ..job()
-    };
-    assert_eq!(check(&tiny), Err(JobError::ZoneTooSmall));
+            rect: bounds,
+        };
+        assert_eq!(check(&j), Err(JobError::ZoneTooSmall), "{bounds:?}");
+    }
 }
 
-fn every_request() -> Vec<VideoRequest> {
-    vec![
+fn every_request() -> [VideoRequest; 9] {
+    [
         VideoRequest::Start { job: job() },
         VideoRequest::Start {
             job: RecordJob {
@@ -185,6 +170,11 @@ fn video_messages_round_trip() {
     for r in every_request() {
         let body = body_of(snip_ipc_encode(&r));
         assert_eq!(VideoProtocol::decode_request(&body).unwrap(), r);
+        assert_eq!(
+            decode_request(&body),
+            Err(IpcError::UnknownMessage),
+            "core decoder for {r:?}"
+        );
     }
     let states = [
         RecState::Idle,
@@ -245,16 +235,13 @@ fn recording_state_reaches_core_s_decoder() {
     assert_eq!(decode_request(&body_of(encode_request(&r))), Ok(r));
 }
 
-#[test]
-fn core_decoder_refuses_a_video_request() {
-    for r in every_request() {
-        let body = body_of(snip_ipc_encode(&r));
-        assert_eq!(
-            decode_request(&body),
-            Err(IpcError::UnknownMessage),
-            "{r:?}"
-        );
-    }
+#[track_caller]
+fn decode_start(start: &serde_json::Value) -> RecordJob {
+    let body = serde_json::to_vec(start).unwrap();
+    let VideoRequest::Start { job } = VideoProtocol::decode_request(&body).unwrap() else {
+        panic!("expected Start for {start}");
+    };
+    job
 }
 
 /// The job carries whether a clip the user stops opens for review, and the helper's report
@@ -264,11 +251,7 @@ fn review_reads_as_no_when_absent() {
     let mut start = serde_json::to_value(VideoRequest::Start { job: job() }).unwrap();
     assert_eq!(start["job"]["review"], true);
     start["job"].as_object_mut().unwrap().remove("review");
-    let body = serde_json::to_vec(&start).unwrap();
-    let VideoRequest::Start { job: read } = VideoProtocol::decode_request(&body).unwrap() else {
-        panic!("a Start");
-    };
-    assert!(!read.review);
+    assert!(!decode_start(&start).review);
 
     let finished = RecState::Finished {
         path: PathBuf::from(r"D:\v\a.mp4"),
@@ -302,19 +285,8 @@ fn quiet_game_reads_as_false_when_absent_and_roundtrips_true() {
     assert_eq!(start["job"]["from_start_bar"], true);
     assert_eq!(start["job"]["bar_reveal_delay_ms"], 0);
     assert_eq!(start["job"]["quiet_game"], true);
-    let body_true = serde_json::to_vec(&start).unwrap();
-    let VideoRequest::Start { job: read_true } = VideoProtocol::decode_request(&body_true).unwrap()
-    else {
-        panic!("a Start");
-    };
-    assert!(read_true.quiet_game);
+    assert!(decode_start(&start).quiet_game);
 
     start["job"].as_object_mut().unwrap().remove("quiet_game");
-    let body_absent = serde_json::to_vec(&start).unwrap();
-    let VideoRequest::Start { job: read_absent } =
-        VideoProtocol::decode_request(&body_absent).unwrap()
-    else {
-        panic!("a Start");
-    };
-    assert!(!read_absent.quiet_game);
+    assert!(!decode_start(&start).quiet_game);
 }

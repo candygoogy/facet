@@ -571,21 +571,22 @@ mod tests {
 
     #[test]
     fn rects_are_mapped_back_to_the_picture() {
-        let t = tile(0, 9936, 1000, 19936, 1.0);
-        let merged = merge_tiles(vec![(t, lines([vec![word("x", 5.0, 5.0, 15.0, 25.0)]]))]);
-        let r = merged.lines[0].words[0].rect;
+        #[track_caller]
+        fn mapped(tile: Tile, word: Word) -> (f32, f32, f32, f32) {
+            let merged = merge_tiles(vec![(tile, lines([vec![word]]))]);
+            let r = merged.lines[0].words[0].rect;
+            (r.left, r.top, r.right, r.bottom)
+        }
+        let offset = tile(0, 9936, 1000, 19936, 1.0);
         assert_eq!(
-            (r.left, r.top, r.right, r.bottom),
+            mapped(offset, word("x", 5.0, 5.0, 15.0, 25.0)),
             (5.0, 9941.0, 15.0, 9961.0)
         );
-    }
-
-    #[test]
-    fn scaled_rects_are_mapped_back() {
-        let t = tile(0, 0, 30, 12, 4.0);
-        let merged = merge_tiles(vec![(t, lines([vec![word("x", 40.0, 8.0, 80.0, 40.0)]]))]);
-        let r = merged.lines[0].words[0].rect;
-        assert_eq!((r.left, r.top, r.right, r.bottom), (10.0, 2.0, 20.0, 10.0));
+        let scaled = tile(0, 0, 30, 12, 4.0);
+        assert_eq!(
+            mapped(scaled, word("x", 40.0, 8.0, 80.0, 40.0)),
+            (10.0, 2.0, 20.0, 10.0)
+        );
     }
 
     fn texts(r: &Recognised) -> Vec<Vec<&str>> {

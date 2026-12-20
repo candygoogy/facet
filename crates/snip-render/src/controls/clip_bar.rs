@@ -917,15 +917,12 @@ mod tests {
             bottom: 444,
         };
         let bar = clip_bar(area, 100, &state());
-        let ids: Vec<ControlId> = bar.controls.iter().map(|c| c.id).collect();
+        let ids = |bar: &Bar| bar.controls.iter().map(|c| c.id).collect::<Vec<_>>();
         use ControlId::*;
-        assert_eq!(
-            ids,
-            [
-                ClipPlay, ClipVolume, ClipTrim, ClipGif, ClipCopy, ClipSaveAs, ClipFolder,
-                ClipDelete
-            ]
-        );
+        let order = [
+            ClipPlay, ClipVolume, ClipTrim, ClipGif, ClipCopy, ClipSaveAs, ClipFolder, ClipDelete,
+        ];
+        assert_eq!(ids(&bar), order, "saved clip");
         assert_eq!(bar.controls[0].rect.left, 16);
         // Delete at the right end, a divider's room apart from the folder, as Copy is from
         // Create GIF.
@@ -939,6 +936,23 @@ mod tests {
                 .windows(2)
                 .all(|w| w[0].rect.right <= w[1].rect.left)
         );
+        // A temporary clip ends at Save as. The controls before it keep their positions.
+        let temporary = clip_bar(
+            area,
+            100,
+            &ClipBarState {
+                temporary: true,
+                ..state()
+            },
+        );
+        assert_eq!(ids(&temporary), order[..6], "temporary clip");
+        assert_eq!(temporary.controls[5].rect.right, 666);
+        assert_eq!(
+            temporary.controls[4].rect.left - temporary.controls[3].rect.right,
+            room
+        );
+        assert_eq!(temporary.controls[..2], bar.controls[..2]);
+
         let trimming = clip_bar(
             area,
             100,
@@ -948,42 +962,12 @@ mod tests {
                 ..state()
             },
         );
-        let ids: Vec<ControlId> = trimming.controls.iter().map(|c| c.id).collect();
-        assert_eq!(ids, [ClipPlay, TrimCancel, TrimApply]);
-        assert_eq!(trimming.controls[2].state, ControlState::Disabled);
-    }
-
-    /// A temporary clip (auto-save off) has no folder and no Delete: Save as ends the row
-    /// at its right edge, the rest where it is for a saved clip.
-    #[test]
-    fn a_temporary_clip_s_bar_ends_with_save_as() {
-        let area = Rect {
-            left: 16,
-            top: 400,
-            right: 666,
-            bottom: 444,
-        };
-        let bar = clip_bar(
-            area,
-            100,
-            &ClipBarState {
-                temporary: true,
-                ..state()
-            },
-        );
-        let ids: Vec<ControlId> = bar.controls.iter().map(|c| c.id).collect();
-        use ControlId::*;
         assert_eq!(
-            ids,
-            [
-                ClipPlay, ClipVolume, ClipTrim, ClipGif, ClipCopy, ClipSaveAs
-            ]
+            ids(&trimming),
+            [ClipPlay, TrimCancel, TrimApply],
+            "trimming"
         );
-        assert_eq!(bar.controls[5].rect.right, 666);
-        let room = Metrics::at(100).divider_room();
-        assert_eq!(bar.controls[4].rect.left - bar.controls[3].rect.right, room);
-        let saved = clip_bar(area, 100, &state());
-        assert_eq!(bar.controls[..2], saved.controls[..2]);
+        assert_eq!(trimming.controls[2].state, ControlState::Disabled);
     }
 
     #[test]

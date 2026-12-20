@@ -137,6 +137,15 @@ fn v013_core_requests_decode_to_expected_values() {
 
 #[test]
 fn v013_core_replies_decode_to_expected_values() {
+    let ready = |always| Reply::Status {
+        paused: false,
+        recording: false,
+        hook_alive: true,
+        version: "0.1.3".to_owned(),
+        always,
+        failed_shortcuts: Vec::new(),
+        first_run_done: true,
+    };
     let cases: [(&str, Reply); 6] = [
         (r#"{"type":"Ok"}"#, Reply::Ok),
         (
@@ -147,15 +156,7 @@ fn v013_core_replies_decode_to_expected_values() {
         ),
         (
             r#"{"type":"Status","paused":false,"recording":false,"hook_alive":true,"version":"0.1.3","always":{"state":"Off"},"failed_shortcuts":[],"first_run_done":true}"#,
-            Reply::Status {
-                paused: false,
-                recording: false,
-                hook_alive: true,
-                version: "0.1.3".to_owned(),
-                always: Always::Off,
-                failed_shortcuts: Vec::new(),
-                first_run_done: true,
-            },
+            ready(Always::Off),
         ),
         (
             r#"{"type":"Status","paused":true,"recording":true,"hook_alive":false,"version":"0.1.3","always":{"state":"On"},"failed_shortcuts":["Win+Shift+S"],"first_run_done":false}"#,
@@ -171,31 +172,15 @@ fn v013_core_replies_decode_to_expected_values() {
         ),
         (
             r#"{"type":"Status","paused":false,"recording":false,"hook_alive":true,"version":"0.1.3","always":{"state":"NeedsUserStep","step":"Choose Facet"},"failed_shortcuts":[],"first_run_done":true}"#,
-            Reply::Status {
-                paused: false,
-                recording: false,
-                hook_alive: true,
-                version: "0.1.3".to_owned(),
-                always: Always::NeedsUserStep {
-                    step: "Choose Facet".to_owned(),
-                },
-                failed_shortcuts: Vec::new(),
-                first_run_done: true,
-            },
+            ready(Always::NeedsUserStep {
+                step: "Choose Facet".to_owned(),
+            }),
         ),
         (
             r#"{"type":"Status","paused":false,"recording":false,"hook_alive":true,"version":"0.1.3","always":{"state":"Failed","why":"access denied"},"failed_shortcuts":[],"first_run_done":true}"#,
-            Reply::Status {
-                paused: false,
-                recording: false,
-                hook_alive: true,
-                version: "0.1.3".to_owned(),
-                always: Always::Failed {
-                    why: "access denied".to_owned(),
-                },
-                failed_shortcuts: Vec::new(),
-                first_run_done: true,
-            },
+            ready(Always::Failed {
+                why: "access denied".to_owned(),
+            }),
         ),
     ];
 

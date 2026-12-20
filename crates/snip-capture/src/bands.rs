@@ -299,6 +299,13 @@ mod tests {
         }
     }
 
+    fn child(rect: Rect) -> Zone {
+        Zone {
+            kind: ZoneKind::Child,
+            ..part(0, rect)
+        }
+    }
+
     /// The control type and rectangle of each level of `chain`.
     fn levels(chain: &[Zone]) -> Vec<(u16, Rect)> {
         chain.iter().map(|z| (z.control, z.rect)).collect()
@@ -401,10 +408,6 @@ mod tests {
         // Windows Terminal at 150 %, as recorded on 2026-12-12: the tab control ends
         // where the drag pane begins, and nothing spans the title row.
         let w = rect(1674, 316, 3392, 1254);
-        let child = |r| Zone {
-            kind: ZoneKind::Child,
-            ..part(0, r)
-        };
         let body = part(50_025, rect(1675, 377, 3391, 1253));
         let mut zones = vec![
             child(rect(1675, 317, 3391, 1253)),
@@ -436,49 +439,26 @@ mod tests {
     #[test]
     fn a_title_row_keeps_a_button_that_fills_its_native_pane() {
         let w = rect(0, 0, 1200, 800);
-        let button = part(50_000, rect(1152, 0, 1200, 40));
-        let mut zones = vec![
-            part(50_018, rect(0, 0, 600, 40)),
-            part(50_033, rect(600, 0, 1152, 40)),
-            Zone {
-                kind: ZoneKind::Child,
-                ..part(0, button.rect)
-            },
-            button,
-        ];
-        top(w, &mut zones, 100, None);
-        let tree = ZoneTree::new(w, zones);
+        let title = part(50_018, rect(0, 0, 600, 40));
         let strip = (50_018, rect(0, 0, 1200, 40));
+        let right_edge = |name: &str, mut zones: Vec<Zone>| {
+            top(w, &mut zones, 100, None);
+            let tree = ZoneTree::new(w, zones);
+            let at = |x| levels(&tree.chain(Point { x, y: 20 }));
+            assert_eq!(at(850), [(0, w), strip], "{name} drag surface");
+            at(1180)
+        };
+
+        let button = part(50_000, rect(1152, 0, 1200, 40));
+        let pane = part(50_033, rect(600, 0, 1152, 40));
         assert_eq!(
-            levels(&tree.chain(Point { x: 1180, y: 20 })),
+            right_edge("button", vec![title, pane, child(button.rect), button]),
             [(0, w), strip, (button.control, button.rect)]
         );
-        assert_eq!(
-            levels(&tree.chain(Point { x: 850, y: 20 })),
-            [(0, w), strip]
-        );
-    }
-
-    #[test]
-    fn a_title_row_drops_a_bare_group_that_fills_an_empty_native_pane() {
-        // A wrapper with nothing inside is the same drag surface as its host.
-        let w = rect(0, 0, 1200, 800);
+        // A bare group filling its host pane is still the drag surface.
         let host = rect(600, 0, 1200, 40);
-        let mut zones = vec![
-            part(50_018, rect(0, 0, 600, 40)),
-            Zone {
-                kind: ZoneKind::Child,
-                ..part(0, host)
-            },
-            part(50_026, host),
-        ];
-        top(w, &mut zones, 100, None);
-        let tree = ZoneTree::new(w, zones);
-        let strip = (50_018, rect(0, 0, 1200, 40));
-        assert_eq!(
-            levels(&tree.chain(Point { x: 850, y: 20 })),
-            [(0, w), strip]
-        );
+        let empty = vec![title, child(host), part(50_026, host)];
+        assert_eq!(right_edge("bare group", empty), [(0, w), strip]);
     }
 
     #[test]
@@ -578,11 +558,7 @@ mod tests {
         let tray = part(50_033, row(3489, 3840));
         let partial = part(50_033, row(1601, 2108));
         let mut zones = vec![
-            Zone {
-                kind: ZoneKind::Child,
-                control: 0,
-                ..partial
-            },
+            child(partial.rect),
             group,
             part(50_000, row(1534, 1602)),
             part(50_000, row(1845, 1911)),

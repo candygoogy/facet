@@ -713,16 +713,37 @@ mod tests {
     use crate::controls::paint::contrast_theme;
     use crate::renderer::Backend;
 
+    const PANEL_TEXT: &str = "Window \u{203a} Panel \u{203a} Image 350 \u{d7} 350";
+    const BUTTON_TEXT: &str = "Edge \u{203a} Panel \u{203a} Button 320 \u{d7} 48";
+
+    fn sample_crumb(text: &str, picked: &str, size: &str) -> Crumb {
+        let start = text.find(picked).unwrap() as u16;
+        Crumb {
+            picked: (start, start + picked.len() as u16),
+            size_from: text.rfind(size).unwrap() as u16,
+        }
+    }
+
+    fn panel_crumb() -> Crumb {
+        sample_crumb(PANEL_TEXT, "Panel", "350 \u{d7}")
+    }
+
+    fn shadow_bounds(rect: Rect, scale: u32) -> Rect {
+        let reach = hint_shadow_reach_px(scale);
+        Rect {
+            left: rect.left - reach,
+            top: rect.top - reach,
+            right: rect.right + reach,
+            bottom: rect.bottom + reach,
+        }
+    }
+
     /// The breadcrumb's four runs: the trail around the picked level, the picked level,
     /// and the size, the space before the size left to the hairline's gap.
     #[test]
     fn a_breadcrumb_splits_into_trail_picked_trail_and_size() {
-        let text = "Window \u{203a} Panel \u{203a} Image 350 \u{d7} 350";
-        let picked_from = text.find("Panel").unwrap();
-        let crumb = Crumb {
-            picked: (picked_from as u16, (picked_from + "Panel".len()) as u16),
-            size_from: text.find("350").unwrap() as u16,
-        };
+        let text = PANEL_TEXT;
+        let crumb = panel_crumb();
         assert_eq!(
             runs(text, crumb),
             [
@@ -754,42 +775,34 @@ mod tests {
             bottom: 120,
         };
         let accent = [0xd4, 0x78, 0x00, 0xff];
-        let mk = |text: &'static str, pick: &str, sz: &str| {
-            let p = text.find(pick).unwrap() as u16;
-            let s = text.rfind(sz).unwrap() as u16;
-            Crumb {
-                picked: (p, p + pick.len() as u16),
-                size_from: s,
-            }
-        };
-        let t_mid = "Window \u{203a} Panel \u{203a} Image 350 \u{d7} 350";
+        let mid = Some(panel_crumb());
         let t_start = "Microsoft Edge \u{203a} Page \u{203a} Section 1920 \u{d7} 1080";
         let t_long = "Google Chrome \u{203a} \u{2026} \u{203a} Section \u{203a} List \u{203a} Item \u{203a} \u{2026} \u{203a} Image 800 \u{d7} 500";
         let t_end = "Window \u{203a} Panel \u{203a} Image 120 \u{d7} 110";
         let cases = [
-            (
-                t_mid,
-                Some(mk(t_mid, "Panel", "350 \u{d7}")),
-                100,
-                true,
-                false,
-            ),
+            (PANEL_TEXT, mid, 100, true, false),
             (
                 t_start,
-                Some(mk(t_start, "Microsoft Edge", "1920")),
+                Some(sample_crumb(t_start, "Microsoft Edge", "1920")),
                 125,
                 false,
                 false,
             ),
-            (t_long, Some(mk(t_long, "List", "800")), 150, true, false),
-            (t_end, Some(mk(t_end, "Image", "120")), 100, false, false),
             (
-                t_mid,
-                Some(mk(t_mid, "Panel", "350 \u{d7}")),
-                125,
+                t_long,
+                Some(sample_crumb(t_long, "List", "800")),
+                150,
                 true,
-                true,
+                false,
             ),
+            (
+                t_end,
+                Some(sample_crumb(t_end, "Image", "120")),
+                100,
+                false,
+                false,
+            ),
+            (PANEL_TEXT, mid, 125, true, true),
             (
                 "Scroll to pick a larger or smaller part",
                 None,
@@ -800,7 +813,7 @@ mod tests {
             ("Copied", None, 125, false, false),
         ];
         let contrast_th = contrast_theme(NIGHT_SKY);
-        let mut target = r.offscreen(Size { w: 640, h: 120 }).unwrap();
+        let mut target = r.offscreen(bounds.size()).unwrap();
         for (i, &(text, crumb, scale, dark, is_contrast)) in cases.iter().enumerate() {
             let w = match crumb {
                 Some(c) => hint_runs_width(&r, text, c, scale).unwrap(),
@@ -967,23 +980,21 @@ mod tests {
         assert!(steady_w > 0.0);
         assert_eq!(r.cached_layout_counts(), (1, 0));
 
-        let text = "Window \u{203a} Panel \u{203a} Image 350 \u{d7} 350";
-        let p = text.find("Panel").unwrap() as u16;
-        let crumb = Crumb {
-            picked: (p, p + "Panel".len() as u16),
-            size_from: text.find("350").unwrap() as u16,
-        };
+        let text = PANEL_TEXT;
+        let crumb = panel_crumb();
         let w = hint_runs_width(&r, text, crumb, 100).unwrap();
         assert_eq!(
             r.cached_layout_counts(),
             (1, 4),
             "4 runs (including tabular size) cached in passing, steady layouts untouched"
         );
-        let measured_ptrs: Vec<usize> = r
-            .passing_layout_ptrs()
-            .into_iter()
-            .map(|l| l.as_raw() as usize)
-            .collect();
+        let layout_ptrs = || {
+            r.passing_layout_ptrs()
+                .into_iter()
+                .map(|l| l.as_raw() as usize)
+                .collect::<Vec<_>>()
+        };
+        let measured_ptrs = layout_ptrs();
 
         let bounds = Rect {
             left: 0,
@@ -1012,13 +1023,9 @@ mod tests {
             (1, 4),
             "painting creates no extra layouts"
         );
-        let painted_ptrs: Vec<usize> = r
-            .passing_layout_ptrs()
-            .into_iter()
-            .map(|l| l.as_raw() as usize)
-            .collect();
         assert_eq!(
-            painted_ptrs, measured_ptrs,
+            layout_ptrs(),
+            measured_ptrs,
             "paint reused the exact 4 layouts created during measurement"
         );
     }
@@ -1137,13 +1144,8 @@ mod tests {
         let mut t_full = r.offscreen(canvas).unwrap();
         let mut t_clipped = r.offscreen(canvas).unwrap();
         let accent = [0xd4, 0x78, 0x00, 0xff];
-        let text = "Edge \u{203a} Panel \u{203a} Button 320 \u{d7} 48";
-        let pick = text.find("Button").unwrap() as u16;
-        let size_from = text.rfind("320").unwrap() as u16;
-        let crumb = Crumb {
-            picked: (pick, pick + "Button".len() as u16),
-            size_from,
-        };
+        let text = BUTTON_TEXT;
+        let crumb = sample_crumb(text, "Button", "320");
         let bounds = Rect {
             left: 0,
             top: 0,
@@ -1161,13 +1163,7 @@ mod tests {
                 scale,
             );
             tip.crumb = Some(crumb);
-            let reach = hint_shadow_reach_px(scale);
-            let clip_rect = RectF::from(Rect {
-                left: tip.rect.left - reach,
-                top: tip.rect.top - reach,
-                right: tip.rect.right + reach,
-                bottom: tip.rect.bottom + reach,
-            });
+            let clip_rect = RectF::from(shadow_bounds(tip.rect, scale));
             let backdrop = Backdrop::new(0.0);
             for opacity in [1.0f32, 0.5] {
                 let mut p = t_full.begin().unwrap();
@@ -1236,20 +1232,11 @@ mod tests {
             bottom: h_img as i32,
         };
         let accent = [0xd4, 0x78, 0x00, 0xff];
-        let mut t_strip = r.offscreen(Size { w: w_img, h: h_img }).unwrap();
-        let mut t_exact = r.offscreen(Size { w: w_img, h: h_img }).unwrap();
+        let mut t_strip = r.offscreen(bounds.size()).unwrap();
+        let mut t_exact = r.offscreen(bounds.size()).unwrap();
 
-        let mk = |text: &'static str, pick: &str, sz: &str| {
-            let p = text.find(pick).unwrap() as u16;
-            let s = text.rfind(sz).unwrap() as u16;
-            (
-                text,
-                Crumb {
-                    picked: (p, p + pick.len() as u16),
-                    size_from: s,
-                },
-            )
-        };
+        let mk =
+            |text: &'static str, pick: &str, size: &str| (text, sample_crumb(text, pick, size));
         let steps = [
             mk("Edge \u{203a} Button 92 \u{d7} 32", "Button", "92"),
             mk(
@@ -1559,13 +1546,8 @@ mod tests {
         }
         let img = r.image(&bmp).unwrap();
         let accent = [0xd4, 0x78, 0x00, 0xff];
-        let text = "Edge \u{203a} Panel \u{203a} Button 320 \u{d7} 48";
-        let pick = text.find("Button").unwrap() as u16;
-        let size_from = text.rfind("320").unwrap() as u16;
-        let crumb = Crumb {
-            picked: (pick, pick + "Button".len() as u16),
-            size_from,
-        };
+        let text = BUTTON_TEXT;
+        let crumb = sample_crumb(text, "Button", "320");
         let hole_rect = Rect {
             left: monitor.left + 120,
             top: monitor.top + 60,
@@ -1589,15 +1571,7 @@ mod tests {
                     scale,
                 );
                 tip.crumb = Some(crumb);
-                let reach = hint_shadow_reach_px(scale);
-                let area = Rect {
-                    left: tip.rect.left - reach,
-                    top: tip.rect.top - reach,
-                    right: tip.rect.right + reach,
-                    bottom: tip.rect.bottom + reach,
-                }
-                .intersect(&monitor)
-                .unwrap();
+                let area = shadow_bounds(tip.rect, scale).intersect(&monitor).unwrap();
                 let local = area.translate(-monitor.left, -monitor.top);
 
                 let backdrop_full = Backdrop::new(dim);

@@ -1658,6 +1658,10 @@ mod tests {
                     let raw = pt(start.x + step, start.y + step * 3 / 4);
                     let (anchor, moving, x_span, y_span, moves_x, moves_y) =
                         handle_drag(handle, original, start, raw);
+                    // Guides change the requested axes, never the reference drag.
+                    samples.set(0);
+                    let both = snap_edges(anchor, moving, x_span, y_span, 6, 28, &windows, luma);
+                    let reference_samples = samples.get();
                     for (held_x, held_y) in [(false, false), (true, false), (false, true)] {
                         let axes = SnapAxes {
                             x: moves_x && !held_x,
@@ -1667,10 +1671,7 @@ mod tests {
                             continue;
                         }
                         moves += 1;
-                        samples.set(0);
-                        let both =
-                            snap_edges(anchor, moving, x_span, y_span, 6, 28, &windows, luma);
-                        both_samples += samples.get();
+                        both_samples += reference_samples;
                         samples.set(0);
                         let wanted = snap_edges_on(
                             axes, anchor, moving, x_span, y_span, 6, 28, &windows, luma,
@@ -1681,9 +1682,6 @@ mod tests {
                             y: both.y.filter(|_| axes.y),
                         };
                         assert_eq!(wanted, expected, "{handle:?} {raw:?} {axes:?} {ready}");
-                        if axes == SnapAxes::BOTH {
-                            assert_eq!(wanted, both);
-                        }
                         if !axes.x && !axes.y {
                             assert_eq!(samples.get(), 0, "{handle:?}: nothing to search");
                         }

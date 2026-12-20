@@ -1620,10 +1620,10 @@ mod tests {
         check_paeth(&p_fast, opaque.size, 3);
 
         // One non-corner transparent pixel in the last stripe forces RGB -> RGBA fallback.
-        let mut late_trans = opaque.clone();
+        let mut transparent = opaque.clone();
         let mid_last = (((h - 2) * w + w / 2) * 4) as usize;
-        late_trans.bgra[mid_last..mid_last + 4].copy_from_slice(&[20, 40, 60, 128]);
-        check_png(&late_trans, png::ColorType::Rgba);
+        transparent.bgra[mid_last..mid_last + 4].copy_from_slice(&[20, 40, 60, 128]);
+        check_png(&transparent, png::ColorType::Rgba);
 
         // `stop` returning true on the second check cancels mid-encode after wave 0.
         let calls = Cell::new(0);
@@ -1636,12 +1636,13 @@ mod tests {
 
         // Prove wave 0 actually executes between poll 1 and poll 2: a non-opaque pixel in
         // row 1 must be discovered as `Halt::NotOpaque` by wave 0 before poll 2 cancels.
-        let mut early_trans = opaque.clone();
+        transparent.bgra[mid_last..mid_last + 4]
+            .copy_from_slice(&opaque.bgra[mid_last..mid_last + 4]);
         let row1_mid = ((w + w / 2) * 4) as usize;
-        early_trans.bgra[row1_mid..row1_mid + 4].copy_from_slice(&[20, 40, 60, 128]);
+        transparent.bgra[row1_mid..row1_mid + 4].copy_from_slice(&[20, 40, 60, 128]);
         let calls = Cell::new(0);
         let res = encode_parallel(
-            &early_trans,
+            &transparent,
             true,
             png::ColorType::Rgb,
             &|| {
@@ -1812,44 +1813,29 @@ mod tests {
         // Shared geometry predicate accepts valid 31-bit PNG bounds with matching byte lengths
         // and rejects dimensions above `MAX_PNG_DIM` even when `byte_len` matches `w * h * 4`.
         let max = MAX_PNG_DIM;
-        assert!(valid_png_geometry(Size { w: max, h: 1 }, max as usize * 4));
-        assert!(valid_png_geometry(Size { w: 1, h: max }, max as usize * 4));
-        assert!(!valid_png_geometry(
-            Size { w: max + 1, h: 1 },
-            (max as usize + 1) * 4,
-        ));
-        assert!(!valid_png_geometry(
-            Size { w: 1, h: max + 1 },
-            (max as usize + 1) * 4,
-        ));
-        assert!(!valid_png_geometry(
-            Size { w: max + 1, h: 64 },
-            (max as usize + 1) * 64 * 4,
-        ));
-        assert!(!valid_png_geometry(Size { w: 0, h: 1 }, 0));
-        assert!(!valid_png_geometry(Size { w: 1, h: 0 }, 0));
-        assert!(!valid_png_geometry(Size { w: 512, h: 512 }, 0));
-        assert!(!valid_png_geometry(
-            Size {
-                w: u32::MAX,
-                h: u32::MAX,
-            },
-            usize::MAX,
-        ));
+        for size in [Size { w: max, h: 1 }, Size { w: 1, h: max }] {
+            assert!(valid_png_geometry(size, max as usize * 4), "{size:?}");
+        }
 
-        // Unsupported geometry (> 2^31 - 1, zero, overflow, mismatched len) rejected before alloc.
-        for (w, h) in [
-            (0u32, 1u32),
-            (1, 0),
-            (0, 0),
-            (MAX_PNG_DIM + 1, 1),
-            (1, MAX_PNG_DIM + 1),
-            (MAX_PNG_DIM + 1, 64),
-            (u32::MAX, u32::MAX),
-            (512, 512),
+        // Test the size limit with matching byte counts, then each encoder with no allocation.
+        let over = (max as usize + 1) * 4;
+        for (w, h, byte_len) in [
+            (0, 1, 0),
+            (1, 0, 0),
+            (0, 0, 0),
+            (max + 1, 1, over),
+            (1, max + 1, over),
+            (max + 1, 64, over * 64),
+            (u32::MAX, u32::MAX, usize::MAX),
+            (512, 512, 0),
         ] {
+            let size = Size { w, h };
+            assert!(
+                !valid_png_geometry(size, byte_len),
+                "{size:?}, {byte_len} bytes"
+            );
             let bad = Bitmap {
-                size: Size { w, h },
+                size,
                 bgra: Vec::new(),
             };
             assert!(encode_png(&bad).is_empty(), "encode_png {w}x{h}");
@@ -1875,6 +1861,7 @@ mod tests {
 
         // Both default and fast modes parallelize uniformly from `PARALLEL_PIXELS` and
         // `MIN_PARALLEL_HEIGHT`, and stay serial below either threshold.
+        let mut b = Bitmap::new(Size { w: 0, h: 0 });
         for (w, h, expected) in [
             (511, 512, false),
             (4096, 63, false),
@@ -1885,13 +1872,12 @@ mod tests {
             (768, 512, true),
             (1024, 512, true),
         ] {
-            let b = Bitmap {
-                size: Size { w, h },
-                bgra: vec![255; (w * h * 4) as usize],
-            };
+            b.size = Size { w, h };
+            b.bgra.resize((w * h * 4) as usize, 255);
             assert_eq!(should_parallelize(&b, false), expected, "{w}x{h} default");
             assert_eq!(should_parallelize(&b, true), expected, "{w}x{h} fast");
         }
+        drop(b);
 
         // Straight-sample decode oracle + multi-IDAT verification across edge sizes and alpha.
         let mut rng = 0x1735_9ABDu32;

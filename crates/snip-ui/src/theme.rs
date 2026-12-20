@@ -646,96 +646,76 @@ mod tests {
         let dark = Palette::new(Theme::standard(true, [0x4c, 0xc2, 0xff]));
         assert!(dark.dark);
         assert!(!dark.high_contrast);
-        assert_eq!(to_argb(dark.layer), 0x733A_3A3A);
-        assert_eq!(to_argb(dark.layer_stroke), 0x1900_0000);
-        assert_eq!(to_argb(dark.card), 0x0DFF_FFFF);
-        assert_eq!(to_argb(dark.card_hover), 0x15FF_FFFF);
-        assert_eq!(to_argb(dark.card_pressed), 0x08FF_FFFF);
-        assert_eq!(to_argb(dark.card_child), 0x08FF_FFFF);
-        assert_eq!(to_argb(dark.card_stroke), 0x1900_0000);
-        assert_eq!(to_argb(dark.ctrl), to_argb(white(0.065)));
-        assert_eq!(to_argb(dark.ctrl_hover), to_argb(white(0.085)));
-        assert_eq!(to_argb(dark.ctrl_pressed), to_argb(white(0.035)));
-        assert_eq!(to_argb(dark.ctrl_disabled), 0x0BFF_FFFF);
-        assert_eq!(to_argb(dark.ctrl_stroke), to_argb(white(0.075)));
-        assert_eq!(to_argb(dark.edge), to_argb(white(0.11)));
-        assert_eq!(to_argb(dark.ctrl_stroke_bottom), to_argb(black(0.32)));
-        assert_eq!(to_argb(dark.input_active), 0xB31E_1E1E);
-        assert_eq!(to_argb(dark.strong_fill), 0x8BFF_FFFF);
-        assert_eq!(to_argb(dark.flyout_stroke), 0x3300_0000);
-        assert_eq!(to_argb(dark.subtle), 0x0FFF_FFFF);
-        assert_eq!(to_argb(dark.subtle_hover), 0x0FFF_FFFF);
-        assert_eq!(to_argb(dark.subtle_pressed), 0x0AFF_FFFF);
-        assert_eq!(to_argb(dark.divider), 0x15FF_FFFF);
-        assert_eq!(to_argb(dark.text), 0xFFFF_FFFF);
-        assert_eq!(to_argb(dark.text_secondary), 0xC5FF_FFFF);
-        assert_eq!(to_argb(dark.text_disabled), 0x5DFF_FFFF);
-        assert_eq!(to_argb(dark.on_accent_edge), 0x14FF_FFFF);
-        assert_eq!(to_argb(dark.on_accent_bottom), 0x2300_0000);
-        assert_eq!(to_argb(dark.on_accent), 0xFF00_0000);
-        assert_eq!(to_argb(dark.on_accent_pressed), 0x8000_0000);
-        assert_eq!(to_argb(dark.accent_text), 0xFF99_EBFF);
-        assert_eq!(to_argb(dark.accent_text_hover), 0xFF99_EBFF);
-        assert_eq!(to_argb(dark.accent_text_pressed), 0xFF4C_C2FF);
-        assert_eq!(to_argb(dark.toggle_stroke), to_argb(white(0.64)));
-        assert_eq!(to_argb(dark.toggle_knob_off), 0xC5FF_FFFF);
-        assert_eq!(to_argb(dark.toggle_off_fill), 0x1900_0000);
-        assert_eq!(to_argb(dark.toggle_off_hover), 0x0BFF_FFFF);
-        assert_eq!(to_argb(dark.toggle_off_pressed), 0x12FF_FFFF);
-        assert_eq!(to_argb(dark.toggle_stroke_disabled), 0x28FF_FFFF);
-        assert_eq!(to_argb(dark.toggle_knob_disabled), 0x5DFF_FFFF);
-        assert_eq!(to_argb(dark.toggle_on_disabled), 0x28FF_FFFF);
-        assert_eq!(to_argb(dark.focus_outer), 0xFFFF_FFFF);
-        assert_eq!(to_argb(dark.focus_inner), 0xB300_0000);
-        assert_eq!(to_argb(dark.ok), 0xFF6C_CB5F);
-        assert_eq!(to_argb(dark.warn), 0xFFFC_E100);
-
         let light = Palette::new(Theme::standard(false, [0x00, 0x5f, 0xb8]));
         assert!(!light.dark);
         assert!(!light.high_contrast);
-        assert_eq!(to_argb(light.layer), 0xB3FF_FFFF);
-        assert_eq!(to_argb(light.layer_stroke), 0x0F00_0000);
-        assert_eq!(to_argb(light.card), 0xB3FF_FFFF);
-        assert_eq!(to_argb(light.card_hover), 0x80F9_F9F9);
-        assert_eq!(to_argb(light.card_pressed), 0x4DF9_F9F9);
-        assert_eq!(to_argb(light.card_child), 0xCCF7_F8FA);
-        assert_eq!(to_argb(light.card_stroke), 0x0F00_0000);
-        assert_eq!(to_argb(light.ctrl), to_argb(white(0.85)));
-        assert_eq!(to_argb(light.ctrl_hover), to_argb(rgb_a(0xf9f9f9, 0.72)));
-        assert_eq!(to_argb(light.ctrl_pressed), to_argb(rgb_a(0xf9f9f9, 0.42)));
-        assert_eq!(to_argb(light.ctrl_disabled), 0x4DF9_F9F9);
-        assert_eq!(to_argb(light.ctrl_stroke), to_argb(black(0.08)));
-        assert_eq!(to_argb(light.edge), to_argb(white(0.95)));
-        assert_eq!(to_argb(light.ctrl_stroke_bottom), to_argb(black(0.18)));
-        assert_eq!(to_argb(light.input_active), 0xFFFF_FFFF);
-        assert_eq!(to_argb(light.strong_fill), 0x7200_0000);
-        assert_eq!(to_argb(light.flyout_stroke), 0x0F00_0000);
-        assert_eq!(to_argb(light.subtle), 0x0900_0000);
-        assert_eq!(to_argb(light.subtle_hover), 0x0900_0000);
-        assert_eq!(to_argb(light.subtle_pressed), 0x0600_0000);
-        assert_eq!(to_argb(light.divider), 0x0F00_0000);
-        assert_eq!(to_argb(light.text), 0xE400_0000);
-        assert_eq!(to_argb(light.text_secondary), 0x9E00_0000);
-        assert_eq!(to_argb(light.text_disabled), 0x5C00_0000);
-        assert_eq!(to_argb(light.on_accent_edge), 0x14FF_FFFF);
-        assert_eq!(to_argb(light.on_accent_bottom), 0x6600_0000);
-        assert_eq!(to_argb(light.on_accent), 0xFFFF_FFFF);
-        assert_eq!(to_argb(light.on_accent_pressed), 0xB3FF_FFFF);
-        assert_eq!(to_argb(light.accent_text), 0xFF00_3E92);
-        assert_eq!(to_argb(light.accent_text_hover), 0xFF00_1A68);
-        assert_eq!(to_argb(light.accent_text_pressed), 0xFF00_5FB8);
-        assert_eq!(to_argb(light.toggle_stroke), to_argb(black(0.48)));
-        assert_eq!(to_argb(light.toggle_knob_off), 0x9E00_0000);
-        assert_eq!(to_argb(light.toggle_off_fill), 0x0600_0000);
-        assert_eq!(to_argb(light.toggle_off_hover), 0x0F00_0000);
-        assert_eq!(to_argb(light.toggle_off_pressed), 0x1800_0000);
-        assert_eq!(to_argb(light.toggle_stroke_disabled), 0x3700_0000);
-        assert_eq!(to_argb(light.toggle_knob_disabled), 0x5C00_0000);
-        assert_eq!(to_argb(light.toggle_on_disabled), 0x3700_0000);
-        assert_eq!(to_argb(light.focus_outer), 0xE400_0000);
-        assert_eq!(to_argb(light.focus_inner), 0xB3FF_FFFF);
-        assert_eq!(to_argb(light.ok), 0xFF0F_7B0F);
-        assert_eq!(to_argb(light.warn), 0xFF9D_5D00);
+
+        macro_rules! token {
+            ($field:ident, $dark:expr, $light:expr) => {
+                assert_eq!(to_argb(dark.$field), $dark, "dark.{}", stringify!($field));
+                assert_eq!(
+                    to_argb(light.$field),
+                    $light,
+                    "light.{}",
+                    stringify!($field)
+                );
+            };
+        }
+        token!(layer, 0x733A_3A3A, 0xB3FF_FFFF);
+        token!(layer_stroke, 0x1900_0000, 0x0F00_0000);
+        token!(card, 0x0DFF_FFFF, 0xB3FF_FFFF);
+        token!(card_hover, 0x15FF_FFFF, 0x80F9_F9F9);
+        token!(card_pressed, 0x08FF_FFFF, 0x4DF9_F9F9);
+        token!(card_child, 0x08FF_FFFF, 0xCCF7_F8FA);
+        token!(card_stroke, 0x1900_0000, 0x0F00_0000);
+        token!(ctrl, to_argb(white(0.065)), to_argb(white(0.85)));
+        token!(
+            ctrl_hover,
+            to_argb(white(0.085)),
+            to_argb(rgb_a(0xf9f9f9, 0.72))
+        );
+        token!(
+            ctrl_pressed,
+            to_argb(white(0.035)),
+            to_argb(rgb_a(0xf9f9f9, 0.42))
+        );
+        token!(ctrl_disabled, 0x0BFF_FFFF, 0x4DF9_F9F9);
+        token!(ctrl_stroke, to_argb(white(0.075)), to_argb(black(0.08)));
+        token!(edge, to_argb(white(0.11)), to_argb(white(0.95)));
+        token!(
+            ctrl_stroke_bottom,
+            to_argb(black(0.32)),
+            to_argb(black(0.18))
+        );
+        token!(input_active, 0xB31E_1E1E, 0xFFFF_FFFF);
+        token!(strong_fill, 0x8BFF_FFFF, 0x7200_0000);
+        token!(flyout_stroke, 0x3300_0000, 0x0F00_0000);
+        token!(subtle, 0x0FFF_FFFF, 0x0900_0000);
+        token!(subtle_hover, 0x0FFF_FFFF, 0x0900_0000);
+        token!(subtle_pressed, 0x0AFF_FFFF, 0x0600_0000);
+        token!(divider, 0x15FF_FFFF, 0x0F00_0000);
+        token!(text, 0xFFFF_FFFF, 0xE400_0000);
+        token!(text_secondary, 0xC5FF_FFFF, 0x9E00_0000);
+        token!(text_disabled, 0x5DFF_FFFF, 0x5C00_0000);
+        token!(on_accent_edge, 0x14FF_FFFF, 0x14FF_FFFF);
+        token!(on_accent_bottom, 0x2300_0000, 0x6600_0000);
+        token!(on_accent, 0xFF00_0000, 0xFFFF_FFFF);
+        token!(on_accent_pressed, 0x8000_0000, 0xB3FF_FFFF);
+        token!(accent_text, 0xFF99_EBFF, 0xFF00_3E92);
+        token!(accent_text_hover, 0xFF99_EBFF, 0xFF00_1A68);
+        token!(accent_text_pressed, 0xFF4C_C2FF, 0xFF00_5FB8);
+        token!(toggle_stroke, to_argb(white(0.64)), to_argb(black(0.48)));
+        token!(toggle_knob_off, 0xC5FF_FFFF, 0x9E00_0000);
+        token!(toggle_off_fill, 0x1900_0000, 0x0600_0000);
+        token!(toggle_off_hover, 0x0BFF_FFFF, 0x0F00_0000);
+        token!(toggle_off_pressed, 0x12FF_FFFF, 0x1800_0000);
+        token!(toggle_stroke_disabled, 0x28FF_FFFF, 0x3700_0000);
+        token!(toggle_knob_disabled, 0x5DFF_FFFF, 0x5C00_0000);
+        token!(toggle_on_disabled, 0x28FF_FFFF, 0x3700_0000);
+        token!(focus_outer, 0xFFFF_FFFF, 0xE400_0000);
+        token!(focus_inner, 0xB300_0000, 0xB3FF_FFFF);
+        token!(ok, 0xFF6C_CB5F, 0xFF0F_7B0F);
+        token!(warn, 0xFFFC_E100, 0xFF9D_5D00);
     }
 
     #[test]

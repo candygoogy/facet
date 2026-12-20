@@ -1299,47 +1299,50 @@ mod tests {
 
     #[test]
     fn gap_check_matches_pixel_coverage_for_two_monitors() {
-        let bounds = rect(-2, -1, 2, 2);
-        let mut pieces = Vec::new();
-        for x in bounds.left..bounds.right {
-            for y in bounds.top..bounds.bottom {
-                for right in x + 1..=bounds.right {
-                    for bottom in y + 1..=bounds.bottom {
-                        pieces.push(rect(x, y, right, bottom));
+        // The 4x2 case includes two 2x2 monitors overlapping by a column. Their areas
+        // add up to eight pixels, yet the last column is uncovered.
+        let data = [0u8; 16];
+        for (bounds, pixels, bytes_per_pixel) in [
+            (rect(-2, -1, 2, 2), &[][..], 0),
+            (rect(0, 0, 4, 2), &data[..], 4),
+        ] {
+            // Gap detection only looks at geometry. Exercise parts with and without a pitch.
+            let part = |r: Rect| (r, pixels, bytes_per_pixel * r.width() as usize);
+            let mut pieces = Vec::new();
+            for x in bounds.left..bounds.right {
+                for y in bounds.top..bounds.bottom {
+                    for right in x + 1..=bounds.right {
+                        for bottom in y + 1..=bounds.bottom {
+                            pieces.push(rect(x, y, right, bottom));
+                        }
                     }
                 }
             }
-        }
-        for &a in &pieces {
-            for &b in &pieces {
-                let gap = (bounds.top..bounds.bottom).any(|y| {
+            let gap = |a: Rect, b: Rect| {
+                (bounds.top..bounds.bottom).any(|y| {
                     (bounds.left..bounds.right).any(|x| {
                         let p = Point { x, y };
                         !a.contains(p) && !b.contains(p)
                     })
-                });
-                let clear = leaves_gaps(bounds, &[(a, &[], 0), (b, &[], 0)]);
-                // Overlap can conservatively clear even if all pixels are covered.
-                if gap || a.intersect(&b).is_none() {
-                    assert_eq!(clear, gap, "{a:?} {b:?}");
+                })
+            };
+            for &a in &pieces {
+                // A single part uses a separate fast path.
+                assert_eq!(
+                    leaves_gaps(bounds, &[part(a)]),
+                    gap(a, a),
+                    "single part {a:?} in {bounds:?}"
+                );
+                for &b in &pieces {
+                    let uncovered = gap(a, b);
+                    let clear = leaves_gaps(bounds, &[part(a), part(b)]);
+                    // Overlap can conservatively clear even if all pixels are covered.
+                    if uncovered || a.intersect(&b).is_none() {
+                        assert_eq!(clear, uncovered, "{a:?} {b:?} in {bounds:?}");
+                    }
                 }
             }
         }
-    }
-
-    #[test]
-    fn overlapping_parts_count_as_gaps() {
-        // Two 2x2 parts of a 4x2 selection overlap by a column, so their areas sum to the
-        // whole (8 pixels) while column 3 is covered by neither.
-        let bounds = rect(0, 0, 4, 2);
-        let data = [0u8; 16];
-        let overlapping: [Part<'_>; 2] = [
-            (rect(0, 0, 2, 2), &data[..], 8),
-            (rect(1, 0, 3, 2), &data[..], 8),
-        ];
-        assert!(leaves_gaps(bounds, &overlapping));
-        let whole: [Part<'_>; 1] = [(bounds, &data[..], 16)];
-        assert!(!leaves_gaps(bounds, &whole));
     }
 
     #[test]
@@ -1369,13 +1372,18 @@ mod tests {
         }
     }
 
+    #[track_caller]
+    fn closed_path(points: &[(i32, i32)]) -> ClosedPath {
+        let mut path = FreeformPath::new();
+        for &(x, y) in points {
+            path.push(Point { x, y });
+        }
+        path.close().unwrap()
+    }
+
     #[test]
     fn outside_the_path_is_transparent() {
-        let mut f = FreeformPath::new();
-        for (x, y) in [(0, 0), (20, 0), (0, 20)] {
-            f.push(Point { x, y });
-        }
-        let path = f.close().unwrap();
+        let path = closed_path(&[(0, 0), (20, 0), (0, 20)]);
         let b = path.bounds();
         let mut out = Bitmap::new(b.size());
         let (pixels, pitch) = frame(b, 8);
@@ -1413,11 +1421,7 @@ mod tests {
     fn a_freeform_s_tap_gets_the_cut_picture_bottom_up() {
         // A star that crosses itself, over more than one band of rows: rows without any
         // pixel inside, rows with two runs, the middle left out.
-        let mut f = FreeformPath::new();
-        for (x, y) in [(50, 0), (79, 190), (2, 75), (98, 75), (21, 190)] {
-            f.push(Point { x, y });
-        }
-        let path = f.close().unwrap();
+        let path = closed_path(&[(50, 0), (79, 190), (2, 75), (98, 75), (21, 190)]);
         let b = path.bounds();
         assert!(b.height() as usize > 2 * BAND);
         let (pixels, pitch) = frame(b, 8);
@@ -1498,11 +1502,7 @@ mod tests {
             &[(-40, -7), (-3, -30), (11, 4), (-20, -12), (-33, 9)],
         ];
         for points in shapes {
-            let mut f = FreeformPath::new();
-            for &(x, y) in points {
-                f.push(Point { x, y });
-            }
-            let path = f.close().unwrap();
+            let path = closed_path(points);
             let mask = path.mask();
             let size = path.bounds().size();
             let len = size.w as usize * size.h as usize * 4;
@@ -1710,35 +1710,30 @@ mod tests {
                     .collect();
                 (bytes, or)
             };
-            let (exp_c, exp_or) = run(copy_opaque_row_scalar::<true>);
-            let (exp_n, exp_zero) = run(copy_opaque_row_scalar::<false>);
-            assert_eq!(exp_c, exp_n);
-            assert_eq!(exp_zero, 0);
+            let checked = run(copy_opaque_row_scalar::<true>);
+            let unchecked = run(copy_opaque_row_scalar::<false>);
+            assert_eq!(checked.0, unchecked.0, "scalar pixels len={len}");
+            assert_eq!(unchecked.1, 0, "scalar CHECK=false len={len}");
 
-            assert_eq!(run(copy_opaque_row::<true>), (exp_c.clone(), exp_or));
-            assert_eq!(run(copy_opaque_row::<false>), (exp_n.clone(), 0));
+            assert_eq!(
+                run(copy_opaque_row::<true>),
+                checked,
+                "dispatch CHECK=true len={len}"
+            );
+            assert_eq!(
+                run(copy_opaque_row::<false>),
+                unchecked,
+                "dispatch CHECK=false len={len}"
+            );
 
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx2") {
-                let mut out_c = vec![MaybeUninit::new(0x55u8); src.len()];
-                // SAFETY: runtime-checked AVX2 support above.
-                let or_c = unsafe { copy_opaque_row_avx2::<true>(&mut out_c, &src) };
-                // SAFETY: `copy_opaque_row_avx2` initialized all bytes.
-                let got_c: Vec<u8> = out_c
-                    .into_iter()
-                    .map(|m| unsafe { m.assume_init() })
-                    .collect();
-                assert_eq!((got_c, or_c), (exp_c, exp_or), "avx2 CHECK=true len={len}");
-
-                let mut out_n = vec![MaybeUninit::new(0x55u8); src.len()];
-                // SAFETY: runtime-checked AVX2 support above.
-                let or_n = unsafe { copy_opaque_row_avx2::<false>(&mut out_n, &src) };
-                // SAFETY: `copy_opaque_row_avx2` initialized all bytes.
-                let got_n: Vec<u8> = out_n
-                    .into_iter()
-                    .map(|m| unsafe { m.assume_init() })
-                    .collect();
-                assert_eq!((got_n, or_n), (exp_n, 0), "avx2 CHECK=false len={len}");
+                // SAFETY: both callbacks run immediately after the AVX2 check above.
+                let got_c = run(|out, src| unsafe { copy_opaque_row_avx2::<true>(out, src) });
+                // SAFETY: same AVX2 check as above.
+                let got_n = run(|out, src| unsafe { copy_opaque_row_avx2::<false>(out, src) });
+                assert_eq!(got_c, checked, "avx2 CHECK=true len={len}");
+                assert_eq!(got_n, unchecked, "avx2 CHECK=false len={len}");
             }
         }
     }

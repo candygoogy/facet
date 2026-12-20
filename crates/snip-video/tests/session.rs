@@ -95,22 +95,26 @@ fn recording_session(review: bool) -> Session {
     s
 }
 
-#[test]
-fn start_counts_down_then_records() {
-    let mut s = start(job(true), 3);
+#[track_caller]
+fn count_down(job: RecordJob) -> Session {
+    let mut s = start(job, 3);
     assert_eq!(
         s.on(Cmd::Prepared),
         Ok(RecState::Countdown { seconds_left: 3 })
     );
-    assert_eq!(
-        s.on(Cmd::CountdownTick),
-        Ok(RecState::Countdown { seconds_left: 2 })
-    );
-    assert_eq!(
-        s.on(Cmd::CountdownTick),
-        Ok(RecState::Countdown { seconds_left: 1 })
-    );
+    for seconds_left in [2, 1] {
+        assert_eq!(
+            s.on(Cmd::CountdownTick),
+            Ok(RecState::Countdown { seconds_left })
+        );
+    }
     assert_eq!(s.on(Cmd::CountdownTick), Ok(recording(0)));
+    s
+}
+
+#[test]
+fn start_counts_down_then_records() {
+    count_down(job(true));
 }
 
 #[test]
@@ -228,15 +232,7 @@ fn quiet_game_suppresses_review_and_runs_state_machine_smoothly() {
         quiet_game: true,
         ..job(true)
     };
-    let mut s = start(quiet, 3);
-    s.on(Cmd::Prepared).unwrap();
-    for left in [2, 1] {
-        assert_eq!(
-            s.on(Cmd::CountdownTick),
-            Ok(RecState::Countdown { seconds_left: left })
-        );
-    }
-    assert_eq!(s.on(Cmd::CountdownTick), Ok(recording(0)));
+    let mut s = count_down(quiet);
     assert_eq!(
         s.on(Cmd::Pause),
         Ok(RecState::Paused {

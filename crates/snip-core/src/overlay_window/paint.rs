@@ -2124,27 +2124,28 @@ fn trace_kind(press: Press) -> TraceKind {
 
 #[cfg(test)]
 mod key_tests {
+    use super::super::Activation::{self, Focused, Unfocused};
     use super::*;
+    use crate::fixtures::rect;
     use snip_geometry::{Monitor, MonitorId};
+
+    fn rectangle_frame() -> (Selection, Bar) {
+        let monitor = Monitor {
+            id: MonitorId(1),
+            bounds: rect(0, 0, 1920, 1080),
+            scale_percent: 150,
+            hdr: false,
+        };
+        let bar = snip_render::capture_bar(&monitor, Mode::Rectangle, true, true, false, true);
+        let layout = Layout::new(vec![monitor]).unwrap();
+        (Selection::new(Mode::Rectangle, layout, Vec::new(), 8), bar)
+    }
 
     /// The shared part hashed once serves every window of a pass: each window's key is the
     /// one made for it alone, and still tells their dims apart.
     #[test]
     fn a_shared_key_part_gives_each_window_its_own_key() {
-        let monitor = Monitor {
-            id: MonitorId(1),
-            bounds: Rect {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            },
-            scale_percent: 150,
-            hdr: false,
-        };
-        let layout = Layout::new(vec![monitor.clone()]).unwrap();
-        let selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 8);
-        let bar = snip_render::capture_bar(&monitor, Mode::Rectangle, true, true, false, true);
+        let (selection, bar) = rectangle_frame();
         let markup = MarkupView::default();
         let motion = Motion::SETTLED;
         let alone = |dim: f32| {
@@ -2169,294 +2170,128 @@ mod key_tests {
     /// frame key stays unchanged even though `selection.revision()` incremented.
     #[test]
     fn hover_crossing_in_flight_keeps_frame_key_unchanged() {
-        let monitor = Monitor {
-            id: MonitorId(1),
-            bounds: Rect {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            },
-            scale_percent: 150,
-            hdr: false,
-        };
-        let layout = Layout::new(vec![monitor.clone()]).unwrap();
-        let mut selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 8);
-        let bar = snip_render::capture_bar(&monitor, Mode::Rectangle, true, true, false, true);
+        let (mut selection, bar) = rectangle_frame();
         let markup = MarkupView::default();
-        let zone_a = Rect {
-            left: 100,
-            top: 200,
-            right: 500,
-            bottom: 600,
+        let key = |selection: &Selection, motion: &Motion| {
+            frame_key(
+                selection, &bar, None, &markup, None, 0.5, motion, false, false,
+            )
         };
-        let zone_b = Rect {
-            left: 600,
-            top: 200,
-            right: 1000,
-            bottom: 600,
-        };
+        let zone_a = rect(100, 200, 500, 600);
+        let zone_b = rect(600, 200, 1000, 600);
         assert!(selection.set_zone(Some(zone_a)));
-        let before = frame_key(
-            &selection,
-            &bar,
-            None,
-            &markup,
-            None,
-            0.5,
-            &Motion::SETTLED,
-            false,
-            false,
-        );
+        let before = key(&selection, &Motion::SETTLED);
         assert!(selection.set_zone(Some(zone_b)));
         let mut in_flight = Motion::SETTLED;
-        in_flight.marks.light = Some(Rect {
-            left: 200,
-            top: 200,
-            right: 600,
-            bottom: 600,
-        });
+        in_flight.marks.light = Some(rect(200, 200, 600, 600));
         in_flight.marks.bars_light = Some(zone_a);
-        let during_flight = frame_key(
-            &selection, &bar, None, &markup, None, 0.5, &in_flight, false, false,
-        );
+        let during_flight = key(&selection, &in_flight);
         assert_eq!(
             before, during_flight,
             "marks frame key must stay constant while bars_light holds the old zone"
         );
-        let after_landing = frame_key(
-            &selection,
-            &bar,
-            None,
-            &markup,
-            None,
-            0.5,
-            &Motion::SETTLED,
-            false,
-            false,
-        );
+        let after_landing = key(&selection, &Motion::SETTLED);
         assert_ne!(
             before, after_landing,
             "marks frame key must update once the flight lands on zone_b"
         );
     }
 
-    #[test]
-    fn immediate_present_runs_on_unveil_and_unfocused_game_vrr_gaps_only() {
-        use super::super::Activation;
-        let hz240 = Some(Duration::from_micros(4_167));
-        // Unveiling (one-shot first visible frame) always presents immediately.
-        assert!(use_immediate_present(
-            true,
-            Taker::Input,
-            Activation::Focused,
-            false,
-            Some(Duration::from_millis(1)),
-            hz240
-        ));
-        // Focused drags (desktop or over a game) always stay vblank-paced.
-        assert!(!use_immediate_present(
-            false,
-            Taker::Input,
-            Activation::Focused,
-            true,
-            Some(Duration::from_millis(20)),
-            hz240
-        ));
-        // Unfocused over the desktop / non-game output stays vblank-paced.
-        assert!(!use_immediate_present(
-            false,
-            Taker::Input,
-            Activation::Unfocused,
-            false,
-            Some(Duration::from_millis(20)),
-            hz240
-        ));
-        // Animation / timer / frame-signal / exit repaints never repeat SyncInterval=0.
-        for non_input in [Taker::Frame, Taker::Timer, Taker::LoopWait, Taker::Exit] {
-            assert!(!use_immediate_present(
-                false,
-                non_input,
-                Activation::Unfocused,
-                true,
-                Some(Duration::from_millis(20)),
-                hz240
-            ));
+    const HZ240: Option<Duration> = Some(Duration::from_micros(4_167));
+
+    // The input wait and the actual present must agree on when a gap is long enough.
+    #[track_caller]
+    fn check_input_pacing(
+        due: impl Fn(Activation, bool, Option<Duration>, Option<Duration>) -> bool,
+    ) {
+        let ms = |n| Some(Duration::from_millis(n));
+        for (activation, on_game, gap, period, expected) in [
+            (Focused, true, ms(20), HZ240, false),
+            (Focused, true, ms(750), HZ240, false),
+            (Unfocused, false, ms(20), HZ240, false),
+            (Unfocused, false, ms(750), HZ240, false),
+            // Fast 240 Hz bursts stay paced. A gap past 1.25 periods bypasses the wait.
+            (Unfocused, true, ms(4), HZ240, false),
+            (Unfocused, true, HZ240, HZ240, false),
+            (Unfocused, true, ms(8), HZ240, true),
+            (Unfocused, true, ms(750), HZ240, true),
+            // Unknown rate must not assume 240 Hz. A missing gap also stays paced.
+            (Unfocused, true, ms(16), None, false),
+            (Unfocused, true, None, HZ240, false),
+        ] {
+            assert_eq!(
+                due(activation, on_game, gap, period),
+                expected,
+                "{activation:?} game={on_game} gap={gap:?} period={period:?}"
+            );
         }
-        // Unfocused input on the game's output: fast 240 Hz bursts (< 1.25x period) stay
-        // SyncInterval=1, while moves after a known gap past 1.25x period (e.g. 125 Hz = 8 ms)
-        // present immediately.
-        assert!(!use_immediate_present(
-            false,
-            Taker::Input,
-            Activation::Unfocused,
-            true,
-            Some(Duration::from_micros(4_167)),
-            hz240
-        ));
-        assert!(use_immediate_present(
-            false,
-            Taker::Input,
-            Activation::Unfocused,
-            true,
-            Some(Duration::from_millis(8)),
-            hz240
-        ));
     }
 
     #[test]
-    fn immediate_present_requires_known_refresh_rate_and_known_gap() {
-        use super::super::Activation;
-        let hz240 = Some(Duration::from_micros(4_167));
-        // Unknown refresh rate must never assume 240 Hz (would fire on every 60 Hz tick).
-        assert!(
-            !use_immediate_present(
-                false,
-                Taker::Input,
-                Activation::Unfocused,
-                true,
-                Some(Duration::from_millis(16)),
-                None
-            ),
-            "unknown refresh rate must not allow repeated zero-interval presents"
-        );
-        // No prior present gap known: must stay vblank-paced.
-        assert!(
-            !use_immediate_present(
-                false,
-                Taker::Input,
-                Activation::Unfocused,
-                true,
-                None,
-                hz240
-            ),
-            "unknown gap must not allow repeated zero-interval presents"
-        );
+    fn immediate_present_runs_on_unveil_and_unfocused_game_vrr_gaps_only() {
+        let one_ms = Some(Duration::from_millis(1));
+        assert!(use_immediate_present(
+            true,
+            Taker::Input,
+            Focused,
+            false,
+            one_ms,
+            HZ240
+        ));
+        // Animation, timer, frame-signal and exit repaints never repeat SyncInterval=0.
+        let gap = Some(Duration::from_millis(20));
+        for taker in [Taker::Frame, Taker::Timer, Taker::LoopWait, Taker::Exit] {
+            assert!(
+                !use_immediate_present(false, taker, Unfocused, true, gap, HZ240),
+                "{taker:?}"
+            );
+        }
+        check_input_pacing(|activation, on_game, gap, period| {
+            use_immediate_present(false, Taker::Input, activation, on_game, gap, period)
+        });
     }
 
     #[test]
     fn mixed_60_and_240_hz_monitors_pace_only_the_game_output() {
-        use super::super::Activation;
-        let mon_240 = Rect {
-            left: 0,
-            top: 0,
-            right: 3840,
-            bottom: 2160,
-        };
-        let mon_60 = Rect {
-            left: 3840,
-            top: 0,
-            right: 5760,
-            bottom: 1080,
-        };
-        let hz240 = Some(Duration::from_micros(4_167));
+        let mon_240 = rect(0, 0, 3840, 2160);
+        let mon_60 = rect(3840, 0, 5760, 1080);
         let hz60 = Some(Duration::from_micros(16_667));
-
-        // Game on the 240 Hz monitor: only that monitor matches `window_on_game_output`.
         let game_on_240 = Some(Some(mon_240));
+        let game_on_60 = Some(Some(mon_60));
         assert!(window_on_game_output(mon_240, game_on_240));
         assert!(!window_on_game_output(mon_60, game_on_240));
         assert!(!window_on_game_output(mon_240, Some(None)));
         assert!(!window_on_game_output(mon_240, None));
 
-        assert!(use_immediate_present(
-            false,
-            Taker::Input,
-            Activation::Unfocused,
-            window_on_game_output(mon_240, game_on_240),
-            Some(Duration::from_millis(8)),
-            hz240
-        ));
-        assert!(!use_immediate_present(
-            false,
-            Taker::Input,
-            Activation::Unfocused,
-            window_on_game_output(mon_60, game_on_240),
-            Some(Duration::from_millis(25)),
-            hz60
-        ));
-
-        // Game on the 60 Hz monitor: a normal 60 Hz cadence (16.7 ms) stays SyncInterval=1,
-        // only gaps past 1.25 * 16.67 ms (20.84 ms) present immediately, and the 240 Hz
-        // monitor stays vblank-paced.
-        let game_on_60 = Some(Some(mon_60));
-        assert!(!use_immediate_present(
-            false,
-            Taker::Input,
-            Activation::Unfocused,
-            window_on_game_output(mon_60, game_on_60),
-            Some(Duration::from_millis(17)),
-            hz60
-        ));
-        assert!(use_immediate_present(
-            false,
-            Taker::Input,
-            Activation::Unfocused,
-            window_on_game_output(mon_60, game_on_60),
-            Some(Duration::from_millis(22)),
-            hz60
-        ));
-        assert!(!use_immediate_present(
-            false,
-            Taker::Input,
-            Activation::Unfocused,
-            window_on_game_output(mon_240, game_on_60),
-            Some(Duration::from_millis(8)),
-            hz240
-        ));
+        for (monitor, game, gap_ms, period, expected) in [
+            (mon_240, game_on_240, 8, HZ240, true),
+            (mon_60, game_on_240, 25, hz60, false),
+            // On the 60 Hz output only gaps past 1.25 * 16.67 ms present immediately.
+            (mon_60, game_on_60, 17, hz60, false),
+            (mon_60, game_on_60, 22, hz60, true),
+            (mon_240, game_on_60, 8, HZ240, false),
+        ] {
+            let on_game = window_on_game_output(monitor, game);
+            let gap = Some(Duration::from_millis(gap_ms));
+            assert_eq!(
+                use_immediate_present(false, Taker::Input, Unfocused, on_game, gap, period),
+                expected,
+                "monitor={monitor:?} game={game:?} gap={gap_ms}ms period={period:?}"
+            );
+        }
     }
 
     #[test]
     fn vblank_guard_skips_unfocused_game_output_only() {
-        use super::super::Activation;
-        assert!(!use_vblank_guard(Activation::Unfocused, true));
-        assert!(use_vblank_guard(Activation::Unfocused, false));
-        assert!(use_vblank_guard(Activation::Focused, true));
-        assert!(use_vblank_guard(Activation::Focused, false));
+        assert!(!use_vblank_guard(Unfocused, true));
+        assert!(use_vblank_guard(Unfocused, false));
+        assert!(use_vblank_guard(Focused, true));
+        assert!(use_vblank_guard(Focused, false));
     }
 
     #[test]
     fn unfocused_game_input_due_and_immediate_cooldown_gate_drag_start_without_double_present() {
-        use super::super::Activation;
-        let hz240 = Some(Duration::from_micros(4_167));
-        // Input after an idle gap on an unfocused game output bypasses `all_wait`.
-        assert!(unfocused_game_input_due(
-            Activation::Unfocused,
-            true,
-            Some(Duration::from_millis(750)),
-            hz240
-        ));
-        assert!(unfocused_game_input_due(
-            Activation::Unfocused,
-            true,
-            Some(Duration::from_millis(8)),
-            hz240
-        ));
-        // Inside 1.25 nominal periods, unknown rate, focused, or other output: stays normal.
-        assert!(!unfocused_game_input_due(
-            Activation::Unfocused,
-            true,
-            Some(Duration::from_millis(4)),
-            hz240
-        ));
-        assert!(!unfocused_game_input_due(
-            Activation::Unfocused,
-            true,
-            Some(Duration::from_millis(16)),
-            None
-        ));
-        assert!(!unfocused_game_input_due(
-            Activation::Focused,
-            true,
-            Some(Duration::from_millis(750)),
-            hz240
-        ));
-        assert!(!unfocused_game_input_due(
-            Activation::Unfocused,
-            false,
-            Some(Duration::from_millis(750)),
-            hz240
-        ));
+        check_input_pacing(unfocused_game_input_due);
 
         // After an immediate Present(0), an immediate frame_waitable re-signal or early move
         // (< 1 period) keeps the deadline active until 1 nominal period later.

@@ -4,7 +4,7 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::p;
+use crate::common::{p, paint_offscreen};
 use snip_draw::{
     Color, Document, Input, Mods, Object, Shape, ShapeKind, Tool, ToolState, default_style,
 };
@@ -27,26 +27,20 @@ const BLUE: Color = Color {
     a: 255,
 };
 
-fn doc(size: Size, objects: Vec<Object>) -> Document {
-    let mut d = Document::new(size);
-    for o in objects {
-        d.add(o);
-    }
-    d
+/// The document painted whole on white, with a frame around each selected shape.
+fn paint(r: &Renderer, d: &Document, selected: &[&Object]) -> Bitmap {
+    let view = ViewTransform::IDENTITY;
+    paint_offscreen(r, d.canvas(), |pt| {
+        pt.clear(WHITE);
+        paint_document(pt, None, d, None, None, view);
+        for object in selected {
+            paint_selection_frame(pt, object, view, [0xd4, 0x78, 0x00, 255], 1.0);
+        }
+    })
 }
 
-/// The document painted whole on white.
-fn paint(r: &Renderer, d: &Document, view: ViewTransform, size: Size) -> Bitmap {
-    let mut t = r.offscreen(size).unwrap();
-    let mut pt = t.begin().unwrap();
-    pt.clear(WHITE);
-    paint_document(&mut pt, None, d, None, None, view);
-    pt.finish().unwrap();
-    t.read_back().unwrap()
-}
-
-fn shape(kind: ShapeKind, a: PointF, b: PointF, fill: Option<Color>) -> Object {
-    Object::Shape(Shape {
+fn turned(kind: ShapeKind, a: PointF, b: PointF, fill: Option<Color>, degrees: f32) -> Object {
+    let shape = Shape {
         kind,
         a,
         b,
@@ -54,51 +48,46 @@ fn shape(kind: ShapeKind, a: PointF, b: PointF, fill: Option<Color>) -> Object {
         width: 4.0,
         fill,
         angle: 0.0,
-    })
-}
-
-fn turned(o: Object, degrees: f32) -> Object {
-    match o {
-        Object::Shape(s) => Object::Shape(s.turned(degrees.to_radians())),
-        other => other,
-    }
+    };
+    Object::Shape(shape.turned(degrees.to_radians()))
 }
 
 #[test]
 fn rotated_shape_picture() {
     let r = Renderer::new(Backend::Software).unwrap();
     let rect = turned(
-        shape(ShapeKind::Rectangle, p(30.0, 50.0), p(110.0, 90.0), None),
+        ShapeKind::Rectangle,
+        p(30.0, 50.0),
+        p(110.0, 90.0),
+        None,
         30.0,
     );
     let oval = turned(
-        shape(ShapeKind::Oval, p(140.0, 50.0), p(220.0, 90.0), Some(BLUE)),
+        ShapeKind::Oval,
+        p(140.0, 50.0),
+        p(220.0, 90.0),
+        Some(BLUE),
         30.0,
     );
     let filled = turned(
-        shape(
-            ShapeKind::Rectangle,
-            p(30.0, 130.0),
-            p(110.0, 160.0),
-            Some(BLUE),
-        ),
+        ShapeKind::Rectangle,
+        p(30.0, 130.0),
+        p(110.0, 160.0),
+        Some(BLUE),
         -30.0,
     );
     let line = turned(
-        shape(ShapeKind::Arrow, p(140.0, 145.0), p(220.0, 145.0), None),
+        ShapeKind::Arrow,
+        p(140.0, 145.0),
+        p(220.0, 145.0),
+        None,
         30.0,
     );
-    let size = Size { w: 250, h: 200 };
-    let d = doc(size, vec![rect.clone(), oval, filled, line.clone()]);
-    let mut t = r.offscreen(size).unwrap();
-    let mut pt = t.begin().unwrap();
-    pt.clear(WHITE);
-    paint_document(&mut pt, None, &d, None, None, ViewTransform::IDENTITY);
-    let accent = [0xd4, 0x78, 0x00, 255];
-    paint_selection_frame(&mut pt, &rect, ViewTransform::IDENTITY, accent, 1.0);
-    paint_selection_frame(&mut pt, &line, ViewTransform::IDENTITY, accent, 1.0);
-    pt.finish().unwrap();
-    assert_picture("shape-rotated-30", &t.read_back().unwrap());
+    let mut d = Document::new(Size { w: 250, h: 200 });
+    for object in [rect.clone(), oval, filled, line.clone()] {
+        d.add(object);
+    }
+    assert_picture("shape-rotated-30", &paint(&r, &d, &[&rect, &line]));
 }
 
 #[test]
@@ -110,12 +99,10 @@ fn rotated_partial_paint_equals_whole() {
     let view = ViewTransform::IDENTITY;
     let mut d = Document::new(size);
     d.add(turned(
-        shape(
-            ShapeKind::Rectangle,
-            p(60.0, 60.0),
-            p(140.0, 110.0),
-            Some(BLUE),
-        ),
+        ShapeKind::Rectangle,
+        p(60.0, 60.0),
+        p(140.0, 110.0),
+        Some(BLUE),
         30.0,
     ));
     let mut tools = ToolState::new(default_style());
@@ -142,13 +129,7 @@ fn rotated_partial_paint_equals_whole() {
         let Some(area) = tools.changed_area() else {
             continue;
         };
-        let part = view.to_target(area);
-        let clip = RectF {
-            left: part.left as f32,
-            top: part.top as f32,
-            right: part.right as f32,
-            bottom: part.bottom as f32,
-        };
+        let clip = RectF::from(view.to_target(area));
         let mut pt = t.begin().unwrap();
         pt.clip(clip, |pt| {
             pt.fill_rect(clip, WHITE);
@@ -164,16 +145,18 @@ fn rotated_partial_paint_equals_whole() {
         _ => unreachable!(),
     }
     let parts = t.read_back().unwrap();
-    let whole = paint(&r, &d, view, size);
-    let diffs: Vec<_> = (0..size.h)
+    let whole = paint(&r, &d, &[]);
+    let mut diffs = (0..size.h)
         .flat_map(|y| (0..size.w).map(move |x| (x, y)))
-        .filter(|&(x, y)| parts.pixel(x, y) != whole.pixel(x, y))
-        .map(|(x, y)| (x, y, parts.pixel(x, y), whole.pixel(x, y)))
-        .collect();
+        .filter_map(|(x, y)| {
+            let a = parts.pixel(x, y);
+            let b = whole.pixel(x, y);
+            (a != b).then_some((x, y, a, b))
+        });
+    let first: Vec<_> = diffs.by_ref().take(6).collect();
     assert!(
-        diffs.is_empty(),
-        "{} pixels differ from the whole painting, first {:?}",
-        diffs.len(),
-        &diffs[..diffs.len().min(6)]
+        first.is_empty(),
+        "{} pixels differ from the whole painting, first {first:?}",
+        first.len() + diffs.count()
     );
 }

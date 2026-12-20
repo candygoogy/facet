@@ -255,46 +255,47 @@ mod tests {
     #[test]
     fn overlay_markup_toolbar_includes_record_button_when_available() {
         use ControlId::*;
-        let bar = markup_toolbar(
-            ToolbarKind::Overlay,
-            100,
-            Tool::Select,
-            &default_style(),
-            false,
-            false,
-            TextTools::Off,
-            RecordAction::Available,
+        let toolbar = |kind, record| {
+            markup_toolbar(
+                kind,
+                100,
+                Tool::Select,
+                &default_style(),
+                false,
+                false,
+                TextTools::Off,
+                record,
+            )
+        };
+        let order = [
+            Select,
+            Pen,
+            Highlighter,
+            Eraser,
+            Shapes,
+            AddText,
+            Blur,
+            ScanText,
+            Undo,
+            Redo,
+            Pin,
+            Copy,
+            Save,
+            Discard,
+            RecordSelection,
+        ];
+        let hidden = toolbar(ToolbarKind::Overlay, RecordAction::Hidden);
+        assert_eq!(ids(&hidden), order[..order.len() - 1], "record hidden");
+        let editor = toolbar(ToolbarKind::Editor, RecordAction::Available);
+        assert!(
+            !editor.controls.iter().any(|c| c.id == RecordSelection),
+            "record in the editor"
         );
-        assert_eq!(
-            ids(&bar),
-            [
-                Select,
-                Pen,
-                Highlighter,
-                Eraser,
-                Shapes,
-                AddText,
-                Blur,
-                ScanText,
-                Undo,
-                Redo,
-                Pin,
-                Copy,
-                Save,
-                Discard,
-                RecordSelection,
-            ]
-        );
-        let discard = bar
-            .controls
-            .iter()
-            .find(|c| c.id == Discard)
-            .expect("discard button");
-        let btn = bar
-            .controls
-            .iter()
-            .find(|c| c.id == RecordSelection)
-            .expect("record button");
+
+        let bar = toolbar(ToolbarKind::Overlay, RecordAction::Available);
+        assert_eq!(ids(&bar), order, "record available");
+        let discard = &bar.controls[order.len() - 2];
+        let btn = &bar.controls[order.len() - 1];
         assert_eq!(btn.tooltip, "Start recording");
         assert_eq!(btn.icon, '\u{E7C8}');
         assert_eq!(btn.state, ControlState::Normal);
@@ -302,53 +303,6 @@ mod tests {
         assert!(btn.rect.left - discard.rect.right > 4);
         assert_eq!(access_keys(RecordSelection), Some("V"));
         assert_ne!(access_keys(RecordSelection), access_keys(Redo));
-    }
-
-    #[test]
-    fn overlay_markup_toolbar_omits_record_button_when_hidden() {
-        use ControlId::*;
-        let overlay = markup_toolbar(
-            ToolbarKind::Overlay,
-            100,
-            Tool::Select,
-            &default_style(),
-            false,
-            false,
-            TextTools::Off,
-            RecordAction::Hidden,
-        );
-        assert!(!ids(&overlay).contains(&RecordSelection));
-        assert_eq!(
-            ids(&overlay),
-            [
-                Select,
-                Pen,
-                Highlighter,
-                Eraser,
-                Shapes,
-                AddText,
-                Blur,
-                ScanText,
-                Undo,
-                Redo,
-                Pin,
-                Copy,
-                Save,
-                Discard,
-            ]
-        );
-        // Editor toolbar never includes RecordSelection even if Available is passed.
-        let editor = markup_toolbar(
-            ToolbarKind::Editor,
-            100,
-            Tool::Select,
-            &default_style(),
-            false,
-            false,
-            TextTools::Off,
-            RecordAction::Available,
-        );
-        assert!(!ids(&editor).contains(&RecordSelection));
     }
 
     #[test]
@@ -368,9 +322,9 @@ mod tests {
             )
         };
         let (with, without) = (bar(true), bar(false));
-        assert!(!ids(&without).contains(&Pin));
-        let last = |b: &crate::controls::Bar| ids(b)[ids(b).len() - 3..].to_vec();
-        assert_eq!(last(&without), [Copy, Save, Discard]);
+        let order = ids(&without);
+        assert!(!order.contains(&Pin));
+        assert_eq!(&order[order.len() - 3..], [Copy, Save, Discard]);
         // Copy takes Pin's place, and the bar is one button shorter.
         let at =
             |b: &crate::controls::Bar, id| b.controls.iter().find(|c| c.id == id).unwrap().rect;

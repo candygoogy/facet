@@ -4,14 +4,14 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::rect;
+use crate::common::{mica, on_grey, paint_offscreen, rect, window_accent};
 use snip_draw::{Tool, default_style};
 use snip_geometry::{Bitmap, Rect, Size};
 use snip_render::{
-    Backend, Bar, ColorFormat, ControlId, ControlState, FlyoutKind, Motion, RecordAction, Renderer,
-    TextTools, ToolbarKind, assert_picture, command_row, command_row_dividers,
-    command_row_min_width, crop_toolbar, flyout, markup_toolbar, menu_keys, paint_canvas,
-    paint_command_row, paint_crop, paint_flyout, paint_picture_edge,
+    Backend, Bar, Behind, ColorFormat, ControlId, ControlState, FlyoutKind, Image, Motion, Painter,
+    RecordAction, Renderer, TextTools, ToolbarKind, assert_picture, command_row,
+    command_row_dividers, command_row_min_width, crop_toolbar, flyout, markup_toolbar, menu_keys,
+    paint_canvas, paint_command_row, paint_crop, paint_flyout, paint_picture_edge,
 };
 
 fn editor_bar(scale: u32) -> Bar {
@@ -231,98 +231,63 @@ fn menus_show_their_keys() {
     assert_eq!(text[1].1, ["Ctrl", "A"]);
 }
 
-/// The editor's client area at 100 %: Mica stands in as a flat colour; the command row,
-/// the canvas with a 300x150 picture of grey stripes and a crop over part of it.
-fn editor_picture(dark: bool, crop: bool) -> Bitmap {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 720, h: 320 };
-    let mut t = r.offscreen(size).unwrap();
-    let accent = if dark {
-        [0xff, 0xc2, 0x4c, 0xff]
-    } else {
-        [0xb8, 0x5c, 0x00, 0xff]
-    };
-    let bar = if crop {
-        crop_toolbar(100)
-    } else {
-        editor_bar(100)
-    };
-    let row = command_row(&bar, 720);
-    let canvas = rect(0, 48, 720, 320);
-    let mut stripes = Bitmap::new(Size { w: 300, h: 150 });
-    for (i, px) in stripes.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let v = if (i % 300) / 20 % 2 == 0 { 0xe0 } else { 0x60 };
-        *px = [v, v, v, 0xff];
-    }
-    let image = r.image(&stripes).unwrap();
-    let picture = rect(210, 109, 510, 259);
-    let mut p = t.begin().unwrap();
-    p.clear(if dark {
-        [0x20, 0x20, 0x20, 0xff]
-    } else {
-        [0xf3, 0xf3, 0xf3, 0xff]
-    });
-    paint_canvas(&mut p, canvas, picture, dark, 100);
-    p.bitmap(
-        &image,
-        rect(0, 0, 300, 150),
-        snip_geometry::RectF {
-            left: 210.0,
-            top: 109.0,
-            right: 510.0,
-            bottom: 259.0,
-        },
-    );
-    paint_picture_edge(&mut p, picture, dark, 100);
-    if crop {
-        paint_crop(&mut p, picture, rect(260, 129, 460, 229), 100);
-    }
-    paint_command_row(&mut p, &row, dark, accent, None, &Motion::SETTLED);
-    p.finish().unwrap();
-    t.read_back().unwrap()
-}
-
+/// A 300x150 picture of grey stripes at 100 %, with and without a crop.
 #[test]
 fn editor_pictures() {
-    for (dark, theme) in [(true, "dark"), (false, "light")] {
-        assert_picture(&format!("editor-{theme}"), &editor_picture(dark, false));
-        assert_picture(&format!("editor-crop-{theme}"), &editor_picture(dark, true));
+    let r = Renderer::new(Backend::Software).unwrap();
+    let image = r.image(&stripes()).unwrap();
+    let size = Size { w: 720, h: 320 };
+    let canvas = rect(0, 48, 720, 320);
+    let picture = rect(210, 109, 510, 259);
+    for (name, bar, crop) in [
+        ("editor", editor_bar(100), false),
+        ("editor-crop", crop_toolbar(100), true),
+    ] {
+        let row = command_row(&bar, 720);
+        for (dark, theme) in [(true, "dark"), (false, "light")] {
+            let shown = paint_offscreen(&r, size, |p| {
+                p.clear(mica(dark));
+                paint_canvas(p, canvas, picture, dark, 100);
+                p.bitmap(&image, rect(0, 0, 300, 150), picture.into());
+                paint_picture_edge(p, picture, dark, 100);
+                if crop {
+                    paint_crop(p, picture, rect(260, 129, 460, 229), 100);
+                }
+                paint_command_row(p, &row, dark, window_accent(dark), None, &Motion::SETTLED);
+            });
+            assert_picture(&format!("{name}-{theme}"), &shown);
+        }
     }
 }
 
 #[test]
 fn right_click_menu_pictures() {
     let r = Renderer::new(Backend::Software).unwrap();
+    let bounds = rect(0, 0, 260, 240);
+    let mut f = flyout(
+        FlyoutKind::Context {
+            delete: true,
+            undo: true,
+            redo: false,
+        },
+        rect(20, 16, 21, 17),
+        bounds,
+        100,
+        &default_style(),
+    );
+    f.controls[1].state = ControlState::Hovered;
     for (dark, theme) in [(true, "dark"), (false, "light")] {
-        let mut t = r.offscreen(Size { w: 260, h: 240 }).unwrap();
-        let mut f = flyout(
-            FlyoutKind::Context {
-                delete: true,
-                undo: true,
-                redo: false,
-            },
-            rect(20, 16, 21, 17),
-            rect(0, 0, 260, 240),
-            100,
-            &default_style(),
-        );
-        f.controls[1].state = ControlState::Hovered;
-        let mut p = t.begin().unwrap();
-        p.clear(if dark {
-            [0x40, 0x40, 0x40, 0xff]
-        } else {
-            [0xc0, 0xc0, 0xc0, 0xff]
+        let menu = on_grey(&r, bounds.size(), dark, |p| {
+            paint_flyout(
+                p,
+                &f,
+                dark,
+                [0xff, 0xc2, 0x4c, 0xff],
+                None,
+                &Motion::SETTLED,
+            );
         });
-        paint_flyout(
-            &mut p,
-            &f,
-            dark,
-            [0xff, 0xc2, 0x4c, 0xff],
-            None,
-            &Motion::SETTLED,
-        );
-        p.finish().unwrap();
-        assert_picture(&format!("editor-menu-{theme}"), &t.read_back().unwrap());
+        assert_picture(&format!("editor-menu-{theme}"), &menu);
     }
 }
 
@@ -404,45 +369,22 @@ fn editor_toast_at(
     snip_render::bar_toast(anchor, message, text, CANVAS_150, 150, since, None, true)
 }
 
-/// The editor's client area at 150 % with the toast saying `says` under its command row,
-/// `ms` after it appeared: Mica stands in as a flat colour, as in [`editor_picture`]. The
-/// toast is acrylic over the canvas, as the window's flyouts are: what is under it is
-/// painted off-screen first, as the window does.
-fn editor_toast_picture(
-    dark: bool,
-    ms: u64,
-    says: &'static str,
-) -> (Bitmap, Option<snip_render::BarToast<'static>>) {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let mut t = r.offscreen(EDITOR_150).unwrap();
-    let accent = if dark {
-        [0xff, 0xc2, 0x4c, 0xff]
-    } else {
-        [0xb8, 0x5c, 0x00, 0xff]
-    };
-    let row = command_row(&editor_bar(150), 1080);
-    let image = r.image(&stripes()).unwrap();
-    let mut scene = r.offscreen(EDITOR_150).unwrap();
+/// The picture under the editor's acrylic is fixed throughout a toast or picker sequence.
+fn under_panels(r: &Renderer, image: &Image, dark: bool, canvas: Rect) -> Image {
+    let mut scene = r
+        .offscreen(rect(0, 0, canvas.right, canvas.bottom).size())
+        .unwrap();
     let mut p = scene.begin().unwrap();
-    editor_canvas_150(&mut p, &image, dark, None);
+    editor_canvas_in(&mut p, image, dark, None, canvas);
     p.finish().unwrap();
-    let under = scene.as_image();
-    let toast = editor_toast_at(&r, ms, says);
-    let backdrop = snip_render::Backdrop::new(0.0);
-    let mut p = t.begin().unwrap();
-    editor_canvas_150(&mut p, &image, dark, None);
-    if let Some(toast) = &toast {
-        let behind = snip_render::Behind {
-            image: &under,
-            origin: snip_geometry::Point { x: 0, y: 0 },
-        };
-        p.clip(snip_geometry::RectF::from(CANVAS_150), |p| {
-            snip_render::paint_bar_toast(p, toast, dark, &backdrop, Some(behind));
-        });
+    scene.as_image()
+}
+
+fn behind(image: &Image) -> Behind<'_> {
+    Behind {
+        image,
+        origin: snip_geometry::Point { x: 0, y: 0 },
     }
-    paint_command_row(&mut p, &row, dark, accent, None, &Motion::SETTLED);
-    p.finish().unwrap();
-    (t.read_back().unwrap(), toast)
 }
 
 /// The toast's acrylic is made where it rests, once: its entrance's frames only move it;
@@ -574,24 +516,51 @@ fn the_editor_s_toast_acrylic_costs_little_to_make_again() {
 
 #[test]
 fn the_editor_s_toast_comes_out_from_under_its_command_row() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let image = r.image(&stripes()).unwrap();
+    let row = command_row(&editor_bar(150), 1080);
     for (dark, theme) in [(true, "dark"), (false, "light")] {
-        let (saved, toast) = editor_toast_picture(dark, 1000, "File saved");
+        let under = under_panels(&r, &image, dark, CANVAS_150);
+        let at = |ms| {
+            let toast = editor_toast_at(&r, ms, "File saved");
+            let shown = paint_offscreen(&r, EDITOR_150, |p| {
+                editor_canvas_150(p, &image, dark, None);
+                if let Some(toast) = &toast {
+                    let backdrop = snip_render::Backdrop::new(0.0);
+                    p.clip(CANVAS_150.into(), |p| {
+                        snip_render::paint_bar_toast(
+                            p,
+                            toast,
+                            dark,
+                            &backdrop,
+                            Some(behind(&under)),
+                        );
+                    });
+                }
+                paint_command_row(p, &row, dark, window_accent(dark), None, &Motion::SETTLED);
+            });
+            (shown, toast)
+        };
+        let (saved, toast) = at(1000);
         let toast = toast.unwrap();
         // 8 DIPs under the row, centred in the window, 40 DIPs high.
         assert_eq!(toast.rest.top, 72 + 12);
         assert!((toast.rest.left + toast.rest.right - 1080).abs() <= 1);
         assert_eq!(toast.rest.height(), 60);
         // Unseen at its start, gone after its hold: the editor as it is.
-        let (start, _) = editor_toast_picture(dark, 0, "File saved");
-        let (end, gone) = editor_toast_picture(dark, 2000, "File saved");
+        let (start, _) = at(0);
+        let (end, gone) = at(2000);
         assert!(gone.is_none());
         assert!(start == end, "{theme}");
         assert!(saved != start, "{theme}");
         // While it comes out, the command row stays whole over it.
-        let (early, t) = editor_toast_picture(dark, 25, "File saved");
+        let (early, t) = at(25);
         assert!(t.unwrap().now().top < 72 + 6);
-        let row = rect(0, 0, 1080, 72);
-        assert!(early.crop(row) == start.crop(row), "{theme}");
+        let command_area = rect(0, 0, 1080, 72);
+        assert!(
+            early.crop(command_area) == start.crop(command_area),
+            "{theme}"
+        );
         assert_picture(
             &format!("editor-saved-{theme}"),
             &saved.crop(rect(0, 0, 1080, 240)).unwrap(),
@@ -607,19 +576,14 @@ fn the_editor_s_toast_comes_out_from_under_its_command_row() {
 /// The editor's client area at 150 % for the colour picker's pictures.
 const EDITOR_PICK_150: Size = Size { w: 1080, h: 540 };
 
-/// The editor at 150 % while the colour picker is the tool: the picker's bar (the
-/// overlay's, [`snip_render::editor_picker_bar`]) under the command row, acrylic over the
-/// canvas, its value's copy button showing the check when `copied`. With the bar.
-fn editor_picker_picture(dark: bool, copied: bool) -> (Bitmap, Bar) {
+/// The editor's picker bar confirms a copy in place. Only the button changes.
+#[test]
+fn the_editor_picker_bar_confirms_a_copy_in_place() {
     let size = EDITOR_PICK_150;
     let client = rect(0, 0, size.w as i32, size.h as i32);
     let canvas = rect(0, 72, size.w as i32, size.h as i32);
     let r = Renderer::new(Backend::Software).unwrap();
-    let accent = if dark {
-        [0xff, 0xc2, 0x4c, 0xff]
-    } else {
-        [0xb8, 0x5c, 0x00, 0xff]
-    };
+    let image = r.image(&stripes()).unwrap();
     let bar = markup_toolbar(
         ToolbarKind::Editor,
         150,
@@ -632,50 +596,37 @@ fn editor_picker_picture(dark: bool, copied: bool) -> (Bitmap, Bar) {
     );
     let row = command_row(&bar, size.w as i32);
     let colour = [0x2c, 0xc8, 0x07, 0xff];
-    let mut picker = snip_render::editor_picker_bar(client, 150, colour, ColorFormat::Hex, true);
-    let now = std::time::Instant::now();
-    let mut check = snip_render::CopiedCheck::default();
-    if copied {
-        check.copied(ControlId::HexValue, now);
-    }
-    check.mark(&mut picker.controls, now);
-    let image = r.image(&stripes()).unwrap();
-    let mut scene = r.offscreen(size).unwrap();
-    let mut p = scene.begin().unwrap();
-    editor_canvas_in(&mut p, &image, dark, None, canvas);
-    p.finish().unwrap();
-    let under = scene.as_image();
-    let behind = snip_render::Behind {
-        image: &under,
-        origin: snip_geometry::Point { x: 0, y: 0 },
-    };
-    let bars = snip_render::Backdrop::new(0.0);
-    let mut t = r.offscreen(size).unwrap();
-    let mut p = t.begin().unwrap();
-    // As the window paints: the canvas, the command row, the picker's bar.
-    editor_canvas_in(&mut p, &image, dark, None, canvas);
-    paint_command_row(&mut p, &row, dark, accent, None, &Motion::SETTLED);
-    snip_render::paint_bar_with(
-        &mut p,
-        &picker,
-        dark,
-        accent,
-        None,
-        &Motion::SETTLED,
-        &bars,
-        Some(behind),
-    );
-    p.finish().unwrap();
-    (t.read_back().unwrap(), picker)
-}
-
-/// The editor's picker bar confirms a copy as the overlay's does: in place, a check on the
-/// value's copy button, nothing else changing.
-#[test]
-fn the_editor_picker_bar_confirms_a_copy_in_place() {
     for (dark, theme) in [(false, "light"), (true, "dark")] {
-        let (plain, bar) = editor_picker_picture(dark, false);
-        let (copied, _) = editor_picker_picture(dark, true);
+        let accent = window_accent(dark);
+        let under = under_panels(&r, &image, dark, canvas);
+        let paint = |copied: bool| {
+            let mut picker =
+                snip_render::editor_picker_bar(client, 150, colour, ColorFormat::Hex, true);
+            let now = std::time::Instant::now();
+            let mut check = snip_render::CopiedCheck::default();
+            if copied {
+                check.copied(ControlId::HexValue, now);
+            }
+            check.mark(&mut picker.controls, now);
+            let bars = snip_render::Backdrop::new(0.0);
+            let shown = paint_offscreen(&r, size, |p| {
+                editor_canvas_in(p, &image, dark, None, canvas);
+                paint_command_row(p, &row, dark, accent, None, &Motion::SETTLED);
+                snip_render::paint_bar_with(
+                    p,
+                    &picker,
+                    dark,
+                    accent,
+                    None,
+                    &Motion::SETTLED,
+                    &bars,
+                    Some(behind(&under)),
+                );
+            });
+            (shown, picker)
+        };
+        let (plain, bar) = paint(false);
+        let (copied, _) = paint(true);
         let glyph = crate::common::copy_glyph_box(&bar, ControlId::HexValue);
         assert!(crate::common::changed_only_in(&plain, &copied, glyph) > 20);
         let c = crate::common::glyph_contrast(&copied, glyph);
@@ -909,29 +860,33 @@ fn a_flyout_wider_or_taller_than_its_room_still_starts_inside() {
     assert_eq!((f.rect.left, f.rect.bottom), (300, 592));
 }
 
-/// A newer toast beside its bar cross-fades its content over the old one's in one panel,
-/// the toast window's way: over, it is the newer toast alone; at its start, the old words.
+fn toast_picture(r: &Renderer, draw: impl FnOnce(&mut Painter<'_>)) -> Bitmap {
+    paint_offscreen(r, EDITOR_150, |p| {
+        p.clear(mica(true));
+        draw(p);
+    })
+}
+
+/// The old words and their replacement cross-fade in one panel.
 #[test]
 fn a_bar_toast_replacing_another_cross_fades_its_content() {
     let r = Renderer::new(Backend::Software).unwrap();
     let old = editor_toast_at(&r, 1000, "Copied to clipboard").unwrap();
     let new = editor_toast_at(&r, 1000, "File saved").unwrap();
     let backdrop = snip_render::Backdrop::new(0.0);
-    let paint = |f: &dyn Fn(&mut snip_render::Painter<'_>)| {
-        let mut t = r.offscreen(EDITOR_150).unwrap();
-        let mut p = t.begin().unwrap();
-        p.clear([0x20, 0x20, 0x20, 0xff]);
-        f(&mut p);
-        p.finish().unwrap();
-        t.read_back().unwrap()
-    };
-    let alone = paint(&|p| snip_render::paint_bar_toast(p, &new, true, &backdrop, None));
+    let alone = toast_picture(&r, |p| {
+        snip_render::paint_bar_toast(p, &new, true, &backdrop, None)
+    });
     let at = |k: f32| {
-        paint(&|p| snip_render::paint_bar_toast_replacing(p, &old, &new, k, true, &backdrop))
+        toast_picture(&r, |p| {
+            snip_render::paint_bar_toast_replacing(p, &old, &new, k, true, &backdrop)
+        })
     };
     assert!(at(1.0) == alone, "over, only the newer toast shows");
-    assert!(at(0.0) != alone, "at the start, the old words show");
-    assert!(at(0.5) != at(0.0) && at(0.5) != alone, "midway, both fade");
+    let start = at(0.0);
+    assert!(start != alone, "at the start, the old words show");
+    let mid = at(0.5);
+    assert!(mid != start && mid != alone, "midway, both fade");
 }
 
 /// A toast fading in paints as the whole toast blended over the canvas at its opacity: its
@@ -942,16 +897,10 @@ fn a_fading_bar_toast_paints_as_the_whole_toast_at_its_opacity() {
     let toast = editor_toast_at(&r, 60, "Copied to clipboard").unwrap();
     assert!(toast.opacity > 0 && toast.opacity < 255 && toast.offset != 0);
     let backdrop = snip_render::Backdrop::new(0.0);
-    let paint = |f: &dyn Fn(&mut snip_render::Painter<'_>)| {
-        let mut t = r.offscreen(EDITOR_150).unwrap();
-        let mut p = t.begin().unwrap();
-        p.clear([0x20, 0x20, 0x20, 0xff]);
-        f(&mut p);
-        p.finish().unwrap();
-        t.read_back().unwrap()
-    };
-    let fading = paint(&|p| snip_render::paint_bar_toast(p, &toast, true, &backdrop, None));
-    let whole = paint(&|p| {
+    let fading = toast_picture(&r, |p| {
+        snip_render::paint_bar_toast(p, &toast, true, &backdrop, None)
+    });
+    let whole = toast_picture(&r, |p| {
         p.translate(0.0, toast.offset as f32, |p| {
             p.opacity(f32::from(toast.opacity) / 255.0, |p| {
                 snip_render::paint_bar_toast(p, &toast.at_rest(), true, &backdrop, None);

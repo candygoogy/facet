@@ -1158,37 +1158,28 @@ mod tests {
     }
 
     #[test]
-    fn same_size_content_is_copied() {
-        let p = place(sz(800, 600), sz(800, 600)).unwrap();
-        assert_eq!((p.src, p.dst), (r(0, 0, 800, 600), r(0, 0, 800, 600)));
-        // An odd side loses its last pixel.
-        let p = place(sz(801, 601), sz(800, 600)).unwrap();
-        assert_eq!((p.src, p.dst), (r(0, 0, 800, 600), r(0, 0, 800, 600)));
-        assert!(!p.scaled());
-    }
-
-    #[test]
-    fn smaller_content_stays_pixel_for_pixel_centred() {
-        let p = place(sz(400, 300), sz(800, 600)).unwrap();
-        assert_eq!((p.src, p.dst), (r(0, 0, 400, 300), r(200, 150, 600, 450)));
-        assert!(!p.scaled());
-        // Narrower but one pixel taller: no scaling, the extra row left out.
-        let p = place(sz(300, 601), sz(800, 600)).unwrap();
-        assert_eq!((p.src, p.dst), (r(0, 0, 300, 600), r(250, 0, 550, 600)));
-    }
-
-    #[test]
-    fn larger_content_is_scaled_down_to_fit() {
-        // Wider: bars above and below.
-        let p = place(sz(1600, 600), sz(800, 600)).unwrap();
-        assert_eq!((p.src, p.dst), (r(0, 0, 1600, 600), r(0, 150, 800, 450)));
-        // Taller: bars left and right.
-        let p = place(sz(300, 1200), sz(800, 600)).unwrap();
-        assert_eq!((p.src, p.dst), (r(0, 0, 300, 1200), r(325, 0, 475, 600)));
-        // Twice the size, same shape: fills the frame.
-        let p = place(sz(1600, 1200), sz(800, 600)).unwrap();
-        assert_eq!(p.dst, r(0, 0, 800, 600));
-        assert!(p.scaled());
+    fn content_is_centred_and_only_scaled_down_to_fit() {
+        let frame = sz(800, 600);
+        let full = r(0, 0, 800, 600);
+        let check = |content, src, dst, scaled| {
+            let p = place(content, frame).unwrap_or_else(|| panic!("no placement for {content:?}"));
+            assert_eq!((p.src, p.dst), (src, dst), "{content:?}");
+            assert_eq!(p.scaled(), scaled, "{content:?}");
+        };
+        // At native size or smaller, drop an extra odd row or column and copy pixel for pixel.
+        check(frame, full, full, false);
+        check(sz(801, 601), full, full, false);
+        check(
+            sz(400, 300),
+            r(0, 0, 400, 300),
+            r(200, 150, 600, 450),
+            false,
+        );
+        check(sz(300, 601), r(0, 0, 300, 600), r(250, 0, 550, 600), false);
+        // Larger inputs leave bars above and below, left and right, or fill the frame.
+        check(sz(1600, 600), r(0, 0, 1600, 600), r(0, 150, 800, 450), true);
+        check(sz(300, 1200), r(0, 0, 300, 1200), r(325, 0, 475, 600), true);
+        check(sz(1600, 1200), r(0, 0, 1600, 1200), full, true);
     }
 
     #[test]

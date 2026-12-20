@@ -5,7 +5,7 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::{centre, ids, inside, monitor, rect};
+use crate::common::{centre, ids, inside, monitor, on_grey, rect};
 use snip_geometry::{Bitmap, Mode, Point, Rect, Size};
 use snip_render::{
     Backdrop, Backend, Bar, BarResponse, ColorFormat, ControlId, ControlState, MAGNIFIER_CELLS,
@@ -121,40 +121,27 @@ fn bar_edge() -> Bitmap {
     b
 }
 
-fn magnified(dark: bool, scale: u32) -> Bitmap {
-    let r = Renderer::new(Backend::Software).unwrap();
+fn magnified(r: &Renderer, dark: bool, scale: u32) -> Bitmap {
     let px = |dip: i32| dip * scale as i32 / 100;
-    let size = Size {
-        w: px(220) as u32,
-        h: px(240) as u32,
-    };
-    let mut t = r.offscreen(size).unwrap();
+    let bounds = rect(0, 0, px(220), px(240));
     let m = magnifier(
         Point {
             x: px(16),
             y: px(16),
         },
-        rect(0, 0, size.w as i32, size.h as i32),
+        bounds,
         scale,
     );
-    let backdrop = Backdrop::new(0.0);
-    let mut p = t.begin().unwrap();
-    p.clear(if dark {
-        [0x40, 0x40, 0x40, 0xff]
-    } else {
-        [0xc0, 0xc0, 0xc0, 0xff]
-    });
-    paint_magnifier(&mut p, &m, &bar_edge(), dark, &backdrop);
-    p.finish().unwrap();
-    t.read_back().unwrap()
+    on_grey(r, bounds.size(), dark, |p| {
+        paint_magnifier(p, &m, &bar_edge(), dark, &Backdrop::new(0.0));
+    })
 }
 
+/// The 100 % references are checked against the selection magnifier below.
 #[test]
 fn magnifier_picture() {
-    for (dark, theme) in [(true, "dark"), (false, "light")] {
-        assert_picture(&format!("magnifier-{theme}"), &magnified(dark, 100));
-    }
-    assert_picture("magnifier-dark-150", &magnified(true, 150));
+    let r = Renderer::new(Backend::Software).unwrap();
+    assert_picture("magnifier-dark-150", &magnified(&r, true, 150));
 }
 
 // ---------- More tools ----------
@@ -307,22 +294,9 @@ fn colour_picker_bar_has_back_value_format_and_close() {
     );
 }
 
-fn bar_picture(bar: &Bar, size: Size, dark: bool) -> Bitmap {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let mut t = r.offscreen(size).unwrap();
-    let mut p = t.begin().unwrap();
-    p.clear(if dark {
-        [0x40, 0x40, 0x40, 0xff]
-    } else {
-        [0xc0, 0xc0, 0xc0, 0xff]
-    });
-    paint_bar(&mut p, bar, dark, [0xd4, 0x78, 0x00, 0xff], None);
-    p.finish().unwrap();
-    t.read_back().unwrap()
-}
-
 #[test]
 fn colour_picker_pictures() {
+    let r = Renderer::new(Backend::Software).unwrap();
     let size = Size { w: 400, h: 180 };
     let m = monitor(rect(0, 0, 400, 180), 100);
     let mut more = capture_bar(&m, Mode::Rectangle, true, false, false, false);
@@ -343,22 +317,17 @@ fn colour_picker_pictures() {
     let mut live = color_picker_bar(&m, [0; 4], ColorFormat::Hex, false);
     live.ink = vec![(ControlId::HexValue, PICKED)];
     for (dark, theme) in [(true, "dark"), (false, "light")] {
-        assert_picture(
-            &format!("more-tools-{theme}"),
-            &bar_picture(&more, size, dark),
-        );
-        assert_picture(
-            &format!("colour-picker-bar-{theme}"),
-            &bar_picture(&picker, size, dark),
-        );
-        assert_picture(
-            &format!("colour-picker-format-{theme}"),
-            &bar_picture(&rgb, wide, dark),
-        );
-        assert_picture(
-            &format!("colour-picker-live-{theme}"),
-            &bar_picture(&live, size, dark),
-        );
+        for (name, bar, area) in [
+            ("more-tools", &more, size),
+            ("colour-picker-bar", &picker, size),
+            ("colour-picker-format", &rgb, wide),
+            ("colour-picker-live", &live, size),
+        ] {
+            let picture = on_grey(&r, area, dark, |p| {
+                paint_bar(p, bar, dark, [0xd4, 0x78, 0x00, 0xff], None);
+            });
+            assert_picture(&format!("{name}-{theme}"), &picture);
+        }
     }
 }
 
@@ -390,48 +359,27 @@ fn selection_picture() -> Bitmap {
     b
 }
 
-/// The magnifier while selecting (cells read from the picture, "x, y" under them) and the
-/// colour picker's (cells from memory), each painted alone as `magnified` paints it.
-fn selection_magnified(dark: bool, picker: bool) -> Bitmap {
-    use snip_render::{Cells, MagnifierView, Readout};
-    let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 220, h: 240 };
-    let mut t = r.offscreen(size).unwrap();
-    let picture = r.image(&selection_picture()).unwrap();
-    let m = magnifier(
-        Point { x: 16, y: 16 },
-        rect(0, 0, size.w as i32, size.h as i32),
-        100,
-    );
-    let backdrop = Backdrop::new(0.0);
-    let mut p = t.begin().unwrap();
-    p.clear(if dark {
-        [0x40, 0x40, 0x40, 0xff]
-    } else {
-        [0xc0, 0xc0, 0xc0, 0xff]
-    });
-    if picker {
-        paint_magnifier(&mut p, &m, &bar_edge(), dark, &backdrop);
-    } else {
-        let view = MagnifierView {
-            magnifier: m,
-            cells: Cells::Picture(SEL_AT),
-            readout: Readout::Position(Point { x: 1284, y: 702 }),
-            opacity: 1.0,
-        };
-        view.paint(&mut p, Some((&picture, SEL_ORIGIN)), dark, &backdrop);
-    }
-    p.finish().unwrap();
-    t.read_back().unwrap()
-}
-
+/// Compare the selector's picture-backed cells with the picker's cells from memory.
 #[test]
 fn selection_magnifier_is_the_pickers_with_x_y() {
-    let m = magnifier(Point { x: 16, y: 16 }, rect(0, 0, 220, 240), 100);
+    use snip_render::{Cells, MagnifierView, Readout};
+    let r = Renderer::new(Backend::Software).unwrap();
+    let picture = r.image(&selection_picture()).unwrap();
+    let bounds = rect(0, 0, 220, 240);
+    let m = magnifier(Point { x: 16, y: 16 }, bounds, 100);
     let grid = m.grid();
+    let view = MagnifierView {
+        magnifier: m,
+        cells: Cells::Picture(SEL_AT),
+        readout: Readout::Position(Point { x: 1284, y: 702 }),
+        opacity: 1.0,
+    };
     for (dark, theme) in [(true, "dark"), (false, "light")] {
-        let selecting = selection_magnified(dark, false);
-        let picking = selection_magnified(dark, true);
+        let selecting = on_grey(&r, bounds.size(), dark, |p| {
+            view.paint(p, Some((&picture, SEL_ORIGIN)), dark, &Backdrop::new(0.0));
+        });
+        let picking = magnified(&r, dark, 100);
+        assert_picture(&format!("magnifier-{theme}"), &picking);
         // The same cells, grid and centre outline as the picker's, pixel for pixel: the
         // picture's pixels around the pointer, read by the card, are the picker's 11 x 11.
         for y in grid.top..grid.bottom {
@@ -518,33 +466,26 @@ fn a_fixed_colour_blends_from_the_live_inks() {
                 .collect(),
             ..snip_render::Motion::SETTLED
         };
-        let mut target = r.offscreen(Size { w: 400, h: 180 }).unwrap();
-        let mut p = target.begin().unwrap();
-        p.clear([0x40, 0x40, 0x40, 0xff]);
-        let backdrop = Backdrop::new(0.0);
-        snip_render::paint_bar_with(
-            &mut p,
-            bar,
-            true,
-            [0xd4, 0x78, 0x00, 0xff],
-            None,
-            &motion,
-            &backdrop,
-            None,
-        );
-        p.finish().unwrap();
-        target.read_back().unwrap()
+        on_grey(&r, m.bounds.size(), true, |p| {
+            snip_render::paint_bar_with(
+                p,
+                bar,
+                true,
+                [0xd4, 0x78, 0x00, 0xff],
+                None,
+                &motion,
+                &Backdrop::new(0.0),
+                None,
+            );
+        })
     };
     let value = button(&fixed, ControlId::HexValue);
-    let region = |b: &Bitmap| -> Vec<u8> {
-        (value.top..value.bottom)
-            .flat_map(|y| {
-                let row = (y as usize * b.size.w as usize + value.left as usize) * 4;
-                b.bgra[row..row + (value.right - value.left) as usize * 4].to_vec()
-            })
-            .collect()
-    };
-    assert!(region(&paint(&fixed, Some(0.0))) == region(&paint(&live, None)));
-    assert!(region(&paint(&fixed, Some(0.5))) != region(&paint(&fixed, None)));
-    assert!(paint(&fixed, Some(1.0)) == paint(&fixed, None));
+    let region = |b: &Bitmap| b.crop(value).unwrap();
+    let fixed_picture = paint(&fixed, None);
+    assert_eq!(
+        region(&paint(&fixed, Some(0.0))),
+        region(&paint(&live, None))
+    );
+    assert_ne!(region(&paint(&fixed, Some(0.5))), region(&fixed_picture));
+    assert_eq!(paint(&fixed, Some(1.0)), fixed_picture);
 }

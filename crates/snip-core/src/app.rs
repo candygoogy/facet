@@ -9039,20 +9039,6 @@ mod tests {
     }
 
     #[test]
-    fn a_full_screen_program_with_free_pointer_gets_the_overlay_without_focus() {
-        use snip_win::NotificationState::{Busy, RunningD3dFullScreen};
-        // Battlefield 6's menu (log of 2026-11-22): busy, covering, its pointer showing.
-        assert_eq!(
-            overlay_activation(&check(Busy, true, false, false)),
-            Activation::Unfocused
-        );
-        assert_eq!(
-            overlay_activation(&check(RunningD3dFullScreen, false, false, false)),
-            Activation::Unfocused
-        );
-    }
-
-    #[test]
     fn unverifiable_zero_foreground_full_screen_check_is_treated_as_no_game() {
         use snip_win::NotificationState::{Busy, RunningD3dFullScreen};
         for state in [Busy, RunningD3dFullScreen] {
@@ -9081,14 +9067,19 @@ mod tests {
     #[test]
     fn locked_pointer_in_fullscreen_game_takes_focus_to_allow_selection() {
         use snip_win::NotificationState::{Busy, RunningD3dFullScreen};
-        // Clipped visible pointer (e.g. Roblox), hidden pointer (e.g. War Thunder), or both:
-        // always open the focused overlay so the crosshair shows and the cursor lock releases.
         for state in [Busy, RunningD3dFullScreen] {
             let covers = state == Busy;
-            for (hidden, clipped) in [(false, true), (true, false), (true, true)] {
+            for (hidden, clipped, expected) in [
+                // Free pointer, as in the Battlefield 6 menu (log of 2026-11-22).
+                (false, false, Activation::Unfocused),
+                // Clipped (Roblox), hidden (War Thunder), or both need focus to release the lock.
+                (false, true, Activation::Focused),
+                (true, false, Activation::Focused),
+                (true, true, Activation::Focused),
+            ] {
                 assert_eq!(
                     overlay_activation(&check(state, covers, hidden, clipped)),
-                    Activation::Focused,
+                    expected,
                     "state={state:?} hidden={hidden} clipped={clipped}"
                 );
             }
@@ -9098,21 +9089,20 @@ mod tests {
     #[test]
     fn everything_else_gets_the_usual_focused_overlay() {
         use snip_win::NotificationState::{AcceptsNotifications, Busy, PresentationMode};
-        for hidden in [false, true] {
-            for clipped in [false, true] {
-                // A maximised window (the taskbar's strip is left) or the desktop.
-                assert_eq!(
-                    overlay_activation(&check(Busy, false, hidden, clipped)),
-                    Activation::Focused
-                );
-                assert_eq!(
-                    overlay_activation(&check(AcceptsNotifications, true, hidden, clipped)),
-                    Activation::Focused
-                );
-                assert_eq!(
-                    overlay_activation(&check(PresentationMode, true, hidden, clipped)),
-                    Activation::Focused
-                );
+        // A maximised window (the taskbar's strip is left) or the desktop.
+        for (state, covers) in [
+            (Busy, false),
+            (AcceptsNotifications, true),
+            (PresentationMode, true),
+        ] {
+            for hidden in [false, true] {
+                for clipped in [false, true] {
+                    assert_eq!(
+                        overlay_activation(&check(state, covers, hidden, clipped)),
+                        Activation::Focused,
+                        "state={state:?} hidden={hidden} clipped={clipped}"
+                    );
+                }
             }
         }
     }
@@ -9120,10 +9110,7 @@ mod tests {
     #[test]
     fn zones_stay_off_only_the_game_window_an_unfocused_overlay_opens_over() {
         use snip_win::NotificationState::{AcceptsNotifications, Busy};
-        let game = FullScreenCheck {
-            foreground: Some(0x1234),
-            ..check(Busy, true, false, false)
-        };
+        let game = check(Busy, true, false, false);
         assert_eq!(
             zone_game_window(Some(&game), overlay_activation(&game)),
             Some(0x1234)
@@ -9135,10 +9122,7 @@ mod tests {
             ..game
         };
         assert_eq!(zone_game_window(Some(&f11), Activation::Unfocused), None);
-        let desktop = FullScreenCheck {
-            foreground: Some(0x1234),
-            ..check(AcceptsNotifications, false, false, false)
-        };
+        let desktop = check(AcceptsNotifications, false, false, false);
         assert_eq!(
             zone_game_window(Some(&desktop), Activation::Unfocused),
             None
@@ -9353,65 +9337,43 @@ mod tests {
     fn instant_game_record_monitor_requires_game_mode() {
         use snip_win::NotificationState::{Busy, RunningD3dFullScreen};
         let locked = check(RunningD3dFullScreen, true, true, true);
-        let expected = |c: &FullScreenCheck| c.verified_foreground().zip(c.monitor);
-        assert_eq!(
-            instant_game_record_target(Start::Record(None), Some(&locked), false, true, true),
-            expected(&locked)
-        );
-        assert_eq!(
-            instant_game_record_target(Start::Record(None), Some(&locked), false, true, false),
-            None
-        );
-        // Valorant lobby / menu (D3D full-screen with visible cursor) and RTS / MOBA games
-        // (QUNS_BUSY covering monitor with visible cursor and non_game_app = false) both
-        // trigger instant quiet game recording.
-        let d3d_lobby = check(RunningD3dFullScreen, true, false, false);
-        assert_eq!(
-            instant_game_record_target(Start::Record(None), Some(&d3d_lobby), false, true, true),
-            expected(&d3d_lobby)
-        );
+        let record = |c: &FullScreenCheck| {
+            instant_game_record_target(Start::Record(None), Some(c), false, true, true)
+        };
+        // A D3D lobby (Valorant) and a covering RTS / MOBA both qualify with a free pointer.
         let busy_rts = check(Busy, true, false, false);
-        assert_eq!(
-            instant_game_record_target(Start::Record(None), Some(&busy_rts), false, true, true),
-            expected(&busy_rts)
-        );
-        // Unverified null foreground returns None even when QUNS says full-screen.
+        for game in [
+            locked,
+            check(RunningD3dFullScreen, true, false, false),
+            busy_rts,
+        ] {
+            let expected = game.verified_foreground().zip(game.monitor);
+            assert!(expected.is_some(), "missing game target for {game:?}");
+            assert_eq!(record(&game), expected, "{game:?}");
+        }
         let null_fg = FullScreenCheck {
             foreground: None,
             ..locked
         };
-        assert_eq!(
-            instant_game_record_target(Start::Record(None), Some(&null_fg), false, true, true),
-            None
-        );
-        // F11 browser (QUNS_BUSY covering monitor, non_game_app = true) stays on the normal
-        // overlay instead of instant game recording.
         let f11_browser = FullScreenCheck {
             non_game_app: true,
-            ..check(Busy, true, false, false)
+            ..busy_rts
         };
-        assert_eq!(
-            instant_game_record_target(Start::Record(None), Some(&f11_browser), false, true, true),
-            None
-        );
-        // Non-covering desktop window returns None.
-        let windowed = check(Busy, false, false, false);
-        assert_eq!(
-            instant_game_record_target(Start::Record(None), Some(&windowed), false, true, true),
-            None
-        );
-        assert_eq!(
-            instant_game_record_target(Start::Overlay(None), Some(&locked), false, true, true),
-            None
-        );
-        assert_eq!(
-            instant_game_record_target(Start::Record(None), Some(&locked), true, true, true),
-            None
-        );
-        assert_eq!(
-            instant_game_record_target(Start::Record(None), Some(&locked), false, false, true),
-            None
-        );
+        for other in [null_fg, f11_browser, check(Busy, false, false, false)] {
+            assert_eq!(record(&other), None, "{other:?}");
+        }
+        for (start, active, offered, game_mode) in [
+            (Start::Record(None), false, true, false),
+            (Start::Overlay(None), false, true, true),
+            (Start::Record(None), true, true, true),
+            (Start::Record(None), false, false, true),
+        ] {
+            assert_eq!(
+                instant_game_record_target(start, Some(&locked), active, offered, game_mode),
+                None,
+                "{start:?} active={active} offered={offered} game_mode={game_mode}"
+            );
+        }
     }
 
     #[test]
@@ -9987,6 +9949,14 @@ mod tests {
     #[test]
     fn the_card_opens_the_editor_on_its_own_picture_with_the_saved_file() {
         let mut last = capture(true);
+        // The editor can open on the same picture while the file name is still pending.
+        last.saving = true;
+        let pending = editor_from_card(&last);
+        assert!(Arc::ptr_eq(&pending.picture, &last.bitmap));
+        assert_eq!(pending.file, None);
+        assert!(pending.file_coming);
+
+        last.saving = false;
         last.saved = Some(PathBuf::from(r"D:\shots\Screenshot 2026-11-26 101500.png"));
         let from = editor_from_card(&last);
         // The picture that went to the clipboard and into the file, not a copy.
@@ -10007,17 +9977,6 @@ mod tests {
         let from = editor_from_card(&failed);
         assert_eq!(from.file, None);
         assert!(!from.file_coming);
-    }
-
-    #[test]
-    fn an_auto_save_still_running_names_the_editor_when_it_ends() {
-        let mut last = capture(true);
-        last.saving = true;
-        let from = editor_from_card(&last);
-        // The editor does not wait for the file: it opens at once, untitled, and takes the
-        // file's name when the save ends.
-        assert_eq!(from.file, None);
-        assert!(from.file_coming);
     }
 
     #[test]

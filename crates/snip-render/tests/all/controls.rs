@@ -4,9 +4,9 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::{centre, ids, monitor, rect};
+use crate::common::{centre, ids, monitor, paint_offscreen, rect};
 use proptest::prelude::*;
-use snip_geometry::{Bitmap, Mode, Point, Rect, Size};
+use snip_geometry::{Mode, Point, Rect, Size};
 use snip_render::{
     Backend, Bar, BarResponse, Control, ControlId, ControlState, MenuKey, Renderer, assert_picture,
     capture_bar, paint_bar, place_toolbar, selection_strip,
@@ -395,22 +395,6 @@ proptest! {
     }
 }
 
-/// Paints `bar` on a dimmed backdrop of `size`.
-fn bar_picture(bar: &Bar, size: Size, dark: bool, focus: Option<ControlId>) -> Bitmap {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let mut t = r.offscreen(size).unwrap();
-    let mut p = t.begin().unwrap();
-    // A frozen screen under the 40 % dim, light or dark.
-    p.clear(if dark {
-        [0x1f, 0x1a, 0x16, 0xff]
-    } else {
-        [0x9a, 0x94, 0x90, 0xff]
-    });
-    paint_bar(&mut p, bar, dark, [0xd4, 0x78, 0x00, 0xff], focus);
-    p.finish().unwrap();
-    t.read_back().unwrap()
-}
-
 /// At 100 %, menu closed, every button state shown: the drop-down hovered, Photo checked,
 /// Video pressed, Quick markup disabled; keyboard focus goes on Close.
 fn closed_bar() -> Bar {
@@ -439,23 +423,25 @@ fn open_menu() -> Bar {
 
 #[test]
 fn capture_bar_pictures() {
+    let r = Renderer::new(Backend::Software).unwrap();
     let closed = closed_bar();
-    let focus = Some(ControlId::Close);
-    let size = Size { w: 400, h: 80 };
-    assert_picture("capture-bar-dark", &bar_picture(&closed, size, true, focus));
-    assert_picture(
-        "capture-bar-light",
-        &bar_picture(&closed, size, false, focus),
-    );
     let open = open_menu();
     assert!(open.menu.rect.bottom <= 228, "{:?}", open.menu.rect);
-    let size = Size { w: 400, h: 240 };
-    assert_picture(
-        "capture-bar-menu-dark",
-        &bar_picture(&open, size, true, None),
-    );
-    assert_picture(
-        "capture-bar-menu-light",
-        &bar_picture(&open, size, false, None),
-    );
+    for (name, bar, h, focus) in [
+        ("capture-bar", &closed, 80, Some(ControlId::Close)),
+        ("capture-bar-menu", &open, 240, None),
+    ] {
+        for (theme, dark) in [("dark", true), ("light", false)] {
+            let picture = paint_offscreen(&r, Size { w: 400, h }, |p| {
+                // A frozen screen under the 40 % dim, light or dark.
+                p.clear(if dark {
+                    [0x1f, 0x1a, 0x16, 0xff]
+                } else {
+                    [0x9a, 0x94, 0x90, 0xff]
+                });
+                paint_bar(p, bar, dark, [0xd4, 0x78, 0x00, 0xff], focus);
+            });
+            assert_picture(&format!("{name}-{theme}"), &picture);
+        }
+    }
 }

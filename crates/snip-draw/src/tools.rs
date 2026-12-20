@@ -1365,14 +1365,21 @@ mod tests {
     }
 
     #[test]
-    fn tiny_shape_drag_adds_nothing() {
-        let (mut t, mut d) = setup(Tool::Shape(ShapeKind::Rectangle));
-        t.on_input(&mut d, Input::Down(p(10.0, 10.0)), NO);
-        assert_eq!(
-            t.on_input(&mut d, Input::Up(p(11.0, 11.0)), NO),
-            Effect::Redraw
-        );
-        assert_eq!(d.objects().count(), 0);
+    fn undersized_shape_and_blur_drags_add_nothing() {
+        // A shape needs enough travel. A blur needs both dimensions to be large enough.
+        for (tool, end) in [
+            (Tool::Shape(ShapeKind::Rectangle), p(11.0, 11.0)),
+            (Tool::Blur, p(80.0, 11.0)),
+        ] {
+            let (mut t, mut d) = setup(tool);
+            t.on_input(&mut d, Input::Down(p(10.0, 10.0)), NO);
+            assert_eq!(
+                t.on_input(&mut d, Input::Up(end), NO),
+                Effect::Redraw,
+                "{tool:?}"
+            );
+            assert_eq!(d.objects().count(), 0, "{tool:?}");
+        }
     }
 
     fn draw_rectangle(a: PointF, b: PointF) -> (ToolState, Document) {
@@ -1944,17 +1951,6 @@ mod tests {
             })]
         );
         assert_eq!(t.undo(&mut d), Effect::Changed);
-        assert_eq!(d.objects().count(), 0);
-    }
-
-    #[test]
-    fn thin_blur_adds_nothing() {
-        let (mut t, mut d) = setup(Tool::Blur);
-        t.on_input(&mut d, Input::Down(p(10.0, 10.0)), NO);
-        assert_eq!(
-            t.on_input(&mut d, Input::Up(p(80.0, 11.0)), NO),
-            Effect::Redraw
-        );
         assert_eq!(d.objects().count(), 0);
     }
 

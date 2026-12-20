@@ -18,7 +18,7 @@ use snip_render::{
     selection_strip, vignette_alpha,
 };
 
-use crate::common::{default_accent, write_readme_still};
+use crate::common::{default_accent, paint_offscreen, rect, write_readme_still};
 
 const MONITOR: Rect = Rect {
     left: 0,
@@ -79,16 +79,16 @@ fn pattern() -> Bitmap {
     b
 }
 
-fn picture(dark: bool, scale_percent: u32) -> Bitmap {
-    selected(dark, scale_percent, 0.6, false)
-}
-
-/// A selected rectangle with its strip and size label, under `dim`, closing (`exiting`)
-/// or not.
-fn selected(dark: bool, scale_percent: u32, dim: f32, exiting: bool) -> Bitmap {
-    with_selected(dark, scale_percent, dim, exiting, |r, image, view| {
-        paint(r, view.monitor, |p| paint_overlay(p, image, view))
-    })
+/// A fresh paint of the closing overlay at the given dim, without rebuilding the selection.
+fn painted_exit(r: &Renderer, image: &Image, view: &OverlayView<'_>, dim: f32) -> Bitmap {
+    let exit = OverlayView {
+        dim,
+        exiting: true,
+        backdrop: &Backdrop::new(0.6),
+        size_label: view.size_label.clone(),
+        ..*view
+    };
+    paint(r, view.monitor, |p| paint_overlay(p, image, &exit))
 }
 
 /// What `f` paints on a target the size of `monitor`, in virtual-desktop coordinates.
@@ -100,7 +100,7 @@ fn paint(r: &Renderer, monitor: Rect, f: impl FnOnce(&mut Painter<'_>)) -> Bitma
     t.read_back().unwrap()
 }
 
-/// The scene of [`selected`], given to `f` with its renderer and picture.
+/// A selected rectangle with its strip, size label and capture bar.
 fn with_selected<T>(
     dark: bool,
     scale_percent: u32,
@@ -188,35 +188,39 @@ fn readme_stills_selection() {
 
 #[test]
 fn overlay_pictures() {
-    let dark = picture(true, 100);
-    // Outside the selection the pattern is dimmed; inside it is unchanged.
     let original = pattern();
-    assert_eq!(dark.pixel(250, 200), original.pixel(250, 200));
-    assert_ne!(dark.pixel(700, 500), original.pixel(700, 500));
-    assert_picture("overlay-selected", &dark);
-    assert_picture("overlay-selected-light", &picture(false, 100));
+    // Check the direct paint against both its reference and the composed layers.
+    for (name, dark, scale) in [
+        ("overlay-selected", true, 100),
+        ("overlay-selected-light", false, 100),
+        ("overlay-selected-150", true, 150),
+    ] {
+        with_selected(dark, scale, 0.6, false, |r, image, view| {
+            let whole = paint(r, view.monitor, |p| paint_overlay(p, image, view));
+            assert_eq!(whole.pixel(250, 200), original.pixel(250, 200), "{name}");
+            assert_ne!(whole.pixel(700, 500), original.pixel(700, 500), "{name}");
+            assert_picture(name, &whole);
+            let d = compare_layers(r, image, view, &whole);
+            assert!(d <= 2, "{name}: layers off by {d}");
+        });
+    }
 }
 
-/// Closing, the overlay paints only the frozen picture and the dim: at the end of the
-/// fade, no dim left, that is the frozen picture alone.
+/// Closing, the overlay paints only the frozen picture and the dim.
 #[test]
 fn the_exit_paints_no_marks_labels_or_bars() {
-    let faded = selected(true, 100, 0.0, true);
-    let original = pattern();
-    assert!(
-        faded.bgra == original.bgra,
-        "something besides the picture was painted"
-    );
-    // Halfway, the selection is still undimmed and the rest dimmed.
-    let half = selected(true, 100, 0.3, true);
-    assert_eq!(half.pixel(250, 200), original.pixel(250, 200));
-    assert_ne!(half.pixel(700, 500), original.pixel(700, 500));
-}
-
-/// The selection's outline, brackets and handles grow with the monitor's scale.
-#[test]
-fn overlay_scaled_picture() {
-    assert_picture("overlay-selected-150", &picture(true, 150));
+    with_selected(true, 100, 0.0, true, |r, image, view| {
+        let faded = painted_exit(r, image, view, 0.0);
+        let original = pattern();
+        assert!(
+            faded.bgra == original.bgra,
+            "something besides the picture was painted"
+        );
+        // Halfway, the selection is still undimmed and the rest dimmed.
+        let half = painted_exit(r, image, view, 0.3);
+        assert_eq!(half.pixel(250, 200), original.pixel(250, 200));
+        assert_ne!(half.pixel(700, 500), original.pixel(700, 500));
+    });
 }
 
 /// Window mode's notice that there is no window to pick, under `bar` on `monitor` at
@@ -322,41 +326,19 @@ fn the_no_windows_notice_is_the_toast_under_the_capture_bar() {
 /// Windows' "Transparency effects" off, so the bar and the notice are opaque.
 #[test]
 fn overlay_no_windows_picture() {
-    let monitor = Monitor {
-        id: MonitorId(1),
-        bounds: MONITOR,
-        scale_percent: 100,
-        hdr: false,
-    };
-    let layout = Layout::new(vec![monitor.clone()]).unwrap();
-    let selection = Selection::new(Mode::Window, layout, Vec::new(), 8);
-    let bar = capture_bar(&monitor, Mode::Window, true, false, false, false);
-    let r = Renderer::new(Backend::Software).unwrap();
-    let image = r.image(&pattern()).unwrap();
-    let mut t = r.offscreen(Size { w: 800, h: 600 }).unwrap();
-    let mut p = t.begin().unwrap();
-    let view = OverlayView {
-        selection: &selection,
-        bar: &bar,
-        strip: None,
-        focus: None,
-        monitor: MONITOR,
-        dim: 0.6,
-        size_label: None,
-        dark: true,
-        accent: [0xd4, 0x78, 0x00, 0xff],
-        motion: Motion::settled(),
-        backdrop: &Backdrop::new(0.6),
-        transparency: false,
-        exiting: false,
-        markup: MarkupView {
-            notice: Some(notice_at(&r, &bar, MONITOR, 100, 60_000)),
-            ..MarkupView::default()
-        },
-    };
-    paint_overlay(&mut p, &image, &view);
-    p.finish().unwrap();
-    assert_picture("overlay-no-windows", &t.read_back().unwrap());
+    with_no_windows(true, 100, false, |r, image, view| {
+        let notice = notice_at(r, view.bar, MONITOR, 100, 60_000);
+        let view = OverlayView {
+            size_label: None,
+            markup: MarkupView {
+                notice: Some(notice),
+                ..view.markup
+            },
+            ..*view
+        };
+        let picture = paint_offscreen(r, MONITOR.size(), |p| paint_overlay(p, image, &view));
+        assert_picture("overlay-no-windows", &picture);
+    });
 }
 
 /// A made-up desktop for the bar pictures, never a capture: soft colour fields like a
@@ -611,18 +593,11 @@ fn key_tips_stand_under_their_controls() {
 /// dimmed either. In light mode, where more of the backdrop shows through.
 #[test]
 fn bar_over_the_selection_picture() {
-    let monitor = Monitor {
-        id: MonitorId(1),
-        bounds: MONITOR,
-        scale_percent: 100,
-        hdr: false,
-    };
-    let layout = Layout::new(vec![monitor.clone()]).unwrap();
+    let (monitor, layout, bar) = scene(0, 0, 100, Mode::Rectangle);
     let mut selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 8);
     selection.on_pointer(Pointer::Down(Point { x: 0, y: 0 }));
     selection.on_pointer(Pointer::Move(Point { x: 400, y: 300 }));
     selection.on_pointer(Pointer::Up(Point { x: 400, y: 300 }));
-    let bar = capture_bar(&monitor, Mode::Rectangle, false, false, false, false);
     assert!(
         bar.rect.left < 400 && bar.rect.right > 400,
         "{:?}",
@@ -630,36 +605,13 @@ fn bar_over_the_selection_picture() {
     );
     let r = Renderer::new(Backend::Software).unwrap();
     let image = r.image(&pattern()).unwrap();
-    let mut t = r.offscreen(Size { w: 800, h: 600 }).unwrap();
-    let mut p = t.begin().unwrap();
-    let view = OverlayView {
-        selection: &selection,
-        bar: &bar,
-        strip: None,
-        focus: None,
-        monitor: MONITOR,
-        dim: 0.6,
-        size_label: None,
-        dark: false,
-        accent: design_accent(false),
-        motion: Motion::settled(),
-        backdrop: &Backdrop::new(0.6),
-        transparency: true,
-        exiting: false,
-        markup: MarkupView::default(),
-    };
-    paint_overlay(&mut p, &image, &view);
-    p.finish().unwrap();
-    let picture = t.read_back().unwrap();
-    let crop = picture
-        .crop(Rect {
-            left: 200,
-            top: 0,
-            right: 600,
-            bottom: 100,
-        })
-        .unwrap();
-    assert_picture("bar-over-selection", &crop);
+    let backdrop = Backdrop::new(0.6);
+    let view = view(&selection, &bar, &monitor, &backdrop, None);
+    let picture = paint_offscreen(&r, MONITOR.size(), |p| paint_overlay(p, &image, &view));
+    assert_picture(
+        "bar-over-selection",
+        &picture.crop(rect(200, 0, 600, 100)).unwrap(),
+    );
 }
 
 /// A press outside a selection held back: the outline's neutral pulse at its peak and the hint, in
@@ -889,11 +841,8 @@ fn selection_line_layer(r: &Renderer, view: &OverlayView<'_>) -> Option<Bitmap> 
     Some(layer)
 }
 
-/// What an overlay window shows of `view`, composed as the desktop compositor composes its
-/// layers: the picture, the underlay (Quick markup drawing and Scan text highlights), the
-/// vignette dim's bands ([`dim_bands`]) at opacity `k`, the compositor's selection line, and
-/// the marks layer (bars, size label, lens, freeform dim/outline, Text extractor lines).
-fn layered(r: &Renderer, image: &Image, view: &OverlayView<'_>, k: f32) -> Bitmap {
+/// Paint the fixed layers once. A compositor fade changes only the opacity of the dim.
+fn layers(r: &Renderer, image: &Image, view: &OverlayView<'_>) -> impl Fn(f32) -> Bitmap {
     let m = view.monitor;
     let picture = paint(r, m, |p| paint_picture(p, image, m));
     let underlay = paint(r, m, |p| paint_underlay(p, image, view));
@@ -936,12 +885,15 @@ fn layered(r: &Renderer, image: &Image, view: &OverlayView<'_>, k: f32) -> Bitma
         }
     }
     let with_underlay = compose(&picture, &underlay, 1.0);
-    let with_dim = compose(&with_underlay, &dim, k);
-    let with_sel = match selection_line_layer(r, view) {
-        Some(sel) => compose(&with_dim, &sel, 1.0),
-        None => with_dim,
-    };
-    compose(&with_sel, &marks, 1.0)
+    let selection = selection_line_layer(r, view);
+    move |opacity| {
+        let with_dim = compose(&with_underlay, &dim, opacity);
+        let with_sel = match &selection {
+            Some(sel) => compose(&with_dim, sel, 1.0),
+            None => with_dim,
+        };
+        compose(&with_sel, &marks, 1.0)
+    }
 }
 
 /// The light coming in and going (`SelectionMotion::light_fade`): the compositor's cover
@@ -1038,7 +990,12 @@ fn view<'a>(
 /// layers composed.
 fn layered_difference(r: &Renderer, image: &Image, view: &OverlayView<'_>) -> u8 {
     let whole = paint(r, view.monitor, |p| paint_overlay(p, image, view));
-    differences(&whole, &layered(r, image, view, 1.0), |_, _| true).0
+    compare_layers(r, image, view, &whole)
+}
+
+fn compare_layers(r: &Renderer, image: &Image, view: &OverlayView<'_>, whole: &Bitmap) -> u8 {
+    let composed = layers(r, image, view);
+    differences(whole, &composed(1.0), |_, _| true).0
 }
 
 #[test]
@@ -1047,14 +1004,6 @@ fn the_layers_compose_into_the_overlay() {
     let image = r.image(&pattern()).unwrap();
     let backdrop = Backdrop::new(0.6);
     let at = |x, y| Point { x, y };
-
-    // A selected rectangle with its strip, label and bar, in both themes and two scales.
-    for (dark, scale) in [(true, 100), (false, 100), (true, 150)] {
-        let d = with_selected(dark, scale, 0.6, false, |r, image, view| {
-            layered_difference(r, image, view)
-        });
-        assert!(d <= 2, "dark {dark}, {scale} %: off by {d}");
-    }
 
     // Window mode on a monitor left of and above the primary: a window over its top-left
     // corner and past its edges, highlighted under the bar, then one inside it.
@@ -1346,14 +1295,15 @@ fn the_compositor_fade_of_the_exit_shows_what_one_surface_painted_at_that_dim() 
     // fade of the vignette bands to opacity k shows the frame painted at dim_for_theme·k.
     for dark in [true, false] {
         let full = dim_for_theme(dark);
-        for k in [0.0, 0.1, 0.25, 0.5, 0.9, 1.0] {
-            let shown = with_selected(dark, 100, full, true, |r, image, view| {
-                layered(r, image, view, k)
-            });
-            let painted = selected(dark, 100, full * k, true);
-            let (off, _) = differences(&shown, &painted, |_, _| true);
-            assert!(off <= 2, "dark {dark}, k {k}: off by {off}");
-        }
+        with_selected(dark, 100, full, true, |r, image, view| {
+            let composed = layers(r, image, view);
+            for k in [0.0, 0.1, 0.25, 0.5, 0.9, 1.0] {
+                let shown = composed(k);
+                let painted = painted_exit(r, image, view, full * k);
+                let (off, _) = differences(&shown, &painted, |_, _| true);
+                assert!(off <= 2, "dark {dark}, k {k}: off by {off}");
+            }
+        });
     }
 }
 
@@ -1363,8 +1313,15 @@ fn the_compositor_fade_of_the_exit_shows_what_one_surface_painted_at_that_dim() 
 fn cutout_lift_shadow_paints_outside_selection_and_leaves_inside_untouched() {
     let original = pattern();
     let full = dim_for_theme(true);
-    let active = selected(true, 100, full, false);
-    let dim_only = selected(true, 100, full, true);
+    let (active, dim_only, sel_layer, marks) =
+        with_selected(true, 100, full, false, |r, image, view| {
+            (
+                paint(r, view.monitor, |p| paint_overlay(p, image, view)),
+                painted_exit(r, image, view, full),
+                selection_line_layer(r, view).unwrap(),
+                paint(r, view.monitor, |p| paint_marks(p, image, view)),
+            )
+        });
     let luma = |px: [u8; 4]| u32::from(px[0]) + u32::from(px[1]) + u32::from(px[2]);
 
     // Selection is 100..401 x 100..301; sample well inside (clear of outline/handles):
@@ -1393,12 +1350,6 @@ fn cutout_lift_shadow_paints_outside_selection_and_leaves_inside_untouched() {
 
     // Verify the compositor's selection line owns the cutout shadow (non-zero alpha outside,
     // zero alpha inside and far outside), while the marks layer has zero alpha there.
-    let (sel_layer, marks) = with_selected(true, 100, full, false, |r, image, view| {
-        (
-            selection_line_layer(r, view).unwrap(),
-            paint(r, view.monitor, |p| paint_marks(p, image, view)),
-        )
-    });
     assert!(sel_layer.pixel(96, 200).unwrap()[3] > 0);
     assert!(sel_layer.pixel(405, 200).unwrap()[3] > 0);
     assert_eq!(sel_layer.pixel(250, 200).unwrap()[3], 0);
@@ -2193,7 +2144,7 @@ fn the_extractor_words_show_as_undimmed_lines_in_a_dimmed_area_on_both_paths() {
             assert_ne!(whole.pixel(150, 160), original.pixel(150, 160));
             assert_ne!(whole.pixel(350, 250), original.pixel(350, 250));
             // The layers compose into the same picture, but for rounding.
-            assert!(layered_difference(r, image, view) <= 2);
+            assert!(compare_layers(r, image, view, &whole) <= 2);
             assert_picture(
                 "extractor-lines",
                 &whole
