@@ -1,5 +1,7 @@
 # Facet
 
+[Website](https://facet.candygoogy.dev/) · [Demos](https://facet.candygoogy.dev/#features) · [How we tested](https://facet.candygoogy.dev/how-we-tested)
+
 A free, open-source replacement for Windows 11's Snipping Tool, written in Rust. It takes screenshots and screen recordings with the keys you already use, with quick markup and text recognition on the selection. It stays loaded in the background with its capture windows already made, so a key press only has to show them.
 
 <p align="center">
@@ -229,7 +231,7 @@ The installer is built with `installer\build.ps1` and [Inno Setup](https://jrsof
 
 ## Website
 
-The [website](site/) reads the comparison table above so its charts stay tied to the version we tested. The [site workflow](.github/workflows/site.yml) gets the download link and file size from the latest stable GitHub release.
+The [website](https://facet.candygoogy.dev/) takes its charts from the comparison table above and its download link and file size from the latest stable GitHub release. The [Site workflow](.github/workflows/site.yml) tests the [source](site/) on pull requests. After a site or README change on `main`, or a stable release publication or edit, it publishes the tested files to Cloudflare.
 
 To preview the site locally with Node.js 26, run `node site/build.cjs` from the repository root and open `site/dist/index.html`. To test both pages, run `npm ci`, `npx playwright install chromium firefox webkit` and `npm test` from `site/`.
 
