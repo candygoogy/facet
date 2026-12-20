@@ -95,6 +95,7 @@ test('the first view stays light and every demo has both video formats', () => {
   const initial = ['index.html','common.js','site.js','motion.js','style.css',
     'media/manrope.woff2','media/facet.png','media/shortcut.webp','media/zones.webp'];
   assert.ok(initial.reduce((n, path) => n + size(path), 0) < 400 * 1024);
+  assert.ok(size('media/hardware.js') + size('media/three.js') < 3.2 * 1024 * 1024);
   const demos = Array.from(read('index.html').matchAll(/data-demo="(\w+)"/g), m => m[1]);
   assert.equal(demos.length, 5);
   for (const name of demos) {
@@ -118,9 +119,16 @@ for (const engine of [chromium, firefox, webkit]) {
       const current = document.querySelector('[aria-current=step]');
       return current?.hash === '#' + id && Math.abs(document.getElementById(id).getBoundingClientRect().top) <= 1;
     }, id, {timeout:8000});
+    const stills = {desk:'desk-map', select:'map-selected', copied:'map-copied'};
     for (const id of ['capture','press','desk','select','copied']) {
       await page.mouse.wheel(0,120);
       await land(id);
+      if (stills[id]) {
+        await page.waitForFunction(name => {
+          const img = document.querySelector('.still img');
+          return img.src.endsWith('/' + name + '.webp') && img.complete && img.naturalWidth > 0;
+        }, stills[id]);
+      }
     }
     await page.waitForSelector('.visual.copied');
     await page.mouse.wheel(0,120);
@@ -152,6 +160,11 @@ for (const engine of [chromium, firefox, webkit]) {
     page.setDefaultTimeout(20000);
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
+    page.on('console', message => {
+      if (/Using the stills for the shortcut sequence|Shader Error/.test(message.text())) {
+        errors.push(message.text());
+      }
+    });
     const jump = id => page.evaluate(id => {
       document.getElementById(id).scrollIntoView({behavior:'instant'});
     }, id);
@@ -227,6 +240,36 @@ for (const engine of [chromium, firefox, webkit]) {
     await page.waitForURL(/index\.html#get$/);
     assert.deepEqual(errors, []);
   });
+
+  test(engine.name() + ' keeps the download section still as FAQ answers change', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({reducedMotion:'reduce'});
+    await page.goto(file('index.html') + '#faq');
+    await page.evaluate(() => document.fonts.ready);
+    for (const [width, height] of [[2000,980], [390,844], [320,568]]) {
+      await page.setViewportSize({width, height});
+      const gap = await page.evaluate(async () => {
+        const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const questions = [...document.querySelectorAll('.questions summary')];
+        const last = questions.at(-1);
+        const top = () => document.querySelector('#get').getBoundingClientRect().top;
+        await paint();
+        last.scrollIntoView({block:'center', behavior:'instant'});
+        await paint();
+        const start = top(), offset = scrollY;
+        let movement = 0;
+        for (const question of [last, ...questions, last]) {
+          question.click();
+          await paint();
+          // Check both the document position and the visible edge after scroll anchoring.
+          movement = Math.max(movement, Math.abs(top() - start), Math.abs(top() + scrollY - start - offset));
+        }
+        return movement;
+      });
+      assert.ok(gap <= 1, 'download section moved ' + gap + 'px at ' + width + 'px');
+    }
+  });
 }
 
 test('reduced motion skips the 3D bundle and autoplay', async t => {
@@ -241,5 +284,5 @@ test('reduced motion skips the 3D bundle and autoplay', async t => {
   await page.locator('nav a[href="#features"]').click();
   await page.locator('video').waitFor();
   assert.ok(await page.locator('video').evaluate(el => el.paused));
-  assert.deepEqual(requests.filter(u => /\/(hardware|three)\.js$/.test(u)), []);
+  assert.deepEqual(requests.filter(u => /\/(hardware|three)\.js$/.test(new URL(u).pathname)), []);
 });

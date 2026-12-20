@@ -12,13 +12,18 @@
   // Timings are distance along the scroll path. Give the panel a still
   // interval on the display and the clipboard a settled frame before exit.
   const pullExtra = .25;
-  const zoomStart = .923, zoomEnd = 1.28;
-  const liftStart = 1.335, liftEnd = 1.602;
+  const zoomStart = .916, zoomEnd = 1.285;
+  const liftStart = 1.326, liftEnd = 1.623;
   const duration = 1.68;
   // The next wheel notch after the clipboard should move the page immediately.
   const stops = [0, .29, .41, .905, 1.305, duration];
   const boundaries = [0, .177, .349, .678, 1.055, 1.46];
-  story.style.setProperty('--duration',duration);
+  // Stretch the two moves after the desk, keeping the previous stops in place.
+  const deskStop = stops[3], stretch = 1.23;
+  const scrollAt = t => t <= deskStop ? t : deskStop + (t-deskStop)*stretch;
+  const sceneAt = s => s <= deskStop ? s : deskStop + (s-deskStop)/stretch;
+  const scrollLength = scrollAt(duration);
+  story.style.setProperty('--duration',scrollLength);
   const clamp = x => Math.max(0, Math.min(1, x));
   function ease(t, a, b) {
     const x = clamp((t - a) / (b - a));
@@ -31,7 +36,7 @@
     return u + .24*u*(1-u)*(1-2*u);
   }
 
-  async function unpack([layout, encoded], T) {
+  async function inflate(encoded) {
     let bytes;
     if (Uint8Array.fromBase64) bytes = Uint8Array.fromBase64(encoded);
     else {
@@ -40,21 +45,31 @@
       for (let i=0;i<raw.length;i++) bytes[i]=raw.charCodeAt(i);
     }
     // Let the browser decompress the mesh while the screen textures decode.
-    let buffer;
     if (window.DecompressionStream) {
       const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-      buffer = await new Response(stream).arrayBuffer();
-    } else buffer = T.gunzipSync(bytes).buffer;
+      return new Response(stream).arrayBuffer();
+    }
+    return window.FacetThree.gunzipSync(bytes).buffer;
+  }
+
+  async function unpack([layout, encoded], T) {
+    const buffer = await inflate(encoded);
     let offset = 0;
     function take(Type, n) {
       const data = new Type(buffer, offset, n);
       offset += data.byteLength;
       return data;
     }
+    // Positions store differences from the previous XYZ tuple, indices from
+    // the previous index. Typed array writes undo wraparound at either end.
+    function restore(values, stride) {
+      for (let i = stride; i < values.length; i++) values[i] += values[i-stride];
+      return values;
+    }
     const parts = {};
     for (const [name, [count, size, min, span, center]] of Object.entries(layout)) {
       const geometry = new T.BufferGeometry();
-      const p = take(Uint16Array, 3 * count);
+      const p = restore(take(Uint16Array, 3 * count), 3);
       const positions = new Float32Array(p.length);
       for (let i = 0; i < p.length; i++) positions[i] = min[i%3] + span[i%3] * p[i] / 65535;
       geometry.setAttribute('position', new T.BufferAttribute(positions, 3));
@@ -63,7 +78,8 @@
       const attributes = new T.InterleavedBuffer(surface, 5);
       geometry.setAttribute('finish', new T.InterleavedBufferAttribute(attributes, 4, 0, true));
       geometry.setAttribute('occlusion', new T.InterleavedBufferAttribute(attributes, 1, 4, true));
-      geometry.setIndex(new T.BufferAttribute(take(count > 65535 ? Uint32Array : Uint16Array, size), 1));
+      const indices = take(count > 65535 ? Uint32Array : Uint16Array, size);
+      geometry.setIndex(new T.BufferAttribute(restore(indices, 1), 1));
       parts[name] = {geometry, center};
     }
     return parts;
@@ -152,57 +168,144 @@
     }`;
   const oledFragment = `
     varying vec2 coord;
-    uniform sampler2D desktop, selection;
-    uniform float freeze, travel, choose, reveal, cut, lift;
+    uniform sampler2D terrain, tools, toolbar, cursor;
+    uniform float freeze, travel, choose, reveal, cut, lift, approach;
     uniform vec3 paper;
 
-    // The desktop and the selection are two real frames. Each supplies
-    // clean pixels beneath the other frame's pointer.
+    const vec2 screen = vec2(1360.,764.);
+    const vec2 extent = vec2(1360.,632.);
+    const vec2 center = vec2(680.,398.);
     vec3 screenAt(vec2 px) {
-      vec2 uv = px / vec2(1360.,764.);
-      vec3 base = texture2D(desktop,uv).rgb;
-      vec3 picked = texture2D(selection,uv).rgb;
-      if(abs(px.x-368.)<12. && abs(px.y-409.)<13.) picked=base;
-      if(abs(px.x-439.)<12. && abs(px.y-362.)<13.) base=picked;
-      if(cut>.5) return base;
+      float aa=max(.65,fwidth(px.x)*.58);
+      vec2 p=px-center;
+      vec2 box=abs(p)-extent*.5;
+      float edge=max(box.x,box.y);
+      vec3 rgb=texture2D(terrain,vec2(.5)+p/extent*vec2(1.,-1.)).rgb;
+      if(cut>.5) return rgb;
 
-      // Freeze the entire desktop, then illuminate the region under the pointer.
-      vec2 delta = abs(px-vec2(432.5,371.5))-vec2(356.,120.);
-      float panel = 1.-smoothstep(-2.,1.,max(delta.x,delta.y));
-      // Keep the live visitor graph on the very same frame as the desktop.
-      if (px.y<235. && px.x>829.) picked=base*.442;
-      vec3 shade = mix(picked,base*.442,panel);
-      vec3 rgb = mix(base, mix(shade,picked,choose*(1.-smoothstep(0.,.16,lift))), freeze);
-      vec2 pointer = mix(vec2(882.,239.),vec2(368.,409.),travel);
-      pointer.y += 52.*sin(3.141593*travel);
-      vec2 d = abs(px-pointer);
-      float crosshair = max(min(d.x,d.y)-1.65,max(d.x,d.y)-11.);
-      float aa = max(.5,fwidth(px.x)*.5);
-      float alpha = freeze*(1.-smoothstep(.0,.08,lift));
-      rgb = mix(rgb,vec3(1.),alpha*(1.-smoothstep(1.-aa,1.+aa,crosshair)));
-      return mix(rgb,vec3(.055),alpha*(1.-smoothstep(-aa,aa,crosshair)));
+      float row=px.y-(px.y>398.?632.:0.);
+      vec3 ui=texture2D(tools,vec2(px.x/1360.,1.-row/132.)).rgb;
+      rgb=mix(rgb,ui,smoothstep(-aa,aa,edge));
+      vec2 anchor=vec2(728.,443.);
+      vec2 tip=mix(vec2(924.,523.),anchor,approach);
+      tip.y-=16.*sin(3.141593*approach);
+      vec4 arrow=texture2D(cursor,.5+(px-tip-vec2(15.,21.))/vec2(44.,-52.));
+      rgb=mix(rgb,arrow.rgb,arrow.a*(1.-freeze));
+      float selected=choose*(1.-smoothstep(.0,.19,lift));
+      rgb*=1.-freeze*.53*(1.-selected*(1.-step(0.,edge)));
+      float stroke=1.-smoothstep(1.7-aa,1.7+aa,abs(edge+1.));
+      rgb=mix(rgb,vec3(.96,.97,1.),selected*stroke);
+      float alpha=freeze*(1.-smoothstep(0.,.21,lift));
+      vec2 bar=px-vec2(680.,42.-9.*(1.-freeze));
+      vec4 icon=texture2D(toolbar,vec2(.5)+bar/vec2(492.,-94.));
+      rgb=mix(rgb,icon.rgb,icon.a*alpha);
+      vec2 pointer=mix(anchor,vec2(949.,492.),travel);
+      pointer.y-=20.*sin(3.141593*travel);
+      vec2 d=abs(px-pointer);
+      float crosshair=max(min(d.x,d.y)-1.9,max(d.x,d.y)-15.);
+      rgb=mix(rgb,vec3(.05),alpha*(1.-smoothstep(1.6-aa,1.6+aa,crosshair)));
+      return mix(rgb,vec3(1.),alpha*(1.-smoothstep(-aa,aa,crosshair)));
     }
+
     void main() {
+      vec2 point=vec2(coord.x,1.-coord.y);
       if(cut<.5) {
-        gl_FragColor=vec4(mix(paper,screenAt(coord*vec2(1360.,764.)),reveal),1.);
+        gl_FragColor=vec4(mix(paper,screenAt(point*screen),reveal),1.);
         return;
       }
-      // This plane starts flush with the selected pixels. Allow space
-      // around its edges for the soft shadow as it clears the glass.
-      vec2 size=vec2(698.,227.);
-      vec2 p=(coord-.5)*(size+vec2(132.));
-      vec2 q=abs(p)-size*.5;
-      float r=11.*lift;
+      // The image leaves the display at its original scale, invisible margin included.
+      vec2 p=(point-.5)*(extent+vec2(208.));
+      vec2 q=abs(p)-extent*.5;
+      float r=21.*lift;
       float dist=length(max(q+r,0.))+min(max(q.x,q.y)+r,0.)-r;
       float aa=max(.55,.55*fwidth(p.x));
       float coverage=1.-smoothstep(-aa,aa,dist);
-      vec2 b=abs(p+vec2(-1.,12.)*lift)-size*.5+22.;
-      float penumbra=7.+21.*lift;
-      float shadow=.16*(1.-smoothstep(-penumbra,penumbra*1.95,length(max(b,0.))+min(max(b.x,b.y),0.)-22.));
-      vec3 card=screenAt(vec2(432.,371.5)+clamp(p,-size*.5,size*.5));
-      card=mix(card,vec3(1.),smoothstep(-3.,-1.,dist)*.75*lift);
-      gl_FragColor=vec4(mix(vec3(.045,.065,.10),card,coverage),max(coverage,shadow*smoothstep(0.,.35,lift)));
-    }`;
+      vec2 b=abs(p-vec2(0.,23.)*lift)-extent*.5+29.;
+      float penumbra=8.+26.*lift;
+      float shadow=.23*(1.-smoothstep(-penumbra,penumbra*2.,length(max(b,0.))+min(max(b.x,b.y),0.)-29.));
+      vec3 card=screenAt(center+clamp(p,-extent*.5+.5,extent*.5-.5));
+      card=mix(card,vec3(.77,.8,.86),smoothstep(-3.,-1.,dist)*.41*lift);
+      gl_FragColor=vec4(mix(vec3(.045,.065,.10),card,coverage),max(coverage,shadow*smoothstep(0.,.38,lift)));
+    }
+`;
+
+  // Local tangent plane in metres. Only the terrain pass rotates. Once Facet
+  // freezes the view, both the Odyssey and the copy sample the same frame.
+  function makeTerrain(T, renderer, relief, data) {
+    const delta = new Int16Array(data);
+    const n = Math.sqrt(delta.length);
+    const field = new T.PlaneGeometry(15200,15200,n-1,n-1);
+    const pos = field.attributes.position.array;
+    // Sample a wider apron beyond the close-up to cover the full orbit.
+    const extend=x=>x+Math.sign(x)*Math.max(0,(Math.abs(x)-5500)/2100)**2*3550;
+    for (let i=0,h=0;i<delta.length;i++) {
+      h = i%n ? h+delta[i] : delta[i];
+      pos[3*i]=extend(pos[3*i]);
+      pos[3*i+1]=extend(pos[3*i+1]);
+      pos[3*i+2]=h*.5;
+    }
+    const reliefScene = new T.Scene();
+    const eye = new T.PerspectiveCamera();
+    const orbit = {value:0};
+    const material = new T.ShaderMaterial({
+      uniforms:{relief:{value:relief},orbit},
+      vertexShader:`
+        uniform float orbit;
+        varying vec2 surface;
+        varying float altitude, depthM;
+        void main(){
+          surface=uv;
+          altitude=position.z;
+          float bearing=mix(.125,-.38,orbit);
+          vec2 dir=vec2(sin(bearing),cos(bearing));
+          vec2 right=vec2(-dir.y,dir.x);
+          float ground=dot(dir,position.xy);
+          float z=(altitude-3121.)*1.12;
+          float angle=mix(.695,.511,orbit);
+          float y=z*cos(angle)-ground*sin(angle);
+          depthM=ground*cos(angle)+z*sin(angle);
+          float w=1.-depthM/22000.;
+          float halfWidth=mix(4090.,3650.,orbit);
+          vec2 offset=vec2(-.178,.205);
+          vec2 ortho=vec2(dot(position.xy,right),y*1360./632.)/halfWidth;
+          gl_Position=vec4(ortho+w*offset,-depthM/19000.,w);
+        }`,
+      fragmentShader:`
+        uniform sampler2D relief;
+        varying vec2 surface;
+        varying float altitude, depthM;
+        void main() {
+          vec3 rock=texture2D(relief,surface).rgb;
+          float slope=max(.05,fwidth(altitude));
+          float d=abs(mod(altitude+50.,100.)-50.)/slope;
+          float major=1.-step(50.,abs(mod(altitude+250.,500.)-250.));
+          float line=(1.-smoothstep(.0,1.15+major*.4,d))*(1.-smoothstep(24.,62.,slope));
+          rock=mix(rock,vec3(1.,.98,.86),line*(.20+.13*major));
+          float haze=smoothstep(-500.,6700.,-depthM);
+          vec3 sky=mix(vec3(.54,.65,.79),vec3(.818,.878,.928),haze);
+          rock=mix(rock,sky,.04+.9*haze);
+          gl_FragColor=vec4(rock,1.);
+        }`
+    });
+    const terrain=new T.Mesh(field,material);
+    terrain.frustumCulled=false;
+    reliefScene.add(terrain);
+    const map=new T.WebGLRenderTarget(1360,632,{generateMipmaps:true,minFilter:T.LinearMipmapLinearFilter});
+    let last=-1;
+    return {
+      texture:map.texture,
+      async warmup(){ await renderer.compileAsync(reliefScene,eye); },
+      update(u){
+        if(last===u)return;
+        orbit.value=u;
+        renderer.setRenderTarget(map);
+        renderer.render(reliefScene,eye);
+        renderer.setRenderTarget(null);
+        last=u;
+      }
+    };
+  }
+
 
   async function createScene(gl) {
     const T = window.FacetThree;
@@ -214,8 +317,8 @@
       tex.needsUpdate = true;
       return tex;
     };
-    const [parts, desktop, selection] = await Promise.all([
-      unpack(window.facetHardware, T), ...window.facetScreens.map(image)
+    const [parts, heights, relief, tools, toolbar, cursor] = await Promise.all([
+      unpack(window.facetHardware, T), inflate(window.facetRelief), ...window.facetScreens.map(image)
     ]);
     const renderer = new T.WebGLRenderer({canvas, context:gl});
     renderer.setClearColor(0, 0);
@@ -251,7 +354,10 @@
       scene.add(mesh);
       return mesh;
     }
-    const screenUniforms = {desktop:value(desktop),selection:value(selection),freeze:value(0),travel:value(0),choose:value(0),lift:value(0),paper:value(paper)};
+    const landscape=makeTerrain(T,renderer,relief,heights);
+    const screenUniforms = {
+      terrain:value(landscape.texture), tools:value(tools),
+      toolbar:value(toolbar), cursor:value(cursor), approach:value(0), freeze:value(0),travel:value(0),choose:value(0),lift:value(0),paper:value(paper)};
     const display = plane(oledFragment,{...screenUniforms, reveal:value(0),cut:value(0)});
     display.position.set(0,10.43,329.45);
     display.rotation.x=Math.PI/2-.033;
@@ -347,19 +453,24 @@
         if(name==='board')m.position.z=meshes.board.position.z-.08;
       }
       reveal(display,desk*disappear);
-      screenUniforms.freeze.value=ease(t,.836,.932);
-      screenUniforms.travel.value=ease(t,.956,1.195);
-      screenUniforms.choose.value=ease(t,1.039,1.134);
+      // Exposure is instantaneous. Only the dimmer, toolbar and pointer continue.
+      const shutter=1.112;
+      if(desk>0) landscape.update(ease(Math.min(t,shutter),.7,1.29)/ease(shutter,.7,1.29));
+      screenUniforms.approach.value=ease(t,.915,1.103);
+      screenUniforms.freeze.value=ease(t,shutter,1.178);
+      screenUniforms.travel.value=ease(t,1.154,1.293);
+      screenUniforms.choose.value=ease(t,1.184,1.265);
       screenUniforms.lift.value=lift;
 
-      // Match the source rectangle in the tilted screen's local coordinates.
-      const unit=592.4/1360;
-      const panelZ=329.45-10.5*unit*Math.cos(.033);
+      // Project the centre and each axis of the 1360 x 632 viewport out of
+      // the tilted screen. Only the transparent shadow margin extends past it.
+      const ux=592.4/1360, uy=332.76/764;
       crop.visible=lift>0;
-      crop.position.set(-248*unit*(1-lift),10.02-122*lift,panelZ+(348-panelZ)*lift);
+      crop.position.set(0,10.43-16*uy*Math.sin(.033)-.25-76*lift,
+        329.45-16*uy*Math.cos(.033)-13*lift);
       crop.rotation.x=display.rotation.x;
-      const pitchScale=unit*(1+.72*lift);
-      crop.scale.set(830*pitchScale,359*pitchScale,1);
+      const scale=1+.05*lift;
+      crop.scale.set(1568*ux*scale,840*uy*scale,1);
 
       // Interpolate framing logarithmically to keep the retreat from the keys even.
       const press=ease(t,.27,.428)*(1-pull);
@@ -388,13 +499,13 @@
     resize();
     // Include the transparent selection plane before the first scroll.
     // It uses a different shader program from the opaque monitor.
-    await renderer.compileAsync(scene, camera);
+    await Promise.all([renderer.compileAsync(scene,camera),landscape.warmup()]);
     return {draw,resize};
   }
 
   const stage = story.querySelector('.stage');
   const header = document.querySelector('header');
-  const posters = ['shortcut','desk-board','desk-board','desk-wide','zones','zones'];
+  const posters = ['shortcut','desk-board','desk-board','desk-map','map-selected','map-copied'];
   const fills = [];
   let positions, glide, lastFine = -Infinity;
   let scene, pending = false, frame, lastTime, active = -1;
@@ -413,13 +524,13 @@
         else el.removeAttribute('aria-current');
       });
       next.href = steps[index+1]?.hash || '#features';
-      next.querySelector('span').textContent = ['Scroll to explore','Press the keys','See the setup','Select the chart','Copy the chart','Explore features'][index];
+      next.querySelector('span').textContent = ['Scroll to explore','Press the keys','See the setup','Select the map','Copy the map','Explore features'][index];
       if (!scene) {
         if (still.dataset.pose !== posters[index]) still.src = 'media/' + posters[index] + '.webp';
         still.dataset.pose = posters[index];
         view.classList.toggle('still-scene', index !== 0);
       }
-      view.classList.toggle('still-chart', !scene && index === 5);
+      view.classList.toggle('still-map', !scene && index >= 3);
       active = index;
     }
     view.classList.toggle('copied', t >= liftEnd);
@@ -461,7 +572,7 @@
       return;
     }
     event.preventDefault();
-    const travel = Math.abs(to - y) * duration / distance;
+    const travel = Math.abs(to - y) * scrollLength / distance;
     glide = {from:y, y, to, at:performance.now(), ms:Math.min(1050, 170 + 1300 * travel)};
     schedule();
   }
@@ -512,7 +623,7 @@
     }
   }
   function scroll() {
-    const value = reduced.matches ? 0 : clamp((scrollY-start)/distance);
+    const value = reduced.matches ? 0 : sceneAt(clamp((scrollY-start)/distance)*scrollLength)/duration;
     const past = scrollY >= end;
     if(value===target && past===offscreen) return;
     target=value;
@@ -528,7 +639,7 @@
     start=story.getBoundingClientRect().top+scrollY+offset;
     end=start-offset+story.offsetHeight;
     distance=Math.max(1,story.offsetHeight-stage.offsetHeight);
-    positions = stops.map(t => start + distance*(t/duration));
+    positions = stops.map(t => start + distance*(scrollAt(t)/scrollLength));
     for(const [i,mark] of [...story.querySelectorAll('.mark')].entries())
       mark.style.top=(positions[i+1]-start+offset)+'px';
     scroll();
@@ -542,7 +653,9 @@
   function script(name) {
     return new Promise((resolve, reject) => {
       const element = document.createElement('script');
-      element.src = 'media/' + name + '.js';
+      // These scripts are cached for an hour. Version the mesh layout and
+      // matching renderer together so a returning visitor gets both updates.
+      element.src = 'media/' + name + '.js?v=2';
       element.onload = resolve;
       element.onerror = reject;
       document.head.append(element);

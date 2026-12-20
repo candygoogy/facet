@@ -253,6 +253,28 @@ metrics.forEach((button, index) => {
 idle.onchange = compare;
 compare();
 
+// Only one answer can be open. Measure the paragraphs in a single grid cell
+// at the real column width, using the bottom padding for the space they need.
+const faq = one('#faq');
+const questions = one('.questions');
+const summaries = all('.questions summary');
+function sizeQuestions() {
+  const sample = document.createElement('div');
+  sample.className = 'answer-measure';
+  sample.inert = true;
+  sample.append(...all('.questions details p').map(p => p.cloneNode(true)));
+  questions.append(sample);
+  const answer = Math.ceil(sample.getBoundingClientRect().height);
+  const rows = summaries.reduce((height, el) => height + el.getBoundingClientRect().height, 1);
+  sample.remove();
+  faq.style.setProperty('--answer', answer + 'px');
+  faq.style.setProperty('--rows', Math.ceil(rows) + 'px');
+}
+// Opening a panel changes the list height but leaves the summary sizes alone.
+const questionSizes = new ResizeObserver(sizeQuestions);
+summaries.forEach(summary => questionSizes.observe(summary));
+document.fonts.ready.then(sizeQuestions);
+
 const reveal = new IntersectionObserver(entries => {
   for (const {target, isIntersecting} of entries) {
     if (!isIntersecting) continue;
