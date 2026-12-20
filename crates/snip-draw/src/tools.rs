@@ -600,7 +600,7 @@ impl ToolState {
                 debug_assert!(color.a > 0, "ink stroke opacity must be positive");
                 self.selected = None;
                 let object = Object::Stroke(Stroke {
-                    points: vec![p],
+                    points: vec![p].into(),
                     color,
                     width,
                     highlighter,
@@ -625,16 +625,12 @@ impl ToolState {
         if let Some(old) = old {
             // Only the endpoint moves while Shift stays down. Switching from a long
             // freehand stroke still releases its buffer before the line enters history.
-            if let [_, end] = &mut s.points[..] {
-                *end = p;
-            } else {
-                s.points = vec![*start, p];
-            }
+            s.points.straighten(*start, p);
             area = Some(old.union(&segment_area(*start, p, s.width)));
         } else if let Some(&last) = s.points.last()
             && distance(last, p) >= MIN_POINT_DISTANCE
         {
-            s.points.push(p);
+            let completed = s.points.push(p);
             let mut a = segment_area(last, p, s.width);
             // The painter's curve (snip-render's ink) bends round the point before the new
             // one, between the middles of its two segments: those are repainted too.
@@ -645,23 +641,23 @@ impl ToolState {
             // shift smoothed edges anywhere along it, and only the new segment was
             // repainted: once a chunk is complete (it never changes again), all of it is
             // repainted once.
-            let segments = s.points.len() - 1;
-            if segments % INK_CHUNK == 0 {
-                a = a.union(&ink_area(&s.points[segments - INK_CHUNK..], s.width));
+            if let Some(bounds) = completed {
+                a = a.union(&bounds.grow(s.width / 2.0));
             }
             area = Some(a);
         }
         if up && let [only] = s.points[..] {
-            s.points.push(only);
+            let _ = s.points.push(only);
         }
         if let Some(a) = area {
             self.mark(a);
         }
         if up {
-            if let Some(Active::Ink { object, .. }) = self.active.take() {
+            if let Some(Active::Ink { mut object, .. }) = self.active.take() {
                 // The same for the last chunk, which the stroke's end completes: the
                 // chunks before it were repainted as they were completed.
-                if let Object::Stroke(s) = &object {
+                if let Object::Stroke(s) = &mut object {
+                    s.points.commit();
                     let segments = s.points.len().saturating_sub(1);
                     let start = segments.saturating_sub(1) / INK_CHUNK * INK_CHUNK;
                     self.mark(ink_area(&s.points[start..], s.width));
@@ -1330,7 +1326,7 @@ mod tests {
             replacements += usize::from(previous.replace(points).is_some_and(|p| p != points));
         }
         t.on_input(&mut d, Input::Up(p(50.0, 1.0)), SHIFT);
-        assert_eq!(stroke(&d).points, vec![p(0.0, 0.0), p(50.0, 1.0)]);
+        assert_eq!(&stroke(&d).points[..], &[p(0.0, 0.0), p(50.0, 1.0)]);
         assert_eq!(replacements, 0);
     }
 
@@ -1339,7 +1335,7 @@ mod tests {
         let (mut t, mut d) = setup(Tool::Pen);
         t.on_input(&mut d, Input::Down(p(5.0, 5.0)), NO);
         t.on_input(&mut d, Input::Up(p(5.0, 5.0)), NO);
-        assert_eq!(stroke(&d).points, vec![p(5.0, 5.0), p(5.0, 5.0)]);
+        assert_eq!(&stroke(&d).points[..], &[p(5.0, 5.0), p(5.0, 5.0)]);
     }
 
     #[test]
@@ -1379,11 +1375,16 @@ mod tests {
         assert_eq!(d.objects().count(), 0);
     }
 
+    fn draw_rectangle(a: PointF, b: PointF) -> (ToolState, Document) {
+        let (mut t, mut d) = setup(Tool::Shape(ShapeKind::Rectangle));
+        t.on_input(&mut d, Input::Down(a), NO);
+        t.on_input(&mut d, Input::Up(b), NO);
+        (t, d)
+    }
+
     #[test]
     fn a_press_on_a_shape_moves_it_as_one_step() {
-        let (mut t, mut d) = setup(Tool::Shape(ShapeKind::Rectangle));
-        t.on_input(&mut d, Input::Down(p(10.0, 10.0)), NO);
-        t.on_input(&mut d, Input::Up(p(50.0, 50.0)), NO);
+        let (mut t, mut d) = draw_rectangle(p(10.0, 10.0), p(50.0, 50.0));
         let id = d.objects().last().map(|(id, _)| id);
         // Press on its top edge and drag by (5, 7).
         t.on_input(&mut d, Input::Down(p(30.0, 10.0)), NO);
@@ -1405,9 +1406,7 @@ mod tests {
 
     #[test]
     fn dragging_a_selected_corner_resizes() {
-        let (mut t, mut d) = setup(Tool::Shape(ShapeKind::Rectangle));
-        t.on_input(&mut d, Input::Down(p(10.0, 10.0)), NO);
-        t.on_input(&mut d, Input::Up(p(50.0, 50.0)), NO);
+        let (mut t, mut d) = draw_rectangle(p(10.0, 10.0), p(50.0, 50.0));
         t.on_input(&mut d, Input::Down(p(50.0, 50.0)), NO);
         t.on_input(&mut d, Input::Up(p(70.0, 60.0)), NO);
         let s = shape(&d);
@@ -1430,9 +1429,7 @@ mod tests {
     #[test]
     fn a_shape_moved_far_marks_where_it_was_and_where_it_is_not_between() {
         // Two rectangles, not their union.
-        let (mut t, mut d) = setup(Tool::Shape(ShapeKind::Rectangle));
-        t.on_input(&mut d, Input::Down(p(10.0, 10.0)), NO);
-        t.on_input(&mut d, Input::Up(p(30.0, 30.0)), NO);
+        let (mut t, mut d) = draw_rectangle(p(10.0, 10.0), p(30.0, 30.0));
         t.on_input(&mut d, Input::Down(p(10.0, 20.0)), NO);
         let _ = t.changed_areas();
         t.on_input(&mut d, Input::Move(p(70.0, 80.0)), NO);
@@ -1469,6 +1466,11 @@ mod tests {
         }
         t.set_tool(Tool::Eraser);
         assert_eq!(
+            t.on_input(&mut d, Input::Move(p(40.0, 10.0)), NO),
+            Effect::None
+        );
+        assert_eq!(d.objects().count(), 2, "hovering must not erase");
+        assert_eq!(
             t.on_input(&mut d, Input::Down(p(40.0, 30.0)), NO),
             Effect::None
         );
@@ -1483,19 +1485,6 @@ mod tests {
         t.on_input(&mut d, Input::Up(p(40.0, 49.0)), NO);
         assert_eq!(d.objects().count(), 0);
         t.undo(&mut d);
-        assert_eq!(d.objects().count(), 1);
-    }
-
-    #[test]
-    fn eraser_only_erases_while_pressed() {
-        let (mut t, mut d) = setup(Tool::Pen);
-        t.on_input(&mut d, Input::Down(p(0.0, 10.0)), NO);
-        t.on_input(&mut d, Input::Up(p(90.0, 10.0)), NO);
-        t.set_tool(Tool::Eraser);
-        assert_eq!(
-            t.on_input(&mut d, Input::Move(p(40.0, 10.0)), NO),
-            Effect::None
-        );
         assert_eq!(d.objects().count(), 1);
     }
 
@@ -1555,6 +1544,43 @@ mod tests {
         t.on_input(&mut d, Input::Move(p(500.0, -50.0)), NO);
         t.on_input(&mut d, Input::Up(p(500.0, -50.0)), NO);
         assert!(stroke(&d).points.contains(&p(500.0, -50.0)));
+    }
+
+    #[test]
+    fn live_ink_reuses_only_complete_chunks_and_shift_discards_them() {
+        let (mut t, mut d) = setup(Tool::Highlighter);
+        t.on_input(&mut d, Input::Down(p(0.0, 0.0)), NO);
+        for i in 1..=16 * INK_CHUNK + 25 {
+            t.on_input(&mut d, Input::Move(p((i * 3) as f32, (i % 79) as f32)), NO);
+            if !matches!(i % INK_CHUNK, 0 | 1 | 25 | 255) {
+                continue;
+            }
+            let Some(Object::Stroke(s)) = t.in_progress() else {
+                panic!("no stroke")
+            };
+            let baseline = ink_area(&s.points, 0.0);
+            let before = crate::hit::POINTS_READ.with(std::cell::Cell::get);
+            assert_eq!(s.points.bounds(), baseline);
+            let reads = crate::hit::POINTS_READ.with(std::cell::Cell::get) - before;
+            assert!(reads <= INK_CHUNK, "read {reads} at {i}");
+            for k in 0..i / INK_CHUNK {
+                let chunk = &s.points[k * INK_CHUNK..=(k + 1) * INK_CHUNK];
+                assert_eq!(
+                    s.points.chunk(k),
+                    Some((ink_area(chunk, 0.0), crate::ink_hash(chunk)))
+                );
+            }
+            assert!(s.points.chunk(i / INK_CHUNK).is_none());
+        }
+        t.on_input(&mut d, Input::Move(p(7.0, 9.0)), SHIFT);
+        let Some(Object::Stroke(s)) = t.in_progress() else {
+            panic!("no stroke")
+        };
+        assert_eq!(
+            s.points.bounds(),
+            ink_area(&[p(0.0, 0.0), p(7.0, 9.0)], 0.0)
+        );
+        assert!(s.points.chunk(0).is_none());
     }
 
     #[test]
@@ -1934,9 +1960,7 @@ mod tests {
 
     #[test]
     fn blur_tool_does_not_take_hold_of_shapes() {
-        let (mut t, mut d) = setup(Tool::Shape(ShapeKind::Rectangle));
-        t.on_input(&mut d, Input::Down(p(10.0, 10.0)), NO);
-        t.on_input(&mut d, Input::Up(p(50.0, 50.0)), NO);
+        let (mut t, mut d) = draw_rectangle(p(10.0, 10.0), p(50.0, 50.0));
         t.set_tool(Tool::Blur);
         // The selected rectangle is let go, and a press on its edge draws a blur.
         assert_eq!(t.selected(), None);
@@ -2020,9 +2044,7 @@ mod tests {
     /// Select tool on. Its rotation handle is 20 DIPs (here pixels) above the outline's
     /// outer edge: at 50,8.
     fn selected_rectangle() -> (ToolState, Document) {
-        let (mut t, mut d) = setup(Tool::Shape(ShapeKind::Rectangle));
-        t.on_input(&mut d, Input::Down(p(20.0, 30.0)), NO);
-        t.on_input(&mut d, Input::Up(p(80.0, 70.0)), NO);
+        let (mut t, d) = draw_rectangle(p(20.0, 30.0), p(80.0, 70.0));
         t.set_tool(Tool::Select);
         assert!(t.selected().is_some());
         (t, d)
@@ -2253,24 +2275,11 @@ mod tests {
         t.key_edit(&mut d, KeyEdit::Resize { dw: 0.0, dh: 10.0 }, false);
         t.key_edit(&mut d, KeyEdit::Rotate { degrees: 15.0 }, false);
         match d.objects().next() {
-            Some((_, Object::Blur(b))) => assert_eq!(
-                b.rect,
-                RectF {
-                    left: 9.0,
-                    top: 10.0,
-                    right: 39.0,
-                    bottom: 40.0
-                }
-            ),
+            Some((_, Object::Blur(b))) => assert_eq!(b.rect, r(9.0, 10.0, 39.0, 40.0)),
             other => panic!("{other:?}"),
         }
         let id = d.add(Object::Redaction(Redaction {
-            rect: RectF {
-                left: 50.0,
-                top: 50.0,
-                right: 60.0,
-                bottom: 60.0,
-            },
+            rect: r(50.0, 50.0, 60.0, 60.0),
         }));
         t.set_tool(Tool::Select);
         t.on_input(&mut d, Input::Down(p(55.0, 55.0)), NO);
@@ -2284,12 +2293,7 @@ mod tests {
         assert_eq!(
             d.get(id),
             Some(&Object::Redaction(Redaction {
-                rect: RectF {
-                    left: 50.0,
-                    top: 51.0,
-                    right: 60.0,
-                    bottom: 61.0
-                },
+                rect: r(50.0, 51.0, 60.0, 61.0),
             }))
         );
     }

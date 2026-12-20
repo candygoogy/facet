@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use qrcodegen::{QrCode, QrCodeEcc};
 use snip_geometry::{Bitmap, Rect, Size};
@@ -50,22 +50,6 @@ fn around(hit: &QrHit, code: Rect, module: i32) -> bool {
         && near(hit.rect.top, code.top)
         && near(hit.rect.right, code.right)
         && near(hit.rect.bottom, code.bottom)
-}
-
-/// One code for `text` on a white picture, 4-pixel modules.
-fn one_code(text: &str) -> (Bitmap, Rect) {
-    let mut b = canvas(400, 300, WHITE);
-    let rect = draw(&mut b, text, 60, 40, 4, BLACK);
-    (b, rect)
-}
-
-#[test]
-fn reads_a_web_link() {
-    let (b, code) = one_code("https://example.com/path?q=1");
-    let hits = read_qr(&b);
-    assert_eq!(hits.len(), 1, "{hits:?}");
-    assert_eq!(hits[0].text, "https://example.com/path?q=1");
-    assert!(around(&hits[0], code, 4), "{:?} vs {code:?}", hits[0].rect);
 }
 
 #[test]
@@ -116,12 +100,7 @@ fn no_code_no_hits() {
         size: Size { w, h },
         bgra,
     };
-    let start = Instant::now();
     let hits = read_qr(&b);
-    println!(
-        "read_qr {w}x{h}, no code: {:?} (provisional)",
-        start.elapsed()
-    );
     assert!(hits.is_empty(), "{hits:?}");
 }
 
@@ -148,7 +127,9 @@ fn odd_bitmaps_give_no_hits() {
 
 #[test]
 fn job_with_qr_returns_hits() {
-    let (picture, code) = one_code("https://example.com/job");
+    let url = "https://example.com/path?q=1";
+    let mut picture = canvas(400, 300, WHITE);
+    let code = draw(&mut picture, url, 60, 40, 4, BLACK);
     let (tx, rx) = mpsc::channel::<Done>();
     let job = Job {
         token: 11,
@@ -166,7 +147,7 @@ fn job_with_qr_returns_hits() {
     let done = rx.recv_timeout(Duration::from_secs(60)).unwrap();
     assert_eq!(done.token, 11);
     assert_eq!(done.qr.len(), 1, "{:?}", done.qr);
-    assert_eq!(done.qr[0].text, "https://example.com/job");
+    assert_eq!(done.qr[0].text, url);
     assert!(
         around(&done.qr[0], code, 4),
         "{:?} vs {code:?}",

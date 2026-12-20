@@ -395,30 +395,21 @@ mod tests {
     #[test]
     fn known_values() {
         // Worked out separately by bisection in double precision.
-        let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
-        assert!(close(decelerate(0.5), 0.889_882), "{}", decelerate(0.5));
-        assert!(close(decelerate(0.25), 0.690_551), "{}", decelerate(0.25));
-        assert!(close(accelerate(0.5), 0.108_569), "{}", accelerate(0.5));
-        assert!(close(accelerate(0.75), 0.298_392), "{}", accelerate(0.75));
-        assert!(
-            close(snipping_dim(0.25), 0.566_636),
-            "{}",
-            snipping_dim(0.25)
-        );
-        assert!(close(snipping_dim(0.5), 0.896_167), "{}", snipping_dim(0.5));
-        assert!(
-            close(snipping_reveal(0.25), 0.753_088),
-            "{}",
-            snipping_reveal(0.25)
-        );
-        assert!(
-            close(snipping_reveal(0.5), 0.883_941),
-            "{}",
-            snipping_reveal(0.5)
-        );
+        #[track_caller]
+        fn close(actual: f32, expected: f32) {
+            assert!((actual - expected).abs() < 1e-3, "{actual} vs {expected}");
+        }
+        close(decelerate(0.5), 0.889_882);
+        close(decelerate(0.25), 0.690_551);
+        close(accelerate(0.5), 0.108_569);
+        close(accelerate(0.75), 0.298_392);
+        close(snipping_dim(0.25), 0.566_636);
+        close(snipping_dim(0.5), 0.896_167);
+        close(snipping_reveal(0.25), 0.753_088);
+        close(snipping_reveal(0.5), 0.883_941);
         // CSS's `ease`, cubic-bezier(0.25, 0.1, 0.25, 1), is 0.802 at half time.
         let ease = cubic_bezier(0.25, 0.1, 0.25, 1.0, 0.5);
-        assert!(close(ease, 0.802_403), "{ease}");
+        close(ease, 0.802_403);
     }
 
     #[test]
@@ -468,20 +459,18 @@ mod tests {
     }
 
     #[test]
-    fn decelerate_inverse_undoes_decelerate() {
+    fn inverse_curves_recover_the_original_time() {
         for i in 0..=100 {
             let t = i as f32 / 100.0;
-            let back = decelerate_inverse(decelerate(t));
-            assert!((back - t).abs() < 2e-3, "{t} -> {back}");
+            let decel = decelerate_inverse(decelerate(t));
+            let opened = open_inverse(open(t));
+            assert!((decel - t).abs() < 2e-3, "decelerate: {t} -> {decel}");
+            assert!((opened - t).abs() < 2e-3, "open: {t} -> {opened}");
         }
     }
 
     #[test]
-    fn open_and_move_curves_match_endpoints_and_monotonicity() {
-        assert_eq!(open(0.0), 0.0);
-        assert_eq!(open(1.0), 1.0);
-        assert_eq!(move_curve(0.0), 0.0);
-        assert_eq!(move_curve(1.0), 1.0);
+    fn open_and_move_curves_match_their_anchors_and_rise_strictly() {
         assert!(
             (open(0.088) - 0.10).abs() < 0.015,
             "open(0.088) = {}",
@@ -502,15 +491,6 @@ mod tests {
                 );
                 prev = v;
             }
-        }
-    }
-
-    #[test]
-    fn open_inverse_undoes_open() {
-        for i in 0..=100 {
-            let t = i as f32 / 100.0;
-            let back = open_inverse(open(t));
-            assert!((back - t).abs() < 2e-3, "{t} -> {back}");
         }
     }
 

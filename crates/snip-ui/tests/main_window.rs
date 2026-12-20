@@ -6,35 +6,23 @@
 // A test program: unwrapping is how it reports failure.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::Duration;
 
 use gpui::{Entity, Modifiers, Pixels, Size, TestAppContext, VisualTestContext, px, size};
-use snip_ipc::{Always, IpcError, Reply, Request, Server};
-use snip_ui::client::{CoreClient, CoreLink, SettingsStore, Tell};
+use snip_ipc::{Always, Reply, Request, Server};
+use snip_ui::client::SettingsStore;
 use snip_ui::main_window::{MainWindow, View};
 use snip_ui::settings::{BACK_SELECTOR, nav_selector, page_selector, setting_selector};
 use snip_ui::widgets::drill::{self, Drill, Pose};
 use snip_ui::{Open, Page, home};
 
-/// A pipe name nobody else uses: this process, the time and a counter.
-fn random_name() -> String {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!(
-        r"\\.\pipe\snip-ui-main-test-{}-{nanos}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
-}
+mod common;
+use common::{Quiet, draw};
 
 /// A fake Core: answers `Status` (not paused) and everything else with `Ok`.
 fn fake_core() -> (Server, String) {
-    let pipe = random_name();
+    let pipe = common::random_name("snip-ui-main-test");
     let server = Server::listen(&pipe, |r| match r {
         Request::Status => Reply::Status {
             paused: false,
@@ -51,37 +39,6 @@ fn fake_core() -> (Server, String) {
     (server, pipe)
 }
 
-/// snip-ui's client on the fake's pipe; "starting" Core only asks whether it answers.
-struct TestLink(CoreClient);
-
-impl CoreLink for TestLink {
-    fn send(&self, request: Request) -> Result<Reply, IpcError> {
-        self.0.send(request)
-    }
-
-    fn start_if_needed(&self) -> bool {
-        self.0.status().is_some()
-    }
-}
-
-/// Telling Core nothing.
-struct Quiet;
-
-impl Tell for Quiet {
-    fn tell(&self, _: Request) {}
-}
-
-/// A settings file of the test's own beside the test program.
-fn settings_file(tag: &str) -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().unwrap().join(format!("snip-ui-main-{tag}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("settings.toml");
-    std::fs::write(&path, "# test settings\n").unwrap();
-    path
-}
-
 fn store(path: &Path) -> SettingsStore {
     SettingsStore::open(Some(path.to_owned()), Box::new(Quiet))
 }
@@ -94,9 +51,8 @@ fn open<'a>(
     open: Open,
 ) -> (Entity<MainWindow>, &'a mut VisualTestContext, Server) {
     let (server, pipe) = fake_core();
-    let path = settings_file(tag);
-    let link: std::sync::Arc<dyn CoreLink> =
-        std::sync::Arc::new(TestLink(CoreClient::on_pipe(pipe)));
+    let (_, path) = common::scratch("main", tag, Some("# test settings\n"));
+    let link = common::link(pipe);
     let first = store(&path);
     let (view, cx) = cx.add_window_view(|window, cx| {
         let load = path.clone();
@@ -106,14 +62,6 @@ fn open<'a>(
     cx.simulate_resize(View::of(open).design_size());
     draw(cx);
     (view, cx, server)
-}
-
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        window.refresh();
-        window.draw(cx).clear(cx);
-    });
 }
 
 /// Lets every turn and glide run out.
@@ -137,6 +85,10 @@ fn click(cx: &mut VisualTestContext, selector: String) {
         .unwrap_or_else(|| panic!("no {selector} in the window"));
     cx.simulate_click(bounds.center(), Modifiers::default());
     draw(cx);
+}
+
+fn show(cx: &mut VisualTestContext, main: &Entity<MainWindow>, view: View) {
+    cx.update(|window, cx| main.update(cx, |m, cx| m.show(view, window, cx)));
 }
 
 fn view(cx: &mut VisualTestContext, main: &Entity<MainWindow>) -> View {
@@ -175,7 +127,7 @@ fn the_gear_turns_the_same_window_to_settings_and_back(cx: &mut TestAppContext) 
     assert_eq!(cx.window_title().as_deref(), Some("Facet"));
 
     for back in ["escape", "alt-left"] {
-        cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+        show(cx, &main, View::Settings);
         settle(cx);
         assert_eq!(view(cx, &main), View::Settings);
         cx.simulate_keystrokes(back);
@@ -189,7 +141,7 @@ fn the_gear_turns_the_same_window_to_settings_and_back(cx: &mut TestAppContext) 
 #[gpui::test]
 fn the_focus_follows_the_turn(cx: &mut TestAppContext) {
     let (main, cx, _core) = open(cx, "focus", Open::Home);
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    show(cx, &main, View::Settings);
     settle(cx);
     // The arrows move from the focused item: General's.
     cx.simulate_keystrokes("down");
@@ -337,7 +289,7 @@ fn integrated_title_bar_stays_fixed_across_home_and_settings(cx: &mut TestAppCon
     }
 
     // Turn to Settings: mid-drill, the title bar stays fixed at y=0, height 32, hosting Back 40×28.
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    show(cx, &main, View::Settings);
     cx.executor().advance_clock(Duration::from_millis(80));
     draw(cx);
     let mid_bar = cx
@@ -365,7 +317,7 @@ fn a_turn_animates_and_is_immediate_with_reduced_motion(cx: &mut TestAppContext)
     let (main, cx, _core) = open(cx, "motion", Open::Home);
     assert_eq!(cx.update(|_, cx| main.read(cx).resize_count()), 0);
 
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    show(cx, &main, View::Settings);
     assert!(cx.update(|_, cx| main.read(cx).turning()), "the turn runs");
     assert_eq!(
         cx.update(|_, cx| main.read(cx).resize_count()),
@@ -391,7 +343,7 @@ fn a_turn_animates_and_is_immediate_with_reduced_motion(cx: &mut TestAppContext)
     assert_eq!(window_size(cx), View::Settings.design_size());
 
     cx.update(|_, cx| cx.set_reduce_motion(true));
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Home, window, cx)));
+    show(cx, &main, View::Home);
     assert!(!cx.update(|_, cx| main.read(cx).turning()), "nothing runs");
     assert_eq!(cx.update(|_, cx| main.read(cx).resize_count()), 2);
     assert_eq!(window_size(cx), View::Home.design_size(), "sized at once");
@@ -407,7 +359,7 @@ fn each_view_keeps_its_own_size(cx: &mut TestAppContext) {
     );
     assert_eq!(View::Settings.design_size(), size(px(1000.0), px(700.0)));
 
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    show(cx, &main, View::Settings);
     settle(cx);
     assert_eq!(window_size(cx), size(px(1000.0), px(700.0)));
 
@@ -415,7 +367,7 @@ fn each_view_keeps_its_own_size(cx: &mut TestAppContext) {
     let chosen = size(px(820.0), px(600.0));
     cx.simulate_resize(chosen);
     draw(cx);
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Home, window, cx)));
+    show(cx, &main, View::Home);
     settle(cx);
     assert_eq!(window_size(cx), View::Home.design_size());
     assert_eq!(
@@ -423,7 +375,7 @@ fn each_view_keeps_its_own_size(cx: &mut TestAppContext) {
         chosen
     );
 
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    show(cx, &main, View::Settings);
     settle(cx);
     assert_eq!(window_size(cx), chosen, "Settings as the user left it");
 }
@@ -513,7 +465,7 @@ fn the_drill_follows_fluent_timings() {
 #[gpui::test]
 fn the_drill_in_staggers_once_and_reduced_motion_jumps(cx: &mut TestAppContext) {
     let (main, cx, _core) = open(cx, "drill", Open::Home);
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    show(cx, &main, View::Settings);
     let settings = cx.update(|_, cx| main.read(cx).settings_view().unwrap());
     let staggering = |cx: &mut VisualTestContext| cx.update(|_, cx| settings.read(cx).staggering());
     assert!(staggering(cx), "the rows rise in");
@@ -530,7 +482,7 @@ fn the_drill_in_staggers_once_and_reduced_motion_jumps(cx: &mut TestAppContext) 
         "over"
     );
 
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Home, window, cx)));
+    show(cx, &main, View::Home);
     assert!(
         cx.update(|_, cx| main.read(cx).turning()),
         "the drill out runs"
@@ -543,11 +495,11 @@ fn the_drill_in_staggers_once_and_reduced_motion_jumps(cx: &mut TestAppContext) 
     });
     assert!(staggering(cx), "each drill in");
     settle(cx);
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Home, window, cx)));
+    show(cx, &main, View::Home);
     settle(cx);
 
     cx.update(|_, cx| cx.set_reduce_motion(true));
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    show(cx, &main, View::Settings);
     assert!(!cx.update(|_, cx| main.read(cx).turning()), "nothing runs");
     assert!(!staggering(cx), "no stagger");
     draw(cx);
@@ -559,7 +511,7 @@ fn the_drill_in_staggers_once_and_reduced_motion_jumps(cx: &mut TestAppContext) 
 #[gpui::test]
 fn settings_cards_never_rewrap_during_home_to_settings_glide(cx: &mut TestAppContext) {
     let (main, cx, _core) = open(cx, "no-rewrap", Open::Home);
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    show(cx, &main, View::Settings);
     assert_eq!(cx.update(|_, cx| main.read(cx).resize_count()), 1);
 
     let summary_sel = leak(setting_selector("general.summary"));
@@ -622,7 +574,7 @@ fn title_bar_morphs_continuously_and_reverses_mid_flight(cx: &mut TestAppContext
     assert_eq!(morph(cx), 0.0);
 
     // Begin Home -> Settings.
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    show(cx, &main, View::Settings);
     cx.executor().advance_clock(Duration::from_millis(65));
     draw(cx);
     let mid_t = morph(cx);
@@ -689,7 +641,7 @@ fn title_bar_morphs_continuously_and_reverses_mid_flight(cx: &mut TestAppContext
     );
 
     // Mid-morph Back button click + double reversal back into Settings + reduced-motion snap.
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    show(cx, &main, View::Settings);
     cx.executor().advance_clock(Duration::from_millis(80));
     draw(cx);
     let t_before_back = morph(cx);
@@ -700,7 +652,7 @@ fn title_bar_morphs_continuously_and_reverses_mid_flight(cx: &mut TestAppContext
     draw(cx);
     let t_mid_out = morph(cx);
     assert!(t_mid_out > 0.05 && t_mid_out < t_before_back);
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    show(cx, &main, View::Settings);
     assert!(
         (morph(cx) - t_mid_out).abs() < 1e-3,
         "double reversal stays continuous at {t_mid_out}"
@@ -710,7 +662,7 @@ fn title_bar_morphs_continuously_and_reverses_mid_flight(cx: &mut TestAppContext
     assert_eq!(window_size(cx), View::Settings.design_size());
 
     cx.update(|_, cx| cx.set_reduce_motion(true));
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Home, window, cx)));
+    show(cx, &main, View::Home);
     assert_eq!(morph(cx), 0.0, "reduced motion snaps title morph instantly");
 }
 
@@ -726,7 +678,7 @@ fn home_scene_stops_ticking_while_settings_is_shown(cx: &mut TestAppContext) {
         "scene marches while Home is shown"
     );
 
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Settings, window, cx)));
+    show(cx, &main, View::Settings);
     assert!(
         !cx.update(|_, cx| home.read(cx).scene_ticking(cx)),
         "scene stops immediately when leaving Home"
@@ -748,7 +700,7 @@ fn home_scene_stops_ticking_while_settings_is_shown(cx: &mut TestAppContext) {
     assert!(!cx.update(|_, cx| home.read(cx).scene_ticking(cx)));
 
     // Returning to Home resumes the march timer cleanly.
-    cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Home, window, cx)));
+    show(cx, &main, View::Home);
     assert!(
         cx.update(|_, cx| home.read(cx).scene_ticking(cx)),
         "scene resumes when Home returns"

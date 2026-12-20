@@ -8,10 +8,7 @@ fn a_rectangle_press_and_release_at_one_point_leaves_the_overlay_usable() {
     let bounds = rect(0, 0, 1280, 720);
     for frame_between in [false, true] {
         let (mut overlay, layout) = hidden_overlay(bounds, false);
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show(frozen, Vec::new(), Mode::Rectangle, false)
-            .unwrap();
+        show_grey(&mut overlay, &layout, Mode::Rectangle, false);
         settle_frames(&mut overlay);
         let painted = paints(&overlay);
         overlay.state.borrow_mut().on_down(at(200, 200));
@@ -48,9 +45,7 @@ fn a_rectangle_press_and_release_at_one_point_leaves_the_overlay_usable() {
         }));
         assert!(paints(&overlay) >= painted);
         // A drag after it still selects at once.
-        overlay.state.borrow_mut().on_down(at(200, 200));
-        overlay.state.borrow_mut().on_move(at(400, 300), true);
-        overlay.state.borrow_mut().on_up(at(400, 300));
+        pointer_drag(&overlay, at(200, 200), at(400, 300));
         assert_eq!(
             copied(&mut overlay),
             Some(Region::Rect(rect(200, 200, 401, 301))),
@@ -63,15 +58,10 @@ fn a_rectangle_press_and_release_at_one_point_leaves_the_overlay_usable() {
 fn a_drag_outside_the_selection_replaces_it_and_a_right_click_clears_it() {
     let bounds = rect(0, 0, 1280, 720);
     let (mut overlay, layout) = hidden_overlay(bounds, false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
     let first = rect(200, 200, 401, 301);
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(400, 300), true);
-    overlay.state.borrow_mut().on_up(at(400, 300));
+    pointer_drag(&overlay, at(200, 200), at(400, 300));
     let selected = (Some(Region::Rect(first)), Some(first), false);
     assert_eq!(selection_and_strip(&overlay), selected);
 
@@ -121,10 +111,7 @@ fn a_right_click_during_a_drag_cancels_it_and_the_overlay_stays_open() {
     let bounds = rect(0, 0, 1280, 720);
     for quick_markup in [false, true] {
         let (mut overlay, layout) = hidden_overlay(bounds, false);
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show(frozen, Vec::new(), Mode::Rectangle, quick_markup)
-            .unwrap();
+        show_grey(&mut overlay, &layout, Mode::Rectangle, quick_markup);
         settle_frames(&mut overlay);
         overlay.state.borrow_mut().on_down(at(200, 200));
         overlay.state.borrow_mut().on_move(at(400, 300), true);
@@ -145,9 +132,7 @@ fn a_right_click_during_a_drag_cancels_it_and_the_overlay_stays_open() {
             o.frame_waits().is_none()
         }));
         // A drag after it selects as usual.
-        overlay.state.borrow_mut().on_down(at(200, 200));
-        overlay.state.borrow_mut().on_move(at(400, 300), true);
-        overlay.state.borrow_mut().on_up(at(400, 300));
+        pointer_drag(&overlay, at(200, 200), at(400, 300));
         let expected = Region::Rect(rect(200, 200, 401, 301));
         if quick_markup {
             assert_eq!(selection_and_strip(&overlay).0, Some(expected));
@@ -161,10 +146,7 @@ fn a_right_click_during_a_drag_cancels_it_and_the_overlay_stays_open() {
 #[test]
 fn a_freeform_shape_selected_while_the_dim_rises_paints_its_dim_as_it_rises() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 480), true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Freeform, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Freeform, true);
     // Drawn and selected at once (Quick markup on: the overlay stays open), while the
     // compositor still fades the dim in.
     let shape = [at(100, 100), at(400, 90), at(450, 350), at(120, 380)];
@@ -219,10 +201,7 @@ fn a_freeform_shape_selected_while_the_dim_rises_paints_its_dim_as_it_rises() {
 #[test]
 fn with_animation_effects_off_the_dim_shows_at_once_without_a_fade() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 480), false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     // The picture and the marks once each (a picture surface before the windows would
     // show, the rest once they do), the dim at once with no fade.
     assert_eq!(paints(&overlay), 2);
@@ -235,22 +214,30 @@ fn with_animation_effects_off_the_dim_shows_at_once_without_a_fade() {
     assert_eq!(paints(&overlay), 2);
 }
 
-#[test]
-fn magnetic_edges_off_by_default_does_not_snap() {
-    let bounds = rect(0, 0, 1280, 720);
+fn snap_target(bounds: Rect, title: &str, enable: bool) -> Overlay {
     let win = WindowInfo {
         id: 1,
-        bounds: rect(200, 200, 500, 400),
-        title: "Target".into(),
+        bounds,
+        title: title.into(),
     };
-
-    // Off by default: dragging 3 px inside the window border does not snap and triggers no readback.
-    let (mut overlay, layout) = hidden_overlay(bounds, false);
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    // Leave the default untouched in the opt-in test.
+    if enable {
+        overlay.set_magnetic_edges(true);
+    }
     let frozen = grey_frozen(&mut overlay, &layout);
     overlay
-        .show(frozen, vec![win.clone()], Mode::Rectangle, true)
+        .show(frozen, vec![win], Mode::Rectangle, true)
         .unwrap();
     settle_frames(&mut overlay);
+    overlay
+}
+
+#[test]
+fn magnetic_edges_off_by_default_does_not_snap() {
+    let target = rect(200, 200, 500, 400);
+    // By default, dragging 3 px inside the window border triggers no readback.
+    let overlay = snap_target(target, "Target", false);
     overlay.state.borrow_mut().on_down(at(200, 200));
     overlay.state.borrow_mut().on_move(at(496, 396), true);
     {
@@ -267,13 +254,7 @@ fn magnetic_edges_off_by_default_does_not_snap() {
     );
 
     // Turned on: dragging within 6 DIP snaps to the window border and shows guides until release.
-    let (mut magnetic, layout) = hidden_overlay(bounds, false);
-    magnetic.set_magnetic_edges(true);
-    let frozen = grey_frozen(&mut magnetic, &layout);
-    magnetic
-        .show(frozen, vec![win], Mode::Rectangle, true)
-        .unwrap();
-    settle_frames(&mut magnetic);
+    let magnetic = snap_target(target, "Target", true);
     // Lazy read-back: nothing read before the first drag starts.
     assert!(matches!(
         magnetic
@@ -327,19 +308,7 @@ fn magnetic_edges_off_by_default_does_not_snap() {
 
 #[test]
 fn magnetic_edges_bypassed_while_ctrl_held() {
-    let bounds = rect(0, 0, 1280, 720);
-    let win = WindowInfo {
-        id: 1,
-        bounds: rect(200, 200, 500, 400),
-        title: "Target".into(),
-    };
-    let (mut overlay, layout) = hidden_overlay(bounds, false);
-    overlay.set_magnetic_edges(true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, vec![win], Mode::Rectangle, true)
-        .unwrap();
-    settle_frames(&mut overlay);
+    let overlay = snap_target(rect(200, 200, 500, 400), "Target", true);
 
     CTRL_HELD.set(true);
     overlay.state.borrow_mut().on_down(at(200, 200));
@@ -363,19 +332,7 @@ fn magnetic_edges_bypassed_after_arrow_nudge_until_mouse_moves_3_dip() {
     thread_local! {
         static NUDGE_PTR: Cell<Option<Point>> = const { Cell::new(None) };
     }
-    let bounds = rect(0, 0, 1280, 720);
-    let win = WindowInfo {
-        id: 1,
-        bounds: rect(200, 200, 500, 400),
-        title: "Target".into(),
-    };
-    let (mut overlay, layout) = hidden_overlay(bounds, false);
-    overlay.set_magnetic_edges(true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, vec![win], Mode::Rectangle, true)
-        .unwrap();
-    settle_frames(&mut overlay);
+    let overlay = snap_target(rect(200, 200, 500, 400), "Target", true);
     overlay.state.borrow_mut().pointer_now = || NUDGE_PTR.get();
 
     // Start dragging near the window's bottom-right edge: snaps to (499, 399).
@@ -470,19 +427,7 @@ fn magnetic_edges_bypassed_after_arrow_nudge_until_mouse_moves_3_dip() {
 
 #[test]
 fn magnetic_edges_ctrl_mid_drag_immediately_unsnaps_and_resnaps() {
-    let bounds = rect(0, 0, 1280, 720);
-    let win = WindowInfo {
-        id: 1,
-        bounds: rect(200, 200, 500, 400),
-        title: "Target".into(),
-    };
-    let (mut overlay, layout) = hidden_overlay(bounds, false);
-    overlay.set_magnetic_edges(true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, vec![win], Mode::Rectangle, true)
-        .unwrap();
-    settle_frames(&mut overlay);
+    let overlay = snap_target(rect(200, 200, 500, 400), "Target", true);
 
     // Drag near window border and settle past the 32 ms speed window so speed is slow:
     // snaps to (499, 399) with guides visible.
@@ -593,20 +538,8 @@ fn magnetic_replay_matches_both_axes_through_anchor_crossing() {
 
 #[test]
 fn magnetic_edges_never_snaps_valid_drag_below_min_drag_px() {
-    let bounds = rect(0, 0, 1280, 720);
     // Window left edge at x = 202 (only 2 px from anchor x = 200, within 6 px reach of x = 205).
-    let win = WindowInfo {
-        id: 1,
-        bounds: rect(202, 202, 500, 400),
-        title: "NearAnchor".into(),
-    };
-    let (mut overlay, layout) = hidden_overlay(bounds, false);
-    overlay.set_magnetic_edges(true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, vec![win], Mode::Rectangle, true)
-        .unwrap();
-    settle_frames(&mut overlay);
+    let overlay = snap_target(rect(202, 202, 500, 400), "NearAnchor", true);
 
     // Hold Ctrl on mouse-down so the anchor stays unsnapped at (200, 200), then release Ctrl
     // before dragging so only the moving-corner snap filter is exercised.
@@ -624,19 +557,7 @@ fn magnetic_edges_never_snaps_valid_drag_below_min_drag_px() {
 
 #[test]
 fn magnetic_edges_snaps_start_corner_on_hover_and_mouse_down() {
-    let bounds = rect(0, 0, 1280, 720);
-    let win = WindowInfo {
-        id: 1,
-        bounds: rect(100, 120, 500, 400),
-        title: "Card".into(),
-    };
-    let (mut overlay, layout) = hidden_overlay(bounds, false);
-    overlay.set_magnetic_edges(true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, vec![win], Mode::Rectangle, true)
-        .unwrap();
-    settle_frames(&mut overlay);
+    let overlay = snap_target(rect(100, 120, 500, 400), "Card", true);
 
     // Track one-shot corner detent calls so we verify it pulls ONCE and never fights away.
     thread_local! {
@@ -736,9 +657,7 @@ fn magnetic_edges_snaps_start_corner_on_hover_and_mouse_down() {
     // Even if the hand shifts 6 px inside the sticky zone right on mouse-down, clicking
     // locks the anchor directly onto (100, 120) and dragging near (499, 399) captures the
     // exact window rectangle in one pass.
-    overlay.state.borrow_mut().on_down(at(106, 126));
-    overlay.state.borrow_mut().on_move(at(496, 396), true);
-    overlay.state.borrow_mut().on_up(at(496, 396));
+    pointer_drag(&overlay, at(106, 126), at(496, 396));
     assert_eq!(
         selection_and_strip(&overlay).0,
         Some(Region::Rect(rect(100, 120, 500, 400)))
@@ -747,19 +666,7 @@ fn magnetic_edges_snaps_start_corner_on_hover_and_mouse_down() {
 
 #[test]
 fn magnetic_edges_clears_on_picker_mode_switch_and_holds_back() {
-    let bounds = rect(0, 0, 1280, 720);
-    let win = WindowInfo {
-        id: 1,
-        bounds: rect(100, 120, 500, 400),
-        title: "Card".into(),
-    };
-    let (mut overlay, layout) = hidden_overlay(bounds, false);
-    overlay.set_magnetic_edges(true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, vec![win], Mode::Rectangle, true)
-        .unwrap();
-    settle_frames(&mut overlay);
+    let mut overlay = snap_target(rect(100, 120, 500, 400), "Card", true);
 
     thread_local! {
         static DETENTS: std::cell::RefCell<Vec<Point>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -868,15 +775,11 @@ fn magnetic_edges_clears_on_picker_mode_switch_and_holds_back() {
 
     // Draw inside a Quick markup selection so outside clicks are held back (`holds_back`):
     // hovering an outside window corner and toggling Ctrl must not show guides or detent.
-    overlay.state.borrow_mut().on_down(at(600, 200));
-    overlay.state.borrow_mut().on_move(at(900, 500), true);
-    overlay.state.borrow_mut().on_up(at(900, 500));
+    pointer_drag(&overlay, at(600, 200), at(900, 500));
     settle_frames(&mut overlay);
     let pen_btn = toolbar_button(&overlay, ControlId::Pen);
     click_at(&mut overlay, pen_btn);
-    overlay.state.borrow_mut().on_down(at(650, 250));
-    overlay.state.borrow_mut().on_move(at(750, 350), true);
-    overlay.state.borrow_mut().on_up(at(750, 350));
+    pointer_drag(&overlay, at(650, 250), at(750, 350));
     assert!(
         overlay
             .state

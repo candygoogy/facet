@@ -971,24 +971,18 @@ mod tests {
     }
 
     #[test]
-    fn entrance_starts_invisible_and_low() {
-        let t0 = Instant::now();
-        let f = frame(&CARD_MOTION, Phase::enter(&CARD_MOTION, t0), t0, true);
-        assert_eq!(
-            f,
-            Frame {
-                opacity: 0.0,
-                offset: M.enter_offset,
-                done: false
-            }
-        );
-    }
-
-    #[test]
     fn entrance_fades_in_then_settles_once_the_rise_is_over() {
         let t0 = Instant::now();
         let phase = Phase::enter(&M, t0);
         let at = |d: Duration| frame(&M, phase, t0 + d, true);
+        assert_eq!(
+            at(Duration::ZERO),
+            Frame {
+                opacity: 0.0,
+                offset: M.enter_offset,
+                done: false,
+            }
+        );
         // The fade is linear: half way at half its time.
         assert!((at(M.enter_fade / 2).opacity - 0.5).abs() < 1e-3);
         assert_eq!(at(M.enter_fade).opacity, 1.0);

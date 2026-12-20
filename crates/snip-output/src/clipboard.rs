@@ -3,7 +3,7 @@
 //! Every write goes through one owner window on its own thread with a message loop (the
 //! thread `snip-clipboard`, started ahead by [`start_clipboard_thread`] or else by the first
 //! copy). A copied picture is placed as CF_DIBV5 (32-bit, straight alpha, sRGB) at once;
-//! "PNG" is announced with delayed rendering, encoded on a background thread, and handed
+//! "PNG" is announced with delayed rendering, encoded in the background if needed, and handed
 //! over when a program asks for it (`WM_RENDERFORMAT`). [`flush_clipboard`] renders what is
 //! still delayed and ends the thread, so the picture stays pasteable after snip exits.
 
@@ -84,6 +84,21 @@ pub fn copy_image(b: Arc<Bitmap>) -> Result<(), ClipError> {
     send(Content::Image(Dib::Of(b), ClipPng::default()))
 }
 
+/// Like [`copy_image`] for a pin's own Facet-encoded PNG. Call off the UI thread:
+/// the immediate bitmap is decoded here, and a delayed paste uses these same PNG bytes.
+pub fn copy_pin_png(png: Arc<Vec<u8>>) -> Result<(), ClipError> {
+    send(pin_image(png)?)
+}
+
+fn pin_image(png: Arc<Vec<u8>>) -> Result<Content, ClipError> {
+    let bitmap = decode_png(&png)
+        .ok_or_else(|| WinError::new("copy_pin_png: invalid picture", E_INVALIDARG.0))?;
+    Ok(Content::Image(
+        Dib::Of(Arc::new(bitmap)),
+        ClipPng::made(png),
+    ))
+}
+
 /// [`copy_image`] without waiting: hands `b` to the clipboard's thread and returns at once.
 /// `done` gets the result as [`copy_image`] would return it, exactly once, on the clipboard's
 /// thread right after the bitmap is placed (or on this thread if `b` cannot be handed over).
@@ -137,7 +152,7 @@ pub fn copy_dib_timed(
     png
 }
 
-/// The PNG the clipboard makes of a copied picture (`encode_png_fast`), once made. Stays
+/// The copied picture's PNG, supplied by a pin or made by `encode_png_fast`. Stays
 /// empty when the encode was stopped (a newer copy replaced it first) or failed.
 #[derive(Clone, Default)]
 pub struct ClipPng(Arc<OnceLock<Arc<Vec<u8>>>>);
@@ -625,7 +640,8 @@ struct PendingPng {
 }
 
 enum PngJob {
-    /// Encoding on its own thread, which holds the picture until the PNG is made and then
+    /// The pin already supplied the PNG that was decoded for the DIB.
+    Ready(Arc<Vec<u8>>),
     /// Being encoded on the shared PNG worker thread; the worker drops the bitmap once done.
     Encoding(mpsc::Receiver<Option<Arc<Vec<u8>>>>),
     /// The worker could not be started: the picture is kept and encoded on request.
@@ -708,10 +724,16 @@ fn publish_png(
 }
 
 impl PendingPng {
-    /// Starts encoding the picture of `source` in the background; `shared` gets the PNG too
-    /// once made.
+    /// Reuses a supplied PNG or starts encoding `source` in the background into `shared`.
     fn start(source: PngSource, shared: ClipPng) -> PendingPng {
         let stop = Arc::new(AtomicBool::new(false));
+        if let Some(png) = shared.get() {
+            return PendingPng {
+                stop,
+                cancel: None,
+                job: Some(PngJob::Ready(png)),
+            };
+        }
         let cancel = match &source {
             PngSource::Ready(_) => None,
             PngSource::Later(rx) => Some(Arc::clone(&rx.0)),
@@ -739,6 +761,7 @@ impl PendingPng {
     /// The PNG, waiting for its encoder; empty if it could not be made.
     fn bytes(mut self) -> Arc<Vec<u8>> {
         let png = match self.job.take() {
+            Some(PngJob::Ready(png)) => Some(png),
             Some(PngJob::Encoding(rx)) => rx.recv().ok().flatten(),
             Some(PngJob::NotStarted(source, shared)) => {
                 let png = source
@@ -2197,6 +2220,42 @@ mod tests {
     }
 
     #[test]
+    fn pin_copy_reuses_its_png_and_releases_the_dib_source_without_encoding() {
+        assert!(pin_image(Arc::new(vec![0; 8])).is_err());
+        let mut encodes = [0; 2];
+        for width in [13, 27, 51] {
+            // Transparent, partly transparent and opaque pixels in the same row.
+            let picture = crate::encode::tests::pattern(width, 7);
+            let png = Arc::new(crate::encode_png(&picture));
+            for (i, count) in encodes.iter_mut().enumerate() {
+                let Content::Image(Dib::Of(bitmap), shared) = pin_image(Arc::clone(&png)).unwrap()
+                else {
+                    unreachable!()
+                };
+                assert_eq!(dibv5(&bitmap), dibv5_reference(&picture));
+                let source = Arc::downgrade(&bitmap);
+                // Before reuse the same decode was passed to copy_image.
+                let shared = if i == 0 { ClipPng::default() } else { shared };
+                let pending = PendingPng::start(PngSource::Ready(bitmap), shared);
+                // Include the synchronous fallback when the PNG worker cannot start.
+                if matches!(
+                    pending.job,
+                    Some(PngJob::Encoding(_) | PngJob::NotStarted(..))
+                ) {
+                    *count += 1;
+                }
+                if i == 1 {
+                    assert_eq!(source.strong_count(), 0);
+                }
+                let rendered = pending.bytes();
+                assert_eq!(Arc::ptr_eq(&rendered, &png), i == 1);
+                assert_eq!(decode_png(&rendered).as_ref(), Some(&picture));
+            }
+        }
+        assert_eq!(encodes, [3, 0]);
+    }
+
+    #[test]
     fn the_kept_picture_is_let_go_once_the_png_is_made() {
         let b = Arc::new(crate::encode::tests::pattern(64, 48));
         let expected = decode_png(&crate::encode::encode_png(&b));
@@ -2222,11 +2281,19 @@ mod tests {
         let stop = Arc::clone(&older.stop);
         // As `place` does for a newer copy (and WM_DESTROYCLIPBOARD for an emptied clipboard).
         let slot = Cell::new(Some(older));
+        let pin = Arc::new(crate::encode_png(&b));
+        let held = Arc::downgrade(&pin);
+        slot.set(Some(PendingPng::start(
+            PngSource::Ready(Arc::clone(&b)),
+            ClipPng::made(pin),
+        )));
+        assert!(stop.load(Ordering::Relaxed), "the older encode goes on");
+        assert_eq!(held.strong_count(), 1);
         slot.set(Some(PendingPng::start(
             PngSource::Ready(Arc::clone(&b)),
             ClipPng::default(),
         )));
-        assert!(stop.load(Ordering::Relaxed), "the older encode goes on");
+        assert_eq!(held.strong_count(), 0, "superseded pin still held");
         let newer = slot.take().unwrap();
         assert!(!newer.stop.load(Ordering::Relaxed));
         assert_eq!(decode_png(&newer.bytes()).as_ref(), Some(&*b));
@@ -2399,50 +2466,22 @@ mod tests {
 
     #[test]
     fn all_transparent_and_one_by_one_dibv5_round_trip() {
-        let transparent = Bitmap::new(Size { w: 4, h: 4 });
-        assert_eq!(
-            decode_dib(&dibv5(&transparent)).as_ref(),
-            Some(&transparent)
-        );
-
-        let one_opaque = Bitmap {
-            size: Size { w: 1, h: 1 },
-            bgra: vec![12, 34, 56, 255],
-        };
-        assert_eq!(decode_dib(&dibv5(&one_opaque)).as_ref(), Some(&one_opaque));
-
-        let one_transparent = Bitmap {
-            size: Size { w: 1, h: 1 },
-            bgra: vec![0, 0, 0, 0],
-        };
-        assert_eq!(
-            decode_dib(&dibv5(&one_transparent)).as_ref(),
-            Some(&one_transparent)
-        );
+        for picture in [
+            Bitmap::new(Size { w: 4, h: 4 }),
+            Bitmap::new(Size { w: 1, h: 1 }),
+            Bitmap {
+                size: Size { w: 1, h: 1 },
+                bgra: vec![12, 34, 56, 255],
+            },
+        ] {
+            assert_eq!(decode_dib(&dibv5(&picture)).as_ref(), Some(&picture));
+        }
     }
 
     #[test]
     fn simd_clipboard_row_converters_match_scalar_across_regimes_and_tails() {
-        let mut base = Vec::new();
-        for i in 0u32..160 {
-            let px = match i % 24 {
-                0..=7 => [(i * 37) as u8, (i * 53) as u8, (i * 97) as u8, 255],
-                8..=15 => [0, 0, 0, 0],
-                16 => [9, 8, 7, 0],
-                17 => [200, 150, 100, 50],
-                _ => {
-                    let a = ((i * 29) % 254 + 1) as u8;
-                    let b = ((i * 13) as u8).min(a);
-                    let g = ((i * 17) as u8).min(a);
-                    let r = ((i * 23) as u8).min(a);
-                    [b, g, r, a]
-                }
-            };
-            base.extend_from_slice(&px);
-        }
-        for pixels in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 157, 160] {
-            let src = &base[..pixels * 4];
-
+        crate::encode::tests::conversion_rows(|src, bgr| {
+            let pixels = src.len() / 4;
             let mut want = vec![0xAA; src.len()];
             let mut got = vec![0x55; src.len()];
             copy_row_straight_scalar(src, &mut want);
@@ -2457,14 +2496,12 @@ mod tests {
             copy_row_premultiplied(src, &mut got);
             assert_eq!(got, want, "copy_row_premultiplied pixels={pixels}");
 
-            let bgr: Vec<u8> = (0..pixels * 3)
-                .map(|i| (i.wrapping_mul(41) ^ (i >> 2)) as u8)
-                .collect();
-            bgr_to_bgra_opaque_scalar(&bgr, &mut want);
-            bgr_to_bgra_opaque(&bgr, &mut got);
+            bgr_to_bgra_opaque_scalar(bgr, &mut want);
+            bgr_to_bgra_opaque(bgr, &mut got);
             assert_eq!(got, want, "bgr_to_bgra_opaque pixels={pixels}");
-        }
-        // Large 24-bit and 32-bit DIBs crossing SPLIT_MIN (both orientations).
+        });
+
+        // A 24-bit DIB crossing SPLIT_MIN in both orientations.
         for height in [-400i32, 400] {
             let w = 700usize;
             let h = 400usize;

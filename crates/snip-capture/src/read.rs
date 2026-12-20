@@ -506,6 +506,7 @@ pub struct LumaReadback {
     copy: Option<CopyJob<Option<Vec<u8>>>>,
     out: Vec<u8>,
     initialized: bool,
+    wake: Option<Wake>,
 }
 
 /// Starts copying `bounds` from `frozen` into staging textures for 1-byte/px luma
@@ -532,10 +533,17 @@ pub fn start_luma_read(
         copy: None,
         out: reuse,
         initialized: false,
+        wake: None,
     })
 }
 
 impl LumaReadback {
+    /// Notify the consumer once a background conversion has published its result.
+    /// GPU readiness still needs polling until the conversion starts.
+    pub fn wake_with(&mut self, wake: Wake) {
+        self.wake = Some(wake);
+    }
+
     /// Takes the luma grid once the GPU copy (and, for a large one, the copy thread's pass)
     /// has finished, else `None` without waiting.
     pub fn poll(&mut self) -> Result<Option<LumaGrid>, CaptureError> {
@@ -657,7 +665,7 @@ impl LumaReadback {
                 }
                 Some(out)
             },
-            None,
+            self.wake.take(),
         ));
         // The job may be done already (it ran here when the copy thread could not).
         self.step(false)
@@ -1256,16 +1264,8 @@ fn clear_outside_bottom_up(path: &ClosedPath, rows: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::rect;
     use snip_geometry::{FreeformPath, Point};
-
-    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
-        Rect {
-            left,
-            top,
-            right,
-            bottom,
-        }
-    }
 
     /// Rows for `r`, `pad` bytes apart past each row's pixels (a mapped texture's pitch),
     /// each pixel holding its own desktop x and y, alpha 0 as a desktop frame may have it.
@@ -1367,16 +1367,6 @@ mod tests {
             assert_eq!(got.bitmap, expected);
             assert_eq!(got.all_black, n == 0);
         }
-    }
-
-    #[test]
-    fn a_black_part_is_told_while_copying() {
-        let part = rect(0, 0, 3, 2);
-        let mut out = Bitmap::new(part.size());
-        let black = vec![0u8; 3 * 4 * 2];
-        assert_eq!(paste(&mut out, part, part, &black, 12, &never), Some(false));
-        assert!(is_all_black(&out));
-        assert_eq!(out.pixel(2, 1), Some([0, 0, 0, 255]), "opaque");
     }
 
     #[test]
@@ -1550,16 +1540,6 @@ mod tests {
     }
 
     #[test]
-    fn all_black_ignores_alpha() {
-        let mut b = Bitmap::new(Size { w: 2, h: 1 });
-        assert!(is_all_black(&b));
-        b.bgra[3] = 255;
-        assert!(is_all_black(&b));
-        b.bgra[5] = 1;
-        assert!(!is_all_black(&b));
-    }
-
-    #[test]
     fn luma_paste_matches_snip_geometry_luma_bgra() {
         let bounds = rect(10, 20, 16, 23);
         let size = bounds.size();
@@ -1591,30 +1571,46 @@ mod tests {
             assert_eq!(lit_direct, lit_ref, "lit mismatch for {w}x{h} pad={pad}");
             assert!(lit_direct);
         }
-        // All-black frame with zero alpha must become opaque black with `lit == false`.
-        let bounds = rect(0, 0, 7, 3);
-        let pitch = 7 * 4 + 8;
-        let zeros = vec![0u8; pitch * 3];
-        let (black, lit) = paste_direct(bounds, &zeros, pitch, &never).unwrap();
-        assert!(!lit);
-        assert!(is_all_black(&black));
-        assert!(black.bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        // A transparent black frame stays unlit and turns opaque in either copy path.
+        for (w, h, pitch) in [(3, 2, 12), (7, 3, 7 * 4 + 8)] {
+            let bounds = rect(0, 0, w, h);
+            let zeros = vec![0u8; pitch * h as usize];
+            let mut out = Bitmap::new(bounds.size());
+            assert_eq!(
+                paste(&mut out, bounds, bounds, &zeros, pitch, &never),
+                Some(false)
+            );
+            let (direct, lit) = paste_direct(bounds, &zeros, pitch, &never).unwrap();
+            assert!(!lit);
+            assert_eq!(direct, out);
+            assert!(is_all_black(&out));
+            assert_eq!(out.bgra, [0u8, 0, 0, 255].repeat((w * h) as usize));
+            assert_eq!(
+                out.pixel(bounds.width() - 1, bounds.height() - 1),
+                Some([0, 0, 0, 255])
+            );
+        }
+    }
+
+    fn random_row(len: usize, seed: u32) -> Vec<u8> {
+        let mut seed = seed ^ (len as u32);
+        let mut src = vec![0u8; len * 4];
+        for px in src.as_chunks_mut::<4>().0 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *px = [
+                (seed >> 1) as u8,
+                (seed >> 9) as u8,
+                (seed >> 17) as u8,
+                (seed >> 25) as u8,
+            ];
+        }
+        src
     }
 
     #[test]
     fn simd_luma_matches_luma_bgra_across_patterns_and_tails() {
         for len in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 257] {
-            let mut seed = 0x517C_C1B7u32 ^ (len as u32);
-            let mut src = vec![0u8; len * 4];
-            for px in src.as_chunks_mut::<4>().0 {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                *px = [
-                    (seed >> 1) as u8,
-                    (seed >> 9) as u8,
-                    (seed >> 17) as u8,
-                    (seed >> 25) as u8,
-                ];
-            }
+            let src = random_row(len, 0x517C_C1B7);
             let expected: Vec<u8> = src
                 .as_chunks::<4>()
                 .0
@@ -1643,69 +1639,67 @@ mod tests {
         }
     }
 
-    #[test]
-    fn simd_is_all_black_matches_scalar_across_positions_and_tails() {
-        for len in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65] {
-            // All-black with varied non-zero alpha bytes.
-            let mut bgra = vec![0u8; len * 4];
-            for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                px[3] = ((i * 37) & 0xff) as u8;
-            }
-            assert!(is_all_black_scalar(&bgra), "scalar black len={len}");
+    fn check_black_channels(mut image: Bitmap) {
+        let len = image.size.w as usize;
+        let check = |image: &Bitmap, lit_byte: Option<usize>| {
+            let expected = lit_byte.is_none();
+            let bgra = &image.bgra;
+            assert_eq!(
+                is_all_black(image),
+                expected,
+                "dispatch len={len} lit={lit_byte:?}"
+            );
+            assert_eq!(
+                is_all_black_scalar(bgra),
+                expected,
+                "scalar len={len} lit={lit_byte:?}"
+            );
             #[cfg(target_arch = "x86_64")]
             {
                 if std::arch::is_x86_feature_detected!("sse2") {
                     // SAFETY: runtime-checked SSE2 support above.
-                    assert!(unsafe { is_all_black_sse2(&bgra) }, "sse2 black len={len}");
+                    let black = unsafe { is_all_black_sse2(bgra) };
+                    assert_eq!(black, expected, "sse2 len={len} lit={lit_byte:?}");
                 }
                 if std::arch::is_x86_feature_detected!("avx2") {
                     // SAFETY: runtime-checked AVX2 support above.
-                    assert!(unsafe { is_all_black_avx2(&bgra) }, "avx2 black len={len}");
+                    let black = unsafe { is_all_black_avx2(bgra) };
+                    assert_eq!(black, expected, "avx2 len={len} lit={lit_byte:?}");
                 }
             }
-            // Single non-zero channel at first, middle, and last pixel.
-            let positions: Vec<usize> = if len == 0 {
-                Vec::new()
-            } else {
-                vec![0, len / 2, len - 1]
-            };
-            for pos in positions {
-                for ch in 0..3 {
-                    bgra[pos * 4 + ch] = 1;
-                    assert!(!is_all_black_scalar(&bgra));
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        if std::arch::is_x86_feature_detected!("sse2") {
-                            // SAFETY: runtime-checked SSE2 support above.
-                            let black = unsafe { is_all_black_sse2(&bgra) };
-                            assert!(!black, "sse2 lit len={len} pos={pos} ch={ch}");
-                        }
-                        if std::arch::is_x86_feature_detected!("avx2") {
-                            // SAFETY: runtime-checked AVX2 support above.
-                            let black = unsafe { is_all_black_avx2(&bgra) };
-                            assert!(!black, "avx2 lit len={len} pos={pos} ch={ch}");
-                        }
-                    }
-                    bgra[pos * 4 + ch] = 0;
-                }
+        };
+        check(&image, None);
+        // First, middle and last pixel, without repeating positions on short rows.
+        for pos in [0, len / 2, len.saturating_sub(1)].into_iter().take(len) {
+            for byte in pos * 4..pos * 4 + 3 {
+                image.bgra[byte] = 1;
+                check(&image, Some(byte));
+                image.bgra[byte] = 0;
             }
+        }
+    }
+
+    #[test]
+    fn simd_is_all_black_matches_scalar_across_positions_and_tails() {
+        // Changing only alpha leaves black pixels black, even at full opacity.
+        let mut pair = Bitmap::new(Size { w: 2, h: 1 });
+        assert!(is_all_black(&pair));
+        pair.bgra[3] = 255;
+        check_black_channels(pair);
+
+        for w in [0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65] {
+            let mut image = Bitmap::new(Size { w, h: 1 });
+            for (i, px) in image.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                px[3] = ((i * 37) & 0xff) as u8;
+            }
+            check_black_channels(image);
         }
     }
 
     #[test]
     fn simd_copy_opaque_row_matches_scalar_across_lengths_and_check_modes() {
         for len in [0usize, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 65] {
-            let mut seed = 0xDEAD_BEEFu32 ^ (len as u32);
-            let mut src = vec![0u8; len * 4];
-            for px in src.as_chunks_mut::<4>().0 {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                *px = [
-                    (seed >> 1) as u8,
-                    (seed >> 9) as u8,
-                    (seed >> 17) as u8,
-                    (seed >> 25) as u8,
-                ];
-            }
+            let src = random_row(len, 0xDEAD_BEEF);
             let run = |f: fn(&mut [MaybeUninit<u8>], &[u8]) -> u32| -> (Vec<u8>, u32) {
                 let mut out = vec![MaybeUninit::new(0x55u8); src.len()];
                 let or = f(&mut out, &src);

@@ -228,16 +228,19 @@ fn flyout_opens_below_its_button_when_there_is_room() {
     assert_eq!(f.swatches.len(), 30);
 }
 
-#[test]
-fn pen_flyout_marks_the_current_colour() {
-    let style = default_style();
-    let f = flyout(
-        FlyoutKind::Pen,
+fn tool_flyout(kind: FlyoutKind, style: &snip_draw::Style) -> snip_render::Flyout {
+    flyout(
+        kind,
         rect(100, 100, 140, 140),
         rect(0, 0, 1000, 800),
         100,
-        &style,
-    );
+        style,
+    )
+}
+
+#[test]
+fn pen_flyout_marks_the_current_colour() {
+    let f = tool_flyout(FlyoutKind::Pen, &default_style());
     let red = PALETTE.iter().position(|n| n.name == "Red").unwrap() as u8;
     let checked: Vec<_> = f
         .controls
@@ -250,13 +253,7 @@ fn pen_flyout_marks_the_current_colour() {
 
 #[test]
 fn fill_colours_offer_transparent() {
-    let f = flyout(
-        FlyoutKind::FillColors,
-        rect(100, 100, 140, 140),
-        rect(0, 0, 1000, 800),
-        100,
-        &default_style(),
-    );
+    let f = tool_flyout(FlyoutKind::FillColors, &default_style());
     assert_eq!(f.swatches.len(), 31);
     assert!(
         f.swatches
@@ -273,32 +270,8 @@ fn fill_colours_offer_transparent() {
 }
 
 #[test]
-fn slider_maps_ends_and_middle() {
-    let f = flyout(
-        FlyoutKind::Pen,
-        rect(100, 100, 140, 140),
-        rect(0, 0, 1000, 800),
-        100,
-        &default_style(),
-    );
-    let s = f.slider.unwrap();
-    assert_eq!((s.min, s.max, s.value), (1.0, 12.0, 4.0));
-    assert_eq!(s.value_at(s.track.left), s.min);
-    assert_eq!(s.value_at(s.track.right), s.max);
-    assert_eq!(s.value_at(s.track.left - 50), s.min);
-    let mid = s.value_at((s.track.left + s.track.right) / 2);
-    assert!((mid - 6.5).abs() <= 0.5, "{mid}");
-}
-
-#[test]
 fn slider_keyboard_step_clamps() {
-    let f = flyout(
-        FlyoutKind::Highlighter,
-        rect(100, 100, 140, 140),
-        rect(0, 0, 1000, 800),
-        100,
-        &default_style(),
-    );
+    let f = tool_flyout(FlyoutKind::Highlighter, &default_style());
     let mut s = f.slider.unwrap();
     assert_eq!((s.min, s.max), (8.0, 40.0));
     assert_eq!(s.step(1), 17.0);
@@ -311,20 +284,21 @@ fn slider_keyboard_step_clamps() {
 #[test]
 fn click_during_flyout_opening_hits_the_final_layout() {
     // Opening only changes painting: the layout hit-tested is the final one from the start.
-    let f = flyout(
-        FlyoutKind::Pen,
-        rect(100, 100, 140, 140),
-        rect(0, 0, 1000, 800),
-        100,
-        &default_style(),
-    );
+    let f = tool_flyout(FlyoutKind::Pen, &default_style());
     let (id, _, r) = f.swatches[7];
     let centre = Point {
         x: (r.left + r.right) / 2,
         y: (r.top + r.bottom) / 2,
     };
     assert_eq!(f.hit(centre), Some(id));
-    let t = f.slider.unwrap().track;
+    let slider = f.slider.unwrap();
+    let t = slider.track;
+    assert_eq!((slider.min, slider.max, slider.value), (1.0, 12.0, 4.0));
+    assert_eq!(slider.value_at(t.left), slider.min);
+    assert_eq!(slider.value_at(t.right), slider.max);
+    assert_eq!(slider.value_at(t.left - 50), slider.min);
+    let mid = slider.value_at((t.left + t.right) / 2);
+    assert!((mid - 6.5).abs() <= 0.5, "{mid}");
     assert_eq!(
         f.hit(Point {
             x: (t.left + t.right) / 2,
@@ -336,13 +310,7 @@ fn click_during_flyout_opening_hits_the_final_layout() {
 
 #[test]
 fn shapes_flyout_marks_the_current_shape() {
-    let f = flyout(
-        FlyoutKind::Shapes(ShapeKind::Oval),
-        rect(100, 100, 140, 140),
-        rect(0, 0, 1000, 800),
-        100,
-        &default_style(),
-    );
+    let f = tool_flyout(FlyoutKind::Shapes(ShapeKind::Oval), &default_style());
     let ids: Vec<_> = f.controls.iter().map(|c| c.id).collect();
     for id in [
         ControlId::ShapeRectangle,
@@ -363,13 +331,7 @@ fn blur_flyout_marks_the_current_look_and_sets_the_intensity() {
     style.blur.look = BlurToolLook::Pixelate;
     style.blur.pixel_strength = 3;
     style.blur.blur_strength = 8;
-    let f = flyout(
-        FlyoutKind::Blur,
-        rect(100, 100, 140, 140),
-        rect(0, 0, 1000, 800),
-        100,
-        &style,
-    );
+    let f = tool_flyout(FlyoutKind::Blur, &style);
     let look = |id| f.controls.iter().find(|c| c.id == id).unwrap().state;
     assert_eq!(look(ControlId::BlurLookPixelate), ControlState::Checked);
     assert_eq!(look(ControlId::BlurLookBlur), ControlState::Normal);
@@ -387,13 +349,7 @@ fn blur_flyout_marks_the_current_look_and_sets_the_intensity() {
     assert!(f.rect.top >= 140);
     // Blur shows its own strength.
     style.blur.look = BlurToolLook::Blur;
-    let f = flyout(
-        FlyoutKind::Blur,
-        rect(100, 100, 140, 140),
-        rect(0, 0, 1000, 800),
-        100,
-        &style,
-    );
+    let f = tool_flyout(FlyoutKind::Blur, &style);
     assert_eq!(f.slider.unwrap().value, 8.0);
 }
 
@@ -401,13 +357,7 @@ fn blur_flyout_marks_the_current_look_and_sets_the_intensity() {
 fn black_box_flyout_has_three_looks_and_no_slider() {
     let mut style = default_style();
     style.blur.look = BlurToolLook::BlackBox;
-    let f = flyout(
-        FlyoutKind::Blur,
-        rect(100, 100, 140, 140),
-        rect(0, 0, 1000, 800),
-        100,
-        &style,
-    );
+    let f = tool_flyout(FlyoutKind::Blur, &style);
     let looks: Vec<(ControlId, ControlState)> =
         f.controls.iter().map(|c| (c.id, c.state)).collect();
     assert_eq!(
@@ -675,29 +625,6 @@ fn the_start_over_hint_sits_beside_the_pointer_inside_the_bounds() {
 }
 
 #[test]
-fn a_tooltip_repainted_with_the_window_s_backdrop_makes_its_shadow_once() {
-    // A tooltip, the hint or the editor's notice painted again
-    // (each fade frame, each part that touches it) draws the shadow kept in the window's
-    // backdrop instead of blurring a new one.
-    let r = Renderer::new(Backend::Software).unwrap();
-    let mut t = r.offscreen(Size { w: 260, h: 60 }).unwrap();
-    let h = hint_beside(
-        START_OVER_HINT,
-        0.0,
-        Point { x: 4, y: 4 },
-        rect(0, 0, 260, 60),
-        100,
-    );
-    let backdrop = Backdrop::new(0.0);
-    for _ in 0..2 {
-        let mut p = t.begin().unwrap();
-        paint_tooltip_with(&mut p, &h, true, 100, 1.0, &backdrop);
-        p.finish().unwrap();
-    }
-    assert_eq!(backdrop.shadows_made(), 1);
-}
-
-#[test]
 fn a_shadow_outlives_the_picture_it_was_painted_over() {
     // A shadow does not depend on the frozen picture: the overlay's next session draws the
     // one kept instead of blurring it again on its first frame, as the fade-in starts
@@ -712,13 +639,18 @@ fn a_shadow_outlives_the_picture_it_was_painted_over() {
         100,
     );
     let backdrop = Backdrop::new(0.0);
-    for _ in 0..2 {
+    let mut paint = || {
         let mut p = t.begin().unwrap();
         paint_tooltip_with(&mut p, &h, true, 100, 1.0, &backdrop);
         p.finish().unwrap();
-        backdrop.clear();
-    }
-    assert_eq!(backdrop.shadows_made(), 1);
+    };
+    paint();
+    paint();
+    assert_eq!(backdrop.shadows_made(), 1, "same picture");
+    backdrop.clear();
+    paint();
+    backdrop.clear();
+    assert_eq!(backdrop.shadows_made(), 1, "next picture");
 }
 
 /// How many pixels of the bottom-right corner of `id`'s button (its last 12 DIPs both

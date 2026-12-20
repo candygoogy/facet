@@ -289,7 +289,7 @@ mod tests {
 
     fn dot(x: f32, width: f32) -> Object {
         Object::Stroke(Stroke {
-            points: vec![PointF { x, y: 1.0 }, PointF { x, y: 1.0 }],
+            points: vec![PointF { x, y: 1.0 }, PointF { x, y: 1.0 }].into(),
             color: Color {
                 r: 255,
                 g: 0,
@@ -345,20 +345,13 @@ mod tests {
     #[test]
     fn new_change_discards_redo() {
         let mut d = doc();
-        d.add(dot(1.0, 4.0));
+        let first = d.add(dot(1.0, 4.0));
         assert!(d.undo());
         assert!(d.can_redo());
-        d.add(dot(2.0, 4.0));
+        // Even adding an identical dot starts a new branch with a fresh id.
+        let second = d.add(dot(1.0, 4.0));
+        assert_ne!(first, second);
         assert!(!d.can_redo());
-    }
-
-    #[test]
-    fn ids_are_never_reused() {
-        let mut d = doc();
-        let a = d.add(dot(1.0, 4.0));
-        d.undo();
-        let b = d.add(dot(1.0, 4.0));
-        assert_ne!(a, b);
     }
 
     #[test]

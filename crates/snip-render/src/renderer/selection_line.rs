@@ -859,3 +859,81 @@ impl SelectionLine {
         Ok(true)
     }
 }
+
+/// Replay the handle template cache off screen, isolating its paints from changes
+/// to the dash strips. Check the proposed one-paint scale at the corner joint,
+/// the most favourable pivot because it keeps the arms on the outline.
+#[test]
+#[ignore = "measurement of handle paints and a rejected compositor transform"]
+fn handle_grow_paints_and_corner_coverage() -> Result<(), WinError> {
+    use crate::{Backend, MARKS_FADE, MARKS_GROW, decelerate};
+
+    let renderer = Renderer::new(Backend::Software)?;
+    let size = Size { w: 440, h: 320 };
+    let full = handles_template_for(100, false, 1.0, size);
+    let mut reference = renderer.offscreen(full.size)?;
+    let mut cached = renderer.offscreen(full.size)?;
+    let mut scaled = renderer.offscreen(full.size)?;
+    let paint = |target: &mut Target, at: &HandlesTemplate, opacity, count: &mut u32| {
+        let mut p = target.begin()?;
+        p.clear([0; 4]);
+        paint_selection_handles(&mut p, at, opacity);
+        p.finish()?;
+        *count += 1;
+        Ok::<(), WinError>(())
+    };
+    let (mut before, mut after) = (0, 0);
+    paint(&mut cached, &full, 1.0, &mut after)?;
+    let image = renderer.image(&cached.read_back()?)?;
+    let mut previous: Option<HandlesLook> = None;
+    for frame in 1u32..=40 {
+        let elapsed = MARKS_GROW * frame / 40;
+        let grow = decelerate(elapsed.as_secs_f32() / MARKS_GROW.as_secs_f32());
+        let opacity = (elapsed.as_secs_f32() / MARKS_FADE.as_secs_f32()).min(1.0);
+        let at = handles_template_for(100, false, grow, size);
+        let look = (
+            100,
+            false,
+            grow.to_bits(),
+            opacity.to_bits(),
+            at.window.size(),
+        );
+        if previous.replace(look) != Some(look) {
+            paint(&mut reference, &at, opacity, &mut before)?;
+        }
+        // At one eighth of the duration the arms have grown halfway. Compare
+        // the white pass alone, with a second sample at rest as a control.
+        if frame != 5 && frame != 40 {
+            continue;
+        }
+        let clip = selection_handle_pieces(&full, full.window).white[0].clip;
+        // At 100% the 2 px outline puts the joint one pixel inside each edge.
+        let x = full.corner_box + full.window.left + 1;
+        let y = full.window.top + 1;
+        let map = |v: i32, pivot: i32| pivot as f32 + (v - pivot) as f32 * grow;
+        let dest = RectF {
+            left: map(clip.left, x),
+            top: map(clip.top, y),
+            right: map(clip.right, x),
+            bottom: map(clip.bottom, y),
+        };
+        let mut p = scaled.begin()?;
+        p.clear([0; 4]);
+        p.opacity(opacity, |p| p.bitmap_quick(&image, clip, dest));
+        p.finish()?;
+        // The outermost row of the horizontal arm, clear of the joint and cap.
+        let alpha = |t: &Target| -> Result<u8, WinError> {
+            t.read_back()?
+                .pixel((x + 4) as u32, (y - 2) as u32)
+                .map(|px| px[3])
+                .ok_or(WinError::new("test: sample outside handle template", -1))
+        };
+        let (direct, transformed) = (alpha(&reference)?, alpha(&scaled)?);
+        println!("frame {frame}, alpha {direct} vs {transformed}");
+        assert!(direct.abs_diff((opacity * 255.0).round() as u8) <= 2);
+        assert_eq!(direct.abs_diff(transformed) <= 2, frame == 40);
+    }
+    println!("handle template paints {before} vs {after}");
+    assert_eq!((before, after), (40, 1));
+    Ok(())
+}

@@ -977,7 +977,11 @@ const WM_OVERLAY_FOREGROUND: u32 = WM_APP + 0x48;
 /// Posted to the first window by the foreground helper thread when a close-time restore
 /// finishes ([`State::on_restore_done`]): `wParam` is the restore generation, `lParam != 0`
 /// when foreground reached `shown_over`.
-const WM_OVERLAY_RESTORE_DONE: u32 = WM_APP + 0x52;
+// 0x52 belongs to the test overlay's read-only questions. Its handler
+// runs first, so sharing that number would swallow every restore reply.
+const WM_OVERLAY_RESTORE_DONE: u32 = WM_APP + 0x53;
+#[cfg(feature = "test-hooks")]
+const _: () = assert!(WM_OVERLAY_RESTORE_DONE != snip_win::overlay_probe::MESSAGE);
 /// Posted to the first window by the hidden-window scan worker: the banner-click hook for
 /// another program's notification banner is in ([`State::take_banner`]).
 const WM_OVERLAY_BANNER: u32 = WM_APP + 0x4A;
@@ -1669,6 +1673,8 @@ struct MagneticState {
     /// Separate hover speed gate so fast cursor sweeps before clicking never catch on edges.
     hover_gate: SnapGate,
     pixels: MagneticPixels,
+    /// Shared by cards and panels, even when snapping started the read.
+    pixel_wake: Option<snip_capture::Wake>,
     /// Reusable luma byte buffer within the session so `take_clean` invalidation avoids
     /// re-faulting 8.3 MB at 4K; dropped when the session ends (zero idle memory).
     spare_luma: Vec<u8>,
@@ -1747,7 +1753,12 @@ impl MagneticState {
         };
         let reuse = std::mem::take(&mut self.spare_luma);
         self.pixels = match start_luma_read(frozen, bounds, reuse) {
-            Ok(readback) => MagneticPixels::Reading(readback),
+            Ok(mut readback) => {
+                if let Some(wake) = &self.pixel_wake {
+                    readback.wake_with(wake.clone());
+                }
+                MagneticPixels::Reading(readback)
+            }
             Err(e) => {
                 warn!("magnetic edges: cannot read frozen screen back: {e}");
                 MagneticPixels::Failed
@@ -2183,13 +2194,14 @@ struct Session {
     /// Last virtual-desktop pointer position seen on this session, used as a fallback if a
     /// press ends without `WM_LBUTTONUP` (`WM_CAPTURECHANGED` / `WM_CANCELMODE`).
     last_pointer: Option<Point>,
-    /// True when the desktop window list was deferred off the frame-1 critical path
-    /// (`mode != Mode::Window && !magnetic_edges`) and will be snapshotted lazily if the user
-    /// switches to Window mode.
+    /// The selection opened without windows. On a switch to Window mode it
+    /// follows the provider's frozen list, or takes a snapshot if unavailable.
     windows_deferred: bool,
     /// The answer of Window mode's look at what frameless popups show, while it runs
     /// ([`Overlay::hug_later`]).
-    hug: Option<std::sync::mpsc::Receiver<snip_capture::Hugged>>,
+    hug: Option<std::sync::mpsc::Receiver<hug::PopupLook>>,
+    /// Separate zones inside a Window-mode shell card union (Start and phone).
+    card_trees: Vec<(u64, snip_geometry::ZoneTree)>,
     /// Hands the frozen picture to that look while shell band windows wait for it
     /// ([`State::poll_cards`]).
     card_picture: Option<std::sync::mpsc::Sender<Arc<LumaGrid>>>,
@@ -3271,9 +3283,8 @@ impl Overlay {
         self.show_inner(frozen, windows, mode, quick_markup, activation, true, false)
     }
 
-    /// Like [`Overlay::show_with_checked`], deferring `window_snapshot()` until the user
-    /// switches to `Mode::Window` (used when `mode != Mode::Window && !magnetic_edges` so
-    /// frame 1 never waits on `EnumWindows` and DWM queries).
+    /// Like [`Overlay::show_with_checked`], using the zone worker's list on
+    /// demand so frame 1 never waits on `EnumWindows` and DWM queries.
     pub(crate) fn show_with_lazy_windows(
         &mut self,
         frozen: Frozen,
@@ -4995,6 +5006,7 @@ impl State {
             last_pointer: cursor,
             windows_deferred,
             hug: None,
+            card_trees: Vec::new(),
             card_picture: None,
             full_screen_app,
             full_screen_game,
@@ -9102,6 +9114,17 @@ impl State {
                 return Some(LRESULT(0));
             }
             WM_OVERLAY_ZONES => {
+                let Some(s) = &self.session else {
+                    return Some(LRESULT(0));
+                };
+                if s.session_id as usize != wp.0 {
+                    return Some(LRESULT(0));
+                }
+                if matches!(s.magnetic.pixels, MagneticPixels::Reading(_)) {
+                    // SAFETY: this is our own timer. take_zones re-arms it if
+                    // the GPU or copy is still pending, including a failed post.
+                    let _ = unsafe { KillTimer(Some(hwnd), zones::PANEL_TIMER) };
+                }
                 self.entrance_pointer_first();
                 self.take_zones();
                 return Some(LRESULT(0));
@@ -11652,29 +11675,16 @@ impl State {
             s.magnetic.end_drag();
             s.markup
                 .set_record_action(s.mode.record_action(self.video_available, mode));
-            let outcome = if mode == Mode::Window && s.windows_deferred {
-                s.windows_deferred = false;
-                let windows: Vec<WindowInfo> = (self.snapshot_windows)()
-                    .into_iter()
-                    .filter(|info| {
-                        self.windows
-                            .iter()
-                            .all(|w| w.hwnd.0 as usize as u64 != info.id)
-                    })
-                    .collect();
-                let reach = dip_to_px(HANDLE_REACH_DIP, s.bar.scale_percent);
-                s.selection = Selection::new(Mode::Window, self.layout.clone(), windows, reach);
-                if let Some(p) = s.last_pointer.or_else(self.pointer_now) {
-                    let _ = s.selection.on_pointer(Pointer::Move(p));
-                    s.note_window_hover();
-                }
-                Outcome::Redraw
-            } else {
-                s.selection.set_mode(mode)
-            };
+            let outcome = s.selection.set_mode(mode);
+            if mode == Mode::Window {
+                self.sync_window_list();
+            }
             self.apply(outcome);
             if mode == Mode::Rectangle {
                 self.prefetch_zones();
+            }
+            if matches!(mode, Mode::Rectangle | Mode::Window) {
+                self.poll_cards();
             }
             return;
         }

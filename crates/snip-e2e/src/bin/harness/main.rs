@@ -1115,6 +1115,13 @@ fn e2e_cases(ctx: Ctx, snip: Proc, zones_only: bool) -> Result<bool, String> {
             run_markup_case(&ctx, snip.pid(), case),
         );
     }
+    // A game retains keyboard focus. Never send text to it.
+    if !ctx.unfocused {
+        report(
+            "quick markup, editable caption".to_owned(),
+            run_caption_case(&ctx, snip.pid()),
+        );
+    }
     // Blur before Pixelate: the look chosen stays for the rest of the session.
     for look in [snip_draw::BlurLook::Blur, snip_draw::BlurLook::Pixelate] {
         report(
@@ -1553,6 +1560,71 @@ fn overlay_toolbar(
 fn pen_ink() -> [u8; 4] {
     let c = snip_draw::default_style().pen.0;
     [c.b, c.g, c.r, 0xff]
+}
+
+/// Type only into the verified overlay or editor. A second click inside
+/// the committed label must reopen it and extend the same line.
+fn add_caption(window: isize, button: (i32, i32), at: (i32, i32)) -> Result<(), String> {
+    click(button.0, button.1)?;
+    for (offset, keys) in [(0, &b"W"[..]), (4, &b"MMMM"[..])] {
+        click(at.0 + offset, at.1 + offset)?;
+        for &key in keys {
+            if sys::foreground_window() != window || !sys::press_key(u16::from(key)) {
+                return Err("caption input lost focus".to_owned());
+            }
+        }
+        if sys::foreground_window() != window || !sys::press_enter() {
+            return Err("caption did not receive Enter".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn check_caption(b: &Bitmap) -> Result<(), String> {
+    // One W alone is too narrow. Require white glyphs across the edited
+    // line, above the pen stroke and away from the image edges.
+    let mut columns = 0;
+    for x in 40..380 {
+        if (20..133).any(
+            |y| matches!(b.pixel(x, y), Some([b, g, r, 255]) if b >= 240 && g >= 240 && r >= 240),
+        ) {
+            columns += 1;
+        }
+    }
+    if columns < 70 {
+        return Err(format!(
+            "expected an edited caption, got {columns} columns of ink"
+        ));
+    }
+    Ok(())
+}
+
+fn run_caption_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
+    ctx.write_settings("rectangle", true)?;
+    wait_idle(pid);
+    let bounds = select_rectangle(ctx, pid)?;
+    let window = sys::foreground_window();
+    if !sys::windows_of(pid, "snip-overlay").contains(&window) {
+        return Err("overlay lost focus before Add text".to_owned());
+    }
+    let button = toolbar_button(ctx.primary(), bounds, snip_render::ControlId::AddText)
+        .ok_or("no Add text button")?;
+    add_caption(window, button, (bounds.left + 60, bounds.top + 40))?;
+    sys::press_ctrl(u16::from(b'C'));
+    if !sys::wait_for(Duration::from_secs(2), || {
+        !sys::any_visible(pid, "snip-overlay")
+    }) {
+        return Err("caption overlay did not close on Copy".to_owned());
+    }
+    let copied = clipboard_picture(CLIPBOARD_LIMIT);
+    let saved = take_saved_file(ctx);
+    let copied = copied?;
+    let saved = saved?;
+    if saved.size != bounds.size() || copied.size != saved.size {
+        return Err("unexpected caption capture size".to_owned());
+    }
+    check_caption(&copied)?;
+    check_caption(&saved)
 }
 
 fn run_markup_case(ctx: &Ctx, pid: u32, case: MarkupCase) -> Result<(), String> {
@@ -2210,6 +2282,8 @@ fn draw_and_save_in_editor(ctx: &Ctx, h: isize) -> Result<(), String> {
     click(px, py)?;
     let (mx, my) = canvas_middle(client, scale);
     drag(&line((mx - 150, my), (mx + 150, my)))?;
+    let text = centre_of(row_button(&row, ControlId::AddText)?);
+    add_caption(h, text, (mx - 140, my - 110))?;
     let more = row_button(&row, ControlId::More)?;
     let (x, y) = centre_of(more);
     click(x, y)?;
@@ -2317,6 +2391,7 @@ fn run_card_editor_case(ctx: &Ctx, pid: u32, auto_save: bool) -> Result<(), Stri
     if !has_line(&saved, 140..161, 70, 330) {
         return Err("the file saved from the editor has no pen line".to_owned());
     }
+    check_caption(&saved)?;
     if saved.pixel(10, 10) != Some(ctx.expected(bounds.left + 10, bounds.top + 10)) {
         return Err("the file saved from the editor lost the pattern".to_owned());
     }

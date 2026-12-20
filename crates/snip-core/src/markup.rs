@@ -1959,7 +1959,21 @@ mod tests {
         m.click_toolbar(id, &layout());
     }
 
+    /// Pick a tool on a 400 by 300 selection starting at (100, 100).
+    fn with_tool(tool: ControlId) -> (Selection, Markup) {
+        let sel = selected(at(100, 100), at(499, 399));
+        let mut m = markup_for(&sel);
+        click(&mut m, &sel, tool);
+        (sel, m)
+    }
+
     const NO: Mods = Mods { shift: false };
+
+    fn drag(m: &mut Markup, sel: &Selection, a: Point, b: Point) -> Route {
+        m.route_pointer(sel, a, PointerKind::Down, NO);
+        m.route_pointer(sel, b, PointerKind::Move, NO);
+        m.route_pointer(sel, b, PointerKind::Up, NO)
+    }
 
     #[test]
     fn annotation_without_scan_text_rejects_empty_edits_and_unfocused_typing() {
@@ -1989,9 +2003,7 @@ mod tests {
 
     #[test]
     fn handle_wins_over_tool() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = markup_for(&sel);
-        click(&mut m, &sel, ControlId::Pen);
+        let (sel, mut m) = with_tool(ControlId::Pen);
         assert_eq!(m.tools.tool(), Tool::Pen);
         // On the right edge: the E handle.
         let route = m.route_pointer(&sel, at(499, 250), PointerKind::Down, NO);
@@ -2004,21 +2016,11 @@ mod tests {
     }
 
     #[test]
-    fn inside_selection_goes_to_tool() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = markup_for(&sel);
-        click(&mut m, &sel, ControlId::Pen);
+    fn drag_keeps_its_route_outside_the_selection() {
+        let (sel, mut m) = with_tool(ControlId::Pen);
         let route = m.route_pointer(&sel, at(300, 250), PointerKind::Down, NO);
         assert!(matches!(route, Route::ToTool(_)), "{route:?}");
         assert!(m.take_dirty().is_some());
-    }
-
-    #[test]
-    fn drag_keeps_its_route_outside_the_selection() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = markup_for(&sel);
-        click(&mut m, &sel, ControlId::Pen);
-        m.route_pointer(&sel, at(300, 250), PointerKind::Down, NO);
         for p in [at(450, 300), at(700, 700), at(-50, 900)] {
             let route = m.route_pointer(&sel, p, PointerKind::Move, NO);
             assert!(matches!(route, Route::ToTool(_)), "{route:?} at {p:?}");
@@ -2061,9 +2063,7 @@ mod tests {
 
     #[test]
     fn a_second_click_on_the_active_tool_opens_its_flyout_and_a_third_closes_it() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = markup_for(&sel);
-        click(&mut m, &sel, ControlId::Highlighter);
+        let (sel, mut m) = with_tool(ControlId::Highlighter);
         assert!(m.flyout.is_none());
         click(&mut m, &sel, ControlId::Highlighter);
         assert_eq!(
@@ -2081,9 +2081,7 @@ mod tests {
 
     #[test]
     fn a_press_outside_the_flyout_closes_it_and_does_nothing_else() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = markup_for(&sel);
-        click(&mut m, &sel, ControlId::Pen);
+        let (sel, mut m) = with_tool(ControlId::Pen);
         click(&mut m, &sel, ControlId::Pen);
         assert!(m.flyout.is_some());
         assert_eq!(
@@ -2101,9 +2099,7 @@ mod tests {
 
     #[test]
     fn the_slider_sets_the_pen_width() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = markup_for(&sel);
-        click(&mut m, &sel, ControlId::Pen);
+        let (sel, mut m) = with_tool(ControlId::Pen);
         click(&mut m, &sel, ControlId::Pen);
         let s = m.flyout.as_ref().unwrap().slider.unwrap();
         let y = (s.track.top + s.track.bottom) / 2;
@@ -2159,14 +2155,10 @@ mod tests {
 
     #[test]
     fn the_blur_button_draws_a_blur() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = markup_for(&sel);
-        click(&mut m, &sel, ControlId::Blur);
+        let (sel, mut m) = with_tool(ControlId::Blur);
         assert_eq!(m.tools.tool(), Tool::Blur);
         assert!(m.drawing_tool());
-        m.route_pointer(&sel, at(150, 150), PointerKind::Down, NO);
-        m.route_pointer(&sel, at(300, 250), PointerKind::Move, NO);
-        let up = m.route_pointer(&sel, at(300, 250), PointerKind::Up, NO);
+        let up = drag(&mut m, &sel, at(150, 150), at(300, 250));
         assert_eq!(up, Route::ToTool(Effect::Changed));
         let b = last_blur(&m);
         assert_eq!(Some((b.look, b.strength)), default_style().blur.blur());
@@ -2175,9 +2167,7 @@ mod tests {
 
     #[test]
     fn the_blur_flyout_restyles_the_selected_blur_as_one_step() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = markup_for(&sel);
-        click(&mut m, &sel, ControlId::Blur);
+        let (sel, mut m) = with_tool(ControlId::Blur);
         m.route_pointer(&sel, at(150, 150), PointerKind::Down, NO);
         m.route_pointer(&sel, at(300, 250), PointerKind::Up, NO);
         assert!(m.tools.selected().is_some());
@@ -2239,9 +2229,7 @@ mod tests {
 
     #[test]
     fn each_blur_look_keeps_its_own_strength() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = markup_for(&sel);
-        click(&mut m, &sel, ControlId::Blur);
+        let (sel, mut m) = with_tool(ControlId::Blur);
         click(&mut m, &sel, ControlId::Blur);
         let six = f32::from(snip_draw::BLUR_DEFAULT_STRENGTH);
         flyout_click(&mut m, &sel, ControlId::BlurLookPixelate);
@@ -2262,9 +2250,7 @@ mod tests {
 
     #[test]
     fn the_flyout_slider_looks_pressed_while_a_press_holds_it() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = markup_for(&sel);
-        click(&mut m, &sel, ControlId::Blur);
+        let (sel, mut m) = with_tool(ControlId::Blur);
         click(&mut m, &sel, ControlId::Blur);
         let state = |m: &Markup| {
             let f = m.flyout.as_ref().unwrap();
@@ -2283,17 +2269,13 @@ mod tests {
 
     #[test]
     fn black_box_draws_a_redaction_as_one_step() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = markup_for(&sel);
-        click(&mut m, &sel, ControlId::Blur);
+        let (sel, mut m) = with_tool(ControlId::Blur);
         click(&mut m, &sel, ControlId::Blur);
         flyout_click(&mut m, &sel, ControlId::BlurLookBlackBox);
         assert_eq!(m.tools.style().blur.look, BlurToolLook::BlackBox);
         assert_eq!(slider_value(&m), None);
         m.close_flyout();
-        m.route_pointer(&sel, at(150, 150), PointerKind::Down, NO);
-        m.route_pointer(&sel, at(300, 250), PointerKind::Move, NO);
-        let up = m.route_pointer(&sel, at(300, 250), PointerKind::Up, NO);
+        let up = drag(&mut m, &sel, at(150, 150), at(300, 250));
         assert_eq!(up, Route::ToTool(Effect::Changed));
         let all: Vec<&Object> = m.doc.objects().map(|(_, o)| o).collect();
         let [Object::Redaction(r)] = all.as_slice() else {
@@ -2309,9 +2291,7 @@ mod tests {
 
     #[test]
     fn the_blur_flyout_leaves_other_objects_alone() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = markup_for(&sel);
-        click(&mut m, &sel, ControlId::Shapes);
+        let (sel, mut m) = with_tool(ControlId::Shapes);
         m.route_pointer(&sel, at(150, 150), PointerKind::Down, NO);
         m.route_pointer(&sel, at(300, 250), PointerKind::Up, NO);
         click(&mut m, &sel, ControlId::Blur);
@@ -2388,9 +2368,7 @@ mod tests {
     fn rectangle_then_select(sel: &Selection) -> Markup {
         let mut m = markup_for(sel);
         click(&mut m, sel, ControlId::Shapes);
-        m.route_pointer(sel, at(200, 200), PointerKind::Down, NO);
-        m.route_pointer(sel, at(300, 260), PointerKind::Move, NO);
-        m.route_pointer(sel, at(300, 260), PointerKind::Up, NO);
+        drag(&mut m, sel, at(200, 200), at(300, 260));
         click(&mut m, sel, ControlId::Select);
         m
     }
@@ -2541,31 +2519,18 @@ mod tests {
 
     #[test]
     fn delete_removes_the_selected_shape() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = markup_for(&sel);
-        click(&mut m, &sel, ControlId::Shapes);
-        m.route_pointer(&sel, at(200, 200), PointerKind::Down, NO);
-        m.route_pointer(&sel, at(300, 300), PointerKind::Move, NO);
-        m.route_pointer(&sel, at(300, 300), PointerKind::Up, NO);
+        let (sel, mut m) = with_tool(ControlId::Shapes);
+        drag(&mut m, &sel, at(200, 200), at(300, 300));
         assert!(m.tools.selected().is_some());
         assert!(m.delete_selected());
         assert!(m.doc.objects().next().is_none());
         assert!(!m.delete_selected());
     }
 
-    /// A pen line from `a` to `b` inside `sel`.
-    fn pen_line(m: &mut Markup, sel: &Selection, a: Point, b: Point) {
-        m.route_pointer(sel, a, PointerKind::Down, NO);
-        m.route_pointer(sel, b, PointerKind::Move, NO);
-        m.route_pointer(sel, b, PointerKind::Up, NO);
-    }
-
     #[test]
     fn a_confirmed_capture_takes_the_drawing_and_its_undo_history() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = markup_for(&sel);
-        click(&mut m, &sel, ControlId::Pen);
-        pen_line(&mut m, &sel, at(200, 200), at(300, 200));
+        let (sel, mut m) = with_tool(ControlId::Pen);
+        drag(&mut m, &sel, at(200, 200), at(300, 200));
         let canvas = m.doc.canvas();
         let mut drawing = m.take_drawing().unwrap();
         assert_eq!(drawing.objects().count(), 1);
@@ -2578,11 +2543,9 @@ mod tests {
 
     #[test]
     fn starting_over_keeps_the_old_drawing_and_history_for_a_restore() {
-        let sel = selected(at(100, 100), at(499, 399));
-        let mut m = markup_for(&sel);
-        click(&mut m, &sel, ControlId::Pen);
-        pen_line(&mut m, &sel, at(200, 200), at(300, 200));
-        pen_line(&mut m, &sel, at(200, 300), at(300, 300));
+        let (sel, mut m) = with_tool(ControlId::Pen);
+        drag(&mut m, &sel, at(200, 200), at(300, 200));
+        drag(&mut m, &sel, at(200, 300), at(300, 300));
         assert!(m.has_drawing());
         let before = m.revision();
         let old = m.start_over();

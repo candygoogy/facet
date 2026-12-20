@@ -667,9 +667,14 @@ fn upright_box(p: &mut Painter<'_>, s: &Shape, r: RectF, outline: [u8; 4]) {
 
 fn paint_in_picture(p: &mut Painter<'_>, d: Drawn<'_>) {
     match d.object {
-        Object::Stroke(s) => {
-            p.ink_stamped(d.stamp, &s.points, s.width, bgra(s.color), s.highlighter)
-        }
+        Object::Stroke(s) => p.ink_stamped(
+            d.stamp,
+            &s.points,
+            s.width,
+            bgra(s.color),
+            s.highlighter,
+            d.stamp.is_none().then_some(&s.points),
+        ),
         Object::Shape(s) => {
             let r = RectF {
                 left: s.a.x.min(s.b.x),
@@ -1015,7 +1020,7 @@ mod tests {
         let mut doc = Document::new(bg.size);
         let _id1 = doc.add(blur_obj(40.0, 40.0, 180.0, 160.0, BlurLook::Pixelate));
         let _stroke_id = doc.add(Object::Stroke(Stroke {
-            points: vec![PointF { x: 100.0, y: 100.0 }, PointF { x: 300.0, y: 220.0 }],
+            points: vec![PointF { x: 100.0, y: 100.0 }, PointF { x: 300.0, y: 220.0 }].into(),
             color: Color {
                 r: 230,
                 g: 40,

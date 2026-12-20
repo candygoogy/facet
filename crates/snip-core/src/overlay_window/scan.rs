@@ -6,13 +6,11 @@ use std::time::Instant;
 
 use snip_capture::start_read;
 use snip_draw::Document;
-use snip_geometry::{ClosedPath, PointF};
-use snip_geometry::{Layout, Point, Rect, Region, dip_to_px};
+use snip_geometry::{Layout, Point, PointF, Rect, Region, dip_to_px};
 use snip_render::{
     Chip, ChipsView, ControlId, ControlState, MarkupView, Motion, OverlayView, TOOLBAR_GAP_DIP,
     TextMenuItem, ToastKind, dim_for_theme, place_qr_row,
 };
-use snip_text::Recognised;
 
 use tracing::{info, warn};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -23,8 +21,8 @@ use super::extractor::ToastOn;
 use super::{Cancel, Session, State, TEXT_COPIED, region_bounds};
 use crate::scan_state::{self, AfterScan, QuickRedact, remove_redactions_at};
 use crate::text_actions::{
-    DRAG_TO_SELECT, QrClick, TextActions, TextState, chip_of, qr_click, redaction_kind,
-    status_kind, whiten_transparent,
+    DRAG_TO_SELECT, QrClick, ScanMask, TextActions, TextState, chip_of, qr_click, redaction_kind,
+    status_kind,
 };
 
 impl State {
@@ -111,8 +109,8 @@ impl State {
     }
 
     /// The scan's pixels, once the graphics card has copied them (never waiting): what lies
-    /// outside a freeform shape or between monitors turns white, and they go to the
-    /// recogniser, whose result comes back through [`State::text_done`].
+    /// outside a freeform shape or between monitors turns white on the recognition worker.
+    /// Its result comes back through [`State::text_done`].
     pub(super) fn poll_scan(&mut self) {
         let Some(s) = &mut self.session else { return };
         let Some(reading) = &mut s.scan.reading else {
@@ -128,29 +126,25 @@ impl State {
         };
         s.scan.reading = None;
         let started = match (picture, &self.text_sink) {
-            (Some(mut picture), Some(sink)) => {
-                // Single-monitor rectangular captures already have opaque alpha from readback;
-                // freeform shapes and multi-monitor selections are whitened once here. Either
-                // way the bitmap passed to OCR has no transparent pixels, so the OCR thread
-                // skips its redundant transparency sweep.
-                let single_monitor_rect = matches!(
-                    s.scan.region.as_ref(),
+            (Some(picture), Some(sink)) => {
+                let mask = match s.scan.region.as_ref() {
+                    Some(Region::Path(path)) => ScanMask::Freeform(path.clone()),
+                    // A rectangle wholly on one monitor is already opaque from readback.
                     Some(Region::Rect(r))
                         if self
                             .layout
                             .monitors()
                             .iter()
-                            .any(|m| m.bounds.intersect(r) == Some(*r))
-                );
-                if !single_monitor_rect {
-                    whiten_transparent(&mut picture);
-                }
+                            .any(|m| m.bounds.intersect(r) == Some(*r)) =>
+                    {
+                        ScanMask::Opaque
+                    }
+                    _ => ScanMask::CheckAlpha,
+                };
                 // The Text extractor reads no QR codes.
-                if s.is_extractor() {
-                    self.text.start_text_only_opaque(picture, sink).is_some()
-                } else {
-                    self.text.start_opaque(picture, sink).is_some()
-                }
+                self.text
+                    .start_selection(picture, mask, !s.is_extractor(), sink)
+                    .is_some()
             }
             _ => false,
         };
@@ -170,9 +164,8 @@ impl State {
         }
     }
 
-    /// A recognition's result: kept only when it belongs to the scan running,
-    /// without the words whose centre lies outside a freeform selection. Then the words show, or the status in a toast when there are none.
-    pub(super) fn text_done(&mut self, mut done: snip_ocr::Done) {
+    /// Keep the worker's filtered result only when it belongs to the running scan.
+    pub(super) fn text_done(&mut self, done: snip_ocr::Done) {
         let running =
             matches!(self.text.state(), TextState::Running { token } if *token == done.token);
         if !running {
@@ -183,9 +176,6 @@ impl State {
             self.text.cancel();
             return;
         };
-        if let (Some(Region::Path(path)), Ok(words)) = (&s.scan.region, &mut done.text) {
-            keep_inside(words, path);
-        }
         self.text.finish(done);
         s.scan.words =
             matches!(self.text.state(), TextState::Ready { text, .. } if !text.is_empty());
@@ -430,19 +420,6 @@ fn scan_toast_on(extractor: bool) -> ToastOn {
     } else {
         ToastOn::Toolbar
     }
-}
-
-/// Drops the `words` (in the pixels of a picture read for `path`'s bounds) whose centre
-/// lies outside `path`.
-fn keep_inside(words: &mut Recognised, path: &ClosedPath) {
-    let b = path.bounds();
-    words.retain_words(|w| {
-        let centre = Point {
-            x: ((w.rect.left + w.rect.right) / 2.0).floor() as i32 + b.left,
-            y: ((w.rect.top + w.rect.bottom) / 2.0).floor() as i32 + b.top,
-        };
-        path.contains(centre)
-    });
 }
 
 /// The chips of the QR codes `hits` (in the pixels of a picture whose top-left is at

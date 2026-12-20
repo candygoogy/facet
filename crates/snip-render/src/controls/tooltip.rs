@@ -1192,13 +1192,25 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "test-support")]
+    fn hole_polygon(rect: Rect) -> [snip_geometry::PointF; 4] {
+        let RectF {
+            left,
+            top,
+            right,
+            bottom,
+        } = rect.into();
+        [(left, top), (right, top), (right, bottom), (left, bottom)]
+            .map(|(x, y)| snip_geometry::PointF { x, y })
+    }
+
     /// Breadcrumb acrylic strip caching must match exact panel-rect acrylic across scales,
     /// themes, hole positions, and right-edge flips, while building only one backdrop across
     /// wheel steps and never evicting the capture bar.
     #[test]
     #[cfg(feature = "test-support")]
     fn crumb_acrylic_strip_matches_exact_rect_and_reuses_across_steps() {
-        use snip_geometry::{Bitmap, PointF};
+        use snip_geometry::Bitmap;
 
         use crate::backdrop::dim_for_theme;
 
@@ -1251,28 +1263,6 @@ mod tests {
                 "1280",
             ),
         ];
-        let poly = |h: Rect| {
-            let f = RectF::from(h);
-            [
-                PointF {
-                    x: f.left,
-                    y: f.top,
-                },
-                PointF {
-                    x: f.right,
-                    y: f.top,
-                },
-                PointF {
-                    x: f.right,
-                    y: f.bottom,
-                },
-                PointF {
-                    x: f.left,
-                    y: f.bottom,
-                },
-            ]
-        };
-
         for scale in [100u32, 125, 150] {
             for dark in [true, false] {
                 let dim = dim_for_theme(dark);
@@ -1287,8 +1277,8 @@ mod tests {
                     };
                     let bar_theme = theme(dark);
                     let bar_sigma = bar_theme.acrylic.blur_dip * scale as f32 / 100.0;
-                    {
-                        let mut p = t_strip.begin().unwrap();
+                    let draw_bar = |target: &mut crate::Target| {
+                        let mut p = target.begin().unwrap();
                         let u = Under {
                             image: &img,
                             origin: Point { x: 0, y: 0 },
@@ -1305,42 +1295,39 @@ mod tests {
                             bar_sigma,
                         ));
                         p.finish().unwrap();
-                    }
+                    };
+                    draw_bar(&mut t_strip);
                     assert_eq!(b_strip.made(), 1);
 
                     let holes = [
                         // Outside hole (dimmed only)
-                        poly(Rect {
+                        hole_polygon(Rect {
                             left: 10,
                             top: 10,
                             right: 80,
                             bottom: 80,
                         }),
                         // Straddling hole (both plain and dimmed)
-                        poly(Rect {
+                        hole_polygon(Rect {
                             left: ptr.x - 100,
                             top: ptr.y,
                             right: ptr.x + 120,
                             bottom: ptr.y + 42,
                         }),
                         // Wholly inside hole (plain only)
-                        poly(Rect {
-                            left: 0,
-                            top: 0,
-                            right: w_img as i32,
-                            bottom: h_img as i32,
-                        }),
+                        hole_polygon(bounds),
                     ];
 
-                    for (i, &(text, crumb)) in steps.iter().enumerate() {
+                    let draw_strip = |target: &mut crate::Target, i: usize, clear: bool| {
+                        let (text, crumb) = steps[i];
                         let w = hint_runs_width(&r, text, crumb, scale).unwrap();
                         let mut tip = hint_beside(Cow::Borrowed(text), w, ptr, bounds, scale);
                         tip.crumb = Some(crumb);
-
-                        // Strip-cached render (with crumb set).
-                        let mut p = t_strip.begin().unwrap();
-                        p.clear([0, 0, 0, 0]);
-                        let u_strip = Under {
+                        let mut p = target.begin().unwrap();
+                        if clear {
+                            p.clear([0; 4]);
+                        }
+                        let under = Under {
                             image: &img,
                             origin: Point { x: 0, y: 0 },
                             backdrop: &b_strip,
@@ -1355,9 +1342,14 @@ mod tests {
                             scale,
                             1.0,
                             &b_strip,
-                            Some(&u_strip),
+                            Some(&under),
                         );
                         p.finish().unwrap();
+                        tip
+                    };
+
+                    for (i, hole) in holes.iter().enumerate() {
+                        let tip = draw_strip(&mut t_strip, i, true);
                         let actual = t_strip.read_back().unwrap();
 
                         // Exact-rect reference render (using `p.acrylic` with `area = tip.rect` directly).
@@ -1369,11 +1361,10 @@ mod tests {
                             origin: Point { x: 0, y: 0 },
                             backdrop: &b_exact,
                             dim,
-                            hole: &holes[i],
+                            hole,
                         };
                         // Pre-populate exact `tip.rect` surface so `p.acrylic` uses exact rect,
                         // then paint via a fresh `Backdrop` with `crumb_backdrop_area` bypassed:
-                        let exact_sigma = bar_theme.acrylic.blur_dip * scale as f32 / 100.0;
                         let exact_radius = dip_to_px(HINT_RADIUS_DIP, scale) as f32;
                         assert!(p.acrylic(
                             &u_exact,
@@ -1381,7 +1372,7 @@ mod tests {
                             exact_radius,
                             tip.rect,
                             &bar_theme.acrylic,
-                            exact_sigma,
+                            bar_sigma,
                         ));
                         p.clear([0, 0, 0, 0]);
                         // Because `b_exact` already holds exact `tip.rect`, containment hit reuses it!
@@ -1427,29 +1418,7 @@ mod tests {
                     let after_up = b_strip.made();
                     // Wheeling back down steps 1 -> 0 must build 0 new backdrops.
                     for i in [1usize, 0] {
-                        let (text, crumb) = steps[i];
-                        let w = hint_runs_width(&r, text, crumb, scale).unwrap();
-                        let mut tip = hint_beside(Cow::Borrowed(text), w, ptr, bounds, scale);
-                        tip.crumb = Some(crumb);
-                        let mut p = t_strip.begin().unwrap();
-                        let u_strip = Under {
-                            image: &img,
-                            origin: Point { x: 0, y: 0 },
-                            backdrop: &b_strip,
-                            dim,
-                            hole: &holes[i],
-                        };
-                        paint_hint_with(
-                            &mut p,
-                            &tip,
-                            dark,
-                            accent,
-                            scale,
-                            1.0,
-                            &b_strip,
-                            Some(&u_strip),
-                        );
-                        p.finish().unwrap();
+                        draw_strip(&mut t_strip, i, false);
                     }
                     assert_eq!(
                         b_strip.made(),
@@ -1457,25 +1426,7 @@ mod tests {
                         "wheeling back down must hit cache"
                     );
                     // Re-painting the capture bar must still hit its cached surface (never evicted).
-                    {
-                        let mut p = t_strip.begin().unwrap();
-                        let u = Under {
-                            image: &img,
-                            origin: Point { x: 0, y: 0 },
-                            backdrop: &b_strip,
-                            dim,
-                            hole: &[],
-                        };
-                        assert!(p.acrylic(
-                            &u,
-                            RectF::from(bar_rect),
-                            8.0,
-                            bar_rect,
-                            &bar_theme.acrylic,
-                            bar_sigma,
-                        ));
-                        p.finish().unwrap();
-                    }
+                    draw_bar(&mut t_strip);
                     assert_eq!(
                         b_strip.made(),
                         after_up,
@@ -1584,7 +1535,7 @@ mod tests {
     #[test]
     #[cfg(feature = "test-support")]
     fn hint_layer_transform_and_multiply_opacity_match_full_canvas_paint() {
-        use snip_geometry::{Bitmap, PointF};
+        use snip_geometry::Bitmap;
 
         use crate::backdrop::dim_for_theme;
 
@@ -1595,10 +1546,7 @@ mod tests {
             right: 1920 + 720,
             bottom: -200 + 260,
         };
-        let mon_size = Size {
-            w: monitor.width(),
-            h: monitor.height(),
-        };
+        let mon_size = monitor.size();
         let mut bmp = Bitmap::new(mon_size);
         for y in 0..mon_size.h {
             for x in 0..mon_size.w {
@@ -1624,25 +1572,7 @@ mod tests {
             right: monitor.left + 320,
             bottom: monitor.top + 180,
         };
-        let hf = RectF::from(hole_rect);
-        let hole = [
-            PointF {
-                x: hf.left,
-                y: hf.top,
-            },
-            PointF {
-                x: hf.right,
-                y: hf.top,
-            },
-            PointF {
-                x: hf.right,
-                y: hf.bottom,
-            },
-            PointF {
-                x: hf.left,
-                y: hf.bottom,
-            },
-        ];
+        let hole = hole_polygon(hole_rect);
 
         for dark in [true, false] {
             let dim = dim_for_theme(dark);
@@ -1673,66 +1603,39 @@ mod tests {
                 let backdrop_full = Backdrop::new(dim);
                 let backdrop_layer = Backdrop::new(dim);
                 let mut t_full = r.offscreen(mon_size).unwrap();
-                let mut t_layer = r
-                    .offscreen(Size {
-                        w: local.width(),
-                        h: local.height(),
-                    })
-                    .unwrap();
+                let mut t_layer = r.offscreen(local.size()).unwrap();
 
-                let mut p = t_full.begin().unwrap();
-                p.clear([0, 0, 0, 0]);
-                p.translate(-monitor.left as f32, -monitor.top as f32, |p| {
-                    let under = Under {
-                        image: &img,
-                        origin: Point {
-                            x: monitor.left,
-                            y: monitor.top,
-                        },
-                        backdrop: &backdrop_full,
-                        dim,
-                        hole: &hole,
+                let paint =
+                    |target: &mut crate::Target, canvas: Rect, backdrop: &Backdrop, opacity| {
+                        let mut p = target.begin().unwrap();
+                        p.clear([0; 4]);
+                        p.translate(-canvas.left as f32, -canvas.top as f32, |p| {
+                            let under = Under {
+                                image: &img,
+                                origin: Point {
+                                    x: monitor.left,
+                                    y: monitor.top,
+                                },
+                                backdrop,
+                                dim,
+                                hole: &hole,
+                            };
+                            paint_hint_with(
+                                p,
+                                &tip,
+                                dark,
+                                accent,
+                                scale,
+                                opacity,
+                                backdrop,
+                                Some(&under),
+                            );
+                        });
+                        p.finish().unwrap();
+                        target.read_back().unwrap()
                     };
-                    paint_hint_with(
-                        p,
-                        &tip,
-                        dark,
-                        accent,
-                        scale,
-                        1.0,
-                        &backdrop_full,
-                        Some(&under),
-                    );
-                });
-                p.finish().unwrap();
-                let full_opaque = t_full.read_back().unwrap();
-
-                let mut p = t_layer.begin().unwrap();
-                p.clear([0, 0, 0, 0]);
-                p.translate(-area.left as f32, -area.top as f32, |p| {
-                    let under = Under {
-                        image: &img,
-                        origin: Point {
-                            x: monitor.left,
-                            y: monitor.top,
-                        },
-                        backdrop: &backdrop_layer,
-                        dim,
-                        hole: &hole,
-                    };
-                    paint_hint_with(
-                        p,
-                        &tip,
-                        dark,
-                        accent,
-                        scale,
-                        1.0,
-                        &backdrop_layer,
-                        Some(&under),
-                    );
-                });
-                p.finish().unwrap();
-                let layer_opaque = t_layer.read_back().unwrap();
+                let full_opaque = paint(&mut t_full, monitor, &backdrop_full, 1.0);
+                let layer_opaque = paint(&mut t_layer, area, &backdrop_layer, 1.0);
 
                 // Every pixel outside `local` on the full monitor canvas must be transparent,
                 // and every pixel inside `local` must match `HintLayer` bit-for-bit (0 LSB).
@@ -1764,32 +1667,7 @@ mod tests {
 
                 // Compare premultiplied `opacity = 0.5` scaling (DirectComposition
                 // `DCOMPOSITION_OPACITY_MODE_MULTIPLY`) against D2D `PushLayer(0.5)`.
-                let mut p = t_full.begin().unwrap();
-                p.clear([0, 0, 0, 0]);
-                p.translate(-monitor.left as f32, -monitor.top as f32, |p| {
-                    let under = Under {
-                        image: &img,
-                        origin: Point {
-                            x: monitor.left,
-                            y: monitor.top,
-                        },
-                        backdrop: &backdrop_full,
-                        dim,
-                        hole: &hole,
-                    };
-                    paint_hint_with(
-                        p,
-                        &tip,
-                        dark,
-                        accent,
-                        scale,
-                        0.5,
-                        &backdrop_full,
-                        Some(&under),
-                    );
-                });
-                p.finish().unwrap();
-                let full_half = t_full.read_back().unwrap();
+                let full_half = paint(&mut t_full, monitor, &backdrop_full, 0.5);
 
                 let mut max_diff = 0u8;
                 for ly in 0..local.height() {

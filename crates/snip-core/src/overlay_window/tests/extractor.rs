@@ -385,10 +385,7 @@ fn snip_with_text(mode: Mode, quick_markup: bool, options: ExtractorOptions) -> 
         state.text_sink = Some(TextSink::new(|_| {}));
     }
     overlay.set_extractor_options(options);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), mode, quick_markup)
-        .unwrap();
+    show_grey(&mut overlay, &layout, mode, quick_markup);
     settle_frames(&mut overlay);
     take_jobs();
     overlay
@@ -416,9 +413,7 @@ fn clicking_text_extractor_on_capture_bar_enters_extractor_and_back_returns_to_s
         [ModeMenu, QuickMarkup, ToolTextExtractor, MoreTools, Close]
     );
     // Make a Snip selection first so we verify Back restores it cleanly.
-    overlay.state.borrow_mut().on_down(at(100, 100));
-    overlay.state.borrow_mut().on_move(at(500, 400), true);
-    overlay.state.borrow_mut().on_up(at(500, 400));
+    pointer_drag(&overlay, at(100, 100), at(500, 400));
     settle_frames(&mut overlay);
     assert!(selection_and_strip(&overlay).0.is_some());
     assert!(selection_and_strip(&overlay).1.is_some());

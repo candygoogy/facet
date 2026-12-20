@@ -3,25 +3,6 @@
 use super::*;
 use snip_render::MarksSet;
 
-#[track_caller]
-fn show_grey_rectangle(
-    overlay: &mut Overlay,
-    layout: &Layout,
-    quick_markup: bool,
-    activation: Activation,
-) {
-    let frozen = grey_frozen(overlay, layout);
-    overlay
-        .show_with(
-            frozen,
-            Vec::new(),
-            Mode::Rectangle,
-            quick_markup,
-            activation,
-        )
-        .unwrap();
-}
-
 /// Review A: the warm-up only makes a show's queries: no window is shown, placed or
 /// cloaked (a warm show broke other programs' pop-ups), and a capture shows as usual
 /// afterwards.
@@ -35,47 +16,14 @@ fn the_warm_up_shows_no_window() {
     // SAFETY: a plain query on our own window.
     assert!(!unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool());
     assert!(!cloaked(hwnd));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     assert!(overlay.is_open());
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
 }
 
-/// The picture layer is one DirectComposition surface, which a show paints the
-/// frozen picture into.
-#[test]
-fn the_picture_layer_is_a_surface() {
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
-    {
-        let state = overlay.state.borrow();
-        let w = &state.windows[0];
-        assert!(w.picture.is_surface());
-        assert!(w.picture_shown && w.marks.presented.is_some());
-        // Each layer is painted once: the picture's surface while hidden (it keeps the
-        // picture once the window shows); the marks once shown, with no hidden 4K frame of theirs before it.
-        assert_eq!(w.picture_paints, 1);
-        assert_eq!(state.paints, 2, "the picture and the marks, once each");
-    }
-    overlay.state.borrow_mut().close();
-    settle_frames(&mut overlay);
-}
-
-/// Review C: a show records where its time went, the parts within the whole.
-#[test]
-fn a_show_records_its_steps() {
-    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
-    assert!(overlay.show_steps().is_none());
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+#[track_caller]
+fn checked_show_steps(overlay: &Overlay) -> ShowSteps {
     let s = overlay.show_steps().unwrap();
     let parts = s.setup_ms
         + s.show_windows_ms
@@ -88,6 +36,25 @@ fn a_show_records_its_steps() {
         "the first visible frame presented: {s:?}"
     );
     assert!(parts <= s.total_ms + 1e-6, "{s:?}");
+    s
+}
+
+/// The first frame paints the frozen surface and the marks once each. The recorded
+/// paint steps must fit within that frame's timing.
+#[test]
+fn a_show_records_its_steps() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    assert!(overlay.show_steps().is_none());
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        assert!(w.picture.is_surface());
+        assert!(w.picture_shown && w.marks.presented.is_some());
+        assert_eq!(w.picture_paints, 1);
+        assert_eq!(state.paints, 2, "the picture and the marks, once each");
+    }
+    let s = checked_show_steps(&overlay);
     // The paint's own parts, within it: the marks' frame was painted.
     let p = s.parts;
     assert!(p.draw_ms > 0.0, "{s:?}");
@@ -151,37 +118,24 @@ fn switch_noted(_: isize) -> bool {
 /// takes the foreground.
 #[test]
 fn the_first_frame_goes_before_the_foreground_switch() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
     {
-        let early = true;
-        let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
-        {
-            let mut state = overlay.state.borrow_mut();
-            state.frame_drawn = drawn_noted;
-            state.take_foreground = switch_noted;
-        }
-        let frozen = grey_frozen(&mut overlay, &layout);
-        DRAWN.with(|d| d.set(false));
-        DRAWN_AT_SWITCH.with(|s| s.set(None));
-        overlay
-            .show(frozen, Vec::new(), Mode::Rectangle, true)
-            .unwrap();
-        assert_eq!(DRAWN_AT_SWITCH.with(std::cell::Cell::get), Some(early));
-        let s = overlay.show_steps().unwrap();
-        assert_eq!(s.first_frame_early, early);
-        assert!(
-            s.present_ms > 0.0 && s.first_frame_ms <= s.total_ms + 1e-6,
-            "{s:?}"
-        );
-        let parts = s.setup_ms
-            + s.show_windows_ms
-            + s.take_foreground_ms
-            + s.paint_ms
-            + s.present_ms
-            + s.bars_ms;
-        assert!(parts <= s.total_ms + 1e-6, "{s:?}");
-        overlay.state.borrow_mut().close();
-        settle_frames(&mut overlay);
+        let mut state = overlay.state.borrow_mut();
+        state.frame_drawn = drawn_noted;
+        state.take_foreground = switch_noted;
     }
+    let frozen = grey_frozen(&mut overlay, &layout);
+    DRAWN.with(|d| d.set(false));
+    DRAWN_AT_SWITCH.with(|s| s.set(None));
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    assert_eq!(DRAWN_AT_SWITCH.with(std::cell::Cell::get), Some(true));
+    let s = checked_show_steps(&overlay);
+    assert!(s.first_frame_early);
+    assert!(s.first_frame_ms <= s.total_ms + 1e-6, "{s:?}");
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
 }
 
 /// A focused open whose first frame comes early shows its window without activation, as
@@ -240,10 +194,7 @@ fn the_helper_threads_foreground_switch_is_finished_by_its_answer() {
         FG.set(GAME);
         TAKEN.set(0);
         RESTORED.set(0);
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show(frozen, Vec::new(), Mode::Rectangle, true)
-            .unwrap();
+        show_grey(&mut overlay, &layout, Mode::Rectangle, true);
         let generation = HANDED.take().expect("handed to the helper");
         let steps = overlay.show_steps().unwrap();
         assert_eq!(
@@ -287,18 +238,12 @@ fn the_helper_threads_foreground_switch_is_finished_by_its_answer() {
     // for session 1's window.
     FG.set(GAME);
     TAKEN.set(0);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     let stale = HANDED.take().expect("handed to the helper");
     overlay.state.borrow_mut().close();
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().take_foreground_on_helper = |_| false;
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     assert!(!overlay.show_steps().unwrap().foreground_on_helper);
     let mut state = overlay.state.borrow_mut();
     assert!(
@@ -355,10 +300,7 @@ fn on_foreground_done_retries_on_helper_and_never_calls_take_foreground_on_ui_th
     CLIP_FREED.set(0);
     overlay.set_full_screen_open_check(Some((GAME, true)));
     overlay.set_full_screen_game(Some(Some(rect(0, 0, 640, 360))));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     let gen1 = HANDED.with(|h| h.take()).pop().expect("initial hand-off");
     {
         let mut state = overlay.state.borrow_mut();
@@ -394,10 +336,7 @@ fn on_foreground_done_retries_on_helper_and_never_calls_take_foreground_on_ui_th
     CLIP_FREED.set(0);
     overlay.set_full_screen_open_check(Some((GAME, true)));
     overlay.set_full_screen_game(Some(Some(rect(0, 0, 640, 360))));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     let mut next_gen = HANDED.with(|h| h.take()).pop().expect("initial hand-off");
     let mut attempts = 1usize;
     {
@@ -447,10 +386,7 @@ fn a_hidden_overlay_stays_open_whatever_comes_in_front_on_the_desktop() {
         state.foreground = foreground_switching;
         hide_from_the_desktop(&mut state, false);
     }
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     overlay.state.borrow_mut().watch();
     overlay.state.borrow_mut().watch();
     assert!(overlay.is_open());
@@ -500,10 +436,7 @@ fn an_overlay_window_has_a_caption_style_and_its_client_area_is_the_whole_window
 fn the_marks_wait_for_a_frame_presented_on_the_shown_window() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
     overlay.state.borrow_mut().shown_check = |_| false;
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     {
         let state = overlay.state.borrow();
         assert!(state.windows[0].marks.presented.is_some());
@@ -527,10 +460,7 @@ fn the_marks_wait_for_a_frame_presented_on_the_shown_window() {
 fn marks_whose_frame_is_late_wait_on_the_next_turns_then_come_anyway() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
     overlay.state.borrow_mut().shown_check = |_| false;
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     let mut state = overlay.state.borrow_mut();
     state.shown_check = |_| true;
     state.frame_drawn = |_| false;
@@ -619,10 +549,7 @@ fn system_look_cache_populates_on_show_and_invalidates_on_system_broadcasts() {
     let hwnd = overlay.state.borrow().windows[0].hwnd;
     assert!(overlay.state.borrow().system_look.is_none());
 
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     assert!(overlay.state.borrow().system_look.is_some());
 
     for msg in [
@@ -665,10 +592,7 @@ fn opening_in_dark_vs_light_applies_matching_theme_dim() {
         animations: false,
         hover_time: Duration::from_millis(400),
     });
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     settle_frames(&mut overlay);
     {
         let state = overlay.state.borrow();
@@ -692,10 +616,7 @@ fn opening_in_dark_vs_light_applies_matching_theme_dim() {
         animations: false,
         hover_time: Duration::from_millis(400),
     });
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     settle_frames(&mut overlay);
     {
         let state = overlay.state.borrow();
@@ -732,10 +653,7 @@ fn priorities_taken_at_the_prefix_go_to_the_show_or_back() {
     assert_eq!(overlay.state.borrow().renderer.gpu_priority(), before);
     assert!(!overlay.drop_boost_ahead(), "nothing left to give back");
     assert!(overlay.boost_ahead());
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     assert!(
         overlay.state.borrow().boost_ahead.is_none(),
         "the show took them"
@@ -814,7 +732,7 @@ fn popups_narrowed_after_the_show_are_hovered_by_what_they_show() {
         s.hug = Some(rx);
     }
     assert_eq!(hovered(&overlay), Some(7));
-    tx.send(snip_capture::Hugged(vec![(7, rect(200, 200, 500, 500))]))
+    tx.send(snip_capture::Hugged(vec![(7, rect(200, 200, 500, 500))]).into())
         .unwrap();
     overlay.state.borrow_mut().take_hug();
     assert_eq!(hovered(&overlay), Some(8), "the pointer is in the margin");
@@ -897,10 +815,7 @@ fn foreground_helper_token_is_cancelled_on_exit_downgrade_and_hwnd_reuse() {
 
     // 1. Exit cancels the in-flight helper token immediately.
     FG.set(GAME);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     let req1 = LAST_REQ.with(|r| r.borrow_mut().take()).expect("queued");
     assert_eq!(req1.expected_foreground, GAME);
     assert!(req1.token.is_live());
@@ -913,10 +828,7 @@ fn foreground_helper_token_is_cancelled_on_exit_downgrade_and_hwnd_reuse() {
 
     // 2. Downgrade to unfocused cancels the in-flight helper token immediately.
     FG.set(GAME);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     let req2 = LAST_REQ.with(|r| r.borrow_mut().take()).expect("queued");
     assert!(req2.token.is_live());
     overlay.state.borrow_mut().fallback_to_unfocused();
@@ -931,10 +843,7 @@ fn foreground_helper_token_is_cancelled_on_exit_downgrade_and_hwnd_reuse() {
     // 3. Reusing the same HWND for a new unfocused session cancels any prior token and
     //    clears `foreground_pending` so a stale reply cannot act on the reused HWND.
     FG.set(GAME);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     let hwnd1 = overlay.state.borrow().windows[0].hwnd;
     let req3 = LAST_REQ.with(|r| r.borrow_mut().take()).expect("queued");
     assert!(req3.token.is_live());
@@ -997,10 +906,7 @@ fn failed_helper_enqueue_over_game_never_attaches_on_ui_thread_and_keeps_esc_usa
     TAKEN.set(0);
     CLIP_FREED.set(0);
 
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     assert_eq!(
         TAKEN.get(),
         0,
@@ -1020,13 +926,7 @@ fn failed_helper_enqueue_over_game_never_attaches_on_ui_thread_and_keeps_esc_usa
         activations.borrow().contains(&Activation::Unfocused),
         "Core must be notified so the keyboard hook forwards Esc immediately"
     );
-    overlay.on_hook_key(snip_win::OverlayKey {
-        vk: VK_ESCAPE.0,
-        ctrl: false,
-        ctrl_used: false,
-        shift: false,
-        alt: false,
-    });
+    overlay.on_hook_key(hooked_key(VK_ESCAPE.0, NO_MODS));
     assert!(!overlay.is_open(), "Esc via hook must close cleanly");
     settle_frames(&mut overlay);
 }
@@ -1061,10 +961,7 @@ fn trapped_pointer_after_exhausted_show_retries_uses_helper_and_preserves_refusa
     TAKEN.set(0);
     CLIP_FREED.set(0);
 
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
 
     // Exhaust all initial show retries on the helper thread.
     while let Some(req) = REQS.with(|q| q.borrow_mut().pop()) {
@@ -1115,30 +1012,8 @@ fn trapped_pointer_after_exhausted_show_retries_uses_helper_and_preserves_refusa
     // Exhaust promotion retries through the real helper worker (confirming GAME owned
     // foreground throughout with nothing foreign seen) -> must never call take_foreground or
     // free_clip, and must preserve the screenshot refusal action (instant monitor capture).
-    struct GameRefusesOps;
-    impl snip_win::TestForegroundOps for GameRefusesOps {
-        fn get_foreground(&mut self) -> isize {
-            GAME
-        }
-        fn is_window_visible(&mut self, _hwnd: isize) -> bool {
-            true
-        }
-        fn window_thread(&mut self, _hwnd: isize) -> u32 {
-            200
-        }
-        fn current_thread(&self) -> u32 {
-            100
-        }
-        fn attach_thread_input(&mut self, _from: u32, _to: u32, _attach: bool) -> bool {
-            true
-        }
-        fn set_foreground(&mut self, _hwnd: isize) -> bool {
-            false
-        }
-        fn sleep(&mut self, _d: Duration) {}
-    }
     while let Some(req) = REQS.with(|q| q.borrow_mut().pop()) {
-        let mut ops = GameRefusesOps;
+        let mut ops = RefusingForeground::game();
         let (set, post, _) = snip_win::run_foreground_helper_for_test(&req, &mut ops);
         assert!(!set && post);
         overlay
@@ -1343,10 +1218,7 @@ fn alt_tab_during_game_acquisition_and_trap_before_watch_never_follow_foreign_ap
     FG.set(GAME);
     REQS.with(|q| q.borrow_mut().clear());
     overlay.set_full_screen_game(Some(Some(bounds)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     let req = REQS
         .with(|q| q.borrow_mut().pop())
         .expect("initial show queued on helper");
@@ -1445,10 +1317,7 @@ fn cancelled_helper_reply_after_downgrade_or_hwnd_reuse_repairs_stray_focus() {
     HELPER_RESTORED.with(|r| r.borrow_mut().clear());
     REQS.with(|q| q.borrow_mut().clear());
     overlay.set_full_screen_game(Some(Some(bounds)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     let req1 = REQS.with(|q| q.borrow_mut().pop()).expect("queued");
     overlay.state.borrow_mut().fallback_to_unfocused();
     // Simulate the already-in-flight SetForegroundWindow landing on our unfocused overlay.
@@ -1535,18 +1404,9 @@ fn esc_closes_overlay_during_pending_game_acquisition_and_across_reply_transitio
     FG.set(GAME);
     REQS.with(|q| q.borrow_mut().clear());
     overlay.set_full_screen_game(Some(Some(bounds)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     let req1 = REQS.with(|q| q.borrow_mut().pop()).expect("queued");
-    overlay.on_hook_key(snip_win::OverlayKey {
-        vk: VK_ESCAPE.0,
-        ctrl: false,
-        ctrl_used: false,
-        shift: false,
-        alt: false,
-    });
+    overlay.on_hook_key(hooked_key(VK_ESCAPE.0, NO_MODS));
     assert!(
         !overlay.is_open(),
         "hook Esc during pending game acquisition must close the overlay"
@@ -1575,13 +1435,7 @@ fn esc_closes_overlay_during_pending_game_acquisition_and_across_reply_transitio
     assert_eq!(overlay.activation(), Some(Activation::Focused));
     assert!(overlay.state.borrow().session.as_ref().unwrap().had_focus);
     // Queued hook Esc arrives immediately across the reply transition: must still close!
-    overlay.on_hook_key(snip_win::OverlayKey {
-        vk: VK_ESCAPE.0,
-        ctrl: false,
-        ctrl_used: false,
-        shift: false,
-        alt: false,
-    });
+    overlay.on_hook_key(hooked_key(VK_ESCAPE.0, NO_MODS));
     assert!(
         !overlay.is_open(),
         "hook Esc queued across the reply transition must still close the overlay"
@@ -1957,10 +1811,7 @@ fn esc_and_immediate_hide_over_game_restore_on_helper_not_ui_thread() {
     HELPER_RESTORES.with(|q| q.borrow_mut().clear());
     TAKE_REQS.with(|q| q.borrow_mut().clear());
     overlay.set_full_screen_game(Some(Some(bounds)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     let req = TAKE_REQS.with(|q| q.borrow_mut().pop()).expect("queued");
     FG.set(req.hwnd);
     overlay
@@ -2060,10 +1911,7 @@ fn desktop_open_reuses_app_full_screen_check_and_shares_refresh_rate_lookup() {
     HZ_CALLS.set(0);
     overlay.set_full_screen_game(None);
     overlay.set_full_screen_open_check(Some((DESKTOP, false)));
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     // Run `prepare_bars` with `!test_mode` simulation (checking vblank sync reuses `refresh_hz`).
     {
         let mut state = overlay.state.borrow_mut();
@@ -2542,13 +2390,7 @@ fn esc_accepted_after_promotion_and_owned_show_timeout_releases_clip_and_null_fg
         REQS.with(|q| q.borrow_mut().push(req));
         true
     }
-    let esc = snip_win::OverlayKey {
-        vk: VK_ESCAPE.0,
-        ctrl: false,
-        ctrl_used: false,
-        shift: false,
-        alt: false,
-    };
+    let esc = hooked_key(VK_ESCAPE.0, NO_MODS);
 
     let bounds = rect(0, 0, 640, 360);
 
@@ -3047,10 +2889,7 @@ fn desktop_animated_open_skips_first_sync_sampling_when_trace_is_off() {
     );
     let bounds = rect(0, 0, 640, 360);
     let (mut overlay, layout) = hidden_overlay(bounds, true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     {
         let state = overlay.state.borrow();
         let fp = state
@@ -3105,26 +2944,16 @@ fn hook_enter_ctrl_c_clicks_and_commits_after_alt_tab_cancel_without_result() {
         show_grey_rectangle(&mut overlay, &layout, true, Activation::Unfocused);
         settle_frames(&mut overlay);
         // Drag a valid selection while the game is still in front.
-        overlay.state.borrow_mut().on_down(at(100, 100));
-        overlay.state.borrow_mut().on_move(at(320, 260), true);
-        overlay.state.borrow_mut().on_up(at(320, 260));
+        pointer_drag(&overlay, at(100, 100), at(320, 260));
         settle_frames(&mut overlay);
         overlay
-    };
-
-    let key = |vk: u16, ctrl: bool| snip_win::OverlayKey {
-        vk,
-        ctrl,
-        ctrl_used: false,
-        shift: false,
-        alt: false,
     };
 
     // 1a. Hook Enter after Alt+Tab before 250 ms watch -> cancels immediately, zero Copy.
     {
         let mut overlay = make_session(false);
         FG.set(OTHER);
-        overlay.on_hook_key(key(VK_RETURN.0, false));
+        overlay.on_hook_key(hooked_key(VK_RETURN.0, NO_MODS));
         assert!(!overlay.is_open(), "hook Enter after Alt+Tab must cancel");
         assert!(
             matches!(overlay.take_result(), Some((OverlayResult::Cancelled, _))),
@@ -3136,7 +2965,7 @@ fn hook_enter_ctrl_c_clicks_and_commits_after_alt_tab_cancel_without_result() {
     {
         let mut overlay = make_session(false);
         FG.set(OTHER);
-        overlay.on_hook_key(key(b'C'.into(), true));
+        overlay.on_hook_key(hooked_key(b'C'.into(), CTRL));
         assert!(!overlay.is_open(), "hook Ctrl+C after Alt+Tab must cancel");
         assert!(
             matches!(overlay.take_result(), Some((OverlayResult::Cancelled, _))),
@@ -3199,8 +3028,8 @@ fn hook_enter_ctrl_c_clicks_and_commits_after_alt_tab_cancel_without_result() {
     {
         let mut overlay = make_session(false);
         FG.set(0);
-        overlay.on_hook_key(key(VK_RETURN.0, false));
-        overlay.on_hook_key(key(b'C'.into(), true));
+        overlay.on_hook_key(hooked_key(VK_RETURN.0, NO_MODS));
+        overlay.on_hook_key(hooked_key(b'C'.into(), CTRL));
         overlay.state.borrow_mut().on_down(at(150, 150));
         {
             let mut st = overlay.state.borrow_mut();
@@ -3216,7 +3045,7 @@ fn hook_enter_ctrl_c_clicks_and_commits_after_alt_tab_cancel_without_result() {
             overlay.take_result().is_none(),
             "Unknown (`0`) must never commit a Copy result"
         );
-        overlay.on_hook_key(key(VK_ESCAPE.0, false));
+        overlay.on_hook_key(hooked_key(VK_ESCAPE.0, NO_MODS));
         assert!(
             !overlay.is_open(),
             "Esc must still close on null foreground"
@@ -3234,34 +3063,7 @@ fn hook_enter_ctrl_c_clicks_and_commits_after_alt_tab_cancel_without_result() {
 /// retries and zero Copy/Record across Show, screenshot Promote, and video Promote.
 #[test]
 fn worker_observed_foreign_switch_during_backoff_cancels_even_after_game_returns() {
-    use std::collections::VecDeque;
-
     const OTHER: isize = 0x7778;
-    struct BackoffForeignOps {
-        reads: VecDeque<isize>,
-    }
-    impl snip_win::TestForegroundOps for BackoffForeignOps {
-        fn get_foreground(&mut self) -> isize {
-            self.reads.pop_front().unwrap_or(OTHER)
-        }
-        fn is_window_visible(&mut self, _hwnd: isize) -> bool {
-            true
-        }
-        fn window_thread(&mut self, _hwnd: isize) -> u32 {
-            200
-        }
-        fn current_thread(&self) -> u32 {
-            100
-        }
-        fn attach_thread_input(&mut self, _from: u32, _to: u32, _attach: bool) -> bool {
-            true
-        }
-        fn set_foreground(&mut self, _hwnd: isize) -> bool {
-            false
-        }
-        fn sleep(&mut self, _d: Duration) {}
-    }
-
     thread_local! {
         static FG: Cell<isize> = const { Cell::new(GAME) };
         static QUEUED: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
@@ -3315,9 +3117,7 @@ fn worker_observed_foreign_switch_during_backoff_cancels_even_after_game_returns
 
         // Run the REAL production helper job: pre-check sees GAME, attach fails, backoff sees
         // OTHER -> worker aborts and writes `observed_foreground = OTHER` to `req.reply`.
-        let mut ops = BackoffForeignOps {
-            reads: VecDeque::from([GAME, GAME, GAME, OTHER]),
-        };
+        let mut ops = RefusingForeground::switch_during_backoff(OTHER);
         let (set, post, observed) = snip_win::run_foreground_helper_for_test(&req, &mut ops);
         assert!(
             !set,
@@ -3610,13 +3410,7 @@ fn failed_confirmation_race_keeps_hook_esc_and_clip_locked() {
             .with(|q| q.borrow_mut().pop_front())
             .unwrap_or_else(|| FG_DEFAULT.get())
     }
-    let esc = snip_win::OverlayKey {
-        vk: VK_ESCAPE.0,
-        ctrl: false,
-        ctrl_used: false,
-        shift: false,
-        alt: false,
-    };
+    let esc = hooked_key(VK_ESCAPE.0, NO_MODS);
     let bounds = rect(0, 0, 640, 360);
 
     // 5a. Promotion confirmation race: 1st read = overlay_hwnd, 2nd read = 0.
@@ -3848,9 +3642,7 @@ fn desktop_show_and_helper_reply_make_no_extra_foreground_reads() {
     // Ordinary focused desktop input and Copy commit must make 0 extra foreground reads
     // (only close-time `hide()` reads foreground to hand focus back).
     FG_CALLS.set(0);
-    overlay.state.borrow_mut().on_down(at(100, 100));
-    overlay.state.borrow_mut().on_move(at(300, 240), true);
-    overlay.state.borrow_mut().on_up(at(300, 240));
+    pointer_drag(&overlay, at(100, 100), at(300, 240));
     assert_eq!(
         FG_CALLS.get(),
         0,
@@ -3940,26 +3732,14 @@ fn every_game_decision_point_invokes_the_unified_foreground_guard() {
             o.state.borrow_mut().on_key(b'Z'.into(), NO_MODS);
         });
         assert_guarded("on_hook_key(Enter)", &mut overlay, |o| {
-            o.on_hook_key(snip_win::OverlayKey {
-                vk: VK_RETURN.0,
-                ctrl: false,
-                ctrl_used: false,
-                shift: false,
-                alt: false,
-            });
+            o.on_hook_key(hooked_key(VK_RETURN.0, NO_MODS));
         });
         overlay.state.borrow_mut().close();
     }
     {
         let (mut overlay, _) = make(false, false);
         assert_guarded("on_hook_key(Esc)", &mut overlay, |o| {
-            o.on_hook_key(snip_win::OverlayKey {
-                vk: VK_ESCAPE.0,
-                ctrl: false,
-                ctrl_used: false,
-                shift: false,
-                alt: false,
-            });
+            o.on_hook_key(hooked_key(VK_ESCAPE.0, NO_MODS));
         });
     }
 
@@ -4030,9 +3810,7 @@ fn every_game_decision_point_invokes_the_unified_foreground_guard() {
     }
     {
         let (mut overlay, _) = make(false, true);
-        overlay.state.borrow_mut().on_down(at(100, 100));
-        overlay.state.borrow_mut().on_move(at(280, 220), true);
-        overlay.state.borrow_mut().on_up(at(280, 220));
+        pointer_drag(&overlay, at(100, 100), at(280, 220));
         assert_guarded("start_recording", &mut overlay, |o| {
             o.state.borrow_mut().start_recording();
         });
@@ -4633,27 +4411,9 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
     }
     let overlay = RefCell::new(overlay);
 
-    let esc = snip_win::OverlayKey {
-        vk: VK_ESCAPE.0,
-        ctrl: false,
-        ctrl_used: false,
-        shift: false,
-        alt: false,
-    };
-    let enter = snip_win::OverlayKey {
-        vk: VK_RETURN.0,
-        ctrl: false,
-        ctrl_used: false,
-        shift: false,
-        alt: false,
-    };
-    let ctrl_c = snip_win::OverlayKey {
-        vk: b'C'.into(),
-        ctrl: true,
-        ctrl_used: false,
-        shift: false,
-        alt: false,
-    };
+    let esc = hooked_key(VK_ESCAPE.0, NO_MODS);
+    let enter = hooked_key(VK_RETURN.0, NO_MODS);
+    let ctrl_c = hooked_key(b'C'.into(), CTRL);
 
     let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &seed);
     let mut runner = TestRunner::new_with_rng(
@@ -5756,9 +5516,7 @@ fn run_game_foreground_proptest(seed: [u8; 32], cases: u32) {
                             && !unknown_zero_open
                             && !oracle_job_unresolved
                         {
-                            overlay.state.borrow_mut().on_down(at(100, 100));
-                            overlay.state.borrow_mut().on_move(at(280, 220), true);
-                            overlay.state.borrow_mut().on_up(at(280, 220));
+                            pointer_drag(&overlay, at(100, 100), at(280, 220));
                         }
                     }
                     FgEvent::CommitInput(kind) => {
@@ -6531,35 +6289,9 @@ fn game_foreground_state_machine_invariants_hold_under_random_interleavings() {
 /// NO quiet Record; also verifies nothing commits while any foreground job is in flight.
 #[test]
 fn p7_timeout_never_bypasses_worker_foreign_reply_for_copy_or_record() {
-    use std::collections::VecDeque;
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 
     const OTHER: isize = 0x7780;
-    struct BackoffForeignReturnOps {
-        reads: VecDeque<isize>,
-    }
-    impl snip_win::TestForegroundOps for BackoffForeignReturnOps {
-        fn get_foreground(&mut self) -> isize {
-            self.reads.pop_front().unwrap_or(OTHER)
-        }
-        fn is_window_visible(&mut self, _hwnd: isize) -> bool {
-            true
-        }
-        fn window_thread(&mut self, _hwnd: isize) -> u32 {
-            200
-        }
-        fn current_thread(&self) -> u32 {
-            100
-        }
-        fn attach_thread_input(&mut self, _from: u32, _to: u32, _attach: bool) -> bool {
-            true
-        }
-        fn set_foreground(&mut self, _hwnd: isize) -> bool {
-            false
-        }
-        fn sleep(&mut self, _d: Duration) {}
-    }
-
     thread_local! {
         static FG: Cell<isize> = const { Cell::new(GAME) };
         static QUEUED: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
@@ -6586,21 +6318,13 @@ fn p7_timeout_never_bypasses_worker_foreign_reply_for_copy_or_record() {
         overlay.set_full_screen_app(Some(Some(bounds)));
         show_grey_rectangle(&mut overlay, &layout, true, Activation::Unfocused);
         // Select a region while GAME is cleanly in front, then trigger promotion.
-        overlay.state.borrow_mut().on_down(at(100, 100));
-        overlay.state.borrow_mut().on_move(at(300, 240), true);
-        overlay.state.borrow_mut().on_up(at(300, 240));
+        pointer_drag(&overlay, at(100, 100), at(300, 240));
         overlay.state.borrow_mut().promote_to_focused();
         let req = QUEUED.with(|q| q.borrow_mut().pop()).unwrap();
 
         // While the helper job is still in flight, committing input (Enter / Ctrl+C / Start) is
         // ignored and NEVER commits Copy or Record.
-        overlay.on_hook_key(snip_win::OverlayKey {
-            vk: VK_RETURN.0,
-            ctrl: false,
-            ctrl_used: false,
-            shift: false,
-            alt: false,
-        });
+        overlay.on_hook_key(hooked_key(VK_RETURN.0, NO_MODS));
         assert!(overlay.is_open(), "in-flight job must ignore Enter");
         assert!(overlay.take_result().is_none());
 
@@ -6614,9 +6338,7 @@ fn p7_timeout_never_bypasses_worker_foreign_reply_for_copy_or_record() {
             .attempts = FOREGROUND_HELPER_MAX_ATTEMPTS;
 
         // Real worker sees OTHER during backoff; then GAME returns before timeout fires.
-        let mut ops = BackoffForeignReturnOps {
-            reads: VecDeque::from([GAME, GAME, GAME, OTHER]),
-        };
+        let mut ops = RefusingForeground::switch_during_backoff(OTHER);
         assert_eq!(
             snip_win::run_foreground_helper_for_test(&req, &mut ops),
             (false, true, OTHER)
@@ -6658,13 +6380,7 @@ fn p7_timeout_never_bypasses_worker_foreign_reply_for_copy_or_record() {
     show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     overlay.state.borrow_mut().promote_to_focused();
     assert!(overlay.state.borrow().has_unresolved_foreground_job());
-    overlay.on_hook_key(snip_win::OverlayKey {
-        vk: VK_ESCAPE.0,
-        ctrl: false,
-        ctrl_used: false,
-        shift: false,
-        alt: false,
-    });
+    overlay.on_hook_key(hooked_key(VK_ESCAPE.0, NO_MODS));
     assert!(
         !overlay.is_open(),
         "Esc must close while helper job is in flight"
@@ -7438,13 +7154,7 @@ fn p8_cancelled_game_worker_blocks_commits_until_published_or_grace_expires() {
             st.on_move(Point { x: 520, y: 500 }, true);
             st.on_up(Point { x: 520, y: 500 });
         }
-        overlay.on_hook_key(snip_win::OverlayKey {
-            vk: VK_RETURN.0,
-            ctrl: false,
-            ctrl_used: false,
-            shift: false,
-            alt: false,
-        });
+        overlay.on_hook_key(hooked_key(VK_RETURN.0, NO_MODS));
         assert!(
             overlay.take_result().is_none(),
             "Enter while cancelled game worker is still unpublished must NOT commit Copy"
@@ -7469,13 +7179,7 @@ fn p8_cancelled_game_worker_blocks_commits_until_published_or_grace_expires() {
             st.on_move(Point { x: 520, y: 500 }, true);
             st.on_up(Point { x: 520, y: 500 });
         }
-        overlay.on_hook_key(snip_win::OverlayKey {
-            vk: VK_RETURN.0,
-            ctrl: false,
-            ctrl_used: false,
-            shift: false,
-            alt: false,
-        });
+        overlay.on_hook_key(hooked_key(VK_RETURN.0, NO_MODS));
         assert!(
             matches!(overlay.take_result(), Some((OverlayResult::Copy(..), _))),
             "after cancelled game worker publishes cleanly, drag + Enter must commit Copy"
@@ -7485,13 +7189,7 @@ fn p8_cancelled_game_worker_blocks_commits_until_published_or_grace_expires() {
     // 2. Esc still closes immediately while cancelled game worker is unpublished.
     {
         let (mut overlay, _req) = make_cancelled_game();
-        overlay.on_hook_key(snip_win::OverlayKey {
-            vk: VK_ESCAPE.0,
-            ctrl: false,
-            ctrl_used: false,
-            shift: false,
-            alt: false,
-        });
+        overlay.on_hook_key(hooked_key(VK_ESCAPE.0, NO_MODS));
         assert!(!overlay.is_open());
         assert!(matches!(
             overlay.take_result(),
@@ -7545,10 +7243,7 @@ fn p8_game_drag_succeeds_when_clean_show_reply_awaits_dispatch() {
             st.take_foreground_on_helper = |_| true;
             st.free_clip = || CLIP_FREED.set(CLIP_FREED.get() + 1);
         }
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(frozen, Vec::new(), Mode::Rectangle, true, activation)
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, true, activation);
         settle_frames(&mut overlay);
         overlay
     };
@@ -7893,13 +7588,7 @@ fn p9_desktop_20f6f5e_never_blocks_commits_never_sticks_on_timeout_never_loses_p
                 "desktop drag after timeout must produce selection without worker reply"
             );
         }
-        overlay.on_hook_key(snip_win::OverlayKey {
-            vk: VK_RETURN.0,
-            ctrl: false,
-            ctrl_used: false,
-            shift: false,
-            alt: false,
-        });
+        overlay.on_hook_key(hooked_key(VK_RETURN.0, NO_MODS));
         assert!(
             matches!(overlay.take_result(), Some((OverlayResult::Copy(..), _))),
             "desktop Enter after helper timeout must commit Copy immediately"
@@ -8309,16 +7998,7 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
             st.full_screen_check = || (FG.get() == GAME).then_some(GAME);
             st.take_foreground_on_helper = |_| true;
         }
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                quick_markup,
-                Activation::Focused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, quick_markup, Activation::Focused);
         settle_frames(&mut overlay);
         overlay
     };
@@ -8427,13 +8107,7 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
             st.on_down(Point { x: 200, y: 250 });
             st.on_move(Point { x: 400, y: 400 }, true);
         }
-        overlay.on_hook_key(snip_win::OverlayKey {
-            vk: VK_ESCAPE.0,
-            ctrl: false,
-            ctrl_used: false,
-            shift: false,
-            alt: false,
-        });
+        overlay.on_hook_key(hooked_key(VK_ESCAPE.0, NO_MODS));
         assert!(!overlay.is_open());
         assert!(matches!(
             overlay.take_result(),
@@ -8703,16 +8377,7 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
             st.full_screen_check = || (FG.get() == GAME).then_some(GAME);
             st.take_foreground_on_helper = |_| true;
         }
-        let frozen = grey_frozen(&mut overlay, &layout);
-        overlay
-            .show_with(
-                frozen,
-                Vec::new(),
-                Mode::Rectangle,
-                quick_markup,
-                Activation::Focused,
-            )
-            .unwrap();
+        show_grey_rectangle(&mut overlay, &layout, quick_markup, Activation::Focused);
         settle_frames(&mut overlay);
         overlay
             .state
@@ -9016,13 +8681,7 @@ fn p10_desktop_never_focused_downgrade_rechecks_fullscreen_and_binds_game() {
             assert!(st.session.as_ref().unwrap().selection.region().is_some());
         }
         FG.set(OTHER);
-        overlay.on_hook_key(snip_win::OverlayKey {
-            vk: VK_RETURN.0,
-            ctrl: false,
-            ctrl_used: false,
-            shift: false,
-            alt: false,
-        });
+        overlay.on_hook_key(hooked_key(VK_RETURN.0, NO_MODS));
         assert!(
             !overlay.is_open(),
             "adopted game session must cancel immediately on Enter after Alt+Tab"
@@ -9240,13 +8899,7 @@ fn p10_unverified_game_hint_declines_acquisition_and_never_uses_desktop_worker()
             assert_eq!(HELPER_CALLS.get(), 0);
             assert!(!st.session.as_ref().unwrap().had_focus);
         }
-        overlay.on_hook_key(snip_win::OverlayKey {
-            vk: VK_ESCAPE.0,
-            ctrl: false,
-            ctrl_used: false,
-            shift: false,
-            alt: false,
-        });
+        overlay.on_hook_key(hooked_key(VK_ESCAPE.0, NO_MODS));
         assert!(
             !overlay.is_open(),
             "{case:?}: hook Esc must still close cleanly"

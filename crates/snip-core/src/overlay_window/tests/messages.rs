@@ -49,10 +49,7 @@ fn a_tool_flyout_opening_takes_the_toast_s_place_at_once() {
 #[test]
 fn the_mode_menu_opening_fades_the_toast_out_over_167_ms() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
     end_fades(&mut overlay);
     show_a_toast(&mut overlay, ToastOn::Bar);
@@ -92,10 +89,7 @@ fn the_mode_menu_opening_fades_the_toast_out_over_167_ms() {
 /// effects" as `animations`.
 fn no_windows(animations: bool) -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), animations);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Window, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Window, false);
     settle_frames(&mut overlay);
     overlay
 }
@@ -210,8 +204,7 @@ fn the_notice_comes_in_and_leaves_as_the_toast_does() {
 /// A hidden overlay in `mode` (no windows to pick), shown, without "Animation effects".
 fn shown_in(mode: Mode) -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay.show(frozen, Vec::new(), mode, false).unwrap();
+    show_grey(&mut overlay, &layout, mode, false);
     settle_frames(&mut overlay);
     overlay
 }

@@ -131,9 +131,11 @@ impl ZoneScale {
     /// Leave progress bars, scroll bars, text labels, thumbs and separators to the
     /// wheel so a row or button stays lit across its contents.
     pub fn worth_default(&self, z: &Zone) -> bool {
+        if z.wheel_only() {
+            return false;
+        }
         let r = &z.rect;
         let min_area = match z.control {
-            50_012 | 50_014 | 50_020 | 50_027 | 50_038 => return false,
             // Buttons, selectable items, links and compact input controls.
             50_000
             | 50_002..=50_005
@@ -257,6 +259,12 @@ pub struct Zone {
 }
 
 impl Zone {
+    /// Progress bars, scroll bars, text labels, thumbs and separators
+    /// can be stepped to but never establish a default target.
+    pub fn wheel_only(&self) -> bool {
+        matches!(self.control, 50_012 | 50_014 | 50_020 | 50_027 | 50_038)
+    }
+
     /// Source depth used by [`ZoneTree::at_scale`] to tie-break equal-area zones.
     fn sort_depth(self) -> u16 {
         if self.raw_depth != 0 {
@@ -373,6 +381,9 @@ pub struct ZoneTree {
     /// [`MIN_LEVEL_SIDE_DIP`] at the tree's scale: how far outside a child the pointer
     /// still picks it when no child holds the pointer.
     bridge_px: u32,
+    /// Only a mixed-DPI window has alternate placements. The primary
+    /// tree retains every candidate at the lowest intersecting scale.
+    alternate: Vec<(Vec<Rect>, ZoneTree)>,
 }
 
 /// For [`ZoneTree::at_scale`]: the deepest placed zone holding `r` whose input order is at
@@ -429,6 +440,40 @@ impl ZoneTree {
         ZoneTree::at_scale(window, inner, ZoneScale::new(100))
     }
 
+    /// Build one placement per display scale intersecting the window.
+    /// The pointer selects the placement before any gap is bridged. Filtering
+    /// a single chain afterwards could conceal a sibling or lose a control
+    /// that merged into its parent only at the larger scale.
+    pub fn across_monitors(
+        window: Rect,
+        inner: impl IntoIterator<Item = Zone> + Clone,
+        monitors: &[crate::Monitor],
+        fallback: ZoneScale,
+    ) -> ZoneTree {
+        let visible = monitors
+            .iter()
+            .filter(|m| m.bounds.intersect(&window).is_some());
+        let Some(low) = visible.clone().map(|m| m.scale_percent).min() else {
+            return Self::at_scale(window, inner, fallback);
+        };
+        let mut tree = Self::at_scale(window, inner.clone(), ZoneScale::new(low));
+        for monitor in visible.filter(|m| m.scale_percent != low) {
+            let scale = monitor.scale_percent;
+            let mut regions = monitors
+                .iter()
+                .filter(|m| m.scale_percent == scale && m.bounds.intersect(&window).is_some());
+            if regions.next() != Some(monitor) {
+                continue;
+            }
+            let bounds = std::iter::once(monitor.bounds)
+                .chain(regions.map(|m| m.bounds))
+                .collect();
+            let placement = Self::at_scale(window, inner.clone(), ZoneScale::new(scale));
+            tree.alternate.push((bounds, placement));
+        }
+        tree
+    }
+
     /// The window alone.
     fn bare(window: Zone, bridge_px: u32) -> ZoneTree {
         ZoneTree {
@@ -441,6 +486,7 @@ impl ZoneTree {
             }],
             placed: vec![0],
             bridge_px,
+            alternate: Vec::new(),
         }
     }
 
@@ -623,6 +669,7 @@ impl ZoneTree {
             nodes,
             placed,
             bridge_px,
+            alternate: Vec::new(),
         }
     }
 
@@ -663,6 +710,11 @@ impl ZoneTree {
     /// Returns the point the walk ended at: `p`, or the pixel of the last child it stepped
     /// into from outside. Every zone of `out` holds `p` or that point.
     pub fn chain_into(&self, p: Point, out: &mut Vec<Zone>) -> Point {
+        for (bounds, tree) in &self.alternate {
+            if bounds.iter().any(|r| r.contains(p)) {
+                return tree.chain_into(p, out);
+            }
+        }
         out.clear();
         let mut at = 0usize;
         let mut p = p;
@@ -724,6 +776,14 @@ impl ZoneLevel {
         self.held == Some(rect)
     }
 
+    /// Follow the same wheel choice when a cover changes its visible bounds.
+    /// The new chain can have different indices even before the next build.
+    pub fn reclip_held(&mut self, old: Rect, visible: Option<Rect>) {
+        if self.holds(old) {
+            self.held = visible;
+        }
+    }
+
     /// Makes `chain` (largest first, as [`ZoneTree::chain`] gives it, after occlusion
     /// trimming) into levels in place, in one pass with no allocation: levels below the
     /// window under the floor ([`ZoneScale::large_enough`]) go, and a level that is one with
@@ -731,6 +791,17 @@ impl ZoneLevel {
     /// the inner control wins except for labels or the window). Notes the default
     /// level, preferring a complete item over a padded action, and returns the pick.
     pub fn build(&mut self, chain: &mut Vec<Zone>, scale: ZoneScale) -> Option<Zone> {
+        self.build_tracking(chain, scale, None)
+    }
+
+    /// Like [`Self::build`], following one source depth through level merges.
+    /// A discarded level has no successor and stays absent from the result.
+    pub fn build_tracking(
+        &mut self,
+        chain: &mut Vec<Zone>,
+        scale: ZoneScale,
+        mut selected: Option<&mut u16>,
+    ) -> Option<Zone> {
         let mut w = 0usize;
         for i in 0..chain.len() {
             let z = chain[i];
@@ -738,6 +809,11 @@ impl ZoneLevel {
                 continue;
             }
             if w > 0 && scale.near(&chain[w - 1].rect, &z.rect) {
+                if let Some(depth) = selected.as_deref_mut()
+                    && *depth == z.depth
+                {
+                    *depth = chain[w - 1].depth;
+                }
                 chain[w - 1].merge_inner(z);
                 continue;
             }
@@ -1091,15 +1167,7 @@ fn holds(outer: &Rect, inner: &Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
-        Rect {
-            left,
-            top,
-            right,
-            bottom,
-        }
-    }
+    use crate::fixtures::{point, rect};
 
     fn zone(kind: ZoneKind, r: Rect) -> Zone {
         Zone {
@@ -1108,6 +1176,22 @@ mod tests {
             depth: 0,
             raw_depth: 0,
             control: 0,
+        }
+    }
+
+    fn part(rect: Rect, control: u16) -> Zone {
+        Zone {
+            control,
+            ..zone(ZoneKind::Part, rect)
+        }
+    }
+
+    fn raw_part(rect: Rect, parent: Option<usize>, control: u16) -> RawPart {
+        RawPart {
+            rect,
+            parent,
+            control,
+            skip: false,
         }
     }
 
@@ -1152,8 +1236,9 @@ mod tests {
     #[test]
     fn zone_chain_runs_from_the_window_to_the_smallest_zone_under_the_point() {
         let tree = sample();
+        let chain = tree.chain(point(120, 120));
         assert_eq!(
-            rects(&tree.chain(Point { x: 120, y: 120 })),
+            rects(&chain),
             vec![
                 WINDOW,
                 rect(50, 50, 600, 500),
@@ -1161,27 +1246,23 @@ mod tests {
                 rect(110, 110, 150, 130)
             ]
         );
-        let depths: Vec<u16> = tree
-            .chain(Point { x: 120, y: 120 })
-            .iter()
-            .map(|z| z.depth)
-            .collect();
+        let depths: Vec<u16> = chain.iter().map(|z| z.depth).collect();
         assert_eq!(depths, vec![0, 1, 2, 3]);
         assert_eq!(
-            rects(&tree.chain(Point { x: 700, y: 700 })),
+            rects(&tree.chain(point(700, 700))),
             vec![WINDOW],
             "outside every inner zone only the window"
         );
-        assert!(tree.chain(Point { x: 1000, y: 10 }).is_empty(), "outside");
+        assert!(tree.chain(point(1000, 10)).is_empty(), "outside");
     }
 
     #[test]
     fn a_window_waiting_for_parts_has_a_single_level() {
         let tree = ZoneTree::new(WINDOW, []);
         let mut chain = Vec::with_capacity(1);
-        tree.chain_into(Point { x: 120, y: 120 }, &mut chain);
+        tree.chain_into(point(120, 120), &mut chain);
         assert_eq!(chain, [tree.window()]);
-        tree.chain_into(Point { x: -1, y: 120 }, &mut chain);
+        tree.chain_into(point(-1, 120), &mut chain);
         assert!(chain.is_empty());
     }
 
@@ -1200,10 +1281,10 @@ mod tests {
         );
         assert_eq!(tree.len(), 3, "window, clipped child, one of the twins");
         assert_eq!(
-            tree.chain(Point { x: 950, y: 750 })[1].rect,
+            tree.chain(point(950, 750))[1].rect,
             rect(900, 700, 1000, 800)
         );
-        let twin = tree.chain(Point { x: 150, y: 150 });
+        let twin = tree.chain(point(150, 150));
         assert_eq!(twin.len(), 2);
         assert_eq!(twin[1].kind, ZoneKind::Part, "inner kind wins a tie");
         assert_eq!(tree.window().kind, ZoneKind::Window);
@@ -1220,10 +1301,7 @@ mod tests {
                 .into_iter()
                 .chain(std::iter::repeat_n(child, copies));
             let tree = ZoneTree::new(window, parts.map(|r| zone(ZoneKind::Part, r)));
-            assert_eq!(
-                rects(&tree.chain(Point { x: -40, y: 272 })),
-                [window, upper, child],
-            );
+            assert_eq!(rects(&tree.chain(point(-40, 272))), [window, upper, child],);
         }
     }
 
@@ -1233,37 +1311,31 @@ mod tests {
         let menu = rect(291, 873, 699, 1334);
         let row = rect(300, 1282, 690, 1325);
         let check = rect(300, 1236, 690, 1279);
-        let part = |rect, parent, control| RawPart {
-            rect,
-            parent,
-            control,
-            skip: false,
-        };
         // Edge at 150%. The sidebar list holds the row but ends 4 px above the menu.
         let parts = clip_parts_to_ancestors(
             page,
             &[
-                part(page, None, 50_030),
-                part(rect(279, 227, 711, 1397), Some(0), 50_026),
-                part(rect(279, 294, 710, 1330), Some(1), 50_026),
-                part(rect(291, 606, 695, 1330), Some(2), 50_026),
-                part(rect(291, 1122, 695, 1330), Some(3), 50_008),
-                part(menu, Some(0), 50_026),
-                part(menu, Some(5), 50_009),
-                part(menu, Some(6), 50_026),
-                part(row, Some(7), 50_011),
+                raw_part(page, None, 50_030),
+                raw_part(rect(279, 227, 711, 1397), Some(0), 50_026),
+                raw_part(rect(279, 294, 710, 1330), Some(1), 50_026),
+                raw_part(rect(291, 606, 695, 1330), Some(2), 50_026),
+                raw_part(rect(291, 1122, 695, 1330), Some(3), 50_008),
+                raw_part(menu, Some(0), 50_026),
+                raw_part(menu, Some(5), 50_009),
+                raw_part(menu, Some(6), 50_026),
+                raw_part(row, Some(7), 50_011),
                 // A checkbox item is not a MenuItem, yet it belongs to the menu too.
-                part(check, Some(7), 50_002),
+                raw_part(check, Some(7), 50_002),
             ],
         );
         let scale = ZoneScale::new(150);
         let tree = ZoneTree::at_scale(page, parts, scale);
-        let mut chain = tree.chain(Point { x: 495, y: 1303 });
+        let mut chain = tree.chain(point(495, 1303));
         let mut level = ZoneLevel::default();
         assert_eq!(level.build(&mut chain, scale).unwrap().rect, row);
         let up = level.wheel(&chain, 1).unwrap();
         assert_eq!((up.rect, up.control), (menu, 50_009));
-        let chain = tree.chain(Point { x: 495, y: 1257 });
+        let chain = tree.chain(point(495, 1257));
         assert_eq!(chain.last().map(|z| z.rect), Some(check));
         assert!(chain.iter().any(|z| z.rect == menu && z.control == 50_009));
     }
@@ -1279,13 +1351,13 @@ mod tests {
                 zone(ZoneKind::Part, rect(220, 220, 260, 260)),
             ],
         );
-        let chain = tree.chain(Point { x: 250, y: 250 });
+        let chain = tree.chain(point(250, 250));
         assert_eq!(
             rects(&chain),
             vec![WINDOW, rect(200, 200, 400, 400), rect(220, 220, 260, 260)]
         );
         assert_eq!(
-            rects(&tree.chain(Point { x: 100, y: 100 })),
+            rects(&tree.chain(point(100, 100))),
             vec![WINDOW, rect(0, 0, 300, 300)]
         );
     }
@@ -1301,34 +1373,30 @@ mod tests {
 
     #[test]
     fn bare_app_bar_rows_light_the_whole_band_with_the_row_one_step_down() {
-        let part = |control, r| Zone {
-            control,
-            ..zone(ZoneKind::Part, r)
-        };
         let tree = ZoneTree::new(
             WINDOW,
             [
-                part(50_040, rect(0, 0, 1000, 80)),
-                part(50_018, rect(0, 0, 1000, 40)),
-                part(50_019, rect(40, 0, 200, 40)),
-                part(50_021, rect(0, 40, 1000, 80)),
+                part(rect(0, 0, 1000, 80), 50_040),
+                part(rect(0, 0, 1000, 40), 50_018),
+                part(rect(40, 0, 200, 40), 50_019),
+                part(rect(0, 40, 1000, 80), 50_021),
             ],
         );
         let mut level = ZoneLevel::default();
         for y in [20, 60] {
-            let mut chain = tree.chain(Point { x: 500, y });
+            let mut chain = tree.chain(point(500, y));
             level.reset();
             assert_eq!(level.build(&mut chain, ZoneScale::new(100)), Some(chain[1]));
             assert_eq!(level.wheel(&chain, -1), Some(chain[2]));
         }
-        let mut tab = tree.chain(Point { x: 100, y: 20 });
+        let mut tab = tree.chain(point(100, 20));
         assert_eq!(level.build(&mut tab, ZoneScale::new(100)), Some(tab[3]));
     }
 
     #[test]
     fn zone_level_picks_the_default_steps_with_the_wheel_and_stops_at_the_ends() {
         let mut level = ZoneLevel::default();
-        let chain = sample_levels(&mut level, Point { x: 120, y: 120 });
+        let chain = sample_levels(&mut level, point(120, 120));
         assert_eq!(chain.len(), 4);
         assert_eq!(level.pick(&chain), Some(chain[2]), "the smallest worth it");
         assert_eq!(level.wheel(&chain, -1), Some(chain[3]), "smaller by wheel");
@@ -1353,10 +1421,10 @@ mod tests {
     #[test]
     fn zone_level_holds_while_the_pointer_stays_inside_and_resets_when_it_leaves() {
         let mut level = ZoneLevel::default();
-        let at_part = sample_levels(&mut level, Point { x: 120, y: 120 });
+        let at_part = sample_levels(&mut level, point(120, 120));
         // Up to the pane at (50, 50, 600, 500).
         level.wheel(&at_part, 1);
-        let mut elsewhere_in_pane = sample().chain(Point { x: 400, y: 400 });
+        let mut elsewhere_in_pane = sample().chain(point(400, 400));
         assert_eq!(
             level
                 .build(&mut elsewhere_in_pane, ZoneScale::new(100))
@@ -1364,20 +1432,20 @@ mod tests {
             Some(rect(50, 50, 600, 500))
         );
         // Back over the part: still the pane, it was never left.
-        let at_part = sample_levels(&mut level, Point { x: 120, y: 120 });
+        let at_part = sample_levels(&mut level, point(120, 120));
         assert_eq!(
             level.pick(&at_part).map(|z| z.rect),
             Some(rect(50, 50, 600, 500))
         );
         // Out of the pane: the default again, and it stays so on the way back.
-        let mut outside = sample().chain(Point { x: 700, y: 700 });
+        let mut outside = sample().chain(point(700, 700));
         assert_eq!(
             level
                 .build(&mut outside, ZoneScale::new(100))
                 .map(|z| z.rect),
             Some(WINDOW)
         );
-        let at_part = sample_levels(&mut level, Point { x: 120, y: 120 });
+        let at_part = sample_levels(&mut level, point(120, 120));
         assert_eq!(level.pick(&at_part), Some(at_part[2]));
     }
 
@@ -1399,19 +1467,16 @@ mod tests {
             let inset = |d: i32| rect(d, d, 1000 - d, 1000 - d);
             assert!(s.near(&big, &inset(near)), "{scale}: {near} px is near");
             assert!(!s.near(&big, &inset(near + 1)), "{scale}: one more is not");
-            let part = |w: u32, h: u32, control: u16| Zone {
-                rect: rect(0, 0, w as i32, h as i32),
-                kind: ZoneKind::Part,
-                depth: 0,
-                raw_depth: 0,
-                control,
-            };
+            let sized = |w: u32, h: u32, control| part(rect(0, 0, w as i32, h as i32), control);
             let long = area_px.div_ceil(side);
-            assert!(s.worth_default(&part(side, long, 50_008)));
-            assert!(!s.worth_default(&part(side - 1, 4000, 50_008)), "too thin");
-            assert!(!s.worth_default(&part(side, long - 1, 50_008)), "too small");
+            assert!(s.worth_default(&sized(side, long, 50_008)));
+            assert!(!s.worth_default(&sized(side - 1, 4000, 50_008)), "too thin");
             assert!(
-                !s.worth_default(&part(1000, 1000, 50_038)),
+                !s.worth_default(&sized(side, long - 1, 50_008)),
+                "too small"
+            );
+            assert!(
+                !s.worth_default(&sized(1000, 1000, 50_038)),
                 "separators stay on the wheel"
             );
         }
@@ -1428,10 +1493,6 @@ mod tests {
 
     #[test]
     fn crossing_a_chart_keeps_the_web_card_lit_and_the_chart_on_the_wheel() {
-        let part = |rect, control| Zone {
-            control,
-            ..zone(ZoneKind::Part, rect)
-        };
         let document = part(rect(0, 80, 1000, 800), 50_030);
         let card = part(rect(100, 150, 527, 339), 50_026);
         let chart = part(rect(397, 250, 503, 315), 50_006);
@@ -1440,10 +1501,10 @@ mod tests {
         let mut level = ZoneLevel::default();
         let mut chain = Vec::new();
         for x in 100..527 {
-            tree.chain_into(Point { x, y: 280 }, &mut chain);
+            tree.chain_into(point(x, 280), &mut chain);
             assert_eq!(level.build(&mut chain, scale).unwrap().rect, card.rect);
         }
-        tree.chain_into(Point { x: 420, y: 280 }, &mut chain);
+        tree.chain_into(point(420, 280), &mut chain);
         level.build(&mut chain, scale);
         assert_eq!(level.wheel(&chain, -1).unwrap().rect, chart.rect);
 
@@ -1460,13 +1521,6 @@ mod tests {
     #[test]
     fn zone_default_level_picks_controls_but_leaves_labels_and_small_icons_on_the_wheel() {
         // At 150 %: a window, a tool bar 90 px tall, a button in it.
-        let part = |r: Rect, control: u16| Zone {
-            rect: r,
-            kind: ZoneKind::Part,
-            depth: 0,
-            raw_depth: 0,
-            control,
-        };
         let window = rect(0, 0, 2400, 1500);
         let tree = ZoneTree::at_scale(
             window,
@@ -1486,26 +1540,26 @@ mod tests {
             level.build(&mut chain, ZoneScale::new(150)).map(|z| z.rect)
         };
         assert_eq!(
-            pick(&mut level, Point { x: 40, y: 40 }),
+            pick(&mut level, point(40, 40)),
             Some(rect(10, 10, 80, 80)),
             "a 46 DIP button is a useful target"
         );
         assert_eq!(
-            pick(&mut level, Point { x: 500, y: 270 }),
+            pick(&mut level, point(500, 270)),
             Some(rect(0, 200, 1800, 350)),
             "the list item, not its text"
         );
         assert_eq!(
-            pick(&mut level, Point { x: 1230, y: 250 }),
+            pick(&mut level, point(1230, 250)),
             Some(rect(0, 200, 1800, 350)),
             "a 60 px image is too small"
         );
         assert_eq!(
-            pick(&mut level, Point { x: 500, y: 1000 }),
+            pick(&mut level, point(500, 1000)),
             Some(rect(0, 200, 1800, 1400)),
             "the list"
         );
-        let mut chain = tree.chain(Point { x: 40, y: 40 });
+        let mut chain = tree.chain(point(40, 40));
         level.build(&mut chain, ZoneScale::new(150));
         assert_eq!(
             level.wheel(&chain, 1).map(|z| z.rect),
@@ -1520,13 +1574,6 @@ mod tests {
         // 100, 125, 150 and 200 %, one pixel under the default level's side each time.
         for (scale, bar_height) in [(100, 19), (125, 24), (150, 29), (200, 38)] {
             let rules = ZoneScale::new(scale);
-            let part = |r: Rect, control: u16| Zone {
-                rect: r,
-                kind: ZoneKind::Part,
-                depth: 0,
-                raw_depth: 0,
-                control,
-            };
             let px = |dip: i32| dip * scale as i32 / 100;
             let window = rect(0, 0, px(800), px(600));
             let bar = rect(0, px(31), px(800), px(31) + bar_height);
@@ -1536,10 +1583,7 @@ mod tests {
             };
             let tree = ZoneTree::at_scale(window, [part(bar, 50_010), part(item, 50_011)], rules);
             let mut level = ZoneLevel::default();
-            let mut chain = tree.chain(Point {
-                x: px(10),
-                y: px(40),
-            });
+            let mut chain = tree.chain(point(px(10), px(40)));
             assert_eq!(chain.len(), 3, "{scale}: the item stays on the wheel");
             assert_eq!(
                 level.build(&mut chain, rules).map(|z| z.rect),
@@ -1559,21 +1603,8 @@ mod tests {
         for control in [50_007, 50_019, 50_024, 50_005, 50_000] {
             let row = rect(30, 30, 210, 63);
             let label = rect(36, 36, 164, 56);
-            let tree = ZoneTree::at_scale(
-                WINDOW,
-                [
-                    Zone {
-                        control,
-                        ..zone(ZoneKind::Part, row)
-                    },
-                    Zone {
-                        control: 50_020,
-                        ..zone(ZoneKind::Part, label)
-                    },
-                ],
-                scale,
-            );
-            let mut chain = tree.chain(Point { x: 90, y: 40 });
+            let tree = ZoneTree::at_scale(WINDOW, [part(row, control), part(label, 50_020)], scale);
+            let mut chain = tree.chain(point(90, 40));
             let mut level = ZoneLevel::default();
             assert_eq!(level.build(&mut chain, scale).unwrap().rect, row);
             assert_eq!(level.wheel(&chain, -1).unwrap().rect, label);
@@ -1591,21 +1622,12 @@ mod tests {
             (50_031, 96, 36),
         ] {
             let r = rect(0, 0, w, h);
-            assert!(scale.worth_default(&Zone {
-                control,
-                ..zone(ZoneKind::Part, r)
-            }));
+            assert!(scale.worth_default(&part(r, control)));
             for decoration in [50_006, 50_020, 50_038] {
-                assert!(!scale.worth_default(&Zone {
-                    control: decoration,
-                    ..zone(ZoneKind::Part, r)
-                }));
+                assert!(!scale.worth_default(&part(r, decoration)));
             }
         }
-        assert!(!scale.worth_default(&Zone {
-            control: 50_000,
-            ..zone(ZoneKind::Part, rect(0, 0, 24, 24))
-        }));
+        assert!(!scale.worth_default(&part(rect(0, 0, 24, 24), 50_000)));
     }
 
     #[test]
@@ -1617,27 +1639,18 @@ mod tests {
         let tree = ZoneTree::at_scale(
             WINDOW,
             [
-                Zone {
-                    control: 50_007,
-                    ..zone(ZoneKind::Part, row)
-                },
-                Zone {
-                    control: 50_005,
-                    ..zone(ZoneKind::Part, link)
-                },
-                Zone {
-                    control: 50_000,
-                    ..zone(ZoneKind::Part, separate)
-                },
+                part(row, 50_007),
+                part(link, 50_005),
+                part(separate, 50_000),
             ],
             scale,
         );
         let mut level = ZoneLevel::default();
-        let mut chain = tree.chain(Point { x: 200, y: 30 });
+        let mut chain = tree.chain(point(200, 30));
         assert_eq!(level.build(&mut chain, scale).unwrap().rect, row);
         assert_eq!(level.wheel(&chain, -1).unwrap().rect, link);
         level.reset();
-        let mut chain = tree.chain(Point { x: 30, y: 30 });
+        let mut chain = tree.chain(point(30, 30));
         assert_eq!(level.build(&mut chain, scale).unwrap().rect, separate);
     }
 
@@ -1645,20 +1658,8 @@ mod tests {
     fn coincident_text_cannot_downgrade_a_terminal_surface_or_a_button() {
         for control in [50_025, 50_000] {
             let r = rect(10, 20, 600, 300);
-            let tree = ZoneTree::new(
-                WINDOW,
-                [
-                    Zone {
-                        control,
-                        ..zone(ZoneKind::Part, r)
-                    },
-                    Zone {
-                        control: 50_020,
-                        ..zone(ZoneKind::Part, r)
-                    },
-                ],
-            );
-            let mut chain = tree.chain(Point { x: 50, y: 50 });
+            let tree = ZoneTree::new(WINDOW, [part(r, control), part(r, 50_020)]);
+            let mut chain = tree.chain(point(50, 50));
             assert_eq!(
                 ZoneLevel::default()
                     .build(&mut chain, ZoneScale::new(150))
@@ -1676,7 +1677,7 @@ mod tests {
             [zone(ZoneKind::Child, rect(0, 0, 10, 10))],
         );
         assert_eq!(tree.len(), 1);
-        assert!(tree.chain(Point { x: 5, y: 5 }).is_empty());
+        assert!(tree.chain(point(5, 5)).is_empty());
     }
 
     #[test]
@@ -1731,7 +1732,7 @@ mod tests {
             ],
         );
         assert_eq!(tree.window().kind, ZoneKind::Window);
-        let chain = tree.chain(Point { x: 150, y: 150 });
+        let chain = tree.chain(point(150, 150));
         assert_eq!(
             chain.len(),
             3,
@@ -1742,7 +1743,7 @@ mod tests {
         assert_eq!(chain[1].control, 50_000, "inner kind wins collapse");
         assert_eq!(chain[2].control, 50_020);
 
-        let equal_chain = tree.chain(Point { x: 450, y: 150 });
+        let equal_chain = tree.chain(point(450, 150));
         assert_eq!(
             equal_chain.len(),
             2,
@@ -1751,15 +1752,11 @@ mod tests {
         assert_eq!(equal_chain[1].control, 50_000);
 
         assert_eq!(
-            tree.chain(Point { x: 80, y: 607 }).len(),
+            tree.chain(point(80, 607)).len(),
             1,
             "thin 11-px zone dropped"
         );
-        assert_eq!(
-            tree.chain(Point { x: 55, y: 625 }).len(),
-            1,
-            "11x11 zone dropped"
-        );
+        assert_eq!(tree.chain(point(55, 625)).len(), 1, "11x11 zone dropped");
     }
 
     #[test]
@@ -1767,7 +1764,7 @@ mod tests {
         // A 16 px part: a level at 100 %, under the 18 px floor at 150 %.
         let small = rect(100, 100, 116, 116);
         let tree = |scale| ZoneTree::at_scale(WINDOW, [zone(ZoneKind::Part, small)], scale);
-        let p = Point { x: 110, y: 110 };
+        let p = point(110, 110);
         assert_eq!(tree(ZoneScale::new(100)).chain(p).len(), 2);
         assert_eq!(tree(ZoneScale::new(150)).chain(p).len(), 1);
         // A pane 8 px inside a 400 px panel: two levels at 100 % (6 px), one at 150 % (9 px).
@@ -1780,7 +1777,7 @@ mod tests {
                 scale,
             )
         };
-        let p = Point { x: 300, y: 300 };
+        let p = point(300, 300);
         assert_eq!(tree(ZoneScale::new(100)).chain(p).len(), 3);
         assert_eq!(tree(ZoneScale::new(150)).chain(p).len(), 2);
         // The same rules on a chain built per hit test.
@@ -1798,33 +1795,13 @@ mod tests {
     fn zone_part_overflowing_its_parent_is_clipped() {
         let raw = [
             // 0: List pane inside the window.
-            RawPart {
-                rect: rect(100, 100, 500, 600),
-                parent: None,
-                control: 50_008,
-                skip: false,
-            },
+            raw_part(rect(100, 100, 500, 600), None, 50_008),
             // 1: Message row overflowing right and bottom out of the list.
-            RawPart {
-                rect: rect(100, 550, 900, 650),
-                parent: Some(0),
-                control: 50_007,
-                skip: false,
-            },
+            raw_part(rect(100, 550, 900, 650), Some(0), 50_007),
             // 2: Scrolled-out row completely below the list (still inside the window).
-            RawPart {
-                rect: rect(100, 650, 500, 700),
-                parent: Some(0),
-                control: 50_007,
-                skip: false,
-            },
+            raw_part(rect(100, 650, 500, 700), Some(0), 50_007),
             // 3: Sliver that clips to 400x3 (< 6 px tall) and must be dropped.
-            RawPart {
-                rect: rect(100, 597, 500, 640),
-                parent: Some(0),
-                control: 50_007,
-                skip: false,
-            },
+            raw_part(rect(100, 597, 500, 640), Some(0), 50_007),
             // 4: Offscreen container whose child must also be skipped.
             RawPart {
                 rect: rect(600, 100, 900, 400),
@@ -1832,12 +1809,7 @@ mod tests {
                 control: 50_026,
                 skip: true,
             },
-            RawPart {
-                rect: rect(620, 120, 800, 200),
-                parent: Some(4),
-                control: 50_000,
-                skip: false,
-            },
+            raw_part(rect(620, 120, 800, 200), Some(4), 50_000),
         ];
         let clipped = clip_parts_to_ancestors(WINDOW, &raw);
         assert_eq!(clipped.len(), 2, "list and clipped row only");
@@ -1872,24 +1844,12 @@ mod tests {
         ));
         assert_eq!(out, vec![rect(0, 0, 600, 800), rect(0, 0, 1000, 400)]);
         assert_eq!(
-            occlude_rect_at(
-                WINDOW,
-                Point { x: 200, y: 200 },
-                &corner,
-                false,
-                &mut scratch
-            ),
+            occlude_rect_at(WINDOW, point(200, 200), &corner, false, &mut scratch),
             Some(rect(0, 0, 600, 800)),
             "in both strips: larger wins"
         );
         assert_eq!(
-            occlude_rect_at(
-                WINDOW,
-                Point { x: 800, y: 200 },
-                &corner,
-                false,
-                &mut scratch
-            ),
+            occlude_rect_at(WINDOW, point(800, 200), &corner, false, &mut scratch),
             Some(rect(0, 0, 1000, 400)),
             "in top leg only: top strip wins"
         );
@@ -1905,13 +1865,7 @@ mod tests {
         ));
         assert!(out.is_empty(), "less than a third visible is dropped");
         assert_eq!(
-            occlude_rect_at(
-                row,
-                Point { x: 150, y: 230 },
-                &heavy_cover,
-                false,
-                &mut scratch
-            ),
+            occlude_rect_at(row, point(150, 230), &heavy_cover, false, &mut scratch),
             None
         );
     }
@@ -1922,13 +1876,6 @@ mod tests {
         // items 4 px apart and a 48 px button 6 px under the pane, in a larger container.
         // Moving the pointer straight down over them lit the pane (or the container) for
         // one frame in every gap: row, pane, next row, a twitch at each crossing.
-        let part = |r: Rect, control: u16| Zone {
-            rect: r,
-            kind: ZoneKind::Part,
-            depth: 0,
-            raw_depth: 0,
-            control,
-        };
         let window = rect(1025, 0, 3840, 2114);
         let container = rect(1767, 489, 2151, 1695);
         let pane = rect(1767, 621, 2150, 1629);
@@ -1953,7 +1900,7 @@ mod tests {
         let mut level = ZoneLevel::default();
         let mut lit = Vec::new();
         for y in 1400..1680 {
-            let mut chain = tree.chain(Point { x: 1910, y });
+            let mut chain = tree.chain(point(1910, y));
             let pick = level.build(&mut chain, ZoneScale::new(150)).map(|z| z.rect);
             if lit.last() != Some(&pick) {
                 lit.push(pick);
@@ -1965,7 +1912,7 @@ mod tests {
             "each gap belongs to the nearest row, never the pane"
         );
         // Far from every row, the pane itself still lights.
-        let mut chain = tree.chain(Point { x: 1910, y: 900 });
+        let mut chain = tree.chain(point(1910, 900));
         assert_eq!(
             level.build(&mut chain, ZoneScale::new(150)).map(|z| z.rect),
             Some(pane)
@@ -1978,24 +1925,18 @@ mod tests {
         // a toolbar with no bounds whose contents keep stale bounds across the bottom of
         // the address field. Cut to the band, they lay over the field's lower rows.
         // A plain wrapper with no bounds still passes its clip down.
-        let raw = |rect, parent, control| RawPart {
-            rect,
-            parent,
-            control,
-            skip: false,
-        };
         let edit = rect(327, 192, 1814, 228);
         let parts = [
-            raw(rect(131, 120, 2030, 240), None, 50_033),
-            raw(rect(131, 180, 2030, 240), Some(0), 50_021),
-            raw(rect(245, 186, 1862, 234), Some(1), 50_026),
-            raw(edit, Some(2), 50_004),
-            raw(Rect::default(), Some(0), 50_021),
-            raw(rect(140, 219, 188, 261), Some(4), 50_021),
-            raw(rect(437, 219, 1040, 261), Some(4), 50_020),
-            raw(rect(1046, 219, 1240, 261), Some(4), 50_005),
-            raw(Rect::default(), Some(1), 50_033),
-            raw(rect(1868, 186, 1916, 234), Some(8), 50_000),
+            raw_part(rect(131, 120, 2030, 240), None, 50_033),
+            raw_part(rect(131, 180, 2030, 240), Some(0), 50_021),
+            raw_part(rect(245, 186, 1862, 234), Some(1), 50_026),
+            raw_part(edit, Some(2), 50_004),
+            raw_part(Rect::default(), Some(0), 50_021),
+            raw_part(rect(140, 219, 188, 261), Some(4), 50_021),
+            raw_part(rect(437, 219, 1040, 261), Some(4), 50_020),
+            raw_part(rect(1046, 219, 1240, 261), Some(4), 50_005),
+            raw_part(Rect::default(), Some(1), 50_033),
+            raw_part(rect(1868, 186, 1916, 234), Some(8), 50_000),
         ];
         let window = rect(129, 120, 2031, 1641);
         let zones = clip_parts_to_ancestors(window, &parts);
@@ -2013,7 +1954,7 @@ mod tests {
         let tree = ZoneTree::at_scale(window, zones, scale);
         for y in edit.top..edit.bottom {
             for x in [500, 1100] {
-                let mut chain = tree.chain(Point { x, y });
+                let mut chain = tree.chain(point(x, y));
                 let picked = ZoneLevel::default().build(&mut chain, scale);
                 assert_eq!(picked.map(|z| z.rect), Some(edit), "at ({x}, {y})");
             }
@@ -2026,13 +1967,7 @@ mod tests {
         // panel and, 6 px under it, a footer bar of 48 px icons 6 px apart, the bar as tall
         // as the icons. Sliding along the icons lit the bar between each two; leaving the
         // panel for the footer lit the whole sidebar: the outline grew and shrank back.
-        let part = |r: Rect| Zone {
-            rect: r,
-            kind: ZoneKind::Part,
-            depth: 0,
-            raw_depth: 0,
-            control: 50_000,
-        };
+        let button = |r| part(r, 50_000);
         let window = rect(0, 0, 3021, 2088);
         let sidebar = rect(0, 0, 384, 2088);
         let panel = rect(0, 132, 383, 2022);
@@ -2046,9 +1981,9 @@ mod tests {
         ];
         let tree = ZoneTree::at_scale(
             window,
-            [part(sidebar), part(panel), part(row), part(bar)]
+            [button(sidebar), button(panel), button(row), button(bar)]
                 .into_iter()
-                .chain(icons.iter().map(|&r| part(r))),
+                .chain(icons.iter().map(|&r| button(r))),
             ZoneScale::new(150),
         );
         let mut level = ZoneLevel::default();
@@ -2063,10 +1998,10 @@ mod tests {
             }
             lit
         };
-        let along = sweep(&mut (20..215).map(|x| Point { x, y: 2052 }));
+        let along = sweep(&mut (20..215).map(|x| point(x, 2052)));
         let want: Vec<Option<Rect>> = icons.iter().map(|&r| Some(r)).collect();
         assert_eq!(along, want, "icon to icon, never the bar between them");
-        let down = sweep(&mut (1990..2086).map(|y| Point { x: 90, y }));
+        let down = sweep(&mut (1990..2086).map(|y| point(90, y)));
         assert_eq!(
             down,
             vec![Some(row), Some(icons[1])],
@@ -2080,13 +2015,6 @@ mod tests {
         // group's right edge. Right of the group, a pixel within the bridge lights what the
         // group's own edge pixel lights, the button, so leaving the button lights the page
         // next and never the 1315 x 1162 group for a 13 px band in between.
-        let part = |r: Rect, control: u16| Zone {
-            rect: r,
-            kind: ZoneKind::Part,
-            depth: 0,
-            raw_depth: 0,
-            control,
-        };
         let scale = ZoneScale::new(150);
         let doc = rect(131, 240, 2030, 1640);
         let group = rect(423, 240, 1738, 1402);
@@ -2103,7 +2031,7 @@ mod tests {
         );
         let mut level = ZoneLevel::default();
         let mut pick = |x: i32| {
-            let mut chain = tree.chain(Point { x, y: 280 });
+            let mut chain = tree.chain(point(x, 280));
             level.build(&mut chain, scale).map(|z| z.rect)
         };
         assert_eq!(pick(1737), Some(button), "the group's edge pixel");
@@ -2119,12 +2047,6 @@ mod tests {
 
     #[test]
     fn equal_area_button_under_empty_wrapper_beats_identical_sibling_pane() {
-        let raw = |rect, parent, control| RawPart {
-            rect,
-            parent,
-            control,
-            skip: false,
-        };
         let btn = rect(100, 100, 140, 132);
         // 40x32 Button under an empty wrapper, followed by an identical sibling Pane.
         // Both emit at depth 1 after the empty wrapper is dropped; the equal-area merge
@@ -2132,9 +2054,9 @@ mod tests {
         let parts = clip_parts_to_ancestors(
             WINDOW,
             &[
-                raw(Rect::default(), None, 50_033),
-                raw(btn, Some(0), 50_000),
-                raw(btn, None, 50_033),
+                raw_part(Rect::default(), None, 50_033),
+                raw_part(btn, Some(0), 50_000),
+                raw_part(btn, None, 50_033),
             ],
         );
         assert_eq!(parts.len(), 2);
@@ -2143,7 +2065,7 @@ mod tests {
 
         let scale = ZoneScale::new(100);
         let tree = ZoneTree::at_scale(WINDOW, parts, scale);
-        let mut chain = tree.chain(Point { x: 120, y: 116 });
+        let mut chain = tree.chain(point(120, 116));
         assert_eq!(chain.len(), 2);
         assert_eq!(
             chain[1].control, 50_000,
@@ -2157,24 +2079,20 @@ mod tests {
 
     #[test]
     fn equal_area_pane_wrapping_progress_bar_keeps_progress_bar_wheel_only() {
-        let raw = |rect, parent, control| RawPart {
-            rect,
-            parent,
-            control,
-            skip: false,
-        };
         let bar = rect(100, 100, 300, 124);
         // 200x24 Pane wrapping an identical ProgressBar: the deeper ProgressBar must win
         // the equal-area merge and stay wheel-only instead of letting the Pane light by default.
-        let parts =
-            clip_parts_to_ancestors(WINDOW, &[raw(bar, None, 50_033), raw(bar, Some(0), 50_012)]);
+        let parts = clip_parts_to_ancestors(
+            WINDOW,
+            &[raw_part(bar, None, 50_033), raw_part(bar, Some(0), 50_012)],
+        );
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].depth, 1);
         assert_eq!(parts[1].depth, 2);
 
         let scale = ZoneScale::new(100);
         let tree = ZoneTree::at_scale(WINDOW, parts, scale);
-        let mut chain = tree.chain(Point { x: 200, y: 112 });
+        let mut chain = tree.chain(point(200, 112));
         assert_eq!(chain.len(), 2);
         assert_eq!(
             chain[1].control, 50_012,
@@ -2191,12 +2109,9 @@ mod tests {
 
     #[test]
     fn identical_text_sibling_does_not_promote_earlier_button_over_overlapping_button() {
-        let part = |rect, control| Zone {
-            rect,
-            kind: ZoneKind::Part,
+        let sibling = |rect, control| Zone {
             depth: 1,
-            raw_depth: 0,
-            control,
+            ..part(rect, control)
         };
         let btn_a = rect(100, 100, 200, 140);
         let btn_b = rect(150, 100, 250, 140);
@@ -2207,20 +2122,20 @@ mod tests {
         let tree = ZoneTree::at_scale(
             WINDOW,
             [
-                part(btn_a, 50_000),
-                part(btn_b, 50_000),
-                part(btn_a, 50_020),
+                sibling(btn_a, 50_000),
+                sibling(btn_b, 50_000),
+                sibling(btn_a, 50_020),
             ],
             scale,
         );
-        let mut overlap = tree.chain(Point { x: 175, y: 120 });
+        let mut overlap = tree.chain(point(175, 120));
         let picked = ZoneLevel::default().build(&mut overlap, scale);
         assert_eq!(
             picked.map(|z| z.rect),
             Some(btn_b),
             "Button B must keep hover in the overlap with Button A"
         );
-        let mut a_only = tree.chain(Point { x: 125, y: 120 });
+        let mut a_only = tree.chain(point(125, 120));
         let picked_a = ZoneLevel::default().build(&mut a_only, scale);
         assert_eq!(picked_a.map(|z| z.rect), Some(btn_a));
         assert_eq!(picked_a.map(|z| z.control), Some(50_000));
@@ -2228,12 +2143,6 @@ mod tests {
 
     #[test]
     fn near_outer_pane_keeps_button_under_empty_wrapper_over_identical_sibling_pane() {
-        let raw = |rect, parent, control| RawPart {
-            rect,
-            parent,
-            control,
-            skip: false,
-        };
         let outer = rect(99, 99, 141, 133); // 42x34
         let inner = rect(100, 100, 140, 132); // 40x32, near outer (1 px per edge)
         // A 42x34 Pane containing a 40x32 Button under an empty wrapper plus an identical
@@ -2242,10 +2151,10 @@ mod tests {
         let parts = clip_parts_to_ancestors(
             WINDOW,
             &[
-                raw(outer, None, 50_033),
-                raw(Rect::default(), Some(0), 50_033),
-                raw(inner, Some(1), 50_000),
-                raw(inner, Some(0), 50_033),
+                raw_part(outer, None, 50_033),
+                raw_part(Rect::default(), Some(0), 50_033),
+                raw_part(inner, Some(1), 50_000),
+                raw_part(inner, Some(0), 50_033),
             ],
         );
         assert_eq!(parts.len(), 3);
@@ -2255,7 +2164,7 @@ mod tests {
 
         let scale = ZoneScale::new(100);
         let tree = ZoneTree::at_scale(WINDOW, parts, scale);
-        let mut chain = tree.chain(Point { x: 120, y: 116 });
+        let mut chain = tree.chain(point(120, 116));
         assert_eq!(chain.len(), 2);
         assert_eq!(chain[1].rect, outer);
         assert_eq!(
@@ -2270,24 +2179,20 @@ mod tests {
 
     #[test]
     fn equal_area_progress_bar_followed_by_identical_sibling_pane_lights_pane_on_hover() {
-        let raw = |rect, parent, control| RawPart {
-            rect,
-            parent,
-            control,
-            skip: false,
-        };
         let bar = rect(100, 100, 300, 124); // 200x24
         // An ordinary 200x24 ProgressBar followed by an identical sibling Pane at the same
         // raw depth: pre-f90343d8 lets the later sibling Pane win the merge and light on hover.
-        let parts =
-            clip_parts_to_ancestors(WINDOW, &[raw(bar, None, 50_012), raw(bar, None, 50_033)]);
+        let parts = clip_parts_to_ancestors(
+            WINDOW,
+            &[raw_part(bar, None, 50_012), raw_part(bar, None, 50_033)],
+        );
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].depth, 1);
         assert_eq!(parts[1].depth, 1);
 
         let scale = ZoneScale::new(100);
         let tree = ZoneTree::at_scale(WINDOW, parts, scale);
-        let mut chain = tree.chain(Point { x: 200, y: 112 });
+        let mut chain = tree.chain(point(200, 112));
         assert_eq!(chain.len(), 2);
         assert_eq!(
             chain[1].control, 50_033,

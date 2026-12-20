@@ -24,10 +24,7 @@ fn enter_starts_keyboard_selection_and_the_arrows_then_move_it_not_the_pointer()
     // magnifier on.
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_selection_magnifier(snip_settings::MagnifierMode::Ctrl);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, false)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().pointer_now = || POINTER.get();
     // Before Enter an arrow nudges the pointer.
@@ -124,9 +121,7 @@ fn with_a_shape_selected_the_arrows_edit_it_before_anything_else() {
     let shapes = toolbar_button(&overlay, ControlId::Shapes);
     overlay.state.borrow_mut().on_down(shapes);
     overlay.state.borrow_mut().on_up(shapes);
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_move(at(500, 400), true);
-    overlay.state.borrow_mut().on_up(at(500, 400));
+    pointer_drag(&overlay, at(300, 300), at(500, 400));
     settle_frames(&mut overlay);
     assert_eq!(objects(&overlay), 1);
     let (x, y) = shape_corner(&overlay);
@@ -161,8 +156,7 @@ fn with_a_shape_selected_the_arrows_edit_it_before_anything_else() {
 fn standing_overlay(mode: Mode) -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_selection_magnifier(snip_settings::MagnifierMode::Ctrl);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay.show(frozen, Vec::new(), mode, true).unwrap();
+    show_grey(&mut overlay, &layout, mode, true);
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().pointer_now = || POINTER.get();
     overlay.state.borrow_mut().on_down(at(300, 300));

@@ -37,3 +37,21 @@ pub use zones::{
     OccludeScratch, RawPart, Zone, ZoneKind, ZoneLevel, ZoneScale, ZoneTree,
     clip_parts_to_ancestors, occlude_rect_at, occlude_rects, zone_large_enough,
 };
+
+#[cfg(test)]
+mod fixtures {
+    use super::{Point, Rect};
+
+    pub(super) fn point(x: i32, y: i32) -> Point {
+        Point { x, y }
+    }
+
+    pub(super) fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+}

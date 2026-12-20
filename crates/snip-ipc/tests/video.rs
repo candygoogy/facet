@@ -298,6 +298,9 @@ fn quiet_game_reads_as_false_when_absent_and_roundtrips_true() {
         },
     })
     .unwrap();
+    assert_eq!(start["job"]["target"]["type"], "Zone");
+    assert_eq!(start["job"]["from_start_bar"], true);
+    assert_eq!(start["job"]["bar_reveal_delay_ms"], 0);
     assert_eq!(start["job"]["quiet_game"], true);
     let body_true = serde_json::to_vec(&start).unwrap();
     let VideoRequest::Start { job: read_true } = VideoProtocol::decode_request(&body_true).unwrap()

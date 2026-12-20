@@ -18,14 +18,9 @@ fn toolbar_overlay() -> Overlay {
 fn toolbar_overlay_pins(pins: bool) -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_pins(pins);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show(frozen, Vec::new(), Mode::Rectangle, true)
-        .unwrap();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     settle_frames(&mut overlay);
-    overlay.state.borrow_mut().on_down(at(200, 200));
-    overlay.state.borrow_mut().on_move(at(800, 600), true);
-    overlay.state.borrow_mut().on_up(at(800, 600));
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
     settle_frames(&mut overlay);
     overlay
 }

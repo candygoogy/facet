@@ -12,22 +12,25 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Point, Rect, WindowInfo, Zone, ZoneKind, ZoneScale, ZoneTree};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, FindWindowExW, GWL_STYLE, GetClassNameW, GetParent, GetWindowLongW,
-    GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, WS_VISIBLE,
+    EnumChildWindows, FindWindowExW, GWL_STYLE, GetClassNameW, GetParent, GetSystemMetrics,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, SM_CMONITORS,
+    WS_VISIBLE,
 };
 use windows::core::{BOOL, w};
 
 use crate::LumaGrid;
 use crate::uia::{ReadError, Snapshot, View};
-use crate::windows::{frame_bounds, is_cloaked, is_shell_desktop, virtual_screen_bounds};
+use crate::windows::{
+    WindowFrame, WindowFrames, frame_bounds, is_cloaked, is_shell_desktop, virtual_screen_bounds,
+};
 use crate::zone_progress::{Progress, Reads, ZoneReport};
 
 /// The smallest child window offered, in pixels on each side.
@@ -265,7 +268,20 @@ enum Stage {
     Cards,
 }
 
+fn same_frame(expected: WindowFrame, current: Option<WindowFrame>) -> bool {
+    expected.thread != 0 && current == Some(expected)
+}
+
+fn still_at(id: u64, expected: WindowFrame) -> bool {
+    let h = hwnd_of(id);
+    same_frame(
+        expected,
+        window_rect(h).map(|raw| WindowFrame::read(h, raw)),
+    )
+}
+
 struct Job {
+    frame: Option<WindowFrame>,
     reads: Arc<Reads>,
     stage: Stage,
     /// Where this hover needs parts. Prefetch has no pointer yet.
@@ -278,6 +294,25 @@ struct Job {
     recompose: Option<Box<PanelLayout>>,
     /// Asked for ahead ([`ZoneSource::prefetch`]): taken only while no other request waits.
     ahead: bool,
+}
+
+impl Job {
+    fn current(&self) -> bool {
+        if let Some(frame) = self.frame {
+            return still_at(self.id, frame);
+        }
+        // A caller can supply its own list (e.g. Window mode). Without
+        // an original owner, require the visible frame to match, allowing
+        // only the clear margin of an already narrowed popup.
+        let hwnd = hwnd_of(self.id);
+        let Some(raw) = window_rect(hwnd) else {
+            return false;
+        };
+        let visible = frame_bounds(hwnd, raw);
+        visible == self.window
+            || (visible.intersect(&self.window) == Some(self.window)
+                && crate::windows::may_be_clear_margin(hwnd, raw, visible))
+    }
 }
 
 struct PanelJob {
@@ -298,7 +333,9 @@ fn panel_client(window: Rect, native: impl Iterator<Item = Zone>) -> Rect {
 }
 
 impl PanelJob {
-    fn detect(&self, window: Rect, scale: u32) -> Outcome {
+    fn detect(&self, window: Rect, placement: impl Into<Placement>) -> Outcome {
+        let placement = placement.into();
+        let scale = placement.scale;
         let client = panel_client(window, self.native.iter().copied());
         let panes = crate::panels::panels(&self.grid, self.bounds, client, scale, &self.above);
         if panes.is_empty() {
@@ -307,7 +344,7 @@ impl PanelJob {
         Box::new(PanelLayout {
             panes,
             native: self.native.clone(),
-            scale,
+            placement,
         })
         .place(window)
     }
@@ -318,7 +355,7 @@ impl PanelJob {
 struct PanelLayout {
     panes: Vec<Zone>,
     native: Arc<[Zone]>,
-    scale: u32,
+    placement: Placement,
 }
 
 impl PanelLayout {
@@ -344,7 +381,7 @@ impl PanelLayout {
             inferred.remove(&key(z));
         }
         let zones = self.panes.iter().chain(self.native.iter()).copied();
-        let tree = ZoneTree::at_scale(window, zones, ZoneScale::new(self.scale));
+        let tree = self.placement.tree(window, zones);
         let count = tree.zones().filter(|z| inferred.contains(&key(z))).count();
         Outcome::Panels(tree, count, self)
     }
@@ -366,6 +403,8 @@ enum Outcome {
     Panels(ZoneTree, usize, Box<PanelLayout>),
     /// A page and the area where the browser's own controls are still far away.
     Page(ZoneTree, Rect),
+    /// The window moved or was replaced during the read.
+    Stale,
     /// No new parts. Keep native and picture fallbacks during any idle retry.
     Nothing,
     /// Another hover took the idle slot. Keep the first result and allow
@@ -534,6 +573,13 @@ fn real_part(area: Rect, zone: &Zone) -> bool {
 /// whether an app exposes its layout. Chromium can have dozens of toolbar
 /// buttons before it exposes the first page control. Worker threads only.
 fn sparse(tree: &ZoneTree) -> bool {
+    sparse_interior(tree, false)
+}
+
+// Wheel-only controls still prove that a provider answered. Ignore them
+// only for the picture decision, without causing a cold-provider retry.
+fn sparse_interior(tree: &ZoneTree, for_panels: bool) -> bool {
+    let candidate = |z: &Zone| !for_panels || !z.wheel_only();
     let w = tree.window().rect;
     // Zones are placed largest first. No page surface can be smaller than
     // half the window (at least 7/8 of its width and 3/4 of its height).
@@ -544,12 +590,12 @@ fn sparse(tree: &ZoneTree) -> bool {
         .take_while(|z| u64::from(z.rect.width()) * u64::from(z.rect.height()) >= half)
         .find(|z| page_surface(w, z))
     {
-        return !has_useful_interior(tree.zones().filter_map(|z| {
+        return !has_useful_interior(tree.zones().filter(candidate).filter_map(|z| {
             let r = z.rect.intersect(&page.rect)?;
             (!fills_client(page.rect, r)).then_some((z, r))
         }));
     }
-    !has_useful_interior(tree.zones().skip(1).filter_map(|z| {
+    !has_useful_interior(tree.zones().skip(1).filter(candidate).filter_map(|z| {
         let r = z.rect;
         (r.bottom.abs_diff(w.top) > w.height() / 8
             && r.top.abs_diff(w.bottom) > w.height() / 8
@@ -571,6 +617,7 @@ pub struct ZoneSource {
     cache: IdMap<u64, Entry>,
     /// The top-level windows of this session, once listed.
     windows: Option<Vec<WindowInfo>>,
+    frames: Arc<OnceLock<WindowFrames>>,
     windows_asked: bool,
     lists: Sender<ListRequest>,
     progress: Arc<Progress>,
@@ -606,13 +653,9 @@ impl ZoneSource {
             std::thread::Builder::new()
                 .name("zones-list".into())
                 .spawn(move || {
-                    list_worker(
-                        requests,
-                        &done,
-                        &session,
-                        &popup_tx,
-                        crate::windows::window_snapshot_status,
-                    );
+                    list_worker(requests, &done, &session, &popup_tx, || {
+                        crate::windows::enumerate_windows(true)
+                    });
                 })?;
         }
         {
@@ -660,6 +703,7 @@ impl ZoneSource {
             wake: None,
             cache: IdMap::default(),
             windows: None,
+            frames: Arc::default(),
             windows_asked: false,
             lists,
             progress: Arc::default(),
@@ -753,6 +797,11 @@ impl ZoneSource {
         let session = self.session.load(Ordering::Relaxed);
         entry.hovered = true;
         let job = |stage: Stage, wake: &Option<Wake>| Job {
+            frame: self
+                .frames
+                .get()
+                .and_then(|frames| frames.get(&id))
+                .copied(),
             reads: entry.reads.clone(),
             stage,
             pointer: p,
@@ -815,6 +864,11 @@ impl ZoneSource {
         if self
             .parts
             .send(Job {
+                frame: self
+                    .frames
+                    .get()
+                    .and_then(|frames| frames.get(&id))
+                    .copied(),
                 reads: entry.reads.clone(),
                 stage: Stage::Parts,
                 pointer: None,
@@ -876,6 +930,7 @@ impl ZoneSource {
             return;
         };
         let job = Job {
+            frame: None,
             reads: Arc::default(),
             stage: Stage::Panels,
             pointer: None,
@@ -930,7 +985,15 @@ impl ZoneSource {
             let _ = progress.wake.set(wake.clone());
         }
         self.progress = progress.clone();
-        if self.lists.send(ListRequest { session, progress }).is_err() {
+        if self
+            .lists
+            .send(ListRequest {
+                session,
+                progress,
+                frames: self.frames.clone(),
+            })
+            .is_err()
+        {
             self.progress.failed.store(true, Ordering::Relaxed);
         }
     }
@@ -949,6 +1012,7 @@ impl ZoneSource {
 
     fn forget_windows(&mut self) {
         self.windows = None;
+        self.frames = Arc::default();
         self.progress = Arc::default();
         self.last_hover = None;
         self.popups.clear();
@@ -999,6 +1063,7 @@ impl ZoneSource {
             return;
         }
         let job = Job {
+            frame: None,
             reads: Arc::default(),
             stage: Stage::Cards,
             pointer: None,
@@ -1197,6 +1262,13 @@ impl ZoneSource {
                     }
                 }
                 (Stage::Children, _) => entry.children = State::Done,
+                (Stage::Parts | Stage::Browser, Outcome::Stale) => {
+                    // Preserve previously accepted levels. Wake the panel check
+                    // even if this was the last pending native source.
+                    entry.parts = State::Done;
+                    entry.parts_ahead = false;
+                    changed = true;
+                }
                 (Stage::Windows | Stage::Cards, _) => continue,
                 (
                     Stage::Parts | Stage::Browser,
@@ -1245,6 +1317,7 @@ impl ZoneSource {
                 ) => {
                     entry.parts = State::Done;
                     entry.parts_ahead = false;
+                    changed |= done.stage == Stage::Browser && entry.panel_input().is_some();
                 }
                 (Stage::Parts | Stage::Browser, Outcome::RetryOnHover) => {
                     // A page timeout can yield before publishing a first tree.
@@ -1288,6 +1361,7 @@ impl ZoneSource {
             {
                 layout.native = native.clone();
                 let job = Job {
+                    frame: None,
                     reads: entry.reads.clone(),
                     stage: Stage::Panels,
                     pointer: None,
@@ -1356,7 +1430,8 @@ impl Entry {
     fn panel_input(&self) -> Option<&Arc<[Zone]>> {
         let native = self.panel_native.as_ref()?;
         (self.children == State::Done
-            && self.parts == State::Done
+            && (self.parts == State::Done
+                || (self.page.is_some() && self.parts == State::NotAsked))
             && self.panels == State::NotAsked
             && self.window.width() >= 200
             && self.window.height() >= 120)
@@ -1382,10 +1457,45 @@ impl Entry {
     }
 }
 
-/// The level rules of the monitor holding most of `window`: the tree's levels are worked
-/// out once, as the zones arrive, at that monitor's scale.
-fn window_scale(window: Rect) -> ZoneScale {
-    ZoneScale::new(snip_win::scale_percent_of(window))
+/// Keep the majority scale for provider coordinate correction and pixel
+/// detection. Only placement and hit testing need the other displays.
+struct Placement {
+    scale: u32,
+    layout: Option<snip_geometry::Layout>,
+}
+
+impl From<u32> for Placement {
+    fn from(scale: u32) -> Self {
+        Self {
+            scale,
+            layout: None,
+        }
+    }
+}
+
+impl Placement {
+    fn live(window: Rect) -> Self {
+        let scale = snip_win::scale_percent_of(window);
+        // SAFETY: a read-only system metric. Keep the normal single-screen
+        // path free of monitor layout queries and allocations.
+        let layout = if unsafe { GetSystemMetrics(SM_CMONITORS) } > 1
+            && snip_win::monitor_bounds_of(window)
+                .is_none_or(|m| m.intersect(&window) != Some(window))
+        {
+            snip_win::monitors().ok()
+        } else {
+            None
+        };
+        Self { scale, layout }
+    }
+
+    fn tree(&self, window: Rect, zones: impl IntoIterator<Item = Zone> + Clone) -> ZoneTree {
+        let scale = ZoneScale::new(self.scale);
+        match &self.layout {
+            Some(layout) => ZoneTree::across_monitors(window, zones, layout.monitors(), scale),
+            None => ZoneTree::at_scale(window, zones, scale),
+        }
+    }
 }
 
 fn hwnd_of(id: u64) -> HWND {
@@ -1397,7 +1507,9 @@ fn hwnd_of(id: u64) -> HWND {
 /// for a newer one must be asked again if the pointer is still on its window).
 fn finish(done: &Sender<Done>, job: &Job, stage: Stage, outcome: Outcome) -> bool {
     let panel_native = match &outcome {
-        Outcome::Tree(tree) | Outcome::Partial(tree) if stage != Stage::Panels && sparse(tree) => {
+        Outcome::Tree(tree) | Outcome::Partial(tree) | Outcome::Page(tree, _)
+            if stage != Stage::Panels && sparse_interior(tree, true) =>
+        {
             Some((
                 tree.zones().skip(1).collect(),
                 stage != Stage::Children && has_real_parts(tree),
@@ -1422,6 +1534,7 @@ fn finish(done: &Sender<Done>, job: &Job, stage: Stage, outcome: Outcome) -> boo
 }
 
 struct ListRequest {
+    frames: Arc<OnceLock<WindowFrames>>,
     session: u64,
     progress: Arc<Progress>,
 }
@@ -1458,17 +1571,18 @@ fn list_worker(
     done: &Sender<Done>,
     session: &AtomicU64,
     popups: &Sender<(ListRequest, crate::Hug)>,
-    mut enumerate: impl FnMut() -> (Vec<WindowInfo>, Option<crate::Hug>, bool),
+    mut enumerate: impl FnMut() -> (Vec<WindowInfo>, Option<crate::Hug>, bool, WindowFrames),
 ) {
     for req in requests {
         if req.session != session.load(Ordering::Relaxed) {
             continue;
         }
         let _ = req.progress.started.set(Instant::now());
-        let (list, mut hug, ok) = enumerate();
+        let (list, mut hug, ok, frames) = enumerate();
         if req.session != session.load(Ordering::Relaxed) {
             continue;
         }
+        let _ = req.frames.set(frames);
         let cards = hug.as_mut().map(crate::Hug::take_cards).unwrap_or_default();
         let pending = hug.as_ref().map(|h| h.asked.clone()).unwrap_or_default();
         let _ =
@@ -1502,7 +1616,12 @@ fn popup_worker(
         }
         busy.store(true, Ordering::Relaxed);
         let _ = req.progress.popup_start.set(Instant::now());
-        let narrowed = read(hug, &req);
+        let mut narrowed = read(hug, &req);
+        if let Some(frames) = req.frames.get() {
+            narrowed
+                .0
+                .retain(|&(id, _)| frames.get(&id).is_none_or(|&frame| still_at(id, frame)));
+        }
         busy.store(false, Ordering::Relaxed);
         let _ = req
             .progress
@@ -1536,7 +1655,7 @@ fn children_worker(jobs: &Receiver<Job>, done: &Sender<Done>, session: &AtomicU6
                     picture.bounds,
                 ))
             } else {
-                picture.detect(job.window, snip_win::scale_percent_of(job.window))
+                picture.detect(job.window, Placement::live(job.window))
             };
             if job.session == session.load(Ordering::Relaxed)
                 && !finish(done, &job, job.stage, outcome)
@@ -1545,8 +1664,12 @@ fn children_worker(jobs: &Receiver<Job>, done: &Sender<Done>, session: &AtomicU6
             }
             continue;
         }
-        let zones = child_zones_in(hwnd_of(job.id), job.window);
-        let tree = ZoneTree::at_scale(job.window, zones, window_scale(job.window));
+        let mut zones = child_zones_in(hwnd_of(job.id), job.window);
+        if !job.current() {
+            // A bare child tree still enables the frozen picture fallback.
+            zones.clear();
+        }
+        let tree = Placement::live(job.window).tree(job.window, zones.iter().copied());
         if !finish(done, &job, Stage::Children, Outcome::Tree(tree)) {
             return;
         }
@@ -1613,7 +1736,7 @@ struct BrowserPage {
     bounds: Rect,
     zones: Vec<Zone>,
     native_count: usize,
-    scale: u32,
+    placement: Placement,
 }
 
 impl BrowserPage {
@@ -1630,19 +1753,20 @@ impl BrowserPage {
         if controls.is_empty() {
             return None;
         }
-        crate::bands::top(window, &mut controls, self.scale, Some(self.bounds.top));
+        crate::bands::top(
+            window,
+            &mut controls,
+            self.placement.scale,
+            Some(self.bounds.top),
+        );
         // As in a whole-window tree: child windows, then the controls above them.
         let (native, page) = self.zones.split_at(self.native_count);
         let zones = native
             .iter()
             .copied()
-            .chain(controls)
+            .chain(controls.iter().copied())
             .chain(page.iter().copied());
-        Some(ZoneTree::at_scale(
-            window,
-            zones,
-            ZoneScale::new(self.scale),
-        ))
+        Some(self.placement.tree(window, zones))
     }
 }
 
@@ -1650,6 +1774,7 @@ impl BrowserPage {
 /// the other windows asked for ahead.
 fn queue_browser(ahead: &mut VecDeque<Job>, page: &Job) {
     ahead.push_front(Job {
+        frame: page.frame,
         reads: page.reads.clone(),
         stage: Stage::Browser,
         pointer: None,
@@ -1692,7 +1817,8 @@ fn browser_page(
         }
     }
     let renderer = renderer.ok_or(ReadError::Unavailable)?;
-    let scale = snip_win::scale_percent_of(window);
+    let placement = Placement::live(window);
+    let scale = placement.scale;
     let area = window_rect(renderer)
         .and_then(|r| r.intersect(&window))
         .ok_or(ReadError::Unavailable)?;
@@ -1743,7 +1869,7 @@ fn browser_page(
         });
     }
     zones.extend(parts);
-    let tree = ZoneTree::at_scale(window, zones.iter().copied(), ZoneScale::new(scale));
+    let tree = placement.tree(window, zones.iter().copied());
     (!sparse(&tree))
         .then_some((
             tree,
@@ -1752,7 +1878,7 @@ fn browser_page(
                 bounds,
                 zones,
                 native_count,
-                scale,
+                placement,
             },
         ))
         .ok_or(ReadError::Unavailable)
@@ -1915,13 +2041,55 @@ fn renderer_sparse(area: Rect, parts: &[Zone], occluders: &[Rect]) -> bool {
 fn adds_levels(
     window: Rect,
     native: &[Zone],
-    scale: ZoneScale,
+    placement: &Placement,
     previous: &[Zone],
     next: &[Zone],
 ) -> bool {
     if next.is_empty() {
         return false;
     }
+    let Some(layout) = &placement.layout else {
+        return level_change(
+            window,
+            native,
+            ZoneScale::new(placement.scale),
+            |_| true,
+            previous,
+            next,
+        ) == Some(true);
+    };
+    // A gain on either display counts, but neither can lose a target.
+    let mut improved = false;
+    for monitor in layout
+        .monitors()
+        .iter()
+        .filter(|m| m.bounds.intersect(&window).is_some())
+    {
+        let visible = |r: Rect| r.intersect(&monitor.bounds).is_some();
+        let Some(gain) = level_change(
+            window,
+            native,
+            ZoneScale::new(monitor.scale_percent),
+            visible,
+            previous,
+            next,
+        ) else {
+            return false;
+        };
+        improved |= gain;
+    }
+    improved
+}
+
+// None means an existing target would be lost.
+fn level_change(
+    window: Rect,
+    native: &[Zone],
+    scale: ZoneScale,
+    visible: impl Fn(Rect) -> bool,
+    previous: &[Zone],
+    next: &[Zone],
+) -> Option<bool> {
     // Sparsity decides whether to retry, not which levels can be picked.
     // Even a bare Document can narrow the client for the only pane scan.
     let levels = |parts: &[Zone]| {
@@ -1931,17 +2099,15 @@ fn adds_levels(
         let bounds = tree
             .zones()
             .skip(1)
+            .filter(|z| visible(z.rect))
             .map(|z| (z.rect, scale.worth_default(&z)))
             .collect::<HashMap<_, _>>();
         (bounds, client)
     };
     let (mut next, client) = levels(next);
-    if next.is_empty() {
-        return false;
-    }
     let (previous, old_client) = levels(previous);
     if next.len() < previous.len() {
-        return false;
+        return None;
     }
     let mut improved = next.len() > previous.len()
         || (client != old_client && client.intersect(&old_client) == Some(client));
@@ -1951,7 +2117,7 @@ fn adds_levels(
     let mut missing = Vec::new();
     for (rect, was_default) in previous {
         match next.remove(&rect) {
-            Some(false) if was_default => return false,
+            Some(false) if was_default => return None,
             Some(now_default) => improved |= now_default && !was_default,
             None => missing.push((rect, was_default)),
         }
@@ -1978,13 +2144,11 @@ fn adds_levels(
                     order(r),
                 )
             });
-        let Some((&matched, &now_default)) = best else {
-            return false;
-        };
+        let (&matched, &now_default) = best?;
         improved |= now_default && !was_default;
         next.remove(&matched);
     }
-    improved
+    Some(improved)
 }
 
 /// Original inputs for a WebView that answered before its host did.
@@ -2030,7 +2194,7 @@ fn snapshot_window_parts<Yield, F>(
     kind: WindowKind,
     window: Rect,
     clip: Rect,
-    scale: u32,
+    placement: impl Into<Placement>,
     zones: &mut Vec<Zone>,
     renderers: &[(HWND, Rect)],
     start: Instant,
@@ -2048,6 +2212,8 @@ where
         Instant,
     ) -> (Result<Snapshot<Zone>, ReadError>, Instant),
 {
+    let placement = placement.into();
+    let scale = placement.scale;
     let view = match kind {
         WindowKind::Chromium | WindowKind::Taskbar => View::Groups,
         WindowKind::Other => View::Controls,
@@ -2196,7 +2362,7 @@ where
         crate::bands::top(window, zones, scale, None);
     }
     WindowSnapshot::Done {
-        tree: ZoneTree::at_scale(window, zones.iter().copied(), ZoneScale::new(scale)),
+        tree: placement.tree(window, zones.iter().copied()),
         host_retry,
         host_truncated,
         embedded_incomplete,
@@ -2205,13 +2371,16 @@ where
 }
 
 trait PartsEnv {
+    fn current(&self, job: &Job) -> bool {
+        job.current()
+    }
     fn track(&mut self, _reads: &Arc<Reads>) {}
     fn has_client(&self) -> bool;
     fn remake_client(&mut self);
     fn skip_window(&mut self, hwnd: HWND) -> bool;
     fn clip(&mut self, window: Rect) -> Rect;
     fn window_kind(&mut self, hwnd: HWND) -> WindowKind;
-    fn scale(&mut self, window: Rect) -> u32;
+    fn placement(&mut self, window: Rect) -> Placement;
     fn children_and_renderers(
         &mut self,
         hwnd: HWND,
@@ -2272,8 +2441,8 @@ impl PartsEnv for LivePartsEnv {
         window_kind(hwnd)
     }
 
-    fn scale(&mut self, window: Rect) -> u32 {
-        snip_win::scale_percent_of(window)
+    fn placement(&mut self, window: Rect) -> Placement {
+        Placement::live(window)
     }
 
     fn children_and_renderers(
@@ -2403,7 +2572,7 @@ fn parts_worker_with<E: PartsEnv>(
                         hwnd,
                         clip,
                         page.native(),
-                        page.scale,
+                        page.placement.scale,
                         View::Browser(page.bounds),
                         deadline,
                     )
@@ -2417,6 +2586,7 @@ fn parts_worker_with<E: PartsEnv>(
             // A transient background failure is retried when the pointer nears the
             // controls; a failed one then leaves the page as it is.
             let outcome = match tree {
+                _ if !env.current(&job) => Outcome::Stale,
                 Some(tree) => Outcome::Tree(tree),
                 None if job.ahead && !denied && pages.contains_key(&key) => Outcome::Later,
                 None => Outcome::Nothing,
@@ -2433,7 +2603,8 @@ fn parts_worker_with<E: PartsEnv>(
             let mut outcome = Outcome::Nothing;
             if env.has_client() && !env.skip_window(hwnd) {
                 let deadline = env.now() + crate::uia::DEADLINE;
-                let scale = env.scale(job.window);
+                let placement = env.placement(job.window);
+                let scale = placement.scale;
                 let host = env
                     .snapshot_one(hwnd, clip, &saved.native, scale, View::Controls, deadline)
                     .ok()
@@ -2459,7 +2630,7 @@ fn parts_worker_with<E: PartsEnv>(
                             || adds_levels(
                                 job.window,
                                 &saved.native,
-                                ZoneScale::new(scale),
+                                &placement,
                                 previous,
                                 &sub.parts,
                             )
@@ -2469,15 +2640,16 @@ fn parts_worker_with<E: PartsEnv>(
                         }
                     }
                 }
-                if improved {
+                if !env.current(&job) {
+                    outcome = Outcome::Stale;
+                } else if improved {
                     let mut zones = saved.native;
                     if let Some(host) = host {
                         zones.extend(host.parts);
                     }
                     zones.extend(saved.renderers.into_iter().rev().flatten());
                     crate::bands::top(job.window, &mut zones, scale, None);
-                    outcome =
-                        Outcome::Tree(ZoneTree::at_scale(job.window, zones, ZoneScale::new(scale)));
+                    outcome = Outcome::Tree(placement.tree(job.window, zones.iter().copied()));
                 }
             }
             if job.session == session.load(Ordering::Relaxed)
@@ -2503,6 +2675,12 @@ fn parts_worker_with<E: PartsEnv>(
                 continue;
             }
             if let Ok((tree, page, inputs)) = page {
+                if !env.current(&job) {
+                    if !finish(done, &job, Stage::Parts, Outcome::Stale) {
+                        return;
+                    }
+                    continue;
+                }
                 if !finish(done, &job, Stage::Parts, Outcome::Page(tree, page)) {
                     return;
                 }
@@ -2530,7 +2708,8 @@ fn parts_worker_with<E: PartsEnv>(
             }
             let start = env.now();
             let deadline = start + crate::uia::DEADLINE;
-            let scale = env.scale(job.window);
+            let placement = env.placement(job.window);
+            let scale = placement.scale;
             let (mut zones, renderers) = env.children_and_renderers(hwnd, job.window, kind);
             let mut disconnected = false;
             let mut promoted = false;
@@ -2540,7 +2719,7 @@ fn parts_worker_with<E: PartsEnv>(
                 kind,
                 job.window,
                 clip,
-                scale,
+                placement,
                 &mut zones,
                 &renderers,
                 start,
@@ -2612,6 +2791,12 @@ fn parts_worker_with<E: PartsEnv>(
             return;
         };
         if job.session != session.load(Ordering::Relaxed) {
+            continue;
+        }
+        if !env.current(&job) {
+            if !finish(done, &job, Stage::Parts, Outcome::Stale) {
+                return;
+            }
             continue;
         }
         // Demand gets the same saved renderer layers as a promoted prefetch,
@@ -2743,6 +2928,12 @@ fn parts_worker_with<E: PartsEnv>(
             let Some((second, _)) = run_snapshot(env, &mut job, &mut queued, &mut ahead) else {
                 return;
             };
+            if !env.current(&job) {
+                if !finish(done, &job, Stage::Parts, Outcome::Stale) {
+                    return;
+                }
+                continue;
+            }
             if waiting_for_host {
                 let outcome = match second {
                     WindowSnapshot::Done { tree, .. } => Outcome::Tree(tree),
@@ -2801,6 +2992,7 @@ mod tests {
     use windows::core::{PCWSTR, w};
 
     use super::*;
+    use crate::fixtures::rect;
 
     fn part(control: u16, rect: Rect, depth: u16) -> Zone {
         Zone {
@@ -2809,6 +3001,13 @@ mod tests {
             control,
             depth,
             raw_depth: 0,
+        }
+    }
+
+    fn child_zone(rect: Rect) -> Zone {
+        Zone {
+            kind: ZoneKind::Child,
+            ..part(0, rect, 1)
         }
     }
 
@@ -2903,13 +3102,7 @@ mod tests {
         let t0 = Instant::now();
         let deadline = t0 + crate::uia::DEADLINE;
         let mut renderer_views = Vec::new();
-        let mut zones = vec![Zone {
-            rect: window,
-            kind: ZoneKind::Child,
-            depth: 1,
-            raw_depth: 0,
-            control: 0,
-        }];
+        let mut zones = vec![child_zone(window)];
         let WindowSnapshot::Done {
             tree,
             embedded_incomplete,
@@ -3257,6 +3450,7 @@ mod tests {
     }
 
     struct FakePartsEnv<F> {
+        frame: Option<WindowFrame>,
         chromium: Option<u64>,
         failure: ReadError,
         capped: Option<u64>,
@@ -3272,6 +3466,7 @@ mod tests {
     impl<F> FakePartsEnv<F> {
         fn new(on_snapshot: F) -> Self {
             Self {
+                frame: None,
                 chromium: None,
                 failure: ReadError::Unavailable,
                 capped: None,
@@ -3289,6 +3484,10 @@ mod tests {
     where
         F: FnMut(&mut Instant, HWND, Rect, Instant) -> Option<Vec<Zone>>,
     {
+        fn current(&self, job: &Job) -> bool {
+            job.frame.is_none_or(|frame| same_frame(frame, self.frame))
+        }
+
         fn has_client(&self) -> bool {
             self.client_failures.is_none()
         }
@@ -3313,8 +3512,8 @@ mod tests {
             }
         }
 
-        fn scale(&mut self, _window: Rect) -> u32 {
-            100
+        fn placement(&mut self, _window: Rect) -> Placement {
+            100.into()
         }
 
         fn children_and_renderers(
@@ -3387,6 +3586,7 @@ mod tests {
 
     fn test_parts_job(id: u64, window: Rect, ahead: bool) -> Job {
         Job {
+            frame: None,
             reads: Arc::default(),
             stage: Stage::Parts,
             pointer: None,
@@ -3397,6 +3597,128 @@ mod tests {
             recompose: None,
             picture: None,
             ahead,
+        }
+    }
+
+    #[test]
+    fn late_parts_require_the_original_owner_and_raw_frame_even_after_narrowing() {
+        let raw = rect(100, 10, 900, 610);
+        let frozen = WindowFrame {
+            raw,
+            thread: 5,
+            process: 7,
+        };
+        let w = rect(120, 30, 880, 590);
+        let native = Zone {
+            kind: ZoneKind::Child,
+            ..part(0, rect(200, 200, 300, 235), 1)
+        };
+        let delayed = part(50_000, rect(280, 200, 380, 235), 1);
+        for current in [
+            Some(frozen),
+            Some(WindowFrame {
+                raw: rect(180, 10, 980, 610),
+                ..frozen
+            }),
+            Some(WindowFrame {
+                raw: rect(100, 10, 980, 610),
+                ..frozen
+            }),
+            Some(WindowFrame {
+                process: 8,
+                ..frozen
+            }),
+            Some(WindowFrame {
+                thread: 6,
+                ..frozen
+            }),
+            None,
+        ] {
+            let (mut source, children, done, jobs) = source_with_parts();
+            source.begin_session(Arc::new(|| {}));
+            assert!(source.frames.set(WindowFrames::from([(1, frozen)])).is_ok());
+            source.request_at(1, w, Point { x: 290, y: 210 });
+            let child = children.try_recv().unwrap();
+            assert!(child.frame == Some(frozen));
+            finish(
+                &done,
+                &child,
+                Stage::Children,
+                Outcome::Tree(ZoneTree::new(w, [native])),
+            );
+            assert!(source.poll());
+            let session = source.session.clone();
+            let mut env = FakePartsEnv {
+                frame: current,
+                ..FakePartsEnv::new(|_: &mut Instant, _, _, _| {
+                    source.parts = channel().0;
+                    Some(vec![delayed])
+                })
+            };
+            parts_worker_with(&mut env, &jobs, &done, &session);
+            assert!(source.poll());
+            let expected = if current == Some(frozen) {
+                delayed
+            } else {
+                native
+            };
+            assert_eq!(source.get(1).unwrap().zones().nth(1), Some(expected));
+            assert!(source.needs_panels(1));
+            assert!(!source.pending(1));
+        }
+    }
+
+    #[test]
+    fn mixed_dpi_placement_matches_each_monitor_for_wheel_gaps_and_nesting() {
+        use snip_geometry::{Layout, Monitor, MonitorId, ZoneLevel};
+        let screen = |id, left, right, scale_percent| Monitor {
+            id: MonitorId(id),
+            bounds: rect(left, 0, right, 800),
+            scale_percent,
+            hdr: false,
+        };
+        let placement = Placement {
+            scale: 150,
+            layout: Some(
+                Layout::new(vec![screen(0, -800, 0, 100), screen(1, 0, 1200, 150)]).unwrap(),
+            ),
+        };
+        let w = rect(-400, 0, 1000, 800);
+        let mut parts = Vec::new();
+        for x in [-350, 50] {
+            parts.extend([
+                part(50_000, rect(x, 100, x + 80, 116), 1),
+                part(50_000, rect(x, 200, x + 80, 250), 1),
+                part(50_033, rect(x, 350, x + 240, 590), 1),
+                part(50_000, rect(x + 8, 358, x + 232, 582), 2),
+            ]);
+        }
+        let tree = placement.tree(w, parts.iter().copied());
+        assert!(adds_levels(w, &[], &placement, &[], &parts[..1]));
+        assert!(!adds_levels(w, &[], &placement, &parts[..1], &parts[1..]));
+        for (x, scale) in [(-350, 100), (50, 150)] {
+            let rules = ZoneScale::new(scale);
+            let reference = ZoneTree::at_scale(w, parts.iter().copied(), rules);
+            for (dx, y) in [(12, 105), (94, 210), (20, 380)] {
+                let p = Point { x: x + dx, y };
+                assert_eq!(tree.chain(p), reference.chain(p));
+            }
+            let mut chain = tree.chain(Point { x: x + 12, y: 105 });
+            let mut level = ZoneLevel::default();
+            assert_eq!(level.build(&mut chain, rules).unwrap().rect, w);
+            let picked = level.wheel(&chain, -1).unwrap();
+            assert_eq!(
+                picked.rect,
+                if scale == 100 {
+                    rect(x, 100, x + 80, 116)
+                } else {
+                    w
+                }
+            );
+            assert_eq!(
+                tree.chain(Point { x: x + 94, y: 210 }).len(),
+                if scale == 100 { 1 } else { 2 }
+            );
         }
     }
 
@@ -4918,9 +5240,42 @@ mod tests {
         );
     }
 
+    /// A host that already covers the renderer with a Document needs no second COM read.
+    /// Return the retry flag and number of renderers with useful content.
+    #[track_caller]
+    fn document_coverage(
+        window: Rect,
+        renderer: (HWND, Rect),
+        host: &[Zone],
+        start: Instant,
+    ) -> (bool, usize) {
+        let WindowSnapshot::Done {
+            embedded_incomplete,
+            useful_renderers,
+            ..
+        } = snapshot_window_parts(
+            WindowKind::Other,
+            window,
+            window,
+            100,
+            &mut Vec::new(),
+            &[renderer],
+            start,
+            start + crate::uia::DEADLINE,
+            || false,
+            |target, _, _, _, _| {
+                assert!(target.is_none(), "unexpected renderer snapshot");
+                (Ok(complete(host.to_vec())), start)
+            },
+        )
+        else {
+            panic!("expected host snapshot");
+        };
+        (embedded_incomplete, useful_renderers)
+    }
+
     #[test]
     fn overlapping_native_sibling_does_not_mark_bare_host_document_warm() {
-        let h = |id: usize| HWND(id as *mut core::ffi::c_void);
         let window = rect(0, 0, 1200, 800);
         let inset_area = rect(260, 60, 1200, 800);
         let sidebar_btn = rect(20, 140, 220, 210);
@@ -4949,49 +5304,18 @@ mod tests {
             part(50_000, overlap_after_child, 3),
         ];
 
-        // 1. Direct snapshot check: bare host Document with overlapping native siblings is still
-        //    incomplete and does not trigger an extra renderer snapshot call.
-        let t0 = Instant::now();
-        let deadline = t0 + crate::uia::DEADLINE;
-        let mut rend_calls = 0usize;
-        let mut zones = Vec::new();
-        let WindowSnapshot::Done {
-            embedded_incomplete,
-            useful_renderers,
-            ..
-        } = snapshot_window_parts(
-            WindowKind::Other,
-            window,
-            window,
-            100,
-            &mut zones,
-            &[(h(99), inset_area)],
-            t0,
-            deadline,
-            || false,
-            |target, _, _, _, _| {
-                if target.is_some() {
-                    rend_calls += 1;
-                    (Err(ReadError::Unavailable), t0)
-                } else {
-                    (Ok(complete(cold_host.clone())), t0)
-                }
-            },
-        )
-        else {
-            panic!("expected host snapshot");
-        };
-        assert!(
-            embedded_incomplete,
-            "overlapping native sibling must not suppress cold retry for a bare host Document"
-        );
-        assert_eq!(useful_renderers, 0);
         assert_eq!(
-            rend_calls, 0,
-            "no extra renderer COM call when host already exposes covering Document"
+            document_coverage(
+                window,
+                (hwnd_of(99), inset_area),
+                &cold_host,
+                Instant::now()
+            ),
+            (true, 0),
+            "overlapping siblings must not suppress a bare Document's cold retry"
         );
 
-        // 2. Worker check: cold hover retries and delivers the Document's own descendant once warm.
+        // The worker retries and delivers the Document's own descendant once warm.
         let app_id = 86u64;
         let rend_id = 87u64;
         let (tx, rx) = channel();
@@ -5055,7 +5379,6 @@ mod tests {
 
     #[test]
     fn empty_bounds_native_sibling_does_not_inflate_child_depth_into_bare_document() {
-        let h = |id: usize| HWND(id as *mut core::ffi::c_void);
         let raw = |rect, parent, control| snip_geometry::RawPart {
             rect,
             parent,
@@ -5091,75 +5414,17 @@ mod tests {
         let warm_host = snip_geometry::clip_parts_to_ancestors(window, &warm_raw);
 
         let t0 = Instant::now();
-        let deadline = t0 + crate::uia::DEADLINE;
-        let mut rend_calls = 0usize;
-        let mut zones = Vec::new();
-        let WindowSnapshot::Done {
-            embedded_incomplete,
-            useful_renderers,
-            ..
-        } = snapshot_window_parts(
-            WindowKind::Other,
-            window,
-            window,
-            100,
-            &mut zones,
-            &[(h(98), inset_area)],
-            t0,
-            deadline,
-            || false,
-            |target, _, _, _, _| {
-                if target.is_some() {
-                    rend_calls += 1;
-                    (Err(ReadError::Unavailable), t0)
-                } else {
-                    (Ok(complete(cold_host.clone())), t0)
-                }
-            },
-        )
-        else {
-            panic!("expected host snapshot");
-        };
-        assert!(
-            embedded_incomplete,
-            "child of dropped empty-bounds native sibling must not mark bare Document warm"
+        let renderer = (hwnd_of(98), inset_area);
+        assert_eq!(
+            document_coverage(window, renderer, &cold_host, t0),
+            (true, 0),
+            "a dropped native sibling's child does not belong to the Document"
         );
-        assert_eq!(useful_renderers, 0);
-        assert_eq!(rend_calls, 0);
-
-        let mut zones = Vec::new();
-        let WindowSnapshot::Done {
-            embedded_incomplete: warm_incomplete,
-            useful_renderers: warm_useful,
-            ..
-        } = snapshot_window_parts(
-            WindowKind::Other,
-            window,
-            window,
-            100,
-            &mut zones,
-            &[(h(98), inset_area)],
-            t0,
-            deadline,
-            || false,
-            |target, _, _, _, _| {
-                if target.is_some() {
-                    rend_calls += 1;
-                    (Err(ReadError::Unavailable), t0)
-                } else {
-                    (Ok(complete(warm_host.clone())), t0)
-                }
-            },
-        )
-        else {
-            panic!("expected warm host snapshot");
-        };
-        assert!(
-            !warm_incomplete,
-            "descendant through an empty wrapper inside the Document must mark it warm"
+        assert_eq!(
+            document_coverage(window, renderer, &warm_host, t0),
+            (false, 1),
+            "the Document's own descendant through an empty wrapper counts"
         );
-        assert_eq!(warm_useful, 1);
-        assert_eq!(rend_calls, 0);
     }
 
     #[test]
@@ -5167,12 +5432,12 @@ mod tests {
         let w = rect(0, 0, 800, 600);
         let narrow = part(50_014, rect(780, 100, 800, 500), 2);
         let edit = part(50_004, rect(12, 16, 788, 52), 2);
-        let scale = ZoneScale::new(200);
+        let scale = &Placement::from(200);
         assert!(adds_levels(w, &[], scale, &[narrow], &[edit]));
         assert!(!adds_levels(
             w,
             &[],
-            ZoneScale::new(100),
+            &Placement::from(100),
             &[narrow],
             &[edit]
         ));
@@ -5860,13 +6125,7 @@ mod tests {
     #[test]
     fn page_bounds_match_the_full_tree_even_with_fractional_client_rounding() {
         let frame = rect(129, 120, 2031, 1641);
-        let client = Zone {
-            rect: rect(131, 120, 2029, 1639),
-            kind: ZoneKind::Child,
-            control: 0,
-            depth: 1,
-            raw_depth: 0,
-        };
+        let client = child_zone(rect(131, 120, 2029, 1639));
         let renderer = rect(137, 240, 2024, 1634);
         let pane = rect(131, 240, 2030, 1640);
         assert_eq!(page_bounds(renderer, frame, &[client], 150), pane);
@@ -5880,27 +6139,20 @@ mod tests {
     #[test]
     fn prefetched_browser_includes_the_favourites_row_up_to_the_delivered_page() {
         let window = rect(0, 0, 2000, 1300);
-        let part = |control, rect| Zone {
-            kind: ZoneKind::Part,
-            control,
-            rect,
-            depth: 1,
-            raw_depth: 0,
-        };
         let bounds = rect(0, 117, 2000, 1300);
         let page = BrowserPage {
             bounds,
-            zones: vec![part(50_030, bounds)],
+            zones: vec![part(50_030, bounds, 1)],
             native_count: 0,
-            scale: 100,
+            placement: 100.into(),
         };
         let tree = page
             .with_controls(
                 window,
                 vec![
-                    part(50_018, rect(4, 0, 1862, 42)),
-                    part(50_021, rect(0, 42, 2000, 82)),
-                    part(50_000, rect(66, 85, 147, 114)),
+                    part(50_018, rect(4, 0, 1862, 42), 1),
+                    part(50_021, rect(0, 42, 2000, 82), 1),
+                    part(50_000, rect(66, 85, 147, 114), 1),
                 ],
             )
             .unwrap();
@@ -5916,41 +6168,28 @@ mod tests {
         // Edge at 150 %: the client child window, the page area around the renderer,
         // the document collapsing into it, a card with a button.
         let window = rect(129, 120, 2031, 1641);
-        let part = |rect, control| Zone {
-            rect,
-            kind: ZoneKind::Part,
-            control,
-            depth: 1,
-            raw_depth: 0,
-        };
         let page = BrowserPage {
             bounds: rect(131, 240, 2030, 1640),
             zones: vec![
-                Zone {
-                    rect: rect(131, 120, 2029, 1639),
-                    kind: ZoneKind::Child,
-                    control: 0,
-                    depth: 1,
-                    raw_depth: 0,
-                },
-                part(rect(131, 240, 2030, 1640), 50_033),
-                part(rect(137, 240, 2024, 1634), 50_030),
-                part(rect(423, 312, 850, 501), 50_026),
-                part(rect(447, 409, 560, 450), 50_000),
+                child_zone(rect(131, 120, 2029, 1639)),
+                part(50_033, rect(131, 240, 2030, 1640), 1),
+                part(50_030, rect(137, 240, 2024, 1634), 1),
+                part(50_026, rect(423, 312, 850, 501), 1),
+                part(50_000, rect(447, 409, 560, 450), 1),
             ],
             native_count: 1,
-            scale: 150,
+            placement: 150.into(),
         };
         let early = ZoneTree::at_scale(window, page.zones.iter().copied(), ZoneScale::new(150));
         let controls = vec![
             // The browser's root pane holds the page: left out.
-            part(rect(131, 120, 2030, 1640), 50_033),
-            part(rect(131, 120, 2030, 240), 50_033),
-            part(rect(131, 180, 2030, 240), 50_021),
-            part(rect(143, 186, 197, 234), 50_000),
-            part(rect(179, 120, 563, 182), 50_019),
+            part(50_033, rect(131, 120, 2030, 1640), 1),
+            part(50_033, rect(131, 120, 2030, 240), 1),
+            part(50_021, rect(131, 180, 2030, 240), 1),
+            part(50_000, rect(143, 186, 197, 234), 1),
+            part(50_019, rect(179, 120, 563, 182), 1),
             // A second read of the page, scrolled: left out.
-            part(rect(423, 300, 850, 489), 50_026),
+            part(50_026, rect(423, 300, 850, 489), 1),
         ];
         let late = page.with_controls(window, controls).unwrap();
         // A tab item and a toolbar are enough to recover the missing strip.
@@ -5971,6 +6210,7 @@ mod tests {
         let (tx, jobs) = channel();
         let (done, _results) = channel();
         let job = |id, ahead| Job {
+            frame: None,
             reads: Arc::default(),
             stage: Stage::Parts,
             pointer: None,
@@ -6003,13 +6243,7 @@ mod tests {
         source.begin_session(Arc::new(|| {}));
         let window = rect(0, 0, 1200, 900);
         let interior = rect(64, 144, 1136, 836);
-        let card = Zone {
-            rect: rect(160, 190, 450, 320),
-            kind: ZoneKind::Part,
-            control: 50_026,
-            depth: 1,
-            raw_depth: 0,
-        };
+        let card = part(50_026, rect(160, 190, 450, 320), 1);
         source.prefetch(77, window);
         let ahead = requests.try_recv().unwrap();
         let body = Point { x: 200, y: 210 };
@@ -6057,7 +6291,7 @@ mod tests {
             bounds: rect(0, 80, 1200, 900),
             zones: vec![card],
             native_count: 0,
-            scale: 100,
+            placement: 100.into(),
         };
         let moved = Zone {
             rect: rect(180, 195, 470, 325),
@@ -6086,29 +6320,11 @@ mod tests {
     fn a_full_browser_toolbar_does_not_count_as_page_content() {
         let w = rect(0, 0, 1800, 1200);
         let mut parts: Vec<_> = (0..30)
-            .map(|i| Zone {
-                rect: rect(i * 50, 40, i * 50 + 48, 88),
-                kind: ZoneKind::Part,
-                control: 50_000,
-                depth: 2,
-                raw_depth: 0,
-            })
+            .map(|i| part(50_000, rect(i * 50, 40, i * 50 + 48, 88), 2))
             .collect();
-        parts.push(Zone {
-            rect: rect(0, 110, 1800, 1200),
-            kind: ZoneKind::Child,
-            control: 0,
-            depth: 1,
-            raw_depth: 0,
-        });
+        parts.push(child_zone(rect(0, 110, 1800, 1200)));
         assert!(sparse(&ZoneTree::new(w, parts.iter().copied())));
-        parts.push(Zone {
-            rect: rect(40, 200, 800, 400),
-            kind: ZoneKind::Part,
-            control: 50_007,
-            depth: 3,
-            raw_depth: 0,
-        });
+        parts.push(part(50_007, rect(40, 200, 800, 400), 3));
         assert!(!sparse(&ZoneTree::new(w, parts)));
     }
 
@@ -6118,18 +6334,11 @@ mod tests {
         // Neither the header nor the empty page is evidence of page content.
         let w = rect(-1200, 0, 0, 720);
         let page = rect(-1200, 120, 0, 720);
-        let part = |rect, control| Zone {
-            rect,
-            control,
-            depth: 1,
-            raw_depth: 0,
-            kind: ZoneKind::Part,
-        };
         let mut native = vec![
-            part(rect(-1200, 0, 0, 120), 50_040),
-            part(rect(-1200, 60, 0, 120), 50_021),
-            part(rect(-1190, 66, -1142, 114), 50_000),
-            part(page, 50_030),
+            part(50_040, rect(-1200, 0, 0, 120), 1),
+            part(50_021, rect(-1200, 60, 0, 120), 1),
+            part(50_000, rect(-1190, 66, -1142, 114), 1),
+            part(50_030, page, 1),
         ];
         assert!(sparse(&ZoneTree::new(w, native.iter().copied())));
         let job = PanelJob {
@@ -6150,7 +6359,7 @@ mod tests {
         let inside = tree.chain(Point { x: -1100, y: 300 });
         assert_eq!(inside[1].rect, page);
         assert_eq!(inside[2].rect, rect(-1200, 120, -900, 720));
-        native.push(part(rect(-1160, 150, -850, 330), 50_026));
+        native.push(part(50_026, rect(-1160, 150, -850, 330), 1));
         assert!(!sparse(&ZoneTree::new(w, native)));
     }
 
@@ -6161,13 +6370,7 @@ mod tests {
         let bounds = rect(0, 0, 800, 600);
         source.request(77, bounds, true);
         let job = requests.recv().unwrap();
-        let editor = Zone {
-            rect: rect(160, 60, 780, 550),
-            kind: ZoneKind::Part,
-            control: 50_004,
-            depth: 1,
-            raw_depth: 0,
-        };
+        let editor = part(50_004, rect(160, 60, 780, 550), 1);
         let inferred = Zone {
             rect: rect(180, 0, 800, 600),
             control: 50_033,
@@ -6186,7 +6389,7 @@ mod tests {
             Box::new(PanelLayout {
                 panes: vec![inferred],
                 native: Arc::from([]),
-                scale: 100,
+                placement: 100.into(),
             })
             .place(bounds),
         );
@@ -6207,13 +6410,7 @@ mod tests {
             }),
             bounds: window,
             above: vec![],
-            native: Arc::from([Zone {
-                rect: surface,
-                kind: ZoneKind::Child,
-                depth: 1,
-                raw_depth: 0,
-                control: 0,
-            }]),
+            native: Arc::from([child_zone(surface)]),
             cards: Vec::new(),
         };
         let Outcome::Panels(tree, _, _) = job.detect(window, 100) else {
@@ -6296,23 +6493,84 @@ mod tests {
     }
 
     #[test]
+    fn wheel_only_content_keeps_the_same_picture_panes_as_an_empty_document() {
+        let w = rect(0, 0, 800, 600);
+        let grid = Arc::new(LumaGrid {
+            size: w.size(),
+            luma: (0..800 * 600)
+                .map(|p| if p % 800 < 200 { 24 } else { 28 })
+                .collect(),
+        });
+        let (tx, rx) = channel();
+        let job = test_parts_job(42, w, false);
+        let label = rect(300, 180, 600, 240);
+        let detect = |control: Option<u16>| {
+            let parts = control.map(|id| part(id, label, 2));
+            let tree = ZoneTree::new(w, parts);
+            if control.is_some() {
+                assert!(!sparse(&tree), "no extra provider retry");
+            }
+            finish(&tx, &job, Stage::Parts, Outcome::Tree(tree));
+            let (native, _) = rx.recv().unwrap().panel_native.unwrap();
+            let picture = PanelJob {
+                bounds: w,
+                grid: grid.clone(),
+                native,
+                above: vec![],
+                cards: vec![],
+            };
+            let Outcome::Panels(tree, count, _) = picture.detect(w, 100) else {
+                panic!("missing panes")
+            };
+            assert_eq!(count, 2);
+            let mut chain = tree.chain(Point { x: 400, y: 200 });
+            let mut level = snip_geometry::ZoneLevel::default();
+            let lit = level.build(&mut chain, ZoneScale::new(100)).unwrap();
+            if let Some(id) = control {
+                assert_eq!(level.wheel(&chain, -1).unwrap().control, id);
+            }
+            lit.rect
+        };
+        let empty = detect(None);
+        assert_eq!(empty, rect(200, 0, 800, 600));
+        for id in [50_020, 50_012, 50_014, 50_027, 50_038] {
+            assert_eq!(detect(Some(id)), empty);
+        }
+    }
+
+    #[test]
+    fn a_label_only_browser_page_keeps_picture_fallback_when_controls_fail() {
+        let w = rect(0, 0, 800, 600);
+        let page = rect(0, 90, 800, 600);
+        let label = part(50_020, rect(300, 180, 600, 240), 2);
+        for outcome in [Outcome::Nothing, Outcome::Later, Outcome::Stale] {
+            let (mut source, _, done, jobs) = source_with_parts();
+            source.begin_session(Arc::new(|| {}));
+            source.prefetch(42, w);
+            let job = jobs.try_recv().unwrap();
+            let tree = ZoneTree::new(w, [part(50_030, page, 1), label]);
+            finish(&done, &job, Stage::Parts, Outcome::Page(tree, page));
+            assert!(source.poll());
+            assert!(!source.needs_panels(42));
+            finish(&done, &job, Stage::Browser, outcome);
+            assert!(source.poll());
+            assert!(source.needs_panels(42));
+            assert_eq!(source.get(42).unwrap().zones().last(), Some(label));
+        }
+    }
+
+    #[test]
     fn sparse_window_gets_one_panel_pass_after_both_native_sources_finish() {
         let (mut source, jobs, done_tx, requests) = source_with_parts();
         source.begin_session(Arc::new(|| {}));
         let bounds = rect(0, 0, 800, 600);
         source.request_at(77, bounds, Point { x: 25, y: 200 });
         let job = jobs.recv().unwrap();
-        let part = requests.recv().unwrap();
-        let button = Zone {
-            rect: rect(700, 0, 800, 36),
-            kind: ZoneKind::Part,
-            control: 50_000,
-            depth: 1,
-            raw_depth: 0,
-        };
+        let parts_job = requests.recv().unwrap();
+        let button = part(50_000, rect(700, 0, 800, 36), 1);
         finish(
             &done_tx,
-            &part,
+            &parts_job,
             Stage::Parts,
             Outcome::Tree(ZoneTree::new(bounds, [button])),
         );
@@ -6359,15 +6617,6 @@ mod tests {
 
     const X: i32 = 120;
     const Y: i32 = 140;
-
-    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
-        Rect {
-            left,
-            top,
-            right,
-            bottom,
-        }
-    }
 
     /// `(x, y, w, h)` relative to the test window, as screen pixels.
     fn at(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -6796,6 +7045,7 @@ mod tests {
             wake: None,
             cache: IdMap::default(),
             windows: None,
+            frames: Arc::default(),
             windows_asked: false,
             lists,
             progress: Arc::default(),
@@ -6845,7 +7095,7 @@ mod tests {
                         } else {
                             Vec::new()
                         };
-                        (list, hug, true)
+                        (list, hug, true, WindowFrames::new())
                     });
                 }
             });

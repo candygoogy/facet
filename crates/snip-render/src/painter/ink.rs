@@ -17,8 +17,8 @@
 //! What a paint needs from a stroke's points (its reach, each chunk's reach and the hash of
 //! its points) is read once per stroke of the drawing and kept by the target under the
 //! stroke's stamp ([`snip_draw::Document::stamped`]), so a frame's cost does not grow with
-//! the points already drawn; only the stroke in progress, which has no stamp, is read each
-//! time.
+//! the points already drawn; a stroke in progress supplies its finished chunks directly, so only
+//! the growing tail needs a scan.
 //!
 //! A chunk is drawn as a smooth curve through its points, as Windows Ink draws with
 //! `InkDrawingAttributes.FitToCurve` (on by default): quadratic Béziers from the middle of
@@ -110,7 +110,7 @@ impl Summary {
         while start < last {
             let end = (start + CHUNK).min(last);
             let chunk = &points[start..=end];
-            chunks.push((around(chunk, h + 1.0), points_hash(chunk)));
+            chunks.push((around(chunk, h + 1.0), snip_draw::ink_hash(chunk)));
             start = end;
         }
         Summary {
@@ -178,7 +178,7 @@ impl<'a> Painter<'a> {
     /// joins) through `points`, `width` wide, in `bgra` with straight alpha. A stroke whose
     /// points are all one point is a dot: round for the pen, square for the highlighter.
     pub fn ink(&mut self, points: &[PointF], width: f32, bgra: [u8; 4], highlighter: bool) {
-        self.ink_stamped(None, points, width, bgra, highlighter);
+        self.ink_stamped(None, points, width, bgra, highlighter, None);
     }
 
     /// [`Painter::ink`] for a stroke of the drawing with its `stamp`, whose summary the
@@ -191,14 +191,17 @@ impl<'a> Painter<'a> {
         width: f32,
         bgra: [u8; 4],
         highlighter: bool,
+        live: Option<&snip_draw::InkPoints>,
     ) {
         let Some(&first) = points.first() else {
             return;
         };
         let summary = stamp.map(|s| self.ink_summary(s, points, width));
-        let reach = summary
-            .as_ref()
-            .map_or_else(|| around(points, width / 2.0 + 1.0), |s| s.reach);
+        let reach = match (&summary, live) {
+            (Some(s), _) => s.reach,
+            (None, Some(path)) => path.bounds().grow(width / 2.0 + 1.0),
+            _ => around(points, width / 2.0 + 1.0),
+        };
         if width <= 0.0 || !self.visible(reach) {
             return;
         }
@@ -222,7 +225,7 @@ impl<'a> Painter<'a> {
                     p.fill_ellipse(first, h, h, opaque);
                 }
             } else {
-                p.ink_chunks(points, width, opaque, highlighter, summary.as_deref());
+                p.ink_chunks(points, width, opaque, highlighter, summary.as_deref(), live);
             }
         };
         if a == 255 {
@@ -254,6 +257,7 @@ impl<'a> Painter<'a> {
         bgra: [u8; 4],
         highlighter: bool,
         summary: Option<&Summary>,
+        live: Option<&snip_draw::InkPoints>,
     ) {
         let tolerance = TOLERANCE / self.scale().max(1e-3);
         let style = if highlighter {
@@ -269,7 +273,11 @@ impl<'a> Painter<'a> {
             let end = (start + CHUNK).min(last);
             let chunk = &points[start..=end];
             start = end;
-            let kept = summary.and_then(|s| s.chunks.get(k)).copied();
+            let kept = summary.and_then(|s| s.chunks.get(k)).copied().or_else(|| {
+                live?
+                    .chunk(k)
+                    .map(|(bounds, hash)| (bounds.grow(width / 2.0 + 1.0), hash))
+            });
             k += 1;
             let reach = kept.map_or_else(|| around(chunk, width / 2.0 + 1.0), |(r, _)| r);
             if !self.visible(reach) {
@@ -287,7 +295,7 @@ impl<'a> Painter<'a> {
                     .map(Kept::Plain)
                     .map_err(win("render: ink"))
             } else {
-                let hash = kept.map_or_else(|| points_hash(chunk), |(_, h)| h);
+                let hash = kept.map_or_else(|| snip_draw::ink_hash(chunk), |(_, h)| h);
                 let key = key(hash, chunk.len(), width, highlighter, tolerance);
                 self.finished_chunk(key, chunk, width, tolerance, &style)
             };
@@ -454,18 +462,6 @@ fn has_tight_turn(chunk: &[PointF], width: f32) -> bool {
         let shortest = (m.0 * m.0 + m.1 * m.1).sqrt();
         2.0 * shortest.powi(3) / cross.abs() < half
     })
-}
-
-/// FNV-1a over the points' bits.
-fn points_hash(chunk: &[PointF]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for q in chunk {
-        for v in [q.x.to_bits(), q.y.to_bits()] {
-            h ^= u64::from(v);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    h
 }
 
 fn key(hash: u64, len: usize, width: f32, highlighter: bool, tolerance: f32) -> InkKey {

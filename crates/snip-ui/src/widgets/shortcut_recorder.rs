@@ -311,15 +311,6 @@ mod tests {
     }
 
     #[test]
-    fn bare_letter_is_rejected() {
-        let mut r = Recorder::new(None);
-        assert_eq!(
-            r.on_event(RecorderEvent::KeyDown(vk('S'))),
-            &RecorderState::Rejected("Add Ctrl, Alt, Shift or Win")
-        );
-    }
-
-    #[test]
     fn function_key_alone_is_accepted() {
         let mut r = Recorder::new(None);
         assert_eq!(
@@ -350,17 +341,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn same_shortcut_twice_is_a_conflict() {
-        let mut s = Settings::default();
-        assert!(conflicts(&s).is_empty());
-        s.shortcuts.extra_screenshot = Some(s.shortcuts.text_extractor);
-        assert_eq!(
-            conflicts(&s),
-            vec![("text_extractor".to_owned(), "extra_screenshot".to_owned())]
-        );
-    }
-
     /// While recording is off its keys are hidden and Core leaves them alone, so no line
     /// may name them: an extra screenshot key on Win+Shift+R clashes with nothing.
     #[test]
@@ -376,12 +356,17 @@ mod tests {
     #[test]
     fn keys_left_to_windows_do_not_clash() {
         let mut s = Settings::default();
+        assert!(conflicts(&s).is_empty());
+        s.shortcuts.extra_screenshot = Some(s.shortcuts.text_extractor);
+        let conflict = [("text_extractor".to_owned(), "extra_screenshot".to_owned())];
+        assert_eq!(conflicts(&s), conflict);
+
         s.shortcuts.extra_screenshot = Some(s.shortcuts.screenshot);
         s.shortcuts.take_screenshot_key = false;
         assert!(conflicts(&s).is_empty());
 
         s.shortcuts.extra_screenshot = Some(s.shortcuts.text_extractor);
-        assert_eq!(conflicts(&s).len(), 1);
+        assert_eq!(conflicts(&s), conflict);
         s.text.enabled = false;
         assert!(conflicts(&s).is_empty());
         s.text.enabled = true;
@@ -405,7 +390,10 @@ mod tests {
     #[test]
     fn a_rejection_waits_for_the_next_key() {
         let mut r = Recorder::new(None);
-        r.on_event(RecorderEvent::KeyDown(vk('S')));
+        assert_eq!(
+            r.on_event(RecorderEvent::KeyDown(vk('S'))),
+            &RecorderState::Rejected("Add Ctrl, Alt, Shift or Win")
+        );
         r.on_event(RecorderEvent::KeyDown(0xA2)); // left Ctrl
         assert_eq!(
             r.state(),

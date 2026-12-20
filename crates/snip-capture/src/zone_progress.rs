@@ -367,6 +367,35 @@ impl WindowProgress {
             .set((Instant::now(), accepted, count - accepted));
     }
 
+    /// Window mode selects the union. Keep the individual cards of an
+    /// accepted pair for Rectangle mode, without scanning the grid again.
+    pub fn read_cards(
+        &self,
+        look: &mut crate::Hugged,
+        hug: &crate::Hug,
+        grid: &crate::LumaGrid,
+        bounds: snip_geometry::Rect,
+    ) -> Vec<(u64, Vec<snip_geometry::Rect>)> {
+        self.accept_cards(look, crate::windows::find_cards(&hug.cards, grid, bounds))
+    }
+
+    fn accept_cards(
+        &self,
+        look: &mut crate::Hugged,
+        mut found: Vec<(u64, Vec<snip_geometry::Rect>)>,
+    ) -> Vec<(u64, Vec<snip_geometry::Rect>)> {
+        let unions = found
+            .iter()
+            .filter_map(|(id, cards)| Some((*id, crate::windows::cards_union(cards)?)));
+        self.cards(look, crate::Hugged(unions.collect()));
+        found.retain(|(id, cards)| {
+            cards.len() > 1
+                && crate::windows::cards_union(cards)
+                    .is_some_and(|union| look.0.contains(&(*id, union)))
+        });
+        found
+    }
+
     /// The overlay could not read back the frozen pixels.
     pub fn failed_readback(&self) {
         self.0.readback_failed.store(true, Relaxed);
@@ -384,6 +413,36 @@ impl WindowProgress {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn only_accepted_pairs_supply_rectangle_levels() {
+        let start = snip_geometry::Rect {
+            left: 100,
+            top: 100,
+            right: 600,
+            bottom: 700,
+        };
+        let phone = snip_geometry::Rect {
+            left: 610,
+            right: 850,
+            ..start
+        };
+        let other = snip_geometry::Rect {
+            left: 900,
+            right: 1100,
+            ..start
+        };
+        let mut look = crate::Hugged(vec![(2, other)]);
+        let pair = vec![start, phone];
+        let kept = WindowProgress::default().accept_cards(
+            &mut look,
+            vec![(1, pair.clone()), (2, pair.clone()), (3, vec![start])],
+        );
+        assert_eq!(kept, [(1, pair)]);
+        assert!(look.0.contains(&(1, start.union(&phone))));
+        assert!(look.0.contains(&(2, other)));
+        assert!(look.0.contains(&(3, start)));
+    }
 
     #[test]
     fn cancellation_keeps_current_phase_and_unknown_counts_absent() {

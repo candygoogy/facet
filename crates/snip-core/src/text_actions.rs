@@ -15,7 +15,7 @@ use std::fmt;
 use std::sync::{Arc, Weak};
 
 use snip_draw::{Document, Object, ObjectId, Redaction};
-use snip_geometry::{Bitmap, Point, PointF, Rect, RectF};
+use snip_geometry::{Bitmap, ClosedPath, Point, PointF, Rect, RectF};
 use snip_ocr::{Done, Job, OcrError, QrHit};
 use snip_render::{Chip, ControlId, ToastKind, WordLines, qr_chip};
 use snip_text::{
@@ -139,6 +139,13 @@ pub(crate) type Submit = fn(Job, Box<dyn FnOnce(Done) + Send>) -> bool;
 /// Queues a job with its opacity hint and per-scan lifetime.
 type SubmitOpaque = fn(Job, bool, Weak<()>, Box<dyn FnOnce(Done) + Send>) -> bool;
 
+/// What the worker needs to do with pixels and words outside the selection.
+pub(crate) enum ScanMask {
+    Opaque,
+    CheckAlpha,
+    Freeform(ClosedPath),
+}
+
 /// One window's text recognition: starts scans, keeps the result of the one running, and
 /// drops the others.
 #[derive(Debug)]
@@ -211,7 +218,18 @@ impl TextActions {
     /// Like [`TextActions::start`], for a `picture` whose pixels are guaranteed opaque so
     /// the recognition thread skips its full-bitmap transparency scan.
     pub fn start_opaque(&mut self, picture: Bitmap, sink: &TextSink) -> Option<u64> {
-        self.submit_job(Arc::new(picture), None, true, true, sink)
+        self.start_selection(picture, ScanMask::Opaque, true, sink)
+    }
+
+    /// Scan a readback and limit words to its immutable outline on delivery.
+    pub(crate) fn start_selection(
+        &mut self,
+        picture: Bitmap,
+        mask: ScanMask,
+        qr: bool,
+        sink: &TextSink,
+    ) -> Option<u64> {
+        self.submit_job(Arc::new(picture), None, qr, mask, sink)
     }
 
     /// [`TextActions::start`] on the part `crop` of a picture the window keeps (all of it
@@ -224,18 +242,18 @@ impl TextActions {
         crop: Option<Rect>,
         sink: &TextSink,
     ) -> Option<u64> {
-        self.submit_job(picture, crop, true, false, sink)
+        self.submit_job(picture, crop, true, ScanMask::CheckAlpha, sink)
     }
 
     /// [`TextActions::start`] for the words only, no QR codes: the Text extractor's. A result without words then says [`NO_TEXT`].
     pub fn start_text_only(&mut self, picture: Bitmap, sink: &TextSink) -> Option<u64> {
-        self.submit_job(Arc::new(picture), None, false, false, sink)
+        self.start_selection(picture, ScanMask::CheckAlpha, false, sink)
     }
 
     /// Like [`TextActions::start_text_only`], for a `picture` whose pixels are guaranteed
     /// opaque so the recognition thread skips its full-bitmap transparency scan.
     pub fn start_text_only_opaque(&mut self, picture: Bitmap, sink: &TextSink) -> Option<u64> {
-        self.submit_job(Arc::new(picture), None, false, true, sink)
+        self.start_selection(picture, ScanMask::Opaque, false, sink)
     }
 
     fn submit_job(
@@ -243,7 +261,7 @@ impl TextActions {
         picture: Arc<Bitmap>,
         crop: Option<Rect>,
         qr: bool,
-        opaque: bool,
+        mask: ScanMask,
         sink: &TextSink,
     ) -> Option<u64> {
         if !self.enabled {
@@ -265,8 +283,23 @@ impl TextActions {
             crop,
             qr,
         };
-        let deliver = Box::new(move |done| (sink.0)(done));
         let interest = Arc::new(());
+        let opaque = matches!(mask, ScanMask::Opaque);
+        let deliver: Box<dyn FnOnce(Done) + Send> = if let ScanMask::Freeform(path) = mask {
+            let owner = Arc::downgrade(&interest);
+            Box::new(move |mut done: Done| {
+                // Still on the OCR worker. A cancelled running job still returns its
+                // token, but needn't walk the polygon for words that will be discarded.
+                if owner.strong_count() != 0
+                    && let Ok(words) = &mut done.text
+                {
+                    keep_inside(words, &path);
+                }
+                (sink.0)(done);
+            })
+        } else {
+            Box::new(move |done| (sink.0)(done))
+        };
         let sent = match self.submit_opaque {
             Some(submit) => submit(job, opaque, Arc::downgrade(&interest), deliver),
             None => (self.submit)(job, deliver),
@@ -507,14 +540,16 @@ pub fn remove_all_redactions(doc: &mut Document) -> &'static str {
     }
 }
 
-/// Paints every fully transparent pixel of `b` opaque white: outside a freeform shape and
-/// between monitors, read as blank paper.
-pub(crate) fn whiten_transparent(b: &mut Bitmap) {
-    for px in b.bgra.as_chunks_mut::<4>().0 {
-        if px[3] == 0 {
-            *px = [0xff; 4];
-        }
-    }
+/// Drops the words whose centre in screen pixels lies outside the scan's outline.
+fn keep_inside(words: &mut Recognised, path: &ClosedPath) {
+    let b = path.bounds();
+    words.retain_words(|w| {
+        let centre = Point {
+            x: ((w.rect.left + w.rect.right) / 2.0).floor() as i32 + b.left,
+            y: ((w.rect.top + w.rect.bottom) / 2.0).floor() as i32 + b.top,
+        };
+        path.contains(centre)
+    });
 }
 
 /// The rectangles of `doc`'s redactions (in the drawing's coordinates) in the pixels of a
@@ -1036,6 +1071,83 @@ mod tests {
         assert!(lines.next().is_none(), "{events}");
         assert_eq!(b.copy_all(&[]).as_deref(), Some("restored"));
         assert!(other.upgrade().is_none());
+    }
+
+    #[test]
+    fn freeform_worker_receives_the_mask_and_returns_only_inside_words_with_qr() {
+        fn recognise(
+            job: Job,
+            opaque: bool,
+            owner: Weak<()>,
+            deliver: Box<dyn FnOnce(Done) + Send>,
+        ) -> bool {
+            assert!(owner.upgrade().is_some() && job.qr);
+            let transparent = job
+                .picture
+                .bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[3] == 0)
+                .count();
+            assert_eq!(transparent, if opaque { 0 } else { 430 });
+            assert!(
+                job.part_assuming_opaque(opaque)
+                    .unwrap()
+                    .bgra
+                    .iter()
+                    .all(|byte| *byte == 255)
+            );
+            let token = job.token;
+            let hit = QrHit {
+                text: "code".into(),
+                rect: Rect {
+                    left: 30,
+                    top: 10,
+                    right: 39,
+                    bottom: 19,
+                },
+            };
+            deliver(done(token, Ok(words(&["a", "b", "c"])), vec![hit]));
+            true
+        }
+
+        // Negative desktop origin. At y=5 the triangle contains centres x=5 and 17 only.
+        let mut shape = snip_geometry::FreeformPath::new();
+        for (x, y) in [(-40, -20), (-1, -20), (-40, -1)] {
+            shape.push(Point { x, y });
+        }
+        let path = shape.close().unwrap();
+        let (send, received) = std::sync::mpsc::channel();
+        let sink = TextSink::new(move |done| send.send(done).unwrap());
+        let mut t = actions();
+        t.submit_opaque = Some(recognise);
+        for _ in 0..3 {
+            // Same picture and answer, with the old overlay passes and with worker filtering.
+            for old in [true, false] {
+                let mut picture = path.mask();
+                if old {
+                    for pixel in picture.bgra.as_chunks_mut::<4>().0 {
+                        if pixel[3] == 0 {
+                            *pixel = [255; 4];
+                        }
+                    }
+                    t.start_opaque(picture, &sink).unwrap();
+                } else {
+                    t.start_selection(picture, ScanMask::Freeform(path.clone()), true, &sink)
+                        .unwrap();
+                }
+                let mut result = received.try_recv().unwrap();
+                let text = result.text.as_mut().unwrap();
+                assert_eq!(text.word_count(), if old { 3 } else { 2 });
+                if old {
+                    keep_inside(text, &path);
+                }
+                t.finish(result);
+                assert_eq!(t.copy_all(&[]).as_deref(), Some("a b"));
+                assert_eq!(t.qr()[0].text, "code");
+            }
+        }
     }
 
     #[test]

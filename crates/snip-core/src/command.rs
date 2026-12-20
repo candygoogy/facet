@@ -227,12 +227,20 @@ mod tests {
     #[test]
     fn commands_are_read() {
         assert_eq!(parse_command(&[]), Ok(Command::Start));
-        assert_eq!(parse_command(&args("-ToastActivated")), Ok(Command::Start));
-        assert_eq!(
-            parse_command(&args("-ToastActivated -Embedding")),
-            Ok(Command::Start)
-        );
+        for activation in [
+            "-ToastActivated",
+            "-ToastActivated -Embedding",
+            "-ToastActivated /Embedding",
+        ] {
+            assert_eq!(
+                parse_command(&args(activation)),
+                Ok(Command::Start),
+                "{activation}"
+            );
+        }
         assert!(parse_command(&args("-ToastActivated quit")).is_err());
+        assert_eq!(parse_command(&args("pause")), Ok(Command::Pause));
+        assert_eq!(parse_command(&args("resume")), Ok(Command::Resume));
         assert_eq!(parse_command(&args("quit")), Ok(Command::Quit));
         assert_eq!(
             parse_command(&args("capture freeform --delay 5")),
@@ -305,10 +313,17 @@ mod tests {
         assert_eq!(parse_command(&[link]), Ok(hotkey));
         assert!(parse_command(&args("--uri https://example.com")).is_err());
         assert!(parse_command(&args("--uri")).is_err());
-        assert_eq!(
-            parse_command(&args("screenclip status")),
-            Ok(Command::Screenclip(Switch::Status))
-        );
+        for (command, switch) in [
+            ("screenclip on", Switch::On),
+            ("screenclip off", Switch::Off),
+            ("screenclip status", Switch::Status),
+        ] {
+            assert_eq!(
+                parse_command(&args(command)),
+                Ok(Command::Screenclip(switch)),
+                "{command}"
+            );
+        }
         assert!(parse_command(&args("screenclip maybe")).is_err());
     }
 
@@ -324,13 +339,14 @@ mod tests {
 
     #[test]
     fn modes_map_both_ways() {
-        for m in [
-            Mode::Rectangle,
-            Mode::Window,
-            Mode::FullScreen,
-            Mode::Freeform,
+        for (mode, name) in [
+            (Mode::Rectangle, ModeName::Rectangle),
+            (Mode::Window, ModeName::Window),
+            (Mode::FullScreen, ModeName::FullScreen),
+            (Mode::Freeform, ModeName::Freeform),
         ] {
-            assert_eq!(mode_from_name(name_from_mode(m)), m);
+            assert_eq!(name_from_mode(mode), name);
+            assert_eq!(mode_from_name(name), mode);
         }
     }
 }

@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, px, size};
 use snip_ipc::{Always, IpcError, Reply, Request, Server};
 use snip_settings::{AfterStop, ModeName, Notification, RectangleZones, Settings};
 use snip_ui::Page;
@@ -24,19 +24,8 @@ use snip_ui::settings::{
 use snip_ui::widgets::card::{SUMMARY_TILE_ACTIVE_SELECTOR, SUMMARY_TILE_MUTED_SELECTOR};
 use snip_ui::widgets::shortcut_recorder::RecorderEvent;
 
-/// A pipe name nobody else uses: this process, the time and a counter.
-fn random_name() -> String {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!(
-        r"\\.\pipe\snip-ui-settings-test-{}-{nanos}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
-}
+mod common;
+use common::{Quiet, draw};
 
 /// A fake Core: answers `Status` (not paused, with the "always" state and failed shortcuts
 /// it was given) and everything else with `Ok`, and keeps every request but `Status`.
@@ -56,7 +45,7 @@ impl FakeCore {
     }
 
     fn with_state(always: Always, failed_shortcuts: Vec<String>, first_run_done: bool) -> FakeCore {
-        let pipe = random_name();
+        let pipe = common::random_name("snip-ui-settings-test");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let paused = Arc::new(AtomicBool::new(false));
         let log = Arc::clone(&seen);
@@ -94,7 +83,7 @@ impl FakeCore {
     }
 
     fn link(&self) -> Arc<dyn CoreLink> {
-        Arc::new(TestLink(CoreClient::on_pipe(self.pipe.clone())))
+        common::link(self.pipe.clone())
     }
 
     /// The settings file at `path`, Core told of each change over the fake's pipe.
@@ -124,36 +113,8 @@ impl FakeCore {
     }
 }
 
-/// snip-ui's client on the fake's pipe; "starting" Core only asks whether it answers, so a
-/// test never starts a real facet.exe.
-struct TestLink(CoreClient);
-
-impl CoreLink for TestLink {
-    fn send(&self, request: Request) -> Result<Reply, IpcError> {
-        self.0.send(request)
-    }
-
-    fn start_if_needed(&self) -> bool {
-        self.0.status().is_some()
-    }
-}
-
-/// A fresh folder of this test's own beside the test program, under cargo's target folder
-/// (never C:'s temp, never the real settings folder), with `settings.toml` holding `text`
-/// (no file for `None`).
 fn scratch(tag: &str, text: Option<&str>) -> (PathBuf, PathBuf) {
-    let exe = std::env::current_exe().unwrap();
-    let dir = exe
-        .parent()
-        .unwrap()
-        .join(format!("snip-ui-settings-{tag}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("settings.toml");
-    if let Some(text) = text {
-        std::fs::write(&path, text).unwrap();
-    }
-    (dir, path)
+    common::scratch("settings", tag, text)
 }
 
 fn read(path: &Path) -> Settings {
@@ -177,14 +138,6 @@ fn open<'a>(
     (view, cx)
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        window.refresh();
-        window.draw(cx).clear(cx);
-    });
-}
-
 /// `debug_bounds` takes a `'static` name.
 fn leak(name: String) -> &'static str {
     Box::leak(name.into_boxed_str())
@@ -198,9 +151,12 @@ fn click(cx: &mut VisualTestContext, selector: &str) {
     draw(cx);
 }
 
+fn setting_bounds(cx: &mut VisualTestContext, key: &str) -> Option<Bounds<Pixels>> {
+    cx.debug_bounds(leak(setting_selector(key)))
+}
+
 fn shown(cx: &mut VisualTestContext, page: Page) -> bool {
-    cx.debug_bounds(Box::leak(page_selector(page).into_boxed_str()))
-        .is_some()
+    cx.debug_bounds(leak(page_selector(page))).is_some()
 }
 
 /// The folder rows' names are read off the UI thread as the window is made, while the
@@ -300,8 +256,7 @@ fn the_recording_page_lists_its_rows_in_order(cx: &mut TestAppContext) {
     let (dir, path) = scratch("recording-rows", None);
     let cx = open_tall(cx, &core, &path, Page::Recording);
     assert!(
-        cx.debug_bounds(leak(setting_selector("recording.folder_more")))
-            .is_some(),
+        setting_bounds(cx, "recording.folder_more").is_some(),
         "the folder's More menu"
     );
 
@@ -319,9 +274,7 @@ fn the_recording_page_lists_its_rows_in_order(cx: &mut TestAppContext) {
     let mids: Vec<f32> = rows
         .iter()
         .map(|key| {
-            let b = cx
-                .debug_bounds(leak(setting_selector(key)))
-                .unwrap_or_else(|| panic!("no {key} on the page"));
+            let b = setting_bounds(cx, key).unwrap_or_else(|| panic!("no {key} on the page"));
             f32::from(b.center().y)
         })
         .collect();
@@ -392,24 +345,15 @@ fn the_record_rows_show_only_while_recording_is_on(app: &mut TestAppContext) {
     let (dir, path) = scratch("record-rows-on", None);
     let cx = open_tall(app, &core, &path, Page::Shortcuts);
     for key in ["shortcuts.record.keys", "shortcuts.extra_record.keys"] {
-        assert!(
-            cx.debug_bounds(leak(setting_selector(key))).is_some(),
-            "on: {key}"
-        );
+        assert!(setting_bounds(cx, key).is_some(), "on: {key}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 
     let (dir, path) = scratch("record-rows-off", Some("[recording]\nenabled = false\n"));
     let cx = open_tall(app, &core, &path, Page::Shortcuts);
-    assert!(
-        cx.debug_bounds(leak(setting_selector("shortcuts.screenshot.keys")))
-            .is_some()
-    );
+    assert!(setting_bounds(cx, "shortcuts.screenshot.keys").is_some());
     for key in ["shortcuts.record.keys", "shortcuts.extra_record.keys"] {
-        assert!(
-            cx.debug_bounds(leak(setting_selector(key))).is_none(),
-            "off: {key}"
-        );
+        assert!(setting_bounds(cx, key).is_none(), "off: {key}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -427,10 +371,7 @@ fn the_preview_rows_fold_when_both_preview_switches_are_off(cx: &mut TestAppCont
     );
     let cx = open_tall(cx, &core, &path, Page::General);
     // Do Not Disturb holds back Windows notifications only: no row for it with the card.
-    assert!(
-        cx.debug_bounds(leak(setting_selector("screenshots.notification_priority")))
-            .is_none()
-    );
+    assert!(setting_bounds(cx, "screenshots.notification_priority").is_none());
     let shared = ["screenshots.notification", "screenshots.preview_seconds"];
     let rows: Vec<&str> = ["screenshots.preview", "screenshots.preview_errors"]
         .into_iter()
@@ -439,8 +380,7 @@ fn the_preview_rows_fold_when_both_preview_switches_are_off(cx: &mut TestAppCont
     let mids: Vec<f32> = rows
         .iter()
         .map(|key| {
-            let b = cx
-                .debug_bounds(leak(setting_selector(key)))
+            let b = setting_bounds(cx, key)
                 .unwrap_or_else(|| panic!("no {key} with the error previews on"));
             f32::from(b.center().y)
         })
@@ -458,13 +398,10 @@ fn the_preview_rows_fold_when_both_preview_switches_are_off(cx: &mut TestAppCont
     assert!(!read(&path).screenshots.preview_errors);
     cx.executor().advance_clock(Duration::from_secs(2));
     draw(cx);
-    assert!(
-        cx.debug_bounds(leak(setting_selector("screenshots.preview_errors")))
-            .is_some()
-    );
+    assert!(setting_bounds(cx, "screenshots.preview_errors").is_some());
     for key in shared {
         assert!(
-            cx.debug_bounds(leak(setting_selector(key))).is_none(),
+            setting_bounds(cx, key).is_none(),
             "{key} folds with both switches off"
         );
     }
@@ -482,16 +419,11 @@ fn the_general_page_holds_the_notifications(cx: &mut TestAppContext) {
     draw(cx);
     assert!(shown(cx, Page::General));
     assert!(
-        cx.debug_bounds(leak(setting_selector("general.pause")))
-            .is_none(),
+        setting_bounds(cx, "general.pause").is_none(),
         "no redundant lower pause switch on General"
     );
-    let tray = cx
-        .debug_bounds(leak(setting_selector("general.tray_icon")))
-        .expect("the tray switch on General");
-    let preview = cx
-        .debug_bounds(leak(setting_selector("screenshots.preview")))
-        .expect("the preview switch on General");
+    let tray = setting_bounds(cx, "general.tray_icon").expect("the tray switch on General");
+    let preview = setting_bounds(cx, "screenshots.preview").expect("the preview switch on General");
     assert!(
         tray.center().y < preview.center().y,
         "after the General switches"
@@ -514,7 +446,7 @@ fn the_general_page_holds_the_notifications(cx: &mut TestAppContext) {
     assert!(shown(cx, Page::Screenshots));
     for key in ["screenshots.preview", "screenshots.notification"] {
         assert!(
-            cx.debug_bounds(leak(setting_selector(key))).is_none(),
+            setting_bounds(cx, key).is_none(),
             "{key} is not on the Screenshots page"
         );
     }
@@ -576,10 +508,7 @@ always_win_shift_s = true
         cx.debug_bounds(leak(always_selector("needs-step")))
             .is_some()
     );
-    assert!(
-        cx.debug_bounds(leak(setting_selector("shortcuts.default_apps")))
-            .is_some()
-    );
+    assert!(setting_bounds(cx, "shortcuts.default_apps").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -601,10 +530,7 @@ fn before_setup_the_always_switch_waits_for_it(cx: &mut TestAppContext) {
         cx.debug_bounds(leak(always_selector("after-setup")))
             .is_some()
     );
-    assert!(
-        cx.debug_bounds(leak(setting_selector("shortcuts.default_apps")))
-            .is_none()
-    );
+    assert!(setting_bounds(cx, "shortcuts.default_apps").is_none());
     assert!(cx.debug_bounds(SETUP_SELECTOR).is_some());
     assert!(cx.debug_bounds(FINISH_SETUP_SELECTOR).is_some());
     let _ = std::fs::remove_dir_all(&dir);
@@ -627,6 +553,13 @@ impl Listening for FakeListening {
 }
 
 impl FakeKeys {
+    fn install(view: &Entity<SettingsWindow>, cx: &mut VisualTestContext) -> Self {
+        let keys = Self::default();
+        let source = keys.source();
+        cx.update(|_, cx| view.update(cx, |v, cx| v.set_key_source(source, cx)));
+        keys
+    }
+
     fn source(&self) -> KeySource {
         let me = self.clone();
         Rc::new(move |keys| {
@@ -656,9 +589,10 @@ fn a_recorded_shortcut_is_written_without_pausing_core(cx: &mut TestAppContext) 
     let core = FakeCore::start();
     let (dir, path) = scratch("record", None);
     let (view, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
-    let keys = FakeKeys::default();
-    let source = keys.source();
-    cx.update(|_, cx| view.update(cx, |v, cx| v.set_key_source(source, cx)));
+    assert!(setting_bounds(cx, "shortcuts.screenshot.caps").is_some());
+    assert!(setting_bounds(cx, "shortcuts.screenshot.keys").is_some());
+    assert!(setting_bounds(cx, "shortcuts.text_extractor.caps").is_some());
+    let keys = FakeKeys::install(&view, cx);
 
     click(cx, &setting_selector("shortcuts.screenshot.keys"));
     assert_eq!(keys.started.get(), 1, "listening");
@@ -708,9 +642,7 @@ fn a_key_from_the_last_recording_stays_out_of_the_next(cx: &mut TestAppContext) 
     let core = FakeCore::start();
     let (dir, path) = scratch("stale-key", None);
     let (view, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
-    let keys = FakeKeys::default();
-    let source = keys.source();
-    cx.update(|_, cx| view.update(cx, |v, cx| v.set_key_source(source, cx)));
+    let keys = FakeKeys::install(&view, cx);
     let caps = setting_selector("shortcuts.screenshot.keys");
 
     click(cx, &caps);
@@ -742,9 +674,7 @@ screenshot = \"Ctrl+Alt+F10\"
         ),
     );
     let (view, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
-    let keys = FakeKeys::default();
-    let source = keys.source();
-    cx.update(|_, cx| view.update(cx, |v, cx| v.set_key_source(source, cx)));
+    let keys = FakeKeys::install(&view, cx);
 
     click(cx, &setting_selector("shortcuts.screenshot.keys"));
     let meanwhile = "[shortcuts]
@@ -840,9 +770,8 @@ fn the_navigation_matches_fixed_220_sidebar_and_title_bar(cx: &mut TestAppContex
         .debug_bounds(leak(page_selector(Page::General)))
         .expect("the General title block");
     assert_eq!(f32::from(title.left()), 221.0);
-    let summary = cx
-        .debug_bounds(leak(setting_selector("general.summary.card")))
-        .or_else(|| cx.debug_bounds(leak(setting_selector("general.tray_icon"))));
+    let summary = setting_bounds(cx, "general.summary.card")
+        .or_else(|| setting_bounds(cx, "general.tray_icon"));
     if let Some(card) = summary {
         assert!(
             f32::from(card.left()) >= 221.0 + 36.0,
@@ -944,6 +873,16 @@ fn settings_overlay_scrollbar_pans_expands_and_rests_idle(cx: &mut TestAppContex
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[track_caller]
+fn summary_card(cx: &mut VisualTestContext, key: &str) -> (Bounds<Pixels>, Bounds<Pixels>) {
+    let card = setting_bounds(cx, key).unwrap_or_else(|| panic!("missing {key}"));
+    let title = cx
+        .debug_bounds(leak(setting_selector(key) + "-title"))
+        .unwrap_or_else(|| panic!("missing {key} title"));
+    assert_eq!(f32::from(title.left() - card.left()), 72.0, "{key}");
+    (card, title)
+}
+
 /// A summary card's text starts at 72, after its 40-DIP tile at 16, as every row's text
 /// lines up on its own edge.
 #[gpui::test]
@@ -951,37 +890,7 @@ fn the_summary_text_starts_at_72(cx: &mut TestAppContext) {
     let core = FakeCore::start();
     let (dir, path) = scratch("summary-72", None);
     let (_, cx) = open(cx, &core, &path, Some(Page::Screenshots));
-    let card = cx
-        .debug_bounds(leak(setting_selector("screenshots.folder.summary")))
-        .expect("the summary card");
-    let title = cx
-        .debug_bounds(leak(
-            setting_selector("screenshots.folder.summary") + "-title",
-        ))
-        .expect("its title");
-    assert_eq!(f32::from(title.left() - card.left()), 72.0);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The screenshot key shows once, directly editable on the summary card (no duplicate
-/// row below), and the other keys keep their caps on their rows.
-#[gpui::test]
-fn the_screenshot_keys_show_once(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let (dir, path) = scratch("keys-once", None);
-    let (_, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
-    assert!(
-        cx.debug_bounds(leak(setting_selector("shortcuts.screenshot.caps")))
-            .is_some()
-    );
-    assert!(
-        cx.debug_bounds(leak(setting_selector("shortcuts.screenshot.keys")))
-            .is_some()
-    );
-    assert!(
-        cx.debug_bounds(leak(setting_selector("shortcuts.text_extractor.caps")))
-            .is_some()
-    );
+    summary_card(cx, "screenshots.folder.summary");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1113,7 +1022,7 @@ fn knob_x(cx: &mut VisualTestContext, key: &str) -> f32 {
 fn the_first_frame_runs_no_animation(cx: &mut TestAppContext) {
     let core = FakeCore::start();
     let (dir, path) = scratch("first-frame", None);
-    let silent: Arc<dyn CoreLink> = Arc::new(TestLink(CoreClient::on_pipe(random_name())));
+    let silent = common::link(common::random_name("snip-ui-settings-test"));
     let (link, store) = (silent, core.store(&path));
     let (_, cx) =
         cx.add_window_view(|window, cx| SettingsWindow::new(link, store, None, window, cx));
@@ -1315,17 +1224,15 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
         window.draw(cx).clear(cx);
     });
     assert!(
-        cx.debug_bounds(leak(setting_selector("general.summary.connecting")))
-            .is_some(),
+        setting_bounds(cx, "general.summary.connecting").is_some(),
         "connecting state before Core answers"
     );
     assert!(
         cx.debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR).is_some(),
         "accent tile shown while connecting"
     );
-    let pause_bounds = cx
-        .debug_bounds(leak(setting_selector("general.summary.pause")))
-        .expect("summary Pause button while connecting");
+    let pause_bounds =
+        setting_bounds(cx, "general.summary.pause").expect("summary Pause button while connecting");
     cx.simulate_click(pause_bounds.center(), Modifiers::default());
     assert!(
         core.seen().is_empty(),
@@ -1335,28 +1242,19 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
     // Resize and let background tasks settle: Core has answered -> running state.
     cx.simulate_resize(size(px(1000.0), px(700.0)));
     draw(cx);
-    let card = cx
-        .debug_bounds(leak(setting_selector("general.summary")))
-        .expect("General summary card");
-    let title = cx
-        .debug_bounds(leak(setting_selector("general.summary") + "-title"))
-        .expect("General summary title");
-    assert_eq!(f32::from(title.left() - card.left()), 72.0);
-    let start_row = cx
-        .debug_bounds(leak(setting_selector("general.start_at_sign_in")))
-        .expect("Start at sign-in switch");
+    let (card, title) = summary_card(cx, "general.summary");
+    let start_row =
+        setting_bounds(cx, "general.start_at_sign_in").expect("Start at sign-in switch");
     assert!(
         card.bottom() < start_row.top(),
         "summary card sits above the first row"
     );
     assert!(
-        cx.debug_bounds(leak(setting_selector("general.pause")))
-            .is_none(),
+        setting_bounds(cx, "general.pause").is_none(),
         "redundant lower pause row is removed"
     );
-    let running_sub = cx
-        .debug_bounds(leak(setting_selector("general.summary.running")))
-        .expect("running state when Core answered");
+    let running_sub =
+        setting_bounds(cx, "general.summary.running").expect("running state when Core answered");
     assert_eq!(
         running_sub.left(),
         title.left(),
@@ -1372,14 +1270,13 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
     );
 
     let width_running = f32::from(
-        cx.debug_bounds(leak(setting_selector("general.summary.pause")))
+        setting_bounds(cx, "general.summary.pause")
             .expect("Pause shortcuts button")
             .size
             .width,
     );
     click(cx, &setting_selector("general.summary.pause"));
-    let paused_sub = cx
-        .debug_bounds(leak(setting_selector("general.summary.paused")))
+    let paused_sub = setting_bounds(cx, "general.summary.paused")
         .expect("paused state after clicking Pause shortcuts");
     assert!(
         paused_sub.left() > title.left(),
@@ -1390,7 +1287,7 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
         "muted tile shown when shortcuts are paused"
     );
     let width_paused = f32::from(
-        cx.debug_bounds(leak(setting_selector("general.summary.pause")))
+        setting_bounds(cx, "general.summary.pause")
             .expect("Resume shortcuts button")
             .size
             .width,
@@ -1403,8 +1300,7 @@ fn general_summary_card_shows_status_and_pauses_shortcuts(cx: &mut TestAppContex
 
     click(cx, &setting_selector("general.summary.pause"));
     assert!(
-        cx.debug_bounds(leak(setting_selector("general.summary.running")))
-            .is_some(),
+        setting_bounds(cx, "general.summary.running").is_some(),
         "running state after clicking Resume shortcuts"
     );
     assert!(
@@ -1432,10 +1328,6 @@ fn general_summary_card_shows_down_state_when_core_unreachable(cx: &mut TestAppC
             false
         }
     }
-    struct Quiet;
-    impl snip_ui::client::Tell for Quiet {
-        fn tell(&self, _: Request) {}
-    }
 
     let (dir, path) = scratch("general-summary-down", None);
     let dead = Arc::new(DeadCore(AtomicU32::new(0), AtomicU32::new(0)));
@@ -1448,8 +1340,7 @@ fn general_summary_card_shows_down_state_when_core_unreachable(cx: &mut TestAppC
     draw(cx);
 
     assert!(
-        cx.debug_bounds(leak(setting_selector("general.summary.down")))
-            .is_some(),
+        setting_bounds(cx, "general.summary.down").is_some(),
         "down state when Core cannot be reached"
     );
     assert!(
@@ -1457,13 +1348,11 @@ fn general_summary_card_shows_down_state_when_core_unreachable(cx: &mut TestAppC
         "muted tile shown when Core is down"
     );
     assert!(
-        cx.debug_bounds(leak(setting_selector("general.pause")))
-            .is_none(),
+        setting_bounds(cx, "general.pause").is_none(),
         "no redundant lower pause row"
     );
     assert!(
-        cx.debug_bounds(leak(setting_selector("general.summary.pause")))
-            .is_none(),
+        setting_bounds(cx, "general.summary.pause").is_none(),
         "no Pause while Core is down"
     );
     let starts = dead.1.load(Ordering::Relaxed);
@@ -1475,8 +1364,7 @@ fn general_summary_card_shows_down_state_when_core_unreachable(cx: &mut TestAppC
     );
     assert_eq!(dead.0.load(Ordering::Relaxed), 0, "nothing paused");
     assert!(
-        cx.debug_bounds(leak(setting_selector("general.summary.down")))
-            .is_some(),
+        setting_bounds(cx, "general.summary.down").is_some(),
         "still down: Core didn't start"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -1490,30 +1378,19 @@ fn text_summary_card_reflects_enabled_state(cx: &mut TestAppContext) {
     let (dir, path) = scratch("text-summary", None);
     let (_, cx) = open(cx, &core, &path, Some(Page::Text));
 
-    let card = cx
-        .debug_bounds(leak(setting_selector("text.summary")))
-        .expect("Text summary card");
-    let title = cx
-        .debug_bounds(leak(setting_selector("text.summary") + "-title"))
-        .expect("Text summary title");
-    assert_eq!(f32::from(title.left() - card.left()), 72.0);
-    let toggle = cx
-        .debug_bounds(leak(setting_selector("text.enabled")))
-        .expect("Text recognition switch");
+    let (card, title) = summary_card(cx, "text.summary");
+    let toggle = setting_bounds(cx, "text.enabled").expect("Text recognition switch");
     assert!(
         card.bottom() < toggle.top(),
         "summary card sits above the Text recognition switch"
     );
     assert!(
-        cx.debug_bounds(leak(setting_selector("text.languages")))
-            .is_some(),
+        setting_bounds(cx, "text.languages").is_some(),
         "Windows language settings button"
     );
     // Let the deferred OCR-language load settle before asserting the corner status badge.
     draw(cx);
-    let on_sub = cx
-        .debug_bounds(leak(setting_selector("text.summary.on")))
-        .expect("on state by default");
+    let on_sub = setting_bounds(cx, "text.summary.on").expect("on state by default");
     // With no OCR language installed (Attention) a warning glyph leads the line.
     if cx.debug_bounds(SUMMARY_TILE_ACTIVE_SELECTOR).is_some() {
         assert_eq!(
@@ -1530,8 +1407,7 @@ fn text_summary_card_reflects_enabled_state(cx: &mut TestAppContext) {
 
     click(cx, &setting_selector("text.enabled"));
     assert!(!read(&path).text.enabled);
-    let off_sub = cx
-        .debug_bounds(leak(setting_selector("text.summary.off")))
+    let off_sub = setting_bounds(cx, "text.summary.off")
         .expect("off state after toggling Text recognition off");
     assert_eq!(
         off_sub.left(),
@@ -1552,10 +1428,7 @@ fn the_colour_picker_key_has_its_row_and_switch(cx: &mut TestAppContext) {
     let core = FakeCore::start();
     let (dir, path) = scratch("picker-key", None);
     let cx = open_tall(cx, &core, &path, Page::Shortcuts);
-    assert!(
-        cx.debug_bounds(leak(setting_selector("shortcuts.color_picker.caps")))
-            .is_some()
-    );
+    assert!(setting_bounds(cx, "shortcuts.color_picker.caps").is_some());
     click(cx, &setting_selector("shortcuts.take_picker_key"));
     assert!(!read(&path).shortcuts.take_picker_key);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1594,12 +1467,9 @@ fn the_pin_clipboard_key_starts_unset_and_a_set_key_turns_it_on(cx: &mut TestApp
     let (view, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
     cx.simulate_resize(size(px(1000.0), px(1400.0)));
     draw(cx);
-    let keys = FakeKeys::default();
-    let source = keys.source();
-    cx.update(|_, cx| view.update(cx, |v, cx| v.set_key_source(source, cx)));
+    let keys = FakeKeys::install(&view, cx);
     assert!(
-        cx.debug_bounds(leak(setting_selector("shortcuts.pin_clipboard.caps")))
-            .is_none(),
+        setting_bounds(cx, "shortcuts.pin_clipboard.caps").is_none(),
         "no keys yet: Set shortcut"
     );
     click(cx, &setting_selector("shortcuts.pin_clipboard.keys"));

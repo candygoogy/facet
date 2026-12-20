@@ -13,8 +13,7 @@ fn lens_overlay(mode: Mode, magnifier: MagnifierMode) -> Overlay {
     CTRL_HELD.set(false);
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_selection_magnifier(magnifier);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay.show(frozen, Vec::new(), mode, true).unwrap();
+    show_grey(&mut overlay, &layout, mode, true);
     settle_frames(&mut overlay);
     overlay
 }
@@ -178,10 +177,7 @@ fn a_hover_move_paints_nothing() {
 #[test]
 fn a_resize_reads_the_moving_corner_and_a_move_hides_it() {
     let mut overlay = loupe_overlay(Mode::Rectangle, true);
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_move(at(700, 500), true);
-    overlay.state.borrow_mut().on_up(at(700, 500));
-    settle_frames(&mut overlay);
+    standing(&mut overlay);
     // The bottom-right corner grabbed 3 px off it: nothing on the press alone, then the
     // corner's pixel, not the pointer's.
     overlay.state.borrow_mut().on_down(at(703, 503));
@@ -692,9 +688,7 @@ fn the_ctrl_hint_shows_on_a_resting_drag_up_to_three_times_and_ctrl_ends_it() {
 
 /// A selection drawn from 300,300 to 700,500 and released: it stands (Quick markup on).
 fn standing(overlay: &mut Overlay) {
-    overlay.state.borrow_mut().on_down(at(300, 300));
-    overlay.state.borrow_mut().on_move(at(700, 500), true);
-    overlay.state.borrow_mut().on_up(at(700, 500));
+    pointer_drag(overlay, at(300, 300), at(700, 500));
     settle_frames(overlay);
 }
 

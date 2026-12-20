@@ -1270,16 +1270,8 @@ impl Picture<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::rect;
     use snip_geometry::{Point, ZoneScale, ZoneTree};
-
-    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
-        Rect {
-            left,
-            top,
-            right,
-            bottom,
-        }
-    }
 
     fn image(bounds: Rect, pixel: impl Fn(i32, i32) -> u8) -> LumaGrid {
         let mut luma = Vec::new();

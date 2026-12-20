@@ -1417,11 +1417,7 @@ mod tests {
     #[test]
     fn mix_sums_and_clamps() {
         assert_eq!(mix(&[0.5, 0.9], &[0.25, 0.9]), vec![0.75, 1.0]);
-    }
-
-    #[test]
-    fn mix_keeps_the_longer_length() {
-        assert_eq!(mix(&[0.1], &[0.1, 0.2, 0.3]).len(), 3);
+        assert_eq!(mix(&[0.1], &[0.1, 0.2, 0.3]), [0.2, 0.2, 0.3]);
     }
 
     #[test]

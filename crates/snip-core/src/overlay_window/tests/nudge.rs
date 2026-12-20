@@ -14,8 +14,7 @@ thread_local! {
 fn nudge_overlay(mode: Mode) -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     overlay.set_selection_magnifier(snip_settings::MagnifierMode::Ctrl);
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay.show(frozen, Vec::new(), mode, true).unwrap();
+    show_grey(&mut overlay, &layout, mode, true);
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().pointer_now = || POINTER.get();
     CURSOR_MOVED.set(None);

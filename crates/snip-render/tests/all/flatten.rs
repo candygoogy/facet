@@ -31,7 +31,7 @@ fn base(size: Size) -> Bitmap {
 
 fn dot(at: PointF, width: f32) -> Object {
     Object::Stroke(Stroke {
-        points: vec![at, at],
+        points: vec![at, at].into(),
         color: RED,
         width,
         highlighter: false,
@@ -109,7 +109,7 @@ fn objects_outside_out_are_clipped() {
     let b = base(Size { w: 200, h: 200 });
     // A stroke from inside `out` to far outside it.
     let line = Object::Stroke(Stroke {
-        points: vec![p(30.0, 40.0), p(190.0, 40.0)],
+        points: vec![p(30.0, 40.0), p(190.0, 40.0)].into(),
         color: RED,
         width: 6.0,
         highlighter: false,
@@ -158,13 +158,13 @@ fn flatten_matches_screen_painting() {
     let b = base(size);
     let d = doc_with(vec![
         Object::Stroke(Stroke {
-            points: vec![p(10.0, 10.0), p(60.0, 70.0), p(110.0, 20.0)],
+            points: vec![p(10.0, 10.0), p(60.0, 70.0), p(110.0, 20.0)].into(),
             color: RED,
             width: 5.0,
             highlighter: false,
         }),
         Object::Stroke(Stroke {
-            points: vec![p(5.0, 50.0), p(115.0, 50.0)],
+            points: vec![p(5.0, 50.0), p(115.0, 50.0)].into(),
             color: Color {
                 r: 252,
                 g: 225,
@@ -218,7 +218,7 @@ fn freeform_clips_drawings_to_the_shape() {
     let inside = shape.clone();
     // A thick line across the triangle and out of it.
     let line = Object::Stroke(Stroke {
-        points: vec![p(10.0, 60.0), p(140.0, 60.0)],
+        points: vec![p(10.0, 60.0), p(140.0, 60.0)].into(),
         color: RED,
         width: 8.0,
         highlighter: false,

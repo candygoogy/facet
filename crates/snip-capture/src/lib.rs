@@ -81,3 +81,17 @@ impl Method {
         Method::ScreenCopy,
     ];
 }
+
+#[cfg(test)]
+mod fixtures {
+    use snip_geometry::Rect;
+
+    pub(super) const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+}

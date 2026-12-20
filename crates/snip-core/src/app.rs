@@ -7140,8 +7140,7 @@ impl App {
         let spawned = std::thread::Builder::new()
             .name("snip-pin-copy".into())
             .spawn(move || {
-                let copied = snip_output::encode::decode_png(&png)
-                    .is_some_and(|b| snip_output::copy_image(Arc::new(b)).is_ok());
+                let copied = snip_output::clipboard::copy_pin_png(png).is_ok();
                 mb.send(Event::Call(Box::new(move |app: &mut App| {
                     app.say_pin_copied(copied, area);
                 })));
@@ -8829,7 +8828,7 @@ mod tests {
         assert!(hides_part(&blur_doc(rf(0.0, 0.0, 10.0, 10.0))));
         let mut d = Document::new(snip_geometry::Size { w: 100, h: 100 });
         d.add(snip_draw::Object::Stroke(snip_draw::Stroke {
-            points: vec![snip_geometry::PointF { x: 1.0, y: 1.0 }],
+            points: vec![snip_geometry::PointF { x: 1.0, y: 1.0 }].into(),
             color: snip_draw::Color::default(),
             width: 4.0,
             highlighter: false,
@@ -9202,28 +9201,15 @@ mod tests {
         .unwrap();
         let fake_layout = layout.clone();
         let options = Options {
-            keys: false,
-            windows: true,
-            store: Box::new(Values::default()),
-            system_changes: false,
             freeze: Box::new(move |device, _live_layout, _warm, _defer_clean| {
                 let mut grey = Bitmap::new(bounds.size());
                 grey.bgra.fill(0x80);
                 Frozen::from_pictures(device, &fake_layout, &[grey])
             }),
-            tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
-            ran_before: false,
-            first_run_page: false,
-            ui: Box::new(|_| Ok(())),
-            notifier: no_notifier(),
             video: Box::new(|_| {
                 VIDEO_LAUNCH_CALLS.set(VIDEO_LAUNCH_CALLS.get() + 1);
                 Err(WinError::new("facet-video: none in this test", 1))
             }),
-            core_pipe: String::new(),
-            reveal: Box::new(|_| {}),
-            copy_file: Box::new(|_| Ok(())),
-            display_hold: Box::new(|_| {}),
             full_screen_check: || {
                 if CAPTURE_IS_GAME.get() {
                     FullScreenCheck {
@@ -9252,6 +9238,7 @@ mod tests {
                     }
                 }
             },
+            ..overlay_options()
         };
         let mut app = App::start_with(path, dir.join("data"), options).unwrap();
         app.ignore_system_closes = true;
@@ -9613,15 +9600,11 @@ mod tests {
     /// clipboard gives the note toast. Headless: no clipboard is read here.
     #[test]
     fn pin_from_clipboard_needs_pins_on_and_notes_no_picture() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-pin-paste-{}", std::process::id()));
+        let dir = app_test_path("pin-paste");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("settings.toml"), "").unwrap();
-        let options = Options::headless(Box::new(Values::default()));
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let mut app = headless_app(&dir);
         app.on_clipboard_picture(None);
         assert_eq!(app.toasts_said, [snip_render::TOAST_TEXT_NO_PICTURE]);
         app.toasts_said.clear();
@@ -9684,10 +9667,42 @@ mod tests {
         assert_eq!(records(&key_bindings(&off, true, true, true).0), []);
     }
 
-    fn app_with_hidden_overlay(dir: &Path) -> App {
+    /// Only a path. Each test decides if Core starts with a missing or populated folder.
+    fn app_test_path(tag: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-{tag}-{}", std::process::id()))
+    }
+
+    fn headless_app(dir: &Path) -> App {
         let options = Options::headless(Box::new(Values::default()));
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap()
+    }
+
+    /// The window tests supply their own pictures and stand-ins for system services.
+    fn overlay_options() -> Options {
+        Options {
+            keys: false,
+            windows: true,
+            store: Box::new(Values::default()),
+            system_changes: false,
+            freeze: Box::new(|_, _, _, _| Err(CaptureError::Unsupported)),
+            tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
+            ran_before: false,
+            first_run_page: false,
+            ui: Box::new(|_| Ok(())),
+            notifier: no_notifier(),
+            video: Box::new(|_| Err(WinError::new("facet-video: none in this test", 1))),
+            core_pipe: String::new(),
+            reveal: Box::new(|_| {}),
+            copy_file: Box::new(|_| Ok(())),
+            display_hold: Box::new(|_| {}),
+            full_screen_check: no_full_screen,
+        }
+    }
+
+    fn app_with_hidden_overlay(dir: &Path) -> App {
+        let mut app = headless_app(dir);
         let layout = Layout::new(vec![monitor(1, 0, 800, 600)]).unwrap();
         let mut overlay = Overlay::prepare(&layout).unwrap();
         overlay.hide_for_tests();
@@ -9697,9 +9712,7 @@ mod tests {
 
     #[test]
     fn the_spare_pin_window_waits_until_pins_are_enabled() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-pin-spare-{}", std::process::id()));
+        let dir = app_test_path("pin-spare");
         let mut app = app_with_hidden_overlay(&dir);
         app.settings.screenshots.pins = false;
         app.prepare_transients();
@@ -9718,9 +9731,7 @@ mod tests {
 
     #[test]
     fn a_disabled_copy_toast_is_never_painted_ahead() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-stage-toast-{}", std::process::id()));
+        let dir = app_test_path("stage-toast");
         let mut app = app_with_hidden_overlay(&dir);
         app.stage = Stage::Copying(1);
         app.waiting.timing = Some(Delivery {
@@ -9831,33 +9842,25 @@ mod tests {
     }
 
     #[test]
-    fn nothing_shows_until_the_copy_has_answered() {
-        for stage in [Stage::Reading(3), Stage::Copying(3)] {
-            assert!(stage.holds_windows(), "{stage:?}");
-        }
-        for stage in [
-            Stage::Idle,
-            Stage::Answered(3, true),
-            Stage::Answered(3, false),
-        ] {
-            assert!(!stage.holds_windows(), "{stage:?}");
-        }
-    }
-
-    #[test]
     fn a_capture_goes_from_reading_to_copying_to_answered() {
-        // The readback is pending: the turns that find it not ready leave the stage alone.
+        // The toast and card wait while either the readback or its copy is pending.
+        assert!(!Stage::Idle.holds_windows());
         let reading = Stage::Reading(7);
-        // Ready: handed to the clipboard.
+        assert!(reading.holds_windows());
         let copying = reading.read(7);
         assert_eq!(copying, Stage::Copying(7));
-        assert_eq!(copying.answer(7, true), Some(Stage::Answered(7, true)));
-        assert_eq!(copying.answer(7, false), Some(Stage::Answered(7, false)));
-        // Answers come once: a second one finds nothing waiting.
-        assert_eq!(Stage::Answered(7, true).answer(7, true), None);
-        // The clipboard's block went ahead and was answered before the picture came in:
-        // the picture leaves the answer as it is.
-        assert_eq!(Stage::Answered(7, false).read(7), Stage::Answered(7, false));
+        assert!(copying.holds_windows());
+
+        // Either answer releases the windows. A duplicate answer is ignored.
+        let copied = copying.answer(7, true).unwrap();
+        assert_eq!(copied, Stage::Answered(7, true));
+        assert!(!copied.holds_windows());
+        assert_eq!(copied.answer(7, true), None);
+        let failed = copying.answer(7, false).unwrap();
+        assert_eq!(failed, Stage::Answered(7, false));
+        assert!(!failed.holds_windows());
+        // A picture arriving after the clipboard block leaves its answer as it is.
+        assert_eq!(failed.read(7), failed);
         assert_eq!(copying.read(7), Stage::Copying(7));
     }
 
@@ -9940,37 +9943,28 @@ mod tests {
         )
     }
 
-    fn shots() -> Result<PathBuf, String> {
-        Ok(PathBuf::from(r"D:\shots"))
-    }
-
     // Saving rules. The overlay delivers a capture
     // on release with Quick markup off and on Copy with it on (an Esc delivers nothing), so
     // these rules make the file at capture time and at copy time, with the drawing in it.
 
     #[test]
-    fn auto_save_off_writes_no_file_and_looks_up_no_folder() {
+    fn save_as_asks_where_and_auto_saves_nothing_besides() {
         let looked = std::cell::Cell::new(false);
-        let plan = file_plan(false, false, || {
+        let folder = || {
             looked.set(true);
-            shots()
-        });
-        assert_eq!(plan, FilePlan::Nothing);
-        assert!(!looked.get());
-    }
+            Ok(PathBuf::from(r"D:\shots"))
+        };
+        assert_eq!(file_plan(true, true, folder), FilePlan::AskWhere);
+        assert_eq!(file_plan(true, false, folder), FilePlan::AskWhere);
+        assert!(!looked.get(), "Save As chooses its own destination");
 
-    #[test]
-    fn auto_save_on_writes_the_delivered_picture_into_the_folder() {
+        assert_eq!(file_plan(false, false, folder), FilePlan::Nothing);
+        assert!(!looked.get(), "auto-save is off");
         assert_eq!(
-            file_plan(false, true, shots),
+            file_plan(false, true, folder),
             FilePlan::AutoInto(PathBuf::from(r"D:\shots"))
         );
-    }
-
-    #[test]
-    fn save_as_asks_where_and_auto_saves_nothing_besides() {
-        assert_eq!(file_plan(true, true, shots), FilePlan::AskWhere);
-        assert_eq!(file_plan(true, false, shots), FilePlan::AskWhere);
+        assert!(looked.get());
     }
 
     #[test]
@@ -10252,12 +10246,8 @@ mod tests {
 
     #[test]
     fn a_trim_makes_the_next_prefix_warm_even_before_the_quiet_period_ends() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-trim-prefix-{}", std::process::id()));
-        let options = Options::headless(Box::new(Values::default()));
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let dir = app_test_path("trim-prefix");
+        let mut app = headless_app(&dir);
         app.renderer = Some(Rc::new(
             Renderer::new(snip_render::Backend::Software).unwrap(),
         ));
@@ -10275,12 +10265,8 @@ mod tests {
 
     #[test]
     fn idle_trim_releases_a_screenshot_replaced_by_a_recording_card() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-replaced-card-{}", std::process::id()));
-        let options = Options::headless(Box::new(Values::default()));
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let dir = app_test_path("replaced-card");
+        let mut app = headless_app(&dir);
         let mut last = capture(false);
         last.preview_open = true;
         let picture = Arc::downgrade(&last.bitmap);
@@ -10305,13 +10291,9 @@ mod tests {
     /// is only asked for (`waiting.card`).
     #[test]
     fn a_refused_notification_brings_the_card_for_its_capture() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-refused-{}", std::process::id()));
+        let dir = app_test_path("refused");
         let _ = std::fs::remove_dir_all(&dir);
-        let options = Options::headless(Box::new(Values::default()));
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let mut app = headless_app(&dir);
         let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 4, h: 4 }));
         let notice = |capture| Notice {
             capture,
@@ -10351,15 +10333,11 @@ mod tests {
     /// copy failed. Headless, with no clipboard: the steps `on_read` takes, minus the copy.
     #[test]
     fn a_failed_copy_still_writes_the_auto_saved_file() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-copy-failed-{}", std::process::id()));
+        let dir = app_test_path("copy-failed");
         let _ = std::fs::remove_dir_all(&dir);
         let folder = dir.join("shots");
         std::fs::create_dir_all(&folder).unwrap();
-        let options = Options::headless(Box::new(Values::default()));
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let mut app = headless_app(&dir);
         let id = 1;
         app.stage = Stage::Copying(id);
         app.last = Some(LastCapture::new(
@@ -10424,13 +10402,10 @@ mod tests {
     /// into the settings file (`[screenshots] magnifier_hint_shown`) and the settings in use.
     #[test]
     fn the_magnifier_hint_count_is_written_to_the_settings_file() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-magnifier-hint-{}", std::process::id()));
+        let dir = app_test_path("magnifier-hint");
         let _ = std::fs::remove_dir_all(&dir);
-        let options = Options::headless(Box::new(Values::default()));
         let path = dir.join("settings.toml");
-        let mut app = App::start_with(path.clone(), dir.join("data"), options).unwrap();
+        let mut app = headless_app(&dir);
         app.remember_magnifier_hint(2);
         assert_eq!(app.settings.screenshots.magnifier_hint_shown, 2);
         app.settings_writer.flush();
@@ -10444,13 +10419,10 @@ mod tests {
     /// settings file before it returns, as Core's own end does.
     #[test]
     fn the_session_end_writes_pending_settings() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-session-end-{}", std::process::id()));
+        let dir = app_test_path("session-end");
         let _ = std::fs::remove_dir_all(&dir);
-        let options = Options::headless(Box::new(Values::default()));
         let path = dir.join("settings.toml");
-        let mut app = App::start_with(path.clone(), dir.join("data"), options).unwrap();
+        let mut app = headless_app(&dir);
         app.remember_zones_hint(3);
         assert!(flush_settings_for_session_end());
         let written = snip_settings::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -10463,13 +10435,9 @@ mod tests {
     /// loop sees it was woken and looks again instead of waiting up to 20 ms.
     #[test]
     fn a_wake_taken_by_pump_is_remembered() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-wake-{}", std::process::id()));
+        let dir = app_test_path("wake");
         let _ = std::fs::remove_dir_all(&dir);
-        let options = Options::headless(Box::new(Values::default()));
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let mut app = headless_app(&dir);
         app.run_pending();
         app.woken = false;
         (app.mailbox.waker())();
@@ -10498,13 +10466,9 @@ mod tests {
     /// own. Headless: a capture taken up is counted and goes no further.
     #[test]
     fn a_link_right_after_a_hooked_key_starts_no_second_capture() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-link-echo-{}", std::process::id()));
+        let dir = app_test_path("link-echo");
         let _ = std::fs::remove_dir_all(&dir);
-        let options = Options::headless(Box::new(Values::default()));
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let mut app = headless_app(&dir);
         let link = ClipRequest {
             kind: ClipKind::Screenshot,
             mode: None,
@@ -10528,13 +10492,9 @@ mod tests {
     fn an_editor_s_screenshots_folder_that_cannot_open_says_so_in_its_toast() {
         use snip_render::ControlId;
         use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP};
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-editor-folder-{}", std::process::id()));
+        let dir = app_test_path("editor-folder");
         let _ = std::fs::remove_dir_all(&dir);
-        let options = Options::headless(Box::new(Values::default()));
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let mut app = headless_app(&dir);
         app.settings.screenshots.folder = dir.join("missing").to_string_lossy().into_owned();
         let editor = Editor::open_with(
             Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
@@ -10575,13 +10535,9 @@ mod tests {
     fn quit_waits_for_the_unsaved_question_and_its_cancel_keeps_core_running() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
         use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_KEYDOWN};
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-quit-unsaved-{}", std::process::id()));
+        let dir = app_test_path("quit-unsaved");
         let _ = std::fs::remove_dir_all(&dir);
-        let options = Options::headless(Box::new(Values::default()));
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let mut app = headless_app(&dir);
         let editor = Editor::open_with(
             Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
             None,
@@ -10728,9 +10684,7 @@ mod tests {
     /// number the second one, and the first is left as it was.
     #[test]
     fn two_captures_in_the_same_second_keep_both_files() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-same-second-{}", std::process::id()));
+        let dir = app_test_path("same-second");
         let _ = std::fs::remove_dir_all(&dir);
         let when = LocalTime {
             year: 2026,
@@ -10776,12 +10730,8 @@ mod tests {
 
     #[test]
     fn saving_a_pin_as_png_writes_the_same_bytes_as_decoding_and_encoding_again() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-pin-save-{}", std::process::id()));
-        let options = Options::headless(Box::new(Values::default()));
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let dir = app_test_path("pin-save");
+        let mut app = headless_app(&dir);
         let path = dir.join("pin.png");
         let mut picture = filled(17, 19, [10, 200, 30, 255]);
         for pixel in [[20, 10, 50, 255], [3, 5, 37, 83]] {
@@ -10803,9 +10753,7 @@ mod tests {
     /// then encodes its PNG itself).
     #[test]
     fn a_pinned_png_save_gives_the_pin_its_bytes() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-pin-png-{}", std::process::id()));
+        let dir = app_test_path("pin-png");
         let _ = std::fs::remove_dir_all(&dir);
         let picture = Arc::new(filled(5, 3, [10, 200, 30, 255]));
         let pin = PinId(4);
@@ -10835,9 +10783,7 @@ mod tests {
     /// request does. Headless: the toast is only asked for.
     #[test]
     fn a_record_link_with_recording_off_says_recording_is_off() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-link-record-off-{}", std::process::id()));
+        let dir = app_test_path("link-record-off");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -10847,9 +10793,7 @@ enabled = false
 ",
         )
         .unwrap();
-        let options = Options::headless(Box::new(Values::default()));
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let mut app = headless_app(&dir);
         let link = ClipRequest {
             kind: ClipKind::Recording,
             mode: None,
@@ -10907,30 +10851,14 @@ preview_seconds = {preview}
 "
             )
         };
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-deferred-{}", std::process::id()));
+        let dir = app_test_path("deferred");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.toml");
         std::fs::write(&path, file(BEFORE, 4)).unwrap();
         let options = Options {
             keys: true,
-            windows: true,
-            store: Box::new(Values::default()),
-            system_changes: false,
-            freeze: Box::new(|_, _, _, _| Err(CaptureError::Unsupported)),
-            tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
-            ran_before: false,
-            first_run_page: false,
-            ui: Box::new(|_| Ok(())),
-            notifier: no_notifier(),
-            video: Box::new(|_| Err(WinError::new("facet-video: none in this test", 1))),
-            core_pipe: String::new(),
-            reveal: Box::new(|_| {}),
-            copy_file: Box::new(|_| Ok(())),
-            display_hold: Box::new(|_| {}),
-            full_screen_check: no_full_screen,
+            ..overlay_options()
         };
         let mut app = App::start_with(path.clone(), dir.join("data"), options).unwrap();
         // A locked PC or a sleeping display sends notices that close an open overlay, at
@@ -10989,9 +10917,7 @@ preview_seconds = {preview}
     #[test]
     fn the_capture_bar_offers_the_record_switch_only_with_recording_on() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-record-switch-{}", std::process::id()));
+        let dir = app_test_path("record-switch");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.toml");
@@ -11002,24 +10928,7 @@ first_run_done = true
 enabled = false
 ";
         std::fs::write(&path, off).unwrap();
-        let options = Options {
-            keys: false,
-            windows: true,
-            store: Box::new(Values::default()),
-            system_changes: false,
-            freeze: Box::new(|_, _, _, _| Err(CaptureError::Unsupported)),
-            tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
-            ran_before: false,
-            first_run_page: false,
-            ui: Box::new(|_| Ok(())),
-            notifier: no_notifier(),
-            video: Box::new(|_| Err(WinError::new("facet-video: none in this test", 1))),
-            core_pipe: String::new(),
-            reveal: Box::new(|_| {}),
-            copy_file: Box::new(|_| Ok(())),
-            display_hold: Box::new(|_| {}),
-            full_screen_check: no_full_screen,
-        };
+        let options = overlay_options();
         let mut app = App::start_with(path, dir.join("data"), options).unwrap();
         app.overlay.as_mut().unwrap().hide_for_tests();
         let (bounds, layout) = single_monitor_layout();
@@ -11158,9 +11067,7 @@ enabled = false
 
     #[test]
     fn overlay_activation_change_syncs_app_key_routing() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-activation-sync-{}", std::process::id()));
+        let dir = app_test_path("activation-sync");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.toml");
@@ -11169,24 +11076,7 @@ enabled = false
             "[general]\nstart_at_sign_in = false\nfirst_run_done = true\n",
         )
         .unwrap();
-        let options = Options {
-            keys: false,
-            windows: true,
-            store: Box::new(Values::default()),
-            system_changes: false,
-            freeze: Box::new(|_, _, _, _| Err(CaptureError::Unsupported)),
-            tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
-            ran_before: false,
-            first_run_page: false,
-            ui: Box::new(|_| Ok(())),
-            notifier: no_notifier(),
-            video: Box::new(|_| Err(WinError::new("facet-video: none in this test", 1))),
-            core_pipe: String::new(),
-            reveal: Box::new(|_| {}),
-            copy_file: Box::new(|_| Ok(())),
-            display_hold: Box::new(|_| {}),
-            full_screen_check: no_full_screen,
-        };
+        let options = overlay_options();
         let mut app = App::start_with(path, dir.join("data"), options).unwrap();
         app.ignore_system_closes = true;
         let overlay = app.overlay.as_mut().unwrap();
@@ -11248,9 +11138,7 @@ enabled = false
             true
         }
 
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-pending-esc-{}", std::process::id()));
+        let dir = app_test_path("pending-esc");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.toml");
@@ -11259,24 +11147,7 @@ enabled = false
             "[general]\nstart_at_sign_in = false\nfirst_run_done = true\n",
         )
         .unwrap();
-        let options = Options {
-            keys: false,
-            windows: true,
-            store: Box::new(Values::default()),
-            system_changes: false,
-            freeze: Box::new(|_, _, _, _| Err(CaptureError::Unsupported)),
-            tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
-            ran_before: false,
-            first_run_page: false,
-            ui: Box::new(|_| Ok(())),
-            notifier: no_notifier(),
-            video: Box::new(|_| Err(WinError::new("facet-video: none in this test", 1))),
-            core_pipe: String::new(),
-            reveal: Box::new(|_| {}),
-            copy_file: Box::new(|_| Ok(())),
-            display_hold: Box::new(|_| {}),
-            full_screen_check: no_full_screen,
-        };
+        let options = overlay_options();
         let mut app = App::start_with(path, dir.join("data"), options).unwrap();
         app.ignore_system_closes = true;
         let probe = std::rc::Rc::new(FakeRouting::default());
@@ -11447,29 +11318,17 @@ enabled = false
         let exits = Arc::new(std::sync::Mutex::new(Vec::new()));
         let exits_ref = Arc::clone(&exits);
         let options = Options {
-            keys: false,
-            windows: true,
-            store: Box::new(Values::default()),
-            system_changes: false,
             freeze: Box::new(move |_, _, _, _| {
                 freeze_flag.store(true, Ordering::SeqCst);
                 Err(CaptureError::Unsupported)
             }),
-            tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
-            ran_before: false,
-            first_run_page: false,
-            ui: Box::new(|_| Ok(())),
-            notifier: no_notifier(),
             video: Box::new(move |_| {
                 let (tx, rx) = mpsc::channel();
                 exits_ref.lock().unwrap().push(tx);
                 Ok(crate::video_helper::VideoChild::simulated(rx))
             }),
             core_pipe,
-            reveal: Box::new(|_| {}),
-            copy_file: Box::new(|_| Ok(())),
-            display_hold: Box::new(|_| {}),
-            full_screen_check: no_full_screen,
+            ..overlay_options()
         };
         let mut app = App::start_with(path, dir.join("data"), options).unwrap();
         app.overlay.as_mut().unwrap().hide_for_tests();
@@ -11724,15 +11583,11 @@ enabled = false
     /// "copied" toast turned off, nothing. Headless: the toast is only asked for.
     #[test]
     fn a_new_pin_says_pinned_to_screen_unless_the_copied_toast_is_off() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-pinned-toast-{}", std::process::id()));
+        let dir = app_test_path("pinned-toast");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("settings.toml"), "").unwrap();
-        let options = Options::headless(Box::new(Values::default()));
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let mut app = headless_app(&dir);
         assert!(app.settings.screenshots.copied_toast, "on by default");
         let area = Rect {
             left: 100,
@@ -11754,15 +11609,11 @@ enabled = false
     /// off; a failed copy always says so. Headless: the toast is only asked for.
     #[test]
     fn a_pin_copy_says_copied_unless_the_copied_toast_is_off() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-pin-copied-{}", std::process::id()));
+        let dir = app_test_path("pin-copied");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("settings.toml"), "").unwrap();
-        let options = Options::headless(Box::new(Values::default()));
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let mut app = headless_app(&dir);
         let area = Rect {
             left: 100,
             top: 120,
@@ -11998,10 +11849,6 @@ enabled = false
 
         let fake_layout = layout.clone();
         let options = Options {
-            keys: false,
-            windows: true,
-            store: Box::new(Values::default()),
-            system_changes: false,
             freeze: Box::new(move |device, _live_layout, _warm, _defer_clean| {
                 // Simulate Alt+Tab to a foreign app during the screen freeze.
                 FG.set(FOREIGN_HWND);
@@ -12009,16 +11856,6 @@ enabled = false
                 grey.bgra.fill(0x80);
                 Frozen::from_pictures(device, &fake_layout, &[grey])
             }),
-            tray: Box::new(|_, _| Err(WinError::new("tray: none in this test", 1))),
-            ran_before: false,
-            first_run_page: false,
-            ui: Box::new(|_| Ok(())),
-            notifier: no_notifier(),
-            video: Box::new(|_| Err(WinError::new("facet-video: none in this test", 1))),
-            core_pipe: String::new(),
-            reveal: Box::new(|_| {}),
-            copy_file: Box::new(|_| Ok(())),
-            display_hold: Box::new(|_| {}),
             full_screen_check: || FullScreenCheck {
                 state: Busy,
                 covers_monitor: true,
@@ -12033,6 +11870,7 @@ enabled = false
                     bottom: 360,
                 }),
             },
+            ..overlay_options()
         };
         let mut app = App::start_with(path, dir.join("data"), options).unwrap();
         app.ignore_system_closes = true;

@@ -16,12 +16,34 @@ use snip_ipc::{
 };
 use snip_settings::ModeName;
 
-fn frame(body: &[u8]) -> Vec<u8> {
-    let len = u32::try_from(body.len()).unwrap();
-    let mut out = Vec::with_capacity(4 + body.len());
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(body);
-    out
+#[track_caller]
+fn read_one(mut wire: &[u8]) -> Vec<u8> {
+    let body = read_frame(&mut wire).unwrap();
+    assert!(wire.is_empty(), "trailing bytes in a single frame");
+    body
+}
+
+#[track_caller]
+fn framed_body(raw: &str) -> Vec<u8> {
+    let len = u32::try_from(raw.len()).unwrap();
+    let mut wire = len.to_le_bytes().to_vec();
+    wire.extend_from_slice(raw.as_bytes());
+    let body = read_one(&wire);
+    assert_eq!(body.as_slice(), raw.as_bytes());
+    body
+}
+
+fn json(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).unwrap()
+}
+
+// Reuse the wire fixtures in both directions. Compare the whole JSON value, independent
+// of field order, and require the length prefix to cover exactly one message.
+#[track_caller]
+fn check_core_frame(frame: &[u8], raw: &str) -> Vec<u8> {
+    let body = read_one(frame);
+    assert_eq!(json(&body), json(raw.as_bytes()), "{raw}");
+    body
 }
 
 #[test]
@@ -104,8 +126,9 @@ fn v013_core_requests_decode_to_expected_values() {
             Ok(expected.clone()),
             "CoreProtocol::decode_request failed for {raw}"
         );
+        let body = check_core_frame(&encode_request(&expected), raw);
         assert_eq!(
-            decode_request(raw.as_bytes()),
+            decode_request(&body),
             Ok(expected),
             "decode_request failed for {raw}"
         );
@@ -182,8 +205,9 @@ fn v013_core_replies_decode_to_expected_values() {
             Ok(expected.clone()),
             "CoreProtocol::decode_reply failed for {raw}"
         );
+        let body = check_core_frame(&encode_reply(&expected), raw);
         assert_eq!(
-            decode_reply(raw.as_bytes()),
+            decode_reply(&body),
             Ok(expected),
             "decode_reply failed for {raw}"
         );
@@ -317,6 +341,9 @@ fn v013_video_requests_decode_to_expected_values() {
     ];
 
     for (raw, expected) in cases {
+        // A current peer can send extra defaulted fields that older peers omitted.
+        let encoded = serde_json::to_value(&expected).unwrap();
+        assert_eq!(encoded["type"], json(raw.as_bytes())["type"], "{raw}");
         assert_eq!(
             VideoProtocol::decode_request(raw.as_bytes()),
             Ok(expected),
@@ -431,6 +458,9 @@ fn v013_video_replies_decode_to_expected_values() {
     ];
 
     for (raw, expected) in cases {
+        // A current peer can send extra defaulted fields that older peers omitted.
+        let encoded = serde_json::to_value(&expected).unwrap();
+        assert_eq!(encoded["type"], json(raw.as_bytes())["type"], "{raw}");
         assert_eq!(
             VideoProtocol::decode_reply(raw.as_bytes()),
             Ok(expected),
@@ -459,172 +489,9 @@ fn v013_video_replies_decode_to_expected_values() {
 }
 
 #[test]
-fn encoded_messages_preserve_type_tags_and_fields() {
-    // Core Requests: check every variant's `"type"` tag and required fields.
-    let requests: [(Request, &str, &[&str]); 12] = [
-        (
-            Request::Capture {
-                mode: Some(ModeName::FullScreen),
-                delay_seconds: 3,
-            },
-            "Capture",
-            &["mode", "delay_seconds"],
-        ),
-        (Request::TextExtractor, "TextExtractor", &[]),
-        (Request::PinClipboard, "PinClipboard", &[]),
-        (Request::Record { mode: None }, "Record", &["mode"]),
-        (Request::Pause, "Pause", &[]),
-        (Request::Resume, "Resume", &[]),
-        (Request::Quit, "Quit", &[]),
-        (Request::SettingsChanged, "SettingsChanged", &[]),
-        (Request::Screenclip { on: true }, "Screenclip", &["on"]),
-        (Request::Status, "Status", &[]),
-        (Request::FirstNotification, "FirstNotification", &[]),
-        (
-            Request::RecordingState {
-                state: RecState::Idle,
-            },
-            "RecordingState",
-            &["state"],
-        ),
-    ];
-
-    for (req, tag, fields) in requests {
-        let framed = encode_request(&req);
-        let body = read_frame(&mut framed.as_slice()).unwrap();
-        let val: Value = serde_json::from_slice(&body).unwrap();
-        let obj = val.as_object().unwrap();
-        assert_eq!(obj.get("type").and_then(Value::as_str), Some(tag));
-        for field in fields {
-            assert!(
-                obj.contains_key(*field),
-                "{tag} missing field {field}: {val}"
-            );
-        }
-        assert_eq!(
-            obj.len(),
-            1 + fields.len(),
-            "{tag} unexpected fields: {val}"
-        );
-    }
-
-    // Core Replies: check `"type"` tags, fields, and nested `Always` `"state"` tag.
-    let status = Reply::Status {
-        paused: false,
-        recording: true,
-        hook_alive: true,
-        version: "0.1.4".to_owned(),
-        always: Always::NeedsUserStep {
-            step: "open settings".to_owned(),
-        },
-        failed_shortcuts: vec![],
-        first_run_done: true,
-    };
-    let body = read_frame(&mut encode_reply(&status).as_slice()).unwrap();
-    let val: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(val["type"], "Status");
-    assert_eq!(val["always"]["state"], "NeedsUserStep");
-    assert_eq!(val["always"]["step"], "open settings");
-    assert_eq!(val["first_run_done"], true);
-
-    for (reply, tag) in [
-        (Reply::Ok, "Ok"),
-        (
-            Reply::Refused {
-                reason: "no".to_owned(),
-            },
-            "Refused",
-        ),
-    ] {
-        let body = read_frame(&mut encode_reply(&reply).as_slice()).unwrap();
-        let val: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(val["type"], tag);
-    }
-
-    // Video Requests & Replies: check `"type"` tags and key field names.
-    let job = RecordJob {
-        target: Target::Zone {
-            monitor: PixelRect {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            },
-            rect: PixelRect {
-                left: 0,
-                top: 0,
-                right: 640,
-                bottom: 480,
-            },
-        },
-        fps: 60,
-        system_sound: true,
-        microphone: false,
-        pointer: true,
-        countdown: false,
-        out_path: PathBuf::from(r"D:\v\clip.mp4"),
-        thumbnail_path: PathBuf::from(r"D:\d\t.png"),
-        review: true,
-        from_start_bar: true,
-        bar_reveal_delay_ms: 0,
-        quiet_game: true,
-    };
-    let start_val = serde_json::to_value(VideoRequest::Start { job }).unwrap();
-    assert_eq!(start_val["type"], "Start");
-    assert_eq!(start_val["job"]["target"]["type"], "Zone");
-    assert_eq!(start_val["job"]["quiet_game"], true);
-    assert_eq!(start_val["job"]["from_start_bar"], true);
-    assert_eq!(start_val["job"]["bar_reveal_delay_ms"], 0);
-
-    for (vreq, tag) in [
-        (VideoRequest::Stop, "Stop"),
-        (VideoRequest::PauseRecording, "PauseRecording"),
-        (VideoRequest::ResumeRecording, "ResumeRecording"),
-        (VideoRequest::Discard, "Discard"),
-        (
-            VideoRequest::SetSound {
-                system_sound: false,
-                microphone: true,
-            },
-            "SetSound",
-        ),
-        (
-            VideoRequest::OpenClip {
-                path: PathBuf::from(r"D:\v\clip.mp4"),
-            },
-            "OpenClip",
-        ),
-        (VideoRequest::Finish, "Finish"),
-    ] {
-        let val = serde_json::to_value(&vreq).unwrap();
-        assert_eq!(val["type"], tag);
-    }
-
-    for (vrep, tag) in [
-        (VideoReply::Ok, "Ok"),
-        (
-            VideoReply::State {
-                state: RecState::Finishing,
-            },
-            "State",
-        ),
-        (
-            VideoReply::Refused {
-                reason: "busy".to_owned(),
-            },
-            "Refused",
-        ),
-    ] {
-        let val = serde_json::to_value(&vrep).unwrap();
-        assert_eq!(val["type"], tag);
-    }
-}
-
-#[test]
 fn framed_wire_bytes_decode_and_reject_invalid_frames_with_exact_errors() {
     // Valid framed Core request and Video request.
-    let core_wire = frame(br#"{"type":"Capture","mode":"rectangle","delay_seconds":5}"#);
-    let body = read_frame(&mut core_wire.as_slice()).unwrap();
+    let body = framed_body(r#"{"type":"Capture","mode":"rectangle","delay_seconds":5}"#);
     assert_eq!(
         CoreProtocol::decode_request(&body),
         Ok(Request::Capture {
@@ -633,8 +500,7 @@ fn framed_wire_bytes_decode_and_reject_invalid_frames_with_exact_errors() {
         })
     );
 
-    let video_wire = frame(br#"{"type":"SetSound","system_sound":false,"microphone":true}"#);
-    let body = read_frame(&mut video_wire.as_slice()).unwrap();
+    let body = framed_body(r#"{"type":"SetSound","system_sound":false,"microphone":true}"#);
     assert_eq!(
         VideoProtocol::decode_request(&body),
         Ok(VideoRequest::SetSound {
@@ -665,14 +531,12 @@ fn framed_wire_bytes_decode_and_reject_invalid_frames_with_exact_errors() {
     );
 
     // Non-JSON payload inside a valid frame.
-    let not_json_wire = frame(b"not valid json");
-    let body = read_frame(&mut not_json_wire.as_slice()).unwrap();
+    let body = framed_body("not valid json");
     assert_eq!(CoreProtocol::decode_request(&body), Err(IpcError::NotJson));
     assert_eq!(VideoProtocol::decode_request(&body), Err(IpcError::NotJson));
 
     // Unknown type tag inside a valid frame.
-    let unknown_wire = frame(br#"{"type":"FutureCommand","x":1}"#);
-    let body = read_frame(&mut unknown_wire.as_slice()).unwrap();
+    let body = framed_body(r#"{"type":"RunProgram","path":"calc.exe"}"#);
     assert_eq!(
         CoreProtocol::decode_request(&body),
         Err(IpcError::UnknownMessage)
@@ -690,31 +554,33 @@ fn framed_wire_bytes_decode_and_reject_invalid_frames_with_exact_errors() {
         Err(IpcError::UnknownMessage)
     );
 
-    // Known type with invalid delay or unknown extra field.
-    let bad_delay_wire = frame(br#"{"type":"Capture","mode":null,"delay_seconds":7}"#);
-    let body = read_frame(&mut bad_delay_wire.as_slice()).unwrap();
-    assert_eq!(
-        CoreProtocol::decode_request(&body),
-        Err(IpcError::InvalidField("delay_seconds"))
-    );
+    // A disallowed delay and one too large for a byte must name the same field.
+    for raw in [
+        r#"{"type":"Capture","mode":null,"delay_seconds":7}"#,
+        r#"{"type":"Capture","mode":null,"delay_seconds":300}"#,
+    ] {
+        assert_eq!(
+            CoreProtocol::decode_request(&framed_body(raw)),
+            Err(IpcError::InvalidField("delay_seconds")),
+            "{raw}"
+        );
+    }
 
-    let extra_core_field_wire = frame(br#"{"type":"Screenclip","on":true,"extra":1}"#);
-    let body = read_frame(&mut extra_core_field_wire.as_slice()).unwrap();
+    let body = framed_body(r#"{"type":"Screenclip","on":true,"extra":1}"#);
     assert_eq!(
         CoreProtocol::decode_request(&body),
         Err(IpcError::InvalidField("fields"))
     );
 
-    let extra_video_field_wire =
-        frame(br#"{"type":"SetSound","system_sound":true,"microphone":false,"unexpected":true}"#);
-    let body = read_frame(&mut extra_video_field_wire.as_slice()).unwrap();
+    let body = framed_body(
+        r#"{"type":"SetSound","system_sound":true,"microphone":false,"unexpected":true}"#,
+    );
     assert_eq!(
         VideoProtocol::decode_request(&body),
         Err(IpcError::InvalidField("fields"))
     );
 
-    let missing_field_wire = frame(br#"{"type":"SetSound","system_sound":true}"#);
-    let body = read_frame(&mut missing_field_wire.as_slice()).unwrap();
+    let body = framed_body(r#"{"type":"SetSound","system_sound":true}"#);
     assert_eq!(
         VideoProtocol::decode_request(&body),
         Err(IpcError::InvalidField("fields"))

@@ -122,24 +122,15 @@ mod tests {
     #[test]
     fn clash_gets_a_number() {
         let dir = Path::new(r"D:\shots");
+        let name = "Screenshot 2026-11-18 214500.png";
+        assert_eq!(unique_path(dir, name, |_| false), dir.join(name));
         let taken = [
-            dir.join("Screenshot 2026-11-18 214500.png"),
+            dir.join(name),
             dir.join("Screenshot 2026-11-18 214500 (2).png"),
         ];
         assert_eq!(
-            unique_path(dir, "Screenshot 2026-11-18 214500.png", |p| taken
-                .iter()
-                .any(|t| t == p)),
+            unique_path(dir, name, |p| taken.iter().any(|t| t == p)),
             dir.join("Screenshot 2026-11-18 214500 (3).png")
-        );
-    }
-
-    #[test]
-    fn free_name_is_kept() {
-        let dir = Path::new(r"D:\shots");
-        assert_eq!(
-            unique_path(dir, "Screenshot 2026-11-18 214500.png", |_| false),
-            dir.join("Screenshot 2026-11-18 214500.png")
         );
     }
 

@@ -18,7 +18,7 @@ pub fn hit_test(doc: &Document, p: PointF, tolerance: f32) -> Option<ObjectId> {
 /// The area an object paints on, including half its line width and an arrow's head.
 pub fn bounds(o: &Object) -> RectF {
     match o {
-        Object::Stroke(s) => ink_area(&s.points, s.width),
+        Object::Stroke(s) => s.points.bounds().grow(s.width / 2.0),
         // A turned rectangle or oval: the box round its outline's outer corners.
         Object::Shape(s) if s.carries_angle() && s.angle != 0.0 => {
             around(s.corners_grown(s.width / 2.0))
@@ -107,7 +107,7 @@ fn hits(entry: &Stamped, p: PointF, tolerance: f32) -> bool {
                 }
             }
             let reach_sq = reach * reach;
-            match s.points.as_slice() {
+            match &s.points[..] {
                 [] => false,
                 [only] => distance_sq_to_segment(p, *only, *only) <= reach_sq,
                 points => points
@@ -303,15 +303,20 @@ mod tests {
 
     #[test]
     fn stroke_hit_within_half_width_plus_tolerance() {
-        let stroke = Object::Stroke(Stroke {
-            points: vec![p(0.0, 10.0), p(20.0, 10.0)],
-            color: RED,
-            width: 4.0,
-            highlighter: false,
-        });
-        let (d, ids) = doc_with(vec![stroke]);
+        let stroke = |width| {
+            Object::Stroke(Stroke {
+                points: vec![p(0.0, 10.0), p(20.0, 10.0)].into(),
+                color: RED,
+                width,
+                highlighter: false,
+            })
+        };
+        let (d, ids) = doc_with(vec![stroke(4.0)]);
         assert_eq!(hit_test(&d, p(5.0, 13.0), 2.0), Some(ids[0]));
         assert_eq!(hit_test(&d, p(5.0, 15.0), 2.0), None);
+        // A negative reach must not become positive when squared.
+        let (d, _) = doc_with(vec![stroke(2.0)]);
+        assert_eq!(hit_test(&d, p(10.0, 10.0), -5.0), None);
     }
 
     #[test]
@@ -328,59 +333,49 @@ mod tests {
     }
 
     #[test]
-    fn filled_oval_is_hit_inside() {
-        let (d, ids) = doc_with(vec![shape(
-            ShapeKind::Oval,
-            p(0.0, 0.0),
-            p(100.0, 50.0),
-            Some(RED),
-        )]);
+    fn an_oval_is_hit_in_the_centre_only_when_filled() {
+        let oval = |fill| shape(ShapeKind::Oval, p(0.0, 0.0), p(100.0, 50.0), fill);
+        let (d, ids) = doc_with(vec![oval(Some(RED))]);
         assert_eq!(hit_test(&d, p(50.0, 25.0), 2.0), Some(ids[0]));
         assert_eq!(hit_test(&d, p(2.0, 2.0), 2.0), None);
-    }
 
-    #[test]
-    fn unfilled_oval_is_hit_on_its_outline() {
-        let (d, ids) = doc_with(vec![shape(
-            ShapeKind::Oval,
-            p(0.0, 0.0),
-            p(100.0, 50.0),
-            None,
-        )]);
+        let (d, ids) = doc_with(vec![oval(None)]);
         assert_eq!(hit_test(&d, p(50.0, 25.0), 2.0), None);
         assert_eq!(hit_test(&d, p(100.0, 25.0), 2.0), Some(ids[0]));
         assert_eq!(hit_test(&d, p(50.0, 1.0), 2.0), Some(ids[0]));
     }
 
+    fn rect(left: f32, top: f32, right: f32, bottom: f32) -> RectF {
+        RectF {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
     #[test]
     fn redaction_is_hit_inside() {
-        let r = Object::Redaction(Redaction {
-            rect: RectF {
-                left: 0.0,
-                top: 0.0,
-                right: 10.0,
-                bottom: 10.0,
-            },
-        });
-        let (d, ids) = doc_with(vec![r]);
+        let redaction = |rect| Object::Redaction(Redaction { rect });
+        let (d, ids) = doc_with(vec![redaction(rect(0.0, 0.0, 10.0, 10.0))]);
         assert_eq!(hit_test(&d, p(5.0, 5.0), 0.0), Some(ids[0]));
         assert_eq!(hit_test(&d, p(15.0, 5.0), 0.0), None);
+
+        // A rectangle drawn backwards still has an inside.
+        let (d, ids) = doc_with(vec![redaction(rect(50.0, 40.0, 10.0, 20.0))]);
+        assert_eq!(hit_test(&d, p(30.0, 30.0), 0.0), Some(ids[0]));
+        assert_eq!(hit_test(&d, p(5.0, 30.0), 0.0), None);
     }
 
     #[test]
     fn blur_is_hit_inside_and_bounded_by_its_rect() {
-        let rect = RectF {
-            left: 10.0,
-            top: 10.0,
-            right: 50.0,
-            bottom: 30.0,
-        };
+        let area = rect(10.0, 10.0, 50.0, 30.0);
         let b = Object::Blur(Blur {
-            rect,
+            rect: area,
             look: BlurLook::Pixelate,
             strength: 3,
         });
-        assert_eq!(bounds(&b), rect);
+        assert_eq!(bounds(&b), area);
         let (d, ids) = doc_with(vec![b]);
         assert_eq!(hit_test(&d, p(30.0, 20.0), 0.0), Some(ids[0]));
         assert_eq!(hit_test(&d, p(52.0, 20.0), 2.0), Some(ids[0]));
@@ -390,44 +385,21 @@ mod tests {
     #[test]
     fn a_blur_paints_its_feather_band_but_is_hit_on_its_box() {
         // Strength 4: sigma 6.4, a 7-pixel band, a reach of 20.
-        let rect = RectF {
-            left: 100.0,
-            top: 100.0,
-            right: 200.0,
-            bottom: 150.0,
-        };
+        let area = rect(100.0, 100.0, 200.0, 150.0);
         let b = Object::Blur(Blur {
-            rect,
+            rect: area,
             look: BlurLook::Blur,
             strength: 4,
         });
-        assert_eq!(
-            bounds(&b),
-            RectF {
-                left: 93.0,
-                top: 93.0,
-                right: 207.0,
-                bottom: 157.0,
-            }
-        );
-        let (d, ids) = doc_with(vec![b]);
-        assert_eq!(hit_test(&d, p(150.0, 120.0), 0.0), Some(ids[0]));
+        assert_eq!(bounds(&b), rect(93.0, 93.0, 207.0, 157.0));
+        let mut d = Document::new(Size { w: 400, h: 300 });
+        let line = d.add(shape(ShapeKind::Line, p(80.0, 100.0), p(85.0, 140.0), None));
+        let blur = d.add(b);
+        assert_eq!(hit_test(&d, p(150.0, 120.0), 0.0), Some(blur));
         assert_eq!(hit_test(&d, p(204.0, 120.0), 0.0), None);
         // A line under it, 15 px left of its box: inside its reach, outside its band; a
         // change there repaints the blur with its band.
-        let mut d = Document::new(snip_geometry::Size { w: 400, h: 300 });
-        let line = d.add(shape(ShapeKind::Line, p(80.0, 100.0), p(85.0, 140.0), None));
-        d.add(Object::Blur(Blur {
-            rect,
-            look: BlurLook::Blur,
-            strength: 4,
-        }));
-        let near = RectF {
-            left: 80.0,
-            top: 100.0,
-            right: 85.0,
-            bottom: 140.0,
-        };
+        let near = rect(80.0, 100.0, 85.0, 140.0);
         let reach = covered_reach(&d, line, near);
         assert_eq!((reach.left, reach.right), (80.0, 207.0));
     }
@@ -482,34 +454,10 @@ mod tests {
     }
 
     #[test]
-    fn negative_tolerance_does_not_false_hit_and_inverted_redaction_hits() {
-        let stroke = Object::Stroke(Stroke {
-            points: vec![p(0.0, 10.0), p(20.0, 10.0)],
-            color: RED,
-            width: 2.0,
-            highlighter: false,
-        });
-        let (d, _) = doc_with(vec![stroke]);
-        assert_eq!(hit_test(&d, p(10.0, 10.0), -5.0), None);
-
-        let inverted = Object::Redaction(Redaction {
-            rect: RectF {
-                left: 50.0,
-                top: 40.0,
-                right: 10.0,
-                bottom: 20.0,
-            },
-        });
-        let (d2, ids) = doc_with(vec![inverted]);
-        assert_eq!(hit_test(&d2, p(30.0, 30.0), 0.0), Some(ids[0]));
-        assert_eq!(hit_test(&d2, p(5.0, 30.0), 0.0), None);
-    }
-
-    #[test]
     fn stroke_bounds_follow_the_object_version_through_edits_and_undo() {
         let stroke = |y| {
             Object::Stroke(Stroke {
-                points: (0..40).map(|i| p(i as f32, y)).collect(),
+                points: (0..40).map(|i| p(i as f32, y)).collect::<Vec<_>>().into(),
                 color: RED,
                 width: 4.0,
                 highlighter: false,
@@ -536,7 +484,7 @@ mod tests {
             .map(|i| p(100.0 + i as f32 * 5.0, 200.0 + (i % 5) as f32 * 3.0))
             .collect();
         let stroke = Object::Stroke(Stroke {
-            points: points.clone(),
+            points: points.clone().into(),
             color: RED,
             width: 6.0,
             highlighter: false,

@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use gpui::{
     Bounds, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Pixels, TestAppContext,
@@ -16,23 +16,12 @@ use gpui::{
 };
 use snip_ipc::{Always, IpcError, Reply, Request, Server};
 use snip_settings::ModeName;
-use snip_ui::client::{CoreClient, CoreLink, SettingsStore, Tell};
+use snip_ui::client::{CoreLink, SettingsStore};
 use snip_ui::home::{self, Hide, Home};
 use snip_ui::widgets::tooltip;
 
-/// A pipe name nobody else uses: this process, the time and a counter.
-fn random_name() -> String {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!(
-        r"\\.\pipe\snip-ui-test-{}-{nanos}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
-}
+mod common;
+use common::{Quiet, draw};
 
 /// A fake Core: answers `Status` (paused as the test says, at first not) and everything
 /// else with `Ok`, and keeps every request but `Status`.
@@ -47,7 +36,7 @@ struct FakeCore {
 
 impl FakeCore {
     fn start() -> FakeCore {
-        let pipe = random_name();
+        let pipe = common::random_name("snip-ui-test");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
         let paused = Arc::new(AtomicBool::new(false));
@@ -84,41 +73,12 @@ impl FakeCore {
     }
 
     fn link(&self) -> Arc<dyn CoreLink> {
-        Arc::new(TestLink(CoreClient::on_pipe(self.pipe.clone())))
+        common::link(self.pipe.clone())
     }
 }
 
-/// snip-ui's client on the fake's pipe; "starting" Core only asks whether it answers, so a
-/// test never starts a real facet.exe.
-struct TestLink(CoreClient);
-
-impl CoreLink for TestLink {
-    fn send(&self, request: Request) -> Result<Reply, IpcError> {
-        self.0.send(request)
-    }
-
-    fn start_if_needed(&self) -> bool {
-        self.0.status().is_some()
-    }
-}
-
-/// Telling Core nothing: the home window never writes the settings.
-struct Quiet;
-
-impl Tell for Quiet {
-    fn tell(&self, _: Request) {}
-}
-
-/// A settings file of the test's own holding `text`, beside the test program under cargo's
-/// target folder (never C:'s temp, never the real settings folder).
 fn settings_file(tag: &str, text: &str) -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().unwrap().join(format!("snip-ui-home-{tag}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("settings.toml");
-    std::fs::write(&path, text).unwrap();
-    path
+    common::scratch("home", tag, Some(text)).1
 }
 
 /// The settings with `recording.enabled` as given, in a file of the test's own.
@@ -186,14 +146,6 @@ impl Hide for Cloak {
     }
 }
 
-fn draw(cx: &mut VisualTestContext) {
-    cx.run_until_parked();
-    cx.update(|window, cx| {
-        window.refresh();
-        window.draw(cx).clear(cx);
-    });
-}
-
 /// The first frame of the window adopts every state: nothing asks for another frame (the
 /// scene's march steps on a timer of its own, not on frames).
 #[gpui::test]
@@ -221,6 +173,14 @@ fn press(cx: &mut VisualTestContext, key: &'static str) {
 fn click(cx: &mut VisualTestContext, bounds: Bounds<Pixels>) {
     cx.simulate_click(bounds.center(), Modifiers::default());
     draw(cx);
+}
+
+#[track_caller]
+fn click_control(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing {selector}"));
+    click(cx, bounds);
 }
 
 fn captures(core: &FakeCore) -> Vec<Request> {
@@ -296,10 +256,7 @@ fn a_chosen_mode_goes_with_the_capture(cx: &mut TestAppContext) {
     let core = FakeCore::start();
     let cx = open(cx, core.link(), settings("mode", false));
 
-    let window = cx
-        .debug_bounds(home::mode_selector(ModeName::Window))
-        .expect("a Window segment");
-    click(cx, window);
+    click_control(cx, home::mode_selector(ModeName::Window));
 
     let new = cx.debug_bounds(home::NEW_SELECTOR).expect("a New button");
     cx.simulate_click(new.center(), Modifiers::default());
@@ -321,12 +278,8 @@ fn ctrl_n_runs_new_with_the_chosen_mode_and_delay(cx: &mut TestAppContext) {
     let core = FakeCore::start();
     let cx = open(cx, core.link(), settings("ctrl-n", false));
 
-    let window = cx
-        .debug_bounds(home::mode_selector(ModeName::Window))
-        .expect("a Window segment");
-    click(cx, window);
-    let delay = cx.debug_bounds(home::DELAY_SELECTOR).expect("a delay list");
-    click(cx, delay);
+    click_control(cx, home::mode_selector(ModeName::Window));
+    click_control(cx, home::DELAY_SELECTOR);
     cx.simulate_keystrokes("down enter");
     draw(cx);
 
@@ -355,8 +308,7 @@ fn a_picked_row_gives_the_focus_back_to_its_trigger(cx: &mut TestAppContext) {
     let core = FakeCore::start();
     let cx = open(cx, core.link(), settings("pick-focus", false));
 
-    let delay = cx.debug_bounds(home::DELAY_SELECTOR).expect("a delay list");
-    click(cx, delay);
+    click_control(cx, home::DELAY_SELECTOR);
     cx.simulate_keystrokes("down enter");
     draw(cx);
     assert!(
@@ -392,10 +344,7 @@ fn new_options_offer_only_the_actions_that_are_on(cx: &mut TestAppContext) {
         "[recording]\nenabled = false\n[text]\nenabled = false\n",
     );
     let cx = open(cx, core.link(), store);
-    let chevron = cx
-        .debug_bounds(home::NEW_OPTIONS_SELECTOR)
-        .expect("New's chevron");
-    click(cx, chevron);
+    click_control(cx, home::NEW_OPTIONS_SELECTOR);
     assert!(cx.debug_bounds(home::NEW_SCREENSHOT_SELECTOR).is_some());
     assert!(cx.debug_bounds(home::NEW_RECORDING_SELECTOR).is_none());
     assert!(cx.debug_bounds(home::TEXT_EXTRACTOR_SELECTOR).is_none());
@@ -413,10 +362,7 @@ fn pin_from_clipboard_is_offered_with_pins_on_and_a_picture(cx: &mut TestAppCont
             &format!("[screenshots]\npins = {pins}\n"),
         );
         let cx = open_with(cx, core.link(), store, None, picture);
-        let chevron = cx
-            .debug_bounds(home::NEW_OPTIONS_SELECTOR)
-            .expect("New's chevron");
-        click(cx, chevron);
+        click_control(cx, home::NEW_OPTIONS_SELECTOR);
         let row = cx.debug_bounds(home::PIN_CLIPBOARD_SELECTOR);
         if !pins {
             assert!(row.is_none(), "no row while Pin to screen is off");
@@ -445,14 +391,8 @@ fn new_recording_hides_the_window_then_sends_the_recording(cx: &mut TestAppConte
     );
     let cx = open(cx, core.link(), store);
 
-    let window = cx
-        .debug_bounds(home::mode_selector(ModeName::Window))
-        .expect("a Window segment");
-    click(cx, window);
-    let chevron = cx
-        .debug_bounds(home::NEW_OPTIONS_SELECTOR)
-        .expect("New's chevron");
-    click(cx, chevron);
+    click_control(cx, home::mode_selector(ModeName::Window));
+    click_control(cx, home::NEW_OPTIONS_SELECTOR);
     assert!(cx.debug_bounds(home::TEXT_EXTRACTOR_SELECTOR).is_some());
     let record = cx
         .debug_bounds(home::NEW_RECORDING_SELECTOR)
@@ -676,12 +616,8 @@ fn the_bar_fits_its_widest_state_and_the_delay_hugs_its_label(cx: &mut TestAppCo
         .size
         .width;
 
-    let full = cx
-        .debug_bounds(home::mode_selector(ModeName::FullScreen))
-        .expect("a Full screen segment");
-    click(cx, full);
-    let delay = cx.debug_bounds(home::DELAY_SELECTOR).expect("a delay");
-    click(cx, delay);
+    click_control(cx, home::mode_selector(ModeName::FullScreen));
+    click_control(cx, home::DELAY_SELECTOR);
     cx.simulate_keystrokes("down down down enter");
     cx.executor().advance_clock(Duration::from_millis(400));
     draw(cx);
@@ -740,10 +676,7 @@ fn the_gear_opens_the_settings(cx: &mut TestAppContext) {
         draw(cx);
         cx
     };
-    let gear = cx
-        .debug_bounds(home::SETTINGS_SELECTOR)
-        .expect("a Settings gear");
-    click(cx, gear);
+    click_control(cx, home::SETTINGS_SELECTOR);
     assert_eq!(opened.load(Ordering::Relaxed), 1);
 }
 
@@ -756,10 +689,7 @@ fn new_options_screenshot_captures_as_new_does(cx: &mut TestAppContext) {
         core.link(),
         settings_with("options-shot", "[text]\nenabled = true\n"),
     );
-    let chevron = cx
-        .debug_bounds(home::NEW_OPTIONS_SELECTOR)
-        .expect("New's chevron");
-    click(cx, chevron);
+    click_control(cx, home::NEW_OPTIONS_SELECTOR);
     let shot = cx
         .debug_bounds(home::NEW_SCREENSHOT_SELECTOR)
         .expect("a New screenshot row");
@@ -783,10 +713,7 @@ fn new_options_text_extractor_sends_its_request(cx: &mut TestAppContext) {
         core.link(),
         settings_with("options-text", "[text]\nenabled = true\n"),
     );
-    let chevron = cx
-        .debug_bounds(home::NEW_OPTIONS_SELECTOR)
-        .expect("New's chevron");
-    click(cx, chevron);
+    click_control(cx, home::NEW_OPTIONS_SELECTOR);
     let text = cx
         .debug_bounds(home::TEXT_EXTRACTOR_SELECTOR)
         .expect("a Text extractor row");
@@ -802,12 +729,8 @@ fn new_options_text_extractor_sends_its_request(cx: &mut TestAppContext) {
 fn the_shortcuts_switch_pauses_and_the_menu_stays(cx: &mut TestAppContext) {
     let core = FakeCore::start();
     let cx = open(cx, core.link(), settings("switch", false));
-    let more = cx.debug_bounds(home::MORE_SELECTOR).expect("a More button");
-    click(cx, more);
-    let switch = cx
-        .debug_bounds(home::SHORTCUTS_SELECTOR)
-        .expect("a Shortcuts row");
-    click(cx, switch);
+    click_control(cx, home::MORE_SELECTOR);
+    click_control(cx, home::SHORTCUTS_SELECTOR);
     assert_eq!(core.seen(), vec![Request::Pause]);
     assert!(
         cx.debug_bounds(home::SHORTCUTS_SELECTOR).is_some(),
@@ -825,10 +748,7 @@ fn the_scene_morphs_to_a_new_mode(cx: &mut TestAppContext) {
         cx.debug_bounds(overlay_selector(ModeName::Rectangle))
             .is_some()
     );
-    let window = cx
-        .debug_bounds(home::mode_selector(ModeName::Window))
-        .expect("a Window segment");
-    click(cx, window);
+    click_control(cx, home::mode_selector(ModeName::Window));
     assert!(
         cx.debug_bounds(overlay_selector(ModeName::Rectangle))
             .is_some()
@@ -857,10 +777,7 @@ fn a_second_mode_change_mid_fade_keeps_the_first_fading(cx: &mut TestAppContext)
     let core = FakeCore::start();
     let cx = open(cx, core.link(), settings("morph-twice", false));
     for mode in [ModeName::Window, ModeName::FullScreen] {
-        let segment = cx
-            .debug_bounds(home::mode_selector(mode))
-            .expect("a segment");
-        click(cx, segment);
+        click_control(cx, home::mode_selector(mode));
         cx.executor().advance_clock(Duration::from_millis(60));
         draw(cx);
     }
@@ -982,10 +899,7 @@ fn the_full_screen_chip_is_clear_of_the_windows(cx: &mut TestAppContext) {
     use snip_ui::widgets::scene::{FULL_SCREEN_CHIP_SELECTOR, WINDOW_SELECTORS};
     let core = FakeCore::start();
     let cx = open(cx, core.link(), settings("chip", false));
-    let full = cx
-        .debug_bounds(home::mode_selector(ModeName::FullScreen))
-        .expect("a Full screen segment");
-    click(cx, full);
+    click_control(cx, home::mode_selector(ModeName::FullScreen));
     cx.executor().advance_clock(Duration::from_millis(400));
     draw(cx);
     let chip = cx
@@ -1082,8 +996,7 @@ fn an_info_bar_called_back_halfway_turns_without_a_jump(cx: &mut TestAppContext)
 
     // Resumed: the bar leaves; halfway through its 167 ms it is called back (paused again).
     core.paused.store(false, Ordering::Relaxed);
-    let resume = cx.debug_bounds(home::RESUME_SELECTOR).expect("Resume");
-    click(cx, resume);
+    click_control(cx, home::RESUME_SELECTOR);
     cx.executor().advance_clock(Duration::from_millis(83));
     draw(cx);
     let halfway = bar_top(cx);

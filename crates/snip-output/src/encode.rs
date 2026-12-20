@@ -1033,27 +1033,38 @@ pub(crate) mod tests {
         }
     }
 
-    /// The clipboard's PNG filters every row with Paeth (one filter, no per-row search): its
-    /// zlib stream, inflated, starts each row with filter type 4.
-    #[test]
-    fn a_fast_png_filters_every_row_with_paeth() {
+    /// Check a complete PNG stream and return the still-filtered rows and IDAT chunk count.
+    #[track_caller]
+    pub(crate) fn inflate_idat(bytes: &[u8]) -> (Vec<u8>, usize) {
         use std::io::Read;
-        let b = pattern(64, BAND_ROWS as u32 * 2 + 3);
-        let png = encode_png_fast(&b, || false).unwrap();
-        let (mut at, mut idat) = (8, Vec::new());
-        while at + 12 <= png.len() {
-            let n = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
-            if &png[at + 4..at + 8] == b"IDAT" {
-                idat.extend_from_slice(&png[at + 8..at + 8 + n]);
+
+        let mut pos = 8;
+        let mut idat = Vec::new();
+        let mut chunks = 0;
+        while pos < bytes.len() {
+            let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            let end = pos + 8 + len;
+            if &bytes[pos + 4..pos + 8] == b"IDAT" {
+                assert!(len <= CHUNK_BYTES, "IDAT len {len} > {CHUNK_BYTES}");
+                idat.extend_from_slice(&bytes[pos + 8..end]);
+                chunks += 1;
             }
-            at += 12 + n;
+            pos = end + 4;
         }
+        assert_eq!(pos, bytes.len());
+        assert_eq!(&bytes[pos - 8..pos - 4], b"IEND");
+        let mut z = flate2::read::ZlibDecoder::new(&idat[..]);
         let mut raw = Vec::new();
-        flate2::read::ZlibDecoder::new(&idat[..])
-            .read_to_end(&mut raw)
-            .unwrap();
-        let row = 1 + 64 * 4;
-        assert_eq!(raw.len(), row * b.size.h as usize);
+        z.read_to_end(&mut raw).unwrap();
+        assert_eq!(z.total_in(), idat.len() as u64);
+        (raw, chunks)
+    }
+
+    #[track_caller]
+    pub(crate) fn check_paeth(bytes: &[u8], size: Size, channels: usize) {
+        let (raw, _) = inflate_idat(bytes);
+        let row = 1 + size.w as usize * channels;
+        assert_eq!(raw.len(), row * size.h as usize);
         assert!(
             raw.chunks(row).all(|r| r[0] == 4),
             "a row not filtered with Paeth"
@@ -1061,11 +1072,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fast_png_round_trips() {
-        let b = pattern(64, 40);
-        let bytes = encode_png_fast(&b, || false).unwrap();
-        assert_eq!(decode_png(&bytes), decode_png(&encode_png(&b)));
-        assert_eq!(decode_png(&bytes).map(|d| d.size), Some(b.size));
+    fn a_fast_png_filters_every_row_with_paeth() {
+        let b = pattern(64, BAND_ROWS as u32 * 2 + 3);
+        let png = encode_png_fast(&b, || false).unwrap();
+        // Mixed alpha, including a partial final band, must survive either encoder.
+        assert_eq!(decode_png(&png).as_ref(), Some(&b));
+        assert_eq!(decode_png(&encode_png(&b)).as_ref(), Some(&b));
+        check_paeth(&png, b.size, 4);
     }
 
     /// A PNG whose header claims a picture far too large to hold (as one on the clipboard
@@ -1103,25 +1116,22 @@ pub(crate) mod tests {
         b
     }
 
-    #[test]
-    fn an_opaque_picture_is_an_rgb_png() {
-        let b = opaque(64, BAND_ROWS as u32 * 3);
-        for bytes in [encode_png(&b), encode_png_fast(&b, || false).unwrap()] {
-            assert_eq!(colour_of(&bytes), png::ColorType::Rgb);
-            assert_eq!(decode_png(&bytes).as_ref(), Some(&b));
+    #[track_caller]
+    pub(crate) fn check_png(b: &Bitmap, colour: png::ColorType) {
+        for bytes in [encode_png(b), encode_png_fast(b, || false).unwrap()] {
+            assert_eq!(colour_of(&bytes), colour);
+            assert_eq!(decode_png(&bytes).as_ref(), Some(b));
         }
     }
 
     #[test]
     fn one_transparent_pixel_keeps_rgba() {
-        // A non-corner pixel in the last band still forces a restart.
         let mut b = opaque(64, BAND_ROWS as u32 * 3);
+        check_png(&b, png::ColorType::Rgb);
+        // A non-corner pixel in the last band still forces a restart.
         let end = b.bgra.len();
         b.bgra[end - 8..end - 4].fill(0);
-        for bytes in [encode_png(&b), encode_png_fast(&b, || false).unwrap()] {
-            assert_eq!(colour_of(&bytes), png::ColorType::Rgba);
-            assert_eq!(decode_png(&bytes).as_ref(), Some(&b));
-        }
+        check_png(&b, png::ColorType::Rgba);
     }
 
     /// A band with transparency: groups of four pixels that are all opaque, all fully
@@ -1398,10 +1408,7 @@ pub(crate) mod tests {
                 size: Size { w: 1, h: 1 },
                 bgra: px.to_vec(),
             };
-            for bytes in [encode_png(&one), encode_png_fast(&one, || false).unwrap()] {
-                assert_eq!(colour_of(&bytes), want_colour);
-                assert_eq!(decode_png(&bytes).as_ref(), Some(&one));
-            }
+            check_png(&one, want_colour);
             let jpg = encode_jpg(&one, 95);
             assert_eq!(jpg.get(..2), Some(&[0xFF, 0xD8][..]));
             let dec = crate::encode::decode_with_wic(&jpg).unwrap();
@@ -1432,10 +1439,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// SIMD pixel converters match their scalar implementations bit-for-bit across all
-    /// alpha regimes (opaque, transparent, mixed, invalid `c > a`) and tail lengths.
-    #[test]
-    fn simd_pixel_converters_match_scalar_across_regimes_and_tails() {
+    /// Short rows for both PNG/JPEG and DIB converters. The four-byte rows have opaque,
+    /// transparent, mixed and invalid pixels. The three-byte rows use every byte as colour.
+    pub(crate) fn conversion_rows(check: impl Fn(&[u8], &[u8])) {
         let mut base = Vec::new();
         for i in 0u32..160 {
             let px = match i % 24 {
@@ -1454,8 +1460,20 @@ pub(crate) mod tests {
             base.extend_from_slice(&px);
         }
 
+        let triples: Vec<u8> = (0usize..160 * 3)
+            .map(|i| (i.wrapping_mul(41) ^ (i >> 2)) as u8)
+            .collect();
         for pixels in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 157, 160] {
-            let bgra = &base[..pixels * 4];
+            check(&base[..pixels * 4], &triples[..pixels * 3]);
+        }
+    }
+
+    /// SIMD pixel converters match their scalar implementations bit-for-bit across all
+    /// alpha regimes (opaque, transparent, mixed, invalid `c > a`) and tail lengths.
+    #[test]
+    fn simd_pixel_converters_match_scalar_across_regimes_and_tails() {
+        conversion_rows(|bgra, rgb| {
+            let pixels = bgra.len() / 4;
 
             // to_rgba
             let mut want_rgba = vec![0xCC; bgra.len()];
@@ -1473,9 +1491,7 @@ pub(crate) mod tests {
 
             // rgb_to_bgra_in_place
             let mut want_rgb = vec![0xAA; pixels * 4];
-            for (i, byte) in want_rgb[..pixels * 3].iter_mut().enumerate() {
-                *byte = (i.wrapping_mul(41) ^ (i >> 2)) as u8;
-            }
+            want_rgb[..rgb.len()].copy_from_slice(rgb);
             let mut got_rgb = want_rgb.clone();
             rgb_to_bgra_in_place_scalar(&mut want_rgb);
             rgb_to_bgra_in_place(&mut got_rgb);
@@ -1487,7 +1503,7 @@ pub(crate) mod tests {
             bgra_to_bgr_over_white_scalar(bgra, &mut want_bgr);
             bgra_to_bgr_over_white(bgra, &mut got_bgr);
             assert_eq!(got_bgr, want_bgr, "bgra_to_bgr_over_white pixels={pixels}");
-        }
+        });
     }
 
     /// Every `(c, a)` pair once (colours above alpha included), with runs of 1 to 40 opaque

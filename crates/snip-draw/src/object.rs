@@ -35,11 +35,111 @@ pub enum ShapeKind {
 /// once, when it is complete ([`crate::ToolState`]).
 pub const INK_CHUNK: usize = 256;
 
+/// Points are append-only while drawing. Keeping complete chunks here avoids
+/// guessing from a buffer address whether the next paint is the same stroke.
+#[derive(Debug, Clone, Default)]
+pub struct InkPoints {
+    points: Vec<PointF>,
+    finished: Option<Box<FinishedInk>>,
+}
+
+#[derive(Debug, Clone)]
+struct FinishedInk {
+    bounds: RectF,
+    chunks: Vec<(RectF, u64)>,
+}
+
+impl From<Vec<PointF>> for InkPoints {
+    fn from(points: Vec<PointF>) -> Self {
+        Self {
+            points,
+            finished: None,
+        }
+    }
+}
+
+impl std::ops::Deref for InkPoints {
+    type Target = [PointF];
+    fn deref(&self) -> &[PointF] {
+        &self.points
+    }
+}
+
+impl PartialEq for InkPoints {
+    fn eq(&self, other: &Self) -> bool {
+        self.points == other.points
+    }
+}
+
+impl InkPoints {
+    /// Centreline bounds. Only the unfinished tail can have changed.
+    pub fn bounds(&self) -> RectF {
+        let Some(done) = &self.finished else {
+            return crate::hit::ink_area(self, 0.0);
+        };
+        let tail = &self[done.chunks.len() * INK_CHUNK..];
+        if tail.len() == 1 {
+            done.bounds
+        } else {
+            done.bounds.union(&crate::hit::ink_area(tail, 0.0))
+        }
+    }
+
+    /// The point bounds and geometry hash of a finished live chunk.
+    pub fn chunk(&self, index: usize) -> Option<(RectF, u64)> {
+        self.finished.as_ref()?.chunks.get(index).copied()
+    }
+
+    pub(crate) fn straighten(&mut self, start: PointF, end: PointF) {
+        if let [_, last] = &mut self.points[..] {
+            *last = end;
+        } else {
+            *self = vec![start, end].into();
+        }
+    }
+
+    pub(crate) fn push(&mut self, point: PointF) -> Option<RectF> {
+        let end = self.points.len();
+        self.points.push(point);
+        if end == 0 || !end.is_multiple_of(INK_CHUNK) {
+            return None;
+        }
+        let chunk = &self.points[end - INK_CHUNK..];
+        let bounds = crate::hit::ink_area(chunk, 0.0);
+        let done = self.finished.get_or_insert_with(|| {
+            Box::new(FinishedInk {
+                bounds,
+                chunks: Vec::new(),
+            })
+        });
+        done.bounds = done.bounds.union(&bounds);
+        done.chunks.push((bounds, ink_hash(chunk)));
+        Some(bounds)
+    }
+
+    pub(crate) fn commit(&mut self) {
+        // Committed objects use the renderer's stamp cache instead.
+        self.finished = None;
+    }
+}
+
+/// FNV-1a over the points' bits.
+pub fn ink_hash(chunk: &[PointF]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for q in chunk {
+        for v in [q.x.to_bits(), q.y.to_bits()] {
+            h ^= u64::from(v);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
 /// A pen or highlighter stroke, in picture pixels.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Stroke {
     /// The points in drawing order; a dot is two equal points.
-    pub points: Vec<PointF>,
+    pub points: InkPoints,
     /// Ink colour.
     pub color: Color,
     /// Line width in picture pixels.

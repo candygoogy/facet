@@ -2349,30 +2349,29 @@ fn capture_error(context: &'static str, e: &windows::core::Error) -> CaptureErro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::rect;
 
     use Method::{Duplication as D, GraphicsCapture as G, ScreenCopy as S};
+
+    fn dda(separate: bool) -> DuplicationPointer {
+        DuplicationPointer {
+            updated: true,
+            separate,
+            x: 0,
+            y: 0,
+            drawn_here: true,
+        }
+    }
 
     /// Desktop Duplication's pointer position counts only while it shows the pointer apart:
     /// otherwise it is undefined, and a stale (0, 0) would patch the monitor's corner (found
     /// in review).
     #[test]
     fn a_pointer_position_counts_only_while_the_pointer_is_shown_apart() {
-        let bounds = Rect {
-            left: 1920,
-            top: 0,
-            right: 3840,
-            bottom: 1080,
-        };
-        let told = |separate| DuplicationPointer {
-            updated: true,
-            separate,
-            x: 0,
-            y: 0,
-            drawn_here: true,
-        };
-        assert_eq!(duplication_place(Some(told(false)), bounds), None);
+        let bounds = rect(1920, 0, 3840, 1080);
+        assert_eq!(duplication_place(Some(dda(false)), bounds), None);
         assert_eq!(
-            duplication_place(Some(told(true)), bounds),
+            duplication_place(Some(dda(true)), bounds),
             Some(snip_geometry::Point { x: 1920, y: 0 })
         );
     }
@@ -2416,12 +2415,7 @@ mod tests {
             handle: HMONITOR::default(),
             device: [0; 32],
         };
-        let bounds = Rect {
-            left: 0,
-            top: 0,
-            right: 64,
-            bottom: 32,
-        };
+        let bounds = rect(0, 0, 64, 32);
         let src = new(64, 32);
         let mut ahead = Some(new(64, 32));
         let made = ahead.as_ref().map(Interface::as_raw);
@@ -2501,13 +2495,6 @@ mod tests {
 
     #[test]
     fn a_picture_holds_the_pointer_as_its_method_tells() {
-        let dda = |separate| DuplicationPointer {
-            updated: true,
-            separate,
-            x: 0,
-            y: 0,
-            drawn_here: true,
-        };
         // Desktop Duplication: its frames decide (a software pointer is in the image).
         assert!(holds_pointer(Some(&dda(false)), false, true));
         assert!(!holds_pointer(Some(&dda(true)), false, true));
@@ -2516,20 +2503,6 @@ mod tests {
         assert!(!holds_pointer(None, true, false));
         // Graphics Capture with the pointer left out, and the screen copy: never.
         assert!(!holds_pointer(None, false, true));
-    }
-
-    #[test]
-    fn only_a_duplication_picture_is_shown_first_while_graphics_capture_follows() {
-        // The overlay opens with Desktop Duplication's picture; the worker runs the rest.
-        assert!(defers(D, &[G, S], true));
-        assert!(defers(D, &[G], true));
-        // Nothing to fetch a pointer-free picture with but the screen copy: as before.
-        assert!(!defers(D, &[S], true));
-        assert!(!defers(D, &[], true));
-        // Graphics Capture's own picture with the pointer leaves only the screen copy.
-        assert!(!defers(G, &[S], true));
-        // Not allowed (an unprotected device, or a blocking freeze that wants no worker).
-        assert!(!defers(D, &[G, S], false));
     }
 
     #[test]
@@ -2546,35 +2519,26 @@ mod tests {
 
     #[test]
     fn full_screen_game_freeze_disables_deferred_clean_capture() {
-        // When defer_clean is false (full-screen game), Desktop Duplication's immediate frame
-        // is kept final regardless of multithread protection or remaining methods: no worker
-        // job (clean_pending stays false) and no synchronous WGC/ScreenCopy retry.
-        assert_eq!(
-            pointer_action(D, &[G, S], CleanPolicy::KeepImmediate, true),
-            PointerAction::KeepFinal
-        );
-        assert_eq!(
-            pointer_action(D, &[G, S], CleanPolicy::KeepImmediate, false),
-            PointerAction::KeepFinal
-        );
-        assert_eq!(
-            pointer_action(G, &[S], CleanPolicy::KeepImmediate, true),
-            PointerAction::KeepFinal
-        );
-        // Normal desktop captures still defer Desktop Duplication to the worker when allowed
-        // and fall back synchronously otherwise.
-        assert_eq!(
-            pointer_action(D, &[G, S], CleanPolicy::Defer, true),
-            PointerAction::DeferToWorker
-        );
-        assert_eq!(
-            pointer_action(D, &[G, S], CleanPolicy::Defer, false),
-            PointerAction::TryNextSync
-        );
-        assert_eq!(
-            pointer_action(D, &[S], CleanPolicy::Defer, true),
-            PointerAction::TryNextSync
-        );
+        use PointerAction::{DeferToWorker, KeepFinal, TryNextSync};
+
+        // Full-screen games keep the immediate picture even on a protected device.
+        let game = |method, rest: &[Method], protected| {
+            pointer_action(method, rest, CleanPolicy::KeepImmediate, protected)
+        };
+        assert_eq!(game(D, &[G, S], true), KeepFinal);
+        assert_eq!(game(D, &[G, S], false), KeepFinal);
+        assert_eq!(game(G, &[S], true), KeepFinal);
+
+        // Only a protected duplication device with Graphics Capture left may use the worker.
+        let desktop = |method, rest: &[Method], protected| {
+            pointer_action(method, rest, CleanPolicy::Defer, protected)
+        };
+        assert_eq!(desktop(D, &[G, S], true), DeferToWorker);
+        assert_eq!(desktop(D, &[G], true), DeferToWorker);
+        assert_eq!(desktop(D, &[G, S], false), TryNextSync);
+        assert_eq!(desktop(D, &[S], true), TryNextSync);
+        assert_eq!(desktop(D, &[], true), TryNextSync);
+        assert_eq!(desktop(G, &[S], true), TryNextSync);
     }
 
     #[test]

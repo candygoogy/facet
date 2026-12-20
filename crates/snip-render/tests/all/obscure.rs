@@ -4,14 +4,13 @@
 // Test helpers outside `#[test]` functions unwrap too.
 #![allow(clippy::unwrap_used)]
 
-use crate::common::p;
+use crate::common::{monitor, p, rect};
 use snip_draw::{
     Blur, BlurLook, Color, Document, Object, Shape, ShapeKind, blur_feather, blur_reach,
     blur_sigma, pixel_block,
 };
 use snip_geometry::{
-    Bitmap, Layout, Mode, Monitor, MonitorId, Point, PointF, Pointer, Rect, RectF, Region,
-    Selection, Size,
+    Bitmap, Layout, Mode, Point, PointF, Pointer, Rect, RectF, Region, Selection, Size,
 };
 use snip_render::{
     Backdrop, Backend, Backing, DrawingView, MarkupView, Motion, OverlayView, Renderer,
@@ -199,27 +198,10 @@ fn outside_the_rect_and_its_band_is_untouched() {
     let r = Renderer::new(Backend::Software).unwrap();
     let size = Size { w: 160, h: 120 };
     let base = varied(size);
-    let rect = Rect {
-        left: 30,
-        top: 20,
-        right: 111,
-        bottom: 93,
-    };
+    let rect = rect(30, 20, 111, 93);
     for look in [BlurLook::Blur, BlurLook::Pixelate] {
         for strength in [1u8, 4, 10] {
-            let d = doc(
-                size,
-                vec![blur(
-                    rf(
-                        rect.left as f32,
-                        rect.top as f32,
-                        rect.right as f32,
-                        rect.bottom as f32,
-                    ),
-                    look,
-                    strength,
-                )],
-            );
+            let d = doc(size, vec![blur(RectF::from(rect), look, strength)]);
             let f = flat(&r, &base, &d);
             // A blur's feather band lies outside its box; a pixelation has none.
             let band = match look {
@@ -292,24 +274,10 @@ fn inside_the_box_is_the_gaussian_of_the_picture_round_it() {
     let size = Size { w: 140, h: 110 };
     let base = varied(size);
     let strength = 4u8;
-    let rect = Rect {
-        left: 12,
-        top: 30,
-        right: 96,
-        bottom: 80,
-    };
+    let rect = rect(12, 30, 96, 80);
     let d = doc(
         size,
-        vec![blur(
-            rf(
-                rect.left as f32,
-                rect.top as f32,
-                rect.right as f32,
-                rect.bottom as f32,
-            ),
-            BlurLook::Blur,
-            strength,
-        )],
+        vec![blur(RectF::from(rect), BlurLook::Blur, strength)],
     );
     let f = flat(&r, &base, &d);
     let reach = blur_reach(strength) as i32;
@@ -425,25 +393,11 @@ fn the_default_blur_leaves_no_trace_of_text() {
             }
         }
     }
-    let rect = Rect {
-        left: 16,
-        top: 26,
-        right: 186,
-        bottom: 106,
-    };
+    let rect = rect(16, 26, 186, 106);
     let strength = snip_draw::BLUR_DEFAULT_STRENGTH;
     let d = doc(
         size,
-        vec![blur(
-            rf(
-                rect.left as f32,
-                rect.top as f32,
-                rect.right as f32,
-                rect.bottom as f32,
-            ),
-            BlurLook::Blur,
-            strength,
-        )],
+        vec![blur(RectF::from(rect), BlurLook::Blur, strength)],
     );
     let f = flat(&r, &base, &d);
     // Between two neighbours, the exact Gaussian of any picture differs by at most
@@ -692,7 +646,7 @@ fn trim_drops_the_scratch_bitmaps_and_the_ink() {
         vec![blur(rf(10.0, 10.0, 90.0, 90.0), BlurLook::Blur, 5)],
     );
     d.add(Object::Stroke(snip_draw::Stroke {
-        points: vec![p(5.0, 100.0), p(60.0, 110.0), p(115.0, 100.0)],
+        points: vec![p(5.0, 100.0), p(60.0, 110.0), p(115.0, 100.0)].into(),
         color: RED,
         width: 4.0,
         highlighter: false,
@@ -734,12 +688,7 @@ const MONITOR: Rect = Rect {
 };
 
 fn selection(from: Point, to: Point) -> Selection {
-    let m = Monitor {
-        id: MonitorId(1),
-        bounds: MONITOR,
-        scale_percent: 100,
-        hdr: false,
-    };
+    let m = monitor(MONITOR, 100);
     let mut s = Selection::new(
         Mode::Rectangle,
         Layout::new(vec![m]).unwrap(),
@@ -838,12 +787,7 @@ fn screen_equals_flatten() {
     let picture = varied(Size { w: W, h: H });
     let image = r.image(&picture).unwrap();
     let backdrop = Backdrop::new(0.6);
-    let m = Monitor {
-        id: MonitorId(1),
-        bounds: MONITOR,
-        scale_percent: 100,
-        hdr: false,
-    };
+    let m = monitor(MONITOR, 100);
     let bar = capture_bar(&m, Mode::Rectangle, true, false, false, false);
     let sel = selection(Point { x: 40, y: 60 }, Point { x: 360, y: 260 });
     let d = drawing();
@@ -852,12 +796,7 @@ fn screen_equals_flatten() {
     paint_underlay(&mut pt, &image, &view(&sel, &bar, &backdrop, &d, None));
     pt.finish().unwrap();
     let screen = compose(&t.read_back().unwrap(), &picture);
-    let out = Rect {
-        left: 40,
-        top: 60,
-        right: 360,
-        bottom: 260,
-    };
+    let out = rect(40, 60, 360, 260);
     let f = flatten(&r, &picture, &d, Point { x: 0, y: 0 }, &Region::Rect(out)).unwrap();
     let mut compared = 0;
     for y in out.top..out.bottom {
@@ -883,23 +822,13 @@ fn a_part_repainted_over_blurs_matches_the_whole() {
     let picture = varied(Size { w: W, h: H });
     let image = r.image(&picture).unwrap();
     let backdrop = Backdrop::new(0.6);
-    let m = Monitor {
-        id: MonitorId(1),
-        bounds: MONITOR,
-        scale_percent: 100,
-        hdr: false,
-    };
+    let m = monitor(MONITOR, 100);
     let bar = capture_bar(&m, Mode::Rectangle, true, false, false, false);
     let sel = selection(Point { x: 40, y: 60 }, Point { x: 360, y: 260 });
     let before = drawing();
     let mut after = before.clone();
     after.add(line(p(150.0, 150.0), p(250.0, 150.0), BLUE, 4.0));
-    let part = Rect {
-        left: 146,
-        top: 146,
-        right: 254,
-        bottom: 154,
-    };
+    let part = rect(146, 146, 254, 154);
     let mut t = r.offscreen(Size { w: W, h: H }).unwrap();
     let mut pt = t.begin().unwrap();
     paint_underlay(&mut pt, &image, &view(&sel, &bar, &backdrop, &before, None));
@@ -973,12 +902,7 @@ fn large_pixelate_averages_blocks_and_matches_partial_repaint() {
     // releases the 16-bit float intermediate bitmap too.
     let image = r.image(&base).unwrap();
     let backdrop = Backdrop::new(0.6);
-    let m = Monitor {
-        id: MonitorId(1),
-        bounds: MONITOR,
-        scale_percent: 100,
-        hdr: false,
-    };
+    let m = monitor(MONITOR, 100);
     let bar = capture_bar(&m, Mode::Rectangle, true, false, false, false);
     let sel = selection(Point { x: 10, y: 10 }, Point { x: 390, y: 290 });
     let before = doc(
@@ -991,12 +915,7 @@ fn large_pixelate_averages_blocks_and_matches_partial_repaint() {
     );
     let mut after = before.clone();
     after.add(line(p(100.0, 120.0), p(280.0, 120.0), BLUE, 4.0));
-    let part = Rect {
-        left: 96,
-        top: 116,
-        right: 284,
-        bottom: 124,
-    };
+    let part = rect(96, 116, 284, 124);
     let mut t = r.offscreen(size).unwrap();
     let mut pt = t.begin().unwrap();
     paint_underlay(&mut pt, &image, &view(&sel, &bar, &backdrop, &before, None));
@@ -1037,12 +956,7 @@ fn large_pixelate_tiled_repaint_from_blank_recomputes_and_matches_flatten() {
     let base = varied(size);
     let image = r.image(&base).unwrap();
     let backdrop = Backdrop::new(0.6);
-    let m = Monitor {
-        id: MonitorId(1),
-        bounds: MONITOR,
-        scale_percent: 100,
-        hdr: false,
-    };
+    let m = monitor(MONITOR, 100);
     let bar = capture_bar(&m, Mode::Rectangle, true, false, false, false);
     let sel = selection(Point { x: 10, y: 10 }, Point { x: 390, y: 290 });
 

@@ -60,6 +60,42 @@ pub(super) const WM_OVERLAY_ZONES: u32 = WM_APP + 0x47;
 /// Only armed while waiting for the frozen picture of a sparse window.
 pub(super) const PANEL_TIMER: usize = 0x534E_504E;
 
+impl Session {
+    /// Window mode can request cards before the provider starts. Both workers
+    /// post to the same loop and only this session can consume their wakes.
+    pub(super) fn zone_wake(&mut self, hwnd: isize, test_mode: bool) -> Wake {
+        if let Some(wake) = &self.magnetic.pixel_wake {
+            return wake.clone();
+        }
+        let session = self.session_id as usize;
+        let failed = self.zone_log.wake_failed.clone();
+        let wake: Wake = Arc::new(move || {
+            if test_mode {
+                return;
+            }
+            // SAFETY: posting to a window of this process is allowed from any thread; to a
+            // window destroyed since, the call fails harmlessly.
+            if unsafe {
+                PostMessageW(
+                    Some(HWND(hwnd as *mut core::ffi::c_void)),
+                    WM_OVERLAY_ZONES,
+                    WPARAM(session),
+                    LPARAM(0),
+                )
+            }
+            .is_err()
+            {
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        if let MagneticPixels::Reading(read) = &mut self.magnetic.pixels {
+            read.wake_with(wake.clone());
+        }
+        self.magnetic.pixel_wake = Some(wake.clone());
+        wake
+    }
+}
+
 pub(super) fn poll_later(hwnd: HWND) {
     // SAFETY: our own window, no callback. A failed timer leaves native zones intact.
     unsafe { SetTimer(Some(hwnd), PANEL_TIMER, 10, None) };
@@ -319,6 +355,14 @@ impl std::hash::Hasher for ZoneHasher {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct LateParts {
+    window: Rect,
+    since: Instant,
+    /// A delivery came while travelling. Revisit it once when the pointer rests.
+    waiting: bool,
+}
+
 /// A session's zone hover.
 #[derive(Debug, Default)]
 pub(super) struct ZoneHover {
@@ -405,7 +449,7 @@ pub(super) struct ZoneHover {
     /// The window level lit with no parts known under the pointer, and when it first lit:
     /// parts coming within [`LATE_PARTS`] may light the part under the resting pointer once.
     /// Gone at any other light, a wheel step, a press or Space.
-    late: Option<(Rect, Instant)>,
+    late: Option<LateParts>,
 }
 
 /// Room made at the session's start in [`ZoneHover`]'s buffers: levels of a chain, windows
@@ -586,6 +630,99 @@ impl ZoneHover {
         } else {
             self.clear_occlusion();
         }
+    }
+
+    /// Clip all levels together, both for a fresh hit and when a popup
+    /// shrinks above the same frozen branch.
+    fn clip_chain(&mut self, id: u64, p: Point, scale: ZoneScale, selected: Option<&mut u16>) {
+        let mut kept = 0;
+        for i in 0..self.chain.len() {
+            let zone = self.chain[i];
+            let at = if zone.rect.contains(p) {
+                p
+            } else {
+                self.uncovered_at
+            };
+            if let Some(rect) = self.occlude_zone(id, zone.rect, zone.kind == ZoneKind::Window, at)
+            {
+                self.chain[kept] = Zone { rect, ..zone };
+                kept += 1;
+            }
+        }
+        self.chain.truncate(kept);
+        self.nest_pieces(id, p, scale, selected);
+    }
+
+    /// Independent largest pieces can cross at a cover's corner. Keep the
+    /// ordinary default, then fit wheel levels outwards and inwards from it.
+    /// Skip a level with no fitting piece rather than cutting the next one.
+    fn nest_pieces(&mut self, id: u64, p: Point, scale: ZoneScale, selected: Option<&mut u16>) {
+        let holds = |outer: Rect, inner: Rect| outer.intersect(&inner) == Some(inner);
+        if self
+            .chain
+            .windows(2)
+            .all(|pair| holds(pair[0].rect, pair[1].rect))
+        {
+            return;
+        }
+        let Some(default) = ZoneLevel::default().build_tracking(&mut self.chain, scale, selected)
+        else {
+            return;
+        };
+        let Some(middle) = self.chain.iter().position(|z| z.depth == default.depth) else {
+            return;
+        };
+        let mut adjacent = default.rect;
+        for i in (0..middle).rev().chain(middle + 1..self.chain.len()) {
+            if i == middle + 1 {
+                adjacent = default.rect;
+            }
+            let level = self.chain[i];
+            let fits = |r| {
+                if i < middle {
+                    holds(r, adjacent)
+                } else {
+                    holds(adjacent, r)
+                }
+            };
+            if fits(level.rect) {
+                adjacent = level.rect;
+                continue;
+            }
+            let replacement = self
+                .uncovered
+                .iter()
+                .find(|z| z.depth == level.depth)
+                .and_then(|source| {
+                    let key = OccludeKey {
+                        window: id,
+                        rect: source.rect,
+                        is_window: source.kind == ZoneKind::Window,
+                    };
+                    let &OccludeEntry::Rects { start, len } = self.occlude_cache.get(&key)? else {
+                        return None;
+                    };
+                    let at = if source.rect.contains(p) {
+                        p
+                    } else {
+                        self.uncovered_at
+                    };
+                    let start = start as usize;
+                    self.occlude_rects[start..start + usize::from(len)]
+                        .iter()
+                        .copied()
+                        .find(|&r| {
+                            r.contains(at) && fits(r) && (key.is_window || scale.large_enough(&r))
+                        })
+                });
+            if let Some(rect) = replacement {
+                self.chain[i].rect = rect;
+                adjacent = rect;
+            } else {
+                self.chain[i].rect = Rect::default();
+            }
+        }
+        self.chain.retain(|z| !z.rect.is_empty());
     }
 
     /// Trims `zone_rect` against `self.occluders` (windows above `window_id` in Z order),
@@ -850,7 +987,11 @@ fn arm_late_parts(s: &mut Session, zone: Option<Rect>, parts: bool, now: Instant
     };
     // As the selection holds it, which [`State::late_parts`] compares with.
     let lit = s.selection.zone();
-    s.zones.late = lit.filter(|_| bare && parts).map(|z| (z, now));
+    s.zones.late = lit.filter(|_| bare && parts).map(|window| LateParts {
+        window,
+        since: now,
+        waiting: false,
+    });
 }
 
 /// Whether the hint shown is one of the zones' own: the breadcrumb or the hint about the
@@ -1013,33 +1154,15 @@ impl State {
         if s.picker_by_key() || (s.is_extractor() && !s.can_return_to_snip()) {
             return;
         }
-        let test_mode = self.test_mode;
-        let failed = s.zone_log.wake_failed.clone();
-        let wake: Wake = Arc::new(move || {
-            if test_mode {
-                return;
-            }
-            // SAFETY: posting to a window of this process is allowed from any thread; to a
-            // window destroyed since, the call fails harmlessly.
-            if unsafe {
-                PostMessageW(
-                    Some(HWND(hwnd as *mut core::ffi::c_void)),
-                    WM_OVERLAY_ZONES,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            }
-            .is_err()
-            {
-                failed.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        });
-        src.begin_session(wake);
+        src.begin_session(s.zone_wake(hwnd, self.test_mode));
         s.zones.began = true;
         s.zones.reserve();
         s.zones.invalidate_occlude_cache();
         if s.selection.windows().is_empty() {
             src.request_windows();
+        }
+        if self.sync_window_list() {
+            self.redraw();
         }
         self.zones_came(Instant::now());
         self.prefetch_zones();
@@ -1153,6 +1276,77 @@ impl State {
         s.zones.invalidate_occlude_cache();
     }
 
+    /// Window mode takes the same frozen windows as Rectangle, including
+    /// menus dismissed by the overlay. A pending list will wake us. Once
+    /// installed, only the bounds can change, so preserve the selection and
+    /// any input in progress when popups or cards finish.
+    pub(super) fn sync_window_list(&mut self) -> bool {
+        let Some(s) = &mut self.session else {
+            return false;
+        };
+        if !s.windows_deferred
+            || (s.selection.mode() != Mode::Window && s.selection.windows().is_empty())
+        {
+            return false;
+        }
+        let other = |info: &WindowInfo| {
+            !self
+                .windows
+                .iter()
+                .any(|w| w.hwnd.0 as usize as u64 == info.id)
+        };
+        let list = if let Some(src) = &self.zone_source
+            && self.rectangle_zones != RectangleZones::Off
+        {
+            if !s.zones.began {
+                return false;
+            }
+            let list = src.windows();
+            if list.is_none() {
+                let now = Instant::now();
+                if !src
+                    .report(now, now)
+                    .is_some_and(|report| report.worker_lost)
+                {
+                    return false;
+                }
+            }
+            list
+        } else {
+            None
+        };
+        let windows = if let Some(list) = list {
+            let filtered = list.iter().filter(|w| other(w));
+            if !s.selection.windows().is_empty() {
+                let narrowed: Vec<_> = filtered
+                    .zip(s.selection.windows())
+                    .filter(|(new, old)| new.id == old.id && new.bounds != old.bounds)
+                    .map(|(new, _)| (new.id, new.bounds))
+                    .collect();
+                if !narrowed.is_empty() && s.selection.narrow_windows(&narrowed) {
+                    s.note_window_hover();
+                    return true;
+                }
+                return false;
+            }
+            filtered.cloned().collect()
+        } else {
+            s.windows_deferred = false;
+            (self.snapshot_windows)()
+                .into_iter()
+                .filter(other)
+                .collect()
+        };
+        let reach = super::dip_to_px(super::HANDLE_REACH_DIP, s.bar.scale_percent);
+        s.selection =
+            snip_geometry::Selection::new(Mode::Window, self.layout.clone(), windows, reach);
+        if let Some(p) = s.last_pointer.or_else(self.pointer_now) {
+            let _ = s.selection.on_pointer(snip_geometry::Pointer::Move(p));
+            s.note_window_hover();
+        }
+        s.selection.hover_window().is_some()
+    }
+
     /// A worker finished something ([`WM_OVERLAY_ZONES`]): the hover is tested again
     /// ([`State::zones_came`]).
     pub(super) fn take_zones(&mut self) {
@@ -1165,6 +1359,9 @@ impl State {
         if changed {
             if let Some(s) = &mut self.session {
                 s.zones.delivered();
+            }
+            if self.sync_window_list() {
+                self.redraw();
             }
             self.zones_came(now);
             self.prefetch_zones();
@@ -1180,7 +1377,21 @@ impl State {
     pub(super) fn zones_windows_narrowed(&mut self) {
         let Some(s) = &mut self.session else { return };
         s.zones.delivered();
-        self.zones_came(Instant::now());
+        // A Window-first Start host can initially be out of reach, with
+        // a different app lit behind it when the two cards arrive.
+        if s.selection.mode() == Mode::Rectangle
+            && s.press.is_none()
+            && s.last_pointer.is_some_and(|p| {
+                s.card_trees
+                    .iter()
+                    .any(|(_, tree)| tree.window().rect.contains(p))
+            })
+        {
+            self.refresh_zone();
+        } else {
+            self.zones_came(Instant::now());
+        }
+        self.zones_to_snap();
     }
 
     /// Once a session, as soon as the window list is in, with parts: the windows the pointer
@@ -1213,6 +1424,7 @@ impl State {
         let game = s.zones.game;
         let counts = |w: &WindowInfo| {
             game != w.id
+                && !s.card_trees.iter().any(|(id, _)| *id == w.id)
                 && !own.iter().any(|o| o.hwnd.0 as usize as u64 == w.id)
                 && !src.is_desktop(w.id)
         };
@@ -1278,11 +1490,9 @@ impl State {
             return;
         };
         let game = s.zones.game;
-        let Some(id) = s
-            .zones
-            .window
-            .filter(|&id| game != id && src.needs_panels(id))
-        else {
+        let Some(id) = s.zones.window.filter(|&id| {
+            game != id && !s.card_trees.iter().any(|(w, _)| *w == id) && src.needs_panels(id)
+        }) else {
             return;
         };
         let Some(frozen) = &s.frozen else { return };
@@ -1305,11 +1515,13 @@ impl State {
     ///
     /// [`Overlay::hug_later`]: super::Overlay::hug_later
     pub(super) fn poll_cards(&mut self) {
-        let listed = self.session.as_ref().is_some_and(|s| self.zones_allowed(s))
-            && self
-                .zone_source
-                .as_ref()
-                .is_some_and(|src| src.needs_cards());
+        let listed = self.session.as_ref().is_some_and(|s| {
+            self.zones_allowed(s)
+                || (s.windows_deferred && s.zones.began && s.selection.mode() == Mode::Window)
+        }) && self
+            .zone_source
+            .as_ref()
+            .is_some_and(|src| src.needs_cards());
         let (Some(s), Some(first)) = (&mut self.session, self.windows.first()) else {
             return;
         };
@@ -1358,7 +1570,9 @@ impl State {
                 return;
             }
             if self.zones_light == ZonesLight::Settled {
-                self.late_parts(Some(lit), now);
+                if self.late_parts(now) {
+                    self.redraw_timer();
+                }
                 return;
             }
         }
@@ -1411,17 +1625,12 @@ impl State {
         let Some(index) = s.zones.chain.iter().position(|z| z.rect == lit) else {
             return false;
         };
-        let depth = s.zones.chain[index].depth;
-        let Some(old) = s.zones.uncovered.iter().find(|z| z.depth == depth).copied() else {
+        let mut depth = s.zones.chain[index].depth;
+        if !s.zones.uncovered.iter().any(|z| z.depth == depth) {
             return false;
-        };
-        let at = if old.rect.contains(p) {
-            p
-        } else {
-            s.zones.uncovered_at
-        };
-        let late = s.zones.late.filter(|(window, since)| {
-            *window == lit && now.saturating_duration_since(*since) <= LATE_PARTS
+        }
+        let late = s.zones.late.filter(|late| {
+            late.window == lit && now.saturating_duration_since(late.since) <= LATE_PARTS
         });
         let Some(s) = &mut self.session else {
             return false;
@@ -1439,15 +1648,21 @@ impl State {
             let Some(s) = &mut self.session else {
                 return false;
             };
+            let scale = s
+                .zones
+                .scale_for(self.layout.monitor_at(p).map_or(100, |m| m.scale_percent));
+            s.zones.chain.clone_from(&s.zones.uncovered);
+            s.zones.clip_chain(id, p, scale, Some(&mut depth));
+            // Match the final collapse in zone_at, including when the strips
+            // already nest or repairing a crossing made two levels coincide.
+            ZoneLevel::default().build_tracking(&mut s.zones.chain, scale, Some(&mut depth));
             let next = s
                 .zones
-                .occlude_zone(id, old.rect, old.kind == ZoneKind::Window, at);
-            if let Some(rect) = next {
-                s.zones.chain[index].rect = rect;
-                if held {
-                    s.zones.level.wheel_from(&s.zones.chain, rect, 0);
-                }
-            }
+                .chain
+                .iter()
+                .find(|z| z.depth == depth)
+                .map(|z| z.rect);
+            s.zones.level.reclip_held(lit, next);
             // The resting chain is frozen. A new move or wheel step must
             // still see all the levels that arrived with this delivery.
             s.zones.delivered();
@@ -1457,43 +1672,67 @@ impl State {
             // Moving a margin must neither start nor extend the late-parts wait.
             if let Some(s) = &mut self.session
                 && s.zones.window == Some(id)
-                && let Some((window, _)) = s.zones.late
+                && let Some(current) = s.zones.late
             {
-                s.zones.late = late.map(|(_, since)| (window, since));
+                s.zones.late = late.map(|old| LateParts {
+                    window: current.window,
+                    ..old
+                });
             }
             self.redraw_timer();
+        }
+        // A popup and the hovered window's parts can arrive in the same poll.
+        if late.is_some() && self.session.as_ref().is_some_and(|s| !s.zones.pace.shown()) {
+            self.defer_late_parts(now);
         }
         true
     }
 
-    /// Zones came in at `now` with `lit` lit: when that is the window level lit with no parts
+    fn defer_late_parts(&mut self, now: Instant) {
+        if let Some(late) = self.session.as_mut().and_then(|s| s.zones.late.as_mut()) {
+            late.waiting = true;
+            self.arm_lens_timer(now);
+        }
+    }
+
+    /// Zones came in at `now`: when the window level lit with no parts
     /// under the pointer under [`LATE_PARTS`] ago, the pointer rests and no button is held,
     /// the part they bring under it lights, once (window to part only; a part never swaps
     /// for another at rest).
-    fn late_parts(&mut self, lit: Option<Rect>, now: Instant) {
-        let Some(s) = &mut self.session else { return };
-        let Some((window, since)) = s.zones.late else {
-            return;
+    fn late_parts(&mut self, now: Instant) -> bool {
+        let Some(s) = &mut self.session else {
+            return false;
         };
-        if lit != Some(window) || now.saturating_duration_since(since) > LATE_PARTS {
+        let Some(late) = &mut s.zones.late else {
+            return false;
+        };
+        let window = late.window;
+        if s.selection.zone() != Some(window)
+            || now.saturating_duration_since(late.since) > LATE_PARTS
+        {
             s.zones.late = None;
-            return;
+            return false;
         }
-        if s.press.is_some() || !(s.zones.pace.shown() || s.zones.pace.tick(now)) {
-            return;
+        late.waiting = false;
+        if s.press.is_some() {
+            return false;
         }
-        let Some(p) = s.last_pointer else { return };
+        if !(s.zones.pace.shown() || s.zones.pace.tick(now)) {
+            self.defer_late_parts(now);
+            return false;
+        }
+        let Some(p) = s.last_pointer else {
+            return false;
+        };
         let zone = self.zone_at(p);
         // Parts not in yet for this window (another window's came): still armed.
         let Some(part) = zone.filter(|z| *z != window && window.intersect(z) == Some(*z)) else {
-            return;
+            return false;
         };
         if let Some(s) = &mut self.session {
             s.zones.late = None;
         }
-        if self.light_zone(Some(part), p, now) {
-            self.redraw_timer();
-        }
+        self.light_zone(Some(part), p, now)
     }
 
     /// Lights the zone under `p` with no button held, or none; true when that changed what
@@ -1675,12 +1914,16 @@ impl State {
             return None;
         }
         let s = self.session.as_ref()?;
-        if s.press.is_some()
-            || !self.zones_on(s)
-            || s.zones.following()
-            || s.zones.ctrl_at.is_some()
-        {
+        if s.press.is_some() || !self.zones_on(s) || s.zones.ctrl_at.is_some() {
             return None;
+        }
+        if s.zones.following() {
+            let late = s.zones.late?;
+            return s.zones.pace.due().filter(|&due| {
+                late.waiting
+                    && s.selection.zone() == Some(late.window)
+                    && due <= late.since + LATE_PARTS
+            });
         }
         s.zones.pace.due()
     }
@@ -1691,12 +1934,12 @@ impl State {
         let Some(s) = &mut self.session else {
             return false;
         };
+        if s.zones.following() {
+            return self.late_parts(now);
+        }
         let Some((p, _)) = s.zones.rest else {
             return false;
         };
-        if s.zones.following() {
-            return false;
-        }
         if !s.zones.pace.tick(now) {
             return false;
         }
@@ -1948,7 +2191,7 @@ impl State {
             return None;
         };
         // The full-screen game's window is only ever its own rectangle: no parts asked for.
-        let parts = parts && id != s.zones.game;
+        let parts = parts && id != s.zones.game && !s.card_trees.iter().any(|(w, _)| *w == id);
         // The windows above the hit one that overlap it trim its zones; taken again only
         // when the hit window (or the list) changed, and its zones are asked for then (a
         // request again for the same window and frame changes nothing).
@@ -2007,7 +2250,11 @@ impl State {
         let src = self.zone_source.as_ref()?;
         // `near`: where the walk ended, inside a row it picked across a gap beside `p`.
         // The game's window has no tree: its parts are never asked for ([`State::zone_hit`]).
-        let tree = if parts { src.get(id) } else { None };
+        let tree = if parts {
+            zone_tree(&s.card_trees, src.as_ref(), id)
+        } else {
+            None
+        };
         let near = match tree {
             Some(tree) => tree.chain_into(p, &mut s.zones.chain),
             None => {
@@ -2049,26 +2296,14 @@ impl State {
                 zone_large_enough(&r) && (r.contains(p) || r.contains(near))
             });
         }
+        let scale = s.zones.scale_for(monitor.map_or(100, |(_, scale)| scale));
         // Unclipped levels already meet the worker's size floor. Trim in
         // place, checking bridged levels at the nearest pixel inside them.
         if !s.zones.occluders.is_empty() {
             s.zones.uncovered.clone_from(&s.zones.chain);
             s.zones.uncovered_at = near;
-            let mut kept = 0;
-            for i in 0..s.zones.chain.len() {
-                let zone = s.zones.chain[i];
-                let at = if zone.rect.contains(p) { p } else { near };
-                if let Some(rect) =
-                    s.zones
-                        .occlude_zone(id, zone.rect, zone.kind == ZoneKind::Window, at)
-                {
-                    s.zones.chain[kept] = Zone { rect, ..zone };
-                    kept += 1;
-                }
-            }
-            s.zones.chain.truncate(kept);
+            s.zones.clip_chain(id, p, scale, None);
         }
-        let scale = s.zones.scale_for(monitor.map_or(100, |(_, scale)| scale));
         s.zones
             .level
             .build(&mut s.zones.chain, scale)
@@ -2244,9 +2479,23 @@ impl State {
         let Some(id) = s.zones.window.filter(|&id| id != s.zones.game) else {
             return;
         };
-        let Some(tree) = src.get(id) else { return };
+        let Some(tree) = zone_tree(&s.card_trees, src.as_ref(), id) else {
+            return;
+        };
         if let Some(targets) = s.zones.new_targets(id, tree) {
             s.magnetic.set_zone_rects(targets);
         }
     }
+}
+
+fn zone_tree<'a>(
+    cards: &'a [(u64, ZoneTree)],
+    src: &'a dyn ZoneProvider,
+    id: u64,
+) -> Option<&'a ZoneTree> {
+    cards
+        .iter()
+        .find(|(w, _)| *w == id)
+        .map(|(_, tree)| tree)
+        .or_else(|| src.get(id))
 }

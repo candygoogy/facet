@@ -1139,10 +1139,11 @@ mod tests {
     }
 
     #[test]
-    fn nothing_recorded_has_no_summary_and_one_frame_has_no_gap() {
-        assert_eq!(FramePacing::default().summary(), None);
+    fn longest_gap_and_span() {
+        let t0 = Instant::now();
         let mut p = FramePacing::default();
-        p.record(Instant::now());
+        assert_eq!(p.summary(), None);
+        p.record(t0);
         assert_eq!(
             p.summary(),
             Some(PacingSummary {
@@ -1151,13 +1152,7 @@ mod tests {
                 longest_gap: Duration::ZERO,
             })
         );
-    }
-
-    #[test]
-    fn longest_gap_and_span() {
-        let t0 = Instant::now();
-        let mut p = FramePacing::default();
-        for offset in [0, 4, 8, 21, 25] {
+        for offset in [4, 8, 21, 25] {
             p.record(t0 + ms(offset));
         }
         assert_eq!(

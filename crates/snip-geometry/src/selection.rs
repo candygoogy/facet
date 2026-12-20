@@ -1049,22 +1049,10 @@ fn grow_to(bounds: Option<Rect>, p: Point) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::{point as p, rect as r};
     use crate::{Monitor, MonitorId};
 
     const HANDLE: i32 = 8;
-
-    fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
-        Rect {
-            left,
-            top,
-            right,
-            bottom,
-        }
-    }
-
-    fn p(x: i32, y: i32) -> Point {
-        Point { x, y }
-    }
 
     fn monitor(id: u32, bounds: Rect) -> Monitor {
         Monitor {
@@ -1106,6 +1094,16 @@ mod tests {
         Selection::new(Mode::Rectangle, one_monitor(), vec![], HANDLE)
     }
 
+    fn freeform_mode() -> Selection {
+        Selection::new(Mode::Freeform, one_monitor(), vec![], HANDLE)
+    }
+
+    fn dragging(mut s: Selection, from: Point, to: Point) -> Selection {
+        s.on_pointer(Pointer::Down(from));
+        s.on_pointer(Pointer::Move(to));
+        s
+    }
+
     fn selected_rect(s: &Selection) -> Option<Rect> {
         match s.region() {
             Some(Region::Rect(r)) => Some(*r),
@@ -1115,9 +1113,7 @@ mod tests {
 
     /// Rectangle mode with 100,100..401,301 selected.
     fn with_selection() -> Selection {
-        let mut s = rect_mode();
-        s.on_pointer(Pointer::Down(p(100, 100)));
-        s.on_pointer(Pointer::Move(p(400, 300)));
+        let mut s = dragging(rect_mode(), p(100, 100), p(400, 300));
         s.on_pointer(Pointer::Up(p(400, 300)));
         assert_eq!(selected_rect(&s), Some(r(100, 100, 401, 301)));
         s
@@ -1159,16 +1155,21 @@ mod tests {
         );
         assert_eq!(selected_rect(&s), Some(r(100, 100, 401, 301)));
         assert_eq!(s.dragging_rect(), None);
+        // Enter confirms only a keyboard selection. The completed drag stays as it is.
+        assert_eq!(s.on_key(SelKey::Confirm), Outcome::None);
+        assert_eq!(selected_rect(&s), Some(r(100, 100, 401, 301)));
     }
 
     #[test]
     fn a_click_a_tiny_drag_or_a_thin_drag_selects_nothing() {
         // A click, under the minimum both ways, under it one way.
-        for up in [p(100, 100), p(102, 102), p(400, 101)] {
+        for up in [p(100, 100), p(101, 101), p(102, 102), p(400, 101)] {
             let mut s = rect_mode();
             s.on_pointer(Pointer::Down(p(100, 100)));
             assert!(s.follows_pointer());
+            let revision = s.revision();
             assert_eq!(s.on_pointer(Pointer::Up(up)), Outcome::None, "{up:?}");
+            assert_ne!(s.revision(), revision, "{up:?}");
             assert!(s.region().is_none());
             assert!(!s.follows_pointer());
             // The overlay stays usable: a real drag still works afterwards.
@@ -1193,16 +1194,6 @@ mod tests {
         let mut f = Selection::new(Mode::FullScreen, one_monitor(), vec![], HANDLE);
         f.on_pointer(Pointer::Down(p(100, 100)));
         assert!(!f.follows_pointer());
-    }
-
-    #[test]
-    fn click_in_window_mode_selects_topmost() {
-        let mut s = Selection::new(Mode::Window, one_monitor(), windows(), HANDLE);
-        s.on_pointer(Pointer::Down(p(10, 10)));
-        assert_eq!(
-            s.on_pointer(Pointer::Up(p(10, 10))),
-            Outcome::Selected(Region::Rect(r(0, 0, 500, 500)))
-        );
     }
 
     #[test]
@@ -1296,19 +1287,9 @@ mod tests {
     fn escape_cancels() {
         let phases: [fn() -> Selection; 4] = [
             rect_mode,
-            || {
-                let mut s = rect_mode();
-                s.on_pointer(Pointer::Down(p(100, 100)));
-                s.on_pointer(Pointer::Move(p(200, 200)));
-                s
-            },
+            || dragging(rect_mode(), p(100, 100), p(200, 200)),
             with_selection,
-            || {
-                let mut s = with_selection();
-                s.on_pointer(Pointer::Down(p(200, 200)));
-                s.on_pointer(Pointer::Move(p(210, 200)));
-                s
-            },
+            || dragging(with_selection(), p(200, 200), p(210, 200)),
         ];
         for phase in phases {
             let mut s = phase();
@@ -1380,13 +1361,6 @@ mod tests {
     }
 
     #[test]
-    fn confirm_changes_nothing() {
-        let mut s = with_selection();
-        assert_eq!(s.on_key(SelKey::Confirm), Outcome::None);
-        assert_eq!(selected_rect(&s), Some(r(100, 100, 401, 301)));
-    }
-
-    #[test]
     fn handles_are_found_on_edges_and_corners() {
         let s = with_selection();
         assert_eq!(s.handle_at(p(401, 200)), Some(Handle::E));
@@ -1430,7 +1404,7 @@ mod tests {
         s.on_pointer(Pointer::Move(p(1100, 1100)));
         assert!(s.drag_counts());
         // Freeform: once the shape's bounds pass the minimum both ways.
-        let mut f = Selection::new(Mode::Freeform, one_monitor(), vec![], HANDLE);
+        let mut f = freeform_mode();
         f.on_pointer(Pointer::Down(p(100, 100)));
         f.on_pointer(Pointer::Move(p(101, 101)));
         assert!(!f.drag_counts());
@@ -1486,7 +1460,7 @@ mod tests {
 
     #[test]
     fn freeform_drag_yields_path_region() {
-        let mut s = Selection::new(Mode::Freeform, one_monitor(), vec![], HANDLE);
+        let mut s = freeform_mode();
         assert_eq!(s.on_pointer(Pointer::Down(p(100, 100))), Outcome::Redraw);
         // Around a 200 x 200 square, 5 moves per side.
         let corners = [
@@ -1518,7 +1492,7 @@ mod tests {
 
     #[test]
     fn freeform_click_selects_nothing() {
-        let mut s = Selection::new(Mode::Freeform, one_monitor(), vec![], HANDLE);
+        let mut s = freeform_mode();
         s.on_pointer(Pointer::Down(p(100, 100)));
         assert_eq!(s.on_pointer(Pointer::Up(p(100, 100))), Outcome::None);
         assert!(s.region().is_none());
@@ -1527,7 +1501,7 @@ mod tests {
 
     #[test]
     fn freeform_points_are_kept_on_the_desktop() {
-        let mut s = Selection::new(Mode::Freeform, one_monitor(), vec![], HANDLE);
+        let mut s = freeform_mode();
         s.on_pointer(Pointer::Down(p(3800, 2100)));
         s.on_pointer(Pointer::Move(p(9000, 2100)));
         s.on_pointer(Pointer::Move(p(9000, 9000)));
@@ -1567,17 +1541,8 @@ mod tests {
     }
 
     #[test]
-    fn a_click_that_selects_nothing_changes_the_revision() {
-        let mut s = rect_mode();
-        s.on_pointer(Pointer::Down(p(100, 100)));
-        let revision = s.revision();
-        assert_eq!(s.on_pointer(Pointer::Up(p(101, 101))), Outcome::None);
-        assert_ne!(s.revision(), revision);
-    }
-
-    #[test]
     fn freeform_bounds_follow_the_shape() {
-        let mut s = Selection::new(Mode::Freeform, one_monitor(), vec![], HANDLE);
+        let mut s = freeform_mode();
         assert_eq!(s.freeform_bounds(), None);
         s.on_pointer(Pointer::Down(p(100, 100)));
         assert_eq!(s.freeform_bounds(), Some(r(100, 100, 101, 101)));
@@ -1593,7 +1558,7 @@ mod tests {
 
     /// Freeform mode with a 200 x 200 square at 100,100 selected.
     fn with_freeform_selection() -> Selection {
-        let mut s = Selection::new(Mode::Freeform, one_monitor(), vec![], HANDLE);
+        let mut s = freeform_mode();
         s.on_pointer(Pointer::Down(p(100, 100)));
         for q in [p(300, 100), p(300, 300), p(100, 300)] {
             s.on_pointer(Pointer::Move(q));
@@ -1692,7 +1657,10 @@ mod tests {
     fn window_mode_ignores_a_press_outside_the_pick() {
         let mut s = Selection::new(Mode::Window, one_monitor(), windows(), HANDLE);
         s.on_pointer(Pointer::Down(p(10, 10)));
-        s.on_pointer(Pointer::Up(p(10, 10)));
+        assert_eq!(
+            s.on_pointer(Pointer::Up(p(10, 10))),
+            Outcome::Selected(Region::Rect(r(0, 0, 500, 500)))
+        );
         assert_eq!(selected_rect(&s), Some(r(0, 0, 500, 500)));
         s.on_pointer(Pointer::Down(p(1000, 1000)));
         assert!(!s.follows_pointer());
@@ -1752,19 +1720,9 @@ mod tests {
             // Selected.
             with_selection,
             // Dragging a first rectangle.
-            || {
-                let mut s = rect_mode();
-                s.on_pointer(Pointer::Down(p(100, 100)));
-                s.on_pointer(Pointer::Move(p(200, 200)));
-                s
-            },
+            || dragging(rect_mode(), p(100, 100), p(200, 200)),
             // Resizing.
-            || {
-                let mut s = with_selection();
-                s.on_pointer(Pointer::Down(p(401, 200)));
-                s.on_pointer(Pointer::Move(p(450, 200)));
-                s
-            },
+            || dragging(with_selection(), p(401, 200), p(450, 200)),
             // Pressed outside the selection, not far enough yet.
             || {
                 let mut s = with_selection();
@@ -1772,19 +1730,9 @@ mod tests {
                 s
             },
             // Dragging a new rectangle in place of the selection.
-            || {
-                let mut s = with_selection();
-                s.on_pointer(Pointer::Down(p(1000, 800)));
-                s.on_pointer(Pointer::Move(p(1200, 900)));
-                s
-            },
+            || dragging(with_selection(), p(1000, 800), p(1200, 900)),
             // Drawing a freeform shape.
-            || {
-                let mut s = Selection::new(Mode::Freeform, one_monitor(), vec![], HANDLE);
-                s.on_pointer(Pointer::Down(p(100, 100)));
-                s.on_pointer(Pointer::Move(p(200, 150)));
-                s
-            },
+            || dragging(freeform_mode(), p(100, 100), p(200, 150)),
             // A freeform shape selected.
             with_freeform_selection,
         ];

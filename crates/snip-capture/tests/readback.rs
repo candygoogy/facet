@@ -49,18 +49,22 @@ fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
 }
 
 /// Two monitors side by side, the second shorter, so a selection across both has a gap.
-fn layout() -> Layout {
+fn two_monitors(left: Rect, right: Rect) -> Layout {
     let monitor = |id, bounds| Monitor {
         id: MonitorId(id),
         bounds,
         scale_percent: 100,
         hdr: false,
     };
-    Layout::new(vec![
-        monitor(1, rect(0, 0, 64, 48)),
-        monitor(2, rect(64, 0, 112, 32)),
-    ])
-    .unwrap()
+    Layout::new(vec![monitor(1, left), monitor(2, right)]).unwrap()
+}
+
+fn layout() -> Layout {
+    two_monitors(rect(0, 0, 64, 48), rect(64, 0, 112, 32))
+}
+
+fn large_layout() -> Layout {
+    two_monitors(rect(0, 0, 1024, 768), rect(1024, 0, 1600, 512))
 }
 
 /// Each pixel holds its desktop x and y, and the monitor's number; alpha 0 as a desktop
@@ -119,17 +123,7 @@ fn a_polled_readback_gives_the_pixels_a_waited_one_does() {
 /// gap below the second. One dropped while the copy thread copies it stops that copy.
 #[test]
 fn a_large_selection_is_copied_on_the_copy_thread() {
-    let monitor = |id, bounds| Monitor {
-        id: MonitorId(id),
-        bounds,
-        scale_percent: 100,
-        hdr: false,
-    };
-    let layout = Layout::new(vec![
-        monitor(1, rect(0, 0, 1024, 768)),
-        monitor(2, rect(1024, 0, 1600, 512)),
-    ])
-    .unwrap();
+    let layout = large_layout();
     let frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
     let region = Region::Rect(layout.virtual_bounds());
     // Where the copy ran, as the tap's thread tells it: `copying()` can be missed when the
@@ -251,17 +245,7 @@ impl Tap for Rows {
 /// nothing.
 #[test]
 fn a_tap_gets_the_rows_bottom_up_before_the_picture() {
-    let monitor = |id, bounds| Monitor {
-        id: MonitorId(id),
-        bounds,
-        scale_percent: 100,
-        hdr: false,
-    };
-    let layout = Layout::new(vec![
-        monitor(1, rect(0, 0, 1024, 768)),
-        monitor(2, rect(1024, 0, 1600, 512)),
-    ])
-    .unwrap();
+    let layout = large_layout();
     let frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
     let freeform = |points: &[(i32, i32)]| {
         let mut f = snip_geometry::FreeformPath::new();
@@ -323,23 +307,17 @@ fn a_tap_gets_the_rows_bottom_up_before_the_picture() {
 /// thread, the same grid a waited read gives; one dropped before its pass is done stops it.
 #[test]
 fn a_large_luma_read_is_converted_on_the_copy_thread() {
-    let monitor = |id, bounds| Monitor {
-        id: MonitorId(id),
-        bounds,
-        scale_percent: 100,
-        hdr: false,
-    };
-    let layout = Layout::new(vec![
-        monitor(1, rect(0, 0, 1024, 768)),
-        monitor(2, rect(1024, 0, 1600, 512)),
-    ])
-    .unwrap();
+    let layout = large_layout();
     let frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
     let bounds = layout.virtual_bounds();
     // The pass's thread is kept busy until the pass has been seen handed to it: a pass can
     // otherwise be done before the poll that handed it over returns.
     let (go, busy) = hold_background_thread();
     let mut readback = start_luma_read(&frozen, bounds, Vec::new()).unwrap();
+    let (wake, ready) = std::sync::mpsc::channel();
+    readback.wake_with(std::sync::Arc::new(move || {
+        let _ = wake.send(Instant::now());
+    }));
     let deadline = Instant::now() + Duration::from_secs(5);
     while !readback.copying() {
         assert!(
@@ -348,15 +326,18 @@ fn a_large_luma_read_is_converted_on_the_copy_thread() {
         );
         assert!(Instant::now() < deadline, "never handed to the copy thread");
     }
+    assert!(ready.try_recv().is_err());
+    let release = Instant::now();
     go.send(()).unwrap();
     drop(busy);
-    let grid = loop {
-        if let Some(grid) = readback.poll().unwrap() {
-            break grid;
-        }
-        assert!(Instant::now() < deadline, "the luma never became ready");
-        std::thread::sleep(Duration::from_millis(1));
-    };
+    let at = ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let grid = readback.poll().unwrap().expect("wake preceded publication");
+    println!(
+        "release to wake {:?}, wake to grid {:?}",
+        at - release,
+        at.elapsed()
+    );
+    assert!(ready.try_recv().is_err());
     let waited = start_luma_read(&frozen, bounds, Vec::new())
         .unwrap()
         .wait()

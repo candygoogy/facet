@@ -262,10 +262,7 @@ fn first_gt(c: f64, left: i32, right: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn p(x: i32, y: i32) -> Point {
-        Point { x, y }
-    }
+    use crate::fixtures::{point as p, rect};
 
     fn path(points: &[Point]) -> Option<ClosedPath> {
         let mut f = FreeformPath::new();
@@ -290,15 +287,7 @@ mod tests {
         assert!(t.contains(p(20, 20)));
         assert!(!t.contains(p(90, 90)));
         assert!(!t.contains(p(-5, 20)));
-        assert_eq!(
-            t.bounds(),
-            Rect {
-                left: 0,
-                top: 0,
-                right: 101,
-                bottom: 101
-            }
-        );
+        assert_eq!(t.bounds(), rect(0, 0, 101, 101));
     }
 
     #[test]

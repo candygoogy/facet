@@ -454,6 +454,7 @@ fn cached_children(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::rect;
     use snip_geometry::ZoneKind;
 
     #[test]
@@ -491,168 +492,44 @@ mod tests {
     #[test]
     fn timeout_cache_updates_only_when_both_setters_succeed_and_retries_after_failure() {
         let cache = TimeoutCache::new();
-        let mut conn_calls = Vec::new();
-        let mut trans_calls = Vec::new();
+        let apply = |ms, connection, transaction| {
+            let mut conn_calls = Vec::new();
+            let mut trans_calls = Vec::new();
+            cache.apply(
+                ms,
+                |value| {
+                    conn_calls.push(value);
+                    connection
+                },
+                |value| {
+                    trans_calls.push(value);
+                    transaction
+                },
+            );
+            assert_eq!(
+                conn_calls, trans_calls,
+                "both setters must run together at {ms} ms"
+            );
+            conn_calls
+        };
 
-        // Initial apply sets both and caches 150 ms.
-        cache.apply(
-            150,
-            |ms| -> Result<(), ()> {
-                conn_calls.push(ms);
-                Ok(())
-            },
-            |ms| -> Result<(), ()> {
-                trans_calls.push(ms);
-                Ok(())
-            },
-        );
-        assert_eq!(conn_calls, [150]);
-        assert_eq!(trans_calls, [150]);
+        // The second call at the same timeout must skip both setters.
+        assert_eq!(apply(150, Ok(()), Ok(())), [150]);
+        assert!(apply(150, Ok(()), Ok(())).is_empty());
+        assert_eq!(apply(10, Ok(()), Ok(())), [10]);
 
-        // Common path: cached 150 ms skips both COM setters.
-        conn_calls.clear();
-        trans_calls.clear();
-        cache.apply(
-            150,
-            |ms| -> Result<(), ()> {
-                conn_calls.push(ms);
-                Ok(())
-            },
-            |ms| -> Result<(), ()> {
-                trans_calls.push(ms);
-                Ok(())
-            },
-        );
-        assert!(conn_calls.is_empty());
-        assert!(trans_calls.is_empty());
+        // A failed transaction setter on restore forces a retry before caching again.
+        assert_eq!(apply(150, Ok(()), Err(())), [150]);
+        assert_eq!(apply(150, Ok(()), Ok(())), [150]);
+        assert!(apply(150, Ok(()), Ok(())).is_empty());
 
-        // Shrink timeout to 10 ms for an embedded renderer: both succeed.
-        cache.apply(
-            10,
-            |ms| -> Result<(), ()> {
-                conn_calls.push(ms);
-                Ok(())
-            },
-            |ms| -> Result<(), ()> {
-                trans_calls.push(ms);
-                Ok(())
-            },
-        );
-        assert_eq!(conn_calls, [10]);
-        assert_eq!(trans_calls, [10]);
+        // A partial shrink invalidates the old value too, so both setters restore it.
+        assert_eq!(apply(10, Ok(()), Err(())), [10]);
+        assert_eq!(apply(150, Ok(()), Ok(())), [150]);
 
-        // Restore to 150 ms fails on SetTransactionTimeout: must NOT cache 150 ms.
-        conn_calls.clear();
-        trans_calls.clear();
-        cache.apply(
-            150,
-            |ms| -> Result<(), ()> {
-                conn_calls.push(ms);
-                Ok(())
-            },
-            |ms| -> Result<(), ()> {
-                trans_calls.push(ms);
-                Err(())
-            },
-        );
-        assert_eq!(conn_calls, [150]);
-        assert_eq!(trans_calls, [150]);
-
-        // Next 150 ms call must retry both setters instead of hitting a stale cache.
-        conn_calls.clear();
-        trans_calls.clear();
-        cache.apply(
-            150,
-            |ms| -> Result<(), ()> {
-                conn_calls.push(ms);
-                Ok(())
-            },
-            |ms| -> Result<(), ()> {
-                trans_calls.push(ms);
-                Ok(())
-            },
-        );
-        assert_eq!(conn_calls, [150]);
-        assert_eq!(trans_calls, [150]);
-
-        // Once both succeeded, subsequent 150 ms calls are cached again.
-        conn_calls.clear();
-        trans_calls.clear();
-        cache.apply(
-            150,
-            |ms| -> Result<(), ()> {
-                conn_calls.push(ms);
-                Ok(())
-            },
-            |ms| -> Result<(), ()> {
-                trans_calls.push(ms);
-                Ok(())
-            },
-        );
-        assert!(conn_calls.is_empty());
-        assert!(trans_calls.is_empty());
-
-        // Partial failure when shrinking (conn=10 ok, trans=10 err): cache must invalidate
-        // so restoring back to 150 ms still resets conn back to 150.
-        cache.apply(
-            10,
-            |ms| -> Result<(), ()> {
-                conn_calls.push(ms);
-                Ok(())
-            },
-            |ms| -> Result<(), ()> {
-                trans_calls.push(ms);
-                Err(())
-            },
-        );
-        conn_calls.clear();
-        trans_calls.clear();
-        cache.apply(
-            150,
-            |ms| -> Result<(), ()> {
-                conn_calls.push(ms);
-                Ok(())
-            },
-            |ms| -> Result<(), ()> {
-                trans_calls.push(ms);
-                Ok(())
-            },
-        );
-        assert_eq!(conn_calls, [150]);
-        assert_eq!(trans_calls, [150]);
-
-        // Failure on SetConnectionTimeout still attempts SetTransactionTimeout and invalidates.
-        conn_calls.clear();
-        trans_calls.clear();
-        cache.apply(
-            20,
-            |ms| -> Result<(), ()> {
-                conn_calls.push(ms);
-                Err(())
-            },
-            |ms| -> Result<(), ()> {
-                trans_calls.push(ms);
-                Ok(())
-            },
-        );
-        assert_eq!(conn_calls, [20]);
-        assert_eq!(trans_calls, [20]);
-
-        conn_calls.clear();
-        trans_calls.clear();
-        cache.apply(
-            20,
-            |ms| -> Result<(), ()> {
-                conn_calls.push(ms);
-                Ok(())
-            },
-            |ms| -> Result<(), ()> {
-                trans_calls.push(ms);
-                Ok(())
-            },
-        );
-        assert_eq!(conn_calls, [20]);
-        assert_eq!(trans_calls, [20]);
+        // A failed connection setter must still try the transaction setter and retry both.
+        assert_eq!(apply(20, Err(()), Ok(())), [20]);
+        assert_eq!(apply(20, Ok(()), Ok(())), [20]);
     }
 
     #[test]
@@ -727,12 +604,7 @@ mod tests {
         // As in Edge, the tab strip follows the page in tree order. A pane
         // at the root may still have its bounds corrected, and a wrapper
         // with no bounds must still pass through to its children.
-        let page = Rect {
-            left: 0,
-            top: 80,
-            right: 1200,
-            bottom: 900,
-        };
+        let page = rect(0, 80, 1200, 900);
         let strip = Rect {
             top: 0,
             bottom: 40,
@@ -786,12 +658,7 @@ mod tests {
     #[test]
     fn web_cards_survive_without_label_wrappers_or_lost_buttons() {
         let part = |depth, control, width, height| Zone {
-            rect: Rect {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: height,
-            },
+            rect: rect(0, 0, width, height),
             depth,
             raw_depth: 0,
             control,
@@ -809,12 +676,7 @@ mod tests {
 
     #[test]
     fn corrects_only_a_root_pane_with_a_matching_physical_surface() {
-        let host = Rect {
-            left: -1900,
-            top: 317,
-            right: -184,
-            bottom: 1253,
-        };
+        let host = rect(-1900, 317, -184, 1253);
         let logical = Rect {
             right: -756,
             bottom: 941,
@@ -840,12 +702,7 @@ mod tests {
             raw_depth: 0,
             control: 0,
         };
-        let frame = Rect {
-            left: -1910,
-            top: 316,
-            right: -174,
-            bottom: 1263,
-        };
+        let frame = rect(-1910, 316, -174, 1263);
         let mut raw = [pane, content];
         correct_host_bounds(&mut raw, frame, &[child], 150);
         assert_eq!(clip_parts_to_ancestors(frame, &raw)[1].rect, body);

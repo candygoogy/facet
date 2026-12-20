@@ -60,23 +60,44 @@ fn recording(elapsed_ms: u64) -> RecState {
     }
 }
 
-/// A session recording after its countdown.
-fn recording_session() -> Session {
+fn finished_state(stopped: StopReason) -> RecState {
+    RecState::Finished {
+        path: PathBuf::from(r"C:\v\Screen Recording.mp4"),
+        duration_ms: 4000,
+        stopped,
+        without_sound: false,
+        thumbnail: Some(PathBuf::from(r"C:\d\notifications\t.png")),
+        opened: false,
+    }
+}
+
+#[track_caller]
+fn start(job: RecordJob, seconds_left: u8) -> Session {
     let mut s = Session::new();
-    s.on(Cmd::Start(job(false))).unwrap();
-    s.on(Cmd::Prepared).unwrap();
+    assert_eq!(s.state(), &RecState::Idle);
+    let initial = RecState::Countdown { seconds_left };
+    assert_eq!(s.on(Cmd::Start(job)), Ok(initial.clone()));
+    assert_eq!(s.state(), &initial);
+    s
+}
+
+#[track_caller]
+fn recording_session(review: bool) -> Session {
+    let mut s = start(
+        RecordJob {
+            review,
+            ..job(false)
+        },
+        0,
+    );
+    assert_eq!(s.on(Cmd::Prepared), Ok(recording(0)));
     assert_eq!(s.state(), &recording(0));
     s
 }
 
 #[test]
 fn start_counts_down_then_records() {
-    let mut s = Session::new();
-    assert_eq!(s.state(), &RecState::Idle);
-    assert_eq!(
-        s.on(Cmd::Start(job(true))),
-        Ok(RecState::Countdown { seconds_left: 3 })
-    );
+    let mut s = start(job(true), 3);
     assert_eq!(
         s.on(Cmd::Prepared),
         Ok(RecState::Countdown { seconds_left: 3 })
@@ -94,8 +115,7 @@ fn start_counts_down_then_records() {
 
 #[test]
 fn countdown_waits_for_prepare() {
-    let mut s = Session::new();
-    s.on(Cmd::Start(job(true))).unwrap();
+    let mut s = start(job(true), 3);
     for _ in 0..3 {
         s.on(Cmd::CountdownTick).unwrap();
     }
@@ -106,25 +126,14 @@ fn countdown_waits_for_prepare() {
     assert_eq!(s.on(Cmd::Prepared), Ok(recording(0)));
 }
 
-#[test]
-fn no_countdown_goes_straight_to_recording_once_prepared() {
-    let mut s = Session::new();
-    assert_eq!(
-        s.on(Cmd::Start(job(false))),
-        Ok(RecState::Countdown { seconds_left: 0 })
-    );
-    assert_eq!(s.on(Cmd::Prepared), Ok(recording(0)));
-}
-
 /// A start during the countdown, the recording or its finishing is refused and changes
 /// nothing.
 #[test]
 fn a_start_while_busy_is_refused() {
-    let mut counting = Session::new();
-    counting.on(Cmd::Start(job(true))).unwrap();
-    let mut finishing = recording_session();
+    let counting = start(job(true), 3);
+    let mut finishing = recording_session(false);
     assert_eq!(finishing.on(Cmd::Stop), Ok(RecState::Finishing));
-    for mut s in [counting, recording_session(), finishing] {
+    for mut s in [counting, recording_session(false), finishing] {
         let before = s.state().clone();
         assert_eq!(s.on(Cmd::Start(job(false))), Err(ALREADY_RUNNING));
         assert_eq!(s.state(), &before);
@@ -133,15 +142,14 @@ fn a_start_while_busy_is_refused() {
 
 #[test]
 fn stop_during_countdown_discards() {
-    let mut s = Session::new();
-    s.on(Cmd::Start(job(true))).unwrap();
+    let mut s = start(job(true), 3);
     assert_eq!(s.on(Cmd::Stop), Ok(RecState::Discarded));
     assert!(s.is_over());
 }
 
 #[test]
 fn pause_and_resume() {
-    let mut s = recording_session();
+    let mut s = recording_session(false);
     s.on(Cmd::Progress {
         elapsed_ms: 1500,
         mic: MicState::Off,
@@ -161,43 +169,35 @@ fn pause_and_resume() {
 
 #[test]
 fn stopped_by_itself_carries_the_reason() {
-    let mut s = recording_session();
+    let mut s = recording_session(false);
     assert_eq!(
         s.on(Cmd::StoppedByItself(StopReason::DiskFull)),
         Ok(RecState::Finishing)
     );
     assert_eq!(
         s.on(Cmd::Finished(summary())),
-        Ok(RecState::Finished {
-            path: PathBuf::from(r"C:\v\Screen Recording.mp4"),
-            duration_ms: 4000,
-            stopped: StopReason::DiskFull,
-            without_sound: false,
-            thumbnail: Some(PathBuf::from(r"C:\d\notifications\t.png")),
-            opened: false,
-        })
+        Ok(finished_state(StopReason::DiskFull))
     );
     assert!(s.is_over());
 }
 
-/// A clip the user stopped is the one to open for review when its job asks for it; the
-/// state Core is then told says it opened. A recording that stopped by itself, or whose
-/// job does not ask, gives none, and a clip already opened is not given again.
+/// The review is known at the Stop, not only once the file is closed: the helper makes the
+/// clip window then, while the Stop's click (or Core's Win+Shift+R) still lets it take the
+/// foreground (2026-12-04: made at Finished, half a second later, it opened behind). Only a
+/// user's Stop of a job asking for review; never a recording that stopped by itself, nor
+/// after the file is closed.
 #[test]
-fn a_clip_the_user_stopped_is_given_for_review_when_the_job_asks() {
-    let finished = |review: bool, stop: Cmd| {
-        let mut s = Session::new();
-        s.on(Cmd::Start(RecordJob {
-            review,
-            ..job(false)
-        }))
-        .unwrap();
-        s.on(Cmd::Prepared).unwrap();
-        s.on(stop).unwrap();
+fn a_review_is_known_at_the_stop() {
+    let finish = |review, stop, will_review| {
+        let mut s = recording_session(review);
+        assert!(!s.will_review(), "not while recording");
+        assert_eq!(s.on(stop), Ok(RecState::Finishing));
+        assert_eq!(s.will_review(), will_review);
         s.on(Cmd::Finished(summary())).unwrap();
+        assert!(!s.will_review(), "the file is closed: to_review takes over");
         s
     };
-    let mut s = finished(true, Cmd::Stop);
+    let mut s = finish(true, Cmd::Stop, true);
     assert_eq!(
         s.to_review(),
         Some(std::path::Path::new(r"C:\v\Screen Recording.mp4"))
@@ -209,8 +209,8 @@ fn a_clip_the_user_stopped_is_given_for_review_when_the_job_asks() {
     assert_eq!(s.to_review(), None, "opened once");
     assert!(s.is_over());
 
-    assert_eq!(finished(false, Cmd::Stop).to_review(), None);
-    let mut by_itself = finished(true, Cmd::StoppedByItself(StopReason::DiskFull));
+    assert_eq!(finish(false, Cmd::Stop, false).to_review(), None);
+    let mut by_itself = finish(true, Cmd::StoppedByItself(StopReason::DiskFull), false);
     assert_eq!(by_itself.to_review(), None);
     assert!(matches!(
         by_itself.opened(),
@@ -218,46 +218,17 @@ fn a_clip_the_user_stopped_is_given_for_review_when_the_job_asks() {
     ));
 }
 
-/// The review is known at the Stop, not only once the file is closed: the helper makes the
-/// clip window then, while the Stop's click (or Core's Win+Shift+R) still lets it take the
-/// foreground (2026-12-04: made at Finished, half a second later, it opened behind). Only a
-/// user's Stop of a job asking for review; never a recording that stopped by itself, nor
-/// after the file is closed.
-#[test]
-fn a_review_is_known_at_the_stop() {
-    let stopped = |review: bool, stop: Cmd| {
-        let mut s = Session::new();
-        s.on(Cmd::Start(RecordJob {
-            review,
-            ..job(false)
-        }))
-        .unwrap();
-        s.on(Cmd::Prepared).unwrap();
-        assert!(!s.will_review(), "not while recording");
-        s.on(stop).unwrap();
-        s
-    };
-    let mut s = stopped(true, Cmd::Stop);
-    assert!(s.will_review());
-    s.on(Cmd::Finished(summary())).unwrap();
-    assert!(!s.will_review(), "the file is closed: to_review takes over");
-    assert!(!stopped(false, Cmd::Stop).will_review());
-    assert!(!stopped(true, Cmd::StoppedByItself(StopReason::DiskFull)).will_review());
-}
-
 /// Quiet game recordings suppress automatic post-Stop review (leaving `opened: false`)
 /// and still drive the full countdown/recording/pause/stop state machine cleanly even when
 /// `countdown` is enabled and no chrome windows are created.
 #[test]
 fn quiet_game_suppresses_review_and_runs_state_machine_smoothly() {
-    let mut s = Session::new();
-    s.on(Cmd::Start(RecordJob {
+    let quiet = RecordJob {
         review: true,
         quiet_game: true,
         ..job(true)
-    }))
-    .unwrap();
-    assert_eq!(s.state(), &RecState::Countdown { seconds_left: 3 });
+    };
+    let mut s = start(quiet, 3);
     s.on(Cmd::Prepared).unwrap();
     for left in [2, 1] {
         assert_eq!(
@@ -278,14 +249,7 @@ fn quiet_game_suppresses_review_and_runs_state_machine_smoothly() {
     assert!(!s.will_review(), "quiet game jobs never pre-open review");
     assert_eq!(
         s.on(Cmd::Finished(summary())),
-        Ok(RecState::Finished {
-            path: PathBuf::from(r"C:\v\Screen Recording.mp4"),
-            duration_ms: 4000,
-            stopped: StopReason::User,
-            without_sound: false,
-            thumbnail: Some(PathBuf::from(r"C:\d\notifications\t.png")),
-            opened: false,
-        })
+        Ok(finished_state(StopReason::User))
     );
     assert_eq!(s.to_review(), None);
     assert!(matches!(
@@ -300,29 +264,13 @@ fn quiet_game_suppresses_review_and_runs_state_machine_smoothly() {
 #[test]
 fn user_stop_carries_finalize_disk_full_or_write_failed_reason_and_skips_review() {
     for reason in [StopReason::DiskFull, StopReason::WriteFailed] {
-        let mut s = Session::new();
-        s.on(Cmd::Start(RecordJob {
-            review: true,
-            ..job(false)
-        }))
-        .unwrap();
-        s.on(Cmd::Prepared).unwrap();
+        let mut s = recording_session(true);
         assert_eq!(s.on(Cmd::Stop), Ok(RecState::Finishing));
         let partial = Summary {
             stopped: reason,
             ..summary()
         };
-        assert_eq!(
-            s.on(Cmd::Finished(partial)),
-            Ok(RecState::Finished {
-                path: PathBuf::from(r"C:\v\Screen Recording.mp4"),
-                duration_ms: 4000,
-                stopped: reason,
-                without_sound: false,
-                thumbnail: Some(PathBuf::from(r"C:\d\notifications\t.png")),
-                opened: false,
-            })
-        );
+        assert_eq!(s.on(Cmd::Finished(partial)), Ok(finished_state(reason)));
         assert_eq!(s.to_review(), None);
     }
 }

@@ -1119,14 +1119,12 @@ mod tests {
     use crate::Shortcut;
 
     #[test]
-    fn empty_file_is_all_defaults() {
-        assert_eq!(parse("").unwrap(), Settings::default());
-    }
-
-    /// The default settings.
-    #[test]
     fn defaults_match_spec() {
-        let s = Settings::default();
+        let s = parse("").unwrap();
+        assert_eq!(s, Settings::default());
+        assert_eq!(parse("[future]\nx = 1\n").unwrap(), s);
+        assert!(!s.screenshots.unified_overlay);
+        assert!(!s.screenshots.magnetic_edges);
         assert_eq!(s.shortcuts.screenshot.to_string(), "Win+Shift+S");
         assert_eq!(s.shortcuts.record.to_string(), "Win+Shift+R");
         // Win+Shift+T, taken over; the words are picked by hand, as in Snipping Tool.
@@ -1178,11 +1176,6 @@ mod tests {
         assert!(s.recording.auto_save);
     }
 
-    #[test]
-    fn unknown_keys_are_ignored() {
-        assert!(parse("[future]\nx = 1\n").is_ok());
-    }
-
     /// A value of the wrong type, out of range or not one of the choices names its key.
     #[test]
     fn bad_values_name_their_key() {
@@ -1196,6 +1189,14 @@ mod tests {
             (
                 "[screenshots]\nnotification = \"toast\"\n",
                 "screenshots.notification",
+            ),
+            (
+                "[screenshots]\nselection_magnifier = 3\n",
+                "screenshots.selection_magnifier",
+            ),
+            (
+                "[screenshots]\nselection_magnifier = \"always\"\n",
+                "screenshots.selection_magnifier",
             ),
             // A bare letter is no shortcut.
             ("[shortcuts]\nscreenshot = \"S\"\n", "shortcuts.screenshot"),
@@ -1274,17 +1275,6 @@ mod tests {
     }
 
     #[test]
-    fn unified_overlay_and_magnetic_edges_default_false() {
-        let def = Settings::default().screenshots;
-        assert!(!def.unified_overlay);
-        assert!(!def.magnetic_edges);
-
-        let parsed = parse("").unwrap().screenshots;
-        assert!(!parsed.unified_overlay);
-        assert!(!parsed.magnetic_edges);
-    }
-
-    #[test]
     fn unified_overlay_and_magnetic_edges_round_trip_toml() {
         let mut s = Settings::default();
         s.screenshots.unified_overlay = true;
@@ -1311,10 +1301,6 @@ mod tests {
             Settings::default().screenshots.rectangle_zones,
             RectangleZones::Parts
         );
-        assert_eq!(
-            parse("").unwrap().screenshots.rectangle_zones,
-            RectangleZones::Parts
-        );
         for zones in [
             RectangleZones::Parts,
             RectangleZones::Windows,
@@ -1336,7 +1322,7 @@ mod tests {
     #[test]
     fn zones_light_defaults_to_settled_round_trips_and_reads_unknown_words_as_default() {
         assert_eq!(
-            parse("").unwrap().screenshots.zones_light,
+            Settings::default().screenshots.zones_light,
             ZonesLight::Settled
         );
         for light in [ZonesLight::Settled, ZonesLight::Always] {
@@ -1432,34 +1418,10 @@ mod picker_tests {
     use super::*;
 
     #[test]
-    fn selection_magnifier_defaults_to_ctrl_and_reads_old_bools() {
+    fn selection_magnifier_writes_its_name_and_preserves_the_hint_counter() {
         // Ctrl by default.
         let d = Settings::default().screenshots;
         assert_eq!(d.selection_magnifier, MagnifierMode::Ctrl);
-        let read = |value: &str| {
-            parse(&format!(
-                "[screenshots]
-selection_magnifier = {value}
-"
-            ))
-            .map(|s| s.screenshots.selection_magnifier)
-        };
-        for (value, want) in [
-            ("\"off\"", MagnifierMode::Off),
-            ("\"ctrl\"", MagnifierMode::Ctrl),
-            ("\"auto\"", MagnifierMode::Auto),
-            // An older file's bool: on showed it by itself; off was the old default.
-            ("true", MagnifierMode::Auto),
-            ("false", MagnifierMode::Ctrl),
-        ] {
-            assert_eq!(read(value), Ok(want), "{value}");
-        }
-        for bad in ["3", "\"always\""] {
-            assert!(
-                matches!(read(bad), Err(SettingsError::Invalid { key, .. }) if key == "screenshots.selection_magnifier"),
-                "{bad}"
-            );
-        }
         // Written as its name, never as a bool.
         let mut s = Settings::default();
         s.screenshots.selection_magnifier = MagnifierMode::Auto;

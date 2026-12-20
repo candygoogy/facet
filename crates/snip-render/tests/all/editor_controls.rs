@@ -42,29 +42,21 @@ fn in_order(bar: &Bar) -> bool {
 fn command_row_spreads_left_centre_and_right() {
     // Undo and Redo at the left edge, the tools centred, Zoom, Save
     // as, Copy and More at the right edge; 8 DIPs from the window's edges.
-    let row = command_row(&editor_bar(100), 1200);
-    assert_eq!(row.rect, rect(0, 0, 1200, 48));
-    assert_eq!(control(&row, ControlId::Undo).left, 8);
-    assert_eq!(control(&row, ControlId::More).right, 1192);
-    // The tools run from Select to the colour picker.
-    let (first, pick) = (
-        control(&row, ControlId::Select),
-        control(&row, ControlId::ColorPick),
-    );
-    assert!(((first.left + pick.right) / 2 - 600).abs() <= 1);
-    for c in &row.controls {
-        assert_eq!((c.rect.top, c.rect.bottom), (4, 44), "{:?}", c.id);
-        assert_eq!(c.rect.width(), 40);
+    for scale in [100, 150] {
+        let px = |dip: i32| dip * scale / 100;
+        let row = command_row(&editor_bar(scale as u32), px(1200));
+        assert_eq!(row.rect, rect(0, 0, px(1200), px(48)));
+        assert_eq!(control(&row, ControlId::Undo).left, px(8));
+        assert_eq!(control(&row, ControlId::More).right, px(1192));
+        let first = control(&row, ControlId::Select);
+        let pick = control(&row, ControlId::ColorPick);
+        assert!(((first.left + pick.right) / 2 - px(600)).abs() <= 1);
+        for c in &row.controls {
+            assert_eq!((c.rect.top, c.rect.bottom), (px(4), px(44)), "{:?}", c.id);
+            assert_eq!(c.rect.width(), px(40) as u32);
+        }
+        assert!(in_order(&row), "{scale}%");
     }
-    assert!(in_order(&row));
-}
-
-#[test]
-fn command_row_scales_with_the_monitor() {
-    let row = command_row(&editor_bar(150), 1800);
-    assert_eq!(row.rect, rect(0, 0, 1800, 72));
-    assert_eq!(control(&row, ControlId::Undo).left, 12);
-    assert_eq!(control(&row, ControlId::More).right, 1788);
 }
 
 #[test]

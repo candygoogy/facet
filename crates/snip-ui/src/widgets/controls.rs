@@ -1263,17 +1263,27 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn toggle_press_and_click_toggle_cleanly(cx: &mut TestAppContext) {
+    fn toggle(
+        cx: &mut TestAppContext,
+        inert: bool,
+    ) -> (gpui::Entity<ToggleHost>, &mut VisualTestContext) {
         let (host, cx) = cx.add_window_view(|_, _| ToggleHost {
             checked: false,
             disabled: false,
-            inert: false,
+            inert,
         });
         draw(cx);
-        let track = cx
-            .debug_bounds("sw")
-            .unwrap_or_else(|| panic!("switch track rendered"));
+        (host, cx)
+    }
+
+    fn knob_width(cx: &mut VisualTestContext) -> f32 {
+        f32::from(cx.debug_bounds("sw.knob").expect("switch knob").size.width)
+    }
+
+    #[gpui::test]
+    fn toggle_press_and_click_toggle_cleanly(cx: &mut TestAppContext) {
+        let (host, cx) = toggle(cx, false);
+        let track = cx.debug_bounds("sw").expect("switch track");
         cx.simulate_mouse_move(track.center(), None, Modifiers::default());
         draw(cx);
         cx.simulate_mouse_down(track.center(), MouseButton::Left, Modifiers::default());
@@ -1286,29 +1296,12 @@ mod tests {
     #[gpui::test]
     fn toggle_disabled_mid_press_clears_sticky_stretch(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
-        let (host, cx) = cx.add_window_view(|_, _| ToggleHost {
-            checked: false,
-            disabled: false,
-            inert: false,
-        });
-        draw(cx);
-        let rest_w = f32::from(
-            cx.debug_bounds("sw.knob")
-                .unwrap_or_else(|| panic!("knob rendered"))
-                .size
-                .width,
-        );
-        let track = cx
-            .debug_bounds("sw")
-            .unwrap_or_else(|| panic!("switch track rendered"));
+        let (host, cx) = toggle(cx, false);
+        let rest_w = knob_width(cx);
+        let track = cx.debug_bounds("sw").expect("switch track");
         cx.simulate_mouse_down(track.center(), MouseButton::Left, Modifiers::default());
         draw(cx);
-        let pressed_w = f32::from(
-            cx.debug_bounds("sw.knob")
-                .unwrap_or_else(|| panic!("knob rendered"))
-                .size
-                .width,
-        );
+        let pressed_w = knob_width(cx);
         assert!(
             pressed_w > rest_w,
             "pressed knob stretches: {pressed_w} > {rest_w}"
@@ -1325,12 +1318,7 @@ mod tests {
             cx.notify();
         });
         draw(cx);
-        let after_w = f32::from(
-            cx.debug_bounds("sw.knob")
-                .unwrap_or_else(|| panic!("knob rendered"))
-                .size
-                .width,
-        );
+        let after_w = knob_width(cx);
         assert!(
             (after_w - rest_w).abs() < 0.01,
             "knob returns to rest width ({rest_w}), not sticky pressed ({after_w})"
@@ -1340,29 +1328,12 @@ mod tests {
     #[gpui::test]
     fn inert_toggle_ignores_hover_and_clicks(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
-        let (host, cx) = cx.add_window_view(|_, _| ToggleHost {
-            checked: false,
-            disabled: false,
-            inert: true,
-        });
-        draw(cx);
-        let rest_w = f32::from(
-            cx.debug_bounds("sw.knob")
-                .unwrap_or_else(|| panic!("knob rendered"))
-                .size
-                .width,
-        );
-        let track = cx
-            .debug_bounds("sw")
-            .unwrap_or_else(|| panic!("switch track rendered"));
+        let (host, cx) = toggle(cx, true);
+        let rest_w = knob_width(cx);
+        let track = cx.debug_bounds("sw").expect("switch track");
         cx.simulate_mouse_move(track.center(), None, Modifiers::default());
         draw(cx);
-        let hovered_w = f32::from(
-            cx.debug_bounds("sw.knob")
-                .unwrap_or_else(|| panic!("knob rendered"))
-                .size
-                .width,
-        );
+        let hovered_w = knob_width(cx);
         assert!(
             (hovered_w - rest_w).abs() < 0.01,
             "inert knob does not swell on hover: {hovered_w} vs {rest_w}"
@@ -1374,15 +1345,8 @@ mod tests {
 
     #[gpui::test]
     fn toggle_label_is_clickable(cx: &mut TestAppContext) {
-        let (host, cx) = cx.add_window_view(|_, _| ToggleHost {
-            checked: false,
-            disabled: false,
-            inert: false,
-        });
-        draw(cx);
-        let track = cx
-            .debug_bounds("sw")
-            .unwrap_or_else(|| panic!("switch track rendered"));
+        let (host, cx) = toggle(cx, false);
+        let track = cx.debug_bounds("sw").expect("switch track");
         // "Off" label sits 12 px to the left of the 40 px track.
         let label_pt = gpui::point(track.origin.x - px(20.0), track.center().y);
         cx.simulate_click(label_pt, Modifiers::default());

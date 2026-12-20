@@ -362,10 +362,6 @@ mod tests {
     use super::*;
     use crate::Always;
 
-    fn body_of(bytes: Vec<u8>) -> Vec<u8> {
-        read_frame(&mut bytes.as_slice()).expect("frame")
-    }
-
     #[test]
     fn the_helper_refuses_core_s_messages() {
         // The other way round: tests/video.rs, `core_decoder_refuses_a_video_request`.
@@ -373,49 +369,6 @@ mod tests {
             VideoProtocol::decode_request(br#"{"type":"Status"}"#),
             Err(IpcError::UnknownMessage)
         );
-    }
-
-    #[test]
-    fn reply_round_trips() {
-        let r = Reply::Status {
-            paused: false,
-            recording: true,
-            hook_alive: true,
-            version: "1".into(),
-            always: Always::NeedsUserStep { step: "x".into() },
-            failed_shortcuts: vec!["a".into()],
-            first_run_done: true,
-        };
-        assert_eq!(decode_reply(&body_of(encode_reply(&r))), Ok(r));
-    }
-
-    #[test]
-    fn bad_delay_is_rejected() {
-        let j = br#"{"type":"Capture","mode":null,"delay_seconds":7}"#;
-        assert_eq!(
-            decode_request(j),
-            Err(IpcError::InvalidField("delay_seconds"))
-        );
-        let j = br#"{"type":"Capture","mode":null,"delay_seconds":300}"#;
-        assert_eq!(
-            decode_request(j),
-            Err(IpcError::InvalidField("delay_seconds"))
-        );
-    }
-
-    #[test]
-    fn first_notification_round_trips() {
-        let r = Request::FirstNotification;
-        assert_eq!(decode_request(&body_of(encode_request(&r))), Ok(r));
-        let bad = br#"{"type":"Screenclip","on":true,"extra":1}"#;
-        assert_eq!(decode_request(bad), Err(IpcError::InvalidField("fields")));
-    }
-
-    #[test]
-    fn unknown_message_is_rejected() {
-        let j = br#"{"type":"RunProgram","path":"calc.exe"}"#;
-        assert_eq!(decode_request(j), Err(IpcError::UnknownMessage));
-        assert_eq!(decode_request(b"not json"), Err(IpcError::NotJson));
     }
 
     #[test]

@@ -71,14 +71,6 @@ mod tests {
     use crate::test_util::{line, line_at};
 
     #[test]
-    fn all_text_joins_words_and_lines() {
-        let r = Recognised {
-            lines: vec![line(&["Hello", "world"]), line_at(&["Bye"], 20.0)],
-        };
-        assert_eq!(all_text(&r, &[]), "Hello world\r\nBye");
-    }
-
-    #[test]
     fn removing_line_breaks_joins_the_lines_with_one_space() {
         let r = Recognised {
             lines: vec![
@@ -87,10 +79,9 @@ mod tests {
                 line_at(&["now"], 40.0),
             ],
         };
-        assert_eq!(
-            without_line_breaks(&all_text(&r, &[])),
-            "Hello world Bye now"
-        );
+        let text = all_text(&r, &[]);
+        assert_eq!(text, "Hello world\r\nBye\r\nnow");
+        assert_eq!(without_line_breaks(&text), "Hello world Bye now");
         let crlf = ["one", "two", "", "three"].join("\r\n");
         assert_eq!(without_line_breaks(&crlf), "one two three");
         assert_eq!(without_line_breaks("one\ntwo"), "one two");

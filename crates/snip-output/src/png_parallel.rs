@@ -1522,6 +1522,7 @@ impl<'a> FastBitWriter<'a> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::encode::tests::{check_paeth, check_png, inflate_idat};
     use crate::encode::{MAX_PNG_DIM, decode_png, encode_png, encode_png_fast};
     use snip_geometry::Size;
 
@@ -1590,7 +1591,6 @@ mod tests {
     #[test]
     fn parallel_png_round_trips_falls_back_to_rgba_and_honours_stop() {
         use std::cell::Cell;
-        use std::io::Read;
 
         let (w, h) = (701u32, 413u32); // Odd dimensions > PARALLEL_PIXELS.
         let mut opaque = Bitmap::new(Size { w, h });
@@ -1617,35 +1617,13 @@ mod tests {
         assert_eq!(decode_png(&p_def).as_ref(), Some(&opaque));
         assert_eq!(decode_png(&p_fast).as_ref(), Some(&opaque));
 
-        // Verify every row of the parallel fast PNG uses filter type 4 (Paeth).
-        let (mut at, mut idat) = (8usize, Vec::new());
-        while at + 12 <= p_fast.len() {
-            let n = u32::from_be_bytes(p_fast[at..at + 4].try_into().unwrap()) as usize;
-            if &p_fast[at + 4..at + 8] == b"IDAT" {
-                idat.extend_from_slice(&p_fast[at + 8..at + 8 + n]);
-            }
-            at += 12 + n;
-        }
-        let mut raw = Vec::new();
-        flate2::read::ZlibDecoder::new(&idat[..])
-            .read_to_end(&mut raw)
-            .unwrap();
-        let row = 1 + w as usize * 3;
-        assert_eq!(raw.len(), row * h as usize);
-        assert!(raw.chunks(row).all(|r| r[0] == 4));
+        check_paeth(&p_fast, opaque.size, 3);
 
         // One non-corner transparent pixel in the last stripe forces RGB -> RGBA fallback.
         let mut late_trans = opaque.clone();
         let mid_last = (((h - 2) * w + w / 2) * 4) as usize;
         late_trans.bgra[mid_last..mid_last + 4].copy_from_slice(&[20, 40, 60, 128]);
-        assert_eq!(
-            decode_png(&encode_png(&late_trans)).as_ref(),
-            Some(&late_trans)
-        );
-        assert_eq!(
-            decode_png(&encode_png_fast(&late_trans, || false).unwrap()).as_ref(),
-            Some(&late_trans)
-        );
+        check_png(&late_trans, png::ColorType::Rgba);
 
         // `stop` returning true on the second check cancels mid-encode after wave 0.
         let calls = Cell::new(0);
@@ -1801,9 +1779,35 @@ mod tests {
         assert_eq!(sink.bad, 0, "unexpected non-zero byte in >4GiB zero run");
     }
 
+    fn noisy_picture(w: u32, h: u32, semi: bool, seed: &mut u32) -> Bitmap {
+        let mut rng = *seed;
+        let mut b = Bitmap::new(Size { w, h });
+        for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            let a = if semi {
+                (rng as u8).max(1)
+            } else if i + 2 == (w * h) as usize {
+                17 // late non-corner transparent pixel forces RGB -> RGBA retry
+            } else {
+                255
+            };
+            let pre = |v: u8| ((u32::from(v) * u32::from(a) + 127) / 255) as u8;
+            *px = [
+                pre((rng >> 8) as u8),
+                pre((rng >> 16) as u8),
+                pre((rng >> 24) as u8),
+                a,
+            ];
+        }
+        *seed = rng;
+        b
+    }
+
     #[test]
     fn parallel_png_straight_oracle_multi_idat_and_unsupported_geometry() {
-        use std::io::{Cursor, Read};
+        use std::io::Cursor;
 
         // Shared geometry predicate accepts valid 31-bit PNG bounds with matching byte lengths
         // and rejects dimensions above `MAX_PNG_DIM` even when `byte_len` matches `w * h * 4`.
@@ -1871,27 +1875,22 @@ mod tests {
 
         // Both default and fast modes parallelize uniformly from `PARALLEL_PIXELS` and
         // `MIN_PARALLEL_HEIGHT`, and stay serial below either threshold.
-        for (w, h) in [(511u32, 512u32), (4096, 63), (4162, 63)] {
-            let b = Bitmap {
-                size: Size { w, h },
-                bgra: vec![255; (w * h * 4) as usize],
-            };
-            assert!(!should_parallelize(&b, false), "{w}x{h} default");
-            assert!(!should_parallelize(&b, true), "{w}x{h} fast");
-        }
-        for (w, h) in [
-            (512u32, 512u32),
-            (4096, 64),
-            (4162, 64),
-            (768, 512),
-            (1024, 512),
+        for (w, h, expected) in [
+            (511, 512, false),
+            (4096, 63, false),
+            (4162, 63, false),
+            (512, 512, true),
+            (4096, 64, true),
+            (4162, 64, true),
+            (768, 512, true),
+            (1024, 512, true),
         ] {
             let b = Bitmap {
                 size: Size { w, h },
                 bgra: vec![255; (w * h * 4) as usize],
             };
-            assert!(should_parallelize(&b, false), "{w}x{h} default");
-            assert!(should_parallelize(&b, true), "{w}x{h} fast");
+            assert_eq!(should_parallelize(&b, false), expected, "{w}x{h} default");
+            assert_eq!(should_parallelize(&b, true), expected, "{w}x{h} fast");
         }
 
         // Straight-sample decode oracle + multi-IDAT verification across edge sizes and alpha.
@@ -1904,26 +1903,7 @@ mod tests {
             (701, 413, true),  // fast parallel multi-IDAT
             (1025, 513, true), // both default (4-stripe) and fast parallel multi-IDAT
         ] {
-            let mut b = Bitmap::new(Size { w, h });
-            for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                rng ^= rng << 13;
-                rng ^= rng >> 17;
-                rng ^= rng << 5;
-                let a = if semi {
-                    (rng as u8).max(1)
-                } else if i + 2 == (w * h) as usize {
-                    17 // late non-corner transparent pixel forces RGB -> RGBA retry
-                } else {
-                    255
-                };
-                let pre = |v: u8| ((u32::from(v) * u32::from(a) + 127) / 255) as u8;
-                *px = [
-                    pre((rng >> 8) as u8),
-                    pre((rng >> 16) as u8),
-                    pre((rng >> 24) as u8),
-                    a,
-                ];
-            }
+            let b = noisy_picture(w, h, semi, &mut rng);
 
             for fast in [false, true] {
                 let bytes = if fast {
@@ -1932,28 +1912,8 @@ mod tests {
                     encode_png(&b)
                 };
 
-                // Verify PNG structure, chunk sizes <= CHUNK_BYTES, IEND, and zlib consumption.
-                let mut pos = 8usize;
-                let mut idat = Vec::new();
-                let mut idat_chunks = 0usize;
-                while pos < bytes.len() {
-                    let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-                    let end = pos + 8 + len;
-                    if &bytes[pos + 4..pos + 8] == b"IDAT" {
-                        assert!(len <= CHUNK_BYTES, "IDAT len {len} > {CHUNK_BYTES}");
-                        idat.extend_from_slice(&bytes[pos + 8..end]);
-                        idat_chunks += 1;
-                    }
-                    pos = end + 4;
-                }
-                assert_eq!(pos, bytes.len());
-                assert_eq!(&bytes[pos - 8..pos - 4], b"IEND");
+                let (_, idat_chunks) = inflate_idat(&bytes);
                 max_idat_chunks = max_idat_chunks.max(idat_chunks);
-
-                let mut z = flate2::read::ZlibDecoder::new(&idat[..]);
-                let mut raw = Vec::new();
-                z.read_to_end(&mut raw).unwrap();
-                assert_eq!(z.total_in(), idat.len() as u64);
 
                 // Decode with `png` directly and compare every straight RGB(A) sample to oracle.
                 let mut rdr = png::Decoder::new(Cursor::new(&bytes)).read_info().unwrap();
@@ -2021,7 +1981,25 @@ mod tests {
         }
 
         let size = Size { w: 1024, h: 512 };
-        let multi_chunk_stripe = || (vec![0x5Au8; CHUNK_BYTES * 3 + 17], 1u32, 1024usize);
+        fn multi_chunk_stripe() -> StripeOut {
+            (vec![0x5A; CHUNK_BYTES * 3 + 17], 1, 1024)
+        }
+
+        #[track_caller]
+        fn check_stopped_stream(sink: impl Write, size: Size, stop: &AtomicBool) {
+            let mut encoder = png::Encoder::new(sink, size.w, size.h);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut stream = StreamState {
+                writer: encoder.write_header().unwrap(),
+                pending: vec![None],
+                next_write: 0,
+                adler: 1,
+                stripes: 1,
+            };
+            assert!(stream.submit(0, multi_chunk_stripe(), Some(stop)).is_err());
+            assert_eq!(stream.next_write, 0);
+        }
 
         // 1. Pre-entry stop: neither path writes any IDAT chunk.
         let stop_entry = AtomicBool::new(true);
@@ -2034,24 +2012,7 @@ mod tests {
         assert!(matches!(deferred, Err(Halt::Nothing)));
 
         let mut out_entry = Vec::new();
-        let mut encoder = png::Encoder::new(&mut out_entry, size.w, size.h);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let writer = encoder.write_header().unwrap();
-        let mut stream = StreamState {
-            writer,
-            pending: vec![None],
-            next_write: 0,
-            adler: 1,
-            stripes: 1,
-        };
-        assert!(
-            stream
-                .submit(0, multi_chunk_stripe(), Some(&stop_entry))
-                .is_err()
-        );
-        assert_eq!(stream.next_write, 0);
-        drop(stream);
+        check_stopped_stream(&mut out_entry, size, &stop_entry);
         assert_eq!(
             count_idat_chunks(&out_entry),
             0,
@@ -2091,24 +2052,7 @@ mod tests {
             stop: &stop_stream,
             flipped: false,
         };
-        let mut encoder = png::Encoder::new(sink, size.w, size.h);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let writer = encoder.write_header().unwrap();
-        let mut stream = StreamState {
-            writer,
-            pending: vec![None],
-            next_write: 0,
-            adler: 1,
-            stripes: 1,
-        };
-        assert!(
-            stream
-                .submit(0, multi_chunk_stripe(), Some(&stop_stream))
-                .is_err()
-        );
-        assert_eq!(stream.next_write, 0);
-        drop(stream);
+        check_stopped_stream(sink, size, &stop_stream);
         assert!(stop_stream.load(Ordering::Acquire));
         assert_eq!(
             count_idat_chunks(&out_stream),
@@ -2134,22 +2078,8 @@ mod tests {
         // Noisy multi-IDAT semi-transparent image (tall enough to trigger 16 stripes on
         // callback fast PNG): verify tight capacity on streaming save and exact reservation on
         // deferred fast PNG.
-        let (w, h) = (512u32, 1024u32);
-        let mut noisy = Bitmap::new(Size { w, h });
-        let mut rng = 0x9E37_79B9u32;
-        for px in noisy.bgra.as_chunks_mut::<4>().0 {
-            rng ^= rng << 13;
-            rng ^= rng >> 17;
-            rng ^= rng << 5;
-            let a = (rng as u8).max(1);
-            let pre = |v: u8| ((u32::from(v) * u32::from(a) + 127) / 255) as u8;
-            *px = [
-                pre((rng >> 8) as u8),
-                pre((rng >> 16) as u8),
-                pre((rng >> 24) as u8),
-                a,
-            ];
-        }
+        let mut rng = 0x9E37_79B9;
+        let noisy = noisy_picture(512, 1024, true, &mut rng);
         let saved_noisy = encode_png(&noisy);
         assert!(
             saved_noisy.capacity() <= saved_noisy.len() + (saved_noisy.len() / 8).max(16 * 1024),

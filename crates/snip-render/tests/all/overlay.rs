@@ -1182,7 +1182,7 @@ fn quick_markup_and_text_highlights_sit_under_the_selection_frame() {
         // edge, top side pill, and left edge of the selection (100, 100, 401, 301).
         let mut doc = Document::new(MONITOR.size());
         doc.add(Object::Stroke(Stroke {
-            points: vec![PointF { x: 80.0, y: 102.0 }, PointF { x: 420.0, y: 102.0 }],
+            points: vec![PointF { x: 80.0, y: 102.0 }, PointF { x: 420.0, y: 102.0 }].into(),
             color: Color {
                 r: 230,
                 g: 20,
@@ -1193,7 +1193,7 @@ fn quick_markup_and_text_highlights_sit_under_the_selection_frame() {
             highlighter: false,
         }));
         doc.add(Object::Stroke(Stroke {
-            points: vec![PointF { x: 102.0, y: 80.0 }, PointF { x: 102.0, y: 320.0 }],
+            points: vec![PointF { x: 102.0, y: 80.0 }, PointF { x: 102.0, y: 320.0 }].into(),
             color: Color {
                 r: 20,
                 g: 180,

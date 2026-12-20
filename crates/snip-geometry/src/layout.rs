@@ -148,32 +148,13 @@ fn edge_distance(r: &Rect, p: Point) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::rect;
 
     /// 4K at 150% left, 1080p at 100% right, tops aligned.
     fn two() -> Layout {
         Layout::new(vec![
-            Monitor {
-                id: MonitorId(1),
-                bounds: Rect {
-                    left: 0,
-                    top: 0,
-                    right: 3840,
-                    bottom: 2160,
-                },
-                scale_percent: 150,
-                hdr: false,
-            },
-            Monitor {
-                id: MonitorId(2),
-                bounds: Rect {
-                    left: 3840,
-                    top: 0,
-                    right: 5760,
-                    bottom: 1080,
-                },
-                scale_percent: 100,
-                hdr: false,
-            },
+            one(1, rect(0, 0, 3840, 2160), 150),
+            one(2, rect(3840, 0, 5760, 1080), 100),
         ])
         .unwrap()
     }
@@ -189,46 +170,17 @@ mod tests {
 
     #[test]
     fn virtual_bounds_cover_all() {
-        assert_eq!(
-            two().virtual_bounds(),
-            Rect {
-                left: 0,
-                top: 0,
-                right: 5760,
-                bottom: 2160
-            }
-        );
+        assert_eq!(two().virtual_bounds(), rect(0, 0, 5760, 2160));
     }
 
     #[test]
     fn split_across_monitors() {
-        let parts = two().split(Rect {
-            left: 3800,
-            top: 100,
-            right: 3900,
-            bottom: 200,
-        });
+        let parts = two().split(rect(3800, 100, 3900, 200));
         assert_eq!(
             parts,
             vec![
-                (
-                    MonitorId(1),
-                    Rect {
-                        left: 3800,
-                        top: 100,
-                        right: 3840,
-                        bottom: 200
-                    }
-                ),
-                (
-                    MonitorId(2),
-                    Rect {
-                        left: 3840,
-                        top: 100,
-                        right: 3900,
-                        bottom: 200
-                    }
-                ),
+                (MonitorId(1), rect(3800, 100, 3840, 200)),
+                (MonitorId(2), rect(3840, 100, 3900, 200)),
             ]
         );
     }
@@ -243,9 +195,10 @@ mod tests {
             // Left of the desktop.
             (Point { x: -10, y: 500 }, MonitorId(1)),
         ];
+        let layout = two();
         for (p, nearest) in cases {
-            assert!(two().monitor_at(p).is_none(), "{p:?}");
-            assert_eq!(two().nearest(p).id, nearest, "{p:?}");
+            assert!(layout.monitor_at(p).is_none(), "{p:?}");
+            assert_eq!(layout.nearest(p).id, nearest, "{p:?}");
         }
     }
 
@@ -254,26 +207,8 @@ mod tests {
         // (2004, 500) is 5 px from monitor 2's last column (1999) and from monitor 1's first
         // (2009). Monitor 2 is listed first.
         let layout = Layout::new(vec![
-            one(
-                2,
-                Rect {
-                    left: 0,
-                    top: 0,
-                    right: 2000,
-                    bottom: 1080,
-                },
-                100,
-            ),
-            one(
-                1,
-                Rect {
-                    left: 2009,
-                    top: 0,
-                    right: 4000,
-                    bottom: 1080,
-                },
-                100,
-            ),
+            one(2, rect(0, 0, 2000, 1080), 100),
+            one(1, rect(2009, 0, 4000, 1080), 100),
         ])
         .unwrap();
         assert_eq!(layout.nearest(Point { x: 2004, y: 500 }).id, MonitorId(2));
@@ -281,20 +216,16 @@ mod tests {
 
     #[test]
     fn point_on_a_monitor_finds_it() {
+        let layout = two();
         let p = Point { x: 3840, y: 0 };
-        assert_eq!(two().monitor_at(p).map(|m| m.id), Some(MonitorId(2)));
-        assert_eq!(two().nearest(p).id, MonitorId(2));
+        assert_eq!(layout.monitor_at(p).map(|m| m.id), Some(MonitorId(2)));
+        assert_eq!(layout.nearest(p).id, MonitorId(2));
     }
 
     #[test]
     fn empty_and_overlap_rejected() {
         assert_eq!(Layout::new(vec![]).err(), Some(LayoutError::Empty));
-        let b = Rect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        };
+        let b = rect(0, 0, 1920, 1080);
         assert_eq!(
             Layout::new(vec![one(1, b, 100), one(2, b, 100)]).err(),
             Some(LayoutError::Overlap(MonitorId(1), MonitorId(2)))
@@ -303,12 +234,7 @@ mod tests {
 
     #[test]
     fn scale_outside_100_to_500_rejected() {
-        let b = Rect {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        };
+        let b = rect(0, 0, 1920, 1080);
         assert_eq!(
             Layout::new(vec![one(7, b, 99)]).err(),
             Some(LayoutError::BadScale(MonitorId(7)))

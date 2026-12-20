@@ -287,6 +287,38 @@ fn trim_mode_pictures() {
     }
 }
 
+fn paused_clip() -> ClipBarState {
+    ClipBarState {
+        playing: false,
+        muted: false,
+        volume: 0.72,
+        position_ms: 12_400,
+        duration_ms: 42_000,
+        trimming: false,
+        busy: None,
+        kept_ms: 0,
+        kept_frames: 0,
+        temporary: false,
+    }
+}
+
+fn idle_gif() -> GifPanelState {
+    GifPanelState {
+        quality: 24,
+        width: 640,
+        seconds: 12,
+        size: Size { w: 640, h: 360 },
+        bytes: Some(3_250_586),
+        size_unknown: false,
+        progress: None,
+        size_fade: 1.0,
+        size_was: None,
+        dims_fade: 1.0,
+        size_was_opacity: 1.0,
+        work_fade: 1.0,
+    }
+}
+
 #[test]
 fn clip_bar_pictures() {
     let r = Renderer::new(Backend::Software).unwrap();
@@ -295,18 +327,7 @@ fn clip_bar_pictures() {
         let mut t = r.offscreen(Size { w: 680, h: 230 }).unwrap();
         let mut p = t.begin().unwrap();
         p.clear(mica(dark));
-        let paused = ClipBarState {
-            playing: false,
-            muted: false,
-            volume: 0.72,
-            position_ms: 12_400,
-            duration_ms: 42_000,
-            trimming: false,
-            busy: None,
-            kept_ms: 0,
-            kept_frames: 0,
-            temporary: false,
-        };
+        let paused = paused_clip();
         // Paused, Trim under the pointer, Play with the keyboard focus.
         let mut bar = clip_bar(rect(16, 10, 664, 54), 100, &paused);
         bar.controls
@@ -365,16 +386,8 @@ fn clip_bar_temporary_pictures() {
         let mut p = t.begin().unwrap();
         p.clear(mica(dark));
         let temporary = ClipBarState {
-            playing: false,
-            muted: false,
-            volume: 0.72,
-            position_ms: 12_400,
-            duration_ms: 42_000,
-            trimming: false,
-            busy: None,
-            kept_ms: 0,
-            kept_frames: 0,
             temporary: true,
+            ..paused_clip()
         };
         let mut bar = clip_bar(rect(16, 10, 664, 54), 100, &temporary);
         bar.controls
@@ -398,18 +411,7 @@ fn clip_bar_picture_at_150_percent() {
     let mut t = r.offscreen(Size { w: 1000, h: 250 }).unwrap();
     let mut p = t.begin().unwrap();
     p.clear(mica(true));
-    let paused = ClipBarState {
-        playing: false,
-        muted: false,
-        volume: 0.72,
-        position_ms: 12_400,
-        duration_ms: 42_000,
-        trimming: false,
-        busy: None,
-        kept_ms: 0,
-        kept_frames: 0,
-        temporary: false,
-    };
+    let paused = paused_clip();
     let mut bar = clip_bar(rect(24, 15, 976, 81), 150, &paused);
     bar.controls
         .iter_mut()
@@ -448,20 +450,7 @@ fn gif_panel_pictures() {
         let mut t = r.offscreen(Size { w: 708, h: 448 }).unwrap();
         let mut p = t.begin().unwrap();
         p.clear(mica(dark));
-        let idle = GifPanelState {
-            quality: 24,
-            width: 640,
-            seconds: 12,
-            size: Size { w: 640, h: 360 },
-            bytes: Some(3_250_586),
-            size_unknown: false,
-            progress: None,
-            size_fade: 1.0,
-            size_was: None,
-            dims_fade: 1.0,
-            size_was_opacity: 1.0,
-            work_fade: 1.0,
-        };
+        let idle = idle_gif();
         let mut panel = gif_panel(rect(300, 432, 346, 440), 100, &idle);
         panel
             .controls
@@ -498,17 +487,10 @@ fn clip_gif_panel_pictures() {
         p.clear(mica(dark));
         let idle = GifPanelState {
             quality: 12,
-            width: 640,
             seconds: 30,
             size: Size { w: 640, h: 366 },
             bytes: Some(812_000),
-            size_unknown: false,
-            progress: None,
-            size_fade: 1.0,
-            size_was: None,
-            dims_fade: 1.0,
-            size_was_opacity: 1.0,
-            work_fade: 1.0,
+            ..idle_gif()
         };
         let mut panel = gif_panel(rect(300, 432, 346, 440), 100, &idle);
         panel
@@ -529,6 +511,20 @@ fn clip_gif_panel_pictures() {
     }
 }
 
+fn paint_clip_background(p: &mut snip_render::Painter<'_>, image: &Image) {
+    // The video behind, so the smoke shows.
+    p.bitmap(
+        image,
+        rect(0, 0, 12, 54),
+        snip_geometry::RectF {
+            left: 16.0,
+            top: 16.0,
+            right: 584.0,
+            bottom: 336.0,
+        },
+    );
+}
+
 #[test]
 fn gif_too_long_dialog_pictures() {
     let r = Renderer::new(Backend::Software).unwrap();
@@ -539,17 +535,7 @@ fn gif_too_long_dialog_pictures() {
         let mut t = r.offscreen(Size { w: 600, h: 340 }).unwrap();
         let mut p = t.begin().unwrap();
         p.clear(mica(dark));
-        // The video behind, so the smoke shows.
-        p.bitmap(
-            &images[3],
-            rect(0, 0, 12, 54),
-            snip_geometry::RectF {
-                left: 16.0,
-                top: 16.0,
-                right: 584.0,
-                bottom: 336.0,
-            },
-        );
+        paint_clip_background(&mut p, &images[3]);
         let dialog = gif_too_long_dialog(window, 100);
         paint_gif_too_long_dialog(
             &mut p,
@@ -574,17 +560,7 @@ fn clip_delete_for_good_dialog_pictures() {
         let mut t = r.offscreen(Size { w: 600, h: 340 }).unwrap();
         let mut p = t.begin().unwrap();
         p.clear(mica(dark));
-        // The video behind, so the smoke shows.
-        p.bitmap(
-            &images[3],
-            rect(0, 0, 12, 54),
-            snip_geometry::RectF {
-                left: 16.0,
-                top: 16.0,
-                right: 584.0,
-                bottom: 336.0,
-            },
-        );
+        paint_clip_background(&mut p, &images[3]);
         let dialog = content_dialog(window, 100, &CLIP_DELETE_FOR_GOOD);
         paint_content_dialog(
             &mut p,
@@ -648,18 +624,10 @@ fn gif_panel_size_unknown_pictures() {
         let mut p = t.begin().unwrap();
         p.clear(mica(dark));
         let state = GifPanelState {
-            quality: 24,
-            width: 640,
             seconds: 30,
-            size: Size { w: 640, h: 360 },
             bytes: None,
             size_unknown: true,
-            progress: None,
-            size_fade: 1.0,
-            size_was: None,
-            dims_fade: 1.0,
-            size_was_opacity: 1.0,
-            work_fade: 1.0,
+            ..idle_gif()
         };
         let panel = gif_panel(rect(470, 432, 516, 440), 100, &state);
         paint_gif_panel(&mut p, &panel, &state, &look(dark, None, &backdrop));
@@ -677,20 +645,7 @@ fn gif_panel_size_unknown_pictures() {
 fn gif_panel_line_and_dim_follow_their_fades() {
     let r = Renderer::new(Backend::Software).unwrap();
     let backdrop = Backdrop::new(0.0);
-    let idle = GifPanelState {
-        quality: 24,
-        width: 640,
-        seconds: 12,
-        size: Size { w: 640, h: 360 },
-        bytes: Some(3_250_586),
-        size_unknown: false,
-        progress: None,
-        size_fade: 1.0,
-        size_was: None,
-        dims_fade: 1.0,
-        size_was_opacity: 1.0,
-        work_fade: 1.0,
-    };
+    let idle = idle_gif();
     let paint = |s: &GifPanelState| {
         let panel = gif_panel(rect(300, 432, 346, 440), 100, s);
         let mut t = r.offscreen(Size { w: 360, h: 448 }).unwrap();

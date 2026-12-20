@@ -434,20 +434,19 @@ mod tests {
 
     #[test]
     fn win_shift_s_triggers_once_and_is_swallowed() {
-        let mut m = machine();
-        assert_eq!(
-            run(
-                &mut m,
-                &[down(VK_LWIN), down(VK_LSHIFT), down(S), down(S), up(S)]
-            ),
-            [
-                Pass,
-                Pass,
-                SwallowAndTrigger(Trigger::Screenshot),
-                Swallow,
-                Swallow
-            ]
-        );
+        for (win, shift) in [(VK_LWIN, VK_LSHIFT), (VK_RWIN, VK_RSHIFT)] {
+            let mut m = machine();
+            assert_eq!(
+                run(&mut m, &[down(win), down(shift), down(S)]),
+                [Pass, Pass, SwallowAndTrigger(Trigger::Screenshot)]
+            );
+            assert_eq!(run(&mut m, &[down(S), up(S)]), [Swallow, Swallow]);
+            // Suppress the Start menu only on the release that ends this chord.
+            assert_eq!(
+                run(&mut m, &[up(shift), up(win), down(win), up(win)]),
+                [Pass, PassAfterDummy, Pass, Pass]
+            );
+        }
     }
 
     #[test]
@@ -477,19 +476,6 @@ mod tests {
                 Pass,
                 PassAfterDummy
             ]
-        );
-    }
-
-    #[test]
-    fn win_release_after_trigger_sends_dummy() {
-        let mut m = machine();
-        run(&mut m, &[down(VK_LWIN), down(VK_LSHIFT), down(S), up(S)]);
-        assert_eq!(
-            run(
-                &mut m,
-                &[up(VK_LSHIFT), up(VK_LWIN), down(VK_LWIN), up(VK_LWIN)]
-            ),
-            [Pass, PassAfterDummy, Pass, Pass]
         );
     }
 
@@ -525,15 +511,6 @@ mod tests {
                 assert_eq!(m.on_event(ev), Pass);
             }
         }
-    }
-
-    #[test]
-    fn right_win_and_right_shift_count() {
-        let mut m = machine();
-        assert_eq!(
-            run(&mut m, &[down(VK_RWIN), down(VK_RSHIFT), down(S)]),
-            [Pass, Pass, SwallowAndTrigger(Trigger::Screenshot)]
-        );
     }
 
     #[test]
@@ -612,6 +589,11 @@ mod tests {
                 [Pass, Pass, Pass, Pass, Pass],
                 "modifier {modifier:#x}"
             );
+            assert_eq!(
+                m.on_event(down(PRT_SCN)),
+                SwallowAndTrigger(Trigger::Screenshot),
+                "plain PrtScn after modifier {modifier:#x}"
+            );
         }
     }
 
@@ -679,30 +661,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn plain_prt_scn_after_a_modified_one_triggers() {
-        let mut m = with_prt_scn();
-        assert_eq!(
-            run(
-                &mut m,
-                &[
-                    down(VK_LWIN),
-                    down(PRT_SCN),
-                    up(PRT_SCN),
-                    up(VK_LWIN),
-                    down(PRT_SCN)
-                ]
-            ),
-            [
-                Pass,
-                Pass,
-                Pass,
-                Pass,
-                SwallowAndTrigger(Trigger::Screenshot)
-            ]
-        );
-    }
-
     const ESC: u16 = 0x1B;
     const TAB: u16 = 0x09;
     const DOWN: u16 = 0x28;
@@ -749,17 +707,13 @@ mod tests {
     }
 
     #[test]
-    fn without_routing_the_overlay_keys_pass() {
+    fn routing_switches_overlay_keys_from_pass_to_forward_and_swallow() {
         let mut m = with_prt_scn();
         assert_eq!(
             run(&mut m, &[down(ESC), up(ESC), down(TAB), up(TAB)]),
             [Pass, Pass, Pass, Pass]
         );
-    }
-
-    #[test]
-    fn with_routing_the_overlay_keys_are_forwarded_and_swallowed() {
-        let mut m = routed();
+        m.set_routing(true);
         let esc = SwallowAndForward(key(ESC, false, false, false));
         assert_eq!(
             run(&mut m, &[down(ESC), down(ESC), up(ESC)]),

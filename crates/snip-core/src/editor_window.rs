@@ -10145,16 +10145,61 @@ mod tests {
         ed.state.borrow_mut().close_now();
     }
 
+    fn trace_dir(tag: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn flushed_trace(e: &Editor, file: &Path) -> String {
+        if let Some(trace) = e.state.borrow_mut().trace.as_mut() {
+            trace.flush();
+        }
+        std::fs::read_to_string(file).unwrap()
+    }
+
+    fn trace_rows(text: &str) -> impl Iterator<Item = Vec<&str>> {
+        text.lines()
+            .filter(|l| !l.starts_with('#') && !l.starts_with("window,"))
+            .map(|l| l.split(',').collect())
+    }
+
+    fn markup_intervals(text: &str) -> Vec<&str> {
+        trace_rows(text)
+            .filter(|r| r.get(2).copied() == Some("markup"))
+            .filter_map(|r| r.get(11).copied())
+            .collect()
+    }
+
+    // Advance the pacer's clock by hand so the timing is independent of test speed.
+    fn pacer_now(e: &Editor) -> Instant {
+        e.state.borrow().pacer_clock.unwrap()
+    }
+
+    fn advance_pacer(e: &Editor, ms: u64) {
+        let mut s = e.state.borrow_mut();
+        s.pacer_clock = s.pacer_clock.map(|t| t + Duration::from_millis(ms));
+    }
+
+    fn paced_frame(e: &Editor, signal: HANDLE) {
+        e.on_frame_timed(Some(signal), pacer_now(e), None);
+    }
+
+    fn paint_if_waiting(e: &Editor) {
+        if let Some(h) = e.frame_waits() {
+            paced_frame(e, h);
+        }
+    }
+
     /// The editor's per-window presentation trace records painted frames (markup strokes,
     /// pan, and wheel) with input counts and timestamps, flushes on release/close, and stays
     /// off by default.
     #[test]
     fn editor_presentation_trace_records_frames_and_flushes() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-editor-trace-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trace_dir("snip-core-editor-trace");
         let file = dir.join("editor-trace.csv");
 
         let e = plain_editor(None, false);
@@ -10196,11 +10241,7 @@ mod tests {
     /// pending waits.
     #[test]
     fn editor_vrr_pacing_uses_rate_limited_immediate_presents_without_idle_wakeups() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-core-editor-vrr-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trace_dir("snip-core-editor-vrr");
         let file = dir.join("editor-vrr.csv");
 
         let e = animated_editor_with_text(false);
@@ -10210,8 +10251,6 @@ mod tests {
         let waitable = {
             let mut s = e.state.borrow_mut();
             s.pacer.set_nominal_for_test(Some(p240));
-            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
-            // on how fast the machine runs it.
             s.pacer_clock = Some(Instant::now());
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 11));
             s.paint_now().unwrap();
@@ -10237,15 +10276,9 @@ mod tests {
             ));
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
-        let clock = || e.state.borrow().pacer_clock.unwrap();
-        let advance = |by: Duration| {
-            let mut s = e.state.borrow_mut();
-            s.pacer_clock = s.pacer_clock.map(|t| t + by);
-        };
-        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
         click(&e, ControlId::Pen);
         if e.frame_waits().is_some() {
-            frame(waitable);
+            paced_frame(&e, waitable);
         }
         assert!(
             !e.state.borrow().pacer.is_vrr_active(),
@@ -10259,15 +10292,15 @@ mod tests {
         let f_pt = over(&e, 190.0, 75.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, a);
         if e.frame_waits().is_some() {
-            frame(waitable);
+            paced_frame(&e, waitable);
         }
         // Two consecutive stretched waits (> 1.35 * 4.167 ms) confirm VRR via the 60 Hz samples.
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, b);
-        advance(Duration::from_millis(8));
-        frame(waitable);
+        advance_pacer(&e, 8);
+        paced_frame(&e, waitable);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, c);
-        advance(Duration::from_millis(8));
-        frame(waitable);
+        advance_pacer(&e, 8);
+        paced_frame(&e, waitable);
         assert!(e.state.borrow().pacer.is_vrr_active(), "VRR confirmed");
 
         // Move immediately inside the 7.3 ms VRR drag interval coalesces onto the lazy
@@ -10287,16 +10320,14 @@ mod tests {
         assert!(e.frame_waits().is_none(), "cooldown cleared after paint");
 
         // Move past the 7.3 ms gap presents immediately with sync_interval = 0.
-        advance(Duration::from_millis(9));
+        advance_pacer(&e, 9);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, f_pt);
         assert!(
             e.frame_waits().is_none(),
             "move past VRR drag interval presented immediately"
         );
         send(&e, WM_LBUTTONUP, 0, f_pt);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
         assert!(e.frame_waits().is_none(), "no idle waits once stroke ends");
 
         // WM_DISPLAYCHANGE clears VRR mode cleanly.
@@ -10307,11 +10338,7 @@ mod tests {
         );
 
         let text = std::fs::read_to_string(&file).unwrap();
-        let rows: Vec<Vec<&str>> = text
-            .lines()
-            .filter(|l| !l.starts_with('#') && !l.starts_with("window,"))
-            .map(|l| l.split(',').collect())
-            .collect();
+        let rows: Vec<_> = trace_rows(&text).collect();
         let input_sync0 = rows
             .iter()
             .any(|r| r.get(3).copied() == Some("input") && r.get(11).copied() == Some("0"));
@@ -10352,11 +10379,7 @@ mod tests {
     /// unoccluded VRR game), while holding `anim_boost` until settled.
     #[test]
     fn editor_vrr_animations_stay_waitable_and_never_spin_sync0() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-ed-vrr-anim-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trace_dir("snip-ed-vrr-anim");
         let file = dir.join("trace.csv");
         let e = animated_editor_with_text(true);
         let freq = vblank_guard::qpc_freq();
@@ -10400,18 +10423,9 @@ mod tests {
             e.state.borrow().anim_boost.is_none(),
             "anim_boost must drop once the VRR animation settles"
         );
-        {
-            let mut s = e.state.borrow_mut();
-            if let Some(t) = s.trace.as_mut() {
-                t.flush();
-            }
-        }
-        let text = std::fs::read_to_string(&file).unwrap();
+        let text = flushed_trace(&e, &file);
         let _ = std::fs::remove_dir_all(&dir);
-        let anim_syncs: Vec<&str> = text
-            .lines()
-            .filter(|l| !l.starts_with('#') && !l.starts_with("window,"))
-            .map(|l| l.split(',').collect::<Vec<_>>())
+        let anim_syncs: Vec<&str> = trace_rows(&text)
             .filter(|r| r.get(3).copied() != Some("input") && r.get(3).copied() != Some("direct"))
             .filter_map(|r| r.get(11).copied())
             .collect();
@@ -10429,11 +10443,7 @@ mod tests {
     /// timer immediately so animations return cleanly to `frame_waitable`.
     #[test]
     fn editor_vrr_fast_drag_never_interleaves_sync1_or_leaks_waitable_credits() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-ed-vrr-no-interleave-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trace_dir("snip-ed-vrr-no-interleave");
         let file = dir.join("trace.csv");
         let e = animated_editor_with_text(false);
         let freq = vblank_guard::qpc_freq();
@@ -10441,8 +10451,6 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
-            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
-            // on how fast the machine runs it.
             s.pacer_clock = Some(Instant::now());
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 32));
             s.paint_now().unwrap();
@@ -10451,29 +10459,19 @@ mod tests {
             seed_vrr(&mut s, now, freq, 60.0);
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
-        let clock = || e.state.borrow().pacer_clock.unwrap();
-        let advance = |by: Duration| {
-            let mut s = e.state.borrow_mut();
-            s.pacer_clock = s.pacer_clock.map(|t| t + by);
-        };
-        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
 
         click(&e, ControlId::Pen);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         let p0 = over(&e, 40.0, 40.0);
         let p1 = over(&e, 70.0, 50.0);
         let p2 = over(&e, 100.0, 60.0);
         let p3 = over(&e, 130.0, 70.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         // First move after a >8 ms gap presents immediately with sync_interval = 0.
-        advance(Duration::from_millis(9));
+        advance_pacer(&e, 9);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
         assert!(
             e.frame_waits().is_none(),
@@ -10507,24 +10505,12 @@ mod tests {
                 h, waitable,
                 "post-drag animation must wait on frame_waitable, not the drag cooldown timer"
             );
-            frame(h);
+            paced_frame(&e, h);
         }
 
-        {
-            let mut s = e.state.borrow_mut();
-            if let Some(t) = s.trace.as_mut() {
-                t.flush();
-            }
-        }
-        let text = std::fs::read_to_string(&file).unwrap();
+        let text = flushed_trace(&e, &file);
         let _ = std::fs::remove_dir_all(&dir);
-        let markup_syncs: Vec<&str> = text
-            .lines()
-            .filter(|l| !l.starts_with('#') && !l.starts_with("window,"))
-            .map(|l| l.split(',').collect::<Vec<_>>())
-            .filter(|r| r.get(2).copied() == Some("markup"))
-            .filter_map(|r| r.get(11).copied())
-            .collect();
+        let markup_syncs = markup_intervals(&text);
         assert!(
             markup_syncs.len() >= 2 && markup_syncs.iter().all(|&s| s == "0"),
             "confirmed-VRR markup drag frames must never interleave sync_interval=1; got {markup_syncs:?}"
@@ -10537,11 +10523,7 @@ mod tests {
     /// deadline passes, a timeout fallback must still present with `sync_interval = 0`.
     #[test]
     fn editor_vrr_armed_cooldown_ignores_foreign_wakes_and_early_timeouts() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("snip-ed-vrr-foreign-wake-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = trace_dir("snip-ed-vrr-foreign-wake");
         let file = dir.join("trace.csv");
         let e = animated_editor_with_text(false);
         let freq = vblank_guard::qpc_freq();
@@ -10551,8 +10533,6 @@ mod tests {
             // `frame_waitable` well before the cooldown deadline expires.
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_millis(80)));
-            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
-            // on how fast the machine runs it.
             s.pacer_clock = Some(Instant::now());
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 33));
             s.paint_now().unwrap();
@@ -10562,28 +10542,17 @@ mod tests {
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
 
-        let clock = || e.state.borrow().pacer_clock.unwrap();
-        let advance = |by: Duration| {
-            let mut s = e.state.borrow_mut();
-            s.pacer_clock = s.pacer_clock.map(|t| t + by);
-        };
-        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
-
         click(&e, ControlId::Pen);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         let p0 = over(&e, 40.0, 40.0);
         let p1 = over(&e, 75.0, 50.0);
         let p2 = over(&e, 115.0, 62.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         // Wait past 80 ms so Move 1 presents immediately with sync_interval = 0.
-        advance(Duration::from_millis(90));
+        advance_pacer(&e, 90);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
         assert!(
             e.frame_waits().is_none(),
@@ -10601,7 +10570,7 @@ mod tests {
         }
         // Real time for the credit to land; the pacer's clock moves on by the same.
         std::thread::sleep(Duration::from_millis(25));
-        advance(Duration::from_millis(25));
+        advance_pacer(&e, 25);
 
         // Rapid move inside the 80 ms cooldown interval arms the drag cooldown timer.
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
@@ -10617,7 +10586,7 @@ mod tests {
         let foreign = HANDLE(0x1234 as *mut std::ffi::c_void);
         assert_ne!(foreign, cd_h);
         assert_ne!(foreign, waitable);
-        e.on_frame_timed(Some(foreign), clock(), None);
+        e.on_frame_timed(Some(foreign), pacer_now(&e), None);
         assert_eq!(
             e.frame_waits(),
             Some(cd_h),
@@ -10631,7 +10600,7 @@ mod tests {
 
         // 2. Early timeout (`None`, e.g. 1 ms OCR poll limit) before the cooldown deadline
         //    must also leave cooldown armed without painting early or consuming credits.
-        e.on_frame_timed(None, clock(), None);
+        e.on_frame_timed(None, pacer_now(&e), None);
         assert_eq!(
             e.frame_waits(),
             Some(cd_h),
@@ -10645,8 +10614,8 @@ mod tests {
 
         // 3. Once the cooldown deadline has elapsed, a timeout fallback must fire the frame
         //    with sync_interval = 0 and drain the swap chain's ready credit.
-        advance(Duration::from_millis(70));
-        e.on_frame_timed(None, clock(), None);
+        advance_pacer(&e, 70);
+        e.on_frame_timed(None, pacer_now(&e), None);
         assert!(
             e.frame_waits().is_none(),
             "past-deadline timeout fallback must paint and disarm cooldown"
@@ -10658,24 +10627,10 @@ mod tests {
         );
 
         send(&e, WM_LBUTTONUP, 0, p2);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
-        {
-            let mut s = e.state.borrow_mut();
-            if let Some(t) = s.trace.as_mut() {
-                t.flush();
-            }
-        }
-        let text = std::fs::read_to_string(&file).unwrap();
+        paint_if_waiting(&e);
+        let text = flushed_trace(&e, &file);
         let _ = std::fs::remove_dir_all(&dir);
-        let markup_syncs: Vec<&str> = text
-            .lines()
-            .filter(|l| !l.starts_with('#') && !l.starts_with("window,"))
-            .map(|l| l.split(',').collect::<Vec<_>>())
-            .filter(|r| r.get(2).copied() == Some("markup"))
-            .filter_map(|r| r.get(11).copied())
-            .collect();
+        let markup_syncs = markup_intervals(&text);
         assert!(
             markup_syncs.len() >= 2 && markup_syncs.iter().all(|&s| s == "0"),
             "foreign wake and timeout fallback must never interleave sync_interval=1; got {markup_syncs:?}"
@@ -10693,8 +10648,6 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
-            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
-            // on how fast the machine runs it.
             s.pacer_clock = Some(Instant::now());
             s.paint_now().unwrap();
             s.show = true;
@@ -10702,28 +10655,17 @@ mod tests {
             seed_vrr(&mut s, now, freq, 60.0);
         }
 
-        let clock = || e.state.borrow().pacer_clock.unwrap();
-        let advance = |by: Duration| {
-            let mut s = e.state.borrow_mut();
-            s.pacer_clock = s.pacer_clock.map(|t| t + by);
-        };
-        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
-
         click(&e, ControlId::Pen);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         let p0 = over(&e, 40.0, 40.0);
         let p1 = over(&e, 90.0, 55.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         // Present one VRR frame and let it fully retire, then drain all waitable credits so
         // zero credits remain on the swap chain.
-        advance(Duration::from_millis(10));
+        advance_pacer(&e, 10);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
         let (taken_empty, cd_h) = {
             let mut s = e.state.borrow_mut();
@@ -10769,7 +10711,7 @@ mod tests {
         // and fire an unchanged cooldown tick -> the drain takes >= 1 real credit, so
         // `frame_in_hand` MUST preserve that real credit.
         let p2 = over(&e, 140.0, 70.0);
-        advance(Duration::from_millis(10));
+        advance_pacer(&e, 10);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
         let (taken_ready, cd_h2) = {
             let mut s = e.state.borrow_mut();
@@ -10818,8 +10760,6 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
-            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
-            // on how fast the machine runs it.
             s.pacer_clock = Some(Instant::now());
             s.paint_now().unwrap();
             s.show = true;
@@ -10847,30 +10787,19 @@ mod tests {
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
 
-        let clock = || e.state.borrow().pacer_clock.unwrap();
-        let advance = |by: Duration| {
-            let mut s = e.state.borrow_mut();
-            s.pacer_clock = s.pacer_clock.map(|t| t + by);
-        };
-        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
-
         click(&e, ControlId::Pen);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
         let p0 = over(&e, 30.0, 40.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         // Continuously drag for up to 1.1 s with 10 ms gaps (never triggering the 150 ms idle
         // recheck and sending no WM_DISPLAYCHANGE). Early moves stay on the VRR cooldown timer;
         // once sustained 240 Hz samples arrive, VRR must clear mid-drag and return to waitable.
-        let started = clock();
+        let started = pacer_now(&e);
         let mut step = 0i32;
         let mut lifted_at = None;
-        while clock().saturating_duration_since(started) < Duration::from_millis(1_100) {
+        while pacer_now(&e).saturating_duration_since(started) < Duration::from_millis(1_100) {
             step += 1;
             let x = 40.0 + ((step * 3) % 160) as f32;
             let y = 45.0 + ((step * 2) % 40) as f32;
@@ -10881,8 +10810,8 @@ mod tests {
                         h, waitable,
                         "once VRR lifts mid-drag, drag must immediately return to frame_waitable"
                     );
-                    lifted_at = Some(clock().saturating_duration_since(started));
-                    frame(h);
+                    lifted_at = Some(pacer_now(&e).saturating_duration_since(started));
+                    paced_frame(&e, h);
                     break;
                 }
                 assert_ne!(h, waitable, "while VRR is still active, stay on cooldown");
@@ -10891,11 +10820,11 @@ mod tests {
                     .borrow()
                     .pacer
                     .cooldown_deadline()
-                    .unwrap_or_else(clock);
+                    .unwrap_or_else(|| pacer_now(&e));
                 e.state.borrow_mut().pacer_clock = Some(due);
                 e.on_frame_timed(Some(h), due, None);
             }
-            advance(Duration::from_millis(10));
+            advance_pacer(&e, 10);
         }
         send(&e, WM_LBUTTONUP, 0, p0);
         assert!(
@@ -10921,8 +10850,6 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_millis(40)));
-            // The pacer reads this clock, moved on by hand below, so the test doesn't depend
-            // on how fast the machine runs it.
             s.pacer_clock = Some(Instant::now());
             s.paint_now().unwrap();
             s.show = true;
@@ -10930,17 +10857,8 @@ mod tests {
             seed_vrr(&mut s, now, freq, 5.0);
         }
 
-        let clock = || e.state.borrow().pacer_clock.unwrap();
-        let advance = |by: Duration| {
-            let mut s = e.state.borrow_mut();
-            s.pacer_clock = s.pacer_clock.map(|t| t + by);
-        };
-        let frame = |h: HANDLE| e.on_frame_timed(Some(h), clock(), None);
-
         click(&e, ControlId::Pen);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         let p0 = over(&e, 30.0, 40.0);
         let p1 = over(&e, 60.0, 48.0);
@@ -10949,12 +10867,10 @@ mod tests {
         let p4 = over(&e, 150.0, 72.0);
         let p5 = over(&e, 180.0, 80.0);
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
-        if let Some(h) = e.frame_waits() {
-            frame(h);
-        }
+        paint_if_waiting(&e);
 
         // Present p1 immediately, then arm cooldown timer H on rapid move p2.
-        advance(Duration::from_millis(45));
+        advance_pacer(&e, 45);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
         assert!(e.frame_waits().is_none());
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
@@ -10969,8 +10885,8 @@ mod tests {
         // Case A: timer H expires and wakes the loop at `woke`. Before `on_frame_timed` runs,
         // queued moves p3 (due -> presents immediately) and p4 (rearms H -> new deadline d2)
         // are drained.
-        advance(Duration::from_millis(45));
-        let woke = clock();
+        advance_pacer(&e, 45);
+        let woke = pacer_now(&e);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p3);
         assert!(e.frame_waits().is_none(), "due move p3 presented directly");
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p4);
@@ -11016,8 +10932,8 @@ mod tests {
 
         // Case B: overlapping fade during drag rearms H inside `paint_now_with` when queued move
         // p5 presents immediately after `woke2`.
-        advance(Duration::from_millis(45));
-        let woke2 = clock();
+        advance_pacer(&e, 45);
+        let woke2 = pacer_now(&e);
         {
             let mut s = e.state.borrow_mut();
             s.animations = true;

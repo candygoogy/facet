@@ -1156,6 +1156,11 @@ pub struct VideoWriter {
     _mf: MfRuntime,
 }
 
+/// A regular last frame still gets its full slot when Stop falls inside it.
+pub(crate) fn final_sample_duration(fps: u8, at: Ticks, through: Ticks) -> Ticks {
+    frame_duration(fps).max(through.saturating_sub(at))
+}
+
 impl VideoWriter {
     /// Creates the file at `path` (a fragmented MP4) for frames of `size` (made even) at `fps`,
     /// always with a sound track. Tries the hardware encoder when `size` meets
@@ -1404,24 +1409,31 @@ impl VideoWriter {
     }
 
     /// Writes the last frame, fills missing sound at the end with silence and closes the file.
-    pub fn finish(mut self) -> Result<(), MediaError> {
-        self.finish_inner()
+    pub fn finish(self) -> Result<(), MediaError> {
+        self.finish_counting().0
     }
 
     /// Like [`VideoWriter::finish`], also returning how many video samples were actually
     /// submitted to the sink writer (including any flushed during finalization).
     #[doc(hidden)]
-    pub fn finish_counting(mut self) -> (Result<(), MediaError>, u64) {
-        let result = self.finish_inner();
+    pub fn finish_counting(self) -> (Result<(), MediaError>, u64) {
+        self.finish_counting_at(0)
+    }
+
+    /// Keep the last accepted picture through the recording's elapsed end.
+    /// After Pause the source textures may all contain ineligible pixels.
+    #[doc(hidden)]
+    pub fn finish_counting_at(mut self, through: Ticks) -> (Result<(), MediaError>, u64) {
+        let result = self.finish_inner(through);
         (result, self.video_samples)
     }
 
-    fn finish_inner(&mut self) -> Result<(), MediaError> {
+    fn finish_inner(&mut self, through: Ticks) -> Result<(), MediaError> {
         if let Some((sample, t, s)) = self.read_back_queued()? {
             self.place(sample, t, s)?;
         }
         if let Some((p, pt)) = self.pending.take() {
-            self.write_video(&p, pt, frame_duration(self.fps))?;
+            self.write_video(&p, pt, final_sample_duration(self.fps, pt, through))?;
         }
         if self.audio_end < self.video_end {
             let gap = self.video_end - self.audio_end;

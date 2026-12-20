@@ -22,9 +22,34 @@ use windows::core::{BOOL, PCWSTR, w};
 struct CollectState {
     virtual_screen: Option<Rect>,
     windows: Vec<WindowInfo>,
+    frames: Option<WindowFrames>,
     /// Id and bounds of windows that may hold a clear margin, for [`Hug::run`].
     clear_margin: Vec<(u64, Rect)>,
 }
+
+/// GetWindowRect before DWM, popup or card trimming. Visibility deliberately
+/// isn't part of the identity: launchers may hide when the overlay takes focus.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowFrame {
+    pub raw: Rect,
+    pub thread: u32,
+    pub process: u32,
+}
+
+impl WindowFrame {
+    pub fn read(h: HWND, raw: Rect) -> Self {
+        let mut process = 0;
+        // SAFETY: the process out pointer lives throughout this read-only query.
+        let thread = unsafe { GetWindowThreadProcessId(h, Some(&raw mut process)) };
+        Self {
+            raw,
+            thread,
+            process,
+        }
+    }
+}
+
+pub(crate) type WindowFrames = std::collections::HashMap<u64, WindowFrame>;
 
 /// State passed into the `EnumWindows` callback for bounds-only snapshots (magnetic edges).
 struct CollectRectsState {
@@ -66,7 +91,16 @@ pub fn window_snapshot_quick() -> (Vec<WindowInfo>, Option<Hug>) {
 
 /// Keep partial enumeration results usable while reporting a failed enumeration.
 pub(crate) fn window_snapshot_status() -> (Vec<WindowInfo>, Option<Hug>, bool) {
+    let (list, hug, ok, _) = enumerate_windows(false);
+    (list, hug, ok)
+}
+
+/// Only the asynchronous zones workers need the original window identities.
+pub(crate) fn enumerate_windows(
+    track_frames: bool,
+) -> (Vec<WindowInfo>, Option<Hug>, bool, WindowFrames) {
     let mut state = CollectState {
+        frames: track_frames.then(|| WindowFrames::with_capacity(32)),
         virtual_screen: virtual_screen_bounds(),
         windows: Vec::with_capacity(32),
         clear_margin: Vec::new(),
@@ -77,6 +111,7 @@ pub(crate) fn window_snapshot_status() -> (Vec<WindowInfo>, Option<Hug>, bool) {
     let CollectState {
         virtual_screen,
         mut windows,
+        mut frames,
         clear_margin,
     } = state;
     let shell = shell_in_front();
@@ -95,7 +130,13 @@ pub(crate) fn window_snapshot_status() -> (Vec<WindowInfo>, Option<Hug>, bool) {
         .collect();
     let band: Vec<(HWND, Rect)> = shell_band_windows(shell)
         .filter(|&h| shown(h))
-        .filter_map(|h| describe(h, virtual_screen).map(|(_, bounds)| (h, bounds)))
+        .filter_map(|h| {
+            let (raw, bounds) = describe(h, virtual_screen)?;
+            if let Some(frames) = &mut frames {
+                frames.insert(h.0 as usize as u64, WindowFrame::read(h, raw));
+            }
+            Some((h, bounds))
+        })
         .collect();
     let helpers = start_helpers(&band, |h| snip_win::shell_surface_of(h.0 as isize));
     let band = band
@@ -115,7 +156,7 @@ pub(crate) fn window_snapshot_status() -> (Vec<WindowInfo>, Option<Hug>, bool) {
     put_in_front(&mut windows, band, |a, b| a.id == b.id);
     let asked = clear_margin;
     let hug = (!asked.is_empty() || !cards.is_empty()).then_some(Hug { asked, cards });
-    (windows, hug, ok)
+    (windows, hug, ok, frames.unwrap_or_default())
 }
 
 /// The frameless popups of a [`window_snapshot_quick`] that may show less than their bounds
@@ -504,6 +545,9 @@ unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
     let state = unsafe { &mut *(data.0 as *mut CollectState) };
     if let Some((raw, bounds)) = describe(h, state.virtual_screen) {
         let id = h.0 as usize as u64;
+        if let Some(frames) = &mut state.frames {
+            frames.insert(id, WindowFrame::read(h, raw));
+        }
         if may_be_clear_margin(h, raw, bounds) {
             state.clear_margin.push((id, bounds));
         }
@@ -528,7 +572,7 @@ unsafe extern "system" fn collect_rects(h: HWND, data: LPARAM) -> BOOL {
 /// True when window `h`, with its own bounds `raw` and frame bounds `bounds`, may hold a
 /// clear margin for [`Hug::run`]. Only a window without a DWM frame needs a style query, and
 /// only a frameless popup needs the extended style too.
-fn may_be_clear_margin(h: HWND, raw: Rect, bounds: Rect) -> bool {
+pub(crate) fn may_be_clear_margin(h: HWND, raw: Rect, bounds: Rect) -> bool {
     // SAFETY: plain read-only query on a window handle.
     let style = |index| unsafe { GetWindowLongW(h, index) as u32 };
     raw == bounds && may_have_clear_margin(style(GWL_STYLE), || style(GWL_EXSTYLE))
@@ -703,6 +747,7 @@ fn title(h: HWND) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::rect;
 
     /// The snapshot reads no title before the first frame; [`title_of`] reads the one asked
     /// for, from the window itself (nothing here prints a title).
@@ -739,15 +784,6 @@ mod tests {
         assert!(matches!(title_of(&carried), Cow::Borrowed("given")));
         // SAFETY: our own window, made above.
         unsafe { DestroyWindow(hwnd) }.unwrap();
-    }
-
-    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
-        Rect {
-            left,
-            top,
-            right,
-            bottom,
-        }
     }
 
     #[test]

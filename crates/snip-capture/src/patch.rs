@@ -281,13 +281,9 @@ pub(crate) fn box_of(r: Rect, w: u32, h: u32) -> Option<D3D11_BOX> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::rect;
 
-    const MONITOR: Rect = Rect {
-        left: 0,
-        top: 0,
-        right: 3840,
-        bottom: 2160,
-    };
+    const MONITOR: Rect = rect(0, 0, 3840, 2160);
 
     fn pointer(x: i32, y: i32) -> PointerAt {
         PointerAt {
@@ -301,15 +297,7 @@ mod tests {
     fn the_reach_goes_the_size_and_a_shadow_every_way_from_the_hotspot() {
         // 48 px pointer: 48 + 12 + 4 = 64 each way, the hotspot's own pixel included.
         let r = pointer_reach(Point { x: 1000, y: 500 }, MONITOR, 48).unwrap();
-        assert_eq!(
-            r,
-            Rect {
-                left: 936,
-                top: 436,
-                right: 1065,
-                bottom: 565
-            }
-        );
+        assert_eq!(r, rect(936, 436, 1065, 565));
         // An arrow's tip at the hotspot draws right and down from it, a cross's around it:
         // a 48 px shape either way lies inside.
         assert!(r.contains(Point { x: 1047, y: 547 }));
@@ -319,22 +307,9 @@ mod tests {
     #[test]
     fn the_reach_is_clipped_to_the_monitor_and_given_in_its_own_pixels() {
         // A monitor left of the primary one, the pointer at its top-left corner.
-        let left = Rect {
-            left: -1920,
-            top: 0,
-            right: 0,
-            bottom: 1080,
-        };
+        let left = rect(-1920, 0, 0, 1080);
         let r = pointer_reach(Point { x: -1920, y: 0 }, left, 32).unwrap();
-        assert_eq!(
-            r,
-            Rect {
-                left: 0,
-                top: 0,
-                right: 45,
-                bottom: 45
-            }
-        );
+        assert_eq!(r, rect(0, 0, 45, 45));
         // Off the monitor altogether: nothing to take.
         assert_eq!(pointer_reach(Point { x: 100, y: 100 }, left, 32), None);
     }
@@ -372,17 +347,7 @@ mod tests {
 
     #[test]
     fn copy_boxes_stay_inside_the_texture() {
-        let b = box_of(
-            Rect {
-                left: -5,
-                top: 10,
-                right: 50,
-                bottom: 3000,
-            },
-            3840,
-            2160,
-        )
-        .unwrap();
+        let b = box_of(rect(-5, 10, 50, 3000), 3840, 2160).unwrap();
         assert_eq!((b.left, b.top, b.right, b.bottom), (0, 10, 50, 2160));
         assert!(box_of(Rect::default(), 3840, 2160).is_none());
     }
@@ -393,18 +358,8 @@ mod tests {
     /// caret beside the footprint does (cases found in review).
     #[test]
     fn the_pictures_agree_through_slight_motion_and_a_caret_but_not_a_missing_window() {
-        let outer = Rect {
-            left: 0,
-            top: 0,
-            right: 95,
-            bottom: 95,
-        };
-        let footprint = Rect {
-            left: 11,
-            top: 11,
-            right: 84,
-            bottom: 84,
-        };
+        let outer = rect(0, 0, 95, 95);
+        let footprint = rect(11, 11, 84, 84);
         let frozen = vec![100u8; 95 * 95 * 4];
         let with = |moved: &dyn Fn(i32, i32) -> bool| {
             let mut clean = frozen.clone();
@@ -418,51 +373,21 @@ mod tests {
         assert!(with(&|_, _| false));
         assert!(with(&inside(footprint)));
         // A 6 x 6 window gone across four 8-pixel blocks.
-        assert!(!with(&inside(Rect {
-            left: 5,
-            top: 5,
-            right: 11,
-            bottom: 11
-        })));
+        assert!(!with(&inside(rect(5, 5, 11, 11))));
         // A 2-pixel caret right beside the footprint.
-        assert!(with(&inside(Rect {
-            left: 8,
-            top: 16,
-            right: 10,
-            bottom: 32
-        })));
+        assert!(with(&inside(rect(8, 16, 10, 32))));
     }
 
     /// With the shape's hotspot known, the footprint follows the shape: an arrow whose
     /// hotspot is its top-left corner leaves the area above and left of it compared.
     #[test]
     fn the_footprint_follows_the_hotspot_when_it_is_known() {
-        let p = PointerAt {
-            handle: 1,
-            at: Point { x: 100, y: 100 },
-            duplication: None,
-        };
+        let p = pointer(100, 100);
         let [arrow, _] = pointer_footprints(&p, MONITOR, 32, Some((0.0, 0.0)));
         // 32 / 8 + 4 = 8 of margin.
-        assert_eq!(
-            arrow,
-            Rect {
-                left: 92,
-                top: 92,
-                right: 141,
-                bottom: 141
-            }
-        );
+        assert_eq!(arrow, rect(92, 92, 141, 141));
         let [unknown, _] = pointer_footprints(&p, MONITOR, 32, None);
-        assert_eq!(
-            unknown,
-            Rect {
-                left: 60,
-                top: 60,
-                right: 141,
-                bottom: 141
-            }
-        );
+        assert_eq!(unknown, rect(60, 60, 141, 141));
     }
 
     /// Count directly in each block, independently of the prefix sums.
