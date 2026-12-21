@@ -15,19 +15,38 @@ A free, open-source replacement for Windows 11's Snipping Tool, written in Rust.
 What I like about Snipping Tool is that it does what I ask and nothing else. What annoys me is that it is sometimes slow. So I made the same simple tool, with the same keys and the same quick editing, that doesn't make me wait. Where Snipping Tool falls short, I tried to do a little better.
 
 - Facet runs in the background with its renderer loaded and a hidden capture window for each monitor already made, so a key press only has to paint the frozen screen into them and show them. While you hold Win+Shift, it gets the screen copy ready for the S that usually follows.
-- On the PC below, Facet's capture screen is up 6.7 ms after Win+Shift+S (~45× faster than Snipping Tool's 302 ms, and less than half a frame at 60 Hz).
+- On the PC below, Facet's capture screen is up 7.3 ms after Win+Shift+S (~41× faster than Snipping Tool's 302 ms, and less than half a frame at 60 Hz).
 - The screen is frozen at the key press, so open menus, tooltips and notifications stay in the shot, and you can select inside the Start menu, Search and the notification centre. Facet's own notification leaves the screen once the capture screen is up, and a notification from another app no longer takes your click: you can start a selection right on it.
 - Facet never goes online. It has no update check, telemetry or account, and the code is here to read ([Privacy](#privacy)).
 - Every Windows setting Facet changes is recorded with its old value and put back when you switch the feature off or uninstall. Snipping Tool stays installed and untouched.
 
-| Metric (4K, 240 Hz, idle PC) | **Facet 0.3.0** | Snipping Tool 11.2610.22.0 |
+| Metric (4K, 240 Hz, idle PC) | **Facet 0.5.0** | Snipping Tool 11.2610.22.0 |
 |---|---:|---:|
-| **Win+Shift+S → capture screen visible** (warm, 60 presses) | **6.7 ms** *(p95 9.3 ms)* | 302 ms *(p95 321 ms)* |
-| **Win+Shift+S → capture screen visible** (after 15 s idle, 30 presses) | **6.4 ms** *(p95 12.4 ms)* | 318 ms *(p95 326 ms)* |
-| **Confirm selection → image on clipboard** (warm / after 15 s idle) | **0.94 ms** / **0.96 ms** *(p95 1.3 / 1.3 ms)* | 48.5 ms / 47.3 ms *(p95 49.7 / 48.8 ms)* |
-| **240 Hz drag & draw pacing** (`cargo xtask smooth`, 53 scenarios) | **53/53 pass** · **0 late frames** · **4.3 ms** gap p95 · **5.6 ms** input-to-screen | - |
+| **Win+Shift+S → capture screen visible** (warm, 60 presses) | **7.3 ms** *(p95 9.1 ms)* | 302 ms *(p95 321 ms)* |
+| **Win+Shift+S → capture screen visible** (after 15 s idle, 30 presses) | **6.6 ms** *(p95 9.3 ms)* | 318 ms *(p95 326 ms)* |
+| **Confirm selection → image on clipboard** (warm / after 15 s idle) | **1.15 ms** / **1.14 ms** *(p95 1.57 / 1.52 ms)* | 48.5 ms / 47.3 ms *(p95 49.7 / 48.8 ms)* |
+| **240 Hz drag & draw pacing** (`cargo xtask smooth`, 53 scenarios) | **53/53 pass** · **0 late frames after first 2** · **4.4 ms** gap p95 · **5.6 ms** input-to-screen | - |
 
-Both tools were measured with `cargo xtask bench`, which sends `Win+Shift+S` with `SendInput`, stops the open timer when Desktop Duplication delivers the first dimmed frame, then drags a rectangle and times until the capture lands on the clipboard. Both ran at normal priority on all cores on the same idle PC (AMD Ryzen 7 9800X3D, Radeon RX 9070 XT, one 4K monitor at 240 Hz, Windows 11 build 26300), completing a capture on every press (Facet: three rounds of 20 warm runs and 10 runs with 15 s idle gaps, pooled; Snipping Tool: 40 warm and 20 idle runs; 0 missed; Snipping Tool in Rectangle mode with Quick markup off and auto-copy on; Facet with its default settings).
+Both tools were measured with `cargo xtask bench`, which sends `Win+Shift+S` with `SendInput`, stops the open timer when Desktop Duplication delivers the first dimmed frame, then drags a rectangle and times until the capture lands on the clipboard. Both ran at normal priority on all cores on the same idle PC (AMD Ryzen 7 9800X3D, Radeon RX 9070 XT, one 4K monitor at 240 Hz, Windows 11 build 26300), completing a capture on every press (Facet 0.5.0: two rounds of 30 warm runs and 15 runs with 15 s idle gaps, pooled; Snipping Tool: 40 warm and 20 idle runs; 0 missed, measured earlier on the same PC in Rectangle mode with Quick markup off and auto-copy on; Facet with its default settings).
+
+<details>
+<summary>0.5.0 compared with 0.4.0</summary>
+
+Both versions measured on the same PC in the same session, alternating, with release builds at normal priority on all cores (2 rounds of 30 warm runs; 2 rounds of 15 runs each for 15 s idle gap, colour picker and pin; 0 missed across all 300 runs):
+
+| Metric | 0.4.0 | **0.5.0** | Change |
+|---|---:|---:|---:|
+| **Capture screen visible, warm** (median / p95) | 7.08 ms / 9.22 ms | **7.28 ms** / **9.09 ms** | +0.20 ms / −0.13 ms |
+| **Capture screen visible, after 15 s idle** (median / p95) | 6.65 ms / 9.93 ms | **6.62 ms** / **9.34 ms** | −0.03 ms / −0.59 ms |
+| **Image on clipboard, warm** (median / p95) | 1.12 ms / 1.58 ms | **1.15 ms** / **1.57 ms** | +0.03 ms / −0.01 ms |
+| **Image on clipboard, after 15 s idle** (median / p95) | 1.22 ms / 1.68 ms | **1.14 ms** / **1.52 ms** | −0.08 ms / −0.16 ms |
+| **Colour picker (`Win+Shift+C`)** (median / p95) | 14.26 ms / 19.10 ms | **14.40 ms** / **18.82 ms** | +0.14 ms / −0.28 ms |
+| **Pin to screen (`Ctrl+T`)** (median / p95) | 10.37 ms / 11.25 ms | **10.38 ms** / **12.28 ms** | +0.01 ms / +1.03 ms |
+| **240 Hz `smooth` (focused)** | 45/45 matched* | **53/53 pass** | 0 late after first 2 · 1 missed refresh |
+
+*\*8 markup and editor scenarios used the 0.5.0 toolbar layout (shifted by the new Add text button) and were excluded from the 0.4.0 matched count.*
+
+</details>
 
 <details>
 <summary>0.3.0 compared with 0.2.0</summary>
