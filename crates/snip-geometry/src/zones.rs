@@ -262,14 +262,21 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
                 && rect.right.abs_diff(band.right) <= 1
                 && posts.get(i).copied().unwrap_or(false)
                 && rect.top < band.bottom
-                && rect.bottom > band.bottom
             {
+                // Posts wholly under the band are gone, with their controls.
+                if rect.bottom <= band.bottom {
+                    clips.push(clip);
+                    continue;
+                }
                 rect.top = band.bottom;
             }
-            // A strip right under a band (tabs under a title) is part of it, while the
-            // whole band stays within a third of the parent.
-            let stacked =
-                |b: Band| rect.top == b.bottom && rect.bottom.abs_diff(b.top) <= pclip.height() / 3;
+            // A strip right under a band (tabs under a title, one pixel apart either way
+            // after rounding) is part of it, while the whole band stays within a third of
+            // the parent.
+            let stacked = |b: Band| {
+                rect.top.abs_diff(b.bottom) <= 1
+                    && rect.bottom.abs_diff(b.top) <= pclip.height() / 3
+            };
             // A sticky header sits at the page's visible top with its own top, not a strip
             // scrolled half out of view.
             let header = rect.top == pclip.top && part.rect.top.abs_diff(page_top) <= 1;
@@ -2555,6 +2562,44 @@ mod tests {
                 web_rect(400, 186, 1000, 1000),
                 web_rect(400, 186, 1000, 400)
             ]
+        );
+    }
+
+    #[test]
+    fn stacked_bands_with_a_one_pixel_overlap_or_gap_still_cover_what_scrolls_under_them() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let column = web_rect(400, 80, 1000, 1000);
+        // At 125% a shared edge can round to one pixel apart either way.
+        for seam in [-1, 1] {
+            let raw = vec![
+                raw_part(doc, None, 50_030),
+                raw_part(column, Some(0), LAYOUT_GROUP),
+                raw_part(web_rect(400, 80, 1000, 133), Some(1), LAYOUT_GROUP),
+                raw_part(web_rect(400, 133 + seam, 1000, 186), Some(1), LAYOUT_GROUP),
+                raw_part(web_rect(400, -2000, 1000, 9000), Some(1), LAYOUT_GROUP),
+                raw_part(web_rect(400, 100, 1000, 400), Some(4), ARTICLE_GROUP),
+            ];
+            let parts = clip_parts_to_ancestors(doc, &raw);
+            assert_eq!(parts[4].rect, web_rect(400, 186, 1000, 1000), "seam {seam}");
+        }
+    }
+
+    #[test]
+    fn posts_scrolled_wholly_under_a_band_are_gone_with_their_controls() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let column = web_rect(400, 80, 1000, 1000);
+        let header = web_rect(400, 80, 1000, 133);
+        let raw = vec![
+            raw_part(doc, None, 50_030),
+            raw_part(column, Some(0), LAYOUT_GROUP),
+            raw_part(header, Some(1), LAYOUT_GROUP),
+            raw_part(web_rect(400, -2000, 1000, 120), Some(1), LAYOUT_GROUP),
+            raw_part(web_rect(400, -300, 1000, 120), Some(3), ARTICLE_GROUP),
+            raw_part(web_rect(420, 90, 480, 118), Some(4), 50_000),
+        ];
+        assert_eq!(
+            rects(&clip_parts_to_ancestors(doc, &raw)),
+            [doc, column, header]
         );
     }
 
