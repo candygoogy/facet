@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -79,6 +80,7 @@ mod content_fade;
 mod dot;
 mod hint_layer;
 mod selection_line;
+pub(crate) mod tiles;
 mod underlay;
 mod zone_line;
 use crate::painter::{FormatCache, InkCache, Painter, Scratch, SharedFormats};
@@ -1088,17 +1090,17 @@ impl Renderer {
     }
 
     /// An image of a CPU bitmap, kept on the device.
+    ///
+    /// A picture longer than [`tiles::MAX_SIDE`] either way, which one bitmap of the
+    /// graphics card cannot hold, is held in tiles, all made now; it is drawn as any other.
     pub fn image(&self, b: &Bitmap) -> Result<Image, WinError> {
         let dev = self.dev();
         dev.check()?;
-        let expected = (b.size.w as usize)
-            .saturating_mul(b.size.h as usize)
-            .saturating_mul(4);
-        if b.size.w == 0 || b.size.h == 0 || b.bgra.len() != expected {
-            return Err(WinError::new(
-                "render: image of a malformed bitmap",
-                E_INVALIDARG,
-            ));
+        check_bitmap(b)?;
+        if tiles::needs_tiles(b.size) {
+            let tiles = tiles::Tiles::new(b.size, None);
+            tiles.make_all(&dev, b)?;
+            return self.tiled(b.size, tiles);
         }
         let props = props(D2D1_BITMAP_OPTIONS_NONE, D2D1_ALPHA_MODE_PREMULTIPLIED);
         // SAFETY: `b.bgra` holds `h` rows of `w * 4` bytes, checked above; it is copied.
@@ -1119,6 +1121,39 @@ impl Renderer {
             bitmap,
             size: b.size,
             dev,
+            tiles: None,
+        })
+    }
+
+    /// [`Renderer::image`] of a picture shared with its owner: a picture held in tiles
+    /// keeps `picture` (not a copy of it) and makes each tile the first time a painting
+    /// draws it, so a tall picture's first frame waits only for the tiles it shows. A
+    /// tile that cannot be made then fails that painting ([`Painter::finish`]).
+    pub fn image_of(&self, picture: &Arc<Bitmap>) -> Result<Image, WinError> {
+        if !tiles::needs_tiles(picture.size) {
+            return self.image(picture);
+        }
+        self.dev().check()?;
+        check_bitmap(picture)?;
+        let tiles = tiles::Tiles::new(picture.size, Some(Arc::clone(picture)));
+        self.tiled(picture.size, tiles)
+    }
+
+    /// An image held in `tiles`; its own bitmap is a 1 x 1 stand-in, never drawn, that
+    /// names the picture (a blur's kept result is checked against it).
+    fn tiled(&self, size: Size, tiles: tiles::Tiles) -> Result<Image, WinError> {
+        let dev = self.dev();
+        let bitmap = new_bitmap(
+            &dev.resources,
+            Size { w: 1, h: 1 },
+            D2D1_BITMAP_OPTIONS_NONE,
+            D2D1_ALPHA_MODE_PREMULTIPLIED,
+        )?;
+        Ok(Image {
+            bitmap,
+            size,
+            dev,
+            tiles: Some(Rc::new(tiles)),
         })
     }
 
@@ -1150,6 +1185,7 @@ impl Renderer {
             bitmap,
             size,
             dev: self.dev(),
+            tiles: None,
         })
     }
 
@@ -2786,9 +2822,14 @@ fn bind_swap_chain(
 /// is another handle to the same picture on the device, not a copy of its pixels.
 #[derive(Clone)]
 pub struct Image {
+    /// The picture on the device; for one held in tiles, a 1 x 1 stand-in that only names
+    /// it (never drawn).
     pub(crate) bitmap: ID2D1Bitmap1,
     size: Size,
     pub(crate) dev: Rc<DeviceState>,
+    /// The tiles of a picture larger than one bitmap can be ([`tiles`]); `None` for every
+    /// other picture, which is `bitmap` itself.
+    pub(crate) tiles: Option<Rc<tiles::Tiles>>,
 }
 
 impl Image {
@@ -2796,6 +2837,60 @@ impl Image {
     pub fn size(&self) -> Size {
         self.size
     }
+
+    /// Whether the picture is held in tiles (larger than one bitmap of the graphics card).
+    pub fn is_tiled(&self) -> bool {
+        self.tiles.is_some()
+    }
+
+    /// For a picture held in tiles, the tile holding all of `r` (picture pixels), made now
+    /// if it is not yet, and where its first pixel lies in the picture; `None` when no tile
+    /// holds all of it (or the picture is not in tiles).
+    pub(crate) fn tile_holding(
+        &self,
+        r: Rect,
+    ) -> Result<Option<(ID2D1Bitmap1, snip_geometry::Point)>, WinError> {
+        let Some(tiles) = &self.tiles else {
+            return Ok(None);
+        };
+        let find = |spans: &[tiles::Span], a: i32, b: i32| {
+            spans
+                .iter()
+                .position(|s| a >= s.held.0 as i32 && b <= s.held.1 as i32)
+        };
+        let (Some(i), Some(j)) = (
+            find(&tiles.cols, r.left, r.right),
+            find(&tiles.rows, r.top, r.bottom),
+        ) else {
+            return Ok(None);
+        };
+        let at = snip_geometry::Point {
+            x: tiles.cols[i].held.0 as i32,
+            y: tiles.rows[j].held.0 as i32,
+        };
+        Ok(Some((tiles.bitmap(&self.dev, i, j)?, at)))
+    }
+
+    /// How many of its tiles are on the graphics card (0 for a picture not in tiles), for
+    /// tests of when they are made.
+    #[cfg(feature = "test-support")]
+    pub fn tiles_made(&self) -> usize {
+        self.tiles.as_ref().map_or(0, |t| t.made())
+    }
+}
+
+/// Fails for a bitmap with no pixels or whose buffer does not match its size.
+fn check_bitmap(b: &Bitmap) -> Result<(), WinError> {
+    let expected = (b.size.w as usize)
+        .saturating_mul(b.size.h as usize)
+        .saturating_mul(4);
+    if b.size.w == 0 || b.size.h == 0 || b.bgra.len() != expected {
+        return Err(WinError::new(
+            "render: image of a malformed bitmap",
+            E_INVALIDARG,
+        ));
+    }
+    Ok(())
 }
 
 /// The DirectComposition objects of a transparent window, kept alive with it, and the dot
@@ -3029,6 +3124,7 @@ impl Target {
             bitmap: self.bitmap.clone(),
             size: self.size,
             dev: Rc::clone(&self.dev),
+            tiles: None,
         }
     }
 
@@ -3547,6 +3643,7 @@ impl Target {
             bitmap: self.bitmap.clone(),
             size: self.size,
             dev: Rc::clone(&self.dev),
+            tiles: None,
         }
     }
 

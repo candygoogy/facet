@@ -2175,6 +2175,53 @@ mod tests {
         out
     }
 
+    /// A scrolling capture's tall picture (1280 x 30,000, more than one bitmap of the
+    /// graphics card holds) copies and comes back whole: as the CF_DIBV5 and the PNG a copy
+    /// places, and the PNG a save writes. In memory: the clipboard is never opened.
+    #[test]
+    fn a_tall_picture_copies_and_saves_and_reads_back_whole() {
+        let size = Size { w: 1280, h: 30_000 };
+        let mut tall = Bitmap::new(size);
+        for (i, px) in tall.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i % 1280, i / 1280);
+            *px = [(x * 7 + y) as u8, (y * 13) as u8, (y >> 8) as u8, 255];
+        }
+        assert_eq!(decode_dib(&dibv5(&tall)).as_ref(), Some(&tall), "CF_DIBV5");
+        let png = encode_png_fast(&tall, || false).unwrap();
+        assert_eq!(decode_png(&png).as_ref(), Some(&tall), "the copy's PNG");
+        let saved = crate::save::encode_for_file(&tall, snip_settings::ImageFormat::Png);
+        assert_eq!(decode_png(&saved).as_ref(), Some(&tall), "the saved PNG");
+    }
+
+    /// Timings of a 3840 x 30,000 picture's copy formats and save: run by hand, provisional.
+    #[test]
+    #[ignore = "measure: run by hand"]
+    fn measure_a_tall_picture_encoded() {
+        let size = Size { w: 3840, h: 30_000 };
+        let mut tall = Bitmap::new(size);
+        for (i, px) in tall.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = [(i * 7) as u8, (i >> 5) as u8, (i >> 11) as u8, 255];
+        }
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let dib = dibv5(&tall);
+            let dib_ms = t.elapsed().as_secs_f64() * 1000.0;
+            let t = std::time::Instant::now();
+            let png = encode_png_fast(&tall, || false).unwrap();
+            let png_fast_ms = t.elapsed().as_secs_f64() * 1000.0;
+            let t = std::time::Instant::now();
+            let saved = crate::save::encode_for_file(&tall, snip_settings::ImageFormat::Png);
+            let save_ms = t.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "MEASURE encode dib_ms={dib_ms:.1} copy_png_ms={png_fast_ms:.1} save_png_ms={save_ms:.1} \
+                 dib_mb={:.1} copy_png_mb={:.1} save_png_mb={:.1}",
+                dib.len() as f64 / 1e6,
+                png.len() as f64 / 1e6,
+                saved.len() as f64 / 1e6
+            );
+        }
+    }
+
     #[test]
     fn the_dibv5_is_the_same_as_unpremultiplying_every_pixel() {
         let (w, h) = (37u32, 9u32);

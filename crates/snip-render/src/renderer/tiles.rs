@@ -1,0 +1,242 @@
+//! A picture larger than the graphics card's largest bitmap, held as tiles behind one
+//! [`super::Image`].
+//!
+//! Along a side longer than [`MAX_SIDE`] the picture is cut into spans: each tile owns its
+//! *core* and holds [`OVERLAP`] picture pixels more on each side that meets another tile.
+//! A tile is drawn clipped (aliased) to its core, so every target pixel comes from exactly
+//! one tile, and the filters reading round a pixel near the cut read the same picture
+//! pixels as from one bitmap: no seam, no row blended or lost. A side within the limit is
+//! one span, so a picture within it never comes here.
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use snip_geometry::{Bitmap, Size};
+use snip_win::WinError;
+use windows::Win32::Graphics::Direct2D::Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED};
+use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_OPTIONS_NONE, ID2D1Bitmap1};
+
+use super::{DeviceState, props, win};
+
+/// Direct2D's largest bitmap side on feature level 10 and up.
+pub(crate) const MAX_SIDE: u32 = 16_384;
+
+/// Picture pixels a tile holds past its core on each side that meets another tile: more
+/// than the high-quality cubic filter reads round a pixel down to 10 % (the editor's least
+/// zoom: its pre-scaling by up to 10 and its cubic kernel reaching two of those pixels),
+/// and more than a target pixel's antialiased edge then.
+pub(crate) const OVERLAP: u32 = 64;
+
+/// Where tiles start along a side that is cut, in picture pixels: a multiple of every
+/// power of two up to 1024. Direct2D's high-quality cubic filter first scales a picture
+/// down by a power of two, in blocks counted from the bitmap's own first pixel (measured at
+/// 50 % and 25 %: the same rows give the same pixels from any bitmap whose first row is on
+/// that grid); tiles starting on it count their blocks where the whole picture does. At
+/// other zooms its output depends on more of the bitmap's layout, even between two plain
+/// bitmaps, and a tile draws its pixels as a bitmap of its own rows would.
+pub(crate) const ALIGN: u32 = 1024;
+
+/// How far apart tiles start along a side that is cut: four times [`ALIGN`]. A tile is
+/// made the first time it is drawn ([`super::Renderer::image_of`]); one of 4096 rows of a
+/// 3840-pixel-wide picture (64 MB) takes about 6 ms to make, so the editor's first frame of
+/// a tall picture waits for the one or two it shows, and panning onto another costs that
+/// once (measured: a tile of 15,360 rows took 24 ms, all of a 3840 x 30,000 picture 32 ms
+/// before its first frame). The overlaps add 3 % to the picture's memory on the card.
+pub(crate) const STEP: u32 = 4 * ALIGN;
+
+/// One tile's extent along one side, in picture pixels, each `(start, end)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Span {
+    /// The part this tile draws.
+    pub(crate) core: (u32, u32),
+    /// The part it holds: its core and the overlaps.
+    pub(crate) held: (u32, u32),
+}
+
+/// Whether a picture of `size` must be held in tiles.
+pub(crate) fn needs_tiles(size: Size) -> bool {
+    size.w > MAX_SIDE || size.h > MAX_SIDE
+}
+
+/// The spans of a side `len` long: one for the whole side when it fits in [`MAX_SIDE`],
+/// else tile `k` holding from `k * step` and owning from `overlap` further on (the first
+/// from 0), each holding `overlap` past the end of its core.
+pub(crate) fn spans(len: u32, step: u32, overlap: u32) -> Vec<Span> {
+    if len <= MAX_SIDE || step == 0 {
+        return vec![Span {
+            core: (0, len),
+            held: (0, len),
+        }];
+    }
+    let starts = |k: u32| if k == 0 { 0 } else { k * step + overlap };
+    let mut out = Vec::with_capacity(len.div_ceil(step) as usize);
+    let mut k = 0;
+    while starts(k) < len {
+        let core = (starts(k), starts(k + 1).min(len));
+        out.push(Span {
+            core,
+            held: (k * step, core.1.saturating_add(overlap).min(len)),
+        });
+        k += 1;
+    }
+    out
+}
+
+/// The tiles of one picture: made at once ([`super::Renderer::image`]) or each the first
+/// time a painting needs it, from the picture kept ([`super::Renderer::image_of`]).
+pub(crate) struct Tiles {
+    /// Along x.
+    pub(crate) cols: Vec<Span>,
+    /// Along y.
+    pub(crate) rows: Vec<Span>,
+    /// Row by row, `cols.len()` a row; `None` until made.
+    bitmaps: RefCell<Vec<Option<ID2D1Bitmap1>>>,
+    /// The picture the tiles not made yet come from; let go once all are made.
+    source: RefCell<Option<Arc<Bitmap>>>,
+}
+
+impl Tiles {
+    /// The tiles of a picture of `size`, none made yet.
+    pub(crate) fn new(size: Size, source: Option<Arc<Bitmap>>) -> Tiles {
+        let cols = spans(size.w, STEP, OVERLAP);
+        let rows = spans(size.h, STEP, OVERLAP);
+        let n = cols.len() * rows.len();
+        Tiles {
+            cols,
+            rows,
+            bitmaps: RefCell::new(vec![None; n]),
+            source: RefCell::new(source),
+        }
+    }
+
+    /// How many tiles are on the graphics card, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn made(&self) -> usize {
+        self.bitmaps.borrow().iter().filter(|b| b.is_some()).count()
+    }
+
+    /// Makes every tile from `b` (the picture, `size` checked by the caller).
+    pub(crate) fn make_all(&self, dev: &DeviceState, b: &Bitmap) -> Result<(), WinError> {
+        for j in 0..self.rows.len() {
+            for i in 0..self.cols.len() {
+                let made = upload(dev, b, self.cols[i], self.rows[j])?;
+                self.bitmaps.borrow_mut()[j * self.cols.len() + i] = Some(made);
+            }
+        }
+        self.source.borrow_mut().take();
+        Ok(())
+    }
+
+    /// Tile `i` across, `j` down: made now from the picture kept if it is not yet.
+    pub(crate) fn bitmap(
+        &self,
+        dev: &DeviceState,
+        i: usize,
+        j: usize,
+    ) -> Result<ID2D1Bitmap1, WinError> {
+        let at = j * self.cols.len() + i;
+        if let Some(Some(b)) = self.bitmaps.borrow().get(at) {
+            return Ok(b.clone());
+        }
+        let made = {
+            let source = self.source.borrow();
+            let Some(b) = source.as_deref() else {
+                return Err(WinError::new(
+                    "render: a tile with no picture to make it from",
+                    windows::Win32::Foundation::E_UNEXPECTED.0,
+                ));
+            };
+            upload(dev, b, self.cols[i], self.rows[j])?
+        };
+        let all = {
+            let mut bitmaps = self.bitmaps.borrow_mut();
+            if let Some(slot) = bitmaps.get_mut(at) {
+                *slot = Some(made.clone());
+            }
+            bitmaps.iter().all(Option::is_some)
+        };
+        if all {
+            self.source.borrow_mut().take();
+        }
+        Ok(made)
+    }
+}
+
+/// The part of `b` that tile `col`, `row` holds, on the graphics card: read in place from
+/// `b`'s rows, no copy on the processor.
+fn upload(dev: &DeviceState, b: &Bitmap, col: Span, row: Span) -> Result<ID2D1Bitmap1, WinError> {
+    dev.check()?;
+    let stride = b.size.w as usize * 4;
+    let w = col.held.1 - col.held.0;
+    let h = row.held.1 - row.held.0;
+    let first = row.held.0 as usize * stride + col.held.0 as usize * 4;
+    let last = (row.held.1 as usize - 1) * stride + col.held.1 as usize * 4;
+    let Some(pixels) = b.bgra.get(first..last) else {
+        return Err(WinError::new(
+            "render: a tile outside its picture",
+            windows::Win32::Foundation::E_INVALIDARG.0,
+        ));
+    };
+    let props = props(D2D1_BITMAP_OPTIONS_NONE, D2D1_ALPHA_MODE_PREMULTIPLIED);
+    // SAFETY: `pixels` holds `h` rows `stride` bytes apart, each with at least `w * 4`
+    // bytes (the last one exactly), checked above; Direct2D copies them.
+    let bitmap = unsafe {
+        dev.resources.CreateBitmap(
+            D2D_SIZE_U {
+                width: w,
+                height: h,
+            },
+            Some(pixels.as_ptr().cast()),
+            stride as u32,
+            &props,
+        )
+    }
+    .map_err(win("render: CreateBitmap"))?;
+    dev.count(true);
+    Ok(bitmap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_side_within_the_limit_is_one_span() {
+        for len in [1, 4000, MAX_SIDE] {
+            assert_eq!(
+                spans(len, STEP, OVERLAP),
+                vec![Span {
+                    core: (0, len),
+                    held: (0, len)
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn cores_cover_the_side_once_and_tiles_start_on_the_filter_grid_within_the_limit() {
+        assert_eq!(STEP, 4096);
+        for len in [
+            MAX_SIDE + 1,
+            20_000,
+            30_000,
+            4 * STEP + OVERLAP + 1,
+            100_000,
+        ] {
+            let s = spans(len, STEP, OVERLAP);
+            assert!(s.len() >= 2, "{len}");
+            assert_eq!(s[0].core.0, 0);
+            assert_eq!(s.last().unwrap().core.1, len);
+            for w in s.windows(2) {
+                assert_eq!(w[0].core.1, w[1].core.0, "{len}: cores meet");
+                assert_eq!(w[0].held.1, (w[0].core.1 + OVERLAP).min(len));
+                assert_eq!(w[1].held.0, w[1].core.0 - OVERLAP);
+            }
+            for t in &s {
+                assert_eq!(t.held.0 % ALIGN, 0, "{len}: {t:?}");
+                assert!(t.held.1 - t.held.0 <= MAX_SIDE, "{len}: {t:?}");
+                assert!(t.held.0 <= t.core.0 && t.core.1 <= t.held.1);
+            }
+        }
+    }
+}

@@ -7304,6 +7304,117 @@ impl App {
         });
     }
 
+    /// [`App::pin_from_editor`] of a picture longer than a pin's layer can be (one bitmap of
+    /// the graphics card, [`MAX_BITMAP_SIDE`]) either way: flattened now, scaled down to fit
+    /// as a clipboard picture is ([`fit_bitmap_side`], on a worker thread) and pinned as one,
+    /// zoomed out to fit the work area, centred where the editor shows it.
+    fn pin_large_from_editor(&mut self, i: usize, src: crate::PinSource, renderer: &Renderer) {
+        let editor = self.editors.get(i).map(Editor::hwnd);
+        let centre = Point {
+            x: (src.shown.left + src.shown.right) / 2,
+            y: (src.shown.top + src.shown.bottom) / 2,
+        };
+        let flat = if crate::editor_window::uses_original_pixels(&src.drawing) {
+            None
+        } else {
+            match snip_render::flatten_image(
+                renderer,
+                &src.picture,
+                &src.image,
+                &src.drawing,
+                Point { x: 0, y: 0 },
+                &Region::Rect(src.part),
+            ) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    error!("editor: cannot pin the picture: {e}");
+                    return;
+                }
+            }
+        };
+        let picture = src.picture;
+        let mb = self.mailbox.clone();
+        let spawned = std::thread::Builder::new()
+            .name("snip-pin-fit".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let fitted = match flat {
+                    Some(b) => fit_bitmap_side(b),
+                    None => fit_bitmap_side_of(&picture),
+                };
+                info!(
+                    ms = ms_since(started),
+                    "editor: large picture scaled down to pin"
+                );
+                mb.send(Event::Call(Box::new(move |app: &mut App| {
+                    app.on_large_editor_pin(editor, fitted, centre);
+                })));
+            });
+        if let Err(e) = spawned {
+            error!("editor: cannot pin the picture: {e}");
+        }
+    }
+
+    /// The scaled-down picture of [`App::pin_large_from_editor`], pinned centred on
+    /// `centre` (kept on its monitor's work area) at the zoom that fits it as a clipboard
+    /// picture's; the editor (`editor`, if still open) says so.
+    fn on_large_editor_pin(&mut self, editor: Option<isize>, bitmap: Bitmap, centre: Point) {
+        if !self.settings.screenshots.pins {
+            return;
+        }
+        let Some(renderer) = self.renderer.clone() else {
+            return;
+        };
+        let (monitor, scale_percent) = snip_win::monitors()
+            .ok()
+            .map(|l| {
+                let m = l.nearest(centre);
+                (m.bounds, m.scale_percent)
+            })
+            .unwrap_or((
+                Rect {
+                    left: centre.x,
+                    top: centre.y,
+                    right: centre.x + 1,
+                    bottom: centre.y + 1,
+                },
+                100,
+            ));
+        let work = snip_render::window::transient::work_area_for(monitor)
+            .ok()
+            .and_then(|(work, _)| work.intersect(&monitor))
+            .unwrap_or(monitor);
+        let (placed, zoom) = clipboard_pin_place(bitmap.size, work, scale_percent);
+        // Centred on the editor's view as far as the work area lets it, not the monitor's.
+        let shown = snip_geometry::pin_size(bitmap.size, zoom);
+        let (w, h) = (shown.w as i32, shown.h as i32);
+        let keep = |c: i32, half: i32, lo: i32, hi: i32, fallback: i32| {
+            if hi - lo < 2 * half {
+                fallback
+            } else {
+                (c - half).clamp(lo, hi - 2 * half)
+            }
+        };
+        let at = Point {
+            x: keep(centre.x, w / 2, work.left, work.right, placed.x),
+            y: keep(centre.y, h / 2, work.top, work.bottom, placed.y),
+        };
+        let id = match self.pins.pin_bitmap_zoomed(&renderer, &bitmap, at, zoom) {
+            Ok(id) => id,
+            Err(e) => {
+                error!("editor: cannot pin the picture: {e}");
+                return;
+            }
+        };
+        info!(pin = id.0, zoom, "editor: pinned, scaled down");
+        if self.settings.screenshots.copied_toast
+            && let Some(e) = self.editors.iter().find(|e| Some(e.hwnd()) == editor)
+        {
+            e.say_pinned();
+        }
+        self.encode_pin_png(id, Arc::new(bitmap));
+    }
+
     /// "Pin to screen" in editor `i` (its More menu, Ctrl+T): its picture as it is now,
     /// drawing and crop in, pinned at 100 % centred where the editor shows it, growing out
     /// of the editor's view; the editor stays. The PNG follows from a read-back.
@@ -7318,6 +7429,10 @@ impl App {
             return;
         };
         let size = src.part.size();
+        if size.w > MAX_BITMAP_SIDE || size.h > MAX_BITMAP_SIDE {
+            self.pin_large_from_editor(i, src, &renderer);
+            return;
+        }
         let at = Point {
             x: (src.shown.left + src.shown.right) / 2 - size.w as i32 / 2,
             y: (src.shown.top + src.shown.bottom) / 2 - size.h as i32 / 2,
@@ -7994,6 +8109,19 @@ fn fit_bitmap_side(b: Bitmap) -> Bitmap {
         "pin: clipboard picture scaled down to fit the graphics card"
     );
     fitted
+}
+
+/// [`fit_bitmap_side`] of a picture shared with its owner: scaled down when it is larger,
+/// else copied. Slow on such a picture: call it off the UI thread.
+fn fit_bitmap_side_of(b: &Bitmap) -> Bitmap {
+    if b.size.w <= MAX_BITMAP_SIDE && b.size.h <= MAX_BITMAP_SIDE {
+        return b.clone();
+    }
+    let max = snip_geometry::Size {
+        w: MAX_BITMAP_SIDE,
+        h: MAX_BITMAP_SIDE,
+    };
+    snip_render::thumbnail(b, max)
 }
 
 /// How much of a monitor's work area a picture pinned from the clipboard may take, each way.
@@ -9529,6 +9657,24 @@ mod tests {
         assert_eq!(long.size, size(16_384, 2));
         let fits = fit_bitmap_side(Bitmap::new(size(16_384, 3)));
         assert_eq!(fits.size, size(16_384, 3));
+    }
+
+    /// An editor's picture too tall for a pin's layer (a scrolling capture's) is pinned
+    /// scaled down the same way, read from the editor's copy without taking it.
+    #[test]
+    fn an_editor_picture_too_tall_for_a_pin_is_scaled_down_from_its_copy() {
+        let size = |w, h| snip_geometry::Size { w, h };
+        let tall = Bitmap::new(size(1280, 30_000));
+        let fitted = fit_bitmap_side_of(&tall);
+        assert_eq!(fitted.size.h, 16_384);
+        assert_eq!(
+            fitted.size.w,
+            (1280.0 * 16_384.0 / 30_000.0f64).round() as u32
+        );
+        assert_eq!(
+            fit_bitmap_side_of(&Bitmap::new(size(40, 30))).size,
+            size(40, 30)
+        );
     }
 
     /// A clipboard picture is pinned centred on the work area at 100 %, or zoomed out to
