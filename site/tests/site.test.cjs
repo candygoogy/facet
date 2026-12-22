@@ -1,5 +1,7 @@
 const assert = require('node:assert/strict');
-const { readFileSync, statSync } = require('node:fs');
+const { createHash } = require('node:crypto');
+const { readFileSync, readdirSync, statSync } = require('node:fs');
+const { brotliDecompressSync } = require('node:zlib');
 const { join } = require('node:path');
 const { test } = require('node:test');
 const { pathToFileURL } = require('node:url');
@@ -69,7 +71,8 @@ test('both pages are discoverable and their local links resolve', () => {
     assert.ok(html.includes('rel="canonical" href="' + canonical + '"'));
     const ids = Array.from(html.matchAll(/\bid="([^"]+)"/g), m => m[1]);
     assert.equal(ids.length, new Set(ids).size);
-    for (const [, ref] of html.matchAll(/(?:src|href|poster)="([^"]+)"/g)) {
+    // The inlined stylesheet has attribute selectors such as a[href="#get"]. They are not links.
+    for (const [, ref] of html.replace(/<style>[\s\S]*?<\/style>/, '').matchAll(/(?:src|href|poster)="([^"]+)"/g)) {
       if (ref.startsWith('https://')) continue;
       const [path, id] = ref.split('#');
       if (path) assert.ok(statSync(join(root, path)).isFile(), path);
@@ -92,18 +95,113 @@ test('both pages are discoverable and their local links resolve', () => {
 
 test('the first view stays light and every demo has both video formats', () => {
   const size = path => statSync(join(root, path)).size;
-  const initial = ['index.html','common.js','site.js','motion.js','style.css',
-    'media/manrope.woff2','media/facet.png','media/shortcut.webp','media/zones.webp'];
+  const fingerprinted = Array.from(read('index.html').matchAll(/["(](assets\/[^")]+)/g), m => m[1]);
+  const initial = ['index.html', ...new Set(fingerprinted), 'media/shortcut.webp','media/zones.webp'];
+  assert.ok(initial.some(path => path.endsWith('.woff2')) && initial.filter(path => path.endsWith('.js')).length === 3);
   assert.ok(initial.reduce((n, path) => n + size(path), 0) < 400 * 1024);
-  assert.ok(size('media/hardware.js') + size('media/three.js') < 3.2 * 1024 * 1024);
+  // motion.js loads the 3D by the names the build gave it.
+  const motion = read(fingerprinted.find(path => path.startsWith('assets/motion.')));
+  const [three, hardware] = Array.from(motion.matchAll(/script\('(assets\/(?:three|hardware)\.[0-9a-f]{10}\.js)'\)/g), m => m[1]);
+  // The mesh codec in motion.js keeps the 3D download near 1.4 MB. Repacking it
+  // in the old delta format would more than double it.
+  assert.ok(size(hardware) < 1.45 * 1024 * 1024);
+  // three.js is built without the shader chunks ShaderMaterial never uses.
+  assert.ok(size(three) < 450 * 1024);
   const demos = Array.from(read('index.html').matchAll(/data-demo="(\w+)"/g), m => m[1]);
   assert.equal(demos.length, 5);
   for (const name of demos) {
+    for (const ext of ['mp4','webm']) {
+      const small = size('media/' + name + '-720.' + ext);
+      assert.ok(small > 50_000 && small < size('media/' + name + '.' + ext) / 2, name + '-720.' + ext);
+    }
+    // The H.264 level a decoder needs, from the avcC box. Older phones stop at 4.2.
+    const level = path => { const bytes = readFileSync(join(root, path)); return bytes[bytes.indexOf('avcC') + 7]; };
+    assert.ok(level('media/' + name + '-720.mp4') <= 32 && level('media/' + name + '.mp4') <= 42, name + ' level');
     for (const ext of ['webp','mp4','webm']) {
       const bytes = size('media/' + name + '.' + ext);
       assert.ok(bytes > 0 && bytes < 2 * 1024 * 1024, name + '.' + ext);
     }
   }
+});
+
+// Characters mapped by a WOFF2 font: decompress the table data and read its cmap.
+function fontCharacters(file) {
+  const font = readFileSync(file);
+  assert.equal(font.toString('latin1', 0, 4), 'wOF2');
+  let at = 48, cmap;
+  const base128 = () => { let n = 0, b; do { b = font[at++]; n = n * 128 + (b & 127); } while (b & 128); return n; };
+  const tables = [];
+  for (let i = font.readUInt16BE(12); i--;) {
+    const flags = font[at++], tag = flags & 63;
+    if (tag === 63) at += 4;
+    const length = base128(), version = flags >> 6;
+    const transformed = tag === 10 || tag === 11 ? version !== 3 : version !== 0;
+    tables.push({tag, length: transformed ? base128() : length});
+  }
+  const data = brotliDecompressSync(font.subarray(at, at + font.readUInt32BE(20)));
+  let offset = 0;
+  for (const table of tables) {
+    if (table.tag === 0) cmap = data.subarray(offset, offset + table.length);
+    offset += table.length;
+  }
+  const chars = new Set();
+  for (let i = 0; i < cmap.readUInt16BE(2); i++) {
+    const sub = cmap.readUInt32BE(8 + i * 8);
+    const format = cmap.readUInt16BE(sub);
+    if (format === 4) {
+      const segments = cmap.readUInt16BE(sub + 6) / 2;
+      for (let s = 0; s < segments; s++) {
+        const word = column => cmap.readUInt16BE(sub + 14 + (column ? 2 : 0) + segments * 2 * column + s * 2);
+        const [end, start, delta, range] = [0, 1, 2, 3].map(word);
+        const at = sub + 16 + segments * 6 + s * 2 + range;
+        for (let c = start; c <= end && c !== 0xffff; c++) {
+          const glyph = range ? cmap.readUInt16BE(at + (c - start) * 2) : c;
+          if (glyph && (glyph + delta) & 0xffff) chars.add(c);
+        }
+      }
+    } else if (format === 12) {
+      for (let g = 0; g < cmap.readUInt32BE(sub + 12); g++) {
+        const group = sub + 16 + g * 12;
+        for (let c = cmap.readUInt32BE(group); c <= cmap.readUInt32BE(group + 4); c++) chars.add(c);
+      }
+    }
+  }
+  return chars;
+}
+
+test('the subset font covers every character the pages and scripts show', () => {
+  const font = fontCharacters(join(root, 'assets', readdirSync(join(root, 'assets')).find(name => name.endsWith('.woff2'))));
+  assert.ok(font.size > 95 && font.size < 200, 'font characters ' + font.size);
+  const scripts = readdirSync(join(root, 'assets')).filter(name => name.endsWith('.js')).map(name => read('assets/' + name));
+  const pages = ['index.html', 'how-we-tested.html'].map(name => read(name)
+    .replace(/<(script|style|svg)\b[\s\S]*?<\/\1>/g, '').replace(/<[^>]+>/g, '')
+    .replace(/&#x([\da-f]+);/gi, (_, code) => String.fromCodePoint(parseInt(code, 16)))
+    .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(code))
+    .replace(/&(\w+);/g, (entity, name) => {
+      const known = {nbsp:'\u00a0', amp:'&', lt:'<', gt:'>', quot:'"', apos:"'", middot:'\u00b7', rarr:'\u2192', copy:'\u00a9'};
+      assert.ok(name in known, 'Add ' + entity + ' to this test');
+      return known[name];
+    }));
+  const missing = new Set([...[...pages, ...scripts].join('')].filter(ch => !/[ \r\n\t]/.test(ch) && !font.has(ch.codePointAt(0))));
+  // The font keeps ASCII and its punctuation and symbols. For other letters, subset the Manrope
+  // variable font again (pyftsubset --flavor=woff2 --layout-features='*') with them included.
+  assert.deepEqual([...missing], []);
+});
+
+test('the packed 3D model decodes to the same triangles', async () => {
+  const source = readFileSync(join(__dirname, '..', 'public', 'motion.js'), 'utf8').replaceAll('\r\n', '\n');
+  const decoder = source.slice(source.indexOf('  function decode64('), source.indexOf('  }\n', source.indexOf('    return parts;\n')) + 4);
+  const window = {DecompressionStream};
+  new Function('window', readFileSync(join(__dirname, '..', 'public', 'media', 'hardware.js'), 'utf8'))(window);
+  const digest = createHash('sha256');
+  class Store { constructor(array) { this.array = array; } }
+  const T = {BufferAttribute:Store, InterleavedBuffer:Store, InterleavedBufferAttribute:Store,
+    BufferGeometry:class { setAttribute(name, {array}) { if (ArrayBuffer.isView(array)) digest.update(array); else digest.update(array.array); }
+      setIndex({array}) { digest.update(array); } }};
+  const parts = await new Function('window', decoder + '\n  return unpack;')(window)(window.facetHardware, T);
+  assert.equal(Object.keys(parts).length, 11);
+  // All 250,337 triangles of this model were compared with the uncompressed original on 2026-12-22.
+  assert.equal(digest.digest('hex'), '367e2aaedb167555cd1624579cdf9612bf7f78be11a14d8a28463277889fdaa1');
 });
 
 for (const engine of [chromium, firefox, webkit]) {
@@ -126,7 +224,7 @@ for (const engine of [chromium, firefox, webkit]) {
       if (stills[id]) {
         await page.waitForFunction(name => {
           const img = document.querySelector('.still img');
-          return img.src.endsWith('/' + name + '.webp') && img.complete && img.naturalWidth > 0;
+          return img.src.endsWith('/' + name + '.webp') && img.currentSrc.includes('/' + name) && img.complete && img.naturalWidth > 0;
         }, stills[id]);
       }
     }
@@ -153,8 +251,9 @@ for (const engine of [chromium, firefox, webkit]) {
   });
 
   test(engine.name() + ' navigation, story, demos and comparison', async t => {
-    // On Windows the headless shell uses software WebGL. Use the actual GPU there.
-    const browser = await engine.launch({headless: engine !== chromium || process.platform !== 'win32'});
+    // The headless shell renders WebGL in software. Chromium's new headless
+    // mode uses the GPU where there is one, without opening a window.
+    const browser = await engine.launch(engine === chromium ? {channel:'chromium'} : {});
     t.after(() => browser.close());
     const page = await browser.newPage({ viewport: {width:440,height:956}, hasTouch:true });
     page.setDefaultTimeout(20000);
@@ -182,6 +281,40 @@ for (const engine of [chromium, firefox, webkit]) {
       return [text.top - box('header').bottom, box('.visual').top - text.bottom];
     });
     for (const gap of space) assert.ok(gap > 10 && gap < 120, 'phone gap ' + gap);
+    // The 3D reaches into the space under a short caption, but not behind its text.
+    const reach = await page.evaluate(() => document.querySelector('.stage article:not([inert]) > :last-child').getBoundingClientRect().bottom
+      - document.querySelector('.visual canvas').getBoundingClientRect().top);
+    assert.ok(reach > -60 && reach < 8, 'canvas starts ' + reach);
+    // Its picture has the canvas's shape. A browser without WebGL keeps the still, in the
+    // same place.
+    if (await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2'))) {
+      await page.waitForSelector('.visual.ready', {state:'attached'});
+      const [drawn, shown] = await page.evaluate(() => {
+        const canvas = document.querySelector('.visual canvas');
+        return [canvas.width / canvas.height, canvas.clientWidth / canvas.clientHeight];
+      });
+      assert.ok(Math.abs(drawn - shown) < .01, 'drawn ' + drawn + ', shown ' + shown);
+    } else {
+      assert.ok(await page.locator('.still img').isVisible());
+    }
+    // The mist ends near the top of the frame over the keys and is above the canvas at the
+    // desk. The later steps sit midway between their caption and the end of the frame.
+    const settled = (mist, middle) => page.waitForFunction(([mist, middle]) => {
+      const box = el => el.getBoundingClientRect();
+      const view = document.querySelector('.visual'), frame = box(view);
+      const style = getComputedStyle(view), raise = parseFloat(style.getPropertyValue('--raise'));
+      const caption = box(document.querySelector('.stage article:not([inert])'));
+      const off = (caption.bottom + frame.bottom + 20) / 2 - (frame.top + frame.height / 2 - raise);
+      return Math.abs(style.getPropertyValue('--mist') - mist) < .001
+        && (middle ? raise > 5 && Math.abs(off) < 1 : raise === 0);
+    }, [mist, middle]);
+    await settled(.08, false);
+    await atStep('desk');
+    await settled(-.2, true);
+    await atStep('select');
+    await settled(-.2, true);
+    await atStep('press');
+    await settled(.08, false);
     await atStep('copied');
     await page.waitForSelector('.visual.copied');
 
@@ -241,6 +374,114 @@ for (const engine of [chromium, firefox, webkit]) {
     assert.deepEqual(errors, []);
   });
 
+  test(engine.name() + ' plays the small demo inline and the full one enlarged, from the same moment', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    // Reduced motion keeps the demo paused, so its moment is exact.
+    const page = await browser.newPage({viewport:{width:390,height:844}, deviceScaleFactor:3, reducedMotion:'reduce'});
+    await page.goto(file('index.html'));
+    const shows = (name, time) => page.waitForFunction(([name, time]) => {
+      const video = document.querySelector('video');
+      return new RegExp('/' + name + '\\.(mp4|webm)$').test(video.currentSrc) && video.paused
+        && video.readyState >= 2 && !video.seeking && Math.abs(video.currentTime - time) < .1
+        && !document.querySelector('.frame');
+    }, [name, time]);
+    await page.locator('.movie').click();
+    await page.waitForFunction(() => document.querySelector('video').currentTime > .3);
+    await page.locator('.movie').click();
+    await page.evaluate(() => { document.querySelector('video').currentTime = 2; });
+    await shows('zones-720', 2);
+    await page.locator('.expand').click();
+    await shows('zones', 2);
+    // Closing keeps the full file already there. The next demo is small again, until it needs more.
+    await page.locator('.expand').click();
+    await shows('zones', 2);
+    await page.locator('[data-demo=pin]').click();
+    await shows('pin-720', 0);
+    await page.setViewportSize({width:1440, height:900});
+    await shows('pin', 0);
+
+    // Commands given while the full file is on its way decide where it starts.
+    await page.setViewportSize({width:390, height:844});
+    for (const [demo, action, time] of [['markup', 'seek', 8.2], ['record', 'replay', 0], ['extractor', 'seek at the first duration', 4.36]]) {
+      await page.locator('[data-demo=' + demo + ']').click();
+      await shows(demo + '-720', 0);
+      await page.evaluate(() => { document.querySelector('video').currentTime = 3; });
+      await shows(demo + '-720', 3);
+      await page.evaluate(action => document.querySelector('video').addEventListener(action === 'seek at the first duration' ? 'durationchange' : 'emptied', function command() {
+        const video = document.querySelector('video');
+        if (action === 'seek at the first duration' && !video.readyState) return;
+        video.removeEventListener('durationchange', command);
+        const seek = document.querySelector('.transport input');
+        if (action === 'replay') {
+          document.querySelector('.replay').click();
+          document.querySelector('.movie').click();
+        } else {
+          seek.value = 800;
+          seek.dispatchEvent(new Event('input'));
+        }
+        video.removeEventListener('emptied', command);
+      }), action);
+      await page.locator('.expand').click();
+      await shows(demo, time);
+      await page.locator('.expand').click();
+    }
+  });
+
+  test(engine.name() + ' plays on when the full demo fails, and waits for Play when both do', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:390,height:844}, deviceScaleFactor:3});
+    page.setDefaultTimeout(10000);
+    // Files whose name matches `broken` are missing. `asked` lists every file the player opens.
+    await page.addInitScript(() => {
+      window.broken = /\/zones\./;
+      window.asked = [];
+      const src = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+      Object.defineProperty(HTMLMediaElement.prototype, 'src', {...src, set(url) {
+        asked.push(url.replace(/.*\/|\.\w+$/g, ''));
+        src.set.call(this, broken.test(url) ? 'media/missing.mp4' : url);
+      }});
+    });
+    await page.goto(file('index.html'));
+    const breakFiles = pattern => page.evaluate(pattern => { broken = new RegExp(pattern); asked.length = 0; }, pattern);
+    const asked = () => page.evaluate(() => asked.splice(0));
+    const plays = (name, from) => page.waitForFunction(([name, from]) => {
+      const video = document.querySelector('video');
+      return video.currentSrc.includes('/' + name + '.') && !video.paused && video.currentTime > from && !document.querySelector('.frame');
+    }, [name, from]);
+    await page.evaluate(() => document.querySelector('#features').scrollIntoView({behavior:'instant'}));
+    await plays('zones-720', 1);
+    await page.locator('.expand').click();
+    await page.waitForFunction(() => asked.length === 3);
+    await plays('zones-720', 1);
+    assert.deepEqual(await asked(), ['zones-720', 'zones', 'zones-720']);
+    // Enlarging again asks for the full file once more.
+    await page.locator('.expand').click();
+    await breakFiles('never');
+    await page.locator('.expand').click();
+    await plays('zones', 1);
+
+    // In a large window, both files of the next demo are missing.
+    await page.locator('.expand').click();
+    await page.setViewportSize({width:1440, height:900});
+    await breakFiles('pin');
+    await page.locator('[data-demo=pin]').click();
+    await page.waitForFunction(() => asked.length === 2 && !document.querySelector('video').dataset.loaded && !document.querySelector('.frame'));
+    assert.deepEqual(await asked(), ['pin', 'pin-720']);
+    for (const width of [1430, 1420]) {
+      await page.setViewportSize({width, height:900});
+      await page.waitForTimeout(100);
+    }
+    assert.deepEqual(await asked(), []);
+    assert.deepEqual(await page.evaluate(() => [document.querySelector('.movie').getAttribute('aria-label'),
+      document.querySelector('.time').textContent, document.querySelector('.transport input').value]), ['Play demonstration', '', '0']);
+    await breakFiles('never');
+    await page.locator('.movie').click();
+    await plays('pin', .2);
+    assert.deepEqual(await asked(), ['pin']);
+  });
+
   test(engine.name() + ' keeps the download section still as FAQ answers change', async t => {
     const browser = await engine.launch();
     t.after(() => browser.close());
@@ -272,6 +513,48 @@ for (const engine of [chromium, firefox, webkit]) {
   });
 }
 
+test('losing the GPU while the 3D is built keeps the still, and the 3D returns with it', async t => {
+  const browser = await chromium.launch({channel:'chromium'});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:1440,height:900}});
+  await page.addInitScript(() => {
+    // Lose the context in the first pause after the renderer exists.
+    const create = WebGL2RenderingContext.prototype.createTexture;
+    let gl;
+    WebGL2RenderingContext.prototype.createTexture = function() { gl ??= this; return create.call(this); };
+    scheduler.yield = async () => {
+      await new Promise(resolve => setTimeout(resolve));
+      if (!gl || window.gpu) return;
+      window.gpu = gl.getExtension('WEBGL_lose_context');
+      gpu.loseContext();
+      await new Promise(resolve => setTimeout(resolve, 100));
+    };
+  });
+  await page.goto(file('index.html'));
+  if (!await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2'))) return t.skip('no WebGL');
+  await page.waitForFunction(() => window.gpu);
+  await page.waitForTimeout(1500);
+  assert.equal(await page.locator('.still img').evaluate(img => getComputedStyle(img).visibility), 'visible');
+  assert.equal(await page.locator('.visual.ready').count(), 0);
+  await page.evaluate(() => gpu.restoreContext());
+  await page.locator('.visual.ready').waitFor({state:'attached'});
+});
+
+test('the opening still fits the space it gets', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  for (const [width, height, deviceScaleFactor, name] of [[390,844,3,'shortcut-1200'], [844,390,2,'shortcut-1200'],
+    [1920,1080,1,'shortcut-1200'], [1920,1080,2,'shortcut']]) {
+    const page = await browser.newPage({viewport:{width,height}, deviceScaleFactor, reducedMotion:'reduce'});
+    const images = [];
+    page.on('request', request => { if (/\/shortcut(-1200)?\.webp$/.test(request.url())) images.push(request.url().split('/').pop()); });
+    await page.goto(file('index.html'));
+    assert.equal(await page.locator('.still img').evaluate(img => img.currentSrc.split('/').pop()), name + '.webp', width + ' px');
+    assert.deepEqual([...new Set(images)], [name + '.webp']);
+    await page.close();
+  }
+});
+
 test('reduced motion skips the 3D bundle and autoplay', async t => {
   const browser = await chromium.launch();
   t.after(() => browser.close());
@@ -284,5 +567,5 @@ test('reduced motion skips the 3D bundle and autoplay', async t => {
   await page.locator('nav a[href="#features"]').click();
   await page.locator('video').waitFor();
   assert.ok(await page.locator('video').evaluate(el => el.paused));
-  assert.deepEqual(requests.filter(u => /\/(hardware|three)\.js$/.test(new URL(u).pathname)), []);
+  assert.deepEqual(requests.filter(u => /\/(hardware|three)\./.test(new URL(u).pathname)), []);
 });

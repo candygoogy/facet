@@ -20,12 +20,47 @@ let currentDemo = demos[0];
 
 function asset(path) { return path; }
 
-function loadDemo() {
-  if (video.dataset.loaded === currentDemo.dataset.demo) return;
+// Where the player is small, a 1280 px copy of the demo looks the same. The full file takes
+// over at the same moment when the player is enlarged or the window grows. If it fails, the
+// copy plays on.
+let fullSize, fullFailed, resumeAt = 0;
+
+// The place in the demo from 0 to 1. While a file is on its way, the place to start it from.
+function position() {
+  return video.readyState ? video.currentTime / video.duration : resumeAt;
+}
+
+function moveTo(place) {
+  resumeAt = video.readyState ? 0 : place;
+  if (video.readyState) video.currentTime = place * video.duration;
+}
+
+function openDemo(full, place) {
+  fullSize = full;
+  resumeAt = place;
   video.dataset.loaded = currentDemo.dataset.demo;
   video.preload = 'metadata';
-  video.src = asset('media/' + currentDemo.dataset.demo + '.' + format);
+  video.src = asset('media/' + currentDemo.dataset.demo + (full ? '.' : '-720.') + format);
 }
+
+function loadDemo() {
+  const loaded = video.dataset.loaded === currentDemo.dataset.demo;
+  const full = !fullFailed && (theater.open || video.clientWidth * devicePixelRatio > 1280);
+  if (loaded && (fullSize || !full)) return;
+  if (loaded) coverVideo(true);
+  openDemo(full, loaded ? position() : 0);
+}
+
+function resizeDemo() {
+  if (video.dataset.loaded) loadDemo();
+  syncPlayback();
+}
+new ResizeObserver(resizeDemo).observe(video);
+
+video.onloadedmetadata = () => {
+  if (resumeAt) video.currentTime = resumeAt * video.duration;
+  resumeAt = 0;
+};
 
 function startVideo() {
   loadDemo();
@@ -47,11 +82,11 @@ function stamp(seconds) {
 }
 
 function progress() {
-  if (!Number.isFinite(video.duration) || !video.duration) return;
-  const position = Math.round(video.currentTime / video.duration * seek.max);
-  if (position !== seek.valueAsNumber) {
-    seek.value = position;
-    seek.style.setProperty('--played', position / 10 + '%');
+  if (!Number.isFinite(video.duration) || !video.duration || resumeAt) return;
+  const played = Math.round(video.currentTime / video.duration * seek.max);
+  if (played !== seek.valueAsNumber) {
+    seek.value = played;
+    seek.style.setProperty('--played', played / 10 + '%');
   }
   const time = stamp(video.currentTime) + ' / ' + stamp(video.duration);
   if (clock.textContent !== time) {
@@ -62,7 +97,7 @@ function progress() {
 
 one('.replay').onclick = () => {
   loadDemo();
-  video.currentTime = 0;
+  moveTo(0);
   autoPlay = true;
   syncPlayback();
 };
@@ -79,7 +114,7 @@ seek.onpointerleave = seek.onpointercancel = () => {
 };
 seek.oninput = () => {
   seek.style.setProperty('--played', seek.value / 10 + '%');
-  if (Number.isFinite(video.duration)) video.currentTime = video.duration * seek.value / seek.max;
+  if (video.dataset.loaded) moveTo(seek.value / seek.max);
 };
 video.ontimeupdate = video.ondurationchange = progress;
 let frame;
@@ -109,8 +144,8 @@ function clearCover() {
   cover = fade = null;
 }
 
-function coverVideo() {
-  if (reduced.matches || video.readyState < 2 || (cover && !fade)) return;
+function coverVideo(sameDemo) {
+  if ((reduced.matches && !sameDemo) || video.readyState < 2 || (cover && !fade)) return;
   const snapshot = document.createElement('canvas');
   snapshot.className = 'frame';
   snapshot.width = Math.min(video.videoWidth, video.clientWidth * devicePixelRatio);
@@ -129,6 +164,7 @@ function coverVideo() {
 
 function revealDemo() {
   if (!cover || fade) return;
+  if (reduced.matches) return clearCover();
   fade = cover.animate([{opacity:1},{opacity:0}], {
     duration:340, easing:'cubic-bezier(.36,0,.2,1)', fill:'forwards'
   });
@@ -148,16 +184,35 @@ function showPoster() {
   poster.decode().then(done, done);
 }
 
-video.onloadeddata = () => requestAnimationFrame(() => {
-  if (video.readyState >= 2) revealDemo();
+video.onloadeddata = video.onseeked = () => requestAnimationFrame(() => {
+  if (video.readyState >= 2 && !video.seeking) revealDemo();
 });
-video.onerror = showPoster;
+video.onerror = () => {
+  if (fullSize) {
+    fullFailed = true;
+    openDemo(false, position());
+    syncPlayback();
+    return;
+  }
+  // Nothing to play: back to the poster, as before the first Play. The next one asks again.
+  autoPlay = fullFailed = false;
+  delete video.dataset.loaded;
+  video.removeAttribute('src');
+  video.load();
+  control(movie, 'play', 'Play demonstration');
+  seek.value = 0;
+  seek.style.setProperty('--played', '0%');
+  clock.textContent = '';
+  seek.removeAttribute('aria-valuetext');
+  showPoster();
+};
 
 for (const button of demos) {
   button.onclick = () => {
     if (currentDemo === button) return;
     coverVideo();
     currentDemo = button;
+    fullFailed = false;
     for (const other of demos) other.setAttribute('aria-pressed', other === button);
     video.poster = asset('media/' + button.dataset.demo + '.webp');
     video.setAttribute('aria-label', button.querySelector('span').textContent);
@@ -174,8 +229,9 @@ expand.onclick = () => {
   theater.append(reel);
   expand.setAttribute('aria-label', 'Close enlarged demonstration');
   theater.showModal();
+  fullFailed = false;
   expand.focus({preventScroll:true});
-  syncPlayback();
+  resizeDemo();
 };
 theater.onclick = event => {
   if (event.target === theater) theater.close();

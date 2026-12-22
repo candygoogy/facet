@@ -1,8 +1,15 @@
 // Produce the static site without network access. The workflow supplies a
 // published release. A local checkout can be built from the README alone.
-const {cpSync, readFileSync, writeFileSync} = require('node:fs');
-const {join} = require('node:path');
+const {createHash} = require('node:crypto');
+const {mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync} = require('node:fs');
+const {dirname, join} = require('node:path');
 const read = file => readFileSync(join(__dirname, file), 'utf8');
+
+// These files get a name made from their content, so they can be cached for a year.
+// motion.js names the two 3D scripts, so it comes after them. Scripts refer to
+// everything else in media/ by its plain name, which stays revalidated.
+const fingerprinted = ['media/three.js', 'media/hardware.js', 'common.js', 'site.js', 'motion.js',
+  'media/manrope.woff2', 'media/facet.png', 'media/facet.ico'];
 
 function releaseData(readme, published) {
   let release, sizeLabel = '';
@@ -74,6 +81,22 @@ function benchmarkData(readme) {
   };
 }
 
+function fingerprint(path, bytes) {
+  const name = path.split('/').pop();
+  const dot = name.lastIndexOf('.');
+  const hash = createHash('sha256').update(bytes).digest('hex').slice(0, 10);
+  return 'assets/' + name.slice(0, dot) + '.' + hash + name.slice(dot);
+}
+
+// Replace every quoted or url() reference to a file and count the replacements.
+function relink(text, from, to, used) {
+  const pattern = new RegExp('(["\'(])' + from.replace(/[.]/g, '\\.') + '(?=["\')])', 'g');
+  return text.replace(pattern, (_, quote) => {
+    used.add(from);
+    return quote + to;
+  });
+}
+
 function render(readme, published) {
   const data = {...releaseData(readme, published), ...benchmarkData(readme)};
   data.comparisonNote = data.tested === data.release ? '' : ' The current download is Facet ' + data.release + '.';
@@ -87,11 +110,53 @@ function render(readme, published) {
   return pages;
 }
 
+// Every file of the built site, by served path. deploy.mjs checks the artifact against this.
+function site(readme, published) {
+  const pub = join(__dirname, 'public');
+  const files = new Map();
+  for (const entry of readdirSync(pub, {recursive:true, withFileTypes:true})) {
+    if (!entry.isFile()) continue;
+    const path = join(entry.parentPath, entry.name).slice(pub.length + 1).replaceAll('\\', '/');
+    files.set(path, readFileSync(join(pub, path)));
+  }
+  const renamed = new Map();
+  const used = new Set();
+  for (const path of fingerprinted) {
+    let bytes = files.get(path);
+    if (!bytes) throw Error('Missing ' + path);
+    if (path === 'motion.js') {
+      let text = bytes.toString('utf8');
+      for (const [from, to] of renamed) text = relink(text, from, to, used);
+      bytes = Buffer.from(text);
+    }
+    files.delete(path);
+    renamed.set(path, fingerprint(path, bytes));
+    files.set(renamed.get(path), bytes);
+  }
+  // The stylesheet goes into each page, one request fewer before the first paint.
+  // The content security policy allows the block by its hash.
+  const font = 'media/manrope.woff2';
+  const css = relink(files.get('style.css').toString('utf8'), font, renamed.get(font), used).replaceAll('\r\n', '\n').trimEnd();
+  files.delete('style.css');
+  const link = '<link rel="stylesheet" href="style.css">';
+  for (let [name, html] of Object.entries(render(readme, published))) {
+    if (html.split(link).length !== 2) throw Error('Expected one stylesheet link in ' + name);
+    html = html.replace(link, () => '<style>' + css + '</style>');
+    for (const [from, to] of renamed) html = relink(html, from, to, used);
+    files.set(name, Buffer.from(html));
+  }
+  for (const path of renamed.keys()) if (!used.has(path)) throw Error('Nothing refers to ' + path);
+  return files;
+}
+
 if (require.main === module) {
   const file = process.env.FACET_RELEASE_FILE;
-  const pages = render(read('../README.md'), file ? JSON.parse(readFileSync(file, 'utf8')) : undefined);
+  const files = site(read('../README.md'), file ? JSON.parse(readFileSync(file, 'utf8')) : undefined);
   const dist = join(__dirname, 'dist');
-  cpSync(join(__dirname, 'public'), dist, {recursive:true});
-  for (const [file, html] of Object.entries(pages)) writeFileSync(join(dist, file), html);
+  rmSync(dist, {recursive:true, force:true});
+  for (const [path, bytes] of files) {
+    mkdirSync(dirname(join(dist, path)), {recursive:true});
+    writeFileSync(join(dist, path), bytes);
+  }
 }
-module.exports = {render, releaseData, benchmarkData};
+module.exports = {render, site, releaseData, benchmarkData};
