@@ -350,7 +350,44 @@ fn full_screen_quick_markup_over_control_sets_arrow_and_logs_it() {
     PTR.set(Some(toolbar_center));
     CURSORS.with(|v| v.borrow_mut().clear());
     show_grey(&mut overlay, &layout, Mode::FullScreen, true);
-    assert_eq!(CURSORS.with(|v| v.borrow().last().copied()), Some(arrow));
+    assert_eq!(CURSORS.with(|v| v.borrow().clone()), vec![arrow]);
+    assert_eq!(overlay.state.borrow().cursor_set.get(), Some(Shape::Arrow));
+    assert_eq!(
+        overlay.state.borrow().shown_pointer,
+        Some(Some(Shape::Arrow))
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn a_pointer_that_moved_while_the_overlay_opened_gets_the_shape_of_where_it_is() {
+    thread_local! {
+        static CALLS: Cell<u32> = const { Cell::new(0) };
+        static BAR_Y: Cell<i32> = const { Cell::new(0) };
+    }
+    /// On the canvas at first, then at the monitor's middle top, on the capture bar.
+    fn moving_pointer() -> Option<Point> {
+        let n = CALLS.replace(CALLS.get() + 1);
+        Some(if n == 0 {
+            Point { x: 100, y: 300 }
+        } else {
+            Point {
+                x: 320,
+                y: BAR_Y.get(),
+            }
+        })
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    let bar = overlay.state.borrow().session.as_ref().unwrap().bar.rect;
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+
+    BAR_Y.set((bar.top + bar.bottom) / 2);
+    CALLS.set(0);
+    overlay.state.borrow_mut().pointer_now = moving_pointer;
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
     assert_eq!(overlay.state.borrow().cursor_set.get(), Some(Shape::Arrow));
     assert_eq!(
         overlay.state.borrow().shown_pointer,

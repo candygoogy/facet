@@ -5130,10 +5130,12 @@ impl State {
             // `SetWindowPos` and `foreground_on_helper` (suspected cause of 6 to 17 ms
             // `set_cursor_ms` spikes in logs). Once Windows hands the pointer to the overlay,
             // the thread queue already holds our shape, and `WM_SETCURSOR` updates it on
-            // subsequent moves.
-            let cursor_at = Instant::now();
-            let _ = self.prime_initial_cursor(cursor, mode, reach);
-            set_cursor_ms = snip_capture::ms(cursor_at.elapsed());
+            // subsequent moves. Left until after the first frame where that decides the shape.
+            if !self.first_frame_sets_shape(mode) {
+                let cursor_at = Instant::now();
+                let _ = self.set_cursor_at(cursor);
+                set_cursor_ms = snip_capture::ms(cursor_at.elapsed());
+            }
             let mut shell_anim = shell_before.and_then(|_| {
                 snip_win::suppress_client_area_animation().map(ShellAnimHold::while_dismissing)
             });
@@ -5334,10 +5336,10 @@ impl State {
         {
             let present = self.presenting;
             let painted = presented.saturating_duration_since(paint_from);
-            // If the initial hit test could not settle before priming (for example a toolbar
-            // placed under a stationary pointer by `first_outcome`, or an initial pointer read
-            // that failed), make one narrow correction here only when the shape differs.
-            let final_cursor = cursor.or_else(|| (self.pointer_now)());
+            // The shape for where the pointer is by now, only when it differs from the one set:
+            // it may have moved since the show began, and the first frame's selection may have
+            // put a handle or a toolbar under it ([`State::first_frame_sets_shape`]).
+            let final_cursor = (self.pointer_now)().or(cursor);
             if let Some(shape) = self.shape_at(final_cursor)
                 && self.cursor_set.get() != Some(shape)
             {
@@ -5346,10 +5348,8 @@ impl State {
                 set_cursor_ms += snip_capture::ms(fix_at.elapsed());
             }
             let bars_at = Instant::now();
-            // The thread's cursor shape was primed before `SetWindowPos` and the foreground
-            // switch (with at most one narrow correction above when needed); its log line
-            // (two more pointer reads) waits for the posted bars message and names the shape
-            // last applied.
+            // Its log line (two more pointer reads) waits for the posted bars message and
+            // names the shape last applied.
             self.shown_pointer = Some(self.cursor_set.get());
             // Now the windows show: made ahead, the menu's first frame and the toolbar's do
             // not wait for their backdrops. In live sessions defer this via a posted message
@@ -9368,34 +9368,14 @@ impl State {
         self.apply_cursor(shape)
     }
 
-    /// Primes the thread cursor before `SetWindowPos`. For `Mode::FullScreen` sessions that
-    /// keep their selection standing (Quick markup, combined capture, or classic Record with
-    /// Start bar), resolves the monitor selection handle ahead of priming without mutating
-    /// `Session::selection` or changing copy, recording or focus order.
-    fn prime_initial_cursor(&self, cursor: Option<Point>, mode: Mode, reach: i32) -> Option<Shape> {
-        let prospective_handle = (mode == Mode::FullScreen)
-            .then_some(cursor)
-            .flatten()
-            .and_then(|p| {
-                let s = self.session.as_ref()?;
-                let keeps = s.keeps_selection()
-                    || matches!(
-                        s.mode,
-                        SessionMode::Record {
-                            instant_record: false,
-                            ..
-                        }
-                    );
-                if !keeps || s.is_picker() || s.is_extractor() || s.selection.region().is_some() {
-                    return None;
-                }
-                let mut preview =
-                    Selection::new(Mode::FullScreen, self.layout.clone(), Vec::new(), reach);
-                preview.on_pointer(Pointer::Move(p));
-                preview.handle_at(p)
-            });
-        let shape = self.shape_at_with_handle(cursor, prospective_handle)?;
-        self.apply_cursor(shape)
+    /// Whether the first frame's selection can change the pointer's shape: Full Screen with
+    /// a selection that stays (Quick markup, combined capture, Record's Start bar) selects
+    /// the monitor under the pointer then, which brings its handles and its toolbar.
+    fn first_frame_sets_shape(&self, mode: Mode) -> bool {
+        mode == Mode::FullScreen
+            && self.session.as_ref().is_some_and(|s| {
+                s.keeps_selection() || matches!(s.mode, SessionMode::Record { .. })
+            })
     }
 
     fn apply_cursor(&self, shape: Shape) -> Option<Shape> {
@@ -9437,14 +9417,6 @@ impl State {
 
     /// The pointer's shape at `p` (`None`: unknown), `None` when the overlay is closed.
     fn shape_at(&self, p: Option<Point>) -> Option<Shape> {
-        self.shape_at_with_handle(p, None)
-    }
-
-    fn shape_at_with_handle(
-        &self,
-        p: Option<Point>,
-        prospective_handle: Option<Handle>,
-    ) -> Option<Shape> {
         use crate::markup::LabelCursor;
         let s = self.session.as_ref()?;
         if let Some(cursor) = s.markup.held_label_cursor() {
@@ -9457,7 +9429,7 @@ impl State {
         let handle = if on_controls || s.is_picker() {
             None
         } else {
-            prospective_handle.or_else(|| p.and_then(|p| s.selection.handle_at(p)))
+            p.and_then(|p| s.selection.handle_at(p))
         };
         // With a drawing tool the inside of the selection draws: the arrow shows where ink
         // lands (its tip). With something drawn the inside does not move: the arrow too.
