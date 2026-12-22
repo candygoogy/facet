@@ -1493,6 +1493,18 @@ impl BarAnimations {
         self.bar.show_at_once(bar);
     }
 
+    /// Starts `bar`'s entrance as if it began at `since` (typically one compositor refresh
+    /// before Frame 1, matching the dim's head start) so the first presented frame already
+    /// paints the bar's first visible step instead of a blank 0%-opacity frame.
+    pub fn bar_enter_from(&mut self, bar: &Bar, since: Instant) {
+        self.bar.update(Some(bar), since);
+    }
+
+    /// Whether the main bar is currently playing its entrance animation at `now`.
+    pub fn bar_entering(&self, now: Instant) -> bool {
+        self.bar.live(now).is_some()
+    }
+
     /// The bar goes away (`away`) at `now`, or comes back: it leaves as a bar leaves (a
     /// fade and a slide up over [`CLOSE`]), gone for input at once, and comes back with its
     /// entrance, from where it got to if it was still fading out (the overlay's capture bar
@@ -2108,6 +2120,36 @@ mod tests {
         assert!(a.running(now + Duration::from_millis(82)));
         assert_eq!(a.motion(now + Duration::from_millis(83)), Motion::SETTLED);
         assert!(!a.running(now + Duration::from_millis(83)));
+    }
+
+    #[test]
+    fn bar_enter_from_begins_one_refresh_earlier_on_the_same_curve() {
+        let now = Instant::now();
+        let frame = Duration::from_nanos(1_000_000_000 / 240);
+        let b = picker_bar();
+        let mut a = BarAnimations::new(true);
+        let since = now - frame;
+        a.bar_enter_from(&b, since);
+        // Subsequent `update` at `now` keeps `since` intact.
+        a.update(&b, None, now);
+        let first = a.motion(now).bar_entrance.expect("still entering on Frame 1");
+        assert!(first.opacity > 0.04 && first.opacity < 0.06, "{first:?}");
+        assert!(first.slide > 0.1 && first.slide < 0.25, "{first:?}");
+        assert!(a.bar_entering(now));
+        // Matches a normal entrance started at `since` at every sample.
+        let mut normal = BarAnimations::new(true);
+        normal.update(&b, None, since);
+        for ms in [0u64, 4, 20, 41, 78, 83] {
+            let t = now + Duration::from_millis(ms);
+            assert_eq!(a.motion(t).bar_entrance, normal.motion(t).bar_entrance);
+        }
+        assert!(!a.bar_entering(now + Duration::from_millis(83)));
+
+        // Animations off still settles immediately.
+        let mut off = BarAnimations::new(false);
+        off.bar_enter_from(&b, since);
+        assert_eq!(off.motion(now).bar_entrance, None);
+        assert!(!off.bar_entering(now));
     }
 
     #[test]

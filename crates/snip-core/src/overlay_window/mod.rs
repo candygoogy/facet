@@ -26,8 +26,8 @@ use snip_render::{
     ControlId, ControlState, CopiedCheck, DIM_DARK_CENTER, FlyoutLooks, Footprint, Image, Layers,
     LensMotion, LensZoom, MarkupView, MenuKey, Motion, OverlayView, Presence, RecordAction,
     Renderer, START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations, SnapGuides, TIP, Target,
-    Tooltip, capture_bar, dim_for_theme, extractor_bar, prepare_flyout, prepare_overlay_with,
-    warm_up,
+    Tooltip, capture_bar, color_picker_bar_for, dim_for_theme, extractor_bar, prepare_flyout,
+    prepare_overlay_with, warm_up,
 };
 use snip_settings::{MagnifierMode, PickerCopyFormat, RectangleZones, ZonesLight};
 use snip_text::QR_TEXT_COPIED;
@@ -2149,6 +2149,10 @@ struct Session {
     /// One-refresh display scanout lead applied when sampling [`Session::marks_motion`] so
     /// the first presented frame after a Window-mode hover switch already moves visibly.
     marks_lead: Duration,
+    /// One compositor refresh of the bar's monitor (clamped to 2..=16.67 ms): used as a
+    /// one-refresh head start for the key-opened picker bar and magnifier so Frame 1 shows
+    /// their first visible step instead of a blank 0%-opacity frame.
+    frame_period: Duration,
     /// Last display timestamp painted for [`Session::marks_motion`], keeping sub-refresh
     /// retargets strictly continuous with what was just presented, and the frame turn
     /// ([`State::frame_turns`]) it was painted in ([`paint::marks_times`]).
@@ -2372,6 +2376,13 @@ impl Session {
     /// to ([`Picker::can_return`]).
     fn picker_by_key(&self) -> bool {
         self.picker().is_some_and(|p| !p.can_return)
+    }
+
+    /// Whether this session is currently playing its opening entrance: either the dim's
+    /// entrance (`Stage::Entering`) or a key-opened picker's bar entrance.
+    fn entering(&self, now: Instant) -> bool {
+        matches!(self.stage, Stage::Entering { .. })
+            || (self.picker_by_key() && self.motion.bar_entering(now))
     }
 
     /// Mutable access to the active colour picker, if any.
@@ -4783,6 +4794,13 @@ impl State {
         let freeze_notes = frozen.notes();
         let bar = match extractor {
             Some(o) => extractor_bar(&monitor, o.auto_copy, o.remove_line_breaks, false, false),
+            None if picker => color_picker_bar_for(
+                &monitor,
+                [0; 4],
+                self.picker_format,
+                self.picker_copy_on_click,
+                false,
+            ),
             None => capture_bar(
                 &monitor,
                 mode,
@@ -4902,15 +4920,18 @@ impl State {
         let ctrl_at_open = (self.ctrl_now)();
         self.mouse_ctrl = ctrl_at_open;
         let monitor_hz = self.monitor_hz;
-        let marks_lead = self
+        let bar_refresh = self
             .windows
             .get_mut(bar_window)
             .and_then(|w| w.refresh_hz(monitor_hz))
             .filter(|hz| hz.is_finite() && *hz > 0.0)
-            .map_or(Duration::from_micros(4_167), |hz| {
-                Duration::from_secs_f64(1.0 / hz)
-                    .clamp(Duration::from_micros(2_000), Duration::from_micros(5_000))
-            });
+            .map(|hz| Duration::from_secs_f64(1.0 / hz));
+        let marks_lead = bar_refresh.map_or(Duration::from_micros(4_167), |d| {
+            d.clamp(Duration::from_micros(2_000), Duration::from_micros(5_000))
+        });
+        let frame_period = bar_refresh.map_or(Duration::from_micros(4_167), |d| {
+            d.clamp(Duration::from_micros(2_000), Duration::from_micros(16_667))
+        });
         self.session = Some(Session {
             selection: Selection::new(mode, self.layout.clone(), windows, reach),
             frozen: Some(frozen),
@@ -4988,6 +5009,7 @@ impl State {
                 m
             },
             marks_lead,
+            frame_period,
             last_marks_at: None,
             flyout_looks: FlyoutLooks::new(animating),
             dark,
@@ -9623,9 +9645,8 @@ impl State {
     /// [`paints_first`] (`xtask smooth` 2026-12-11: entrances with a gap over 6.5 ms 34 and
     /// 28 of 49 this way, 32 and 36 without).
     fn entrance_paints_first(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| matches!(s.stage, Stage::Entering { .. }))
+        let now = Instant::now();
+        self.session.as_ref().is_some_and(|s| s.entering(now))
             && self.windows.iter().any(|w| w.stale && w.image.is_some())
             && !(self.input_waiting)()
     }
@@ -9657,10 +9678,8 @@ impl State {
     /// before it. With nothing waiting, only the pointer is read. Not during a drag, whose
     /// frames come at the loop's frame signals only ([`State::frame_driven`]).
     pub(super) fn entrance_pointer_first(&mut self) {
-        let entering = self
-            .session
-            .as_ref()
-            .is_some_and(|s| matches!(s.stage, Stage::Entering { .. }));
+        let now = Instant::now();
+        let entering = self.session.as_ref().is_some_and(|s| s.entering(now));
         if !entering || self.frame_driven() {
             return;
         }

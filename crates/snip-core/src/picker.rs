@@ -25,7 +25,7 @@
 //! The editor shows the same bar for its colour picker; the functions at the end run it in
 //! both windows.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use snip_capture::{Frozen, Readback, start_read};
 use snip_geometry::{Bitmap, Layout, Point, Rect, Region, Selection};
@@ -96,6 +96,9 @@ pub(crate) struct Picker {
     /// The magnifier's first appearance: opened by its key it fades in ([`LOUPE`]); from
     /// More tools it rides the dim's fade and shows at once.
     entrance: Presence,
+    /// One compositor refresh of the bar's monitor: used as a one-refresh head start for
+    /// the key-opened magnifier's fade-in so the frame its pixels arrive already paints it.
+    frame_period: Duration,
 }
 
 impl Picker {
@@ -136,6 +139,7 @@ impl Picker {
             at: None,
             can_return: true,
             entrance: Presence::shown_at_once(LOUPE, false),
+            frame_period: Duration::ZERO,
         }
     }
 
@@ -146,6 +150,7 @@ impl Picker {
     /// from the frame they come in by ([`Picker::poll`]). Off, they are waited for and it
     /// shows in the first frame. The whole desktop's are asked for once the first frame is
     /// out ([`Picker::presented`]).
+    #[allow(clippy::too_many_arguments, reason = "internal key-opened picker state")]
     pub(crate) fn by_key(
         frozen: &Frozen,
         layout: &Layout,
@@ -154,12 +159,14 @@ impl Picker {
         format: ColorFormat,
         at: Option<Point>,
         animations: bool,
+        frame_period: Duration,
     ) -> Picker {
         let around = at.and_then(|at| start_around(frozen, layout, at).map(|a| (at, a)));
         let mut picker = Picker {
             around,
             can_return: false,
             entrance: Presence::new(LOUPE, animations),
+            frame_period,
             ..Picker::with(layout, capture_bar, blank, format, Pixels::Later)
         };
         if !animations {
@@ -308,7 +315,10 @@ impl Picker {
         let changed = next != self.shown;
         if self.shown.is_none() && next.is_some() {
             // Its first appearance only: set again while shown, it stays as it is.
-            self.entrance.set(true, Instant::now());
+            // Start one refresh earlier so the frame its pixels arrive already paints it.
+            let now = Instant::now();
+            let since = now.checked_sub(self.frame_period).unwrap_or(now);
+            self.entrance.set(true, since);
         }
         if let Some((_, cells)) = &next {
             let c = centre(cells);

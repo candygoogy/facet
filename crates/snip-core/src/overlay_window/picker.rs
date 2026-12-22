@@ -138,6 +138,7 @@ impl State {
                 self.picker_format,
                 pointer,
                 s.animations,
+                s.frame_period,
             );
             s.mode = SessionMode::Picker {
                 picker: Box::new(picker),
@@ -147,7 +148,6 @@ impl State {
             s.stage = Stage::Settled;
             s.picker_dim = None;
         }
-        self.picker_bar();
         let Some(s) = &mut self.session else { return };
         let at = pointer.filter(|p| !over_capture_bar(s, *p));
         if let Some((picker, frozen)) = s.picker_and_frozen() {

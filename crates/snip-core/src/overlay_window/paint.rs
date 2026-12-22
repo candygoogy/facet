@@ -244,8 +244,13 @@ impl State {
             // The capture bar leaves during a selection drag and while Quick markup's toolbar
             // has taken over; then it enters again.
             s.motion.set_bar_away(bar_away(s), now);
-            if !s.motion.bar_showing() && !s.motion.bar_left() && !s.picker_by_key() {
-                s.motion.bar_at_once(&s.bar);
+            if !pictures_only && !s.motion.bar_showing() && !s.motion.bar_left() {
+                if s.picker_by_key() {
+                    let since = now.checked_sub(s.frame_period).unwrap_or(now);
+                    s.motion.bar_enter_from(&s.bar, since);
+                } else {
+                    s.motion.bar_at_once(&s.bar);
+                }
             }
             let flyout = s.markup.flyout.as_ref().filter(|_| !picking);
             s.motion.set_flyout(flyout, now);
@@ -269,8 +274,10 @@ impl State {
             let start_gliding = s.markup.step_start_glide(now, s.motion.enabled());
             s.motion
                 .set_toolbar(s.markup.shown_toolbar().filter(|_| !picking), now);
-            s.motion
-                .update(&s.bar, s.markup.shown_toolbar().filter(|_| !picking), now);
+            if !pictures_only {
+                s.motion
+                    .update(&s.bar, s.markup.shown_toolbar().filter(|_| !picking), now);
+            }
             // The lens while selecting follows its pixel with no easing; it grows out of it
             // and back, and zooms.
             s.lens.show(lens_at, now);

@@ -924,3 +924,66 @@ fn a_move_before_the_desktop_s_pixels_are_in_reads_around_its_point() {
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
 }
+
+/// Opened by its key with animations on, the picker bar starts one refresh into its
+/// entrance so Frame 1 actually draws the bar (opacity > 0, never a wasted blank frame),
+/// its entrance paints ahead of queued non-input messages, and the magnifier starts one
+/// refresh into its fade-in on the frame its 11 x 11 pixels arrive.
+#[test]
+fn the_key_opened_picker_paints_its_bar_on_the_first_frame_and_prioritizes_its_entrance() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
+    let frozen = pattern_frozen(&mut overlay, &layout);
+    overlay.set_picker_options(true, PickerCopyFormat::Hex);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.pointer_now = || Some(Point { x: 300, y: 200 });
+        // Pin a 60 Hz refresh (16.67 ms head start) so `t_before` captured before
+        // `show_picker` stays strictly after `since = T_frame1 - frame_period` even in
+        // unoptimized debug builds, proving `since` was backdated before Frame 1.
+        state.monitor_hz = |_| Some(60.0);
+        for w in &mut state.windows {
+            w.refresh_hz = None;
+        }
+    }
+    let t_before = Instant::now();
+    overlay.show_picker(frozen, Activation::Focused).unwrap();
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        let e = s
+            .motion
+            .motion(t_before)
+            .bar_entrance
+            .expect("key-opened picker bar must still animate its entrance");
+        assert!(
+            e.opacity > 0.0 && e.opacity < 0.5,
+            "Frame 1 must already have visible bar opacity (not 0.0): {e:?}"
+        );
+        assert!(
+            e.slide > 0.0 && e.slide < 1.0,
+            "Frame 1 must already have started sliding: {e:?}"
+        );
+        assert!(
+            state.entrance_paints_first(),
+            "key-opened picker entrance must paint ahead of queued messages"
+        );
+    }
+    let appeared = |o: &Overlay| {
+        let state = o.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        picker.view(Instant::now()).is_some()
+    };
+    assert!(run_until(&mut overlay, Duration::from_secs(5), appeared));
+    {
+        let state = overlay.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        let view = picker.view(Instant::now()).unwrap();
+        assert!(
+            view.opacity >= 0.15 && view.opacity < 0.6,
+            "magnifier must be visible on its first frame: {}",
+            view.opacity
+        );
+    }
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
