@@ -616,7 +616,13 @@
       next.href = steps[index+1]?.hash || '#features';
       next.querySelector('span').textContent = ['Scroll to explore','Press the keys','See the setup','Select the map','Copy the map','Explore features'][index];
       if (!scene) {
-        if (still.dataset.pose !== posters[index]) still.src = 'media/' + posters[index] + '.webp';
+        if (still.dataset.pose !== posters[index]) {
+          // Phones and 1x screens take the 1200 px copy. The desk board is smaller than that.
+          const name = posters[index];
+          if (name === 'desk-board') still.removeAttribute('srcset');
+          else still.srcset = 'media/' + name + '-1200.webp 1200w, media/' + name + '.webp 1600w';
+          still.src = 'media/' + name + '.webp';
+        }
         still.dataset.pose = posters[index];
         view.classList.toggle('still-scene', index !== 0);
       }

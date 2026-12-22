@@ -191,7 +191,7 @@ for (const engine of [chromium, firefox, webkit]) {
       if (stills[id]) {
         await page.waitForFunction(name => {
           const img = document.querySelector('.still img');
-          return img.src.endsWith('/' + name + '.webp') && img.complete && img.naturalWidth > 0;
+          return img.src.endsWith('/' + name + '.webp') && img.currentSrc.includes('/' + name) && img.complete && img.naturalWidth > 0;
         }, stills[id]);
       }
     }
