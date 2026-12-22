@@ -822,7 +822,10 @@ fn trace_or_fallback_crossings(
     let Some((start, moves)) = sweep else {
         return fallback.to_vec();
     };
-    let mut edges: Vec<i32> = trace.iter().flat_map(TraceSession::highlight_edges).collect();
+    let mut edges: Vec<i32> = trace
+        .iter()
+        .flat_map(TraceSession::highlight_edges)
+        .collect();
     edges.sort_unstable();
     edges.dedup();
     if edges.is_empty() {
@@ -1897,11 +1900,10 @@ impl Run<'_> {
                 self.begin(out, job(ctx, geo, None))?;
                 let played = play(clock, a, &[Step::Move(b, speed)], sc.rate);
                 self.end(out, 300)?;
-                out.crossings = zone_crossings(&geo.parts, geo.vb.left, geo.scale, a.0, &played.moves);
-                out.zone_sweep = Some((
-                    a.0,
-                    played.moves.iter().map(|&(t, x, _)| (t, x)).collect(),
-                ));
+                out.crossings =
+                    zone_crossings(&geo.parts, geo.vb.left, geo.scale, a.0, &played.moves);
+                out.zone_sweep =
+                    Some((a.0, played.moves.iter().map(|&(t, x, _)| (t, x)).collect()));
             }
             Kind::ZonesSettle => {
                 // From where the overlay opened (nothing lights before the first move) to
@@ -2158,14 +2160,10 @@ impl Series {
             windows,
             moves: o.moves.iter().map(|&q| ms(q)).collect(),
             stalls: o.stalls.iter().map(|&(a, b)| (ms(a), ms(b))).collect(),
-            crossings: trace_or_fallback_crossings(
-                &o.trace,
-                o.zone_sweep.as_ref(),
-                &o.crossings,
-            )
-            .into_iter()
-            .map(ms)
-            .collect(),
+            crossings: trace_or_fallback_crossings(&o.trace, o.zone_sweep.as_ref(), &o.crossings)
+                .into_iter()
+                .map(ms)
+                .collect(),
             quiet,
         }
     }

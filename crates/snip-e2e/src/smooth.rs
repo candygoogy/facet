@@ -2396,7 +2396,10 @@ mod tests {
         // excused as nothing due.
         let sessions = build_trace(true, Some(a - p + 0.5));
         assert_eq!(sessions[0].highlight_edges(), vec![1190, 1280, 1536]);
-        let hover: Vec<Vec<HoverFrame>> = sessions.iter().flat_map(|s| s.hover_frames(to_ms)).collect();
+        let hover: Vec<Vec<HoverFrame>> = sessions
+            .iter()
+            .flat_map(|s| s.hover_frames(to_ms))
+            .collect();
         let mut pc = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
         assert_eq!(pc.late_after_at, vec![11]);
         assert_eq!(pc.excuse_nothing_due(&times, &[crossing], &hover, p), 1);
@@ -2407,7 +2410,10 @@ mod tests {
             .flat_map(|s| s.hover_frames(to_ms))
             .collect();
         let mut pc_comp = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
-        assert_eq!(pc_comp.excuse_nothing_due(&times, &[crossing], &comp_done, p), 1);
+        assert_eq!(
+            pc_comp.excuse_nothing_due(&times, &[crossing], &comp_done, p),
+            1
+        );
         assert!(pc_comp.passes());
         // Mid-flight stall ending near a crossing without a highlight change: still counted.
         let stale: Vec<Vec<HoverFrame>> = build_trace(false, Some(a - p + 0.5))

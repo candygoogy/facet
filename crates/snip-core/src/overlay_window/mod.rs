@@ -9372,12 +9372,7 @@ impl State {
     /// keep their selection standing (Quick markup, combined capture, or classic Record with
     /// Start bar), resolves the monitor selection handle ahead of priming without mutating
     /// `Session::selection` or changing copy, recording or focus order.
-    fn prime_initial_cursor(
-        &self,
-        cursor: Option<Point>,
-        mode: Mode,
-        reach: i32,
-    ) -> Option<Shape> {
+    fn prime_initial_cursor(&self, cursor: Option<Point>, mode: Mode, reach: i32) -> Option<Shape> {
         let prospective_handle = (mode == Mode::FullScreen)
             .then_some(cursor)
             .flatten()

@@ -1848,7 +1848,10 @@ pub(super) fn present_decision<T: ?Sized>(
 /// Longest remaining duration of any compositor-run animation active at `now` (entrance
 /// dim fade, picker dim fade, light-cover fade, zone-line opacity or entrance scale-in, or
 /// hint opacity fade). Called only when the opt-in frame trace is enabled.
-#[allow(clippy::too_many_arguments, reason = "pure trace helper over current frame state")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure trace helper over current frame state"
+)]
 fn compositor_remaining(
     now: Instant,
     rising: bool,

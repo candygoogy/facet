@@ -872,7 +872,9 @@ mod tests {
         assert!(layers.ends_with(",0,1,,2000,,\n"));
         // The kind follows the older file's columns.
         assert!(COLUMNS.contains(",comp_next_frame_qpc,kind,"));
-        assert!(COLUMNS.ends_with(",layers_only,sync_interval,idle_qpc,highlight_left,highlight_right"));
+        assert!(
+            COLUMNS.ends_with(",layers_only,sync_interval,idle_qpc,highlight_left,highlight_right")
+        );
         assert_eq!(
             line.trim_end().split(',').count(),
             COLUMNS.split(',').count()
