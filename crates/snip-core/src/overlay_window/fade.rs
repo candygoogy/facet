@@ -855,6 +855,8 @@ impl State {
     /// frame, when nothing else is under way; not when a new capture ends the fade early.
     fn clear_marks(&mut self) {
         let shown_check = self.shown_check;
+        let track_clean = super::paint::unveil_skip_enabled();
+        let mut cleared_any: Option<usize> = None;
         let mut cleared = Vec::new();
         for (index, w) in self.windows.iter_mut().enumerate() {
             if w.marks.presented.is_none() || !shown_check(w.hwnd) {
@@ -871,18 +873,21 @@ impl State {
             }
             w.marks.presented = None;
             w.marks.shown_key = None;
-            cleared.push(index);
+            cleared_any = Some(index);
+            if track_clean {
+                cleared.push(index);
+            }
         }
-        let Some(&last) = cleared.last() else {
+        let Some(last) = cleared_any else {
             return;
         };
         // One device: the last window's wait covers them all. Only mark `marks_clean` when
-        // the GPU finished the transparent frame and DWM latched it before the windows hide.
+        // the opt-in skip switch is enabled and both the GPU wait and DwmFlush succeed.
         let gpu_done = self.windows[last].marks.target.wait_for_gpu(CLEAR_WAIT);
         // SAFETY: plain call. On failure a window may only keep its last frame, which the
         // next show holds back anyway.
         let flushed = unsafe { DwmFlush() }.is_ok();
-        if gpu_done && flushed {
+        if track_clean && gpu_done && flushed {
             for index in cleared {
                 self.windows[index].marks_clean = true;
             }

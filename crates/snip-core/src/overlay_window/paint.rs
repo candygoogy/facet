@@ -38,12 +38,18 @@ pub(super) const UNVEIL_WAIT: Duration = Duration::from_millis(4);
 /// card shows no later than that, maybe with the layer's old frame for a compositor frame.
 pub(super) const UNVEIL_TRIES: u32 = 3;
 
-/// Env switch (`SNIP_UNVEIL_WAIT=1`) to force `frame_drawn` before unveiling even when
+/// Whether `SNIP_UNVEIL_SKIP`'s value (`None` when unset) opts into skipping `frame_drawn`
+/// on clean marks. Off by default so default behaviour preserves `84afcd0f`.
+fn unveil_skip_wanted(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// Opt-in env switch (`SNIP_UNVEIL_SKIP=1`) to skip `frame_drawn` before unveiling when
 /// `Window::marks_clean` proved the previous front buffer is transparent `[0, 0, 0, 0]`, for
-/// screen A/B verification.
-fn force_unveil_wait() -> bool {
-    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FORCE.get_or_init(|| std::env::var_os("SNIP_UNVEIL_WAIT").is_some_and(|v| v == "1"))
+/// screen A/B verification. Off by default.
+pub(super) fn unveil_skip_enabled() -> bool {
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SKIP.get_or_init(|| unveil_skip_wanted(std::env::var_os("SNIP_UNVEIL_SKIP").as_deref()))
 }
 
 /// Waits, for at most [`UNVEIL_WAIT`], until the graphics card has drawn the marks' frame
@@ -682,12 +688,11 @@ impl State {
             // not at the exit, whose fade takes them from where they are, and not while
             // [`Stage::Before`] holds the entrance back for a shell surface to disappear.
             let unveiling = w.veiled && !exiting && s.stage != Stage::Before && shown_check(w.hwnd);
-            // When `clear_marks()` already flushed a transparent `[0, 0, 0, 0]` front buffer
-            // to DWM on the previous exit, Frame 1 can unveil right after `Present(0, 0)`
-            // without spinning on the CPU for the GPU to finish drawing: if DWM composites
-            // before the GPU fence signals, it composites transparent pixels rather than
-            // stale marks. Set `SNIP_UNVEIL_WAIT=1` to force the old wait for screen A/B.
-            let skip_unveil_wait = unveiling && w.marks_clean && !force_unveil_wait();
+            // Opt-in screen A/B (`SNIP_UNVEIL_SKIP=1`): when `clear_marks()` already flushed
+            // a transparent `[0, 0, 0, 0]` front buffer to DWM on the previous exit, Frame 1
+            // can unveil right after `Present(0, 0)` without waiting in `frame_drawn`. Default
+            // is off, preserving the `frame_drawn` readiness wait from `84afcd0f`.
+            let skip_unveil_wait = unveiling && w.marks_clean && unveil_skip_enabled();
             // A frame whose key changed for the compositor's layers alone (the zone line and
             // the light's bands in flight) leaves the marks layer's pixels as they are, in its
             // frame already presented: it needs no frame signal, and its line and bands commit
@@ -2511,5 +2516,15 @@ mod key_tests {
             Duration::ZERO,
         );
         assert_eq!(rem_idle, Duration::ZERO);
+    }
+
+    #[test]
+    fn unveil_skip_switch_is_opt_in() {
+        use std::ffi::OsStr;
+        assert!(!unveil_skip_wanted(None));
+        assert!(!unveil_skip_wanted(Some(OsStr::new(""))));
+        assert!(!unveil_skip_wanted(Some(OsStr::new("0"))));
+        assert!(!unveil_skip_wanted(Some(OsStr::new("true"))));
+        assert!(unveil_skip_wanted(Some(OsStr::new("1"))));
     }
 }
