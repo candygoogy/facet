@@ -2193,32 +2193,69 @@ mod tests {
         assert_eq!(decode_png(&saved).as_ref(), Some(&tall), "the saved PNG");
     }
 
-    /// Timings of a 3840 x 30,000 picture's copy formats and save: run by hand, provisional.
+    /// A screenshot-like picture: flat panels, rows of glyph-like strokes and a noisy
+    /// photo area, opaque.
+    fn busy(w: u32, h: u32) -> Bitmap {
+        let mut b = Bitmap::new(Size { w, h });
+        let mut seed = 0x2545_f491_u32;
+        for y in 0..h {
+            for x in 0..w {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let panel = ((x / 640) * 37 + (y / 360) * 91) as u8;
+                let px = if (x % 1280) > 900 && (y % 1080) > 700 {
+                    // A photo: noise round a gradient.
+                    let n = (seed & 31) as u8;
+                    [
+                        (x as u8).wrapping_add(n),
+                        (y as u8).wrapping_add(n),
+                        n.wrapping_mul(3),
+                        255,
+                    ]
+                } else if (y % 24) < 14 && (x % 9) < 2 && ((x / 9 + y / 24) % 7) != 0 {
+                    // Text: dark strokes on the panel.
+                    [20, 20, 24, 255]
+                } else {
+                    [panel, panel.wrapping_add(40), panel.wrapping_add(80), 255]
+                };
+                let at = ((y * w + x) * 4) as usize;
+                b.bgra[at..at + 4].copy_from_slice(&px);
+            }
+        }
+        b
+    }
+
+    /// Timings and sizes of a copy's formats (CF_DIBV5, the delayed PNG) and a save's
+    /// encodes (PNG, JPEG) at 4K and 3840 x 30,000: run by hand, provisional.
     #[test]
     #[ignore = "measure: run by hand"]
-    fn measure_a_tall_picture_encoded() {
-        let size = Size { w: 3840, h: 30_000 };
-        let mut tall = Bitmap::new(size);
-        for (i, px) in tall.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            *px = [(i * 7) as u8, (i >> 5) as u8, (i >> 11) as u8, 255];
-        }
-        for _ in 0..3 {
-            let t = std::time::Instant::now();
-            let dib = dibv5(&tall);
-            let dib_ms = t.elapsed().as_secs_f64() * 1000.0;
-            let t = std::time::Instant::now();
-            let png = encode_png_fast(&tall, || false).unwrap();
-            let png_fast_ms = t.elapsed().as_secs_f64() * 1000.0;
-            let t = std::time::Instant::now();
-            let saved = crate::save::encode_for_file(&tall, snip_settings::ImageFormat::Png);
-            let save_ms = t.elapsed().as_secs_f64() * 1000.0;
-            eprintln!(
-                "MEASURE encode dib_ms={dib_ms:.1} copy_png_ms={png_fast_ms:.1} save_png_ms={save_ms:.1} \
-                 dib_mb={:.1} copy_png_mb={:.1} save_png_mb={:.1}",
-                dib.len() as f64 / 1e6,
-                png.len() as f64 / 1e6,
-                saved.len() as f64 / 1e6
-            );
+    fn measure_copy_and_save_encodes() {
+        for (label, b) in [("4k", busy(3840, 2160)), ("tall", busy(3840, 30_000))] {
+            for round in 0..3 {
+                let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+                let t = std::time::Instant::now();
+                let dib = dibv5(&b);
+                let dib_ms = ms(t);
+                drop(dib);
+                let t = std::time::Instant::now();
+                let png = encode_png_fast(&b, || false).unwrap();
+                let copy_png_ms = ms(t);
+                let t = std::time::Instant::now();
+                let saved = crate::save::encode_for_file(&b, snip_settings::ImageFormat::Png);
+                let save_png_ms = ms(t);
+                let t = std::time::Instant::now();
+                let jpg = crate::save::encode_for_file(&b, snip_settings::ImageFormat::Jpg);
+                let save_jpg_ms = ms(t);
+                eprintln!(
+                    "MEASURE encode {label} round={round} dib_ms={dib_ms:.1} copy_png_ms={copy_png_ms:.1} \
+                     save_png_ms={save_png_ms:.1} save_jpg_ms={save_jpg_ms:.1} copy_png_mb={:.2} \
+                     save_png_mb={:.2} save_jpg_mb={:.2}",
+                    png.len() as f64 / 1e6,
+                    saved.len() as f64 / 1e6,
+                    jpg.len() as f64 / 1e6
+                );
+            }
         }
     }
 

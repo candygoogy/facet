@@ -11,6 +11,7 @@ mod editor_controls;
 mod flatten;
 mod lens;
 mod markup_controls;
+mod measure_after_capture;
 mod measure_ordinary;
 mod measure_tall;
 mod obscure;

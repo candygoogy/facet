@@ -1975,6 +1975,27 @@ const FAST_READ_POLL_WINDOW: Duration = Duration::from_millis(2);
 /// returns at once or reports the lost device.
 const READ_LIMIT: Duration = Duration::from_secs(1);
 
+/// What a flattening of an editor's picture for a pin is for ([`App::poll_pin_flattens`]).
+#[derive(Clone, Copy)]
+enum PinFlat {
+    /// The pin's PNG, for its menu.
+    Png(PinId),
+    /// A picture too large for a pin's layer, scaled down and then pinned centred on
+    /// `centre` ([`App::pin_large_from_editor`]); `editor` says so if still open.
+    Large {
+        editor: Option<isize>,
+        centre: Point,
+    },
+}
+
+/// The picture [`App::fit_large_pin`] scales down.
+enum LargePin {
+    /// Flattened with its drawing.
+    Flat(Bitmap),
+    /// The editor's own copy, with no drawing: read, not taken.
+    Original(Arc<Bitmap>),
+}
+
 /// High-frequency pointer messages whose per-packet `App::drain()` is deferred to the end of
 /// the `PeekMessageW` burst loop in [`App::animation_turn`] and [`App::pump`].
 fn is_high_freq_pointer_msg(msg: u32) -> bool {
@@ -2194,7 +2215,7 @@ pub struct App {
     woken: bool,
     /// Pictures pinned from an editor, on their way back from the graphics card for the
     /// pin's PNG ([`App::poll_pin_flattens`]), with when each started.
-    pin_flattens: Vec<(PinId, Flattening, Instant)>,
+    pin_flattens: Vec<(PinFlat, Flattening, Instant)>,
     /// Pins' "Save as" on the saving thread: each job's number ([`PIN_SAVE`] and a count)
     /// and where its pin was, for the toast should it fail.
     pin_saves: Vec<(u64, Rect)>,
@@ -7318,33 +7339,42 @@ impl App {
             x: (src.shown.left + src.shown.right) / 2,
             y: (src.shown.top + src.shown.bottom) / 2,
         };
-        let flat = if crate::editor_window::uses_original_pixels(&src.drawing) {
-            None
-        } else {
-            match snip_render::flatten_image(
-                renderer,
-                &src.picture,
-                &src.image,
-                &src.drawing,
-                Point { x: 0, y: 0 },
-                &Region::Rect(src.part),
-            ) {
-                Ok(b) => Some(b),
-                Err(e) => {
-                    error!("editor: cannot pin the picture: {e}");
-                    return;
-                }
+        if crate::editor_window::uses_original_pixels(&src.drawing) {
+            self.fit_large_pin(editor, centre, LargePin::Original(src.picture));
+            return;
+        }
+        // Painted and read back band by band on later turns ([`App::poll_pin_flattens`]),
+        // never all at once on this thread.
+        match snip_render::start_flatten_image(
+            renderer,
+            &src.picture,
+            &src.image,
+            &src.drawing,
+            Point { x: 0, y: 0 },
+            &Region::Rect(src.part),
+            None,
+        ) {
+            Ok(mut work) => {
+                work.wake_with(self.mailbox.waker());
+                self.pin_flattens
+                    .push((PinFlat::Large { editor, centre }, work, Instant::now()));
+                self.poll_pin_flattens();
             }
-        };
-        let picture = src.picture;
+            Err(e) => error!("editor: cannot pin the picture: {e}"),
+        }
+    }
+
+    /// Scales a picture too large for a pin down to fit ([`fit_bitmap_side`], on a worker
+    /// thread) and pins it ([`App::on_large_editor_pin`]).
+    fn fit_large_pin(&mut self, editor: Option<isize>, centre: Point, picture: LargePin) {
         let mb = self.mailbox.clone();
         let spawned = std::thread::Builder::new()
             .name("snip-pin-fit".into())
             .spawn(move || {
                 let started = Instant::now();
-                let fitted = match flat {
-                    Some(b) => fit_bitmap_side(b),
-                    None => fit_bitmap_side_of(&picture),
+                let fitted = match picture {
+                    LargePin::Flat(b) => fit_bitmap_side(b),
+                    LargePin::Original(picture) => fit_bitmap_side_of(&picture),
                 };
                 info!(
                     ms = ms_since(started),
@@ -7481,7 +7511,8 @@ impl App {
             None,
         ) {
             Ok(work) => {
-                self.pin_flattens.push((id, work, Instant::now()));
+                self.pin_flattens
+                    .push((PinFlat::Png(id), work, Instant::now()));
                 self.poll_pin_flattens();
             }
             Err(e) => warn!("pin: no PNG for its menu: {e}"),
@@ -7492,22 +7523,30 @@ impl App {
     /// waiting (past [`READ_LIMIT`], waiting), and encodes each as its pin's PNG.
     fn poll_pin_flattens(&mut self) {
         let mut i = 0;
-        while let Some((id, work, started)) = self.pin_flattens.get_mut(i) {
-            let id = *id;
+        while let Some((what, work, started)) = self.pin_flattens.get_mut(i) {
+            let what = *what;
             let taken = if started.elapsed() >= READ_LIMIT {
                 work.wait()
             } else {
                 work.poll()
             };
-            match taken {
-                Ok(None) => i += 1,
-                Ok(Some(bitmap)) => {
+            match (taken, what) {
+                (Ok(None), _) => i += 1,
+                (Ok(Some(bitmap)), PinFlat::Png(id)) => {
                     self.pin_flattens.swap_remove(i);
                     self.encode_pin_png(id, Arc::new(bitmap));
                 }
-                Err(e) => {
+                (Ok(Some(bitmap)), PinFlat::Large { editor, centre }) => {
+                    self.pin_flattens.swap_remove(i);
+                    self.fit_large_pin(editor, centre, LargePin::Flat(bitmap));
+                }
+                (Err(e), PinFlat::Png(id)) => {
                     self.pin_flattens.swap_remove(i);
                     warn!(pin = id.0, "pin: no PNG for its menu: {e}");
+                }
+                (Err(e), PinFlat::Large { .. }) => {
+                    self.pin_flattens.swap_remove(i);
+                    error!("editor: cannot pin the picture: {e}");
                 }
             }
         }
