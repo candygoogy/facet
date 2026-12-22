@@ -2824,6 +2824,8 @@ struct State {
     /// Where the pointer is now (GetCursorPos; tests replace it): a drag's frame follows
     /// it, which may be newer than the last move message.
     pointer_now: fn() -> Option<Point>,
+    /// The window under a point (`WindowFromPoint`; tests replace it).
+    window_at: fn(Point) -> HWND,
     /// Moves the real pointer (SetCursorPos, an arrow key's nudge; tests replace it).
     move_cursor: fn(Point),
     /// The pointer's positions up to one, newest first, into a buffer the stroke keeps
@@ -3160,6 +3162,7 @@ impl Overlay {
             #[cfg(any(debug_assertions, test))]
             bound_guard_checks: Cell::new(0),
             pointer_now: cursor_pos,
+            window_at,
             move_cursor: nudge::move_cursor,
             move_history: snip_win::move_history_into,
             scan_wake: None,
@@ -4349,6 +4352,11 @@ unsafe fn handle_window_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
     }
 }
 
+fn window_at(p: Point) -> HWND {
+    // SAFETY: a plain query.
+    unsafe { WindowFromPoint(POINT { x: p.x, y: p.y }) }
+}
+
 fn cursor_pos() -> Option<Point> {
     let mut p = POINT::default();
     // SAFETY: `p` is a live local.
@@ -5339,14 +5347,14 @@ impl State {
             // The shape for where the pointer is by now, only when it differs from the one set:
             // it may have moved since the show began, and the first frame's selection may have
             // put a handle or a toolbar under it ([`State::first_frame_sets_shape`]).
+            let fix_at = Instant::now();
             let final_cursor = (self.pointer_now)().or(cursor);
             if let Some(shape) = self.shape_at(final_cursor)
                 && self.cursor_set.get() != Some(shape)
             {
-                let fix_at = Instant::now();
                 let _ = self.apply_cursor(shape);
-                set_cursor_ms += snip_capture::ms(fix_at.elapsed());
             }
+            set_cursor_ms += snip_capture::ms(fix_at.elapsed());
             let bars_at = Instant::now();
             // Its log line (two more pointer reads) waits for the posted bars message and
             // names the shape last applied.
@@ -9472,10 +9480,11 @@ impl State {
     /// windows and no button is held: WM_SETCURSOR only comes with the next mouse move. While
     /// a button is held, the shape stays as it was at the press, as with capture. When the
     /// shape for where the pointer is has not changed, nothing is asked of Windows: most
-    /// redraws (a hover, an animation) leave it.
+    /// redraws (a hover, an animation) leave it. Before the opening has set a shape there is
+    /// none to refresh: it does so itself, once.
     fn refresh_cursor(&self) {
         let Some(s) = &self.session else { return };
-        if s.press.is_some() {
+        if s.press.is_some() || self.cursor_set.get().is_none() {
             return;
         }
         let Some(p) = s.last_pointer.or_else(self.pointer_now) else {
@@ -9487,8 +9496,7 @@ impl State {
         if self.cursor_set.get() == Some(shape) {
             return;
         }
-        // SAFETY: a plain query.
-        let under = unsafe { WindowFromPoint(POINT { x: p.x, y: p.y }) };
+        let under = (self.window_at)(p);
         if self.windows.iter().any(|w| w.hwnd == under) {
             self.apply_cursor(shape);
         }

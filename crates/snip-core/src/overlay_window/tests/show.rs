@@ -398,6 +398,61 @@ fn a_pointer_that_moved_while_the_overlay_opened_gets_the_shape_of_where_it_is()
 }
 
 #[test]
+fn full_screen_sets_no_shape_before_its_first_frame_and_one_after_it() {
+    #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+    enum Step {
+        SetCursor(isize),
+        FrameDrawn,
+    }
+    thread_local! {
+        static STEPS: RefCell<Vec<Step>> = const { RefCell::new(Vec::new()) };
+        static CALLS: Cell<u32> = const { Cell::new(0) };
+        static BAR: Cell<Point> = const { Cell::new(Point { x: 0, y: 0 }) };
+        static OVERLAY: Cell<isize> = const { Cell::new(0) };
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    show_grey(&mut overlay, &layout, Mode::FullScreen, true);
+    {
+        let state = overlay.state.borrow();
+        let bar = state.session.as_ref().unwrap().bar.rect;
+        BAR.set(Point {
+            x: (bar.left + bar.right) / 2,
+            y: (bar.top + bar.bottom) / 2,
+        });
+        OVERLAY.set(state.windows[0].hwnd.0 as isize);
+    }
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+
+    {
+        let mut state = overlay.state.borrow_mut();
+        // At the monitor's left edge at first, then on the capture bar, over the overlay.
+        state.pointer_now = || {
+            Some(if CALLS.replace(CALLS.get() + 1) == 0 {
+                Point { x: 0, y: 180 }
+            } else {
+                BAR.get()
+            })
+        };
+        state.window_at = |_| HWND(OVERLAY.get() as _);
+        state.apply_system_cursor =
+            |c| STEPS.with(|s| s.borrow_mut().push(Step::SetCursor(c.0 as isize)));
+        state.frame_drawn = |t| {
+            STEPS.with(|s| s.borrow_mut().push(Step::FrameDrawn));
+            t.wait_for_gpu(Duration::from_secs(10))
+        };
+    }
+    show_grey(&mut overlay, &layout, Mode::FullScreen, true);
+    let arrow = system_cursor(Shape::Arrow).unwrap().0 as isize;
+    assert_eq!(
+        STEPS.with(|s| s.borrow().clone()),
+        [Step::FrameDrawn, Step::SetCursor(arrow)]
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+#[test]
 fn failed_initial_pointer_read_corrects_cursor_once_readable() {
     thread_local! {
         static CALLS: Cell<u32> = const { Cell::new(0) };
