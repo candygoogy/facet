@@ -231,6 +231,7 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
     let none = Rect::default();
     // Rounding can leave edges that touch one pixel apart per 100 % of scale.
     let tol = scale.step_px();
+    let itol = tol as i32;
     for (i, part) in raw.iter().enumerate() {
         let (parent, parent_clip) = match part.parent {
             None => (None, Clip::root(root_clip)),
@@ -275,10 +276,10 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
             // a layer whatever its bounds.
             if let Some(band) = parent_clip.band
                 && rect.top < band.bottom
-                && rect.left + tol >= band.left
-                && rect.right <= band.right + tol
+                && rect.left + itol >= band.left
+                && rect.right <= band.right + itol
                 && part.control != 50_032
-                && (raw_rect.top + tol < pclip.top || raw_rect.bottom > page.bottom + tol)
+                && (raw_rect.top + itol < pclip.top || raw_rect.bottom > page.bottom + itol)
             {
                 if rect.bottom <= band.bottom {
                     clips.push(clip);
@@ -415,18 +416,16 @@ fn items_of(raw: &[RawPart], scale: ZoneScale) -> Vec<bool> {
         }
         places.push(place);
     }
-    let fits = |r: &Rect| {
-        r.height() <= page.height() - page.height() / 4 && area(r) <= area(&page) / 2
-    };
+    let fits =
+        |r: &Rect| r.height() <= page.height() - page.height() / 4 && area(r) <= area(&page) / 2;
     let mut item = vec![false; raw.len()];
     cands.retain(|&(.., i)| holds[i] && fits(&raw[i].rect));
     cands.sort_unstable();
     let tol = scale.near_px.max(NEAR_RECT_PX);
     let mut run = 0;
     for k in 1..=cands.len() {
-        let ends = k == cands.len()
-            || cands[k].0 != cands[k - 1].0
-            || cands[k].1 - cands[k - 1].1 > tol;
+        let ends =
+            k == cands.len() || cands[k].0 != cands[k - 1].0 || cands[k].1 - cands[k - 1].1 > tol;
         if ends {
             if k - run >= 2 {
                 for &(.., i) in &cands[run..k] {
@@ -1613,8 +1612,7 @@ mod tests {
         let parts = clip_parts_to_ancestors(
             page,
             &[
-                raw_part(page, None, 50_030,
-            ZoneScale::new(100),),
+                raw_part(page, None, 50_030),
                 raw_part(rect(279, 227, 711, 1397), Some(0), 50_026),
                 raw_part(rect(279, 294, 710, 1330), Some(1), 50_026),
                 raw_part(rect(291, 606, 695, 1330), Some(2), 50_026),
@@ -1626,6 +1624,7 @@ mod tests {
                 // A checkbox item is not a MenuItem, yet it belongs to the menu too.
                 raw_part(check, Some(7), 50_002),
             ],
+            ZoneScale::new(100),
         );
         let scale = ZoneScale::new(150);
         let tree = ZoneTree::at_scale(page, parts, scale);
@@ -2353,11 +2352,11 @@ mod tests {
         let parts = clip_parts_to_ancestors(
             WINDOW,
             &[
-                raw_part(Rect::default(), None, 50_033,
-            ZoneScale::new(100),),
+                raw_part(Rect::default(), None, 50_033),
                 raw_part(btn, Some(0), 50_000),
                 raw_part(btn, None, 50_033),
             ],
+            ZoneScale::new(100),
         );
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].depth, 1);
@@ -2384,8 +2383,8 @@ mod tests {
         // the equal-area merge and stay wheel-only instead of letting the Pane light by default.
         let parts = clip_parts_to_ancestors(
             WINDOW,
-            &[raw_part(bar, None, 50_033,
-            ZoneScale::new(100),), raw_part(bar, Some(0), 50_012)],
+            &[raw_part(bar, None, 50_033), raw_part(bar, Some(0), 50_012)],
+            ZoneScale::new(100),
         );
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].depth, 1);
@@ -2452,12 +2451,12 @@ mod tests {
         let parts = clip_parts_to_ancestors(
             WINDOW,
             &[
-                raw_part(outer, None, 50_033,
-            ZoneScale::new(100),),
+                raw_part(outer, None, 50_033),
                 raw_part(Rect::default(), Some(0), 50_033),
                 raw_part(inner, Some(1), 50_000),
                 raw_part(inner, Some(0), 50_033),
             ],
+            ZoneScale::new(100),
         );
         assert_eq!(parts.len(), 3);
         assert_eq!(parts[0].depth, 1);
@@ -2504,7 +2503,11 @@ mod tests {
             ]
         };
         // Scrolled: the region reaches above the header, and its post is cut below it.
-        let parts = clip_parts_to_ancestors(doc, &raw(web_rect(400, -2000, 1000, 9000)), ZoneScale::new(100));
+        let parts = clip_parts_to_ancestors(
+            doc,
+            &raw(web_rect(400, -2000, 1000, 9000)),
+            ZoneScale::new(100),
+        );
         assert_eq!(
             rects(&parts),
             [
@@ -2581,7 +2584,10 @@ mod tests {
         // A strip whose own top is above the page (a scrolled hero) is no band.
         let mut hero = raw(ITEM_GROUP);
         hero[2].rect = web_rect(400, 20, 1000, 133);
-        assert_eq!(clip_parts_to_ancestors(doc, &hero, ZoneScale::new(100))[3].rect, uncut);
+        assert_eq!(
+            clip_parts_to_ancestors(doc, &hero, ZoneScale::new(100))[3].rect,
+            uncut
+        );
     }
 
     #[test]
@@ -2908,8 +2914,8 @@ mod tests {
         // raw depth: pre-f90343d8 lets the later sibling Pane win the merge and light on hover.
         let parts = clip_parts_to_ancestors(
             WINDOW,
-            &[raw_part(bar, None, 50_012,
-            ZoneScale::new(100),), raw_part(bar, None, 50_033)],
+            &[raw_part(bar, None, 50_012), raw_part(bar, None, 50_033)],
+            ZoneScale::new(100),
         );
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].depth, 1);

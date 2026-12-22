@@ -10,7 +10,9 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use snip_geometry::{LAYOUT_GROUP, RawPart, Rect, Zone, ZoneScale, clip_parts_to_ancestors, is_group};
+use snip_geometry::{
+    LAYOUT_GROUP, RawPart, Rect, Zone, ZoneScale, clip_parts_to_ancestors, is_group,
+};
 use windows::Win32::Foundation::{E_ACCESSDENIED, HWND};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
@@ -796,10 +798,17 @@ mod tests {
             assert_eq!(fetched.get(), if visible { 4000 } else { 8000 });
             fetched.set(0);
             let mut checks = 0;
-            let late = walk(&0, None, children, read, |_, _| false, || {
-                checks += 1;
-                checks == 2
-            });
+            let late = walk(
+                &0,
+                None,
+                children,
+                read,
+                |_, _| false,
+                || {
+                    checks += 1;
+                    checks == 2
+                },
+            );
             assert!(matches!(late, Err(ReadError::TimedOut)));
             assert_eq!(fetched.get(), CLOCK_BATCH);
         }
@@ -867,7 +876,9 @@ mod tests {
                 _ => (50_026, page),
             })
         };
-        let full = walk(&0, None, children, read, |_, _| false, || false).unwrap().parts;
+        let full = walk(&0, None, children, read, |_, _| false, || false)
+            .unwrap()
+            .parts;
         assert_eq!(full.len(), MAX_ELEMENTS as usize);
         assert_eq!(full.last().unwrap().control, 50_026);
         let browser = walk(&0, Some(page), children, read, |_, _| false, || false).unwrap();
