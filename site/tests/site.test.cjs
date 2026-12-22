@@ -70,7 +70,8 @@ test('both pages are discoverable and their local links resolve', () => {
     assert.ok(html.includes('rel="canonical" href="' + canonical + '"'));
     const ids = Array.from(html.matchAll(/\bid="([^"]+)"/g), m => m[1]);
     assert.equal(ids.length, new Set(ids).size);
-    for (const [, ref] of html.matchAll(/(?:src|href|poster)="([^"]+)"/g)) {
+    // The inlined stylesheet has attribute selectors such as a[href="#get"]. They are not links.
+    for (const [, ref] of html.replace(/<style>[\s\S]*?<\/style>/, '').matchAll(/(?:src|href|poster)="([^"]+)"/g)) {
       if (ref.startsWith('https://')) continue;
       const [path, id] = ref.split('#');
       if (path) assert.ok(statSync(join(root, path)).isFile(), path);
