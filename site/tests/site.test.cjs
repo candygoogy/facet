@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
-const { readFileSync, statSync } = require('node:fs');
+const { readFileSync, readdirSync, statSync } = require('node:fs');
+const { brotliDecompressSync } = require('node:zlib');
 const { join } = require('node:path');
 const { test } = require('node:test');
 const { pathToFileURL } = require('node:url');
@@ -107,6 +108,60 @@ test('the first view stays light and every demo has both video formats', () => {
       assert.ok(bytes > 0 && bytes < 2 * 1024 * 1024, name + '.' + ext);
     }
   }
+});
+
+// Characters mapped by a WOFF2 font: decompress the table data and read its cmap.
+function fontCharacters(file) {
+  const font = readFileSync(file);
+  assert.equal(font.toString('latin1', 0, 4), 'wOF2');
+  let at = 48, cmap;
+  const base128 = () => { let n = 0, b; do { b = font[at++]; n = n * 128 + (b & 127); } while (b & 128); return n; };
+  const tables = [];
+  for (let i = font.readUInt16BE(12); i--;) {
+    const flags = font[at++], tag = flags & 63;
+    if (tag === 63) at += 4;
+    const length = base128(), version = flags >> 6;
+    const transformed = tag === 10 || tag === 11 ? version !== 3 : version !== 0;
+    tables.push({tag, length: transformed ? base128() : length});
+  }
+  const data = brotliDecompressSync(font.subarray(at, at + font.readUInt32BE(20)));
+  let offset = 0;
+  for (const table of tables) {
+    if (table.tag === 0) cmap = data.subarray(offset, offset + table.length);
+    offset += table.length;
+  }
+  const chars = new Set();
+  for (let i = 0; i < cmap.readUInt16BE(2); i++) {
+    const sub = cmap.readUInt32BE(8 + i * 8);
+    const format = cmap.readUInt16BE(sub);
+    if (format === 4) {
+      const segments = cmap.readUInt16BE(sub + 6) / 2;
+      for (let s = 0; s < segments; s++) {
+        const end = cmap.readUInt16BE(sub + 14 + s * 2), start = cmap.readUInt16BE(sub + 16 + segments * 2 + s * 2);
+        if (start !== 0xffff) for (let c = start; c <= end; c++) chars.add(c);
+      }
+    } else if (format === 12) {
+      for (let g = 0; g < cmap.readUInt32BE(sub + 12); g++) {
+        const group = sub + 16 + g * 12;
+        for (let c = cmap.readUInt32BE(group); c <= cmap.readUInt32BE(group + 4); c++) chars.add(c);
+      }
+    }
+  }
+  return chars;
+}
+
+test('the subset font covers every character the pages and scripts show', () => {
+  const font = fontCharacters(join(root, 'assets', readdirSync(join(root, 'assets')).find(name => name.endsWith('.woff2'))));
+  assert.ok(font.size > 95 && font.size < 200, 'font characters ' + font.size);
+  const scripts = readdirSync(join(root, 'assets')).filter(name => name.endsWith('.js')).map(name => read('assets/' + name));
+  const pages = ['index.html', 'how-we-tested.html'].map(name => read(name)
+    .replace(/<(script|style|svg)\b[\s\S]*?<\/\1>/g, '').replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, '\u00a0').replace(/&[a-z]+;|&#\d+;/g, ''));
+  const missing = new Set([...pages, ...scripts].join('').replace(/\s/g, '')
+    .split('').filter(ch => !font.has(ch.codePointAt(0))));
+  // The font keeps ASCII and its punctuation and symbols. For other letters, subset the Manrope
+  // variable font again (pyftsubset --flavor=woff2 --layout-features='*') with them included.
+  assert.deepEqual([...missing], []);
 });
 
 for (const engine of [chromium, firefox, webkit]) {
