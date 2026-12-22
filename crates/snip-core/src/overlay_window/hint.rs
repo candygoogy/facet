@@ -146,6 +146,18 @@ impl OverlayHint {
         !self.shown || self.opacity.is_some_and(|o| o.to == 0.0 && o.done(now))
     }
 
+    /// How much longer a DirectComposition opacity fade on this hint layer has to run at `now`.
+    pub(super) fn opacity_remaining(&self, now: Instant) -> Duration {
+        if !self.shown {
+            return Duration::ZERO;
+        }
+        let Some(o) = self.opacity.filter(|o| !o.done(now)) else {
+            return Duration::ZERO;
+        };
+        let dur = Duration::from_secs_f64(o.curve().duration.max(0.0));
+        (o.since + dur).saturating_duration_since(now)
+    }
+
     /// How many times this window's hint surface was painted, for tests.
     #[cfg(test)]
     pub(super) fn paints(&self) -> u32 {

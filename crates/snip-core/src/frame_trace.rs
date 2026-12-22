@@ -58,6 +58,12 @@
 //!   from one Facet committed late. These rows share no present with the swap chain's.
 //! - `sync_interval`: DXGI `SyncInterval` passed to `Present` / `Present1` (`0` for immediate,
 //!   `1` for vblank-synced, empty when no marks present ran such as `layers_only`).
+//! - `idle_qpc`: QPC timestamp at or after which neither another CPU frame nor any
+//!   compositor-run animation (entrance/exit dim fade, light-cover fade, zone-line
+//!   entrance/opacity fade, hint opacity fade) is due; empty when another CPU frame is still
+//!   due (hover flight or CPU animation in flight, exiting) or in older traces.
+//! - `highlight_left`, `highlight_right`: virtual-desktop x bounds of the hovered highlight
+//!   target (`Selection::hover_rect`), empty when nothing is hovered or in older traces.
 //!
 //! The Text extractor's "no text" toast is painted in the marks layer, so its frames during
 //! a press are traced with the press's. snip's own transient windows (the "copied" toast,
@@ -88,7 +94,8 @@ pub(crate) const COMPOSITOR_VAR: &str = "SNIP_FRAME_TRACE_COMPOSITOR";
 pub(crate) const COLUMNS: &str = "window,frame,signal_qpc,guard_next_vblank_qpc,\
 guard_check_qpc,guard_waited,guard_until_qpc,paint_start_qpc,present_done_qpc,\
 commit_done_qpc,present_id,present_count,present_refresh_count,sync_refresh_count,sync_qpc,\
-comp_next_frame_qpc,kind,marks_begun_qpc,marks_painted_qpc,highlight,layers_only,sync_interval";
+comp_next_frame_qpc,kind,marks_begun_qpc,marks_painted_qpc,highlight,layers_only,sync_interval,\
+idle_qpc,highlight_left,highlight_right";
 /// Lines kept ready for a session, so a press's frames seldom grow the buffer: about a
 /// minute of dragging at 240 Hz.
 const RESERVE: usize = 16_384;
@@ -184,6 +191,9 @@ pub(crate) struct TraceRow {
     pub highlight: bool,
     pub layers_only: bool,
     pub sync_interval: Option<u8>,
+    pub idle_qpc: Option<i64>,
+    pub highlight_left: Option<i32>,
+    pub highlight_right: Option<i32>,
 }
 
 impl TraceRow {
@@ -220,6 +230,9 @@ impl TraceRow {
         field(out, Some(u8::from(self.highlight)));
         field(out, Some(u8::from(self.layers_only)));
         field(out, self.sync_interval);
+        field(out, self.idle_qpc);
+        field(out, self.highlight_left);
+        field(out, self.highlight_right);
         out.push('\n');
     }
 }
@@ -829,32 +842,37 @@ mod tests {
             highlight: false,
             layers_only: false,
             sync_interval: Some(1),
+            idle_qpc: Some(1_405),
+            highlight_left: Some(1280),
+            highlight_right: Some(1536),
         };
         let mut line = String::new();
         row.write_line(&mut line);
         assert_eq!(
             line,
-            "1,7,1000,1400,1010,1,1401,1402,1405,,42,41,300,301,1399,,markup,1403,1404,0,0,1\n"
+            "1,7,1000,1400,1010,1,1401,1402,1405,,42,41,300,301,1399,,markup,1403,1404,0,0,1,1405,1280,1536\n"
         );
         // Immediate present (`sync_interval = 0`) vs layers-only (`sync_interval = None`).
         let mut imm = String::new();
         TraceRow {
             sync_interval: Some(0),
+            idle_qpc: None,
             ..TraceRow::default()
         }
         .write_line(&mut imm);
-        assert!(imm.ends_with(",0,0,0\n"));
+        assert!(imm.ends_with(",0,0,0,,,\n"));
         let mut layers = String::new();
         TraceRow {
             layers_only: true,
             sync_interval: None,
+            idle_qpc: Some(2_000),
             ..TraceRow::default()
         }
         .write_line(&mut layers);
-        assert!(layers.ends_with(",0,1,\n"));
+        assert!(layers.ends_with(",0,1,,2000,,\n"));
         // The kind follows the older file's columns.
         assert!(COLUMNS.contains(",comp_next_frame_qpc,kind,"));
-        assert!(COLUMNS.ends_with(",layers_only,sync_interval"));
+        assert!(COLUMNS.ends_with(",layers_only,sync_interval,idle_qpc,highlight_left,highlight_right"));
         assert_eq!(
             line.trim_end().split(',').count(),
             COLUMNS.split(',').count()
@@ -879,8 +897,8 @@ mod tests {
         .write_line(&mut through);
         assert_eq!(
             through,
-            "0,0,,,5,0,,0,,,,,,,,,select,,,0,0,\n0,0,,,,0,,0,,,,,,,,,select,,,0,0,\n\
-             0,0,,,,0,,0,,,,,,,,,other,,,0,0,\n0,0,,,,0,,0,,,,,,,,,free,,,0,0,\n"
+            "0,0,,,5,0,,0,,,,,,,,,select,,,0,0,,,,\n0,0,,,,0,,0,,,,,,,,,select,,,0,0,,,,\n\
+             0,0,,,,0,,0,,,,,,,,,other,,,0,0,,,,\n0,0,,,,0,,0,,,,,,,,,free,,,0,0,,,,\n"
         );
         // Off by default: unset or empty names no file.
         assert_eq!(trace_path(None), None);
