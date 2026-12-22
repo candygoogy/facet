@@ -215,7 +215,8 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
     }
     let mut clips: Vec<Clip> = Vec::with_capacity(raw.len());
     let mut out = Vec::with_capacity(raw.len());
-    let posts = holding_posts(raw);
+    let post = posts_of(raw);
+    let posts = holding_posts(raw, &post);
     let none = Rect::default();
     for (i, part) in raw.iter().enumerate() {
         let (parent, parent_clip) = match part.parent {
@@ -292,12 +293,19 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
         if zone_large_enough(&rect) {
             clip.depth = parent_clip.depth.saturating_add(1);
             clip.rect = rect;
+            // An article that is no post is an ordinary Group.
+            let control = if part.control == ARTICLE_GROUP && !post.get(i).copied().unwrap_or(false)
+            {
+                50_026
+            } else {
+                part.control
+            };
             out.push(Zone {
                 rect,
                 kind: ZoneKind::Part,
                 depth: clip.depth,
                 raw_depth: clip.raw_depth,
-                control: part.control,
+                control,
             });
         }
         clips.push(clip);
@@ -328,13 +336,63 @@ struct Band {
     right: i32,
 }
 
-/// Per raw part: whether it is a post or holds one, so a band can tell a list of posts
-/// from anything else. Empty when there is no post at all.
-fn holding_posts(raw: &[RawPart]) -> Vec<bool> {
+/// Per raw part: whether it is an article that is a post, decided once on the whole raw tree
+/// so scrolling never changes it. An article is a post when another article of its page
+/// shares its left and right edges (a list of posts), or when it is at most three quarters
+/// as tall as its page. Empty when there is no article at all.
+fn posts_of(raw: &[RawPart]) -> Vec<bool> {
     if !raw.iter().any(|p| p.control == ARTICLE_GROUP) {
         return Vec::new();
     }
-    let mut posts: Vec<bool> = raw.iter().map(|p| p.control == ARTICLE_GROUP).collect();
+    let mut page: Vec<Option<usize>> = Vec::with_capacity(raw.len());
+    for (i, part) in raw.iter().enumerate() {
+        let parent = part.parent.filter(|&p| p < i);
+        page.push(if part.control == 50_030 {
+            Some(i)
+        } else {
+            parent.and_then(|p| page[p])
+        });
+    }
+    let articles: Vec<usize> = (0..raw.len())
+        .filter(|&i| raw[i].control == ARTICLE_GROUP && !raw[i].rect.is_empty())
+        .collect();
+    let within = |inner: usize, outer: usize| {
+        let mut at = raw[inner].parent.filter(|&p| p < inner);
+        while let Some(p) = at {
+            if p == outer {
+                return true;
+            }
+            at = raw[p].parent.filter(|&q| q < p);
+        }
+        false
+    };
+    let mut post = vec![false; raw.len()];
+    for &i in &articles {
+        let Some(d) = page[i] else {
+            continue;
+        };
+        let (r, h) = (raw[i].rect, raw[d].rect.height());
+        post[i] = r.height() <= h - h / 4
+            || articles.iter().any(|&j| {
+                let o = raw[j].rect;
+                j != i
+                    && page[j] == Some(d)
+                    && o.left.abs_diff(r.left) <= 1
+                    && o.right.abs_diff(r.right) <= 1
+                    && !within(i, j)
+                    && !within(j, i)
+            });
+    }
+    post
+}
+
+/// Per raw part: whether it is a post or holds one, so a band can tell a list of posts
+/// from anything else. Empty when there is no post at all.
+fn holding_posts(raw: &[RawPart], post: &[bool]) -> Vec<bool> {
+    if !post.contains(&true) {
+        return Vec::new();
+    }
+    let mut posts = post.to_vec();
     for i in (0..raw.len()).rev() {
         if posts[i]
             && let Some(p) = raw[i].parent.filter(|&p| p < i)
@@ -1014,11 +1072,7 @@ impl ZoneLevel {
             .is_some_and(|z| z.control == LAYOUT_GROUP)
             && let Some(holder) = chain[..self.default]
                 .iter()
-                .enumerate()
-                .rposition(|(i, z)| {
-                    matches!(z.control, 50_000 | 50_005)
-                        || (z.control == ARTICLE_GROUP && post_sized(chain, i))
-                })
+                .rposition(|z| matches!(z.control, 50_000 | 50_005 | ARTICLE_GROUP))
         {
             self.default = (holder + 1..self.default)
                 .rev()
@@ -1093,17 +1147,6 @@ impl ZoneLevel {
     pub fn reset(&mut self) {
         self.held = None;
     }
-}
-
-/// True when the post at `chain[post]` is a feed item rather than a whole page's article:
-/// at most three quarters as tall as the nearest Document above it (else the window).
-fn post_sized(chain: &[Zone], post: usize) -> bool {
-    let page = chain[..post]
-        .iter()
-        .rev()
-        .find(|z| z.control == 50_030)
-        .unwrap_or(&chain[0]);
-    chain[post].rect.height() <= page.rect.height() - page.rect.height() / 4
 }
 
 /// Reusable scratch buffers for [`occlude_rects`] and [`occlude_rect_at`], kept across
@@ -2542,6 +2585,65 @@ mod tests {
         }
     }
 
+    /// The default at `p` in the parts of `raw` under the page `doc`.
+    fn lit_in_page(doc: Rect, raw: &[RawPart], p: Point) -> Option<(Rect, u16)> {
+        let tree = ZoneTree::new(doc, clip_parts_to_ancestors(doc, raw));
+        let mut chain = tree.chain(p);
+        ZoneLevel::default()
+            .build(&mut chain, ZoneScale::new(100))
+            .map(|z| (z.rect, z.control))
+    }
+
+    #[test]
+    fn a_long_article_keeps_its_callout_lit_whatever_part_of_it_is_left_in_view() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        // 691 px of the article remain in view, then 690: three quarters of the page.
+        for bottom in [80 + 691, 80 + 690] {
+            let callout = web_rect(400, bottom - 150, 1200, bottom - 50);
+            let raw = [
+                raw_part(doc, None, 50_030),
+                raw_part(
+                    web_rect(400, bottom - 3000, 1200, bottom),
+                    Some(0),
+                    ARTICLE_GROUP,
+                ),
+                raw_part(callout, Some(1), LAYOUT_GROUP),
+                raw_part(
+                    web_rect(420, bottom - 130, 1180, bottom - 70),
+                    Some(2),
+                    50_020,
+                ),
+                raw_part(web_rect(400, bottom, 1200, 1400), Some(0), LAYOUT_GROUP),
+            ];
+            let at = Point {
+                x: 800,
+                y: bottom - 100,
+            };
+            assert_eq!(
+                lit_in_page(doc, &raw, at),
+                Some((callout, LAYOUT_GROUP)),
+                "bottom {bottom}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tall_post_among_other_posts_lights_whole() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let tall = web_rect(400, 100, 1000, 800);
+        let raw = [
+            raw_part(doc, None, 50_030),
+            raw_part(web_rect(400, -500, 1000, 3000), Some(0), LAYOUT_GROUP),
+            raw_part(web_rect(400, -500, 1000, 100), Some(1), ARTICLE_GROUP),
+            raw_part(tall, Some(1), ARTICLE_GROUP),
+            raw_part(web_rect(470, 112, 990, 788), Some(3), LAYOUT_GROUP),
+            raw_part(web_rect(470, 140, 990, 220), Some(4), LAYOUT_GROUP),
+            raw_part(web_rect(400, 800, 1000, 1100), Some(1), ARTICLE_GROUP),
+        ];
+        let at = Point { x: 700, y: 180 };
+        assert_eq!(lit_in_page(doc, &raw, at), Some((tall, ARTICLE_GROUP)));
+    }
+
     #[test]
     fn a_point_outside_the_tree_after_a_wheel_hold_lights_nothing_and_releases_the_hold() {
         let doc = web_rect(20, 0, 800, 600);
@@ -2609,17 +2711,12 @@ mod tests {
         level.build(&mut chain, ZoneScale::new(100));
         assert_eq!(level.wheel(&chain, -2).map(|z| z.rect), Some(text));
         // An article as tall as its page is the page's text, not a post: no change there.
-        let page = ZoneTree::new(
-            doc,
-            [
-                Zone {
-                    control: 50_030,
-                    ..zone(ZoneKind::Part, doc)
-                },
-                part(web_rect(400, 0, 1000, 1000), ARTICLE_GROUP),
-                part(text, LAYOUT_GROUP),
-            ],
-        );
+        let raw = [
+            raw_part(doc, None, 50_030),
+            raw_part(web_rect(400, 0, 1000, 1000), Some(0), ARTICLE_GROUP),
+            raw_part(text, Some(1), LAYOUT_GROUP),
+        ];
+        let page = ZoneTree::new(doc, clip_parts_to_ancestors(doc, &raw));
         let mut chain = page.chain(Point { x: 700, y: 180 });
         let lit = ZoneLevel::default().build(&mut chain, ZoneScale::new(100));
         assert_eq!(lit.map(|z| z.rect), Some(text));
