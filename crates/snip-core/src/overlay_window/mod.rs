@@ -1210,6 +1210,11 @@ struct Window {
     /// Holds the marks layer at 0 opacity until a frame of this capture's is presented on the
     /// shown window and finished on the GPU, then unveils it atomically with the dim entrance.
     veiled: bool,
+    /// True only after `clear_marks()` presented a transparent `[0, 0, 0, 0]` frame, waited
+    /// for the GPU to finish it, and flushed DWM before hiding. When true, Frame 1 still
+    /// keeps `marks` at opacity 0 until `Present(0, 0)` submits it, then unveils immediately
+    /// without spinning in `wait_for_drawn` because the previous front buffer is transparent.
+    marks_clean: bool,
     /// While `veiled`: the waits for the graphics card to finish the frame that brings the
     /// marks made so far, which ran out ([`paint::UNVEIL_TRIES`]), and how long they took.
     unveil_tries: u32,
@@ -4499,6 +4504,7 @@ impl State {
                 underlay: underlay::OverlayUnderlay::new(),
                 hint: hint::OverlayHint::new(),
                 veiled: false,
+                marks_clean: false,
                 unveil_tries: 0,
                 unveil_waited: Duration::ZERO,
                 signal_taken: false,

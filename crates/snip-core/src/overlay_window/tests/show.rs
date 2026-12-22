@@ -590,6 +590,65 @@ fn marks_whose_frame_is_late_wait_on_the_next_turns_then_come_anyway() {
     overlay.state.borrow_mut().close();
 }
 
+/// P2: after a normal exit fade whose `clear_marks()` flushed a transparent `[0, 0, 0, 0]`
+/// frame to DWM, the next show still holds `marks` veiled at 0 until Frame 1 presents (never
+/// letting DWM latch the empty buffer before Frame 1), then unveils immediately without
+/// blocking in `frame_drawn` (`unveil_wait_ms == 0`). When a capture closes without a clean
+/// exit flush, the next show falls back to waiting in `frame_drawn` so stale marks never
+/// flash.
+#[test]
+fn clean_marks_unveil_skips_gpu_wait_after_normal_exit_and_waits_after_interrupted_exit() {
+    thread_local! {
+        static DRAWN_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+    fn count_drawn(t: &mut Target) -> bool {
+        DRAWN_CALLS.set(DRAWN_CALLS.get() + 1);
+        let limit = Duration::from_secs(10);
+        t.wait_for_drawn(limit)
+            .unwrap_or_else(|| t.wait_for_gpu(limit))
+    }
+
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
+    // Capture 1 (fresh window): completes its exit fade normally so `clear_marks` flushes
+    // a transparent frame to DWM.
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    end_fades(&mut overlay);
+    overlay.state.borrow_mut().finish_cancelled();
+    end_fades(&mut overlay);
+
+    // Capture 2 (after clean exit): unveils immediately after Frame 1 without calling
+    // `frame_drawn` (0 ms unveil wait).
+    DRAWN_CALLS.set(0);
+    overlay.state.borrow_mut().frame_drawn = count_drawn;
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    assert_eq!(
+        DRAWN_CALLS.get(),
+        0,
+        "after a clean transparent exit flush, Frame 1 must unveil without spinning in frame_drawn"
+    );
+    {
+        let st = overlay.state.borrow();
+        assert!(!st.windows[0].veiled);
+        assert_eq!(st.windows[0].stack.marks_set(), MarksSet::Held(1.0));
+    }
+    assert_eq!(overlay.show_steps().unwrap().unveil_wait_ms, 0.0);
+
+    // Close capture 2 immediately without `clear_marks` (as on an interrupted exit).
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+
+    // Capture 3 (dirty marks): must fall back to waiting in `frame_drawn` before unveil.
+    DRAWN_CALLS.set(0);
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    assert_eq!(
+        DRAWN_CALLS.get(),
+        1,
+        "when the previous exit did not flush a clean transparent frame, frame_drawn must run"
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
 #[test]
 fn lazy_windows_defers_snapshot_until_window_mode_and_filters_overlay_hwnds() {
     thread_local! {

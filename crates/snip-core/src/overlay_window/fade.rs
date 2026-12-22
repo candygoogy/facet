@@ -855,30 +855,38 @@ impl State {
     /// frame, when nothing else is under way; not when a new capture ends the fade early.
     fn clear_marks(&mut self) {
         let shown_check = self.shown_check;
-        let mut cleared_any: Option<usize> = None;
+        let mut cleared = Vec::new();
         for (index, w) in self.windows.iter_mut().enumerate() {
             if w.marks.presented.is_none() || !shown_check(w.hwnd) {
                 continue;
             }
             let Ok(mut p) = w.marks.target.begin() else {
+                w.marks_clean = false;
                 continue;
             };
             p.clear([0, 0, 0, 0]);
             if p.finish().is_err() || w.marks.target.present().is_err() {
+                w.marks_clean = false;
                 continue;
             }
             w.marks.presented = None;
             w.marks.shown_key = None;
-            cleared_any = Some(index);
+            cleared.push(index);
         }
-        let Some(index) = cleared_any else {
+        let Some(&last) = cleared.last() else {
             return;
         };
-        // One device: the last window's wait covers them all.
-        let _ = self.windows[index].marks.target.wait_for_gpu(CLEAR_WAIT);
+        // One device: the last window's wait covers them all. Only mark `marks_clean` when
+        // the GPU finished the transparent frame and DWM latched it before the windows hide.
+        let gpu_done = self.windows[last].marks.target.wait_for_gpu(CLEAR_WAIT);
         // SAFETY: plain call. On failure a window may only keep its last frame, which the
         // next show holds back anyway.
-        let _ = unsafe { DwmFlush() };
+        let flushed = unsafe { DwmFlush() }.is_ok();
+        if gpu_done && flushed {
+            for index in cleared {
+                self.windows[index].marks_clean = true;
+            }
+        }
     }
 
     /// Makes [`FADE_TIMER`] fire no earlier than [`FADE_MARGIN`] after `end`.
