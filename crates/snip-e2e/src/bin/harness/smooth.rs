@@ -752,14 +752,25 @@ fn note_input(clock: &Qpc, out: &mut Outcome, played: &Played, paced: bool) {
 }
 
 /// When the pointer, moving along a row from x `start` through the windows `parts`,
-/// crossed the edge of one: the time of each of `moves` (time, x, y) where the window
-/// under it changed.
-fn crossings(parts: &[Rect], start: i32, moves: &[(i64, i32, i32)]) -> Vec<i64> {
-    let under = |x: i32| parts.iter().position(|r| x >= r.left && x < r.right);
-    let mut last = under(start);
+/// crossed a window's edge or one of `pattern_pixel`'s 256-px tile seams inside a window
+/// (counted from `origin_x`, the virtual desktop's left edge): picture panel detection
+/// splits those seams into sub-zones.
+fn zone_crossings(
+    parts: &[Rect],
+    origin_x: i32,
+    start: i32,
+    moves: &[(i64, i32, i32)],
+) -> Vec<i64> {
+    let cell = |x: i32| {
+        parts
+            .iter()
+            .position(|r| x >= r.left && x < r.right)
+            .map(|i| (i, (x - origin_x).div_euclid(256)))
+    };
+    let mut last = cell(start);
     let mut out = Vec::new();
     for &(t, x, _) in moves {
-        let now = under(x);
+        let now = cell(x);
         if now != last {
             out.push(t);
             last = now;
@@ -1829,7 +1840,7 @@ impl Run<'_> {
                 self.begin(out, job(ctx, geo, None))?;
                 let played = play(clock, a, &[Step::Move(b, speed)], sc.rate);
                 self.end(out, 300)?;
-                out.crossings = crossings(&geo.parts, a.0, &played.moves);
+                out.crossings = zone_crossings(&geo.parts, geo.vb.left, a.0, &played.moves);
             }
             Kind::ZonesSettle => {
                 // From where the overlay opened (nothing lights before the first move) to
@@ -2175,8 +2186,8 @@ fn context_lines(
                     e - st
                 )
             } else if pacing.idle_at.contains(&i) {
-                "; Facet presented nothing until the pointer crossed a window's edge (not \
-                 counted: nothing to show)"
+                "; Facet submitted nothing until the pointer crossed a window or panel edge \
+                 (not counted: nothing to show)"
                     .to_owned()
             } else {
                 String::new()
@@ -2245,8 +2256,14 @@ fn analyse(o: &Outcome, s: &Series, clock: &Qpc, refresh: f64, period: f64, geo:
     if !o.scenario.kind.traced() {
         pacing.excuse_untraced_stall(times, &s.stalls, refresh);
     }
-    // And a quiet spell of the zones' highlight: landed, nothing due until the pointer left.
-    pacing.excuse_nothing_due(times, &s.crossings, &chains, refresh);
+    // And a quiet spell of the zones' highlight: landed, nothing due until the pointer
+    // crossed a window or pattern panel edge (including layers-only compositor commits).
+    let hover_frames: Vec<Vec<an::HoverFrame>> = if s.crossings.is_empty() {
+        Vec::new()
+    } else {
+        o.trace.iter().flat_map(|t| t.hover_frames(ms)).collect()
+    };
+    pacing.excuse_nothing_due(times, &s.crossings, &hover_frames, refresh);
     // The edge each frame's probe row shows, where the scenario reads one.
     let edges: Option<Vec<Option<i32>>> = match &o.judge {
         Judge::Bursts | Judge::Settle { .. } => None,
@@ -3217,8 +3234,9 @@ fn report(
          input allows plus half an interval, or, in the pin and editor scenarios the trace \
          does not cover, where the gap is no longer than the stall (first call's start to \
          last call's return) plus an interval (PC stall, no trace); so is one in the zones \
-         sweeps where the trace shows no present between the last one before the gap and \
-         the one ending it, that one within 2 ms of the pointer crossing a window's edge \
+         sweeps where the trace shows no hover present or layer commit between the last one \
+         before the gap and the highlight change ending it, that change within 2 ms of the \
+         pointer crossing a window or pattern panel edge \
          (nothing to show: the highlight had landed). The trace covers every frame the overlay \
          presents (drags of the selection, markup strokes, presses on controls, and with \
          no button held: hover blends, the colour picker's moves, the highlight), not a \
@@ -3682,5 +3700,19 @@ mod tests {
             changed_frames(frames.into_iter()),
             [false, false, true, false]
         );
+    }
+
+    #[test]
+    fn zones_hover_unfocused_crossings_include_pattern_panel_seams() {
+        // W1 on 3840x2160: [1190, 1804) has internal 256-px pattern seams at 1280, 1536, 1792.
+        let parts = [Rect {
+            left: 1190,
+            top: 907,
+            right: 1804,
+            bottom: 1339,
+        }];
+        let moves: Vec<(i64, i32, i32)> = (1000..=1820).map(|x| (i64::from(x), x, 1123)).collect();
+        let got = zone_crossings(&parts, 0, 1000, &moves);
+        assert_eq!(got, vec![1190, 1280, 1536, 1792, 1804]);
     }
 }
