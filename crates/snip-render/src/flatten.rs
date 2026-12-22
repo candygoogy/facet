@@ -3,10 +3,12 @@
 
 use snip_draw::{Document, Object};
 use snip_geometry::{Bitmap, Point, PointF, Rect, RectF, Region, Size};
-use snip_win::WinError;
+use std::collections::VecDeque;
+
+use snip_win::{CopyJob, Taken, Wake, WinError, copy_off_thread};
 
 use crate::draw::{Backing, ViewTransform, paint_document};
-use crate::renderer::{Image, ReadBack, Renderer, Target};
+use crate::renderer::{Image, ReadBack, Renderer, Target, copy_rows_into};
 
 /// The picture `base`, whose top-left pixel sits at `origin` in drawing coordinates, with
 /// `doc`'s objects painted over it, cut to `out` (in drawing coordinates).
@@ -59,9 +61,15 @@ pub fn start_flatten_image(
     } else if doc.objects().next().is_none() {
         (Some(copy_part(base, origin, bounds)), None)
     } else if needs_bands(size) {
-        // Larger than one target can be: painted and read back band by band, now.
-        let flat = paint_in_bands(r, base.size, Some(image), doc, origin, bounds, BANDS)?;
-        (Some(flat), None)
+        // Larger than one target can be: painted and read back band by band, one band a
+        // turn, never all of it on this one ([`Bands`]).
+        let bands = Bands::start(r, base.size, Some(image), doc, origin, bounds, BANDS)?;
+        return Ok(Flattening {
+            ready: None,
+            reading: None,
+            bands: Some(Box::new(bands)),
+            out: out.clone(),
+        });
     } else {
         let target = paint_into(r, base.size, Some(image), doc, origin, bounds)?;
         (None, Some(target.start_read_back(keep)?))
@@ -69,6 +77,7 @@ pub fn start_flatten_image(
     Ok(Flattening {
         ready,
         reading,
+        bands: None,
         out: out.clone(),
     })
 }
@@ -80,6 +89,8 @@ pub struct Flattening {
     /// Coming back from the graphics card, premultiplied; kept once taken, for its staging
     /// texture.
     reading: Option<ReadBack>,
+    /// Painted and read back band by band, a flattening larger than one target can be.
+    bands: Option<Box<Bands>>,
     out: Region,
 }
 
@@ -100,7 +111,9 @@ impl Flattening {
     /// the graphics card's memory there ([`ReadBack::wake_with`]), so a window that waits
     /// for messages takes it at once.
     pub fn wake_with(&mut self, wake: snip_win::Wake) {
-        if let Some(rb) = &mut self.reading {
+        if let Some(bands) = &mut self.bands {
+            bands.wake = Some(wake);
+        } else if let Some(rb) = &mut self.reading {
             rb.wake_with(wake);
         }
     }
@@ -119,6 +132,18 @@ impl Flattening {
     fn take(&mut self, wait: bool) -> Result<Option<Bitmap>, WinError> {
         let mut flat = if let Some(b) = self.ready.take() {
             b
+        } else if let Some(bands) = &mut self.bands {
+            match bands.step(wait) {
+                Ok(Some(b)) => {
+                    self.bands = None;
+                    b
+                }
+                Ok(None) => return Ok(None),
+                Err(e) => {
+                    self.bands = None;
+                    return Err(e);
+                }
+            }
         } else if let Some(rb) = &mut self.reading {
             match rb.take_straight(wait) {
                 Ok(Some(b)) => b,
@@ -158,6 +183,7 @@ pub fn start_flatten_parts(
     Ok(Flattening {
         ready,
         reading,
+        bands: None,
         out: out.clone(),
     })
 }
@@ -375,10 +401,7 @@ fn paint(
     target.read_back_straight()
 }
 
-/// [`paint`] of `bounds` in bands, `bands` being a band's side and the longest side not
-/// cut ([`BANDS`]: only a side longer than one target can be is cut), each painted as the part of one painting
-/// it is: the same transform moved by whole pixels, blurs reading round their band as on
-/// the screen, which paints parts too. One target serves every band.
+/// [`paint`] of `bounds` in bands ([`Bands`]), waiting for each.
 fn paint_in_bands(
     r: &Renderer,
     base: Size,
@@ -388,48 +411,253 @@ fn paint_in_bands(
     bounds: Rect,
     bands: (u32, u32),
 ) -> Result<Bitmap, WinError> {
-    let size = bounds.size();
-    let (band, whole) = bands;
-    let band = band.clamp(1, crate::renderer::tiles::MAX_SIDE);
-    let cut = |len: u32| -> Vec<(u32, u32)> {
-        if len <= whole {
-            return vec![(0, len)];
+    let mut work = Bands::start(r, base, image, doc, origin, bounds, bands)?;
+    loop {
+        if let Some(b) = work.step(true)? {
+            return Ok(b);
         }
-        (0..len.div_ceil(band))
-            .map(|k| (k * band, ((k + 1) * band).min(len)))
-            .collect()
-    };
-    let (cols, rows) = (cut(size.w), cut(size.h));
-    let mut flat = Bitmap::new(size);
-    let mut target: Option<Target> = None;
-    let stride = size.w as usize * 4;
-    for &(y0, y1) in &rows {
-        for &(x0, x1) in &cols {
-            let part = Rect {
-                left: bounds.left + x0 as i32,
-                top: bounds.top + y0 as i32,
-                right: bounds.left + x1 as i32,
-                bottom: bounds.top + y1 as i32,
-            };
-            let t = match &mut target {
-                Some(t) => {
-                    t.resize(part.size())?;
-                    t
+    }
+}
+
+/// Bands painted ahead of the one being copied out: the graphics card paints and copies one
+/// while the copy thread takes the pixels of the one before.
+const AHEAD: usize = 2;
+
+/// A flattening of `bounds` painted in bands, `bands` being a band's side and the longest
+/// side not cut ([`BANDS`]: only a side longer than one target can be is cut), each painted
+/// as the part of one painting it is: the same transform moved by whole pixels, blurs
+/// reading round their band as on the screen, which paints parts too. One target serves
+/// every band.
+///
+/// [`Bands::step`] moves it on without waiting: it paints the next band and starts its read
+/// back, and once a band's pixels are back, the copy thread copies them straight into the
+/// picture (unpremultiplied) while the card paints the next. The calling thread only paints
+/// and maps, a band at a time, so a picture of any size never holds it for long.
+struct Bands {
+    // Declared first, so dropped first: the copy thread stops reading the mapped rows of
+    // its band's read-back before that read-back is unmapped and dropped.
+    copying: Option<BandCopy>,
+    target: Target,
+    image: Option<Image>,
+    doc: Document,
+    base: Size,
+    origin: Point,
+    bounds: Rect,
+    /// Every band, in drawing coordinates, in the order they are painted.
+    parts: Vec<Rect>,
+    /// The next band to paint.
+    next: usize,
+    /// Bands painted whose read-back is on its way, oldest first.
+    flying: VecDeque<(Rect, ReadBack)>,
+    /// Read-backs done with, lent to the next bands.
+    spare: Vec<ReadBack>,
+    /// The picture's pixels; lent to the copy thread while it copies a band.
+    flat: Option<Vec<u8>>,
+    /// Bands copied into `flat`.
+    done: usize,
+    /// Called on the copy thread when a band is copied.
+    wake: Option<Wake>,
+}
+
+/// A band's pixels being copied into the picture on the copy thread.
+struct BandCopy {
+    // Declared first, so dropped first: dropping the job stops and waits for it.
+    job: CopyJob<Option<Vec<u8>>>,
+    rb: ReadBack,
+}
+
+impl Bands {
+    /// Cuts `bounds` into bands and paints the first.
+    fn start(
+        r: &Renderer,
+        base: Size,
+        image: Option<&Image>,
+        doc: &Document,
+        origin: Point,
+        bounds: Rect,
+        bands: (u32, u32),
+    ) -> Result<Bands, WinError> {
+        let size = bounds.size();
+        let (band, whole) = bands;
+        let band = band.clamp(1, crate::renderer::tiles::MAX_SIDE);
+        let cut = |len: u32| -> Vec<(u32, u32)> {
+            if len <= whole {
+                return vec![(0, len)];
+            }
+            (0..len.div_ceil(band))
+                .map(|k| (k * band, ((k + 1) * band).min(len)))
+                .collect()
+        };
+        let (cols, rows) = (cut(size.w), cut(size.h));
+        let mut parts = Vec::with_capacity(cols.len() * rows.len());
+        for &(y0, y1) in &rows {
+            for &(x0, x1) in &cols {
+                parts.push(Rect {
+                    left: bounds.left + x0 as i32,
+                    top: bounds.top + y0 as i32,
+                    right: bounds.left + x1 as i32,
+                    bottom: bounds.top + y1 as i32,
+                });
+            }
+        }
+        let first = parts.first().map_or(size, Rect::size);
+        let mut work = Bands {
+            copying: None,
+            target: r.offscreen(first)?,
+            image: image.cloned(),
+            doc: doc.clone(),
+            base,
+            origin,
+            bounds,
+            parts,
+            next: 0,
+            flying: VecDeque::new(),
+            spare: Vec::new(),
+            // Demand-zero pages: each is touched first by the copy that writes it.
+            flat: Some(vec![0; size.w as usize * size.h as usize * 4]),
+            done: 0,
+            wake: None,
+        };
+        work.paint_next()?;
+        Ok(work)
+    }
+
+    /// Paints the next band and starts its read-back.
+    fn paint_next(&mut self) -> Result<(), WinError> {
+        let Some(&part) = self.parts.get(self.next) else {
+            return Ok(());
+        };
+        self.target.resize(part.size())?;
+        paint_band(
+            &mut self.target,
+            self.base,
+            self.image.as_ref(),
+            &self.doc,
+            self.origin,
+            part,
+            Some(self.bounds),
+        )?;
+        let rb = self.target.start_read_back(self.spare.pop())?;
+        self.flying.push_back((part, rb));
+        self.next += 1;
+        Ok(())
+    }
+
+    /// Moves the flattening on: the picture once every band is in it, else `None` (ask
+    /// again on a later turn). Never waits, unless `wait`, then only when nothing else can
+    /// move. Paints at most one band a call that does not wait.
+    fn step(&mut self, wait: bool) -> Result<Option<Bitmap>, WinError> {
+        let mut painted = false;
+        loop {
+            let mut moved = false;
+            // A band's copy into the picture ended.
+            if let Some(c) = &mut self.copying {
+                match c.job.try_take() {
+                    Taken::Running => {}
+                    Taken::Done(got) => {
+                        self.band_copied(got)?;
+                        moved = true;
+                    }
+                    Taken::Lost => self.band_copied(None)?,
                 }
-                None => target.insert(r.offscreen(part.size())?),
-            };
-            paint_band(t, base, image, doc, origin, part, Some(bounds))?;
-            let got = t.read_back_straight()?;
-            let row = (x1 - x0) as usize * 4;
-            for (k, src) in got.bgra.chunks_exact(row).enumerate() {
-                let at = (y0 as usize + k) * stride + x0 as usize * 4;
-                if let Some(d) = flat.bgra.get_mut(at..at + row) {
-                    d.copy_from_slice(src);
-                }
+            }
+            if self.done == self.parts.len() {
+                let size = self.bounds.size();
+                let bgra = self.flat.take().unwrap_or_default();
+                return Ok(Some(Bitmap { size, bgra }));
+            }
+            // The card paints ahead while the copy thread copies.
+            if self.next < self.parts.len()
+                && self.flying.len() + usize::from(self.copying.is_some()) < AHEAD
+                && (wait || !painted)
+            {
+                self.paint_next()?;
+                painted = true;
+                moved = true;
+            }
+            // The oldest band's pixels are back: the copy thread copies them in.
+            if self.copying.is_none() && self.copy_front(false)? {
+                moved = true;
+            }
+            if moved {
+                continue;
+            }
+            if !wait {
+                return Ok(None);
+            }
+            // Nothing else can move: wait for the copy, or else for the card.
+            if let Some(BandCopy { job, rb }) = self.copying.take() {
+                // The job has ended once `wait` returns: its read-back may be unmapped.
+                let got = job.wait().flatten();
+                self.copied(rb, got)?;
+            } else if !self.copy_front(true)? {
+                return Err(WinError::new("render: banded flattening stalled", 0));
             }
         }
     }
-    Ok(flat)
+
+    /// Hands the oldest painted band to the copy thread once its pixels are back (`wait`:
+    /// waiting for the card); whether it did.
+    fn copy_front(&mut self, wait: bool) -> Result<bool, WinError> {
+        let Some((part, rb)) = self.flying.front_mut() else {
+            return Ok(false);
+        };
+        let part = *part;
+        let Some(rows) = rb.map_rows(wait)? else {
+            return Ok(false);
+        };
+        let Some((_, rb)) = self.flying.pop_front() else {
+            return Ok(false);
+        };
+        let Some(mut flat) = self.flat.take() else {
+            return Err(WinError::new(
+                "render: banded flattening lost its picture",
+                0,
+            ));
+        };
+        let stride = self.bounds.width() as usize * 4;
+        let at = (part.top - self.bounds.top) as usize * stride
+            + (part.left - self.bounds.left) as usize * 4;
+        let job = copy_off_thread(
+            move |stop: &std::sync::atomic::AtomicBool| {
+                let dst = flat.get_mut(at..).unwrap_or_default();
+                // SAFETY: `rb` stays mapped until this job has ended: [`Bands::band_copied`]
+                // unmaps it only once the job's result is in, and dropping a `BandCopy`
+                // stops and waits for its job before its read-back goes.
+                let whole = unsafe {
+                    copy_rows_into(rows, dst, stride, true, &|| {
+                        stop.load(std::sync::atomic::Ordering::Acquire)
+                    })
+                };
+                whole.then_some(flat)
+            },
+            self.wake.clone(),
+        );
+        self.copying = Some(BandCopy { job, rb });
+        Ok(true)
+    }
+
+    /// The band being copied, whose job has ended with `got`: the picture with the band in
+    /// it (`None`: lost).
+    fn band_copied(&mut self, got: Option<Vec<u8>>) -> Result<(), WinError> {
+        match self.copying.take() {
+            Some(BandCopy { job, rb }) => {
+                drop(job);
+                self.copied(rb, got)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// A band's copy into the picture is over (its job ended) with `got`.
+    fn copied(&mut self, mut rb: ReadBack, got: Option<Vec<u8>>) -> Result<(), WinError> {
+        rb.unmap_rows();
+        self.spare.push(rb);
+        let flat = got.ok_or(WinError::new("render: read-back copy", 0))?;
+        self.flat = Some(flat);
+        self.done += 1;
+        Ok(())
+    }
 }
 
 /// An off-screen target holding [`paint`]'s picture, premultiplied, not read back yet.
@@ -823,6 +1051,115 @@ mod tests {
             .map(|(i, (a, b))| (a.abs_diff(*b), i / 4))
             .max()
             .unwrap()
+    }
+
+    /// The flattening in bands as it was before [`Bands`]: each band painted and read back
+    /// at once, then copied into the picture.
+    fn bands_one_at_a_time(
+        r: &Renderer,
+        base: Size,
+        image: Option<&Image>,
+        doc: &Document,
+        bounds: Rect,
+        band: u32,
+    ) -> Bitmap {
+        let size = bounds.size();
+        let mut flat = Bitmap::new(size);
+        let mut target = r.offscreen(Size { w: size.w, h: band }).unwrap();
+        let stride = size.w as usize * 4;
+        for y0 in (0..size.h).step_by(band as usize) {
+            let y1 = (y0 + band).min(size.h);
+            let part = Rect {
+                left: bounds.left,
+                top: bounds.top + y0 as i32,
+                right: bounds.right,
+                bottom: bounds.top + y1 as i32,
+            };
+            target.resize(part.size()).unwrap();
+            let origin = Point { x: 0, y: 0 };
+            paint_band(&mut target, base, image, doc, origin, part, Some(bounds)).unwrap();
+            let got = target.read_back_straight().unwrap();
+            let at = y0 as usize * stride;
+            flat.bgra[at..at + got.bgra.len()].copy_from_slice(&got.bgra);
+        }
+        flat
+    }
+
+    #[test]
+    fn bands_moved_on_turn_by_turn_give_exactly_the_pixels_of_bands_read_back_at_once() {
+        use snip_draw::{Blur, Color, Object, Shape, ShapeKind};
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 300, h: 700 };
+        let base = varied(size);
+        let image = r.image(&base).unwrap();
+        let mut doc = Document::new(size);
+        doc.add(Object::Blur(Blur {
+            rect: RectF {
+                left: 20.5,
+                top: 200.0,
+                right: 280.0,
+                bottom: 300.5,
+            },
+            look: snip_draw::BlurLook::Blur,
+            strength: 6,
+        }));
+        doc.add(Object::Shape(Shape {
+            kind: ShapeKind::Arrow,
+            a: PointF { x: 30.0, y: 230.0 },
+            b: PointF { x: 270.0, y: 540.0 },
+            outline: Color {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 128,
+            },
+            width: 6.0,
+            fill: None,
+            angle: 0.0,
+        }));
+        // Partly transparent pixels at the bottom: the picture stops at row 650.
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 300,
+            bottom: 700,
+        };
+        let short = Size { w: 300, h: 650 };
+        let at_once = bands_one_at_a_time(&r, short, Some(&image), &doc, bounds, 128);
+        let origin = Point { x: 0, y: 0 };
+        let mut work =
+            Bands::start(&r, short, Some(&image), &doc, origin, bounds, (128, 300)).unwrap();
+        let mut turns = 0;
+        let turned = loop {
+            if let Some(b) = work.step(false).unwrap() {
+                break b;
+            }
+            turns += 1;
+            assert!(turns < 100_000, "never came");
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        };
+        // 6 bands, one painted a turn at most.
+        assert!(turns >= 5, "came in {turns} turns");
+        assert!(turned == at_once, "turn by turn");
+        let waited =
+            paint_in_bands(&r, short, Some(&image), &doc, origin, bounds, (128, 300)).unwrap();
+        assert!(waited == at_once, "waiting");
+        // Cut both ways, with no blur (whose input a band changes): the pixels of one pass,
+        // each band's rows placed a whole row of the picture apart.
+        let mut plain = Document::new(size);
+        if let Some((_, arrow)) = doc.objects().nth(1) {
+            plain.add(arrow.clone());
+        }
+        let one = paint(&r, short, Some(&image), &plain, origin, bounds).unwrap();
+        let mut work =
+            Bands::start(&r, short, Some(&image), &plain, origin, bounds, (128, 128)).unwrap();
+        let both = loop {
+            if let Some(b) = work.step(false).unwrap() {
+                break b;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        };
+        assert!(both == one, "cut both ways");
     }
 
     #[test]

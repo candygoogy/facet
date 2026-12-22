@@ -3917,6 +3917,62 @@ impl ReadBack {
         }))
     }
 
+    /// For a caller that copies the pixels out itself ([`copy_rows_into`]): the staging
+    /// texture mapped, once the graphics card has copied into it, else `None` (ask again;
+    /// with `wait`, waits for the card instead). The rows stay valid until
+    /// [`ReadBack::unmap_rows`], which the caller calls once nothing reads them any more.
+    pub(crate) fn map_rows(&mut self, wait: bool) -> Result<Option<MappedRows>, WinError> {
+        if !self.pending || self.mapped || self.copy.is_some() {
+            return Ok(None);
+        }
+        if let Err(e) = self.dev.check() {
+            self.pending = false;
+            return Err(e);
+        }
+        let flags = if wait {
+            0
+        } else {
+            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: a staging texture with CPU read access on this context, not mapped
+        // (checked above; undone by `unmap_rows`). Without DO_NOT_WAIT, Map waits.
+        let result = unsafe {
+            self.context
+                .Map(&self.staging, 0, D3D11_MAP_READ, flags, Some(&mut mapped))
+        };
+        match result {
+            Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(None),
+            Err(e) => {
+                if is_loss(e.code().0) {
+                    self.dev.mark_lost();
+                }
+                self.pending = false;
+                return Err(win("render: ID3D11DeviceContext::Map")(e));
+            }
+            Ok(()) => {}
+        }
+        self.pending = false;
+        self.mapped = true;
+        let row = self.size.w as usize * 4;
+        let pitch = mapped.RowPitch as usize;
+        if mapped.pData.is_null() || pitch < row {
+            self.unmap();
+            return Err(WinError::new("render: read-back map", E_INVALIDARG));
+        }
+        Ok(Some(MappedRows {
+            data: mapped.pData.cast::<u8>().cast_const(),
+            pitch,
+            row,
+            rows: self.size.h as usize,
+        }))
+    }
+
+    /// Undoes [`ReadBack::map_rows`]: only once nothing reads its rows any more.
+    pub(crate) fn unmap_rows(&mut self) {
+        self.unmap();
+    }
+
     /// Unmaps the staging texture if it is mapped. Only once nothing reads it any more.
     fn unmap(&mut self) {
         if std::mem::take(&mut self.mapped) {
@@ -3949,7 +4005,7 @@ impl Drop for ReadBack {
 
 /// The rows of a mapped staging texture, sendable to the copy thread.
 #[derive(Clone, Copy)]
-struct MappedRows {
+pub(crate) struct MappedRows {
     data: *const u8,
     /// Bytes from one row's start to the next's.
     pitch: usize,
@@ -4070,6 +4126,79 @@ unsafe fn copy_rows(
         copy_band(&mut bgra, 0);
     }
     Some(bgra)
+}
+
+/// Copies the rows of `src` into `dst`, one row every `pitch` bytes from its start, with
+/// straight alpha when `straight`, shared among [`snip_win::split`]'s threads [`BAND`] rows
+/// at a time. False once `stop` says so (looked at every [`BAND`] rows) or when `dst` is too
+/// short for the rows; what was written by then stays.
+///
+/// # Safety
+/// `src` stays mapped until this returns: `rows` rows of `row` bytes, `src.pitch` apart.
+pub(crate) unsafe fn copy_rows_into(
+    src: MappedRows,
+    dst: &mut [u8],
+    pitch: usize,
+    straight: bool,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> bool {
+    let (row, rows) = (src.row, src.rows);
+    if rows == 0 {
+        return true;
+    }
+    let need = (rows - 1).saturating_mul(pitch).saturating_add(row);
+    let Some(dst) = dst.get_mut(..need) else {
+        return false;
+    };
+    if pitch < row {
+        return false;
+    }
+    let copy_chunk = |chunk: &mut [u8], y0: usize| {
+        let mapped = &src;
+        for k in 0..BAND.min(rows - y0) {
+            let y = y0 + k;
+            // SAFETY: while mapped (the caller's promise), `mapped.data` holds `rows` rows
+            // `mapped.pitch` apart, each at least `row` bytes long, and `y < rows`.
+            let line =
+                unsafe { std::slice::from_raw_parts(mapped.data.add(y * mapped.pitch), row) };
+            let Some(d) = chunk.get_mut(k * pitch..k * pitch + row) else {
+                return;
+            };
+            if straight {
+                crate::flatten::copy_row_straight(line, d);
+            } else {
+                d.copy_from_slice(line);
+            }
+        }
+    };
+    let stopped = AtomicBool::new(false);
+    let chunks: Vec<std::sync::Mutex<&mut [u8]>> = dst
+        .chunks_mut(BAND * pitch)
+        .map(std::sync::Mutex::new)
+        .collect();
+    let whole = snip_win::split(chunks.len(), &|i| {
+        if stopped.load(Ordering::Relaxed) || stop() {
+            stopped.store(true, Ordering::Relaxed);
+            return;
+        }
+        if let Ok(mut chunk) = chunks[i].lock() {
+            copy_chunk(&mut chunk, i * BAND);
+        }
+    });
+    if stopped.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !whole {
+        // A task panicked and may have left its rows unwritten: copy them all here, so the
+        // picture is whole or the panic surfaces.
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            let chunk = chunk
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            copy_chunk(chunk, i * BAND);
+        }
+    }
+    true
 }
 
 /// An animation's begin time, `frames_ago` compositor frames before `now` (both in the

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::common::{paint_offscreen, rect};
 use snip_draw::{Blur, BlurLook, Color, Document, Object, Shape, ShapeKind};
 use snip_geometry::{Bitmap, Point, PointF, Rect, RectF, Region, Size};
-use snip_render::{Backend, Painter, Renderer, flatten, flatten_image};
+use snip_render::{Backend, Painter, Renderer, flatten, flatten_image, start_flatten_image};
 
 /// Where the first two tiles of a long side meet: the second holds from 4096 (on the 1024
 /// grid of the high-quality filter's pre-scaling) and owns from 64 further on.
@@ -329,4 +329,47 @@ fn a_blur_across_the_tile_edge_flattens_within_a_few_levels_of_one_pass() {
     let doc = drawing_across_the_edges(Size { w: 64, h: 20_000 }, true);
     let (diff, at) = banded_against_one_pass(&doc);
     assert!(diff <= 4, "{diff} at pixel {at}");
+}
+
+/// The automatic copy of a picture larger than one target: painted and read back over
+/// several turns, so no one call holds the window's thread for the whole picture, with the
+/// pixels the flattening that waits gives.
+#[test]
+fn a_tall_picture_flattening_comes_over_several_turns_with_the_same_pixels() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let long = striped(20_000, false);
+    let image = r.image(&long).unwrap();
+    let doc = drawing_across_the_edges(long.size, false);
+    let whole = Region::Rect(rect(0, 0, 64, 20_000));
+    let at = Point { x: 0, y: 0 };
+    let waited = flatten_image(&r, &long, &image, &doc, at, &whole).unwrap();
+    let mut work = start_flatten_image(&r, &long, &image, &doc, at, &whole, None).unwrap();
+    assert!(
+        !work.is_ready(),
+        "not made all at once on the calling thread"
+    );
+    let mut polls = 0;
+    let got = loop {
+        if let Some(b) = work.poll().unwrap() {
+            break b;
+        }
+        polls += 1;
+        assert!(polls < 100_000, "never came");
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    };
+    // 5 bands of 4096 rows: at least one turn for each band after the first.
+    assert!(polls >= 4, "came in {polls} turns");
+    assert!(
+        got == waited,
+        "the same pixels as the flattening that waits"
+    );
+    assert!(work.poll().unwrap().is_none(), "given once");
+    // Dropped half way (a newer edit replaces it), a band perhaps on the copy thread: safe.
+    for turns in [0, 1, 3] {
+        let mut work = start_flatten_image(&r, &long, &image, &doc, at, &whole, None).unwrap();
+        for _ in 0..turns {
+            let _ = work.poll().unwrap();
+        }
+        drop(work);
+    }
 }
