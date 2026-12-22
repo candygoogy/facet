@@ -56,6 +56,21 @@ pub const DEFAULT_LEVEL_AREA_DIP2: u64 = 1_024;
 /// Keep small images and decorative containers on the wheel.
 const CONTENT_AREA_DIP2: u64 = 1_800;
 
+/// A web Group outside UI Automation's control view: a plain `div` that only lays out its
+/// contents. Readers report it inside a page's Document only; [`Zone::name`] calls it a
+/// Group like any other.
+pub const LAYOUT_GROUP: u16 = 51_026;
+
+/// A web Group with the ARIA role `article`: one self-contained post of a feed. Readers
+/// report it inside a page's Document only.
+pub const ARTICLE_GROUP: u16 = 52_026;
+
+/// True for UI Automation's Group (`UIA_GroupControlTypeId`) and the web Groups
+/// [`LAYOUT_GROUP`] and [`ARTICLE_GROUP`].
+pub fn is_group(control: u16) -> bool {
+    matches!(control, 50_026 | LAYOUT_GROUP | ARTICLE_GROUP)
+}
+
 /// True when `r` is large enough for a worker to offer: at least [`MIN_ZONE_SIDE_PX`] px on
 /// each side and at least [`MIN_ZONE_AREA_PX`] px² in area.
 pub fn zone_large_enough(r: &Rect) -> bool {
@@ -188,54 +203,110 @@ fn is_bar(control: u16) -> bool {
 /// its parent's clip and emitted depth down to its children so purely structural wrappers
 /// do not wipe out visible descendants or inflate their depth; a bar ([`is_bar`]) with no
 /// bounds hides its subtree.
+///
+/// Inside a Document, a sticky header covers what scrolls under it: a part that spans its
+/// parent's width at the top of the parent's visible area, at most a quarter of its height,
+/// is a band, and a later sibling that reaches above the band (scrolled content) is clipped
+/// to below it, with all of its contents.
 pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
     if root_clip.is_empty() || raw.is_empty() {
         return Vec::new();
     }
-    // Per element: the clip, emitted depth (0 at the top-level window so emitted depths form
-    // a valid pre-order tree), and raw pre-collapse depth it passes to its children.
-    let mut clips: Vec<(Rect, u16, u16)> = Vec::with_capacity(raw.len());
+    let mut clips: Vec<Clip> = Vec::with_capacity(raw.len());
     let mut out = Vec::with_capacity(raw.len());
     let none = Rect::default();
     for (i, part) in raw.iter().enumerate() {
-        let (pclip, pdepth, raw_depth) = match part.parent {
-            None => (root_clip, 0u16, 1u16),
-            Some(p) if p < i => (clips[p].0, clips[p].1, clips[p].2.saturating_add(1)),
-            Some(_) => (none, 0u16, 1u16),
+        let (parent, parent_clip) = match part.parent {
+            None => (None, Clip::root(root_clip)),
+            Some(p) if p < i => (Some(p), clips[p]),
+            Some(_) => (None, Clip::root(none)),
+        };
+        let pclip = parent_clip.rect;
+        let mut clip = Clip {
+            rect: none,
+            depth: parent_clip.depth,
+            raw_depth: parent_clip.raw_depth.saturating_add(1),
+            page: parent_clip.page || part.control == 50_030,
+            band: None,
         };
         if part.skip || pclip.is_empty() {
-            clips.push((none, pdepth, raw_depth));
+            clips.push(clip);
             continue;
         }
         if part.rect.is_empty() {
             // A bar with no bounds is hidden (Edge's favourites bar off the new-tab page),
             // and its contents keep stale bounds; a plain wrapper with none is structure.
-            clips.push((
-                if is_bar(part.control) { none } else { pclip },
-                pdepth,
-                raw_depth,
-            ));
+            if !is_bar(part.control) {
+                clip.rect = pclip;
+                clip.band = parent_clip.band;
+            }
+            clips.push(clip);
             continue;
         }
-        let Some(rect) = part.rect.intersect(&pclip) else {
-            clips.push((none, pdepth, raw_depth));
+        let Some(mut rect) = part.rect.intersect(&pclip) else {
+            clips.push(clip);
             continue;
         };
+        if parent_clip.page {
+            if let Some((top, bottom)) = parent_clip.band
+                && part.rect.top < top
+                && rect.top < bottom
+                && rect.bottom > bottom
+            {
+                rect.top = bottom;
+            }
+            if let Some(p) = parent
+                && part.control != 50_030
+                && rect.top == pclip.top
+                && rect.left.abs_diff(pclip.left) <= NEAR_RECT_PX
+                && rect.right.abs_diff(pclip.right) <= NEAR_RECT_PX
+                && rect.height() <= pclip.height() / 4
+                && zone_large_enough(&rect)
+            {
+                let band = clips[p].band.get_or_insert((rect.top, rect.bottom));
+                band.1 = band.1.max(rect.bottom);
+            }
+        }
         if zone_large_enough(&rect) {
-            let depth = pdepth.saturating_add(1);
-            clips.push((rect, depth, raw_depth));
+            clip.depth = parent_clip.depth.saturating_add(1);
+            clip.rect = rect;
             out.push(Zone {
                 rect,
                 kind: ZoneKind::Part,
-                depth,
-                raw_depth,
+                depth: clip.depth,
+                raw_depth: clip.raw_depth,
                 control: part.control,
             });
-        } else {
-            clips.push((none, pdepth, raw_depth));
         }
+        clips.push(clip);
     }
     out
+}
+
+/// One element's state in [`clip_parts_to_ancestors`]: what its children are clipped to.
+#[derive(Clone, Copy)]
+struct Clip {
+    rect: Rect,
+    /// Emitted depth: 0 at the top-level window, so emitted depths form a pre-order tree.
+    depth: u16,
+    /// Raw pre-collapse depth it passes to its children.
+    raw_depth: u16,
+    /// A Document or inside one.
+    page: bool,
+    /// The top and bottom of the bands among its children so far.
+    band: Option<(i32, i32)>,
+}
+
+impl Clip {
+    fn root(rect: Rect) -> Clip {
+        Clip {
+            rect,
+            depth: 0,
+            raw_depth: 0,
+            page: false,
+            band: None,
+        }
+    }
 }
 
 /// One rectangle a click in Rectangle mode can take, in physical pixels on the virtual
@@ -276,11 +347,19 @@ impl Zone {
 
     /// A label filling a control is still part of that control. Losing its
     /// type would demote the whole rectangle to a wheel-only text level.
+    /// A layout wrapper filling a post, link or button is part of it too, and nothing
+    /// Group-like inside a post makes it an ordinary Group.
     fn merge_inner(&mut self, inner: Zone) {
-        if self.kind != ZoneKind::Window && inner.control != 50_020 {
-            self.kind = inner.kind;
-            self.control = inner.control;
+        if self.kind == ZoneKind::Window || inner.control == 50_020 {
+            return;
         }
+        let wrapper = inner.control == LAYOUT_GROUP
+            && matches!(self.control, 50_000 | 50_005 | ARTICLE_GROUP);
+        if wrapper || (self.control == ARTICLE_GROUP && is_group(inner.control)) {
+            return;
+        }
+        self.kind = inner.kind;
+        self.control = inner.control;
     }
 
     /// What the zone is, in everyday words, for the breadcrumb the wheel shows: "Window",
@@ -346,6 +425,7 @@ const CONTROL_TYPES: [&str; 41] = [
 /// The everyday name of UI Automation ControlType `id`; "Area" for one outside
 /// [`CONTROL_TYPES`] (and for Custom).
 fn control_type_name(id: u16) -> &'static str {
+    let id = if is_group(id) { 50_026 } else { id };
     id.checked_sub(50_000)
         .and_then(|i| CONTROL_TYPES.get(usize::from(i)))
         .copied()
@@ -588,7 +668,7 @@ impl ZoneTree {
             if scale.near(&zones[parent].rect, r) {
                 // Chromium wraps the rows in a Group identical to the Menu.
                 if zones[parent].control == 50_009
-                    && zone.control == 50_026
+                    && is_group(zone.control)
                     && zones[parent].rect == *r
                 {
                     wrapped_menus.push(parent);
@@ -878,20 +958,37 @@ impl ZoneLevel {
             .iter()
             .rposition(|z| scale.worth_default(z))
             .unwrap_or(0);
+        // Inside a post, a link or a button, a layout wrapper (its text, its columns) is no
+        // target of its own: the smallest control under the pointer lights, else the
+        // whole post, link or button.
+        if chain[self.default].control == LAYOUT_GROUP
+            && let Some(holder) = chain[..self.default]
+                .iter()
+                .enumerate()
+                .rposition(|(i, z)| {
+                    matches!(z.control, 50_000 | 50_005)
+                        || (z.control == ARTICLE_GROUP && post_sized(chain, i))
+                })
+        {
+            self.default = (holder + 1..self.default)
+                .rev()
+                .find(|&i| chain[i].control != LAYOUT_GROUP && scale.worth_default(&chain[i]))
+                .unwrap_or(holder);
+        }
         // A row-wide link or button is often just the padded hit target of
         // the item. Keep its full row lit, but allow a distinct small action.
         if self.default > 0 {
             let inner = chain[self.default];
             let outer = chain[self.default - 1];
             let row_action = matches!(outer.control, 50_007 | 50_011 | 50_019 | 50_024 | 50_029)
-                && matches!(inner.control, 50_000 | 50_005 | 50_025 | 50_026)
+                && (matches!(inner.control, 50_000 | 50_005 | 50_025) || is_group(inner.control))
                 && holds(&outer.rect, &inner.rect)
                 && inner.rect.width() >= outer.rect.width() - outer.rect.width() / 4
                 && inner.rect.height() >= outer.rect.height().div_ceil(2);
             // A chart or thumbnail inside a web card comes one wheel step
             // below it. Don't promote an entire page around a standalone image.
             let card_image = inner.control == 50_006
-                && outer.control == 50_026
+                && is_group(outer.control)
                 && area(&inner.rect) <= area(&outer.rect) / 2
                 && chain[..self.default - 1]
                     .iter()
@@ -946,6 +1043,17 @@ impl ZoneLevel {
     pub fn reset(&mut self) {
         self.held = None;
     }
+}
+
+/// True when the post at `chain[post]` is a feed item rather than a whole page's article:
+/// at most three quarters as tall as the nearest Document above it (else the window).
+fn post_sized(chain: &[Zone], post: usize) -> bool {
+    let page = chain[..post]
+        .iter()
+        .rev()
+        .find(|z| z.control == 50_030)
+        .unwrap_or(&chain[0]);
+    chain[post].rect.height() <= page.rect.height() - page.rect.height() / 4
 }
 
 /// Reusable scratch buffers for [`occlude_rects`] and [`occlude_rect_at`], kept across
@@ -2228,6 +2336,111 @@ mod tests {
         let picked = ZoneLevel::default().build(&mut chain, scale);
         assert_eq!(picked.map(|z| z.rect), Some(outer));
         assert_eq!(picked.map(|z| z.control), Some(50_000));
+    }
+
+    const fn web_rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn a_sticky_header_in_a_page_covers_what_scrolls_under_it_but_not_what_follows_it() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let column = web_rect(400, 80, 1000, 1000);
+        let header = web_rect(400, 80, 1000, 133);
+        let post = web_rect(400, 60, 1000, 300);
+        let raw = |scrolled: Rect| {
+            vec![
+                raw_part(doc, None, 50_030),
+                raw_part(column, Some(0), LAYOUT_GROUP),
+                raw_part(header, Some(1), LAYOUT_GROUP),
+                raw_part(scrolled, Some(1), 50_026),
+                raw_part(post, Some(3), ARTICLE_GROUP),
+            ]
+        };
+        // Scrolled: the region reaches above the header, and its post is cut below it.
+        let parts = clip_parts_to_ancestors(doc, &raw(web_rect(400, -2000, 1000, 9000)));
+        assert_eq!(
+            rects(&parts),
+            [
+                doc,
+                column,
+                header,
+                web_rect(400, 133, 1000, 1000),
+                web_rect(400, 133, 1000, 300)
+            ]
+        );
+        // In flow below the header, or outside any page, nothing moves.
+        let flow = web_rect(400, 133, 1000, 9000);
+        let parts = clip_parts_to_ancestors(doc, &raw(flow));
+        assert_eq!(parts[3].rect, web_rect(400, 133, 1000, 1000));
+        let mut native = raw(web_rect(400, -2000, 1000, 9000));
+        native[0].control = 50_033;
+        let parts = clip_parts_to_ancestors(doc, &native);
+        assert_eq!(parts[3].rect, web_rect(400, 80, 1000, 1000));
+    }
+
+    #[test]
+    fn inside_a_post_or_a_link_card_a_layout_wrapper_lights_the_post_or_card() {
+        let doc = web_rect(0, 0, 1600, 1000);
+        let post = web_rect(400, 100, 1000, 500);
+        let column = web_rect(470, 112, 990, 488);
+        let text = web_rect(470, 140, 990, 220);
+        let card = web_rect(470, 240, 990, 380);
+        let card_text = web_rect(483, 280, 977, 340);
+        let button = web_rect(470, 450, 530, 482);
+        let zones = [
+            Zone {
+                control: 50_030,
+                ..zone(ZoneKind::Part, doc)
+            },
+            part(web_rect(400, 100, 1000, 501), LAYOUT_GROUP),
+            part(post, ARTICLE_GROUP),
+            part(post, LAYOUT_GROUP),
+            part(column, LAYOUT_GROUP),
+            part(text, LAYOUT_GROUP),
+            part(card, 50_005),
+            part(web_rect(471, 241, 989, 379), LAYOUT_GROUP),
+            part(card_text, LAYOUT_GROUP),
+            part(button, 50_000),
+        ];
+        let tree = ZoneTree::new(doc, zones);
+        let pick = |x, y| {
+            let mut chain = tree.chain(Point { x, y });
+            ZoneLevel::default()
+                .build(&mut chain, ZoneScale::new(100))
+                .map(|z| (z.rect, z.control))
+        };
+        let whole = web_rect(400, 100, 1000, 501);
+        // The post keeps its kind through the wrappers that fill it.
+        assert_eq!(pick(700, 180), Some((whole, ARTICLE_GROUP)));
+        assert_eq!(pick(450, 300), Some((whole, ARTICLE_GROUP)));
+        assert_eq!(pick(700, 300), Some((card, 50_005)));
+        assert_eq!(pick(500, 466), Some((button, 50_000)));
+        // The wheel still reaches the text block.
+        let mut chain = tree.chain(Point { x: 700, y: 180 });
+        let mut level = ZoneLevel::default();
+        level.build(&mut chain, ZoneScale::new(100));
+        assert_eq!(level.wheel(&chain, -2).map(|z| z.rect), Some(text));
+        // An article as tall as its page is the page's text, not a post: no change there.
+        let page = ZoneTree::new(
+            doc,
+            [
+                Zone {
+                    control: 50_030,
+                    ..zone(ZoneKind::Part, doc)
+                },
+                part(web_rect(400, 0, 1000, 1000), ARTICLE_GROUP),
+                part(text, LAYOUT_GROUP),
+            ],
+        );
+        let mut chain = page.chain(Point { x: 700, y: 180 });
+        let lit = ZoneLevel::default().build(&mut chain, ZoneScale::new(100));
+        assert_eq!(lit.map(|z| z.rect), Some(text));
     }
 
     #[test]

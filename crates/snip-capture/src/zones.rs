@@ -542,7 +542,7 @@ fn useful_interior_part(z: &Zone, r: Rect) -> bool {
 /// list items as ControlView Groups). A single `Group` does not count on its own; see
 /// [`has_aligned_group_rows`].
 fn group_row_candidate(z: &Zone, r: Rect) -> bool {
-    z.control == 50_026 && r.width() >= 96 && r.height() >= 20
+    snip_geometry::is_group(z.control) && r.width() >= 96 && r.height() >= 20
 }
 
 /// True when `rows` contains at least [`GROUP_ROW_MIN_COUNT`] vertically stacked `Group`

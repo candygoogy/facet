@@ -88,10 +88,13 @@ const HEADER: u16 = 50_034;
 const HEADER_ITEM: u16 = 50_035;
 const TITLE_BAR: u16 = 50_037;
 
-/// The control type the reader reports for `node`: a Group of any kind is a Group.
+/// The control type the reader reports for `node`: the group view tells a post and a
+/// layout wrapper from other Groups.
 fn read_control(node: &N) -> u16 {
     match node.group {
-        Group::Control | Group::Layout | Group::Article => node.control,
+        Group::Control => node.control,
+        Group::Layout => snip_geometry::LAYOUT_GROUP,
+        Group::Article => snip_geometry::ARTICLE_GROUP,
     }
 }
 
@@ -1325,4 +1328,19 @@ fn zone_scorecard_placement_timing() {
         "placement median {} us per pair of trees {place:?}; pick median {} ns {picks:?}",
         place[5], picks[5]
     );
+}
+
+#[test]
+fn x_layouts_light_the_post_or_its_control_and_the_other_layouts_stay_right() {
+    let (table, misses, rows) = scorecard();
+    let full = |(ok, of): (usize, usize)| ok == of;
+    for (name, scale, reader, s) in rows {
+        if name == "canvas" {
+            continue;
+        }
+        assert!(
+            full(s.first) && full(s.wheel) && full(s.readers) && full(s.stable),
+            "{name} {scale}% {reader}\n{table}\n{misses}"
+        );
+    }
 }
