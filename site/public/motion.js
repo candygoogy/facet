@@ -55,6 +55,10 @@
   }
 
   const unzigzag = u => (u >>> 1) ^ -(u & 1);
+  // Building the scene takes several hundred milliseconds on a slow phone.
+  // Return to the event loop between its steps so taps and scrolling are
+  // handled in between.
+  const pause = () => window.scheduler?.yield ? scheduler.yield() : new Promise(resolve => setTimeout(resolve));
 
   // Vertices are numbered by first use. Each triangle usually shares an edge
   // with one of the last 15 edges, so it needs a byte and at most one new
@@ -123,7 +127,8 @@
       sizes.forEach((size, i) => { streams[i][k] = bytes.subarray(offset, offset += size[k]); });
     }
     const parts = {};
-    entries.forEach(([name, [count, tris, , , min, span, center]], i) => {
+    for (const [i, [name, [count, tris, , , min, span, center]]] of entries.entries()) {
+      if (i) await pause();
       const {P, N, S, I} = decodeMesh(count, tris, ...streams[i]);
       const geometry = new T.BufferGeometry();
       const positions = new Float32Array(P.length);
@@ -135,7 +140,7 @@
       geometry.setAttribute('occlusion', new T.InterleavedBufferAttribute(attributes, 1, 4, true));
       geometry.setIndex(new T.BufferAttribute(I, 1));
       parts[name] = {geometry, center};
-    });
+    }
     return parts;
   }
 
@@ -390,6 +395,7 @@
     const [parts, heights, relief, tools, toolbar, cursor] = await Promise.all([
       unpack(window.facetHardware, T), inflate(window.facetRelief), ...window.facetScreens.map(image)
     ]);
+    await pause();
     const renderer = new T.WebGLRenderer({canvas, context:gl});
     renderer.setClearColor(0, 0);
     const scene = new T.Scene();
@@ -424,6 +430,7 @@
       scene.add(mesh);
       return mesh;
     }
+    await pause();
     const landscape=makeTerrain(T,renderer,relief,heights);
     const screenUniforms = {
       terrain:value(landscape.texture), tools:value(tools),
