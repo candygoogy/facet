@@ -967,7 +967,9 @@ impl ZoneLevel {
         // Inside a post, a link or a button, a layout wrapper (its text, its columns) is no
         // target of its own: the smallest control under the pointer lights, else the
         // whole post, link or button.
-        if chain[self.default].control == LAYOUT_GROUP
+        if chain
+            .get(self.default)
+            .is_some_and(|z| z.control == LAYOUT_GROUP)
             && let Some(holder) = chain[..self.default]
                 .iter()
                 .enumerate()
@@ -2443,6 +2445,30 @@ mod tests {
                 "shift {shift}"
             );
         }
+    }
+
+    #[test]
+    fn a_point_outside_the_tree_after_a_wheel_hold_lights_nothing_and_releases_the_hold() {
+        let doc = web_rect(20, 0, 800, 600);
+        let post = web_rect(100, 100, 700, 400);
+        let tree = ZoneTree::new(
+            doc,
+            [
+                part(post, ARTICLE_GROUP),
+                part(web_rect(120, 120, 680, 380), LAYOUT_GROUP),
+            ],
+        );
+        let scale = ZoneScale::new(100);
+        let mut level = ZoneLevel::default();
+        let mut chain = tree.chain(Point { x: 300, y: 200 });
+        level.build(&mut chain, scale);
+        let held = level.wheel(&chain, 1).map(|z| z.rect);
+        assert!(held.is_some_and(|r| level.holds(r)));
+        // The overlay's frame can be wider than the provider's tree: its chain is empty.
+        let mut chain = tree.chain(Point { x: 10, y: 200 });
+        assert!(chain.is_empty());
+        assert_eq!(level.build(&mut chain, scale), None);
+        assert!(!held.is_some_and(|r| level.holds(r)));
     }
 
     #[test]

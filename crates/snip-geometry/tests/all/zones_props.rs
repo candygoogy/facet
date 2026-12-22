@@ -187,6 +187,7 @@ proptest! {
             let end = tree.chain_into(p, &mut chain);
             if !window.contains(p) {
                 prop_assert!(chain.is_empty());
+                prop_assert_eq!(ZoneLevel::default().build(&mut chain, ZoneScale::new(scale)), None);
                 continue;
             }
             prop_assert_eq!(chain[0], tree.window());
