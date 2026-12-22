@@ -299,9 +299,6 @@ impl Picker {
         if let Some(desktop) = self.desktop(wait && frozen.is_none()) {
             return Some(cells_around(desktop, origin, at));
         }
-        if matches!(self.pixels, Pixels::Failed) {
-            return None;
-        }
         if self.around.as_ref().is_some_and(|(p, _)| *p == at) {
             self.settle_around(wait);
             match &self.around {
@@ -350,18 +347,23 @@ impl Picker {
     }
 
     /// A click (or Enter) with the pointer at `at` (on the screen of `layout`, frozen in
-    /// `frozen`): the colour there is fixed. True when the colour on the bar changed.
-    pub(crate) fn fix(&mut self, at: Point, frozen: Option<&Frozen>, layout: &Layout) -> bool {
-        let Some(cells) = self.cells(at, frozen, layout, true) else {
-            return false;
-        };
+    /// `frozen`): the colour there is fixed. Returns `None` when no valid colour could be
+    /// sampled (leaving `self.color` untouched), `Some(true)` when the fixed colour changed,
+    /// or `Some(false)` when the same colour was sampled again.
+    pub(crate) fn fix(
+        &mut self,
+        at: Point,
+        frozen: Option<&Frozen>,
+        layout: &Layout,
+    ) -> Option<bool> {
+        let cells = self.cells(at, frozen, layout, true)?;
         let c = centre(&cells);
         if c[3] == 0 {
-            return false;
+            return None;
         }
         let changed = c != self.color;
         self.color = c;
-        changed
+        Some(changed)
     }
 
     /// The magnifier as the overlay paints it at `now`, while it shows.
@@ -393,6 +395,12 @@ impl Picker {
     #[cfg(test)]
     pub(crate) fn readbacks_started(&self) -> (bool, bool) {
         (self.around.is_some(), !matches!(self.pixels, Pixels::Later))
+    }
+
+    /// Simulates a whole-desktop readback failure for tests.
+    #[cfg(test)]
+    pub(crate) fn fail_desktop_for_test(&mut self) {
+        self.pixels = Pixels::Failed;
     }
 
     /// The colour under the pointer the bar shows while none is fixed; `None` once one

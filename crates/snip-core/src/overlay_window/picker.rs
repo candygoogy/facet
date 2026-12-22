@@ -313,7 +313,9 @@ impl State {
         let Some((picker, frozen)) = s.picker_and_frozen() else {
             return;
         };
-        let changed = picker.fix(p, frozen, &self.layout);
+        let Some(changed) = picker.fix(p, frozen, &self.layout) else {
+            return;
+        };
         let colour = picker.color;
         let value = picker.format.value_id();
         let format = copy_format(self.picker_copy_format, self.picker_last_copied);

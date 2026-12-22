@@ -1046,3 +1046,90 @@ fn key_opened_picker_defers_readbacks_off_frame_1() {
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
 }
+
+/// A failed pick must leave the picker open with no copy and no check mark (never reusing
+/// the previous colour), a failed whole-desktop cache must fall back to a local read, a
+/// successful repeat of the same colour must still copy and close, and Enter at a failing
+/// point must not copy or close either.
+#[test]
+fn failed_pick_does_not_copy_previous_colour_and_falls_back_from_failed_desktop() {
+    // 1. Shift+click A fixes A and copies it in place; then a failed pick at off-screen B
+    // must keep the picker open with no copy, no check mark, and no result.
+    let mut overlay = picker_by_key(true, PickerCopyFormat::Hex, false);
+    overlay.state.borrow_mut().mouse_shift = true;
+    click_at(&mut overlay, at(300, 200));
+    assert!(picking(&overlay));
+    assert_eq!(copied_on_click(), ["#07C82C"]);
+    settle_frames(&mut overlay);
+    assert_eq!(checked(&overlay), Some(ControlId::HexValue));
+    // Clear the check mark by aging past 1.5 s so we can observe any spurious new check.
+    check_later(&overlay, 2000);
+    overlay.state.borrow_mut().on_extract_timer();
+    settle_frames(&mut overlay);
+    assert_eq!(checked(&overlay), None);
+
+    // Clicking an unsampleable point B (without Shift) must NOT copy A or close.
+    overlay.state.borrow_mut().mouse_shift = false;
+    overlay.state.borrow_mut().pick_at(at(-50, -50), false);
+    assert!(
+        overlay.is_open() && picking(&overlay),
+        "failed pick must leave the picker open"
+    );
+    assert!(overlay.take_result().is_none(), "failed pick must not commit");
+    assert!(copied_on_click().is_empty(), "failed pick must not copy");
+    settle_frames(&mut overlay);
+    assert_eq!(checked(&overlay), None, "failed pick must not set check");
+
+    // Shift+click at a failing point B must also not copy A or set check.
+    overlay.state.borrow_mut().pick_at(at(-50, -50), true);
+    assert!(copied_on_click().is_empty());
+    settle_frames(&mut overlay);
+    assert_eq!(checked(&overlay), None);
+
+    // 2. Pressing Enter at a failing point after A was fixed must not copy A or close.
+    overlay.state.borrow_mut().pointer_now = || Some(at(-50, -50));
+    assert!(overlay.state.borrow_mut().on_key(VK_RETURN.0, NO_MODS));
+    assert!(
+        overlay.is_open() && picking(&overlay),
+        "Enter at a failing point must leave the picker open"
+    );
+    assert!(overlay.take_result().is_none());
+    assert!(copied_on_click().is_empty());
+
+    // 3. Even if whole-desktop readback failed, a valid point B falls back to reading
+    // locally from the frozen picture and picks B's colour (not A's).
+    {
+        let mut state = overlay.state.borrow_mut();
+        state
+            .session
+            .as_mut()
+            .unwrap()
+            .picker_mut()
+            .unwrap()
+            .fail_desktop_for_test();
+    }
+    overlay.state.borrow_mut().mouse_shift = true;
+    click_at(&mut overlay, at(310, 210));
+    assert!(picking(&overlay));
+    assert_eq!(
+        copied_on_click(),
+        ["#07D236"],
+        "failed desktop read must fall back to local read from frozen"
+    );
+
+    // 4. Repeating the same fixed colour A/B successfully (without Shift) must still copy
+    // and close the key-opened picker.
+    overlay.state.borrow_mut().mouse_shift = false;
+    click_at(&mut overlay, at(310, 210));
+    assert!(
+        !overlay.is_open(),
+        "successful repeat of the same colour must close the key-opened picker"
+    );
+    match overlay.take_result().map(|(r, _)| r) {
+        Some(OverlayResult::ColorCopied { colour, .. }) => {
+            assert_eq!(colour.value(), "#07D236");
+        }
+        other => panic!("expected ColorCopied on successful repeat, got {other:?}"),
+    }
+    settle_frames(&mut overlay);
+}
