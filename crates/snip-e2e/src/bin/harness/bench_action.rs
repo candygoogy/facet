@@ -14,6 +14,25 @@ const PIN: &str = "snip.pin";
 /// bar's direction and be confirmed by a later frame while keeping the first timestamp.
 const PICKER_PROBE_TOLERANCE: i16 = 1;
 
+/// How long the probe's pixel must stay clean while other pictures keep coming.
+const STEADY: Duration = Duration::from_millis(100);
+
+/// The next picture within `timeout_ms`; `None` only when none came in all that time. A
+/// pointer-only update ([`Duplication::next`]'s other `None`) is not a quiet window.
+fn next_picture(
+    timeout_ms: u32,
+    mut next: impl FnMut(u32) -> Result<Option<(i64, [u8; 4])>, String>,
+) -> Result<Option<(i64, [u8; 4])>, String> {
+    let until = Instant::now() + Duration::from_millis(timeout_ms.into());
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        let picture = next(left.as_millis() as u32)?;
+        if picture.is_some() || Instant::now() >= until {
+            return Ok(picture);
+        }
+    }
+}
+
 /// Picker bar surface colour (BGR) in Light (`#FCFCFC`) and Dark (`#2C2C2C`) themes,
 /// matching `snip-render`'s bar surface.
 const PICKER_BAR_LIGHT: [u8; 3] = [0xfc, 0xfc, 0xfc];
@@ -76,7 +95,8 @@ impl PickerBaseline {
 
 /// Captures a stable pre-key baseline at the picker bar's centre pixel before pressing the
 /// shortcut. Refuses unstable baselines whose clean samples drift by more than
-/// [`PICKER_PROBE_TOLERANCE`].
+/// [`PICKER_PROBE_TOLERANCE`]. Settled after a quiet window, or [`STEADY`] of clean samples
+/// where pictures keep coming.
 fn settle_picker_baseline(
     expected: [u8; 4],
     target: [u8; 3],
@@ -84,6 +104,7 @@ fn settle_picker_baseline(
 ) -> Result<PickerBaseline, String> {
     let deadline = Instant::now() + wait::LIMIT;
     let mut clean: Option<([u8; 3], [u8; 3])> = None;
+    let mut since = Instant::now();
     loop {
         if Instant::now() >= deadline {
             return Err("picker probe did not settle on the test pattern".to_owned());
@@ -97,7 +118,10 @@ fn settle_picker_baseline(
                 } else {
                     let bgr = [pixel[0], pixel[1], pixel[2]];
                     match clean {
-                        None => clean = Some((bgr, bgr)),
+                        None => {
+                            clean = Some((bgr, bgr));
+                            since = Instant::now();
+                        }
                         Some((lo, hi)) => {
                             let new_lo = [lo[0].min(bgr[0]), lo[1].min(bgr[1]), lo[2].min(bgr[2])];
                             let new_hi = [hi[0].max(bgr[0]), hi[1].max(bgr[1]), hi[2].max(bgr[2])];
@@ -107,6 +131,11 @@ fn settle_picker_baseline(
                                 return Err("picker probe baseline is unstable".to_owned());
                             }
                             clean = Some((new_lo, new_hi));
+                            if since.elapsed() >= STEADY {
+                                return Ok(PickerBaseline::from_settled(
+                                    expected, new_lo, new_hi, target,
+                                ));
+                            }
                         }
                     }
                 }
@@ -220,7 +249,7 @@ pub(super) fn run(
                 picker_bar_target(),
                 |timeout_ms| {
                     ctx.pattern_shown()?;
-                    dup.next(timeout_ms, *x, *y)
+                    next_picture(timeout_ms, |ms| dup.next(ms, *x, *y))
                 },
             )?)
         } else {
@@ -239,7 +268,7 @@ pub(super) fn run(
             let base = baseline.ok_or("missing settled picker baseline")?;
             let at = first_change(start, base, || {
                 ctx.pattern_shown()?;
-                dup.next(50, *x, *y)
+                next_picture(50, |ms| dup.next(ms, *x, *y))
             })?;
             Some(ctx.clock.ms(start, at))
         } else {
@@ -544,6 +573,23 @@ mod tests {
                 Ok(15)
             );
         }
+    }
+
+    #[test]
+    fn a_pointer_update_is_no_quiet_window_and_steady_pictures_settle() {
+        // A pointer-only update (`None` at once), then a picture, inside the same window.
+        let mut updates = [None, None, Some((7, [1, 2, 3, 255]))].into_iter();
+        assert_eq!(
+            super::next_picture(5_000, |_| Ok(updates.next().flatten())),
+            Ok(Some((7, [1, 2, 3, 255])))
+        );
+        assert_eq!(super::next_picture(0, |_| Ok(None)), Ok(None));
+        // Pictures without end, all clean: settled all the same.
+        let expected = [128, 60, 112, 255];
+        let base = super::settle_picker_baseline(expected, super::PICKER_BAR_LIGHT, |_| {
+            Ok(Some((1, expected)))
+        });
+        assert!(base.is_ok());
     }
 
     #[test]
