@@ -9,6 +9,9 @@
 //! drawing after a trim: 6.9 ms against 7.6 ms without). What the warm-up is for stays:
 //! the effects' shaders and the bars' shadows are not part of it.
 //!
+//! The trim's log line carries the process's private memory after it ([`private_mb`]), so
+//! what captures leave behind over a day shows in Core's own log.
+//!
 //! [`IdleTrim`] applies these rules; it knows nothing of Direct3D, so they are tested with
 //! plain values. The on-screen A/B bench (`xtask bench --gap-seconds 15 --runs 30`)
 //! measured 11.20 ms median vs 10.47 ms without (+0.73 ms, under a quarter of a 240 Hz
@@ -91,9 +94,47 @@ impl IdleTrim {
     }
 }
 
+/// This process's private memory (its commit charge) in MB, to one decimal; `None` when
+/// Windows cannot say. One system call.
+pub(crate) fn private_mb() -> Option<f64> {
+    use windows::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `counters` is a live PROCESS_MEMORY_COUNTERS_EX whose size is passed (the
+    // call fills the larger structure when `cb` says so); the pseudo handle needs no
+    // closing.
+    unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        )
+    }
+    .ok()?;
+    Some((counters.PrivateUsage as f64 / 104_857.6).round() / 10.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_memory_counts_what_this_process_commits() {
+        let before = private_mb().expect("Windows reports private memory");
+        let block = vec![1u8; 64 << 20];
+        let with_block = private_mb().expect("Windows reports private memory");
+        drop(std::hint::black_box(block));
+        assert!(before > 0.0);
+        assert!(
+            with_block - before > 60.0,
+            "a 64 MB block shows: {before} MB, then {with_block} MB"
+        );
+    }
 
     #[test]
     fn the_start_up_warm_up_is_given_back_once_idle() {
