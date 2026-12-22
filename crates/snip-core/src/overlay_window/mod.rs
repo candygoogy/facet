@@ -6006,8 +6006,11 @@ impl State {
             && let Some(s) = self.session.as_mut()
             && let (SessionMode::Picker { picker, .. }, Some(frozen)) =
                 (&mut s.mode, s.frozen.as_ref())
+            && picker.presented(frozen, &self.layout)
         {
-            picker.presented(frozen, &self.layout);
+            for w in &mut self.windows {
+                w.stale = true;
+            }
         }
         info!(
             ms = started.elapsed().as_secs_f64() * 1000.0,
@@ -9758,7 +9761,11 @@ impl State {
     /// before it. With nothing waiting, only the pointer is read. Not during a drag, whose
     /// frames come at the loop's frame signals only ([`State::frame_driven`]).
     pub(super) fn entrance_pointer_first(&mut self) {
-        if !self.entrance_priority(Instant::now()) || self.frame_driven() {
+        self.entrance_pointer_first_at(Instant::now());
+    }
+
+    fn entrance_pointer_first_at(&mut self, now: Instant) {
+        if !self.entrance_priority(now) || self.frame_driven() {
             return;
         }
         if self.watching() {

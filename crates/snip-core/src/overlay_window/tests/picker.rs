@@ -1156,8 +1156,8 @@ fn failed_pick_does_not_copy_previous_colour_and_falls_back_from_failed_desktop(
 
 /// Spec §7.1: with animations on, `Picker::by_key` starts the small 11 x 11 read before
 /// Frame 1 (leaving only the whole-desktop read deferred) so a ready sample shows the
-/// magnifier on Frame 1, and a failed initial start recovers without pointer movement (via
-/// the opening `follow` retry or via the deferred whole-desktop readback).
+/// magnifier on Frame 1, and a failed initial start recovers without pointer movement (its
+/// second try, never waited for, or the deferred whole-desktop readback).
 #[test]
 fn animated_picker_starts_small_read_before_frame_1_and_recovers_failed_start() {
     let bounds = rect(0, 0, 1280, 720);
@@ -1194,27 +1194,32 @@ fn animated_picker_starts_small_read_before_frame_1_and_recovers_failed_start() 
     assert_eq!(centre_cell(&view), Some([44, 200, 7, 255]));
     assert!(!animated.desktop_in());
 
-    // 2. Single failed start in `by_key`: opening `follow` retries and shows the magnifier
-    // on Frame 1 without pointer movement.
+    // 2. A failed first start is tried again at once and left to `poll`, not waited for.
+    let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 8);
     crate::picker::Picker::fail_start_around_for_test(1);
+    let retried = crate::picker::Picker::by_key(
+        &frozen,
+        &layout,
+        snip_render::color_picker_bar_for(&monitor, [0; 4], ColorFormat::Hex, true, false),
+        blank,
+        ColorFormat::Hex,
+        Some(at(300, 200)),
+        true,
+        Duration::from_micros(4_167),
+    );
+    assert_eq!(retried.readbacks_started(), (true, false));
+    assert!(retried.magnifier_moving(Instant::now()));
+
+    // 3. Even if both tries fail, the magnifier appears once the whole-desktop readback
+    // completes, with no pointer move, and the opening reads nothing it would wait for.
     overlay.state.borrow_mut().pointer_now = || Some(at(300, 200));
+    crate::picker::Picker::fail_start_around_for_test(2);
     overlay.show_picker(frozen, Activation::Focused).unwrap();
     {
         let state = overlay.state.borrow();
         let picker = state.session.as_ref().unwrap().picker().unwrap();
-        let view = picker
-            .view(Instant::now())
-            .expect("opening follow must retry a failed initial small read without pointer motion");
-        assert_eq!(centre_cell(&view), Some([44, 200, 7, 255]));
+        assert!(!picker.readbacks_started().0);
     }
-    overlay.cancel(CloseReason::DisplayChanged);
-    settle_frames(&mut overlay);
-
-    // 3. Even if BOTH `by_key` and opening `follow` fail to stage the small read, `poll`
-    // recovers the magnifier once the whole-desktop readback completes, with no pointer move.
-    let frozen2 = pattern_frozen(&mut overlay, &layout);
-    crate::picker::Picker::fail_start_around_for_test(2);
-    overlay.show_picker(frozen2, Activation::Focused).unwrap();
     let appeared = |o: &Overlay| {
         let state = o.state.borrow();
         let picker = state.session.as_ref().unwrap().picker().unwrap();
@@ -1230,6 +1235,27 @@ fn animated_picker_starts_small_read_before_frame_1_and_recovers_failed_start() 
         let view = picker.view(Instant::now()).unwrap();
         assert_eq!(centre_cell(&view), Some([44, 200, 7, 255]));
     }
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
+/// With animations off nothing else asks for a frame: the whole-desktop readback itself
+/// must, when the magnifier has no other pixels to show.
+#[test]
+fn an_instant_picker_without_its_small_read_shows_the_magnifier_from_the_desktops() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let frozen = pattern_frozen(&mut overlay, &layout);
+    overlay.state.borrow_mut().pointer_now = || Some(at(300, 200));
+    // The two tries at the opening and the one `follow` makes.
+    crate::picker::Picker::fail_start_around_for_test(3);
+    overlay.show_picker(frozen, Activation::Focused).unwrap();
+    let shown = |o: &Overlay| {
+        let state = o.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        picker.view(Instant::now()).is_some()
+    };
+    assert!(!shown(&overlay));
+    assert!(run_until(&mut overlay, Duration::from_secs(5), shown));
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
 }
@@ -1290,21 +1316,8 @@ fn picker_entrance_priority_waits_for_pending_desktop_focus_switch() {
 
     overlay.show_picker(frozen, Activation::Focused).unwrap();
 
-    // Wait for the swap chain's frame waitable object to be ready WITHOUT pumping the
-    // queued `WM_OVERLAY_FOREGROUND` reply.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if overlay
-            .state
-            .borrow_mut()
-            .windows
-            .iter_mut()
-            .all(|w| w.marks.target.frame_ready())
-        {
-            break;
-        }
-        std::thread::yield_now();
-    }
+    // The window can take a frame, WITHOUT pumping the queued `WM_OVERLAY_FOREGROUND` reply.
+    overlay.state.borrow_mut().windows[0].signal_taken = true;
 
     let paints_before = paints(&overlay);
     let t_bar = {
@@ -1328,7 +1341,7 @@ fn picker_entrance_priority_waits_for_pending_desktop_focus_switch() {
         );
         // `WM_OVERLAY_PREPARE_BARS` calls `entrance_pointer_first()` before its own work;
         // with a ready frame and pending desktop switch it must not paint ahead of the reply.
-        st.entrance_pointer_first();
+        st.entrance_pointer_first_at(t_bar);
         t_bar
     };
     assert_eq!(
@@ -1375,6 +1388,17 @@ fn picker_entrance_priority_waits_for_pending_desktop_focus_switch() {
             "picker entrance priority must resume once desktop focus switch completes"
         );
     }
+    let paints_before = paints(&overlay);
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.windows[0].signal_taken = true;
+        st.windows[0].stale = true;
+        st.entrance_pointer_first_at(t_bar);
+    }
+    assert!(
+        paints(&overlay) > paints_before,
+        "with the switch done, a ready frame goes first again"
+    );
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
 

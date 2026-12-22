@@ -149,7 +149,8 @@ impl Picker {
     }
 
     /// Opens the picker by its own key, with the overlay over `frozen` just frozen: no Back
-    /// ([`Picker::can_return`]). The 11 × 11 pixels around `at` are started ahead of Frame 1:
+    /// ([`Picker::can_return`]). The 11 × 11 pixels around `at` are started ahead of Frame 1
+    /// (tried twice):
     /// with `animations` (Windows' "Animation effects") off they are waited for so the
     /// magnifier shows in Frame 1; with `animations` on they are not waited for, and show on
     /// Frame 1 if ready by paint time or on the frame they arrive ([`Picker::poll`]). Only
@@ -168,7 +169,8 @@ impl Picker {
         animations: bool,
         frame_period: Duration,
     ) -> Picker {
-        let around = at.and_then(|at| start_around(frozen, layout, at).map(|a| (at, a)));
+        let start = |at| start_around(frozen, layout, at);
+        let around = at.and_then(|at| Some((at, start(at).or_else(|| start(at))?)));
         let mut picker = Picker {
             around,
             at,
@@ -186,10 +188,19 @@ impl Picker {
     /// A frame of the picker opened by its key is out, over `frozen` (the screen of
     /// `layout`): the whole desktop's pixels are asked for, unless they were, or the
     /// pointer-free picture is still on its way ([`Picker::reread`] asks for them then).
-    pub(crate) fn presented(&mut self, frozen: &Frozen, layout: &Layout) {
-        if matches!(self.pixels, Pixels::Later) && !frozen.clean_pending() {
-            self.pixels = read(frozen, layout.virtual_bounds());
+    /// True when the magnifier waits for them, its own pixels not read: it needs a frame to
+    /// show in ([`Picker::poll`]).
+    pub(crate) fn presented(&mut self, frozen: &Frozen, layout: &Layout) -> bool {
+        if !matches!(self.pixels, Pixels::Later) || frozen.clean_pending() {
+            return false;
         }
+        self.pixels = read(frozen, layout.virtual_bounds());
+        self.waits_for_desktop()
+    }
+
+    /// Whether the magnifier has a place but no pixels until the whole desktop's come in.
+    fn waits_for_desktop(&self) -> bool {
+        self.shown.is_none() && self.at.is_some() && matches!(self.pixels, Pixels::Reading(_))
     }
 
     /// The frozen screen changed (the pointer-free picture came in): its pixels are read
@@ -383,9 +394,7 @@ impl Picker {
     pub(crate) fn magnifier_moving(&self, now: Instant) -> bool {
         (self.shown.is_some() && self.entrance.running(now))
             || matches!(self.around, Some((_, Around::Reading { .. })))
-            || (self.shown.is_none()
-                && self.at.is_some()
-                && matches!(self.pixels, Pixels::Reading(_)))
+            || self.waits_for_desktop()
     }
 
     /// Timestamp recorded when the magnifier first appeared.

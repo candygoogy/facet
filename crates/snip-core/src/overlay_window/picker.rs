@@ -151,11 +151,11 @@ impl State {
             at
         };
         let Some(s) = &mut self.session else { return };
-        // Keep the opening `follow` for both animated and instant opens: when the small
-        // read is already ready it shows on Frame 1, when it is still in flight `follow`
-        // stays non-blocking, and if initial staging failed it retries via `cells`.
+        // Pixels already in show the magnifier on Frame 1. With animations on nothing is
+        // waited for here: without `frozen`, `follow` reads nothing itself.
+        let animations = s.animations;
         if let Some((picker, frozen)) = s.picker_and_frozen() {
-            picker.follow(at, &self.layout, frozen);
+            picker.follow(at, &self.layout, frozen.filter(|_| !animations));
         }
         show_live(s);
     }

@@ -1647,8 +1647,11 @@ impl State {
             && self.windows.iter().any(|w| w.marks.presented.is_some())
             && let (SessionMode::Picker { picker, .. }, Some(frozen)) =
                 (&mut s.mode, s.frozen.as_ref())
+            && picker.presented(frozen, &self.layout)
         {
-            picker.presented(frozen, &self.layout);
+            for w in &mut self.windows {
+                w.stale = true;
+            }
         }
         if let Some(started) = fades_started {
             if first_fade
