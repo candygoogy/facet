@@ -1132,7 +1132,9 @@ impl Editor {
         let scale = frame_scale(hwnd.0 as isize);
         let client = frame_client_size(hwnd.0 as isize);
         let target = renderer.for_paced_window(hwnd.0 as isize, true)?;
-        let image = renderer.image(&picture)?;
+        // A picture taller or wider than one bitmap of the graphics card is held in tiles,
+        // each made from `picture` (kept, not copied) when first painted.
+        let image = renderer.image_of(&picture)?;
         let full = Rect {
             left: 0,
             top: 0,
@@ -5818,7 +5820,7 @@ impl State {
         let r = &self.renderer;
         let made = r.recover_if_lost().and_then(|_| {
             let t = r.for_paced_window(self.hwnd.0 as isize, true)?;
-            let i = r.image(&self.picture)?;
+            let i = r.image_of(&self.picture)?;
             Ok((t, i))
         });
         match made {
