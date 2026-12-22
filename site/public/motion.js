@@ -297,6 +297,8 @@
     const count = bytes.length/2, n = Math.sqrt(count);
     const h = new Int32Array(count);
     const field = new T.PlaneGeometry(15200,15200,n-1,n-1);
+    // The terrain shader reads only positions and UVs.
+    field.deleteAttribute('normal');
     const pos = field.attributes.position.array;
     // Sample a wider apron beyond the close-up to cover the full orbit.
     const extend=x=>x+Math.sign(x)*Math.max(0,(Math.abs(x)-5500)/2100)**2*3550;
