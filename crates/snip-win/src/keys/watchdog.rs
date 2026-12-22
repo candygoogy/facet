@@ -7,7 +7,9 @@
 //! is locked, another desktop has the input, an elevated window has the focus, or a
 //! full-screen app is in front: injected input cannot reach the hook then or would needlessly
 //! hit a game / anti-cheat while idle. Nor while a modifier key is held, so a self-test never
-//! lands between the user's Win down and Win up.
+//! lands between the user's Win down and Win up. Nor when nobody has used the PC since the
+//! last self-test: Windows counts the injected key as input, so one every 30 s would keep the
+//! display from ever turning off.
 
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
@@ -25,7 +27,9 @@ use windows::Win32::System::RemoteDesktop::{
 use windows::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetForegroundWindow, GetWindowThreadProcessId, KillTimer,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage, SetTimer,
@@ -63,6 +67,9 @@ struct Dog {
     pending: Option<u32>,
     /// The hook's other events counted at the last self-test time ([`HookShared::events_seen`]).
     events_at_tick: u32,
+    /// Windows' last-input time once the last self-test key was in: while it stays the same,
+    /// nobody has used the PC since.
+    input_at_selftest: Option<u32>,
 }
 
 thread_local! {
@@ -88,6 +95,7 @@ impl Watchdog {
             session_notices: false,
             pending: None,
             events_at_tick: 0,
+            input_at_selftest: None,
         };
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
@@ -334,16 +342,40 @@ fn selftest_needed(before: u32, now: u32) -> bool {
     before == now
 }
 
+/// Whether anyone has used the PC since the last self-test, from Windows' last-input time
+/// after that key (`at_selftest`, `None` when none went out) and now (`now`, `None` when
+/// Windows cannot tell). The hook is only dropped while it handles input, or on the events
+/// that re-install it anyway, so an unused PC needs no self-test.
+fn used_since_selftest(at_selftest: Option<u32>, now: Option<u32>) -> bool {
+    now.is_none() || at_selftest != now
+}
+
+/// When Windows last had input, injected keys included, in its tick count.
+fn last_input() -> Option<u32> {
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: `info` is a live local with its size filled in.
+    unsafe { GetLastInputInfo(&mut info) }
+        .as_bool()
+        .then_some(info.dwTime)
+}
+
 fn start_selftest(hwnd: HWND) {
     // No dog (its state busy or gone): no self-test.
-    let Some((pending, locked, alive)) = with_dog(|d| {
+    let Some((pending, locked, alive, input_at_selftest)) = with_dog(|d| {
         let now = d.shared.events_seen.load(Ordering::Relaxed);
         let before = std::mem::replace(&mut d.events_at_tick, now);
-        Some((d.pending.is_some(), d.locked, !selftest_needed(before, now)))
+        let alive = !selftest_needed(before, now);
+        Some((d.pending.is_some(), d.locked, alive, d.input_at_selftest))
     }) else {
         return;
     };
-    if alive || !may_selftest(pending, locked, &NOW) {
+    if alive
+        || !used_since_selftest(input_at_selftest, last_input())
+        || !may_selftest(pending, locked, &NOW)
+    {
         return;
     }
     let before = with_dog(|d| d.shared.selftests_seen.load(Ordering::Acquire));
@@ -361,6 +393,8 @@ fn check_selftest(hwnd: HWND) {
     // SAFETY: `hwnd` is this thread's window.
     let _ = unsafe { KillTimer(Some(hwnd), TIMER_CHECK) };
     let missed = with_dog(|d| {
+        // Read here, not right after the key was sent: Windows has counted it by now.
+        d.input_at_selftest = last_input();
         let now = d.shared.selftests_seen.load(Ordering::Acquire);
         let missed = after_check(d.pending.take(), now) == Outcome::Reinstall;
         if missed {
@@ -547,6 +581,19 @@ mod tests {
         assert!(selftest_needed(7, 7));
         assert!(!selftest_needed(7, 8));
         assert!(!selftest_needed(u32::MAX, 0), "the count wraps");
+    }
+
+    /// The self-test key counts as input to Windows: sent every 30 s to an unused PC, it kept
+    /// the display on for good (2026-12-22).
+    #[test]
+    fn an_unused_pc_gets_no_second_selftest() {
+        assert!(used_since_selftest(None, Some(500)), "none sent yet");
+        assert!(!used_since_selftest(Some(500), Some(500)), "nobody there");
+        assert!(used_since_selftest(Some(500), Some(501)), "used again");
+        assert!(used_since_selftest(Some(u32::MAX), Some(3)), "ticks wrap");
+        // Windows cannot tell: test the hook as before.
+        assert!(used_since_selftest(Some(500), None));
+        assert!(used_since_selftest(None, None));
     }
 
     const CLEAR: Now = Now {
