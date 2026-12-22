@@ -628,10 +628,75 @@ fn sparse(tree: &ZoneTree) -> bool {
     sparse_interior(tree, false)
 }
 
+// A toolbar or sidebar can be the only native part of a drawn workspace.
+// Require separate targets spanning at least a third of one edge, all
+// inside its outer quarter. This never triggers another provider read.
+fn edge_controls(window: Rect, zones: impl Iterator<Item = Zone>) -> Option<Rect> {
+    let vertical = |r: Rect| {
+        r.right
+            .abs_diff(window.left)
+            .min(r.left.abs_diff(window.right))
+            <= window.width() / 4
+    };
+    let horizontal = |r: Rect| {
+        r.bottom
+            .abs_diff(window.top)
+            .min(r.top.abs_diff(window.bottom))
+            <= window.height() / 4
+    };
+    let mut bounds: Option<Rect> = None;
+    // Keep the common x and y intervals independently. An empty interval
+    // means two targets are separate, even with a wrapper around both.
+    let mut common = window;
+    for z in zones {
+        let r = z.rect;
+        if z.wheel_only()
+            || fills_client(window, r)
+            || page_surface(window, &z)
+            || r.bottom.abs_diff(window.top) <= window.height() / 8
+            || r.top.abs_diff(window.bottom) <= window.height() / 8
+        {
+            continue;
+        }
+        let span = bounds.map_or(r, |b| b.union(&r));
+        if !vertical(span) && !horizontal(span) {
+            return None;
+        }
+        common.left = common.left.max(r.left);
+        common.top = common.top.max(r.top);
+        common.right = common.right.min(r.right);
+        common.bottom = common.bottom.min(r.bottom);
+        bounds = Some(span);
+    }
+    bounds.filter(|&b| {
+        (vertical(b) && common.bottom <= common.top && b.height() >= window.height().div_ceil(3))
+            || (horizontal(b)
+                && common.right <= common.left
+                && b.width() >= window.width().div_ceil(3))
+    })
+}
+
 // Native toolbars, sidebars or panels can be the only native parts of a drawn workspace,
-// wherever they sit. Require separate targets that leave at least a third of the window
-// free in one piece for the drawing. This never triggers another provider read.
-fn native_targets(window: Rect, zones: impl Iterator<Item = Zone>) -> Option<Rect> {
+// wherever they sit: along one edge as before, or anywhere when they leave at least a third
+// of the window free in one piece for the drawing. A client-sized Image, Edit or Document
+// (a picture viewer, an editor, a page) holds the window's own content, so it opens no pass
+// for targets away from the edges. This never triggers another provider read.
+fn native_targets(window: Rect, zones: impl Iterator<Item = Zone> + Clone) -> Option<Rect> {
+    edge_controls(window, zones.clone()).or_else(|| {
+        let content = zones.clone().any(|z| {
+            matches!(z.control, 50_004 | 50_006 | 50_030)
+                && (fills_client(window, z.rect) || page_surface(window, &z))
+        });
+        if content {
+            None
+        } else {
+            separate_targets(window, zones)
+        }
+    })
+}
+
+// Separate targets anywhere that leave a free third of the window in one piece.
+fn separate_targets(window: Rect, zones: impl Iterator<Item = Zone>) -> Option<Rect> {
     let mut targets: Vec<Rect> = Vec::new();
     // Keep the common x and y intervals independently. An empty interval
     // means two targets are separate, even with a wrapper around both.
@@ -7298,6 +7363,15 @@ mod tests {
             native_targets(w, [a, left].into_iter()),
             Some(rect(-780, 0, -20, 250))
         );
+        // A picture viewer: floating buttons over its client-sized Image open no pass.
+        let float = [
+            part(50_000, rect(-480, -20, -320, 40), 2),
+            part(50_000, rect(-480, 60, -320, 120), 2),
+        ];
+        assert!(native_targets(w, float.into_iter()).is_some());
+        let image = part(50_006, rect(-800, -60, 0, 500), 1);
+        let viewer = [image, float[0], float[1]];
+        assert!(native_targets(w, viewer.into_iter()).is_none());
         // One target inside a wrapper is not two, and a grid of panels leaves no third.
         assert!(native_targets(w, [a, rail].into_iter()).is_none());
         let quarter = |l, t| child_zone(rect(l, t, l + 390, t + 290));

@@ -1313,6 +1313,59 @@ fn table() -> Layout {
     }
 }
 
+/// A picture viewer: its UI Automation Image fills the client, with two buttons floating
+/// over it, and the picture shows drawn detail. The image keeps its hit.
+fn viewer() -> Layout {
+    Layout {
+        name: "viewer",
+        size: [1200, 800],
+        kind: Kind::Native,
+        roots: vec![
+            n(
+                TITLE_BAR,
+                [0, 0, 1200, 40],
+                vec![leaf(BUTTON, [1062, 0, 1200, 40])],
+            ),
+            leaf(IMAGE, [0, 40, 1200, 800]),
+            leaf(BUTTON, [520, 120, 680, 180]),
+            leaf(BUTTON, [520, 200, 680, 260]),
+        ],
+        children: Vec::new(),
+        checks: vec![
+            ([250, 260], [0, 40, 1200, 800]),
+            ([600, 150], [520, 120, 680, 180]),
+        ],
+        stable: Vec::new(),
+        picture: canvas().picture,
+    }
+}
+
+/// A native form with just two centred fields and blank surroundings: it opens the pass
+/// beside native targets, which finds nothing on a blank picture.
+fn form() -> Layout {
+    Layout {
+        name: "form",
+        size: [1200, 800],
+        kind: Kind::Native,
+        roots: vec![
+            n(
+                TITLE_BAR,
+                [0, 0, 1200, 40],
+                vec![leaf(BUTTON, [1062, 0, 1200, 40])],
+            ),
+            leaf(EDIT, [520, 300, 680, 360]),
+            leaf(EDIT, [520, 400, 680, 460]),
+        ],
+        children: Vec::new(),
+        checks: vec![
+            ([600, 330], [520, 300, 680, 360]),
+            ([600, 430], [520, 400, 680, 460]),
+        ],
+        stable: Vec::new(),
+        picture: Some(|_| 40),
+    }
+}
+
 fn layouts() -> Vec<Layout> {
     vec![
         x_scrolled(),
@@ -1325,6 +1378,8 @@ fn layouts() -> Vec<Layout> {
         settings(),
         terminal(),
         canvas(),
+        viewer(),
+        form(),
     ]
 }
 
@@ -1398,6 +1453,37 @@ fn zone_scorecard_placement_timing() {
         }
         picks.push(start.elapsed().as_nanos() / 400 / layout.checks.len() as u128);
     }
+    // The picture pass on a blank form with two centred fields: the detection alone, as the
+    // zones worker runs it on the shared luma grid.
+    let form = form();
+    for scale in [100, 150] {
+        let raw = raw_of(&form, scale);
+        let tree = native_tree(&form, &raw, scale);
+        let window = window_of(&form, scale);
+        let size = window.size();
+        let grid = Arc::new(LumaGrid {
+            size,
+            luma: vec![40; size.w as usize * size.h as usize],
+        });
+        let mut v: Vec<u128> = (0..11)
+            .map(|_| {
+                let start = Instant::now();
+                for _ in 0..20 {
+                    let job = PanelJob {
+                        grid: grid.clone(),
+                        bounds: window,
+                        above: Vec::new(),
+                        native: PanelNative::from_tree(&tree).unwrap(),
+                        cards: Vec::new(),
+                    };
+                    std::hint::black_box(job.detect(window, scale));
+                }
+                start.elapsed().as_micros() / 20
+            })
+            .collect();
+        v.sort_unstable();
+        println!("form {scale}%: picture pass {} us {v:?}", v[5]);
+    }
     place.sort_unstable();
     picks.sort_unstable();
     println!(
@@ -1412,10 +1498,8 @@ fn every_layout_lights_the_right_zone_and_only_a_sparse_or_drawn_window_gets_a_p
     let full = |(ok, of): (usize, usize)| ok == of;
     for layout in layouts() {
         let want = match layout.name {
-            // The next commit keeps the picture pass off web pages.
-            "table" => continue,
             "terminal" => "sparse",
-            "canvas" => "targets",
+            "canvas" | "form" => "targets",
             _ => "-",
         };
         for scale in [100, 150] {

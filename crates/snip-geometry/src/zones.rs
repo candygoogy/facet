@@ -893,7 +893,7 @@ impl ZoneTree {
 
     /// Every zone of the tree, the window first, in descending order of area.
     /// Equal areas follow placement order.
-    pub fn zones(&self) -> impl Iterator<Item = Zone> + '_ {
+    pub fn zones(&self) -> impl Iterator<Item = Zone> + Clone + '_ {
         self.placed.iter().map(|&k| self.nodes[k as usize].zone)
     }
 
