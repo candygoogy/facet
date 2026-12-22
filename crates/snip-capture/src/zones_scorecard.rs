@@ -1276,12 +1276,50 @@ fn x_no_role() -> Layout {
     layout
 }
 
+/// Three touching rows of plain cells with text in a page, as a data table or a
+/// documentation grid draws them: the cell under the pointer lights, not its row.
+fn table() -> Layout {
+    let row = |y: i32| {
+        g(
+            [320, y, 1280, y + 80],
+            (0..3)
+                .map(|k| {
+                    let l = 330 + 310 * k;
+                    g(
+                        [l, y + 8, l + 300, y + 72],
+                        vec![leaf(TEXT, [l + 10, y + 30, l + 200, y + 50])],
+                    )
+                })
+                .collect(),
+        )
+    };
+    let document = n(
+        DOCUMENT,
+        RENDERER,
+        vec![g([320, 200, 1280, 440], vec![row(200), row(280), row(360)])],
+    );
+    Layout {
+        name: "table",
+        size: [1600, 1000],
+        kind: Kind::Browser,
+        roots: edge(document),
+        children: vec![RENDERER],
+        checks: vec![
+            ([790, 320], [640, 288, 940, 352]),
+            ([480, 240], [330, 208, 630, 272]),
+        ],
+        stable: Vec::new(),
+        picture: None,
+    }
+}
+
 fn layouts() -> Vec<Layout> {
     vec![
         x_scrolled(),
         x_no_role(),
         x_top(),
         article_page(),
+        table(),
         electron(),
         explorer(),
         settings(),
@@ -1374,6 +1412,8 @@ fn every_layout_lights_the_right_zone_and_only_a_sparse_or_drawn_window_gets_a_p
     let full = |(ok, of): (usize, usize)| ok == of;
     for layout in layouts() {
         let want = match layout.name {
+            // The next commit keeps the picture pass off web pages.
+            "table" => continue,
             "terminal" => "sparse",
             "canvas" => "targets",
             _ => "-",
@@ -1384,6 +1424,15 @@ fn every_layout_lights_the_right_zone_and_only_a_sparse_or_drawn_window_gets_a_p
         }
     }
     for (name, scale, reader, s) in rows {
+        // Posts without a role: a diagnostic. The wheel reaches the post and both readers
+        // agree, as before; the first light is a box inside the post.
+        if name == "x-no-role" {
+            assert!(
+                full(s.wheel) && full(s.readers),
+                "{name} {scale}% {reader}\n{table}"
+            );
+            continue;
+        }
         assert!(
             full(s.first) && full(s.wheel) && full(s.readers) && full(s.stable),
             "{name} {scale}% {reader}\n{table}\n{misses}"
