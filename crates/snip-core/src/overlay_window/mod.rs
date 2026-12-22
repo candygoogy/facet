@@ -5457,7 +5457,6 @@ impl State {
             }
             self.scan_hidden();
             self.boost_clock();
-            self.start_picker_around();
             self.watch_from_show(cursor, Instant::now());
         } else {
             log_open_diag();
@@ -8791,7 +8790,6 @@ impl State {
             self.start_slow_pointer();
             self.scan_hidden();
             self.boost_clock();
-            self.start_picker_around();
         }
     }
 

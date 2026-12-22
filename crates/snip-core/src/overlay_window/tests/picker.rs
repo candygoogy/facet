@@ -988,10 +988,9 @@ fn the_key_opened_picker_paints_its_bar_on_the_first_frame_and_prioritizes_its_e
     settle_frames(&mut overlay);
 }
 
-/// With animations on, the key-opened picker defers both its 11 x 11 `start_around` readback
-/// and its full-desktop `presented` readback off Frame 1's critical path (starting `around`
-/// after Frame 1 presents and `desktop` in `prepare_bars`), while animations-off still reads
-/// `around` synchronously before Frame 1.
+/// The key-opened picker starts the small 11 x 11 read ahead of Frame 1 and keeps only the
+/// full-desktop `presented` readback deferred off Frame 1's critical path (started in
+/// `prepare_bars`).
 #[test]
 fn key_opened_picker_defers_readbacks_off_frame_1() {
     let bounds = rect(0, 0, 1280, 720);
@@ -1012,8 +1011,8 @@ fn key_opened_picker_defers_readbacks_off_frame_1() {
     );
     assert_eq!(
         animated.readbacks_started(),
-        (false, false),
-        "animations-on by_key must not queue GPU readbacks before Frame 1"
+        (true, false),
+        "animations-on by_key must start the small 11 x 11 read and defer only desktop"
     );
     let instant = crate::picker::Picker::by_key(
         &frozen,
@@ -1028,10 +1027,10 @@ fn key_opened_picker_defers_readbacks_off_frame_1() {
     assert_eq!(
         instant.readbacks_started(),
         (true, false),
-        "animations-off by_key must still settle around before Frame 1"
+        "animations-off by_key must settle around and defer desktop before Frame 1"
     );
-    // Live `show_picker` (which runs `start_picker_around` and `prepare_bars` in test_mode
-    // after Frame 1) must still queue both readbacks and populate the magnifier cleanly.
+    // Live `show_picker` (which runs `prepare_bars` in test_mode after Frame 1) must queue
+    // the deferred whole-desktop readback after Frame 1.
     overlay.state.borrow_mut().pointer_now = || Some(at(300, 200));
     overlay.show_picker(frozen, Activation::Focused).unwrap();
     {
@@ -1131,5 +1130,85 @@ fn failed_pick_does_not_copy_previous_colour_and_falls_back_from_failed_desktop(
         }
         other => panic!("expected ColorCopied on successful repeat, got {other:?}"),
     }
+    settle_frames(&mut overlay);
+}
+
+/// Spec §7.1: with animations on, `Picker::by_key` starts the small 11 x 11 read before
+/// Frame 1 (leaving only the whole-desktop read deferred) so a ready sample shows the
+/// magnifier on Frame 1, and a failed initial start recovers without pointer movement (via
+/// the opening `follow` retry or via the deferred whole-desktop readback).
+#[test]
+fn animated_picker_starts_small_read_before_frame_1_and_recovers_failed_start() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = pattern_frozen(&mut overlay, &layout);
+    let monitor = layout.monitors()[0].clone();
+    let bar = snip_render::color_picker_bar_for(&monitor, [0; 4], ColorFormat::Hex, true, false);
+    let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 8);
+
+    // 1. `by_key` with animations on starts ONLY the small 11 x 11 read, keeping desktop deferred.
+    let mut animated = crate::picker::Picker::by_key(
+        &frozen,
+        &layout,
+        bar,
+        blank,
+        ColorFormat::Hex,
+        Some(at(300, 200)),
+        true,
+        Duration::from_micros(4_167),
+    );
+    assert_eq!(
+        animated.readbacks_started(),
+        (true, false),
+        "animations-on by_key must start the small 11 x 11 read before Frame 1 and defer only desktop"
+    );
+    // Once that small read finishes, `poll` shows the magnifier on Frame 1 (without desktop).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !animated.poll(&layout) && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    let view = animated
+        .view(Instant::now())
+        .expect("ready small read must show the magnifier on Frame 1");
+    assert_eq!(centre_cell(&view), Some([44, 200, 7, 255]));
+    assert!(!animated.desktop_in());
+
+    // 2. Single failed start in `by_key`: opening `follow` retries and shows the magnifier
+    // on Frame 1 without pointer movement.
+    crate::picker::Picker::fail_start_around_for_test(1);
+    overlay.state.borrow_mut().pointer_now = || Some(at(300, 200));
+    overlay.show_picker(frozen, Activation::Focused).unwrap();
+    {
+        let state = overlay.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        let view = picker
+            .view(Instant::now())
+            .expect("opening follow must retry a failed initial small read without pointer motion");
+        assert_eq!(centre_cell(&view), Some([44, 200, 7, 255]));
+    }
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+
+    // 3. Even if BOTH `by_key` and opening `follow` fail to stage the small read, `poll`
+    // recovers the magnifier once the whole-desktop readback completes, with no pointer move.
+    let frozen2 = pattern_frozen(&mut overlay, &layout);
+    crate::picker::Picker::fail_start_around_for_test(2);
+    overlay.show_picker(frozen2, Activation::Focused).unwrap();
+    let appeared = |o: &Overlay| {
+        let state = o.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        picker.view(Instant::now()).is_some()
+    };
+    assert!(
+        run_until(&mut overlay, Duration::from_secs(5), appeared),
+        "magnifier must recover from failed small reads once desktop readback arrives without pointer motion"
+    );
+    {
+        let state = overlay.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        let view = picker.view(Instant::now()).unwrap();
+        assert_eq!(centre_cell(&view), Some([44, 200, 7, 255]));
+    }
+    overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
 }

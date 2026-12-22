@@ -151,27 +151,13 @@ impl State {
             at
         };
         let Some(s) = &mut self.session else { return };
-        // With animations on, `around` is deferred until right after Frame 1 presents so
-        // `setup_ms` never pays for the first staging readback; `follow` runs when `poll`
-        // receives those pixels (or on the first pointer move).
-        if !s.animations {
-            if let Some((picker, frozen)) = s.picker_and_frozen() {
-                picker.follow(at, &self.layout, frozen);
-            }
-            show_live(s);
+        // Keep the opening `follow` for both animated and instant opens: when the small
+        // read is already ready it shows on Frame 1, when it is still in flight `follow`
+        // stays non-blocking, and if initial staging failed it retries via `cells`.
+        if let Some((picker, frozen)) = s.picker_and_frozen() {
+            picker.follow(at, &self.layout, frozen);
         }
-    }
-
-    /// Starts the deferred 11 × 11 readback for an animated key-opened picker once Frame 1
-    /// has been presented, off `setup_ms` / `first_frame_ms`.
-    pub(super) fn start_picker_around(&mut self) {
-        if let Some(s) = self.session.as_mut()
-            && s.picker_by_key()
-            && let (SessionMode::Picker { picker, .. }, Some(frozen)) =
-                (&mut s.mode, s.frozen.as_ref())
-        {
-            picker.start_initial_around(frozen, &self.layout);
-        }
+        show_live(s);
     }
 
     /// Back, or Esc: the capture bar returns as it was, with the selection, its toolbar
