@@ -692,7 +692,7 @@ impl State {
             // a transparent `[0, 0, 0, 0]` front buffer to DWM on the previous exit, Frame 1
             // can unveil right after `Present(0, 0)` without waiting in `frame_drawn`. Default
             // is off, preserving the `frame_drawn` readiness wait from `84afcd0f`.
-            let skip_unveil_wait = unveiling && w.marks_clean && unveil_skip_enabled();
+            let skip_unveil_wait = unveiling && w.marks_clean && (self.unveil_skip)();
             // A frame whose key changed for the compositor's layers alone (the zone line and
             // the light's bands in flight) leaves the marks layer's pixels as they are, in its
             // frame already presented: it needs no frame signal, and its line and bands commit

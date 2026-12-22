@@ -2733,6 +2733,15 @@ struct State {
     /// Waits for the graphics card to finish the frame that brings the marks, for at most
     /// [`paint::UNVEIL_WAIT`]: true when it has ([`frame_drawn`]; tests replace it).
     frame_drawn: fn(&mut Target) -> bool,
+    /// Waits for the graphics card to finish `clear_marks()`'s transparent frame on exit
+    /// ([`fade::clear_wait_gpu`]; tests replace it).
+    clear_wait: fn(&mut Target) -> bool,
+    /// Flushes DWM after `clear_marks()` presents a transparent frame
+    /// ([`fade::dwm_flush_win32`]; tests replace it).
+    dwm_flush: fn() -> bool,
+    /// Opt-in policy for skipping `frame_drawn` on clean marks
+    /// ([`paint::unveil_skip_enabled`]; tests replace it).
+    unveil_skip: fn() -> bool,
     /// Where the last show's time went ([`ShowSteps`]).
     show_steps: Option<ShowSteps>,
     /// The window with the keyboard focus on this thread (`GetFocus`; tests replace it).
@@ -3125,6 +3134,9 @@ impl Overlay {
             unveil_wait: Duration::ZERO,
             first_parts: FirstParts::default(),
             frame_drawn,
+            clear_wait: fade::clear_wait_gpu,
+            dwm_flush: fade::dwm_flush_win32,
+            unveil_skip: paint::unveil_skip_enabled,
             show_steps: None,
             focus_now,
             set_focus,
