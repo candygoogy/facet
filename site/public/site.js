@@ -21,9 +21,9 @@ let currentDemo = demos[0];
 function asset(path) { return path; }
 
 // Where the player is small, a 1280 px copy of the demo looks the same. The full file takes
-// over at the same moment when the player is enlarged or the window grows. If either file
-// fails, the other one plays.
-let fullSize, failed, resumeAt = 0;
+// over at the same moment when the player is enlarged or the window grows. If it fails, the
+// copy plays on.
+let fullSize, fullFailed, resumeAt = 0;
 
 // The place in the demo from 0 to 1. While a file is on its way, the place to start it from.
 function position() {
@@ -31,8 +31,8 @@ function position() {
 }
 
 function moveTo(place) {
+  resumeAt = video.readyState ? 0 : place;
   if (video.readyState) video.currentTime = place * video.duration;
-  else resumeAt = place;
 }
 
 function openDemo(full, place) {
@@ -45,8 +45,7 @@ function openDemo(full, place) {
 
 function loadDemo() {
   const loaded = video.dataset.loaded === currentDemo.dataset.demo;
-  const large = theater.open || video.clientWidth * devicePixelRatio > 1280;
-  const full = failed ? failed === 'small' : large;
+  const full = !fullFailed && (theater.open || video.clientWidth * devicePixelRatio > 1280);
   if (loaded && (fullSize || !full)) return;
   if (loaded) coverVideo(true);
   openDemo(full, loaded ? position() : 0);
@@ -189,16 +188,23 @@ video.onloadeddata = video.onseeked = () => requestAnimationFrame(() => {
   if (video.readyState >= 2 && !video.seeking) revealDemo();
 });
 video.onerror = () => {
-  if (failed) {
-    // Neither file came. The next Play asks again.
-    failed = null;
-    delete video.dataset.loaded;
-    showPoster();
+  if (fullSize) {
+    fullFailed = true;
+    openDemo(false, position());
+    syncPlayback();
     return;
   }
-  failed = fullSize ? 'full' : 'small';
-  openDemo(!fullSize, position());
-  syncPlayback();
+  // Nothing to play: back to the poster, as before the first Play. The next one asks again.
+  autoPlay = fullFailed = false;
+  delete video.dataset.loaded;
+  video.removeAttribute('src');
+  video.load();
+  control(movie, 'play', 'Play demonstration');
+  seek.value = 0;
+  seek.style.setProperty('--played', '0%');
+  clock.textContent = '';
+  seek.removeAttribute('aria-valuetext');
+  showPoster();
 };
 
 for (const button of demos) {
@@ -206,7 +212,7 @@ for (const button of demos) {
     if (currentDemo === button) return;
     coverVideo();
     currentDemo = button;
-    failed = null;
+    fullFailed = false;
     for (const other of demos) other.setAttribute('aria-pressed', other === button);
     video.poster = asset('media/' + button.dataset.demo + '.webp');
     video.setAttribute('aria-label', button.querySelector('span').textContent);
@@ -223,7 +229,7 @@ expand.onclick = () => {
   theater.append(reel);
   expand.setAttribute('aria-label', 'Close enlarged demonstration');
   theater.showModal();
-  failed = null;
+  fullFailed = false;
   expand.focus({preventScroll:true});
   resizeDemo();
 };
