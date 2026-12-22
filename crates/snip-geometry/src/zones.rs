@@ -461,14 +461,16 @@ impl Zone {
     /// A label filling a control is still part of that control. Losing its
     /// type would demote the whole rectangle to a wheel-only text level.
     /// A layout wrapper filling a post, link or button is part of it too, and nothing
-    /// Group-like inside a post makes it an ordinary Group.
+    /// Group-like inside a post makes it an ordinary Group. An image filling a link or
+    /// button (an avatar) keeps it a link or button, with its smaller size threshold.
     fn merge_inner(&mut self, inner: Zone) {
         if self.kind == ZoneKind::Window || inner.control == 50_020 {
             return;
         }
-        let wrapper = inner.control == LAYOUT_GROUP
-            && matches!(self.control, 50_000 | 50_005 | ARTICLE_GROUP);
-        if wrapper || (self.control == ARTICLE_GROUP && is_group(inner.control)) {
+        let control = matches!(self.control, 50_000 | 50_005);
+        let wrapper = inner.control == LAYOUT_GROUP && (control || self.control == ARTICLE_GROUP);
+        let picture = inner.control == 50_006 && control;
+        if wrapper || picture || (self.control == ARTICLE_GROUP && is_group(inner.control)) {
             return;
         }
         self.kind = inner.kind;

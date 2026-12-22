@@ -869,7 +869,10 @@ fn x_top() -> Layout {
         ([700, 170], [512, 150, 1027, 200]),
         ([980, 230], [950, 215, 1027, 251]),
         ([800, pe.text[1] + 10], re),
-        ([480, pe.top + 60], re),
+        // Below the avatar, beyond the 12 DIP gap bridge that still reaches the avatar.
+        ([480, pe.top + 70], re),
+        // The avatar: a 40 x 40 link holding an image of its size.
+        ([480, pe.top + 32], [460, pe.top + 12, 500, pe.top + 52]),
         ([800, pf.text[1] + 10], rf),
         ([600, pf.media[1] + 60], pf.media),
         (
@@ -878,13 +881,13 @@ fn x_top() -> Layout {
         ),
         ([480, pf.top + 200], rf),
         ([700, pg.text[1] + 30], rg),
-        ([480, pg.top + 60], rg),
+        ([480, pg.top + 70], rg),
         ([800, (ph.top + 1000) / 2], rh),
     ];
     let stable = vec![
         vec![
             [800, pe.text[1] + 10],
-            [480, pe.top + 60],
+            [480, pe.top + 70],
             [1041, pe.top + 60],
         ],
         vec![
@@ -894,7 +897,7 @@ fn x_top() -> Layout {
         ],
         vec![
             [700, pg.text[1] + 30],
-            [480, pg.top + 60],
+            [480, pg.top + 70],
             [1041, pg.top + 60],
             [612, pg.bottom - 4],
         ],
@@ -1394,6 +1397,65 @@ fn cell(out: &mut String, (ok, of): (usize, usize)) {
 /// One row of the scorecard: layout, scale, reader and its score.
 type Row = (&'static str, u32, &'static str, Score);
 
+/// What the scorecard is missing: a reader's row of a layout, a row with no checks, or a
+/// browser layout whose two readers were never compared.
+fn gaps(rows: &[Row]) -> Vec<String> {
+    let mut gaps = Vec::new();
+    for layout in layouts() {
+        let browser = layout.kind == Kind::Browser;
+        let readers: &[&str] = if browser {
+            &["page", "window"]
+        } else {
+            &["window"]
+        };
+        for scale in [100, 150] {
+            for &reader in readers {
+                let row = rows
+                    .iter()
+                    .find(|r| r.0 == layout.name && r.1 == scale && r.2 == reader);
+                match row {
+                    None => gaps.push(format!("{} {scale}% {reader}: no row", layout.name)),
+                    Some((.., s)) if s.first.1 == 0 || (browser && s.readers.1 == 0) => {
+                        gaps.push(format!(
+                            "{} {scale}% {reader}: nothing compared",
+                            layout.name
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    gaps
+}
+
+/// Every rectangle the wheel lights at `at` (DIP, at 100%), from the default one notch at
+/// a time in the direction of `notch`, in DIP.
+fn wheel_path(tree: &ZoneTree, at: [i32; 2], notch: i32) -> Vec<[i32; 4]> {
+    let dip = |r: Rect| {
+        [
+            r.left - ORIGIN[0],
+            r.top - ORIGIN[1],
+            r.right - ORIGIN[0],
+            r.bottom - ORIGIN[1],
+        ]
+    };
+    let mut chain = tree.chain(to_point(at, 100));
+    let mut level = ZoneLevel::default();
+    let mut path: Vec<[i32; 4]> = level
+        .build(&mut chain, ZoneScale::new(100))
+        .map(|z| dip(z.rect))
+        .into_iter()
+        .collect();
+    for _ in 0..20 {
+        match level.wheel(&chain, notch).map(|z| dip(z.rect)) {
+            Some(r) if path.last() != Some(&r) => path.push(r),
+            _ => break,
+        }
+    }
+    path
+}
+
 /// The scorecard as a table, and the misses.
 fn scorecard() -> (String, String, Vec<Row>) {
     let mut table = String::from(
@@ -1420,6 +1482,101 @@ fn scorecard() -> (String, String, Vec<Row>) {
     }
     (table, misses, rows)
 }
+
+#[test]
+fn a_missing_reader_row_or_no_comparison_fails_the_scorecard() {
+    let (_, _, rows) = scorecard();
+    assert_eq!(gaps(&rows), Vec::<String>::new());
+    let no_page: Vec<Row> = rows
+        .iter()
+        .copied()
+        .filter(|r| !(r.0 == "x-scrolled" && r.1 == 100 && r.2 == "page"))
+        .collect();
+    assert_eq!(gaps(&no_page), ["x-scrolled 100% page: no row"]);
+    let mut uncompared = rows.clone();
+    for r in uncompared.iter_mut().filter(|r| r.0 == "x-top") {
+        r.3.readers = (0, 0);
+    }
+    assert_eq!(gaps(&uncompared).len(), 4);
+}
+
+#[test]
+fn the_wheel_steps_from_the_post_out_to_the_page_and_in_to_its_parts() {
+    let cases = [
+        (x_scrolled(), [800, 230], WHEEL_PHOTO),
+        (x_top(), [800, 302], WHEEL_TEXT),
+        (x_top(), [480, 292], WHEEL_AVATAR),
+    ];
+    let mut paths = Vec::new();
+    for (layout, at, want) in cases {
+        let raw = raw_of(&layout, 100);
+        let page = page_tree_of(&layout, &raw, 100).unwrap();
+        let whole = window_tree(&layout, &raw, 100);
+        for (notch, want) in [(1, want.0), (-1, want.1)] {
+            let path = wheel_path(&whole, at, notch);
+            println!("{} {at:?} {notch}: {path:?}", layout.name);
+            let name = format!("{} {at:?} {notch}", layout.name);
+            paths.push((name, wheel_path(&page, at, notch), path, want));
+        }
+    }
+    for (name, page, whole, want) in paths {
+        assert_eq!(page, whole, "{name}: the readers differ");
+        assert_eq!(whole, want, "{name}");
+    }
+}
+
+type WheelPath = (&'static [[i32; 4]], &'static [[i32; 4]]);
+// Up: the post, the timeline below the sticky header, the column with its header, the main
+// area with the sidebar, the page, the window. Down: the post's wrappers to a line of text.
+const WHEEL_PHOTO: WheelPath = (
+    &[
+        [444, 188, 1043, 598],
+        [444, 133, 1043, 1000],
+        [443, 80, 1044, 1000],
+        [443, 80, 1433, 1000],
+        [0, 80, 1600, 1000],
+        [0, 0, 1600, 1000],
+    ],
+    &[
+        [444, 188, 1043, 598],
+        [460, 188, 1027, 597],
+        [460, 200, 1027, 586],
+        [512, 200, 1027, 586],
+        [512, 220, 1007, 240],
+    ],
+);
+const WHEEL_TEXT: WheelPath = (
+    &[
+        [444, 260, 1043, 368],
+        [444, 260, 1043, 1000],
+        [443, 80, 1044, 1000],
+        [443, 80, 1433, 1000],
+        [0, 80, 1600, 1000],
+        [0, 0, 1600, 1000],
+    ],
+    &[
+        [444, 260, 1043, 368],
+        [460, 260, 1027, 367],
+        [460, 272, 1027, 356],
+        [512, 272, 1027, 356],
+        [512, 292, 1007, 312],
+    ],
+);
+// The avatar link first, then out through its post; nothing below it.
+const WHEEL_AVATAR: WheelPath = (
+    &[
+        [460, 272, 500, 312],
+        [460, 272, 1027, 356],
+        [460, 260, 1027, 367],
+        [444, 260, 1043, 368],
+        [444, 260, 1043, 1000],
+        [443, 80, 1044, 1000],
+        [443, 80, 1433, 1000],
+        [0, 80, 1600, 1000],
+        [0, 0, 1600, 1000],
+    ],
+    &[[460, 272, 500, 312]],
+);
 
 #[test]
 fn zone_scorecard() {
@@ -1495,6 +1652,7 @@ fn zone_scorecard_placement_timing() {
 #[test]
 fn every_layout_lights_the_right_zone_and_only_a_sparse_or_drawn_window_gets_a_picture_pass() {
     let (table, misses, rows) = scorecard();
+    assert_eq!(gaps(&rows), Vec::<String>::new(), "\n{table}");
     let full = |(ok, of): (usize, usize)| ok == of;
     for layout in layouts() {
         let want = match layout.name {
