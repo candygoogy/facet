@@ -334,7 +334,9 @@ impl Stitcher {
         let first = &self.rows[y.start + dy][x.start + dx..x.start + dx + 4];
         self.rows[y.start + dy..y.end - dy].iter().all(|row| {
             row[x.start + dx..x.end - dx]
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|px| px == first)
         })
     }
@@ -375,9 +377,12 @@ impl Stitcher {
                 continue;
             }
             let end = off + p.y.end as usize;
-            for r in y..end {
-                let at = (r - off) * stride;
-                self.rows[r][x.clone()].copy_from_slice(&pixels[at + x.start..at + x.end]);
+            let source = &pixels[(y - off) * stride..(end - off) * stride];
+            for (row, frame_row) in self.rows[y..end]
+                .iter_mut()
+                .zip(source.chunks_exact(stride))
+            {
+                row[x.clone()].copy_from_slice(&frame_row[x.clone()]);
             }
             changed = true;
         }

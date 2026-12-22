@@ -8,6 +8,23 @@ fn reading(position: usize) -> Guide {
     }
 }
 
+#[test]
+fn viewport_and_offset_units_can_differ() {
+    for dpi in [1.0, 1.25, 1.5, 2.0] {
+        let height = 720.0;
+        let range = 3150.0 * dpi;
+        let view = 100.0 * height / (height + range);
+        for offset in [0.0, 300.0 * dpi, range] {
+            let percent = 100.0 * offset / range;
+            let Some(g) = Guide::from_percent(percent, view, height, 1.0, vec![]) else {
+                unreachable!()
+            };
+            assert!((g.position - offset).abs() < 1e-8);
+            assert!((g.extent - range).abs() < 1e-8);
+        }
+    }
+}
+
 fn page(w: usize, h: usize) -> Vec<u8> {
     (0..w * h)
         .flat_map(|i| (i as u32 * 37).to_le_bytes())
@@ -126,11 +143,11 @@ fn partial_video_is_replaced_as_a_unit_or_withheld() {
 #[test]
 fn sticky_side_and_header_appear_once() {
     let mut data = page(8, 64);
-    for row in data.chunks_exact_mut(32).skip(2) {
+    for row in data.as_chunks_mut::<32>().0.iter_mut().skip(2) {
         row[..8].fill(0);
     }
     let mut first = data[..32 * 24].to_vec();
-    for row in first.chunks_exact_mut(32).skip(2).take(18) {
+    for row in first.as_chunks_mut::<32>().0.iter_mut().skip(2).take(18) {
         row[..8].fill(222);
     }
     let Some(mut s) = Stitcher::new(8, 24, 64) else {
