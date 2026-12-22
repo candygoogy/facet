@@ -7,6 +7,17 @@ use std::time::{Duration, Instant};
 
 const PIN: &str = "snip.pin";
 
+/// Channel-delta tolerance for the fading picker bar probe: at 240 Hz (4.17 ms), 1 refresh
+/// into the 83 ms linear fade (`opacity = 5%`) changes the bar centre pixel by 8 levels in
+/// Light+Transparency and 3 levels in Dark+Transparency, both missed by `PROBE_TOLERANCE = 8`.
+/// Comparing against the live pre-key settled baseline pixel with tolerance 1 (`>= 2`)
+/// rejects unchanged frames and 1-LSB rounding noise while catching the first bar frame.
+const PICKER_PROBE_TOLERANCE: i16 = 1;
+
+fn picker_differs(a: [u8; 4], b: [u8; 4]) -> bool {
+    (0..3).any(|i| (i16::from(a[i]) - i16::from(b[i])).abs() > PICKER_PROBE_TOLERANCE)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Action {
     Picker,
@@ -99,23 +110,27 @@ pub(super) fn run(
         }
         let before = ctx.log.mark();
         let focus = ctx.ready_to_trigger()?;
-        if let Some((dup, x, y, expected)) = &mut probe {
+        let baseline = if let Some((dup, x, y, expected)) = &mut probe {
             // Validate the actual sample location before each key, including after
             // closing the previous overlay. Propagate access loss, even while draining.
             let deadline = Instant::now() + wait::LIMIT;
-            let mut clean = false;
+            let mut clean = None;
             loop {
                 if Instant::now() >= deadline {
                     return Err("picker probe did not settle on the test pattern".to_owned());
                 }
                 ctx.pattern_shown()?;
-                match dup.next(if clean { 0 } else { 50 }, *x, *y)? {
-                    Some((_, pixel)) => clean = !differs(pixel, *expected),
-                    None if clean => break,
+                match dup.next(if clean.is_some() { 0 } else { 50 }, *x, *y)? {
+                    Some((_, pixel)) => {
+                        clean = (!differs(pixel, *expected)).then_some(pixel);
+                    }
+                    None if clean.is_some() => break clean,
                     None => {}
                 }
             }
-        }
+        } else {
+            None
+        };
         let letter = if action == Action::Picker { b'C' } else { b'S' };
         let start = sys::press_win_shift_with(&ctx.clock, letter, lead, || {
             (!args.grant_foreground || grant_foreground(ctx, pid))
@@ -126,7 +141,7 @@ pub(super) fn run(
         .ok_or("shortcut refused or the test pattern lost coverage or focus")?;
         // Observe the picker before reading logs, which can take more than one frame.
         let picker_ms = if let Some((dup, x, y, expected)) = &mut probe {
-            let at = first_change(start, *expected, || {
+            let at = first_change(start, baseline.unwrap_or(*expected), || {
                 ctx.pattern_shown()?;
                 dup.next(50, *x, *y)
             })?;
@@ -199,14 +214,14 @@ fn check_overlay(ctx: &Ctx, pid: u32) -> Result<isize, String> {
 // predate the final key press, even after draining the duplication session.
 fn first_change(
     start: i64,
-    expected: [u8; 4],
+    baseline: [u8; 4],
     mut next: impl FnMut() -> Result<Option<(i64, [u8; 4])>, String>,
 ) -> Result<i64, String> {
     let deadline = Instant::now() + wait::LIMIT;
     while Instant::now() < deadline {
         if let Some((at, pixel)) = next()?
             && at >= start
-            && differs(pixel, expected)
+            && picker_differs(pixel, baseline)
         {
             return Ok(at);
         }
@@ -293,14 +308,25 @@ mod tests {
             None,
             Some((9, [255; 4])),
             Some((10, [0; 4])),
-            Some((11, [8, 0, 0, 255])),
-            Some((12, [9, 0, 0, 255])),
+            Some((11, [1, 0, 0, 255])),
+            Some((12, [3, 1, 3, 255])),
             Some((14, [255; 4])),
         ]
         .into_iter();
         assert_eq!(
             super::first_change(10, [0; 4], || Ok(frames.next().unwrap())),
             Ok(12)
+        );
+        // Light+transparency Frame 1 at 240 Hz (t = 4.17 ms, opacity = 5%) changes the bar
+        // centre pixel by [5, 8, 6] (max_d = 8), which PROBE_TOLERANCE = 8 previously missed.
+        let mut light_frame1 = [
+            Some((10, [128, 60, 112, 255])),
+            Some((11, [133, 68, 118, 255])),
+        ]
+        .into_iter();
+        assert_eq!(
+            super::first_change(10, [128, 60, 112, 255], || Ok(light_frame1.next().unwrap())),
+            Ok(11)
         );
         assert_eq!(
             super::first_change(10, [0; 4], || Err("lost".into())),
