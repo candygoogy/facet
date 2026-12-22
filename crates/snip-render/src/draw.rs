@@ -283,8 +283,43 @@ pub(crate) fn paint_objects(
     if any_missing {
         // Fast path: any missing blur over plain backing with no prior object (or earlier
         // blur) touching its input area reads directly from the backing bitmap, avoiding a
-        // scratch bitmap allocation, clear, and copy.
-        if let Some(b) = backing {
+        // scratch bitmap allocation, clear, and copy. A picture in tiles is read from the
+        // tile holding all of the blur's input; a blur reading across a tile edge takes the
+        // first pass, which draws the picture.
+        if let Some(b) = backing.filter(|b| b.image.is_tiled()) {
+            for (j, s) in shown.iter().enumerate() {
+                if results[j].is_some() {
+                    continue;
+                }
+                let Object::Blur(blur) = objects[s.index].object else {
+                    continue;
+                };
+                if prior_touches_input(p, &objects[..s.index], s.input) {
+                    continue;
+                }
+                let input = s.input.translate(-b.origin.x, -b.origin.y);
+                let (tile, at) = match b.image.tile_holding(input) {
+                    Ok(Some(t)) => t,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        p.fail(e);
+                        break;
+                    }
+                };
+                let img = match tile.cast::<ID2D1Image>() {
+                    Ok(i) => i,
+                    Err(e) => {
+                        p.fail(win("render: blur input")(e));
+                        break;
+                    }
+                };
+                let at = Point {
+                    x: b.origin.x + at.x,
+                    y: b.origin.y + at.y,
+                };
+                results[j] = paint_obscured(p, &img, at, blur, s.out);
+            }
+        } else if let Some(b) = backing {
             let mut backing_img: Option<ID2D1Image> = None;
             for (j, s) in shown.iter().enumerate() {
                 if results[j].is_some() {
@@ -382,14 +417,21 @@ fn shown_blurs(p: &Painter<'_>, objects: &[Drawn<'_>]) -> Vec<Shown> {
         return Vec::new();
     };
     let mut shown = Vec::new();
+    let whole = p.band_of();
     for (index, d) in objects.iter().enumerate().rev() {
         let Object::Blur(b) = d.object else { continue };
         let (Some(rect), Some(paints)) = (pixel_rect(b), paint_rect(b)) else {
             continue;
         };
-        let Some(out) = paints.intersect(&need) else {
+        let Some(mut out) = paints.intersect(&need) else {
             continue;
         };
+        // A band of a larger painting: the blur worked out as that painting works it out.
+        if let Some(w) = whole
+            && let Some(all) = paints.intersect(&w)
+        {
+            out = all.union(&out);
+        }
         let Some(input) = input_area(b, rect, out) else {
             continue;
         };

@@ -58,6 +58,10 @@ pub fn start_flatten_image(
         (Some(Bitmap::new(size)), None)
     } else if doc.objects().next().is_none() {
         (Some(copy_part(base, origin, bounds)), None)
+    } else if needs_bands(size) {
+        // Larger than one target can be: painted and read back band by band, now.
+        let flat = paint_in_bands(r, base.size, Some(image), doc, origin, bounds, BANDS)?;
+        (Some(flat), None)
     } else {
         let target = paint_into(r, base.size, Some(image), doc, origin, bounds)?;
         (None, Some(target.start_read_back(keep)?))
@@ -343,6 +347,17 @@ fn copy_part(base: &Bitmap, origin: Point, bounds: Rect) -> Bitmap {
     out
 }
 
+/// How a flattening larger than one target can be ([`needs_bands`]) is cut: into bands of
+/// 4096 pixels (a quarter of the largest side keeps the target and each read-back small next
+/// to the picture) along each side longer than [`crate::renderer::tiles::MAX_SIDE`].
+const BANDS: (u32, u32) = (4096, crate::renderer::tiles::MAX_SIDE);
+
+/// Whether a flattening of `size` is larger than one target (one bitmap of the graphics
+/// card) can be, either way.
+fn needs_bands(size: Size) -> bool {
+    size.w > crate::renderer::tiles::MAX_SIDE || size.h > crate::renderer::tiles::MAX_SIDE
+}
+
 /// `image` (`base` pixels, its top-left at `origin`) with `doc` painted over it, cut to
 /// `bounds`, read back with straight alpha.
 fn paint(
@@ -353,8 +368,68 @@ fn paint(
     origin: Point,
     bounds: Rect,
 ) -> Result<Bitmap, WinError> {
+    if needs_bands(bounds.size()) {
+        return paint_in_bands(r, base, image, doc, origin, bounds, BANDS);
+    }
     let target = paint_into(r, base, image, doc, origin, bounds)?;
     target.read_back_straight()
+}
+
+/// [`paint`] of `bounds` in bands, `bands` being a band's side and the longest side not
+/// cut ([`BANDS`]: only a side longer than one target can be is cut), each painted as the part of one painting
+/// it is: the same transform moved by whole pixels, blurs reading round their band as on
+/// the screen, which paints parts too. One target serves every band.
+fn paint_in_bands(
+    r: &Renderer,
+    base: Size,
+    image: Option<&Image>,
+    doc: &Document,
+    origin: Point,
+    bounds: Rect,
+    bands: (u32, u32),
+) -> Result<Bitmap, WinError> {
+    let size = bounds.size();
+    let (band, whole) = bands;
+    let band = band.clamp(1, crate::renderer::tiles::MAX_SIDE);
+    let cut = |len: u32| -> Vec<(u32, u32)> {
+        if len <= whole {
+            return vec![(0, len)];
+        }
+        (0..len.div_ceil(band))
+            .map(|k| (k * band, ((k + 1) * band).min(len)))
+            .collect()
+    };
+    let (cols, rows) = (cut(size.w), cut(size.h));
+    let mut flat = Bitmap::new(size);
+    let mut target: Option<Target> = None;
+    let stride = size.w as usize * 4;
+    for &(y0, y1) in &rows {
+        for &(x0, x1) in &cols {
+            let part = Rect {
+                left: bounds.left + x0 as i32,
+                top: bounds.top + y0 as i32,
+                right: bounds.left + x1 as i32,
+                bottom: bounds.top + y1 as i32,
+            };
+            let t = match &mut target {
+                Some(t) => {
+                    t.resize(part.size())?;
+                    t
+                }
+                None => target.insert(r.offscreen(part.size())?),
+            };
+            paint_band(t, base, image, doc, origin, part, Some(bounds))?;
+            let got = t.read_back_straight()?;
+            let row = (x1 - x0) as usize * 4;
+            for (k, src) in got.bgra.chunks_exact(row).enumerate() {
+                let at = (y0 as usize + k) * stride + x0 as usize * 4;
+                if let Some(d) = flat.bgra.get_mut(at..at + row) {
+                    d.copy_from_slice(src);
+                }
+            }
+        }
+    }
+    Ok(flat)
 }
 
 /// An off-screen target holding [`paint`]'s picture, premultiplied, not read back yet.
@@ -367,7 +442,25 @@ fn paint_into(
     bounds: Rect,
 ) -> Result<Target, WinError> {
     let mut target = r.offscreen(bounds.size())?;
+    paint_band(&mut target, base, image, doc, origin, bounds, None)?;
+    Ok(target)
+}
+
+/// Paints [`paint`]'s picture of `bounds` into `target`, which has its size: all of it, or
+/// (`band_of`) the part of the painting of `band_of` that `bounds` is.
+fn paint_band(
+    target: &mut Target,
+    base: Size,
+    image: Option<&Image>,
+    doc: &Document,
+    origin: Point,
+    bounds: Rect,
+    band_of: Option<Rect>,
+) -> Result<(), WinError> {
     let mut p = target.begin()?;
+    if let Some(whole) = band_of {
+        p.set_band_of(whole);
+    }
     p.clear([0, 0, 0, 0]);
     if let Some(image) = image {
         let left = (origin.x - bounds.left) as f32;
@@ -397,8 +490,7 @@ fn paint_into(
     };
     let backing = image.map(|image| Backing { image, origin });
     paint_document(&mut p, backing.as_ref(), doc, None, None, view);
-    p.finish()?;
-    Ok(target)
+    p.finish()
 }
 
 /// Ceiling reciprocals `ceil(2^24 / a)` for `1 <= a <= 254` so
@@ -655,6 +747,97 @@ fn copy_parts(p: &mut crate::Painter<'_>, parts: &[(&Image, Point)], bounds: Rec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picture with a different colour in every pixel, so any shift shows.
+    fn varied(size: Size) -> Bitmap {
+        let mut b = Bitmap::new(size);
+        for y in 0..size.h {
+            for x in 0..size.w {
+                let at = ((y * size.w + x) * 4) as usize;
+                b.bgra[at..at + 4].copy_from_slice(&[
+                    (x * 7 + y * 3) as u8,
+                    (y * 5) as u8,
+                    (x * 11) as u8,
+                    255,
+                ]);
+            }
+        }
+        b
+    }
+
+    fn painted_in_bands(look: snip_draw::BlurLook, strength: u8) -> (u8, usize) {
+        use snip_draw::{Blur, Color, Object, Shape, ShapeKind};
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 300, h: 700 };
+        let base = varied(size);
+        let image = r.image(&base).unwrap();
+        let mut doc = Document::new(size);
+        // Across the band edges at 256 and 512, both ways.
+        doc.add(Object::Blur(Blur {
+            rect: RectF {
+                left: 20.5,
+                top: 200.0,
+                right: 280.0,
+                bottom: 300.5,
+            },
+            look,
+            strength,
+        }));
+        doc.add(Object::Shape(Shape {
+            kind: ShapeKind::Arrow,
+            a: PointF { x: 30.0, y: 230.0 },
+            b: PointF { x: 270.0, y: 540.0 },
+            outline: Color {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            width: 6.0,
+            fill: None,
+            angle: 0.0,
+        }));
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 300,
+            bottom: 700,
+        };
+        let one = paint(&r, size, Some(&image), &doc, Point { x: 0, y: 0 }, bounds).unwrap();
+        let banded = paint_in_bands(
+            &r,
+            size,
+            Some(&image),
+            &doc,
+            Point { x: 0, y: 0 },
+            bounds,
+            (256, 256),
+        )
+        .unwrap();
+        assert_eq!(banded.size, one.size);
+        banded
+            .bgra
+            .iter()
+            .zip(&one.bgra)
+            .enumerate()
+            .map(|(i, (a, b))| (a.abs_diff(*b), i / 4))
+            .max()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_flattening_in_bands_gives_the_pixels_of_one_pass() {
+        for (look, strength) in [
+            (snip_draw::BlurLook::Blur, 6),
+            (snip_draw::BlurLook::Blur, 10),
+            (snip_draw::BlurLook::Pixelate, 3),
+        ] {
+            // Exact but at a blurred box's feathered edge, whose opacity gradient Direct2D
+            // works out a level or so otherwise at another place on the target.
+            let (diff, at) = painted_in_bands(look, strength);
+            assert!(diff <= 3, "{look:?} {strength}: {diff} at pixel {at}");
+        }
+    }
 
     #[test]
     fn copy_part_gives_each_pixel_of_the_part_and_clear_ones_past_the_picture() {

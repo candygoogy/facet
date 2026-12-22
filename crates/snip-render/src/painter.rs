@@ -1322,6 +1322,10 @@ pub struct Painter<'a> {
     /// It paints into a surface ([`Target::surface_area`]): `new` pushed its clip and moved
     /// the painting.
     surface: bool,
+    /// The whole painting this one is a band of (a flattening too large for one target),
+    /// in drawing coordinates: blurs are worked out over it, as one painting of it works
+    /// them out, and only drawn here ([`Painter::set_band_of`]).
+    band_of: Option<snip_geometry::Rect>,
 }
 
 impl<'a> Painter<'a> {
@@ -1365,7 +1369,20 @@ impl<'a> Painter<'a> {
             transform,
             layers: 0,
             surface: surface.is_some(),
+            band_of: None,
         }
+    }
+
+    /// This painting is the part of the painting of `whole` (drawing coordinates) that its
+    /// target covers: each blur that shows here is worked out over all of `whole` it covers,
+    /// as the painting of `whole` would, so the band's pixels are that painting's.
+    pub(crate) fn set_band_of(&mut self, whole: snip_geometry::Rect) {
+        self.band_of = Some(whole);
+    }
+
+    /// See [`Painter::set_band_of`].
+    pub(crate) fn band_of(&self) -> Option<snip_geometry::Rect> {
+        self.band_of
     }
 
     #[inline]
@@ -2165,6 +2182,10 @@ impl<'a> Painter<'a> {
         } else {
             scaled
         };
+        if let Some(tiles) = &image.tiles {
+            self.draw_tiles(tiles, src, dest, mode);
+            return;
+        }
         let src = D2D_RECT_F {
             left: src.left as f32,
             top: src.top as f32,
@@ -2182,6 +2203,132 @@ impl<'a> Painter<'a> {
                 None,
             )
         };
+    }
+
+    /// [`Painter::draw_image_part`] of a picture held in `tiles`: each tile the part `src`
+    /// reaches draws what it holds of it, clipped (aliased) to its core where it meets
+    /// another tile, so each target pixel comes from one tile. All tiles are drawn under one
+    /// transform, from picture pixels counted from `src`'s corner to the target, with no
+    /// scaling of their own: the same scale reaches the filters for each (the high-quality
+    /// filter's pre-scaling factor is a whole number taken from it), and each pixel is
+    /// sampled where the whole picture's drawing samples it. Tiles wholly outside the clip
+    /// and the target are skipped, and made (from a picture kept) only when drawn. Painters
+    /// only move and scale a picture, never turn it, so the clips stay axis-aligned.
+    fn draw_tiles(
+        &mut self,
+        tiles: &crate::renderer::tiles::Tiles,
+        src: Rect,
+        dest: RectF,
+        mode: D2D1_INTERPOLATION_MODE,
+    ) {
+        if src.width() == 0 || src.height() == 0 {
+            return;
+        }
+        let sx = (dest.right - dest.left) / src.width() as f32;
+        let sy = (dest.bottom - dest.top) / src.height() as f32;
+        let size = self.target.size();
+        let shown = self.clips.last().unwrap_or(RectF {
+            left: 0.0,
+            top: 0.0,
+            right: size.w as f32,
+            bottom: size.h as f32,
+        });
+        let dev = Rc::clone(&self.target.dev);
+        let old = self.transform;
+        self.set_transform([
+            sx * old[0],
+            sx * old[1],
+            sy * old[2],
+            sy * old[3],
+            old[4] + dest.left * old[0] + dest.top * old[2],
+            old[5] + dest.left * old[1] + dest.top * old[3],
+        ]);
+        // An edge of the drawing that is not a cut: far enough out that the clip never
+        // reaches the picture's own (antialiased) edge.
+        let reach = (src.width() + src.height()) as f32 + 64.0;
+        // One side of a tile: what of `src` (`a`..`b`) it holds, counted from `a`, and
+        // where its core cuts, when it does inside `src`.
+        let part = |held: (u32, u32), core: (u32, u32), a: i32, b: i32| {
+            let (core0, core1) = (core.0 as i32, core.1 as i32);
+            if core1 <= a || core0 >= b {
+                return None;
+            }
+            let from = a.max(held.0 as i32);
+            let to = b.min(held.1 as i32);
+            let cut = |c: i32| (c - a) as f32;
+            Some((
+                from,
+                to,
+                (core0 > a).then(|| cut(core0)),
+                (core1 < b).then(|| cut(core1)),
+            ))
+        };
+        'rows: for (j, row) in tiles.rows.iter().enumerate() {
+            let Some((top, bottom, cut_top, cut_bottom)) =
+                part(row.held, row.core, src.top, src.bottom)
+            else {
+                continue;
+            };
+            for (i, col) in tiles.cols.iter().enumerate() {
+                let Some((left, right, cut_left, cut_right)) =
+                    part(col.held, col.core, src.left, src.right)
+                else {
+                    continue;
+                };
+                let placed = RectF {
+                    left: (left - src.left) as f32,
+                    top: (top - src.top) as f32,
+                    right: (right - src.left) as f32,
+                    bottom: (bottom - src.top) as f32,
+                };
+                let clip = RectF {
+                    left: cut_left.unwrap_or(placed.left - reach),
+                    top: cut_top.unwrap_or(placed.top - reach),
+                    right: cut_right.unwrap_or(placed.right + reach),
+                    bottom: cut_bottom.unwrap_or(placed.bottom + reach),
+                };
+                let on_target = self.to_target(RectF {
+                    left: clip.left.max(placed.left),
+                    top: clip.top.max(placed.top),
+                    right: clip.right.min(placed.right),
+                    bottom: clip.bottom.min(placed.bottom),
+                });
+                if on_target.right <= shown.left
+                    || on_target.left >= shown.right
+                    || on_target.bottom <= shown.top
+                    || on_target.top >= shown.bottom
+                {
+                    continue;
+                }
+                let bitmap = match tiles.bitmap(&dev, i, j) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.fail(e);
+                        break 'rows;
+                    }
+                };
+                let from = D2D_RECT_F {
+                    left: (left - col.held.0 as i32) as f32,
+                    top: (top - row.held.0 as i32) as f32,
+                    right: (right - col.held.0 as i32) as f32,
+                    bottom: (bottom - row.held.0 as i32) as f32,
+                };
+                self.clip(clip, |p| {
+                    // SAFETY: drawing a bitmap of this device between BeginDraw and EndDraw.
+                    unsafe {
+                        p.target.res.ctx.DrawBitmap(
+                            &bitmap,
+                            Some(&rect(placed)),
+                            1.0,
+                            mode,
+                            Some(&from),
+                            None,
+                        )
+                    };
+                });
+            }
+        }
+        self.set_transform(old);
     }
 
     /// Draws `s` on one line in `r`, centred vertically, placed by `style.align`.

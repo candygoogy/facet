@@ -18,6 +18,7 @@ mod preview;
 mod recording;
 mod renderer;
 mod rotation;
+mod tall;
 mod text_controls;
 mod text_layer;
 mod toast;
