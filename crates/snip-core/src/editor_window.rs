@@ -771,6 +771,9 @@ struct State {
     closed: bool,
     opened: Instant,
     first_frame: Option<Duration>,
+    /// Where the open's time went, for its log line: since `opened`, the window made, its
+    /// target made, the picture on the device, the first frame painted (ms).
+    open_steps: [f64; 4],
     /// For tests: the next paints that find the device lost as they start, and how many
     /// paints were tried.
     #[cfg(test)]
@@ -1108,6 +1111,10 @@ impl Editor {
         let state = editor.state.borrow();
         info!(
             ms = state.first_frame.map(|d| d.as_secs_f64() * 1000.0),
+            window_ms = state.open_steps[0],
+            target_ms = state.open_steps[1],
+            image_ms = state.open_steps[2],
+            painted_ms = state.open_steps[3],
             show_ms,
             w = state.picture.size.w,
             h = state.picture.size.h,
@@ -1127,14 +1134,18 @@ impl Editor {
         opened: Instant,
         fg_hooks: EditorForegroundHooks,
     ) -> Result<Editor, WinError> {
+        let since = |t: Instant| t.duration_since(opened).as_secs_f64() * 1000.0;
+        let window_ms = since(Instant::now());
         let dark = snip_win::is_dark_mode();
         let mica = mica_or_solid(hwnd.0 as isize, dark);
         let scale = frame_scale(hwnd.0 as isize);
         let client = frame_client_size(hwnd.0 as isize);
         let target = renderer.for_paced_window(hwnd.0 as isize, true)?;
+        let target_ms = since(Instant::now());
         // A picture taller or wider than one bitmap of the graphics card is held in tiles,
         // each made from `picture` (kept, not copied) when first painted.
         let image = renderer.image_of(&picture)?;
+        let image_ms = since(Instant::now());
         let full = Rect {
             left: 0,
             top: 0,
@@ -1244,6 +1255,7 @@ impl Editor {
             closed: false,
             opened,
             first_frame: None,
+            open_steps: [window_ms, target_ms, image_ms, 0.0],
             #[cfg(test)]
             lose_paints: (0, 0),
             #[cfg(test)]
@@ -1307,6 +1319,7 @@ impl Editor {
             // The first frame, before the window shows: it opens with its content.
             s.paint_now()?;
             s.first_frame = Some(s.opened.elapsed());
+            s.open_steps[3] = s.opened.elapsed().as_secs_f64() * 1000.0;
         }
         let ptr = &raw const *editor.state as isize;
         // SAFETY: `ptr` points to the boxed state, which outlives the window: the pointer
@@ -1393,6 +1406,12 @@ impl Editor {
             .try_borrow()
             .map(|s| window_title(s.file.as_deref()))
             .unwrap_or_default()
+    }
+
+    /// Where the open's time went ([`State::open_steps`]).
+    #[cfg(test)]
+    pub(crate) fn open_steps(&self) -> [f64; 4] {
+        self.state.borrow().open_steps
     }
 
     /// How long opening took, to the first frame presented.
@@ -7001,6 +7020,44 @@ mod tests {
                 s.presented.as_deref(),
                 Some(&[rect(at, 0, at + 20, 20)][..])
             );
+        }
+    }
+
+    /// Where opening an editor's time goes, step by step, for a 4K and a 3840 x 30,000
+    /// picture, the window never shown: run by hand, provisional. The first open of a
+    /// process also makes the renderer.
+    #[test]
+    #[ignore = "measure: run by hand on the graphics card"]
+    fn measure_editor_open_steps() {
+        snip_win::set_dpi_awareness().unwrap();
+        for (label, size) in [
+            ("4k", Size { w: 3840, h: 2160 }),
+            ("tall", Size { w: 3840, h: 30_000 }),
+        ] {
+            let picture = Arc::new(Bitmap::new(size));
+            for round in 0..6 {
+                let t = Instant::now();
+                let e = Editor::open_with(
+                    Arc::clone(&picture),
+                    None,
+                    EditorOptions {
+                        show: false,
+                        auto_copy: false,
+                        ..EditorOptions::default()
+                    },
+                )
+                .unwrap();
+                let total = t.elapsed().as_secs_f64() * 1000.0;
+                let [window, target, image, painted] = e.open_steps();
+                eprintln!(
+                    "MEASURE editor-open {label} round={round} window_ms={window:.2} \
+                     target_ms={:.2} image_ms={:.2} paint_ms={:.2} open_ms={total:.2}",
+                    target - window,
+                    image - target,
+                    painted - image,
+                );
+                drop(e);
+            }
         }
     }
 
