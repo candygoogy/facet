@@ -195,6 +195,9 @@ fn is_bar(control: u16) -> bool {
     )
 }
 
+/// How far a list cell's edge can lie from its article's: a separator line, scaled.
+const CELL_EDGE_PX: u32 = 4;
+
 /// Clips UI Automation parts in pre-order (`parent < index`) to every ancestor's rectangle
 /// and to `root_clip` (the top-level window's visible frame / monitor clip), dropping
 /// skipped subtrees, scrolled-out elements and parts that fail [`zone_large_enough`].
@@ -207,7 +210,7 @@ fn is_bar(control: u16) -> bool {
 /// Inside a Document, a sticky header covers the posts that scroll under it: a part that
 /// spans its parent's width with its own top at the page's visible top, at most a quarter of
 /// its parent's height, is a band (with strips stacked right under it, up to a third of the
-/// parent). A later sibling in the band's column that reaches above the band and holds
+/// parent). A later sibling in the band's column that reaches into the band and holds
 /// posts is clipped to below it, with all of its contents.
 pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
     if root_clip.is_empty() || raw.is_empty() {
@@ -257,7 +260,6 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
             // Only a list of posts in the band's own column scrolls under it: an overlay,
             // a dialog or a page layer beside or over the band keeps its bounds.
             if let Some(band) = parent_clip.band
-                && part.rect.top < band.top
                 && rect.left.abs_diff(band.left) <= 1
                 && rect.right.abs_diff(band.right) <= 1
                 && posts.get(i).copied().unwrap_or(false)
@@ -343,52 +345,86 @@ struct Band {
     right: i32,
 }
 
-/// Per raw part: whether it is an article that is a post, decided once on the whole raw tree
-/// so scrolling never changes it. An article is a post when another article of its page
-/// shares its left and right edges (a list of posts), or when it is at most three quarters
-/// as tall as its page. Empty when there is no article at all.
+/// Per raw part: whether it is an article that is a post, decided once on the raw tree
+/// before clipping, so which part of it is in view doesn't matter. An article is a post when
+/// it is at most three quarters as tall as its page, or when it is a cell of a list: another
+/// article with its left and right edges hangs from the same element, through as many
+/// wrappers of its own size. Empty when there is no article at all.
 fn posts_of(raw: &[RawPart]) -> Vec<bool> {
     if !raw.iter().any(|p| p.control == ARTICLE_GROUP) {
         return Vec::new();
     }
-    let mut page: Vec<Option<usize>> = Vec::with_capacity(raw.len());
-    for (i, part) in raw.iter().enumerate() {
-        let parent = part.parent.filter(|&p| p < i);
-        page.push(if part.control == 50_030 {
-            Some(i)
-        } else {
-            parent.and_then(|p| page[p])
-        });
+    /// Where a part hangs: the nearest larger element with bounds, and the steps up to it.
+    #[derive(Clone, Copy)]
+    struct Place {
+        page: Option<usize>,
+        /// The part itself, or for one without bounds the nearest ancestor that has them,
+        /// and the steps up to it.
+        solid: Option<usize>,
+        up: usize,
+        list: Option<usize>,
+        steps: usize,
+        hidden: bool,
     }
-    let articles: Vec<usize> = (0..raw.len())
-        .filter(|&i| raw[i].control == ARTICLE_GROUP && !raw[i].rect.is_empty())
-        .collect();
-    let within = |inner: usize, outer: usize| {
-        let mut at = raw[inner].parent.filter(|&p| p < inner);
-        while let Some(p) = at {
-            if p == outer {
-                return true;
-            }
-            at = raw[p].parent.filter(|&q| q < p);
-        }
-        false
+    let nowhere = Place {
+        page: None,
+        solid: None,
+        up: 0,
+        list: None,
+        steps: 0,
+        hidden: false,
     };
-    let mut post = vec![false; raw.len()];
-    for &i in &articles {
-        let Some(d) = page[i] else {
-            continue;
+    let same = |a: i32, b: i32, by: u32| a.abs_diff(b) <= by;
+    let mut places: Vec<Place> = Vec::with_capacity(raw.len());
+    let mut cells = Vec::new();
+    for (i, part) in raw.iter().enumerate() {
+        let parent = part
+            .parent
+            .filter(|&p| p < i)
+            .map_or(nowhere, |p| places[p]);
+        let r = part.rect;
+        let mut place = Place {
+            page: if part.control == 50_030 {
+                Some(i)
+            } else {
+                parent.page
+            },
+            up: parent.up + 1,
+            hidden: part.skip || parent.hidden,
+            ..parent
         };
-        let (r, h) = (raw[i].rect, raw[d].rect.height());
-        post[i] = r.height() <= h - h / 4
-            || articles.iter().any(|&j| {
-                let o = raw[j].rect;
-                j != i
-                    && page[j] == Some(d)
-                    && o.left.abs_diff(r.left) <= 1
-                    && o.right.abs_diff(r.right) <= 1
-                    && !within(i, j)
-                    && !within(j, i)
+        if !r.is_empty() {
+            place.solid = Some(i);
+            place.up = 0;
+            let wrapper = parent.solid.filter(|&s| {
+                let o = raw[s].rect;
+                same(o.left, r.left, 1)
+                    && same(o.right, r.right, 1)
+                    && same(o.top, r.top, CELL_EDGE_PX)
+                    && same(o.bottom, r.bottom, CELL_EDGE_PX)
             });
+            (place.list, place.steps) = match wrapper {
+                Some(s) => (places[s].list, places[s].steps + parent.up + 1),
+                None => (parent.solid, parent.up + 1),
+            };
+            if part.control == ARTICLE_GROUP && !place.hidden && place.page.is_some() {
+                cells.push((place.list, place.steps, r.left, r.right, i));
+            }
+        }
+        places.push(place);
+    }
+    let mut post = vec![false; raw.len()];
+    for &(.., i) in &cells {
+        let page = places[i].page.map_or(0, |d| raw[d].rect.height());
+        post[i] = raw[i].rect.height() <= page - page / 4;
+    }
+    cells.sort_unstable();
+    for pair in cells.windows(2) {
+        let ((list, steps, left, right, i), (list2, steps2, left2, right2, j)) = (pair[0], pair[1]);
+        if (list, steps) == (list2, steps2) && same(left, left2, 1) && same(right, right2, 1) {
+            post[i] = true;
+            post[j] = true;
+        }
     }
     post
 }
@@ -2500,10 +2536,16 @@ mod tests {
                 raw_part(toolbar, Some(1), LAYOUT_GROUP),
                 raw_part(dialog, Some(1), 50_026),
                 raw_part(close, Some(3), 50_000),
+                // A post inside it doesn't make it the column's list.
+                raw_part(
+                    web_rect(dialog.left, 200, dialog.right, 400),
+                    Some(3),
+                    ARTICLE_GROUP,
+                ),
             ];
             let parts = clip_parts_to_ancestors(doc, &raw);
             let visible = web_rect(dialog.left, 80, dialog.right, 480);
-            assert_eq!(rects(&parts), [doc, column, toolbar, visible, close]);
+            assert_eq!(rects(&parts)[..5], [doc, column, toolbar, visible, close]);
         }
     }
 
@@ -2537,6 +2579,33 @@ mod tests {
         let mut hero = raw(ARTICLE_GROUP);
         hero[2].rect = web_rect(400, 20, 1000, 133);
         assert_eq!(clip_parts_to_ancestors(doc, &hero)[3].rect, uncut);
+    }
+
+    #[test]
+    fn a_band_covers_a_list_of_posts_from_the_moment_they_overlap() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        // The page scrolled until the list's own top is above, at, inside and right under
+        // the header.
+        for top in [79, 80, 110, 133] {
+            let author = web_rect(470, top + 12, 570, top + 32);
+            let raw = [
+                raw_part(doc, None, 50_030),
+                raw_part(web_rect(400, 80, 1000, 1000), Some(0), LAYOUT_GROUP),
+                raw_part(web_rect(400, 80, 1000, 133), Some(1), LAYOUT_GROUP),
+                raw_part(web_rect(400, 80, 700, 133), Some(2), 50_019),
+                raw_part(web_rect(400, top, 1000, 9000), Some(1), LAYOUT_GROUP),
+                raw_part(web_rect(400, top, 1000, top + 300), Some(4), ARTICLE_GROUP),
+                raw_part(author, Some(5), 50_005),
+            ];
+            let list = clip_parts_to_ancestors(doc, &raw)[4].rect;
+            assert_eq!(list, web_rect(400, 133, 1000, 1000), "top {top}");
+            let tab = lit_in_page(doc, &raw, Point { x: 550, y: 125 });
+            assert_eq!(
+                tab,
+                Some((web_rect(400, 80, 700, 133), 50_019)),
+                "top {top}"
+            );
+        }
     }
 
     #[test]
@@ -2672,6 +2741,66 @@ mod tests {
                 "bottom {bottom}"
             );
         }
+    }
+
+    #[test]
+    fn a_story_under_a_long_article_leaves_its_callout_lit() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let callout = web_rect(400, 600, 1200, 700);
+        let at = Point { x: 800, y: 650 };
+        for wrapped in [false, true] {
+            // The article hangs from the page, or from a <main> of its own size.
+            let mut raw = vec![raw_part(doc, None, 50_030)];
+            if wrapped {
+                raw.push(raw_part(
+                    web_rect(400, -2100, 1200, 800),
+                    Some(0),
+                    LAYOUT_GROUP,
+                ));
+            }
+            let article = raw.len();
+            raw.extend([
+                raw_part(
+                    web_rect(400, -2100, 1200, 800),
+                    Some(article - 1),
+                    ARTICLE_GROUP,
+                ),
+                raw_part(callout, Some(article), LAYOUT_GROUP),
+                raw_part(web_rect(420, 620, 1180, 680), Some(article + 1), 50_020),
+            ]);
+            assert_eq!(lit_in_page(doc, &raw, at), Some((callout, LAYOUT_GROUP)));
+            // Related stories below: a heading and an article with the same edges.
+            let related = raw.len();
+            raw.extend([
+                raw_part(web_rect(400, 800, 1200, 1300), Some(0), LAYOUT_GROUP),
+                raw_part(web_rect(400, 860, 1200, 1300), Some(related), ARTICLE_GROUP),
+            ]);
+            assert_eq!(
+                lit_in_page(doc, &raw, at),
+                Some((callout, LAYOUT_GROUP)),
+                "wrapped {wrapped}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tall_post_in_its_own_wrappers_lights_whole_beside_another() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let tall = web_rect(400, 100, 1000, 800);
+        let raw = [
+            raw_part(doc, None, 50_030),
+            raw_part(web_rect(400, 100, 1000, 3000), Some(0), LAYOUT_GROUP),
+            // Each cell: a wrapper with a separator line, one without bounds, the article.
+            raw_part(web_rect(400, 100, 1000, 802), Some(1), LAYOUT_GROUP),
+            raw_part(Rect::default(), Some(2), LAYOUT_GROUP),
+            raw_part(tall, Some(3), ARTICLE_GROUP),
+            raw_part(web_rect(470, 140, 990, 220), Some(4), LAYOUT_GROUP),
+            raw_part(web_rect(400, 802, 1000, 1104), Some(1), LAYOUT_GROUP),
+            raw_part(Rect::default(), Some(6), LAYOUT_GROUP),
+            raw_part(web_rect(400, 802, 1000, 1102), Some(7), ARTICLE_GROUP),
+        ];
+        let lit = lit_in_page(doc, &raw, Point { x: 700, y: 180 });
+        assert_eq!(lit.map(|(_, control)| control), Some(ARTICLE_GROUP));
     }
 
     #[test]
