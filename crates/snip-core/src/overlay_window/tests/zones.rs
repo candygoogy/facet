@@ -2184,10 +2184,10 @@ fn warm(overlay: &Overlay) -> bool {
 fn zone_follow_lights_after_a_short_dwell_then_follows_at_any_speed_for_the_whole_capture() {
     let overlay = follow_overlay(false);
     let t0 = Instant::now();
-    // The first light: a crawl on the button (125 DIP/s) lights at the 10th report (72 ms),
-    // 60 ms after the pace first reads slow at the second; the lens's measure takes 110.
+    // The first light: a crawl on the button (125 DIP/s) lights at the 7th report (48 ms),
+    // 40 ms after the pace first reads slow at the second; the lens's measure takes 110.
     let crawl = glide(&overlay, t0, 0, at(250, 230), 1, 20);
-    assert_eq!(crawl.iter().position(Option::is_some), Some(9), "{crawl:?}");
+    assert_eq!(crawl.iter().position(Option::is_some), Some(6), "{crawl:?}");
     assert!(warm(&overlay));
     // Away at 5000 DIP/s (40 px a report), over the pane and on over the window: both
     // hold the button, and a step up is held back while the pointer travels

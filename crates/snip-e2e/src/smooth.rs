@@ -445,13 +445,14 @@ pub const CROSSING_NEAR_MS: f64 = 2.0;
 /// `a` to `b` (ms, the recorder's frame times): on a window with a traced hover frame within
 /// [`TRACE_NEAR`] refreshes of the gap, the first hover present or layer commit after `a`
 /// (the one ending the gap) follows the window's last hover frame at or before `a` with none
-/// in between, brought a new highlight target (`HoverFrame::highlight`), came within
-/// [`CROSSING_NEAR_MS`] of one of `crossings` (the pointer crossing a window or pattern
-/// panel edge, ms) that is later than that last frame, and lies at most 1.5 refreshes before
-/// `b` (shown at the refresh after it). So nothing was due while the picture stood still,
-/// and the highlight change that ended it answered the pointer at once. Every window that
-/// submitted a hover frame in the gap must show this, and at least one must; false without a
-/// trace near the gap.
+/// in between, that last frame carries positive trace evidence (`HoverFrame::idle_at`) that
+/// no further CPU frame or compositor-run animation was due after `a` (older traces without
+/// `idle_qpc` stay counted), the closing frame brought a new highlight target
+/// (`HoverFrame::highlight`), came within [`CROSSING_NEAR_MS`] of the first of `crossings`
+/// (the pointer crossing a traced target boundary or fallback panel edge, ms) later than that
+/// last frame, so no earlier crossing went unanswered, and lies at most 1.5
+/// refreshes before `b` (shown at the refresh after it). Every window that submitted a hover
+/// frame in the gap must show this, and at least one must; false without a trace near the gap.
 pub fn nothing_due(
     hover: &[Vec<HoverFrame>],
     (a, b): (f64, f64),
@@ -482,9 +483,18 @@ pub fn nothing_due(
         let Some(&last) = next.checked_sub(1).and_then(|k| at.get(k)) else {
             return false;
         };
+        // Positive evidence that nothing was due when the gap began: the previous frame must
+        // record `idle_at` (no further CPU frame due) and any compositor-run animation it
+        // started must have finished by `a`. Older traces and mid-flight stalls stay counted.
+        if !last.idle_at.is_some_and(|t| t <= a) {
+            return false;
+        }
         let answered = crossings
             .iter()
-            .any(|&c| c > last.at && (close.at - c).abs() <= CROSSING_NEAR_MS);
+            .copied()
+            .filter(|&c| c > last.at)
+            .min_by(f64::total_cmp)
+            .is_some_and(|c| (close.at - c).abs() <= CROSSING_NEAR_MS);
         if !answered || b - close.at > 1.5 * refresh {
             return false;
         }
@@ -1389,6 +1399,12 @@ pub struct TraceRow {
     /// The frame presented nothing: its commit of the compositor's layers alone carried it
     /// (`layers_only` 1). Such frames share no present with the swap chain's.
     pub layers_only: bool,
+    /// QPC timestamp at or after which neither another CPU frame nor any compositor-run
+    /// animation was due (`idle_qpc`), when present and idle.
+    pub idle_qpc: Option<i64>,
+    /// Virtual-desktop horizontal bounds `[left, right)` of the hovered highlight target
+    /// (`highlight_left`, `highlight_right`), when traced and hovering a target.
+    pub highlight_x: Option<(i32, i32)>,
 }
 
 /// A swap chain's frame statistics as the trace sampled them.
@@ -1446,6 +1462,13 @@ pub struct HoverFrame {
     pub at: f64,
     /// It brought a new highlight target (`TraceRow::highlight`).
     pub highlight: bool,
+    /// When neither another CPU frame nor any compositor-run animation remained due
+    /// (`TraceRow::idle_qpc` in ms); `None` when another CPU frame was still due or on older
+    /// traces without the column.
+    pub idle_at: Option<f64>,
+    /// The hovered highlight target's horizontal span `[left, right)` in virtual-desktop
+    /// pixels (`TraceRow::highlight_x`), when traced.
+    pub highlight_x: Option<(i32, i32)>,
 }
 
 /// One of snip's traced frames as [`crossing_shown_by_trace`] reads it, times in ms.
@@ -1531,10 +1554,28 @@ impl TraceSession {
             out[r.window].push(HoverFrame {
                 at,
                 highlight: r.highlight,
+                idle_at: r.idle_qpc.map(&ms),
+                highlight_x: r.highlight_x,
             });
         }
         out.retain(|c| !c.is_empty());
         out
+    }
+
+    /// Sorted, deduplicated vertical target boundaries (`left` and `right` x-coordinates in
+    /// virtual-desktop pixels) recorded on free-pointer hover frames of this session. Empty
+    /// on older traces without `highlight_left`/`highlight_right`.
+    pub fn highlight_edges(&self) -> Vec<i32> {
+        let mut edges = Vec::new();
+        for r in self.rows.iter().filter(|r| r.kind == TraceKind::Free) {
+            if let Some((left, right)) = r.highlight_x {
+                edges.push(left);
+                edges.push(right);
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        edges
     }
 }
 
@@ -1577,6 +1618,9 @@ pub fn frame_trace(text: &str) -> Vec<TraceSession> {
     let commit = col("commit_done_qpc");
     let highlight = col("highlight");
     let layers_only = col("layers_only");
+    let idle_qpc = col("idle_qpc");
+    let highlight_left = col("highlight_left");
+    let highlight_right = col("highlight_right");
     let flag = |f: &[&str], c: Option<usize>| c.is_some_and(|c| f[c] == "1");
     let mut out: Vec<TraceSession> = Vec::new();
     for line in lines {
@@ -1621,6 +1665,10 @@ pub fn frame_trace(text: &str) -> Vec<TraceSession> {
             commit_done_qpc: commit.and_then(|c| f[c].parse().ok()),
             highlight: flag(&f, highlight),
             layers_only: flag(&f, layers_only),
+            idle_qpc: idle_qpc.and_then(|c| f[c].parse().ok()),
+            highlight_x: highlight_left
+                .and_then(|c| f[c].parse().ok())
+                .zip(highlight_right.and_then(|c| f[c].parse().ok())),
         });
     }
     out
@@ -2268,6 +2316,8 @@ mod tests {
                 .map(|at| HoverFrame {
                     at,
                     highlight: close_highlight && (at - close).abs() < 1e-6,
+                    idle_at: Some(at),
+                    highlight_x: None,
                 })
                 .collect();
             vec![chain]
@@ -2288,6 +2338,16 @@ mod tests {
             judged(&frames(None, false), &[close - 1.2]),
             (0, false, vec![])
         );
+        // An earlier crossing in the quiet went unanswered (out of one window, then into the
+        // next): counted, however close the later one is.
+        assert_eq!(
+            judged(&frames(None, true), &[close - 1.2, a + 1.0]),
+            (0, false, vec![])
+        );
+        // A fade still had a moment to run when the gap began: counted.
+        let mut fading = frames(None, true);
+        fading[0][10].idle_at = Some(a + 0.5 * p);
+        assert_eq!(judged(&fading, &[close - 1.2]), (0, false, vec![]));
         // It left 5 ms before: snip was slow to answer, counted.
         assert_eq!(
             judged(&frames(None, true), &[close - 5.0]),
@@ -2315,21 +2375,27 @@ mod tests {
         }
         let close = b - 0.8;
         let crossing = close - 0.5;
-        let build_trace = |close_highlight: bool| {
+        let build_trace = |close_highlight: bool, last_idle_ms: Option<f64>| {
             let mut csv = String::from(
                 "window,frame,signal_qpc,guard_next_vblank_qpc,guard_check_qpc,guard_waited,\
                  guard_until_qpc,paint_start_qpc,present_done_qpc,commit_done_qpc,present_id,\
                  present_count,present_refresh_count,sync_refresh_count,sync_qpc,\
                  comp_next_frame_qpc,kind,marks_begun_qpc,marks_painted_qpc,highlight,\
-                 layers_only,sync_interval\n\
+                 layers_only,sync_interval,idle_qpc,highlight_left,highlight_right\n\
                  # session qpc_freq=10000000\n",
             );
             for (idx, &t) in times.iter().enumerate() {
                 let commit_ms = if idx == 11 { close } else { t - p + 0.5 };
                 let start_ms = commit_ms - 0.1;
                 let hl = u8::from(idx == 11 && close_highlight);
+                let idle = if idx == 10 {
+                    last_idle_ms.map(|m| qpc(m).to_string()).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let (left, right) = if idx < 11 { (1190, 1280) } else { (1280, 1536) };
                 csv.push_str(&format!(
-                    "0,{idx},,,,,,{},{},{},,,,,,,free,,,{hl},1,\n",
+                    "0,{idx},,,,,,{},{},{},,,,,,,free,,,{hl},1,,{idle},{left},{right}\n",
                     qpc(start_ms),
                     "",
                     qpc(commit_ms),
@@ -2338,8 +2404,11 @@ mod tests {
             frame_trace(&csv)
         };
         let to_ms = |q: i64| q as f64 * 1000.0 / freq as f64;
-        // Highlight change at the panel crossing: excused as nothing due.
-        let hover: Vec<Vec<HoverFrame>> = build_trace(true)
+        // Landed highlight (`idle_qpc` at the landing commit) + highlight change at crossing:
+        // excused as nothing due.
+        let sessions = build_trace(true, Some(a - p + 0.5));
+        assert_eq!(sessions[0].highlight_edges(), vec![1190, 1280, 1536]);
+        let hover: Vec<Vec<HoverFrame>> = sessions
             .iter()
             .flat_map(|s| s.hover_frames(to_ms))
             .collect();
@@ -2347,8 +2416,19 @@ mod tests {
         assert_eq!(pc.late_after_at, vec![11]);
         assert_eq!(pc.excuse_nothing_due(&times, &[crossing], &hover, p), 1);
         assert!(pc.passes());
+        // Compositor-run entrance finished just before `a` also proves nothing was due.
+        let comp_done: Vec<Vec<HoverFrame>> = build_trace(true, Some(a - 0.1))
+            .iter()
+            .flat_map(|s| s.hover_frames(to_ms))
+            .collect();
+        let mut pc_comp = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
+        assert_eq!(
+            pc_comp.excuse_nothing_due(&times, &[crossing], &comp_done, p),
+            1
+        );
+        assert!(pc_comp.passes());
         // Mid-flight stall ending near a crossing without a highlight change: still counted.
-        let stale: Vec<Vec<HoverFrame>> = build_trace(false)
+        let stale: Vec<Vec<HoverFrame>> = build_trace(false, Some(a - p + 0.5))
             .iter()
             .flat_map(|s| s.hover_frames(to_ms))
             .collect();
@@ -2358,6 +2438,127 @@ mod tests {
             0
         );
         assert!(!pc_stale.passes());
+    }
+
+    #[test]
+    fn mid_flight_stall_retargeting_on_crossing_stays_counted() {
+        // Reviewer's counterexample: 240 Hz, steady 1 kHz input, flight starts at t = 0 at
+        // x = 1280; at 4000 px/s the next seam x = 1536 arrives at 64.0 ms while the spring
+        // is still moving. Last moving layers-only commit at 40.0 ms (recorded at 41.67 ms,
+        // empty `idle_qpc` because CPU frames are still due); UI stalls 25 ms and resumes on
+        // the crossing at 64.5 ms (highlight = 1, recorded at 66.67 ms). Must stay counted as
+        // a real stall, and both compositor-in-flight stalls and older traces without
+        // `idle_qpc` must also stay counted.
+        let p = 1000.0 / 240.0;
+        let freq: i64 = 10_000_000;
+        let qpc = |t_ms: f64| (t_ms * 10_000.0).round() as i64;
+        let to_ms = |q: i64| q as f64 * 1000.0 / freq as f64;
+        let mut times: Vec<f64> = (0..=10u32).map(|j| f64::from(j) * p).collect();
+        let a = times[10]; // 41.67 ms
+        let b = a + 25.0; // 66.67 ms
+        for j in 0..5u32 {
+            times.push(b + f64::from(j) * p);
+        }
+        let crossing = 64.0;
+        let close = 64.5;
+        let build_with_idle = |last_idle_ms: Option<f64>| {
+            let mut csv = String::from(
+                "window,frame,signal_qpc,guard_next_vblank_qpc,guard_check_qpc,guard_waited,\
+                 guard_until_qpc,paint_start_qpc,present_done_qpc,commit_done_qpc,present_id,\
+                 present_count,present_refresh_count,sync_refresh_count,sync_qpc,\
+                 comp_next_frame_qpc,kind,marks_begun_qpc,marks_painted_qpc,highlight,\
+                 layers_only,sync_interval,idle_qpc,highlight_left,highlight_right\n\
+                 # session qpc_freq=10000000\n",
+            );
+            for (idx, &t) in times.iter().enumerate() {
+                let commit_ms = if idx == 10 {
+                    40.0
+                } else if idx == 11 {
+                    close
+                } else {
+                    t - p + 0.5
+                };
+                let hl = u8::from(idx == 11);
+                let idle = if idx == 10 {
+                    last_idle_ms.map(|m| qpc(m).to_string()).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let (left, right) = if idx < 11 { (1280, 1536) } else { (1536, 1804) };
+                csv.push_str(&format!(
+                    "0,{idx},,,,,,{},{},{},,,,,,,free,,,{hl},1,,{idle},{left},{right}\n",
+                    qpc(commit_ms - 0.1),
+                    "",
+                    qpc(commit_ms),
+                ));
+            }
+            frame_trace(&csv)
+                .iter()
+                .flat_map(|s| s.hover_frames(to_ms))
+                .collect::<Vec<_>>()
+        };
+
+        // 1) CPU flight still running at `a` (`idle_qpc` empty): MUST stay counted.
+        let in_flight = build_with_idle(None);
+        let mut pc = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
+        assert_eq!(pc.late_after_at, vec![11]);
+        assert_eq!(pc.excuse_nothing_due(&times, &[crossing], &in_flight, p), 0);
+        assert!(!pc.passes());
+
+        // 2) Compositor-run motion still active past `a` (`idle_qpc` at 80 ms > a + refresh):
+        // MUST stay counted.
+        let comp_active = build_with_idle(Some(80.0));
+        let mut pc_comp = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
+        assert_eq!(
+            pc_comp.excuse_nothing_due(&times, &[crossing], &comp_active, p),
+            0
+        );
+        assert!(!pc_comp.passes());
+
+        // 3) Landed frame (`idle_qpc` at 40 ms <= a): excused.
+        let landed = build_with_idle(Some(40.0));
+        let mut pc_landed = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
+        assert_eq!(
+            pc_landed.excuse_nothing_due(&times, &[crossing], &landed, p),
+            1
+        );
+        assert!(pc_landed.passes());
+
+        // 4) Older trace without `idle_qpc`: MUST stay counted (no positive evidence).
+        let mut old_csv = String::from(
+            "window,frame,signal_qpc,guard_next_vblank_qpc,guard_check_qpc,guard_waited,\
+             guard_until_qpc,paint_start_qpc,present_done_qpc,commit_done_qpc,present_id,\
+             present_count,present_refresh_count,sync_refresh_count,sync_qpc,\
+             comp_next_frame_qpc,kind,marks_begun_qpc,marks_painted_qpc,highlight,\
+             layers_only,sync_interval\n\
+             # session qpc_freq=10000000\n",
+        );
+        for (idx, &t) in times.iter().enumerate() {
+            let commit_ms = if idx == 10 {
+                40.0
+            } else if idx == 11 {
+                close
+            } else {
+                t - p + 0.5
+            };
+            let hl = u8::from(idx == 11);
+            old_csv.push_str(&format!(
+                "0,{idx},,,,,,{},{},{},,,,,,,free,,,{hl},1,\n",
+                qpc(commit_ms - 0.1),
+                "",
+                qpc(commit_ms),
+            ));
+        }
+        let old_hover: Vec<Vec<HoverFrame>> = frame_trace(&old_csv)
+            .iter()
+            .flat_map(|s| s.hover_frames(to_ms))
+            .collect();
+        let mut pc_old = late_frames(&times, &[], &[(0.0, 200.0)], &[], p);
+        assert_eq!(
+            pc_old.excuse_nothing_due(&times, &[crossing], &old_hover, p),
+            0
+        );
+        assert!(!pc_old.passes());
     }
 
     #[test]

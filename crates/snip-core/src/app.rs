@@ -4937,23 +4937,14 @@ impl App {
         // after everything that changes the screen went (the last overlay, the toast, the
         // menus), and the first frame is painted ahead while they wait for the compositor's
         // first frame; the freeze then takes it from them ([`prefix_warm::cold_open_overlaps`]).
-        let overlap = prefix_warm::cold_open_overlaps(
-            warm.is_some(),
-            check.is_some(),
-            check
-                .as_ref()
-                .is_some_and(FullScreenCheck::is_full_screen_app),
-        ) && self.prefix_warm.on_prefix(Instant::now());
+        let overlap = prefix_warm::cold_open_overlaps(warm.is_some(), check.is_some())
+            && self.prefix_warm.on_prefix(Instant::now());
         let mut cold_warm_ms = None;
         let warm = if overlap {
             let made = snip_win::monitors()
                 .ok()
                 .zip(overlay.device().ok())
-                .map(|(layout, device)| {
-                    let mut w = WarmDuplication::make(&device, &layout);
-                    let _ = w.make_pictures(&layout);
-                    w
-                })
+                .map(|(layout, device)| WarmDuplication::make(&device, &layout))
                 .filter(|w| !w.is_empty());
             if made.is_some() {
                 cold_warm_ms = overlay

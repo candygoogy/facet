@@ -1,13 +1,17 @@
 //! Keeps the keyboard hook alive .
 //!
 //! Every 30 s it injects a tagged self-test key and re-installs the hook when the hook has
-//! not seen it within 2 s. Not when the hook has seen other keys since the last time: it
-//! is alive then, and the user's typing gets no injected key in between. It also re-installs the hook on every unlock, resume from sleep
-//! and display change without waiting for a self-test. No self-test runs while the session
-//! is locked, another desktop has the input, an elevated window has the focus, or a
+//! not seen it within 2 s. Only when someone has used the PC since the last time, by
+//! Windows' last-input time, and the hook has seen no key: other keys prove it alive, and
+//! Windows counts the injected key as input, so one sent to an unused PC every 30 s kept the
+//! display on for good (2026-12-22). It also re-installs the hook on every unlock, resume
+//! from sleep and display change without waiting for a self-test, but never merely to be
+//! safe: that puts it in front of hooks installed later, such as the settings window's
+//! [`KeyCapture`](super::KeyCapture), which must run first. No self-test runs while the
+//! session is locked, another desktop has the input, an elevated window has the focus, or a
 //! full-screen app is in front: injected input cannot reach the hook then or would needlessly
-//! hit a game / anti-cheat while idle. Nor while a modifier key is held, so a self-test never
-//! lands between the user's Win down and Win up.
+//! hit a game / anti-cheat. Nor while a modifier key is held, so a self-test never lands
+//! between the user's Win down and Win up.
 
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
@@ -25,7 +29,9 @@ use windows::Win32::System::RemoteDesktop::{
 use windows::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetForegroundWindow, GetWindowThreadProcessId, KillTimer,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage, SetTimer,
@@ -59,10 +65,54 @@ struct Dog {
     /// `WTSRegisterSessionNotification` succeeded, so `WTS_SESSION_UNLOCK` will arrive when
     /// the session unlocks and the 30 s timer can be stopped while locked.
     session_notices: bool,
-    /// A self-test is out: the seen-counter before it was sent.
+    selftest: Selftest,
+}
+
+impl Dog {
+    fn restart_selftest(&mut self) {
+        let events = self.shared.events_seen.load(Ordering::Relaxed);
+        self.selftest.restart(events, last_input());
+    }
+}
+
+/// When a self-test key is due, and what its check says.
+#[derive(Default)]
+struct Selftest {
+    /// A key is out: the seen-counter before it was sent.
     pending: Option<u32>,
-    /// The hook's other events counted at the last self-test time ([`HookShared::events_seen`]).
-    events_at_tick: u32,
+    /// The hook's other events at the last self-test time ([`HookShared::events_seen`]).
+    events: u32,
+    /// [`last_input`] at the last self-test time, or once our own key was in.
+    input: Option<u32>,
+}
+
+impl Selftest {
+    /// At each self-test time, whether a key is due: none is out, and since the last time
+    /// someone has used the PC (`input`, [`last_input`] now) without the hook seeing a key
+    /// (`events`, its count now). Not when Windows could not tell, either time.
+    fn due(&mut self, events: u32, input: Option<u32>) -> bool {
+        let quiet = std::mem::replace(&mut self.events, events) == events;
+        let before = std::mem::replace(&mut self.input, input);
+        let used = before.zip(input).is_some_and(|(before, now)| before != now);
+        self.pending.is_none() && quiet && used
+    }
+
+    /// The check 2 s after a key, from the hook's seen-counter and [`last_input`] now, which
+    /// has our own key in it: that is nobody's use.
+    fn check(&mut self, seen: u32, input: Option<u32>) -> Outcome {
+        self.input = input;
+        after_check(self.pending.take(), seen)
+    }
+
+    /// The hook was installed just now: a key still out and the keys seen so far (`events`)
+    /// say nothing of this one, and there is nothing to test until the PC is used again.
+    fn restart(&mut self, events: u32, input: Option<u32>) {
+        *self = Selftest {
+            pending: None,
+            events,
+            input,
+        };
+    }
 }
 
 thread_local! {
@@ -86,8 +136,7 @@ impl Watchdog {
             // and its self-test key would wake the display every 30 s (2026-11-26).
             locked: true,
             session_notices: false,
-            pending: None,
-            events_at_tick: 0,
+            selftest: Selftest::default(),
         };
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
@@ -194,6 +243,7 @@ fn start_watching(hwnd: HWND) {
     with_dog(|d| {
         d.session_notices = notices;
         d.locked = locked_flag_at_start(notices, locked);
+        d.restart_selftest();
     });
     sync_selftest_timer(hwnd, locked, notices);
 }
@@ -220,7 +270,7 @@ unsafe extern "system" fn watchdog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 WTS_SESSION_LOCK => {
                     let notices = with_dog(|d| {
                         d.locked = true;
-                        d.pending = None;
+                        d.selftest.pending = None;
                         d.session_notices
                     });
                     sync_selftest_timer(hwnd, true, notices);
@@ -288,14 +338,13 @@ const NOW: Now = Now {
     modifier_held,
 };
 
-/// Whether a self-test key may go out: none is out yet (`pending`), no lock notice came
-/// (`locked`), and, asked again each time, the session is not locked, the input desktop is
-/// the user's, no elevated window or full-screen app has the focus and no modifier is held.
-/// The lock screen still reports the "Default" input desktop, so a missed lock notice would
-/// let the key through and keep the display on.
-fn may_selftest(pending: bool, locked: bool, now: &Now) -> bool {
-    !pending
-        && !locked
+/// Whether a due self-test key may go out: no lock notice came (`locked`), and, asked again
+/// each time, the session is not locked, the input desktop is the user's, no elevated window or
+/// full-screen app has the focus and no modifier is held. The lock screen still reports the
+/// "Default" input desktop, so a missed lock notice would let the key through and keep the
+/// display on.
+fn may_selftest(locked: bool, now: &Now) -> bool {
+    !locked
         && !(now.session_locked)()
         && (now.desktop_interactive)()
         && !(now.foreground_elevated)()
@@ -328,22 +377,25 @@ fn after_check(seen_before: Option<u32>, seen_now: u32) -> Outcome {
     }
 }
 
-/// Whether the hook needs a self-test key: not when it has seen other key events since the
-/// last self-test time (`before`, the count then; `now`, the count now).
-fn selftest_needed(before: u32, now: u32) -> bool {
-    before == now
+/// When Windows last had input, injected keys included, in its tick count.
+fn last_input() -> Option<u32> {
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: `info` is a live local with its size filled in.
+    unsafe { GetLastInputInfo(&mut info) }
+        .as_bool()
+        .then_some(info.dwTime)
 }
 
 fn start_selftest(hwnd: HWND) {
     // No dog (its state busy or gone): no self-test.
-    let Some((pending, locked, alive)) = with_dog(|d| {
-        let now = d.shared.events_seen.load(Ordering::Relaxed);
-        let before = std::mem::replace(&mut d.events_at_tick, now);
-        Some((d.pending.is_some(), d.locked, !selftest_needed(before, now)))
-    }) else {
-        return;
-    };
-    if alive || !may_selftest(pending, locked, &NOW) {
+    let (due, locked) = with_dog(|d| {
+        let events = d.shared.events_seen.load(Ordering::Relaxed);
+        (d.selftest.due(events, last_input()), d.locked)
+    });
+    if !due || !may_selftest(locked, &NOW) {
         return;
     }
     let before = with_dog(|d| d.shared.selftests_seen.load(Ordering::Acquire));
@@ -352,7 +404,7 @@ fn start_selftest(hwnd: HWND) {
         tracing::debug!(sent, "keyboard hook self-test skipped: SendInput blocked");
         return;
     }
-    with_dog(|d| d.pending = Some(before));
+    with_dog(|d| d.selftest.pending = Some(before));
     // SAFETY: `hwnd` is this thread's window; no callback, so WM_TIMER is posted.
     unsafe { SetTimer(Some(hwnd), TIMER_CHECK, SELFTEST_WAIT_MS, None) };
 }
@@ -361,8 +413,8 @@ fn check_selftest(hwnd: HWND) {
     // SAFETY: `hwnd` is this thread's window.
     let _ = unsafe { KillTimer(Some(hwnd), TIMER_CHECK) };
     let missed = with_dog(|d| {
-        let now = d.shared.selftests_seen.load(Ordering::Acquire);
-        let missed = after_check(d.pending.take(), now) == Outcome::Reinstall;
+        let seen = d.shared.selftests_seen.load(Ordering::Acquire);
+        let missed = d.selftest.check(seen, last_input()) == Outcome::Reinstall;
         if missed {
             d.shared.missed.store(true, Ordering::Release);
         }
@@ -380,7 +432,7 @@ fn reinstall(hwnd: HWND) {
     // Take what is needed out of the state first: `on_reinstall` may take a while, and the
     // hook's lock must not be held while it runs.
     let hook = with_dog(|d| {
-        d.pending = None;
+        d.restart_selftest();
         Some(Arc::clone(&d.hook))
     });
     let Some(hook) = hook else {
@@ -540,13 +592,92 @@ mod tests {
         assert!(!locked_from_flags(-1));
     }
 
-    /// Keys seen since the last self-test time prove the hook alive: no key is injected
-    /// while the user types. With none seen, the self-test goes out as before.
+    /// Runs `test` through self-test times 30 s apart, each `(events, input)` as the hook and
+    /// Windows report them; a key sent counts as input 16 ms later until the next real one.
+    /// Returns which times sent a key.
+    fn sent(test: &mut Selftest, ticks: &[(u32, u32)]) -> Vec<bool> {
+        let mut own = 0;
+        (1u32..)
+            .zip(ticks)
+            .map(|(i, &(events, input))| {
+                let due = test.due(events, Some(input.max(own)));
+                if due {
+                    own = i * 30_000 + 16;
+                    test.pending = Some(0);
+                    assert_eq!(test.check(1, Some(own)), Outcome::Ok);
+                }
+                due
+            })
+            .collect()
+    }
+
+    /// Our own key counts as input to Windows: sent every 30 s to an unused PC, it kept the
+    /// display on for good (2026-12-22). One goes out after the mouse was last used, none
+    /// while nobody is there, and one again once somebody is.
     #[test]
-    fn keys_seen_since_the_last_tick_skip_the_selftest() {
-        assert!(selftest_needed(7, 7));
-        assert!(!selftest_needed(7, 8));
-        assert!(!selftest_needed(u32::MAX, 0), "the count wraps");
+    fn an_unused_pc_gets_no_selftest() {
+        let mut test = Selftest::default();
+        test.restart(0, Some(5_000));
+        let ticks = [
+            (0, 5_000),
+            (0, 55_000),
+            (0, 55_000),
+            (0, 55_000),
+            (0, 55_000),
+            (0, 171_000),
+            (0, 171_000),
+        ];
+        assert_eq!(
+            sent(&mut test, &ticks),
+            [false, true, false, false, false, true, false]
+        );
+    }
+
+    /// Keys the hook saw prove it alive: none is injected between them, nor after the user
+    /// typed and left.
+    #[test]
+    fn typing_needs_no_selftest_and_leaves_none_behind() {
+        let mut test = Selftest::default();
+        test.restart(0, Some(0));
+        let ticks = [(4, 29_000), (9, 58_000), (9, 58_000), (9, 58_000)];
+        assert_eq!(sent(&mut test, &ticks), [false; 4]);
+        // Then only the mouse is used: the hook is tested again.
+        assert!(test.due(9, Some(149_000)));
+        // Nor do keys seen before a re-install prove the new hook alive.
+        test.restart(12, Some(150_000));
+        assert!(test.due(12, Some(160_000)));
+        // The count of keys wraps.
+        test.events = u32::MAX;
+        assert!(!test.due(0, Some(170_000)));
+    }
+
+    /// A use that could not be tested (a full-screen app was in front) sends no key later,
+    /// when nobody is there and the display may be off. Nor does an unattended resume.
+    #[test]
+    fn an_untested_use_sends_no_key_once_nobody_is_there() {
+        let mut test = Selftest::default();
+        test.restart(0, Some(0));
+        assert!(test.due(0, Some(20_000)), "due, but held back");
+        assert!(!test.due(0, Some(20_000)));
+        test.pending = Some(3);
+        test.restart(0, Some(70_000));
+        assert!(!test.due(0, Some(70_000)));
+        assert_eq!(
+            test.check(3, Some(70_000)),
+            Outcome::Ok,
+            "dropped by the re-install"
+        );
+    }
+
+    /// Windows failing to tell when it last had input is nobody's use, going or coming back.
+    #[test]
+    fn a_failed_read_of_the_last_input_sends_no_key() {
+        let mut test = Selftest::default();
+        test.restart(0, Some(500));
+        assert!(!test.due(0, None));
+        assert!(!test.due(0, None));
+        assert!(!test.due(0, Some(500)));
+        assert!(test.due(0, Some(30_500)), "used again");
     }
 
     const CLEAR: Now = Now {
@@ -561,9 +692,8 @@ mod tests {
     /// with no notice once let the key through and woke the display (7220a7f).
     #[test]
     fn a_selftest_goes_out_only_when_nothing_stops_it() {
-        assert!(may_selftest(false, false, &CLEAR));
-        assert!(!may_selftest(true, false, &CLEAR), "one already out");
-        assert!(!may_selftest(false, true, &CLEAR), "lock notice");
+        assert!(may_selftest(false, &CLEAR));
+        assert!(!may_selftest(true, &CLEAR), "lock notice");
         let stopped = [
             Now {
                 session_locked: || true,
@@ -587,7 +717,7 @@ mod tests {
             },
         ];
         for (i, now) in stopped.iter().enumerate() {
-            assert!(!may_selftest(false, false, now), "check {i}");
+            assert!(!may_selftest(false, now), "check {i}");
         }
     }
 

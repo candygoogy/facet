@@ -23,11 +23,7 @@ use std::time::{Duration, Instant};
 /// (never on `Win+Shift`), when Desktop Duplication is opening anyway.
 /// The user's screen session of 2026-12-11 (`--trigger uri --pause-s 20`, 2x2 interleaved,
 /// 8 runs each): Core's `shown_ms` p50 7.39 / 7.79 ms this way against 8.28 / 8.73 ms.
-pub(crate) fn cold_open_overlaps(
-    made_at_prefix: bool,
-    opens_overlay: bool,
-    _full_screen_app: bool,
-) -> bool {
+pub(crate) fn cold_open_overlaps(made_at_prefix: bool, opens_overlay: bool) -> bool {
     !made_at_prefix && opens_overlay
 }
 
@@ -91,21 +87,12 @@ mod tests {
 
     #[test]
     fn only_an_overlay_open_without_the_prefixs_sessions_overlaps_the_freeze() {
-        assert!(cold_open_overlaps(false, true, false));
+        assert!(cold_open_overlaps(false, true));
         // Sessions from the prefix, or PrtScn taking the whole screen at once (no overlay):
         // no overlap needed.
-        assert!(!cold_open_overlaps(true, true, false));
-        assert!(!cold_open_overlaps(false, false, false));
-        assert!(!cold_open_overlaps(false, false, true));
-    }
-
-    #[test]
-    fn cold_open_overlaps_during_full_screen_app_freeze() {
-        // Over a full-screen app, Win+Shift skips Desktop Duplication, so the capture key
-        // itself always opens a cold duplication session and waits ~5 ms for its first frame.
-        // Overlapping `prefix_warm` inside that freeze wait disturbs nothing on Win+Shift
-        // and warms Direct2D/marks residency before Frame 1.
-        assert!(cold_open_overlaps(false, true, true));
+        assert!(!cold_open_overlaps(true, true));
+        assert!(!cold_open_overlaps(false, false));
+        assert!(!cold_open_overlaps(true, false));
     }
 
     #[test]

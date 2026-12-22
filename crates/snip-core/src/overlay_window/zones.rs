@@ -144,15 +144,15 @@ const WARM_TUNE: PaceTune = PaceTune {
 };
 /// The first light's measure: settled under 400 DIP/s (3.2 DIP a report of a
 /// 125 Hz mouse, where a hand decelerating onto a target spends its last 100 ms or more,
-/// and a hand on its way between windows is far over) for 60 ms, or 70 ms with no report
-/// (over 2 of the pace's 24 ms pauses, so a hitch in a sweep is no stop); ended over
+/// and a hand on its way between windows is far over) for 40 ms, or 50 ms with no report
+/// (still over 2 of the pace's 24 ms pauses, so a hitch in a sweep is no stop); ended over
 /// 1200 DIP/s, the lens's 3 to 1 between the two speeds. A move and stop lights about
-/// 70 to 90 ms after the slowing, against 130 to 140 with the lens's measure; the opening
+/// 50 to 70 ms after the slowing, against 130 to 140 with the lens's measure; the opening
 /// stays calm, as nothing lights before the pointer's first move nor while it sweeps.
 pub(super) const FIRST_TUNE: PaceTune = PaceTune {
     slow_dip_s: 400.0,
-    dwell: Duration::from_millis(60),
-    rest: Duration::from_millis(70),
+    dwell: Duration::from_millis(40),
+    rest: Duration::from_millis(50),
     fast_dip_s: 1200.0,
 };
 /// Warm: how long a step up from the lit zone to one that holds it (its parent, or a

@@ -38,12 +38,18 @@ pub(super) const UNVEIL_WAIT: Duration = Duration::from_millis(4);
 /// card shows no later than that, maybe with the layer's old frame for a compositor frame.
 pub(super) const UNVEIL_TRIES: u32 = 3;
 
-/// Env switch (`SNIP_UNVEIL_WAIT=1`) to force `frame_drawn` before unveiling even when
+/// Whether `SNIP_UNVEIL_SKIP`'s value (`None` when unset) opts into skipping `frame_drawn`
+/// on clean marks. Off by default so default behaviour preserves `84afcd0f`.
+fn unveil_skip_wanted(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// Opt-in env switch (`SNIP_UNVEIL_SKIP=1`) to skip `frame_drawn` before unveiling when
 /// `Window::marks_clean` proved the previous front buffer is transparent `[0, 0, 0, 0]`, for
-/// screen A/B verification.
-fn force_unveil_wait() -> bool {
-    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FORCE.get_or_init(|| std::env::var_os("SNIP_UNVEIL_WAIT").is_some_and(|v| v == "1"))
+/// screen A/B verification. Off by default.
+pub(super) fn unveil_skip_enabled() -> bool {
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SKIP.get_or_init(|| unveil_skip_wanted(std::env::var_os("SNIP_UNVEIL_SKIP").as_deref()))
 }
 
 /// Waits, for at most [`UNVEIL_WAIT`], until the graphics card has drawn the marks' frame
@@ -691,12 +697,11 @@ impl State {
             // [`Stage::Before`] holds the entrance back for a shell surface to disappear.
             let unveiling = w.veiled && !exiting && s.stage != Stage::Before && shown_check(w.hwnd);
             any_unveiled |= unveiling;
-            // When `clear_marks()` already flushed a transparent `[0, 0, 0, 0]` front buffer
-            // to DWM on the previous exit, Frame 1 can unveil right after `Present(0, 0)`
-            // without spinning on the CPU for the GPU to finish drawing: if DWM composites
-            // before the GPU fence signals, it composites transparent pixels rather than
-            // stale marks. Set `SNIP_UNVEIL_WAIT=1` to force the old wait for screen A/B.
-            let skip_unveil_wait = unveiling && w.marks_clean && !force_unveil_wait();
+            // Opt-in screen A/B (`SNIP_UNVEIL_SKIP=1`): when `clear_marks()` already flushed
+            // a transparent `[0, 0, 0, 0]` front buffer to DWM on the previous exit, Frame 1
+            // can unveil right after `Present(0, 0)` without waiting in `frame_drawn`. Default
+            // is off, preserving the `frame_drawn` readiness wait from `84afcd0f`.
+            let skip_unveil_wait = unveiling && w.marks_clean && (self.unveil_skip)();
             // A frame whose key changed for the compositor's layers alone (the zone line and
             // the light's bands in flight) leaves the marks layer's pixels as they are, in its
             // frame already presented: it needs no frame signal, and its line and bands commit
@@ -1576,6 +1581,32 @@ impl State {
                 row.comp_next_frame_qpc = frame_trace::compositor_on()
                     .then(|| w.stack.compositor_next_frame_qpc(freq))
                     .flatten();
+                row.idle_qpc = (!w.stale && !exiting && motion.marks.light.is_none()).then(|| {
+                    let done_qpc = row
+                        .commit_done_qpc
+                        .into_iter()
+                        .chain(row.present_done_qpc)
+                        .max()
+                        .unwrap_or(row.paint_start_qpc);
+                    let rem = compositor_remaining(
+                        now,
+                        rising,
+                        fades_started,
+                        fade_length,
+                        self.fade_end,
+                        s.picker_dim.filter(|_| picker_running),
+                        (!picking).then_some(motion.marks.light_fade).flatten(),
+                        want,
+                        scale,
+                        w.hint.opacity_remaining(now),
+                    );
+                    let ticks = (rem.as_secs_f64() * freq as f64).ceil() as i64;
+                    done_qpc.saturating_add(ticks)
+                });
+                if let Some(r) = highlight_now.flatten() {
+                    row.highlight_left = Some(r.left);
+                    row.highlight_right = Some(r.right);
+                }
                 trace.push(row);
             }
             if guard_learns || drag.is_some() {
@@ -1824,6 +1855,58 @@ pub(super) fn present_decision<T: ?Sized>(
     } else {
         Go::Wait
     }
+}
+
+/// Longest remaining duration of any compositor-run animation active at `now` (entrance
+/// dim fade, picker dim fade, light-cover fade, zone-line opacity or entrance scale-in, or
+/// hint opacity fade). Called only when the opt-in frame trace is enabled.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure trace helper over current frame state"
+)]
+fn compositor_remaining(
+    now: Instant,
+    rising: bool,
+    fades_started: Option<Instant>,
+    fade_length: Duration,
+    fade_end: Option<Instant>,
+    picker_dim: Option<super::PickerDim>,
+    light_fade: Option<snip_render::LightFade>,
+    zone: Option<snip_render::ZoneLineView>,
+    scale: u32,
+    hint_rem: Duration,
+) -> Duration {
+    let mut rem = hint_rem;
+    if let Some(started) = fades_started {
+        rem = rem.max((started + fade_length).saturating_duration_since(now));
+    }
+    if let Some(end) = fade_end {
+        rem = rem.max(end.saturating_duration_since(now));
+    } else if rising {
+        rem = rem.max(fade_length);
+    }
+    if let Some(d) = picker_dim {
+        rem = rem.max((d.since + PICKER_DIM_TIME).saturating_duration_since(now));
+    }
+    if let Some(f) = light_fade {
+        rem = rem.max((f.since + f.length()).saturating_duration_since(now));
+    }
+    if let Some(z) = zone {
+        if !z.opacity.done(now) {
+            let dur = Duration::from_secs_f64(z.opacity.curve().duration.max(0.0));
+            rem = rem.max((z.opacity.since + dur).saturating_duration_since(now));
+        }
+        if let Some(since) = z.entrance {
+            let dur = Duration::from_secs_f64(
+                snip_render::appear_curves(z.target, snip_render::appear_out_px(scale))
+                    .0
+                    .duration
+                    .max(0.0),
+            );
+            rem = rem.max((since + dur).saturating_duration_since(now));
+        }
+    }
+    rem
 }
 
 /// A hash of everything that decides what a window of the overlay paints, besides what
@@ -2364,5 +2447,99 @@ mod key_tests {
             active_immediate_cooldown(None, t0 + Duration::from_micros(100)),
             None
         );
+    }
+
+    #[test]
+    fn compositor_remaining_tracks_entrance_opacity_and_light_fades() {
+        let t0 = Instant::now();
+        let target = rect(1190, 907, 1804, 1339);
+        let entering = snip_render::ZoneLineView {
+            rect: target,
+            target,
+            entrance: Some(t0),
+            opacity: snip_render::LineOpacity {
+                from: 0.0,
+                to: 1.0,
+                since: t0,
+            },
+        };
+        let rem0 = compositor_remaining(
+            t0,
+            false,
+            None,
+            DIM_TIME,
+            None,
+            None,
+            None,
+            Some(entering),
+            150,
+            Duration::ZERO,
+        );
+        assert!(rem0 >= snip_render::MARKS_FADE);
+        // After the entrance scale-in and opacity fade have elapsed, remaining is zero.
+        let rem_done = compositor_remaining(
+            t0 + Duration::from_secs(2),
+            false,
+            None,
+            DIM_TIME,
+            None,
+            None,
+            None,
+            Some(entering),
+            150,
+            Duration::ZERO,
+        );
+        assert_eq!(rem_done, Duration::ZERO);
+        // An incoming light-cover fade contributes its remaining duration even with a landed line.
+        let landed = snip_render::ZoneLineView {
+            rect: target,
+            target,
+            entrance: None,
+            opacity: snip_render::LineOpacity::full(t0),
+        };
+        let light_fade = snip_render::LightFade {
+            rect: target,
+            opacity: 1.0,
+            from: 1.0,
+            to: 0.0,
+            since: t0,
+        };
+        let rem_light = compositor_remaining(
+            t0 + Duration::from_millis(20),
+            false,
+            None,
+            DIM_TIME,
+            None,
+            None,
+            Some(light_fade),
+            Some(landed),
+            150,
+            Duration::ZERO,
+        );
+        assert!(rem_light > Duration::ZERO);
+        // A landed line with no fades has zero remaining compositor motion.
+        let rem_idle = compositor_remaining(
+            t0,
+            false,
+            None,
+            DIM_TIME,
+            None,
+            None,
+            None,
+            Some(landed),
+            150,
+            Duration::ZERO,
+        );
+        assert_eq!(rem_idle, Duration::ZERO);
+    }
+
+    #[test]
+    fn unveil_skip_switch_is_opt_in() {
+        use std::ffi::OsStr;
+        assert!(!unveil_skip_wanted(None));
+        assert!(!unveil_skip_wanted(Some(OsStr::new(""))));
+        assert!(!unveil_skip_wanted(Some(OsStr::new("0"))));
+        assert!(!unveil_skip_wanted(Some(OsStr::new("true"))));
+        assert!(unveil_skip_wanted(Some(OsStr::new("1"))));
     }
 }
