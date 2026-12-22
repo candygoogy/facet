@@ -204,17 +204,18 @@ fn is_bar(control: u16) -> bool {
 /// do not wipe out visible descendants or inflate their depth; a bar ([`is_bar`]) with no
 /// bounds hides its subtree.
 ///
-/// Inside a Document, a sticky header covers what scrolls under it: a part that spans its
-/// parent's width at the top of the parent's visible area, at most a quarter of its height,
-/// is a band (with strips stacked right under it, up to a third of the parent), and a later
-/// sibling that reaches above the band (scrolled content) is clipped to below it, with all
-/// of its contents.
+/// Inside a Document, a sticky header covers the posts that scroll under it: a part that
+/// spans its parent's width with its own top at the page's visible top, at most a quarter of
+/// its parent's height, is a band (with strips stacked right under it, up to a third of the
+/// parent). A later sibling in the band's column that reaches above the band and holds
+/// posts is clipped to below it, with all of its contents.
 pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
     if root_clip.is_empty() || raw.is_empty() {
         return Vec::new();
     }
     let mut clips: Vec<Clip> = Vec::with_capacity(raw.len());
     let mut out = Vec::with_capacity(raw.len());
+    let posts = holding_posts(raw);
     let none = Rect::default();
     for (i, part) in raw.iter().enumerate() {
         let (parent, parent_clip) = match part.parent {
@@ -227,7 +228,7 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
             rect: none,
             depth: parent_clip.depth,
             raw_depth: parent_clip.raw_depth.saturating_add(1),
-            page: parent_clip.page || part.control == 50_030,
+            page_top: parent_clip.page_top,
             band: None,
         };
         if part.skip || pclip.is_empty() {
@@ -248,29 +249,44 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
             clips.push(clip);
             continue;
         };
-        if parent_clip.page {
-            if let Some((top, bottom)) = parent_clip.band
-                && part.rect.top < top
-                && rect.top < bottom
-                && rect.bottom > bottom
+        if part.control == 50_030 {
+            clip.page_top = Some(rect.top);
+        }
+        if let Some(page_top) = parent_clip.page_top {
+            // Only a list of posts in the band's own column scrolls under it: an overlay,
+            // a dialog or a page layer beside or over the band keeps its bounds.
+            if let Some(band) = parent_clip.band
+                && part.rect.top < band.top
+                && rect.left.abs_diff(band.left) <= 1
+                && rect.right.abs_diff(band.right) <= 1
+                && posts.get(i).copied().unwrap_or(false)
+                && rect.top < band.bottom
+                && rect.bottom > band.bottom
             {
-                rect.top = bottom;
+                rect.top = band.bottom;
             }
             // A strip right under a band (tabs under a title) is part of it, while the
             // whole band stays within a third of the parent.
-            let stacked = |(top, bottom): (i32, i32)| {
-                rect.top == bottom && rect.bottom.abs_diff(top) <= pclip.height() / 3
-            };
+            let stacked =
+                |b: Band| rect.top == b.bottom && rect.bottom.abs_diff(b.top) <= pclip.height() / 3;
+            // A sticky header sits at the page's visible top with its own top, not a strip
+            // scrolled half out of view.
+            let header = rect.top == pclip.top && part.rect.top.abs_diff(page_top) <= 1;
             if let Some(p) = parent
                 && part.control != 50_030
-                && (rect.top == pclip.top || clips[p].band.is_some_and(stacked))
+                && (header || clips[p].band.is_some_and(stacked))
                 && rect.left.abs_diff(pclip.left) <= NEAR_RECT_PX
                 && rect.right.abs_diff(pclip.right) <= NEAR_RECT_PX
                 && rect.height() <= pclip.height() / 4
                 && zone_large_enough(&rect)
             {
-                let band = clips[p].band.get_or_insert((rect.top, rect.bottom));
-                band.1 = band.1.max(rect.bottom);
+                let band = clips[p].band.get_or_insert(Band {
+                    top: rect.top,
+                    bottom: rect.bottom,
+                    left: rect.left,
+                    right: rect.right,
+                });
+                band.bottom = band.bottom.max(rect.bottom);
             }
         }
         if zone_large_enough(&rect) {
@@ -297,10 +313,36 @@ struct Clip {
     depth: u16,
     /// Raw pre-collapse depth it passes to its children.
     raw_depth: u16,
-    /// A Document or inside one.
-    page: bool,
-    /// The top and bottom of the bands among its children so far.
-    band: Option<(i32, i32)>,
+    /// Inside a Document: the Document's visible top.
+    page_top: Option<i32>,
+    /// The bands among its children so far.
+    band: Option<Band>,
+}
+
+/// Sticky headers at the top of an element's visible area, stacked.
+#[derive(Clone, Copy)]
+struct Band {
+    top: i32,
+    bottom: i32,
+    left: i32,
+    right: i32,
+}
+
+/// Per raw part: whether it is a post or holds one, so a band can tell a list of posts
+/// from anything else. Empty when there is no post at all.
+fn holding_posts(raw: &[RawPart]) -> Vec<bool> {
+    if !raw.iter().any(|p| p.control == ARTICLE_GROUP) {
+        return Vec::new();
+    }
+    let mut posts: Vec<bool> = raw.iter().map(|p| p.control == ARTICLE_GROUP).collect();
+    for i in (0..raw.len()).rev() {
+        if posts[i]
+            && let Some(p) = raw[i].parent.filter(|&p| p < i)
+        {
+            posts[p] = true;
+        }
+    }
+    posts
 }
 
 impl Clip {
@@ -309,7 +351,7 @@ impl Clip {
             rect,
             depth: 0,
             raw_depth: 0,
-            page: false,
+            page_top: None,
             band: None,
         }
     }
@@ -2390,6 +2432,59 @@ mod tests {
         native[0].control = 50_033;
         let parts = clip_parts_to_ancestors(doc, &native);
         assert_eq!(parts[3].rect, web_rect(400, 80, 1000, 1000));
+    }
+
+    #[test]
+    fn a_dialog_over_a_page_toolbar_keeps_its_controls() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let column = web_rect(400, 80, 1000, 1000);
+        let toolbar = web_rect(400, 80, 1000, 133);
+        // Narrower than the page, flush with its left edge or, mirrored, its right edge.
+        for dialog in [web_rect(400, 60, 800, 480), web_rect(600, 60, 1000, 480)] {
+            let close = web_rect(dialog.right - 40, 90, dialog.right - 8, 122);
+            let raw = vec![
+                raw_part(doc, None, 50_030),
+                raw_part(column, Some(0), LAYOUT_GROUP),
+                raw_part(toolbar, Some(1), LAYOUT_GROUP),
+                raw_part(dialog, Some(1), 50_026),
+                raw_part(close, Some(3), 50_000),
+            ];
+            let parts = clip_parts_to_ancestors(doc, &raw);
+            let visible = web_rect(dialog.left, 80, dialog.right, 480);
+            assert_eq!(rects(&parts), [doc, column, toolbar, visible, close]);
+        }
+    }
+
+    #[test]
+    fn a_band_cuts_only_a_scrolled_list_of_posts_in_its_own_column() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let column = web_rect(400, 80, 1000, 1000);
+        let header = web_rect(400, 80, 1000, 133);
+        let region = web_rect(400, -2000, 1000, 9000);
+        let raw = |post: u16| {
+            vec![
+                raw_part(doc, None, 50_030),
+                raw_part(column, Some(0), LAYOUT_GROUP),
+                raw_part(header, Some(1), LAYOUT_GROUP),
+                raw_part(region, Some(1), LAYOUT_GROUP),
+                raw_part(web_rect(400, 100, 1000, 400), Some(3), post),
+            ]
+        };
+        let cut = web_rect(400, 133, 1000, 1000);
+        assert_eq!(
+            clip_parts_to_ancestors(doc, &raw(ARTICLE_GROUP))[3].rect,
+            cut
+        );
+        // Without posts it is no feed: an overlay or a page layer keeps its bounds.
+        let uncut = web_rect(400, 80, 1000, 1000);
+        assert_eq!(
+            clip_parts_to_ancestors(doc, &raw(LAYOUT_GROUP))[3].rect,
+            uncut
+        );
+        // A strip whose own top is above the page (a scrolled hero) is no band.
+        let mut hero = raw(ARTICLE_GROUP);
+        hero[2].rect = web_rect(400, 20, 1000, 133);
+        assert_eq!(clip_parts_to_ancestors(doc, &hero)[3].rect, uncut);
     }
 
     #[test]

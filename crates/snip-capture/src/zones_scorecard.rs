@@ -1424,13 +1424,10 @@ fn every_layout_lights_the_right_zone_and_only_a_sparse_or_drawn_window_gets_a_p
         }
     }
     for (name, scale, reader, s) in rows {
-        // Posts without a role: a diagnostic. The wheel reaches the post and both readers
-        // agree, as before; the first light is a box inside the post.
+        // Posts without a role: a diagnostic, with the behaviour from before posts were
+        // told apart. Only the readers must agree.
         if name == "x-no-role" {
-            assert!(
-                full(s.wheel) && full(s.readers),
-                "{name} {scale}% {reader}\n{table}"
-            );
+            assert!(full(s.readers), "{name} {scale}% {reader}\n{table}");
             continue;
         }
         assert!(
