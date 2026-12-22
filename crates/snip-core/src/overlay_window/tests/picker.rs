@@ -1212,3 +1212,162 @@ fn animated_picker_starts_small_read_before_frame_1_and_recovers_failed_start() 
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
 }
+
+/// While an ordinary desktop foreground switch is still pending on the helper thread,
+/// neither `entrance_paints_first` nor `entrance_pointer_first` may jump ahead of the
+/// queued `WM_OVERLAY_FOREGROUND` reply (so a refused helper switch falls back to
+/// `take_foreground` before an early Esc is missed). Once the reply runs, entrance
+/// priority resumes; game ownership checks remain untouched.
+#[test]
+fn picker_entrance_priority_waits_for_pending_desktop_focus_switch() {
+    use std::cell::Cell;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+    };
+
+    const DESKTOP: isize = 0x5555;
+    const GAME: isize = 0x7777;
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(0) };
+        static SYNC_TAKE: Cell<usize> = const { Cell::new(0) };
+        static QUEUED_GEN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = pattern_frozen(&mut overlay, &layout);
+    overlay.set_full_screen_open_check(Some((DESKTOP, false)));
+    FG.set(DESKTOP);
+    SYNC_TAKE.set(0);
+    QUEUED_GEN.set(0);
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.pointer_now = || Some(at(300, 200));
+        st.foreground = || FG.get();
+        st.owns_window = |_| false;
+        st.take_foreground = |h| {
+            SYNC_TAKE.set(SYNC_TAKE.get() + 1);
+            FG.set(h);
+            true
+        };
+        // Simulate a refused desktop switch whose reply (`set = false`) is already queued
+        // in the UI thread's message queue waiting for dispatch.
+        st.take_foreground_on_helper = |req| {
+            QUEUED_GEN.set(req.wparam);
+            // SAFETY: posting a private app message to our own hidden test window.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(req.hwnd as *mut _)),
+                    req.msg,
+                    WPARAM(req.wparam),
+                    LPARAM(0),
+                )
+            };
+            true
+        };
+    }
+
+    overlay.show_picker(frozen, Activation::Focused).unwrap();
+
+    // Wait for the swap chain's frame waitable object to be ready WITHOUT pumping the
+    // queued `WM_OVERLAY_FOREGROUND` reply.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if overlay
+            .state
+            .borrow_mut()
+            .windows
+            .iter_mut()
+            .all(|w| w.marks.target.frame_ready())
+        {
+            break;
+        }
+        std::thread::yield_now();
+    }
+
+    let paints_before = paints(&overlay);
+    {
+        let mut st = overlay.state.borrow_mut();
+        let p = st
+            .foreground_pending
+            .as_ref()
+            .expect("desktop helper switch must be pending");
+        assert!(!p.over_game);
+        assert_eq!(p.generation, QUEUED_GEN.get());
+        assert!(st.windows.iter().any(|w| w.stale && w.image.is_some()));
+        assert!(
+            !st.entrance_paints_first(),
+            "picker entrance_paints_first must yield while desktop focus switch is pending"
+        );
+        // `WM_OVERLAY_PREPARE_BARS` calls `entrance_pointer_first()` before its own work;
+        // with a ready frame and pending desktop switch it must not paint ahead of the reply.
+        st.entrance_pointer_first();
+    }
+    assert_eq!(
+        paints(&overlay),
+        paints_before,
+        "picker entrance_pointer_first must not paint ahead of a queued desktop focus reply"
+    );
+
+    // Now dispatch the queued refused `WM_OVERLAY_FOREGROUND` reply; the synchronous
+    // fallback takes focus, clears `foreground_pending`, and entrance priority resumes.
+    let mut msg = MSG::default();
+    let mut dispatched = false;
+    // SAFETY: pumping only messages for our own hidden test window.
+    while unsafe {
+        PeekMessageW(
+            &mut msg,
+            Some(overlay.state.borrow().windows[0].hwnd),
+            WM_OVERLAY_FOREGROUND,
+            WM_OVERLAY_FOREGROUND,
+            PM_REMOVE,
+        )
+    }
+    .as_bool()
+    {
+        dispatched = true;
+        unsafe { DispatchMessageW(&msg) };
+    }
+    assert!(dispatched, "queued WM_OVERLAY_FOREGROUND reply must dispatch");
+    assert_eq!(
+        SYNC_TAKE.get(),
+        1,
+        "refused desktop reply must fall back to synchronous take_foreground"
+    );
+    {
+        let st = overlay.state.borrow();
+        assert!(st.foreground_pending.is_none());
+        assert!(st.session.as_ref().unwrap().had_focus);
+        assert!(
+            st.entrance_paints_first(),
+            "picker entrance priority must resume once desktop focus switch completes"
+        );
+    }
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+
+    // Game ownership checks remain untouched when opening the picker over a full-screen game.
+    let frozen_game = pattern_frozen(&mut overlay, &layout);
+    overlay.set_full_screen_open_check(Some((GAME, true)));
+    FG.set(GAME);
+    SYNC_TAKE.set(0);
+    overlay.state.borrow_mut().take_foreground_on_helper = |_| true;
+    overlay
+        .show_picker(frozen_game, Activation::Focused)
+        .unwrap();
+    {
+        let st = overlay.state.borrow();
+        let p = st
+            .foreground_pending
+            .as_ref()
+            .expect("game helper switch must be pending");
+        assert!(p.over_game);
+        assert!(
+            st.wants_hook_escape(),
+            "game ownership Esc routing must stay active while game focus is pending"
+        );
+        assert_eq!(SYNC_TAKE.get(), 0, "game open must never call sync take");
+    }
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}

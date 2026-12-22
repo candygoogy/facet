@@ -2378,13 +2378,6 @@ impl Session {
         self.picker().is_some_and(|p| !p.can_return)
     }
 
-    /// Whether this session is currently playing its opening entrance: either the dim's
-    /// entrance (`Stage::Entering`) or a key-opened picker's bar entrance.
-    fn entering(&self, now: Instant) -> bool {
-        matches!(self.stage, Stage::Entering { .. })
-            || (self.picker_by_key() && self.motion.bar_entering(now))
-    }
-
     /// Mutable access to the active colour picker, if any.
     fn picker_mut(&mut self) -> Option<&mut Picker> {
         match &mut self.mode {
@@ -9696,6 +9689,26 @@ impl State {
         self.hover_watch.is_some() && self.hovering()
     }
 
+    /// Whether an ordinary desktop foreground switch is still waiting on its helper reply.
+    fn desktop_foreground_pending(&self) -> bool {
+        self.foreground_pending
+            .as_ref()
+            .is_some_and(|p| !p.over_game)
+    }
+
+    /// Whether entrance frame priority applies right now: always during a dim entrance
+    /// (`Stage::Entering`), and during a key-opened picker's bar entrance once no ordinary
+    /// desktop foreground switch is still pending (so a refused helper switch's reply and its
+    /// synchronous `take_foreground` fallback are never delayed past an early Esc).
+    fn entrance_priority(&self, now: Instant) -> bool {
+        self.session.as_ref().is_some_and(|s| {
+            matches!(s.stage, Stage::Entering { .. })
+                || (s.picker_by_key()
+                    && s.motion.bar_entering(now)
+                    && !self.desktop_foreground_pending())
+        })
+    }
+
     /// Whether the entrance's next frame goes before the messages waiting: the dim rises,
     /// a window needs a frame for an animation and no input waits (input first, so its
     /// frame shows it, as at other times). Those messages (the foreground switch's answer
@@ -9704,8 +9717,7 @@ impl State {
     /// [`paints_first`] (`xtask smooth` 2026-12-11: entrances with a gap over 6.5 ms 34 and
     /// 28 of 49 this way, 32 and 36 without).
     fn entrance_paints_first(&self) -> bool {
-        let now = Instant::now();
-        self.session.as_ref().is_some_and(|s| s.entering(now))
+        self.entrance_priority(Instant::now())
             && self.windows.iter().any(|w| w.stale && w.image.is_some())
             && !(self.input_waiting)()
     }
@@ -9737,9 +9749,7 @@ impl State {
     /// before it. With nothing waiting, only the pointer is read. Not during a drag, whose
     /// frames come at the loop's frame signals only ([`State::frame_driven`]).
     pub(super) fn entrance_pointer_first(&mut self) {
-        let now = Instant::now();
-        let entering = self.session.as_ref().is_some_and(|s| s.entering(now));
-        if !entering || self.frame_driven() {
+        if !self.entrance_priority(Instant::now()) || self.frame_driven() {
             return;
         }
         if self.watching() {
