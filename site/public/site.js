@@ -21,19 +21,35 @@ let currentDemo = demos[0];
 function asset(path) { return path; }
 
 // Where the player is small, a 1280 px copy of the demo looks the same. The full file takes
-// over at the same moment when the player is enlarged or the window grows.
-let fullSize, resumeAt;
-function loadDemo() {
-  const demo = currentDemo.dataset.demo;
-  const loaded = video.dataset.loaded === demo;
-  const needsFull = theater.open || video.clientWidth * devicePixelRatio > 1280;
-  if (loaded && (fullSize || !needsFull)) return;
-  resumeAt = loaded ? video.currentTime : 0;
-  if (loaded) coverVideo(true);
-  fullSize = needsFull;
-  video.dataset.loaded = demo;
+// over at the same moment when the player is enlarged or the window grows. If either file
+// fails, the other one plays.
+let fullSize, failed, resumeAt = 0;
+
+// The place in the demo from 0 to 1. While a file is on its way, the place to start it from.
+function position() {
+  return video.readyState ? video.currentTime / video.duration : resumeAt;
+}
+
+function moveTo(place) {
+  if (video.readyState) video.currentTime = place * video.duration;
+  else resumeAt = place;
+}
+
+function openDemo(full, place) {
+  fullSize = full;
+  resumeAt = place;
+  video.dataset.loaded = currentDemo.dataset.demo;
   video.preload = 'metadata';
-  video.src = asset('media/' + demo + (fullSize ? '.' : '-720.') + format);
+  video.src = asset('media/' + currentDemo.dataset.demo + (full ? '.' : '-720.') + format);
+}
+
+function loadDemo() {
+  const loaded = video.dataset.loaded === currentDemo.dataset.demo;
+  const large = theater.open || video.clientWidth * devicePixelRatio > 1280;
+  const full = failed ? failed === 'small' : large;
+  if (loaded && (fullSize || !full)) return;
+  if (loaded) coverVideo(true);
+  openDemo(full, loaded ? position() : 0);
 }
 
 function resizeDemo() {
@@ -43,7 +59,8 @@ function resizeDemo() {
 new ResizeObserver(resizeDemo).observe(video);
 
 video.onloadedmetadata = () => {
-  if (resumeAt) video.currentTime = resumeAt;
+  if (resumeAt) video.currentTime = resumeAt * video.duration;
+  resumeAt = 0;
 };
 
 function startVideo() {
@@ -66,11 +83,11 @@ function stamp(seconds) {
 }
 
 function progress() {
-  if (!Number.isFinite(video.duration) || !video.duration) return;
-  const position = Math.round(video.currentTime / video.duration * seek.max);
-  if (position !== seek.valueAsNumber) {
-    seek.value = position;
-    seek.style.setProperty('--played', position / 10 + '%');
+  if (!Number.isFinite(video.duration) || !video.duration || resumeAt) return;
+  const played = Math.round(video.currentTime / video.duration * seek.max);
+  if (played !== seek.valueAsNumber) {
+    seek.value = played;
+    seek.style.setProperty('--played', played / 10 + '%');
   }
   const time = stamp(video.currentTime) + ' / ' + stamp(video.duration);
   if (clock.textContent !== time) {
@@ -81,7 +98,7 @@ function progress() {
 
 one('.replay').onclick = () => {
   loadDemo();
-  video.currentTime = 0;
+  moveTo(0);
   autoPlay = true;
   syncPlayback();
 };
@@ -98,7 +115,7 @@ seek.onpointerleave = seek.onpointercancel = () => {
 };
 seek.oninput = () => {
   seek.style.setProperty('--played', seek.value / 10 + '%');
-  if (Number.isFinite(video.duration)) video.currentTime = video.duration * seek.value / seek.max;
+  if (video.dataset.loaded) moveTo(seek.value / seek.max);
 };
 video.ontimeupdate = video.ondurationchange = progress;
 let frame;
@@ -171,13 +188,25 @@ function showPoster() {
 video.onloadeddata = video.onseeked = () => requestAnimationFrame(() => {
   if (video.readyState >= 2 && !video.seeking) revealDemo();
 });
-video.onerror = showPoster;
+video.onerror = () => {
+  if (failed) {
+    // Neither file came. The next Play asks again.
+    failed = null;
+    delete video.dataset.loaded;
+    showPoster();
+    return;
+  }
+  failed = fullSize ? 'full' : 'small';
+  openDemo(!fullSize, position());
+  syncPlayback();
+};
 
 for (const button of demos) {
   button.onclick = () => {
     if (currentDemo === button) return;
     coverVideo();
     currentDemo = button;
+    failed = null;
     for (const other of demos) other.setAttribute('aria-pressed', other === button);
     video.poster = asset('media/' + button.dataset.demo + '.webp');
     video.setAttribute('aria-label', button.querySelector('span').textContent);
@@ -194,6 +223,7 @@ expand.onclick = () => {
   theater.append(reel);
   expand.setAttribute('aria-label', 'Close enlarged demonstration');
   theater.showModal();
+  failed = null;
   expand.focus({preventScroll:true});
   resizeDemo();
 };
