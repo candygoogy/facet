@@ -96,7 +96,7 @@
 //! travels at 1500 px/s and stops on one of the pattern's windows, `slow` travels there at
 //! 1500 px/s and then creeps on at 125 px/s. Nothing may light while the pointer travels
 //! fast; the first changed frame after it settles is the light, due the first light's rest
-//! dwell (70 ms) after the last move, or its slow dwell (60 ms) after the pointer first
+//! dwell (50 ms) after the last move, or its slow dwell (40 ms) after the pointer first
 //! reads slow by its measure (path over the last 32 ms under 400 DIP/s, [`slowed_at`];
 //! snip-core's `zones::FIRST_TUNE`). The delay passes from the dwell to two refreshes plus [`SETTLE_TOL_MS`]
 //! after it ([`settle_window`]): the dwell's timer fires at its deadline, and the display
@@ -156,8 +156,8 @@ const SETTLE_CREEP_MS: f64 = 400.0;
 /// under it and the dwell at rest (ms).
 const ZONES_SLOW_DIP_S: f64 = 400.0;
 const ZONES_SLOW_SPAN_MS: f64 = 32.0;
-const ZONES_DWELL_MS: f64 = 60.0;
-const ZONES_REST_MS: f64 = 70.0;
+const ZONES_DWELL_MS: f64 = 40.0;
+const ZONES_REST_MS: f64 = 50.0;
 /// What the light's delay may exceed the dwell by beyond two refreshes (ms).
 const SETTLE_TOL_MS: f64 = 3.0;
 /// The line snip logs once the Text extractor's scan is in, `words=false` when it found none.
@@ -3607,10 +3607,10 @@ mod tests {
             let (lo, hi) = settle_window(dwell, r);
             (lo..=hi).contains(&delay)
         };
-        assert!(ok(79.5, ZONES_REST_MS) && ok(68.6, ZONES_DWELL_MS));
-        assert!(ok(70.0, ZONES_REST_MS) && ok(81.3, ZONES_REST_MS));
-        assert!(!ok(69.0, ZONES_REST_MS) && !ok(81.5, ZONES_REST_MS));
-        assert!(!ok(58.0, ZONES_DWELL_MS) && !ok(71.5, ZONES_DWELL_MS));
+        assert!(ok(59.5, ZONES_REST_MS) && ok(48.6, ZONES_DWELL_MS));
+        assert!(ok(50.0, ZONES_REST_MS) && ok(61.3, ZONES_REST_MS));
+        assert!(!ok(49.0, ZONES_REST_MS) && !ok(61.5, ZONES_REST_MS));
+        assert!(!ok(38.0, ZONES_DWELL_MS) && !ok(51.5, ZONES_DWELL_MS));
     }
 
     #[test]
