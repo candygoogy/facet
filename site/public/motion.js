@@ -36,14 +36,16 @@
     return u + .24*u*(1-u)*(1-2*u);
   }
 
+  function decode64(encoded) {
+    if (Uint8Array.fromBase64) return Uint8Array.fromBase64(encoded);
+    const raw = atob(encoded);
+    const bytes = new Uint8Array(raw.length);
+    for (let i=0;i<raw.length;i++) bytes[i]=raw.charCodeAt(i);
+    return bytes;
+  }
+
   async function inflate(encoded) {
-    let bytes;
-    if (Uint8Array.fromBase64) bytes = Uint8Array.fromBase64(encoded);
-    else {
-      const raw = atob(encoded);
-      bytes = new Uint8Array(raw.length);
-      for (let i=0;i<raw.length;i++) bytes[i]=raw.charCodeAt(i);
-    }
+    const bytes = decode64(encoded);
     // Let the browser decompress the mesh while the screen textures decode.
     if (window.DecompressionStream) {
       const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
@@ -236,12 +238,12 @@
       if(cut>.5) return rgb;
 
       float row=px.y-(px.y>398.?632.:0.);
-      vec3 ui=texture2D(tools,vec2(px.x/1360.,1.-row/132.)).rgb;
+      vec3 ui=texture2D(tools,vec2(px.x/1360.,row/132.)).rgb;
       rgb=mix(rgb,ui,smoothstep(-aa,aa,edge));
       vec2 anchor=vec2(728.,443.);
       vec2 tip=mix(vec2(924.,523.),anchor,approach);
       tip.y-=16.*sin(3.141593*approach);
-      vec4 arrow=texture2D(cursor,.5+(px-tip-vec2(15.,21.))/vec2(44.,-52.));
+      vec4 arrow=texture2D(cursor,.5+(px-tip-vec2(15.,21.))/vec2(44.,52.));
       rgb=mix(rgb,arrow.rgb,arrow.a*(1.-freeze));
       float selected=choose*(1.-smoothstep(.0,.19,lift));
       rgb*=1.-freeze*.53*(1.-selected*(1.-step(0.,edge)));
@@ -249,7 +251,7 @@
       rgb=mix(rgb,vec3(.96,.97,1.),selected*stroke);
       float alpha=freeze*(1.-smoothstep(0.,.21,lift));
       vec2 bar=px-vec2(680.,42.-9.*(1.-freeze));
-      vec4 icon=texture2D(toolbar,vec2(.5)+bar/vec2(492.,-94.));
+      vec4 icon=texture2D(toolbar,vec2(.5)+bar/vec2(492.,94.));
       rgb=mix(rgb,icon.rgb,icon.a*alpha);
       vec2 pointer=mix(anchor,vec2(949.,492.),travel);
       pointer.y-=20.*sin(3.141593*travel);
@@ -331,7 +333,7 @@
         varying vec2 surface;
         varying float altitude, depthM;
         void main() {
-          vec3 rock=texture2D(relief,surface).rgb;
+          vec3 rock=texture2D(relief,vec2(surface.x,1.-surface.y)).rgb;
           float slope=max(.05,fwidth(altitude));
           float d=abs(mod(altitude+50.,100.)-50.)/slope;
           float major=1.-step(50.,abs(mod(altitude+250.,500.)-250.));
@@ -365,11 +367,23 @@
 
   async function createScene(gl) {
     const T = window.FacetThree;
+    // The screen images stay top row first and the shaders sample them that
+    // way. Uploading a decoded image with a flip costs over 100 ms on a slow
+    // phone in the frame that first shows the desk; a bitmap decoded off the
+    // main thread uploads in about a tenth of that.
     const image = async src => {
-      const img = new Image();
-      img.src = src;
-      await img.decode();
-      const tex = new T.Texture(img);
+      let source;
+      try {
+        const [type, data] = src.slice(5).split(';base64,');
+        source = await createImageBitmap(new Blob([decode64(data)], {type}),
+          {premultiplyAlpha:'none', colorSpaceConversion:'none'});
+      } catch {
+        source = new Image();
+        source.src = src;
+        await source.decode();
+      }
+      const tex = new T.Texture(source);
+      tex.flipY = false;
       tex.needsUpdate = true;
       return tex;
     };
