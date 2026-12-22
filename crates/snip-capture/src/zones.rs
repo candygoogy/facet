@@ -3181,6 +3181,10 @@ fn parts_worker_with<E: PartsEnv>(
 }
 
 #[cfg(test)]
+#[path = "zones_probe.rs"]
+mod probe;
+
+#[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};

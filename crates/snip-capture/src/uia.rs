@@ -437,6 +437,173 @@ pub(crate) fn correct_host_bounds(raw: &mut [RawPart], frame: Rect, children: &[
     }
 }
 
+/// ARIA roles the zone probe tells apart, by number (index + 1). The probe writes only the
+/// number: 0 for no role, 255 for one outside this list.
+#[cfg(test)]
+pub(crate) const PROBE_ROLES: [&str; 24] = [
+    "article",
+    "group",
+    "generic",
+    "region",
+    "main",
+    "navigation",
+    "banner",
+    "complementary",
+    "contentinfo",
+    "feed",
+    "figure",
+    "link",
+    "button",
+    "img",
+    "image",
+    "video",
+    "list",
+    "listitem",
+    "heading",
+    "paragraph",
+    "presentation",
+    "none",
+    "tablist",
+    "tab",
+];
+
+/// One element of [`Client::probe_parts`]: numbers only, never a name or value.
+#[cfg(test)]
+pub(crate) struct ProbePart {
+    pub parent: Option<usize>,
+    pub control: u16,
+    pub rect: Rect,
+    pub offscreen: bool,
+    pub is_control: bool,
+    pub focusable: bool,
+    pub landmark: i32,
+    /// Index + 1 in [`PROBE_ROLES`], 0 for none, 255 for another role.
+    pub role: u8,
+}
+
+#[cfg(test)]
+impl Client {
+    /// The whole cached subtree of `hwnd` with the group view the browser reads use, plus
+    /// the properties that tell a post from a layout wrapper, for the zone probe. No cap
+    /// on offscreen parts, a 2 s time-out.
+    pub(crate) fn probe_parts(&self, hwnd: HWND) -> windows::core::Result<Vec<ProbePart>> {
+        use windows::Win32::UI::Accessibility::{
+            UIA_AriaRolePropertyId, UIA_IsControlElementPropertyId,
+            UIA_IsKeyboardFocusablePropertyId, UIA_LandmarkTypePropertyId,
+        };
+        self.set_timeout_ms(2_000);
+        // SAFETY: plain COM calls on the MTA thread that made the client; cached reads only.
+        unsafe {
+            let cache = self.group_cache.Clone()?;
+            cache.AddProperty(UIA_IsControlElementPropertyId)?;
+            cache.AddProperty(UIA_IsKeyboardFocusablePropertyId)?;
+            cache.AddProperty(UIA_LandmarkTypePropertyId)?;
+            cache.AddProperty(UIA_AriaRolePropertyId)?;
+            let root = self.uia.ElementFromHandleBuildCache(hwnd, &cache)?;
+            let mut out = Vec::new();
+            let mut stack = Vec::new();
+            if let Some(c) = cached_children(&root) {
+                stack.push((c, None));
+            }
+            while let Some((cursor, parent)) = stack.last_mut() {
+                let Some(next) = cursor.next() else {
+                    stack.pop();
+                    continue;
+                };
+                let parent = *parent;
+                let Some(elem) = next else { continue };
+                if out.len() >= 50_000 {
+                    break;
+                }
+                let control = elem
+                    .CachedControlType()
+                    .map_or(0, |c| u16::try_from(c.0).unwrap_or(0));
+                let rect = elem
+                    .CachedBoundingRectangle()
+                    .map_or(Rect::default(), |r| Rect {
+                        left: r.left,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.bottom,
+                    });
+                let flag =
+                    |b: windows::core::Result<windows::core::BOOL>| b.is_ok_and(|b| b.as_bool());
+                let role = match elem.CachedAriaRole() {
+                    Ok(s) if s.is_empty() => 0,
+                    Ok(s) => {
+                        let s = s.to_string().to_ascii_lowercase();
+                        PROBE_ROLES
+                            .iter()
+                            .position(|r| *r == s)
+                            .map_or(255, |i| i as u8 + 1)
+                    }
+                    Err(_) => 0,
+                };
+                let landmark = elem
+                    .GetCachedPropertyValue(UIA_LandmarkTypePropertyId)
+                    .ok()
+                    .and_then(|v| i32::try_from(&v).ok())
+                    .unwrap_or(0);
+                let idx = out.len();
+                out.push(ProbePart {
+                    parent,
+                    control,
+                    rect,
+                    offscreen: flag(elem.CachedIsOffscreen()),
+                    is_control: flag(elem.CachedIsControlElement()),
+                    focusable: flag(elem.CachedIsKeyboardFocusable()),
+                    landmark,
+                    role,
+                });
+                if let Some(c) = cached_children(&elem) {
+                    stack.push((c, Some(idx)));
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    /// How long one read of `hwnd` takes with the browser group view, without and with
+    /// the control-element and ARIA role properties, in `rounds` interleaved pairs, in
+    /// microseconds, for the zone probe.
+    pub(crate) fn probe_read_times(&self, hwnd: HWND, rounds: usize) -> (Vec<u128>, Vec<u128>) {
+        use windows::Win32::UI::Accessibility::{
+            UIA_AriaRolePropertyId, UIA_IsControlElementPropertyId,
+        };
+        self.set_timeout_ms(2_000);
+        // SAFETY: plain COM calls on the MTA thread that made the client.
+        let with_role = unsafe {
+            self.group_cache.Clone().and_then(|c| {
+                c.AddProperty(UIA_IsControlElementPropertyId)?;
+                c.AddProperty(UIA_AriaRolePropertyId)?;
+                Ok(c)
+            })
+        };
+        let Ok(with_role) = with_role else {
+            return (Vec::new(), Vec::new());
+        };
+        let time = |cache: &IUIAutomationCacheRequest| {
+            let start = Instant::now();
+            // SAFETY: as above; the element is dropped at once.
+            let ok = unsafe { self.uia.ElementFromHandleBuildCache(hwnd, cache) }.is_ok();
+            ok.then(|| start.elapsed().as_micros())
+        };
+        let (mut base, mut role) = (Vec::new(), Vec::new());
+        for i in 0..rounds {
+            // Alternate which goes first so neither always reads a warm provider.
+            let (a, b) = if i % 2 == 0 {
+                (time(&self.group_cache), time(&with_role))
+            } else {
+                let b = time(&with_role);
+                (time(&self.group_cache), b)
+            };
+            base.extend(a);
+            role.extend(b);
+        }
+        (base, role)
+    }
+}
+
 /// One array per active depth. Fetch each sibling only when DFS reaches it.
 fn cached_children(
     elem: &IUIAutomationElement,
