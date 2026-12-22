@@ -1,0 +1,255 @@
+use super::*;
+
+fn reading(position: usize) -> Guide {
+    Guide {
+        position: position as f64,
+        extent: 4096.,
+        parts: Vec::new(),
+    }
+}
+
+fn page(w: usize, h: usize) -> Vec<u8> {
+    (0..w * h)
+        .flat_map(|i| (i as u32 * 37).to_le_bytes())
+        .collect()
+}
+
+#[test]
+fn exact_prefix_for_every_step_and_rounding_error() {
+    for w in [1, 9, 65] {
+        let data = page(w, 96);
+        let frame = |y: usize| &data[y * w * 4..(y + 32) * w * 4];
+        for step in 1..31 {
+            for error in -2..=2 {
+                let Some(mut s) = Stitcher::new(w, 32, 96) else {
+                    unreachable!()
+                };
+                s.push(frame(0), Some(reading(0)));
+                let reported = (step as i32 + error).max(1) as usize;
+                assert_eq!(
+                    s.push(frame(step), Some(reading(reported))),
+                    Step::Accepted(step)
+                );
+                assert_eq!(s.finish().concat(), data[..(step + 32) * w * 4]);
+            }
+        }
+    }
+}
+
+#[test]
+fn contradictory_pixel_anywhere_blocks_even_a_reported_step() {
+    let data = page(5, 32);
+    for i in 0..5 * 8 * 4 {
+        let Some(mut s) = Stitcher::new(5, 16, 32) else {
+            unreachable!()
+        };
+        s.push(&data[..320], Some(reading(0)));
+        let mut bad = data[160..480].to_vec();
+        bad[i] ^= 1;
+        assert_eq!(s.push(&bad, Some(reading(8))), Step::Lost);
+        assert!(s.finish().is_empty());
+    }
+}
+
+#[test]
+fn lost_frames_do_not_move_the_anchor() {
+    let data = page(4, 100);
+    let Some(mut s) = Stitcher::new(4, 20, 45) else {
+        unreachable!()
+    };
+    let mut offer = |actual: usize, reported: usize| {
+        s.push(
+            &data[actual * 16..(actual + 20) * 16],
+            Some(reading(reported)),
+        )
+    };
+    assert_eq!(offer(0, 0), Step::Accepted(0));
+    assert_eq!(offer(9, 9), Step::Accepted(9));
+    assert_eq!(offer(15, 9), Step::Lost);
+    assert_eq!(offer(3, 3), Step::Lost);
+    assert_eq!(offer(67, 67), Step::Lost);
+    assert_eq!(offer(20, 20), Step::Accepted(20));
+    assert_eq!(offer(35, 35), Step::Limit);
+    assert_eq!(s.finish().concat(), data[..45 * 16]);
+}
+
+#[test]
+fn flat_frames_and_malformed_inputs_give_no_picture() {
+    assert!(Stitcher::new(usize::MAX, 1, 1).is_none());
+    assert!(Stitcher::new(1, 0, 1).is_none());
+    for x in [f64::NAN, f64::INFINITY, -1., 101.] {
+        assert!(Guide::from_percent(x, 50., 100., 1., vec![]).is_none());
+        assert!(Guide::from_percent(50., x, 100., 1., vec![]).is_none());
+    }
+    let Some(mut s) = Stitcher::new(1, 4, 8) else {
+        unreachable!()
+    };
+    assert_eq!(s.push(&[0; 12], None), Step::Invalid);
+    s.push(&[0; 16], None);
+    assert_eq!(s.push(&[0; 16], None), Step::Lost);
+    assert!(s.finish().is_empty());
+}
+
+#[test]
+fn partial_video_is_replaced_as_a_unit_or_withheld() {
+    let data = page(4, 60);
+    for finish_early in [false, true] {
+        let Some(mut s) = Stitcher::new(4, 24, 60) else {
+            unreachable!()
+        };
+        for y in [0, 8, 16] {
+            let mut g = reading(y);
+            let mut frame = data[y * 16..(y + 24) * 16].to_vec();
+            if y > 0 {
+                g.parts.push(Part {
+                    id: 1,
+                    x: 1..3,
+                    y: 26 - y as i32..38 - y as i32,
+                    media: true,
+                });
+                if y == 8 {
+                    for r in 18..24 {
+                        frame[r * 16 + 4..r * 16 + 12].fill(42);
+                    }
+                }
+            }
+            assert_eq!(s.push(&frame, Some(g)), Step::Accepted(y));
+            if finish_early && y == 8 {
+                break;
+            }
+        }
+        let count = if finish_early { 26 } else { 40 };
+        assert_eq!(s.finish().concat(), data[..count * 16]);
+    }
+}
+
+#[test]
+fn sticky_side_and_header_appear_once() {
+    let mut data = page(8, 64);
+    for row in data.chunks_exact_mut(32).skip(2) {
+        row[..8].fill(0);
+    }
+    let mut first = data[..32 * 24].to_vec();
+    for row in first.chunks_exact_mut(32).skip(2).take(18) {
+        row[..8].fill(222);
+    }
+    let Some(mut s) = Stitcher::new(8, 24, 64) else {
+        unreachable!()
+    };
+    for off in [0, 10, 20, 30, 40] {
+        let mut frame = data[off * 32..(off + 24) * 32].to_vec();
+        frame[..64].copy_from_slice(&first[..64]);
+        for r in 2..24 {
+            frame[r * 32..r * 32 + 8].copy_from_slice(&first[r * 32..r * 32 + 8]);
+        }
+        let mut g = reading(off);
+        let y = 40 - off as i32;
+        g.parts = vec![
+            Part {
+                id: 1,
+                x: 0..8,
+                y: 0..2,
+                media: false,
+            },
+            Part {
+                id: 2,
+                x: 0..2,
+                y: 2..20,
+                media: false,
+            },
+            Part {
+                id: 3,
+                x: 2..8,
+                y: y - 40..y + 24,
+                media: false,
+            },
+        ];
+        let expected = if off + 24 == 64 {
+            Step::Limit
+        } else {
+            Step::Accepted(off)
+        };
+        assert_eq!(s.push(&frame, Some(g)), expected);
+    }
+    data[..first.len()].copy_from_slice(&first);
+    assert_eq!(s.finish().concat(), data);
+}
+
+#[test]
+fn growth_and_a_change_of_source_are_terminal() {
+    let data = page(4, 40);
+    let Some(mut s) = Stitcher::new(4, 20, 40) else {
+        unreachable!()
+    };
+    s.push(&data[..320], Some(reading(0)));
+    s.push(&data[160..480], Some(reading(10)));
+    let mut grown = reading(20);
+    grown.extent += 10.;
+    assert_eq!(s.push(&data[320..], Some(grown)), Step::Invalid);
+    assert_eq!(s.push(&data[320..], None), Step::Invalid);
+    assert_eq!(s.finish().concat(), data[..480]);
+}
+
+#[test]
+fn blind_matching_requires_unique_majority_overlap() {
+    let data = page(4, 40);
+    for d in 1..=15 {
+        let Some(mut s) = Stitcher::new(4, 20, 40) else {
+            unreachable!()
+        };
+        s.push(&data[..320], None);
+        let verdict = s.push(&data[d * 16..(d + 20) * 16], None);
+        if d < 10 {
+            assert_eq!(verdict, Step::Accepted(d));
+            s.push(&data[d * 16..(d + 20) * 16], None);
+            assert_eq!(s.finish().concat(), data[..(20 + d) * 16]);
+        } else {
+            assert_eq!(verdict, Step::Lost);
+            assert!(s.finish().is_empty());
+        }
+    }
+    let period = data[..64].repeat(10);
+    let Some(mut s) = Stitcher::new(4, 20, 40) else {
+        unreachable!()
+    };
+    s.push(&period[..320], None);
+    assert_eq!(s.push(&period[16..336], None), Step::Lost);
+}
+
+#[test]
+fn blind_conflict_withholds_an_unfinished_movie_or_placeholder() {
+    let data = page(4, 64);
+    for changed_at in [12, 22] {
+        let Some(mut s) = Stitcher::new(4, 20, 64) else {
+            unreachable!()
+        };
+        for y in [0, 5, 10] {
+            let mut f = data[y * 16..(y + 20) * 16].to_vec();
+            for r in changed_at..(y + 20).min(28) {
+                f[(r - y) * 16..(r - y) * 16 + 8].fill(42);
+            }
+            assert_eq!(s.push(&f, None), Step::Accepted(y));
+        }
+        assert_eq!(s.push(&data[15 * 16..35 * 16], None), Step::Lost);
+        assert_eq!(s.finish().concat(), data[..10 * 16]);
+    }
+}
+
+#[test]
+fn a_shorter_overlap_cannot_hide_a_contradicted_row() {
+    let data = page(4, 64);
+    let Some(mut s) = Stitcher::new(4, 20, 64) else {
+        unreachable!()
+    };
+    s.push(&data[..320], Some(reading(0)));
+    let mut dirty = data[8 * 16..28 * 16].to_vec();
+    dirty[16 * 16 + 3] ^= 1;
+    assert_eq!(s.push(&dirty, Some(reading(8))), Step::Accepted(8));
+    for y in [16, 20, 25] {
+        assert_eq!(
+            s.push(&data[y * 16..(y + 20) * 16], Some(reading(y))),
+            Step::Lost
+        );
+    }
+    assert_eq!(s.finish().concat(), data[..24 * 16]);
+}
