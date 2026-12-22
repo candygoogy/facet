@@ -2,7 +2,7 @@
 import {createHash} from 'node:crypto';
 import {readFileSync, readdirSync} from 'node:fs';
 import {extname, join} from 'node:path';
-import {render} from './build.cjs';
+import {site as build} from './build.cjs';
 
 const root = import.meta.dirname;
 const types = {
@@ -19,18 +19,17 @@ function assetPaths(dir) {
 }
 
 export function prepare(release, dist = join(root, 'dist')) {
-  const pages = render(readFileSync(join(root, '../README.md'), 'utf8'), release);
-  const assets = join(root, 'public');
-  const expected = [...assetPaths(assets), ...Object.keys(pages).map(page => '/' + page)].sort();
+  const built = build(readFileSync(join(root, '../README.md'), 'utf8'), release);
+  const expected = [...built.keys()].map(path => '/' + path).sort();
   if (assetPaths(dist).join('\n') !== expected.join('\n')) throw Error('Unexpected or missing site files');
   const manifest = {}, files = new Map(), videos = [], hashes = new Set();
   for (const path of expected) {
     const ext = extname(path);
     const type = types[ext];
-    if (!type || !/^\/(?:media\/)?[\w-]+\.\w+$/.test(path)) throw Error('Unsupported asset ' + path);
+    if (!type || !/^\/(?:(?:media\/)?[\w-]+|assets\/[\w-]+\.[0-9a-f]{10})\.\w+$/.test(path)) throw Error('Unsupported asset ' + path);
     const bytes = readFileSync(join(dist, path));
-    const source = pages[path.slice(1)] ?? readFileSync(join(assets, path));
-    if (!bytes.equals(Buffer.from(source))) throw Error('Stale release or changed artifact at ' + path);
+    const source = built.get(path.slice(1));
+    if (!bytes.equals(source)) throw Error('Stale release or changed artifact at ' + path);
 
     const data = bytes.toString('base64');
     const hash = createHash('sha256').update(data + ext.slice(1)).digest('hex').slice(0,32);
@@ -39,7 +38,7 @@ export function prepare(release, dist = join(root, 'dist')) {
     if (type.startsWith('video/')) videos.push(path);
     if (ext === '.html') {
       // The inline theme initializer must run before first paint. Hash its actual text.
-      for (const [,script] of source.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
+      for (const [,script] of source.toString('utf8').matchAll(/<script>([\s\S]*?)<\/script>/g)) {
         hashes.add("'sha256-" + createHash('sha256').update(script.replaceAll('\r\n','\n')).digest('base64') + "'");
       }
     }
@@ -55,6 +54,9 @@ export function prepare(release, dist = join(root, 'dist')) {
       '  X-Content-Type-Options: nosniff',
       '  X-Frame-Options: DENY',
       '  Permissions-Policy: camera=(), microphone=(), geolocation=()',
+      // Fingerprinted names change with their content.
+      '/assets/*',
+      '  Cache-Control: public, max-age=31536000, immutable',
       '/media/*',
       '  Cache-Control: public, max-age=3600, must-revalidate',''
     ].join('\n')

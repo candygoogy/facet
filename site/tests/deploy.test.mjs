@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import {prepare, publish} from '../deploy.mjs';
@@ -19,6 +20,25 @@ test('rejects a superseded installer and limits Worker invocations to the demos'
   }), /Stale release/);
   assert.deepEqual(site.config.run_worker_first, Object.keys(site.manifest).filter(key => /\.(mp4|webm)$/.test(key)));
   assert.match(site.config._headers, /script-src 'self' 'sha256-[A-Za-z0-9+/]{43}='/);
+});
+
+test('fingerprinted files are cached for a year while pages and media revalidate', () => {
+  const fingerprinted = Object.keys(site.manifest).filter(path => path.startsWith('/assets/'));
+  assert.ok(fingerprinted.length >= 6);
+  const pages = ['/index.html','/how-we-tested.html'].map(page => readFileSync(new URL('../dist' + page, import.meta.url), 'utf8'));
+  for (const path of fingerprinted) {
+    const bytes = readFileSync(new URL('../dist' + path, import.meta.url));
+    // A changed file must get a new name, or a returning visitor keeps the old copy for a year.
+    assert.equal(path.split('.').at(-2), createHash('sha256').update(bytes).digest('hex').slice(0, 10), path);
+  }
+  // Pages refer to scripts and styles only by fingerprinted names.
+  for (const html of pages) {
+    for (const [, ref] of html.matchAll(/(?:src|href)="([^"#:]+\.(?:js|css|woff2))"/g)) assert.match(ref, /^assets\//);
+  }
+  const rules = site.config._headers.split(/\n(?=\/)/);
+  assert.ok(rules.includes('/assets/*\n  Cache-Control: public, max-age=31536000, immutable'));
+  assert.equal(rules.filter(rule => /Cache-Control/.test(rule)).length, 2);
+  assert.ok(rules.some(rule => rule.startsWith('/media/*\n  Cache-Control: public, max-age=3600, must-revalidate')));
 });
 
 test('no upload from forks, tags, pull requests or missing credentials', async () => {

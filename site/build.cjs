@@ -1,8 +1,14 @@
 // Produce the static site without network access. The workflow supplies a
 // published release. A local checkout can be built from the README alone.
-const {cpSync, readFileSync, writeFileSync} = require('node:fs');
-const {join} = require('node:path');
+const {createHash} = require('node:crypto');
+const {mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync} = require('node:fs');
+const {dirname, join} = require('node:path');
 const read = file => readFileSync(join(__dirname, file), 'utf8');
+
+// Files that only the pages and the stylesheet refer to get a name made from
+// their content, so they can be cached for a year. Scripts refer to everything
+// else in media/ by its plain name, which stays revalidated.
+const fingerprinted = ['common.js', 'site.js', 'motion.js', 'media/manrope.woff2', 'media/facet.png', 'media/facet.ico'];
 
 function releaseData(readme, published) {
   let release, sizeLabel = '';
@@ -74,6 +80,22 @@ function benchmarkData(readme) {
   };
 }
 
+function fingerprint(path, bytes) {
+  const name = path.split('/').pop();
+  const dot = name.lastIndexOf('.');
+  const hash = createHash('sha256').update(bytes).digest('hex').slice(0, 10);
+  return 'assets/' + name.slice(0, dot) + '.' + hash + name.slice(dot);
+}
+
+// Replace every quoted or url() reference to a file and count the replacements.
+function relink(text, from, to, used) {
+  const pattern = new RegExp('(["(])' + from.replace(/[.]/g, '\\.') + '(?=[")])', 'g');
+  return text.replace(pattern, (_, quote) => {
+    used.add(from);
+    return quote + to;
+  });
+}
+
 function render(readme, published) {
   const data = {...releaseData(readme, published), ...benchmarkData(readme)};
   data.comparisonNote = data.tested === data.release ? '' : ' The current download is Facet ' + data.release + '.';
@@ -87,11 +109,46 @@ function render(readme, published) {
   return pages;
 }
 
+// Every file of the built site, by served path. deploy.mjs checks the artifact against this.
+function site(readme, published) {
+  const pub = join(__dirname, 'public');
+  const files = new Map();
+  for (const entry of readdirSync(pub, {recursive:true, withFileTypes:true})) {
+    if (!entry.isFile()) continue;
+    const path = join(entry.parentPath, entry.name).slice(pub.length + 1).replaceAll('\\', '/');
+    files.set(path, readFileSync(join(pub, path)));
+  }
+  const renamed = new Map();
+  for (const path of fingerprinted) {
+    const bytes = files.get(path);
+    if (!bytes) throw Error('Missing ' + path);
+    files.delete(path);
+    renamed.set(path, fingerprint(path, bytes));
+    files.set(renamed.get(path), bytes);
+  }
+  // The stylesheet names the font relative to itself, so it is fingerprinted after that link is updated.
+  const used = new Set();
+  const font = 'media/manrope.woff2';
+  const css = relink(files.get('style.css').toString('utf8'), font, renamed.get(font).slice('assets/'.length), used);
+  files.delete('style.css');
+  renamed.set('style.css', fingerprint('style.css', css));
+  files.set(renamed.get('style.css'), Buffer.from(css));
+  for (let [name, html] of Object.entries(render(readme, published))) {
+    for (const [from, to] of renamed) html = relink(html, from, to, used);
+    files.set(name, Buffer.from(html));
+  }
+  for (const path of renamed.keys()) if (!used.has(path)) throw Error('Nothing refers to ' + path);
+  return files;
+}
+
 if (require.main === module) {
   const file = process.env.FACET_RELEASE_FILE;
-  const pages = render(read('../README.md'), file ? JSON.parse(readFileSync(file, 'utf8')) : undefined);
+  const files = site(read('../README.md'), file ? JSON.parse(readFileSync(file, 'utf8')) : undefined);
   const dist = join(__dirname, 'dist');
-  cpSync(join(__dirname, 'public'), dist, {recursive:true});
-  for (const [file, html] of Object.entries(pages)) writeFileSync(join(dist, file), html);
+  rmSync(dist, {recursive:true, force:true});
+  for (const [path, bytes] of files) {
+    mkdirSync(dirname(join(dist, path)), {recursive:true});
+    writeFileSync(join(dist, path), bytes);
+  }
 }
-module.exports = {render, releaseData, benchmarkData};
+module.exports = {render, site, releaseData, benchmarkData};

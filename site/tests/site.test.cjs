@@ -92,8 +92,11 @@ test('both pages are discoverable and their local links resolve', () => {
 
 test('the first view stays light and every demo has both video formats', () => {
   const size = path => statSync(join(root, path)).size;
-  const initial = ['index.html','common.js','site.js','motion.js','style.css',
-    'media/manrope.woff2','media/facet.png','media/shortcut.webp','media/zones.webp'];
+  const fingerprinted = Array.from(read('index.html').matchAll(/["(](assets\/[^")]+)/g), m => m[1]);
+  const styles = fingerprinted.filter(path => path.endsWith('.css'));
+  const fonts = styles.flatMap(path => Array.from(read(path).matchAll(/url\(([^)]+)\)/g), m => 'assets/' + m[1]));
+  const initial = ['index.html', ...new Set([...fingerprinted, ...fonts]), 'media/shortcut.webp','media/zones.webp'];
+  assert.ok(initial.some(path => path.endsWith('.woff2')) && initial.filter(path => path.endsWith('.js')).length === 3);
   assert.ok(initial.reduce((n, path) => n + size(path), 0) < 400 * 1024);
   assert.ok(size('media/hardware.js') + size('media/three.js') < 3.2 * 1024 * 1024);
   const demos = Array.from(read('index.html').matchAll(/data-demo="(\w+)"/g), m => m[1]);
