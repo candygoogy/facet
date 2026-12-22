@@ -149,7 +149,10 @@ impl Picker {
     /// With `animations` on, Frame 1 does not wait for them, so both `start_around`
     /// ([`Picker::start_initial_around`]) and the whole desktop's readback
     /// ([`Picker::presented`]) start after Frame 1 presents.
-    #[allow(clippy::too_many_arguments, reason = "internal key-opened picker state")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal key-opened picker state"
+    )]
     pub(crate) fn by_key(
         frozen: &Frozen,
         layout: &Layout,

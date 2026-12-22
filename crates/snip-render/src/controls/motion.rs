@@ -2132,7 +2132,10 @@ mod tests {
         a.bar_enter_from(&b, since);
         // Subsequent `update` at `now` keeps `since` intact.
         a.update(&b, None, now);
-        let first = a.motion(now).bar_entrance.expect("still entering on Frame 1");
+        let first = a
+            .motion(now)
+            .bar_entrance
+            .expect("still entering on Frame 1");
         assert!(first.opacity > 0.04 && first.opacity < 0.06, "{first:?}");
         assert!(first.slide > 0.1 && first.slide < 0.25, "{first:?}");
         assert!(a.bar_entering(now));
