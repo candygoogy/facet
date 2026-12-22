@@ -13,20 +13,18 @@
 
 use std::time::{Duration, Instant};
 
-/// Whether an open the prefix did not lead (PrtScn, the tray, Home, a delayed snip) makes
-/// its Desktop Duplication sessions first and paints the first frame ahead
+/// Whether an open the prefix did not warm (PrtScn, the tray, Home, a delayed snip, or
+/// Win+Shift+S over a full-screen app where `Win+Shift` skipped Desktop Duplication on
+/// purpose) makes its Desktop Duplication sessions first and paints the first frame ahead
 /// ([`crate::overlay_window::Overlay::prefix_warm`]) while the sessions wait for the
 /// compositor's first frame (about 5.5 ms, real use), which the freeze then takes from them.
-/// Only for an open that shows the overlay, after the full-screen check found no
-/// full-screen program in front (as the prefix's sessions); [`PrefixWarm::on_prefix`] then says whether the renderer was quiet long enough.
+/// Only for an open that shows the overlay; [`PrefixWarm::on_prefix`] then says whether the
+/// renderer was quiet long enough. Over a full-screen app this runs only after the final key
+/// (never on `Win+Shift`), when Desktop Duplication is opening anyway.
 /// The user's screen session of 2026-12-11 (`--trigger uri --pause-s 20`, 2x2 interleaved,
 /// 8 runs each): Core's `shown_ms` p50 7.39 / 7.79 ms this way against 8.28 / 8.73 ms.
-pub(crate) fn cold_open_overlaps(
-    made_at_prefix: bool,
-    opens_overlay: bool,
-    full_screen_app: bool,
-) -> bool {
-    !made_at_prefix && opens_overlay && !full_screen_app
+pub(crate) fn cold_open_overlaps(made_at_prefix: bool, opens_overlay: bool) -> bool {
+    !made_at_prefix && opens_overlay
 }
 
 /// How long nothing must have drawn before the prefix warms: the first gap at which real
@@ -89,12 +87,12 @@ mod tests {
 
     #[test]
     fn only_an_overlay_open_without_the_prefixs_sessions_overlaps_the_freeze() {
-        assert!(cold_open_overlaps(false, true, false));
-        // Sessions from the prefix, PrtScn taking the whole screen at once (no overlay), or a
-        // full-screen program in front: as before.
-        assert!(!cold_open_overlaps(true, true, false));
-        assert!(!cold_open_overlaps(false, false, false));
-        assert!(!cold_open_overlaps(false, true, true));
+        assert!(cold_open_overlaps(false, true));
+        // Sessions from the prefix, or PrtScn taking the whole screen at once (no overlay):
+        // no overlap needed.
+        assert!(!cold_open_overlaps(true, true));
+        assert!(!cold_open_overlaps(false, false));
+        assert!(!cold_open_overlaps(true, false));
     }
 
     #[test]

@@ -1210,6 +1210,11 @@ struct Window {
     /// Holds the marks layer at 0 opacity until a frame of this capture's is presented on the
     /// shown window and finished on the GPU, then unveils it atomically with the dim entrance.
     veiled: bool,
+    /// True only after `clear_marks()` presented a transparent `[0, 0, 0, 0]` frame, waited
+    /// for the GPU to finish it, and flushed DWM before hiding. When true, Frame 1 still
+    /// keeps `marks` at opacity 0 until `Present(0, 0)` submits it, then unveils immediately
+    /// without spinning in `wait_for_drawn` because the previous front buffer is transparent.
+    marks_clean: bool,
     /// While `veiled`: the waits for the graphics card to finish the frame that brings the
     /// marks made so far, which ran out ([`paint::UNVEIL_TRIES`]), and how long they took.
     unveil_tries: u32,
@@ -2728,6 +2733,15 @@ struct State {
     /// Waits for the graphics card to finish the frame that brings the marks, for at most
     /// [`paint::UNVEIL_WAIT`]: true when it has ([`frame_drawn`]; tests replace it).
     frame_drawn: fn(&mut Target) -> bool,
+    /// Waits for the graphics card to finish `clear_marks()`'s transparent frame on exit
+    /// ([`fade::clear_wait_gpu`]; tests replace it).
+    clear_wait: fn(&mut Target) -> bool,
+    /// Flushes DWM after `clear_marks()` presents a transparent frame
+    /// ([`fade::dwm_flush_win32`]; tests replace it).
+    dwm_flush: fn() -> bool,
+    /// Opt-in policy for skipping `frame_drawn` on clean marks
+    /// ([`paint::unveil_skip_enabled`]; tests replace it).
+    unveil_skip: fn() -> bool,
     /// Where the last show's time went ([`ShowSteps`]).
     show_steps: Option<ShowSteps>,
     /// The window with the keyboard focus on this thread (`GetFocus`; tests replace it).
@@ -2737,6 +2751,8 @@ struct State {
     /// Whether input (keys, buttons, moves, raw input) waits in this thread's queue (tests
     /// replace it).
     input_waiting: fn() -> bool,
+    /// Sets the pointer's shape on this thread (`SetCursor`; tests replace it).
+    apply_system_cursor: fn(HCURSOR),
     /// Hands a foreground switch to the helper thread
     /// ([`snip_win::take_foreground_on_helper`]; tests replace it).
     take_foreground_on_helper: fn(snip_win::ForegroundRequest) -> bool,
@@ -3118,10 +3134,14 @@ impl Overlay {
             unveil_wait: Duration::ZERO,
             first_parts: FirstParts::default(),
             frame_drawn,
+            clear_wait: fade::clear_wait_gpu,
+            dwm_flush: fade::dwm_flush_win32,
+            unveil_skip: paint::unveil_skip_enabled,
             show_steps: None,
             focus_now,
             set_focus,
             input_waiting,
+            apply_system_cursor: apply_system_cursor_win32,
             take_foreground_on_helper: snip_win::take_foreground_on_helper,
             foreground_gate: snip_win::ForegroundGate::new(),
             foreground_pending: None,
@@ -4496,6 +4516,7 @@ impl State {
                 underlay: underlay::OverlayUnderlay::new(),
                 hint: hint::OverlayHint::new(),
                 veiled: false,
+                marks_clean: false,
                 unveil_tries: 0,
                 unveil_waited: Duration::ZERO,
                 signal_taken: false,
@@ -5102,7 +5123,17 @@ impl State {
         // and the switch went to the helper thread, for the log.
         let mut switch_at = showing;
         let (mut activated_in_show, mut fg_on_helper) = (false, false);
+        let mut set_cursor_ms = 0.0;
         if !deferred_show {
+            // Prime this thread's cursor shape while the overlay windows are still hidden and
+            // before the helper foreground switch starts, so `SetCursor` runs ahead of
+            // `SetWindowPos` and `foreground_on_helper` (suspected cause of 6 to 17 ms
+            // `set_cursor_ms` spikes in logs). Once Windows hands the pointer to the overlay,
+            // the thread queue already holds our shape, and `WM_SETCURSOR` updates it on
+            // subsequent moves.
+            let cursor_at = Instant::now();
+            let _ = self.prime_initial_cursor(cursor, mode, reach);
+            set_cursor_ms = snip_capture::ms(cursor_at.elapsed());
             let mut shell_anim = shell_before.and_then(|_| {
                 snip_win::suppress_client_area_animation().map(ShellAnimHold::while_dismissing)
             });
@@ -5303,15 +5334,23 @@ impl State {
         {
             let present = self.presenting;
             let painted = presented.saturating_duration_since(paint_from);
+            // If the initial hit test could not settle before priming (for example a toolbar
+            // placed under a stationary pointer by `first_outcome`, or an initial pointer read
+            // that failed), make one narrow correction here only when the shape differs.
+            let final_cursor = cursor.or_else(|| (self.pointer_now)());
+            if let Some(shape) = self.shape_at(final_cursor)
+                && self.cursor_set.get() != Some(shape)
+            {
+                let fix_at = Instant::now();
+                let _ = self.apply_cursor(shape);
+                set_cursor_ms += snip_capture::ms(fix_at.elapsed());
+            }
             let bars_at = Instant::now();
-            // SetCursor only changes what is seen once Windows has given the pointer to these
-            // windows, on the next mouse move it handles (a real one, or the one it makes after
-            // windows appear under a still pointer); until then the previous program's shape
-            // stays, which may be none. Set ours now in case it already has.
-            let shape = self.set_cursor();
-            let set_cursor_ms = snip_capture::ms(bars_at.elapsed());
-            // Its log line (two more pointer reads) waits for the posted bars message.
-            self.shown_pointer = Some(shape);
+            // The thread's cursor shape was primed before `SetWindowPos` and the foreground
+            // switch (with at most one narrow correction above when needed); its log line
+            // (two more pointer reads) waits for the posted bars message and names the shape
+            // last applied.
+            self.shown_pointer = Some(self.cursor_set.get());
             // Now the windows show: made ahead, the menu's first frame and the toolbar's do
             // not wait for their backdrops. In live sessions defer this via a posted message
             // so Frame 1 and any immediate pointer input are never held up by bar warm-up.
@@ -5335,9 +5374,9 @@ impl State {
                 foreground_on_helper: fg_on_helper,
             };
             // Where the key-to-overlay time goes once the freeze is in (review C): the
-            // windows shown, the foreground taken, then the first visible frame; after it,
-            // `set_cursor_ms` of `bars_ms` the pointer's shape (its log line comes later, with
-            // its own `read_ms`).
+            // windows shown (with `set_cursor_ms` priming the thread cursor while hidden),
+            // the foreground taken, then the first visible frame; after it, `bars_ms` posts
+            // bar warm-up (the pointer's log line comes later, with its own `read_ms`).
             // Keep the summary stable for uselog. Expand substeps only when
             // this show used at least a full frame on a 120 Hz display.
             let rounded = |ms: f64| (ms * 10_000.0).round() / 10_000.0;
@@ -9320,23 +9359,55 @@ impl State {
     /// Sets the pointer's shape for where it is (see [`pointer_shape`]) and returns it; `None`
     /// when the overlay is closed or the shape could not be loaded.
     fn set_cursor(&self) -> Option<Shape> {
-        let shape = self.shape_here()?;
+        self.set_cursor_at((self.pointer_now)())
+    }
+
+    /// Sets the pointer's shape for `p` without re-querying `GetCursorPos`.
+    fn set_cursor_at(&self, p: Option<Point>) -> Option<Shape> {
+        let shape = self.shape_at(p)?;
+        self.apply_cursor(shape)
+    }
+
+    /// Primes the thread cursor before `SetWindowPos`. For `Mode::FullScreen` sessions that
+    /// keep their selection standing (Quick markup, combined capture, or classic Record with
+    /// Start bar), resolves the monitor selection handle ahead of priming without mutating
+    /// `Session::selection` or changing copy, recording or focus order.
+    fn prime_initial_cursor(&self, cursor: Option<Point>, mode: Mode, reach: i32) -> Option<Shape> {
+        let prospective_handle = (mode == Mode::FullScreen)
+            .then_some(cursor)
+            .flatten()
+            .and_then(|p| {
+                let s = self.session.as_ref()?;
+                let keeps = s.keeps_selection()
+                    || matches!(
+                        s.mode,
+                        SessionMode::Record {
+                            instant_record: false,
+                            ..
+                        }
+                    );
+                if !keeps || s.is_picker() || s.is_extractor() || s.selection.region().is_some() {
+                    return None;
+                }
+                let mut preview =
+                    Selection::new(Mode::FullScreen, self.layout.clone(), Vec::new(), reach);
+                preview.on_pointer(Pointer::Move(p));
+                preview.handle_at(p)
+            });
+        let shape = self.shape_at_with_handle(cursor, prospective_handle)?;
         self.apply_cursor(shape)
     }
 
     fn apply_cursor(&self, shape: Shape) -> Option<Shape> {
         let cursor = system_cursor(shape)?;
-        // SAFETY: a shared system cursor; plain call.
-        unsafe {
-            SetCursor(Some(cursor));
-        }
+        (self.apply_system_cursor)(cursor);
         self.cursor_set.set(Some(shape));
         Some(shape)
     }
 
     /// The pointer's shape for where it is now, `None` when the overlay is closed.
     fn shape_here(&self) -> Option<Shape> {
-        self.shape_at(cursor_pos())
+        self.shape_at((self.pointer_now)())
     }
 
     /// Whether Scan text's (or Text extractor's) recognised words are currently shown and
@@ -9366,6 +9437,14 @@ impl State {
 
     /// The pointer's shape at `p` (`None`: unknown), `None` when the overlay is closed.
     fn shape_at(&self, p: Option<Point>) -> Option<Shape> {
+        self.shape_at_with_handle(p, None)
+    }
+
+    fn shape_at_with_handle(
+        &self,
+        p: Option<Point>,
+        prospective_handle: Option<Handle>,
+    ) -> Option<Shape> {
         use crate::markup::LabelCursor;
         let s = self.session.as_ref()?;
         if let Some(cursor) = s.markup.held_label_cursor() {
@@ -9378,7 +9457,7 @@ impl State {
         let handle = if on_controls || s.is_picker() {
             None
         } else {
-            p.and_then(|p| s.selection.handle_at(p))
+            prospective_handle.or_else(|| p.and_then(|p| s.selection.handle_at(p)))
         };
         // With a drawing tool the inside of the selection draws: the arrow shows where ink
         // lands (its tip). With something drawn the inside does not move: the arrow too.
@@ -9427,7 +9506,7 @@ impl State {
         if s.press.is_some() {
             return;
         }
-        let Some(p) = s.last_pointer.or_else(cursor_pos) else {
+        let Some(p) = s.last_pointer.or_else(self.pointer_now) else {
             return;
         };
         let Some(shape) = self.shape_at(Some(p)) else {
@@ -12195,6 +12274,14 @@ fn system_cursor(shape: Shape) -> Option<HCURSOR> {
     };
     let raw = handles[idx];
     (raw != 0).then_some(HCURSOR(raw as *mut core::ffi::c_void))
+}
+
+/// Calls Win32 `SetCursor` with a shared system cursor handle.
+fn apply_system_cursor_win32(cursor: HCURSOR) {
+    // SAFETY: a shared system cursor; plain call.
+    unsafe {
+        SetCursor(Some(cursor));
+    }
 }
 
 /// The foreground window, 0 for none.

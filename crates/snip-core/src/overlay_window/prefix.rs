@@ -64,6 +64,18 @@ impl Overlay {
         true
     }
 
+    /// Queries and caches Windows' look (theme, accent, transparency, animations, hover time)
+    /// if a settings broadcast invalidated the cache. Pure CPU/registry reads: no GPU, no
+    /// Desktop Duplication, no window changes. Returns whether it queried.
+    pub fn warm_system_look(&mut self) -> bool {
+        let mut state = self.state.borrow_mut();
+        if state.system_look.is_some() {
+            return false;
+        }
+        state.system_look = Some(SystemLook::query());
+        true
+    }
+
     /// Paints the last capture bar on the hidden marks layer under the pointer,
     /// without presenting. This wakes the graphics card and rebuilds the caches
     /// released at idle ([`snip_render::warm_marks`]). Nothing happens while the

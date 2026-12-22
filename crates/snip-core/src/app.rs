@@ -1609,6 +1609,21 @@ fn should_warm_duplication(full_screen_app: bool) -> bool {
     !full_screen_app
 }
 
+/// Env switch (`SNIP_FS_PREFIX_WARM=1`) for screen A/B testing of off-screen marks warm-up
+/// (`Overlay::prefix_warm`) on `Win+Shift` over a full-screen app. Off by default so holding
+/// `Win+Shift` over a game submits zero GPU work.
+fn full_screen_prefix_warm_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("SNIP_FS_PREFIX_WARM").is_some_and(|v| v == "1"))
+}
+
+/// Whether `on_prefix(true)` may run off-screen marks warm-up (`Overlay::prefix_warm`):
+/// always on the desktop when `ready`, and over a full-screen app only when the
+/// `SNIP_FS_PREFIX_WARM=1` A/B switch is set.
+fn should_prefix_warm(ready: bool, full_screen_app: bool, fs_prefix_warm: bool) -> bool {
+    ready && (!full_screen_app || fs_prefix_warm)
+}
+
 /// Whether freezing the screen may schedule a deferred live-screen WGC capture to scrub a
 /// software pointer: disabled over full-screen games so Desktop Duplication's immediate
 /// frame is kept final (never overwritten after focus changes, never toggling
@@ -2650,7 +2665,8 @@ impl App {
             debug!("warm duplication skipped: full-screen app in front");
         }
         let allowed = ready && should_warm_duplication(full_screen_app);
-        let paint = ready && !full_screen_app && self.prefix_warm.on_prefix(Instant::now());
+        let paint = should_prefix_warm(ready, full_screen_app, full_screen_prefix_warm_enabled())
+            && self.prefix_warm.on_prefix(Instant::now());
         let overlay = &mut self.overlay;
         let made = self.warm.on_held(allowed, Instant::now(), || {
             let layout = snip_win::monitors().ok()?;
@@ -2689,11 +2705,13 @@ impl App {
                 .filter(|o| !o.is_open() && !o.is_fading())
         {
             let raised = o.raise_ahead();
-            // And the priorities its show would take on the way to the first frame.
+            // And the priorities its show would take on the way to the first frame, plus any
+            // invalidated CPU-only system look settings (safe over full-screen games).
             let boosted = o.boost_ahead();
+            let look_warmed = o.warm_system_look();
             debug!(
                 raised,
-                boosted, "warm-up: the overlay's hidden windows raised at the prefix"
+                boosted, look_warmed, "warm-up: the overlay's hidden windows raised at the prefix"
             );
         }
         // The pins' chromes lent to the overlay's hidden windows now, off the open's path.
@@ -4919,13 +4937,8 @@ impl App {
         // after everything that changes the screen went (the last overlay, the toast, the
         // menus), and the first frame is painted ahead while they wait for the compositor's
         // first frame; the freeze then takes it from them ([`prefix_warm::cold_open_overlaps`]).
-        let overlap = prefix_warm::cold_open_overlaps(
-            warm.is_some(),
-            check.is_some(),
-            check
-                .as_ref()
-                .is_some_and(FullScreenCheck::is_full_screen_app),
-        ) && self.prefix_warm.on_prefix(Instant::now());
+        let overlap = prefix_warm::cold_open_overlaps(warm.is_some(), check.is_some())
+            && self.prefix_warm.on_prefix(Instant::now());
         let mut cold_warm_ms = None;
         let warm = if overlap {
             let made = snip_win::monitors()
@@ -9134,6 +9147,14 @@ mod tests {
     fn warm_duplication_is_skipped_over_full_screen_app() {
         assert!(!should_warm_duplication(true));
         assert!(should_warm_duplication(false));
+    }
+
+    #[test]
+    fn prefix_warm_over_full_screen_app_is_gated_by_switch() {
+        assert!(should_prefix_warm(true, false, false));
+        assert!(!should_prefix_warm(true, true, false));
+        assert!(should_prefix_warm(true, true, true));
+        assert!(!should_prefix_warm(false, true, true));
     }
 
     #[test]

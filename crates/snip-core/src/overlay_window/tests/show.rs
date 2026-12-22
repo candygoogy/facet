@@ -155,6 +155,399 @@ fn a_focused_open_with_an_early_frame_shows_its_window_without_activation() {
     assert!(!activates(false, false));
 }
 
+/// P1: `SetCursor` runs while the overlay windows are still hidden and before the helper
+/// foreground switch is enqueued, never after. That keeps the UI thread from contending with
+/// `AttachThreadInput`/`SetForegroundWindow` on the helper thread and avoids synchronous
+/// display-driver cursor updates once the overlay takes `gpqCursor`.
+#[test]
+fn set_cursor_runs_before_foreground_helper_and_never_after() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Step {
+        SetCursor,
+        FrameDrawn,
+        ForegroundHelper,
+    }
+    thread_local! {
+        static EVENTS: RefCell<Vec<Step>> = const { RefCell::new(Vec::new()) };
+    }
+    fn note_cursor(_: HCURSOR) {
+        EVENTS.with(|e| e.borrow_mut().push(Step::SetCursor));
+    }
+    fn note_drawn(t: &mut Target) -> bool {
+        EVENTS.with(|e| e.borrow_mut().push(Step::FrameDrawn));
+        let limit = Duration::from_secs(10);
+        t.wait_for_drawn(limit)
+            .unwrap_or_else(|| t.wait_for_gpu(limit))
+    }
+    fn note_helper(_: snip_win::ForegroundRequest) -> bool {
+        EVENTS.with(|e| e.borrow_mut().push(Step::ForegroundHelper));
+        true
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.pointer_now = || Some(Point { x: 100, y: 100 });
+        state.apply_system_cursor = note_cursor;
+        state.frame_drawn = note_drawn;
+        state.take_foreground_on_helper = note_helper;
+    }
+    EVENTS.with(|e| e.borrow_mut().clear());
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    let events = EVENTS.with(|e| e.borrow().clone());
+    assert_eq!(
+        events,
+        vec![Step::SetCursor, Step::FrameDrawn, Step::ForegroundHelper],
+        "SetCursor must prime the thread cursor before Frame 1 and before the helper switch: {events:?}"
+    );
+    assert_eq!(overlay.state.borrow().cursor_set.get(), Some(Shape::Cross));
+    assert_eq!(
+        overlay.state.borrow().shown_pointer,
+        Some(Some(Shape::Cross))
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+/// P1: on an unfocused open over a full-screen app (no foreground helper), `SetCursor` also
+/// runs before the window appears and before Frame 1 presents, never after.
+#[test]
+fn set_cursor_runs_before_first_frame_on_unfocused_open() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Step {
+        SetCursor,
+        FrameDrawn,
+    }
+    thread_local! {
+        static EVENTS: RefCell<Vec<Step>> = const { RefCell::new(Vec::new()) };
+    }
+    fn note_cursor(_: HCURSOR) {
+        EVENTS.with(|e| e.borrow_mut().push(Step::SetCursor));
+    }
+    fn note_drawn(t: &mut Target) -> bool {
+        EVENTS.with(|e| e.borrow_mut().push(Step::FrameDrawn));
+        let limit = Duration::from_secs(10);
+        t.wait_for_drawn(limit)
+            .unwrap_or_else(|| t.wait_for_gpu(limit))
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.pointer_now = || Some(Point { x: 100, y: 100 });
+        state.apply_system_cursor = note_cursor;
+        state.frame_drawn = note_drawn;
+    }
+    EVENTS.with(|e| e.borrow_mut().clear());
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            true,
+            Activation::Unfocused,
+        )
+        .unwrap();
+    let events = EVENTS.with(|e| e.borrow().clone());
+    assert_eq!(
+        events,
+        vec![Step::SetCursor, Step::FrameDrawn],
+        "SetCursor must prime the thread cursor before Frame 1 on unfocused opens: {events:?}"
+    );
+    assert_eq!(overlay.state.borrow().cursor_set.get(), Some(Shape::Cross));
+    assert_eq!(
+        overlay.state.borrow().shown_pointer,
+        Some(Some(Shape::Cross))
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn full_screen_quick_markup_primes_edge_resize_shape_and_logs_it() {
+    thread_local! {
+        static CURSORS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    }
+    fn note_cursor(c: HCURSOR) {
+        CURSORS.with(|v| v.borrow_mut().push(c.0 as isize));
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.pointer_now = || Some(Point { x: 0, y: 180 });
+        state.apply_system_cursor = note_cursor;
+    }
+    CURSORS.with(|v| v.borrow_mut().clear());
+    show_grey(&mut overlay, &layout, Mode::FullScreen, true);
+    let size_we = system_cursor(Shape::SizeWe).unwrap().0 as isize;
+    let applied = CURSORS.with(|v| v.borrow().clone());
+    assert_eq!(
+        applied,
+        vec![size_we],
+        "Full Screen left edge with Quick markup must prime SizeWe once, not Arrow: {applied:?}"
+    );
+    assert_eq!(overlay.state.borrow().cursor_set.get(), Some(Shape::SizeWe));
+    assert_eq!(
+        overlay.state.borrow().shown_pointer,
+        Some(Some(Shape::SizeWe))
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn full_screen_quick_markup_over_control_sets_arrow_and_logs_it() {
+    thread_local! {
+        static PTR: Cell<Option<Point>> = const { Cell::new(None) };
+        static CURSORS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    }
+    fn note_cursor(c: HCURSOR) {
+        CURSORS.with(|v| v.borrow_mut().push(c.0 as isize));
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    // Probe once to get the exact capture-bar and placed Quick markup toolbar centres.
+    overlay.state.borrow_mut().pointer_now = || Some(Point { x: 100, y: 180 });
+    show_grey(&mut overlay, &layout, Mode::FullScreen, true);
+    let (bar_center, toolbar_center) = {
+        let st = overlay.state.borrow();
+        let s = st.session.as_ref().unwrap();
+        let center = |r: Rect| Point {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        };
+        (
+            center(s.bar.rect),
+            center(s.markup.shown_toolbar().unwrap().rect),
+        )
+    };
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+
+    let arrow = system_cursor(Shape::Arrow).unwrap().0 as isize;
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.pointer_now = || PTR.get();
+        state.apply_system_cursor = note_cursor;
+    }
+
+    // 1) Over the capture bar: Arrow primed directly, no duplicate call.
+    PTR.set(Some(bar_center));
+    CURSORS.with(|v| v.borrow_mut().clear());
+    show_grey(&mut overlay, &layout, Mode::FullScreen, true);
+    assert_eq!(CURSORS.with(|v| v.borrow().clone()), vec![arrow]);
+    assert_eq!(overlay.state.borrow().cursor_set.get(), Some(Shape::Arrow));
+    assert_eq!(
+        overlay.state.borrow().shown_pointer,
+        Some(Some(Shape::Arrow))
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+
+    // 2) Over where the Quick markup toolbar lands after Full Screen selects the monitor:
+    // final applied shape and shown log must both be Arrow.
+    PTR.set(Some(toolbar_center));
+    CURSORS.with(|v| v.borrow_mut().clear());
+    show_grey(&mut overlay, &layout, Mode::FullScreen, true);
+    assert_eq!(CURSORS.with(|v| v.borrow().last().copied()), Some(arrow));
+    assert_eq!(overlay.state.borrow().cursor_set.get(), Some(Shape::Arrow));
+    assert_eq!(
+        overlay.state.borrow().shown_pointer,
+        Some(Some(Shape::Arrow))
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn failed_initial_pointer_read_corrects_cursor_once_readable() {
+    thread_local! {
+        static CALLS: Cell<u32> = const { Cell::new(0) };
+        static CURSORS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    }
+    fn flaky_pointer() -> Option<Point> {
+        let n = CALLS.get();
+        CALLS.set(n + 1);
+        if n == 0 {
+            None
+        } else {
+            Some(Point { x: 100, y: 180 })
+        }
+    }
+    fn note_cursor(c: HCURSOR) {
+        CURSORS.with(|v| v.borrow_mut().push(c.0 as isize));
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.pointer_now = flaky_pointer;
+        state.apply_system_cursor = note_cursor;
+    }
+    CALLS.set(0);
+    CURSORS.with(|v| v.borrow_mut().clear());
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    let cross = system_cursor(Shape::Cross).unwrap().0 as isize;
+    assert_eq!(CURSORS.with(|v| v.borrow().last().copied()), Some(cross));
+    assert_eq!(overlay.state.borrow().cursor_set.get(), Some(Shape::Cross));
+    assert_eq!(
+        overlay.state.borrow().shown_pointer,
+        Some(Some(Shape::Cross))
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+
+    // When the pointer stays unreadable throughout show, Arrow stays applied and logged.
+    overlay.state.borrow_mut().pointer_now = || None;
+    CURSORS.with(|v| v.borrow_mut().clear());
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    let arrow = system_cursor(Shape::Arrow).unwrap().0 as isize;
+    assert_eq!(CURSORS.with(|v| v.borrow().clone()), vec![arrow]);
+    assert_eq!(overlay.state.borrow().cursor_set.get(), Some(Shape::Arrow));
+    assert_eq!(
+        overlay.state.borrow().shown_pointer,
+        Some(Some(Shape::Arrow))
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn default_unveil_waits_for_frame_drawn_even_after_clean_exit() {
+    thread_local! {
+        static DRAWN_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+    fn count_drawn(_: &mut Target) -> bool {
+        DRAWN_CALLS.set(DRAWN_CALLS.get() + 1);
+        true
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.unveil_skip = || false;
+        st.clear_wait = |_| true;
+        st.dwm_flush = || true;
+        st.frame_drawn = count_drawn;
+    }
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    end_fades(&mut overlay);
+    overlay.state.borrow_mut().finish_cancelled();
+    end_fades(&mut overlay);
+    assert!(
+        !overlay.state.borrow().windows[0].marks_clean,
+        "default policy must not mark marks_clean"
+    );
+
+    DRAWN_CALLS.set(0);
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    assert_eq!(
+        DRAWN_CALLS.get(),
+        1,
+        "default unveil behaviour must preserve 84afcd0f and run frame_drawn even after a clean exit"
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn clean_marks_opt_in_unveil_handles_success_failed_clear_failed_flush_and_interrupted_exit() {
+    thread_local! {
+        static DRAWN_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+    fn count_drawn(_: &mut Target) -> bool {
+        DRAWN_CALLS.set(DRAWN_CALLS.get() + 1);
+        true
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.unveil_skip = || true;
+        st.frame_drawn = count_drawn;
+    }
+
+    // 1) Opt-in + clear GPU wait ok + DwmFlush ok -> marks_clean = true, next show skips
+    // `frame_drawn` with 0 ms unveil wait and unveils marks to 1.0.
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.clear_wait = |_| true;
+        st.dwm_flush = || true;
+    }
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    end_fades(&mut overlay);
+    overlay.state.borrow_mut().finish_cancelled();
+    end_fades(&mut overlay);
+    assert!(overlay.state.borrow().windows[0].marks_clean);
+
+    DRAWN_CALLS.set(0);
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    assert_eq!(DRAWN_CALLS.get(), 0, "opt-in clean marks skips frame_drawn");
+    assert_eq!(overlay.show_steps().unwrap().unveil_wait_ms, 0.0);
+    {
+        let st = overlay.state.borrow();
+        assert!(!st.windows[0].veiled);
+        assert!(!st.windows[0].marks_clean);
+        assert_eq!(st.windows[0].stack.marks_set(), MarksSet::Held(1.0));
+    }
+
+    // 2) Opt-in + failed clear GPU wait -> marks_clean stays false, next show calls frame_drawn.
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.clear_wait = |_| false;
+        st.dwm_flush = || true;
+    }
+    end_fades(&mut overlay);
+    overlay.state.borrow_mut().finish_cancelled();
+    end_fades(&mut overlay);
+    assert!(!overlay.state.borrow().windows[0].marks_clean);
+
+    DRAWN_CALLS.set(0);
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    assert_eq!(
+        DRAWN_CALLS.get(),
+        1,
+        "failed clear GPU wait must fall back to frame_drawn"
+    );
+
+    // 3) Opt-in + failed DwmFlush -> marks_clean stays false, next show calls frame_drawn.
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.clear_wait = |_| true;
+        st.dwm_flush = || false;
+    }
+    end_fades(&mut overlay);
+    overlay.state.borrow_mut().finish_cancelled();
+    end_fades(&mut overlay);
+    assert!(!overlay.state.borrow().windows[0].marks_clean);
+
+    DRAWN_CALLS.set(0);
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    assert_eq!(
+        DRAWN_CALLS.get(),
+        1,
+        "failed DwmFlush must fall back to frame_drawn"
+    );
+
+    // 4) Opt-in + interrupted exit (`close()`, no `clear_marks`) -> falls back to frame_drawn.
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.clear_wait = |_| true;
+        st.dwm_flush = || true;
+    }
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+    assert!(!overlay.state.borrow().windows[0].marks_clean);
+
+    DRAWN_CALLS.set(0);
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    assert_eq!(
+        DRAWN_CALLS.get(),
+        1,
+        "interrupted exit without clear_marks must fall back to frame_drawn"
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
 /// The switch after an early frame goes to the helper thread: the watch leaves the overlay
 /// as it is until the answer, which finishes the switch on the UI thread (an older show's
 /// answer does nothing). A session that ended first gives the foreground back to the
