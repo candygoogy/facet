@@ -202,7 +202,8 @@ fn zone_pages() {
                 trees = Some((page, whole));
             }
             let (page, whole) = trees.unwrap();
-            let page = page.expect("page tree");
+            // No page tree: the reader found no page parts (an empty chain is written).
+            let page = page.unwrap_or_else(|| ZoneTree::new(Rect::default(), []));
             let mut out = String::new();
             let start = Instant::now();
             let mut points = 0u128;
