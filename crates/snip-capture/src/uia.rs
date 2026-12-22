@@ -204,13 +204,8 @@ impl Client {
             _ => None,
         };
         let mut raw = self.raw_parts_until(hwnd, cache, page, deadline)?;
-        correct_host_bounds(&mut raw.parts, clip, children, scale);
-        let mut parts = clip_parts_to_ancestors(clip, &raw.parts);
-        if include_groups {
-            filter_web_groups(&mut parts, scale);
-        }
         Ok(Snapshot {
-            parts,
+            parts: parts_from_raw(&mut raw.parts, clip, children, scale, include_groups),
             truncated: raw.truncated,
         })
     }
@@ -389,6 +384,23 @@ fn cached_part(elem: &IUIAutomationElement) -> Option<(u16, Rect)> {
         Err(_) => Rect::default(),
     };
     Some((control, rect))
+}
+
+/// What a snapshot makes of the raw parts it read: host bounds corrected, every part
+/// clipped to its ancestors and `clip`, and with `include_groups` the web groups filtered.
+pub(crate) fn parts_from_raw(
+    raw: &mut [RawPart],
+    clip: Rect,
+    children: &[Zone],
+    scale: u32,
+    include_groups: bool,
+) -> Vec<Zone> {
+    correct_host_bounds(raw, clip, children, scale);
+    let mut parts = clip_parts_to_ancestors(clip, raw);
+    if include_groups {
+        filter_web_groups(&mut parts, scale);
+    }
+    parts
 }
 
 /// A div around a single line can span the whole card. Keep only substantial

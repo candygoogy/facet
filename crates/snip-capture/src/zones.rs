@@ -2006,7 +2006,7 @@ fn browser_page(
     if page.is_empty() || !(job.ahead || job.pointer.is_some_and(|p| page.contains(p))) {
         return Err(ReadError::Unavailable);
     }
-    let mut zones = child_zones_in(hwnd, window);
+    let zones = child_zones_in(hwnd, window);
     let parts = client
         .snapshot(
             renderer,
@@ -2017,6 +2017,21 @@ fn browser_page(
             deadline,
         )?
         .parts;
+    let (tree, inputs) = page_tree(window, area, clip, zones, parts, placement)?;
+    Ok((tree, page, inputs))
+}
+
+/// The page's tree from the renderer's `parts` and the browser's child windows `zones`, or
+/// `Unavailable` when the renderer gave no page or only a sparse one.
+fn page_tree(
+    window: Rect,
+    area: Rect,
+    clip: Rect,
+    mut zones: Vec<Zone>,
+    parts: Vec<Zone>,
+    placement: Placement,
+) -> Result<(ZoneTree, BrowserPage), ReadError> {
+    let scale = placement.scale;
     if !parts
         .iter()
         .any(|z| z.control == 50_030 && fills_client(area, z.rect))
@@ -2040,7 +2055,6 @@ fn browser_page(
     (!sparse(&tree))
         .then_some((
             tree,
-            page,
             BrowserPage {
                 bounds,
                 zones,
@@ -3183,6 +3197,10 @@ fn parts_worker_with<E: PartsEnv>(
 #[cfg(test)]
 #[path = "zones_probe.rs"]
 mod probe;
+
+#[cfg(test)]
+#[path = "zones_scorecard.rs"]
+mod scorecard;
 
 #[cfg(test)]
 mod tests {
