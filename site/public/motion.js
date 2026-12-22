@@ -36,14 +36,16 @@
     return u + .24*u*(1-u)*(1-2*u);
   }
 
+  function decode64(encoded) {
+    if (Uint8Array.fromBase64) return Uint8Array.fromBase64(encoded);
+    const raw = atob(encoded);
+    const bytes = new Uint8Array(raw.length);
+    for (let i=0;i<raw.length;i++) bytes[i]=raw.charCodeAt(i);
+    return bytes;
+  }
+
   async function inflate(encoded) {
-    let bytes;
-    if (Uint8Array.fromBase64) bytes = Uint8Array.fromBase64(encoded);
-    else {
-      const raw = atob(encoded);
-      bytes = new Uint8Array(raw.length);
-      for (let i=0;i<raw.length;i++) bytes[i]=raw.charCodeAt(i);
-    }
+    const bytes = decode64(encoded);
     // Let the browser decompress the mesh while the screen textures decode.
     if (window.DecompressionStream) {
       const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
@@ -52,34 +54,91 @@
     return window.FacetThree.gunzipSync(bytes).buffer;
   }
 
-  async function unpack([layout, encoded], T) {
-    const buffer = await inflate(encoded);
-    let offset = 0;
-    function take(Type, n) {
-      const data = new Type(buffer, offset, n);
-      offset += data.byteLength;
-      return data;
+  const unzigzag = u => (u >>> 1) ^ -(u & 1);
+  // Building the scene takes several hundred milliseconds on a slow phone.
+  // Return to the event loop between its steps so taps and scrolling are
+  // handled in between.
+  const pause = () => window.scheduler?.yield ? scheduler.yield() : new Promise(resolve => setTimeout(resolve));
+
+  // Vertices are numbered by first use. Each triangle usually shares an edge
+  // with one of the last 15 edges, so it needs a byte and at most one new
+  // vertex. A new vertex completes the parallelogram across that edge and its
+  // normal and surface start from the edge's first vertex. The 16-bit
+  // positions, Int8 normals and surface bytes are exact after decoding.
+  function decodeMesh(count, tris, codes, extra, lo, hi, nrm, surf) {
+    const P = new Uint16Array(3*count), N = new Int8Array(3*count), S = new Uint8Array(5*count);
+    const I = new (count > 65535 ? Uint32Array : Uint16Array)(3*tris);
+    const edgeA = new Int32Array(16), edgeB = new Int32Array(16), across = new Int32Array(16);
+    const recent = new Int32Array(16);
+    let head = 0, last = 0, next = 0, c = 0, e = 0;
+    function vertex(i, a, b, o) {
+      for (let k = 0; k < 3; k++) {
+        const j = 3*i+k;
+        const guess = o >= 0 ? P[3*a+k] + P[3*b+k] - P[3*o+k] : i ? P[j-3] : 0;
+        P[j] = guess + unzigzag(lo[j] | hi[j] << 8);
+        N[j] = (a >= 0 ? N[3*a+k] : i ? N[j-3] : 0) + unzigzag(nrm[j]);
+      }
+      const from = a >= 0 ? a : i - 1;
+      for (let k = 0; k < 5; k++) S[5*i+k] = (from >= 0 ? S[5*from+k] : 0) + surf[5*i+k];
     }
-    // Positions store differences from the previous XYZ tuple, indices from
-    // the previous index. Typed array writes undo wraparound at either end.
-    function restore(values, stride) {
-      for (let i = stride; i < values.length; i++) values[i] += values[i-stride];
-      return values;
+    function read(code, a, b, o) {
+      let v;
+      if (code === 0) vertex(v = next++, a, b, o);
+      else if (code < 15) return recent[(last - code + 16) & 15];
+      else {
+        let back = 0, shift = 0, byte;
+        do { byte = extra[e++]; back |= (byte & 127) << shift; shift += 7; } while (byte & 128);
+        v = next - 1 - back;
+      }
+      recent[last] = v;
+      last = (last + 1) & 15;
+      return v;
+    }
+    for (let t = 0; t < 3*tris; t += 3) {
+      const code = codes[c++];
+      let x, y, z;
+      if (code < 0xf0) {
+        const slot = (head - 1 - (code >> 4) + 16) & 15;
+        x = edgeB[slot]; y = edgeA[slot];
+        z = read(code & 15, x, y, across[slot]);
+      } else {
+        const pair = codes[c++];
+        x = read(pair & 15, -1, -1, -1);
+        y = read(pair >> 4, x, -1, -1);
+        z = read(codes[c++], x, -1, -1);
+      }
+      I[t] = x; I[t+1] = y; I[t+2] = z;
+      edgeA[head] = x; edgeB[head] = y; across[head] = z; head = (head + 1) & 15;
+      edgeA[head] = y; edgeB[head] = z; across[head] = x; head = (head + 1) & 15;
+      edgeA[head] = z; edgeB[head] = x; across[head] = y; head = (head + 1) & 15;
+    }
+    return {P, N, S, I};
+  }
+
+  async function unpack([layout, encoded], T) {
+    const bytes = new Uint8Array(await inflate(encoded));
+    const entries = Object.entries(layout);
+    // Streams are grouped by kind across the parts: connectivity, then low
+    // and high position bytes, normals and surface.
+    const sizes = entries.map(([, [count, tris, codes, extra]]) => [codes, extra, 3*count, 3*count, 3*count, 5*count]);
+    const streams = entries.map(() => []);
+    let offset = 0;
+    for (let k = 0; k < 6; k++) {
+      sizes.forEach((size, i) => { streams[i][k] = bytes.subarray(offset, offset += size[k]); });
     }
     const parts = {};
-    for (const [name, [count, size, min, span, center]] of Object.entries(layout)) {
+    for (const [i, [name, [count, tris, , , min, span, center]]] of entries.entries()) {
+      if (i) await pause();
+      const {P, N, S, I} = decodeMesh(count, tris, ...streams[i]);
       const geometry = new T.BufferGeometry();
-      const p = restore(take(Uint16Array, 3 * count), 3);
-      const positions = new Float32Array(p.length);
-      for (let i = 0; i < p.length; i++) positions[i] = min[i%3] + span[i%3] * p[i] / 65535;
+      const positions = new Float32Array(P.length);
+      for (let j = 0; j < P.length; j++) positions[j] = min[j%3] + span[j%3] * P[j] / 65535;
       geometry.setAttribute('position', new T.BufferAttribute(positions, 3));
-      geometry.setAttribute('normal', new T.BufferAttribute(take(Int8Array, count*3), 3, true));
-      const surface = take(Uint8Array, count*5);
-      const attributes = new T.InterleavedBuffer(surface, 5);
+      geometry.setAttribute('normal', new T.BufferAttribute(N, 3, true));
+      const attributes = new T.InterleavedBuffer(S, 5);
       geometry.setAttribute('finish', new T.InterleavedBufferAttribute(attributes, 4, 0, true));
       geometry.setAttribute('occlusion', new T.InterleavedBufferAttribute(attributes, 1, 4, true));
-      const indices = take(count > 65535 ? Uint32Array : Uint16Array, size);
-      geometry.setIndex(new T.BufferAttribute(restore(indices, 1), 1));
+      geometry.setIndex(new T.BufferAttribute(I, 1));
       parts[name] = {geometry, center};
     }
     return parts;
@@ -184,12 +243,12 @@
       if(cut>.5) return rgb;
 
       float row=px.y-(px.y>398.?632.:0.);
-      vec3 ui=texture2D(tools,vec2(px.x/1360.,1.-row/132.)).rgb;
+      vec3 ui=texture2D(tools,vec2(px.x/1360.,row/132.)).rgb;
       rgb=mix(rgb,ui,smoothstep(-aa,aa,edge));
       vec2 anchor=vec2(728.,443.);
       vec2 tip=mix(vec2(924.,523.),anchor,approach);
       tip.y-=16.*sin(3.141593*approach);
-      vec4 arrow=texture2D(cursor,.5+(px-tip-vec2(15.,21.))/vec2(44.,-52.));
+      vec4 arrow=texture2D(cursor,.5+(px-tip-vec2(15.,21.))/vec2(44.,52.));
       rgb=mix(rgb,arrow.rgb,arrow.a*(1.-freeze));
       float selected=choose*(1.-smoothstep(.0,.19,lift));
       rgb*=1.-freeze*.53*(1.-selected*(1.-step(0.,edge)));
@@ -197,7 +256,7 @@
       rgb=mix(rgb,vec3(.96,.97,1.),selected*stroke);
       float alpha=freeze*(1.-smoothstep(0.,.21,lift));
       vec2 bar=px-vec2(680.,42.-9.*(1.-freeze));
-      vec4 icon=texture2D(toolbar,vec2(.5)+bar/vec2(492.,-94.));
+      vec4 icon=texture2D(toolbar,vec2(.5)+bar/vec2(492.,94.));
       rgb=mix(rgb,icon.rgb,icon.a*alpha);
       vec2 pointer=mix(anchor,vec2(949.,492.),travel);
       pointer.y-=20.*sin(3.141593*travel);
@@ -232,17 +291,23 @@
   // Local tangent plane in metres. Only the terrain pass rotates. Once Facet
   // freezes the view, both the Odyssey and the copy sample the same frame.
   function makeTerrain(T, renderer, relief, data) {
-    const delta = new Int16Array(data);
-    const n = Math.sqrt(delta.length);
+    // Each height is predicted from its left, upper and upper-left
+    // neighbours. Low bytes of the zigzag residuals come first.
+    const bytes = new Uint8Array(data);
+    const count = bytes.length/2, n = Math.sqrt(count);
+    const h = new Int32Array(count);
     const field = new T.PlaneGeometry(15200,15200,n-1,n-1);
+    // The terrain shader reads only positions and UVs.
+    field.deleteAttribute('normal');
     const pos = field.attributes.position.array;
     // Sample a wider apron beyond the close-up to cover the full orbit.
     const extend=x=>x+Math.sign(x)*Math.max(0,(Math.abs(x)-5500)/2100)**2*3550;
-    for (let i=0,h=0;i<delta.length;i++) {
-      h = i%n ? h+delta[i] : delta[i];
+    for (let i=0;i<count;i++) {
+      const x=i%n, guess=i<n ? (x ? h[i-1] : 0) : x ? h[i-1]+h[i-n]-h[i-n-1] : h[i-n];
+      h[i]=(guess+unzigzag(bytes[i]|bytes[i+count]<<8))<<16>>16;
       pos[3*i]=extend(pos[3*i]);
       pos[3*i+1]=extend(pos[3*i+1]);
-      pos[3*i+2]=h*.5;
+      pos[3*i+2]=h[i]*.5;
     }
     const reliefScene = new T.Scene();
     const eye = new T.PerspectiveCamera();
@@ -275,7 +340,7 @@
         varying vec2 surface;
         varying float altitude, depthM;
         void main() {
-          vec3 rock=texture2D(relief,surface).rgb;
+          vec3 rock=texture2D(relief,vec2(surface.x,1.-surface.y)).rgb;
           float slope=max(.05,fwidth(altitude));
           float d=abs(mod(altitude+50.,100.)-50.)/slope;
           float major=1.-step(50.,abs(mod(altitude+250.,500.)-250.));
@@ -309,17 +374,35 @@
 
   async function createScene(gl) {
     const T = window.FacetThree;
+    // The screen images stay top row first and the shaders sample them that
+    // way. Uploading a decoded image with a flip costs over 100 ms on a slow
+    // phone in the frame that first shows the desk; a bitmap decoded off the
+    // main thread uploads in about a tenth of that.
+    // WebKit draws the edges of bitmaps with alpha slightly differently, so
+    // only plain lossy WebP, which has none, becomes a bitmap. The small
+    // toolbar and cursor stay image elements.
     const image = async src => {
-      const img = new Image();
-      img.src = src;
-      await img.decode();
-      const tex = new T.Texture(img);
+      let source;
+      try {
+        const [type, data] = src.slice(5).split(';base64,');
+        const bytes = decode64(data);
+        if (String.fromCharCode(...bytes.subarray(12, 16)) !== 'VP8 ') throw 0;
+        source = await createImageBitmap(new Blob([bytes], {type}),
+          {premultiplyAlpha:'none', colorSpaceConversion:'none'});
+      } catch {
+        source = new Image();
+        source.src = src;
+        await source.decode();
+      }
+      const tex = new T.Texture(source);
+      tex.flipY = false;
       tex.needsUpdate = true;
       return tex;
     };
     const [parts, heights, relief, tools, toolbar, cursor] = await Promise.all([
       unpack(window.facetHardware, T), inflate(window.facetRelief), ...window.facetScreens.map(image)
     ]);
+    await pause();
     const renderer = new T.WebGLRenderer({canvas, context:gl});
     renderer.setClearColor(0, 0);
     const scene = new T.Scene();
@@ -354,6 +437,7 @@
       scene.add(mesh);
       return mesh;
     }
+    await pause();
     const landscape=makeTerrain(T,renderer,relief,heights);
     const screenUniforms = {
       terrain:value(landscape.texture), tools:value(tools),
@@ -500,7 +584,13 @@
     // Include the transparent selection plane before the first scroll.
     // It uses a different shader program from the opaque monitor.
     await Promise.all([renderer.compileAsync(scene,camera),landscape.warmup()]);
-    return {draw,resize};
+    // Upload the screen images while the page is idle, not in the frame
+    // that first shows the desk. Nothing is drawn, so the canvas keeps
+    // its frame.
+    function prepare() {
+      for (const texture of [relief, tools, toolbar, cursor]) renderer.initTexture(texture);
+    }
+    return {draw,resize,prepare};
   }
 
   const stage = story.querySelector('.stage');
@@ -650,12 +740,10 @@
     scene?.resize();
     schedule();
   }
-  function script(name) {
+  function script(src) {
     return new Promise((resolve, reject) => {
       const element = document.createElement('script');
-      // These scripts are cached for an hour. Version the mesh layout and
-      // matching renderer together so a returning visitor gets both updates.
-      element.src = 'media/' + name + '.js?v=2';
+      element.src = src;
       element.onload = resolve;
       element.onerror = reject;
       document.head.append(element);
@@ -668,13 +756,20 @@
       const gl=canvas.getContext('webgl2',{alpha:true,antialias:true,powerPreference:'high-performance'});
       if (!gl) return;
       await Promise.all([
-        window.FacetThree || script('three'),
-        window.facetHardware || script('hardware')
+        // These scripts are cached for an hour. Version the mesh layout and
+        // matching renderer together so a returning visitor gets both updates.
+        window.FacetThree || script('media/three.js?v=3'),
+        window.facetHardware || script('media/hardware.js?v=3')
       ]);
       if (gl.isContextLost() || reduced.matches) return;
       scene=await createScene(gl);
       active=-1;
       measure();
+      const current=scene;
+      const idle=window.requestIdleCallback ? f=>requestIdleCallback(f,{timeout:1000}) : f=>setTimeout(f,200);
+      idle(()=>{
+        if(scene===current)scene.prepare();
+      });
     } catch (error) {
       console.warn('Using the stills for the shortcut sequence.',error);
     } finally { pending=false; }
