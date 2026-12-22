@@ -1,0 +1,241 @@
+//! Recorded pages through both readers, offline. A recording is a page's parts as Edge's
+//! UI Automation would give them, numbers only: one line per part in pre-order, `parent
+//! control flags aria left top right bottom`, rectangles in hundredths of a DIP relative to
+//! the page's top left. Flags: 1 offscreen, 2 a Group outside the control view, 4 the ARIA
+//! role `article`, 8 a dialog, 16 focusable (the rest are notes for a person). The page sits
+//! in [`edge`]'s renderer, so a recording is 1600 × 920 DIP.
+
+use std::path::Path;
+
+use super::*;
+
+/// One recorded part.
+#[allow(dead_code)]
+pub(super) struct Part {
+    pub parent: i32,
+    pub control: u16,
+    pub flags: u32,
+}
+
+/// The recording `text` as a document node for [`edge`], and its parts.
+pub(super) fn document_of(text: &str, peek: bool) -> (N, Vec<Part>) {
+    // Per recorded part: whether one of its direct children is on screen.
+    let rows: Vec<(i64, i64)> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let mut it = l.split_whitespace().map(|s| s.parse::<i64>().unwrap());
+            let parent = it.next().unwrap();
+            let _control = it.next();
+            (parent, it.next().unwrap())
+        })
+        .collect();
+    let mut on_screen_child = vec![false; rows.len()];
+    for &(parent, flags) in &rows {
+        if parent >= 0 && flags & 1 == 0 {
+            on_screen_child[parent as usize] = true;
+        }
+    }
+    let mut nodes: Vec<(i32, N)> = Vec::new();
+    let mut parts = Vec::new();
+    // Recorded index to kept index: offscreen parts are left out with their subtrees, as
+    // the walk leaves them out.
+    let mut kept: Vec<Option<usize>> = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let v: Vec<i64> = line
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let (parent, control, flags) = (v[0] as i32, v[1] as u16, v[2] as u32);
+        let parent_kept = if parent < 0 {
+            None
+        } else {
+            match kept.get(parent as usize).copied().flatten() {
+                Some(p) => Some(p),
+                None => {
+                    kept.push(None);
+                    continue;
+                }
+            }
+        };
+        // An offscreen part: left out with its subtree, or with `peek` kept as structure
+        // when one of its children is on screen (a body one viewport tall whose content
+        // overflows it).
+        let mut structure = false;
+        if flags & 1 != 0 {
+            if !peek || !on_screen_child[kept.len()] {
+                kept.push(None);
+                continue;
+            }
+            structure = true;
+        }
+        let dip = |h: i64, up: bool| {
+            if up {
+                (h as f64 / 100.0).ceil() as i32
+            } else {
+                (h as f64 / 100.0).floor() as i32
+            }
+        };
+        let rect = if structure || v[4] >= v[6] || v[5] >= v[7] {
+            [0, 0, 0, 0]
+        } else {
+            [
+                dip(v[4], false),
+                dip(v[5], false) + RENDERER[1],
+                dip(v[6], true),
+                dip(v[7], true) + RENDERER[1],
+            ]
+        };
+        let group = if control == 50_026 && flags & 4 != 0 {
+            Group::Article
+        } else if control == 50_026 && flags & 2 != 0 {
+            Group::Layout
+        } else {
+            Group::Control
+        };
+        kept.push(Some(nodes.len()));
+        nodes.push((
+            parent_kept.map_or(-1, |p| p as i32),
+            N {
+                control,
+                rect,
+                group,
+                kids: Vec::new(),
+            },
+        ));
+        parts.push(Part {
+            parent: parent_kept.map_or(-1, |p| p as i32),
+            control,
+            flags,
+        });
+    }
+    // The walk stops at its element cap.
+    nodes.truncate(crate::uia::MAX_ELEMENTS as usize);
+    // Children back into their parents, last first so each parent is complete when moved.
+    let mut slots: Vec<Option<N>> = Vec::with_capacity(nodes.len());
+    let mut parents = Vec::with_capacity(nodes.len());
+    for (p, node) in nodes {
+        parents.push(p);
+        slots.push(Some(node));
+    }
+    for i in (1..slots.len()).rev() {
+        let node = slots[i].take().unwrap();
+        let p = parents[i] as usize;
+        slots[p].as_mut().unwrap().kids.insert(0, node);
+    }
+    let mut doc = slots[0].take().unwrap();
+    doc.control = DOCUMENT;
+    doc.rect = RENDERER;
+    (doc, parts)
+}
+
+pub(super) fn layout_of(name: &'static str, text: &str) -> Layout {
+    let peek = std::env::var_os("SNIP_ZONE_WALK").is_some_and(|v| v == "peek");
+    let (doc, _) = document_of(text, peek);
+    Layout {
+        name,
+        size: [1600, 1000],
+        kind: Kind::Browser,
+        roots: edge(doc),
+        children: vec![RENDERER],
+        checks: Vec::new(),
+        stable: Vec::new(),
+        picture: None,
+    }
+}
+
+/// A rectangle back in page DIP.
+fn page_dip(r: Rect, scale: u32) -> [i32; 4] {
+    let back = |v: i32, o: i32| ((v - o) * 100).div_euclid(scale as i32);
+    [
+        back(r.left, ORIGIN[0]),
+        back(r.top, ORIGIN[1]) - RENDERER[1],
+        back(r.right, ORIGIN[0]),
+        back(r.bottom, ORIGIN[1]) - RENDERER[1],
+    ]
+}
+
+fn write_levels(out: &mut String, tree: &ZoneTree, p: Point, scale: u32) {
+    let mut chain = tree.chain(p);
+    let mut level = ZoneLevel::default();
+    let pick = level.build(&mut chain, ZoneScale::new(scale));
+    let at = pick.and_then(|z| chain.iter().position(|c| c.rect == z.rect));
+    let _ = write!(out, "{}", at.map_or(-1, |a| a as i32));
+    for z in &chain {
+        let r = page_dip(z.rect, scale);
+        let _ = write!(out, " {} {} {} {} {}", r[0], r[1], r[2], r[3], z.control);
+    }
+}
+
+/// Every recording `*.tree` in `SNIP_ZONE_PAGES` through both readers at 100, 150 and 200 %:
+/// for each point of a 20 DIP grid, the default level's index and the chain (page DIP and
+/// control), into `<name>.<scale>.out`; and the read times into `times.txt`.
+#[test]
+#[ignore = "offline measurement: reads recorded pages from SNIP_ZONE_PAGES"]
+fn zone_pages() {
+    let Some(dir) = std::env::var_os("SNIP_ZONE_PAGES") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let mut times = String::new();
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "tree"))
+        .collect();
+    names.sort();
+    for path in names {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let name: &'static str = Box::leak(stem.clone().into_boxed_str());
+        let layout = layout_of(name, &text);
+        for scale in [100, 150, 200] {
+            let raw = raw_of(&layout, scale);
+            // Detection: both readers' trees from the raw parts, best of 5.
+            let mut best = u128::MAX;
+            let mut trees = None;
+            for _ in 0..5 {
+                let start = Instant::now();
+                let page = page_tree_of(&layout, &raw, scale);
+                let whole = window_tree(&layout, &raw, scale);
+                best = best.min(start.elapsed().as_micros());
+                trees = Some((page, whole));
+            }
+            let (page, whole) = trees.unwrap();
+            let page = page.expect("page tree");
+            let mut out = String::new();
+            let start = Instant::now();
+            let mut points = 0u128;
+            for gy in 0..46 {
+                for gx in 0..80 {
+                    let at = [10 + gx * 20, 10 + gy * 20 + RENDERER[1]];
+                    let p = to_point(at, scale);
+                    let _ = write!(out, "{} {} |", at[0], at[1] - RENDERER[1]);
+                    write_levels(&mut out, &page, p, scale);
+                    out.push_str(" |");
+                    write_levels(&mut out, &whole, p, scale);
+                    // A small move: the page reader's pick 5 DIP right and down.
+                    let q = to_point([at[0] + 5, at[1] + 5], scale);
+                    let mut chain = page.chain(q);
+                    match ZoneLevel::default().build(&mut chain, ZoneScale::new(scale)) {
+                        Some(z) => {
+                            let r = page_dip(z.rect, scale);
+                            let _ = write!(out, " | {} {} {} {}", r[0], r[1], r[2], r[3]);
+                        }
+                        None => out.push_str(" | -"),
+                    }
+                    out.push('\n');
+                    points += 1;
+                }
+            }
+            let pick_ns = start.elapsed().as_nanos() / points / 2;
+            let _ = writeln!(
+                times,
+                "{stem} {scale} parts {} trees_us {best} per_point_ns {pick_ns}",
+                raw.page.len()
+            );
+            std::fs::write(dir.join(format!("{stem}.{scale}.out")), out).unwrap();
+        }
+    }
+    std::fs::write(dir.join("times.txt"), times).unwrap();
+}

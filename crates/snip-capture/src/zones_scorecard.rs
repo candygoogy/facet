@@ -1678,3 +1678,6 @@ fn every_layout_lights_the_right_zone_and_only_a_sparse_or_drawn_window_gets_a_p
         );
     }
 }
+
+#[path = "zones_pages.rs"]
+mod pages;
