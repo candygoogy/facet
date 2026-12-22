@@ -102,6 +102,10 @@ test('the first view stays light and every demo has both video formats', () => {
   const demos = Array.from(read('index.html').matchAll(/data-demo="(\w+)"/g), m => m[1]);
   assert.equal(demos.length, 5);
   for (const name of demos) {
+    for (const ext of ['mp4','webm']) {
+      const small = size('media/' + name + '-720.' + ext);
+      assert.ok(small > 50_000 && small < size('media/' + name + '.' + ext) / 2, name + '-720.' + ext);
+    }
     for (const ext of ['webp','mp4','webm']) {
       const bytes = size('media/' + name + '.' + ext);
       assert.ok(bytes > 0 && bytes < 2 * 1024 * 1024, name + '.' + ext);
@@ -296,6 +300,34 @@ for (const engine of [chromium, firefox, webkit]) {
     await download.tap();
     await page.waitForURL(/index\.html#get$/);
     assert.deepEqual(errors, []);
+  });
+
+  test(engine.name() + ' plays the small demo inline and the full one enlarged, from the same moment', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    // Reduced motion keeps the demo paused, so its moment is exact.
+    const page = await browser.newPage({viewport:{width:390,height:844}, deviceScaleFactor:3, reducedMotion:'reduce'});
+    await page.goto(file('index.html'));
+    const shows = (name, time) => page.waitForFunction(([name, time]) => {
+      const video = document.querySelector('video');
+      return new RegExp('/' + name + '\\.(mp4|webm)$').test(video.currentSrc) && video.paused
+        && video.readyState >= 2 && !video.seeking && Math.abs(video.currentTime - time) < .1
+        && !document.querySelector('.frame');
+    }, [name, time]);
+    await page.locator('.movie').click();
+    await page.waitForFunction(() => document.querySelector('video').currentTime > .3);
+    await page.locator('.movie').click();
+    await page.evaluate(() => { document.querySelector('video').currentTime = 2; });
+    await shows('zones-720', 2);
+    await page.locator('.expand').click();
+    await shows('zones', 2);
+    // Closing keeps the full file already there. The next demo is small again, until it needs more.
+    await page.locator('.expand').click();
+    await shows('zones', 2);
+    await page.locator('[data-demo=pin]').click();
+    await shows('pin-720', 0);
+    await page.setViewportSize({width:1440, height:900});
+    await shows('pin', 0);
   });
 
   test(engine.name() + ' keeps the download section still as FAQ answers change', async t => {

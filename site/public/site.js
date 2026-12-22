@@ -20,12 +20,31 @@ let currentDemo = demos[0];
 
 function asset(path) { return path; }
 
+// Where the player is small, a 1280 px copy of the demo looks the same. The full file takes
+// over at the same moment when the player is enlarged or the window grows.
+let fullSize, resumeAt;
 function loadDemo() {
-  if (video.dataset.loaded === currentDemo.dataset.demo) return;
-  video.dataset.loaded = currentDemo.dataset.demo;
+  const demo = currentDemo.dataset.demo;
+  const loaded = video.dataset.loaded === demo;
+  const needsFull = theater.open || video.clientWidth * devicePixelRatio > 1280;
+  if (loaded && (fullSize || !needsFull)) return;
+  resumeAt = loaded ? video.currentTime : 0;
+  if (loaded) coverVideo(true);
+  fullSize = needsFull;
+  video.dataset.loaded = demo;
   video.preload = 'metadata';
-  video.src = asset('media/' + currentDemo.dataset.demo + '.' + format);
+  video.src = asset('media/' + demo + (fullSize ? '.' : '-720.') + format);
 }
+
+function resizeDemo() {
+  if (video.dataset.loaded) loadDemo();
+  syncPlayback();
+}
+new ResizeObserver(resizeDemo).observe(video);
+
+video.onloadedmetadata = () => {
+  if (resumeAt) video.currentTime = resumeAt;
+};
 
 function startVideo() {
   loadDemo();
@@ -109,8 +128,8 @@ function clearCover() {
   cover = fade = null;
 }
 
-function coverVideo() {
-  if (reduced.matches || video.readyState < 2 || (cover && !fade)) return;
+function coverVideo(sameDemo) {
+  if ((reduced.matches && !sameDemo) || video.readyState < 2 || (cover && !fade)) return;
   const snapshot = document.createElement('canvas');
   snapshot.className = 'frame';
   snapshot.width = Math.min(video.videoWidth, video.clientWidth * devicePixelRatio);
@@ -129,6 +148,7 @@ function coverVideo() {
 
 function revealDemo() {
   if (!cover || fade) return;
+  if (reduced.matches) return clearCover();
   fade = cover.animate([{opacity:1},{opacity:0}], {
     duration:340, easing:'cubic-bezier(.36,0,.2,1)', fill:'forwards'
   });
@@ -148,8 +168,8 @@ function showPoster() {
   poster.decode().then(done, done);
 }
 
-video.onloadeddata = () => requestAnimationFrame(() => {
-  if (video.readyState >= 2) revealDemo();
+video.onloadeddata = video.onseeked = () => requestAnimationFrame(() => {
+  if (video.readyState >= 2 && !video.seeking) revealDemo();
 });
 video.onerror = showPoster;
 
@@ -175,7 +195,7 @@ expand.onclick = () => {
   expand.setAttribute('aria-label', 'Close enlarged demonstration');
   theater.showModal();
   expand.focus({preventScroll:true});
-  syncPlayback();
+  resizeDemo();
 };
 theater.onclick = event => {
   if (event.target === theater) theater.close();
