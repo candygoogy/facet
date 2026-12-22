@@ -116,7 +116,7 @@ impl State {
     /// ([`Picker::by_key`]). The capture bar made for the monitor under the pointer stays
     /// unseen and places the picker's bar there; the magnifier shows at `pointer`.
     pub(super) fn open_picker_by_key(&mut self, pointer: Option<Point>) {
-        {
+        let at = {
             let Some(s) = &mut self.session else { return };
             let &SessionMode::Snip {
                 quick_markup,
@@ -125,6 +125,7 @@ impl State {
             else {
                 return;
             };
+            let at = pointer.filter(|p| !over_capture_bar(s, *p));
             let Some(frozen) = s.frozen.as_ref() else {
                 return;
             };
@@ -136,8 +137,9 @@ impl State {
                 s.bar.clone(),
                 blank,
                 self.picker_format,
-                pointer,
+                at,
                 s.animations,
+                s.frame_period,
             );
             s.mode = SessionMode::Picker {
                 picker: Box::new(picker),
@@ -146,12 +148,14 @@ impl State {
             };
             s.stage = Stage::Settled;
             s.picker_dim = None;
-        }
-        self.picker_bar();
+            at
+        };
         let Some(s) = &mut self.session else { return };
-        let at = pointer.filter(|p| !over_capture_bar(s, *p));
+        // Pixels already in show the magnifier on Frame 1. With animations on nothing is
+        // waited for here: without `frozen`, `follow` reads nothing itself.
+        let animations = s.animations;
         if let Some((picker, frozen)) = s.picker_and_frozen() {
-            picker.follow(at, &self.layout, frozen);
+            picker.follow(at, &self.layout, frozen.filter(|_| !animations));
         }
         show_live(s);
     }
@@ -295,7 +299,9 @@ impl State {
         let Some((picker, frozen)) = s.picker_and_frozen() else {
             return;
         };
-        let changed = picker.fix(p, frozen, &self.layout);
+        let Some(changed) = picker.fix(p, frozen, &self.layout) else {
+            return;
+        };
         let colour = picker.color;
         let value = picker.format.value_id();
         let format = copy_format(self.picker_copy_format, self.picker_last_copied);

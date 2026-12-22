@@ -26,8 +26,8 @@ use snip_render::{
     ControlId, ControlState, CopiedCheck, DIM_DARK_CENTER, FlyoutLooks, Footprint, Image, Layers,
     LensMotion, LensZoom, MarkupView, MenuKey, Motion, OverlayView, Presence, RecordAction,
     Renderer, START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations, SnapGuides, TIP, Target,
-    Tooltip, capture_bar, dim_for_theme, extractor_bar, prepare_flyout, prepare_overlay_with,
-    warm_up,
+    Tooltip, capture_bar, color_picker_bar_for, dim_for_theme, extractor_bar, prepare_flyout,
+    prepare_overlay_with, prepare_picker_overlay, warm_up,
 };
 use snip_settings::{MagnifierMode, PickerCopyFormat, RectangleZones, ZonesLight};
 use snip_text::QR_TEXT_COPIED;
@@ -2149,6 +2149,13 @@ struct Session {
     /// One-refresh display scanout lead applied when sampling [`Session::marks_motion`] so
     /// the first presented frame after a Window-mode hover switch already moves visibly.
     marks_lead: Duration,
+    /// One compositor refresh of the bar's monitor (clamped to 2..=16.67 ms): used as a
+    /// one-refresh head start for the key-opened picker bar and magnifier so Frame 1 shows
+    /// their first visible step instead of a blank 0%-opacity frame.
+    frame_period: Duration,
+    /// Timestamp passed to `bar_enter_from` on the key-opened picker's first visible paint.
+    #[cfg(test)]
+    first_bar_paint_at: Option<Instant>,
     /// Last display timestamp painted for [`Session::marks_motion`], keeping sub-refresh
     /// retargets strictly continuous with what was just presented, and the frame turn
     /// ([`State::frame_turns`]) it was painted in ([`paint::marks_times`]).
@@ -4803,6 +4810,13 @@ impl State {
         let freeze_notes = frozen.notes();
         let bar = match extractor {
             Some(o) => extractor_bar(&monitor, o.auto_copy, o.remove_line_breaks, false, false),
+            None if picker => color_picker_bar_for(
+                &monitor,
+                [0; 4],
+                self.picker_format,
+                self.picker_copy_on_click,
+                false,
+            ),
             None => capture_bar(
                 &monitor,
                 mode,
@@ -4922,15 +4936,18 @@ impl State {
         let ctrl_at_open = (self.ctrl_now)();
         self.mouse_ctrl = ctrl_at_open;
         let monitor_hz = self.monitor_hz;
-        let marks_lead = self
+        let bar_refresh = self
             .windows
             .get_mut(bar_window)
             .and_then(|w| w.refresh_hz(monitor_hz))
             .filter(|hz| hz.is_finite() && *hz > 0.0)
-            .map_or(Duration::from_micros(4_167), |hz| {
-                Duration::from_secs_f64(1.0 / hz)
-                    .clamp(Duration::from_micros(2_000), Duration::from_micros(5_000))
-            });
+            .map(|hz| Duration::from_secs_f64(1.0 / hz));
+        let marks_lead = bar_refresh.map_or(Duration::from_micros(4_167), |d| {
+            d.clamp(Duration::from_micros(2_000), Duration::from_micros(5_000))
+        });
+        let frame_period = bar_refresh.map_or(Duration::from_micros(4_167), |d| {
+            d.clamp(Duration::from_micros(2_000), Duration::from_micros(16_667))
+        });
         self.session = Some(Session {
             selection: Selection::new(mode, self.layout.clone(), windows, reach),
             frozen: Some(frozen),
@@ -5008,6 +5025,9 @@ impl State {
                 m
             },
             marks_lead,
+            frame_period,
+            #[cfg(test)]
+            first_bar_paint_at: None,
             last_marks_at: None,
             flyout_looks: FlyoutLooks::new(animating),
             dark,
@@ -5895,13 +5915,18 @@ impl State {
         let Some(image) = &w.image else {
             return Ok(());
         };
+        let picker_by_key = s.picker_by_key();
         let view = OverlayView {
             selection: &s.selection,
             bar: &s.bar,
             strip: None,
             focus: None,
             monitor: w.monitor.bounds,
-            dim: dim_for_theme(s.dark),
+            dim: if picker_by_key {
+                0.0
+            } else {
+                dim_for_theme(s.dark)
+            },
             size_label: None,
             dark: s.dark,
             accent: s.accent,
@@ -5922,7 +5947,11 @@ impl State {
         let started = Instant::now();
         let mut p = w.marks.target.begin()?;
         p.translate(-origin.left as f32, -origin.top as f32, |p| {
-            prepare_overlay_with(p, image, &view, record);
+            if picker_by_key {
+                prepare_picker_overlay(p, image, &view);
+            } else {
+                prepare_overlay_with(p, image, &view, record);
+            }
         });
         p.finish()?;
         let dark = s.dark;
@@ -5970,6 +5999,17 @@ impl State {
             });
             if let Err(e) = warmed {
                 warn!(window = i, "overlay hint shadow not prepared: {e}");
+            }
+        }
+        if picker_by_key
+            && self.windows.iter().any(|w| w.marks.presented.is_some())
+            && let Some(s) = self.session.as_mut()
+            && let (SessionMode::Picker { picker, .. }, Some(frozen)) =
+                (&mut s.mode, s.frozen.as_ref())
+            && picker.presented(frozen, &self.layout)
+        {
+            for w in &mut self.windows {
+                w.stale = true;
             }
         }
         info!(
@@ -9657,6 +9697,32 @@ impl State {
         self.hover_watch.is_some() && self.hovering()
     }
 
+    /// Whether an ordinary desktop foreground switch is still waiting on its helper reply.
+    fn desktop_foreground_pending(&self) -> bool {
+        self.foreground_pending
+            .as_ref()
+            .is_some_and(|p| !p.over_game)
+    }
+
+    /// Whether entrance frame priority applies right now: always during a dim entrance
+    /// (`Stage::Entering`), and during a key-opened picker's bar entrance once no ordinary
+    /// desktop foreground switch is still pending (so a refused helper switch's reply and its
+    /// synchronous `take_foreground` fallback are never delayed past an early Esc).
+    fn entrance_priority(&self, now: Instant) -> bool {
+        self.session.as_ref().is_some_and(|s| {
+            matches!(s.stage, Stage::Entering { .. })
+                || (s.picker_by_key()
+                    && s.motion.bar_entering(now)
+                    && !self.desktop_foreground_pending())
+        })
+    }
+
+    fn entrance_paints_first_at(&self, now: Instant) -> bool {
+        self.entrance_priority(now)
+            && self.windows.iter().any(|w| w.stale && w.image.is_some())
+            && !(self.input_waiting)()
+    }
+
     /// Whether the entrance's next frame goes before the messages waiting: the dim rises,
     /// a window needs a frame for an animation and no input waits (input first, so its
     /// frame shows it, as at other times). Those messages (the foreground switch's answer
@@ -9665,11 +9731,7 @@ impl State {
     /// [`paints_first`] (`xtask smooth` 2026-12-11: entrances with a gap over 6.5 ms 34 and
     /// 28 of 49 this way, 32 and 36 without).
     fn entrance_paints_first(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| matches!(s.stage, Stage::Entering { .. }))
-            && self.windows.iter().any(|w| w.stale && w.image.is_some())
-            && !(self.input_waiting)()
+        self.entrance_paints_first_at(Instant::now())
     }
 
     /// The overlay showed its first frame with the pointer at `cursor` (`now`): during the
@@ -9699,11 +9761,11 @@ impl State {
     /// before it. With nothing waiting, only the pointer is read. Not during a drag, whose
     /// frames come at the loop's frame signals only ([`State::frame_driven`]).
     pub(super) fn entrance_pointer_first(&mut self) {
-        let entering = self
-            .session
-            .as_ref()
-            .is_some_and(|s| matches!(s.stage, Stage::Entering { .. }));
-        if !entering || self.frame_driven() {
+        self.entrance_pointer_first_at(Instant::now());
+    }
+
+    fn entrance_pointer_first_at(&mut self, now: Instant) {
+        if !self.entrance_priority(now) || self.frame_driven() {
             return;
         }
         if self.watching() {

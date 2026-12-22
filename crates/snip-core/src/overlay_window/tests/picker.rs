@@ -924,3 +924,506 @@ fn a_move_before_the_desktop_s_pixels_are_in_reads_around_its_point() {
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
 }
+
+/// Opened by its key with animations on, the picker bar starts one refresh into its
+/// entrance so Frame 1 actually draws the bar (opacity > 0, never a wasted blank frame),
+/// its entrance paints ahead of queued non-input messages, and the magnifier starts one
+/// refresh into its fade-in on the frame its 11 x 11 pixels arrive.
+/// Samples only at the recorded first-paint timestamps so a slow runner never affects the
+/// opacity or priority assertions.
+#[test]
+fn the_key_opened_picker_paints_its_bar_on_the_first_frame_and_prioritizes_its_entrance() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
+    let frozen = pattern_frozen(&mut overlay, &layout);
+    overlay.set_picker_options(true, PickerCopyFormat::Hex);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.pointer_now = || Some(Point { x: 300, y: 200 });
+        // Pin a 60 Hz refresh (16.67 ms head start -> 16.67 / 83.0 ~= 0.2008 opacity on Frame 1).
+        state.monitor_hz = |_| Some(60.0);
+        for w in &mut state.windows {
+            w.refresh_hz = None;
+        }
+    }
+    overlay.show_picker(frozen, Activation::Focused).unwrap();
+    {
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        let t_bar = s
+            .first_bar_paint_at
+            .expect("key-opened picker must record its first bar paint timestamp");
+        let e = s
+            .motion
+            .motion(t_bar)
+            .bar_entrance
+            .expect("key-opened picker bar must still animate its entrance");
+        // At 60 Hz, 1 refresh into the 83 ms linear fade is ~0.2008 regardless of wall time.
+        assert!(
+            (0.19..=0.21).contains(&e.opacity),
+            "Frame 1 must have the 1-refresh head start opacity (~0.20 at 60 Hz): {e:?}"
+        );
+        assert!(
+            e.slide > 0.0 && e.slide < 1.0,
+            "Frame 1 must already have started sliding: {e:?}"
+        );
+        let at_start = s
+            .motion
+            .motion(t_bar - s.frame_period)
+            .bar_entrance
+            .expect("entrance curve starts one refresh before Frame 1");
+        assert_eq!(
+            at_start.opacity, 0.0,
+            "bar entrance must begin exactly one refresh before first_bar_paint_at"
+        );
+        assert!(
+            state.entrance_paints_first_at(t_bar),
+            "key-opened picker entrance must paint ahead of queued messages at first paint"
+        );
+    }
+    // Wait for GPU readback completion independently of wall-clock opacity thresholds.
+    let appeared = |o: &Overlay| {
+        let state = o.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        picker.magnifier_first_at().is_some()
+    };
+    assert!(run_until(&mut overlay, Duration::from_secs(5), appeared));
+    {
+        let state = overlay.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        let t_mag = picker.magnifier_first_at().unwrap();
+        let view = picker.view(t_mag).unwrap();
+        assert!(
+            (0.19..=0.21).contains(&view.opacity),
+            "magnifier must start 1 refresh into its fade at its recorded first frame (~0.20 at 60 Hz): {}",
+            view.opacity
+        );
+        assert!(picker.magnifier_moving(t_mag));
+        let settled_at = t_mag + Duration::from_millis(83);
+        assert_eq!(picker.view(settled_at).unwrap().opacity, 1.0);
+        assert!(!picker.magnifier_moving(settled_at));
+    }
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
+/// The key-opened picker starts the small 11 x 11 read ahead of Frame 1 and keeps only the
+/// full-desktop `presented` readback deferred off Frame 1's critical path (started in
+/// `prepare_bars`).
+#[test]
+fn key_opened_picker_defers_readbacks_off_frame_1() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = pattern_frozen(&mut overlay, &layout);
+    let monitor = layout.monitors()[0].clone();
+    let bar = snip_render::color_picker_bar_for(&monitor, [0; 4], ColorFormat::Hex, true, false);
+    let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 8);
+    let animated = crate::picker::Picker::by_key(
+        &frozen,
+        &layout,
+        bar.clone(),
+        blank.clone(),
+        ColorFormat::Hex,
+        Some(at(300, 200)),
+        true,
+        Duration::from_micros(4_167),
+    );
+    assert_eq!(
+        animated.readbacks_started(),
+        (true, false),
+        "animations-on by_key must start the small 11 x 11 read and defer only desktop"
+    );
+    let instant = crate::picker::Picker::by_key(
+        &frozen,
+        &layout,
+        bar,
+        blank,
+        ColorFormat::Hex,
+        Some(at(300, 200)),
+        false,
+        Duration::from_micros(4_167),
+    );
+    assert_eq!(
+        instant.readbacks_started(),
+        (true, false),
+        "animations-off by_key must settle around and defer desktop before Frame 1"
+    );
+    // Live `show_picker` (which runs `prepare_bars` in test_mode after Frame 1) must queue
+    // the deferred whole-desktop readback after Frame 1.
+    overlay.state.borrow_mut().pointer_now = || Some(at(300, 200));
+    overlay.show_picker(frozen, Activation::Focused).unwrap();
+    {
+        let state = overlay.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        assert_eq!(
+            picker.readbacks_started(),
+            (true, true),
+            "post-Frame-1 show_picker must queue both readbacks"
+        );
+    }
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
+/// A failed pick must leave the picker open with no copy and no check mark (never reusing
+/// the previous colour), a failed whole-desktop cache must fall back to a local read, a
+/// successful repeat of the same colour must still copy and close, and Enter at a failing
+/// point must not copy or close either.
+#[test]
+fn failed_pick_does_not_copy_previous_colour_and_falls_back_from_failed_desktop() {
+    // 1. Shift+click A fixes A and copies it in place; then a failed pick at off-screen B
+    // must keep the picker open with no copy, no check mark, and no result.
+    let mut overlay = picker_by_key(true, PickerCopyFormat::Hex, false);
+    overlay.state.borrow_mut().mouse_shift = true;
+    click_at(&mut overlay, at(300, 200));
+    assert!(picking(&overlay));
+    assert_eq!(copied_on_click(), ["#07C82C"]);
+    settle_frames(&mut overlay);
+    assert_eq!(checked(&overlay), Some(ControlId::HexValue));
+    // Clear the check mark by aging past 1.5 s so we can observe any spurious new check.
+    check_later(&overlay, 2000);
+    overlay.state.borrow_mut().on_extract_timer();
+    settle_frames(&mut overlay);
+    assert_eq!(checked(&overlay), None);
+
+    // Clicking an unsampleable point B (without Shift) must NOT copy A or close.
+    overlay.state.borrow_mut().mouse_shift = false;
+    overlay.state.borrow_mut().pick_at(at(-50, -50), false);
+    assert!(
+        overlay.is_open() && picking(&overlay),
+        "failed pick must leave the picker open"
+    );
+    assert!(
+        overlay.take_result().is_none(),
+        "failed pick must not commit"
+    );
+    assert!(copied_on_click().is_empty(), "failed pick must not copy");
+    settle_frames(&mut overlay);
+    assert_eq!(checked(&overlay), None, "failed pick must not set check");
+
+    // Shift+click at a failing point B must also not copy A or set check.
+    overlay.state.borrow_mut().pick_at(at(-50, -50), true);
+    assert!(copied_on_click().is_empty());
+    settle_frames(&mut overlay);
+    assert_eq!(checked(&overlay), None);
+
+    // 2. Pressing Enter at a failing point after A was fixed must not copy A or close.
+    overlay.state.borrow_mut().pointer_now = || Some(at(-50, -50));
+    assert!(overlay.state.borrow_mut().on_key(VK_RETURN.0, NO_MODS));
+    assert!(
+        overlay.is_open() && picking(&overlay),
+        "Enter at a failing point must leave the picker open"
+    );
+    assert!(overlay.take_result().is_none());
+    assert!(copied_on_click().is_empty());
+
+    // 3. Even if whole-desktop readback failed, a valid point B falls back to reading
+    // locally from the frozen picture and picks B's colour (not A's).
+    {
+        let mut state = overlay.state.borrow_mut();
+        state
+            .session
+            .as_mut()
+            .unwrap()
+            .picker_mut()
+            .unwrap()
+            .fail_desktop_for_test();
+    }
+    overlay.state.borrow_mut().mouse_shift = true;
+    click_at(&mut overlay, at(310, 210));
+    assert!(picking(&overlay));
+    assert_eq!(
+        copied_on_click(),
+        ["#07D236"],
+        "failed desktop read must fall back to local read from frozen"
+    );
+
+    // 4. Repeating the same fixed colour A/B successfully (without Shift) must still copy
+    // and close the key-opened picker.
+    overlay.state.borrow_mut().mouse_shift = false;
+    click_at(&mut overlay, at(310, 210));
+    assert!(
+        !overlay.is_open(),
+        "successful repeat of the same colour must close the key-opened picker"
+    );
+    match overlay.take_result().map(|(r, _)| r) {
+        Some(OverlayResult::ColorCopied { colour, .. }) => {
+            assert_eq!(colour.value(), "#07D236");
+        }
+        other => panic!("expected ColorCopied on successful repeat, got {other:?}"),
+    }
+    settle_frames(&mut overlay);
+}
+
+/// Spec §7.1: with animations on, `Picker::by_key` starts the small 11 x 11 read before
+/// Frame 1 (leaving only the whole-desktop read deferred) so a ready sample shows the
+/// magnifier on Frame 1, and a failed initial start recovers without pointer movement (its
+/// second try, never waited for, or the deferred whole-desktop readback).
+#[test]
+fn animated_picker_starts_small_read_before_frame_1_and_recovers_failed_start() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = pattern_frozen(&mut overlay, &layout);
+    let monitor = layout.monitors()[0].clone();
+    let bar = snip_render::color_picker_bar_for(&monitor, [0; 4], ColorFormat::Hex, true, false);
+    let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 8);
+
+    // 1. `by_key` with animations on starts ONLY the small 11 x 11 read, keeping desktop deferred.
+    let mut animated = crate::picker::Picker::by_key(
+        &frozen,
+        &layout,
+        bar,
+        blank,
+        ColorFormat::Hex,
+        Some(at(300, 200)),
+        true,
+        Duration::from_micros(4_167),
+    );
+    assert_eq!(
+        animated.readbacks_started(),
+        (true, false),
+        "animations-on by_key must start the small 11 x 11 read before Frame 1 and defer only desktop"
+    );
+    // Once that small read finishes, `poll` shows the magnifier on Frame 1 (without desktop).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !animated.poll(&layout) && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    let view = animated
+        .view(Instant::now())
+        .expect("ready small read must show the magnifier on Frame 1");
+    assert_eq!(centre_cell(&view), Some([44, 200, 7, 255]));
+    assert!(!animated.desktop_in());
+
+    // 2. A failed first start is tried again at once and left to `poll`, not waited for.
+    let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 8);
+    crate::picker::Picker::fail_start_around_for_test(1);
+    let retried = crate::picker::Picker::by_key(
+        &frozen,
+        &layout,
+        snip_render::color_picker_bar_for(&monitor, [0; 4], ColorFormat::Hex, true, false),
+        blank,
+        ColorFormat::Hex,
+        Some(at(300, 200)),
+        true,
+        Duration::from_micros(4_167),
+    );
+    assert_eq!(retried.readbacks_started(), (true, false));
+    assert!(retried.magnifier_moving(Instant::now()));
+
+    // 3. Even if both tries fail, the magnifier appears once the whole-desktop readback
+    // completes, with no pointer move, and the opening reads nothing it would wait for.
+    overlay.state.borrow_mut().pointer_now = || Some(at(300, 200));
+    crate::picker::Picker::fail_start_around_for_test(2);
+    overlay.show_picker(frozen, Activation::Focused).unwrap();
+    {
+        let state = overlay.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        assert!(!picker.readbacks_started().0);
+    }
+    let appeared = |o: &Overlay| {
+        let state = o.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        picker.view(Instant::now()).is_some()
+    };
+    assert!(
+        run_until(&mut overlay, Duration::from_secs(5), appeared),
+        "magnifier must recover from failed small reads once desktop readback arrives without pointer motion"
+    );
+    {
+        let state = overlay.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        let view = picker.view(Instant::now()).unwrap();
+        assert_eq!(centre_cell(&view), Some([44, 200, 7, 255]));
+    }
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
+/// With animations off nothing else asks for a frame: the whole-desktop readback itself
+/// must, when the magnifier has no other pixels to show.
+#[test]
+fn an_instant_picker_without_its_small_read_shows_the_magnifier_from_the_desktops() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    let frozen = pattern_frozen(&mut overlay, &layout);
+    overlay.state.borrow_mut().pointer_now = || Some(at(300, 200));
+    // The two tries at the opening and the one `follow` makes.
+    crate::picker::Picker::fail_start_around_for_test(3);
+    overlay.show_picker(frozen, Activation::Focused).unwrap();
+    let shown = |o: &Overlay| {
+        let state = o.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        picker.view(Instant::now()).is_some()
+    };
+    assert!(!shown(&overlay));
+    assert!(run_until(&mut overlay, Duration::from_secs(5), shown));
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
+
+/// While an ordinary desktop foreground switch is still pending on the helper thread,
+/// neither `entrance_paints_first` nor `entrance_pointer_first` may jump ahead of the
+/// queued `WM_OVERLAY_FOREGROUND` reply (so a refused helper switch falls back to
+/// `take_foreground` before an early Esc is missed). Once the reply runs, entrance
+/// priority resumes; game ownership checks remain untouched.
+#[test]
+fn picker_entrance_priority_waits_for_pending_desktop_focus_switch() {
+    use std::cell::Cell;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+    };
+
+    const DESKTOP: isize = 0x5555;
+    const GAME: isize = 0x7777;
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(0) };
+        static SYNC_TAKE: Cell<usize> = const { Cell::new(0) };
+        static QUEUED_GEN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = pattern_frozen(&mut overlay, &layout);
+    overlay.set_full_screen_open_check(Some((DESKTOP, false)));
+    FG.set(DESKTOP);
+    SYNC_TAKE.set(0);
+    QUEUED_GEN.set(0);
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.pointer_now = || Some(at(300, 200));
+        st.foreground = || FG.get();
+        st.owns_window = |_| false;
+        st.take_foreground = |h| {
+            SYNC_TAKE.set(SYNC_TAKE.get() + 1);
+            FG.set(h);
+            true
+        };
+        // Simulate a refused desktop switch whose reply (`set = false`) is already queued
+        // in the UI thread's message queue waiting for dispatch.
+        st.take_foreground_on_helper = |req| {
+            QUEUED_GEN.set(req.wparam);
+            // SAFETY: posting a private app message to our own hidden test window.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(req.hwnd as *mut _)),
+                    req.msg,
+                    WPARAM(req.wparam),
+                    LPARAM(0),
+                )
+            };
+            true
+        };
+    }
+
+    overlay.show_picker(frozen, Activation::Focused).unwrap();
+
+    // The window can take a frame, WITHOUT pumping the queued `WM_OVERLAY_FOREGROUND` reply.
+    overlay.state.borrow_mut().windows[0].signal_taken = true;
+
+    let paints_before = paints(&overlay);
+    let t_bar = {
+        let mut st = overlay.state.borrow_mut();
+        let t_bar = st
+            .session
+            .as_ref()
+            .unwrap()
+            .first_bar_paint_at
+            .expect("first bar paint timestamp recorded");
+        let p = st
+            .foreground_pending
+            .as_ref()
+            .expect("desktop helper switch must be pending");
+        assert!(!p.over_game);
+        assert_eq!(p.generation, QUEUED_GEN.get());
+        assert!(st.windows.iter().any(|w| w.stale && w.image.is_some()));
+        assert!(
+            !st.entrance_paints_first_at(t_bar),
+            "picker entrance_paints_first must yield while desktop focus switch is pending"
+        );
+        // `WM_OVERLAY_PREPARE_BARS` calls `entrance_pointer_first()` before its own work;
+        // with a ready frame and pending desktop switch it must not paint ahead of the reply.
+        st.entrance_pointer_first_at(t_bar);
+        t_bar
+    };
+    assert_eq!(
+        paints(&overlay),
+        paints_before,
+        "picker entrance_pointer_first must not paint ahead of a queued desktop focus reply"
+    );
+
+    // Now dispatch the queued refused `WM_OVERLAY_FOREGROUND` reply; the synchronous
+    // fallback takes focus, clears `foreground_pending`, and entrance priority resumes.
+    let mut msg = MSG::default();
+    let mut dispatched = false;
+    // SAFETY: pumping only messages for our own hidden test window.
+    while unsafe {
+        PeekMessageW(
+            &mut msg,
+            Some(overlay.state.borrow().windows[0].hwnd),
+            WM_OVERLAY_FOREGROUND,
+            WM_OVERLAY_FOREGROUND,
+            PM_REMOVE,
+        )
+    }
+    .as_bool()
+    {
+        dispatched = true;
+        // SAFETY: `msg` was just dequeued for our own hidden test window by `PeekMessageW`.
+        unsafe { DispatchMessageW(&msg) };
+    }
+    assert!(
+        dispatched,
+        "queued WM_OVERLAY_FOREGROUND reply must dispatch"
+    );
+    assert_eq!(
+        SYNC_TAKE.get(),
+        1,
+        "refused desktop reply must fall back to synchronous take_foreground"
+    );
+    {
+        let st = overlay.state.borrow();
+        assert!(st.foreground_pending.is_none());
+        assert!(st.session.as_ref().unwrap().had_focus);
+        assert!(
+            st.entrance_paints_first_at(t_bar),
+            "picker entrance priority must resume once desktop focus switch completes"
+        );
+    }
+    let paints_before = paints(&overlay);
+    {
+        let mut st = overlay.state.borrow_mut();
+        st.windows[0].signal_taken = true;
+        st.windows[0].stale = true;
+        st.entrance_pointer_first_at(t_bar);
+    }
+    assert!(
+        paints(&overlay) > paints_before,
+        "with the switch done, a ready frame goes first again"
+    );
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+
+    // Game ownership checks remain untouched when opening the picker over a full-screen game.
+    let frozen_game = pattern_frozen(&mut overlay, &layout);
+    overlay.set_full_screen_open_check(Some((GAME, true)));
+    FG.set(GAME);
+    SYNC_TAKE.set(0);
+    overlay.state.borrow_mut().take_foreground_on_helper = |_| true;
+    overlay
+        .show_picker(frozen_game, Activation::Focused)
+        .unwrap();
+    {
+        let st = overlay.state.borrow();
+        let p = st
+            .foreground_pending
+            .as_ref()
+            .expect("game helper switch must be pending");
+        assert!(p.over_game);
+        assert!(
+            st.wants_hook_escape(),
+            "game ownership Esc routing must stay active while game focus is pending"
+        );
+        assert_eq!(SYNC_TAKE.get(), 0, "game open must never call sync take");
+    }
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}

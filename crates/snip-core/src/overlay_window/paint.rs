@@ -250,8 +250,17 @@ impl State {
             // The capture bar leaves during a selection drag and while Quick markup's toolbar
             // has taken over; then it enters again.
             s.motion.set_bar_away(bar_away(s), now);
-            if !s.motion.bar_showing() && !s.motion.bar_left() && !s.picker_by_key() {
-                s.motion.bar_at_once(&s.bar);
+            if !pictures_only && !s.motion.bar_showing() && !s.motion.bar_left() {
+                if s.picker_by_key() {
+                    let since = now.checked_sub(s.frame_period).unwrap_or(now);
+                    s.motion.bar_enter_from(&s.bar, since);
+                    #[cfg(test)]
+                    {
+                        s.first_bar_paint_at = Some(now);
+                    }
+                } else {
+                    s.motion.bar_at_once(&s.bar);
+                }
             }
             let flyout = s.markup.flyout.as_ref().filter(|_| !picking);
             s.motion.set_flyout(flyout, now);
@@ -275,8 +284,10 @@ impl State {
             let start_gliding = s.markup.step_start_glide(now, s.motion.enabled());
             s.motion
                 .set_toolbar(s.markup.shown_toolbar().filter(|_| !picking), now);
-            s.motion
-                .update(&s.bar, s.markup.shown_toolbar().filter(|_| !picking), now);
+            if !pictures_only {
+                s.motion
+                    .update(&s.bar, s.markup.shown_toolbar().filter(|_| !picking), now);
+            }
             // The lens while selecting follows its pixel with no easing; it grows out of it
             // and back, and zooms.
             s.lens.show(lens_at, now);
@@ -581,6 +592,7 @@ impl State {
         // What every window's frame key shares, hashed once for this pass at the first
         // window that needs a key ([`frame_key_shared`]).
         let mut shared_key: Option<DefaultHasher> = None;
+        let mut any_unveiled = false;
         for (index, w) in self.windows.iter_mut().enumerate() {
             if w.image.is_none() || !pick(w) {
                 continue;
@@ -688,6 +700,7 @@ impl State {
             // not at the exit, whose fade takes them from where they are, and not while
             // [`Stage::Before`] holds the entrance back for a shell surface to disappear.
             let unveiling = w.veiled && !exiting && s.stage != Stage::Before && shown_check(w.hwnd);
+            any_unveiled |= unveiling;
             // Opt-in screen A/B (`SNIP_UNVEIL_SKIP=1`): when `clear_marks()` already flushed
             // a transparent `[0, 0, 0, 0]` front buffer to DWM on the previous exit, Frame 1
             // can unveil right after `Present(0, 0)` without waiting in `frame_drawn`. Default
@@ -1626,13 +1639,19 @@ impl State {
                 s.highlight_shown = Some(h);
             }
         }
-        // The key-opened picker asks for the whole desktop's pixels once a frame is out.
+        // The key-opened picker asks for the whole desktop's pixels once Frame 1 is out
+        // (normally started in `prepare_bars` off Frame 1's critical path; Frame 2+ fallback
+        // here covers deferred clean pictures or skipped bar warm-up).
         if !exiting
+            && !any_unveiled
             && self.windows.iter().any(|w| w.marks.presented.is_some())
             && let (SessionMode::Picker { picker, .. }, Some(frozen)) =
                 (&mut s.mode, s.frozen.as_ref())
+            && picker.presented(frozen, &self.layout)
         {
-            picker.presented(frozen, &self.layout);
+            for w in &mut self.windows {
+                w.stale = true;
+            }
         }
         if let Some(started) = fades_started {
             if first_fade

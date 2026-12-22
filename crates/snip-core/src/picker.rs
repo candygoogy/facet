@@ -25,7 +25,7 @@
 //! The editor shows the same bar for its colour picker; the functions at the end run it in
 //! both windows.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use snip_capture::{Frozen, Readback, start_read};
 use snip_geometry::{Bitmap, Layout, Point, Rect, Region, Selection};
@@ -96,6 +96,12 @@ pub(crate) struct Picker {
     /// The magnifier's first appearance: opened by its key it fades in ([`LOUPE`]); from
     /// More tools it rides the dim's fade and shows at once.
     entrance: Presence,
+    /// One compositor refresh of the bar's monitor: used as a one-refresh head start for
+    /// the key-opened magnifier's fade-in so the frame its pixels arrive already paints it.
+    frame_period: Duration,
+    /// Timestamp recorded when the magnifier first appeared (for deterministic tests).
+    #[cfg(test)]
+    magnifier_first_at: Option<Instant>,
 }
 
 impl Picker {
@@ -136,16 +142,23 @@ impl Picker {
             at: None,
             can_return: true,
             entrance: Presence::shown_at_once(LOUPE, false),
+            frame_period: Duration::ZERO,
+            #[cfg(test)]
+            magnifier_first_at: None,
         }
     }
 
     /// Opens the picker by its own key, with the overlay over `frozen` just frozen: no Back
-    /// ([`Picker::can_return`]). The pixels around the pointer at `at` are read first (a
-    /// copy of 11 × 11 pixels). With `animations` (Windows' "Animation effects") on, the
-    /// magnifier fades in where it first appears, so they are not waited for: it shows
-    /// from the frame they come in by ([`Picker::poll`]). Off, they are waited for and it
-    /// shows in the first frame. The whole desktop's are asked for once the first frame is
-    /// out ([`Picker::presented`]).
+    /// ([`Picker::can_return`]). The 11 × 11 pixels around `at` are started ahead of Frame 1
+    /// (tried twice):
+    /// with `animations` (Windows' "Animation effects") off they are waited for so the
+    /// magnifier shows in Frame 1; with `animations` on they are not waited for, and show on
+    /// Frame 1 if ready by paint time or on the frame they arrive ([`Picker::poll`]). Only
+    /// the whole desktop's readback stays deferred until after Frame 1 ([`Picker::presented`]).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal key-opened picker state"
+    )]
     pub(crate) fn by_key(
         frozen: &Frozen,
         layout: &Layout,
@@ -154,12 +167,16 @@ impl Picker {
         format: ColorFormat,
         at: Option<Point>,
         animations: bool,
+        frame_period: Duration,
     ) -> Picker {
-        let around = at.and_then(|at| start_around(frozen, layout, at).map(|a| (at, a)));
+        let start = |at| start_around(frozen, layout, at);
+        let around = at.and_then(|at| Some((at, start(at).or_else(|| start(at))?)));
         let mut picker = Picker {
             around,
+            at,
             can_return: false,
             entrance: Presence::new(LOUPE, animations),
+            frame_period,
             ..Picker::with(layout, capture_bar, blank, format, Pixels::Later)
         };
         if !animations {
@@ -171,10 +188,19 @@ impl Picker {
     /// A frame of the picker opened by its key is out, over `frozen` (the screen of
     /// `layout`): the whole desktop's pixels are asked for, unless they were, or the
     /// pointer-free picture is still on its way ([`Picker::reread`] asks for them then).
-    pub(crate) fn presented(&mut self, frozen: &Frozen, layout: &Layout) {
-        if matches!(self.pixels, Pixels::Later) && !frozen.clean_pending() {
-            self.pixels = read(frozen, layout.virtual_bounds());
+    /// True when the magnifier waits for them, its own pixels not read: it needs a frame to
+    /// show in ([`Picker::poll`]).
+    pub(crate) fn presented(&mut self, frozen: &Frozen, layout: &Layout) -> bool {
+        if !matches!(self.pixels, Pixels::Later) || frozen.clean_pending() {
+            return false;
         }
+        self.pixels = read(frozen, layout.virtual_bounds());
+        self.waits_for_desktop()
+    }
+
+    /// Whether the magnifier has a place but no pixels until the whole desktop's come in.
+    fn waits_for_desktop(&self) -> bool {
+        self.shown.is_none() && self.at.is_some() && matches!(self.pixels, Pixels::Reading(_))
     }
 
     /// The frozen screen changed (the pointer-free picture came in): its pixels are read
@@ -187,18 +213,26 @@ impl Picker {
         self.follow(at, layout, Some(frozen));
     }
 
-    /// Before a frame: the pixels read ahead around the pointer came in, without waiting
-    /// for them. True when the magnifier now shows (or shows other pixels).
+    /// Before a frame: the pixels read ahead around the pointer (or the whole desktop's
+    /// pixels after a failed small read) came in, without waiting for them. True when the
+    /// magnifier now shows (or shows other pixels).
     pub(crate) fn poll(&mut self, layout: &Layout) -> bool {
         let reading = |p: &Picker| matches!(p.around, Some((_, Around::Reading { .. })));
-        if !reading(self) {
-            return false;
-        }
-        self.settle_around(false);
         if reading(self) {
-            return false;
+            self.settle_around(false);
+            if reading(self) {
+                return false;
+            }
+            return self.follow(self.at, layout, None);
         }
-        self.follow(self.at, layout, None)
+        if self.shown.is_none()
+            && self.at.is_some()
+            && matches!(self.pixels, Pixels::Reading(_) | Pixels::Ready(_))
+            && self.desktop(false).is_some()
+        {
+            return self.follow(self.at, layout, None);
+        }
+        false
     }
 
     /// The pixels read ahead around a point, taken once the graphics card has copied them
@@ -273,9 +307,6 @@ impl Picker {
         if let Some(desktop) = self.desktop(wait && frozen.is_none()) {
             return Some(cells_around(desktop, origin, at));
         }
-        if matches!(self.pixels, Pixels::Failed) {
-            return None;
-        }
         if self.around.as_ref().is_some_and(|(p, _)| *p == at) {
             self.settle_around(wait);
             match &self.around {
@@ -308,7 +339,14 @@ impl Picker {
         let changed = next != self.shown;
         if self.shown.is_none() && next.is_some() {
             // Its first appearance only: set again while shown, it stays as it is.
-            self.entrance.set(true, Instant::now());
+            // Start one refresh earlier so the frame its pixels arrive already paints it.
+            let now = Instant::now();
+            let since = now.checked_sub(self.frame_period).unwrap_or(now);
+            self.entrance.set(true, since);
+            #[cfg(test)]
+            {
+                self.magnifier_first_at = Some(now);
+            }
         }
         if let Some((_, cells)) = &next {
             let c = centre(cells);
@@ -321,18 +359,23 @@ impl Picker {
     }
 
     /// A click (or Enter) with the pointer at `at` (on the screen of `layout`, frozen in
-    /// `frozen`): the colour there is fixed. True when the colour on the bar changed.
-    pub(crate) fn fix(&mut self, at: Point, frozen: Option<&Frozen>, layout: &Layout) -> bool {
-        let Some(cells) = self.cells(at, frozen, layout, true) else {
-            return false;
-        };
+    /// `frozen`): the colour there is fixed. Returns `None` when no valid colour could be
+    /// sampled (leaving `self.color` untouched), `Some(true)` when the fixed colour changed,
+    /// or `Some(false)` when the same colour was sampled again.
+    pub(crate) fn fix(
+        &mut self,
+        at: Point,
+        frozen: Option<&Frozen>,
+        layout: &Layout,
+    ) -> Option<bool> {
+        let cells = self.cells(at, frozen, layout, true)?;
         let c = centre(&cells);
         if c[3] == 0 {
-            return false;
+            return None;
         }
         let changed = c != self.color;
         self.color = c;
-        changed
+        Some(changed)
     }
 
     /// The magnifier as the overlay paints it at `now`, while it shows.
@@ -351,12 +394,39 @@ impl Picker {
     pub(crate) fn magnifier_moving(&self, now: Instant) -> bool {
         (self.shown.is_some() && self.entrance.running(now))
             || matches!(self.around, Some((_, Around::Reading { .. })))
+            || self.waits_for_desktop()
+    }
+
+    /// Timestamp recorded when the magnifier first appeared.
+    #[cfg(test)]
+    pub(crate) fn magnifier_first_at(&self) -> Option<Instant> {
+        self.magnifier_first_at
     }
 
     /// Whether the whole desktop's pixels are in memory (not still on their way).
     #[cfg(test)]
     pub(crate) fn desktop_in(&self) -> bool {
         matches!(self.pixels, Pixels::Ready(_))
+    }
+
+    /// Whether the initial 11 x 11 (`around`) and whole-desktop (`desktop`) readbacks have
+    /// been queued yet.
+    #[cfg(test)]
+    pub(crate) fn readbacks_started(&self) -> (bool, bool) {
+        (self.around.is_some(), !matches!(self.pixels, Pixels::Later))
+    }
+
+    /// Simulates a whole-desktop readback failure for tests.
+    #[cfg(test)]
+    pub(crate) fn fail_desktop_for_test(&mut self) {
+        self.pixels = Pixels::Failed;
+    }
+
+    /// Causes the next `count` calls to `start_around` on this thread to fail, for testing
+    /// recovery without pointer movement.
+    #[cfg(test)]
+    pub(crate) fn fail_start_around_for_test(count: u32) {
+        FAIL_START_AROUND.with(|c| c.set(count));
     }
 
     /// The colour under the pointer the bar shows while none is fixed; `None` once one
@@ -378,9 +448,26 @@ fn centre(cells: &Bitmap) -> [u8; 4] {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_START_AROUND: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// The [`MAGNIFIER_CELLS`]² pixels of `frozen` around `at`, on their way back from the
 /// graphics card; `None` when they cannot be read.
 fn start_around(frozen: &Frozen, layout: &Layout, at: Point) -> Option<Around> {
+    #[cfg(test)]
+    if FAIL_START_AROUND.with(|c| {
+        let n = c.get();
+        if n > 0 {
+            c.set(n - 1);
+            true
+        } else {
+            false
+        }
+    }) {
+        return None;
+    }
     let half = (MAGNIFIER_CELLS / 2) as i32;
     let around = Rect {
         left: at.x - half,

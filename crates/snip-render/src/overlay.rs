@@ -3758,6 +3758,46 @@ pub fn prepare_overlay_with(
     });
 }
 
+/// Lean warm-up for the key-opened colour picker (`can_return == false`): prepares only
+/// the picker bar's open format menu (over the undimmed screen), the magnifier shadow, and
+/// the shared tooltip/hint shadow, skipping Quick markup toolbars, lens, and Back-button bar
+/// passes that a direct picker session can never display.
+pub fn prepare_picker_overlay(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayView<'_>) {
+    let mut bar = view.bar.clone();
+    bar.menu.open = true;
+    let clear = Under {
+        image: frozen_part,
+        origin: Point {
+            x: view.monitor.left,
+            y: view.monitor.top,
+        },
+        backdrop: view.backdrop,
+        dim: 0.0,
+        hole: &[],
+    };
+    let nowhere = RectF {
+        left: 0.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+    };
+    p.clip(nowhere, |p| {
+        let settled = Motion::SETTLED;
+        paint_bar_moving(
+            p,
+            &bar,
+            view.dark,
+            view.accent,
+            None,
+            &settled,
+            view.backdrop,
+            view.transparency.then_some(&clear),
+        );
+        crate::controls::prepare_magnifier(p, bar.scale_percent, view.dark, view.backdrop);
+        crate::controls::prepare_hint(p, bar.scale_percent, view.dark, view.backdrop);
+    });
+}
+
 /// Makes, before the first frame of the QR chips of `view` ([`MarkupView::chips`]), what
 /// their fade in needs: their shadows and, with `view.transparency`, their blurred
 /// backdrops, kept in `view.backdrop`, and the layer they fade in, made by painting each
@@ -7687,6 +7727,61 @@ mod tests {
         assert!(
             parts.iter().all(|p| p.intersect(&strip.rect).is_none()),
             "strip should not dirty on tooltip change: {parts:?}"
+        );
+    }
+
+    #[test]
+    fn prepare_picker_overlay_warms_picker_without_markup_toolbars() {
+        use crate::controls::{ColorFormat, color_picker_bar_for};
+        let mon_rect = rect(0, 0, 1280, 720);
+        let monitor = Monitor {
+            id: MonitorId(1),
+            bounds: mon_rect,
+            scale_percent: 100,
+            hdr: false,
+        };
+        let bar = color_picker_bar_for(&monitor, [0; 4], ColorFormat::Hex, false, false);
+        let layout = Layout::new(vec![monitor]).unwrap();
+        let selection = Selection::new(Mode::Rectangle, layout, Vec::new(), 8);
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let bg = Bitmap::new(Size { w: 1280, h: 720 });
+        let img = r.image(&bg).unwrap();
+        let mut target = r.offscreen(Size { w: 1280, h: 720 }).unwrap();
+        let backdrop_picker = Backdrop::new(0.0);
+        let backdrop_full = Backdrop::new(0.0);
+        let mut run = |backdrop: &Backdrop, full: bool| {
+            let view = OverlayView {
+                selection: &selection,
+                bar: &bar,
+                strip: None,
+                focus: None,
+                monitor: mon_rect,
+                dim: 0.0,
+                size_label: None,
+                dark: true,
+                accent: [0xd4, 0x78, 0x00, 0xff],
+                motion: Motion::settled(),
+                backdrop,
+                transparency: false,
+                exiting: false,
+                markup: MarkupView::default(),
+            };
+            let mut p = target.begin().unwrap();
+            if full {
+                prepare_overlay_with(&mut p, &img, &view, RecordAction::Hidden);
+            } else {
+                prepare_picker_overlay(&mut p, &img, &view);
+            }
+            p.finish().unwrap();
+        };
+        run(&backdrop_picker, false);
+        run(&backdrop_full, true);
+        let picker_shadows = backdrop_picker.shadows_made();
+        let full_shadows = backdrop_full.shadows_made();
+        assert!(picker_shadows > 0, "must still warm picker shadows");
+        assert!(
+            picker_shadows < full_shadows,
+            "prepare_picker_overlay ({picker_shadows}) must skip unreachable markup/lens/Back shadows ({full_shadows})"
         );
     }
 
