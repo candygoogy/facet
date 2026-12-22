@@ -378,11 +378,16 @@
     // way. Uploading a decoded image with a flip costs over 100 ms on a slow
     // phone in the frame that first shows the desk; a bitmap decoded off the
     // main thread uploads in about a tenth of that.
+    // WebKit draws the edges of bitmaps with alpha slightly differently, so
+    // only plain lossy WebP, which has none, becomes a bitmap. The small
+    // toolbar and cursor stay image elements.
     const image = async src => {
       let source;
       try {
         const [type, data] = src.slice(5).split(';base64,');
-        source = await createImageBitmap(new Blob([decode64(data)], {type}),
+        const bytes = decode64(data);
+        if (String.fromCharCode(...bytes.subarray(12, 16)) !== 'VP8 ') throw 0;
+        source = await createImageBitmap(new Blob([bytes], {type}),
           {premultiplyAlpha:'none', colorSpaceConversion:'none'});
       } catch {
         source = new Image();
