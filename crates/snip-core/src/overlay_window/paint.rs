@@ -254,6 +254,10 @@ impl State {
                 if s.picker_by_key() {
                     let since = now.checked_sub(s.frame_period).unwrap_or(now);
                     s.motion.bar_enter_from(&s.bar, since);
+                    #[cfg(test)]
+                    {
+                        s.first_bar_paint_at = Some(now);
+                    }
                 } else {
                     s.motion.bar_at_once(&s.bar);
                 }

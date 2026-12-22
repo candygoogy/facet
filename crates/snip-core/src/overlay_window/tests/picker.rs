@@ -929,6 +929,8 @@ fn a_move_before_the_desktop_s_pixels_are_in_reads_around_its_point() {
 /// entrance so Frame 1 actually draws the bar (opacity > 0, never a wasted blank frame),
 /// its entrance paints ahead of queued non-input messages, and the magnifier starts one
 /// refresh into its fade-in on the frame its 11 x 11 pixels arrive.
+/// Samples only at the recorded first-paint timestamps so a slow runner never affects the
+/// opacity or priority assertions.
 #[test]
 fn the_key_opened_picker_paints_its_bar_on_the_first_frame_and_prioritizes_its_entrance() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
@@ -937,52 +939,68 @@ fn the_key_opened_picker_paints_its_bar_on_the_first_frame_and_prioritizes_its_e
     {
         let mut state = overlay.state.borrow_mut();
         state.pointer_now = || Some(Point { x: 300, y: 200 });
-        // Pin a 60 Hz refresh (16.67 ms head start) so `t_before` captured before
-        // `show_picker` stays strictly after `since = T_frame1 - frame_period` even in
-        // unoptimized debug builds, proving `since` was backdated before Frame 1.
+        // Pin a 60 Hz refresh (16.67 ms head start -> 16.67 / 83.0 ~= 0.2008 opacity on Frame 1).
         state.monitor_hz = |_| Some(60.0);
         for w in &mut state.windows {
             w.refresh_hz = None;
         }
     }
-    let t_before = Instant::now();
     overlay.show_picker(frozen, Activation::Focused).unwrap();
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
+        let t_bar = s
+            .first_bar_paint_at
+            .expect("key-opened picker must record its first bar paint timestamp");
         let e = s
             .motion
-            .motion(t_before)
+            .motion(t_bar)
             .bar_entrance
             .expect("key-opened picker bar must still animate its entrance");
+        // At 60 Hz, 1 refresh into the 83 ms linear fade is ~0.2008 regardless of wall time.
         assert!(
-            e.opacity > 0.0 && e.opacity < 0.5,
-            "Frame 1 must already have visible bar opacity (not 0.0): {e:?}"
+            (0.19..=0.21).contains(&e.opacity),
+            "Frame 1 must have the 1-refresh head start opacity (~0.20 at 60 Hz): {e:?}"
         );
         assert!(
             e.slide > 0.0 && e.slide < 1.0,
             "Frame 1 must already have started sliding: {e:?}"
         );
+        let at_start = s
+            .motion
+            .motion(t_bar - s.frame_period)
+            .bar_entrance
+            .expect("entrance curve starts one refresh before Frame 1");
+        assert_eq!(
+            at_start.opacity, 0.0,
+            "bar entrance must begin exactly one refresh before first_bar_paint_at"
+        );
         assert!(
-            state.entrance_paints_first(),
-            "key-opened picker entrance must paint ahead of queued messages"
+            state.entrance_paints_first_at(t_bar),
+            "key-opened picker entrance must paint ahead of queued messages at first paint"
         );
     }
+    // Wait for GPU readback completion independently of wall-clock opacity thresholds.
     let appeared = |o: &Overlay| {
         let state = o.state.borrow();
         let picker = state.session.as_ref().unwrap().picker().unwrap();
-        picker.view(Instant::now()).is_some()
+        picker.magnifier_first_at().is_some()
     };
     assert!(run_until(&mut overlay, Duration::from_secs(5), appeared));
     {
         let state = overlay.state.borrow();
         let picker = state.session.as_ref().unwrap().picker().unwrap();
-        let view = picker.view(Instant::now()).unwrap();
+        let t_mag = picker.magnifier_first_at().unwrap();
+        let view = picker.view(t_mag).unwrap();
         assert!(
-            view.opacity >= 0.15 && view.opacity < 0.6,
-            "magnifier must be visible on its first frame: {}",
+            (0.19..=0.21).contains(&view.opacity),
+            "magnifier must start 1 refresh into its fade at its recorded first frame (~0.20 at 60 Hz): {}",
             view.opacity
         );
+        assert!(picker.magnifier_moving(t_mag));
+        let settled_at = t_mag + Duration::from_millis(83);
+        assert_eq!(picker.view(settled_at).unwrap().opacity, 1.0);
+        assert!(!picker.magnifier_moving(settled_at));
     }
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
@@ -1074,7 +1092,10 @@ fn failed_pick_does_not_copy_previous_colour_and_falls_back_from_failed_desktop(
         overlay.is_open() && picking(&overlay),
         "failed pick must leave the picker open"
     );
-    assert!(overlay.take_result().is_none(), "failed pick must not commit");
+    assert!(
+        overlay.take_result().is_none(),
+        "failed pick must not commit"
+    );
     assert!(copied_on_click().is_empty(), "failed pick must not copy");
     settle_frames(&mut overlay);
     assert_eq!(checked(&overlay), None, "failed pick must not set check");
@@ -1286,8 +1307,14 @@ fn picker_entrance_priority_waits_for_pending_desktop_focus_switch() {
     }
 
     let paints_before = paints(&overlay);
-    {
+    let t_bar = {
         let mut st = overlay.state.borrow_mut();
+        let t_bar = st
+            .session
+            .as_ref()
+            .unwrap()
+            .first_bar_paint_at
+            .expect("first bar paint timestamp recorded");
         let p = st
             .foreground_pending
             .as_ref()
@@ -1296,13 +1323,14 @@ fn picker_entrance_priority_waits_for_pending_desktop_focus_switch() {
         assert_eq!(p.generation, QUEUED_GEN.get());
         assert!(st.windows.iter().any(|w| w.stale && w.image.is_some()));
         assert!(
-            !st.entrance_paints_first(),
+            !st.entrance_paints_first_at(t_bar),
             "picker entrance_paints_first must yield while desktop focus switch is pending"
         );
         // `WM_OVERLAY_PREPARE_BARS` calls `entrance_pointer_first()` before its own work;
         // with a ready frame and pending desktop switch it must not paint ahead of the reply.
         st.entrance_pointer_first();
-    }
+        t_bar
+    };
     assert_eq!(
         paints(&overlay),
         paints_before,
@@ -1328,7 +1356,10 @@ fn picker_entrance_priority_waits_for_pending_desktop_focus_switch() {
         dispatched = true;
         unsafe { DispatchMessageW(&msg) };
     }
-    assert!(dispatched, "queued WM_OVERLAY_FOREGROUND reply must dispatch");
+    assert!(
+        dispatched,
+        "queued WM_OVERLAY_FOREGROUND reply must dispatch"
+    );
     assert_eq!(
         SYNC_TAKE.get(),
         1,
@@ -1339,7 +1370,7 @@ fn picker_entrance_priority_waits_for_pending_desktop_focus_switch() {
         assert!(st.foreground_pending.is_none());
         assert!(st.session.as_ref().unwrap().had_focus);
         assert!(
-            st.entrance_paints_first(),
+            st.entrance_paints_first_at(t_bar),
             "picker entrance priority must resume once desktop focus switch completes"
         );
     }

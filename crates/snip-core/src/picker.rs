@@ -99,6 +99,9 @@ pub(crate) struct Picker {
     /// One compositor refresh of the bar's monitor: used as a one-refresh head start for
     /// the key-opened magnifier's fade-in so the frame its pixels arrive already paints it.
     frame_period: Duration,
+    /// Timestamp recorded when the magnifier first appeared (for deterministic tests).
+    #[cfg(test)]
+    magnifier_first_at: Option<Instant>,
 }
 
 impl Picker {
@@ -140,6 +143,8 @@ impl Picker {
             can_return: true,
             entrance: Presence::shown_at_once(LOUPE, false),
             frame_period: Duration::ZERO,
+            #[cfg(test)]
+            magnifier_first_at: None,
         }
     }
 
@@ -327,6 +332,10 @@ impl Picker {
             let now = Instant::now();
             let since = now.checked_sub(self.frame_period).unwrap_or(now);
             self.entrance.set(true, since);
+            #[cfg(test)]
+            {
+                self.magnifier_first_at = Some(now);
+            }
         }
         if let Some((_, cells)) = &next {
             let c = centre(cells);
@@ -377,6 +386,12 @@ impl Picker {
             || (self.shown.is_none()
                 && self.at.is_some()
                 && matches!(self.pixels, Pixels::Reading(_)))
+    }
+
+    /// Timestamp recorded when the magnifier first appeared.
+    #[cfg(test)]
+    pub(crate) fn magnifier_first_at(&self) -> Option<Instant> {
+        self.magnifier_first_at
     }
 
     /// Whether the whole desktop's pixels are in memory (not still on their way).

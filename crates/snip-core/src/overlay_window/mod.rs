@@ -2153,6 +2153,9 @@ struct Session {
     /// one-refresh head start for the key-opened picker bar and magnifier so Frame 1 shows
     /// their first visible step instead of a blank 0%-opacity frame.
     frame_period: Duration,
+    /// Timestamp passed to `bar_enter_from` on the key-opened picker's first visible paint.
+    #[cfg(test)]
+    first_bar_paint_at: Option<Instant>,
     /// Last display timestamp painted for [`Session::marks_motion`], keeping sub-refresh
     /// retargets strictly continuous with what was just presented, and the frame turn
     /// ([`State::frame_turns`]) it was painted in ([`paint::marks_times`]).
@@ -5023,6 +5026,8 @@ impl State {
             },
             marks_lead,
             frame_period,
+            #[cfg(test)]
+            first_bar_paint_at: None,
             last_marks_at: None,
             flyout_looks: FlyoutLooks::new(animating),
             dark,
@@ -9709,6 +9714,12 @@ impl State {
         })
     }
 
+    fn entrance_paints_first_at(&self, now: Instant) -> bool {
+        self.entrance_priority(now)
+            && self.windows.iter().any(|w| w.stale && w.image.is_some())
+            && !(self.input_waiting)()
+    }
+
     /// Whether the entrance's next frame goes before the messages waiting: the dim rises,
     /// a window needs a frame for an animation and no input waits (input first, so its
     /// frame shows it, as at other times). Those messages (the foreground switch's answer
@@ -9717,9 +9728,7 @@ impl State {
     /// [`paints_first`] (`xtask smooth` 2026-12-11: entrances with a gap over 6.5 ms 34 and
     /// 28 of 49 this way, 32 and 36 without).
     fn entrance_paints_first(&self) -> bool {
-        self.entrance_priority(Instant::now())
-            && self.windows.iter().any(|w| w.stale && w.image.is_some())
-            && !(self.input_waiting)()
+        self.entrance_paints_first_at(Instant::now())
     }
 
     /// The overlay showed its first frame with the pointer at `cursor` (`now`): during the
