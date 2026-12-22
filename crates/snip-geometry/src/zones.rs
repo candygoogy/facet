@@ -365,8 +365,9 @@ struct Band {
 /// element above it that has bounds is the same thing, and what it hangs from is that
 /// element's list. Items are two or more such things of one list, inside a Document, with
 /// the same width (to [`ZoneScale::near`]'s tolerance) and something inside each, none
-/// taller than three quarters of the page nor larger than half of it. Every wrapper of an
-/// item is the item too.
+/// larger than half of the page; stacked ones (a feed) at most as tall as the page, side
+/// by side ones (cards, cells) at most half as tall, so two columns are no items. Every
+/// wrapper of an item is the item too.
 fn items_of(raw: &[RawPart], scale: ZoneScale) -> Vec<bool> {
     let Some(doc) = raw.iter().position(|p| p.control == 50_030) else {
         return Vec::new();
@@ -416,24 +417,39 @@ fn items_of(raw: &[RawPart], scale: ZoneScale) -> Vec<bool> {
         }
         places.push(place);
     }
-    let fits =
-        |r: &Rect| r.height() <= page.height() - page.height() / 4 && area(r) <= area(&page) / 2;
+    // Stacked items (a feed) may be as tall as the page, side by side ones (cards, cells)
+    // half as tall, so two columns of a page are not items; none larger than half of it.
     let mut item = vec![false; raw.len()];
-    cands.retain(|&(.., i)| holds[i] && fits(&raw[i].rect));
+    cands.retain(|&(.., i)| {
+        holds[i] && raw[i].rect.height() <= page.height() && area(&raw[i].rect) <= area(&page) / 2
+    });
     cands.sort_unstable();
     let tol = scale.near_px.max(NEAR_RECT_PX);
     let mut run = 0;
+    let mut members = Vec::new();
     for k in 1..=cands.len() {
-        let ends =
-            k == cands.len() || cands[k].0 != cands[k - 1].0 || cands[k].1 - cands[k - 1].1 > tol;
-        if ends {
-            if k - run >= 2 {
-                for &(.., i) in &cands[run..k] {
-                    item[i] = true;
-                }
-            }
-            run = k;
+        let ends = k == cands.len()
+            || cands[k].0 != cands[k - 1].0
+            || cands[k].1 - cands[k - 1].1 > tol;
+        if !ends {
+            continue;
         }
+        members.clear();
+        members.extend(cands[run..k].iter().map(|&(.., i)| i));
+        let beside = members.iter().any(|&a| {
+            members.iter().any(|&b| {
+                a != b && raw[a].rect.top < raw[b].rect.bottom && raw[b].rect.top < raw[a].rect.bottom
+            })
+        });
+        if beside {
+            members.retain(|&i| raw[i].rect.height() <= page.height() / 2);
+        }
+        if members.len() >= 2 {
+            for &i in &members {
+                item[i] = true;
+            }
+        }
+        run = k;
     }
     // Every wrapper of an item is the item.
     for i in 0..raw.len() {
@@ -2499,7 +2515,7 @@ mod tests {
                 raw_part(column, Some(0), LAYOUT_GROUP),
                 raw_part(header, Some(1), LAYOUT_GROUP),
                 raw_part(scrolled, Some(1), 50_026),
-                raw_part(post, Some(3), ITEM_GROUP),
+                raw_part(post, Some(3), 50_026),
             ]
         };
         // Scrolled: the region reaches above the header, and its post is cut below it.
@@ -2533,30 +2549,35 @@ mod tests {
         let doc = web_rect(0, 80, 1600, 1000);
         let column = web_rect(400, 80, 1000, 1000);
         let toolbar = web_rect(400, 80, 1000, 133);
-        // Narrower than the page, flush with its left edge or, mirrored, its right edge.
-        for dialog in [web_rect(400, 60, 800, 480), web_rect(600, 60, 1000, 480)] {
-            let close = web_rect(dialog.right - 40, 90, dialog.right - 8, 122);
-            let raw = vec![
-                raw_part(doc, None, 50_030),
-                raw_part(column, Some(0), LAYOUT_GROUP),
-                raw_part(toolbar, Some(1), LAYOUT_GROUP),
-                raw_part(dialog, Some(1), 50_026),
-                raw_part(close, Some(3), 50_000),
-                // A post inside it doesn't make it the column's list.
-                raw_part(
-                    web_rect(dialog.left, 200, dialog.right, 400),
-                    Some(3),
-                    ITEM_GROUP,
-                ),
-            ];
-            let parts = clip_parts_to_ancestors(doc, &raw, ZoneScale::new(100));
-            let visible = web_rect(dialog.left, 80, dialog.right, 480);
-            assert_eq!(rects(&parts)[..5], [doc, column, toolbar, visible, close]);
+        // Narrower than the page, flush with its left edge or, mirrored, its right edge. A
+        // dialog (Chromium's Window for role=dialog) stays on top wherever it starts; a
+        // plain layer stays on top while it fits in view, whatever it holds.
+        for (left, right) in [(400, 800), (600, 1000)] {
+            for (top, control) in [(60, 50_032), (80, 50_026), (100, 50_026)] {
+                let dialog = web_rect(left, top, right, 480);
+                let close = web_rect(right - 40, 90.max(top + 10), right - 8, 122.max(top + 42));
+                let raw = vec![
+                    raw_part(doc, None, 50_030),
+                    raw_part(column, Some(0), LAYOUT_GROUP),
+                    raw_part(toolbar, Some(1), LAYOUT_GROUP),
+                    raw_part(dialog, Some(1), control),
+                    raw_part(close, Some(3), 50_000),
+                    raw_part(web_rect(left, 200, right, 400), Some(3), 50_026),
+                    raw_part(web_rect(left + 20, 220, right - 20, 300), Some(5), LAYOUT_GROUP),
+                ];
+                let parts = clip_parts_to_ancestors(doc, &raw, ZoneScale::new(100));
+                let visible = web_rect(left, top.max(80), right, 480);
+                assert_eq!(
+                    rects(&parts)[..5],
+                    [doc, column, toolbar, visible, close],
+                    "{left} {top} {control}"
+                );
+            }
         }
     }
 
     #[test]
-    fn a_band_cuts_only_a_scrolled_list_of_posts_in_its_own_column() {
+    fn a_band_cuts_a_scrolled_region_in_its_column_but_a_scrolled_strip_is_no_band() {
         let doc = web_rect(0, 80, 1600, 1000);
         let column = web_rect(400, 80, 1000, 1000);
         let header = web_rect(400, 80, 1000, 133);
@@ -2570,24 +2591,18 @@ mod tests {
                 raw_part(web_rect(400, 100, 1000, 400), Some(3), post),
             ]
         };
+        // What it holds doesn't matter: the region runs above the page, so it scrolls.
         let cut = web_rect(400, 133, 1000, 1000);
-        assert_eq!(
-            clip_parts_to_ancestors(doc, &raw(ITEM_GROUP), ZoneScale::new(100))[3].rect,
-            cut
-        );
-        // Without posts it is no feed: an overlay or a page layer keeps its bounds.
-        let uncut = web_rect(400, 80, 1000, 1000);
-        assert_eq!(
-            clip_parts_to_ancestors(doc, &raw(LAYOUT_GROUP), ZoneScale::new(100))[3].rect,
-            uncut
-        );
+        for post in [50_026, LAYOUT_GROUP] {
+            let parts = clip_parts_to_ancestors(doc, &raw(post), ZoneScale::new(100));
+            assert_eq!(parts[3].rect, cut);
+        }
         // A strip whose own top is above the page (a scrolled hero) is no band.
-        let mut hero = raw(ITEM_GROUP);
+        let uncut = web_rect(400, 80, 1000, 1000);
+        let mut hero = raw(50_026);
         hero[2].rect = web_rect(400, 20, 1000, 133);
-        assert_eq!(
-            clip_parts_to_ancestors(doc, &hero, ZoneScale::new(100))[3].rect,
-            uncut
-        );
+        let parts = clip_parts_to_ancestors(doc, &hero, ZoneScale::new(100));
+        assert_eq!(parts[3].rect, uncut);
     }
 
     #[test]
@@ -2603,7 +2618,7 @@ mod tests {
                 raw_part(web_rect(400, 80, 1000, 133), Some(1), LAYOUT_GROUP),
                 raw_part(web_rect(400, 80, 700, 133), Some(2), 50_019),
                 raw_part(web_rect(400, top, 1000, 9000), Some(1), LAYOUT_GROUP),
-                raw_part(web_rect(400, top, 1000, top + 300), Some(4), ITEM_GROUP),
+                raw_part(web_rect(400, top, 1000, top + 300), Some(4), 50_026),
                 raw_part(author, Some(5), 50_005),
             ];
             let list = clip_parts_to_ancestors(doc, &raw, ZoneScale::new(100))[4].rect;
@@ -2629,7 +2644,7 @@ mod tests {
             raw_part(title, Some(1), LAYOUT_GROUP),
             raw_part(tabs, Some(1), LAYOUT_GROUP),
             raw_part(web_rect(400, -2000, 1000, 9000), Some(1), 50_026),
-            raw_part(web_rect(400, 100, 1000, 400), Some(4), ITEM_GROUP),
+            raw_part(web_rect(400, 100, 1000, 400), Some(4), 50_026),
         ];
         let parts = clip_parts_to_ancestors(doc, &raw, ZoneScale::new(100));
         assert_eq!(
@@ -2657,7 +2672,7 @@ mod tests {
                 raw_part(web_rect(400, 80, 1000, 133), Some(1), LAYOUT_GROUP),
                 raw_part(web_rect(400, 133 + seam, 1000, 186), Some(1), LAYOUT_GROUP),
                 raw_part(web_rect(400, -2000, 1000, 9000), Some(1), LAYOUT_GROUP),
-                raw_part(web_rect(400, 100, 1000, 400), Some(4), ITEM_GROUP),
+                raw_part(web_rect(400, 100, 1000, 400), Some(4), 50_026),
             ];
             let parts = clip_parts_to_ancestors(doc, &raw, ZoneScale::new(100));
             assert_eq!(parts[4].rect, web_rect(400, 186, 1000, 1000), "seam {seam}");
@@ -2674,7 +2689,7 @@ mod tests {
             raw_part(column, Some(0), LAYOUT_GROUP),
             raw_part(header, Some(1), LAYOUT_GROUP),
             raw_part(web_rect(400, -2000, 1000, 120), Some(1), LAYOUT_GROUP),
-            raw_part(web_rect(400, -300, 1000, 120), Some(3), ITEM_GROUP),
+            raw_part(web_rect(400, -300, 1000, 120), Some(3), 50_026),
             raw_part(web_rect(420, 90, 480, 118), Some(4), 50_000),
         ];
         assert_eq!(
@@ -2730,7 +2745,7 @@ mod tests {
                 raw_part(
                     web_rect(400, bottom - 3000, 1200, bottom),
                     Some(0),
-                    ITEM_GROUP,
+                    50_026,
                 ),
                 raw_part(callout, Some(1), LAYOUT_GROUP),
                 raw_part(
@@ -2772,7 +2787,7 @@ mod tests {
                 raw_part(
                     web_rect(400, -2100, 1200, 800),
                     Some(article - 1),
-                    ITEM_GROUP,
+                    50_026,
                 ),
                 raw_part(callout, Some(article), LAYOUT_GROUP),
                 raw_part(web_rect(420, 620, 1180, 680), Some(article + 1), 50_020),
@@ -2782,7 +2797,7 @@ mod tests {
             let related = raw.len();
             raw.extend([
                 raw_part(web_rect(400, 800, 1200, 1300), Some(0), LAYOUT_GROUP),
-                raw_part(web_rect(400, 860, 1200, 1300), Some(related), ITEM_GROUP),
+                raw_part(web_rect(400, 860, 1200, 1300), Some(related), 50_026),
             ]);
             assert_eq!(
                 lit_in_page(doc, &raw, at),
@@ -2802,11 +2817,12 @@ mod tests {
             // Each cell: a wrapper with a separator line, one without bounds, the article.
             raw_part(web_rect(400, 100, 1000, 802), Some(1), LAYOUT_GROUP),
             raw_part(Rect::default(), Some(2), LAYOUT_GROUP),
-            raw_part(tall, Some(3), ITEM_GROUP),
+            raw_part(tall, Some(3), 50_026),
             raw_part(web_rect(470, 140, 990, 220), Some(4), LAYOUT_GROUP),
             raw_part(web_rect(400, 802, 1000, 1104), Some(1), LAYOUT_GROUP),
             raw_part(Rect::default(), Some(6), LAYOUT_GROUP),
-            raw_part(web_rect(400, 802, 1000, 1102), Some(7), ITEM_GROUP),
+            raw_part(web_rect(400, 802, 1000, 1102), Some(7), 50_026),
+            raw_part(web_rect(470, 842, 990, 922), Some(8), LAYOUT_GROUP),
         ];
         let lit = lit_in_page(doc, &raw, Point { x: 700, y: 180 });
         assert_eq!(lit.map(|(_, control)| control), Some(ITEM_GROUP));
@@ -2819,11 +2835,13 @@ mod tests {
         let raw = [
             raw_part(doc, None, 50_030),
             raw_part(web_rect(400, -500, 1000, 3000), Some(0), LAYOUT_GROUP),
-            raw_part(web_rect(400, -500, 1000, 100), Some(1), ITEM_GROUP),
-            raw_part(tall, Some(1), ITEM_GROUP),
-            raw_part(web_rect(470, 112, 990, 788), Some(3), LAYOUT_GROUP),
-            raw_part(web_rect(470, 140, 990, 220), Some(4), LAYOUT_GROUP),
-            raw_part(web_rect(400, 800, 1000, 1100), Some(1), ITEM_GROUP),
+            raw_part(web_rect(400, -500, 1000, 100), Some(1), 50_026),
+            raw_part(web_rect(470, -480, 990, 80), Some(2), LAYOUT_GROUP),
+            raw_part(tall, Some(1), 50_026),
+            raw_part(web_rect(470, 112, 990, 788), Some(4), LAYOUT_GROUP),
+            raw_part(web_rect(470, 140, 990, 220), Some(5), LAYOUT_GROUP),
+            raw_part(web_rect(400, 800, 1000, 1100), Some(1), 50_026),
+            raw_part(web_rect(470, 820, 990, 1080), Some(7), LAYOUT_GROUP),
         ];
         let at = Point { x: 700, y: 180 };
         assert_eq!(lit_in_page(doc, &raw, at), Some((tall, ITEM_GROUP)));
@@ -2898,7 +2916,7 @@ mod tests {
         // An article as tall as its page is the page's text, not a post: no change there.
         let raw = [
             raw_part(doc, None, 50_030),
-            raw_part(web_rect(400, 0, 1000, 1000), Some(0), ITEM_GROUP),
+            raw_part(web_rect(400, 0, 1000, 1000), Some(0), 50_026),
             raw_part(text, Some(1), LAYOUT_GROUP),
         ];
         let page = ZoneTree::new(doc, clip_parts_to_ancestors(doc, &raw, ZoneScale::new(100)));
