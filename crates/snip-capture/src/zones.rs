@@ -329,7 +329,7 @@ impl PanelNative {
         let original = if sparse_interior(tree, true) {
             None
         } else {
-            edge_controls(tree.window().rect, tree.zones().skip(1))?;
+            native_targets(tree.window().rect, tree.zones().skip(1))?;
             // Keep the worker's immutable tree only for the new fallback.
             // A flat list cannot encode every native parent and stacking rule.
             Some(Arc::new(tree.clone()))
@@ -542,7 +542,7 @@ fn useful_interior_part(z: &Zone, r: Rect) -> bool {
 /// list items as ControlView Groups). A single `Group` does not count on its own; see
 /// [`has_aligned_group_rows`].
 fn group_row_candidate(z: &Zone, r: Rect) -> bool {
-    z.control == 50_026 && r.width() >= 96 && r.height() >= 20
+    snip_geometry::is_group(z.control) && r.width() >= 96 && r.height() >= 20
 }
 
 /// True when `rows` contains at least [`GROUP_ROW_MIN_COUNT`] vertically stacked `Group`
@@ -674,6 +674,71 @@ fn edge_controls(window: Rect, zones: impl Iterator<Item = Zone>) -> Option<Rect
                 && common.right <= common.left
                 && b.width() >= window.width().div_ceil(3))
     })
+}
+
+/// Which parts a whole-window read takes: the web properties only for Chromium, the
+/// Groups of the taskbar's app strip without them.
+fn view_of(kind: WindowKind) -> View {
+    match kind {
+        WindowKind::Chromium => View::Pages,
+        WindowKind::Taskbar => View::Groups,
+        WindowKind::Other => View::Controls,
+    }
+}
+
+// Native toolbars, sidebars or panels can be the only native parts of a drawn workspace,
+// wherever they sit: along one edge as before, or anywhere when they leave at least a third
+// of the window free in one piece for the drawing. A client-sized Image, Edit or Document
+// (a picture viewer, an editor, a page) holds the window's own content, so it opens no pass
+// for targets away from the edges. This never triggers another provider read.
+fn native_targets(window: Rect, zones: impl Iterator<Item = Zone> + Clone) -> Option<Rect> {
+    edge_controls(window, zones.clone()).or_else(|| {
+        let content = zones.clone().any(|z| {
+            matches!(z.control, 50_004 | 50_006 | 50_030)
+                && (fills_client(window, z.rect) || page_surface(window, &z))
+        });
+        if content {
+            None
+        } else {
+            separate_targets(window, zones)
+        }
+    })
+}
+
+// Separate targets anywhere that leave a free third of the window in one piece.
+fn separate_targets(window: Rect, zones: impl Iterator<Item = Zone>) -> Option<Rect> {
+    let mut targets: Vec<Rect> = Vec::new();
+    // Keep the common x and y intervals independently. An empty interval
+    // means two targets are separate, even with a wrapper around both.
+    let mut common = window;
+    for z in zones {
+        let r = z.rect;
+        if z.wheel_only()
+            || fills_client(window, r)
+            || page_surface(window, &z)
+            || r.bottom.abs_diff(window.top) <= window.height() / 8
+            || r.top.abs_diff(window.bottom) <= window.height() / 8
+        {
+            continue;
+        }
+        common.left = common.left.max(r.left);
+        common.top = common.top.max(r.top);
+        common.right = common.right.min(r.right);
+        common.bottom = common.bottom.min(r.bottom);
+        targets.push(r);
+    }
+    if common.right > common.left && common.bottom > common.top {
+        return None;
+    }
+    let mut free = Vec::new();
+    let fits = snip_geometry::occlude_rects(
+        window,
+        &targets,
+        false,
+        &mut snip_geometry::OccludeScratch::default(),
+        &mut free,
+    );
+    (fits && !free.is_empty()).then(|| targets.iter().fold(targets[0], |b, r| b.union(r)))
 }
 
 // Wheel-only controls still prove that a provider answered. Ignore them
@@ -2006,17 +2071,32 @@ fn browser_page(
     if page.is_empty() || !(job.ahead || job.pointer.is_some_and(|p| page.contains(p))) {
         return Err(ReadError::Unavailable);
     }
-    let mut zones = child_zones_in(hwnd, window);
+    let zones = child_zones_in(hwnd, window);
     let parts = client
         .snapshot(
             renderer,
             clip.intersect(&area).ok_or(ReadError::Unavailable)?,
             &zones,
             scale,
-            View::Groups,
+            View::Pages,
             deadline,
         )?
         .parts;
+    let (tree, inputs) = page_tree(window, area, clip, zones, parts, placement)?;
+    Ok((tree, page, inputs))
+}
+
+/// The page's tree from the renderer's `parts` and the browser's child windows `zones`, or
+/// `Unavailable` when the renderer gave no page or only a sparse one.
+fn page_tree(
+    window: Rect,
+    area: Rect,
+    clip: Rect,
+    mut zones: Vec<Zone>,
+    parts: Vec<Zone>,
+    placement: Placement,
+) -> Result<(ZoneTree, BrowserPage), ReadError> {
+    let scale = placement.scale;
     if !parts
         .iter()
         .any(|z| z.control == 50_030 && fills_client(area, z.rect))
@@ -2040,7 +2120,6 @@ fn browser_page(
     (!sparse(&tree))
         .then_some((
             tree,
-            page,
             BrowserPage {
                 bounds,
                 zones,
@@ -2381,10 +2460,7 @@ where
 {
     let placement = placement.into();
     let scale = placement.scale;
-    let view = match kind {
-        WindowKind::Chromium | WindowKind::Taskbar => View::Groups,
-        WindowKind::Other => View::Controls,
-    };
+    let view = view_of(kind);
     let mut now = start;
     let mut host_failed = false;
     let top_parts = if now < deadline {
@@ -3045,7 +3121,7 @@ fn parts_worker_with<E: PartsEnv>(
             && !job.ahead
             && tree.as_ref().is_some_and(|tree| {
                 !sparse_interior(tree, true)
-                    && edge_controls(job.window, tree.zones().skip(1)).is_some()
+                    && native_targets(job.window, tree.zones().skip(1)).is_some()
             });
         // A root-only reply may still be followed by toolbar children.
         // Leave the decision to the cache that sees both workers.
@@ -3179,6 +3255,14 @@ fn parts_worker_with<E: PartsEnv>(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "zones_probe.rs"]
+mod probe;
+
+#[cfg(test)]
+#[path = "zones_scorecard.rs"]
+mod scorecard;
 
 #[cfg(test)]
 mod tests {
@@ -3740,7 +3824,7 @@ mod tests {
             deadline: Instant,
         ) -> Result<(ZoneTree, Rect, BrowserPage), ReadError> {
             let (renderer, area) = self.renderers[&job.id][0];
-            self.snapshot_one(renderer, area, &[], 100, View::Groups, deadline)?;
+            self.snapshot_one(renderer, area, &[], 100, View::Pages, deadline)?;
             Err(ReadError::Unavailable)
         }
     }
@@ -7259,7 +7343,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_stack_on_one_side_opens_an_extra_picture_pass() {
+    fn only_chromium_reads_ask_for_the_web_properties() {
+        assert!(matches!(view_of(WindowKind::Chromium), View::Pages));
+        assert!(matches!(view_of(WindowKind::Taskbar), View::Groups));
+        assert!(matches!(view_of(WindowKind::Other), View::Controls));
+    }
+
+    #[test]
+    fn separate_native_targets_anywhere_open_an_extra_picture_pass_beside_a_free_third() {
         let w = rect(-800, -100, 0, 500);
         let a = child_zone(rect(-160, 0, -20, 60));
         let b = child_zone(rect(-160, 190, -20, 250));
@@ -7270,17 +7361,41 @@ mod tests {
                 child_zone(rect(-300, y, -180, y + 60)),
             ];
             assert_eq!(
-                edge_controls(w, row.into_iter()),
+                native_targets(w, row.into_iter()),
                 Some(rect(-600, y, -180, y + 60))
             );
         }
         let middle = part(50_004, rect(-410, 140, -270, 200), 2);
-        assert_eq!(edge_controls(w, [rail, b, a].into_iter()), Some(rail.rect));
-        assert!(edge_controls(w, [a, b, middle].into_iter()).is_none());
-        assert!(edge_controls(w, [a, rail].into_iter()).is_none());
-        assert!(
-            edge_controls(w, [a, child_zone(rect(-780, 190, -650, 250))].into_iter()).is_none()
+        assert_eq!(native_targets(w, [rail, b, a].into_iter()), Some(rail.rect));
+        // Beside the stack and in the middle, or along both sides: a free third remains.
+        assert_eq!(
+            native_targets(w, [a, b, middle].into_iter()),
+            Some(rect(-410, 0, -20, 250))
         );
+        let left = child_zone(rect(-780, 190, -650, 250));
+        assert_eq!(
+            native_targets(w, [a, left].into_iter()),
+            Some(rect(-780, 0, -20, 250))
+        );
+        // A picture viewer: floating buttons over its client-sized Image open no pass.
+        let float = [
+            part(50_000, rect(-480, -20, -320, 40), 2),
+            part(50_000, rect(-480, 60, -320, 120), 2),
+        ];
+        assert!(native_targets(w, float.into_iter()).is_some());
+        let image = part(50_006, rect(-800, -60, 0, 500), 1);
+        let viewer = [image, float[0], float[1]];
+        assert!(native_targets(w, viewer.into_iter()).is_none());
+        // One target inside a wrapper is not two, and a grid of panels leaves no third.
+        assert!(native_targets(w, [a, rail].into_iter()).is_none());
+        let quarter = |l, t| child_zone(rect(l, t, l + 390, t + 290));
+        let panels = [
+            quarter(-800, -95),
+            quarter(-400, -95),
+            quarter(-800, 205),
+            quarter(-400, 205),
+        ];
+        assert!(native_targets(w, panels.into_iter()).is_none());
     }
 
     #[test]

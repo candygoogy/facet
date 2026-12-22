@@ -1,22 +1,26 @@
 //! One UI Automation snapshot of a window: the bounds of its parts, for zones.
 //!
 //! Only `BoundingRectangle`, `ControlType` and `IsOffscreen` are read, in one cross-process
-//! call (`ElementFromHandleBuildCache` with `TreeScope_Subtree`); never names or values.
+//! call (`ElementFromHandleBuildCache` with `TreeScope_Subtree`); never names or values. The
+//! group view of browsers and the taskbar also reads `IsControlElement` and `AriaRole`, to
+//! tell a post and a plain layout wrapper from other Groups.
 //! Walking the cached tree preserves exact parent-child links so every part is clipped to
 //! every ancestor's bounding rectangle.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use snip_geometry::{RawPart, Rect, Zone, clip_parts_to_ancestors};
+use snip_geometry::{
+    ARTICLE_GROUP, LAYOUT_GROUP, RawPart, Rect, Zone, clip_parts_to_ancestors, is_group,
+};
 use windows::Win32::Foundation::{E_ACCESSDENIED, HWND};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     AutomationElementMode_None, CUIAutomation8, IUIAutomation, IUIAutomation2,
-    IUIAutomationCacheRequest, IUIAutomationElement, TreeScope_Subtree,
+    IUIAutomationCacheRequest, IUIAutomationElement, TreeScope_Subtree, UIA_AriaRolePropertyId,
     UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_E_ELEMENTNOTAVAILABLE,
-    UIA_E_TIMEOUT, UIA_GroupControlTypeId, UIA_IsOffscreenPropertyId, UIA_ToolBarControlTypeId,
-    UIA_ToolTipControlTypeId,
+    UIA_E_TIMEOUT, UIA_GroupControlTypeId, UIA_IsControlElementPropertyId,
+    UIA_IsOffscreenPropertyId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
 };
 use windows::core::Interface;
 
@@ -43,7 +47,11 @@ pub const MIN_PART_PX: u32 = snip_geometry::MIN_ZONE_SIDE_PX;
 /// Which parts a snapshot needs. A browser upgrade already has the page.
 pub(crate) enum View {
     Controls,
+    /// The control view plus Groups and ToolBars (the taskbar's app strip).
     Groups,
+    /// [`View::Groups`] plus the two properties that tell a post and a layout `div` in a
+    /// web page: Chromium windows and their pages only.
+    Pages,
     Browser(Rect),
 }
 
@@ -88,6 +96,7 @@ pub(crate) struct Client {
     timeout_ms: TimeoutCache,
     cache: IUIAutomationCacheRequest,
     group_cache: IUIAutomationCacheRequest,
+    page_cache: IUIAutomationCacheRequest,
 }
 
 /// Remaining budget until `deadline` as a non-zero UIA timeout in milliseconds,
@@ -147,6 +156,12 @@ impl Client {
             // hidden favourites bar is a non-control ToolBar: fetched, it hides
             // the stale bounds of its contents (see `clip_parts_to_ancestors`).
             let group_cache = cache.Clone()?;
+            // A page's plain `div`s are Groups outside the control view, and a post is a
+            // Group with the ARIA role `article` (`web_groups`). A cache request fetches its
+            // properties for every element it caches, so only Chromium reads ask for them.
+            let page_cache = cache.Clone()?;
+            page_cache.AddProperty(UIA_IsControlElementPropertyId)?;
+            page_cache.AddProperty(UIA_AriaRolePropertyId)?;
             let group = uia.CreatePropertyCondition(
                 UIA_ControlTypePropertyId,
                 &UIA_GroupControlTypeId.0.into(),
@@ -156,7 +171,9 @@ impl Client {
                 &UIA_ToolBarControlTypeId.0.into(),
             )?;
             let extra = uia.CreateOrCondition(&group, &toolbar)?;
-            group_cache.SetTreeFilter(&uia.CreateOrCondition(&view, &extra)?)?;
+            let group_view = uia.CreateOrCondition(&view, &extra)?;
+            group_cache.SetTreeFilter(&group_view)?;
+            page_cache.SetTreeFilter(&group_view)?;
             Ok(Client {
                 reads: None,
                 uia,
@@ -164,6 +181,7 @@ impl Client {
                 timeout_ms,
                 cache,
                 group_cache,
+                page_cache,
             })
         }
     }
@@ -194,23 +212,18 @@ impl Client {
         deadline: Instant,
     ) -> Result<Snapshot<Zone>, ReadError> {
         let include_groups = !matches!(view, View::Controls);
-        let cache = if include_groups {
-            &self.group_cache
-        } else {
-            &self.cache
+        let cache = match view {
+            View::Controls => &self.cache,
+            View::Groups => &self.group_cache,
+            View::Pages | View::Browser(_) => &self.page_cache,
         };
         let page = match view {
             View::Browser(bounds) => Some(bounds),
             _ => None,
         };
         let mut raw = self.raw_parts_until(hwnd, cache, page, deadline)?;
-        correct_host_bounds(&mut raw.parts, clip, children, scale);
-        let mut parts = clip_parts_to_ancestors(clip, &raw.parts);
-        if include_groups {
-            filter_web_groups(&mut parts, scale);
-        }
         Ok(Snapshot {
-            parts,
+            parts: parts_from_raw(&mut raw.parts, clip, children, scale, include_groups),
             truncated: raw.truncated,
         })
     }
@@ -273,9 +286,14 @@ impl Client {
                         ReadError::Unavailable
                     }
                 })?;
-            walk(&root, page, cached_children, cached_part, || {
-                Instant::now() >= deadline
-            })
+            let groups = std::ptr::eq(cache, &self.page_cache);
+            walk(
+                &root,
+                page,
+                cached_children,
+                |e| cached_part(e, groups),
+                || Instant::now() >= deadline,
+            )
         })();
         if let Some(r) = stats {
             let end = Instant::now();
@@ -361,7 +379,7 @@ fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
     })
 }
 
-fn cached_part(elem: &IUIAutomationElement) -> Option<(u16, Rect)> {
+fn cached_part(elem: &IUIAutomationElement, groups: bool) -> Option<(u16, Rect)> {
     // Each cached read is a call of a few hundred nanoseconds: read what leaves a
     // part out first, and its rectangle only once it stays.
     // SAFETY: cached reads stay in this process on the same MTA thread.
@@ -377,7 +395,10 @@ fn cached_part(elem: &IUIAutomationElement) -> Option<(u16, Rect)> {
         return None;
     }
     // Only the type, for the breadcrumb's word: 0 (a plain "Part") when unread.
-    let control = control.map_or(0, |c| u16::try_from(c.0).unwrap_or(0));
+    let control = match control {
+        Ok(c) if groups && c == UIA_GroupControlTypeId => web_group(elem),
+        c => c.map_or(0, |c| u16::try_from(c.0).unwrap_or(0)),
+    };
     // SAFETY: as above.
     let rect = match unsafe { elem.CachedBoundingRectangle() } {
         Ok(r) => Rect {
@@ -391,20 +412,69 @@ fn cached_part(elem: &IUIAutomationElement) -> Option<(u16, Rect)> {
     Some((control, rect))
 }
 
+/// What a snapshot makes of the raw parts it read: host bounds corrected, every part
+/// clipped to its ancestors and `clip`, and with `include_groups` the web groups filtered.
+pub(crate) fn parts_from_raw(
+    raw: &mut [RawPart],
+    clip: Rect,
+    children: &[Zone],
+    scale: u32,
+    include_groups: bool,
+) -> Vec<Zone> {
+    correct_host_bounds(raw, clip, children, scale);
+    let mut parts = clip_parts_to_ancestors(clip, raw);
+    if include_groups {
+        filter_web_groups(&mut parts, scale);
+    }
+    parts
+}
+
+/// Which Group `elem` is: [`ARTICLE_GROUP`] for the ARIA role `article`,
+/// [`LAYOUT_GROUP`] outside the control view, else a plain Group. Only for the group
+/// view, which caches the two properties.
+fn web_group(elem: &IUIAutomationElement) -> u16 {
+    const ARTICLE: &[u8] = b"article";
+    // SAFETY: cached reads stay in this process on the same MTA thread.
+    let role = unsafe { elem.CachedAriaRole() };
+    let article = role.is_ok_and(|r| {
+        let r: &[u16] = &r;
+        r.len() == ARTICLE.len()
+            && r.iter()
+                .zip(ARTICLE)
+                .all(|(&c, &a)| c < 128 && (c as u8).to_ascii_lowercase() == a)
+    });
+    if article {
+        return ARTICLE_GROUP;
+    }
+    // SAFETY: as above.
+    if unsafe { elem.CachedIsControlElement() }.is_ok_and(|b| !b.as_bool()) {
+        return LAYOUT_GROUP;
+    }
+    50_026
+}
+
 /// A div around a single line can span the whole card. Keep only substantial
 /// groups (48 DIP each way) inside documents. Filter after clipping so the
 /// wrapper still clips its contents and its buttons and labels stay reachable.
+/// Outside a document, a layout wrapper or a post is a plain Group again.
 fn filter_web_groups(parts: &mut Vec<Zone>, scale: u32) {
     let min_side = (48 * scale).div_ceil(100);
     let mut document = None;
-    parts.retain(|z| {
+    parts.retain_mut(|z| {
         if document.is_some_and(|depth| z.depth <= depth) {
             document = None;
         }
         if z.control == 50_030 && document.is_none() {
             document = Some(z.depth);
         }
-        document.is_none() || z.control != 50_026 || z.rect.width().min(z.rect.height()) >= min_side
+        if !is_group(z.control) {
+            return true;
+        }
+        if document.is_none() {
+            z.control = 50_026;
+            return true;
+        }
+        z.rect.width().min(z.rect.height()) >= min_side
     });
 }
 
@@ -434,6 +504,157 @@ pub(crate) fn correct_host_bounds(raw: &mut [RawPart], frame: Rect, children: &[
         {
             part.rect = host;
         }
+    }
+}
+
+/// ARIA roles the zone probe tells apart, by number (index + 1). The probe writes only the
+/// number: 0 for no role, 255 for one outside this list.
+#[cfg(test)]
+pub(crate) const PROBE_ROLES: [&str; 24] = [
+    "article",
+    "group",
+    "generic",
+    "region",
+    "main",
+    "navigation",
+    "banner",
+    "complementary",
+    "contentinfo",
+    "feed",
+    "figure",
+    "link",
+    "button",
+    "img",
+    "image",
+    "video",
+    "list",
+    "listitem",
+    "heading",
+    "paragraph",
+    "presentation",
+    "none",
+    "tablist",
+    "tab",
+];
+
+/// One element of [`Client::probe_parts`]: numbers only, never a name or value.
+#[cfg(test)]
+pub(crate) struct ProbePart {
+    pub parent: Option<usize>,
+    pub control: u16,
+    pub rect: Rect,
+    pub offscreen: bool,
+    pub is_control: bool,
+    pub focusable: bool,
+    pub landmark: i32,
+    /// Index + 1 in [`PROBE_ROLES`], 0 for none, 255 for another role.
+    pub role: u8,
+}
+
+#[cfg(test)]
+impl Client {
+    /// The whole cached subtree of `hwnd` with the group view the browser reads use, plus
+    /// the properties that tell a post from a layout wrapper, for the zone probe. No cap
+    /// on offscreen parts, a 2 s time-out.
+    pub(crate) fn probe_parts(&self, hwnd: HWND) -> windows::core::Result<Vec<ProbePart>> {
+        use windows::Win32::UI::Accessibility::{
+            UIA_IsKeyboardFocusablePropertyId, UIA_LandmarkTypePropertyId,
+        };
+        self.set_timeout_ms(2_000);
+        // SAFETY: plain COM calls on the MTA thread that made the client; cached reads only.
+        unsafe {
+            let cache = self.page_cache.Clone()?;
+            cache.AddProperty(UIA_IsKeyboardFocusablePropertyId)?;
+            cache.AddProperty(UIA_LandmarkTypePropertyId)?;
+            let root = self.uia.ElementFromHandleBuildCache(hwnd, &cache)?;
+            let mut out = Vec::new();
+            let mut stack = Vec::new();
+            if let Some(c) = cached_children(&root) {
+                stack.push((c, None));
+            }
+            while let Some((cursor, parent)) = stack.last_mut() {
+                let Some(next) = cursor.next() else {
+                    stack.pop();
+                    continue;
+                };
+                let parent = *parent;
+                let Some(elem) = next else { continue };
+                if out.len() >= 50_000 {
+                    break;
+                }
+                let control = elem
+                    .CachedControlType()
+                    .map_or(0, |c| u16::try_from(c.0).unwrap_or(0));
+                let rect = elem
+                    .CachedBoundingRectangle()
+                    .map_or(Rect::default(), |r| Rect {
+                        left: r.left,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.bottom,
+                    });
+                let flag =
+                    |b: windows::core::Result<windows::core::BOOL>| b.is_ok_and(|b| b.as_bool());
+                let role = match elem.CachedAriaRole() {
+                    Ok(s) if s.is_empty() => 0,
+                    Ok(s) => {
+                        let s = s.to_string().to_ascii_lowercase();
+                        PROBE_ROLES
+                            .iter()
+                            .position(|r| *r == s)
+                            .map_or(255, |i| i as u8 + 1)
+                    }
+                    Err(_) => 0,
+                };
+                let landmark = elem
+                    .GetCachedPropertyValue(UIA_LandmarkTypePropertyId)
+                    .ok()
+                    .and_then(|v| i32::try_from(&v).ok())
+                    .unwrap_or(0);
+                let idx = out.len();
+                out.push(ProbePart {
+                    parent,
+                    control,
+                    rect,
+                    offscreen: flag(elem.CachedIsOffscreen()),
+                    is_control: flag(elem.CachedIsControlElement()),
+                    focusable: flag(elem.CachedIsKeyboardFocusable()),
+                    landmark,
+                    role,
+                });
+                if let Some(c) = cached_children(&elem) {
+                    stack.push((c, Some(idx)));
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    /// How long one read of `hwnd` takes with the browser group view, without and with
+    /// the control-element and ARIA role properties, in `rounds` interleaved pairs, in
+    /// microseconds, for the zone probe.
+    pub(crate) fn probe_read_times(&self, hwnd: HWND, rounds: usize) -> (Vec<u128>, Vec<u128>) {
+        self.set_timeout_ms(2_000);
+        let with_role = &self.page_cache;
+        let time = |cache: &IUIAutomationCacheRequest| {
+            let start = Instant::now();
+            // SAFETY: as above; the element is dropped at once.
+            let ok = unsafe { self.uia.ElementFromHandleBuildCache(hwnd, cache) }.is_ok();
+            ok.then(|| start.elapsed().as_micros())
+        };
+        let (mut base, mut role) = (Vec::new(), Vec::new());
+        for i in 0..rounds {
+            // Alternate which goes first so neither always reads a warm provider.
+            let (a, b) = if i % 2 == 0 {
+                (time(&self.group_cache), time(with_role))
+            } else {
+                let b = time(with_role);
+                (time(&self.group_cache), b)
+            };
+            base.extend(a);
+            role.extend(b);
+        }
+        (base, role)
     }
 }
 
@@ -672,6 +893,30 @@ mod tests {
         let mut parts = vec![document, card, label, button, toolbar];
         filter_web_groups(&mut parts, 150);
         assert_eq!(parts, [document, card, button, toolbar]);
+    }
+
+    #[test]
+    fn posts_and_layout_wrappers_stay_marked_only_inside_a_document() {
+        let part = |depth, control, width, height| Zone {
+            rect: rect(0, 0, width, height),
+            depth,
+            raw_depth: 0,
+            control,
+            kind: ZoneKind::Part,
+        };
+        let bar = part(1, LAYOUT_GROUP, 1600, 120);
+        let document = part(1, 50_030, 1600, 900);
+        let wrapper = part(2, LAYOUT_GROUP, 1600, 900);
+        let post = part(3, ARTICLE_GROUP, 600, 300);
+        let line = part(4, LAYOUT_GROUP, 500, 20);
+        let after = part(1, ARTICLE_GROUP, 300, 300);
+        let mut parts = vec![bar, document, wrapper, post, line, after];
+        filter_web_groups(&mut parts, 100);
+        let plain = |z: Zone| Zone {
+            control: 50_026,
+            ..z
+        };
+        assert_eq!(parts, [plain(bar), document, wrapper, post, plain(after)]);
     }
 
     #[test]

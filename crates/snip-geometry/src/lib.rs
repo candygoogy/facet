@@ -32,10 +32,11 @@ pub use selection::{
     Handle, MIN_DRAG_PX, Mode, Outcome, Pointer, Region, SelKey, Selection, WindowInfo,
 };
 pub use zones::{
-    BAR_LEVEL_SIDE_DIP, DEFAULT_LEVEL_AREA_DIP2, DEFAULT_LEVEL_SIDE_DIP, MIN_LEVEL_SIDE_DIP,
-    MIN_ZONE_AREA_PX, MIN_ZONE_SIDE_PX, NEAR_LEVEL_DIP, NEAR_LEVEL_PERCENT, NEAR_RECT_PX,
-    OccludeScratch, RawPart, Zone, ZoneKind, ZoneLevel, ZoneScale, ZoneTree,
-    clip_parts_to_ancestors, occlude_rect_at, occlude_rects, zone_large_enough,
+    ARTICLE_GROUP, BAR_LEVEL_SIDE_DIP, DEFAULT_LEVEL_AREA_DIP2, DEFAULT_LEVEL_SIDE_DIP,
+    LAYOUT_GROUP, MIN_LEVEL_SIDE_DIP, MIN_ZONE_AREA_PX, MIN_ZONE_SIDE_PX, NEAR_LEVEL_DIP,
+    NEAR_LEVEL_PERCENT, NEAR_RECT_PX, OccludeScratch, RawPart, Zone, ZoneKind, ZoneLevel,
+    ZoneScale, ZoneTree, clip_parts_to_ancestors, is_group, occlude_rect_at, occlude_rects,
+    zone_large_enough,
 };
 
 #[cfg(test)]
