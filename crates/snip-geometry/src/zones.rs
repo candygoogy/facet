@@ -55,6 +55,10 @@ pub const BAR_LEVEL_SIDE_DIP: u32 = 16;
 /// are a page's text runs and spacers, not targets.
 pub const WEB_GROUP_SIDE_DIP: u32 = 48;
 
+/// The widest vertical scrollbar, in DIP, a Document's bounds take in beside its content
+/// (Windows' classic one is 17).
+const SCROLLBAR_DIP: u32 = 20;
+
 /// A 32 × 32 DIP action, such as a browser toolbar button, can light.
 pub const DEFAULT_LEVEL_AREA_DIP2: u64 = 1_024;
 /// Keep small images and decorative containers on the wheel.
@@ -100,6 +104,8 @@ pub struct ZoneScale {
     content_area_px: u64,
     /// [`WEB_GROUP_SIDE_DIP`], rounded up.
     group_side_px: u32,
+    /// [`SCROLLBAR_DIP`], rounded up.
+    scrollbar_px: u32,
 }
 
 impl ZoneScale {
@@ -118,6 +124,7 @@ impl ZoneScale {
             default_area_px: (DEFAULT_LEVEL_AREA_DIP2 * s * s).div_ceil(100 * 100),
             content_area_px: (CONTENT_AREA_DIP2 * s * s).div_ceil(100 * 100),
             group_side_px: (WEB_GROUP_SIDE_DIP as u64 * s).div_ceil(100) as u32,
+            scrollbar_px: (SCROLLBAR_DIP as u64 * s).div_ceil(100) as u32,
         }
     }
 
@@ -228,7 +235,8 @@ fn is_bar(control: u16) -> bool {
 /// rectangles, at `scale`:
 /// - **What scrolls under a sticky header.** A strip with its own top at its parent's
 ///   visible top, as wide as the parent and at most a quarter of its height, is a band
-///   (with strips stacked right under it, up to a third of the parent). A later sibling
+///   (with strips stacked right under it, up to a third of the parent; in the page, short
+///   of its scrollbar). A later sibling
 ///   that reaches into the band and scrolls with the page (its own top above the parent's
 ///   visible top, or its bottom past the page's) is cut to below the band with its
 ///   contents, or dropped when wholly under it. A layer that fits in view (a sheet, a menu,
@@ -319,10 +327,19 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
                 rect.top.abs_diff(b.bottom) <= tol
                     && rect.bottom.abs_diff(b.top) <= pclip.height() / 3
             };
+            // The page's own bounds take in its scrollbar, which no header spans.
+            let gutter = |p: usize| {
+                if raw[p].control == 50_030 {
+                    scale.scrollbar_px
+                } else {
+                    0
+                }
+            };
             if let Some(p) = parent
                 && (header || clips[p].band.is_some_and(stacked))
                 && rect.left.abs_diff(pclip.left) <= tol.max(NEAR_RECT_PX)
-                && rect.right.abs_diff(pclip.right) <= tol.max(NEAR_RECT_PX)
+                && rect.right + tol.max(NEAR_RECT_PX) as i32 >= pclip.right - gutter(p) as i32
+                && rect.right <= pclip.right + tol as i32
                 && rect.height() <= pclip.height() / 4
                 && zone_large_enough(&rect)
             {
@@ -1219,7 +1236,12 @@ impl ZoneLevel {
                 && matches!(inner.control, 50_010 | 50_018 | 50_021 | 50_037)
                 && outer.rect.left == inner.rect.left
                 && outer.rect.right == inner.rect.right;
-            if row_action || card_image || bare_row {
+            // A web table's cell (Chromium gives row and cell both as DataItem): its row
+            // lights, the cell one wheel step below.
+            let table_cell = inner.control == 50_029
+                && outer.control == 50_029
+                && holds(&outer.rect, &inner.rect);
+            if row_action || card_image || bare_row || table_cell {
                 self.default -= 1;
             }
         }
@@ -2026,6 +2048,37 @@ mod tests {
     }
 
     #[test]
+    fn a_table_cell_lights_its_whole_row_with_the_cell_one_step_down() {
+        // Chromium gives a web table's row and its cells both as DataItem. The row is the
+        // thing to capture; the wheel reaches the cell, and a control in it keeps its own.
+        for scale in [100u32, 150, 200] {
+            let s = |v: i32| v * scale as i32 / 100;
+            let r = |l, t, rr, b| rect(s(l), s(t), s(rr), s(b));
+            let z = ZoneScale::new(scale);
+            let (table, row, cell) = (r(0, 0, 480, 300), r(0, 100, 480, 141), r(0, 100, 200, 141));
+            let link = r(20, 110, 120, 130);
+            let tree = ZoneTree::at_scale(
+                WINDOW,
+                [
+                    part(table, 50_036),
+                    part(row, 50_029),
+                    part(cell, 50_029),
+                    part(link, 50_005),
+                    part(r(220, 100, 440, 141), 50_029),
+                ],
+                z,
+            );
+            let mut level = ZoneLevel::default();
+            let mut chain = tree.chain(point(s(160), s(120)));
+            assert_eq!(level.build(&mut chain, z).unwrap().rect, row, "{scale}");
+            assert_eq!(level.wheel(&chain, -1).unwrap().rect, cell, "{scale}");
+            level.reset();
+            let mut chain = tree.chain(point(s(60), s(120)));
+            assert_eq!(level.build(&mut chain, z).unwrap().rect, link, "{scale}");
+        }
+    }
+
+    #[test]
     fn coincident_text_cannot_downgrade_a_terminal_surface_or_a_button() {
         for control in [50_025, 50_000] {
             let r = rect(10, 20, 600, 300);
@@ -2599,6 +2652,30 @@ mod tests {
         native[0].control = 50_033;
         let parts = clip_parts_to_ancestors(doc, &native, ZoneScale::new(100));
         assert_eq!(parts[3].rect, web_rect(400, 80, 1000, 1000));
+    }
+
+    #[test]
+    fn a_sticky_header_short_of_the_page_scrollbar_is_still_a_band() {
+        // The Document's bounds take in its vertical scrollbar; a header as wide as the
+        // page's content stops short of it. A column scrolled under the header is cut below
+        // it, at any scale.
+        for scale in [100u32, 150, 200] {
+            let s = |v: i32| v * scale as i32 / 100;
+            let r = |l, t, rr, b| rect(s(l), s(t), s(rr), s(b));
+            let doc = r(0, 0, 1600, 920);
+            let raw = vec![
+                raw_part(doc, None, 50_030),
+                raw_part(r(0, 0, 1585, 98), Some(0), LAYOUT_GROUP),
+                raw_part(r(408, -1102, 1505, 16853), Some(0), LAYOUT_GROUP),
+                raw_part(r(408, -340, 1176, 136), Some(2), 50_026),
+            ];
+            let parts = clip_parts_to_ancestors(doc, &raw, ZoneScale::new(scale));
+            assert_eq!(
+                rects(&parts),
+                [doc, r(0, 0, 1585, 98), r(408, 98, 1505, 920), r(408, 98, 1176, 136)],
+                "{scale}"
+            );
+        }
     }
 
     #[test]
