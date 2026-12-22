@@ -10,12 +10,114 @@ const PIN: &str = "snip.pin";
 /// Channel-delta tolerance for the fading picker bar probe: at 240 Hz (4.17 ms), 1 refresh
 /// into the 83 ms linear fade (`opacity = 5%`) changes the bar centre pixel by 8 levels in
 /// Light+Transparency and 3 levels in Dark+Transparency, both missed by `PROBE_TOLERANCE = 8`.
-/// Comparing against the live pre-key settled baseline pixel with tolerance 1 (`>= 2`)
-/// rejects unchanged frames and 1-LSB rounding noise while catching the first bar frame.
+/// A candidate must leave the settled pre-key noise range by at least `>= 2` levels in the
+/// bar's direction and be confirmed by a later frame while keeping the first timestamp.
 const PICKER_PROBE_TOLERANCE: i16 = 1;
 
-fn picker_differs(a: [u8; 4], b: [u8; 4]) -> bool {
-    (0..3).any(|i| (i16::from(a[i]) - i16::from(b[i])).abs() > PICKER_PROBE_TOLERANCE)
+/// Picker bar surface colour (BGR) in Light (`#FCFCFC`) and Dark (`#2C2C2C`) themes,
+/// matching `snip-render`'s bar surface.
+const PICKER_BAR_LIGHT: [u8; 3] = [0xfc, 0xfc, 0xfc];
+const PICKER_BAR_DARK: [u8; 3] = [0x2c, 0x2c, 0x2c];
+
+fn picker_bar_target() -> [u8; 3] {
+    if snip_win::is_dark_mode() {
+        PICKER_BAR_DARK
+    } else {
+        PICKER_BAR_LIGHT
+    }
+}
+
+/// Settled pre-key BGR noise envelope at the picker bar's probe pixel, plus the expected bar
+/// surface colour direction. Includes both the observed settled pre-key samples and the
+/// nominal pattern pixel so a return to the pattern colour never leaves `[lo, hi]`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PickerBaseline {
+    lo: [u8; 3],
+    hi: [u8; 3],
+    target: [u8; 3],
+}
+
+impl PickerBaseline {
+    fn from_settled(expected: [u8; 4], lo: [u8; 3], hi: [u8; 3], target: [u8; 3]) -> Self {
+        let mut out_lo = lo;
+        let mut out_hi = hi;
+        for i in 0..3 {
+            out_lo[i] = out_lo[i].min(expected[i]);
+            out_hi[i] = out_hi[i].max(expected[i]);
+        }
+        Self {
+            lo: out_lo,
+            hi: out_hi,
+            target,
+        }
+    }
+
+    /// Distance `pixel` has moved out of `[lo, hi]` toward `target`, or `None` if it is
+    /// still within the noise band or moved away from the bar's colour direction.
+    fn bar_progress(&self, pixel: [u8; 4]) -> Option<i16> {
+        let mut forward = 0i16;
+        let mut backward = 0i16;
+        for i in 0..3 {
+            let p = i16::from(pixel[i]);
+            let lo = i16::from(self.lo[i]);
+            let hi = i16::from(self.hi[i]);
+            let target = i16::from(self.target[i]);
+            if target > hi {
+                forward = forward.max((p - hi).max(0));
+                backward = backward.max((lo - p).max(0));
+            } else if target < lo {
+                forward = forward.max((lo - p).max(0));
+                backward = backward.max((p - hi).max(0));
+            }
+        }
+        (forward > PICKER_PROBE_TOLERANCE && backward <= PICKER_PROBE_TOLERANCE).then_some(forward)
+    }
+}
+
+/// Captures a stable pre-key baseline at the picker bar's centre pixel before pressing the
+/// shortcut. Refuses unstable baselines whose clean samples drift by more than
+/// [`PICKER_PROBE_TOLERANCE`].
+fn settle_picker_baseline(
+    expected: [u8; 4],
+    target: [u8; 3],
+    mut next: impl FnMut(u32) -> Result<Option<(i64, [u8; 4])>, String>,
+) -> Result<PickerBaseline, String> {
+    let deadline = Instant::now() + wait::LIMIT;
+    let mut clean: Option<([u8; 3], [u8; 3])> = None;
+    loop {
+        if Instant::now() >= deadline {
+            return Err("picker probe did not settle on the test pattern".to_owned());
+        }
+        // Once a clean pattern frame arrives, poll a short quiet window (20 ms) to catch
+        // any active instability or unfinished fade tail before accepting the baseline.
+        match next(if clean.is_some() { 20 } else { 50 })? {
+            Some((_, pixel)) => {
+                if differs(pixel, expected) {
+                    clean = None;
+                } else {
+                    let bgr = [pixel[0], pixel[1], pixel[2]];
+                    match clean {
+                        None => clean = Some((bgr, bgr)),
+                        Some((lo, hi)) => {
+                            let new_lo = [lo[0].min(bgr[0]), lo[1].min(bgr[1]), lo[2].min(bgr[2])];
+                            let new_hi = [hi[0].max(bgr[0]), hi[1].max(bgr[1]), hi[2].max(bgr[2])];
+                            if (0..3).any(|i| {
+                                i16::from(new_hi[i]) - i16::from(new_lo[i]) > PICKER_PROBE_TOLERANCE
+                            }) {
+                                return Err("picker probe baseline is unstable".to_owned());
+                            }
+                            clean = Some((new_lo, new_hi));
+                        }
+                    }
+                }
+            }
+            None => {
+                if let Some((lo, hi)) = clean {
+                    return Ok(PickerBaseline::from_settled(expected, lo, hi, target));
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,21 +215,14 @@ pub(super) fn run(
         let baseline = if let Some((dup, x, y, expected)) = &mut probe {
             // Validate the actual sample location before each key, including after
             // closing the previous overlay. Propagate access loss, even while draining.
-            let deadline = Instant::now() + wait::LIMIT;
-            let mut clean = None;
-            loop {
-                if Instant::now() >= deadline {
-                    return Err("picker probe did not settle on the test pattern".to_owned());
-                }
-                ctx.pattern_shown()?;
-                match dup.next(if clean.is_some() { 0 } else { 50 }, *x, *y)? {
-                    Some((_, pixel)) => {
-                        clean = (!differs(pixel, *expected)).then_some(pixel);
-                    }
-                    None if clean.is_some() => break clean,
-                    None => {}
-                }
-            }
+            Some(settle_picker_baseline(
+                *expected,
+                picker_bar_target(),
+                |timeout_ms| {
+                    ctx.pattern_shown()?;
+                    dup.next(timeout_ms, *x, *y)
+                },
+            )?)
         } else {
             None
         };
@@ -140,8 +235,9 @@ pub(super) fn run(
         })
         .ok_or("shortcut refused or the test pattern lost coverage or focus")?;
         // Observe the picker before reading logs, which can take more than one frame.
-        let picker_ms = if let Some((dup, x, y, expected)) = &mut probe {
-            let at = first_change(start, baseline.unwrap_or(*expected), || {
+        let picker_ms = if let Some((dup, x, y, _)) = &mut probe {
+            let base = baseline.ok_or("missing settled picker baseline")?;
+            let at = first_change(start, base, || {
                 ctx.pattern_shown()?;
                 dup.next(50, *x, *y)
             })?;
@@ -212,18 +308,38 @@ fn check_overlay(ctx: &Ctx, pid: u32) -> Result<isize, String> {
 
 // A pointer-only update has no presentation time. A queued picture may also
 // predate the final key press, even after draining the duplication session.
+// Returns the timestamp of the first detectable centre-pixel change out of `baseline` in
+// the bar's colour direction, confirmed by a later non-retreating frame (or after a quiet
+// poll when a single full-strength frame exceeds `PROBE_TOLERANCE`, e.g. animations off).
 fn first_change(
     start: i64,
-    baseline: [u8; 4],
+    baseline: PickerBaseline,
     mut next: impl FnMut() -> Result<Option<(i64, [u8; 4])>, String>,
 ) -> Result<i64, String> {
     let deadline = Instant::now() + wait::LIMIT;
+    let mut candidate: Option<(i64, i16)> = None;
     while Instant::now() < deadline {
-        if let Some((at, pixel)) = next()?
-            && at >= start
-            && picker_differs(pixel, baseline)
-        {
-            return Ok(at);
+        match next()? {
+            Some((at, pixel)) if at >= start => match baseline.bar_progress(pixel) {
+                Some(progress) => match candidate {
+                    Some((first_at, first_progress))
+                        if at > first_at && progress >= first_progress =>
+                    {
+                        return Ok(first_at);
+                    }
+                    Some((first_at, _)) if at == first_at => {}
+                    _ => candidate = Some((at, progress)),
+                },
+                None => candidate = None,
+            },
+            Some(_) => {}
+            None => {
+                if let Some((first_at, progress)) = candidate
+                    && progress > super::PROBE_TOLERANCE
+                {
+                    return Ok(first_at);
+                }
+            }
         }
     }
     Err("no changed frame at the picker bar".to_owned())
@@ -304,34 +420,130 @@ mod tests {
 
     #[test]
     fn picker_times_the_first_changed_picture_after_the_key() {
+        let light_zero = super::PickerBaseline::from_settled(
+            [0, 0, 0, 255],
+            [0, 0, 0],
+            [0, 0, 0],
+            super::PICKER_BAR_LIGHT,
+        );
         let mut frames = [
             None,
             Some((9, [255; 4])),
             Some((10, [0; 4])),
             Some((11, [1, 0, 0, 255])),
             Some((12, [3, 1, 3, 255])),
+            Some((13, [6, 4, 6, 255])),
             Some((14, [255; 4])),
         ]
         .into_iter();
         assert_eq!(
-            super::first_change(10, [0; 4], || Ok(frames.next().unwrap())),
+            super::first_change(10, light_zero, || Ok(frames.next().flatten())),
             Ok(12)
         );
         // Light+transparency Frame 1 at 240 Hz (t = 4.17 ms, opacity = 5%) changes the bar
-        // centre pixel by [5, 8, 6] (max_d = 8), which PROBE_TOLERANCE = 8 previously missed.
-        let mut light_frame1 = [
-            Some((10, [128, 60, 112, 255])),
+        // centre pixel by [5, 8, 6] (max_d = 8), confirmed by Frame 2 [11, 17, 13]: returns
+        // Frame 1's timestamp.
+        let pattern = [128, 60, 112, 255];
+        let light_base = super::PickerBaseline::from_settled(
+            pattern,
+            [128, 60, 112],
+            [128, 60, 112],
+            super::PICKER_BAR_LIGHT,
+        );
+        let mut light_frames = [
+            Some((10, pattern)),
             Some((11, [133, 68, 118, 255])),
+            Some((12, [139, 77, 125, 255])),
         ]
         .into_iter();
         assert_eq!(
-            super::first_change(10, [128, 60, 112, 255], || Ok(light_frame1.next().unwrap())),
+            super::first_change(10, light_base, || Ok(light_frames.next().flatten())),
+            Ok(11)
+        );
+        // Dark+transparency Frame 1 at 240 Hz changes the bar centre pixel by [-3, -1, -3],
+        // confirmed by Frame 2 [-5, -3, -4]: returns Frame 1's timestamp.
+        let dark_base = super::PickerBaseline::from_settled(
+            pattern,
+            [128, 60, 112],
+            [128, 60, 112],
+            super::PICKER_BAR_DARK,
+        );
+        let mut dark_frames = [
+            Some((10, pattern)),
+            Some((11, [125, 59, 109, 255])),
+            Some((12, [123, 57, 108, 255])),
+        ]
+        .into_iter();
+        assert_eq!(
+            super::first_change(10, dark_base, || Ok(dark_frames.next().flatten())),
+            Ok(11)
+        );
+        // Single full-strength frame (e.g. animations off) confirms after a quiet poll.
+        let mut instant_frames = [Some((11, [235, 221, 232, 255])), None].into_iter();
+        assert_eq!(
+            super::first_change(10, light_base, || Ok(instant_frames.next().flatten())),
             Ok(11)
         );
         assert_eq!(
-            super::first_change(10, [0; 4], || Err("lost".into())),
+            super::first_change(10, light_zero, || Err("lost".into())),
             Err("lost".into())
         );
+    }
+
+    #[test]
+    fn picker_rejects_return_to_pattern_colour_after_drifted_baseline() {
+        let expected = [128, 60, 112, 255];
+
+        // 1. Unstable pre-key baseline (drifting by >= 2 levels) is refused.
+        let mut unstable = [
+            Some((1, [128, 61, 112, 255])),
+            Some((2, [128, 59, 112, 255])),
+        ]
+        .into_iter();
+        assert!(
+            super::settle_picker_baseline(expected, super::PICKER_BAR_LIGHT, |_| {
+                Ok(unstable.next().flatten())
+            })
+            .is_err()
+        );
+
+        // 2. Stable drifted pre-key sample (128, 62, 112): post-key return to the pattern
+        // (128, 60, 112) must NOT win in Light OR Dark theme, nor may an unconfirmed
+        // single-frame glitch or wrong-direction shift.
+        for (target, glitch, wrong_dir, frame1, frame2) in [
+            (
+                super::PICKER_BAR_LIGHT,
+                [133, 68, 118, 255],
+                [122, 55, 106, 255],
+                [133, 68, 118, 255],
+                [139, 77, 125, 255],
+            ),
+            (
+                super::PICKER_BAR_DARK,
+                [125, 59, 109, 255],
+                [135, 68, 118, 255],
+                [125, 59, 109, 255],
+                [123, 57, 108, 255],
+            ),
+        ] {
+            let mut pre = [Some((1, [128, 62, 112, 255])), None].into_iter();
+            let base =
+                super::settle_picker_baseline(expected, target, |_| Ok(pre.next().flatten()))
+                    .expect("single clean sample followed by quiet poll settles");
+            let mut frames = [
+                Some((11, expected)),  // return to pattern colour: rejected
+                Some((12, wrong_dir)), // opposite direction: rejected
+                Some((13, glitch)),    // single-frame bump...
+                Some((14, expected)),  // ...followed by return to pattern: rejected
+                Some((15, frame1)),    // real bar frame 1 (candidate)
+                Some((16, frame2)),    // real bar frame 2 (confirms ts=15)
+            ]
+            .into_iter();
+            assert_eq!(
+                super::first_change(10, base, || Ok(frames.next().flatten())),
+                Ok(15)
+            );
+        }
     }
 
     #[test]
