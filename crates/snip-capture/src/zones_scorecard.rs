@@ -1261,9 +1261,25 @@ fn canvas() -> Layout {
     }
 }
 
+/// [`x_scrolled`] with posts that report no `article` role: each post is a plain `div`, as
+/// any feed cell without ARIA roles.
+fn x_no_role() -> Layout {
+    fn plain(node: &mut N) {
+        if node.group == Group::Article {
+            node.group = Group::Layout;
+        }
+        node.kids.iter_mut().for_each(plain);
+    }
+    let mut layout = x_scrolled();
+    layout.name = "x-no-role";
+    layout.roots.iter_mut().for_each(plain);
+    layout
+}
+
 fn layouts() -> Vec<Layout> {
     vec![
         x_scrolled(),
+        x_no_role(),
         x_top(),
         article_page(),
         electron(),

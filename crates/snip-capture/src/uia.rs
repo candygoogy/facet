@@ -422,11 +422,66 @@ pub(crate) fn parts_from_raw(
     include_groups: bool,
 ) -> Vec<Zone> {
     correct_host_bounds(raw, clip, children, scale);
+    if include_groups {
+        mark_feed_cells(raw);
+    }
     let mut parts = clip_parts_to_ancestors(clip, raw);
     if include_groups {
         filter_web_groups(&mut parts, scale);
     }
     parts
+}
+
+/// Feed cells that report no `article` role: three or more plain `div`s of one list (seen
+/// through wrappers without bounds), each directly under the one before with the same left
+/// and right edges, are posts. Only inside a Document; the group view only.
+fn mark_feed_cells(raw: &mut [RawPart]) {
+    // Per part: its nearest ancestor with bounds, whether it is in a Document, whether a
+    // skipped ancestor hides it.
+    let mut holder: Vec<Option<usize>> = Vec::with_capacity(raw.len());
+    let mut page = Vec::with_capacity(raw.len());
+    let mut hidden = Vec::with_capacity(raw.len());
+    let mut cells: Vec<(usize, i32, usize)> = Vec::new();
+    for (i, part) in raw.iter().enumerate() {
+        let parent = part.parent.filter(|&p| p < i);
+        let up = parent.and_then(|p| {
+            if raw[p].rect.is_empty() {
+                holder[p]
+            } else {
+                Some(p)
+            }
+        });
+        let gone = part.skip || parent.is_some_and(|p| hidden[p]);
+        holder.push(up);
+        page.push(part.control == 50_030 || parent.is_some_and(|p| page[p]));
+        hidden.push(gone);
+        if let Some(up) = up
+            && !gone
+            && page[up]
+            && part.control == LAYOUT_GROUP
+            && !part.rect.is_empty()
+        {
+            cells.push((up, part.rect.top, i));
+        }
+    }
+    cells.sort_unstable();
+    let near = |a: i32, b: i32| a.abs_diff(b) <= 1;
+    let mut start = 0;
+    while start < cells.len() {
+        let mut end = start + 1;
+        while end < cells.len() && cells[end].0 == cells[start].0 && {
+            let (a, b) = (raw[cells[end - 1].2].rect, raw[cells[end].2].rect);
+            near(a.left, b.left) && near(a.right, b.right) && near(a.bottom, b.top)
+        } {
+            end += 1;
+        }
+        if end - start >= 3 {
+            for &(_, _, i) in &cells[start..end] {
+                raw[i].control = ARTICLE_GROUP;
+            }
+        }
+        start = end;
+    }
 }
 
 /// Which Group `elem` is: [`ARTICLE_GROUP`] for the ARIA role `article`,
@@ -893,6 +948,41 @@ mod tests {
         let mut parts = vec![document, card, label, button, toolbar];
         filter_web_groups(&mut parts, 150);
         assert_eq!(parts, [document, card, button, toolbar]);
+    }
+
+    #[test]
+    fn three_plain_cells_stacked_in_one_feed_list_count_as_posts() {
+        let part = |l, t, r, b, parent, control| RawPart {
+            rect: Rect {
+                left: l,
+                top: t,
+                right: r,
+                bottom: b,
+            },
+            parent,
+            control,
+            skip: false,
+        };
+        let feed = |cells: &[(i32, i32)]| {
+            let mut raw = vec![
+                part(0, 0, 1600, 1000, None, 50_030),
+                part(400, -900, 1000, 3000, Some(0), LAYOUT_GROUP),
+                // A wrapper without bounds around the first cell.
+                part(0, 0, 0, 0, Some(1), LAYOUT_GROUP),
+            ];
+            for (n, &(left, top)) in cells.iter().enumerate() {
+                let parent = if n == 0 { 2 } else { 1 };
+                raw.push(part(left, top, 1000, top + 200, Some(parent), LAYOUT_GROUP));
+            }
+            mark_feed_cells(&mut raw);
+            raw[3..].iter().map(|p| p.control).collect::<Vec<_>>()
+        };
+        let three = [(400, 0), (400, 200), (400, 400)];
+        assert_eq!(feed(&three), [ARTICLE_GROUP; 3]);
+        // Two cells, a gap, or another left edge: no feed.
+        assert_eq!(feed(&three[..2]), [LAYOUT_GROUP; 2]);
+        assert_eq!(feed(&[(400, 0), (400, 230), (400, 430)]), [LAYOUT_GROUP; 3]);
+        assert_eq!(feed(&[(400, 0), (420, 200), (400, 400)]), [LAYOUT_GROUP; 3]);
     }
 
     #[test]
