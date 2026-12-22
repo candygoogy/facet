@@ -142,6 +142,16 @@ html:not(.motion) .rail {display:none}
   .stage h2 {font-size:clamp(27px,min(8.7vw,5.6svh),54px)}
   .stage p {font-size:clamp(15px,3.8vw,19px);width:100%;margin-top:16px;max-width:29em;line-height:1.48}
 }
+@media (max-width:900px) and (orientation:portrait) {
+  /* The canvas reaches into the space short captions leave above it, under a mist
+     that motion.js moves with the camera. */
+  .visual canvas {top:-16%;height:116%;mask-image:linear-gradient(to right,transparent,#000 6%,#000 94%,transparent),linear-gradient(transparent,#000 8%,#000 96.5%,transparent)}
+  .visual .still,.visual .receipt {translate:0 calc(-1*var(--raise,0px))}
+  .visual.ready::after {
+    content:'';position:absolute;inset:0;transform:translateY(calc((var(--mist,.08) - 1)*100%));
+    background:linear-gradient(var(--bg) 70%,color-mix(in srgb,var(--bg) 90%,transparent) 76%,color-mix(in srgb,var(--bg) 50%,transparent) 85%,color-mix(in srgb,var(--bg) 10%,transparent) 94%,transparent)
+  }
+}
 @media (max-width:520px) and (max-height:650px), (max-width:370px) {
   .stage p {font-size:14px;margin-top:12px}
   .stage .links {margin-top:14px}

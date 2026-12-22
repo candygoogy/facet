@@ -475,15 +475,19 @@
       mesh.visible=a>.001;
       mesh.material.uniforms.reveal.value=a;
     };
+    let frameTop=0;
     function resize(){
-      const w=view.clientWidth,h=view.clientHeight;
+      const w=view.clientWidth,h=view.clientHeight,tall=canvas.clientHeight;
       if(!w||!h)return;
-      renderer.setPixelRatio(Math.min(2,devicePixelRatio,Math.sqrt(1850000/(w*h))));
-      renderer.setSize(w,h,false);
-      camera.aspect=w/h;
-      camera.updateProjectionMatrix();
+      renderer.setPixelRatio(Math.min(2,devicePixelRatio,Math.sqrt(1850000/(w*tall))));
+      renderer.setSize(w,tall,false);
+      // On phones the canvas reaches above the frame, into the space short captions
+      // leave. The camera frames the scene as before and shows more of it there.
+      frameTop=h-tall;
+      camera.setViewOffset(w,h,0,frameTop,w,tall);
     }
-    function draw(t) {
+    function draw(t,raise) {
+      if(camera.view)camera.view.offsetY=frameTop+raise;
       const a=ease(t,0,.29), dock=ease(t,.103,.293), rise=ease(t,.061,.274);
       const board=ease(t,.09,.235);
       const pull=cameraEase(t,.421,.632+pullExtra);
@@ -598,7 +602,7 @@
   const posters = ['shortcut','desk-board','desk-board','desk-map','map-selected','map-copied'];
   const widths = {shortcut:1612, 'desk-map':1590, 'map-selected':1690, 'map-copied':1690};
   const fills = [];
-  let positions, glide, lastFine = -Infinity;
+  let positions, raises, dip, glide, lastFine = -Infinity;
   let scene, pending = false, lost = false, frame, lastTime, active = -1;
   let start, end, distance, target = 0, progress = 0, velocity = 0;
   let offscreen = false;
@@ -608,7 +612,6 @@
     if (active !== index) {
       captions.forEach((el,i) => {
         el.inert = i !== index;
-        el.hidden = false;
       });
       steps.forEach((el,i) => {
         if (index === i) el.setAttribute('aria-current','step');
@@ -637,6 +640,22 @@
       fills[i] = fill;
       link.style.setProperty('--fill',fill);
     }
+  }
+
+  // On phones, the desk and the copied map sit midway between their caption and the
+  // links under the frame, not in a frame sized for the longest caption.
+  function raised(t) {
+    const [desk,select,copied] = raises;
+    // It dips while the monitor comes in, to bring the whole of it under the caption.
+    return desk*ease(t,.7,.9) - dip*(ease(t,.5,.66)-ease(t,.73,.9)) + (select-desk)*cameraEase(t,zoomStart,zoomEnd)
+      + (copied-select)*cameraEase(t,liftStart,liftEnd);
+  }
+  function measureRaises() {
+    for (const el of captions) el.hidden = false;
+    const room = view.querySelector('canvas').clientHeight - view.clientHeight;
+    dip = room*.35;
+    raises = captions.slice(3).map(el => Math.max(0, Math.min(room,
+      (view.offsetTop - el.offsetTop - el.offsetHeight - 20) / 2)));
   }
 
   function cancelGlide() {
@@ -706,9 +725,14 @@
     }
     const t = clamp(progress)*duration;
     caption(t);
+    const raise = raised(t);
+    view.style.setProperty('--raise',raise+'px');
+    // Where the mist over the top of the picture ends, down the frame. It thickens as
+    // the camera leaves the keys, so the monitor comes out of it instead of a cut edge.
+    view.style.setProperty('--mist',.08+.34*ease(t,.46,.6)-.62*ease(t,.67,.82));
     if (offscreen) return;
     if (scene) {
-      scene.draw(t);
+      scene.draw(t,raise);
       if (!view.classList.contains('ready')) view.classList.add('ready');
     }
     if (glide || progress!==target || velocity) frame=requestAnimationFrame(tick);
@@ -733,6 +757,7 @@
   }
   function measure() {
     const offset=Math.max(0,-parseFloat(getComputedStyle(stage).top)||0);
+    measureRaises();
     start=story.getBoundingClientRect().top+scrollY+offset;
     end=start-offset+story.offsetHeight;
     distance=Math.max(1,story.offsetHeight-stage.offsetHeight);
@@ -805,7 +830,8 @@
     addEventListener(type,cancelGlide);
   addEventListener('scroll',scroll,{passive:true});
   addEventListener('resize',measure);
-  new ResizeObserver(measure).observe(story);
+  const sizes = new ResizeObserver(measure);
+  for (const el of [story, ...captions]) sizes.observe(el);
   new MutationObserver(schedule).observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
   reduced.addEventListener('change',()=>{ cancelGlide(); measure(); load(); });
   measure();

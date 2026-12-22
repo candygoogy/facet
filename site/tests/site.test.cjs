@@ -175,6 +175,7 @@ test('the subset font covers every character the pages and scripts show', () => 
   const scripts = readdirSync(join(root, 'assets')).filter(name => name.endsWith('.js')).map(name => read('assets/' + name));
   const pages = ['index.html', 'how-we-tested.html'].map(name => read(name)
     .replace(/<(script|style|svg)\b[\s\S]*?<\/\1>/g, '').replace(/<[^>]+>/g, '')
+    .replace(/&#x([\da-f]+);/gi, (_, code) => String.fromCodePoint(parseInt(code, 16)))
     .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(code))
     .replace(/&(\w+);/g, (entity, name) => {
       const known = {nbsp:'\u00a0', amp:'&', lt:'<', gt:'>', quot:'"', apos:"'", middot:'\u00b7', rarr:'\u2192', copy:'\u00a9'};
@@ -280,6 +281,40 @@ for (const engine of [chromium, firefox, webkit]) {
       return [text.top - box('header').bottom, box('.visual').top - text.bottom];
     });
     for (const gap of space) assert.ok(gap > 10 && gap < 120, 'phone gap ' + gap);
+    // The 3D reaches into the space under a short caption, but not behind its text.
+    const reach = await page.evaluate(() => document.querySelector('.stage article:not([inert]) > :last-child').getBoundingClientRect().bottom
+      - document.querySelector('.visual canvas').getBoundingClientRect().top);
+    assert.ok(reach > -60 && reach < 8, 'canvas starts ' + reach);
+    // Its picture has the canvas's shape. A browser without WebGL keeps the still, in the
+    // same place.
+    if (await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2'))) {
+      await page.waitForSelector('.visual.ready', {state:'attached'});
+      const [drawn, shown] = await page.evaluate(() => {
+        const canvas = document.querySelector('.visual canvas');
+        return [canvas.width / canvas.height, canvas.clientWidth / canvas.clientHeight];
+      });
+      assert.ok(Math.abs(drawn - shown) < .01, 'drawn ' + drawn + ', shown ' + shown);
+    } else {
+      assert.ok(await page.locator('.still img').isVisible());
+    }
+    // The mist ends near the top of the frame over the keys and is above the canvas at the
+    // desk. The later steps sit midway between their caption and the end of the frame.
+    const settled = (mist, middle) => page.waitForFunction(([mist, middle]) => {
+      const box = el => el.getBoundingClientRect();
+      const view = document.querySelector('.visual'), frame = box(view);
+      const style = getComputedStyle(view), raise = parseFloat(style.getPropertyValue('--raise'));
+      const caption = box(document.querySelector('.stage article:not([inert])'));
+      const off = (caption.bottom + frame.bottom + 20) / 2 - (frame.top + frame.height / 2 - raise);
+      return Math.abs(style.getPropertyValue('--mist') - mist) < .001
+        && (middle ? raise > 5 && Math.abs(off) < 1 : raise === 0);
+    }, [mist, middle]);
+    await settled(.08, false);
+    await atStep('desk');
+    await settled(-.2, true);
+    await atStep('select');
+    await settled(-.2, true);
+    await atStep('press');
+    await settled(.08, false);
     await atStep('copied');
     await page.waitForSelector('.visual.copied');
 
@@ -368,12 +403,15 @@ for (const engine of [chromium, firefox, webkit]) {
 
     // Commands given while the full file is on its way decide where it starts.
     await page.setViewportSize({width:390, height:844});
-    for (const [demo, action, time] of [['markup', 'seek', 8.2], ['record', 'replay', 0]]) {
+    for (const [demo, action, time] of [['markup', 'seek', 8.2], ['record', 'replay', 0], ['extractor', 'seek at the first duration', 4.36]]) {
       await page.locator('[data-demo=' + demo + ']').click();
       await shows(demo + '-720', 0);
       await page.evaluate(() => { document.querySelector('video').currentTime = 3; });
       await shows(demo + '-720', 3);
-      await page.evaluate(action => document.querySelector('video').addEventListener('emptied', () => {
+      await page.evaluate(action => document.querySelector('video').addEventListener(action === 'seek at the first duration' ? 'durationchange' : 'emptied', function command() {
+        const video = document.querySelector('video');
+        if (action === 'seek at the first duration' && !video.readyState) return;
+        video.removeEventListener('durationchange', command);
         const seek = document.querySelector('.transport input');
         if (action === 'replay') {
           document.querySelector('.replay').click();
@@ -382,11 +420,66 @@ for (const engine of [chromium, firefox, webkit]) {
           seek.value = 800;
           seek.dispatchEvent(new Event('input'));
         }
-      }, {once:true}), action);
+        video.removeEventListener('emptied', command);
+      }), action);
       await page.locator('.expand').click();
       await shows(demo, time);
       await page.locator('.expand').click();
     }
+  });
+
+  test(engine.name() + ' plays on when the full demo fails, and waits for Play when both do', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:390,height:844}, deviceScaleFactor:3});
+    page.setDefaultTimeout(10000);
+    // Files whose name matches `broken` are missing. `asked` lists every file the player opens.
+    await page.addInitScript(() => {
+      window.broken = /\/zones\./;
+      window.asked = [];
+      const src = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+      Object.defineProperty(HTMLMediaElement.prototype, 'src', {...src, set(url) {
+        asked.push(url.replace(/.*\/|\.\w+$/g, ''));
+        src.set.call(this, broken.test(url) ? 'media/missing.mp4' : url);
+      }});
+    });
+    await page.goto(file('index.html'));
+    const breakFiles = pattern => page.evaluate(pattern => { broken = new RegExp(pattern); asked.length = 0; }, pattern);
+    const asked = () => page.evaluate(() => asked.splice(0));
+    const plays = (name, from) => page.waitForFunction(([name, from]) => {
+      const video = document.querySelector('video');
+      return video.currentSrc.includes('/' + name + '.') && !video.paused && video.currentTime > from && !document.querySelector('.frame');
+    }, [name, from]);
+    await page.evaluate(() => document.querySelector('#features').scrollIntoView({behavior:'instant'}));
+    await plays('zones-720', 1);
+    await page.locator('.expand').click();
+    await page.waitForFunction(() => asked.length === 3);
+    await plays('zones-720', 1);
+    assert.deepEqual(await asked(), ['zones-720', 'zones', 'zones-720']);
+    // Enlarging again asks for the full file once more.
+    await page.locator('.expand').click();
+    await breakFiles('never');
+    await page.locator('.expand').click();
+    await plays('zones', 1);
+
+    // In a large window, both files of the next demo are missing.
+    await page.locator('.expand').click();
+    await page.setViewportSize({width:1440, height:900});
+    await breakFiles('pin');
+    await page.locator('[data-demo=pin]').click();
+    await page.waitForFunction(() => asked.length === 2 && !document.querySelector('video').dataset.loaded && !document.querySelector('.frame'));
+    assert.deepEqual(await asked(), ['pin', 'pin-720']);
+    for (const width of [1430, 1420]) {
+      await page.setViewportSize({width, height:900});
+      await page.waitForTimeout(100);
+    }
+    assert.deepEqual(await asked(), []);
+    assert.deepEqual(await page.evaluate(() => [document.querySelector('.movie').getAttribute('aria-label'),
+      document.querySelector('.time').textContent, document.querySelector('.transport input').value]), ['Play demonstration', '', '0']);
+    await breakFiles('never');
+    await page.locator('.movie').click();
+    await plays('pin', .2);
+    assert.deepEqual(await asked(), ['pin']);
   });
 
   test(engine.name() + ' keeps the download section still as FAQ answers change', async t => {
@@ -419,42 +512,6 @@ for (const engine of [chromium, firefox, webkit]) {
     }
   });
 }
-
-test('the demo that already plays takes over when the full file fails', async t => {
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
-  const page = await browser.newPage({viewport:{width:390,height:844}, deviceScaleFactor:3, reducedMotion:'reduce'});
-  let broken = /zones\.\w+$/, refused = 0;
-  await page.route(/\/media\/\w+(-720)?\.(mp4|webm)$/, route => {
-    if (!broken.test(route.request().url())) return route.continue();
-    refused++;
-    return route.abort();
-  });
-  await page.goto(file('index.html'));
-  const plays = name => page.waitForFunction(name => {
-    const video = document.querySelector('video');
-    return new RegExp('/' + name + '\\.\\w+$').test(video.currentSrc) && !video.paused && video.currentTime > 1 && !document.querySelector('.frame');
-  }, name);
-  await page.locator('.movie').click();
-  await plays('zones-720');
-  await page.locator('.expand').click();
-  await page.waitForFunction(() => document.querySelector('video').currentSrc.includes('zones-720') && document.querySelector('video').readyState > 1);
-  await plays('zones-720');
-  assert.equal(refused, 1);
-  // Enlarging again asks once more.
-  await page.locator('.expand').click();
-  broken = /never/;
-  await page.locator('.expand').click();
-  await plays('zones');
-  await page.locator('.expand').click();
-  // With both files gone, the next Play starts over.
-  broken = /pin/;
-  await page.locator('[data-demo=pin]').click();
-  await page.waitForFunction(() => !document.querySelector('video').dataset.loaded);
-  broken = /never/;
-  await page.locator('.movie').click();
-  await plays('pin-720');
-});
 
 test('losing the GPU while the 3D is built keeps the still, and the 3D returns with it', async t => {
   const browser = await chromium.launch({channel:'chromium'});
