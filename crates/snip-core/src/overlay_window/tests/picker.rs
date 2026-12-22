@@ -1354,6 +1354,7 @@ fn picker_entrance_priority_waits_for_pending_desktop_focus_switch() {
     .as_bool()
     {
         dispatched = true;
+        // SAFETY: `msg` was just dequeued for our own hidden test window by `PeekMessageW`.
         unsafe { DispatchMessageW(&msg) };
     }
     assert!(
