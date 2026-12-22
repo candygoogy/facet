@@ -98,7 +98,8 @@ test('the first view stays light and every demo has both video formats', () => {
   // The mesh codec in motion.js keeps the 3D download near 1.4 MB. Repacking it
   // in the old delta format would more than double it.
   assert.ok(size('media/hardware.js') < 1.45 * 1024 * 1024);
-  assert.ok(size('media/hardware.js') + size('media/three.js') < 2 * 1024 * 1024);
+  // three.js is built without the shader chunks ShaderMaterial never uses.
+  assert.ok(size('media/three.js') < 450 * 1024);
   const demos = Array.from(read('index.html').matchAll(/data-demo="(\w+)"/g), m => m[1]);
   assert.equal(demos.length, 5);
   for (const name of demos) {
@@ -156,8 +157,9 @@ for (const engine of [chromium, firefox, webkit]) {
   });
 
   test(engine.name() + ' navigation, story, demos and comparison', async t => {
-    // On Windows the headless shell uses software WebGL. Use the actual GPU there.
-    const browser = await engine.launch({headless: engine !== chromium || process.platform !== 'win32'});
+    // The headless shell renders WebGL in software. Chromium's new headless
+    // mode uses the GPU where there is one, without opening a window.
+    const browser = await engine.launch(engine === chromium ? {channel:'chromium'} : {});
     t.after(() => browser.close());
     const page = await browser.newPage({ viewport: {width:440,height:956}, hasTouch:true });
     page.setDefaultTimeout(20000);
