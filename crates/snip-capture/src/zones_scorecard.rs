@@ -94,7 +94,7 @@ fn read_control(node: &N) -> u16 {
     match node.group {
         Group::Control => node.control,
         Group::Layout => snip_geometry::LAYOUT_GROUP,
-        Group::Article => snip_geometry::ARTICLE_GROUP,
+        Group::Article => 50_026,
     }
 }
 

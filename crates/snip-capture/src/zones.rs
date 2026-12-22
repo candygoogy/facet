@@ -6008,7 +6008,7 @@ mod tests {
             raw(Rect::default(), Some(0), 50_033),
             raw(overlap_btn, Some(2), 50_000),
         ];
-        let cold_host = snip_geometry::clip_parts_to_ancestors(window, &cold_raw);
+        let cold_host = snip_geometry::clip_parts_to_ancestors(window, &cold_raw, ZoneScale::new(100));
 
         // Conversely, an empty-bounds wrapper INSIDE the Document must still keep its
         // real WebView2 descendant inside the Document's subtree.
@@ -6020,7 +6020,7 @@ mod tests {
             raw(Rect::default(), Some(0), 50_033),
             raw(overlap_btn, Some(4), 50_000),
         ];
-        let warm_host = snip_geometry::clip_parts_to_ancestors(window, &warm_raw);
+        let warm_host = snip_geometry::clip_parts_to_ancestors(window, &warm_raw, ZoneScale::new(100));
 
         let t0 = Instant::now();
         let renderer = (hwnd_of(98), inset_area);

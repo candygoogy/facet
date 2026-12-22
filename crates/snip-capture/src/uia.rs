@@ -2,22 +2,20 @@
 //!
 //! Only `BoundingRectangle`, `ControlType` and `IsOffscreen` are read, in one cross-process
 //! call (`ElementFromHandleBuildCache` with `TreeScope_Subtree`); never names or values. The
-//! group view of browsers and the taskbar also reads `IsControlElement` and `AriaRole`, to
-//! tell a post and a plain layout wrapper from other Groups.
+//! group view of browsers also reads `IsControlElement`, to tell a plain layout wrapper
+//! from other Groups.
 //! Walking the cached tree preserves exact parent-child links so every part is clipped to
 //! every ancestor's bounding rectangle.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use snip_geometry::{
-    ARTICLE_GROUP, LAYOUT_GROUP, RawPart, Rect, Zone, clip_parts_to_ancestors, is_group,
-};
+use snip_geometry::{LAYOUT_GROUP, RawPart, Rect, Zone, ZoneScale, clip_parts_to_ancestors, is_group};
 use windows::Win32::Foundation::{E_ACCESSDENIED, HWND};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     AutomationElementMode_None, CUIAutomation8, IUIAutomation, IUIAutomation2,
-    IUIAutomationCacheRequest, IUIAutomationElement, TreeScope_Subtree, UIA_AriaRolePropertyId,
+    IUIAutomationCacheRequest, IUIAutomationElement, TreeScope_Subtree,
     UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_E_ELEMENTNOTAVAILABLE,
     UIA_E_TIMEOUT, UIA_GroupControlTypeId, UIA_IsControlElementPropertyId,
     UIA_IsOffscreenPropertyId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
@@ -156,12 +154,11 @@ impl Client {
             // hidden favourites bar is a non-control ToolBar: fetched, it hides
             // the stale bounds of its contents (see `clip_parts_to_ancestors`).
             let group_cache = cache.Clone()?;
-            // A page's plain `div`s are Groups outside the control view, and a post is a
-            // Group with the ARIA role `article` (`web_groups`). A cache request fetches its
-            // properties for every element it caches, so only Chromium reads ask for them.
+            // A page's plain `div`s are Groups outside the control view (`web_group`). A
+            // cache request fetches its properties for every element it caches, so only
+            // Chromium reads ask for it.
             let page_cache = cache.Clone()?;
             page_cache.AddProperty(UIA_IsControlElementPropertyId)?;
-            page_cache.AddProperty(UIA_AriaRolePropertyId)?;
             let group = uia.CreatePropertyCondition(
                 UIA_ControlTypePropertyId,
                 &UIA_GroupControlTypeId.0.into(),
@@ -292,6 +289,7 @@ impl Client {
                 page,
                 cached_children,
                 |e| cached_part(e, groups),
+                shows_a_child,
                 || Instant::now() >= deadline,
             )
         })();
@@ -316,11 +314,17 @@ impl Client {
 
 /// The parts under `root`'s cached subtree in pre-order with their parents, at most
 /// [`MAX_ELEMENTS`]; offscreen parts and tooltips are left out with their subtrees.
+///
+/// An offscreen part one of whose first [`PEEK`] children is on screen (`shown`, which
+/// spends a visit per child it looks at) stays as a wrapper without bounds: Chromium calls
+/// a `body` one viewport tall offscreen once the page scrolls past it, while the content
+/// that overflows it is in view.
 fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
     root: &T,
     page: Option<Rect>,
     children: impl Fn(&T) -> Option<I>,
     read: impl Fn(&T) -> Option<(u16, Rect)>,
+    shown: impl Fn(&T, &mut usize) -> bool,
     mut expired: impl FnMut() -> bool,
 ) -> Result<Snapshot<RawPart>, ReadError> {
     if expired() {
@@ -349,7 +353,12 @@ fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
             continue;
         };
         let parent = *parent;
-        let Some((control, rect)) = read(&elem) else {
+        let Some((control, rect)) = read(&elem).or_else(|| {
+            let mut looked = 0;
+            let shows = shown(&elem, &mut looked);
+            visits += looked;
+            shows.then_some((0, Rect::default()))
+        }) else {
             continue;
         };
         let idx = raw.len();
@@ -376,6 +385,26 @@ fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
     Ok(Snapshot {
         parts: raw,
         truncated: !stack.is_empty(),
+    })
+}
+
+/// How many children of an offscreen part [`walk`] looks at for one on screen.
+const PEEK: usize = 16;
+
+/// Whether offscreen `elem` has one of its first [`PEEK`] children on screen; `looked`
+/// counts the children read.
+fn shows_a_child(elem: &IUIAutomationElement, looked: &mut usize) -> bool {
+    // SAFETY: cached reads stay in this process on the same MTA thread.
+    if !unsafe { elem.CachedIsOffscreen() }.is_ok_and(|b| b.as_bool()) {
+        return false;
+    }
+    let Some(kids) = cached_children(elem) else {
+        return false;
+    };
+    kids.take(PEEK).any(|kid| {
+        *looked += 1;
+        // SAFETY: as above.
+        kid.is_some_and(|k| unsafe { k.CachedIsOffscreen() }.is_ok_and(|b| !b.as_bool()))
     })
 }
 
@@ -422,31 +451,17 @@ pub(crate) fn parts_from_raw(
     include_groups: bool,
 ) -> Vec<Zone> {
     correct_host_bounds(raw, clip, children, scale);
-    let mut parts = clip_parts_to_ancestors(clip, raw);
+    let mut parts = clip_parts_to_ancestors(clip, raw, ZoneScale::new(scale));
     if include_groups {
         filter_web_groups(&mut parts, scale);
     }
     parts
 }
 
-/// Which Group `elem` is: [`ARTICLE_GROUP`] for the ARIA role `article`,
-/// [`LAYOUT_GROUP`] outside the control view, else a plain Group. Only for the group
-/// view, which caches the two properties.
+/// Which Group `elem` is: [`LAYOUT_GROUP`] outside the control view, else a plain Group.
+/// Only for the group view, which caches `IsControlElement`.
 fn web_group(elem: &IUIAutomationElement) -> u16 {
-    const ARTICLE: &[u8] = b"article";
     // SAFETY: cached reads stay in this process on the same MTA thread.
-    let role = unsafe { elem.CachedAriaRole() };
-    let article = role.is_ok_and(|r| {
-        let r: &[u16] = &r;
-        r.len() == ARTICLE.len()
-            && r.iter()
-                .zip(ARTICLE)
-                .all(|(&c, &a)| c < 128 && (c as u8).to_ascii_lowercase() == a)
-    });
-    if article {
-        return ARTICLE_GROUP;
-    }
-    // SAFETY: as above.
     if unsafe { elem.CachedIsControlElement() }.is_ok_and(|b| !b.as_bool()) {
         return LAYOUT_GROUP;
     }
@@ -558,13 +573,14 @@ impl Client {
     /// on offscreen parts, a 2 s time-out.
     pub(crate) fn probe_parts(&self, hwnd: HWND) -> windows::core::Result<Vec<ProbePart>> {
         use windows::Win32::UI::Accessibility::{
-            UIA_IsKeyboardFocusablePropertyId, UIA_LandmarkTypePropertyId,
+            UIA_AriaRolePropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_LandmarkTypePropertyId,
         };
         self.set_timeout_ms(2_000);
         // SAFETY: plain COM calls on the MTA thread that made the client; cached reads only.
         unsafe {
             let cache = self.page_cache.Clone()?;
             cache.AddProperty(UIA_IsKeyboardFocusablePropertyId)?;
+            cache.AddProperty(UIA_AriaRolePropertyId)?;
             cache.AddProperty(UIA_LandmarkTypePropertyId)?;
             let root = self.uia.ElementFromHandleBuildCache(hwnd, &cache)?;
             let mut out = Vec::new();
@@ -631,8 +647,8 @@ impl Client {
     }
 
     /// How long one read of `hwnd` takes with the browser group view, without and with
-    /// the control-element and ARIA role properties, in `rounds` interleaved pairs, in
-    /// microseconds, for the zone probe.
+    /// the control-element property, in `rounds` interleaved pairs, in microseconds, for
+    /// the zone probe.
     pub(crate) fn probe_read_times(&self, hwnd: HWND, rounds: usize) -> (Vec<u128>, Vec<u128>) {
         self.set_timeout_ms(2_000);
         let with_role = &self.page_cache;
@@ -676,7 +692,7 @@ fn cached_children(
 mod tests {
     use super::*;
     use crate::fixtures::rect;
-    use snip_geometry::ZoneKind;
+    use snip_geometry::{ITEM_GROUP, ZoneKind};
 
     #[test]
     fn remaining_timeout_ms_uses_remaining_budget_and_rejects_expired_deadline() {
@@ -766,7 +782,7 @@ mod tests {
                 })
             };
             let read = |&i: &i32| (visible || i % 100 == 0).then_some((i as u16, Rect::default()));
-            let snapshot = walk(&0, None, children, read, || false).unwrap();
+            let snapshot = walk(&0, None, children, read, |_, _| false, || false).unwrap();
             assert!(
                 snapshot
                     .parts
@@ -780,7 +796,7 @@ mod tests {
             assert_eq!(fetched.get(), if visible { 4000 } else { 8000 });
             fetched.set(0);
             let mut checks = 0;
-            let late = walk(&0, None, children, read, || {
+            let late = walk(&0, None, children, read, |_, _| false, || {
                 checks += 1;
                 checks == 2
             });
@@ -805,6 +821,7 @@ mod tests {
                     })
                 },
                 |_| Some((1, Rect::default())),
+                |_, _| false,
                 || false,
             )
             .unwrap();
@@ -850,10 +867,10 @@ mod tests {
                 _ => (50_026, page),
             })
         };
-        let full = walk(&0, None, children, read, || false).unwrap().parts;
+        let full = walk(&0, None, children, read, |_, _| false, || false).unwrap().parts;
         assert_eq!(full.len(), MAX_ELEMENTS as usize);
         assert_eq!(full.last().unwrap().control, 50_026);
-        let browser = walk(&0, Some(page), children, read, || false).unwrap();
+        let browser = walk(&0, Some(page), children, read, |_, _| false, || false).unwrap();
         assert!(!browser.truncated);
         let browser = browser.parts;
         assert_eq!(browser.len(), 4);
@@ -907,9 +924,9 @@ mod tests {
         let bar = part(1, LAYOUT_GROUP, 1600, 120);
         let document = part(1, 50_030, 1600, 900);
         let wrapper = part(2, LAYOUT_GROUP, 1600, 900);
-        let post = part(3, ARTICLE_GROUP, 600, 300);
+        let post = part(3, ITEM_GROUP, 600, 300);
         let line = part(4, LAYOUT_GROUP, 500, 20);
-        let after = part(1, ARTICLE_GROUP, 300, 300);
+        let after = part(1, ITEM_GROUP, 300, 300);
         let mut parts = vec![bar, document, wrapper, post, line, after];
         filter_web_groups(&mut parts, 100);
         let plain = |z: Zone| Zone {
@@ -950,7 +967,10 @@ mod tests {
         let frame = rect(-1910, 316, -174, 1263);
         let mut raw = [pane, content];
         correct_host_bounds(&mut raw, frame, &[child], 150);
-        assert_eq!(clip_parts_to_ancestors(frame, &raw)[1].rect, body);
+        assert_eq!(
+            clip_parts_to_ancestors(frame, &raw, ZoneScale::new(150))[1].rect,
+            body
+        );
         for (root, scale) in [
             (pane, 125),
             (
