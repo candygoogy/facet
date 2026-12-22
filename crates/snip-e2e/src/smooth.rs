@@ -446,11 +446,11 @@ pub const CROSSING_NEAR_MS: f64 = 2.0;
 /// [`TRACE_NEAR`] refreshes of the gap, the first hover present or layer commit after `a`
 /// (the one ending the gap) follows the window's last hover frame at or before `a` with none
 /// in between, that last frame carries positive trace evidence (`HoverFrame::idle_at`) that
-/// no further CPU frame or compositor-run animation was due by `a` (within one refresh for
-/// final-pixel/vblank rounding; older traces without `idle_qpc` stay counted), the closing
-/// frame brought a new highlight target (`HoverFrame::highlight`), came within
-/// [`CROSSING_NEAR_MS`] of one of `crossings` (the pointer crossing a traced target boundary
-/// or fallback panel edge, ms) that is later than that last frame, and lies at most 1.5
+/// no further CPU frame or compositor-run animation was due after `a` (older traces without
+/// `idle_qpc` stay counted), the closing frame brought a new highlight target
+/// (`HoverFrame::highlight`), came within [`CROSSING_NEAR_MS`] of the first of `crossings`
+/// (the pointer crossing a traced target boundary or fallback panel edge, ms) later than that
+/// last frame, so no earlier crossing went unanswered, and lies at most 1.5
 /// refreshes before `b` (shown at the refresh after it). Every window that submitted a hover
 /// frame in the gap must show this, and at least one must; false without a trace near the gap.
 pub fn nothing_due(
@@ -485,14 +485,16 @@ pub fn nothing_due(
         };
         // Positive evidence that nothing was due when the gap began: the previous frame must
         // record `idle_at` (no further CPU frame due) and any compositor-run animation it
-        // started must have finished by `a` (within one refresh). Older traces (`None`) and
-        // mid-flight stalls (`None` or `idle_at > a + refresh`) stay counted.
-        if !last.idle_at.is_some_and(|t| t <= a + refresh) {
+        // started must have finished by `a`. Older traces and mid-flight stalls stay counted.
+        if !last.idle_at.is_some_and(|t| t <= a) {
             return false;
         }
         let answered = crossings
             .iter()
-            .any(|&c| c > last.at && (close.at - c).abs() <= CROSSING_NEAR_MS);
+            .copied()
+            .filter(|&c| c > last.at)
+            .min_by(f64::total_cmp)
+            .is_some_and(|c| (close.at - c).abs() <= CROSSING_NEAR_MS);
         if !answered || b - close.at > 1.5 * refresh {
             return false;
         }
@@ -2336,6 +2338,16 @@ mod tests {
             judged(&frames(None, false), &[close - 1.2]),
             (0, false, vec![])
         );
+        // An earlier crossing in the quiet went unanswered (out of one window, then into the
+        // next): counted, however close the later one is.
+        assert_eq!(
+            judged(&frames(None, true), &[close - 1.2, a + 1.0]),
+            (0, false, vec![])
+        );
+        // A fade still had a moment to run when the gap began: counted.
+        let mut fading = frames(None, true);
+        fading[0][10].idle_at = Some(a + 0.5 * p);
+        assert_eq!(judged(&fading, &[close - 1.2]), (0, false, vec![]));
         // It left 5 ms before: snip was slow to answer, counted.
         assert_eq!(
             judged(&frames(None, true), &[close - 5.0]),
@@ -2404,8 +2416,8 @@ mod tests {
         assert_eq!(pc.late_after_at, vec![11]);
         assert_eq!(pc.excuse_nothing_due(&times, &[crossing], &hover, p), 1);
         assert!(pc.passes());
-        // Compositor-run entrance finished by `a` (`idle_qpc == a`) also proves nothing was due.
-        let comp_done: Vec<Vec<HoverFrame>> = build_trace(true, Some(a))
+        // Compositor-run entrance finished just before `a` also proves nothing was due.
+        let comp_done: Vec<Vec<HoverFrame>> = build_trace(true, Some(a - 0.1))
             .iter()
             .flat_map(|s| s.hover_frames(to_ms))
             .collect();
