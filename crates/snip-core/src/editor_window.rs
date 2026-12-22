@@ -486,8 +486,9 @@ struct Answers {
     list: Mutex<Vec<(bool, bool)>>,
     /// The recognitions finished and not yet read ([`State::text_sink`]).
     texts: Mutex<Vec<Done>>,
-    /// The saves done in the background and not yet read ([`State::save_to`]).
-    saves: Mutex<Vec<(SaveStarted, SaveOutcome)>>,
+    /// The saves done in the background and not yet read, oldest first, each with the
+    /// drawing it saved ([`State::drawing_key`]).
+    saves: Mutex<Vec<(u64, SaveOutcome)>>,
 }
 
 /// Whether a save waits for its file to be written ([`State::save_to`]).
@@ -497,15 +498,6 @@ enum Saving {
     Wait,
     /// Encoded and written on a thread of its own; the answer comes later.
     Background,
-}
-
-/// What a save's answer is matched with ([`State::saved`]).
-#[derive(Debug, Clone, Copy)]
-struct SaveStarted {
-    /// Counts the window's saves.
-    seq: u64,
-    /// The drawing it saved ([`State::drawing_key`]).
-    drawing: u64,
 }
 
 /// Scan text's highlights as [`Shown`] tells them apart.
@@ -791,9 +783,8 @@ struct State {
     closed: bool,
     opened: Instant,
     first_frame: Option<Duration>,
-    /// Saves started, and the newest whose answer set the file ([`State::saved`]).
-    saves_started: u64,
-    saves_applied: u64,
+    /// The newest background save's thread, which first waits for the one before it.
+    save_running: Option<std::thread::JoinHandle<()>>,
     /// Where the open's time went, for its log line: since `opened`, the window made, its
     /// target made, the picture on the device, the first frame painted (ms).
     open_steps: [f64; 4],
@@ -1281,8 +1272,7 @@ impl Editor {
             closed: false,
             opened,
             first_frame: None,
-            saves_started: 0,
-            saves_applied: 0,
+            save_running: None,
             open_steps: [window_ms, target_ms, image_ms, 0.0],
             #[cfg(test)]
             lose_paints: (0, 0),
@@ -1847,6 +1837,10 @@ impl Drop for Editor {
         let (hwnd, closed) = {
             let mut s = self.state.borrow_mut();
             s.cancel_foreground_helper();
+            // Core may end next: a file asked for is written first.
+            if let Some(running) = s.save_running.take() {
+                let _ = running.join();
+            }
             (s.hwnd, s.closed)
         };
         if !closed {
@@ -4529,16 +4523,7 @@ impl State {
         for done in texts {
             self.text_done(done);
         }
-        let saves: Vec<(SaveStarted, SaveOutcome)> = std::mem::take(
-            &mut *self
-                .answers
-                .saves
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        for (save, outcome) in saves {
-            self.saved(save, outcome);
-        }
+        self.read_saves();
         let answers: Vec<(bool, bool)> = std::mem::take(
             &mut *self
                 .answers
@@ -4562,6 +4547,31 @@ impl State {
                 }
             }
         }
+    }
+
+    /// Takes the background saves' answers; false when one of them failed.
+    fn read_saves(&mut self) -> bool {
+        let saves = std::mem::take(
+            &mut *self
+                .answers
+                .saves
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let mut all = true;
+        for (drawing, outcome) in saves {
+            all &= self.saved(drawing, outcome);
+        }
+        all
+    }
+
+    /// Waits for the background saves still running and takes their answers; false when one
+    /// of them failed.
+    fn finish_saves(&mut self) -> bool {
+        if let Some(running) = self.save_running.take() {
+            let _ = running.join();
+        }
+        self.read_saves()
     }
 
     /// "Save as" (: Ctrl+S): the dialog opens in the file's folder with its name, or
@@ -4602,7 +4612,8 @@ impl State {
 
     /// Saves the picture as it is now to `path`. Waiting (`how`), true once saved; in the
     /// background, the file is encoded and written on a thread of its own and its answer
-    /// comes through [`Answers::saves`] ([`State::saved`]): true once it is under way.
+    /// comes through [`Answers::saves`] ([`State::saved`]): true once it is under way. Saves
+    /// are written in the order asked for, so an older drawing never lands on a newer one.
     fn save_to(&mut self, path: PathBuf, format: ImageFormat, how: Saving) -> bool {
         let Some(b) = self.flattened() else {
             self.save_failed();
@@ -4613,17 +4624,23 @@ impl State {
             return false;
         };
         let (folder, name) = (folder.to_path_buf(), name.to_string_lossy().into_owned());
-        self.saves_started += 1;
-        let save = SaveStarted {
-            seq: self.saves_started,
-            drawing: self.drawing_key(),
-        };
+        let drawing = self.drawing_key();
         if how == Saving::Background {
             let answers = Arc::clone(&self.answers);
             let hwnd = self.hwnd.0 as isize;
             #[cfg(test)]
             let gate = self.save_gate.take();
+            // Shared, so it is still here to wait for should the thread not start.
+            let before = Arc::new(Mutex::new(self.save_running.take()));
+            let earlier = Arc::clone(&before);
             let job = move || {
+                let earlier = earlier
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(earlier) = earlier {
+                    let _ = earlier.join();
+                }
                 #[cfg(test)]
                 if let Some(gate) = gate {
                     let _ = gate.recv();
@@ -4638,7 +4655,7 @@ impl State {
                     .saves
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push((save, outcome));
+                    .push((drawing, outcome));
                 answers.pending.store(true, Ordering::Release);
                 // SAFETY: posting to a window handle is safe from any thread; a window gone
                 // meanwhile only makes the call fail (the file is written all the same).
@@ -4655,14 +4672,19 @@ impl State {
                 .name("snip-editor-save".into())
                 .spawn(job)
             {
-                Ok(_) => return true,
+                Ok(running) => {
+                    self.save_running = Some(running);
+                    return true;
+                }
                 // No thread: saved here, as before.
                 Err(e) => warn!("editor: no thread to save on, saving here: {e}"),
             }
+            self.save_running = before.lock().unwrap_or_else(PoisonError::into_inner).take();
             return self.save_to(path, format, Saving::Wait);
         }
+        self.finish_saves();
         let outcome = snip_output::auto_save(&b, &folder, &name, format);
-        self.saved(save, outcome)
+        self.saved(drawing, outcome)
     }
 
     /// A number naming the drawing's content: each object (by its stamp, which names its
@@ -4682,23 +4704,19 @@ impl State {
     }
 
     /// A save's answer: "File saved", the window's file and title, and the drawing marked
-    /// saved if it has not changed since the save took it; or the failure's toast. The file
-    /// and title follow the newest save started, should answers come out of order.
-    fn saved(&mut self, save: SaveStarted, outcome: SaveOutcome) -> bool {
+    /// saved if it is still `drawing`, the one the save took; or the failure's toast.
+    fn saved(&mut self, drawing: u64, outcome: SaveOutcome) -> bool {
         match outcome {
             SaveOutcome::Saved(saved) => {
                 info!("editor: saved");
                 self.show_toast(ToastKind::Done, "File saved".into());
-                if self.drawing_key() == save.drawing {
+                if self.drawing_key() == drawing {
                     self.markup.doc.mark_saved();
                 }
-                if save.seq >= self.saves_applied {
-                    self.saves_applied = save.seq;
-                    self.file = Some(saved);
-                    let title = HSTRING::from(window_title(self.file.as_deref()));
-                    // SAFETY: our window; the string lives through the call.
-                    let _ = unsafe { SetWindowTextW(self.hwnd, &title) };
-                }
+                self.file = Some(saved);
+                let title = HSTRING::from(window_title(self.file.as_deref()));
+                // SAFETY: our window; the string lives through the call.
+                let _ = unsafe { SetWindowTextW(self.hwnd, &title) };
                 true
             }
             SaveOutcome::NeedsOtherFolder { kind, .. } => {
@@ -4720,9 +4738,10 @@ impl State {
 
     /// The window's close button, Alt+F4: with unsaved changes, asks first (the question in
     /// the window, Windows' task dialog when its swap chain is lost); Save without a file
-    /// is Save as.
+    /// is Save as. A save still running is waited for first; should it fail, the window stays
+    /// open and says so.
     fn close_asked(&mut self) {
-        if self.asking() {
+        if self.asking() || !self.finish_saves() {
             return;
         }
         self.auto.note(self.markup.finish_label(true));
@@ -7389,6 +7408,100 @@ mod tests {
         answered(&e);
         assert_eq!(e.toast().as_deref(), Some("File saved"));
         assert!(e.is_modified(), "changed after the save took it");
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Saves of one window are written in the order they were asked for: an earlier, slower
+    /// one never lands on top of a later one's file.
+    #[test]
+    fn a_later_save_is_never_overwritten_by_an_earlier_one_still_running() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-save-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("picture.png");
+        let e = plain_editor(Some(file.clone()), false);
+        e.mark_modified_for_tests();
+        let (release, gate) = std::sync::mpsc::channel();
+        e.state.borrow_mut().save_gate = Some(gate);
+        assert!(e.state.borrow_mut().save_over_file(Saving::Background));
+        e.state
+            .borrow_mut()
+            .markup
+            .doc
+            .add(snip_draw::Object::Redaction(snip_draw::Redaction {
+                rect: RectF {
+                    left: 100.0,
+                    top: 50.0,
+                    right: 150.0,
+                    bottom: 90.0,
+                },
+            }));
+        // The first is let go only while the second is being saved.
+        let let_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            release.send(()).unwrap();
+        });
+        assert!(e.state.borrow_mut().save_over_file(Saving::Wait));
+        let_go.join().unwrap();
+        // Time for a first save that did not go first to land.
+        std::thread::sleep(Duration::from_millis(200));
+        e.state.borrow_mut().read_answers(true);
+        assert!(!e.is_modified());
+        let expected = dir.join("expected.png");
+        assert!(
+            e.state
+                .borrow_mut()
+                .save_to(expected.clone(), ImageFormat::Png, Saving::Wait)
+        );
+        assert!(
+            std::fs::read(&file).unwrap() == std::fs::read(&expected).unwrap(),
+            "the file has the older drawing"
+        );
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Closing right after Save waits for the file instead of asking about edits already on
+    /// their way to it, and a save that fails keeps the window open; an editor dropped as
+    /// Core ends waits for its save too.
+    #[test]
+    fn closing_waits_for_the_save_still_running() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-save-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let saving = |file: &Path| {
+            let e = plain_editor(Some(file.to_path_buf()), false);
+            e.mark_modified_for_tests();
+            let (release, gate) = std::sync::mpsc::channel();
+            e.state.borrow_mut().save_gate = Some(gate);
+            assert!(e.state.borrow_mut().save_over_file(Saving::Background));
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                let _ = release.send(());
+            });
+            e
+        };
+        let closed = dir.join("closed.png");
+        let e = saving(&closed);
+        send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
+        assert!(!e.is_open(), "closed with no question");
+        assert!(closed.exists());
+        let dropped = dir.join("dropped.png");
+        drop(saving(&dropped));
+        assert!(dropped.exists(), "written before Core ends");
+        // A file where the folder should be: the save fails.
+        let e = saving(&closed.join("never.png"));
+        send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
+        assert!(e.is_open() && !e.asking() && e.is_modified());
+        assert_eq!(
+            e.toast().as_deref(),
+            Some("Couldn\u{2019}t save that image")
+        );
         drop(e);
         let _ = std::fs::remove_dir_all(&dir);
     }
