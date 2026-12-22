@@ -47,7 +47,11 @@ pub const MIN_PART_PX: u32 = snip_geometry::MIN_ZONE_SIDE_PX;
 /// Which parts a snapshot needs. A browser upgrade already has the page.
 pub(crate) enum View {
     Controls,
+    /// The control view plus Groups and ToolBars (the taskbar's app strip).
     Groups,
+    /// [`View::Groups`] plus the two properties that tell a post and a layout `div` in a
+    /// web page: Chromium windows and their pages only.
+    Pages,
     Browser(Rect),
 }
 
@@ -92,9 +96,7 @@ pub(crate) struct Client {
     timeout_ms: TimeoutCache,
     cache: IUIAutomationCacheRequest,
     group_cache: IUIAutomationCacheRequest,
-    /// The group view without the two web properties, for the zone probe's timing.
-    #[cfg(test)]
-    lean_group_cache: IUIAutomationCacheRequest,
+    page_cache: IUIAutomationCacheRequest,
 }
 
 /// Remaining budget until `deadline` as a non-zero UIA timeout in milliseconds,
@@ -154,12 +156,12 @@ impl Client {
             // hidden favourites bar is a non-control ToolBar: fetched, it hides
             // the stale bounds of its contents (see `clip_parts_to_ancestors`).
             let group_cache = cache.Clone()?;
-            #[cfg(test)]
-            let lean_group_cache = cache.Clone()?;
             // A page's plain `div`s are Groups outside the control view, and a post is a
-            // Group with the ARIA role `article` (`web_groups`).
-            group_cache.AddProperty(UIA_IsControlElementPropertyId)?;
-            group_cache.AddProperty(UIA_AriaRolePropertyId)?;
+            // Group with the ARIA role `article` (`web_groups`). A cache request fetches its
+            // properties for every element it caches, so only Chromium reads ask for them.
+            let page_cache = cache.Clone()?;
+            page_cache.AddProperty(UIA_IsControlElementPropertyId)?;
+            page_cache.AddProperty(UIA_AriaRolePropertyId)?;
             let group = uia.CreatePropertyCondition(
                 UIA_ControlTypePropertyId,
                 &UIA_GroupControlTypeId.0.into(),
@@ -171,8 +173,7 @@ impl Client {
             let extra = uia.CreateOrCondition(&group, &toolbar)?;
             let group_view = uia.CreateOrCondition(&view, &extra)?;
             group_cache.SetTreeFilter(&group_view)?;
-            #[cfg(test)]
-            lean_group_cache.SetTreeFilter(&group_view)?;
+            page_cache.SetTreeFilter(&group_view)?;
             Ok(Client {
                 reads: None,
                 uia,
@@ -180,8 +181,7 @@ impl Client {
                 timeout_ms,
                 cache,
                 group_cache,
-                #[cfg(test)]
-                lean_group_cache,
+                page_cache,
             })
         }
     }
@@ -212,10 +212,10 @@ impl Client {
         deadline: Instant,
     ) -> Result<Snapshot<Zone>, ReadError> {
         let include_groups = !matches!(view, View::Controls);
-        let cache = if include_groups {
-            &self.group_cache
-        } else {
-            &self.cache
+        let cache = match view {
+            View::Controls => &self.cache,
+            View::Groups => &self.group_cache,
+            View::Pages | View::Browser(_) => &self.page_cache,
         };
         let page = match view {
             View::Browser(bounds) => Some(bounds),
@@ -286,7 +286,7 @@ impl Client {
                         ReadError::Unavailable
                     }
                 })?;
-            let groups = std::ptr::eq(cache, &self.group_cache);
+            let groups = std::ptr::eq(cache, &self.page_cache);
             walk(
                 &root,
                 page,
@@ -563,7 +563,7 @@ impl Client {
         self.set_timeout_ms(2_000);
         // SAFETY: plain COM calls on the MTA thread that made the client; cached reads only.
         unsafe {
-            let cache = self.group_cache.Clone()?;
+            let cache = self.page_cache.Clone()?;
             cache.AddProperty(UIA_IsKeyboardFocusablePropertyId)?;
             cache.AddProperty(UIA_LandmarkTypePropertyId)?;
             let root = self.uia.ElementFromHandleBuildCache(hwnd, &cache)?;
@@ -635,7 +635,7 @@ impl Client {
     /// microseconds, for the zone probe.
     pub(crate) fn probe_read_times(&self, hwnd: HWND, rounds: usize) -> (Vec<u128>, Vec<u128>) {
         self.set_timeout_ms(2_000);
-        let with_role = &self.group_cache;
+        let with_role = &self.page_cache;
         let time = |cache: &IUIAutomationCacheRequest| {
             let start = Instant::now();
             // SAFETY: as above; the element is dropped at once.
@@ -646,10 +646,10 @@ impl Client {
         for i in 0..rounds {
             // Alternate which goes first so neither always reads a warm provider.
             let (a, b) = if i % 2 == 0 {
-                (time(&self.lean_group_cache), time(with_role))
+                (time(&self.group_cache), time(with_role))
             } else {
                 let b = time(with_role);
-                (time(&self.lean_group_cache), b)
+                (time(&self.group_cache), b)
             };
             base.extend(a);
             role.extend(b);

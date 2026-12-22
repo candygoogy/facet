@@ -676,6 +676,16 @@ fn edge_controls(window: Rect, zones: impl Iterator<Item = Zone>) -> Option<Rect
     })
 }
 
+/// Which parts a whole-window read takes: the web properties only for Chromium, the
+/// Groups of the taskbar's app strip without them.
+fn view_of(kind: WindowKind) -> View {
+    match kind {
+        WindowKind::Chromium => View::Pages,
+        WindowKind::Taskbar => View::Groups,
+        WindowKind::Other => View::Controls,
+    }
+}
+
 // Native toolbars, sidebars or panels can be the only native parts of a drawn workspace,
 // wherever they sit: along one edge as before, or anywhere when they leave at least a third
 // of the window free in one piece for the drawing. A client-sized Image, Edit or Document
@@ -2068,7 +2078,7 @@ fn browser_page(
             clip.intersect(&area).ok_or(ReadError::Unavailable)?,
             &zones,
             scale,
-            View::Groups,
+            View::Pages,
             deadline,
         )?
         .parts;
@@ -2450,10 +2460,7 @@ where
 {
     let placement = placement.into();
     let scale = placement.scale;
-    let view = match kind {
-        WindowKind::Chromium | WindowKind::Taskbar => View::Groups,
-        WindowKind::Other => View::Controls,
-    };
+    let view = view_of(kind);
     let mut now = start;
     let mut host_failed = false;
     let top_parts = if now < deadline {
@@ -3817,7 +3824,7 @@ mod tests {
             deadline: Instant,
         ) -> Result<(ZoneTree, Rect, BrowserPage), ReadError> {
             let (renderer, area) = self.renderers[&job.id][0];
-            self.snapshot_one(renderer, area, &[], 100, View::Groups, deadline)?;
+            self.snapshot_one(renderer, area, &[], 100, View::Pages, deadline)?;
             Err(ReadError::Unavailable)
         }
     }
@@ -7333,6 +7340,13 @@ mod tests {
                 assert_eq!(default_hit(&tree, 500, 300), card);
             }
         }
+    }
+
+    #[test]
+    fn only_chromium_reads_ask_for_the_web_properties() {
+        assert!(matches!(view_of(WindowKind::Chromium), View::Pages));
+        assert!(matches!(view_of(WindowKind::Taskbar), View::Groups));
+        assert!(matches!(view_of(WindowKind::Other), View::Controls));
     }
 
     #[test]
