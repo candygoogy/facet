@@ -266,6 +266,153 @@ fn set_cursor_runs_before_first_frame_on_unfocused_open() {
 }
 
 #[test]
+fn full_screen_quick_markup_primes_edge_resize_shape_and_logs_it() {
+    thread_local! {
+        static CURSORS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    }
+    fn note_cursor(c: HCURSOR) {
+        CURSORS.with(|v| v.borrow_mut().push(c.0 as isize));
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.pointer_now = || Some(Point { x: 0, y: 180 });
+        state.apply_system_cursor = note_cursor;
+    }
+    CURSORS.with(|v| v.borrow_mut().clear());
+    show_grey(&mut overlay, &layout, Mode::FullScreen, true);
+    let size_we = system_cursor(Shape::SizeWe).unwrap().0 as isize;
+    let applied = CURSORS.with(|v| v.borrow().clone());
+    assert_eq!(
+        applied,
+        vec![size_we],
+        "Full Screen left edge with Quick markup must prime SizeWe once, not Arrow: {applied:?}"
+    );
+    assert_eq!(overlay.state.borrow().cursor_set.get(), Some(Shape::SizeWe));
+    assert_eq!(
+        overlay.state.borrow().shown_pointer,
+        Some(Some(Shape::SizeWe))
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn full_screen_quick_markup_over_control_sets_arrow_and_logs_it() {
+    thread_local! {
+        static PTR: Cell<Option<Point>> = const { Cell::new(None) };
+        static CURSORS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    }
+    fn note_cursor(c: HCURSOR) {
+        CURSORS.with(|v| v.borrow_mut().push(c.0 as isize));
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    // Probe once to get the exact capture-bar and placed Quick markup toolbar centres.
+    overlay.state.borrow_mut().pointer_now = || Some(Point { x: 100, y: 180 });
+    show_grey(&mut overlay, &layout, Mode::FullScreen, true);
+    let (bar_center, toolbar_center) = {
+        let st = overlay.state.borrow();
+        let s = st.session.as_ref().unwrap();
+        let center = |r: Rect| Point {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        };
+        (
+            center(s.bar.rect),
+            center(s.markup.shown_toolbar().unwrap().rect),
+        )
+    };
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+
+    let arrow = system_cursor(Shape::Arrow).unwrap().0 as isize;
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.pointer_now = || PTR.get();
+        state.apply_system_cursor = note_cursor;
+    }
+
+    // 1) Over the capture bar: Arrow primed directly, no duplicate call.
+    PTR.set(Some(bar_center));
+    CURSORS.with(|v| v.borrow_mut().clear());
+    show_grey(&mut overlay, &layout, Mode::FullScreen, true);
+    assert_eq!(CURSORS.with(|v| v.borrow().clone()), vec![arrow]);
+    assert_eq!(overlay.state.borrow().cursor_set.get(), Some(Shape::Arrow));
+    assert_eq!(
+        overlay.state.borrow().shown_pointer,
+        Some(Some(Shape::Arrow))
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+
+    // 2) Over where the Quick markup toolbar lands after Full Screen selects the monitor:
+    // final applied shape and shown log must both be Arrow.
+    PTR.set(Some(toolbar_center));
+    CURSORS.with(|v| v.borrow_mut().clear());
+    show_grey(&mut overlay, &layout, Mode::FullScreen, true);
+    assert_eq!(CURSORS.with(|v| v.borrow().last().copied()), Some(arrow));
+    assert_eq!(overlay.state.borrow().cursor_set.get(), Some(Shape::Arrow));
+    assert_eq!(
+        overlay.state.borrow().shown_pointer,
+        Some(Some(Shape::Arrow))
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+#[test]
+fn failed_initial_pointer_read_corrects_cursor_once_readable() {
+    thread_local! {
+        static CALLS: Cell<u32> = const { Cell::new(0) };
+        static CURSORS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    }
+    fn flaky_pointer() -> Option<Point> {
+        let n = CALLS.get();
+        CALLS.set(n + 1);
+        if n == 0 {
+            None
+        } else {
+            Some(Point { x: 100, y: 180 })
+        }
+    }
+    fn note_cursor(c: HCURSOR) {
+        CURSORS.with(|v| v.borrow_mut().push(c.0 as isize));
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.pointer_now = flaky_pointer;
+        state.apply_system_cursor = note_cursor;
+    }
+    CALLS.set(0);
+    CURSORS.with(|v| v.borrow_mut().clear());
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    let cross = system_cursor(Shape::Cross).unwrap().0 as isize;
+    assert_eq!(CURSORS.with(|v| v.borrow().last().copied()), Some(cross));
+    assert_eq!(overlay.state.borrow().cursor_set.get(), Some(Shape::Cross));
+    assert_eq!(
+        overlay.state.borrow().shown_pointer,
+        Some(Some(Shape::Cross))
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+
+    // When the pointer stays unreadable throughout show, Arrow stays applied and logged.
+    overlay.state.borrow_mut().pointer_now = || None;
+    CURSORS.with(|v| v.borrow_mut().clear());
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    let arrow = system_cursor(Shape::Arrow).unwrap().0 as isize;
+    assert_eq!(CURSORS.with(|v| v.borrow().clone()), vec![arrow]);
+    assert_eq!(overlay.state.borrow().cursor_set.get(), Some(Shape::Arrow));
+    assert_eq!(
+        overlay.state.borrow().shown_pointer,
+        Some(Some(Shape::Arrow))
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+#[test]
 fn default_unveil_waits_for_frame_drawn_even_after_clean_exit() {
     thread_local! {
         static DRAWN_CALLS: Cell<usize> = const { Cell::new(0) };

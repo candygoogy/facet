@@ -5123,17 +5123,16 @@ impl State {
         // and the switch went to the helper thread, for the log.
         let mut switch_at = showing;
         let (mut activated_in_show, mut fg_on_helper) = (false, false);
-        let mut primed_cursor = None;
         let mut set_cursor_ms = 0.0;
         if !deferred_show {
             // Prime this thread's cursor shape while the overlay windows are still hidden and
-            // before the helper foreground switch starts, so `SetCursor` never runs after
-            // `SetWindowPos` or concurrently with the helper's `AttachThreadInput` /
-            // `SetForegroundWindow` (suspected cause of 6 to 17 ms `set_cursor_ms` spikes in
-            // logs). Once Windows hands the pointer to the overlay, the thread queue already
-            // holds our shape, and `WM_SETCURSOR` updates it on subsequent moves.
+            // before the helper foreground switch starts, so `SetCursor` runs ahead of
+            // `SetWindowPos` and `foreground_on_helper` (suspected cause of 6 to 17 ms
+            // `set_cursor_ms` spikes in logs). Once Windows hands the pointer to the overlay,
+            // the thread queue already holds our shape, and `WM_SETCURSOR` updates it on
+            // subsequent moves.
             let cursor_at = Instant::now();
-            primed_cursor = self.set_cursor_at(cursor);
+            let _ = self.prime_initial_cursor(cursor, mode, reach);
             set_cursor_ms = snip_capture::ms(cursor_at.elapsed());
             let mut shell_anim = shell_before.and_then(|_| {
                 snip_win::suppress_client_area_animation().map(ShellAnimHold::while_dismissing)
@@ -5335,10 +5334,23 @@ impl State {
         {
             let present = self.presenting;
             let painted = presented.saturating_duration_since(paint_from);
+            // If the initial hit test could not settle before priming (for example a toolbar
+            // placed under a stationary pointer by `first_outcome`, or an initial pointer read
+            // that failed), make one narrow correction here only when the shape differs.
+            let final_cursor = cursor.or_else(|| (self.pointer_now)());
+            if let Some(shape) = self.shape_at(final_cursor)
+                && self.cursor_set.get() != Some(shape)
+            {
+                let fix_at = Instant::now();
+                let _ = self.apply_cursor(shape);
+                set_cursor_ms += snip_capture::ms(fix_at.elapsed());
+            }
             let bars_at = Instant::now();
             // The thread's cursor shape was primed before `SetWindowPos` and the foreground
-            // switch; its log line (two more pointer reads) waits for the posted bars message.
-            self.shown_pointer = Some(primed_cursor);
+            // switch (with at most one narrow correction above when needed); its log line
+            // (two more pointer reads) waits for the posted bars message and names the shape
+            // last applied.
+            self.shown_pointer = Some(self.cursor_set.get());
             // Now the windows show: made ahead, the menu's first frame and the toolbar's do
             // not wait for their backdrops. In live sessions defer this via a posted message
             // so Frame 1 and any immediate pointer input are never held up by bar warm-up.
@@ -9347,12 +9359,47 @@ impl State {
     /// Sets the pointer's shape for where it is (see [`pointer_shape`]) and returns it; `None`
     /// when the overlay is closed or the shape could not be loaded.
     fn set_cursor(&self) -> Option<Shape> {
-        self.set_cursor_at(cursor_pos())
+        self.set_cursor_at((self.pointer_now)())
     }
 
     /// Sets the pointer's shape for `p` without re-querying `GetCursorPos`.
     fn set_cursor_at(&self, p: Option<Point>) -> Option<Shape> {
         let shape = self.shape_at(p)?;
+        self.apply_cursor(shape)
+    }
+
+    /// Primes the thread cursor before `SetWindowPos`. For `Mode::FullScreen` sessions that
+    /// keep their selection standing (Quick markup, combined capture, or classic Record with
+    /// Start bar), resolves the monitor selection handle ahead of priming without mutating
+    /// `Session::selection` or changing copy, recording or focus order.
+    fn prime_initial_cursor(
+        &self,
+        cursor: Option<Point>,
+        mode: Mode,
+        reach: i32,
+    ) -> Option<Shape> {
+        let prospective_handle = (mode == Mode::FullScreen)
+            .then_some(cursor)
+            .flatten()
+            .and_then(|p| {
+                let s = self.session.as_ref()?;
+                let keeps = s.keeps_selection()
+                    || matches!(
+                        s.mode,
+                        SessionMode::Record {
+                            instant_record: false,
+                            ..
+                        }
+                    );
+                if !keeps || s.is_picker() || s.is_extractor() || s.selection.region().is_some() {
+                    return None;
+                }
+                let mut preview =
+                    Selection::new(Mode::FullScreen, self.layout.clone(), Vec::new(), reach);
+                preview.on_pointer(Pointer::Move(p));
+                preview.handle_at(p)
+            });
+        let shape = self.shape_at_with_handle(cursor, prospective_handle)?;
         self.apply_cursor(shape)
     }
 
@@ -9365,7 +9412,7 @@ impl State {
 
     /// The pointer's shape for where it is now, `None` when the overlay is closed.
     fn shape_here(&self) -> Option<Shape> {
-        self.shape_at(cursor_pos())
+        self.shape_at((self.pointer_now)())
     }
 
     /// Whether Scan text's (or Text extractor's) recognised words are currently shown and
@@ -9395,6 +9442,14 @@ impl State {
 
     /// The pointer's shape at `p` (`None`: unknown), `None` when the overlay is closed.
     fn shape_at(&self, p: Option<Point>) -> Option<Shape> {
+        self.shape_at_with_handle(p, None)
+    }
+
+    fn shape_at_with_handle(
+        &self,
+        p: Option<Point>,
+        prospective_handle: Option<Handle>,
+    ) -> Option<Shape> {
         use crate::markup::LabelCursor;
         let s = self.session.as_ref()?;
         if let Some(cursor) = s.markup.held_label_cursor() {
@@ -9407,7 +9462,7 @@ impl State {
         let handle = if on_controls || s.is_picker() {
             None
         } else {
-            p.and_then(|p| s.selection.handle_at(p))
+            prospective_handle.or_else(|| p.and_then(|p| s.selection.handle_at(p)))
         };
         // With a drawing tool the inside of the selection draws: the arrow shows where ink
         // lands (its tip). With something drawn the inside does not move: the arrow too.
@@ -9456,7 +9511,7 @@ impl State {
         if s.press.is_some() {
             return;
         }
-        let Some(p) = s.last_pointer.or_else(cursor_pos) else {
+        let Some(p) = s.last_pointer.or_else(self.pointer_now) else {
             return;
         };
         let Some(shape) = self.shape_at(Some(p)) else {
