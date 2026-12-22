@@ -762,10 +762,10 @@
       const gl=canvas.getContext('webgl2',{alpha:true,antialias:true,powerPreference:'high-performance'});
       if (!gl) return;
       await Promise.all([
-        // These scripts are cached for an hour. Version the mesh layout and
-        // matching renderer together so a returning visitor gets both updates.
-        window.FacetThree || script('media/three.js?v=3'),
-        window.facetHardware || script('media/hardware.js?v=3')
+        // The build renames both by content, so this file always gets the mesh
+        // layout and the renderer it was written for.
+        window.FacetThree || script('media/three.js'),
+        window.facetHardware || script('media/hardware.js')
       ]);
       if (gl.isContextLost() || reduced.matches) return;
       scene=await createScene(gl);

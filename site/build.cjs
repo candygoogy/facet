@@ -5,10 +5,11 @@ const {mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync} = require('n
 const {dirname, join} = require('node:path');
 const read = file => readFileSync(join(__dirname, file), 'utf8');
 
-// Files that only the pages and the stylesheet refer to get a name made from
-// their content, so they can be cached for a year. Scripts refer to everything
-// else in media/ by its plain name, which stays revalidated.
-const fingerprinted = ['common.js', 'site.js', 'motion.js', 'media/manrope.woff2', 'media/facet.png', 'media/facet.ico'];
+// These files get a name made from their content, so they can be cached for a year.
+// motion.js names the two 3D scripts, so it comes after them. Scripts refer to
+// everything else in media/ by its plain name, which stays revalidated.
+const fingerprinted = ['media/three.js', 'media/hardware.js', 'common.js', 'site.js', 'motion.js',
+  'media/manrope.woff2', 'media/facet.png', 'media/facet.ico'];
 
 function releaseData(readme, published) {
   let release, sizeLabel = '';
@@ -89,7 +90,7 @@ function fingerprint(path, bytes) {
 
 // Replace every quoted or url() reference to a file and count the replacements.
 function relink(text, from, to, used) {
-  const pattern = new RegExp('(["(])' + from.replace(/[.]/g, '\\.') + '(?=[")])', 'g');
+  const pattern = new RegExp('(["\'(])' + from.replace(/[.]/g, '\\.') + '(?=["\')])', 'g');
   return text.replace(pattern, (_, quote) => {
     used.add(from);
     return quote + to;
@@ -119,16 +120,21 @@ function site(readme, published) {
     files.set(path, readFileSync(join(pub, path)));
   }
   const renamed = new Map();
+  const used = new Set();
   for (const path of fingerprinted) {
-    const bytes = files.get(path);
+    let bytes = files.get(path);
     if (!bytes) throw Error('Missing ' + path);
+    if (path === 'motion.js') {
+      let text = bytes.toString('utf8');
+      for (const [from, to] of renamed) text = relink(text, from, to, used);
+      bytes = Buffer.from(text);
+    }
     files.delete(path);
     renamed.set(path, fingerprint(path, bytes));
     files.set(renamed.get(path), bytes);
   }
   // The stylesheet goes into each page, one request fewer before the first paint.
   // The content security policy allows the block by its hash.
-  const used = new Set();
   const font = 'media/manrope.woff2';
   const css = relink(files.get('style.css').toString('utf8'), font, renamed.get(font), used).replaceAll('\r\n', '\n').trimEnd();
   files.delete('style.css');

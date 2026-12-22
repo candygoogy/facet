@@ -98,11 +98,14 @@ test('the first view stays light and every demo has both video formats', () => {
   const initial = ['index.html', ...new Set(fingerprinted), 'media/shortcut.webp','media/zones.webp'];
   assert.ok(initial.some(path => path.endsWith('.woff2')) && initial.filter(path => path.endsWith('.js')).length === 3);
   assert.ok(initial.reduce((n, path) => n + size(path), 0) < 400 * 1024);
+  // motion.js loads the 3D by the names the build gave it.
+  const motion = read(fingerprinted.find(path => path.startsWith('assets/motion.')));
+  const [three, hardware] = Array.from(motion.matchAll(/script\('(assets\/(?:three|hardware)\.[0-9a-f]{10}\.js)'\)/g), m => m[1]);
   // The mesh codec in motion.js keeps the 3D download near 1.4 MB. Repacking it
   // in the old delta format would more than double it.
-  assert.ok(size('media/hardware.js') < 1.45 * 1024 * 1024);
+  assert.ok(size(hardware) < 1.45 * 1024 * 1024);
   // three.js is built without the shader chunks ShaderMaterial never uses.
-  assert.ok(size('media/three.js') < 450 * 1024);
+  assert.ok(size(three) < 450 * 1024);
   const demos = Array.from(read('index.html').matchAll(/data-demo="(\w+)"/g), m => m[1]);
   assert.equal(demos.length, 5);
   for (const name of demos) {
@@ -378,5 +381,5 @@ test('reduced motion skips the 3D bundle and autoplay', async t => {
   await page.locator('nav a[href="#features"]').click();
   await page.locator('video').waitFor();
   assert.ok(await page.locator('video').evaluate(el => el.paused));
-  assert.deepEqual(requests.filter(u => /\/(hardware|three)\.js$/.test(new URL(u).pathname)), []);
+  assert.deepEqual(requests.filter(u => /\/(hardware|three)\./.test(new URL(u).pathname)), []);
 });
