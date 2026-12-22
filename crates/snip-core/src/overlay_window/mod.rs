@@ -5115,12 +5115,11 @@ impl State {
         let mut set_cursor_ms = 0.0;
         if !deferred_show {
             // Prime this thread's cursor shape while the overlay windows are still hidden and
-            // before the helper foreground switch starts. Once a window is shown under the
-            // pointer, `SetCursor` can trigger a synchronous display-driver cursor update
-            // (`GreSetPointer`) and contend with `AttachThreadInput`/`SetForegroundWindow` on
-            // the win32k input queue (6 to 17 ms UI-thread stalls). Primed here, Windows shows
-            // our shape as soon as it hands the pointer to the overlay, and `WM_SETCURSOR`
-            // updates it on any subsequent move.
+            // before the helper foreground switch starts, so `SetCursor` never runs after
+            // `SetWindowPos` or concurrently with the helper's `AttachThreadInput` /
+            // `SetForegroundWindow` (suspected cause of 6 to 17 ms `set_cursor_ms` spikes in
+            // logs). Once Windows hands the pointer to the overlay, the thread queue already
+            // holds our shape, and `WM_SETCURSOR` updates it on subsequent moves.
             let cursor_at = Instant::now();
             primed_cursor = self.set_cursor_at(cursor);
             set_cursor_ms = snip_capture::ms(cursor_at.elapsed());
