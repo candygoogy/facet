@@ -51,6 +51,10 @@ pub const DEFAULT_LEVEL_SIDE_DIP: u32 = 20;
 /// scale (`SM_CYMENU` less its bottom line).
 pub const BAR_LEVEL_SIDE_DIP: u32 = 16;
 
+/// The smallest side, in DIP, of a web Group a page reader keeps as a zone: smaller ones
+/// are a page's text runs and spacers, not targets.
+pub const WEB_GROUP_SIDE_DIP: u32 = 48;
+
 /// A 32 × 32 DIP action, such as a browser toolbar button, can light.
 pub const DEFAULT_LEVEL_AREA_DIP2: u64 = 1_024;
 /// Keep small images and decorative containers on the wheel.
@@ -94,6 +98,8 @@ pub struct ZoneScale {
     /// [`DEFAULT_LEVEL_AREA_DIP2`], rounded up.
     default_area_px: u64,
     content_area_px: u64,
+    /// [`WEB_GROUP_SIDE_DIP`], rounded up.
+    group_side_px: u32,
 }
 
 impl ZoneScale {
@@ -111,6 +117,7 @@ impl ZoneScale {
             bar_side_px: (BAR_LEVEL_SIDE_DIP as u64 * s).div_ceil(100) as u32,
             default_area_px: (DEFAULT_LEVEL_AREA_DIP2 * s * s).div_ceil(100 * 100),
             content_area_px: (CONTENT_AREA_DIP2 * s * s).div_ceil(100 * 100),
+            group_side_px: (WEB_GROUP_SIDE_DIP as u64 * s).div_ceil(100) as u32,
         }
     }
 
@@ -118,6 +125,12 @@ impl ZoneScale {
     /// that touch.
     pub fn step_px(&self) -> u32 {
         self.min_side_px.div_ceil(MIN_LEVEL_SIDE_DIP)
+    }
+
+    /// True when a web Group of bounds `r` is kept as a zone: at least
+    /// [`WEB_GROUP_SIDE_DIP`] on each side.
+    pub fn group_kept(&self, r: &Rect) -> bool {
+        r.width().min(r.height()) >= self.group_side_px
     }
 
     /// True when `r` may be a level below the window: at least [`MIN_LEVEL_SIDE_DIP`] on
@@ -220,13 +233,18 @@ fn is_bar(control: u16) -> bool {
 ///   visible top, or its bottom past the page's) is cut to below the band with its
 ///   contents, or dropped when wholly under it. A layer that fits in view (a sheet, a menu,
 ///   a popup) and a dialog (a Window) stay on top, so their controls stay reachable.
+/// - **What a dialog covering the page hides.** A dialog (a Window) over the whole visible
+///   page is a modal layer (a consent wall): what came before it in the page is under it
+///   and is dropped, so the page behind does not light through.
 /// - **Items of a repeating list** ([`ITEM_GROUP`]): see [`items_of`].
 pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScale) -> Vec<Zone> {
     if root_clip.is_empty() || raw.is_empty() {
         return Vec::new();
     }
     let mut clips: Vec<Clip> = Vec::with_capacity(raw.len());
-    let mut out = Vec::with_capacity(raw.len());
+    let mut out: Vec<Zone> = Vec::with_capacity(raw.len());
+    // Per part: where it went in `out`, if it was emitted.
+    let mut at_out: Vec<Option<usize>> = Vec::with_capacity(raw.len());
     let item = items_of(raw, scale);
     let none = Rect::default();
     // Rounding can leave edges that touch one pixel apart per 100 % of scale.
@@ -244,10 +262,12 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
             depth: parent_clip.depth,
             raw_depth: parent_clip.raw_depth.saturating_add(1),
             page: parent_clip.page,
+            page_start: parent_clip.page_start,
             band: None,
         };
         if part.skip || pclip.is_empty() {
             clips.push(clip);
+            at_out.push(None);
             continue;
         }
         if part.rect.is_empty() {
@@ -258,14 +278,17 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
                 clip.band = parent_clip.band;
             }
             clips.push(clip);
+            at_out.push(None);
             continue;
         }
         let Some(mut rect) = part.rect.intersect(&pclip) else {
             clips.push(clip);
+            at_out.push(None);
             continue;
         };
         if part.control == 50_030 {
             clip.page = Some(rect);
+            clip.page_start = out.len() + usize::from(zone_large_enough(&rect));
         }
         if let Some(page) = parent_clip.page
             && part.control != 50_030
@@ -283,6 +306,7 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
             {
                 if rect.bottom <= band.bottom {
                     clips.push(clip);
+                    at_out.push(None);
                     continue;
                 }
                 rect.top = band.bottom;
@@ -311,6 +335,29 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
                 band.bottom = band.bottom.max(rect.bottom);
             }
         }
+        // A dialog over the whole visible page: only its own ancestors stay of what the
+        // page emitted so far.
+        if part.control == 50_032
+            && let Some(page) = parent_clip.page
+            && scale.near(&page, &rect)
+        {
+            let mut keep = Vec::new();
+            let mut up = parent;
+            while let Some(a) = up {
+                if let Some(k) = at_out[a].filter(|&k| k >= parent_clip.page_start) {
+                    keep.push((a, out[k]));
+                }
+                up = raw[a].parent.filter(|&q| q < a);
+            }
+            out.truncate(parent_clip.page_start.min(out.len()));
+            for slot in at_out.iter_mut().filter(|k| k.is_some_and(|k| k >= out.len())) {
+                *slot = None;
+            }
+            for (a, z) in keep.into_iter().rev() {
+                at_out[a] = Some(out.len());
+                out.push(z);
+            }
+        }
         if zone_large_enough(&rect) {
             clip.depth = parent_clip.depth.saturating_add(1);
             clip.rect = rect;
@@ -321,6 +368,7 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
             } else {
                 part.control
             };
+            at_out.push(Some(out.len()));
             out.push(Zone {
                 rect,
                 kind: ZoneKind::Part,
@@ -328,6 +376,8 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
                 raw_depth: clip.raw_depth,
                 control,
             });
+        } else {
+            at_out.push(None);
         }
         clips.push(clip);
     }
@@ -344,6 +394,8 @@ struct Clip {
     raw_depth: u16,
     /// Inside a Document: the Document's visible rectangle.
     page: Option<Rect>,
+    /// Inside a Document: where the page's contents start in the output.
+    page_start: usize,
     /// The bands among its children so far.
     band: Option<Band>,
 }
@@ -418,10 +470,14 @@ fn items_of(raw: &[RawPart], scale: ZoneScale) -> Vec<bool> {
         places.push(place);
     }
     // Stacked items (a feed) may be as tall as the page, side by side ones (cards, cells)
-    // half as tall, so two columns of a page are not items; none larger than half of it.
+    // half as tall, so two columns of a page are not items; none larger than half of it,
+    // none smaller than a Group the page reader keeps (a post's author line, a spacer).
     let mut item = vec![false; raw.len()];
     cands.retain(|&(.., i)| {
-        holds[i] && raw[i].rect.height() <= page.height() && area(&raw[i].rect) <= area(&page) / 2
+        holds[i]
+            && scale.group_kept(&raw[i].rect)
+            && raw[i].rect.height() <= page.height()
+            && area(&raw[i].rect) <= area(&page) / 2
     });
     cands.sort_unstable();
     let tol = scale.near_px.max(NEAR_RECT_PX);
@@ -467,6 +523,7 @@ impl Clip {
             depth: 0,
             raw_depth: 0,
             page: None,
+            page_start: 0,
             band: None,
         }
     }
@@ -2542,6 +2599,37 @@ mod tests {
         native[0].control = 50_033;
         let parts = clip_parts_to_ancestors(doc, &native, ZoneScale::new(100));
         assert_eq!(parts[3].rect, web_rect(400, 80, 1000, 1000));
+    }
+
+    #[test]
+    fn a_dialog_over_the_whole_page_hides_the_page_behind_it() {
+        // A consent wall: the dialog (Chromium's Window for role=dialog) covers the visible
+        // page, inside a portal wrapper at the end of the body. Nothing behind it lights,
+        // at any scale; a dialog that leaves part of the page free hides nothing.
+        for scale in [100u32, 150, 200] {
+            let s = |v: i32| v * scale as i32 / 100;
+            let r = |l, t, rr, b| rect(s(l), s(t), s(rr), s(b));
+            let doc = r(0, 0, 1600, 920);
+            let story = r(176, 200, 900, 600);
+            for (wall, hidden) in [(r(0, 0, 1600, 920), true), (r(0, 0, 1600, 700), false)] {
+                let raw = vec![
+                    raw_part(doc, None, 50_030),
+                    raw_part(r(0, -400, 1600, 3000), Some(0), LAYOUT_GROUP),
+                    raw_part(story, Some(1), 50_026),
+                    raw_part(r(200, 220, 400, 260), Some(2), 50_005),
+                    raw_part(r(0, 0, 1600, 920), Some(0), LAYOUT_GROUP),
+                    raw_part(wall, Some(4), 50_032),
+                    raw_part(r(500, 300, 1100, 700), Some(5), 50_026),
+                    raw_part(r(900, 620, 1060, 660), Some(6), 50_000),
+                ];
+                let parts = clip_parts_to_ancestors(doc, &raw, ZoneScale::new(scale));
+                let lit = rects(&parts);
+                assert_eq!(lit.contains(&story), !hidden, "{scale} {wall:?}");
+                assert_eq!(lit.contains(&r(200, 220, 400, 260)), !hidden, "{scale} {wall:?}");
+                assert!(lit.contains(&r(900, 620, 1060, 660)), "{scale} {wall:?}");
+                assert_eq!(lit[0], doc);
+            }
+        }
     }
 
     #[test]
