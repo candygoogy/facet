@@ -155,6 +155,116 @@ fn a_focused_open_with_an_early_frame_shows_its_window_without_activation() {
     assert!(!activates(false, false));
 }
 
+/// P1: `SetCursor` runs while the overlay windows are still hidden and before the helper
+/// foreground switch is enqueued, never after. That keeps the UI thread from contending with
+/// `AttachThreadInput`/`SetForegroundWindow` on the helper thread and avoids synchronous
+/// display-driver cursor updates once the overlay takes `gpqCursor`.
+#[test]
+fn set_cursor_runs_before_foreground_helper_and_never_after() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Step {
+        SetCursor,
+        FrameDrawn,
+        ForegroundHelper,
+    }
+    thread_local! {
+        static EVENTS: RefCell<Vec<Step>> = const { RefCell::new(Vec::new()) };
+    }
+    fn note_cursor(_: HCURSOR) {
+        EVENTS.with(|e| e.borrow_mut().push(Step::SetCursor));
+    }
+    fn note_drawn(t: &mut Target) -> bool {
+        EVENTS.with(|e| e.borrow_mut().push(Step::FrameDrawn));
+        let limit = Duration::from_secs(10);
+        t.wait_for_drawn(limit)
+            .unwrap_or_else(|| t.wait_for_gpu(limit))
+    }
+    fn note_helper(_: snip_win::ForegroundRequest) -> bool {
+        EVENTS.with(|e| e.borrow_mut().push(Step::ForegroundHelper));
+        true
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.pointer_now = || Some(Point { x: 100, y: 100 });
+        state.apply_system_cursor = note_cursor;
+        state.frame_drawn = note_drawn;
+        state.take_foreground_on_helper = note_helper;
+    }
+    EVENTS.with(|e| e.borrow_mut().clear());
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show(frozen, Vec::new(), Mode::Rectangle, true)
+        .unwrap();
+    let events = EVENTS.with(|e| e.borrow().clone());
+    assert_eq!(
+        events,
+        vec![Step::SetCursor, Step::FrameDrawn, Step::ForegroundHelper],
+        "SetCursor must prime the thread cursor before Frame 1 and before the helper switch: {events:?}"
+    );
+    assert_eq!(overlay.state.borrow().cursor_set.get(), Some(Shape::Cross));
+    assert_eq!(
+        overlay.state.borrow().shown_pointer,
+        Some(Some(Shape::Cross))
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
+/// P1: on an unfocused open over a full-screen app (no foreground helper), `SetCursor` also
+/// runs before the window appears and before Frame 1 presents, never after.
+#[test]
+fn set_cursor_runs_before_first_frame_on_unfocused_open() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Step {
+        SetCursor,
+        FrameDrawn,
+    }
+    thread_local! {
+        static EVENTS: RefCell<Vec<Step>> = const { RefCell::new(Vec::new()) };
+    }
+    fn note_cursor(_: HCURSOR) {
+        EVENTS.with(|e| e.borrow_mut().push(Step::SetCursor));
+    }
+    fn note_drawn(t: &mut Target) -> bool {
+        EVENTS.with(|e| e.borrow_mut().push(Step::FrameDrawn));
+        let limit = Duration::from_secs(10);
+        t.wait_for_drawn(limit)
+            .unwrap_or_else(|| t.wait_for_gpu(limit))
+    }
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.pointer_now = || Some(Point { x: 100, y: 100 });
+        state.apply_system_cursor = note_cursor;
+        state.frame_drawn = note_drawn;
+    }
+    EVENTS.with(|e| e.borrow_mut().clear());
+    let frozen = grey_frozen(&mut overlay, &layout);
+    overlay
+        .show_with(
+            frozen,
+            Vec::new(),
+            Mode::Rectangle,
+            true,
+            Activation::Unfocused,
+        )
+        .unwrap();
+    let events = EVENTS.with(|e| e.borrow().clone());
+    assert_eq!(
+        events,
+        vec![Step::SetCursor, Step::FrameDrawn],
+        "SetCursor must prime the thread cursor before Frame 1 on unfocused opens: {events:?}"
+    );
+    assert_eq!(overlay.state.borrow().cursor_set.get(), Some(Shape::Cross));
+    assert_eq!(
+        overlay.state.borrow().shown_pointer,
+        Some(Some(Shape::Cross))
+    );
+    overlay.state.borrow_mut().close();
+    settle_frames(&mut overlay);
+}
+
 /// The switch after an early frame goes to the helper thread: the watch leaves the overlay
 /// as it is until the answer, which finishes the switch on the UI thread (an older show's
 /// answer does nothing). A session that ended first gives the foreground back to the

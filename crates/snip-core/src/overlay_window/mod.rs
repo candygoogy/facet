@@ -2737,6 +2737,8 @@ struct State {
     /// Whether input (keys, buttons, moves, raw input) waits in this thread's queue (tests
     /// replace it).
     input_waiting: fn() -> bool,
+    /// Sets the pointer's shape on this thread (`SetCursor`; tests replace it).
+    apply_system_cursor: fn(HCURSOR),
     /// Hands a foreground switch to the helper thread
     /// ([`snip_win::take_foreground_on_helper`]; tests replace it).
     take_foreground_on_helper: fn(snip_win::ForegroundRequest) -> bool,
@@ -3122,6 +3124,7 @@ impl Overlay {
             focus_now,
             set_focus,
             input_waiting,
+            apply_system_cursor: apply_system_cursor_win32,
             take_foreground_on_helper: snip_win::take_foreground_on_helper,
             foreground_gate: snip_win::ForegroundGate::new(),
             foreground_pending: None,
@@ -5102,7 +5105,19 @@ impl State {
         // and the switch went to the helper thread, for the log.
         let mut switch_at = showing;
         let (mut activated_in_show, mut fg_on_helper) = (false, false);
+        let mut primed_cursor = None;
+        let mut set_cursor_ms = 0.0;
         if !deferred_show {
+            // Prime this thread's cursor shape while the overlay windows are still hidden and
+            // before the helper foreground switch starts. Once a window is shown under the
+            // pointer, `SetCursor` can trigger a synchronous display-driver cursor update
+            // (`GreSetPointer`) and contend with `AttachThreadInput`/`SetForegroundWindow` on
+            // the win32k input queue (6 to 17 ms UI-thread stalls). Primed here, Windows shows
+            // our shape as soon as it hands the pointer to the overlay, and `WM_SETCURSOR`
+            // updates it on any subsequent move.
+            let cursor_at = Instant::now();
+            primed_cursor = self.set_cursor_at(cursor);
+            set_cursor_ms = snip_capture::ms(cursor_at.elapsed());
             let mut shell_anim = shell_before.and_then(|_| {
                 snip_win::suppress_client_area_animation().map(ShellAnimHold::while_dismissing)
             });
@@ -5304,14 +5319,9 @@ impl State {
             let present = self.presenting;
             let painted = presented.saturating_duration_since(paint_from);
             let bars_at = Instant::now();
-            // SetCursor only changes what is seen once Windows has given the pointer to these
-            // windows, on the next mouse move it handles (a real one, or the one it makes after
-            // windows appear under a still pointer); until then the previous program's shape
-            // stays, which may be none. Set ours now in case it already has.
-            let shape = self.set_cursor();
-            let set_cursor_ms = snip_capture::ms(bars_at.elapsed());
-            // Its log line (two more pointer reads) waits for the posted bars message.
-            self.shown_pointer = Some(shape);
+            // The thread's cursor shape was primed before `SetWindowPos` and the foreground
+            // switch; its log line (two more pointer reads) waits for the posted bars message.
+            self.shown_pointer = Some(primed_cursor);
             // Now the windows show: made ahead, the menu's first frame and the toolbar's do
             // not wait for their backdrops. In live sessions defer this via a posted message
             // so Frame 1 and any immediate pointer input are never held up by bar warm-up.
@@ -5335,9 +5345,9 @@ impl State {
                 foreground_on_helper: fg_on_helper,
             };
             // Where the key-to-overlay time goes once the freeze is in (review C): the
-            // windows shown, the foreground taken, then the first visible frame; after it,
-            // `set_cursor_ms` of `bars_ms` the pointer's shape (its log line comes later, with
-            // its own `read_ms`).
+            // windows shown (with `set_cursor_ms` priming the thread cursor while hidden),
+            // the foreground taken, then the first visible frame; after it, `bars_ms` posts
+            // bar warm-up (the pointer's log line comes later, with its own `read_ms`).
             // Keep the summary stable for uselog. Expand substeps only when
             // this show used at least a full frame on a 120 Hz display.
             let rounded = |ms: f64| (ms * 10_000.0).round() / 10_000.0;
@@ -9320,16 +9330,18 @@ impl State {
     /// Sets the pointer's shape for where it is (see [`pointer_shape`]) and returns it; `None`
     /// when the overlay is closed or the shape could not be loaded.
     fn set_cursor(&self) -> Option<Shape> {
-        let shape = self.shape_here()?;
+        self.set_cursor_at(cursor_pos())
+    }
+
+    /// Sets the pointer's shape for `p` without re-querying `GetCursorPos`.
+    fn set_cursor_at(&self, p: Option<Point>) -> Option<Shape> {
+        let shape = self.shape_at(p)?;
         self.apply_cursor(shape)
     }
 
     fn apply_cursor(&self, shape: Shape) -> Option<Shape> {
         let cursor = system_cursor(shape)?;
-        // SAFETY: a shared system cursor; plain call.
-        unsafe {
-            SetCursor(Some(cursor));
-        }
+        (self.apply_system_cursor)(cursor);
         self.cursor_set.set(Some(shape));
         Some(shape)
     }
@@ -12195,6 +12207,14 @@ fn system_cursor(shape: Shape) -> Option<HCURSOR> {
     };
     let raw = handles[idx];
     (raw != 0).then_some(HCURSOR(raw as *mut core::ffi::c_void))
+}
+
+/// Calls Win32 `SetCursor` with a shared system cursor handle.
+fn apply_system_cursor_win32(cursor: HCURSOR) {
+    // SAFETY: a shared system cursor; plain call.
+    unsafe {
+        SetCursor(Some(cursor));
+    }
 }
 
 /// The foreground window, 0 for none.
