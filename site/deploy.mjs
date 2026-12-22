@@ -22,7 +22,7 @@ export function prepare(release, dist = join(root, 'dist')) {
   const built = build(readFileSync(join(root, '../README.md'), 'utf8'), release);
   const expected = [...built.keys()].map(path => '/' + path).sort();
   if (assetPaths(dist).join('\n') !== expected.join('\n')) throw Error('Unexpected or missing site files');
-  const manifest = {}, files = new Map(), videos = [], hashes = new Set();
+  const manifest = {}, files = new Map(), videos = [], hashes = new Set(), styles = new Set();
   for (const path of expected) {
     const ext = extname(path);
     const type = types[ext];
@@ -38,17 +38,19 @@ export function prepare(release, dist = join(root, 'dist')) {
     if (type.startsWith('video/')) videos.push(path);
     if (ext === '.html') {
       // The inline theme initializer must run before first paint. Hash its actual text.
-      for (const [,script] of source.toString('utf8').matchAll(/<script>([\s\S]*?)<\/script>/g)) {
-        hashes.add("'sha256-" + createHash('sha256').update(script.replaceAll('\r\n','\n')).digest('base64') + "'");
-      }
+      const html = source.toString('utf8');
+      const digest = text => "'sha256-" + createHash('sha256').update(text.replaceAll('\r\n','\n')).digest('base64') + "'";
+      for (const [,script] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) hashes.add(digest(script));
+      // Both pages carry the same inlined stylesheet.
+      for (const [,style] of html.matchAll(/<style>([\s\S]*?)<\/style>/g)) styles.add(digest(style));
     }
   }
-  if (hashes.size !== 1 || !videos.length) throw Error('Review theme or video routing changes');
+  if (hashes.size !== 1 || styles.size !== 1 || !videos.length) throw Error('Review theme, style or video routing changes');
   const config = {
     html_handling:'auto-trailing-slash', not_found_handling:'none', run_worker_first:videos,
     _headers:[
       '/*',
-      "  Content-Security-Policy: default-src 'self'; script-src 'self' " + [...hashes][0] + "; style-src 'self'; img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'none'; upgrade-insecure-requests",
+      "  Content-Security-Policy: default-src 'self'; script-src 'self' " + [...hashes][0] + "; style-src 'self' " + [...styles][0] + "; img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'none'; upgrade-insecure-requests",
       '  Strict-Transport-Security: max-age=31536000',
       '  Referrer-Policy: strict-origin-when-cross-origin',
       '  X-Content-Type-Options: nosniff',

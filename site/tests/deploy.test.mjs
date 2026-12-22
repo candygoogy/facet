@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
+import {chromium, firefox, webkit} from 'playwright';
 import {prepare, publish} from '../deploy.mjs';
 import worker from '../video.mjs';
 
@@ -111,3 +112,37 @@ test('video seeking returns the requested bytes, including Safari probes and suf
   assert.equal((await get('bytes=0-1', {'If-Range':'"changed"'})).status, 200);
   assert.equal((await get('bytes=0-1', {}, 'HEAD')).body, null);
 });
+
+for (const engine of [chromium, firefox, webkit]) {
+  test(engine.name() + ' applies the inlined stylesheet and theme script under the served policy', async t => {
+    const policy = site.config._headers.match(/Content-Security-Policy: (.+)/)[1].replace(/; upgrade-insecure-requests$/, '');
+    const types = {'.html':'text/html', '.js':'text/javascript', '.woff2':'font/woff2', '.webp':'image/webp', '.png':'image/png', '.ico':'image/x-icon'};
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({reducedMotion:'reduce'});
+    await page.route('http://facet.test/**', route => {
+      const path = new URL(route.request().url()).pathname;
+      const file = path === '/' ? '/index.html' : path;
+      const type = types[file.slice(file.lastIndexOf('.'))];
+      if (!type || !site.manifest[file]) return route.fulfill({status:404});
+      return route.fulfill({contentType:type, headers:{'Content-Security-Policy':policy},
+        body:readFileSync(new URL('../dist' + file, import.meta.url))});
+    });
+    await page.addInitScript(() => {
+      window.violations = [];
+      addEventListener('securitypolicyviolation', e => violations.push(e.violatedDirective + ' ' + e.blockedURI));
+    });
+    for (const path of ['/', '/how-we-tested.html']) {
+      await page.goto('http://facet.test' + path);
+      await page.evaluate(() => document.fonts.ready);
+      const state = await page.evaluate(() => ({violations, theme:document.documentElement.dataset.theme,
+        font:getComputedStyle(document.body).fontFamily, loaded:document.fonts.check('16px Manrope'),
+        header:getComputedStyle(document.querySelector('header')).position}));
+      assert.deepEqual(state.violations, [], path);
+      assert.match(state.theme, /^(light|dark)$/);
+      assert.match(state.font, /^Manrope/);
+      assert.ok(state.loaded, 'font ' + path);
+      assert.notEqual(state.header, 'static', path);
+    }
+  });
+}

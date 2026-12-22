@@ -126,14 +126,16 @@ function site(readme, published) {
     renamed.set(path, fingerprint(path, bytes));
     files.set(renamed.get(path), bytes);
   }
-  // The stylesheet names the font relative to itself, so it is fingerprinted after that link is updated.
+  // The stylesheet goes into each page, one request fewer before the first paint.
+  // The content security policy allows the block by its hash.
   const used = new Set();
   const font = 'media/manrope.woff2';
-  const css = relink(files.get('style.css').toString('utf8'), font, renamed.get(font).slice('assets/'.length), used);
+  const css = relink(files.get('style.css').toString('utf8'), font, renamed.get(font), used).replaceAll('\r\n', '\n').trimEnd();
   files.delete('style.css');
-  renamed.set('style.css', fingerprint('style.css', css));
-  files.set(renamed.get('style.css'), Buffer.from(css));
+  const link = '<link rel="stylesheet" href="style.css">';
   for (let [name, html] of Object.entries(render(readme, published))) {
+    if (html.split(link).length !== 2) throw Error('Expected one stylesheet link in ' + name);
+    html = html.replace(link, () => '<style>' + css + '</style>');
     for (const [from, to] of renamed) html = relink(html, from, to, used);
     files.set(name, Buffer.from(html));
   }
