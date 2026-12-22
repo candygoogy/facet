@@ -740,12 +740,10 @@
     scene?.resize();
     schedule();
   }
-  function script(name) {
+  function script(src) {
     return new Promise((resolve, reject) => {
       const element = document.createElement('script');
-      // These scripts are cached for an hour. Version the mesh layout and
-      // matching renderer together so a returning visitor gets both updates.
-      element.src = 'media/' + name + '.js?v=3';
+      element.src = src;
       element.onload = resolve;
       element.onerror = reject;
       document.head.append(element);
@@ -758,8 +756,10 @@
       const gl=canvas.getContext('webgl2',{alpha:true,antialias:true,powerPreference:'high-performance'});
       if (!gl) return;
       await Promise.all([
-        window.FacetThree || script('three'),
-        window.facetHardware || script('hardware')
+        // These scripts are cached for an hour. Version the mesh layout and
+        // matching renderer together so a returning visitor gets both updates.
+        window.FacetThree || script('media/three.js?v=3'),
+        window.facetHardware || script('media/hardware.js?v=3')
       ]);
       if (gl.isContextLost() || reduced.matches) return;
       scene=await createScene(gl);
