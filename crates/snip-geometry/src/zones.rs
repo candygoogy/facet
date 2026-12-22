@@ -206,8 +206,9 @@ fn is_bar(control: u16) -> bool {
 ///
 /// Inside a Document, a sticky header covers what scrolls under it: a part that spans its
 /// parent's width at the top of the parent's visible area, at most a quarter of its height,
-/// is a band, and a later sibling that reaches above the band (scrolled content) is clipped
-/// to below it, with all of its contents.
+/// is a band (with strips stacked right under it, up to a third of the parent), and a later
+/// sibling that reaches above the band (scrolled content) is clipped to below it, with all
+/// of its contents.
 pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
     if root_clip.is_empty() || raw.is_empty() {
         return Vec::new();
@@ -255,9 +256,14 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart]) -> Vec<Zone> {
             {
                 rect.top = bottom;
             }
+            // A strip right under a band (tabs under a title) is part of it, while the
+            // whole band stays within a third of the parent.
+            let stacked = |(top, bottom): (i32, i32)| {
+                rect.top == bottom && rect.bottom.abs_diff(top) <= pclip.height() / 3
+            };
             if let Some(p) = parent
                 && part.control != 50_030
-                && rect.top == pclip.top
+                && (rect.top == pclip.top || clips[p].band.is_some_and(stacked))
                 && rect.left.abs_diff(pclip.left) <= NEAR_RECT_PX
                 && rect.right.abs_diff(pclip.right) <= NEAR_RECT_PX
                 && rect.height() <= pclip.height() / 4
@@ -2382,6 +2388,61 @@ mod tests {
         native[0].control = 50_033;
         let parts = clip_parts_to_ancestors(doc, &native);
         assert_eq!(parts[3].rect, web_rect(400, 80, 1000, 1000));
+    }
+
+    #[test]
+    fn two_stacked_sticky_bands_both_cover_what_scrolls_under_them() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let column = web_rect(400, 80, 1000, 1000);
+        let title = web_rect(400, 80, 1000, 133);
+        let tabs = web_rect(400, 133, 1000, 186);
+        let raw = vec![
+            raw_part(doc, None, 50_030),
+            raw_part(column, Some(0), LAYOUT_GROUP),
+            raw_part(title, Some(1), LAYOUT_GROUP),
+            raw_part(tabs, Some(1), LAYOUT_GROUP),
+            raw_part(web_rect(400, -2000, 1000, 9000), Some(1), 50_026),
+            raw_part(web_rect(400, 100, 1000, 400), Some(4), ARTICLE_GROUP),
+        ];
+        let parts = clip_parts_to_ancestors(doc, &raw);
+        assert_eq!(
+            rects(&parts),
+            [
+                doc,
+                column,
+                title,
+                tabs,
+                web_rect(400, 186, 1000, 1000),
+                web_rect(400, 186, 1000, 400)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hero_at_the_top_of_an_ordinary_article_cuts_nothing() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let article = |shift: i32| {
+            let at = |r: Rect| web_rect(r.left, r.top - shift, r.right, r.bottom - shift);
+            vec![
+                raw_part(doc, None, 50_030),
+                raw_part(at(web_rect(400, 80, 1000, 3000)), Some(0), LAYOUT_GROUP),
+                raw_part(at(web_rect(400, 80, 1000, 300)), Some(1), 50_006),
+                raw_part(at(web_rect(400, 300, 1000, 360)), Some(1), LAYOUT_GROUP),
+                raw_part(at(web_rect(440, 380, 960, 700)), Some(1), LAYOUT_GROUP),
+                raw_part(at(web_rect(440, 380, 960, 400)), Some(4), 50_020),
+            ]
+        };
+        // At the top, and scrolled until the hero is half gone: every part keeps its
+        // visible rectangle.
+        for shift in [0, 110] {
+            let raw = article(shift);
+            let want: Vec<Rect> = raw.iter().filter_map(|p| p.rect.intersect(&doc)).collect();
+            assert_eq!(
+                rects(&clip_parts_to_ancestors(doc, &raw)),
+                want,
+                "shift {shift}"
+            );
+        }
     }
 
     #[test]
