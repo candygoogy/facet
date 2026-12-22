@@ -570,7 +570,13 @@
     // Include the transparent selection plane before the first scroll.
     // It uses a different shader program from the opaque monitor.
     await Promise.all([renderer.compileAsync(scene,camera),landscape.warmup()]);
-    return {draw,resize};
+    // Upload the screen images while the page is idle, not in the frame
+    // that first shows the desk. Nothing is drawn, so the canvas keeps
+    // its frame.
+    function prepare() {
+      for (const texture of [relief, tools, toolbar, cursor]) renderer.initTexture(texture);
+    }
+    return {draw,resize,prepare};
   }
 
   const stage = story.querySelector('.stage');
@@ -745,6 +751,11 @@
       scene=await createScene(gl);
       active=-1;
       measure();
+      const current=scene;
+      const idle=window.requestIdleCallback ? f=>requestIdleCallback(f,{timeout:1000}) : f=>setTimeout(f,200);
+      idle(()=>{
+        if(scene===current)scene.prepare();
+      });
     } catch (error) {
       console.warn('Using the stills for the shortcut sequence.',error);
     } finally { pending=false; }
