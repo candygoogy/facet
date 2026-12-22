@@ -3812,7 +3812,11 @@ impl App {
             // The trim releases the resources the prefix paints to warm. This can
             // happen five seconds before the usual quiet period would expire.
             self.prefix_warm = PrefixWarm::default();
-            info!(ms = ms_since(started), "renderer: idle memory given back");
+            info!(
+                ms = ms_since(started),
+                private_mb = idle_trim::private_mb(),
+                "renderer: idle memory given back"
+            );
         }
     }
 
