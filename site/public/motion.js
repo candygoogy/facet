@@ -590,15 +590,16 @@
     function prepare() {
       for (const texture of [relief, tools, toolbar, cursor]) renderer.initTexture(texture);
     }
-    return {draw,resize,prepare};
+    return {draw,resize,prepare,dispose:()=>renderer.dispose()};
   }
 
   const stage = story.querySelector('.stage');
   const header = document.querySelector('header');
   const posters = ['shortcut','desk-board','desk-board','desk-map','map-selected','map-copied'];
+  const widths = {shortcut:1612, 'desk-map':1590, 'map-selected':1690, 'map-copied':1690};
   const fills = [];
   let positions, glide, lastFine = -Infinity;
-  let scene, pending = false, frame, lastTime, active = -1;
+  let scene, pending = false, lost = false, frame, lastTime, active = -1;
   let start, end, distance, target = 0, progress = 0, velocity = 0;
   let offscreen = false;
 
@@ -620,7 +621,7 @@
           // Phones and 1x screens take the 1200 px copy. The desk board is smaller than that.
           const name = posters[index];
           if (name === 'desk-board') still.removeAttribute('srcset');
-          else still.srcset = 'media/' + name + '-1200.webp 1200w, media/' + name + '.webp 1600w';
+          else still.srcset = 'media/' + name + '-1200.webp 1200w, media/' + name + '.webp ' + widths[name] + 'w';
           still.src = 'media/' + name + '.webp';
         }
         still.dataset.pose = posters[index];
@@ -758,8 +759,10 @@
   async function load() {
     if (scene || pending || reduced.matches) return;
     pending=true;
+    lost=false;
+    let gl;
     try {
-      const gl=canvas.getContext('webgl2',{alpha:true,antialias:true,powerPreference:'high-performance'});
+      gl=canvas.getContext('webgl2',{alpha:true,antialias:true,powerPreference:'high-performance'});
       if (!gl) return;
       await Promise.all([
         // The build renames both by content, so this file always gets the mesh
@@ -768,7 +771,10 @@
         window.facetHardware || script('media/hardware.js')
       ]);
       if (gl.isContextLost() || reduced.matches) return;
-      scene=await createScene(gl);
+      const built=await createScene(gl);
+      // The context can go while the scene is built. The stills stay then.
+      if (lost) return built.dispose();
+      scene=built;
       active=-1;
       measure();
       const current=scene;
@@ -778,10 +784,15 @@
       });
     } catch (error) {
       console.warn('Using the stills for the shortcut sequence.',error);
-    } finally { pending=false; }
+    } finally {
+      pending=false;
+      // It also came back meanwhile: build again.
+      if (lost && !gl.isContextLost()) load();
+    }
   }
   canvas.addEventListener('webglcontextlost',event=>{
     event.preventDefault();
+    lost=true;
     scene=null;
     active=-1;
     view.classList.remove('ready');
