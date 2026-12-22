@@ -582,6 +582,7 @@ impl State {
         // What every window's frame key shares, hashed once for this pass at the first
         // window that needs a key ([`frame_key_shared`]).
         let mut shared_key: Option<DefaultHasher> = None;
+        let mut any_unveiled = false;
         for (index, w) in self.windows.iter_mut().enumerate() {
             if w.image.is_none() || !pick(w) {
                 continue;
@@ -689,6 +690,7 @@ impl State {
             // not at the exit, whose fade takes them from where they are, and not while
             // [`Stage::Before`] holds the entrance back for a shell surface to disappear.
             let unveiling = w.veiled && !exiting && s.stage != Stage::Before && shown_check(w.hwnd);
+            any_unveiled |= unveiling;
             // When `clear_marks()` already flushed a transparent `[0, 0, 0, 0]` front buffer
             // to DWM on the previous exit, Frame 1 can unveil right after `Present(0, 0)`
             // without spinning on the CPU for the GPU to finish drawing: if DWM composites
@@ -1602,8 +1604,11 @@ impl State {
                 s.highlight_shown = Some(h);
             }
         }
-        // The key-opened picker asks for the whole desktop's pixels once a frame is out.
+        // The key-opened picker asks for the whole desktop's pixels once Frame 1 is out
+        // (normally started in `prepare_bars` off Frame 1's critical path; Frame 2+ fallback
+        // here covers deferred clean pictures or skipped bar warm-up).
         if !exiting
+            && !any_unveiled
             && self.windows.iter().any(|w| w.marks.presented.is_some())
             && let (SessionMode::Picker { picker, .. }, Some(frozen)) =
                 (&mut s.mode, s.frozen.as_ref())

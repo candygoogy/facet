@@ -27,7 +27,7 @@ use snip_render::{
     LensMotion, LensZoom, MarkupView, MenuKey, Motion, OverlayView, Presence, RecordAction,
     Renderer, START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations, SnapGuides, TIP, Target,
     Tooltip, capture_bar, color_picker_bar_for, dim_for_theme, extractor_bar, prepare_flyout,
-    prepare_overlay_with, warm_up,
+    prepare_overlay_with, prepare_picker_overlay, warm_up,
 };
 use snip_settings::{MagnifierMode, PickerCopyFormat, RectangleZones, ZonesLight};
 use snip_text::QR_TEXT_COPIED;
@@ -5425,6 +5425,7 @@ impl State {
             }
             self.scan_hidden();
             self.boost_clock();
+            self.start_picker_around();
             self.watch_from_show(cursor, Instant::now());
         } else {
             log_open_diag();
@@ -5885,13 +5886,18 @@ impl State {
         let Some(image) = &w.image else {
             return Ok(());
         };
+        let picker_by_key = s.picker_by_key();
         let view = OverlayView {
             selection: &s.selection,
             bar: &s.bar,
             strip: None,
             focus: None,
             monitor: w.monitor.bounds,
-            dim: dim_for_theme(s.dark),
+            dim: if picker_by_key {
+                0.0
+            } else {
+                dim_for_theme(s.dark)
+            },
             size_label: None,
             dark: s.dark,
             accent: s.accent,
@@ -5912,7 +5918,11 @@ impl State {
         let started = Instant::now();
         let mut p = w.marks.target.begin()?;
         p.translate(-origin.left as f32, -origin.top as f32, |p| {
-            prepare_overlay_with(p, image, &view, record);
+            if picker_by_key {
+                prepare_picker_overlay(p, image, &view);
+            } else {
+                prepare_overlay_with(p, image, &view, record);
+            }
         });
         p.finish()?;
         let dark = s.dark;
@@ -5961,6 +5971,14 @@ impl State {
             if let Err(e) = warmed {
                 warn!(window = i, "overlay hint shadow not prepared: {e}");
             }
+        }
+        if picker_by_key
+            && self.windows.iter().any(|w| w.marks.presented.is_some())
+            && let Some(s) = self.session.as_mut()
+            && let (SessionMode::Picker { picker, .. }, Some(frozen)) =
+                (&mut s.mode, s.frozen.as_ref())
+        {
+            picker.presented(frozen, &self.layout);
         }
         info!(
             ms = started.elapsed().as_secs_f64() * 1000.0,
@@ -8741,6 +8759,7 @@ impl State {
             self.start_slow_pointer();
             self.scan_hidden();
             self.boost_clock();
+            self.start_picker_around();
         }
     }
 

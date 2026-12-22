@@ -116,7 +116,7 @@ impl State {
     /// ([`Picker::by_key`]). The capture bar made for the monitor under the pointer stays
     /// unseen and places the picker's bar there; the magnifier shows at `pointer`.
     pub(super) fn open_picker_by_key(&mut self, pointer: Option<Point>) {
-        {
+        let at = {
             let Some(s) = &mut self.session else { return };
             let &SessionMode::Snip {
                 quick_markup,
@@ -125,6 +125,7 @@ impl State {
             else {
                 return;
             };
+            let at = pointer.filter(|p| !over_capture_bar(s, *p));
             let Some(frozen) = s.frozen.as_ref() else {
                 return;
             };
@@ -136,7 +137,7 @@ impl State {
                 s.bar.clone(),
                 blank,
                 self.picker_format,
-                pointer,
+                at,
                 s.animations,
                 s.frame_period,
             );
@@ -147,13 +148,30 @@ impl State {
             };
             s.stage = Stage::Settled;
             s.picker_dim = None;
-        }
+            at
+        };
         let Some(s) = &mut self.session else { return };
-        let at = pointer.filter(|p| !over_capture_bar(s, *p));
-        if let Some((picker, frozen)) = s.picker_and_frozen() {
-            picker.follow(at, &self.layout, frozen);
+        // With animations on, `around` is deferred until right after Frame 1 presents so
+        // `setup_ms` never pays for the first staging readback; `follow` runs when `poll`
+        // receives those pixels (or on the first pointer move).
+        if !s.animations {
+            if let Some((picker, frozen)) = s.picker_and_frozen() {
+                picker.follow(at, &self.layout, frozen);
+            }
+            show_live(s);
         }
-        show_live(s);
+    }
+
+    /// Starts the deferred 11 × 11 readback for an animated key-opened picker once Frame 1
+    /// has been presented, off `setup_ms` / `first_frame_ms`.
+    pub(super) fn start_picker_around(&mut self) {
+        if let Some(s) = self.session.as_mut()
+            && s.picker_by_key()
+            && let (SessionMode::Picker { picker, .. }, Some(frozen)) =
+                (&mut s.mode, s.frozen.as_ref())
+        {
+            picker.start_initial_around(frozen, &self.layout);
+        }
     }
 
     /// Back, or Esc: the capture bar returns as it was, with the selection, its toolbar

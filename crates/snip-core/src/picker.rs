@@ -144,12 +144,11 @@ impl Picker {
     }
 
     /// Opens the picker by its own key, with the overlay over `frozen` just frozen: no Back
-    /// ([`Picker::can_return`]). The pixels around the pointer at `at` are read first (a
-    /// copy of 11 × 11 pixels). With `animations` (Windows' "Animation effects") on, the
-    /// magnifier fades in where it first appears, so they are not waited for: it shows
-    /// from the frame they come in by ([`Picker::poll`]). Off, they are waited for and it
-    /// shows in the first frame. The whole desktop's are asked for once the first frame is
-    /// out ([`Picker::presented`]).
+    /// ([`Picker::can_return`]). With `animations` (Windows' "Animation effects") off, the
+    /// 11 × 11 pixels around `at` are read and waited for so the magnifier shows in Frame 1.
+    /// With `animations` on, Frame 1 does not wait for them, so both `start_around`
+    /// ([`Picker::start_initial_around`]) and the whole desktop's readback
+    /// ([`Picker::presented`]) start after Frame 1 presents.
     #[allow(clippy::too_many_arguments, reason = "internal key-opened picker state")]
     pub(crate) fn by_key(
         frozen: &Frozen,
@@ -161,9 +160,13 @@ impl Picker {
         animations: bool,
         frame_period: Duration,
     ) -> Picker {
-        let around = at.and_then(|at| start_around(frozen, layout, at).map(|a| (at, a)));
+        let around = (!animations)
+            .then_some(at)
+            .flatten()
+            .and_then(|at| start_around(frozen, layout, at).map(|a| (at, a)));
         let mut picker = Picker {
             around,
+            at,
             can_return: false,
             entrance: Presence::new(LOUPE, animations),
             frame_period,
@@ -173,6 +176,19 @@ impl Picker {
             picker.settle_around(true);
         }
         picker
+    }
+
+    /// After Frame 1 of an animated key-opened picker has been presented, starts the 11 × 11
+    /// GPU readback around the opening pointer so the magnifier can appear on Frame 2 without
+    /// delaying Frame 1 (`setup_ms` / `first_frame_ms`).
+    pub(crate) fn start_initial_around(&mut self, frozen: &Frozen, layout: &Layout) {
+        if self.around.is_none()
+            && self.shown.is_none()
+            && !matches!(self.pixels, Pixels::Ready(_) | Pixels::Failed)
+            && let Some(at) = self.at
+        {
+            self.around = start_around(frozen, layout, at).map(|a| (at, a));
+        }
     }
 
     /// A frame of the picker opened by its key is out, over `frozen` (the screen of
@@ -367,6 +383,13 @@ impl Picker {
     #[cfg(test)]
     pub(crate) fn desktop_in(&self) -> bool {
         matches!(self.pixels, Pixels::Ready(_))
+    }
+
+    /// Whether the initial 11 x 11 (`around`) and whole-desktop (`desktop`) readbacks have
+    /// been queued yet.
+    #[cfg(test)]
+    pub(crate) fn readbacks_started(&self) -> (bool, bool) {
+        (self.around.is_some(), !matches!(self.pixels, Pixels::Later))
     }
 
     /// The colour under the pointer the bar shows while none is fixed; `None` once one

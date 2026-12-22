@@ -987,3 +987,62 @@ fn the_key_opened_picker_paints_its_bar_on_the_first_frame_and_prioritizes_its_e
     overlay.cancel(CloseReason::DisplayChanged);
     settle_frames(&mut overlay);
 }
+
+/// With animations on, the key-opened picker defers both its 11 x 11 `start_around` readback
+/// and its full-desktop `presented` readback off Frame 1's critical path (starting `around`
+/// after Frame 1 presents and `desktop` in `prepare_bars`), while animations-off still reads
+/// `around` synchronously before Frame 1.
+#[test]
+fn key_opened_picker_defers_readbacks_off_frame_1() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let frozen = pattern_frozen(&mut overlay, &layout);
+    let monitor = layout.monitors()[0].clone();
+    let bar = snip_render::color_picker_bar_for(&monitor, [0; 4], ColorFormat::Hex, true, false);
+    let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 8);
+    let animated = crate::picker::Picker::by_key(
+        &frozen,
+        &layout,
+        bar.clone(),
+        blank.clone(),
+        ColorFormat::Hex,
+        Some(at(300, 200)),
+        true,
+        Duration::from_micros(4_167),
+    );
+    assert_eq!(
+        animated.readbacks_started(),
+        (false, false),
+        "animations-on by_key must not queue GPU readbacks before Frame 1"
+    );
+    let instant = crate::picker::Picker::by_key(
+        &frozen,
+        &layout,
+        bar,
+        blank,
+        ColorFormat::Hex,
+        Some(at(300, 200)),
+        false,
+        Duration::from_micros(4_167),
+    );
+    assert_eq!(
+        instant.readbacks_started(),
+        (true, false),
+        "animations-off by_key must still settle around before Frame 1"
+    );
+    // Live `show_picker` (which runs `start_picker_around` and `prepare_bars` in test_mode
+    // after Frame 1) must still queue both readbacks and populate the magnifier cleanly.
+    overlay.state.borrow_mut().pointer_now = || Some(at(300, 200));
+    overlay.show_picker(frozen, Activation::Focused).unwrap();
+    {
+        let state = overlay.state.borrow();
+        let picker = state.session.as_ref().unwrap().picker().unwrap();
+        assert_eq!(
+            picker.readbacks_started(),
+            (true, true),
+            "post-Frame-1 show_picker must queue both readbacks"
+        );
+    }
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+}
