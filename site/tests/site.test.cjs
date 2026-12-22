@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const { readFileSync, readdirSync, statSync } = require('node:fs');
 const { brotliDecompressSync } = require('node:zlib');
 const { join } = require('node:path');
@@ -113,6 +114,9 @@ test('the first view stays light and every demo has both video formats', () => {
       const small = size('media/' + name + '-720.' + ext);
       assert.ok(small > 50_000 && small < size('media/' + name + '.' + ext) / 2, name + '-720.' + ext);
     }
+    // The H.264 level a decoder needs, from the avcC box. Older phones stop at 4.2.
+    const level = path => { const bytes = readFileSync(join(root, path)); return bytes[bytes.indexOf('avcC') + 7]; };
+    assert.ok(level('media/' + name + '-720.mp4') <= 32 && level('media/' + name + '.mp4') <= 42, name + ' level');
     for (const ext of ['webp','mp4','webm']) {
       const bytes = size('media/' + name + '.' + ext);
       assert.ok(bytes > 0 && bytes < 2 * 1024 * 1024, name + '.' + ext);
@@ -147,8 +151,13 @@ function fontCharacters(file) {
     if (format === 4) {
       const segments = cmap.readUInt16BE(sub + 6) / 2;
       for (let s = 0; s < segments; s++) {
-        const end = cmap.readUInt16BE(sub + 14 + s * 2), start = cmap.readUInt16BE(sub + 16 + segments * 2 + s * 2);
-        if (start !== 0xffff) for (let c = start; c <= end; c++) chars.add(c);
+        const word = column => cmap.readUInt16BE(sub + 14 + (column ? 2 : 0) + segments * 2 * column + s * 2);
+        const [end, start, delta, range] = [0, 1, 2, 3].map(word);
+        const at = sub + 16 + segments * 6 + s * 2 + range;
+        for (let c = start; c <= end && c !== 0xffff; c++) {
+          const glyph = range ? cmap.readUInt16BE(at + (c - start) * 2) : c;
+          if (glyph && (glyph + delta) & 0xffff) chars.add(c);
+        }
       }
     } else if (format === 12) {
       for (let g = 0; g < cmap.readUInt32BE(sub + 12); g++) {
@@ -166,12 +175,32 @@ test('the subset font covers every character the pages and scripts show', () => 
   const scripts = readdirSync(join(root, 'assets')).filter(name => name.endsWith('.js')).map(name => read('assets/' + name));
   const pages = ['index.html', 'how-we-tested.html'].map(name => read(name)
     .replace(/<(script|style|svg)\b[\s\S]*?<\/\1>/g, '').replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/g, '\u00a0').replace(/&[a-z]+;|&#\d+;/g, ''));
-  const missing = new Set([...pages, ...scripts].join('').replace(/\s/g, '')
-    .split('').filter(ch => !font.has(ch.codePointAt(0))));
+    .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(code))
+    .replace(/&(\w+);/g, (entity, name) => {
+      const known = {nbsp:'\u00a0', amp:'&', lt:'<', gt:'>', quot:'"', apos:"'", middot:'\u00b7', rarr:'\u2192', copy:'\u00a9'};
+      assert.ok(name in known, 'Add ' + entity + ' to this test');
+      return known[name];
+    }));
+  const missing = new Set([...[...pages, ...scripts].join('')].filter(ch => !/[ \r\n\t]/.test(ch) && !font.has(ch.codePointAt(0))));
   // The font keeps ASCII and its punctuation and symbols. For other letters, subset the Manrope
   // variable font again (pyftsubset --flavor=woff2 --layout-features='*') with them included.
   assert.deepEqual([...missing], []);
+});
+
+test('the packed 3D model decodes to the same triangles', async () => {
+  const source = readFileSync(join(__dirname, '..', 'public', 'motion.js'), 'utf8').replaceAll('\r\n', '\n');
+  const decoder = source.slice(source.indexOf('  function decode64('), source.indexOf('  }\n', source.indexOf('    return parts;\n')) + 4);
+  const window = {DecompressionStream};
+  new Function('window', readFileSync(join(__dirname, '..', 'public', 'media', 'hardware.js'), 'utf8'))(window);
+  const digest = createHash('sha256');
+  class Store { constructor(array) { this.array = array; } }
+  const T = {BufferAttribute:Store, InterleavedBuffer:Store, InterleavedBufferAttribute:Store,
+    BufferGeometry:class { setAttribute(name, {array}) { if (ArrayBuffer.isView(array)) digest.update(array); else digest.update(array.array); }
+      setIndex({array}) { digest.update(array); } }};
+  const parts = await new Function('window', decoder + '\n  return unpack;')(window)(window.facetHardware, T);
+  assert.equal(Object.keys(parts).length, 11);
+  // All 250,337 triangles of this model were compared with the uncompressed original on 2026-12-22.
+  assert.equal(digest.digest('hex'), '367e2aaedb167555cd1624579cdf9612bf7f78be11a14d8a28463277889fdaa1');
 });
 
 for (const engine of [chromium, firefox, webkit]) {
@@ -336,6 +365,28 @@ for (const engine of [chromium, firefox, webkit]) {
     await shows('pin-720', 0);
     await page.setViewportSize({width:1440, height:900});
     await shows('pin', 0);
+
+    // Commands given while the full file is on its way decide where it starts.
+    await page.setViewportSize({width:390, height:844});
+    for (const [demo, action, time] of [['markup', 'seek', 8.2], ['record', 'replay', 0]]) {
+      await page.locator('[data-demo=' + demo + ']').click();
+      await shows(demo + '-720', 0);
+      await page.evaluate(() => { document.querySelector('video').currentTime = 3; });
+      await shows(demo + '-720', 3);
+      await page.evaluate(action => document.querySelector('video').addEventListener('emptied', () => {
+        const seek = document.querySelector('.transport input');
+        if (action === 'replay') {
+          document.querySelector('.replay').click();
+          document.querySelector('.movie').click();
+        } else {
+          seek.value = 800;
+          seek.dispatchEvent(new Event('input'));
+        }
+      }, {once:true}), action);
+      await page.locator('.expand').click();
+      await shows(demo, time);
+      await page.locator('.expand').click();
+    }
   });
 
   test(engine.name() + ' keeps the download section still as FAQ answers change', async t => {
@@ -368,6 +419,84 @@ for (const engine of [chromium, firefox, webkit]) {
     }
   });
 }
+
+test('the demo that already plays takes over when the full file fails', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:390,height:844}, deviceScaleFactor:3, reducedMotion:'reduce'});
+  let broken = /zones\.\w+$/, refused = 0;
+  await page.route(/\/media\/\w+(-720)?\.(mp4|webm)$/, route => {
+    if (!broken.test(route.request().url())) return route.continue();
+    refused++;
+    return route.abort();
+  });
+  await page.goto(file('index.html'));
+  const plays = name => page.waitForFunction(name => {
+    const video = document.querySelector('video');
+    return new RegExp('/' + name + '\\.\\w+$').test(video.currentSrc) && !video.paused && video.currentTime > 1 && !document.querySelector('.frame');
+  }, name);
+  await page.locator('.movie').click();
+  await plays('zones-720');
+  await page.locator('.expand').click();
+  await page.waitForFunction(() => document.querySelector('video').currentSrc.includes('zones-720') && document.querySelector('video').readyState > 1);
+  await plays('zones-720');
+  assert.equal(refused, 1);
+  // Enlarging again asks once more.
+  await page.locator('.expand').click();
+  broken = /never/;
+  await page.locator('.expand').click();
+  await plays('zones');
+  await page.locator('.expand').click();
+  // With both files gone, the next Play starts over.
+  broken = /pin/;
+  await page.locator('[data-demo=pin]').click();
+  await page.waitForFunction(() => !document.querySelector('video').dataset.loaded);
+  broken = /never/;
+  await page.locator('.movie').click();
+  await plays('pin-720');
+});
+
+test('losing the GPU while the 3D is built keeps the still, and the 3D returns with it', async t => {
+  const browser = await chromium.launch({channel:'chromium'});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:1440,height:900}});
+  await page.addInitScript(() => {
+    // Lose the context in the first pause after the renderer exists.
+    const create = WebGL2RenderingContext.prototype.createTexture;
+    let gl;
+    WebGL2RenderingContext.prototype.createTexture = function() { gl ??= this; return create.call(this); };
+    scheduler.yield = async () => {
+      await new Promise(resolve => setTimeout(resolve));
+      if (!gl || window.gpu) return;
+      window.gpu = gl.getExtension('WEBGL_lose_context');
+      gpu.loseContext();
+      await new Promise(resolve => setTimeout(resolve, 100));
+    };
+  });
+  await page.goto(file('index.html'));
+  if (!await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2'))) return t.skip('no WebGL');
+  await page.waitForFunction(() => window.gpu);
+  await page.waitForTimeout(1500);
+  assert.equal(await page.locator('.still img').evaluate(img => getComputedStyle(img).visibility), 'visible');
+  assert.equal(await page.locator('.visual.ready').count(), 0);
+  await page.evaluate(() => gpu.restoreContext());
+  await page.locator('.visual.ready').waitFor({state:'attached'});
+});
+
+test('the opening still fits the space it gets', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  for (const [width, height, deviceScaleFactor, name] of [[390,844,3,'shortcut-1200'], [844,390,2,'shortcut-1200'],
+    [1920,1080,1,'shortcut-1200'], [1920,1080,2,'shortcut']]) {
+    const page = await browser.newPage({viewport:{width,height}, deviceScaleFactor, reducedMotion:'reduce'});
+    const images = [];
+    page.on('request', request => { if (/\/shortcut(-1200)?\.webp$/.test(request.url())) images.push(request.url().split('/').pop()); });
+    await page.goto(file('index.html'));
+    assert.equal(await page.locator('.still img').evaluate(img => img.currentSrc.split('/').pop()), name + '.webp', width + ' px');
+    assert.deepEqual([...new Set(images)], [name + '.webp']);
+    await page.close();
+  }
+});
 
 test('reduced motion skips the 3D bundle and autoplay', async t => {
   const browser = await chromium.launch();
