@@ -213,8 +213,51 @@ fn raw_of(layout: &Layout, scale: u32) -> Raw {
     Raw { whole, page }
 }
 
-/// The whole window at once, as the parts worker reads a window without a page.
+/// The whole window at once, as the parts worker reads a window without a page, with the
+/// picture pass when the worker would offer one.
 fn window_tree(layout: &Layout, raw: &Raw, scale: u32) -> ZoneTree {
+    let tree = native_tree(layout, raw, scale);
+    let Some(luma) = layout.picture else {
+        return tree;
+    };
+    // The one pixel pass, when the worker would offer it.
+    let Some(native) = PanelNative::from_tree(&tree) else {
+        return tree;
+    };
+    let window = window_of(layout, scale);
+    let size = window.size();
+    let grid = Arc::new(LumaGrid {
+        size,
+        luma: (0..size.h as i32)
+            .flat_map(|y| (0..size.w as i32).map(move |x| (x, y)))
+            .map(|(x, y)| luma([x * 100 / scale as i32, y * 100 / scale as i32]))
+            .collect(),
+    });
+    let job = PanelJob {
+        grid,
+        bounds: window,
+        above: Vec::new(),
+        native,
+        cards: Vec::new(),
+    };
+    match job.detect(window, scale) {
+        Outcome::Panels(tree, _, _) => tree,
+        _ => tree,
+    }
+}
+
+/// Whether the worker would offer the one pixel pass on the window's own tree: for a
+/// sparse window, or for separate native targets beside drawn content.
+fn picture_pass(layout: &Layout, raw: &Raw, scale: u32) -> &'static str {
+    match PanelNative::from_tree(&native_tree(layout, raw, scale)) {
+        None => "-",
+        Some(native) if native.original.is_some() => "targets",
+        Some(_) => "sparse",
+    }
+}
+
+/// The whole window's UI Automation tree, without any picture pass.
+fn native_tree(layout: &Layout, raw: &Raw, scale: u32) -> ZoneTree {
     let window = window_of(layout, scale);
     let raw = &raw.whole;
     let kind = match layout.kind {
@@ -246,35 +289,9 @@ fn window_tree(layout: &Layout, raw: &Raw, scale: u32) -> ZoneTree {
             )
         },
     );
-    let tree = match snap {
+    match snap {
         WindowSnapshot::Done { tree, .. } => tree,
         _ => panic!("{}: no window tree", layout.name),
-    };
-    let Some(luma) = layout.picture else {
-        return tree;
-    };
-    // The one pixel pass, when the worker would offer it.
-    let Some(native) = PanelNative::from_tree(&tree) else {
-        return tree;
-    };
-    let size = window.size();
-    let grid = Arc::new(LumaGrid {
-        size,
-        luma: (0..size.h as i32)
-            .flat_map(|y| (0..size.w as i32).map(move |x| (x, y)))
-            .map(|(x, y)| luma([x * 100 / scale as i32, y * 100 / scale as i32]))
-            .collect(),
-    });
-    let job = PanelJob {
-        grid,
-        bounds: window,
-        above: Vec::new(),
-        native,
-        cards: Vec::new(),
-    };
-    match job.detect(window, scale) {
-        Outcome::Panels(tree, _, _) => tree,
-        _ => tree,
     }
 }
 
@@ -1271,7 +1288,7 @@ type Row = (&'static str, u32, &'static str, Score);
 /// The scorecard as a table, and the misses.
 fn scorecard() -> (String, String, Vec<Row>) {
     let mut table = String::from(
-        "| layout | scale | reader | first light | by wheel | both readers | stable in post |\n|---|---|---|---|---|---|---|\n",
+        "| layout | scale | reader | first light | by wheel | both readers | stable in post | picture pass |\n|---|---|---|---|---|---|---|---|\n",
     );
     let mut misses = String::new();
     let mut rows = Vec::new();
@@ -1282,7 +1299,12 @@ fn scorecard() -> (String, String, Vec<Row>) {
                 for v in [s.first, s.wheel, s.readers, s.stable] {
                     cell(&mut table, v);
                 }
-                table.push('\n');
+                let pass = if reader == "window" {
+                    picture_pass(&layout, &raw_of(&layout, scale), scale)
+                } else {
+                    "-"
+                };
+                let _ = writeln!(table, " {pass} |");
                 rows.push((layout.name, scale, reader, s));
             }
         }
@@ -1331,13 +1353,21 @@ fn zone_scorecard_placement_timing() {
 }
 
 #[test]
-fn x_layouts_light_the_post_or_its_control_and_the_other_layouts_stay_right() {
+fn every_layout_lights_the_right_zone_and_only_a_sparse_or_drawn_window_gets_a_picture_pass() {
     let (table, misses, rows) = scorecard();
     let full = |(ok, of): (usize, usize)| ok == of;
-    for (name, scale, reader, s) in rows {
-        if name == "canvas" {
-            continue;
+    for layout in layouts() {
+        let want = match layout.name {
+            "terminal" => "sparse",
+            "canvas" => "targets",
+            _ => "-",
+        };
+        for scale in [100, 150] {
+            let pass = picture_pass(&layout, &raw_of(&layout, scale), scale);
+            assert_eq!(pass, want, "{} {scale}%", layout.name);
         }
+    }
+    for (name, scale, reader, s) in rows {
         assert!(
             full(s.first) && full(s.wheel) && full(s.readers) && full(s.stable),
             "{name} {scale}% {reader}\n{table}\n{misses}"

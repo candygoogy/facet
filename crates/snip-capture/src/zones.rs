@@ -329,7 +329,7 @@ impl PanelNative {
         let original = if sparse_interior(tree, true) {
             None
         } else {
-            edge_controls(tree.window().rect, tree.zones().skip(1))?;
+            native_targets(tree.window().rect, tree.zones().skip(1))?;
             // Keep the worker's immutable tree only for the new fallback.
             // A flat list cannot encode every native parent and stacking rule.
             Some(Arc::new(tree.clone()))
@@ -628,23 +628,11 @@ fn sparse(tree: &ZoneTree) -> bool {
     sparse_interior(tree, false)
 }
 
-// A toolbar or sidebar can be the only native part of a drawn workspace.
-// Require separate targets spanning at least a third of one edge, all
-// inside its outer quarter. This never triggers another provider read.
-fn edge_controls(window: Rect, zones: impl Iterator<Item = Zone>) -> Option<Rect> {
-    let vertical = |r: Rect| {
-        r.right
-            .abs_diff(window.left)
-            .min(r.left.abs_diff(window.right))
-            <= window.width() / 4
-    };
-    let horizontal = |r: Rect| {
-        r.bottom
-            .abs_diff(window.top)
-            .min(r.top.abs_diff(window.bottom))
-            <= window.height() / 4
-    };
-    let mut bounds: Option<Rect> = None;
+// Native toolbars, sidebars or panels can be the only native parts of a drawn workspace,
+// wherever they sit. Require separate targets that leave at least a third of the window
+// free in one piece for the drawing. This never triggers another provider read.
+fn native_targets(window: Rect, zones: impl Iterator<Item = Zone>) -> Option<Rect> {
+    let mut targets: Vec<Rect> = Vec::new();
     // Keep the common x and y intervals independently. An empty interval
     // means two targets are separate, even with a wrapper around both.
     let mut common = window;
@@ -658,22 +646,24 @@ fn edge_controls(window: Rect, zones: impl Iterator<Item = Zone>) -> Option<Rect
         {
             continue;
         }
-        let span = bounds.map_or(r, |b| b.union(&r));
-        if !vertical(span) && !horizontal(span) {
-            return None;
-        }
         common.left = common.left.max(r.left);
         common.top = common.top.max(r.top);
         common.right = common.right.min(r.right);
         common.bottom = common.bottom.min(r.bottom);
-        bounds = Some(span);
+        targets.push(r);
     }
-    bounds.filter(|&b| {
-        (vertical(b) && common.bottom <= common.top && b.height() >= window.height().div_ceil(3))
-            || (horizontal(b)
-                && common.right <= common.left
-                && b.width() >= window.width().div_ceil(3))
-    })
+    if common.right > common.left && common.bottom > common.top {
+        return None;
+    }
+    let mut free = Vec::new();
+    let fits = snip_geometry::occlude_rects(
+        window,
+        &targets,
+        false,
+        &mut snip_geometry::OccludeScratch::default(),
+        &mut free,
+    );
+    (fits && !free.is_empty()).then(|| targets.iter().fold(targets[0], |b, r| b.union(r)))
 }
 
 // Wheel-only controls still prove that a provider answered. Ignore them
@@ -3059,7 +3049,7 @@ fn parts_worker_with<E: PartsEnv>(
             && !job.ahead
             && tree.as_ref().is_some_and(|tree| {
                 !sparse_interior(tree, true)
-                    && edge_controls(job.window, tree.zones().skip(1)).is_some()
+                    && native_targets(job.window, tree.zones().skip(1)).is_some()
             });
         // A root-only reply may still be followed by toolbar children.
         // Leave the decision to the cache that sees both workers.
@@ -7281,7 +7271,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_stack_on_one_side_opens_an_extra_picture_pass() {
+    fn separate_native_targets_anywhere_open_an_extra_picture_pass_beside_a_free_third() {
         let w = rect(-800, -100, 0, 500);
         let a = child_zone(rect(-160, 0, -20, 60));
         let b = child_zone(rect(-160, 190, -20, 250));
@@ -7292,17 +7282,32 @@ mod tests {
                 child_zone(rect(-300, y, -180, y + 60)),
             ];
             assert_eq!(
-                edge_controls(w, row.into_iter()),
+                native_targets(w, row.into_iter()),
                 Some(rect(-600, y, -180, y + 60))
             );
         }
         let middle = part(50_004, rect(-410, 140, -270, 200), 2);
-        assert_eq!(edge_controls(w, [rail, b, a].into_iter()), Some(rail.rect));
-        assert!(edge_controls(w, [a, b, middle].into_iter()).is_none());
-        assert!(edge_controls(w, [a, rail].into_iter()).is_none());
-        assert!(
-            edge_controls(w, [a, child_zone(rect(-780, 190, -650, 250))].into_iter()).is_none()
+        assert_eq!(native_targets(w, [rail, b, a].into_iter()), Some(rail.rect));
+        // Beside the stack and in the middle, or along both sides: a free third remains.
+        assert_eq!(
+            native_targets(w, [a, b, middle].into_iter()),
+            Some(rect(-410, 0, -20, 250))
         );
+        let left = child_zone(rect(-780, 190, -650, 250));
+        assert_eq!(
+            native_targets(w, [a, left].into_iter()),
+            Some(rect(-780, 0, -20, 250))
+        );
+        // One target inside a wrapper is not two, and a grid of panels leaves no third.
+        assert!(native_targets(w, [a, rail].into_iter()).is_none());
+        let quarter = |l, t| child_zone(rect(l, t, l + 390, t + 290));
+        let panels = [
+            quarter(-800, -95),
+            quarter(-400, -95),
+            quarter(-800, 205),
+            quarter(-400, 205),
+        ];
+        assert!(native_targets(w, panels.into_iter()).is_none());
     }
 
     #[test]
