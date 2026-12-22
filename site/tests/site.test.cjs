@@ -95,7 +95,10 @@ test('the first view stays light and every demo has both video formats', () => {
   const initial = ['index.html','common.js','site.js','motion.js','style.css',
     'media/manrope.woff2','media/facet.png','media/shortcut.webp','media/zones.webp'];
   assert.ok(initial.reduce((n, path) => n + size(path), 0) < 400 * 1024);
-  assert.ok(size('media/hardware.js') + size('media/three.js') < 3.2 * 1024 * 1024);
+  // The mesh codec in motion.js keeps the 3D download near 1.4 MB. Repacking it
+  // in the old delta format would more than double it.
+  assert.ok(size('media/hardware.js') < 1.45 * 1024 * 1024);
+  assert.ok(size('media/hardware.js') + size('media/three.js') < 2 * 1024 * 1024);
   const demos = Array.from(read('index.html').matchAll(/data-demo="(\w+)"/g), m => m[1]);
   assert.equal(demos.length, 5);
   for (const name of demos) {

@@ -52,36 +52,88 @@
     return window.FacetThree.gunzipSync(bytes).buffer;
   }
 
-  async function unpack([layout, encoded], T) {
-    const buffer = await inflate(encoded);
-    let offset = 0;
-    function take(Type, n) {
-      const data = new Type(buffer, offset, n);
-      offset += data.byteLength;
-      return data;
+  const unzigzag = u => (u >>> 1) ^ -(u & 1);
+
+  // Vertices are numbered by first use. Each triangle usually shares an edge
+  // with one of the last 15 edges, so it needs a byte and at most one new
+  // vertex. A new vertex completes the parallelogram across that edge and its
+  // normal and surface start from the edge's first vertex. The 16-bit
+  // positions, Int8 normals and surface bytes are exact after decoding.
+  function decodeMesh(count, tris, codes, extra, lo, hi, nrm, surf) {
+    const P = new Uint16Array(3*count), N = new Int8Array(3*count), S = new Uint8Array(5*count);
+    const I = new (count > 65535 ? Uint32Array : Uint16Array)(3*tris);
+    const edgeA = new Int32Array(16), edgeB = new Int32Array(16), across = new Int32Array(16);
+    const recent = new Int32Array(16);
+    let head = 0, last = 0, next = 0, c = 0, e = 0;
+    function vertex(i, a, b, o) {
+      for (let k = 0; k < 3; k++) {
+        const j = 3*i+k;
+        const guess = o >= 0 ? P[3*a+k] + P[3*b+k] - P[3*o+k] : i ? P[j-3] : 0;
+        P[j] = guess + unzigzag(lo[j] | hi[j] << 8);
+        N[j] = (a >= 0 ? N[3*a+k] : i ? N[j-3] : 0) + unzigzag(nrm[j]);
+      }
+      const from = a >= 0 ? a : i - 1;
+      for (let k = 0; k < 5; k++) S[5*i+k] = (from >= 0 ? S[5*from+k] : 0) + surf[5*i+k];
     }
-    // Positions store differences from the previous XYZ tuple, indices from
-    // the previous index. Typed array writes undo wraparound at either end.
-    function restore(values, stride) {
-      for (let i = stride; i < values.length; i++) values[i] += values[i-stride];
-      return values;
+    function read(code, a, b, o) {
+      let v;
+      if (code === 0) vertex(v = next++, a, b, o);
+      else if (code < 15) return recent[(last - code + 16) & 15];
+      else {
+        let back = 0, shift = 0, byte;
+        do { byte = extra[e++]; back |= (byte & 127) << shift; shift += 7; } while (byte & 128);
+        v = next - 1 - back;
+      }
+      recent[last] = v;
+      last = (last + 1) & 15;
+      return v;
+    }
+    for (let t = 0; t < 3*tris; t += 3) {
+      const code = codes[c++];
+      let x, y, z;
+      if (code < 0xf0) {
+        const slot = (head - 1 - (code >> 4) + 16) & 15;
+        x = edgeB[slot]; y = edgeA[slot];
+        z = read(code & 15, x, y, across[slot]);
+      } else {
+        const pair = codes[c++];
+        x = read(pair & 15, -1, -1, -1);
+        y = read(pair >> 4, x, -1, -1);
+        z = read(codes[c++], x, -1, -1);
+      }
+      I[t] = x; I[t+1] = y; I[t+2] = z;
+      edgeA[head] = x; edgeB[head] = y; across[head] = z; head = (head + 1) & 15;
+      edgeA[head] = y; edgeB[head] = z; across[head] = x; head = (head + 1) & 15;
+      edgeA[head] = z; edgeB[head] = x; across[head] = y; head = (head + 1) & 15;
+    }
+    return {P, N, S, I};
+  }
+
+  async function unpack([layout, encoded], T) {
+    const bytes = new Uint8Array(await inflate(encoded));
+    const entries = Object.entries(layout);
+    // Streams are grouped by kind across the parts: connectivity, then low
+    // and high position bytes, normals and surface.
+    const sizes = entries.map(([, [count, tris, codes, extra]]) => [codes, extra, 3*count, 3*count, 3*count, 5*count]);
+    const streams = entries.map(() => []);
+    let offset = 0;
+    for (let k = 0; k < 6; k++) {
+      sizes.forEach((size, i) => { streams[i][k] = bytes.subarray(offset, offset += size[k]); });
     }
     const parts = {};
-    for (const [name, [count, size, min, span, center]] of Object.entries(layout)) {
+    entries.forEach(([name, [count, tris, , , min, span, center]], i) => {
+      const {P, N, S, I} = decodeMesh(count, tris, ...streams[i]);
       const geometry = new T.BufferGeometry();
-      const p = restore(take(Uint16Array, 3 * count), 3);
-      const positions = new Float32Array(p.length);
-      for (let i = 0; i < p.length; i++) positions[i] = min[i%3] + span[i%3] * p[i] / 65535;
+      const positions = new Float32Array(P.length);
+      for (let j = 0; j < P.length; j++) positions[j] = min[j%3] + span[j%3] * P[j] / 65535;
       geometry.setAttribute('position', new T.BufferAttribute(positions, 3));
-      geometry.setAttribute('normal', new T.BufferAttribute(take(Int8Array, count*3), 3, true));
-      const surface = take(Uint8Array, count*5);
-      const attributes = new T.InterleavedBuffer(surface, 5);
+      geometry.setAttribute('normal', new T.BufferAttribute(N, 3, true));
+      const attributes = new T.InterleavedBuffer(S, 5);
       geometry.setAttribute('finish', new T.InterleavedBufferAttribute(attributes, 4, 0, true));
       geometry.setAttribute('occlusion', new T.InterleavedBufferAttribute(attributes, 1, 4, true));
-      const indices = take(count > 65535 ? Uint32Array : Uint16Array, size);
-      geometry.setIndex(new T.BufferAttribute(restore(indices, 1), 1));
+      geometry.setIndex(new T.BufferAttribute(I, 1));
       parts[name] = {geometry, center};
-    }
+    });
     return parts;
   }
 
@@ -232,17 +284,21 @@
   // Local tangent plane in metres. Only the terrain pass rotates. Once Facet
   // freezes the view, both the Odyssey and the copy sample the same frame.
   function makeTerrain(T, renderer, relief, data) {
-    const delta = new Int16Array(data);
-    const n = Math.sqrt(delta.length);
+    // Each height is predicted from its left, upper and upper-left
+    // neighbours. Low bytes of the zigzag residuals come first.
+    const bytes = new Uint8Array(data);
+    const count = bytes.length/2, n = Math.sqrt(count);
+    const h = new Int32Array(count);
     const field = new T.PlaneGeometry(15200,15200,n-1,n-1);
     const pos = field.attributes.position.array;
     // Sample a wider apron beyond the close-up to cover the full orbit.
     const extend=x=>x+Math.sign(x)*Math.max(0,(Math.abs(x)-5500)/2100)**2*3550;
-    for (let i=0,h=0;i<delta.length;i++) {
-      h = i%n ? h+delta[i] : delta[i];
+    for (let i=0;i<count;i++) {
+      const x=i%n, guess=i<n ? (x ? h[i-1] : 0) : x ? h[i-1]+h[i-n]-h[i-n-1] : h[i-n];
+      h[i]=(guess+unzigzag(bytes[i]|bytes[i+count]<<8))<<16>>16;
       pos[3*i]=extend(pos[3*i]);
       pos[3*i+1]=extend(pos[3*i+1]);
-      pos[3*i+2]=h*.5;
+      pos[3*i+2]=h[i]*.5;
     }
     const reliefScene = new T.Scene();
     const eye = new T.PerspectiveCamera();
@@ -655,7 +711,7 @@
       const element = document.createElement('script');
       // These scripts are cached for an hour. Version the mesh layout and
       // matching renderer together so a returning visitor gets both updates.
-      element.src = 'media/' + name + '.js?v=2';
+      element.src = 'media/' + name + '.js?v=3';
       element.onload = resolve;
       element.onerror = reject;
       document.head.append(element);
