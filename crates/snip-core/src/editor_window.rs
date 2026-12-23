@@ -1342,6 +1342,7 @@ impl Editor {
         {
             let mut s = editor.state.borrow_mut();
             s.fit();
+            s.open_at_width();
             s.sync_handle_scale();
             // The first frame, before the window shows: it opens with its content.
             s.paint_now()?;
@@ -2033,6 +2034,25 @@ impl State {
         self.pan = PointF { x: 0.0, y: 0.0 };
         self.clamp();
         self.whole = true;
+        self.sync_zoom_slider();
+    }
+
+    /// A tall picture (a scrolling capture) opens fitted to the window's width with its top
+    /// at the canvas's top, not as a thin strip ([`Zoom::fit_width`]). "Best fit" stays
+    /// what it is.
+    fn open_at_width(&mut self) {
+        let Some(zoom) = Zoom::fit_width(
+            self.visible().size(),
+            fit_viewport(self.canvas(), self.scale),
+        ) else {
+            return;
+        };
+        self.zoom = zoom;
+        self.fitted = false;
+        self.whole = false;
+        // As far down as the picture's top may go: the canvas's top.
+        self.pan.y = f32::MAX;
+        self.clamp();
         self.sync_zoom_slider();
     }
 
