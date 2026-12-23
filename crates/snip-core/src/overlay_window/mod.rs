@@ -91,6 +91,7 @@ mod keyboard;
 mod line;
 mod logging;
 mod loupe;
+mod magnet_motion;
 mod misclick;
 mod narrator;
 mod nudge;
@@ -1609,8 +1610,11 @@ enum SnapTrigger {
     /// Mouse button released: ignores speed, still respects Ctrl and arrow-nudge bypasses.
     Release,
 }
-/// Duration of the brief luminous lock-in pulse when a magnetic snap edge newly lands.
-const SNAP_PULSE_MS: f32 = 120.0;
+// The magnetic edges' fades, pulse and flight: the motion table's ([`magnet_motion`]).
+use magnet_motion::{
+    DRAG_FADE_IN_S, DRAG_FADE_OUT_S, HOVER_FADE_IN_S, HOVER_FADE_OUT_S, SNAP_PULSE_MS,
+    glide_step,
+};
 /// Acquire reach when hovering before a drag to catch start corners/edges, in DIPs.
 const START_SNAP_REACH_DIP: f32 = 5.0;
 /// Sticky release reach once locked onto a start corner/edge while hovering, in DIPs.
@@ -1628,23 +1632,14 @@ const HOVER_SNAP_SPEED_DIP_PER_S: f32 = 450.0;
 const DETENT_REARM_DIP: f32 = 12.0;
 /// Minimum interval between one-shot corner detents so closely packed corners never ping-pong.
 const DETENT_COOLDOWN: Duration = Duration::from_millis(200);
-/// Exponential smoothing time constant while gliding the viewfinder target between nearby
-/// corners/edges, in seconds (~50 ms to settle at 240 Hz).
-const HOVER_GLIDE_TAU_S: f32 = 0.016;
-/// Duration of the pre-drag L-corner viewfinder's smooth close-in fade, in seconds.
-const HOVER_FADE_IN_S: f32 = 0.085;
-/// Duration of the pre-drag L-corner viewfinder's smooth dissolve out, in seconds.
-const HOVER_FADE_OUT_S: f32 = 0.105;
-/// Duration of a dragged edge's luminous snap glow fade-in, in seconds.
-const DRAG_FADE_IN_S: f32 = 0.065;
-/// Duration of a dragged edge's luminous snap glow dissolve-out, in seconds.
-const DRAG_FADE_OUT_S: f32 = 0.090;
 
 /// Smooth 240 Hz animation state for the pre-drag magnetic corner viewfinder (native
 /// hardware cursor stays untouched and 0-latency at all times).
 struct HoverVisual {
     /// Smoothly gliding viewfinder position in virtual-desktop subpixels.
     pos: PointF,
+    /// How fast it flies, pixels per second ([`glide_step`]).
+    vel: PointF,
     /// Last stepped timestamp for frame-rate-independent smoothing.
     last_step: Instant,
     /// Viewfinder visibility (`0.0` hidden .. `1.0` fully closed-in and opaque).
@@ -1859,18 +1854,17 @@ impl MagneticState {
             } else {
                 let target_x = vis.ghost.corner.x as f32;
                 let target_y = vis.ghost.corner.y as f32;
-                let k = 1.0 - (-dt / HOVER_GLIDE_TAU_S).exp();
-                // Glide locked axes smoothly between neighboring targets; keep any unlocked
-                // axis tracking the pointer 1:1 with zero lag.
+                // Fly locked axes between neighboring targets on the window line's spring;
+                // keep any unlocked axis tracking the pointer 1:1 with zero lag.
                 if vis.ghost.x.is_some() {
-                    vis.pos.x += (target_x - vis.pos.x) * k;
+                    (vis.pos.x, vis.vel.x) = glide_step(vis.pos.x, vis.vel.x, target_x, dt);
                 } else {
-                    vis.pos.x = target_x;
+                    (vis.pos.x, vis.vel.x) = (target_x, 0.0);
                 }
                 if vis.ghost.y.is_some() {
-                    vis.pos.y += (target_y - vis.pos.y) * k;
+                    (vis.pos.y, vis.vel.y) = glide_step(vis.pos.y, vis.vel.y, target_y, dt);
                 } else {
-                    vis.pos.y = target_y;
+                    (vis.pos.y, vis.vel.y) = (target_y, 0.0);
                 }
                 vis.presence = (vis.presence + dt / HOVER_FADE_IN_S).min(1.0);
                 let dx = target_x - vis.pos.x;
@@ -1881,6 +1875,7 @@ impl MagneticState {
                         x: target_x,
                         y: target_y,
                     };
+                    vis.vel = PointF { x: 0.0, y: 0.0 };
                     vis.presence = 1.0;
                 } else {
                     moving = true;
@@ -10828,6 +10823,7 @@ impl State {
                             x: snapped_pt.x as f32,
                             y: snapped_pt.y as f32,
                         },
+                        vel: PointF { x: 0.0, y: 0.0 },
                         last_step: now,
                         presence: if s.animations { 0.0 } else { 1.0 },
                         ghost: g,
