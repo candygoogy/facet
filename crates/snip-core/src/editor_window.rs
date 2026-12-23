@@ -787,6 +787,11 @@ struct State {
     first_frame: Option<Duration>,
     /// The newest background save's thread, which first waits for the one before it.
     save_running: Option<std::thread::JoinHandle<()>>,
+    /// The file the newest background save writes, until every answer is read: Save goes
+    /// there meanwhile, not to the file open before a Save as still being written.
+    saving_to: Option<PathBuf>,
+    /// The background saves whose answer is not read yet.
+    saves_out: usize,
     /// Where the open's time went, for its log line: since `opened`, the window made, its
     /// target made, the picture on the device, the first frame painted (ms).
     open_steps: [f64; 4],
@@ -1278,6 +1283,8 @@ impl Editor {
             opened,
             first_frame: None,
             save_running: None,
+            saving_to: None,
+            saves_out: 0,
             open_steps: [window_ms, target_ms, image_ms, 0.0],
             #[cfg(test)]
             lose_paints: (0, 0),
@@ -4566,6 +4573,10 @@ impl State {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
+        self.saves_out = self.saves_out.saturating_sub(saves.len());
+        if self.saves_out == 0 {
+            self.saving_to = None;
+        }
         let mut all = true;
         for (drawing, outcome) in saves {
             all &= self.saved(drawing, outcome);
@@ -4579,7 +4590,10 @@ impl State {
         if let Some(running) = self.save_running.take() {
             let _ = running.join();
         }
-        self.read_saves()
+        let all = self.read_saves();
+        // None runs any more, also when one ended without an answer.
+        (self.saving_to, self.saves_out) = (None, 0);
+        all
     }
 
     /// "Save as" (: Ctrl+S): the dialog opens in the file's folder with its name, or
@@ -4607,9 +4621,11 @@ impl State {
         self.save_to(path, format, how)
     }
 
-    /// "Save" in More: over the open file. Without one, Save as.
+    /// "Save" in More: over the open file, or the one a Save as is still writing (its save
+    /// goes first, so nothing waits, and the file open before stays as it is should that one
+    /// fail). Without one, Save as.
     fn save_over_file(&mut self, how: Saving) -> bool {
-        match self.file.clone() {
+        match self.saving_to.clone().or_else(|| self.file.clone()) {
             Some(path) => {
                 let format = snip_output::format_of(&path).unwrap_or(ImageFormat::Png);
                 self.save_to(path, format, how)
@@ -4682,6 +4698,8 @@ impl State {
             {
                 Ok(running) => {
                     self.save_running = Some(running);
+                    self.saving_to = Some(path);
+                    self.saves_out += 1;
                     return true;
                 }
                 // No thread: saved here, as before.
@@ -7486,6 +7504,45 @@ mod tests {
             "the file has the older drawing"
         );
         drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Save pressed while a Save as is still being written goes to the file chosen there,
+    /// without waiting, and never to the one open before, also when the new one cannot be
+    /// written.
+    #[test]
+    fn save_during_a_save_as_goes_to_the_new_file() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-save-as-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("original.png");
+        // A file where the second case's folder would be: nothing can be written there.
+        std::fs::write(dir.join("blocked"), b"in the way").unwrap();
+        for (to, works) in [("copy.png", true), ("blocked/copy.png", false)] {
+            std::fs::write(&original, b"the original").unwrap();
+            let to = dir.join(to);
+            let e = plain_editor(Some(original.clone()), false);
+            e.mark_modified_for_tests();
+            let (release, gate) = std::sync::mpsc::channel();
+            e.state.borrow_mut().save_gate = Some(gate);
+            {
+                let mut s = e.state.borrow_mut();
+                assert!(s.save_to(to.clone(), ImageFormat::Png, Saving::Background));
+                // Returns with the first save still held: nothing waits for it.
+                assert!(s.save_over_file(Saving::Background));
+            }
+            release.send(()).unwrap();
+            assert_eq!(e.state.borrow_mut().finish_saves(), works);
+            assert_eq!(to.exists(), works);
+            assert_eq!(std::fs::read(&original).unwrap(), b"the original");
+            let open = if works { &to } else { &original };
+            assert_eq!(e.title(), window_title(Some(open)));
+            assert_eq!(e.is_modified(), !works);
+            // With every answer read, Save is over the open file again.
+            assert!(e.state.borrow().saving_to.is_none());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
