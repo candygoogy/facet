@@ -132,6 +132,12 @@ function Build-Programs {
         '-C', 'link-arg=/Brepro',
         '-C', 'link-arg=/PDBALTPATH:%_PDB%'
     )
+    # The standard library's sources, when the toolchain has them: rustc names them by their
+    # place on this PC wherever library code is compiled into a program.
+    $sysroot = (& rustc --print sysroot) -join ''
+    if ($LASTEXITCODE -ne 0 -or -not $sysroot) { throw 'rustc --print sysroot failed' }
+    $librarySource = $sysroot.Trim().Replace('/', '\') + '\lib\rustlib\src\rust'
+    $rustFlags += "--remap-path-prefix=$librarySource=/rustc/src"
     if ($rustFlags | Where-Object { $_ -match '\s' }) {
         $env:RUSTFLAGS = $null
         $env:CARGO_ENCODED_RUSTFLAGS = $rustFlags -join [char]0x1f
@@ -204,10 +210,9 @@ try {
         Copy-Item -LiteralPath (Join-Path $source $p.Exe) -Destination $filesDir
     }
     if ($compileOnly) { return }
-    if ($CiStage -eq 'Package') {
-        # Scan the exact files ISCC will read, without rebuilding on the packaging runner.
-        Invoke-Cargo -Heavy -Arguments @('xtask', 'check-payload')
-    }
+    # Scan the exact files ISCC will read: no test hook, no developer variable, no path of
+    # the PC they were built on.
+    Invoke-Cargo -Heavy -Arguments @('xtask', 'check-payload', $filesDir)
 
     # The licence list the About page opens: every crate compiled into the programs, as
     # "name vX.Y.Z | licence", once each; the workspace's own crates (path in brackets) left out.
