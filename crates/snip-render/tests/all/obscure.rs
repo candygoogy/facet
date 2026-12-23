@@ -567,6 +567,44 @@ fn a_blur_with_nothing_changed_under_it_is_not_made_again() {
     assert_eq!(t.blurs_made(), 1);
 }
 
+/// A drawing with many blurs repainted whole (a zoom, a scroll, an undo) makes none of them
+/// again: each is kept, not only the last few painted. Counted, not timed: with four kept,
+/// 50 blurs were all made again on each such frame (about 5 ms at 4K, 200 ms when a stroke
+/// was repainted whole across them).
+#[test]
+fn a_drawing_with_many_blurs_repaints_from_the_blurs_kept() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 400, h: 300 };
+    let image = r.image(&varied(size)).unwrap();
+    let blurs: Vec<Object> = (0..12)
+        .map(|i| {
+            let (x, y) = ((i % 4) as f32 * 95.0 + 5.0, (i / 4) as f32 * 95.0 + 5.0);
+            let look = if i % 2 == 0 {
+                BlurLook::Blur
+            } else {
+                BlurLook::Pixelate
+            };
+            blur(rf(x, y, x + 80.0, y + 80.0), look, 4)
+        })
+        .collect();
+    let d = doc(size, blurs);
+    let backing = Backing {
+        image: &image,
+        origin: Point { x: 0, y: 0 },
+    };
+    let mut t = r.offscreen(size).unwrap();
+    for scale in [1.0, 1.0, 0.75, 0.5] {
+        let mut pt = t.begin().unwrap();
+        let view = ViewTransform {
+            scale,
+            offset: p(0.0, 0.0),
+        };
+        paint_document(&mut pt, Some(&backing), &d, None, None, view);
+        pt.finish().unwrap();
+        assert_eq!(t.blurs_made(), 12, "made again at {scale}");
+    }
+}
+
 #[test]
 fn each_blur_depends_on_objects_through_its_own_position() {
     let renderer = Renderer::new(Backend::Software).unwrap();
