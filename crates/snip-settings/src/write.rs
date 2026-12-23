@@ -11,7 +11,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use crate::{Settings, parse, remove_value, set_value};
+use toml::Table;
+use toml::de::DeTable;
+
+use crate::schema::read;
+use crate::{Settings, remove_value, set_value};
 
 /// How many times a refused rename is tried again, 20 ms apart.
 const RENAME_RETRIES: u32 = 5;
@@ -37,6 +41,17 @@ pub enum Edit {
         /// The key.
         key: &'static str,
     },
+}
+
+impl Edit {
+    /// Whether the value written is good, `wrong` naming the file's wrong ones
+    /// ([`crate::Reading::wrong`]).
+    fn reads_back(&self, wrong: &[String]) -> bool {
+        let (Edit::Set { section, key, .. } | Edit::Remove { section, key }) = self;
+        !wrong
+            .iter()
+            .any(|w| w == section || w.split_once('.') == Some((*section, *key)))
+    }
 }
 
 /// Why the settings file was not written.
@@ -145,7 +160,8 @@ fn read_text(path: &Path) -> Result<(String, bool), WriteError> {
 }
 
 /// `original` with `edits` made, and the settings it reads back as; an error when it does
-/// not read back or `ok` refuses it.
+/// not read back or `ok` refuses it. A wrong value elsewhere in the file stays as it is and
+/// holds nothing back.
 fn edited(
     original: &str,
     edits: &[Edit],
@@ -162,8 +178,10 @@ fn edited(
             Edit::Remove { section, key } => remove_value(&text, section, key),
         };
     }
-    match parse(&text) {
-        Ok(s) if ok(&s) => Ok((text, s)),
+    match read(&text) {
+        Ok(r) if edits.iter().all(|e| e.reads_back(&r.wrong)) && ok(&r.settings) => {
+            Ok((text, r.settings))
+        }
         _ => Err(WriteError::WouldNotRead),
     }
 }
@@ -403,6 +421,85 @@ mod tests {
         );
     }
 
+    /// A wrong value the user left in the file keeps nothing else from being written, and
+    /// stays as they wrote it.
+    #[test]
+    fn a_wrong_value_elsewhere_holds_no_write_back() {
+        let dir = scratch("wrong-elsewhere");
+        let file = dir.join("settings.toml");
+        std::fs::write(&file, "[recording]\nfps = 50 # mine\n").expect("seed");
+        let got = write_values(&file, &[set("general", "paused", "true")], |s| {
+            s.general.paused
+        })
+        .expect("written");
+        assert!(got.general.paused);
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "[recording]\nfps = 50 # mine\n\n[general]\npaused = true\n"
+    /// A section the user wrote with dotted keys, as an inline table or under a quoted name
+    /// takes a changed, a new and a removed value; comments, keys Facet doesn't know and the
+    /// line endings stay.
+    #[test]
+    fn a_file_written_by_hand_in_another_style_takes_each_edit() {
+        let edits = [
+            set("shortcuts", "record", "\"Ctrl+F9\""),
+            set("shortcuts", "take_text_key", "false"),
+            Edit::Remove {
+                section: "shortcuts",
+                key: "extra_record",
+            },
+        ];
+        // Before, then the text after each edit made on it alone.
+        let cases = [
+            (
+                "# mine\r\nshortcuts.record = \"Ctrl+F8\" # r\r\nshortcuts.extra_record = \"Ctrl+F7\"\r\nshortcuts.own = 1\r\n",
+                [
+                    "# mine\r\nshortcuts.record = \"Ctrl+F9\" # r\r\nshortcuts.extra_record = \"Ctrl+F7\"\r\nshortcuts.own = 1\r\n",
+                    "# mine\r\nshortcuts.take_text_key = false\r\nshortcuts.record = \"Ctrl+F8\" # r\r\nshortcuts.extra_record = \"Ctrl+F7\"\r\nshortcuts.own = 1\r\n",
+                    "# mine\r\nshortcuts.record = \"Ctrl+F8\" # r\r\nshortcuts.own = 1\r\n",
+                ],
+            ),
+            (
+                "shortcuts = { record = \"Ctrl+F8\", own = 1, extra_record = \"Ctrl+F7\" } # mine\n[text]\nenabled = false\n",
+                [
+                    "shortcuts = { record = \"Ctrl+F9\", own = 1, extra_record = \"Ctrl+F7\" } # mine\n[text]\nenabled = false\n",
+                    "shortcuts = { take_text_key = false, record = \"Ctrl+F8\", own = 1, extra_record = \"Ctrl+F7\" } # mine\n[text]\nenabled = false\n",
+                    "shortcuts = { record = \"Ctrl+F8\", own = 1 } # mine\n[text]\nenabled = false\n",
+                ],
+            ),
+            (
+                "\"shortcuts\" = { \"extra_record\" = \"Ctrl+F7\", 'record' = \"Ctrl+F8\" }\n",
+                [
+                    "\"shortcuts\" = { \"extra_record\" = \"Ctrl+F7\", 'record' = \"Ctrl+F9\" }\n",
+                    "\"shortcuts\" = { take_text_key = false, \"extra_record\" = \"Ctrl+F7\", 'record' = \"Ctrl+F8\" }\n",
+                    "\"shortcuts\" = { 'record' = \"Ctrl+F8\" }\n",
+                ],
+            ),
+            (
+                "[\"shortcuts\"] # mine\nrecord = \"Ctrl+F8\"\n\"extra_record\" = \"Ctrl+F7\"\n",
+                [
+                    "[\"shortcuts\"] # mine\nrecord = \"Ctrl+F9\"\n\"extra_record\" = \"Ctrl+F7\"\n",
+                    "[\"shortcuts\"] # mine\nrecord = \"Ctrl+F8\"\n\"extra_record\" = \"Ctrl+F7\"\ntake_text_key = false\n",
+                    "[\"shortcuts\"] # mine\nrecord = \"Ctrl+F8\"\n",
+                ],
+            ),
+        ];
+        let dir = scratch("by-hand");
+        let file = dir.join("settings.toml");
+        for (before, after) in cases {
+            for (edit, want) in edits.iter().zip(after) {
+                std::fs::write(&file, before).expect("seed");
+                let got = write_values(&file, std::slice::from_ref(edit), |_| true);
+                assert!(got.is_ok(), "{edit:?} on {before:?}: {got:?}");
+                let text = std::fs::read_to_string(&file).expect("read back");
+                assert_eq!(text, want, "{edit:?} on {before:?}");
+            }
+        }
+    }
+
+        );
+    }
+
     #[test]
     fn a_result_that_does_not_read_back_is_not_written() {
         let dir = scratch("noread");
@@ -493,7 +590,7 @@ mod tests {
                     // A read that fails while the rename is under way is fine; a read that
                     // succeeds must never be half a file.
                     if let Ok(text) = std::fs::read_to_string(&file) {
-                        let r = parse(&text);
+                        let r = crate::parse(&text);
                         assert!(
                             !matches!(r, Err(crate::SettingsError::Syntax { .. })),
                             "partial file: {text:?}"

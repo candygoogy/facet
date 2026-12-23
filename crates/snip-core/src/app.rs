@@ -9360,6 +9360,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Pause and the first run's end are kept for the next start while another value of the
+    /// file is wrong, and that value stays as the user wrote it.
+    #[test]
+    fn pause_is_kept_while_another_setting_is_wrong() {
+        let dir = app_test_path("settings-wrong-pause");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[recording]\nfps = 50 # mine\n").unwrap();
+        let mut app = headless_app(&dir);
+        app.set_paused(true);
+        drop(app);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("fps = 50 # mine"), "{text}");
+        let app = headless_app(&dir);
+        assert!(app.is_paused() && app.settings.general.first_run_done);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A program that does not start is reported through the failure callback, from the
     /// thread it was started on, so the editor can still say its folder failed.
     #[test]
