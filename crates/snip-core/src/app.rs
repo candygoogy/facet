@@ -4199,7 +4199,8 @@ impl App {
             }
             Event::StopRecording(why) => self.stop_recording_for(why),
             Event::Args(args) => match parse_command(&args) {
-                Ok(c) => self.on_command(c),
+                Ok(c) if crate::command::window_may_carry(&c) => self.on_command(c),
+                Ok(c) => warn!(?c, "command line: only taken over the pipe; dropped"),
                 Err(e) => warn!("command line: {e}"),
             },
             Event::Tray(command) => self.on_tray(command),
