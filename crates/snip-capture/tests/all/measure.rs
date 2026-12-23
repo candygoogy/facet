@@ -5,6 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use snip_capture::{Frozen, Tap, start_read};
@@ -115,11 +116,16 @@ fn busy(size: Size) -> Bitmap {
     b
 }
 
+/// When the copy thread asked for the rows (the card's copy is in and mapped) and when it
+/// had written them all.
+type Stamps = Arc<Mutex<[Option<Instant>; 2]>>;
+
 /// The clipboard's block as Core's tap has it: fresh memory each capture.
-struct Block(Vec<u8>);
+struct Block(Vec<u8>, Stamps);
 
 impl Tap for Block {
     fn rows(&mut self, size: Size) -> Option<&mut [u8]> {
+        self.1.lock().unwrap()[0] = Some(Instant::now());
         let len = size.w as usize * size.h as usize * 4;
         // Zeroed by Windows as each page is first written, as the clipboard's fresh block is.
         self.0 = vec![0; len];
@@ -128,6 +134,7 @@ impl Tap for Block {
 
     fn done(self: Box<Self>, written: bool) {
         assert!(written);
+        self.1.lock().unwrap()[1] = Some(Instant::now());
     }
 }
 
@@ -136,6 +143,9 @@ fn median(v: &mut [f64]) -> f64 {
     v[v.len() / 2]
 }
 
+/// Each case's median: `copy_from_ms`, the card's copy is in and the copy thread starts;
+/// `block_ms`, the clipboard's block is written (what the clipboard waits for); `p50_ms`,
+/// the picture is in. All from `start_read`.
 #[test]
 #[ignore = "measure: run by hand"]
 fn measure_readback_and_its_page_faults() {
@@ -159,12 +169,14 @@ fn measure_readback_and_its_page_faults() {
         let frozen = Frozen::from_pictures(&device, &layout, &pictures).unwrap();
         let region = Region::Rect(selection);
         let (mut times, mut faults) = (Vec::new(), Vec::new());
+        let (mut copying, mut tapped) = (Vec::new(), Vec::new());
         for round in 0..16 {
             let f0 = page_faults();
             let t = Instant::now();
             let mut readback = start_read(&frozen, &region).unwrap();
+            let stamps = Stamps::default();
             if tap {
-                readback.tap(Box::new(Block(Vec::new())));
+                readback.tap(Box::new(Block(Vec::new(), Arc::clone(&stamps))));
             }
             let deadline = t + Duration::from_secs(5);
             let picture = loop {
@@ -182,6 +194,10 @@ fn measure_readback_and_its_page_faults() {
             if round > 0 {
                 times.push(ms);
                 faults.push(f64::from(f));
+                let since =
+                    |i: usize| stamps.lock().unwrap()[i].map(|at| (at - t).as_secs_f64() * 1000.0);
+                copying.extend(since(0));
+                tapped.extend(since(1));
             }
         }
         let n = times.len();
@@ -189,9 +205,19 @@ fn measure_readback_and_its_page_faults() {
             median(&mut times.clone()),
             times.iter().copied().fold(0.0, f64::max),
         );
+        let stage = |v: &mut Vec<f64>| {
+            if v.is_empty() {
+                "-".to_owned()
+            } else {
+                format!("{:.3}", median(v))
+            }
+        };
         eprintln!(
-            "MEASURE readback {name} device={kind} n={n} p50_ms={p50:.3} max_ms={max:.3} faults_p50={:.0}",
-            median(&mut faults)
+            "MEASURE readback {name} device={kind} n={n} p50_ms={p50:.3} max_ms={max:.3} faults_p50={:.0} \
+             copy_from_ms={} block_ms={}",
+            median(&mut faults),
+            stage(&mut copying),
+            stage(&mut tapped)
         );
     }
 }
