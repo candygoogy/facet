@@ -12,10 +12,11 @@
 //! - Blur: the picture is first averaged in blocks of [`blur_block`] pixels (Pixelate's own
 //!   side at that strength) on a grid fixed to the picture, as Pixelate averages them; the
 //!   block means are blurred (Direct2D's Gaussian, [`blur_block_sigma`] blocks) and blown up
-//!   again smoothly (bicubic), so no block shows and what is saved never holds more than one
-//!   value a block, whatever the strength. The blocks read the picture around the box too
-//!   (the box grown by [`blur_reach`]). Moving the box moves no block. Inside the box it
-//!   is fully blurred; in a band [`blur_feather`] wide outside it the blurred picture fades
+//!   again smoothly (bicubic, the last step linear), so no block shows and what is saved
+//!   never holds more than one value a block, whatever the strength. The blocks read the
+//!   picture around the box too (the box grown by [`blur_reach`]). Moving the box moves no
+//!   block, so the means are kept between frames ([`Means`]) and a box dragged averages only
+//!   what it newly comes to. Inside the box it is fully blurred; in a band [`blur_feather`] wide outside it the blurred picture fades
 //!   into the sharp one (an alpha ramp from 1 at the box to 0 at the band's outer edge, on
 //!   smoothstep, round at the corners), so the edge melts into the picture. The band shows
 //!   only blurred pixels over the sharp ones: it hides nothing less.
@@ -37,8 +38,10 @@ use snip_win::WinError;
 use windows::Win32::Foundation::E_UNEXPECTED;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_CUBIC,
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_HARD, D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F,
-    D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED, D2D1_COMPOSITE_MODE_SOURCE_COPY,
+    D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR, D2D1_ALPHA_MODE_PREMULTIPLIED,
+    D2D1_BORDER_MODE_HARD, D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F,
+    D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED, D2D1_COMPOSITE_MODE,
+    D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY, D2D1_COMPOSITE_MODE_SOURCE_COPY,
     D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
@@ -88,6 +91,16 @@ const STEP: u32 = 256;
 /// (numerator, denominator): a blur dragged larger makes a few bitmaps, not one per
 /// [`STEP`].
 const GROW: (u32, u32) = (3, 2);
+/// How many pictures' block means a target keeps ([`Means`]): the picture's own at a few
+/// strengths, or the tiles of a tall one.
+const KEEP_MEANS: usize = 4;
+/// The side, in blocks, of the cells a picture's block means are worked out in: a box
+/// dragged on works out the cells it comes to, once each.
+const CELL: i32 = 8;
+/// The picture pixels one sample of a blur's smooth enlargement stands for (it divides every
+/// strength's block): bicubic to that size, linear the rest of the way, which looks the same
+/// and costs a processor without a graphics card far less.
+const FINE: i32 = 3;
 /// How many stops approximate smoothstep in the feather band's gradients.
 const FEATHER_STOPS: u16 = 9;
 
@@ -121,6 +134,8 @@ pub(crate) struct Scratch {
     feather: Option<FeatherRes>,
     /// Blur results kept between frames, most recently used last ([`Painter::keep_blur`]).
     results: Vec<Kept>,
+    /// Block means of the pictures blurs lie on, most recently used last.
+    means: Vec<Means>,
     /// How many blur results were made: for tests that check they are kept.
     made: usize,
     /// How many scratch bitmaps were made: for tests.
@@ -136,12 +151,94 @@ struct Kept {
     result: Obscured,
 }
 
+/// The block means of a picture, one pixel a block, kept between frames: the blocks are
+/// fixed to the picture, so a blur dragged, resized or shown again over the plain picture
+/// reads the same ones. Worked out in cells of [`CELL`] blocks as blurs come to them.
+struct Means {
+    of: Averaged,
+    /// The side of a block, and all the blocks there may be, in picture pixels.
+    n: i32,
+    blocks: Rect,
+    bitmap: ID2D1Bitmap1,
+    /// Which cells hold their blocks, row by row, `cols` a row.
+    cols: i32,
+    have: Vec<bool>,
+}
+
+/// What block means are kept of: the plain picture, or it with finished marks on it.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Averaged {
+    /// The picture (or its tile), held so that no other picture can take its place (and
+    /// address) while its means are kept, and where its first pixel lies.
+    pub picture: ID2D1Bitmap1,
+    pub at: Point,
+    /// The picture pixels there may be anything in.
+    pub covers: Rect,
+    /// The marks over it, as a hash of their stamps; `None` for the plain picture.
+    pub marks: Option<u64>,
+}
+
+impl Averaged {
+    /// The plain picture `picture`, its first pixel at `at`.
+    pub(crate) fn plain(picture: &ID2D1Bitmap1, at: Point) -> Averaged {
+        // SAFETY: a plain query on a live bitmap.
+        let size = unsafe { picture.GetPixelSize() };
+        Averaged {
+            picture: picture.clone(),
+            at,
+            covers: Rect {
+                left: at.x,
+                top: at.y,
+                right: at.x + size.width as i32,
+                bottom: at.y + size.height as i32,
+            },
+            marks: None,
+        }
+    }
+}
+
+impl Means {
+    /// The cells `input` touches that do not hold their blocks yet, a row of cells at a
+    /// time: `(row, first column, last column)`.
+    fn missing(&self, input: Rect) -> Vec<(i32, i32, i32)> {
+        let Some(wanted) = input.intersect(&self.blocks) else {
+            return Vec::new();
+        };
+        let side = self.n * CELL;
+        let cells = |a: i32, b: i32, from: i32| (a - from) / side..(b - from + side - 1) / side;
+        let across = cells(wanted.left, wanted.right, self.blocks.left);
+        cells(wanted.top, wanted.bottom, self.blocks.top)
+            .filter_map(|row| {
+                let mut gaps = across
+                    .clone()
+                    .filter(|col| !self.have[(row * self.cols + col) as usize]);
+                let first = gaps.next()?;
+                Some((row, first, gaps.next_back().unwrap_or(first)))
+            })
+            .collect()
+    }
+
+    /// The picture pixels of the cells `first` to `last` of `row`.
+    fn cells(&self, (row, first, last): (i32, i32, i32)) -> Option<Rect> {
+        let side = self.n * CELL;
+        let (left, top) = (self.blocks.left, self.blocks.top);
+        Rect {
+            left: left + first * side,
+            top: top + row * side,
+            right: left + (last + 1) * side,
+            bottom: top + (row + 1) * side,
+        }
+        .intersect(&self.blocks)
+    }
+}
+
 impl Scratch {
     /// Drops the free bitmaps; the effects stay.
     pub(crate) fn trim(&mut self) {
         self.free.clear();
         self.horiz_f16 = None;
         self.results.clear();
+        self.means.clear();
     }
 
     /// How many blur results were made.
@@ -156,10 +253,14 @@ impl Scratch {
         self.created
     }
 
-    /// How many scratch bitmaps (free pool + cached blur results + pixelate intermediate) are kept.
+    /// How many scratch bitmaps (free pool + cached blur results and block means + pixelate
+    /// intermediate) are kept.
     #[cfg(feature = "test-support")]
     pub(crate) fn free_count(&self) -> usize {
-        self.free.len() + self.results.len() + usize::from(self.horiz_f16.is_some())
+        self.free.len()
+            + self.results.len()
+            + self.means.len()
+            + usize::from(self.horiz_f16.is_some())
     }
 }
 
@@ -167,8 +268,10 @@ impl Scratch {
 struct Effects {
     crop: ID2D1Effect,
     blur: ID2D1Effect,
-    /// Blows a blur's block means up to the blocks' size.
+    /// Blow a blur's block means up to the blocks' size: to a sample every [`FINE`] pixels,
+    /// then to every pixel.
     enlarge: ID2D1Effect,
+    finish: ID2D1Effect,
     across: ID2D1Effect,
     down: ID2D1Effect,
     opaque: ID2D1Effect,
@@ -335,27 +438,33 @@ fn grid(rect: Rect, out: Rect, n: i32) -> Rect {
 
 /// Hides what `under` holds (its pixel 0, 0 at picture pixel `at`) inside `b`, for the
 /// pixels `out` (picture pixels): the result, to draw with [`Painter::draw_obscured`].
-/// `under` must hold the pixels [`input_area`] names. `None` when there is nothing to
+/// `under` must hold the pixels [`input_area`] names, or with `keep`, what the block means
+/// kept from frame to frame are of, those [`Painter::means_missing`] names (`None` when it
+/// names none). `None` when there is nothing to
 /// show, or on an error (reported by [`Painter::finish`]).
 pub(crate) fn paint_obscured(
     p: &mut Painter<'_>,
-    under: &ID2D1Image,
+    under: Option<&ID2D1Image>,
     at: Point,
     b: &Blur,
     out: Rect,
+    keep: Option<&Averaged>,
 ) -> Option<Obscured> {
     let rect = pixel_rect(b)?;
     let out = out.intersect(&paint_rect(b)?)?;
     let input = input_area(b, rect, out)?;
     let fx = p.effects()?;
     let made = match b.look {
-        BlurLook::Blur => blurred(p, &fx, under, at, b, rect, input, out).map(|o| {
+        BlurLook::Blur => blurred(p, &fx, under, at, b, input, out, keep).map(|o| {
             o.map(|mut o| {
                 o.feather = Some((rect, blur_feather(b.strength)));
                 o
             })
         }),
-        BlurLook::Pixelate => pixelated(p, &fx, under, at, block(b), rect, input, out, false),
+        BlurLook::Pixelate => match under {
+            Some(under) => pixelated(p, &fx, under, at, block(b), rect, input, out),
+            None => Err(E_UNEXPECTED.into()),
+        },
     };
     // SAFETY: plain call on a live effect; the scratch bitmap is not held past the frame.
     unsafe { fx.crop.SetInput(0, None::<&ID2D1Image>, false) };
@@ -388,27 +497,38 @@ fn crop(fx: &Effects, under: &ID2D1Image, at: Point, input: Rect) -> windows::co
     )
 }
 
-/// Blur `b` (its box `rect`) for the pixels `out`: the blocks of `input` (whole blocks of
-/// the picture's grid) averaged as [`pixelated`] averages them, those means blurred, then
-/// blown up to the blocks' size with bicubic sampling into `out`. Only the block means reach
-/// the result.
+/// Blur `b` for the pixels `out`: the blocks of `input` (whole blocks of the picture's grid)
+/// averaged, those means blurred, then blown up smoothly to the blocks' size into `out`. Only the block means reach the result. With `keep` they are kept.
 #[allow(clippy::too_many_arguments, reason = "one blur's full description")]
 fn blurred(
     p: &mut Painter<'_>,
     fx: &Effects,
-    under: &ID2D1Image,
+    under: Option<&ID2D1Image>,
     at: Point,
     b: &Blur,
-    rect: Rect,
     input: Rect,
     out: Rect,
+    keep: Option<&Averaged>,
 ) -> windows::core::Result<Option<Obscured>> {
     let n = blur_block_side(b);
-    // Aligned to the picture's grid; its size (the box's) picks the way the means are made,
-    // the same for every part of the box repainted.
-    let anchor = rect.translate(-rect.left.rem_euclid(n), -rect.top.rem_euclid(n));
-    let Some(means) = pixelated(p, fx, under, at, n, anchor, input, input, true)? else {
-        return Ok(None);
+    // The means, one pixel a block, and the picture pixel their first block starts at.
+    let (means, from) = if let Some(of) = keep {
+        let Some(found) = kept_means(p, fx, under, at, of, n, input)? else {
+            return Ok(None);
+        };
+        found
+    } else {
+        let under = under.ok_or(E_UNEXPECTED)?;
+        let Some(small) = p.scratch(blocks_in(input, n)) else {
+            return Ok(None);
+        };
+        crop(fx, under, at, input)?;
+        set_windows(fx, n)?;
+        if !strip_means(p, fx, at, n, input, true, &small, None)? {
+            p.give_back(small);
+            return Ok(None);
+        }
+        (small, out_origin(input))
     };
     set_float(
         &fx.blur,
@@ -419,27 +539,37 @@ fn blurred(
         &fx.enlarge,
         D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0,
         D2D1_PROPERTY_TYPE_MATRIX_3X2,
-        &floats6(&[n as f32, 0.0, 0.0, n as f32, 0.0, 0.0]),
+        &floats6(&[(n / FINE) as f32, 0.0, 0.0, (n / FINE) as f32, 0.0, 0.0]),
     )?;
-    // One block mean a pixel, weighted by how much of the block there is: past the picture
-    // there is nothing, and the division by coverage, last, takes that out.
+    // Each mean is weighted by how much of the block there is: past the picture there is
+    // nothing, and the division by coverage, last, takes that out.
     // SAFETY: plain calls on live effects of one device; the means bitmap is detached below.
     let image = unsafe {
-        fx.blur.SetInput(0, &means.bitmap, false);
+        fx.blur.SetInput(0, &means, false);
         fx.enlarge.SetInput(0, &fx.blur.GetOutput()?, false);
-        fx.opaque.SetInput(0, &fx.enlarge.GetOutput()?, false);
+        fx.finish.SetInput(0, &fx.enlarge.GetOutput()?, false);
+        fx.opaque.SetInput(0, &fx.finish.GetOutput()?, false);
         fx.opaque.GetOutput()?
     };
     let used = out.size();
     let bitmap = p.scratch(used);
     let drawn = bitmap.as_ref().is_some_and(|bitmap| {
-        p.paint_bitmap(bitmap, out_origin(out), |ctx| {
-            draw_image(ctx, &image, out_origin(means.dest), out_origin(out));
+        p.paint_bitmap(bitmap, Point { x: 0, y: 0 }, |ctx| {
+            let part = out.translate(-from.x, -from.y);
+            draw_part(
+                ctx,
+                &image,
+                rect(RectF::from(part)),
+                D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                (0.0, 0.0),
+            );
         })
     });
-    // SAFETY: detach the means so the effect graph does not keep the scratch bitmap.
+    // SAFETY: detach the means so the effect graph does not keep the bitmap.
     unsafe { fx.blur.SetInput(0, None::<&ID2D1Image>, false) };
-    p.give_back(means.bitmap);
+    if keep.is_none() {
+        p.give_back(means);
+    }
     let Some(bitmap) = bitmap else {
         return Ok(None);
     };
@@ -458,9 +588,112 @@ fn blurred(
     }))
 }
 
+/// The whole cells of block means of `of` that blur `b` reads for the pixels `input`: what
+/// is averaged when none are kept. `None` when it reads none.
+pub(crate) fn cells_around(of: &Averaged, b: &Blur, input: Rect) -> Option<Rect> {
+    let n = blur_block_side(b);
+    let blocks = grid(PICTURE_GRID, of.covers, n);
+    grid(blocks, input.intersect(&blocks)?, n * CELL).intersect(&blocks)
+}
+
+/// How many blocks of side `n` the whole blocks `area` are, across and down.
+fn blocks_in(area: Rect, n: i32) -> Size {
+    Size {
+        w: area.width() / n as u32,
+        h: area.height() / n as u32,
+    }
+}
+
+/// The kept block means of `of`, those of `input` worked out from `under` (its pixel 0, 0
+/// at `at`), and the picture pixel the first block starts at. `None` when a bitmap could not
+/// be made (reported by [`Painter::finish`]).
+fn kept_means(
+    p: &mut Painter<'_>,
+    fx: &Effects,
+    under: Option<&ID2D1Image>,
+    at: Point,
+    of: &Averaged,
+    n: i32,
+    input: Rect,
+) -> windows::core::Result<Option<(ID2D1Bitmap1, Point)>> {
+    let kept = &mut p.target.res.scratch.means;
+    let found = kept
+        .iter()
+        .position(|m| m.n == n && m.of == *of)
+        .map(|i| kept.remove(i));
+    let mut means = if let Some(m) = found {
+        m
+    } else {
+        let blocks = grid(PICTURE_GRID, of.covers, n);
+        let held = blocks_in(blocks, n);
+        let Some(bitmap) = p.scratch(held) else {
+            return Ok(None);
+        };
+        // Cleared: the bitmap may be larger than the blocks, and holds none yet.
+        if !p.paint_bitmap(&bitmap, Point { x: 0, y: 0 }, |_| {}) {
+            p.give_back(bitmap);
+            return Ok(None);
+        }
+        let cells = |blocks: u32| blocks.div_ceil(CELL as u32);
+        Means {
+            of: of.clone(),
+            n,
+            blocks,
+            bitmap,
+            cols: cells(held.w) as i32,
+            have: vec![false; cells(held.w) as usize * cells(held.h) as usize],
+        }
+    };
+    match fill_means(p, fx, under, at, &mut means, input) {
+        Ok(true) => {}
+        other => {
+            p.give_back(means.bitmap);
+            return other.map(|_| None);
+        }
+    }
+    let found = (means.bitmap.clone(), out_origin(means.blocks));
+    let kept = &mut p.target.res.scratch.means;
+    kept.push(means);
+    if kept.len() > KEEP_MEANS {
+        let old = kept.remove(0);
+        p.give_back(old.bitmap);
+    }
+    Ok(Some(found))
+}
+
+/// Works out the cells of `means` that `input` touches and that it does not hold yet, from
+/// `under` (its pixel 0, 0 at `at`). False when it could not.
+fn fill_means(
+    p: &mut Painter<'_>,
+    fx: &Effects,
+    under: Option<&ID2D1Image>,
+    at: Point,
+    means: &mut Means,
+    input: Rect,
+) -> windows::core::Result<bool> {
+    let n = means.n;
+    // A row of cells at a time: whatever the box, no pass needs a large bitmap.
+    for gap in means.missing(input) {
+        let Some(part) = means.cells(gap) else {
+            continue;
+        };
+        let under = under.ok_or(E_UNEXPECTED)?;
+        crop(fx, under, at, part)?;
+        set_windows(fx, n)?;
+        let (row, first, last) = gap;
+        let to = (first * CELL, row * CELL);
+        if !strip_means(p, fx, at, n, part, true, &means.bitmap, Some(to))? {
+            return Ok(false);
+        }
+        for col in first..=last {
+            means.have[(row * means.cols + col) as usize] = true;
+        }
+    }
+    Ok(true)
+}
+
 /// The mean of each block of side `n` (aligned to `rect`'s top left) that `out` touches, one
-/// pixel a block: of the block's pixels in `input`, opaque; or, `weighted`, scaled by how
-/// much of the block those are (premultiplied by that coverage), nothing where there are none.
+/// pixel a block: of the block's pixels in `input`, opaque.
 #[allow(clippy::too_many_arguments, reason = "one blur's full description")]
 fn pixelated(
     p: &mut Painter<'_>,
@@ -471,60 +704,10 @@ fn pixelated(
     rect: Rect,
     input: Rect,
     out: Rect,
-    weighted: bool,
 ) -> windows::core::Result<Option<Obscured>> {
     crop(fx, under, at, input)?;
+    set_windows(fx, n)?;
     let g = grid(rect, out, n);
-    let mut ones_stack = [0u8; 64 * 4];
-    let ones_heap: Vec<u8>;
-    let ones_bytes: &[u8] = if (n as usize) <= 64 {
-        let one = 1.0f32.to_ne_bytes();
-        for chunk in ones_stack[..(n as usize) * 4].as_chunks_mut::<4>().0 {
-            *chunk = one;
-        }
-        &ones_stack[..(n as usize) * 4]
-    } else {
-        let one = 1.0f32.to_ne_bytes();
-        let mut v = Vec::with_capacity((n as usize) * 4);
-        for _ in 0..n as usize {
-            v.extend_from_slice(&one);
-        }
-        ones_heap = v;
-        &ones_heap
-    };
-    // With an even side the window centred on a pixel falls between pixels: half a pixel
-    // on, it lands on pixels again, `(n - 1) / 2` before the pixel and `n / 2` after.
-    let shift = if n % 2 == 0 { 0.5 } else { 0.0 };
-    for (e, size, offset) in [
-        (&fx.across, (n, 1), [shift, 0.0]),
-        (&fx.down, (1, n), [0.0, shift]),
-    ] {
-        set(
-            e,
-            D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_X.0,
-            D2D1_PROPERTY_TYPE_UINT32,
-            &(size.0 as u32).to_ne_bytes(),
-        )?;
-        set(
-            e,
-            D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_Y.0,
-            D2D1_PROPERTY_TYPE_UINT32,
-            &(size.1 as u32).to_ne_bytes(),
-        )?;
-        set(
-            e,
-            D2D1_CONVOLVEMATRIX_PROP_KERNEL_MATRIX.0,
-            D2D1_PROPERTY_TYPE_UNKNOWN,
-            ones_bytes,
-        )?;
-        set_float(e, D2D1_CONVOLVEMATRIX_PROP_DIVISOR.0, n as f32)?;
-        set(
-            e,
-            D2D1_CONVOLVEMATRIX_PROP_KERNEL_OFFSET.0,
-            D2D1_PROPERTY_TYPE_VECTOR2,
-            &floats2(&offset),
-        )?;
-    }
     /// Minimum full pixelate rectangle area (in pixels) to use the two-pass strip-decimated
     /// pipeline instead of shading a full-resolution `means` scratch bitmap. Chosen by the
     /// object's own `rect` (never the dirty tile `out`) so partial repaints and full flattens
@@ -540,7 +723,7 @@ fn pixelated(
         let image = unsafe {
             fx.across.SetInput(0, &fx.crop.GetOutput()?, false);
             fx.down.SetInput(0, &fx.across.GetOutput()?, false);
-            block_means(fx, weighted)?
+            block_means(fx, false)?
         };
         let means_at = Point {
             x: g.left - 1,
@@ -608,14 +791,103 @@ fn pixelated(
         }));
     }
 
+    let Some(small) = p.scratch(Size { w: bw, h: bh }) else {
+        return Ok(None);
+    };
+    if !strip_means(p, fx, at, n, g, false, &small, None)? {
+        p.give_back(small);
+        return Ok(None);
+    }
+    Ok(Some(Obscured {
+        bitmap: small,
+        used: Size { w: bw, h: bh },
+        dest: g,
+        shown: out,
+        blocks: true,
+        feather: None,
+        cut: None,
+    }))
+}
+
+/// Sets `fx.across` and `fx.down` to the mean of the `n` pixels around each, one way.
+fn set_windows(fx: &Effects, n: i32) -> windows::core::Result<()> {
+    let mut ones_stack = [0u8; 64 * 4];
+    let ones_heap: Vec<u8>;
+    let ones_bytes: &[u8] = if (n as usize) <= 64 {
+        let one = 1.0f32.to_ne_bytes();
+        for chunk in ones_stack[..(n as usize) * 4].as_chunks_mut::<4>().0 {
+            *chunk = one;
+        }
+        &ones_stack[..(n as usize) * 4]
+    } else {
+        let one = 1.0f32.to_ne_bytes();
+        let mut v = Vec::with_capacity((n as usize) * 4);
+        for _ in 0..n as usize {
+            v.extend_from_slice(&one);
+        }
+        ones_heap = v;
+        &ones_heap
+    };
+    // With an even side the window centred on a pixel falls between pixels: half a pixel
+    // on, it lands on pixels again, `(n - 1) / 2` before the pixel and `n / 2` after.
+    let shift = if n % 2 == 0 { 0.5 } else { 0.0 };
+    for (e, size, offset) in [
+        (&fx.across, (n, 1), [shift, 0.0]),
+        (&fx.down, (1, n), [0.0, shift]),
+    ] {
+        set(
+            e,
+            D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_X.0,
+            D2D1_PROPERTY_TYPE_UINT32,
+            &(size.0 as u32).to_ne_bytes(),
+        )?;
+        set(
+            e,
+            D2D1_CONVOLVEMATRIX_PROP_KERNEL_SIZE_Y.0,
+            D2D1_PROPERTY_TYPE_UINT32,
+            &(size.1 as u32).to_ne_bytes(),
+        )?;
+        set(
+            e,
+            D2D1_CONVOLVEMATRIX_PROP_KERNEL_MATRIX.0,
+            D2D1_PROPERTY_TYPE_UNKNOWN,
+            ones_bytes,
+        )?;
+        set_float(e, D2D1_CONVOLVEMATRIX_PROP_DIVISOR.0, n as f32)?;
+        set(
+            e,
+            D2D1_CONVOLVEMATRIX_PROP_KERNEL_OFFSET.0,
+            D2D1_PROPERTY_TYPE_VECTOR2,
+            &floats2(&offset),
+        )?;
+    }
+    Ok(())
+}
+
+/// The means of the blocks of side `n` that make up `g`, of `fx.crop`'s picture (its pixel
+/// 0, 0 at `at`), into `small`, a pixel a block: opaque, or `weighted`, scaled by how much of
+/// the block there is (premultiplied by that coverage). Into a cleared bitmap from its first
+/// pixel, or with `keep` from that pixel, leaving the rest as it is. False when it could not.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one averaging's full description"
+)]
+fn strip_means(
+    p: &mut Painter<'_>,
+    fx: &Effects,
+    at: Point,
+    n: i32,
+    g: Rect,
+    weighted: bool,
+    small: &ID2D1Bitmap1,
+    keep: Option<(i32, i32)>,
+) -> windows::core::Result<bool> {
+    let Size { w: bw, h: bh } = blocks_in(g, n);
     let Some(horiz) = p.scratch_f16(Size {
         w: bw,
         h: g.height(),
     }) else {
-        return Ok(None);
-    };
-    let Some(small) = p.scratch(Size { w: bw, h: bh }) else {
-        return Ok(None);
+        return Ok(false);
     };
     // Pass 1: evaluate `across` ONLY on the `bw` block-centre columns (1 pixel wide each),
     // packing them contiguously into the `bw x g.height()` 16-bit float intermediate `horiz`.
@@ -629,82 +901,53 @@ fn pixelated(
     let half = (n - 1) / 2;
     let y_top = (g.top - at.y) as f32;
     let y_bot = (g.bottom - at.y) as f32;
-    let mut identity = D2D1_BRUSH_PROPERTIES::default().transform;
-    identity.M11 = 1.0;
-    identity.M22 = 1.0;
     let drawn_h = p.paint_bitmap(&horiz, Point { x: 0, y: 0 }, |ctx| {
-        // SAFETY: live device context between BeginDraw and EndDraw; disjoint 1-pixel columns.
-        unsafe {
-            ctx.SetTransform(&identity);
-            for i in 0..bw {
-                let xi = ((g.left - at.x) + i as i32 * n + half) as f32;
-                let src = D2D_RECT_F {
-                    left: xi,
-                    top: y_top,
-                    right: xi + 1.0,
-                    bottom: y_bot,
-                };
-                let dst = vec2!(i as f32, 0.0);
-                ctx.DrawImage(
-                    &across_out,
-                    Some(&dst),
-                    Some(&src),
-                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
-                );
-            }
+        for i in 0..bw {
+            let xi = ((g.left - at.x) + i as i32 * n + half) as f32;
+            let src = D2D_RECT_F {
+                left: xi,
+                top: y_top,
+                right: xi + 1.0,
+                bottom: y_bot,
+            };
+            let to = (i as f32, 0.0);
+            draw_part(ctx, &across_out, src, D2D1_COMPOSITE_MODE_SOURCE_OVER, to);
         }
     });
     if !drawn_h {
-        p.give_back(small);
-        return Ok(None);
+        return Ok(false);
     }
 
     // Pass 2: evaluate `down` + `opaque` on the `bw`-wide `horiz` bitmap ONLY on the `bh`
     // block-centre rows (1 pixel tall each), writing directly into `small` (`bw x bh`).
     // SAFETY: plain calls on live effects of one device; `horiz` is detached right after.
-    let opaque_out = unsafe {
+    let means_out = unsafe {
         fx.down.SetInput(0, &horiz, false);
         block_means(fx, weighted)?
     };
-    let drawn_v = p.paint_bitmap(&small, Point { x: 0, y: 0 }, |ctx| {
-        // SAFETY: live device context between BeginDraw and EndDraw; disjoint 1-pixel rows.
-        unsafe {
-            ctx.SetTransform(&identity);
-            for j in 0..bh {
-                let yj = (j as i32 * n + half) as f32;
-                let src = D2D_RECT_F {
-                    left: 0.0,
-                    top: yj,
-                    right: bw as f32,
-                    bottom: yj + 1.0,
-                };
-                let dst = vec2!(0.0, j as f32);
-                ctx.DrawImage(
-                    &opaque_out,
-                    Some(&dst),
-                    Some(&src),
-                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
-                );
-            }
+    let (x, y) = keep.unwrap_or((0, 0));
+    let rows = |ctx: &ID2D1DeviceContext| {
+        for j in 0..bh {
+            let yj = (j as i32 * n + half) as f32;
+            let src = D2D_RECT_F {
+                left: 0.0,
+                top: yj,
+                right: bw as f32,
+                bottom: yj + 1.0,
+            };
+            // A copy: what the bitmap keeps of the same blocks is replaced, not added to.
+            let mode = D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY;
+            let to = (x as f32, (y + j as i32) as f32);
+            draw_part(ctx, &means_out, src, mode, to);
         }
-    });
+    };
+    let drawn = match keep {
+        None => p.paint_bitmap(small, Point { x: 0, y: 0 }, rows),
+        Some(_) => p.paint_more(small, rows),
+    };
     // SAFETY: detach `horiz` so the effect graph does not retain the scratch target.
     unsafe { fx.down.SetInput(0, None::<&ID2D1Image>, false) };
-    if !drawn_v {
-        p.give_back(small);
-        return Ok(None);
-    }
-    Ok(Some(Obscured {
-        bitmap: small,
-        used: Size { w: bw, h: bh },
-        dest: g,
-        shown: out,
-        blocks: true,
-        feather: None,
-        cut: None,
-    }))
+    Ok(drawn)
 }
 
 /// The output of `fx.down`, divided by its coverage unless `weighted` ([`pixelated`]).
@@ -723,6 +966,31 @@ fn out_origin(r: Rect) -> Point {
     Point {
         x: r.left,
         y: r.top,
+    }
+}
+
+/// Draws the part `src` of `image` at `to`, pixel for pixel.
+fn draw_part(
+    ctx: &ID2D1DeviceContext,
+    image: &ID2D1Image,
+    src: D2D_RECT_F,
+    mode: D2D1_COMPOSITE_MODE,
+    to: (f32, f32),
+) {
+    let mut identity = D2D1_BRUSH_PROPERTIES::default().transform;
+    identity.M11 = 1.0;
+    identity.M22 = 1.0;
+    let to = vec2!(to.0, to.1);
+    // SAFETY: plain values; drawing an image of this device between BeginDraw and EndDraw.
+    unsafe {
+        ctx.SetTransform(&identity);
+        ctx.DrawImage(
+            image,
+            Some(&to),
+            Some(&src),
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            mode,
+        );
     }
 }
 
@@ -1015,11 +1283,33 @@ impl Painter<'_> {
         self.offscreen(bitmap, origin, |p| paint(&p.target.res.ctx.clone()))
     }
 
+    /// As [`Painter::paint_bitmap`] from the bitmap's own first pixel, over what it holds.
+    fn paint_more(
+        &mut self,
+        bitmap: &ID2D1Bitmap1,
+        paint: impl FnOnce(&ID2D1DeviceContext),
+    ) -> bool {
+        self.onto(bitmap, Point { x: 0, y: 0 }, false, |p| {
+            paint(&p.target.res.ctx.clone());
+        })
+    }
+
     /// As [`Painter::paint_bitmap`], painting with the painter itself.
     pub(crate) fn offscreen(
         &mut self,
         bitmap: &ID2D1Bitmap1,
         origin: Point,
+        paint: impl FnOnce(&mut Self),
+    ) -> bool {
+        self.onto(bitmap, origin, true, paint)
+    }
+
+    /// As [`Painter::offscreen`], the bitmap cleared first only with `clear`.
+    fn onto(
+        &mut self,
+        bitmap: &ID2D1Bitmap1,
+        origin: Point,
+        clear: bool,
         paint: impl FnOnce(&mut Self),
     ) -> bool {
         if self.layers > 0 {
@@ -1053,8 +1343,10 @@ impl Painter<'_> {
             w: size.width,
             h: size.height,
         });
-        // SAFETY: `bitmap` is the active target between BeginDraw and EndDraw.
-        unsafe { ctx.Clear(None) };
+        if clear {
+            // SAFETY: `bitmap` is the active target between BeginDraw and EndDraw.
+            unsafe { ctx.Clear(None) };
+        }
         paint(self);
         self.offscreen_size = outer;
         // SAFETY: as above: the old target, clips and transform come back.
@@ -1218,6 +1510,21 @@ impl Painter<'_> {
         }
     }
 
+    /// What `under` must hold for blur `b` made from the block means kept of `of`: whole
+    /// cells of them, those that are not kept yet around the pixels `input`
+    /// ([`input_area`]). `None` when all are kept.
+    pub(crate) fn means_missing(&self, of: &Averaged, b: &Blur, input: Rect) -> Option<Rect> {
+        let n = blur_block_side(b);
+        let mut kept = self.target.res.scratch.means.iter();
+        let Some(means) = kept.find(|m| m.n == n && m.of == *of) else {
+            return cells_around(of, b, input);
+        };
+        let gaps = means.missing(input);
+        gaps.into_iter()
+            .filter_map(|gap| means.cells(gap))
+            .reduce(|a, b| a.union(&b))
+    }
+
     /// Keeps `bitmap` for the next [`Painter::scratch`], the largest few only.
     pub(crate) fn give_back(&mut self, bitmap: ID2D1Bitmap1) {
         let free = &mut self.target.res.scratch.free;
@@ -1302,6 +1609,7 @@ fn make_effects(ctx: &ID2D1DeviceContext) -> windows::core::Result<Effects> {
         crop: effect(ctx, &CLSID_D2D1Crop)?,
         blur: effect(ctx, &CLSID_D2D1GaussianBlur)?,
         enlarge: effect(ctx, &CLSID_D2D12DAffineTransform)?,
+        finish: effect(ctx, &CLSID_D2D12DAffineTransform)?,
         across: effect(ctx, &CLSID_D2D1ConvolveMatrix)?,
         down: effect(ctx, &CLSID_D2D1ConvolveMatrix)?,
         opaque: effect(ctx, &CLSID_D2D1ColorMatrix)?,
@@ -1310,6 +1618,7 @@ fn make_effects(ctx: &ID2D1DeviceContext) -> windows::core::Result<Effects> {
         &fx.crop,
         &fx.blur,
         &fx.enlarge,
+        &fx.finish,
         &fx.across,
         &fx.down,
         &fx.opaque,
@@ -1331,15 +1640,22 @@ fn make_effects(ctx: &ID2D1DeviceContext) -> windows::core::Result<Effects> {
         D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0,
         D2D1_BORDER_MODE_SOFT.0,
     )?;
-    set_enum(
-        &fx.enlarge,
-        D2D1_2DAFFINETRANSFORM_PROP_BORDER_MODE.0,
-        D2D1_BORDER_MODE_SOFT.0,
-    )?;
-    set_enum(
-        &fx.enlarge,
-        D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE.0,
-        D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_CUBIC.0,
+    for (e, how) in [
+        (&fx.enlarge, D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_CUBIC),
+        (&fx.finish, D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR),
+    ] {
+        set_enum(
+            e,
+            D2D1_2DAFFINETRANSFORM_PROP_BORDER_MODE.0,
+            D2D1_BORDER_MODE_SOFT.0,
+        )?;
+        set_enum(e, D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE.0, how.0)?;
+    }
+    set(
+        &fx.finish,
+        D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0,
+        D2D1_PROPERTY_TYPE_MATRIX_3X2,
+        &floats6(&[FINE as f32, 0.0, 0.0, FINE as f32, 0.0, 0.0]),
     )?;
     for e in [&fx.across, &fx.down] {
         set_enum(

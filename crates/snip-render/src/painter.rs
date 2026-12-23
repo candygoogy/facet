@@ -2945,7 +2945,8 @@ pub use acrylic::Backdrop;
 pub(crate) use acrylic::{Recipe, ShadowLayer, Under, clear_of_outline};
 pub(crate) use ink::InkCache;
 pub(crate) use obscure::{
-    Obscured, Scratch, fits_one_bitmap, input_area, paint_obscured, paint_rect, pieces, pixel_rect,
+    Averaged, Obscured, Scratch, cells_around, fits_one_bitmap, input_area, paint_obscured,
+    paint_rect, pieces, pixel_rect,
 };
 
 #[cfg(test)]

@@ -13,8 +13,8 @@
 //! each blur that shows, and what that part reads, is made.
 
 use snip_draw::{
-    Color, Document, Object, ObjectId, Shape, ShapeKind, TextBox, TextFeedback, arrow_head,
-    rotation_handle,
+    BlurLook, Color, Document, Object, ObjectId, Shape, ShapeKind, TextBox, TextFeedback,
+    arrow_head, blur_reach, rotation_handle,
 };
 use snip_geometry::{Point, PointF, Rect, RectF};
 use windows::Win32::Graphics::Direct2D::ID2D1Image;
@@ -22,8 +22,8 @@ use windows::core::Interface;
 
 use crate::controls::paint::{fade, paint_passing_label, theme};
 use crate::painter::{
-    Obscured, Painter, TextAlign, TextStyle, annotation_advance, fits_one_bitmap, input_area,
-    paint_obscured, paint_rect, pieces, pixel_rect,
+    Averaged, Obscured, Painter, TextAlign, TextStyle, annotation_advance, cells_around,
+    fits_one_bitmap, input_area, paint_obscured, paint_rect, pieces, pixel_rect,
 };
 use crate::renderer::{Image, win};
 
@@ -319,10 +319,19 @@ pub(crate) fn paint_objects(
                     x: b.origin.x + at.x,
                     y: b.origin.y + at.y,
                 };
-                results[j] = paint_obscured(p, &img, at, blur, s.out).map(|r| r.cut_to(s.cut));
+                results[j] = paint_obscured(
+                    p,
+                    Some(&img),
+                    at,
+                    blur,
+                    s.out,
+                    Some(&Averaged::plain(&tile, at)),
+                )
+                .map(|r| r.cut_to(s.cut));
             }
         } else if let Some(b) = backing {
             let mut backing_img: Option<ID2D1Image> = None;
+            let plain = Some(Averaged::plain(&b.image.bitmap, b.origin));
             for (j, s) in shown.iter().enumerate() {
                 if results[j].is_some() {
                     continue;
@@ -343,8 +352,12 @@ pub(crate) fn paint_objects(
                         }
                     },
                 };
-                results[j] = paint_obscured(p, img, b.origin, blur, s.out).map(|r| r.cut_to(s.cut));
+                results[j] = paint_obscured(p, Some(img), b.origin, blur, s.out, plain.as_ref())
+                    .map(|r| r.cut_to(s.cut));
             }
+        }
+        if let Some(b) = backing {
+            moved_blurs(p, b, objects, &shown, &keys, &mut results);
         }
         if results.iter().any(Option::is_none) {
             under_pass(p, backing, objects, &shown, &mut results);
@@ -369,6 +382,129 @@ pub(crate) fn paint_objects(
             paint_in_picture(p, d);
         }
     }
+}
+
+/// The still-missing blurs of `shown` that are being drawn or moved over finished marks: from
+/// the block means kept of the picture with those marks on it, so that only what such a blur
+/// newly comes to is painted and averaged. (A finished blur's result is kept whole.) Not with
+/// another blur or pixelation near: what that one shows depends on the part being painted.
+fn moved_blurs(
+    p: &mut Painter<'_>,
+    b: &Backing<'_>,
+    objects: &[Drawn<'_>],
+    shown: &[Shown],
+    keys: &[Option<u64>],
+    results: &mut [Option<Obscured>],
+) {
+    use std::hash::{Hash, Hasher};
+    for (j, s) in shown.iter().enumerate() {
+        let Object::Blur(blur) = objects[s.index].object else {
+            continue;
+        };
+        if results[j].is_some() || keys[j].is_some() || blur.look != BlurLook::Blur {
+            continue;
+        }
+        let under = &objects[..s.index];
+        let mut marks = std::collections::hash_map::DefaultHasher::new();
+        if !under.iter().all(|d| {
+            d.stamp.hash(&mut marks);
+            d.stamp.is_some()
+        }) {
+            continue;
+        }
+        // Marks may reach past the picture: all a blur on the picture reads is covered.
+        let past = (blur_reach(blur.strength) as i32).saturating_add(1);
+        let placed = placed(b);
+        let of = Averaged {
+            picture: b.image.bitmap.clone(),
+            at: b.origin,
+            covers: Rect {
+                left: placed.left - past,
+                top: placed.top - past,
+                right: placed.right + past,
+                bottom: placed.bottom + past,
+            },
+            marks: Some(marks.finish()),
+        };
+        let Some(cells) = cells_around(&of, blur, s.input) else {
+            continue;
+        };
+        let holds_all = of.covers.intersect(&s.input) == Some(s.input);
+        let blur_near = under.iter().any(|d| match d.object {
+            Object::Blur(other) => paint_rect(other).is_some_and(|r| r.intersect(&cells).is_some()),
+            _ => false,
+        });
+        if !holds_all || blur_near || !fits_one_pass(cells) {
+            continue;
+        }
+        let Some(area) = p.means_missing(&of, blur, s.input) else {
+            let at = Point { x: 0, y: 0 };
+            results[j] =
+                paint_obscured(p, None, at, blur, s.out, Some(&of)).map(|r| r.cut_to(s.cut));
+            continue;
+        };
+        with_under(p, area, |p, image, at| {
+            paint_backing(p, b, area);
+            for &d in under {
+                if !matches!(d.object, Object::Blur(_))
+                    && touches(bounds_of(p, d), RectF::from(area))
+                {
+                    paint_in_picture(p, d);
+                }
+            }
+            results[j] =
+                paint_obscured(p, Some(image), at, blur, s.out, Some(&of)).map(|r| r.cut_to(s.cut));
+        });
+    }
+}
+
+/// Where the picture under a drawing lies.
+fn placed(b: &Backing<'_>) -> Rect {
+    let size = b.image.size();
+    Rect {
+        left: 0,
+        top: 0,
+        right: i32::try_from(size.w).unwrap_or(i32::MAX),
+        bottom: i32::try_from(size.h).unwrap_or(i32::MAX),
+    }
+    .translate(b.origin.x, b.origin.y)
+}
+
+/// Paints the part of the picture in `area`.
+fn paint_backing(p: &mut Painter<'_>, b: &Backing<'_>, area: Rect) {
+    if let Some(part) = placed(b).intersect(&area) {
+        p.bitmap(
+            b.image,
+            part.translate(-b.origin.x, -b.origin.y),
+            RectF::from(part),
+        );
+    }
+}
+
+/// Paints with `paint` into a scratch bitmap holding `area` (picture pixels), given as an
+/// image and where its first pixel lies, for blurs to read.
+fn with_under(
+    p: &mut Painter<'_>,
+    area: Rect,
+    paint: impl FnOnce(&mut Painter<'_>, &ID2D1Image, Point),
+) {
+    let Some(bitmap) = p.scratch(area.size()) else {
+        return;
+    };
+    let under: ID2D1Image = match bitmap.cast() {
+        Ok(i) => i,
+        Err(e) => {
+            p.fail(win("render: blur input")(e));
+            p.give_back(bitmap);
+            return;
+        }
+    };
+    let at = Point {
+        x: area.left,
+        y: area.top,
+    };
+    p.offscreen(&bitmap, at, |p| paint(p, &under, at));
+    p.give_back(bitmap);
 }
 
 /// True when any object in `prior` could paint pixels inside `input`.
@@ -525,39 +661,10 @@ fn under_pass_of(
     area: Rect,
     last_j: usize,
 ) {
-    let Some(bitmap) = p.scratch(area.size()) else {
-        return;
-    };
-    let under: ID2D1Image = match bitmap.cast() {
-        Ok(i) => i,
-        Err(e) => {
-            p.fail(win("render: blur input")(e));
-            p.give_back(bitmap);
-            return;
-        }
-    };
-    let at = Point {
-        x: area.left,
-        y: area.top,
-    };
     let last_obj = shown[last_j].index;
-    p.offscreen(&bitmap, at, |p| {
+    with_under(p, area, |p, under, at| {
         if let Some(b) = backing {
-            let size = b.image.size();
-            let whole = Rect {
-                left: 0,
-                top: 0,
-                right: i32::try_from(size.w).unwrap_or(i32::MAX),
-                bottom: i32::try_from(size.h).unwrap_or(i32::MAX),
-            };
-            let placed = whole.translate(b.origin.x, b.origin.y);
-            if let Some(part) = placed.intersect(&area) {
-                p.bitmap(
-                    b.image,
-                    part.translate(-b.origin.x, -b.origin.y),
-                    RectF::from(part),
-                );
-            }
+            paint_backing(p, b, area);
         }
         let mut next = shown.iter().enumerate().peekable();
         let area_f = RectF::from(area);
@@ -571,8 +678,8 @@ fn under_pass_of(
                 // All its pieces before any is drawn: none reads another's result.
                 for (j, s) in shown.iter().enumerate().take(to).skip(from) {
                     if j <= last_j && results[j].is_none() {
-                        results[j] =
-                            paint_obscured(p, &under, at, b, s.out).map(|r| r.cut_to(s.cut));
+                        results[j] = paint_obscured(p, Some(under), at, b, s.out, None)
+                            .map(|r| r.cut_to(s.cut));
                     }
                 }
                 if i < last_obj {
@@ -589,7 +696,6 @@ fn under_pass_of(
             }
         }
     });
-    p.give_back(bitmap);
 }
 
 /// Whether `a` (an object's bounds) reaches into `area`, with a pixel for smoothed edges.
@@ -1571,11 +1677,11 @@ mod tests {
         let id2 = doc.add(blur_obj(480.0, 340.0, 580.0, 420.0, BlurLook::Blur));
 
         // Frame 1: two disjoint blurs over plain backing. Each blur keeps its own output
-        // bitmap; the small one its block means pass through is shared (3 total), with zero
-        // union scratch bitmap.
+        // bitmap; the picture's block means and the bitmap they pass through are shared (4
+        // total), with zero union scratch bitmap.
         let frame1 = render_doc(&r, &mut target, &bg_img, &doc, None, None);
         assert_eq!(target.res.scratch.made(), 2);
-        assert_eq!(target.res.scratch.created(), 3);
+        assert_eq!(target.res.scratch.created(), 4);
 
         // Frame 2: dragging blur #2 (unstamped `in_progress`, `hidden = Some(id2)`).
         // Blur #1 must stay cached (`made` rises by 1, not 2), and pixels must match a fresh
@@ -1641,5 +1747,71 @@ mod tests {
         let mut fresh2 = r.offscreen(bg.size).unwrap();
         let f2_ref = render_doc(&r, &mut fresh2, &bg_img, &doc, Some(&moved2), Some(id2));
         assert_eq!(f2.bgra, f2_ref.bgra);
+    }
+
+    #[test]
+    fn a_blur_dragged_shows_what_one_made_afresh_there_shows() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let bg = patterned_bitmap(640, 480);
+        let bg_img = r.image(&bg).unwrap();
+        let mut target = r.offscreen(bg.size).unwrap();
+        let line = |y: f32| {
+            Object::Stroke(Stroke {
+                points: vec![
+                    PointF { x: 0.0, y },
+                    PointF {
+                        x: 639.0,
+                        y: y + 60.0,
+                    },
+                ]
+                .into(),
+                color: Color {
+                    r: 230,
+                    g: 40,
+                    b: 30,
+                    a: 255,
+                },
+                width: 12.0,
+                highlighter: false,
+            })
+        };
+        // Over the plain picture, over a finished mark, over that and another blur; past the
+        // picture's edge and back over where it was. A mark's smoothed edge may come out a
+        // level different by where in a bitmap it is drawn; the picture itself may not.
+        let plain = Document::new(bg.size);
+        let mut marked = Document::new(bg.size);
+        let _ = marked.add(line(150.0));
+        let mut hidden = marked.clone();
+        let _ = hidden.add(blur_obj(300.0, 180.0, 420.0, 260.0, BlurLook::Blur));
+        for (name, doc, at_most) in [
+            ("plain", plain, 0),
+            ("marked", marked, 1),
+            ("hidden", hidden, 1),
+        ] {
+            for x in [-30.0, 60.0, 71.0, 260.0, 330.0, 565.0, 90.0] {
+                let b = blur_obj(
+                    x,
+                    120.0 + x / 4.0,
+                    x + 110.0,
+                    230.0 + x / 4.0,
+                    BlurLook::Blur,
+                );
+                let kept = render_doc(&r, &mut target, &bg_img, &doc, Some(&b), None);
+                let mut fresh = r.offscreen(bg.size).unwrap();
+                let afresh = render_doc(&r, &mut fresh, &bg_img, &doc, Some(&b), None);
+                let worst = |a: &Bitmap, b: &Bitmap| {
+                    let off = a.bgra.iter().zip(&b.bgra).map(|(a, b)| a.abs_diff(*b));
+                    off.max().unwrap_or(0)
+                };
+                let off = worst(&kept, &afresh);
+                assert!(off <= at_most, "{name}: a blur at {x} is off by {off}");
+                // And let go there, it is the same picture.
+                let mut done = doc.clone();
+                let _ = done.add(b);
+                let finished = render_doc(&r, &mut fresh, &bg_img, &done, None, None);
+                let off = worst(&kept, &finished);
+                assert!(off <= at_most, "{name}: let go at {x}, off by {off}");
+            }
+        }
     }
 }
