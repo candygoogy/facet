@@ -6,14 +6,21 @@
 # Usage: packaging/sign-release.sh [--dry-run] X.Y.Z <folder>
 #   1. checks that vX.Y.Z is still a draft, and downloads its files into <folder> (new, or
 #      empty);
-#   2. checks them against the draft's SHA256SUMS.txt (`sha256sum -c`); if the draft has
-#      none, writes it from the downloaded files;
-#   3. signs SHA256SUMS.txt with trusted comment `facet vX.Y.Z`: minisign asks for the key's
-#      password itself; this script never sees the password or reads the key;
+#   2. compares them with what was built here (target/installer/facet-setup-X.Y.Z.exe): the
+#      draft must hold that installer, byte for byte, and nothing else but a SHA256SUMS.txt
+#      that lists exactly it and a signature from an earlier run. Anything else is named,
+#      and nothing is signed;
+#   3. writes SHA256SUMS.txt from the installer built here and signs it with trusted comment
+#      `facet vX.Y.Z`: minisign takes the key's password itself; this script never sees the
+#      password or reads the key;
 #   4. checks the signature, and its comment, with the main public key;
-#   5. uploads SHA256SUMS.txt.minisig to the draft, and SHA256SUMS.txt when step 2 wrote it.
+#   5. uploads SHA256SUMS.txt.minisig to the draft, and SHA256SUMS.txt when it had none.
 #   --dry-run: no GitHub at all. Steps 2-4 on the files already in <folder>; nothing uploaded.
 #
+# packaging/test-sign-release.sh tests it, with a stand-in for gh and a key made for the test.
+#
+# FACET_BUILT: the folder the installer was built into (default target/installer of this
+#   repository).
 # MINISIGN: the minisign exe, 0.12 or later (default: minisign on PATH).
 # FACET_SIGN_KEY: the secret key file (required; the main key's, or the backup's).
 # FACET_RELEASE_KEYS: the public key files, the main one first (default:
@@ -54,6 +61,8 @@ if [ -n "${FACET_RELEASE_KEYS:-}" ]; then
     main_pub=$(abs "${pubs[0]}")
 fi
 tag=v$version
+installer=facet-setup-$version.exe
+built=$(abs "${FACET_BUILT:-$here/../target/installer}")
 
 fail() {
     echo "sign-release: $1" >&2
@@ -64,6 +73,8 @@ fail() {
 [ -f "$main_pub" ] ||
     fail "no public key at $main_pub; create the key pair first (packaging/keys/README.md)"
 [ -f "$key" ] || fail "no secret key at $key"
+[ -f "$built/$installer" ] ||
+    fail "no $installer in $built: build the release here first; only what was built here is signed"
 
 # 1. The draft's files.
 if [ $dry = 0 ]; then
@@ -75,22 +86,37 @@ if [ $dry = 0 ]; then
 fi
 cd "$folder"
 
-# 2. SHA256SUMS.txt is the one for these files. A draft without one gets it here.
-wrote_sums=0
-if [ ! -f SHA256SUMS.txt ]; then
-    files=()
-    while IFS= read -r f; do
-        files+=("$f")
-    done < <(find . -maxdepth 1 -type f ! -name SHA256SUMS.txt ! -name SHA256SUMS.txt.minisig \
-        -printf '%f\n' | LC_ALL=C sort)
-    [ ${#files[@]} -gt 0 ] || fail "$folder holds no files to list in SHA256SUMS.txt"
-    sha256sum -- "${files[@]}" >SHA256SUMS.txt
-    wrote_sums=1
-    echo "sign-release: wrote SHA256SUMS.txt for ${#files[@]} file(s)"
-fi
-sha256sum -c SHA256SUMS.txt || fail "the files don't match SHA256SUMS.txt"
+# 2. The draft holds what was built here and nothing else. Every difference is named.
+sums=$(cd "$built" && sha256sum -- "$installer")
+refused=0
+refuse() {
+    echo "sign-release: $1" >&2
+    refused=1
+}
+while IFS= read -r -d '' f; do
+    f=${f#./}
+    case $f in
+    "$installer")
+        [ -f "$f" ] && [ ! -L "$f" ] && cmp -s -- "$f" "$built/$installer" ||
+            refuse "$f is not the installer built here ($built)"
+        ;;
+    SHA256SUMS.txt)
+        [ "$(tr -d '\r' <"$f")" = "$sums" ] || refuse "$f doesn't list exactly the installer built here"
+        ;;
+    # Replaced below.
+    SHA256SUMS.txt.minisig) ;;
+    *) refuse "$f was not built here and doesn't belong in the release" ;;
+    esac
+done < <(find . -mindepth 1 -maxdepth 1 -print0 | LC_ALL=C sort -z)
+[ -e "$installer" ] || refuse "$installer is missing"
+[ $refused = 0 ] || fail "$tag holds other files than the ones built here; nothing is signed"
 
-# 3. The signature. minisign reads the key and asks for its password.
+wrote_sums=0
+[ -f SHA256SUMS.txt ] || wrote_sums=1
+printf '%s\n' "$sums" >SHA256SUMS.txt
+echo "sign-release: the draft's $installer is the one built here"
+
+# 3. The signature. minisign reads the key and takes its password.
 comment="facet $tag"
 rm -f SHA256SUMS.txt.minisig
 "$minisign" -S -s "$key" -t "$comment" -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig ||

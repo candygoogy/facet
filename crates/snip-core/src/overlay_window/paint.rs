@@ -44,12 +44,12 @@ fn unveil_skip_wanted(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| v == "1")
 }
 
-/// Opt-in env switch (`SNIP_UNVEIL_SKIP=1`) to skip `frame_drawn` before unveiling when
+/// Opt-in env switch (`SNIP_UNVEIL_SKIP=1`, builds with test hooks only) to skip `frame_drawn` before unveiling when
 /// `Window::marks_clean` proved the previous front buffer is transparent `[0, 0, 0, 0]`, for
 /// screen A/B verification. Off by default.
 pub(super) fn unveil_skip_enabled() -> bool {
     static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SKIP.get_or_init(|| unveil_skip_wanted(std::env::var_os("SNIP_UNVEIL_SKIP").as_deref()))
+    *SKIP.get_or_init(|| unveil_skip_wanted(snip_win::test_var_os!("SNIP_UNVEIL_SKIP").as_deref()))
 }
 
 /// Waits, for at most [`UNVEIL_WAIT`], until the graphics card has drawn the marks' frame

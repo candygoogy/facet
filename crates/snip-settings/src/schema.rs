@@ -915,7 +915,11 @@ pub fn parse(text: &str) -> Result<Settings, SettingsError> {
     if let Ok(settings) = toml::from_str::<Settings>(text) {
         return validate(settings);
     }
-    let table: Table = text.parse().map_err(|e: toml::de::Error| {
+    parse_table(&parse_toml(text)?)
+}
+
+fn parse_toml(text: &str) -> Result<Table, SettingsError> {
+    text.parse().map_err(|e: toml::de::Error| {
         let line = e.span().map_or(0, |span| {
             let before = text.as_bytes().get(..span.start).unwrap_or(text.as_bytes());
             before.iter().filter(|&&b| b == b'\n').count() + 1
@@ -924,8 +928,108 @@ pub fn parse(text: &str) -> Result<Settings, SettingsError> {
             line,
             message: e.message().trim().to_owned(),
         }
-    })?;
-    parse_table(&table)
+    })
+}
+
+/// Settings read from a file that may hold wrong values ([`read`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Reading {
+    /// Every value that could be used; the default for each wrong one.
+    pub settings: Settings,
+    /// The keys with a wrong value, by their full names (`recording.fps`; `recording` when
+    /// the whole section is something else), in the file's order. Never a value.
+    pub wrong: Vec<String>,
+}
+
+impl From<Settings> for Reading {
+    fn from(settings: Settings) -> Self {
+        Reading {
+            settings,
+            wrong: Vec::new(),
+        }
+    }
+}
+
+impl Reading {
+    /// The settings, with what `current` has for each wrong key in place of the default: a
+    /// slip in the file changes nothing that is in use.
+    pub fn keeping(self, current: &Settings) -> Settings {
+        if self.wrong.is_empty() {
+            return self.settings;
+        }
+        let tables = (Table::try_from(&self.settings), Table::try_from(current));
+        let (Ok(mut table), Ok(now)) = tables else {
+            return self.settings;
+        };
+        for name in &self.wrong {
+            let (section, key) = match name.split_once('.') {
+                Some((section, key)) => (section, Some(key)),
+                None => (name.as_str(), None),
+            };
+            let from = now.get(section);
+            let Some(key) = key else {
+                put(&mut table, section, from);
+                continue;
+            };
+            let from = from.and_then(|s| s.get(key));
+            if let Some(into) = table.get_mut(section).and_then(|s| s.as_table_mut()) {
+                put(into, key, from);
+            }
+        }
+        parse_table(&table).unwrap_or(self.settings)
+    }
+}
+
+fn put(table: &mut Table, key: &str, value: Option<&toml::Value>) {
+    match value {
+        Some(v) => {
+            table.insert(key.to_owned(), v.clone());
+        }
+        None => {
+            table.remove(key);
+        }
+    }
+}
+
+/// Reads the settings text as [`parse`] does, except that a wrong value costs only itself:
+/// it takes its default and its key is named. An error only for text that is no TOML at all.
+pub fn read(text: &str) -> Result<Reading, SettingsError> {
+    match parse(text) {
+        Ok(settings) => return Ok(settings.into()),
+        Err(e @ SettingsError::Syntax { .. }) => return Err(e),
+        Err(SettingsError::Invalid { .. }) => {}
+    }
+    let mut table = parse_toml(text)?;
+    let mut wrong = Vec::new();
+    // One wrong value at a time, as `parse_table` names the first it meets; at most one turn
+    // for each key there is.
+    let keys: usize = table
+        .values()
+        .map(|v| 1 + v.as_table().map_or(0, Table::len))
+        .sum();
+    for _ in 0..=keys {
+        match parse_table(&table) {
+            Ok(settings) => return Ok(Reading { settings, wrong }),
+            Err(SettingsError::Invalid { key, message }) => {
+                let gone = match key.split_once('.') {
+                    Some((section, name)) => table
+                        .get_mut(section)
+                        .and_then(|s| s.as_table_mut())
+                        .and_then(|s| s.remove(name)),
+                    None => table.remove(&key),
+                };
+                if gone.is_none() {
+                    return Err(SettingsError::Invalid { key, message });
+                }
+                wrong.push(key);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(SettingsError::Invalid {
+        key: String::new(),
+        message: "no value could be read".to_owned(),
+    })
 }
 
 fn validate(mut settings: Settings) -> Result<Settings, SettingsError> {
@@ -988,16 +1092,17 @@ pub enum FirstRun {
     NotDone,
     /// `[general] first_run_done = true`.
     Done,
-    /// A copy that ran before the key existed: a file without the key, a file that cannot be
-    /// read as the settings, or no file but a `logs` folder from an earlier run. Counts as
+    /// A copy that ran before the key existed: a file without the key, a file that is no
+    /// TOML, or no file but a `logs` folder from an earlier run. Counts as
     /// done, so an upgrade never switches an existing install's keys off.
     ExistingInstall,
 }
 
 /// Where first run stands for the settings file's text `file` (`None`: no file), with
 /// `logs_exist` telling whether the data folder holds a `logs` folder (every run of Core
-/// makes one). Only a file that parses and holds `[general] first_run_done` is read as
-/// `NotDone` or `Done`; anything else that exists is an existing install.
+/// makes one). Only a file that holds a good `[general] first_run_done`, whatever else is
+/// wrong in it, is read as `NotDone` or `Done`; anything else that exists is an existing
+/// install.
 pub fn first_run(file: Option<&str>, logs_exist: bool) -> FirstRun {
     let Some(text) = file else {
         return if logs_exist {
@@ -1006,13 +1111,15 @@ pub fn first_run(file: Option<&str>, logs_exist: bool) -> FirstRun {
             FirstRun::NoFile
         };
     };
-    let Ok(probe) = toml::from_str::<FirstRunProbe>(text) else {
-        return FirstRun::ExistingInstall;
+    let done = match toml::from_str::<FirstRunProbe>(text) {
+        Ok(probe) => probe.general.first_run_done,
+        // Another value is wrong: the key itself counts all the same.
+        Err(_) => text.parse::<Table>().ok().and_then(|t| {
+            let general = t.get("general")?;
+            general.get("first_run_done")?.as_bool()
+        }),
     };
-    if !matches!(probe.recording.fps, 30 | 60) {
-        return FirstRun::ExistingInstall;
-    }
-    match probe.general.first_run_done {
+    match done {
         Some(true) => FirstRun::Done,
         Some(false) => FirstRun::NotDone,
         None => FirstRun::ExistingInstall,
@@ -1363,6 +1470,60 @@ mod tests {
 }
 
 #[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    const WRONG: &str = "text = 3\n[general]\npaused = true\ntray_icon = \"yes\"\n\
+         [screenshots]\nauto_save = false\nmode = \"triangle\"\n\
+         [recording]\nauto_save = false\nfps = 50\n";
+
+    /// Wrong values cost only themselves: every other value of the file counts, and the
+    /// wrong keys are named, never what they hold.
+    #[test]
+    fn a_wrong_value_takes_its_default_and_no_other() {
+        let r = read(WRONG).unwrap_or_default();
+        let mut names = r.wrong.clone();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "general.tray_icon",
+                "recording.fps",
+                "screenshots.mode",
+                "text"
+            ]
+        );
+        let mut want = Settings::default();
+        want.general.paused = true;
+        want.screenshots.auto_save = false;
+        want.recording.auto_save = false;
+        assert_eq!(r.settings, want);
+
+        // While Facet runs, the wrong ones keep what is in use.
+        let mut now = Settings::default();
+        now.general.tray_icon = !now.general.tray_icon;
+        now.screenshots.mode = ModeName::Freeform;
+        now.recording.fps = 30;
+        now.text.enabled = !now.text.enabled;
+        let kept = r.keeping(&now);
+        now.general.paused = true;
+        now.screenshots.auto_save = false;
+        now.recording.auto_save = false;
+        assert_eq!(kept, now);
+    }
+
+    #[test]
+    fn a_good_file_reads_as_before_and_a_broken_one_not_at_all() {
+        let good = "[recording]\nfps = 30\n";
+        assert_eq!(read(good).ok(), parse(good).ok().map(Reading::from));
+        assert!(matches!(
+            read("[recording]\nfps = "),
+            Err(SettingsError::Syntax { .. })
+        ));
+    }
+}
+
+#[cfg(test)]
 mod first_run_tests {
     use super::*;
 
@@ -1394,17 +1555,18 @@ mod first_run_tests {
         assert_eq!(first_run(Some(not_done), true), FirstRun::NotDone);
         let done = "[general]\nfirst_run_done = true\n";
         assert_eq!(first_run(Some(done), false), FirstRun::Done);
-        // Text that does not parse, or not as the settings: never read as not done.
+        // Text that does not parse, or a wrong value: never read as not done. A wrong value
+        // elsewhere takes nothing from the key.
         assert_eq!(
             first_run(Some("= broken"), false),
             FirstRun::ExistingInstall
         );
         assert_eq!(
             first_run(
-                Some("[general]\nfirst_run_done = false\n[recording]\nfps = 24\n"),
+                Some("[general]\nfirst_run_done = false\n[recording]\nfps = \"24\"\n"),
                 false
             ),
-            FirstRun::ExistingInstall
+            FirstRun::NotDone
         );
         assert_eq!(
             first_run(Some("[general]\nfirst_run_done = \"no\"\n"), false),

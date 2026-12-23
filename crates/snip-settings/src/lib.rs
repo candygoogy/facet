@@ -14,9 +14,10 @@ mod writer;
 pub use paths::{data_dir, legacy_data_dir, legacy_settings_dir, settings_file};
 pub use schema::{
     AfterStop, FirstRun, GameHudMode, General, ImageFormat, MagnifierMode, MenuKeys, ModeName,
-    Notification, PickerCopyFormat, Recording, RectangleZones, SCROLL_MAX_HEIGHT,
+    Notification, PickerCopyFormat, Reading, Recording, RectangleZones, SCROLL_MAX_HEIGHT,
     SCROLL_MAX_HEIGHT_RANGE, Screenshots, Settings, SettingsError, Shortcuts, StartTool,
-    TextRecognition, ToolName, ZonesLight, first_run, parse, remove_value, set_value, to_toml,
+    TextRecognition, ToolName, ZonesLight, first_run, parse, read, remove_value, set_value,
+    to_toml,
 };
 pub use shortcut::{Key, Shortcut, ShortcutError};
 pub use write::{Edit, WriteError, edits_between, write_values};

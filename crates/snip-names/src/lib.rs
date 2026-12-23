@@ -11,9 +11,9 @@
 //! When the namespace cannot be made, [`private`] says `None` (logged once) and callers use
 //! the session name they always used.
 //!
-//! [`process_is_trusted`] is the check the pipe's client makes of its server, for a process
-//! found another way (the owner of a window): same user, same session, an integrity level
-//! no lower than this process's.
+//! [`process_takes_commands`] is the check a launch makes of the copy it hands its command
+//! line to, found by its window: same user, same session, at [`command_level`] or above. It
+//! is no ground for taking orders or data from that process.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::OnceLock;
@@ -42,6 +42,8 @@ const ALIAS: &str = "Facet";
 const BOUNDARY: &str = "Facet";
 /// The Medium integrity label's SID: a process below it is outside the boundary.
 const MEDIUM_LABEL: &str = "S-1-16-8192";
+/// The Medium integrity level's RID.
+const MEDIUM: u32 = 0x2000;
 
 /// This process: its session, its user's SID and its integrity level.
 struct Me {
@@ -204,13 +206,26 @@ impl Drop for LocalSid {
     }
 }
 
-/// Whether process `pid` runs as this process's user, in its session, at an integrity
-/// level no lower than its own: the check the pipe's client makes of its server. Anything
-/// that cannot be checked counts as not; this process itself counts.
-pub fn process_is_trusted(pid: u32) -> bool {
-    let Some(me) = me() else {
-        return false;
-    };
+/// The lowest integrity level (a RID) of a copy of Facet that a process at `own` hands a
+/// command to: its own, but no more than Medium, where Facet normally runs, so a launch
+/// from an administrator terminal still reaches it. Below Medium only a process that is
+/// there itself goes.
+///
+/// For commands that go out only. What a process takes in (orders, settings, a reply's
+/// words) must come from its own level or above.
+pub fn command_level(own: u32) -> u32 {
+    own.min(MEDIUM)
+}
+
+/// Whether process `pid` may be handed a command: it runs as this process's user, in its
+/// session, at [`command_level`] or above. Anything that cannot be checked counts as not;
+/// this process itself counts.
+pub fn process_takes_commands(pid: u32) -> bool {
+    me().is_some_and(|me| takes_commands_from(me, pid))
+}
+
+/// [`process_takes_commands`] for a launch that is `me`.
+fn takes_commands_from(me: &Me, pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
@@ -243,7 +258,8 @@ pub fn process_is_trusted(pid: u32) -> bool {
         }
         .is_ok()
     });
-    same_user && token_integrity(raw(&token)).is_ok_and(|level| level >= me.integrity)
+    same_user
+        && token_integrity(raw(&token)).is_ok_and(|level| level >= command_level(me.integrity))
 }
 
 fn raw(h: &OwnedHandle) -> HANDLE {
@@ -596,25 +612,58 @@ mod tests {
     }
 
     #[test]
-    fn this_process_and_only_live_processes_count_as_trusted() {
+    fn this_process_and_only_live_processes_take_commands() {
         // SAFETY: plain call.
-        assert!(process_is_trusted(unsafe { GetCurrentProcessId() }));
-        assert!(!process_is_trusted(0));
+        assert!(process_takes_commands(unsafe { GetCurrentProcessId() }));
+        assert!(!process_takes_commands(0));
         // The System process: another user, session 0.
-        assert!(!process_is_trusted(4));
+        assert!(!process_takes_commands(4));
     }
 
-    /// A process of this user at Low integrity is not trusted: `cmd /c pause`, which
-    /// waits on its empty input until it is ended.
+    /// `cmd /c pause`, which waits on its input until it is ended.
+    fn pausing_cmd() -> std::path::PathBuf {
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe")
+    }
+
+    /// A process of this user at Low integrity gets no command, not even from a launch that
+    /// runs as administrator.
     #[test]
-    fn a_low_integrity_process_is_not_trusted() {
-        let cmd = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join(r"System32\cmd.exe");
-        let child = LowChild::start(&cmd, &["/c", "pause"], "SNIP_LOW", "1")
+    fn a_low_integrity_process_takes_no_commands() {
+        let child = LowChild::start(&pausing_cmd(), &["/c", "pause"], "SNIP_LOW", "1")
             .expect("a Low integrity child starts");
         assert!(
-            !process_is_trusted(child.pid),
+            !process_takes_commands(child.pid),
             "a Low integrity child counted"
         );
+        let mut elevated = query_me().unwrap();
+        elevated.integrity = 0x3000;
+        assert!(!takes_commands_from(&elevated, child.pid));
+    }
+
+    /// A launch above this program's level (from an administrator terminal, say) reaches a
+    /// copy that runs normally.
+    #[test]
+    fn a_launch_at_a_higher_level_reaches_a_normal_process() {
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new(pausing_cmd())
+            .args(["/c", "pause"])
+            .creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut higher = query_me().unwrap();
+        higher.integrity += 0x1000;
+        let reached = takes_commands_from(&higher, child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(reached);
+    }
+
+    #[test]
+    fn a_command_goes_to_the_launch_s_own_level_or_medium_whichever_is_lower() {
+        assert_eq!(command_level(0x3000), MEDIUM);
+        assert_eq!(command_level(MEDIUM), MEDIUM);
+        assert_eq!(command_level(0x1000), 0x1000);
     }
 }
