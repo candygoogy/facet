@@ -1402,6 +1402,12 @@ impl BarAnimations {
             self.flashed = None;
             self.hint_hidden = None;
             self.hint_opacity = self.hint_shown.map(HintOpacity::full);
+            for l in &mut self.looks {
+                l.from = l.to;
+            }
+            for g in &mut self.glyphs {
+                g.old = g.now;
+            }
         }
     }
 

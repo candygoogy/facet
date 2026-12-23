@@ -20,9 +20,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IsWindowVisible,
-    RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SetWindowPos, ShowWindow,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    RegisterClassExW, SPI_SETCLIENTAREAANIMATION, SW_HIDE, SWP_NOACTIVATE, SWP_NOCOPYBITS,
+    SetWindowPos, ShowWindow, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, w};
 
@@ -35,8 +35,10 @@ thread_local! {
 
 /// Notes a theme change a window procedure of this thread heard (`WM_SETTINGCHANGE` naming
 /// "ImmersiveColorSet", [`snip_win::is_theme_change`]): the layers' and the record bar's
-/// windows. The loop then repaints them in the new theme ([`take_theme_change`]).
-pub fn note_theme_change(msg: u32, lparam: isize) {
+/// windows. "Animation effects" turned on or off counts too (Windows sends the
+/// `SystemParametersInfo` action that changed it as `wparam`). The loop then repaints them
+/// in the new theme and reads the setting again ([`take_theme_change`]).
+pub fn note_theme_change(msg: u32, wparam: usize, lparam: isize) {
     // A contrast theme turned on, off or changed counts as a theme change too.
     let contrast = CONTRAST_SEEN.with(|seen| {
         let mut g = seen.get();
@@ -44,11 +46,8 @@ pub fn note_theme_change(msg: u32, lparam: isize) {
         seen.set(g);
         heard
     });
-    // Any setting change too: "Animation effects" may have been turned on or off.
-    if contrast
-        || snip_win::is_theme_change(msg, lparam)
-        || msg == windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE
-    {
+    let animations = msg == WM_SETTINGCHANGE && wparam == SPI_SETCLIENTAREAANIMATION.0 as usize;
+    if contrast || animations || snip_win::is_theme_change(msg, lparam) {
         THEME_CHANGED.with(|c| c.set(true));
     }
 }
@@ -340,7 +339,7 @@ unsafe extern "system" fn layer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         return r;
     }
     snip_win::invalidate_monitors_if_changed(msg, wp.0);
-    note_theme_change(msg, lp.0);
+    note_theme_change(msg, wp.0, lp.0);
     // SAFETY: the default handling of our own window's message.
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
@@ -462,7 +461,7 @@ mod tests {
     /// layers' window procedure, once. A hidden layer window, never shown.
     #[test]
     fn a_theme_change_heard_by_a_layer_is_taken_once() {
-        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETTINGCHANGE};
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
         let rect = Rect {
             left: 0,
             top: 0,
@@ -483,6 +482,23 @@ mod tests {
         send(Some(&area("ImmersiveColorSet")));
         assert!(take_theme_change());
         assert!(!take_theme_change(), "taken once");
+        // "Animation effects" turned on or off is heard too, once; another setting is not.
+        let set = |action: u32| {
+            // SAFETY: this thread's window, with no string.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SETTINGCHANGE,
+                    Some(WPARAM(action as usize)),
+                    Some(LPARAM(0)),
+                )
+            };
+        };
+        set(SPI_SETCLIENTAREAANIMATION.0);
+        assert!(take_theme_change(), "Animation effects");
+        assert!(!take_theme_change(), "taken once");
+        set(windows::Win32::UI::WindowsAndMessaging::SPI_SETWORKAREA.0);
+        assert!(!take_theme_change(), "the work area");
         // SAFETY: made on this thread above and not used afterwards.
         let _ = unsafe { DestroyWindow(hwnd) };
     }

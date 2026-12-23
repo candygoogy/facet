@@ -417,7 +417,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         return r;
     }
     snip_win::invalidate_monitors_if_changed(msg, wp.0);
-    crate::layer::note_theme_change(msg, lp.0);
+    crate::layer::note_theme_change(msg, wp.0, lp.0);
     let input = match msg {
         WM_MOUSEMOVE => {
             let raw = hwnd.0 as isize;
