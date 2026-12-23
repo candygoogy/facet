@@ -6,8 +6,9 @@
 //!
 //! The policy is the stitcher author's (r1222 `scroll-astra.md`, "Policy for a Facet-driven
 //! trial"): a capture counts only when the report on both sides of it is the same and three
-//! captures 50 ms apart match outside media, at least 250 ms after the last move; unresolved
-//! media get up to 2 s; a lost join is retried once, then one step back and one half step,
+//! captures 50 ms apart match outside media, at least 250 ms after the last move (150 ms
+//! for verified plain text in Auto). Unresolved media get up to 2 s. A lost join is
+//! retried once, then one step back and one half step,
 //! then the run stops and keeps what it has. Facet never moves the page while the user
 //! scrolls by hand.
 
@@ -186,6 +187,7 @@ enum Retry {
 /// The run's state.
 pub(crate) struct ScrollFlow {
     policy: Policy,
+    plain_text: bool,
     phase: Phase,
     wait: Wait,
     /// Last position change seen, and that position.
@@ -208,6 +210,7 @@ impl ScrollFlow {
     pub(crate) fn new(policy: Policy, auto: bool, now: Instant) -> ScrollFlow {
         ScrollFlow {
             policy,
+            plain_text: false,
             phase: if auto { Phase::Auto } else { Phase::Hand },
             wait: Wait::Settle,
             changed_at: now,
@@ -219,6 +222,20 @@ impl ScrollFlow {
             retry: Retry::None,
             pending_since: None,
         }
+    }
+
+    /// Set before each Seen. Only opt in for a complete text report with
+    /// no visible media and no pending loads. Other callers keep thirds.
+    pub(crate) fn set_plain_text(&mut self, plain: bool) {
+        self.plain_text = plain;
+    }
+
+    fn fast_step(&self) -> bool {
+        self.plain_text
+            && self.phase == Phase::Auto
+            && self.retry == Retry::None
+            && !matches!(self.wait, Wait::Pending { .. })
+            && self.pending_since.is_none()
     }
 
     pub(crate) fn phase(&self) -> Phase {
@@ -298,9 +315,14 @@ impl ScrollFlow {
         } else if !seen.stable || !seen.still {
             self.still = 0;
         }
+        let quiet = if self.fast_step() {
+            Duration::from_millis(150)
+        } else {
+            self.policy.quiet
+        };
         let settled = seen.stable
             && self.still.saturating_add(1) >= self.policy.still_captures
-            && now.duration_since(self.changed_at) >= self.policy.quiet;
+            && now.duration_since(self.changed_at) >= quiet;
         match self.phase {
             Phase::Auto => self.seen_auto(now, seen, had_position && moved, settled),
             Phase::Hand | Phase::Lost => {
@@ -480,7 +502,12 @@ impl ScrollFlow {
             self.wait = Wait::Bottom { left: 2 };
             return Command::Capture;
         }
-        self.move_by(now, seen, self.policy.step)
+        let step = if self.fast_step() {
+            (self.policy.clear_height / 2.).floor().max(1.)
+        } else {
+            self.policy.step
+        };
+        self.move_by(now, seen, step)
     }
 
     fn move_by(&mut self, now: Instant, seen: Seen, by: f64) -> Command {
@@ -885,5 +912,80 @@ mod tests {
             f.on(now, Input::Seen(sample(actual)));
             assert_eq!(f.phase(), Phase::Hand);
         }
+    }
+
+    #[test]
+    fn only_known_plain_pages_take_a_faster_step_after_three_matching_samples() {
+        for plain in [false, true] {
+            let now = Instant::now();
+            let mut f = ScrollFlow::new(policy(), true, now);
+            f.set_plain_text(plain);
+            let delay = if plain { 150 } else { 250 };
+            for t in (0..delay).step_by(50) {
+                assert!(matches!(
+                    f.on(now + Duration::from_millis(t), Input::Seen(sample(0.))),
+                    Command::Wait(_)
+                ));
+            }
+            let t = now + Duration::from_millis(delay);
+            assert_eq!(f.on(t, Input::Seen(sample(0.))), Command::Push);
+            let step = if plain { 450. } else { 300. };
+            assert_eq!(
+                f.on(
+                    t,
+                    Input::Pushed {
+                        step: Step::Accepted(0),
+                        pending: false
+                    }
+                ),
+                Command::ScrollTo(step)
+            );
+            f.set_plain_text(false);
+            for ms in (0..250).step_by(50) {
+                assert!(matches!(
+                    f.on(t + Duration::from_millis(ms), Input::Seen(sample(step))),
+                    Command::Wait(_)
+                ));
+            }
+            let t = t + Duration::from_millis(250);
+            assert_eq!(f.on(t, Input::Seen(sample(step))), Command::Push);
+            assert_eq!(
+                f.on(
+                    t,
+                    Input::Pushed {
+                        step: Step::Accepted(step as usize),
+                        pending: false
+                    }
+                ),
+                Command::ScrollTo(step + 300.)
+            );
+        }
+    }
+
+    #[test]
+    fn pending_images_never_get_the_plain_text_shortcut() {
+        let start = Instant::now();
+        let mut f = ScrollFlow::new(policy(), true, start);
+        f.set_plain_text(true);
+        f.last_seen = Some(sample(0.));
+        f.last_position = Some(0.);
+        f.wait = Wait::Push;
+        f.on(
+            start,
+            Input::Pushed {
+                step: Step::Accepted(0),
+                pending: true,
+            },
+        );
+        for t in (0..=150).step_by(50) {
+            assert!(matches!(
+                f.on(start + Duration::from_millis(t), Input::Seen(sample(0.))),
+                Command::Wait(_)
+            ));
+        }
+        assert_eq!(
+            f.on(start + Duration::from_secs(2), Input::Seen(sample(0.))),
+            Command::ScrollTo(300.)
+        );
     }
 }
