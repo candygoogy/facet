@@ -1027,14 +1027,30 @@ pub(crate) fn clip_path(folder: &Path, when: LocalTime) -> PathBuf {
     unique_path(folder, &name, Path::exists)
 }
 
-/// How long a clip of the temporary recordings folder (auto-save off) is kept: Core
-/// removes older ones when it starts.
+/// How long a file of the temporary folder (clips with auto-save off, pictures dragged out
+/// of pins) is kept: Core removes older ones when it starts, at each recording's start and
+/// every [`SWEEP_EVERY`] while it runs.
 pub(crate) const TEMPORARY_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How often Core sweeps the temporary folder while it runs: a file goes at most this long
+/// after its day is up.
+pub(crate) const SWEEP_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Whether another program, or Facet itself, has `path` open: opening it with no sharing
+/// at all is refused while any handle reads, writes or deletes it.
+fn in_use(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .is_err()
+}
 
 /// Removes the files of the temporary recordings folder `folder` last written more than
 /// [`TEMPORARY_KEPT`] before `now`, and returns how many went. Only plain files right in
-/// the folder: no subfolder, no link, nothing outside it. A file that cannot be removed
-/// (open in a clip window) stays until a later start.
+/// the folder: no subfolder, no link, nothing outside it. A file in use (open in a clip
+/// window, or being read by the program it was dropped on) stays until a later sweep.
 pub(crate) fn sweep_temporary(folder: &Path, now: SystemTime) -> usize {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return 0;
@@ -1052,7 +1068,7 @@ pub(crate) fn sweep_temporary(folder: &Path, now: SystemTime) -> usize {
                 now.duration_since(written)
                     .is_ok_and(|age| age > TEMPORARY_KEPT)
             });
-        if !old {
+        if !old || in_use(&entry.path()) {
             continue;
         }
         match std::fs::remove_file(entry.path()) {
@@ -1063,9 +1079,9 @@ pub(crate) fn sweep_temporary(folder: &Path, now: SystemTime) -> usize {
     removed
 }
 
-/// At Core's start and at each recording's: removes the clips of the temporary recordings
-/// folder of `data_dir` over a day old ([`sweep_temporary`]), on a thread of its own, so the
-/// promise holds while Facet runs for days. No folder (auto-save never
+/// At Core's start, at each recording's and every [`SWEEP_EVERY`]: removes the files of
+/// the temporary recordings folder of `data_dir` over a day old ([`sweep_temporary`]), on a
+/// thread of its own, so the promise holds while Facet runs for days. No folder (auto-save never
 /// turned off): nothing starts.
 pub(crate) fn sweep_temporary_soon(data_dir: &Path) {
     let folder = snip_ipc::temporary_recordings_folder(data_dir);
@@ -1308,6 +1324,34 @@ mod tests {
         assert!(!old.exists() && new.exists() && nested.exists());
         // No folder: nothing to do.
         assert_eq!(sweep_temporary(&dir.join("missing"), now), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file over a day old that a program still has open stays, even one opened so that
+    /// it could be deleted under it; once closed, the next sweep removes it. The sweep
+    /// comes round several times a day.
+    #[test]
+    fn the_sweep_leaves_a_file_in_use() {
+        let dir = record_path("sweep-in-use");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let now = SystemTime::now();
+        let path = dir.join("Screenshot 1.png");
+        assert!(std::fs::write(&path, b"png").is_ok());
+        let file = std::fs::File::options().write(true).open(&path);
+        assert!(
+            file.as_ref()
+                .is_ok_and(|f| f.set_modified(now - TEMPORARY_KEPT * 2).is_ok())
+        );
+        // std opens with read, write and delete sharing: removing it would succeed.
+        let reader = std::fs::File::open(&path);
+        assert!(reader.is_ok());
+        assert_eq!(sweep_temporary(&dir, now), 0);
+        assert!(path.exists());
+        drop((file, reader));
+        assert_eq!(sweep_temporary(&dir, now), 1);
+        assert!(!path.exists());
+        assert!(SWEEP_EVERY * 4 <= TEMPORARY_KEPT);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

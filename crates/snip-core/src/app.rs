@@ -245,6 +245,10 @@ const LAYOUT_SETTLE: Duration = Duration::from_secs(1);
 /// The hidden window's timer that gives the renderer's memory back ([`idle_trim::DELAY`]
 /// after the last drawing).
 const IDLE_TRIM_TIMER: usize = 0x5352;
+/// The hidden window's timer that sweeps the temporary folder while Core runs
+/// ([`crate::record_flow::SWEEP_EVERY`]), so its copies go after about a day even when Core
+/// runs for weeks without a recording. A window timer: it never wakes a sleeping PC.
+const SWEEP_TIMER: usize = 0x5353;
 
 /// How the screen is frozen: `snip_capture::freeze_quick_with_defer` in the product, with
 /// the Desktop Duplication sessions made ahead when there are any (a freeze that does not
@@ -2299,6 +2303,16 @@ impl App {
             snip_win::set_dpi_awareness()?;
         }
         let hwnd = create_core_window()?;
+        // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to it.
+        // If it fails, the sweeps at start and at each recording still run.
+        unsafe {
+            SetTimer(
+                Some(hwnd),
+                SWEEP_TIMER,
+                crate::record_flow::SWEEP_EVERY.as_millis() as u32,
+                None,
+            )
+        };
         let (tx, events) = mpsc::channel();
         let mailbox = Mailbox {
             tx,
@@ -3696,6 +3710,8 @@ impl App {
             self.on_tool_timer();
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == IDLE_TRIM_TIMER {
             self.on_idle_trim_timer();
+        } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SWEEP_TIMER {
+            crate::record_flow::sweep_temporary_soon(&self.data_dir);
         } else if !wake {
             // SAFETY: `msg` came from GetMessageW or PeekMessageW on this thread.
             unsafe {
