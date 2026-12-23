@@ -976,9 +976,9 @@ pub struct Motion {
     /// The open flyout's rows and swatches still blending into their current look
     /// ([`crate::FlyoutLooks`]): kept apart from [`Motion::blends`], the bars' buttons.
     pub flyout_blends: Vec<Blend>,
-    /// The open flyout's switch knobs while they slide: each with where its knob is, 0.0
-    /// off to 1.0 on.
-    pub knobs: Vec<(ControlId, f32)>,
+    /// The open flyout's switches while they move ([`crate::SwitchMotion`]): each with
+    /// how it looks.
+    pub knobs: Vec<(ControlId, super::paint::SwitchLook)>,
     /// The open flyout's slider thumb while its accent centre grows or shrinks: its radius
     /// in DIPs ([`crate::FlyoutLooks`]); `None`: the radius of its state.
     pub flyout_thumb: Option<f32>,
@@ -1073,8 +1073,8 @@ impl Motion {
         self.flyout_blends.iter().find(|b| b.id == id)
     }
 
-    /// Where switch `id`'s knob is while it slides, 0.0 off to 1.0 on.
-    pub(crate) fn knob(&self, id: ControlId) -> Option<f32> {
+    /// How switch `id` looks while it moves.
+    pub(crate) fn knob(&self, id: ControlId) -> Option<super::paint::SwitchLook> {
         self.knobs.iter().find(|k| k.0 == id).map(|k| k.1)
     }
 

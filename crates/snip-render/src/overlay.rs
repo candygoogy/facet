@@ -4811,8 +4811,8 @@ fn bar_slots(
         for b in &m.flyout_blends {
             (b.id, b.from, b.t.to_bits()).hash(&mut h);
         }
-        for (id, knob) in &m.knobs {
-            (id, knob.to_bits()).hash(&mut h);
+        for (id, k) in &m.knobs {
+            (id, [k.on, k.fill, k.hover, k.press].map(f32::to_bits)).hash(&mut h);
         }
         // Its colour fields' chevrons dipping.
         for (id, dip) in &m.dips {

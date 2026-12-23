@@ -27,6 +27,69 @@ pub const ROW_FADE: Duration = Duration::from_millis(table::FASTER_MS);
 pub const RING_FADE: Duration = Duration::from_millis(table::FASTER_MS);
 /// How long a flyout switch's knob takes to slide, as the tray menu's.
 pub const KNOB_SLIDE: Duration = Duration::from_millis(table::FAST_MS);
+/// How long a switch's knob takes to swell under the pointer, stretch while pressed, and
+/// its off and on looks to cross-fade (linear): the windows' ToggleSwitch, WinUI's
+/// `ControlFasterAnimationDuration`.
+pub const KNOB_MORPH: Duration = Duration::from_millis(table::FASTER_MS);
+
+fn linear(t: f32) -> f32 {
+    t.clamp(0.0, 1.0)
+}
+
+/// One switch's motion, the same in every surface as the windows' ToggleSwitch: its knob
+/// travels over [`KNOB_SLIDE`] on [`decelerate`], its off and on looks cross-fade over
+/// [`KNOB_MORPH`] linear, and it swells under the pointer (12 to 14 DIPs) and stretches
+/// while pressed (3 DIPs wider) over [`KNOB_MORPH`] on [`decelerate`]. Each part goes on
+/// from what it shows; with "Animation effects" off, each is at once.
+#[derive(Debug, Clone, Copy)]
+pub struct SwitchMotion {
+    travel: ScalarBlend,
+    fill: ScalarBlend,
+    grow: ScalarBlend,
+    stretch: ScalarBlend,
+}
+
+impl SwitchMotion {
+    /// At rest, on or off, neither under the pointer nor pressed.
+    pub const fn new(on: bool) -> SwitchMotion {
+        let v = if on { 1.0 } else { 0.0 };
+        SwitchMotion {
+            travel: ScalarBlend::new(v, KNOB_SLIDE),
+            fill: ScalarBlend::with_curve(v, KNOB_MORPH, linear),
+            grow: ScalarBlend::new(0.0, KNOB_MORPH),
+            stretch: ScalarBlend::new(0.0, KNOB_MORPH),
+        }
+    }
+
+    /// The switch is `on`, under the pointer (`hovered`) and `pressed` from `now`: what
+    /// changed moves there from what shows, eased when `animate`.
+    pub fn set(&mut self, on: bool, hovered: bool, pressed: bool, now: Instant, animate: bool) {
+        let v = if on { 1.0 } else { 0.0 };
+        self.travel.set(v, now, animate);
+        self.fill.set(v, now, animate);
+        self.grow
+            .set(if hovered || pressed { 1.0 } else { 0.0 }, now, animate);
+        self.stretch
+            .set(if pressed { 1.0 } else { 0.0 }, now, animate);
+    }
+
+    /// How it looks at `now`.
+    pub fn look(&self, now: Instant, animate: bool) -> super::paint::SwitchLook {
+        super::paint::SwitchLook {
+            on: self.travel.at(now, animate),
+            fill: self.fill.at(now, animate),
+            hover: self.grow.at(now, animate),
+            press: self.stretch.at(now, animate),
+        }
+    }
+
+    /// Whether a part still moves at `now`.
+    pub fn running(&self, now: Instant, animate: bool) -> bool {
+        [self.travel, self.fill, self.grow, self.stretch]
+            .iter()
+            .any(|b| b.running(now, animate))
+    }
+}
 
 /// How long a change of look from the first state to the second takes.
 pub type Pace<S> = fn(S, S) -> Duration;
@@ -170,7 +233,7 @@ impl ScalarBlend {
 
 /// The radius of a slider thumb's accent centre in `state`, in DIPs: WinUI's 6 at rest,
 /// 7 under the pointer, 5 while pressed.
-pub(crate) fn thumb_centre_dip(state: ControlState) -> f32 {
+pub fn thumb_centre_dip(state: ControlState) -> f32 {
     match state {
         ControlState::Hovered => 7.0,
         ControlState::Pressed => 5.0,
@@ -398,7 +461,7 @@ pub struct FlyoutLooks {
     kind: Option<std::mem::Discriminant<FlyoutKind>>,
     rows: Looks<ControlId, ControlState>,
     rings: Looks<ControlId, ControlState>,
-    knobs: Looks<ControlId, bool>,
+    switches: Vec<(ControlId, SwitchMotion)>,
     /// The slider thumb's accent centre, in DIPs, while the flyout has a slider.
     thumb: Option<ScalarBlend>,
     /// Its segmented control's raised thumb, at the chosen segment's index, while it has one
@@ -416,7 +479,7 @@ impl FlyoutLooks {
             kind: None,
             rows: Looks::new(enabled, row_pace),
             rings: Looks::new(enabled, button_pace),
-            knobs: Looks::new(enabled, |_, _| KNOB_SLIDE),
+            switches: Vec::new(),
             thumb: None,
             segment: None,
             dips: Dips::new(enabled),
@@ -430,7 +493,7 @@ impl FlyoutLooks {
             self.kind = kind;
             self.rows.clear();
             self.rings.clear();
-            self.knobs.clear();
+            self.switches.clear();
             self.thumb = None;
             self.segment = None;
             self.dips = Dips::new(self.enabled);
@@ -467,7 +530,7 @@ impl FlyoutLooks {
         let shown = |id: &ControlId| f.controls.iter().any(|c| c.id == *id);
         self.rows.retain(shown);
         self.rings.retain(shown);
-        self.knobs.retain(shown);
+        self.switches.retain(|(id, _)| shown(id));
         for c in &f.controls {
             // Swatches and segments are buttons: their own pace, not a menu row's.
             if matches!(c.id, ControlId::Swatch(_)) || super::flyout::is_segment(c.id) {
@@ -476,7 +539,18 @@ impl FlyoutLooks {
                 self.rows.set(c.id, c.state, now);
             }
             if let Some(on) = f.switch(c.id) {
-                self.knobs.set(c.id, on, now);
+                let hovered = matches!(c.state, ControlState::Hovered | ControlState::Pressed);
+                let pressed = c.state == ControlState::Pressed;
+                let i = match self.switches.iter().position(|(id, _)| *id == c.id) {
+                    Some(i) => i,
+                    None => {
+                        self.switches.push((c.id, SwitchMotion::new(on)));
+                        self.switches.len() - 1
+                    }
+                };
+                self.switches[i]
+                    .1
+                    .set(on, hovered, pressed, now, self.enabled);
             }
         }
     }
@@ -491,9 +565,10 @@ impl FlyoutLooks {
             .map(|(id, from, t)| Blend { id, from, t })
             .collect();
         motion.knobs = self
-            .knobs
-            .blending(now)
-            .map(|(id, was_on, t)| (id, if was_on { 1.0 - t } else { t }))
+            .switches
+            .iter()
+            .filter(|(_, s)| s.running(now, self.enabled))
+            .map(|(id, s)| (*id, s.look(now, self.enabled)))
             .collect();
         motion.flyout_thumb = self
             .thumb
@@ -510,7 +585,7 @@ impl FlyoutLooks {
     pub fn running(&self, now: Instant) -> bool {
         self.rows.running(now)
             || self.rings.running(now)
-            || self.knobs.running(now)
+            || self.switches.iter().any(|(_, s)| s.running(now, self.enabled))
             || self.thumb.is_some_and(|b| b.running(now, self.enabled))
             || self.segment.is_some_and(|b| b.running(now, self.enabled))
             || self.dips.running(now)
@@ -622,6 +697,64 @@ mod tests {
         super::super::flyout(kind, r(40, 40), r(800, 600), 100, &Style::default())
     }
 
+    /// A rendered switch answers as the windows' ToggleSwitch, frame by frame at 60 and
+    /// 240 Hz: travel over 167 ms on (0, 0, 0, 1), its looks cross-fading linear over
+    /// 83 ms, swelling and stretching over 83 ms on (0, 0, 0, 1); turned back half-way,
+    /// each part goes on from what shows; with "Animation effects" off, at once.
+    #[test]
+    fn a_switch_answers_as_the_windows_toggle_switch() {
+        let t0 = Instant::now();
+        for hz in [60u64, 240] {
+            let frame = Duration::from_nanos(1_000_000_000 / hz);
+            let mut s = SwitchMotion::new(false);
+            s.set(true, true, true, t0, true);
+            for n in 0..=(hz as u32 / 5) {
+                let e = frame * n;
+                let k = |d: Duration| (e.as_secs_f32() / d.as_secs_f32()).min(1.0);
+                let l = s.look(t0 + e, true);
+                assert!((l.on - decelerate(k(KNOB_SLIDE))).abs() < 1e-4, "{hz} {n} {l:?}");
+                assert!((l.fill - k(KNOB_MORPH)).abs() < 1e-4, "{hz} {n} {l:?}");
+                assert!((l.hover - decelerate(k(KNOB_MORPH))).abs() < 1e-4, "{l:?}");
+                assert!((l.press - decelerate(k(KNOB_MORPH))).abs() < 1e-4, "{l:?}");
+            }
+            assert!(!s.running(t0 + KNOB_SLIDE, true));
+            let turn = t0 + Duration::from_secs(1) + frame * 3;
+            let mut s = SwitchMotion::new(false);
+            s.set(true, false, false, turn - frame * 3, true);
+            let before = s.look(turn, true);
+            s.set(false, false, false, turn, true);
+            assert_eq!(s.look(turn, true), before, "{hz} Hz: turned back, from what shows");
+            let mut off = SwitchMotion::new(false);
+            off.set(true, true, false, t0, false);
+            let l = off.look(t0, false);
+            assert_eq!((l.on, l.fill, l.hover, l.press), (1.0, 1.0, 1.0, 0.0));
+            assert!(!off.running(t0, false));
+        }
+    }
+
+    /// The rendered knob has the windows' ToggleSwitch sizes, off and on alike: 12 x 12 at
+    /// rest, 14 x 14 under the pointer, 17 x 14 pressed (in DIPs at 100 %).
+    #[test]
+    fn a_rendered_knob_has_the_toggle_switch_s_sizes() {
+        use super::super::paint::{SwitchLook, switch_knob};
+        let track = snip_geometry::RectF {
+            left: 0.0,
+            top: 0.0,
+            right: 40.0,
+            bottom: 20.0,
+        };
+        for on in [false, true] {
+            for (hovered, pressed, size) in [
+                (false, false, (12.0, 12.0)),
+                (true, false, (14.0, 14.0)),
+                (true, true, (17.0, 14.0)),
+            ] {
+                let k = switch_knob(track, SwitchLook::rest(on, hovered, pressed), 100);
+                assert_eq!((k.right - k.left, k.bottom - k.top), size, "{on} {hovered}");
+            }
+        }
+    }
+
     #[test]
     fn a_switch_s_knob_slides_and_its_flyout_stays_the_same() {
         let t0 = Instant::now();
@@ -631,7 +764,7 @@ mod tests {
         let mut m = Motion::SETTLED;
         f.add_to(&mut m, t0 + ms(40));
         let knob = m.knobs.iter().find(|k| k.0 == ControlId::RedactEmails);
-        assert!(knob.is_some_and(|k| k.1 > 0.3 && k.1 < 1.0), "{knob:?}");
+        assert!(knob.is_some_and(|k| k.1.on > 0.3 && k.1.on < 1.0), "{knob:?}");
         f.add_to(&mut m, t0 + KNOB_SLIDE);
         assert!(m.knobs.is_empty());
     }

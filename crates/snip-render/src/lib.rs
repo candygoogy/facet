@@ -95,8 +95,8 @@ pub use controls::{
     time_slot_repaint_ms,
 };
 pub use controls::{
-    BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE,
-    SEGMENT_GLIDE, ScalarBlend, button_pace, row_pace, same_flyout, segment_glide,
+    BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_MORPH, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE,
+    SEGMENT_GLIDE, ScalarBlend, SwitchMotion, thumb_centre_dip, button_pace, row_pace, same_flyout, segment_glide,
 };
 pub use controls::{
     CLIP_DELETE_FOR_GOOD, CLIP_ROW_DIP, ClipBarState, ClipLook, GIF_TOO_LONG_MESSAGE,
@@ -105,7 +105,7 @@ pub use controls::{
     paint_clip_bar, paint_gif_panel, paint_gif_too_long_dialog, paint_timeline_bar,
     paint_volume_flyout, timeline_bar, volume_flyout,
 };
-pub use controls::{DialogContent, content_dialog, paint_content_dialog};
+pub use controls::{DialogContent, SwitchLook, content_dialog, paint_content_dialog};
 pub use controls::{
     GAME_HUD_BADGE_DIP, GAME_HUD_INSET_DIP, GAME_HUD_LIVE_OPACITY, GAME_HUD_PILL_HEIGHT_DIP,
     GameHudClock, GameHudFrame, GameHudMetrics, GameHudOutcome, GameHudPhase, measure_game_hud,
@@ -117,7 +117,7 @@ pub use controls::{
     slot_fit_key, slot_glide_share, start_bar_with_slot, start_slot_px,
 };
 pub use controls::{
-    TRAY_MENU_GAP_DIP, TRAY_MENU_TITLE, TrayItem, TrayKey, TrayMenu, TrayMenuContent, TrayMenuView,
+    TRAY_MENU_GAP_DIP, TRAY_MENU_TITLE, TrayItem, TrayKey, TrayMenu, TrayMenuContent, TrayMenuView, pin_opacity_thumb_state,
     TrayResponse, paint_tray_menu, place_tray_menu, tray_menu,
 };
 pub use draw::{

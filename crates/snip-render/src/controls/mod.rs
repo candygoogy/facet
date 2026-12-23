@@ -84,8 +84,8 @@ pub use layout::place_toolbar;
 pub(crate) use lens::prepare_lens;
 pub use lens::{LENS_SIDE_DIP, LENS_ZOOM, Lens, LensLook, LensMotion, LensView, LensZoom, lens};
 pub use looks::{
-    BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE,
-    SEGMENT_GLIDE, ScalarBlend, button_pace, row_pace, segment_glide,
+    BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_MORPH, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE,
+    SEGMENT_GLIDE, ScalarBlend, SwitchMotion, thumb_centre_dip, button_pace, row_pace, segment_glide,
 };
 pub(crate) use magnifier::prepare_magnifier;
 pub use magnifier::{
@@ -109,7 +109,7 @@ pub(crate) use paint::{
     LABEL_SHADOW_PX, label_rect, paint_bar_moving, paint_main_bar, paint_passing_label,
     paint_record_morph, paint_strip_morph,
 };
-pub use paint::{paint_bar, paint_bar_with, paint_command_row};
+pub use paint::{SwitchLook, paint_bar, paint_bar_with, paint_command_row};
 pub use record_bar::{
     BORDER_DIP, BORDER_FADE_MS, BORDER_REACH_PX, Handover, MicMeter, PULSE_FRAME_MS,
     RECORD_BAR_NAME, RecMic, RecordBarState, RecordBarView, StartBarState, border_opacity,
@@ -137,7 +137,7 @@ pub use tooltip::{
 };
 pub(crate) use tooltip::{hint_shadow_reach_px, paint_hint_at, paint_hint_with};
 pub use tray_menu::{
-    TRAY_MENU_GAP_DIP, TRAY_MENU_TITLE, TrayItem, TrayKey, TrayMenu, TrayMenuContent, TrayMenuView,
+    TRAY_MENU_GAP_DIP, TRAY_MENU_TITLE, TrayItem, TrayKey, TrayMenu, TrayMenuContent, TrayMenuView, pin_opacity_thumb_state,
     TrayResponse, paint_tray_menu, place_tray_menu, tray_menu,
 };
 
