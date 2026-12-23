@@ -88,6 +88,7 @@ struct Band {
     sides: Vec<(Range<usize>, usize)>,
     media: Vec<(Range<usize>, Range<i32>)>,
     header: Option<Part>,
+    pinned_top: Option<usize>,
     edge: bool,
 }
 
@@ -114,6 +115,7 @@ impl Band {
             sides: Vec::new(),
             media: Vec::new(),
             header: None,
+            pinned_top: None,
             edge: false,
         }
     }
@@ -342,10 +344,14 @@ impl Stitcher {
         if d > 0 {
             // A single repeated last row can be coincidence. Require the
             // same edge on a second real move before publishing the repair.
-            if self.provisional_edge.is_some() && !band.edge {
+            if self.provisional_edge.is_some()
+                && (!band.edge || band.bottom != self.previous.bottom)
+            {
                 return Step::Lost;
             }
-            self.provisional_edge = (band.edge && !self.previous.edge).then_some(cut);
+            self.provisional_edge = (band.edge
+                && (!self.previous.edge || band.bottom != self.previous.bottom))
+                .then_some(cut);
         }
         self.rows.truncate(cut);
         for y in cut..end {
@@ -388,19 +394,47 @@ impl Stitcher {
         let stride = self.width * 4;
         let h = self.height;
         let row = |r: usize| &pixels[r * stride..(r + 1) * stride];
-        let tail = &self.rows[last + h - 1];
-        if band.bottom == h
-            && tail.as_ref() == row(h - 1)
-            && tail.chunks_exact(4).any(|p| p != &tail[..4])
-            && tail
-                .chunks_exact(4)
-                .zip(row(h - d - 1).chunks_exact(4))
-                .all(|(a, b)| a != b)
-        {
-            // Recover the obscured row from this frame. Keep the current
-            // last row at the end until the next frame replaces it.
-            band.bottom -= 1;
-            band.edge = true;
+        // A stationary band must disagree at the scrolling position on
+        // every row. Never mask a flat or repeating match. Remember only
+        // the location of the first copy, and prove it again on each move.
+        let overlap = h - d;
+        if band.top == 0 && band.media.is_empty() && band.sides.is_empty() {
+            let from = self.previous.pinned_top.unwrap_or(last);
+            let top = (0..overlap)
+                .take_while(|&r| {
+                    self.rows[from + r].as_ref() == row(r)
+                        && self.rows[last + r + d].as_ref() != row(r)
+                })
+                .count();
+            if top <= h / 2 && (1..top).any(|r| row(r) != row(0)) {
+                band.top = top;
+                band.pinned_top = Some(from);
+            }
+        }
+        if band.bottom == h {
+            let bottom = (d..h)
+                .rev()
+                .take_while(|&r| {
+                    let old = self.rows[last + r].as_ref();
+                    old == row(r) && old != row(r - d)
+                })
+                .count();
+            let detailed = (h - bottom..h).any(|r| row(r) != row(h - 1));
+            // A one-pixel window edge has no vertical detail. Require
+            // horizontal detail and a disagreement in every column.
+            let tail = row(h - 1);
+            let line = bottom == 1
+                && tail.chunks_exact(4).any(|p| p != &tail[..4])
+                && tail
+                    .chunks_exact(4)
+                    .zip(row(h - d - 1).chunks_exact(4))
+                    .all(|(a, b)| a != b);
+            if line
+                || (bottom <= h / 2 && detailed && band.media.is_empty() && band.sides.is_empty())
+            {
+                band.bottom -= bottom;
+                band.edge = true;
+            }
         }
 
         // A rounded side bound may miss one column. Require the exact same
@@ -624,6 +658,7 @@ impl Stitcher {
         let mut band = Band::plain(self.height);
         if d == 0 {
             band.header.clone_from(&self.previous.header);
+            band.pinned_top = self.previous.pinned_top;
             band.edge = self.previous.edge;
             band.top = self.previous.top;
             band.bottom = self.previous.bottom;

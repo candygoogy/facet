@@ -591,3 +591,36 @@ fn dropping_a_panel_must_not_repeat_an_icon_below_the_overlap() {
     data[19 * 32] = 9;
     assert_eq!(st.finish().concat(), data[..32 * 32]);
 }
+
+#[test]
+fn unreported_bands_can_pin_late_and_release() {
+    let data = page(8, 72);
+    for top in [false, true] {
+        let Some(mut st) = Stitcher::new(8, 24, 80) else {
+            unreachable!()
+        };
+        for y in (0..=48).step_by(8) {
+            let mut f = data[y * 32..(y + 24) * 32].to_vec();
+            if top && (16..40).contains(&y) {
+                f[..96].copy_from_slice(&data[8 * 32..11 * 32]);
+            } else if !top {
+                f[21 * 32..].copy_from_slice(&data[69 * 32..]);
+            }
+            assert_eq!(st.push(&f, Some(reading(y))), Step::Accepted(y));
+        }
+        assert_eq!(st.finish().concat(), data);
+    }
+}
+
+#[test]
+fn a_single_top_row_can_be_a_conflict_not_a_bar() {
+    let data = page(8, 40);
+    let Some(mut st) = Stitcher::new(8, 24, 64) else {
+        unreachable!()
+    };
+    st.push(&data[..24 * 32], Some(reading(0)));
+    let mut f = data[8 * 32..32 * 32].to_vec();
+    f[..32].copy_from_slice(&data[..32]);
+    assert_eq!(st.push(&f, Some(reading(8))), Step::Lost);
+    assert!(st.finish().is_empty());
+}
