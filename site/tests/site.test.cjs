@@ -206,6 +206,29 @@ test('the packed 3D model decodes to the same triangles', async () => {
   assert.equal(digest.digest('hex'), '367e2aaedb167555cd1624579cdf9612bf7f78be11a14d8a28463277889fdaa1');
 });
 
+test('the packed terrain decodes to the same heights', async () => {
+  const source = readFileSync(join(__dirname, '..', 'public', 'motion.js'), 'utf8').replaceAll('\r\n', '\n');
+  const part = (from, to) => source.slice(source.indexOf(from), source.indexOf(to));
+  const window = {DecompressionStream};
+  new Function('window', readFileSync(join(__dirname, '..', 'public', 'media', 'hardware.js'), 'utf8'))(window);
+  let positions;
+  class Stub { add() {} }
+  const T = {Scene:Stub, PerspectiveCamera:Stub, ShaderMaterial:Stub, WebGLRenderTarget:Stub, Mesh:Stub,
+    PlaneGeometry:class {
+      constructor(width, height, columns, rows) {
+        positions = new Float32Array(3 * (columns + 1) * (rows + 1));
+        this.attributes = {position:{array:positions}};
+      }
+      deleteAttribute() {}
+    }};
+  await new Function('window', 'T', part('  function decode64(', '  // Building the scene takes') + part('  function makeTerrain(', '  async function createScene(')
+    + '\n  return inflate(window.facetRelief).then(data => makeTerrain(T, null, null, data));')(window, T);
+  assert.equal(positions.length, 3 * 321 * 321);
+  // The digest is of the heights the uncompressed-delta decoder before 2026-12-22 gave for the same terrain.
+  const heights = positions.filter((_, i) => i % 3 === 2);
+  assert.equal(createHash('sha256').update(heights).digest('hex'), '3a2d7ebc0bd195bee41810e006f5b5337399bef7d6c1497a5e8de5e9d62e7d5c');
+});
+
 for (const engine of [chromium, firefox, webkit]) {
   test(engine.name() + ' wheel steps through the intro and releases the page', async t => {
     const browser = await engine.launch();
@@ -327,6 +350,27 @@ for (const engine of [chromium, firefox, webkit]) {
     await settled(.08, false);
     await atStep('copied');
     await page.waitForSelector('.visual.copied');
+    await settled(-.2, true);
+    if (await page.locator('.visual.ready').count()) {
+      // The camera moves the drawn map up by the same distance. Read it right after a new
+      // drawing, in the same frame. The map hangs 2.7% of the frame below its middle.
+      const [middle, wanted, height] = await page.evaluate(() => new Promise(resolve => {
+        dispatchEvent(new Event('resize'));
+        requestAnimationFrame(() => {
+          const canvas = document.querySelector('.visual canvas'), view = document.querySelector('.visual');
+          const copy = document.createElement('canvas');
+          copy.width = 100;
+          copy.height = canvas.clientHeight;
+          const ctx = copy.getContext('2d', {willReadFrequently:true});
+          ctx.drawImage(canvas, 0, 0, copy.width, copy.height);
+          const {data} = ctx.getImageData(20, 0, 1, copy.height);
+          const rows = Array.from({length:copy.height}, (_, y) => y).filter(y => data[y*4+3] > 250);
+          const raise = parseFloat(getComputedStyle(view).getPropertyValue('--raise'));
+          resolve([(rows[0] + rows.at(-1)) / 2, canvas.clientHeight - view.clientHeight * .473 - raise, rows.length]);
+        });
+      }));
+      assert.ok(height > 100 && Math.abs(middle - wanted) < 5, 'map drawn at ' + middle + ', wanted ' + wanted + ', ' + height + ' px high');
+    }
 
     const menu = page.locator('#menu');
     const nav = page.locator('nav');
