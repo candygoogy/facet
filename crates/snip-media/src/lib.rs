@@ -41,7 +41,7 @@ pub use gif_export::{
 pub use player::{Player, PlayerSnapshot};
 pub use recorder::{Armed, MIN_FREE_BYTES, Recorder, RecorderHooks, Summary, THUMBNAIL_MAX};
 pub use remux::{remux_by_copy, remux_to_plain, remux_unless};
-pub use source::{Source, SourceEvent};
+pub use source::{Source, SourceEvent, expected_video_size};
 pub use timeline::*;
 pub use trim::{TrimRoute, trim, trim_by, trimmed_name};
 pub use verify::{

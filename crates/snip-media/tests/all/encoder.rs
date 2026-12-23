@@ -268,6 +268,29 @@ fn a_writer_made_ahead_for_another_size_is_not_used() {
     );
 }
 
+/// A writer kept for the recording before's size is made again for the size the selection
+/// records (Core says so before Start), and the recording takes that one: its clip plays as
+/// a new writer's. One per process (nextest): the writer made ahead is the process's.
+#[test]
+#[ignore = "media: needs the GPU encoder; run with --ignored"]
+fn a_writer_kept_for_another_size_is_made_again_for_the_selection_and_taken() {
+    let pre = MediaDevice::new().unwrap();
+    let before = Size { w: 1280, h: 720 };
+    assert!(warm_encoder_for(pre.device(), before, FPS).unwrap());
+    // Told the same size again: nothing is made.
+    assert!(!warm_encoder_for(pre.device(), before, FPS).unwrap());
+    assert!(
+        warm_encoder_for(pre.device(), SIZE, FPS).unwrap(),
+        "the writer kept for {before:?} is not made again for {SIZE:?}"
+    );
+    let clip = Clip::new("made-again");
+    assert!(!clip.0.exists());
+    let writer = VideoWriter::create(&clip.0, SIZE, FPS, pre.device()).unwrap();
+    assert!(writer.reused());
+    assert_eq!(writer.kind(), EncoderKind::Hardware);
+    round_trip(&clip, writer, pre.device());
+}
+
 #[test]
 #[ignore = "media: needs the GPU video processor and takes over 2 s; run with --ignored"]
 fn software_encoder_when_hardware_is_unavailable() {
