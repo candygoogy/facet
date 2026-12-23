@@ -4892,6 +4892,7 @@ dependencies = [
  "snip-output",
  "snip-render",
  "snip-settings",
+ "snip-stitch",
  "snip-text",
  "snip-win",
  "tracing",
