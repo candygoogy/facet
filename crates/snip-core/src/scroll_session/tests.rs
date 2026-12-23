@@ -50,6 +50,8 @@ struct Fake {
     changed: Option<(Instant, f64)>,
     /// From here on no report is answered in time.
     silent_from: Option<Instant>,
+    /// From here on reading the page panics.
+    breaks_from: Option<Instant>,
 }
 
 impl Fake {
@@ -74,6 +76,7 @@ impl Fake {
             paint_lag: Duration::ZERO,
             changed: None,
             silent_from: None,
+            breaks_from: None,
         }
     }
 
@@ -119,6 +122,9 @@ impl Page for Fake {
         self.pass(3);
         if self.silent_from.is_some_and(|t| self.now.get() >= t) {
             return Err(ReportError::TimedOut);
+        }
+        if self.breaks_from.is_some_and(|t| self.now.get() >= t) {
+            std::panic::panic_any("the made-up page broke, as the test asked");
         }
         self.settle();
         let total = self.rows.len() as f64;
@@ -499,6 +505,23 @@ fn the_crop_is_the_part_inside_the_zone_without_its_scroll_bar() {
         None
     );
     assert_eq!(crop_for(part, drawn.translate(2000, 0), 100), None);
+    // A part that reaches past the monitor's right edge, the zone cut to the monitor: what
+    // shows of it is taken, and nothing is cut off for a scroll bar that is out of sight.
+    let monitor = Rect {
+        left: 0,
+        top: 0,
+        right: 1000,
+        bottom: 1080,
+    };
+    assert_eq!(
+        window
+            .intersect(&monitor)
+            .and_then(|zone| crop_for(part, zone, 100)),
+        Some(Rect {
+            right: 1000,
+            ..part
+        })
+    );
 }
 
 /// A window that paints a new position a moment after its report shows it: the frame that
@@ -545,4 +568,34 @@ fn an_app_that_never_answers_in_time_keeps_nothing() {
     let ran = go(&mut page, &[], true, 30_000);
     assert_eq!(ran.outcome.says, Some(TOO_SLOW_NOTHING));
     assert!(ran.outcome.picture.is_none());
+}
+
+/// Windows locked or the screen changed in the middle of a run: it ends as Done does, with
+/// the part joined so far, and says why.
+#[test]
+fn a_lock_or_a_changed_screen_ends_the_run_with_the_joined_part_and_says_so() {
+    let now = clock();
+    let mut page = Fake::new(3000, &now, 3);
+    let ran = go(&mut page, &[(2500, Control::Halt)], true, 30_000);
+    assert_eq!(ran.outcome.end, End::Done);
+    assert_eq!(ran.outcome.says, Some(HALTED));
+    let picture = ran.outcome.picture.expect("the joined part");
+    let height = picture.size.h as usize;
+    assert!(height > H && height < 3000, "{height}");
+    assert!(
+        picture.bgra == page.expected(height),
+        "rows differ from the page"
+    );
+}
+
+/// A panic inside the run (here the page's own read) still gives an end: nothing is kept
+/// and one line says so. Without it the App would wait for the end for good.
+#[test]
+fn a_panic_in_the_run_still_ends_it_with_nothing_kept() {
+    let now = clock();
+    let mut page = Fake::new(3000, &now, 3);
+    page.breaks_from = Some(now.get() + Duration::from_millis(1500));
+    let outcome = guarded(|| go(&mut page, &[], true, 30_000).outcome);
+    assert_eq!(outcome.says, Some(FAILED));
+    assert!(outcome.picture.is_none());
 }

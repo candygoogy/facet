@@ -16,7 +16,7 @@ use snip_capture::scroll_move::{
 use snip_capture::scroll_report::{ReportError, ScrollOwner, ScrollReader, ScrollReport};
 use snip_geometry::{Bitmap, Monitor, Point, Rect, Size};
 use snip_stitch::{Guide, Step, Stitcher};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
@@ -36,6 +36,9 @@ pub(crate) const NO_ROUTE: &str = "Facet can\u{2019}t scroll this part. Scroll i
 pub(crate) const NOTHING: &str = "Nothing was captured";
 pub(crate) const TOO_SLOW: &str = "The app took too long to answer. Kept the part before it";
 pub(crate) const TOO_SLOW_NOTHING: &str = "The app took too long to answer";
+pub(crate) const HALTED: &str =
+    "Scrolling stopped: the screen was locked or changed. Kept the part before it";
+pub(crate) const FAILED: &str = "Something went wrong while scrolling. Nothing was kept";
 
 /// The smallest part worth scrolling, a side in physical pixels.
 const MIN_SIDE: u32 = 64;
@@ -81,6 +84,9 @@ pub(crate) enum Control {
     Done,
     /// Esc or the cross: throw it away.
     Cancel,
+    /// Windows locked, went to sleep, turned the display off or changed the monitors: keep
+    /// what there is, as Done does, and say so.
+    Halt,
     /// The user's own wheel, keys or scroll bar.
     UserScrolled,
 }
@@ -228,6 +234,7 @@ pub(crate) fn run(
     let mut first: Option<Vec<u8>> = None;
     let mut taken: Option<Joined> = None;
     let mut slow = false;
+    let mut halted = false;
     let mut joined = 0u32;
     let mut told_near = false;
     let mut told_lost = false;
@@ -241,6 +248,7 @@ pub(crate) fn run(
         if !matches!(command, Command::Push | Command::End(_))
             && let Ok(control) = controls.try_recv()
         {
+            halted |= control == Control::Halt;
             command = flow.on(clock.now(), control_input(control));
         }
         let mode = match flow.phase() {
@@ -279,7 +287,10 @@ pub(crate) fn run(
         input = match command {
             Command::End(end) => break end,
             Command::Wait(d) => match clock.wait(d, controls) {
-                Some(control) => control_input(control),
+                Some(control) => {
+                    halted |= control == Control::Halt;
+                    control_input(control)
+                }
                 None => Input::Tick,
             },
             Command::Capture => {
@@ -445,6 +456,8 @@ pub(crate) fn run(
         end,
         says: if picture.is_none() {
             Some(NOTHING)
+        } else if halted {
+            Some(HALTED)
         } else {
             says(end)
         },
@@ -452,10 +465,23 @@ pub(crate) fn run(
     }
 }
 
+/// `run` with a certain end: a panic in it (a bug, or a library's) becomes an outcome that
+/// keeps nothing and says so, so the run's owner always hears that it is over.
+pub(crate) fn guarded(run: impl FnOnce() -> Outcome) -> Outcome {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| {
+        error!("scroll: the session panicked; nothing is kept");
+        Outcome {
+            end: End::Early(Why::Changed),
+            picture: None,
+            says: Some(FAILED),
+        }
+    })
+}
+
 fn control_input(control: Control) -> Input {
     match control {
         Control::ToggleAuto => Input::ToggleAuto,
-        Control::Done => Input::Done,
+        Control::Done | Control::Halt => Input::Done,
         Control::Cancel => Input::Cancel,
         Control::UserScrolled => Input::UserScrolled,
     }
@@ -614,6 +640,13 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    /// A session with no run behind it, and what it is told: for tests of its owner.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Session, Receiver<Control>) {
+        let (controls, heard) = channel();
+        (Session { controls }, heard)
+    }
+
     /// Tells the run what the bar or the input watch saw.
     pub(crate) fn tell(&self, control: Control) {
         let _ = self.controls.send(control);
@@ -652,7 +685,9 @@ pub(crate) fn start(
         .spawn(move || {
             // SAFETY: COM for this new thread, left again below when it was entered.
             let entered = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-            let outcome = live(pick, options, &rx, &sink);
+            // Whatever happens in there, the end is told: the App stays busy, and Esc and
+            // Enter stay taken, until it hears it.
+            let outcome = guarded(|| live(pick, options, &rx, &sink));
             sink(ScrollEvent::Ended(outcome));
             if entered {
                 // SAFETY: pairs with the successful CoInitializeEx above; `live` dropped
@@ -675,6 +710,15 @@ fn live(
         monitor,
         device,
     } = pick;
+    // Only what the monitor shows can be captured: a part that reaches past its edge is
+    // taken as far as it shows.
+    let Some(zone) = zone.intersect(&monitor.bounds) else {
+        return Outcome {
+            end: End::Early(Why::Changed),
+            picture: None,
+            says: Some(NOT_OFFERED),
+        };
+    };
     live_with(
         zone,
         monitor.scale_percent,
@@ -724,7 +768,18 @@ fn live_with<F: FrameSource>(
         if part.is_some() || looking.elapsed() >= PART_WAIT {
             break part;
         }
-        std::thread::sleep(PART_GAP);
+        // Nothing shows yet, but Esc already ends it.
+        match controls.recv_timeout(PART_GAP) {
+            Err(RecvTimeoutError::Timeout) | Ok(Control::ToggleAuto | Control::UserScrolled) => {}
+            Ok(Control::Cancel | Control::Done | Control::Halt)
+            | Err(RecvTimeoutError::Disconnected) => {
+                return Outcome {
+                    end: End::Cancelled,
+                    picture: None,
+                    says: None,
+                };
+            }
+        }
     };
     let Some((owner, first)) = found else {
         info!("scroll: nothing under the pick reports its scroll position");

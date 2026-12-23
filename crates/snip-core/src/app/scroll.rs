@@ -12,16 +12,21 @@ use tracing::{debug, info, warn};
 use windows::Win32::Foundation::HANDLE;
 
 use super::{App, Event};
+use crate::overlay_window::{CloseReason, Overlay};
 use crate::scroll_bar_window::{BarAction, ScrollBar};
 use crate::scroll_border_window::ScrollBorder;
 use crate::scroll_session::{
-    self, Control, Mode, NOT_OFFERED, Options, Pick, ScrollEvent, Session,
+    self, Control, FAILED, Mode, NOT_OFFERED, Options, Pick, ScrollEvent, Session,
 };
 
 /// A scrolling capture: under way, or over with its bar and border still leaving.
 pub(super) struct Running {
     /// The session, until it has ended.
     session: Option<Session>,
+    /// The session has found its part and the bar shows: from here on Enter is the run's
+    /// too. Before that only Esc is, so a run that is still looking takes no key the user
+    /// cannot see a reason for.
+    started: bool,
     /// Where its messages and its editor go: the picked zone, then the part itself.
     area: Rect,
     /// Its bar, from the moment the part is known.
@@ -31,6 +36,20 @@ pub(super) struct Running {
 }
 
 impl Running {
+    /// A run with no thread behind it, and what its session is told: for the App's tests.
+    #[cfg(test)]
+    pub(super) fn for_test(zone: Rect) -> (Running, std::sync::mpsc::Receiver<Control>) {
+        let (session, heard) = Session::for_test();
+        let running = Running {
+            session: Some(session),
+            started: true,
+            area: zone,
+            bar: None,
+            border: None,
+        };
+        (running, heard)
+    }
+
     /// The compositor's clock for the bar and the border while they move.
     pub(super) fn frame_waits(&self) -> impl Iterator<Item = FrameWaits> + use<> {
         let bar = self.bar.as_ref().and_then(ScrollBar::frame_waits);
@@ -73,6 +92,25 @@ impl App {
         self.scroll.as_ref().is_some_and(|r| r.session.is_some())
     }
 
+    /// A scrolling capture is under way and shows its bar: Enter keeps its picture.
+    pub(super) fn scroll_takes_enter(&self) -> bool {
+        self.scroll
+            .as_ref()
+            .is_some_and(|r| r.session.is_some() && r.started)
+    }
+
+    /// Windows locked, disconnected, went to sleep, turned the display off or changed the
+    /// monitors (`reason`): a scrolling capture under way ends with what it has joined, as
+    /// its early stop does, and says so (after the unlock, when it was a lock: toasts are
+    /// held until then). Another window coming to the front is no reason.
+    pub(super) fn halt_scroll_for(&self, reason: CloseReason) {
+        if reason == CloseReason::ForegroundChanged || !self.scroll_active() {
+            return;
+        }
+        info!(?reason, "scroll: ends with what it has");
+        self.tell_scroll(Control::Halt);
+    }
+
     /// Starts scrolling the part under the middle of `zone` (virtual-desktop pixels), with
     /// Facet scrolling first. One run at a time.
     pub(super) fn start_scroll(&mut self, zone: Rect) {
@@ -108,11 +146,12 @@ impl App {
                 // A bar and border still leaving from the run before go at once.
                 self.scroll = Some(Running {
                     session: Some(session),
+                    started: false,
                     area: zone,
                     bar: None,
                     border: None,
                 });
-                // Esc and Enter are the run's while it lasts.
+                // Esc is the run's from here on; Enter once its bar shows.
                 self.sync_key_routing();
             }
             None => {
@@ -136,7 +175,8 @@ impl App {
             return;
         };
         if let Some(bar) = &running.bar {
-            bar.on_frame(signalled);
+            let renderer = self.overlay.as_ref().map(Overlay::renderer);
+            bar.on_frame(signalled, renderer.as_deref());
         }
         if let Some(border) = running.border.as_mut() {
             border.on_frame(signalled);
@@ -156,7 +196,11 @@ impl App {
             return;
         };
         let Some(overlay) = self.overlay.as_ref() else {
+            // As below: no bar, no run.
             warn!("scroll: no renderer for the bar");
+            session.tell(Control::Cancel);
+            let area = running.area;
+            self.show_toast(area, ToastSays::Say(ToastKind::Problem, FAILED));
             return;
         };
         let renderer = overlay.renderer();
@@ -175,7 +219,16 @@ impl App {
             },
         ) {
             Ok(bar) => running.bar = Some(bar),
-            Err(e) => warn!("scroll: cannot show the bar: {e}"),
+            Err(e) => {
+                // Without its bar a run could not be seen, paused or finished by the
+                // mouse: it ends here, and says so.
+                warn!("scroll: cannot show the bar: {e}");
+                session.tell(Control::Cancel);
+                drop(renderer);
+                let area = running.area;
+                self.show_toast(area, ToastSays::Say(ToastKind::Problem, FAILED));
+                return;
+            }
         }
         let monitor = snip_win::monitors()
             .ok()
@@ -189,7 +242,7 @@ impl App {
     }
 
     /// One event from the session's thread.
-    fn on_scroll_event(&mut self, event: ScrollEvent) {
+    pub(super) fn on_scroll_event(&mut self, event: ScrollEvent) {
         let Some(running) = self.scroll.as_mut() else {
             return;
         };
@@ -201,7 +254,10 @@ impl App {
         match event {
             ScrollEvent::Started { crop } => {
                 running.area = crop;
+                running.started = true;
                 self.show_scroll_chrome(crop);
+                // Enter is the run's now that its bar shows.
+                self.sync_key_routing();
             }
             ScrollEvent::Progress {
                 height,

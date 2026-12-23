@@ -27,6 +27,7 @@ mod scan_state;
 mod scroll_bar_window;
 mod scroll_border_window;
 mod scroll_flow;
+mod scroll_layer;
 mod scroll_session;
 mod sound;
 mod text_actions;

@@ -199,7 +199,7 @@ fn face(id: ControlId) -> (&'static str, char) {
         // label "Done" (CheckMark).
         ControlId::ScrollHeight => ("", '\u{0}'),
         ControlId::ScrollAuto => ("Pause scrolling", PAUSE_GLYPH),
-        ControlId::ScrollDone => ("Done", '\u{E73E}'),
+        ControlId::ScrollDone => ("Done (Enter)", '\u{E73E}'),
         // `UnmutedSystemAudioButtonLabel`; Volume. `record_bar` gives the muted face.
         ControlId::RecSystemSound => ("Mute system audio", '\u{E767}'),
         // `MutedMicrophoneButtonLabel`; the microphone struck through. `record_bar` gives

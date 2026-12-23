@@ -15,22 +15,13 @@ use snip_render::contrast::accent_for_theme;
 use snip_render::window::transient;
 use snip_render::{
     BORDER_FADE_MS, BORDER_REACH_PX, Renderer, SCROLL_RAIL_DIP, SCROLL_RAIL_GAP_DIP, ScrollRail,
-    Target, border_rect, paint_border, paint_scroll_rail,
+    border_rect, paint_border, paint_scroll_rail,
 };
-use snip_win::{WinError, animations_enabled, is_dark_mode, on_top};
-use windows::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, SW_HIDE, ShowWindow,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-};
-use windows::core::{PCWSTR, w};
+use snip_win::{WinError, animations_enabled, is_dark_mode};
+use windows::Win32::Foundation::HANDLE;
+use windows::core::w;
 
-const CLASS: PCWSTR = w!("snip.scrollborder");
-const NAME: PCWSTR = w!("Scrolling capture border");
+use crate::scroll_layer::Layer;
 
 /// Where the window goes and what is where inside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,9 +97,7 @@ pub(crate) fn fade(shown: bool, from: f32, ms: u64, animate: bool) -> (f32, bool
 
 /// The border's window. Dropping it closes the window at once.
 pub(crate) struct ScrollBorder {
-    hwnd: HWND,
-    /// Released before the window goes.
-    target: Option<Target>,
+    layer: Layer,
     place: Place,
     scale_percent: u32,
     accent: [u8; 4],
@@ -134,21 +123,11 @@ impl ScrollBorder {
         scale_percent: u32,
     ) -> Result<ScrollBorder, WinError> {
         let place = place(zone, monitor, scale_percent);
-        let hwnd = create(place.window)?;
-        let target = match renderer.for_paced_window(hwnd.0 as isize, true) {
-            Ok(t) => t,
-            Err(e) => {
-                // SAFETY: our window, made above on this thread, never shown.
-                let _ = unsafe { DestroyWindow(hwnd) };
-                return Err(e);
-            }
-        };
+        let layer = Layer::new(renderer, w!("Scrolling capture border"), place.window)?;
         let animate = animations_enabled();
         let (opacity, _) = fade(true, 0.0, 0, animate);
-        // From here on dropping the border takes the window down.
         let mut border = ScrollBorder {
-            hwnd,
-            target: Some(target),
+            layer,
             place,
             scale_percent,
             accent: accent_for_theme(is_dark_mode()),
@@ -162,28 +141,21 @@ impl ScrollBorder {
             gone: false,
         };
         border.paint()?;
-        transient::set_opacity(hwnd, opacity);
-        transient::show(hwnd);
+        border.layer.set_opacity(opacity);
+        border.layer.show();
         Ok(border)
     }
 
     /// Paints the border and, once the run has told where it is, the rail.
     fn paint(&mut self) -> Result<(), WinError> {
         self.stale = false;
-        let Some(target) = self.target.as_mut() else {
-            return Ok(());
-        };
-        let _ = target.frame_ready();
         let (place, scale, accent, rail) = (self.place, self.scale_percent, self.accent, self.rail);
-        let painted = target.begin().and_then(|mut p| {
-            p.clear([0, 0, 0, 0]);
-            paint_border(&mut p, place.ring, scale, accent);
+        self.layer.paint(|p| {
+            paint_border(p, place.ring, scale, accent);
             if let (Some(track), Some(rail)) = (place.track, rail) {
-                paint_scroll_rail(&mut p, track, scale, accent, &rail);
+                paint_scroll_rail(p, track, scale, accent, &rail);
             }
-            p.finish()
-        });
-        painted.and_then(|()| target.present())
+        })
     }
 
     /// What the rail shows from now on; painted at the next frame.
@@ -208,13 +180,13 @@ impl ScrollBorder {
         !self.gone
     }
 
-    /// The compositor's clock while it fades.
+    /// The compositor's clock while it fades or owes a paint.
     pub(crate) fn frame_waits(&self) -> Option<transient::FrameWaits> {
         let moving = !self.gone && (self.stale || !self.shown || self.opacity < 1.0);
         moving.then(transient::request_frame)
     }
 
-    /// One frame of its fade.
+    /// One frame of its fade, and a paint that was owed.
     pub(crate) fn on_frame(&mut self, signalled: Option<HANDLE>) {
         if self.gone || !transient::is_frame(signalled) {
             return;
@@ -228,85 +200,13 @@ impl ScrollBorder {
         let (opacity, done) = fade(self.shown, self.from, ms, self.animate);
         if opacity != self.opacity {
             self.opacity = opacity;
-            transient::set_opacity(self.hwnd, opacity);
+            self.layer.set_opacity(opacity);
         }
         if done && !self.shown {
             self.gone = true;
-            on_top::hidden(self.hwnd);
-            // SAFETY: our window, on this thread.
-            let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            self.layer.hide();
         }
     }
-}
-
-impl Drop for ScrollBorder {
-    fn drop(&mut self) {
-        on_top::hidden(self.hwnd);
-        // The swap chain first, while the window still exists.
-        self.target = None;
-        // SAFETY: our window, on the thread that made it (the border is neither Send nor
-        // Sync: it holds an HWND and a swap chain).
-        let _ = unsafe { DestroyWindow(self.hwnd) };
-    }
-}
-
-/// Makes the hidden window: a plain popup with no frame and no material, topmost, never
-/// activated, composed with premultiplied alpha, click-through and left out of captures.
-fn create(rect: Rect) -> Result<HWND, WinError> {
-    // SAFETY: no module name: the handle of this program, which is never freed.
-    let module = unsafe { GetModuleHandleW(None) }
-        .map_err(|e| WinError::new("scroll border: GetModuleHandleW", e.code().0))?;
-    let instance = HINSTANCE::from(module);
-    let wc = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(wndproc),
-        hInstance: instance,
-        lpszClassName: CLASS,
-        ..Default::default()
-    };
-    // SAFETY: `wc` is complete and its strings are static.
-    if unsafe { RegisterClassExW(&wc) } == 0 {
-        let e = windows::core::Error::from_thread();
-        if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
-            return Err(WinError::new("scroll border: RegisterClassExW", e.code().0));
-        }
-    }
-    // SAFETY: the class is registered; its name and the window's are static.
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW
-                | WS_EX_TOPMOST
-                | WS_EX_NOACTIVATE
-                | WS_EX_NOREDIRECTIONBITMAP
-                | WS_EX_LAYERED
-                | WS_EX_TRANSPARENT,
-            CLASS,
-            NAME,
-            WS_POPUP,
-            rect.left,
-            rect.top,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-            None,
-            None,
-            Some(instance),
-            None,
-        )
-    }
-    .map_err(|e| WinError::new("scroll border: CreateWindowExW", e.code().0))?;
-    // A layered window shows nothing until its opacity is set.
-    transient::set_opacity(hwnd, 0.0);
-    // Never in a capture, above all never in the frames of the run itself.
-    let _ = snip_win::leave_out_of_captures(hwnd);
-    Ok(hwnd)
-}
-
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if let Some(r) = transient::frame_message(hwnd, msg) {
-        return r;
-    }
-    // SAFETY: the default handling of our own window's message.
-    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
 #[cfg(test)]

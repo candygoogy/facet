@@ -4406,9 +4406,9 @@ impl App {
         if wanted && let Some(r) = &self.keys.routing {
             r.set_pins(self.settings.screenshots.pins);
         }
-        // A scrolling capture takes plain Enter (Done) along with Esc.
+        // A scrolling capture takes plain Enter (Done) along with Esc, once its bar shows.
         if let Some(r) = &self.keys.routing {
-            r.set_enter_too(self.scroll_active());
+            r.set_enter_too(self.scroll_takes_enter());
         }
         #[cfg(test)]
         let routing: Option<&dyn RouteKeys> = self
@@ -4447,7 +4447,7 @@ impl App {
             }
             // Enter keeps it.
             Event::OverlayKey(key)
-                if self.scroll_active()
+                if self.scroll_takes_enter()
                     && key.vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0 =>
             {
                 info!("scroll: Enter");
@@ -4483,6 +4483,8 @@ impl App {
                 if reason == CloseReason::SessionLocked {
                     self.set_locked(true);
                 }
+                // A scrolling capture ends with what it has joined.
+                self.halt_scroll_for(reason);
                 // The user left: the capture would start at a moment nobody chose, over
                 // whatever is there after the return. A monitor change alone is no leaving.
                 if self.delay_pending
@@ -9760,6 +9762,72 @@ mod tests {
         app.on_command(delayed());
         app.handle_event(Event::CloseOverlay(CloseReason::DisplayChanged));
         assert!(app.delay_pending);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A scrolling capture counts as busy and takes Enter while it runs. A lock ends it
+    /// with what it has joined: the run is told once, its line waits for the unlock (nothing
+    /// shows on the lock screen), and Facet is free again when the run says it is over. A
+    /// monitor change does the same; another window coming to the front does not.
+    #[test]
+    fn a_lock_ends_a_scrolling_capture_with_what_it_has_and_says_so_after_the_unlock() {
+        use crate::scroll_flow::End;
+        use crate::scroll_session::{Control, FAILED, HALTED, Outcome, ScrollEvent};
+        let zone = Rect {
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 700,
+        };
+        let ended = |says| {
+            ScrollEvent::Ended(Outcome {
+                end: End::Done,
+                picture: None,
+                says: Some(says),
+            })
+        };
+        let dir = app_test_path("scroll-lock");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = headless_app(&dir);
+        assert!(!app.busy());
+        let (running, heard) = scroll::Running::for_test(zone);
+        app.scroll = Some(running);
+        assert!(app.busy() && app.capture_in_progress() && app.scroll_takes_enter());
+
+        app.handle_event(Event::CloseOverlay(CloseReason::ForegroundChanged));
+        assert!(
+            heard.try_recv().is_err(),
+            "another window in front is no reason"
+        );
+        app.handle_event(Event::CloseOverlay(CloseReason::SessionLocked));
+        assert_eq!(heard.try_recv(), Ok(Control::Halt));
+        assert!(heard.try_recv().is_err(), "told once");
+        // The session ends with what it joined and its line.
+        app.on_scroll_event(ended(HALTED));
+        assert!(!app.busy() && !app.scroll_takes_enter());
+        assert!(app.toasts_said.is_empty(), "nothing on the lock screen");
+        app.handle_event(Event::Unlocked);
+        assert_eq!(app.toasts_said, [HALTED]);
+
+        // The monitors changed, the display went off, the PC goes to sleep: the same.
+        for reason in [
+            CloseReason::DisplayChanged,
+            CloseReason::DisplayOff,
+            CloseReason::Suspending,
+            CloseReason::SessionDisconnected,
+            CloseReason::DesktopSwitched,
+        ] {
+            let (running, heard) = scroll::Running::for_test(zone);
+            app.scroll = Some(running);
+            app.handle_event(Event::CloseOverlay(reason));
+            assert_eq!(heard.try_recv(), Ok(Control::Halt), "{reason:?}");
+        }
+        // A run that broke (its thread panicked) ends like any other: Facet is free again
+        // and one line says so.
+        app.on_scroll_event(ended(FAILED));
+        assert!(!app.busy());
+        assert_eq!(app.toasts_said.last(), Some(&FAILED));
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

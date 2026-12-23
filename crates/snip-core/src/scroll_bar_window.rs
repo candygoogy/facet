@@ -12,22 +12,32 @@
 //! While it shows it also hears the mouse wheel (raw input, wherever the focus is): a turn
 //! of the user's own wheel with the pointer over the part is the user taking over. Facet's
 //! own moves are not input and never arrive here.
+//!
+//! As on the record bar, a button's tooltip shows in a layer of its own once the pointer
+//! has rested on it for Windows' hover time, and Narrator is told the bar's name, the button
+//! the pointer reaches (with the Auto switch's state) and each change of who scrolls. The
+//! bar has no keyboard focus of its own: Esc and Enter are the run's wherever the focus is.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
-use snip_geometry::{Point, Rect};
+use snip_geometry::{Point, Rect, dip_to_px};
 use snip_render::contrast::accent_for_theme;
 use snip_render::window::transient::{self, Frame, Host, Placement};
 use snip_render::{
-    BAR, Bar, BarResponse, ControlId, Motion, Presence, Renderer, ScrollBarState, ScrollBarView,
-    Surface, TOOLBAR_SLIDE_DIP, paint_scroll_bar, scroll_bar,
+    BAR, Backdrop, Bar, BarResponse, ControlId, Motion, Presence, Renderer, SCROLL_BAR_NAME,
+    ScrollBarState, ScrollBarView, ScrollWho, Surface, TIP, TOOLBAR_SLIDE_DIP, Tooltip,
+    paint_scroll_bar, paint_tooltip_with, scroll_bar, tooltip_for,
 };
+use snip_win::announce::{self, Description, Urgency};
 use snip_win::{WinError, animations_enabled, is_dark_mode};
 use tracing::warn;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Accessibility::{
+    ROLE_SYSTEM_CHECKBUTTON, ROLE_SYSTEM_PUSHBUTTON, ROLE_SYSTEM_TOOLBAR,
+};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Input::{
@@ -35,12 +45,81 @@ use windows::Win32::UI::Input::{
     RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, SetWindowLongPtrW, WM_INPUT,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY,
+    DefWindowProcW, EVENT_OBJECT_NAMECHANGE, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
+    KillTimer, STATE_SYSTEM_CHECKED, SetTimer, SetWindowLongPtrW, WM_INPUT, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_TIMER,
 };
 use windows::core::{PCWSTR, w};
 
+use crate::scroll_layer::Layer;
 use crate::win_input::client_point;
+
+/// The timer of the pointer's rest on a button, before its tooltip shows.
+const TIMER_TIP: usize = 1;
+/// How far a tooltip's window reaches past its panel, for its shadow, in DIPs. The record
+/// bar's.
+const TIP_REACH_DIP: f32 = 16.0;
+
+/// What Narrator is told about the bar's window: a name, an MSAA role and state flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Described {
+    /// The name read out.
+    pub name: &'static str,
+    /// `ROLE_SYSTEM_*`.
+    pub role: u32,
+    /// `STATE_SYSTEM_*` flags.
+    pub state: u32,
+}
+
+/// What Narrator is told with the pointer on the button `over`, while the bar shows
+/// `state`: the button's name, which follows who scrolls for the Auto switch (a check box,
+/// checked while Facet scrolls). With the pointer on no button, the toolbar itself.
+pub(crate) fn described(state: &ScrollBarState, over: Option<ControlId>) -> Described {
+    let button = |name| Described {
+        name,
+        role: ROLE_SYSTEM_PUSHBUTTON,
+        state: 0,
+    };
+    match over {
+        Some(ControlId::ScrollAuto) if state.who == ScrollWho::Facet => Described {
+            name: "Pause scrolling",
+            role: ROLE_SYSTEM_CHECKBUTTON,
+            state: STATE_SYSTEM_CHECKED,
+        },
+        Some(ControlId::ScrollAuto) => Described {
+            name: "Let Facet scroll",
+            role: ROLE_SYSTEM_CHECKBUTTON,
+            state: 0,
+        },
+        Some(ControlId::ScrollDone) => button("Done"),
+        Some(ControlId::Close) => button("Cancel"),
+        _ => Described {
+            name: SCROLL_BAR_NAME,
+            role: ROLE_SYSTEM_TOOLBAR,
+            state: 0,
+        },
+    }
+}
+
+/// What Narrator says when who scrolls turns from `was` to `now`; nothing when it stays.
+pub(crate) fn state_speech(was: ScrollWho, now: ScrollWho) -> Option<&'static str> {
+    if was == now {
+        return None;
+    }
+    Some(match now {
+        ScrollWho::Facet => "Facet is scrolling",
+        ScrollWho::Hand => "Scrolling by hand",
+        ScrollWho::Waiting => "Lost the place. Scroll back up a little to carry on",
+    })
+}
+
+/// The button under `p` for its tooltip and for Narrator; the height slot is none.
+pub(crate) fn tip_target(bar: &Bar, p: Point) -> Option<ControlId> {
+    bar.controls
+        .iter()
+        .find(|c| c.id != ControlId::ScrollHeight && c.rect.contains(p))
+        .map(|c| c.id)
+}
 
 const CLASS: PCWSTR = w!("snip.scrollbar");
 /// `snip_render::SCROLL_BAR_NAME`, as a wide string.
@@ -183,6 +262,18 @@ struct Inner {
     gone: bool,
     /// Raw mouse input is registered for its window.
     listening: bool,
+    /// The button the pointer rests on, for its tooltip and for Narrator.
+    rest: Option<ControlId>,
+    /// The pointer has rested there for Windows' hover time: the tooltip shows at the next
+    /// frame.
+    tip_due: bool,
+    /// The tooltip (in its window's coordinates) and its window, once one has shown.
+    tip: Option<(Tooltip, Layer)>,
+    /// The tooltip fades in and out as every tooltip does.
+    tip_presence: Presence,
+    /// The tooltip must be painted once more, now that its window shows.
+    tip_stale: bool,
+    tip_backdrop: Backdrop,
 }
 
 struct Shared {
@@ -245,6 +336,12 @@ impl ScrollBar {
                 stale: true,
                 gone: false,
                 listening: false,
+                rest: None,
+                tip_due: false,
+                tip: None,
+                tip_presence: Presence::new(TIP, animations_enabled()),
+                tip_stale: false,
+                tip_backdrop: Backdrop::new(0.0),
             }),
             on_action: Box::new(on_action),
         });
@@ -262,6 +359,10 @@ impl ScrollBar {
             paint(&mut inner)?;
         }
         transient::show(hwnd);
+        if announce::clients_listening() {
+            let d = described(&state, None);
+            announce::describe(hwnd, &description(&d), None);
+        }
         // The user's wheel from here on, wherever the focus is. Without it the run still
         // notices a move it did not ask for.
         if set_raw_mouse(RIDEV_INPUTSINK, hwnd) {
@@ -280,7 +381,16 @@ impl ScrollBar {
         if inner.state == state {
             return;
         }
+        let said = state_speech(inner.state.who, state.who);
         inner.state = state;
+        if let Some(text) = said
+            && announce::clients_listening()
+        {
+            // The button under the pointer may have a new name and state, too.
+            let d = described(&state, inner.rest);
+            announce::describe(self.hwnd, &description(&d), Some(EVENT_OBJECT_NAMECHANGE));
+            announce::announce(self.hwnd, text, Urgency::Polite);
+        }
         relay(&mut inner);
         if let Err(e) = paint(&mut inner) {
             warn!("scroll bar: cannot paint: {e}");
@@ -290,8 +400,10 @@ impl ScrollBar {
     /// Starts its leave; the window hides itself at the end ([`ScrollBar::is_open`]).
     pub(crate) fn leave(&self) {
         if let Ok(mut inner) = self.shared.inner.try_borrow_mut() {
-            inner.presence.set(false, Instant::now());
+            let now = Instant::now();
+            inner.presence.set(false, now);
             inner.pressed = None;
+            rest_on(&mut inner, self.hwnd, None, now);
             // The run is over: the wheel is nobody's business any more, and the next
             // capture's overlay registers its own.
             if std::mem::take(&mut inner.listening) {
@@ -315,8 +427,9 @@ impl ScrollBar {
         due.then(transient::request_frame)
     }
 
-    /// One frame: the window's place and opacity, and a paint that was owed.
-    pub(crate) fn on_frame(&self, signalled: Option<HANDLE>) {
+    /// One frame: the window's place and opacity, a paint that was owed, and the tooltip
+    /// (`renderer` makes its window the first time).
+    pub(crate) fn on_frame(&self, signalled: Option<HANDLE>, renderer: Option<&Renderer>) {
         if !transient::is_frame(signalled) {
             return;
         }
@@ -332,12 +445,17 @@ impl ScrollBar {
         {
             warn!("scroll bar: cannot paint: {e}");
         }
+        if let Err(e) = tip_frame(&mut inner, renderer, now) {
+            warn!("scroll bar: no tooltip: {e}");
+            inner.tip = None;
+        }
         let (opacity, slide) = match inner.presence.at(now) {
             Some(a) => (a.opacity, a.slide),
             None if inner.presence.shown() => (1.0, 1.0),
             None => {
                 // Left: the window hides, and waits for its owner to drop it.
                 inner.gone = true;
+                inner.tip = None;
                 inner.host.hide();
                 return;
             }
@@ -348,9 +466,121 @@ impl ScrollBar {
     }
 }
 
-/// Whether the bar moves, has just left, or owes a paint.
+/// Whether the bar moves, has just left, or owes a paint, its own or its tooltip's.
 fn needs_frame(inner: &Inner, now: Instant) -> bool {
-    !inner.gone && (inner.stale || inner.presence.at(now).is_some() || !inner.presence.shown())
+    !inner.gone
+        && (inner.stale
+            || inner.presence.at(now).is_some()
+            || !inner.presence.shown()
+            || inner.tip_due
+            || inner.tip_stale
+            || inner.tip_presence.at(now).is_some())
+}
+
+fn description(d: &Described) -> Description<'static> {
+    Description {
+        name: d.name,
+        role: d.role,
+        state: d.state,
+    }
+}
+
+/// The pointer rests on the button `over` now (`None`: on none, or it left, or a button
+/// went down): the tooltip of the one before goes, the new one's wait for Windows' hover
+/// time starts, and Narrator is told the button, as the record bar tells its focused one.
+fn rest_on(inner: &mut Inner, hwnd: HWND, over: Option<ControlId>, now: Instant) {
+    if inner.rest == over {
+        return;
+    }
+    inner.rest = over;
+    inner.tip_due = false;
+    inner.tip_presence.set(false, now);
+    // SAFETY: our window and timer; killing one that is not set only fails.
+    let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
+    if over.is_some() {
+        let ms = snip_win::mouse_hover_time().as_millis();
+        // SAFETY: our window and timer.
+        unsafe {
+            SetTimer(
+                Some(hwnd),
+                TIMER_TIP,
+                u32::try_from(ms).unwrap_or(400),
+                None,
+            )
+        };
+    }
+    if announce::clients_listening() {
+        let d = described(&inner.state, over);
+        announce::describe(hwnd, &description(&d), Some(EVENT_OBJECT_NAMECHANGE));
+    }
+}
+
+/// The tooltip: made and shown once the pointer has rested for the hover time, faded in
+/// and out, in a layer of its own beside the bar. As the record bar's.
+fn tip_frame(inner: &mut Inner, renderer: Option<&Renderer>, now: Instant) -> Result<(), WinError> {
+    if std::mem::take(&mut inner.tip_due)
+        && let Some(id) = inner.rest
+        && let Some(renderer) = renderer
+    {
+        let screen_bar = inner.bar.translate(inner.origin.x, inner.origin.y);
+        if let Some(t) = tooltip_for(&screen_bar, id, inner.area) {
+            let reach = dip_to_px(TIP_REACH_DIP, inner.scale);
+            let window = Rect {
+                left: t.rect.left - reach,
+                top: t.rect.top - reach,
+                right: t.rect.right + reach,
+                bottom: t.rect.bottom + reach,
+            };
+            let mut layer = match inner.tip.take() {
+                Some((_, mut l)) if l.usable_with(renderer) => {
+                    l.place(window)?;
+                    l
+                }
+                _ => Layer::new(renderer, w!("Facet tooltip"), window)?,
+            };
+            let local = Tooltip {
+                rect: t.rect.translate(-window.left, -window.top),
+                ..t
+            };
+            let (dark, scale, backdrop) = (inner.dark, inner.scale, &inner.tip_backdrop);
+            layer.paint(|p| paint_tooltip_with(p, &local, dark, scale, 1.0, backdrop))?;
+            inner.tip = Some((local, layer));
+            inner.tip_stale = false;
+            inner.tip_presence.set(true, now);
+        }
+    }
+    let opacity = match inner.tip_presence.at(now) {
+        Some(a) => a.opacity,
+        None if inner.tip_presence.shown() => 1.0,
+        None => 0.0,
+    };
+    let (dark, scale) = (inner.dark, inner.scale);
+    let Inner {
+        tip,
+        tip_stale,
+        tip_backdrop,
+        ..
+    } = inner;
+    if let Some((local, layer)) = tip.as_mut() {
+        if opacity <= 0.0 {
+            layer.hide();
+            *tip_stale = false;
+        } else {
+            if *tip_stale && layer.shown() {
+                *tip_stale = false;
+                layer.paint(|p| paint_tooltip_with(p, local, dark, scale, 1.0, tip_backdrop))?;
+            }
+            let first = !layer.shown();
+            layer.set_opacity(opacity);
+            layer.show();
+            if first {
+                // Once more at the next frame now that it shows: a swap chain may show
+                // nothing of what was presented while its window was hidden.
+                *tip_stale = true;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Drop for ScrollBar {
@@ -453,7 +683,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         Rc::increment_strong_count(raw);
         Rc::from_raw(raw)
     };
-    let (handled, action) = handle(&shared, hwnd, msg, lp);
+    let (handled, action) = handle(&shared, hwnd, msg, wp.0, lp);
     if let Some(action) = action {
         (shared.on_action)(action);
     }
@@ -466,7 +696,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// One message: whether it was used, and the action of a finished click.
-fn handle(shared: &Shared, hwnd: HWND, msg: u32, lp: LPARAM) -> (bool, Option<BarAction>) {
+fn handle(
+    shared: &Shared,
+    hwnd: HWND,
+    msg: u32,
+    wp: usize,
+    lp: LPARAM,
+) -> (bool, Option<BarAction>) {
     let Ok(mut inner) = shared.inner.try_borrow_mut() else {
         return (false, None);
     };
@@ -494,6 +730,8 @@ fn handle(shared: &Shared, hwnd: HWND, msg: u32, lp: LPARAM) -> (bool, Option<Ba
             }
             let p = client_point(lp);
             inner.pointer = Some(p);
+            let over = tip_target(&inner.bar, p);
+            rest_on(&mut inner, hwnd, over, Instant::now());
             if inner.bar.hover(Some(p))
                 && let Err(e) = paint(&mut inner)
             {
@@ -501,10 +739,18 @@ fn handle(shared: &Shared, hwnd: HWND, msg: u32, lp: LPARAM) -> (bool, Option<Ba
             }
             (true, None)
         }
+        WM_TIMER if wp == TIMER_TIP => {
+            // SAFETY: our window and timer.
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
+            // Shown at the next frame, which this asks for.
+            inner.tip_due = inner.rest.is_some();
+            (true, None)
+        }
         WM_MOUSELEAVE => {
             inner.tracking = false;
             inner.pointer = None;
             inner.pressed = None;
+            rest_on(&mut inner, hwnd, None, Instant::now());
             if inner.bar.hover(None)
                 && let Err(e) = paint(&mut inner)
             {
@@ -514,6 +760,11 @@ fn handle(shared: &Shared, hwnd: HWND, msg: u32, lp: LPARAM) -> (bool, Option<Ba
         }
         WM_LBUTTONDOWN => {
             inner.pressed = button_at(&inner.bar, client_point(lp));
+            // A press takes the tooltip away, as on every bar; Narrator keeps the button.
+            inner.tip_due = false;
+            inner.tip_presence.set(false, Instant::now());
+            // SAFETY: our window and timer; killing one that is not set only fails.
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
             (true, None)
         }
         WM_LBUTTONUP => {
@@ -578,6 +829,86 @@ mod tests {
         assert_eq!(at(ControlId::ScrollDone), Some(BarAction::Done));
         assert_eq!(at(ControlId::Close), Some(BarAction::Cancel));
         assert_eq!(at(ControlId::ScrollHeight), None);
+    }
+
+    /// Narrator hears the button under the pointer by its name, the Auto switch as a check
+    /// box that is checked while Facet scrolls, the bar itself otherwise; and every change
+    /// of who scrolls, once.
+    #[test]
+    fn narrator_is_told_the_buttons_and_who_scrolls() {
+        let auto = state(1200, ScrollWho::Facet);
+        let hand = state(1200, ScrollWho::Hand);
+        assert_eq!(
+            described(&auto, Some(ControlId::ScrollAuto)),
+            Described {
+                name: "Pause scrolling",
+                role: ROLE_SYSTEM_CHECKBUTTON,
+                state: STATE_SYSTEM_CHECKED
+            }
+        );
+        assert_eq!(
+            described(&hand, Some(ControlId::ScrollAuto)),
+            Described {
+                name: "Let Facet scroll",
+                role: ROLE_SYSTEM_CHECKBUTTON,
+                state: 0
+            }
+        );
+        assert_eq!(described(&auto, Some(ControlId::ScrollDone)).name, "Done");
+        assert_eq!(described(&auto, Some(ControlId::Close)).name, "Cancel");
+        for over in [None, Some(ControlId::ScrollHeight)] {
+            let d = described(&auto, over);
+            assert_eq!((d.name, d.role), (SCROLL_BAR_NAME, ROLE_SYSTEM_TOOLBAR));
+        }
+        assert_eq!(state_speech(ScrollWho::Facet, ScrollWho::Facet), None);
+        assert_eq!(
+            state_speech(ScrollWho::Facet, ScrollWho::Hand),
+            Some("Scrolling by hand")
+        );
+        assert_eq!(
+            state_speech(ScrollWho::Hand, ScrollWho::Facet),
+            Some("Facet is scrolling")
+        );
+        assert!(state_speech(ScrollWho::Hand, ScrollWho::Waiting).is_some());
+    }
+
+    /// Every button has a tooltip and the slot has none; Cancel and Done name their keys.
+    #[test]
+    fn every_button_has_a_tooltip_and_the_keys_are_named() {
+        let zone = Rect {
+            left: 400,
+            top: 300,
+            right: 1400,
+            bottom: 900,
+        };
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let (bar, rect) = layout(zone, area, 100, &state(1200, ScrollWho::Facet));
+        let on_screen = bar.translate(rect.left, rect.top);
+        let centre = |id| {
+            let r = bar.controls.iter().find(|c| c.id == id).map(|c| c.rect);
+            r.map(|r| Point {
+                x: (r.left + r.right) / 2,
+                y: (r.top + r.bottom) / 2,
+            })
+        };
+        let tip = |id| {
+            centre(id)
+                .and_then(|p| tip_target(&bar, p))
+                .and_then(|id| tooltip_for(&on_screen, id, area))
+                .map(|t| t.text.into_owned())
+        };
+        assert_eq!(
+            tip(ControlId::ScrollAuto).as_deref(),
+            Some("Pause scrolling")
+        );
+        assert_eq!(tip(ControlId::Close).as_deref(), Some("Cancel (Esc)"));
+        assert_eq!(tip(ControlId::ScrollDone).as_deref(), Some("Done (Enter)"));
+        assert_eq!(tip(ControlId::ScrollHeight), None);
     }
 
     /// The bar comes from the part's side: one under the part slides up into place, one

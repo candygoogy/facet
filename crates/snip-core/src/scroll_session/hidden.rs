@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
 
-use snip_capture::scroll_report::ScrollReader;
+use snip_capture::scroll_report::{ScrollOwner, ScrollReader};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateCompatibleDC, CreateDIBSection,
@@ -226,18 +226,44 @@ fn browser_window() -> Option<HWND> {
         .map(|f| HWND(f.1 as *mut _))
 }
 
-/// Our own test page's title, which says its true position: `sy=<px>;...;h=<px>;...`.
-fn truth(h: HWND) -> Option<(i64, i64)> {
+/// What our own test page says about itself in its title:
+/// `sy=<px>;sx=<px>;h=<px>;v=<top>:<bottom>:<left>:<right>,...`.
+#[derive(Debug, Clone, Default)]
+struct Truth {
+    /// Its true position, device pixels.
+    sy: i64,
+    /// Its true sideways position (pages that say it).
+    sx: Option<i64>,
+    /// Its content's height.
+    height: i64,
+    /// What keeps moving on it (videos, spinners), in the content's own coordinates:
+    /// top, bottom, left, right.
+    moving: Vec<(i64, i64, i64, i64)>,
+}
+
+fn truth(h: HWND) -> Option<Truth> {
     let mut buf = vec![0u16; 4096];
     // SAFETY: `buf` is writable for its length.
     let n = unsafe { GetWindowTextW(h, &mut buf) } as usize;
     let text = String::from_utf16_lossy(&buf[..n]);
-    let value = |key: &str| {
-        text.split(';')
-            .find_map(|kv| kv.strip_prefix(key))
-            .and_then(|v| v.parse::<i64>().ok())
-    };
-    Some((value("sy=")?, value("h=")?))
+    let field = |key: &str| text.split(';').find_map(|kv| kv.strip_prefix(key));
+    let number = |key: &str| field(key).and_then(|v| v.parse::<i64>().ok());
+    let moving = field("v=")
+        .map(|v| {
+            v.split(',')
+                .filter_map(|b| {
+                    let n: Vec<i64> = b.split(':').filter_map(|x| x.parse().ok()).collect();
+                    (n.len() == 4).then(|| (n[0], n[1], n[2], n[3]))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(Truth {
+        sy: number("sy=")?,
+        sx: number("sx="),
+        height: number("h=")?,
+        moving,
+    })
 }
 
 /// A real Edge on a local page, in a profile of its own, with the network blocked. Closed
@@ -256,7 +282,15 @@ impl Edge {
             std::fs::remove_dir_all(&profile).map_err(|e| e.to_string())?;
         }
         std::fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
-        let url = format!("file:///{}/{page}.html", PAGES.replace('\\', "/"));
+        let own = Path::new(SCRATCH)
+            .join("pages")
+            .join(format!("{page}.html"));
+        let folder = if own.exists() {
+            format!("{SCRATCH}\\pages")
+        } else {
+            PAGES.to_string()
+        };
+        let url = format!("file:///{}/{page}.html", folder.replace('\\', "/"));
         // A child started without a desktop of its own gets this process's: the hidden one.
         let child = Command::new(EDGE)
             .arg(format!("--user-data-dir={}", profile.display()))
@@ -282,9 +316,12 @@ impl Edge {
                 // Nothing may leave the machine.
                 "--proxy-server=127.0.0.1:9",
                 "--host-resolver-rules=MAP * ~NOTFOUND",
-                "--window-position=0,0",
                 "--window-size=1280,900",
             ])
+            .arg(format!(
+                "--window-position={}",
+                setting("SCROLL_WINDOW_AT", "0,0")
+            ))
             .arg(format!("--force-device-scale-factor={scale}"))
             .arg(format!("--app={url}"))
             .spawn()
@@ -353,24 +390,115 @@ fn setting(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
 }
 
-/// A real page, scrolled by the real session from its top to its end: the run ends at the
-/// bottom, the picture is as tall as the page, and its rows are the page's at three places
-/// the page is put on afterwards.
+/// Puts the page at `position` with the exact route (slow here, two seconds inside UI
+/// Automation, but exact) and waits until it rests there. The position it rests at.
+fn put(reader: &ScrollReader, owner: &ScrollOwner, position: f64) -> Option<f64> {
+    let read = || {
+        reader
+            .read(owner, Instant::now() + Duration::from_millis(250))
+            .ok()
+    };
+    let percent = read()?.percent_for(position)?;
+    reader.scroll_to(owner, percent).ok()?;
+    let mut at = None;
+    let waited = Instant::now();
+    while waited.elapsed() < Duration::from_secs(8) {
+        std::thread::sleep(Duration::from_millis(400));
+        let now = read().and_then(|r| r.position());
+        if now.is_some() && now == at {
+            break;
+        }
+        at = now;
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    at
+}
+
+/// The scrolled part under `at`, looked for until it reports (a browser builds its report
+/// when first asked).
+fn part_at(reader: &ScrollReader, at: Point) -> Option<ScrollOwner> {
+    let looking = Instant::now();
+    loop {
+        if let Some(owner) = reader.owner_at(at) {
+            return Some(owner);
+        }
+        if looking.elapsed() > Duration::from_secs(5) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A real page, scrolled by the real session to its end: the run ends at the bottom, the
+/// picture is as tall as the page from where the run began, and its rows are the page's at
+/// three places the page is put on afterwards. `SCROLL_PAGE`, `SCROLL_SCALE`,
+/// `SCROLL_START` (a share of the way down to begin at), `SCROLL_WINDOW_AT` (the window's
+/// corner, to push it over a monitor's edge), `SCROLL_EXPECT=any` (only that the run ends,
+/// says something plain or gives a right picture) and `SCROLL_LIMIT_S` choose the case.
+///
+/// Compared are the columns that scroll (a column that shows the same at two places is a
+/// side panel or blank) outside what the page says keeps moving, in the middle half of the
+/// view (clear of bars at its top and bottom).
 #[test]
 #[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
 fn a_real_page_scrolls_into_one_picture() {
     safe_desktop().expect("a hidden desktop");
     let (page, scale) = (setting("SCROLL_PAGE", "text"), setting("SCROLL_SCALE", "1"));
-    let name = format!("e2e-{page}-{scale}");
+    let start = setting("SCROLL_START", "0")
+        .parse::<f64>()
+        .expect("a share");
+    let any = setting("SCROLL_EXPECT", "bottom") == "any";
+    let name = format!(
+        "e2e-{page}-{scale}{}{}",
+        if start > 0.0 { "-midway" } else { "" },
+        if setting("SCROLL_WINDOW_AT", "0,0") == "0,0" {
+            ""
+        } else {
+            "-edge"
+        }
+    );
     // SAFETY: plain calls at the start of the test, on its own thread.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let edge = Edge::start(&page, &scale, &name).expect("Edge with the test page");
-    let zone = edge.client().expect("the window's client area");
+    let client = edge.client().expect("the window's client area");
+    // As the product does: only what the monitor shows is picked.
+    let monitor = snip_win::monitors()
+        .expect("the monitors")
+        .nearest(Point {
+            x: client.left + 20,
+            y: client.top + 20,
+        })
+        .clone();
+    let zone = client.intersect(&monitor.bounds).expect("on a monitor");
     let scale_percent = (scale.parse::<f64>().expect("a scale") * 100.0).round() as u32;
     let hwnd = edge.hwnd.0 as isize;
+    let middle = Point {
+        x: zone.left + (zone.width() / 2) as i32,
+        y: zone.top + (zone.height() / 2) as i32,
+    };
+    println!(
+        "{name}: zone {zone:?} of client {client:?} on monitor {:?}",
+        monitor.bounds
+    );
+
+    // Where the run begins.
+    let reader = ScrollReader::new().expect("a reader");
+    let owner = part_at(&reader, middle);
+    let mut origin = 0.0;
+    if let Some(owner) = &owner {
+        let before = reader
+            .read(owner, Instant::now() + Duration::from_millis(250))
+            .ok();
+        origin = before.as_ref().and_then(|r| r.position()).unwrap_or(0.0);
+        if start > 0.0 {
+            let extent = before.and_then(|r| r.extent()).expect("a range");
+            origin = put(&reader, owner, (extent * start).round()).expect("a start");
+        }
+    }
+    println!("{name}: starts at {origin} px");
 
     let began = Instant::now();
     let heights: RefCell<Vec<(Duration, u32)>> = RefCell::new(Vec::new());
@@ -384,47 +512,45 @@ fn a_real_page_scrolls_into_one_picture() {
         std::thread::sleep(limit);
         let _ = bar.send(Control::Done);
     });
-    let outcome = live_with(
-        zone,
-        scale_percent,
-        |crop| Some(WindowFrames { hwnd, crop }),
-        Options {
-            auto: true,
-            max_height: 30_000,
-        },
-        &controls,
-        &|event| match event {
-            ScrollEvent::Started { crop } => {
-                println!(
-                    "{:>6} ms started, crop {crop:?}",
-                    began.elapsed().as_millis()
-                );
-                *crop_seen.borrow_mut() = Some(crop);
-            }
-            ScrollEvent::Progress {
-                height, mode, top, ..
-            } => {
-                let mut h = heights.borrow_mut();
-                if h.last().is_none_or(|l| l.1 != height) {
+    let outcome = guarded(|| {
+        live_with(
+            zone,
+            scale_percent,
+            |crop| Some(WindowFrames { hwnd, crop }),
+            Options {
+                auto: true,
+                max_height: 30_000,
+            },
+            &controls,
+            &|event| match event {
+                ScrollEvent::Started { crop } => {
                     println!(
-                        "{:>6} ms {height} px joined, {mode:?}, view at {top}",
+                        "{:>6} ms started, crop {crop:?}",
                         began.elapsed().as_millis()
                     );
-                    h.push((began.elapsed(), height));
+                    *crop_seen.borrow_mut() = Some(crop);
                 }
-            }
-            ScrollEvent::Say(line) => {
-                println!("{:>6} ms says: {line}", began.elapsed().as_millis());
-                said.borrow_mut().push(line);
-            }
-            ScrollEvent::Ended(_) => {}
-        },
-    );
+                ScrollEvent::Progress {
+                    height, mode, top, ..
+                } => {
+                    let mut h = heights.borrow_mut();
+                    if h.last().is_none_or(|l| l.1 != height) {
+                        println!(
+                            "{:>6} ms {height} px joined, {mode:?}, view at {top}",
+                            began.elapsed().as_millis()
+                        );
+                        h.push((began.elapsed(), height));
+                    }
+                }
+                ScrollEvent::Say(line) => {
+                    println!("{:>6} ms says: {line}", began.elapsed().as_millis());
+                    said.borrow_mut().push(line);
+                }
+                ScrollEvent::Ended(_) => {}
+            },
+        )
+    });
     let took = began.elapsed();
-    let crop = crop_seen.borrow().expect("the run found its part");
-    let (width, frame_h) = (crop.width() as usize, crop.height() as usize);
-    let picture = outcome.picture.expect("a picture");
-    let saved = save(&name, &picture).expect("the picture saved");
     let heights = heights.into_inner();
     let mut steps: Vec<u128> = heights
         .windows(2)
@@ -432,79 +558,146 @@ fn a_real_page_scrolls_into_one_picture() {
         .collect();
     steps.sort_unstable();
     let median = steps.get(steps.len() / 2).copied().unwrap_or(0);
-    let screens = f64::from(picture.size.h) / frame_h as f64 - 1.0;
     println!(
-        "{name}: end {:?}, says {:?}, said {:?}; picture {} x {} ({}); crop {width} x {frame_h}; \
-         {} steps, median {median} ms a step, {:.2} s in all, {:.2} s a screen",
+        "{name}: end {:?}, says {:?}, said {:?}; {} steps, median {median} ms a step, {:.2} s in all",
         outcome.end,
         outcome.says,
         said.into_inner(),
+        steps.len(),
+        took.as_secs_f64(),
+    );
+    assert!(
+        took < limit + Duration::from_secs(20),
+        "the run did not end"
+    );
+    let Some(picture) = outcome.picture else {
+        // Nothing kept: a plain line must say why, and only where that was allowed.
+        assert!(outcome.says.is_some(), "no picture and no word");
+        assert!(any, "no picture: {:?}", outcome.says);
+        return;
+    };
+    let crop = crop_seen.borrow().expect("the run found its part");
+    let (width, frame_h) = (crop.width() as usize, crop.height() as usize);
+    let saved = save(&name, &picture).expect("the picture saved");
+    let screens = f64::from(picture.size.h) / frame_h as f64 - 1.0;
+    println!(
+        "{name}: picture {} x {} ({}); crop {width} x {frame_h}; {:.2} s a screen",
         picture.size.w,
         picture.size.h,
         saved.display(),
-        steps.len(),
-        took.as_secs_f64(),
         took.as_secs_f64() / screens.max(0.01),
     );
-    assert_eq!(outcome.end, End::Bottom);
     assert_eq!(picture.size.w as usize, width);
+    if !any {
+        assert_eq!(outcome.end, End::Bottom);
+    }
 
     // The page against the picture, at places the run did not choose.
-    let reader = ScrollReader::new().expect("a reader");
+    let owner = owner.expect("the page");
+    let last = reader
+        .read(&owner, Instant::now() + Duration::from_millis(250))
+        .expect("a report");
+    let extent = last.extent().expect("a range");
+    if outcome.end == End::Bottom {
+        assert_eq!(
+            picture.size.h as usize,
+            (extent - origin).round() as usize + frame_h,
+            "the picture is as tall as the page from where the run began"
+        );
+    }
+    let said_by_page = truth(edge.hwnd).expect("the page's own word");
+    println!(
+        "{name}: the page says it is {} px tall, with {} moving boxes",
+        said_by_page.height,
+        said_by_page.moving.len()
+    );
+    let mut frames = WindowFrames { hwnd, crop };
+    let stride = width * 4;
+    let reach = f64::from(picture.size.h) - frame_h as f64;
+    let mut views: Vec<(usize, Vec<u8>)> = Vec::new();
+    for share in [0.23, 0.5, 0.77] {
+        let target = (origin + reach * share).round();
+        let position = put(&reader, &owner, target).expect("a position").round() as usize;
+        views.push((position, frames.frame().expect("a frame")));
+    }
+    let band = frame_h / 4..frame_h * 3 / 4;
+    // A column scrolls when it shows something else at another place.
+    let scrolls: Vec<bool> = (0..width)
+        .map(|x| {
+            band.clone().any(|y| {
+                let at = y * stride + x * 4;
+                views
+                    .windows(2)
+                    .any(|w| w[0].1[at..at + 4] != w[1].1[at..at + 4])
+            })
+        })
+        .collect();
+    let columns = scrolls.iter().filter(|c| **c).count();
+    let mut wrong_rows = 0usize;
+    for (position, frame) in &views {
+        let offset = position - origin.round() as usize;
+        let differ = band
+            .clone()
+            .filter(|y| {
+                let content_y = (position + y) as i64;
+                (0..width).any(|x| {
+                    let moving = said_by_page.moving.iter().any(|m| {
+                        (m.0..m.1).contains(&content_y) && (m.2..m.3).contains(&(x as i64))
+                    });
+                    let (in_frame, in_picture) =
+                        (y * stride + x * 4, (offset + y) * stride + x * 4);
+                    scrolls[x]
+                        && !moving
+                        && frame[in_frame..in_frame + 4] != picture.bgra[in_picture..in_picture + 4]
+                })
+            })
+            .count();
+        println!(
+            "{name}: at {position} px, {differ} of {} rows differ ({columns} of {width} columns scroll)",
+            band.len()
+        );
+        wrong_rows += differ;
+    }
+    assert!(
+        columns * 4 > width,
+        "too few columns compared: {columns} of {width}"
+    );
+    assert_eq!(wrong_rows, 0, "rows of the picture differ from the page");
+}
+
+/// A page that is scrolled sideways keeps its sideways place through a vertical move with
+/// the exact route. (With "no scroll" for that axis Edge threw it back to the left edge.)
+#[test]
+#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+fn a_vertical_move_keeps_a_page_where_it_is_sideways() {
+    safe_desktop().expect("a hidden desktop");
+    // SAFETY: plain calls at the start of the test, on its own thread.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let edge = Edge::start("wide", "1", "e2e-wide-move").expect("Edge with the wide page");
+    let zone = edge.client().expect("the window's client area");
     let middle = Point {
         x: zone.left + (zone.width() / 2) as i32,
         y: zone.top + (zone.height() / 2) as i32,
     };
-    let owner = reader.owner_at(middle).expect("the page");
-    let read = || {
-        reader
-            .read(&owner, Instant::now() + Duration::from_millis(250))
-            .ok()
-    };
-    let last = read().expect("a report");
-    let extent = last.extent().expect("a range");
-    assert_eq!(
-        picture.size.h as usize,
-        extent.round() as usize + frame_h,
-        "the picture is as tall as the page"
-    );
-    let (_, page_height) = truth(edge.hwnd).expect("the page's own word");
-    println!("{name}: the page says it is {page_height} px tall");
-    let mut frames = WindowFrames { hwnd, crop };
-    let stride = width * 4;
-    let mut wrong_rows = 0usize;
-    for share in [0.23, 0.5, 0.77] {
-        let target = (extent * share).round();
-        let percent = last.percent_for(target).expect("a percent");
-        // Slow here (UI Automation waits two seconds on a hidden desktop), but exact.
-        reader.scroll_to(&owner, percent).expect("the page moved");
-        let mut at = None;
-        let waited = Instant::now();
-        while waited.elapsed() < Duration::from_secs(6) {
-            std::thread::sleep(Duration::from_millis(400));
-            let now = read().and_then(|r| r.position());
-            if now.is_some() && now == at {
-                break;
-            }
-            at = now;
-        }
-        let position = at.expect("a position").round() as usize;
-        std::thread::sleep(Duration::from_millis(400));
-        let frame = frames.frame().expect("a frame");
-        // The middle half: clear of the page's own bars at its top and bottom.
-        let differ = (frame_h / 4..frame_h * 3 / 4)
-            .filter(|y| {
-                let page_row = (position + y) * stride;
-                frame[y * stride..(y + 1) * stride] != picture.bgra[page_row..page_row + stride]
-            })
-            .count();
-        println!(
-            "{name}: at {position} px, {differ} of {} rows differ",
-            frame_h / 2
-        );
-        wrong_rows += differ;
+    let reader = ScrollReader::new().expect("a reader");
+    let owner = part_at(&reader, middle).expect("the page");
+    let before = truth(edge.hwnd).expect("the page's own word");
+    assert_eq!(before.sx, Some(400), "the page scrolled itself sideways");
+    let extent = reader
+        .read(&owner, Instant::now() + Duration::from_millis(250))
+        .ok()
+        .and_then(|r| r.extent())
+        .expect("a range");
+    for share in [0.3, 0.6] {
+        put(&reader, &owner, (extent * share).round()).expect("a position");
+        let now = truth(edge.hwnd).expect("the page's own word");
+        println!("wide: at {} px down, {:?} px sideways", now.sy, now.sx);
+        assert!(now.sy > before.sy, "the page moved down");
+        assert_eq!(now.sx, Some(400), "and stayed where it was sideways");
     }
-    assert_eq!(wrong_rows, 0, "rows of the picture differ from the page");
 }
 
 /// One window, as a picture.
@@ -544,7 +737,7 @@ fn pump(
         // SAFETY: one live handle of the kit's frame clock.
         let woke = unsafe { WaitForMultipleObjects(&[handle], false, 50) };
         let signalled = (woke == WAIT_OBJECT_0).then_some(handle);
-        bar.on_frame(signalled);
+        bar.on_frame(signalled, None);
         border.on_frame(signalled);
     }
 }
@@ -603,7 +796,8 @@ fn the_bar_border_and_rail_show() {
         let (bar_window, border_window) = unsafe {
             (
                 FindWindowW(w!("snip.scrollbar"), PCWSTR::null()).expect("the bar's window"),
-                FindWindowW(w!("snip.scrollborder"), PCWSTR::null()).expect("the border's window"),
+                FindWindowW(w!("snip.scrolllayer"), w!("Scrolling capture border"))
+                    .expect("the border's window"),
             )
         };
         let bar_picture = window_picture(bar_window).expect("the bar's picture");
