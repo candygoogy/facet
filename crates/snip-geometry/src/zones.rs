@@ -445,49 +445,51 @@ fn items_of(raw: &[RawPart], scale: ZoneScale) -> Vec<bool> {
         return Vec::new();
     };
     let page = raw[doc].rect;
-    /// Per part: the outermost wrapper it is one with, and what that hangs from.
+    const NO: u32 = u32::MAX;
+    /// Per part: the outermost wrapper it is one with, and what that hangs from ([`NO`] for
+    /// none); indices fit in `u32`, as a walk reads far fewer parts.
     #[derive(Clone, Copy)]
     struct Place {
         /// For one without bounds: the nearest ancestor with bounds.
-        solid: Option<usize>,
-        outer: usize,
-        list: Option<usize>,
+        solid: u32,
+        outer: u32,
+        list: u32,
         in_page: bool,
         hidden: bool,
     }
     let mut places: Vec<Place> = Vec::with_capacity(raw.len());
     let mut holds = vec![false; raw.len()];
-    let mut cands: Vec<(usize, u32, usize)> = Vec::new();
+    let mut cands: Vec<(u32, u32, u32)> = Vec::new();
     for (i, part) in raw.iter().enumerate() {
         let up = part.parent.filter(|&p| p < i).map(|p| places[p]);
         let r = part.rect;
         let mut place = Place {
-            solid: up.and_then(|u| u.solid),
-            outer: i,
-            list: None,
+            solid: up.map_or(NO, |u| u.solid),
+            outer: i as u32,
+            list: NO,
             in_page: i == doc || up.is_some_and(|u| u.in_page),
             hidden: part.skip || up.is_some_and(|u| u.hidden),
         };
         if !r.is_empty() {
-            match place.solid.map(|s| (s, places[s])) {
-                Some((s, sp)) if scale.near(&raw[s].rect, &r) => {
+            if place.solid != NO {
+                let s = place.solid as usize;
+                let sp = places[s];
+                if scale.near(&raw[s].rect, &r) {
                     place.outer = sp.outer;
                     place.list = sp.list;
+                } else {
+                    place.list = sp.outer;
+                    holds[sp.outer as usize] = true;
                 }
-                Some((_, sp)) => {
-                    place.list = Some(sp.outer);
-                    holds[sp.outer] = true;
-                }
-                None => {}
             }
-            place.solid = Some(i);
-            if place.outer == i
+            place.solid = i as u32;
+            if place.outer == i as u32
                 && place.in_page
                 && !place.hidden
                 && i != doc
-                && let Some(list) = place.list
+                && place.list != NO
             {
-                cands.push((list, r.width(), i));
+                cands.push((place.list, r.width(), i as u32));
             }
         }
         places.push(place);
@@ -497,10 +499,11 @@ fn items_of(raw: &[RawPart], scale: ZoneScale) -> Vec<bool> {
     // none smaller than a Group the page reader keeps (a post's author line, a spacer).
     let mut item = vec![false; raw.len()];
     cands.retain(|&(.., i)| {
-        holds[i]
-            && scale.group_kept(&raw[i].rect)
-            && raw[i].rect.height() <= page.height()
-            && area(&raw[i].rect) <= area(&page) / 2
+        let r = &raw[i as usize].rect;
+        holds[i as usize]
+            && scale.group_kept(r)
+            && r.height() <= page.height()
+            && area(r) <= area(&page) / 2
     });
     cands.sort_unstable();
     let tol = scale.near_px.max(NEAR_RECT_PX);
@@ -513,7 +516,7 @@ fn items_of(raw: &[RawPart], scale: ZoneScale) -> Vec<bool> {
             continue;
         }
         members.clear();
-        members.extend(cands[run..k].iter().map(|&(.., i)| i));
+        members.extend(cands[run..k].iter().map(|&(.., i)| i as usize));
         let beside = members.iter().any(|&a| {
             members.iter().any(|&b| {
                 a != b
@@ -533,7 +536,7 @@ fn items_of(raw: &[RawPart], scale: ZoneScale) -> Vec<bool> {
     }
     // Every wrapper of an item is the item.
     for i in 0..raw.len() {
-        if !item[i] && item[places[i].outer] && !raw[i].rect.is_empty() {
+        if !item[i] && item[places[i].outer as usize] && !raw[i].rect.is_empty() {
             item[i] = true;
         }
     }
