@@ -4,8 +4,8 @@
 
 .DESCRIPTION
     Runs `cargo xtask check`, builds facet.exe, facet-ui.exe and facet-video.exe in release
-    mode with the C runtime linked in, writes the licence list THIRD-PARTY.txt from
-    `cargo tree`, and compiles installer\snip.iss with Inno Setup 6.
+    mode with the C runtime linked in, writes THIRD-PARTY.txt (the list of `cargo tree` and
+    the licence texts from the crates' downloaded sources), and compiles installer\snip.iss with Inno Setup 6.
 
     Everything it writes stays under the repository's target folder: the release build in
     target\crt-static, the installer's files in target\installer\files, the setup program in
@@ -132,6 +132,12 @@ function Build-Programs {
         '-C', 'link-arg=/Brepro',
         '-C', 'link-arg=/PDBALTPATH:%_PDB%'
     )
+    # The standard library's sources, when the toolchain has them: rustc names them by their
+    # place on this PC wherever library code is compiled into a program.
+    $sysroot = (& rustc --print sysroot) -join ''
+    if ($LASTEXITCODE -ne 0 -or -not $sysroot) { throw 'rustc --print sysroot failed' }
+    $librarySource = $sysroot.Trim().Replace('/', '\') + '\lib\rustlib\src\rust'
+    $rustFlags += "--remap-path-prefix=$librarySource=/rustc/src"
     if ($rustFlags | Where-Object { $_ -match '\s' }) {
         $env:RUSTFLAGS = $null
         $env:CARGO_ENCODED_RUSTFLAGS = $rustFlags -join [char]0x1f
@@ -151,6 +157,150 @@ function Build-Programs {
     }
     $env:RUSTFLAGS = $oldRustFlags
     $env:CARGO_ENCODED_RUSTFLAGS = $oldEncodedRustFlags
+}
+
+# The licence files of a crate's or the toolchain's own folder: every file at its top whose
+# name says so (LICENSE-MIT, license.txt, COPYING, COPYRIGHT, NOTICE, UNLICENSE, ...), and the
+# one the crate's manifest names.
+function Get-LicenceFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Folder,
+        [string]$Named
+    )
+    $files = @(Get-ChildItem -LiteralPath $Folder -File |
+        Where-Object { $_.Name -match '^(licen[cs]e|copying|copyright|notice|unlicense|patents|third[-_ ]?party)' } |
+        ForEach-Object { $_.FullName })
+    if ($Named) {
+        $path = [System.IO.Path]::GetFullPath((Join-Path $Folder $Named))
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw "the licence file $Named is missing in $Folder"
+        }
+        $files += $path
+    }
+    return @($files | Sort-Object -Unique)
+}
+
+# A licence's standard text for a crate that ships none: Apache-2.0's where the crate offers
+# it, else MIT's with the crate's authors as the copyright holders. Facet's own two licence
+# files hold both texts. Throws for a crate that offers neither.
+function Get-StandardText {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$Licence,
+        [string[]]$Authors
+    )
+    # Any part of an AND would be needed beside the one given here.
+    $ids = @($Licence -split '\s+OR\s+|/' | ForEach-Object { $_.Trim(' ()') })
+    if ($Licence -notmatch '\bAND\b') {
+        if ($ids -contains 'Apache-2.0') {
+            return [System.IO.File]::ReadAllText((Join-Path $root 'LICENSE-APACHE'))
+        }
+        if ($ids -contains 'MIT') {
+            $holders = (@($Authors | ForEach-Object { ($_ -replace '\s*<[^>]*>', '').Trim() } |
+                Where-Object { $_ }) -join ', ')
+            if (-not $holders) { $holders = "the $Name authors" }
+            $text = [System.IO.File]::ReadAllText((Join-Path $root 'LICENSE-MIT'))
+            $own = [regex]'(?m)^Copyright \(c\)[^\r\n]*'
+            if ($own.Matches($text).Count -ne 1) { throw 'LICENSE-MIT has no single copyright line' }
+            return $own.Replace($text, ('Copyright (c) ' + $holders.Replace('$', '$$')))
+        }
+    }
+    throw "$Name ($Licence) ships no licence file and has no standard text here: add one"
+}
+
+# What THIRD-PARTY.txt holds for $Crates ("name vX.Y.Z | licence", from cargo tree) and the
+# standard library: Components (the list), Texts (each licence text once, under the names it
+# belongs to), Count (of texts) and Without (the components that ship no licence file). The
+# texts are read from the sources cargo downloaded, and equal ones are told by their words,
+# not their line breaks.
+function Get-LicenceText {
+    param([Parameter(Mandatory = $true)][string[]]$Crates)
+    $json = (& cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc) -join "`n"
+    if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
+    # ConvertFrom-Json of Windows PowerShell 5.1 stops at 2 MB; its serializer needs no limit.
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        $packages = @((ConvertFrom-Json $json).packages)
+    }
+    else {
+        Add-Type -AssemblyName System.Web.Extensions
+        $reader = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+        $reader.MaxJsonLength = [int]::MaxValue
+        $packages = @($reader.DeserializeObject($json)['packages'] |
+            ForEach-Object { New-Object PSObject -Property $_ })
+    }
+    $byName = @{}
+    foreach ($p in $packages) { $byName["$($p.name) v$($p.version)"] = $p }
+
+    $parts = New-Object System.Collections.ArrayList
+    $rustc = ((& rustc --version) -split ' ')[1]
+    $sysroot = (& rustc --print sysroot) -join ''
+    if ($LASTEXITCODE -ne 0) { throw 'rustc --print sysroot failed' }
+    # The licences its notice (COPYRIGHT-library.html there) names for what reaches a Windows
+    # program; the MIT text comes with its holder's place left open.
+    $rustDocs = Join-Path $sysroot.Trim() 'share\doc\rust'
+    [void]$parts.Add(@{
+            Name = "Rust standard library v$rustc"
+            Licence = 'MIT OR Apache-2.0'
+            Files = @('MIT.txt', 'Apache-2.0.txt', 'LLVM-exception.txt', 'NCSA.txt', 'Unicode-3.0.txt' |
+                    ForEach-Object { Join-Path $rustDocs "licenses\$_" })
+            Holder = 'The Rust Project Developers (see https://thanks.rust-lang.org)'
+            Authors = @()
+        })
+    foreach ($line in $Crates) {
+        $id, $licence = $line -split ' \| ', 2
+        # A proc-macro crate reads "name vX.Y.Z (proc-macro)".
+        $key = ($id -split ' ')[0..1] -join ' '
+        $p = $byName[$key]
+        if (-not $p) { throw "cargo metadata does not know $key" }
+        [void]$parts.Add(@{
+                Name = $key
+                Licence = $licence
+                Files = @(Get-LicenceFile -Folder (Split-Path -Parent $p.manifest_path) -Named $p.license_file)
+                Holder = ''
+                Authors = @($p.authors)
+            })
+    }
+
+    $order = New-Object System.Collections.ArrayList
+    $texts = @{}
+    $without = New-Object System.Collections.ArrayList
+    foreach ($part in $parts) {
+        $own = @($part.Files | ForEach-Object { [System.IO.File]::ReadAllText($_) } |
+            Where-Object { $_.Trim() })
+        if ($part.Holder) {
+            $own = @($own | ForEach-Object { $_.Replace('<year> <copyright holders>', $part.Holder) })
+            if (-not ($own -match [regex]::Escape($part.Holder))) {
+                throw "$($part.Name): its MIT text has no place for the copyright holder"
+            }
+        }
+        if ($own.Count -eq 0) {
+            [void]$without.Add($part.Name)
+            $own = @(Get-StandardText -Name $part.Name -Licence $part.Licence -Authors $part.Authors)
+        }
+        foreach ($text in $own) {
+            $words = ($text -replace '\s+', ' ').Trim()
+            if (-not $texts.ContainsKey($words)) {
+                $texts[$words] = @{ Text = $text; Names = New-Object System.Collections.ArrayList }
+                [void]$order.Add($words)
+            }
+            if ($texts[$words].Names -notcontains $part.Name) {
+                [void]$texts[$words].Names.Add($part.Name)
+            }
+        }
+    }
+    $out = foreach ($words in $order) {
+        '=' * 80
+        $texts[$words].Names -join ', '
+        '-' * 80
+        ($texts[$words].Text.Trim() -split '\r\n|\n|\r') | ForEach-Object { $_.TrimEnd() }
+        ''
+    }
+    return @{
+        Components = @($parts | ForEach-Object { "$($_.Name) | $($_.Licence)" })
+        Texts = @($out)
+        Count = $order.Count
+        Without = @($without)
+    }
 }
 
 Push-Location -LiteralPath $root
@@ -204,12 +354,11 @@ try {
         Copy-Item -LiteralPath (Join-Path $source $p.Exe) -Destination $filesDir
     }
     if ($compileOnly) { return }
-    if ($CiStage -eq 'Package') {
-        # Scan the exact files ISCC will read, without rebuilding on the packaging runner.
-        Invoke-Cargo -Heavy -Arguments @('xtask', 'check-payload')
-    }
+    # Scan the exact files ISCC will read: no test hook, no developer variable, no path of
+    # the PC they were built on.
+    Invoke-Cargo -Heavy -Arguments @('xtask', 'check-payload', $filesDir)
 
-    # The licence list the About page opens: every crate compiled into the programs, as
+    # The licences the About page opens: every crate compiled into the programs, as
     # "name vX.Y.Z | licence", once each; the workspace's own crates (path in brackets) left out.
     # Per invocation, as they are built (see above), then merged.
     $crates = foreach ($group in $invocations) {
@@ -223,14 +372,18 @@ try {
         Where-Object { $_ -and $_ -notmatch '\([A-Za-z]:\\' } |
         Sort-Object -Unique)
     $names = ($programs | ForEach-Object { $_.Exe }) -join ', '
+    $notices = Get-LicenceText -Crates $crates
     $lines = @(
-        "Third-party components in Facet ($names): Rust crates, with name, version and licence.",
+        "Third-party components in Facet ($names): the Rust standard library and Rust crates,",
+        'with name, version and licence, then each licence text with the components it came with.',
         'Each passes the licence check of Facet''s build (cargo xtask check).',
         ''
-    ) + $crates
+    ) + $notices.Components + @('') + $notices.Texts
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllLines((Join-Path $filesDir 'THIRD-PARTY.txt'), [string[]]$lines, $utf8)
-    Write-Host "THIRD-PARTY.txt: $($crates.Count) crates"
+    Write-Host "THIRD-PARTY.txt: $($notices.Components.Count) components, $($notices.Count) texts"
+    Write-Host "Without a licence file of their own, given the standard text: $($notices.Without.Count)"
+    foreach ($name in $notices.Without) { Write-Host "  $name" }
 
     Write-Host '== setup program'
     & $Iscc '/Qp' "/DAppVersion=$version" "/DFilesDir=$filesDir" "/O$outDir" $script

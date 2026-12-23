@@ -2,6 +2,8 @@
 
 Each release's `SHA256SUMS.txt` is signed with [minisign](https://jedisct1.github.io/minisign/), so anyone can check a download by hand (README, "Verify your download"). Facet itself never checks anything online; these keys are only for people.
 
+A good signature says that the maintainer's key signed the list, so the file did not change on its way from there to you. It is as trustworthy as the maintainer's keeping of the key, and says nothing about the code itself.
+
 This folder holds the public keys:
 
 - `release.pub`: the main key. Every release is signed with it.
@@ -19,6 +21,6 @@ minisign -G -p packaging/keys/release-backup.pub -s <folder outside the repo>/fa
 minisign asks for a password for each secret key. Then:
 
 - Commit the two `.pub` files. Nothing else from this step goes into the repository.
-- Keep `facet-release.key`, `facet-release-backup.key` and their passwords offline, and not on GitHub: for example on a USB stick and in a password manager, with a second copy of the backup key somewhere else.
+- The secret keys and their passwords stay with the maintainer. They never go into the repository, onto GitHub or into a workflow, and CI signs nothing.
 
 If the main key is lost or leaks, sign with the backup key (RELEASING.md says how), say so in the release notes, and make a new backup pair.
