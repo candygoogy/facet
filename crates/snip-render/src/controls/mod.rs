@@ -156,6 +156,9 @@ pub enum ControlId {
     ModeFullScreen,
     /// Freeform mode (a menu item).
     ModeFreeform,
+    /// Scrolling capture (a menu item): a part picked as in Rectangle mode is scrolled and
+    /// joined into one tall picture.
+    ModeScrolling,
     /// The photo side of the photo and video switch.
     Photo,
     /// The video side of the photo and video switch.
