@@ -14,14 +14,18 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::core::HSTRING;
 
 use super::{
-    AudioIn, VIDEO, Writer, is_idr_sample, only_stream, read_stored, seek, stored_h264,
+    AudioIn, Head, VIDEO, Writer, is_idr_sample, only_stream, read_stored, seek, stored_h264,
     transcode_with_fallback,
 };
 use crate::MediaError;
 use crate::remux::temporary_path;
 use crate::timeline::{
-    TOO_SHORT, Ticks, TrimRange, frame_count, nearest_frame, time_of, valid_trim,
+    TICKS_PER_SECOND, TOO_SHORT, Ticks, TrimRange, frame_count, nearest_frame, time_of, valid_trim,
 };
+
+/// How far the head's file may put a frame from the source's time: its timescale's rounding
+/// (a unit is 1/1000 of a frame, 1 ms at the lowest rate).
+const HEAD_ROUNDING: Ticks = TICKS_PER_SECOND / 1000;
 
 /// Writes `range` of `src` into `out`: frames up to the first IDR frame after `range.first`
 /// encoded again, the rest copied. `Ok(false)` when that does not apply (no such frame inside
@@ -47,10 +51,13 @@ pub(super) fn try_smart(
         return Ok(false);
     }
 
-    // The first IDR frame after the cut, read without decoding.
+    // The first IDR frame after the cut, read without decoding, and when each frame before it
+    // starts, from the cut: the one shown there at 0, then those stored after it. A clip with
+    // frames left out (a still screen) has fewer than its numbers say.
     seek(&reader, t0)?;
     let mut before = Ticks::MIN;
-    let (key, key_time, key_sample) = loop {
+    let mut head_times = vec![0];
+    let (key_time, key_sample) = loop {
         let Some((t, s)) = read_stored(&reader)? else {
             return Ok(false);
         };
@@ -62,29 +69,40 @@ pub(super) fn try_smart(
         if n > range.last {
             return Ok(false);
         }
-        if n > range.first && is_idr_sample(&s) {
-            break (n, t, s);
+        if n > range.first {
+            if is_idr_sample(&s) {
+                break (t, s);
+            }
+            head_times.push(t - t0);
         }
     };
 
     let head_path = temporary_path(out);
-    let head = TrimRange {
-        first: range.first,
-        last: key - 1,
-    };
     // The head's share of the bar is its share of the time.
     let share = (key_time - t0) as f64 / (t1 - t0) as f64;
     let head_progress = |p: f32| progress((f64::from(p) * share) as f32);
-    let result =
-        transcode_with_fallback(src, head, &head_path, &head_progress, false).and_then(|_| {
+    let head = Head {
+        until: key_time,
+        // Encoded as the source was, so that its encoder writes the source's parameter sets.
+        writer_fps: super::stored_fps(src),
+    };
+    let result = transcode_with_fallback(src, range, &head_path, &head_progress, Some(head))
+        .and_then(|_| {
             let tail = Tail {
                 reader: &reader,
                 key: (key_time, key_sample),
-                head_frames: key - range.first,
                 last: range.last,
                 fps,
             };
-            join(&url, &head_path, &native, tail, (t0, t1), out, progress)
+            join(
+                &url,
+                (&head_path, &head_times),
+                &native,
+                tail,
+                (t0, t1),
+                out,
+                progress,
+            )
         });
     let _ = std::fs::remove_file(&head_path);
     result
@@ -95,17 +113,16 @@ struct Tail<'a> {
     reader: &'a IMFSourceReader,
     /// The key frame, already read: its time and sample.
     key: (Ticks, IMFSample),
-    /// Frames the head must have before it.
-    head_frames: u64,
     last: u64,
     fps: u8,
 }
 
-/// Writes the encoded head at `head_path`, then the tail, with the sound of `[t0, t1)`,
-/// into `out` under the source's sample description.
+/// Writes the encoded head at `head_path`, its frames at `head_times` (the source's own,
+/// from the cut), then the tail, with the sound of `[t0, t1)`, into `out` under the source's
+/// sample description.
 fn join(
     url: &HSTRING,
-    head_path: &Path,
+    (head_path, head_times): (&Path, &[Ticks]),
     native: &IMFMediaType,
     tail: Tail<'_>,
     (t0, t1): (Ticks, Ticks),
@@ -116,26 +133,32 @@ fn join(
     let Some((head_type, _, _)) = stored_h264(&head)? else {
         return Ok(false);
     };
-    let same = parameter_sets(&head_type).is_some_and(|h| parameter_sets(native) == Some(h));
-    if !same {
+    if !parameter_sets(&head_type).is_some_and(|h| parameter_sets(native) == Some(h)) {
         tracing::info!("trim: the head's encoder wrote other parameter sets; encoding it all");
         return Ok(false);
     }
 
     // Every check that can run before the output exists runs here: the head is whole, in
-    // order, starts at the cut and ends before the key frame.
+    // order, each frame where the source has it, and ends before the key frame.
     let key_at = tail.key.0 - t0;
-    let mut head_frames = Vec::new();
+    let mut head_frames = Vec::with_capacity(head_times.len());
     while let Some(f) = read_stored(&head)? {
         head_frames.push(f);
     }
-    let whole = head_frames.len() as u64 == tail.head_frames
-        && head_frames.first().map(|f| f.0) == Some(0)
-        && head_frames.windows(2).all(|w| w[0].0 < w[1].0)
-        && head_frames.last().is_some_and(|f| f.0 < key_at);
+    let whole = head_frames.len() == head_times.len()
+        && head_frames
+            .iter()
+            .zip(head_times)
+            .all(|(f, &t)| (f.0 - t).abs() <= HEAD_ROUNDING)
+        && head_times.windows(2).all(|w| w[0] < w[1])
+        && head_times.last().is_some_and(|&t| t < key_at);
     if !whole {
         tracing::info!("trim: the encoded head is not whole; encoding it all");
         return Ok(false);
+    }
+    // At the source's times: the head's file rounded them to its own units.
+    for (f, &t) in head_frames.iter_mut().zip(head_times) {
+        f.0 = t;
     }
 
     let mut audio = AudioIn::open(url, t0)?;
