@@ -62,7 +62,7 @@ pub use controls::{
     COMMAND_MENU_OPEN, COMMAND_ROW_DIP, COPIED_GLYPH, COPIED_IN, COPIED_OUT, COPIED_SHOWS,
     COPIED_TIP, CaptionCommand, Category, Cells, Chip, ColorFormat, Control, ControlId,
     ControlState, CopiedCheck, CopyFade, CopyFades, CropLook, CropMotion, Crumb, Entrance,
-    ExtractorGlow, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, Flyout, FlyoutKind, FormatAction,
+    CLIP_FLYOUT, ExtractorGlow, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, Flyout, FlyoutKind, FormatAction,
     FormatBar, FormatMenu, GLOW_FADE, GLOW_TURN_DEG_PER_MS, GLOW_WIDEST_DIP, Highlights,
     HintOpacity, KeyMatch, KeyTip, KeyTips, LENS, LENS_SIDE_DIP, LENS_ZOOM, LOUPE, Lens, LensLook,
     LensMotion, LensView, LensZoom, LightFade, LineOpacity, MAGNIFIER_CELLS, MAGNIFIER_FLIP,

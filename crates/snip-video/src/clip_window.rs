@@ -40,7 +40,7 @@ use snip_render::window::{
 };
 use snip_render::{
     Appear, Appearing, BLEND, Backdrop, Bar, BarAnimations, BarToast, CLIP_ROW_DIP, Category,
-    ClipBarState, ClipLook, ControlId, ControlState, FLYOUT, ICON_FONT, Image, Motion, Painter,
+    CLIP_FLYOUT, ClipBarState, ClipLook, ControlId, ControlState, FLYOUT, ICON_FONT, Image, Motion, Painter,
     Presence, Renderer, TIP, Target, TextAlign, TextStyle, TimelineBar, TimelineView, ToastAnchor,
     ToastKind, ToastMessage, ToastSide, ToastText, Tooltip, VolumeFlyout, bar_toast,
     bar_toast_rect, bar_toast_replaced, clip_bar, decelerate, decelerate_inverse, format_elapsed,
@@ -410,30 +410,24 @@ fn set_flyout_motion(m: &mut Motion, p: &Presence, now: Instant) {
     m.flyout_slide = a.map(|a| a.slide);
 }
 
-/// How far past its place a flyout's opening slide aims, as a share of the slide (4 of
-/// its `snip_render::FLYOUT_SLIDE_DIP`): [`SlideFlyout`].
-const FLYOUT_LAND: f32 = 0.5;
-
 /// A flyout that slides on whole pixels as it opens (the volume flyout, the GIF panel): a
-/// [`FLYOUT`] presence whose opening slide aims [`FLYOUT_LAND`] past its place and stops
+/// [`CLIP_FLYOUT`] presence, whose opening slide aims 4 DIPs past its place and stops
 /// there, at a steady pace, as the overlay's bars land (`snip_render::BAR`). Eased all the
 /// way in, its last 1-pixel steps came 5 to 9 refreshes apart at 240 Hz, a tick into place
 /// 105 to 125 ms in on a flyout by then opaque; aimed past, they come at most 2 apart and
 /// it is in place about 35 ms in, early in its fade. Its opacity and its leave are the
-/// flyout's.
+/// flyout's. The landing lives in the presence, so a flyout closed half-way leaves from
+/// the slide it showed.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SlideFlyout {
     presence: Presence,
-    /// Its slide when it last began to open.
-    from: f32,
 }
 
 impl SlideFlyout {
     /// Not shown. `animate` is Windows' "Animation effects" setting.
     pub(super) fn new(animate: bool) -> SlideFlyout {
         SlideFlyout {
-            presence: Presence::new(FLYOUT, animate),
-            from: 0.0,
+            presence: Presence::new(CLIP_FLYOUT, animate),
         }
     }
 
@@ -454,32 +448,12 @@ impl SlideFlyout {
 
     /// It begins to open (`true`) or to close at `now`, from how it looks then.
     pub(super) fn set(&mut self, shown: bool, now: Instant) {
-        if shown && !self.presence.shown() {
-            self.from = appear_of(&self.presence, now).map_or(1.0, |a| a.slide);
-        }
         self.presence.set(shown, now);
-    }
-
-    /// How it looks at `now` ([`appear_of`]), its opening slide landed.
-    fn appear(&self, now: Instant) -> Option<Appear> {
-        let a = appear_of(&self.presence, now)?;
-        let way = 1.0 - self.from;
-        if !self.presence.shown() || way <= 0.0 {
-            return Some(a);
-        }
-        // What is left of the way, aimed `FLYOUT_LAND` past its place, stops there.
-        let left = ((1.0 - a.slide) / way * (way + FLYOUT_LAND) - FLYOUT_LAND).max(0.0);
-        Some(Appear {
-            slide: 1.0 - left,
-            ..a
-        })
     }
 
     /// Sets `m`'s flyout motion to how it looks at `now` ([`set_flyout_motion`]).
     pub(super) fn set_motion(&self, m: &mut Motion, now: Instant) {
-        let a = self.appear(now);
-        m.flyout_reveal = a.map(|a| a.opacity);
-        m.flyout_slide = a.map(|a| a.slide);
+        set_flyout_motion(m, &self.presence, now);
     }
 }
 
@@ -4447,6 +4421,50 @@ mod tests {
             f.running(back + Duration::from_millis(60)),
             "still fading in"
         );
+    }
+
+    /// A flyout closed half-way through its opening leaves from the slide it showed, at
+    /// 60 and 240 Hz, whatever frame it turns at: no jump back to the slide's unlanded
+    /// value (at frame 10 of 240 Hz it jumped 2.48 DIPs, 4 pixels at 150 %). Opened again
+    /// half-way through its leave, it goes on from there too.
+    #[test]
+    fn a_flyout_turned_half_way_goes_on_from_the_slide_it_showed() {
+        let slide_at = |f: &SlideFlyout, at: Instant| {
+            let mut m = Motion::SETTLED;
+            f.set_motion(&mut m, at);
+            m.flyout_slide.unwrap_or(1.0)
+        };
+        for hz in [60u64, 240] {
+            let frame = Duration::from_nanos(1_000_000_000 / hz);
+            for turn in [1u32, 2, 4, 10] {
+                let t0 = Instant::now();
+                let mut f = SlideFlyout::new(true);
+                f.set(true, t0);
+                let at = t0 + frame * turn;
+                let before = slide_at(&f, at);
+                f.set(false, at);
+                let after = slide_at(&f, at);
+                assert!(
+                    (after - before).abs() < 1e-4,
+                    "{hz} Hz, closed at frame {turn}: {before} then {after}"
+                );
+                // Each frame of the leave goes back, never forward, from there.
+                let mut last = after;
+                for n in 1..=12u32 {
+                    let s = slide_at(&f, at + frame * n);
+                    assert!(s <= last + 1e-6, "{hz} Hz frame {n}: {last} then {s}");
+                    last = s;
+                }
+                let back = at + frame * 2;
+                let before = slide_at(&f, back);
+                f.set(true, back);
+                let after = slide_at(&f, back);
+                assert!(
+                    (after - before).abs() < 1e-4,
+                    "{hz} Hz, reopened: {before} then {after}"
+                );
+            }
+        }
     }
 
     /// Played, then paused: the player said frame 57 last, but the frame it made before the

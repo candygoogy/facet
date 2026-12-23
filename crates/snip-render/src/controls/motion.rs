@@ -174,6 +174,15 @@ pub const FLYOUT: Category = Category {
     land: 0.0,
 };
 
+/// A flyout of the clip window (the volume flyout, the GIF panel): a [`FLYOUT`] whose
+/// opening slide aims half its length (4 DIPs) past its place and stops there, as the bars
+/// land, so it is in place on whole pixels early in its fade. The landing is part of how
+/// it looks, so one closed or opened again half-way goes on from what was shown.
+pub const CLIP_FLYOUT: Category = Category {
+    land: 0.5,
+    ..FLYOUT
+};
+
 /// A bar (the capture bar, the Quick markup toolbar, the colour picker's bar, the crop
 /// bar): Windows' popup entrance, fading in over 83 ms and sliding on its 367 ms curve, aimed
 /// 5 DIPs past its place so it lands on whole pixels at a steady pace, within the fade; it
