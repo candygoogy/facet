@@ -472,7 +472,7 @@ fn an_unstuck_report_requires_the_exact_header_pixels() {
 fn a_side_border_may_round_outward_but_must_be_stationary() {
     for change in [false, true] {
         let mut data = page(8, 48);
-        for row in data.chunks_exact_mut(32) {
+        for row in data.as_chunks_mut::<32>().0 {
             row[..12].fill(0);
         }
         let Some(mut st) = Stitcher::new(8, 24, 64) else {
@@ -557,7 +557,7 @@ fn dropping_a_panel_must_not_repeat_an_icon_below_the_overlap() {
     // and only the missing panel tells us not to append a second icon.
     for (last, kept) in [(16, 19), (24, 32)] {
         let mut data = page(8, 48);
-        for row in data.chunks_exact_mut(32) {
+        for row in data.as_chunks_mut::<32>().0 {
             row[..8].fill(0);
         }
         let Some(mut st) = Stitcher::new(8, 24, 64) else {

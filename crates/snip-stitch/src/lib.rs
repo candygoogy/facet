@@ -422,12 +422,12 @@ impl Stitcher {
             let detailed = (h - bottom..h).any(|r| row(r) != row(h - 1));
             // A one-pixel window edge has no vertical detail. Require
             // horizontal detail and a disagreement in every column.
-            let tail = row(h - 1);
+            let tail = row(h - 1).as_chunks::<4>().0;
             let line = bottom == 1
-                && tail.chunks_exact(4).any(|p| p != &tail[..4])
+                && tail.iter().any(|p| p != &tail[0])
                 && tail
-                    .chunks_exact(4)
-                    .zip(row(h - d - 1).chunks_exact(4))
+                    .iter()
+                    .zip(row(h - d - 1).as_chunks::<4>().0)
                     .all(|(a, b)| a != b);
             if line
                 || (bottom <= h / 2 && detailed && band.media.is_empty() && band.sides.is_empty())
